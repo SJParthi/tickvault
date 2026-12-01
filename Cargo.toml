@@ -109,7 +109,7 @@ tower = { version = "=0.5.3", features = ["full"] }
 tower-http = { version = "=0.7.1", features = ["cors", "trace", "compression-gzip", "fs"] }
 
 # ---- Section 9: Configuration ----
-toml = "=1.2.1"
+toml = "=1.2.3+spec-1.1.0"
 figment = { version = "=0.10.19", features = ["toml", "env"] }
 
 # ---- Section 10: Date & Time ----
@@ -121,9 +121,9 @@ serde_json = "=1.0.154"
 rkyv = { version = "=0.8.18", features = ["std", "bytecheck"] }
 csv = "=1.4.0"
 thiserror = "=2.0.21"
-anyhow = "=1.0.104"
+anyhow = "=1.0.105"
 bytes = "=1.12.2"
-sha2 = "=0.11.1"
+sha2 = "=0.11.3"
 
 # ---- Section 12: System & Resilience ----
 # core_affinity REMOVED 2026-08-10 — declared since Wave 5 (2026-05-01) with
@@ -153,8 +153,8 @@ notify = "=8.2.2"
 # crates/ and fuzz/. signal-hook itself is kept because crates/app/Cargo.toml
 # declares it with { workspace = true } (via machete ignore list) for a
 # Windows-only code path we might enable later.
-ahash = "=0.8.12"
-arrayvec = "=0.7.8"
+ahash = "=0.8.15"
+arrayvec = "=0.7.9"
 
 # ---- Section 14: Security & Secrets ----
 secrecy = { version = "=0.10.3", features = ["serde"] }
@@ -180,7 +180,7 @@ aws-lc-rs = "=1.19.0"
 # routes through `aws-smithy-http-client/rustls-aws-lc` (rustls 0.23 +
 # aws-lc-rs — already pinned by the workspace at line 136). Closes the 3
 # RUSTSEC advisories on the AWS chain without an upstream SDK release.
-aws-config = { version = "=1.13.0", default-features = false, features = ["behavior-version-latest", "default-https-client", "rt-tokio", "credentials-process", "sso"] }
+aws-config = { version = "=1.13.4", default-features = false, features = ["behavior-version-latest", "default-https-client", "rt-tokio", "credentials-process", "sso"] }
 aws-sdk-sns = { version = "=1.121.0", default-features = false, features = ["behavior-version-latest", "default-https-client", "rt-tokio"] }
 aws-sdk-ssm = { version = "=1.134.0", default-features = false, features = ["behavior-version-latest", "default-https-client", "rt-tokio"] }
 # 2026-10-31: coordinated AWS family repair for RUSTSEC-2026-0253.
