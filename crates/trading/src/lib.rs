@@ -41,6 +41,7 @@ pub mod indicator;
 pub mod oms;
 pub mod orphan_position_watchdog;
 pub mod risk;
+pub mod safety_state;
 pub mod strategy;
 pub(crate) mod sync;
 

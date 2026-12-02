@@ -1286,6 +1286,9 @@ async fn run_dhan_rest_stack(params: DhanRestStackParams) {
                 // boot built the chain (an approved strategy engine; never
                 // today).
                 live_fill: crate::live_fill::take_paper_link(),
+                safety_state_path: Some(std::path::PathBuf::from(
+                    tickvault_trading::safety_state::DEFAULT_SAFETY_STATE_PATH,
+                )),
             });
         info!(
             "Dhan REST-only stack: DRY-RUN order runtime spawned (socket-free — \

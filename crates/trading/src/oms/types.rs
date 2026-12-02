@@ -19,7 +19,7 @@ use tickvault_common::types::ExchangeSegment;
 ///
 /// One `ManagedOrder` per order placed through the system. Updated by
 /// WebSocket order updates and REST reconciliation.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ManagedOrder {
     /// Dhan order ID (returned from place response).
     pub order_id: String,

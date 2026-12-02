@@ -39,6 +39,7 @@ use super::rate_limiter::{OrderBudget, OrderRateLimiter};
 use super::reconciliation::reconcile_orders;
 
 mod order_book;
+mod safety_snapshot;
 use super::state_machine::{
     UNKNOWN_ORDER_STATUS_COUNTER, UNKNOWN_STATUS_LOG_MAX_CHARS, is_valid_transition,
     parse_order_status,
@@ -847,6 +848,11 @@ impl OrderManagementSystem {
         let start = std::time::Instant::now();
 
         // Step 0: Pre-submission validation gates (before consuming rate limit)
+        if let Some(ref info) = self.halt
+            && info.cause == "CORRUPT_STATE"
+        {
+            return Err(OmsError::OrderPathHalted { cause: info.cause });
+        }
         validate_order_fields(&request)?;
 
         // Step 1: Rate limiter check (runs even in dry-run for realistic simulation)

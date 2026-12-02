@@ -1,13 +1,13 @@
 //! Risk engine types — breach kinds, check results, and position tracking.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 // ---------------------------------------------------------------------------
 // Risk Breach — why trading was halted
 // ---------------------------------------------------------------------------
 
 /// Reason for a risk-triggered trading halt.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RiskBreach {
     /// Realized + unrealized P&L exceeded max daily loss threshold.
     MaxDailyLossExceeded,
@@ -23,6 +23,9 @@ pub enum RiskBreach {
     /// `RiskEngine::MAX_TRACKED_POSITIONS` for why the response is a halt
     /// rather than a refusal.
     PositionCapacityExhausted,
+    /// The on-disk trading safety checkpoint failed integrity or schema
+    /// verification at boot (fail-closed; `reset_daily` never clears it).
+    CorruptSafetyState,
 }
 
 // ---------------------------------------------------------------------------
@@ -55,7 +58,7 @@ impl RiskCheck {
 // ---------------------------------------------------------------------------
 
 /// Tracks the current position for a single instrument.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct PositionInfo {
     /// Net quantity in lots (positive = long, negative = short).
     pub net_lots: i32,
