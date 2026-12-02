@@ -242,6 +242,11 @@ impl QueueProgress {
 #[derive(Debug)]
 pub(crate) struct SpillLedger {
     bars: HashMap<BarKey, BarEntry>,
+    /// Dense list of live keys in `bars` (pre-allocated to `capacity`, zero
+    /// runtime allocation) so `forget_replayed_step` walks only live entries
+    /// in bounded chunks instead of scanning all 524,288 hashbrown buckets
+    /// under `SealSpillWriter`'s global mutex (C3).
+    keys: Vec<BarKey>,
     capacity: usize,
     overflow: Overflow,
     /// Bumped on every QuestDB suspicion transition ([`Self::distrust_commits`]).
@@ -256,6 +261,7 @@ impl SpillLedger {
     pub(crate) fn with_capacity(capacity: usize) -> Self {
         Self {
             bars: HashMap::with_capacity(capacity),
+            keys: Vec::with_capacity(capacity),
             capacity,
             overflow: Overflow::default(),
             trust_generation: 0,
@@ -289,6 +295,15 @@ impl SpillLedger {
         }
         // `clear` keeps the allocation; the capacity must not have grown.
         self.bars.clear();
+        let placeholder = BarKey {
+            security_id: 0,
+            bucket_start_ist_secs: 0,
+            segment: 0,
+            feed: 0,
+            tf_ordinal: 0,
+        };
+        self.keys.resize(self.capacity, placeholder);
+        self.keys.clear();
         slots
     }
 
@@ -309,7 +324,11 @@ impl SpillLedger {
     /// capacity. One hash probe.
     fn entry(&mut self, key: BarKey) -> Option<&mut BarEntry> {
         if self.bars.len() < self.capacity {
-            return Some(self.bars.entry(key).or_insert(BarEntry::EMPTY));
+            let keys = &mut self.keys;
+            return Some(self.bars.entry(key).or_insert_with(|| {
+                keys.push(key);
+                BarEntry::EMPTY
+            }));
         }
         self.bars.get_mut(&key)
     }
@@ -478,6 +497,54 @@ impl SpillLedger {
         self.trust_generation = self.trust_generation.wrapping_add(1);
     }
 
+    /// Bounded incremental step of [`Self::forget_replayed`] (C3 fix): walks at
+    /// most `budget` entries of the dense live `self.keys` list (never all
+    /// 524,288 empty hashbrown buckets!) so callers can drop the outer append
+    /// mutex between chunks. Returns `(forgotten_in_step, pass_finished)`.
+    pub(crate) fn forget_replayed_step(
+        &mut self,
+        cursor: &mut usize,
+        budget: usize,
+        consumed_through: u32,
+        queue: QueueProgress,
+    ) -> (usize, bool) {
+        let mut inspected = 0usize;
+        let mut forgotten = 0usize;
+        while *cursor < self.keys.len() && inspected < budget {
+            inspected += 1;
+            let key = self.keys[*cursor];
+            let forgettable = self.bars.get(&key).is_some_and(|entry| {
+                let disk_consumed = entry.disk().is_none() || entry.disk_epoch <= consumed_through;
+                entry.flags & DEAD_LETTERED == 0
+                    && disk_consumed
+                    && queue.has_passed(entry.queue_mark)
+            });
+            if forgettable {
+                self.bars.remove(&key);
+                self.keys.swap_remove(*cursor);
+                forgotten += 1;
+            } else {
+                *cursor += 1;
+            }
+        }
+        let finished = *cursor >= self.keys.len();
+        if finished {
+            let o = self.overflow;
+            // Audit PR L, L2 (2026-10-26): a dead-lettered untracked copy used to
+            // pin the whole overflow for the process, so every later live commit
+            // was mirrored to the spill for the rest of the session. It now
+            // clears like any other, keeping only the dead-letter bucket bound,
+            // which mirrors just the bars such a copy could be.
+            if o.active && o.disk_epoch <= consumed_through && queue.has_passed(o.queue_mark) {
+                self.overflow = Overflow {
+                    dead_letter_max_bucket: o.dead_letter_max_bucket,
+                    ..Overflow::default()
+                };
+            }
+        }
+        (forgotten, finished)
+    }
+
     /// Forget every bar whose copies can no longer be written: every disk
     /// copy is in a spill file staged at or before `consumed_through` (and
     /// the replay has consumed all of those), it has no dead-letter copy, and
@@ -485,32 +552,13 @@ impl SpillLedger {
     /// many entries were dropped.
     ///
     /// # Complexity
-    /// O(capacity): one pass over the map, no allocation. Called by the
-    /// mid-session replay at most once per scan, on the seal writer task.
+    /// O(live entries) via dense `self.keys`, zero allocation.
+    #[cfg(test)]
     pub(crate) fn forget_replayed(&mut self, consumed_through: u32, queue: QueueProgress) -> usize {
-        let before = self.bars.len();
-        // O(1) EXEMPT: begin — the forgetting pass, at most once per replay scan
-        self.bars.retain(|_, entry| {
-            let disk_consumed = entry.disk().is_none() || entry.disk_epoch <= consumed_through;
-            let forgettable = entry.flags & DEAD_LETTERED == 0
-                && disk_consumed
-                && queue.has_passed(entry.queue_mark);
-            !forgettable
-        });
-        // O(1) EXEMPT: end
-        let o = self.overflow;
-        // Audit PR L, L2 (2026-10-26): a dead-lettered untracked copy used to
-        // pin the whole overflow for the process, so every later live commit
-        // was mirrored to the spill for the rest of the session. It now
-        // clears like any other, keeping only the dead-letter bucket bound,
-        // which mirrors just the bars such a copy could be.
-        if o.active && o.disk_epoch <= consumed_through && queue.has_passed(o.queue_mark) {
-            self.overflow = Overflow {
-                dead_letter_max_bucket: o.dead_letter_max_bucket,
-                ..Overflow::default()
-            };
-        }
-        before - self.bars.len()
+        let mut cursor = 0usize;
+        let (forgotten, _) =
+            self.forget_replayed_step(&mut cursor, usize::MAX, consumed_through, queue);
+        forgotten
     }
 
     #[cfg(test)]
@@ -1341,5 +1389,53 @@ mod tests {
         let placeholder = copy_of(3, 0, TfIndex::M1, 0, 5, 50);
         assert_eq!(warmed.verdict(&placeholder), fresh.verdict(&placeholder));
         let _ = (&mut fresh, &mut warmed);
+    }
+
+    /// C3 fix: `forget_replayed_step` walks at most `budget` dense live keys per
+    /// call (never the full 524,288-bucket hash table), forgets consumed bars,
+    /// preserves newer-epoch bars, and only reports finished at end of pass.
+    #[test]
+    fn test_forget_replayed_step_chunks_dense_keys_incrementally() {
+        let mut ledger = SpillLedger::with_capacity(64);
+        for sid in 1..=3 {
+            assert!(ledger.record_on_disk(
+                &copy_of(sid, 1, TfIndex::M1, 1_716_023_700, 1, 10),
+                1,
+                false,
+                false,
+                0,
+            ));
+        }
+        for sid in 4..=5 {
+            assert!(ledger.record_on_disk(
+                &copy_of(sid, 1, TfIndex::M1, 1_716_023_700, 1, 10),
+                2,
+                false,
+                false,
+                0,
+            ));
+        }
+        assert_eq!(ledger.len(), 5);
+
+        let mut cursor = 0usize;
+        let mut total_forgotten = 0usize;
+        let mut steps = 0usize;
+        loop {
+            let (forgotten, finished) =
+                ledger.forget_replayed_step(&mut cursor, 2, 1, QueueProgress::default());
+            total_forgotten += forgotten;
+            steps += 1;
+            assert!(steps <= 4, "bounded dense-key pass must terminate quickly");
+            if finished {
+                break;
+            }
+        }
+        assert!(
+            steps >= 2,
+            "budget=2 must split 5 entries across multiple steps"
+        );
+        assert_eq!(total_forgotten, 3);
+        assert_eq!(ledger.len(), 2);
+        assert!(ledger.is_active());
     }
 }

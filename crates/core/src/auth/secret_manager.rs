@@ -142,7 +142,14 @@ pub(crate) async fn create_ssm_client() -> SsmClient {
 /// stable export point lives at the crate root.
 // TEST-EXEMPT: one-line delegation to the TEST-EXEMPT create_ssm_client; constructing aws_sdk_ssm::Client needs the live SSM endpoint.
 pub async fn create_ssm_client_public() -> SsmClient {
-    create_ssm_client().await
+    #[cfg(test)]
+    {
+        crate::test_support::ssm::scoped_or_detached_client()
+    }
+    #[cfg(not(test))]
+    {
+        create_ssm_client().await
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -180,14 +180,12 @@ pub fn is_acceptable_bearer_token(token: &str) -> bool {
 pub enum BearerTokenBootVerdict {
     /// Shape-valid token: auth enabled on it.
     Accept,
-    /// Paper mode, empty token: bearer auth is DISABLED (documented dev
-    /// passthrough), logged as a coded error.
-    PaperEmptyAuthDisabled,
     /// Paper mode, non-empty token that fails the shape gate: auth stays
     /// ENABLED on that weak token, logged as a coded error.
     PaperWeakAuthEnabled,
-    /// Live mode, empty token: refuse to boot.
-    RefuseLiveEmpty,
+    /// Empty SSM bearer token in ANY mode (paper or live): refuse to boot so
+    /// the publicly funnelled API port never comes up with auth disabled.
+    RefuseEmpty,
     /// Live mode, non-empty token that fails the shape gate: refuse to boot.
     RefuseLiveWeak,
 }
@@ -195,15 +193,17 @@ pub enum BearerTokenBootVerdict {
 /// Classifies the boot token. `dry_run` is `config.strategy.dry_run`.
 /// O(token length), once at boot.
 ///
-/// **Honest limit:** paper mode (`dry_run = true`, the deployed setting)
-/// still boots on a weak token, and the public port is then guarded by that
-/// weak token until SSM is fixed; only live mode refuses. Refusing in paper
-/// mode too waits on the owner confirming the stored value passes the gate,
-/// so the morning boot cannot be stopped by it.
+/// Empty SSM tokens are refused unconditionally in BOTH paper and live modes
+/// (production runs `dry_run = true` on `0.0.0.0:3001`, so booting with auth
+/// disabled exposed `/api/feeds/*` and `/api/debug/*` unauthenticated and
+/// skipped spawning `api_token_rotation`).
 pub fn bearer_token_boot_verdict(token: &str, dry_run: bool) -> BearerTokenBootVerdict {
-    match (token.is_empty(), is_acceptable_bearer_token(token), dry_run) {
-        (true, _, true) => BearerTokenBootVerdict::PaperEmptyAuthDisabled,
-        (true, _, false) => BearerTokenBootVerdict::RefuseLiveEmpty,
+    match (
+        token.trim().is_empty(),
+        is_acceptable_bearer_token(token),
+        dry_run,
+    ) {
+        (true, _, _) => BearerTokenBootVerdict::RefuseEmpty,
         (false, true, _) => BearerTokenBootVerdict::Accept,
         (false, false, true) => BearerTokenBootVerdict::PaperWeakAuthEnabled,
         (false, false, false) => BearerTokenBootVerdict::RefuseLiveWeak,
@@ -2133,11 +2133,19 @@ mod tests {
         );
         assert_eq!(
             bearer_token_boot_verdict("", true),
-            BearerTokenBootVerdict::PaperEmptyAuthDisabled
+            BearerTokenBootVerdict::RefuseEmpty
         );
         assert_eq!(
             bearer_token_boot_verdict("", false),
-            BearerTokenBootVerdict::RefuseLiveEmpty
+            BearerTokenBootVerdict::RefuseEmpty
+        );
+        assert_eq!(
+            bearer_token_boot_verdict("   ", true),
+            BearerTokenBootVerdict::RefuseEmpty
+        );
+        assert_eq!(
+            bearer_token_boot_verdict("\t\n", false),
+            BearerTokenBootVerdict::RefuseEmpty
         );
         assert_eq!(
             bearer_token_boot_verdict("abc", true),
@@ -2155,9 +2163,8 @@ mod tests {
     }
 
     /// Boot must decide through `bearer_token_boot_verdict` before building
-    /// the auth config, and refuse (bail) on exactly the two live verdicts.
-    /// Source scan: the main.rs branches are not executable from a test;
-    /// the decision itself is unit-tested above.
+    /// the auth config, refusing empty tokens unconditionally and weak tokens
+    /// in live mode.
     #[test]
     fn test_main_rs_refuses_weak_bearer_token_in_live_mode() {
         // The closing brace of a match arm, spelled as an escape so the
@@ -2177,6 +2184,10 @@ mod tests {
             "the boot verdict must run before ApiAuthConfig::from_token"
         );
         let window = &main_rs[gate..from_token];
+        assert!(
+            !window.contains("PaperEmptyAuthDisabled"),
+            "empty SSM bearer tokens must refuse to boot in all modes"
+        );
         let call_end = window.find(')').unwrap_or(0);
         assert!(
             window[..window[call_end + 1..]
@@ -2186,7 +2197,7 @@ mod tests {
             "the verdict must be computed from config.strategy.dry_run"
         );
         for refuse in [
-            "BearerTokenBootVerdict::RefuseLiveEmpty",
+            "BearerTokenBootVerdict::RefuseEmpty",
             "BearerTokenBootVerdict::RefuseLiveWeak",
         ] {
             let at = window
@@ -2200,22 +2211,18 @@ mod tests {
                 "{refuse} must refuse to boot with anyhow::bail!"
             );
         }
-        for paper in [
-            "BearerTokenBootVerdict::PaperEmptyAuthDisabled",
-            "BearerTokenBootVerdict::PaperWeakAuthEnabled",
-        ] {
-            let at = window
-                .find(paper)
-                .unwrap_or_else(|| panic!("main.rs must handle {paper}"));
-            let arm_end = window[at..]
-                .find(ARM_CLOSE)
-                .map_or(window.len(), |e| at + e);
-            let arm = &window[at..arm_end];
-            assert!(
-                arm.contains("ErrorCode::GapSecApiAuth.code_str()") && !arm.contains("bail!"),
-                "{paper} must log a coded GAP-SEC-01 error and keep booting"
-            );
-        }
+        let paper = "BearerTokenBootVerdict::PaperWeakAuthEnabled";
+        let at = window
+            .find(paper)
+            .unwrap_or_else(|| panic!("main.rs must handle {paper}"));
+        let arm_end = window[at..]
+            .find(ARM_CLOSE)
+            .map_or(window.len(), |e| at + e);
+        let arm = &window[at..arm_end];
+        assert!(
+            arm.contains("ErrorCode::GapSecApiAuth.code_str()") && !arm.contains("bail!"),
+            "{paper} must log a coded GAP-SEC-01 error and keep booting"
+        );
     }
 
     /// Review of audit SEC-9 (2026-10-11): a weak token paper mode booted on

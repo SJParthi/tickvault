@@ -5241,14 +5241,6 @@ async fn build_shared_infra(
     };
     match bearer_boot_verdict {
         tickvault_api::middleware::BearerTokenBootVerdict::Accept => {}
-        tickvault_api::middleware::BearerTokenBootVerdict::PaperEmptyAuthDisabled => {
-            error!(
-                code = tickvault_common::error_code::ErrorCode::GapSecApiAuth.code_str(),
-                "the API bearer token in SSM is EMPTY — bearer auth is DISABLED for this paper-mode \
-                 session and every /api route including the feed toggle is open; store a token via \
-                 `aws ssm put-parameter --name /tickvault/<env>/api/bearer-token --type SecureString`"
-            );
-        }
         tickvault_api::middleware::BearerTokenBootVerdict::PaperWeakAuthEnabled => {
             error!(
                 code = tickvault_common::error_code::ErrorCode::GapSecApiAuth.code_str(),
@@ -5259,10 +5251,10 @@ async fn build_shared_infra(
                  random value of 32 or more visible ASCII characters (live within 5 minutes)"
             );
         }
-        tickvault_api::middleware::BearerTokenBootVerdict::RefuseLiveEmpty => {
+        tickvault_api::middleware::BearerTokenBootVerdict::RefuseEmpty => {
             anyhow::bail!(
-                "GAP-SEC-01: the API bearer token in SSM is EMPTY and this is LIVE mode — refusing to \
-                 boot with bearer auth disabled on a publicly funnelled port"
+                "GAP-SEC-01: the API bearer token in SSM is EMPTY — refusing to boot with \
+                 bearer auth disabled on a publicly funnelled port"
             );
         }
         tickvault_api::middleware::BearerTokenBootVerdict::RefuseLiveWeak => {

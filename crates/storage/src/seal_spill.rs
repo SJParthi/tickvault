@@ -1868,88 +1868,94 @@ impl SealSpillWriter {
     ///
     /// # Complexity
     /// Two atomic loads when the ledger is empty and the queue idle (the
-    /// steady state). Otherwise O(committed): at most two hash probes per
-    /// seal, and one `write(2)` when any copy is appended. Runs on the seal
-    /// writer task, never on the frame drain. No allocation after the mirror
-    /// buffers have grown to the largest batch.
+    /// steady state). Otherwise processes `committed` in bounded chunks of at
+    /// most `MIRROR_BATCH_MAX_SEALS` (512 seals = 64 KiB max `write(2)` per
+    /// lock hold, C3 fix) so the drain-reachable escalation/inline fallback
+    /// never waits on a monolithic 2 MiB write under `self.lock_state()`.
+    /// No allocation after the mirror buffers have grown to <= 512 seals.
     pub fn note_live_commits(&self, committed: &[BufferedSeal], now_unix_secs: i64) -> usize {
+        const MIRROR_BATCH_MAX_SEALS: usize = 512;
         if committed.is_empty() {
             return 0;
         }
-        let queue_busy = self.escalation_pending.load(Ordering::SeqCst) > 0;
-        if !queue_busy && !self.ledger_active.load(Ordering::Acquire) {
-            return 0;
-        }
-        let (_, mark) = self.queue_progress();
-        let mut state = self.lock_state();
-        let SpillState {
-            open,
-            rotated,
-            failed_unsynced,
-            ledger,
-            mirror_scratch,
-            mirror_seals,
-            epoch,
-            ..
-        } = &mut *state;
-        mirror_scratch.clear();
-        mirror_seals.clear();
-        let mut overflow_mirrored = 0usize;
-        for seal in committed {
-            let serialized = SerializedSeal::from(seal);
-            match ledger.on_live_commit(&serialized, queue_busy, *epoch, mark) {
-                LiveCommit::Nothing => continue,
-                LiveCommit::Mirror => {}
-                LiveCommit::MirrorOverflow => overflow_mirrored += 1,
+        let mut total_appended = 0usize;
+        for chunk in committed.chunks(MIRROR_BATCH_MAX_SEALS) {
+            let queue_busy = self.escalation_pending.load(Ordering::SeqCst) > 0;
+            if !queue_busy && !self.ledger_active.load(Ordering::Acquire) {
+                break;
             }
-            mirror_scratch.extend_from_slice(&serialized.to_bytes());
-            mirror_seals.push(serialized);
-        }
-        self.ledger_active
-            .store(ledger.is_active(), Ordering::Release);
-        let appended = mirror_seals.len();
-        if appended == 0 {
-            return 0;
-        }
-        let written = self
-            .current_file(open, rotated, failed_unsynced, now_unix_secs)
-            .and_then(|current| {
-                current
-                    .file
-                    .write_all(mirror_scratch)
-                    .context("failed to append fuller live copies to the seal spill")
-            });
-        if let Err(err) = written {
-            // The handle may be broken; the next append reopens it, and the
-            // open cuts a torn tail back to a whole record (audit PR41c).
-            self.park_failed_handle(open, failed_unsynced);
-            self.err_write.increment(1);
-            self.superseded
-                .mirror_failed
-                .increment(u64::try_from(appended).unwrap_or(u64::MAX));
-            error!(
-                code = ErrorCode::AggregatorSeal01IlpFailed.code_str(),
-                ?err,
-                copies = appended,
-                "seal spill: a fuller live copy of a spilled candle could not be appended — \
-                 a later replay of the spill may write the older copy over the stored row"
+            let (_, mark) = self.queue_progress();
+            let mut state = self.lock_state();
+            let SpillState {
+                open,
+                rotated,
+                failed_unsynced,
+                ledger,
+                mirror_scratch,
+                mirror_seals,
+                epoch,
+                ..
+            } = &mut *state;
+            mirror_scratch.clear();
+            mirror_seals.clear();
+            let mut overflow_mirrored = 0usize;
+            for seal in chunk {
+                let serialized = SerializedSeal::from(seal);
+                match ledger.on_live_commit(&serialized, queue_busy, *epoch, mark) {
+                    LiveCommit::Nothing => continue,
+                    LiveCommit::Mirror => {}
+                    LiveCommit::MirrorOverflow => overflow_mirrored += 1,
+                }
+                mirror_scratch.extend_from_slice(&serialized.to_bytes());
+                mirror_seals.push(serialized);
+            }
+            self.ledger_active
+                .store(ledger.is_active(), Ordering::Release);
+            let appended = mirror_seals.len();
+            if appended == 0 {
+                continue;
+            }
+            let written = self
+                .current_file(open, rotated, failed_unsynced, now_unix_secs)
+                .and_then(|current| {
+                    current
+                        .file
+                        .write_all(mirror_scratch)
+                        .context("failed to append fuller live copies to the seal spill")
+                });
+            if let Err(err) = written {
+                // The handle may be broken; the next append reopens it, and the
+                // open cuts a torn tail back to a whole record (audit PR41c).
+                self.park_failed_handle(open, failed_unsynced);
+                self.err_write.increment(1);
+                self.superseded
+                    .mirror_failed
+                    .increment(u64::try_from(appended).unwrap_or(u64::MAX));
+                error!(
+                    code = ErrorCode::AggregatorSeal01IlpFailed.code_str(),
+                    ?err,
+                    copies = appended,
+                    "seal spill: a fuller live copy of a spilled candle could not be appended — \
+                     a later replay of the spill may write the older copy over the stored row"
+                );
+                break;
+            }
+            for serialized in mirror_seals.iter() {
+                if !ledger.record_on_disk(serialized, *epoch, false, true, mark) {
+                    self.superseded.untracked.increment(1);
+                }
+            }
+            self.ledger_active
+                .store(ledger.is_active(), Ordering::Release);
+            self.superseded.mirrored.increment(
+                u64::try_from(appended.saturating_sub(overflow_mirrored)).unwrap_or(u64::MAX),
             );
-            return 0;
+            self.superseded
+                .mirrored_overflow
+                .increment(u64::try_from(overflow_mirrored).unwrap_or(u64::MAX));
+            total_appended += appended;
         }
-        for serialized in mirror_seals.iter() {
-            if !ledger.record_on_disk(serialized, *epoch, false, true, mark) {
-                self.superseded.untracked.increment(1);
-            }
-        }
-        self.ledger_active
-            .store(ledger.is_active(), Ordering::Release);
-        self.superseded.mirrored.increment(
-            u64::try_from(appended.saturating_sub(overflow_mirrored)).unwrap_or(u64::MAX),
-        );
-        self.superseded
-            .mirrored_overflow
-            .increment(u64::try_from(overflow_mirrored).unwrap_or(u64::MAX));
-        appended
+        total_appended
     }
 
     /// Audit PR41a, Z6: `true` when `seal`, read back from the spill, is less
@@ -2006,23 +2012,41 @@ impl SealSpillWriter {
     /// were forgotten.
     ///
     /// # Complexity
-    /// O(ledger capacity) under the append lock: one pass over the map. Seal
-    /// writer task, at most once per replay scan (30 s); every appender,
-    /// including the frame drain's inline fallback, waits for it.
+    /// O(live entries) in bounded 512-entry chunks, dropping the append mutex
+    /// between chunks (C3 fix) so `append_seal` / `tv-seal-escalate` wait at
+    /// most ~10-25 us instead of waiting on a 524,288-bucket `retain()` scan.
     pub fn forget_replayed(&self) -> usize {
+        const FORGET_CHUNK_ENTRIES: usize = 512;
+        // Up to 2× ledger capacity inspections handles worst-case concurrent
+        // refill during swap_remove chunking so `finished` always clears overflow.
+        const MAX_STEPS: usize = ((2 * SEAL_SPILL_LEDGER_CAPACITY) / FORGET_CHUNK_ENTRIES) + 8;
         if !self.ledger_active.load(Ordering::Acquire) {
             return 0;
         }
-        let mut state = self.lock_state();
-        let through = state.staged_through;
-        if through == 0 {
-            return 0;
+        let mut cursor = 0usize;
+        let mut total_forgotten = 0usize;
+        for _ in 0..MAX_STEPS {
+            let (progress, _) = self.queue_progress();
+            let mut state = self.lock_state();
+            let through = state.staged_through;
+            if through == 0 {
+                return total_forgotten;
+            }
+            let (forgotten, finished) = state.ledger.forget_replayed_step(
+                &mut cursor,
+                FORGET_CHUNK_ENTRIES,
+                through,
+                progress,
+            );
+            total_forgotten += forgotten;
+            self.ledger_active
+                .store(state.ledger.is_active(), Ordering::Release);
+            drop(state);
+            if finished {
+                break;
+            }
         }
-        let (progress, _) = self.queue_progress();
-        let forgotten = state.ledger.forget_replayed(through, progress);
-        self.ledger_active
-            .store(state.ledger.is_active(), Ordering::Release);
-        forgotten
+        total_forgotten
     }
 
     /// Run `f` while no append can reach the spill file (audit PR15).
