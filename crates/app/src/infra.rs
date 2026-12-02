@@ -3369,6 +3369,10 @@ Leap status     : Not synchronised\n";
     #[test]
     fn test_log_instance_lock_lost_emits_coded_error() {
         log_instance_lock_lost();
+        assert_eq!(
+            tickvault_common::error_code::ErrorCode::Resilience01DualInstanceDetected.code_str(),
+            "RESILIENCE-01"
+        );
     }
 
     #[tokio::test]
