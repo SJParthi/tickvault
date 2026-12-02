@@ -223,8 +223,8 @@ services:
       # (deploy-aws.yml, user-data boot, infra.rs --force-recreate,
       # `tickvault ensure-questdb`), so the prod bind persists across all restarts.
       - "${TV_QDB_HTTP_BIND:-127.0.0.1}:9000:9000" # HTTP API + Web Console (dev default: localhost only)
-      - "8812:8812"            # PostgreSQL wire protocol
-      - "9009:9009"            # InfluxDB Line Protocol (high-speed ingestion)
+      - "127.0.0.1:8812:8812"  # PostgreSQL wire protocol (localhost only)
+      - "127.0.0.1:9009:9009"  # InfluxDB Line Protocol (localhost only)
       - "127.0.0.1:9003:9003" # Prometheus metrics (localhost only)
     volumes:
       - tv-questdb-data:/var/lib/questdb

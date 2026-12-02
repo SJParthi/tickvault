@@ -489,19 +489,21 @@ async fn run_trading_pipeline(
                                         continue;
                                     }
                                     signals_generated = signals_generated.saturating_add(1);
-                                    // Risk check before order
-                                    let risk_result = risk_engine.check_order(tick.security_id, 1);
+                                    // I-P1-11: resolve the tick's real segment BEFORE the risk check so
+                                    // positions cannot bypass max_position_lots via legacy IdxI keying.
+                                    let Some(order_segment) = resolve_order_segment_code(
+                                        tick.exchange_segment_code,
+                                        tick.security_id,
+                                    ) else {
+                                        continue;
+                                    };
+                                    let risk_result = risk_engine.check_order_in_segment(
+                                        tick.security_id,
+                                        order_segment,
+                                        1,
+                                    );
                                     match risk_result {
                                         RiskCheck::Approved => {
-                                            // I-P1-11 (audit M7): the order is placed in the
-                                            // tick's own segment; an unknown code is refused
-                                            // (counted + coded inside the resolver), never guessed.
-                                            let Some(order_segment) = resolve_order_segment_code(
-                                                tick.exchange_segment_code,
-                                                tick.security_id,
-                                            ) else {
-                                                continue;
-                                            };
                                             let request = PlaceOrderRequest {
                                                 security_id: tick.security_id,
                                                 exchange_segment: order_segment,
@@ -513,7 +515,7 @@ async fn run_trading_pipeline(
                                                 price: 0.0,
                                                 trigger_price: 0.0,
                                                 lot_size: 1,
-                                            expiry_date: None,
+                                                expiry_date: None,
                                             };
                                             match oms.place_order(request).await {
                                                 Ok(order_id) => {
@@ -576,18 +578,19 @@ async fn run_trading_pipeline(
                                         continue;
                                     }
                                     signals_generated = signals_generated.saturating_add(1);
-                                    let risk_result = risk_engine.check_order(tick.security_id, -1);
+                                    let Some(order_segment) = resolve_order_segment_code(
+                                        tick.exchange_segment_code,
+                                        tick.security_id,
+                                    ) else {
+                                        continue;
+                                    };
+                                    let risk_result = risk_engine.check_order_in_segment(
+                                        tick.security_id,
+                                        order_segment,
+                                        -1,
+                                    );
                                     match risk_result {
                                         RiskCheck::Approved => {
-                                            // I-P1-11 (audit M7): the order is placed in the
-                                            // tick's own segment; an unknown code is refused
-                                            // (counted + coded inside the resolver), never guessed.
-                                            let Some(order_segment) = resolve_order_segment_code(
-                                                tick.exchange_segment_code,
-                                                tick.security_id,
-                                            ) else {
-                                                continue;
-                                            };
                                             let request = PlaceOrderRequest {
                                                 security_id: tick.security_id,
                                                 exchange_segment: order_segment,
@@ -599,7 +602,7 @@ async fn run_trading_pipeline(
                                                 price: 0.0,
                                                 trigger_price: 0.0,
                                                 lot_size: 1,
-                                            expiry_date: None,
+                                                expiry_date: None,
                                             };
                                             match oms.place_order(request).await {
                                                 Ok(order_id) => {
@@ -731,12 +734,26 @@ async fn run_trading_pipeline(
                             // risk engine, so net_lots/P&L/EXIT-close work on
                             // this (dormant, dhan-on) path too.
                             Ok(Some(fill)) => {
-                                risk_engine.record_fill(
-                                    fill.security_id,
-                                    fill.fill_lots,
-                                    fill.avg_price,
-                                    fill.lot_size,
-                                );
+                                if let Some(fill_segment) =
+                                    tickvault_common::types::ExchangeSegment::from_byte(
+                                        fill.segment_code,
+                                    )
+                                {
+                                    risk_engine.record_fill_in_segment(
+                                        fill.security_id,
+                                        fill_segment,
+                                        fill.fill_lots,
+                                        fill.avg_price,
+                                        fill.lot_size,
+                                    );
+                                } else {
+                                    error!(
+                                        code = tickvault_common::error_code::ErrorCode::RiskGapPositionPnl.code_str(),
+                                        security_id = fill.security_id,
+                                        segment_code = fill.segment_code,
+                                        "RISK-GAP-02: trading_pipeline refused fill with unmappable segment_code"
+                                    );
+                                }
                             }
                             Ok(None) => {}
                             Err(err) => {

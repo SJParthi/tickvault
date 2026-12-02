@@ -443,13 +443,18 @@ impl RiskEngine {
             self.trigger_halt(RiskBreach::PositionCapacityExhausted);
         }
         let pos = self.positions.entry(key).or_default();
-        // 2026-07-14 unrealized-P&L fix: store the lot size so mark-to-market
-        // P&L multiplies by the SAME contract multiplier realized P&L uses.
-        pos.lot_size = lot_size.max(1);
 
         // Check if this fill reduces or closes the position (generates realized P&L)
         let is_reducing =
             (pos.net_lots > 0 && filled_lots < 0) || (pos.net_lots < 0 && filled_lots > 0);
+
+        // Preserve the existing contract lot_size on reducing/closing fills so
+        // an exit caller passing lot_size=1 cannot silently understate realized
+        // P&L by lot_size× (e.g. 75× on NIFTY F&O). Set/refresh lot_size on
+        // opening/adding fills or when uninitialized.
+        if !is_reducing || pos.lot_size == 0 {
+            pos.lot_size = lot_size.max(1);
+        }
 
         if is_reducing && pos.avg_entry_price > 0.0 {
             let closing_lots = filled_lots.unsigned_abs().min(pos.net_lots.unsigned_abs());
@@ -2740,5 +2745,20 @@ mod tests {
         assert_eq!(engine.net_lots_for_any_segment(27), 0);
         assert_eq!(engine.tracked_security_ids().count(), 0);
         assert_index_matches_map(&engine, "after reset_daily");
+    }
+
+    #[test]
+    fn test_closing_fill_preserves_held_lot_size_for_realized_pnl() {
+        let mut engine = RiskEngine::new(2.0, 100, 1_000_000.0);
+        // Open 2 lots of NIFTY options (lot_size = 75) at 200.0
+        engine.record_fill_in_segment(50001, ExchangeSegment::NseFno, 2, 200.0, 75);
+        // Close 2 lots at 100.0 even if caller accidentally supplies lot_size=1
+        engine.record_fill_in_segment(50001, ExchangeSegment::NseFno, -2, 100.0, 1);
+        // Loss must be (100 - 200) * 2 * 75 = -15,000, NOT -200!
+        assert!(
+            (engine.total_realized_pnl() - (-15_000.0)).abs() < 1e-6,
+            "realized P&L must preserve held lot_size=75, got {}",
+            engine.total_realized_pnl()
+        );
     }
 }
