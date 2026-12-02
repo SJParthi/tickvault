@@ -429,7 +429,7 @@ resource "aws_instance" "tv_app" {
   # Basic 5-minute EC2 monitoring is free; disabling paid 1-minute Detailed
   # Monitoring saves CloudWatch custom/detailed metric spend without replacing
   # the instance (CWAgent still ships host disk telemetry directly).
-  monitoring             = false
+  monitoring = false
 
   # Terminate-protection ON (terminate destroys the EBS root volume + all
   # QuestDB data — the one truly irreversible action). To intentionally
