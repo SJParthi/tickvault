@@ -1233,6 +1233,17 @@ pub enum HeartbeatExit {
 static RELEASED_AT_SHUTDOWN: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// Notified when the heartbeat loses SSM lock ownership to another holder.
+/// Stores one permit so a loss observed before `main` enters its shutdown wait
+/// still triggers immediate graceful shutdown instead of running split-brain.
+static OWNERSHIP_LOST: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// Resolves once the instance-lock heartbeat exits with
+/// [`HeartbeatExit::LostOwnership`]. Cancel-safe, O(1), zero allocation.
+pub async fn ownership_lost() {
+    OWNERSHIP_LOST.notified().await;
+}
+
 /// True once the heartbeat has given the lock up because this process is
 /// stopping, not because a peer took it. The RESILIENCE-03 mint tripwire
 /// reads it so a renewal that lands during the last seconds of a clean stop
@@ -1368,6 +1379,7 @@ pub fn spawn_instance_lock_heartbeat(
                     )
                     .await;
                     if step == HeartbeatStep::Exit {
+                        OWNERSHIP_LOST.notify_one();
                         return HeartbeatExit::LostOwnership;
                     }
                 }
@@ -3246,6 +3258,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn test_instance_lock_heartbeat_pages_and_exits_on_lost_ownership() {
+        let _guard = OWNERSHIP_LOST_TEST_LOCK.lock().await;
         // Paused clock — the 30s renewal ticks auto-advance. Renewal #1
         // succeeds (Ok(true) re-arms the failure episode); renewal #2
         // observes a foreign holder → Ok(false) → flag flips false, the
@@ -3283,5 +3296,20 @@ mod tests {
             !held.load(Ordering::Acquire),
             "held_flag must flip false when ownership is lost"
         );
+        // Drain the stored permit emitted by HeartbeatExit::LostOwnership.
+        tokio::time::timeout(Duration::from_secs(1), ownership_lost())
+            .await
+            .expect("ownership_lost() must resolve once heartbeat exits with LostOwnership");
+    }
+
+    static OWNERSHIP_LOST_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    #[tokio::test]
+    async fn test_ownership_lost_resolves_when_notified() {
+        let _guard = OWNERSHIP_LOST_TEST_LOCK.lock().await;
+        OWNERSHIP_LOST.notify_one();
+        tokio::time::timeout(Duration::from_secs(1), ownership_lost())
+            .await
+            .expect("ownership_lost() must resolve when a permit is stored");
     }
 }

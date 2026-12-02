@@ -67,17 +67,19 @@ use tokio::sync::Notify;
 
 /// The longest spin [`FrameRingReceiver::set_spin_before_park`] accepts.
 /// The spin holds the consumer's thread, so a config typo must not turn it
-/// into a stall: 1 ms caps it well under any drain stage budget.
+/// into a stall: 500 µs caps it well under any drain stage budget (and x 8
+/// consecutive hits caps worst-case shared-runtime spin at <= 4 ms).
 pub const FRAME_RING_SPIN_MAX: Duration = Duration::from_micros(FRAME_RING_SPIN_MAX_MICROS);
 
 /// [`FRAME_RING_SPIN_MAX`] in microseconds.
-pub const FRAME_RING_SPIN_MAX_MICROS: u64 = 1_000;
+pub const FRAME_RING_SPIN_MAX_MICROS: u64 = 500;
 
 /// Spins in a row that may catch a frame before the ring takes one ordinary
 /// sleep. Without it a rush of frames closer than the spin keeps `recv`
 /// returning ready, and a `select!` that lists the ring first never polls its
-/// timer or idle arms until the rush ends (US1-B review, 2026-11-24).
-pub const FRAME_RING_SPIN_MAX_CONSECUTIVE_HITS: u32 = 64;
+/// timer or idle arms until the rush ends (US1-B review, 2026-11-24; tightened
+/// 64 -> 8 on 2026-12-02 to bound worst-case shared-runtime spin to <= 4 ms).
+pub const FRAME_RING_SPIN_MAX_CONSECUTIVE_HITS: u32 = 8;
 
 /// Ring checks between two clock reads while spinning. A clock read costs
 /// about 20 to 30 ns and an empty check a few ns, so the spin can overrun

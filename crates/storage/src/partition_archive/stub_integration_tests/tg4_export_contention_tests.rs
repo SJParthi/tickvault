@@ -545,9 +545,19 @@ async fn tg4_archiver_export_contention_against_real_questdb() {
     tokio::time::sleep(MARGIN).await;
 
     // 3. The real archive pass, against the real QuestDB and the stub S3.
+    // Wire a clear test snapshot gate so the standalone TG-4 process (which has
+    // no live WAL watermark bound) actually exports & drops the seeded hour
+    // instead of returning InFlightVerdict::WalNotBound -> held_in_flight=1.
     let objects = Arc::new(Mutex::new(HashMap::new()));
     let (s3_url, _s3_log) = spawn_stub(s3_responder(Arc::clone(&objects))).await;
-    let mut archiver = build_archiver(&base, &base, &s3_url, test_retention_cfg(200)).await;
+    let quiesce: &'static crate::archive_quiesce::ArchiveQuiesce =
+        Box::leak(Box::new(crate::archive_quiesce::ArchiveQuiesce::new()));
+    let mut archiver = build_archiver(&base, &base, &s3_url, test_retention_cfg(200))
+        .await
+        .with_test_snapshot_gate(
+            quiesce,
+            Arc::new(|_, _| super::super::snapshot_gate::InFlightVerdict::Clear),
+        );
     let pass_start = Instant::now();
     let summary = archiver.archive_and_drop_old_partitions().await;
     let pass_end = Instant::now();
@@ -594,11 +604,13 @@ async fn tg4_archiver_export_contention_against_real_questdb() {
     eprintln!("TG-4 archiver export contention against {base}");
     eprintln!("  seeded depth rows        {depth_rows} in {seed_took:?}");
     eprintln!(
-        "  archive pass             {:?}: verified {}, dropped {}, failed {}, rows {}, csv bytes {}",
+        "  archive pass             {:?}: verified {}, dropped {}, failed {}, held_in_flight {}, held_quiesce {}, rows {}, csv bytes {}",
         pass_end - pass_start,
         summary.verified,
         summary.dropped,
         summary.failed,
+        summary.held_in_flight,
+        summary.held_quiesce_busy,
         summary.rows_archived,
         summary.csv_bytes_exported
     );
@@ -637,9 +649,11 @@ async fn tg4_archiver_export_contention_against_real_questdb() {
     assert!(
         summary.rows_archived >= depth_rows,
         "the pass archived {} rows, below the {depth_rows} seeded: the seeded hour was \
-         not exported (failed {}, WAL-gated tables {}), so nothing was contended",
+         not exported (failed {}, held_in_flight {}, held_quiesce {}, WAL-gated tables {}), so nothing was contended",
         summary.rows_archived,
         summary.failed,
+        summary.held_in_flight,
+        summary.held_quiesce_busy,
         summary.tables_wal_not_applied
     );
     assert_eq!(
