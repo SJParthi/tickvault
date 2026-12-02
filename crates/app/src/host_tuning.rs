@@ -41,6 +41,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
+mod disk_ballast;
 mod nic_rx;
 
 /// The CLI word that selects this module: `tickvault host-tuning <action>`.
@@ -72,6 +73,11 @@ const KEEPALIVE_TIME_MAX_SECS: u64 = 60;
 const KEEPALIVE_LADDER_MIN_EXCLUSIVE_SECS: u64 = 40;
 /// `vm.dirty_ratio` ceiling; the stock 20 arms a multi-GiB writeback stall.
 const DIRTY_RATIO_MAX: u64 = 10;
+/// `vm.dirty_expire_centisecs` ceiling (30 s; conf pins 15 s = 1500 cs) so
+/// dirty pages start flushing well inside QuestDB's 60 s `applied.tvaw` lag.
+const DIRTY_EXPIRE_CENTISECS_MAX: u64 = 3_000;
+/// `vm.dirty_writeback_centisecs` ceiling (5 s = 500 cs).
+const DIRTY_WRITEBACK_CENTISECS_MAX: u64 = 500;
 
 const BBR_SYSCTL_PATH: &str = "/etc/sysctl.d/99-tickvault-bbr.conf";
 const BBR_SYSCTL_LINE: &str = "net.ipv4.tcp_congestion_control = bbr\n";
@@ -112,9 +118,10 @@ pub fn run_cli(args: &[String]) -> Option<i32> {
         Some("bbr") => run_bbr(),
         Some("verify") => run_verify(),
         Some("apply") => run_apply(),
+        Some("release-ballast") => disk_ballast::release_disk_ballast(&emit),
         other => {
             emit(&format!(
-                "host-tuning: unknown action {other:?}; expected bbr, verify or apply"
+                "host-tuning: unknown action {other:?}; expected bbr, verify, apply or release-ballast"
             ));
             2
         }
@@ -264,6 +271,45 @@ fn verify_values(read: &dyn Fn(&str) -> Option<String>) -> Verification {
             &format!("writeback ratios = {dirty_bg}% background / {dirty}% synchronous"),
         ));
     }
+
+    // Dirty-page writeback timers are CEILINGS so QuestDB's `nosync` dirty
+    // pages always start flushing well inside `WATERMARK_DURABILITY_LAG_SECS` (60 s).
+    let dirty_expire = num("vm.dirty_expire_centisecs");
+    let dirty_wb = num("vm.dirty_writeback_centisecs");
+    let max_lag_cs =
+        tickvault_storage::wal_applied_watermark::WATERMARK_DURABILITY_LAG_SECS.saturating_mul(100);
+    if dirty_expire == 0 || dirty_expire > DIRTY_EXPIRE_CENTISECS_MAX {
+        v.rows.push(row(
+            "BELOW",
+            &format!(
+                "vm.dirty_expire_centisecs = {dirty_expire} (wanted 1..={DIRTY_EXPIRE_CENTISECS_MAX} cs inside QuestDB 60 s nosync lag)"
+            ),
+        ));
+        v.failures += 1;
+    } else if dirty_wb == 0 || dirty_wb > DIRTY_WRITEBACK_CENTISECS_MAX {
+        v.rows.push(row(
+            "BELOW",
+            &format!(
+                "vm.dirty_writeback_centisecs = {dirty_wb} (wanted 1..={DIRTY_WRITEBACK_CENTISECS_MAX} cs)"
+            ),
+        ));
+        v.failures += 1;
+    } else if dirty_expire.saturating_add(dirty_wb) >= max_lag_cs {
+        v.rows.push(row(
+            "BELOW",
+            &format!(
+                "vm.dirty_expire_centisecs ({dirty_expire}) + vm.dirty_writeback_centisecs ({dirty_wb}) >= {max_lag_cs} cs watermark lag"
+            ),
+        ));
+        v.failures += 1;
+    } else {
+        v.rows.push(row(
+            "ok",
+            &format!(
+                "writeback timers = {dirty_expire} cs expire / {dirty_wb} cs wake (< {max_lag_cs} cs lag)"
+            ),
+        ));
+    }
     v
 }
 
@@ -341,6 +387,7 @@ fn run_apply() -> i32 {
     nic_rx::apply_nic_rx_coalesce(default_route_nic().as_deref(), &emit);
     guard_app_cpus();
     guard_app_memory();
+    disk_ballast::apply_disk_ballast(&emit);
     emit(&apply_questdb_host_env(false));
     // Never non-zero: a host with default tuning is slower, a host whose boot
     // aborted has no app at all.
@@ -1019,6 +1066,8 @@ mod tests {
             ("net.ipv4.tcp_keepalive_probes", "3"),
             ("vm.dirty_ratio", "10"),
             ("vm.dirty_background_ratio", "5"),
+            ("vm.dirty_expire_centisecs", "1500"),
+            ("vm.dirty_writeback_centisecs", "500"),
         ])
     }
 
@@ -1051,7 +1100,7 @@ mod tests {
     fn test_verify_passes_a_fully_tuned_kernel() {
         let v = run(&tuned());
         assert_eq!(v.failures, 0, "{:?}", v.rows);
-        assert_eq!(v.rows.len(), SCALAR_MINIMUMS.len() + 3);
+        assert_eq!(v.rows.len(), SCALAR_MINIMUMS.len() + 4);
         assert!(v.rows.iter().all(|r| r.starts_with("ok ")));
         assert!(verdict(0).starts_with("APPLIED"));
     }
@@ -1141,10 +1190,27 @@ mod tests {
     }
 
     #[test]
+    fn test_verify_dirty_writeback_timers_bound_nosync_window() {
+        for (expire, wb, fails) in [
+            ("1500", "500", 0),
+            ("3000", "500", 0),
+            ("3001", "500", 1),
+            ("0", "500", 1),
+            ("1500", "501", 1),
+            ("1500", "0", 1),
+        ] {
+            let mut m = tuned();
+            m.insert("vm.dirty_expire_centisecs", expire);
+            m.insert("vm.dirty_writeback_centisecs", wb);
+            assert_eq!(run(&m).failures, fails, "expire={expire} wb={wb}");
+        }
+    }
+
+    #[test]
     fn test_verify_counts_every_failure_and_the_empty_kernel_fails_all() {
         let v = run(&BTreeMap::new());
-        assert_eq!(v.failures, SCALAR_MINIMUMS.len() + 3);
-        assert!(verdict(v.failures).starts_with("NOT APPLIED — 11 setting(s)"));
+        assert_eq!(v.failures, SCALAR_MINIMUMS.len() + 4);
+        assert!(verdict(v.failures).starts_with("NOT APPLIED — 12 setting(s)"));
     }
 
     #[test]

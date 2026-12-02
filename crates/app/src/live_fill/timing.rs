@@ -230,17 +230,53 @@ impl ReleaseQueue {
 
     /// Queues a bar to release at `release_ns`. `false` when full (counted;
     /// the bar is lost to the strategy and the caller taints its window).
-    /// O(1), no allocation.
+    /// O(log pending) worst-case (O(1) for monotonic release times), no allocation.
     pub fn push(&mut self, bar: ClosedBar, release_ns: i64) -> bool {
         if self.pending.len() >= self.cap {
             self.overflowed = self.overflowed.saturating_add(1);
             return false;
         }
+        let mut idx = self.pending.len();
         self.pending.push((release_ns, bar));
-        if release_ns < self.next_due {
-            self.next_due = release_ns;
+        while idx > 0 {
+            let parent = (idx - 1) / 2;
+            if self.pending[idx].0 < self.pending[parent].0 {
+                self.pending.swap(idx, parent);
+                idx = parent;
+            } else {
+                break;
+            }
         }
+        self.next_due = self.pending[0].0;
         true
+    }
+
+    /// Removes and returns the earliest-due entry from the non-empty min-heap.
+    /// O(log pending), no allocation.
+    fn pop_min(&mut self) -> (i64, ClosedBar) {
+        let min = self.pending.swap_remove(0);
+        let len = self.pending.len();
+        let mut idx = 0;
+        loop {
+            let left = idx * 2 + 1;
+            if left >= len {
+                break;
+            }
+            let right = left + 1;
+            let smallest = if right < len && self.pending[right].0 < self.pending[left].0 {
+                right
+            } else {
+                left
+            };
+            if self.pending[smallest].0 < self.pending[idx].0 {
+                self.pending.swap(idx, smallest);
+                idx = smallest;
+            } else {
+                break;
+            }
+        }
+        self.next_due = self.pending.first().map_or(i64::MAX, |e| e.0);
+        min
     }
 
     /// Bars still waiting.
@@ -263,28 +299,20 @@ impl ReleaseQueue {
 
     /// Moves every bar due at `now_ist_ns` into `out` (cleared first, never
     /// grown past its capacity), sorted by `(end, frame, instrument)` so one
-    /// instrument's bars of one frame always leave in bucket order. See the
-    /// module docs for the cost.
+    /// instrument's bars of one frame always leave in bucket order.
+    /// C7 fix: O(1) when nothing is due, O(K_due log pending) when due (never
+    /// scans un-due pending bars), zero allocation.
     pub fn release_due(&mut self, now_ist_ns: i64, out: &mut Vec<ClosedBar>) {
         out.clear();
         if now_ist_ns < self.next_due {
             return;
         }
-        let mut next_due = i64::MAX;
-        let mut i = 0;
-        while i < self.pending.len() {
-            let (due, bar) = self.pending[i];
-            if due <= now_ist_ns && out.len() < out.capacity() {
-                out.push(bar);
-                self.pending.swap_remove(i);
-            } else {
-                if due < next_due {
-                    next_due = due;
-                }
-                i += 1;
+        while let Some(&(due, _)) = self.pending.first() {
+            if due > now_ist_ns || out.len() >= out.capacity() {
+                break;
             }
+            out.push(self.pop_min().1);
         }
-        self.next_due = next_due;
         out.sort_unstable_by_key(|b| (b.bucket_end_secs, b.frame_index, b.key));
     }
 }

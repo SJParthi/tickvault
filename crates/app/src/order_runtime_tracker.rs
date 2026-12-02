@@ -43,6 +43,7 @@
 //! no `live_order_events` row. The chain's MARKET change (H4c) ties it in.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use tickvault_common::error_code::ErrorCode;
 use tickvault_common::order_types::{OrderType, OrderValidity, TransactionType};
@@ -68,6 +69,8 @@ const NO_ORDERS_FROM_SECS_OF_DAY_IST: u32 = 15 * 3600 + 30 * 60;
 /// budget, order book, circuit), in microseconds.
 const RETRY_AFTER_US: i64 = 1_000_000;
 const MICROS_PER_SEC: i64 = 1_000_000;
+/// Sentinel `heap_pos` when a watch has no future due instant (`given_up`).
+const NO_HEAP_POS: usize = usize::MAX;
 
 /// Counter: open orders cancelled and sent again as MARKET.
 const RESENT_COUNTER: &str = "tv_order_tracker_resent_total";
@@ -78,7 +81,7 @@ const GAVE_UP_COUNTER: &str = "tv_order_tracker_gave_up_total";
 const NOT_RESENT_COUNTER: &str = "tv_order_tracker_not_resent_total";
 
 /// One tracked order.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Watch {
     /// When the order was placed (epoch micros, the OMS `created_at_us`).
     placed_at_us: i64,
@@ -192,19 +195,36 @@ fn reduces_position(side: TransactionType, net_lots: i32) -> bool {
     }
 }
 
-/// The order runtime's tracker of open orders (single-owner).
+/// Dense slot inside [`OrderTracker`], cross-indexed with `due_heap`.
+struct WatchEntry {
+    id: Arc<str>,
+    watch: Watch,
+    heap_pos: usize,
+}
+
+/// The order runtime's tracker of open orders (single-owner, C2 indexed min-heap).
+///
+/// - Idle (`active == 0 && entries.is_empty()`): **O(1)** early-return.
+/// - Mark-path due trigger: **O(K_due log W)**, zero heap alloc (`Arc<str>` refcount
+///   bumps only; never scans un-due watches or full OMS book).
+/// - `next_due_us` is always exact (`due_heap[0]`); `recompute_next_due` is gone.
 pub(super) struct OrderTracker {
-    watches: HashMap<String, Watch>,
+    entries: Vec<WatchEntry>,
+    by_id: HashMap<Arc<str>, usize, ahash::RandomState>,
+    /// Binary min-heap of `(next_due_us, entry_slot)`.
+    due_heap: Vec<(i64, usize)>,
     /// Earliest instant any watch needs a look (`i64::MAX`: none).
     next_due_us: i64,
     /// Due order ids of one sweep (kept between sweeps; cleared, not shrunk).
-    due: Vec<(String, StepKind)>,
+    due: Vec<(Arc<str>, StepKind)>,
 }
 
 impl OrderTracker {
     pub(super) fn new() -> Self {
         Self {
-            watches: HashMap::with_capacity(TRACKED_PRESIZE),
+            entries: Vec::with_capacity(TRACKED_PRESIZE),
+            by_id: HashMap::with_capacity_and_hasher(TRACKED_PRESIZE, ahash::RandomState::new()),
+            due_heap: Vec::with_capacity(TRACKED_PRESIZE),
             next_due_us: i64::MAX,
             due: Vec::with_capacity(TRACKED_PRESIZE),
         }
@@ -217,71 +237,273 @@ impl OrderTracker {
 
     /// Forgets everything (the 16:00 daily reset).
     pub(super) fn clear(&mut self) {
-        self.watches.clear();
+        self.entries.clear();
+        self.by_id.clear();
+        self.due_heap.clear();
         self.due.clear();
         self.next_due_us = i64::MAX;
     }
 
     #[cfg(test)]
     pub(super) fn tracked(&self) -> usize {
-        self.watches.len()
+        self.entries.len()
     }
 
-    /// Tracks newly open orders, drops ended ones, and collects the due ones
-    /// into `self.due`. O(open + tracked).
-    fn collect(&mut self, oms: &OrderManagementSystem, now_us: i64) {
-        for order in oms.active_orders_iter() {
-            if !self.watches.contains_key(order.order_id.as_str()) {
-                let placed = if order.created_at_us > 0 && order.created_at_us <= now_us {
-                    order.created_at_us
-                } else {
-                    now_us
-                };
-                self.watches
-                    .insert(order.order_id.clone(), Watch::new(placed, 0));
+    #[inline]
+    fn refresh_next_due(&mut self) {
+        self.next_due_us = self.due_heap.first().map_or(i64::MAX, |&(at, _)| at);
+    }
+
+    #[inline]
+    fn heap_swap(&mut self, a: usize, b: usize) {
+        self.due_heap.swap(a, b);
+        let sa = self.due_heap[a].1;
+        let sb = self.due_heap[b].1;
+        self.entries[sa].heap_pos = a;
+        self.entries[sb].heap_pos = b;
+    }
+
+    #[inline]
+    fn heap_sift_up(&mut self, mut idx: usize) {
+        while idx > 0 {
+            let parent = (idx - 1) / 2;
+            if self.due_heap[idx].0 < self.due_heap[parent].0 {
+                self.heap_swap(idx, parent);
+                idx = parent;
+            } else {
+                break;
             }
         }
-        // An ended order leaves, unless its cancelled remainder still waits
-        // to be sent again.
-        self.watches.retain(|id, w| {
-            w.resend_pending_qty > 0 || oms.order(id).is_some_and(|o| !o.is_terminal())
+    }
+
+    #[inline]
+    fn heap_sift_down(&mut self, mut idx: usize) {
+        let len = self.due_heap.len();
+        loop {
+            let left = idx * 2 + 1;
+            if left >= len {
+                break;
+            }
+            let right = left + 1;
+            let smallest = if right < len && self.due_heap[right].0 < self.due_heap[left].0 {
+                right
+            } else {
+                left
+            };
+            if self.due_heap[smallest].0 < self.due_heap[idx].0 {
+                self.heap_swap(idx, smallest);
+                idx = smallest;
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// Updates `slot`'s position in `due_heap` to match `entries[slot].watch.next_due_us()`.
+    /// O(log W), zero allocation.
+    fn sync_heap_slot(&mut self, slot: usize) {
+        let wanted = self.entries[slot].watch.next_due_us();
+        let cur_pos = self.entries[slot].heap_pos;
+        match (cur_pos != NO_HEAP_POS, wanted) {
+            (false, None) => {}
+            (false, Some(at)) => {
+                let pos = self.due_heap.len();
+                self.due_heap.push((at, slot));
+                self.entries[slot].heap_pos = pos;
+                self.heap_sift_up(pos);
+            }
+            (true, None) => {
+                self.due_heap.swap_remove(cur_pos);
+                self.entries[slot].heap_pos = NO_HEAP_POS;
+                if cur_pos < self.due_heap.len() {
+                    let moved_slot = self.due_heap[cur_pos].1;
+                    self.entries[moved_slot].heap_pos = cur_pos;
+                    self.heap_sift_up(cur_pos);
+                    self.heap_sift_down(cur_pos);
+                }
+            }
+            (true, Some(at)) => {
+                let old = self.due_heap[cur_pos].0;
+                self.due_heap[cur_pos].0 = at;
+                if at < old {
+                    self.heap_sift_up(cur_pos);
+                } else if at > old {
+                    self.heap_sift_down(cur_pos);
+                }
+            }
+        }
+        self.refresh_next_due();
+    }
+
+    /// Inserts or replaces a watch for `id`. O(log W).
+    fn insert_watch(&mut self, id: Arc<str>, watch: Watch) {
+        if let Some(&slot) = self.by_id.get(id.as_ref()) {
+            self.entries[slot].watch = watch;
+            self.sync_heap_slot(slot);
+            return;
+        }
+        let slot = self.entries.len();
+        self.entries.push(WatchEntry {
+            id: Arc::clone(&id),
+            watch,
+            heap_pos: NO_HEAP_POS,
         });
+        self.by_id.insert(id, slot);
+        self.sync_heap_slot(slot);
+    }
+
+    /// Detaches `slot` from `due_heap` if present. O(log W), zero allocation.
+    fn detach_heap_slot(&mut self, slot: usize) {
+        let heap_pos = self.entries[slot].heap_pos;
+        if heap_pos == NO_HEAP_POS {
+            return;
+        }
+        self.due_heap.swap_remove(heap_pos);
+        self.entries[slot].heap_pos = NO_HEAP_POS;
+        if heap_pos < self.due_heap.len() {
+            let moved_slot = self.due_heap[heap_pos].1;
+            self.entries[moved_slot].heap_pos = heap_pos;
+            self.heap_sift_up(heap_pos);
+            self.heap_sift_down(heap_pos);
+        }
+    }
+
+    /// Removes a watch by order id. O(log W), keeps dense slots + heap exact.
+    fn remove_watch(&mut self, id: &str) {
+        let Some(slot) = self.by_id.remove(id) else {
+            return;
+        };
+        // Detach from heap first while `slot` is still valid.
+        self.detach_heap_slot(slot);
+        self.entries.swap_remove(slot);
+        if slot < self.entries.len() {
+            let moved_id = Arc::clone(&self.entries[slot].id);
+            let moved_hp = self.entries[slot].heap_pos;
+            self.by_id.insert(moved_id, slot);
+            if moved_hp != NO_HEAP_POS {
+                self.due_heap[moved_hp].1 = slot;
+            }
+        }
+        self.refresh_next_due();
+    }
+
+    fn get_watch(&self, id: &str) -> Option<Watch> {
+        self.by_id.get(id).map(|&slot| self.entries[slot].watch)
+    }
+
+    fn mutate_watch(&mut self, id: &str, f: impl FnOnce(&mut Watch)) {
+        if let Some(&slot) = self.by_id.get(id) {
+            f(&mut self.entries[slot].watch);
+            self.sync_heap_slot(slot);
+        }
+    }
+
+    /// Re-attaches a watch to `due_heap` if it survived an action without
+    /// calling `mutate_watch` or `remove_watch`. O(log W).
+    fn ensure_heap_synced(&mut self, id: &str) {
+        if let Some(&slot) = self.by_id.get(id)
+            && self.entries[slot].heap_pos == NO_HEAP_POS
+        {
+            self.sync_heap_slot(slot);
+        }
+    }
+
+    /// Discovers newly open OMS orders (`Arc<str>` refcount bump, zero `String`
+    /// alloc) and prunes ended watches (cold 1s housekeeping only; O(1) when
+    /// idle!).
+    fn sync_from_oms(&mut self, oms: &OrderManagementSystem, now_us: i64) {
+        if oms.active_order_count() == 0 && self.entries.is_empty() {
+            self.next_due_us = i64::MAX;
+            return;
+        }
+        if oms.active_order_count() > 0 {
+            for (key_arc, order) in oms.active_order_entries() {
+                if !self.by_id.contains_key(key_arc.as_ref()) {
+                    let placed = if order.created_at_us > 0 && order.created_at_us <= now_us {
+                        order.created_at_us
+                    } else {
+                        now_us
+                    };
+                    self.insert_watch(Arc::clone(key_arc), Watch::new(placed, 0));
+                }
+            }
+        }
+        // Drop ended orders (unless a cancelled remainder still waits to re-send).
+        let mut i = 0;
+        while i < self.entries.len() {
+            let keep = self.entries[i].watch.resend_pending_qty > 0
+                || oms
+                    .order(&self.entries[i].id)
+                    .is_some_and(|o| !o.is_terminal());
+            if keep {
+                i += 1;
+            } else {
+                let id = Arc::clone(&self.entries[i].id);
+                self.remove_watch(&id);
+            }
+        }
+    }
+
+    /// Pops ONLY watches whose `next_due_us <= now_us` from the binary min-heap
+    /// into `self.due`. **O(K_due log W), zero heap allocation** (uses `Arc::clone`).
+    fn collect_due(&mut self, oms: &OrderManagementSystem, now_us: i64) {
         self.due.clear();
-        let mut next = i64::MAX;
-        for (id, w) in &mut self.watches {
-            let (passed, kind) = step(w, now_us);
+        while let Some(&(at, slot)) = self.due_heap.first() {
+            if at > now_us {
+                break;
+            }
+            let id = Arc::clone(&self.entries[slot].id);
+            let keep = self.entries[slot].watch.resend_pending_qty > 0
+                || oms.order(&id).is_some_and(|o| !o.is_terminal());
+            if !keep {
+                self.remove_watch(&id);
+                continue;
+            }
+            let (passed, kind) = step(&mut self.entries[slot].watch, now_us);
+            let placed_at_us = self.entries[slot].watch.placed_at_us;
             if passed > 0
-                && let Some(o) = oms.order(id)
+                && let Some(o) = oms.order(&id)
             {
                 debug!(
                     order_id = %id,
                     status = o.status.as_str(),
                     traded_qty = o.traded_qty,
                     quantity = o.quantity,
-                    age_secs = now_us.saturating_sub(w.placed_at_us) / MICROS_PER_SEC,
+                    age_secs = now_us.saturating_sub(placed_at_us) / MICROS_PER_SEC,
                     "order tracker: order still open at a status check"
                 );
             }
             if kind != StepKind::Wait {
-                self.due.push((id.clone(), kind));
-            }
-            if let Some(at) = w.next_due_us() {
-                next = next.min(at);
+                // Detach from heap so each due watch is popped at most once;
+                // `drive_collected_due` re-syncs if the watch survives with a
+                // future retry instant.
+                self.detach_heap_slot(slot);
+                self.refresh_next_due();
+                self.due.push((id, kind));
+            } else {
+                self.sync_heap_slot(slot);
+                // Guard against `i64::MAX` saturating arithmetic ever spinning.
+                if self.entries[slot].heap_pos == 0
+                    && self
+                        .due_heap
+                        .first()
+                        .is_some_and(|&(next_at, _)| next_at <= now_us)
+                {
+                    break;
+                }
             }
         }
-        self.next_due_us = next;
     }
 
-    /// Recomputes the earliest due instant after the actions of a sweep
-    /// changed watches (a watch acted on may now be due later, or never).
-    /// O(tracked), only after a sweep that acted, never on the mark path.
-    fn recompute_next_due(&mut self) {
-        self.next_due_us = self
-            .watches
-            .values()
-            .filter_map(Watch::next_due_us)
-            .min()
-            .unwrap_or(i64::MAX);
+    /// Tracks newly open orders, drops ended ones, and collects due watches
+    /// into `self.due`. O(1) when idle; O(open + K_due log W) otherwise.
+    fn collect(&mut self, oms: &OrderManagementSystem, now_us: i64) {
+        self.sync_from_oms(oms, now_us);
+        if self.due_heap.is_empty() || now_us < self.next_due_us {
+            self.due.clear();
+            return;
+        }
+        self.collect_due(oms, now_us);
     }
 }
 
@@ -427,6 +649,59 @@ pub(super) async fn drive_order_tracker(
     secs_of_day: u32,
 ) {
     tracker.collect(oms, now_us);
+    drive_collected_due(
+        tracker,
+        oms,
+        risk,
+        book,
+        self_test,
+        ctx,
+        now_us,
+        secs_of_day,
+    )
+    .await;
+}
+
+/// Mark-path C2 fast entry: skips the OMS active-set discovery scan and pops
+/// strictly due watches from `due_heap` in **O(K_due log W), zero heap alloc**.
+// APPROVED: argument list mirrors the single-owner loop's split borrows
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn drive_order_tracker_due_only(
+    tracker: &mut OrderTracker,
+    oms: &mut OrderManagementSystem,
+    risk: &mut RiskEngine,
+    book: &mut BookState,
+    self_test: &mut SelfTestState,
+    ctx: &RuntimeCtx,
+    now_us: i64,
+    secs_of_day: u32,
+) {
+    tracker.collect_due(oms, now_us);
+    drive_collected_due(
+        tracker,
+        oms,
+        risk,
+        book,
+        self_test,
+        ctx,
+        now_us,
+        secs_of_day,
+    )
+    .await;
+}
+
+// APPROVED: argument list mirrors the single-owner loop's split borrows
+#[allow(clippy::too_many_arguments)]
+async fn drive_collected_due(
+    tracker: &mut OrderTracker,
+    oms: &mut OrderManagementSystem,
+    risk: &mut RiskEngine,
+    book: &mut BookState,
+    self_test: &mut SelfTestState,
+    ctx: &RuntimeCtx,
+    now_us: i64,
+    secs_of_day: u32,
+) {
     if tracker.due.is_empty() {
         return;
     }
@@ -436,7 +711,7 @@ pub(super) async fn drive_order_tracker(
         match kind {
             StepKind::Wait => {}
             StepKind::GiveUp => {
-                let resends = tracker.watches.get(id).map_or(0, |w| w.resends);
+                let resends = tracker.get_watch(id).map_or(0, |w| w.resends);
                 metrics::counter!(GAVE_UP_COUNTER).increment(1);
                 error!(
                     code = ErrorCode::OmsGapStateMachine.code_str(),
@@ -450,17 +725,18 @@ pub(super) async fn drive_order_tracker(
             StepKind::Resend => {
                 changed |=
                     resend(tracker, oms, risk, self_test, ctx, id, now_us, secs_of_day).await;
+                tracker.ensure_heap_synced(id);
             }
             StepKind::PlacePending => {
                 changed |=
                     place_pending(tracker, oms, risk, self_test, ctx, id, now_us, secs_of_day)
                         .await;
+                tracker.ensure_heap_synced(id);
             }
         }
     }
     tracker.due = due;
     tracker.due.clear();
-    tracker.recompute_next_due();
     if changed {
         book.rebuild_pending_paper(oms);
     }
@@ -468,9 +744,7 @@ pub(super) async fn drive_order_tracker(
 
 /// Stops asking for a re-send of `id` (left open, or alerted already).
 fn stop_watch(tracker: &mut OrderTracker, id: &str) {
-    if let Some(w) = tracker.watches.get_mut(id) {
-        w.given_up = true;
-    }
+    tracker.mutate_watch(id, |w| w.given_up = true);
 }
 
 /// Cancels the open remainder of `id` and sends what [`plan_send`] allows as
@@ -488,7 +762,7 @@ async fn resend(
     secs_of_day: u32,
 ) -> bool {
     let Some(order) = oms.order(id) else {
-        tracker.watches.remove(id);
+        tracker.remove_watch(id);
         return false;
     };
     let remaining = order.quantity.saturating_sub(order.traded_qty);
@@ -522,14 +796,14 @@ async fn resend(
     match oms.cancel_order(id).await {
         Ok(()) => {}
         Err(err) if refusal_clears_with_time(&err) => {
-            if let Some(w) = tracker.watches.get_mut(id) {
+            tracker.mutate_watch(id, |w| {
                 w.retry_at_us = now_us.saturating_add(RETRY_AFTER_US);
-            }
+            });
             return false;
         }
         Err(OmsError::OrderTerminal { .. }) => {
             // It ended meanwhile.
-            tracker.watches.remove(id);
+            tracker.remove_watch(id);
             return false;
         }
         Err(err) => {
@@ -550,15 +824,13 @@ async fn resend(
         .order(id)
         .map_or(remaining, |o| o.quantity.saturating_sub(o.traded_qty));
     let waited_on_by_self_test = names_order(self_test, id);
-    if let Some(w) = tracker.watches.get_mut(id) {
-        w.self_test = waited_on_by_self_test;
-    }
+    tracker.mutate_watch(id, |w| w.self_test = waited_on_by_self_test);
     match plan_send(&shape, remaining, risk, ctx) {
         SendPlan::Send(qty) => {
             if qty < remaining {
                 report_not_resent(id, remaining.saturating_sub(qty), "above_position");
             }
-            let resends = tracker.watches.get(id).map_or(0, |w| w.resends);
+            let resends = tracker.get_watch(id).map_or(0, |w| w.resends);
             place_again(
                 tracker,
                 oms,
@@ -571,7 +843,7 @@ async fn resend(
             .await;
         }
         SendPlan::Nothing(reason) => {
-            tracker.watches.remove(id);
+            tracker.remove_watch(id);
             report_not_resent(id, remaining, reason);
             if waited_on_by_self_test && reason == "entry_blocked" {
                 self_test.skip_with(
@@ -600,26 +872,26 @@ async fn place_pending(
     now_us: i64,
     secs_of_day: u32,
 ) -> bool {
-    let Some(watch) = tracker.watches.get(id).cloned() else {
+    let Some(watch) = tracker.get_watch(id) else {
         return false;
     };
     let qty = watch.resend_pending_qty;
     let shape = match oms.order(id) {
         Some(order) => OrderShape::of(order),
         None => {
-            tracker.watches.remove(id);
+            tracker.remove_watch(id);
             return false;
         }
     };
     if watch.self_test && !names_order(self_test, id) {
         // The self-test moved on (its timeout ended the cycle): its order is
         // not sent again.
-        tracker.watches.remove(id);
+        tracker.remove_watch(id);
         report_not_resent(id, qty, "self_test_ended");
         return false;
     }
     if secs_of_day >= NO_ORDERS_FROM_SECS_OF_DAY_IST {
-        tracker.watches.remove(id);
+        tracker.remove_watch(id);
         metrics::counter!(NOT_RESENT_COUNTER).increment(1);
         error!(
             code = ErrorCode::OmsGapStateMachine.code_str(),
@@ -648,7 +920,7 @@ async fn place_pending(
             true
         }
         SendPlan::Nothing(reason) => {
-            tracker.watches.remove(id);
+            tracker.remove_watch(id);
             report_not_resent(id, qty, reason);
             if watch.self_test && reason == "entry_blocked" {
                 self_test.skip_with(
@@ -677,10 +949,11 @@ async fn place_again(
     match oms.place_order(request).await {
         Ok(new_id) => {
             let attempt = resends.saturating_add(1);
-            tracker.watches.remove(old_id);
-            tracker
-                .watches
-                .insert(new_id.clone(), Watch::new(now_us, attempt));
+            tracker.remove_watch(old_id);
+            let new_key = oms
+                .order_key_arc(&new_id)
+                .unwrap_or_else(|| Arc::from(new_id.as_str()));
+            tracker.insert_watch(new_key, Watch::new(now_us, attempt));
             follow_in_self_test(self_test, old_id, &new_id);
             metrics::counter!(RESENT_COUNTER).increment(1);
             info!(
@@ -692,13 +965,13 @@ async fn place_again(
             );
         }
         Err(err) if refusal_clears_with_time(&err) => {
-            if let Some(w) = tracker.watches.get_mut(old_id) {
+            tracker.mutate_watch(old_id, |w| {
                 w.resend_pending_qty = qty;
                 w.retry_at_us = now_us.saturating_add(RETRY_AFTER_US);
-            }
+            });
         }
         Err(err) => {
-            tracker.watches.remove(old_id);
+            tracker.remove_watch(old_id);
             metrics::counter!(NOT_RESENT_COUNTER).increment(1);
             error!(
                 code = ErrorCode::OmsGapStateMachine.code_str(),
@@ -812,5 +1085,35 @@ mod tests {
         t.clear();
         assert!(!t.due(i64::MAX - 1));
         assert_eq!(t.tracked(), 0);
+    }
+
+    #[test]
+    fn test_min_heap_orders_watches_and_updates_next_due_on_mutate_and_remove() {
+        let mut t = OrderTracker::new();
+        t.insert_watch(Arc::from("O-LATE"), Watch::new(30 * S, 0));
+        t.insert_watch(Arc::from("O-EARLY"), Watch::new(10 * S, 0));
+        t.insert_watch(Arc::from("O-MID"), Watch::new(20 * S, 0));
+        assert_eq!(t.tracked(), 3);
+        assert_eq!(t.next_due_us, 11 * S);
+        assert!(!t.due(11 * S - 1));
+        assert!(t.due(11 * S));
+
+        // Removing the earliest promotes O-MID (21 s) to heap root in O(log W).
+        t.remove_watch("O-EARLY");
+        assert_eq!(t.tracked(), 2);
+        assert_eq!(t.next_due_us, 21 * S);
+
+        // Mutating O-MID to given_up (after checkpoints) detaches it from heap,
+        // promoting O-LATE (31 s).
+        t.mutate_watch("O-MID", |w| {
+            w.checks_done = 5;
+            w.given_up = true;
+        });
+        assert_eq!(t.next_due_us, 31 * S);
+
+        // Removing O-LATE leaves only given_up O-MID -> next_due_us = i64::MAX.
+        t.remove_watch("O-LATE");
+        assert_eq!(t.next_due_us, i64::MAX);
+        assert_eq!(t.tracked(), 1);
     }
 }
