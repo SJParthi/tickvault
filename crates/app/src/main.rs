@@ -2882,15 +2882,18 @@ async fn async_main() -> Result<()> {
     // with QuestDB's pinned core and treats the symptom. The rider's blocking
     // I/O is the true cause and is a separate change; this one makes the beacon
     // truthful whether or not that lands.
+    let (tokio_beat, watchdog_epoch) = infra::spawn_tokio_watchdog_heartbeat();
     let _process_global_watchdog_pinger = std::thread::Builder::new()
         .name("tv-watchdog-ping".to_string())
-        .spawn(|| {
+        .spawn(move || {
             let period =
                 std::time::Duration::from_secs(tickvault_app::boot_helpers::WATCHDOG_INTERVAL_SECS);
             // Skip the immediate first tick, matching the previous behaviour.
             std::thread::sleep(period);
             loop {
-                infra::notify_systemd_watchdog();
+                if infra::check_tokio_watchdog_fresh(watchdog_epoch, &tokio_beat) {
+                    infra::notify_systemd_watchdog();
+                }
                 std::thread::sleep(period);
             }
         })
@@ -6148,12 +6151,17 @@ async fn wait_for_shutdown_signal() -> &'static str {
                 info!("evening drain restart requested — initiating graceful shutdown");
                 "self_restart"
             }
+            // Split-brain protection: if another host took the SSM instance
+            // lock, halt immediately rather than running duplicate feeds/orders.
+            () = tickvault_core::instance_lock::ownership_lost() => {
+                infra::log_instance_lock_lost();
+                "instance_lock_lost"
+            }
         }
     }
     #[cfg(not(unix))]
     {
-        let _ = tokio::signal::ctrl_c().await;
-        "ctrl_c"
+        infra::wait_for_ctrl_c_or_lock_loss(tickvault_core::instance_lock::ownership_lost()).await
     }
 }
 
