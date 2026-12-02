@@ -1131,8 +1131,6 @@ impl OrderManagementSystem {
         validate_disclosed_quantity(request.quantity, request.disclosed_quantity)
             .map_err(|reason| OmsError::RiskRejected { reason })?;
 
-        self.check_order_book_capacity()?;
-
         self.order_budget.try_consume(now_epoch_s())?;
 
         self.rate_and_circuit_or_give_back()?;
@@ -1249,8 +1247,8 @@ impl OrderManagementSystem {
             });
         }
 
-        self.check_order_book_capacity()?;
-
+        // Cancel is exposure-reducing and creates no new order entry: never
+        // block it on MAX_TRACKED_ORDERS capacity.
         self.order_budget.try_consume(now_epoch_s())?;
 
         self.rate_and_circuit_or_give_back()?;
@@ -3083,7 +3081,8 @@ impl OrderManagementSystem {
         }
 
         // Step 1: the probe consumes the shared GCRA — dry-run included.
-        self.check_order_book_capacity()?;
+        // Read-only execution verification creates no new order entry and must
+        // never be blocked by MAX_TRACKED_ORDERS.
         self.order_budget.try_consume(now_epoch_s())?;
         if let Err(err) = self.rate_limiter.check() {
             self.order_budget.give_back(); // B2 review: nothing sent
@@ -3916,13 +3915,30 @@ fn build_forever_request(
 /// - STOP_LOSS triggerPrice must be finite and > 0
 fn validate_order_fields(request: &PlaceOrderRequest) -> Result<(), OmsError> {
     refuse_retail_algo_disallowed(request.order_type, Some(request.validity))?;
+    if request.quantity <= 0 {
+        return Err(OmsError::RiskRejected {
+            reason: format!("order quantity must be positive, got {}", request.quantity),
+        });
+    }
+    if !request.trigger_price.is_finite() {
+        return Err(OmsError::RiskRejected {
+            reason: format!(
+                "order triggerPrice must be finite, got {}",
+                request.trigger_price
+            ),
+        });
+    }
     validate_priced_order(request.order_type, request.price, request.trigger_price)?;
 
-    // I-P0-03: Reject orders for expired derivative contracts.
-    // Stale universe → expired contract order → CRITICAL risk.
+    // I-P0-03: Reject orders for expired derivative contracts against IST date
+    // (NSE contracts expire in IST, never UTC).
     if let Some(expiry) = request.expiry_date {
-        let today = chrono::Utc::now().date_naive();
-        if expiry < today {
+        let ist_today = (chrono::Utc::now()
+            + chrono::Duration::seconds(i64::from(
+                tickvault_common::constants::IST_UTC_OFFSET_SECONDS,
+            )))
+        .date_naive();
+        if expiry < ist_today {
             return Err(OmsError::ExpiredContract {
                 security_id: request.security_id,
                 expiry_date: expiry.to_string(),
@@ -3937,9 +3953,25 @@ fn validate_order_fields(request: &PlaceOrderRequest) -> Result<(), OmsError> {
 ///
 /// Same rules as place: STOP_LOSS_MARKET / IOC refused (Cluster H2b), MARKET
 /// price 0.0, LIMIT / STOP_LOSS price finite and > 0, STOP_LOSS trigger
-/// finite and > 0.
+/// finite and > 0, positive quantity, finite trigger_price.
 fn validate_modify_fields(request: &ModifyOrderRequest) -> Result<(), OmsError> {
     refuse_retail_algo_disallowed(request.order_type, Some(request.validity))?;
+    if request.quantity <= 0 {
+        return Err(OmsError::RiskRejected {
+            reason: format!(
+                "modify order quantity must be positive, got {}",
+                request.quantity
+            ),
+        });
+    }
+    if !request.trigger_price.is_finite() {
+        return Err(OmsError::RiskRejected {
+            reason: format!(
+                "modify order triggerPrice must be finite, got {}",
+                request.trigger_price
+            ),
+        });
+    }
     validate_priced_order(request.order_type, request.price, request.trigger_price)
 }
 
@@ -4064,6 +4096,11 @@ pub(crate) fn validate_super_order_prices(
 fn validate_disclosed_quantity(quantity: i64, disclosed_quantity: i64) -> Result<(), String> {
     if disclosed_quantity <= 0 {
         return Ok(());
+    }
+    if disclosed_quantity > quantity {
+        return Err(format!(
+            "disclosedQuantity ({disclosed_quantity}) must not exceed quantity ({quantity})"
+        ));
     }
     // Ceiling division: (qty * 3 + 9) / 10 to avoid floor-division undercount
     let min_disclosed = quantity.saturating_mul(3).saturating_add(9) / 10;

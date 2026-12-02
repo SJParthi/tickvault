@@ -270,12 +270,12 @@ fn limit_exceeds_cap(lo_digits: &str, cap: u64) -> bool {
         .unwrap_or(true)
 }
 
-/// Legacy `re.split(r"[^a-z]+", q, maxsplit=1)[0]` on an already-stripped
-/// lowered string — the leading ascii `a-z` run.
+/// Leading SQL identifier token of a lowercased query (letters, digits,
+/// underscores) so `select_foo` / `select1` cannot match `select`.
 fn first_token_lower(q: &str) -> String {
     q.to_lowercase()
         .chars()
-        .take_while(char::is_ascii_lowercase)
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
         .collect()
 }
 
@@ -314,8 +314,8 @@ pub fn clamp_limit_param(raw: &str) -> String {
     if let Some((lo_s, hi_s)) = raw.split_once(',') {
         return match (legacy_int(lo_s), legacy_int(hi_s)) {
             (Some(lo), Some(mut hi)) => {
-                if hi - lo > cap {
-                    hi = lo + cap;
+                if hi.saturating_sub(lo) > cap {
+                    hi = lo.saturating_add(cap);
                 }
                 format!("{lo},{hi}")
             }
@@ -324,7 +324,8 @@ pub fn clamp_limit_param(raw: &str) -> String {
     }
     match legacy_int(raw) {
         Some(n) if n >= 0 => n.min(cap).to_string(),
-        Some(_) => raw.to_string(), // negative → the ORIGINAL raw string
+        Some(n) if n < -cap => (-cap).to_string(),
+        Some(_) => raw.to_string(), // negative within [-cap, -1] preserved
         None => cap.to_string(),
     }
 }
@@ -2203,6 +2204,11 @@ mod tests {
             ("5000", "1000"),
             ("10", "10"),
             ("-5", "-5"),
+            ("-100000000", "-1000"),
+            (
+                "-170141183460469231731687303715884105727,1",
+                "-170141183460469231731687303715884105727,-170141183460469231731687303715884104727",
+            ),
             ("abc", "1000"),
             ("3,7", "3,7"),
             ("", "1000"),

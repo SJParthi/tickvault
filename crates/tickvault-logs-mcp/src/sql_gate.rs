@@ -79,12 +79,12 @@ static SQL_BANNED_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
 static SQL_LIMIT_RE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"(?i)\blimit\s+(-?\d+)(\s*,\s*-?\d+)?\s*$").ok());
 
-/// First WORD of an already-lowercased query — legacy
-/// `re.split(r"[^a-z]+", q, maxsplit=1)[0]` (the leading `[a-z]*` run).
+/// First SQL identifier token of an already-lowercased query (letters, digits,
+/// underscores) so `select_foo` / `select1` cannot match `select`.
 fn first_word(q: &str) -> &str {
     let end = q
         .char_indices()
-        .find(|(_, c)| !c.is_ascii_lowercase())
+        .find(|(_, c)| !(c.is_ascii_alphanumeric() || *c == '_'))
         .map_or(q.len(), |(i, _)| i);
     &q[..end]
 }
@@ -128,11 +128,9 @@ pub fn is_safe_sql(query: &str) -> bool {
 
 /// legacy: `_cap_sql_rows` (handler.py:256-278) — enforce a server-side row
 /// cap on an already-validated read-only query. A trailing `LIMIT n` above
-/// the cap is clamped to the cap; a SELECT/WITH query with no trailing LIMIT
-/// gets `LIMIT <cap>` appended. SHOW/EXPLAIN are left untouched. QuestDB's
-/// range/negative forms (`LIMIT lo,hi` / `LIMIT -n`) are left as-is — the
-/// `/exp?limit=` param + `head` on the box remain the belt-and-braces
-/// output bound in every case.
+/// the cap, `LIMIT -n` with `n > cap`, or `LIMIT lo, hi` with `hi - lo > cap`
+/// is clamped to the cap; a SELECT/WITH query with no trailing LIMIT gets
+/// `LIMIT <cap>` appended. SHOW/EXPLAIN are left untouched.
 pub fn cap_sql_rows_with(query: &str, cap: i64) -> String {
     let mut q = query.trim();
     if let Some(stripped) = q.strip_suffix(';') {
@@ -141,14 +139,31 @@ pub fn cap_sql_rows_with(query: &str, cap: i64) -> String {
     if let Some(re) = SQL_LIMIT_RE.as_ref()
         && let Some(m) = re.captures(q)
     {
-        let lo = m.get(1).map_or("", |g| g.as_str());
-        let hi = m.get(2);
-        // legacy: `int(lo) > cap` — arbitrary-precision int; a digits-only
-        // string that overflows i64 is necessarily > cap, so a failed parse
-        // clamps too (same verdict as the oracle).
-        let over = lo.parse::<i64>().map_or(true, |n| n > cap);
-        if hi.is_none() && !lo.starts_with('-') && over {
-            let start = m.get(0).map_or(q.len(), |g| g.start());
+        let start = m.get(0).map_or(q.len(), |g| g.start());
+        let lo_str = m.get(1).map_or("", |g| g.as_str());
+        let hi_opt = m
+            .get(2)
+            .map(|g| g.as_str().trim_start_matches([',', ' ', '\t']));
+        if let Some(hi_str) = hi_opt {
+            // Range form `LIMIT lo, hi`: clamp span to at most `cap`.
+            let clamped = match (lo_str.parse::<i64>(), hi_str.parse::<i64>()) {
+                (Ok(lo), Ok(hi)) if hi.saturating_sub(lo) <= cap => return q.to_string(),
+                (Ok(lo), Ok(_)) => format!("{}LIMIT {lo}, {}", &q[..start], lo.saturating_add(cap)),
+                _ => format!("{}LIMIT {cap}", &q[..start]),
+            };
+            return clamped;
+        }
+        if lo_str.starts_with('-') {
+            // Negative tail form `LIMIT -n`: keep when |n| <= cap, else clamp to -cap.
+            let over = lo_str.parse::<i64>().map_or(true, |n| n < -cap);
+            if over {
+                return format!("{}LIMIT -{cap}", &q[..start]);
+            }
+            return q.to_string();
+        }
+        // Positive `LIMIT n`: clamp when n > cap (or overflow).
+        let over = lo_str.parse::<i64>().map_or(true, |n| n > cap);
+        if over {
             return format!("{}LIMIT {cap}", &q[..start]);
         }
         return q.to_string();

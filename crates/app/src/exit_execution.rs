@@ -340,10 +340,15 @@ pub async fn execute_exit_for_security(
         } else {
             TransactionType::Buy
         };
-        let close_qty = i64::from(net_lots.unsigned_abs());
+        let lot_size = risk_engine
+            .position_in_segment(security_id, exchange_segment)
+            .map_or(1, |p| p.lot_size.max(1));
+        let close_qty = i64::from(net_lots.unsigned_abs()).saturating_mul(i64::from(lot_size));
         info!(
             security_id,
             net_lots,
+            lot_size,
+            close_qty,
             close_type = ?close_type,
             "EXIT signal → placing closing order for open position"
         );
@@ -357,7 +362,7 @@ pub async fn execute_exit_for_security(
             quantity: close_qty,
             price: 0.0,
             trigger_price: 0.0,
-            lot_size: 1,
+            lot_size,
             expiry_date: None,
         };
         match oms.place_order(close_request).await {
@@ -457,10 +462,15 @@ async fn close_all_for_security(
     } else {
         TransactionType::Buy
     };
-    let close_qty = i64::from(net_lots.unsigned_abs());
+    let lot_size = risk_engine
+        .position_in_segment(security_id, exchange_segment)
+        .map_or(1, |p| p.lot_size.max(1));
+    let close_qty = i64::from(net_lots.unsigned_abs()).saturating_mul(i64::from(lot_size));
     info!(
         security_id,
         net_lots,
+        lot_size,
+        close_qty,
         close_type = ?close_type,
         freeze_limit,
         "CloseAll → placing closing order(s) for open position"
@@ -475,7 +485,7 @@ async fn close_all_for_security(
         quantity: close_qty,
         price: 0.0,
         trigger_price: 0.0,
-        lot_size: 1,
+        lot_size,
         expiry_date: None,
     };
     let order_ids = oms.place_order_sliced(close_request, freeze_limit).await?;
@@ -1310,5 +1320,53 @@ mod tests {
                 "verify_execution",
             ]
         );
+    }
+
+    /// Regression test: F&O positions with lot_size = 75 must emit closing
+    /// orders for `net_lots * lot_size` units (not `net_lots` units with lot_size=1),
+    /// across both `execute_exit_for_security` (legacy path) and `CloseAll`.
+    #[tokio::test]
+    async fn test_exit_execution_preserves_fno_lot_size_on_close_all_and_legacy_path() {
+        let mut oms = make_dry_run_oms();
+        let mut risk = RiskEngine::new(2.0, 100, 1_000_000.0);
+        // Open 2 lots of a NIFTY F&O contract (lot_size = 75 -> 150 units).
+        risk.record_fill_in_segment(49081, ExchangeSegment::NseFno, 2, 250.0, 75);
+
+        // Path A: legacy execute_exit_for_security (exit_execution disabled).
+        let disabled = ExitOrdersConfig::default();
+        let observer: OrderSideObserver = None;
+        execute_exit_for_security(
+            &mut oms,
+            &mut risk,
+            49081,
+            &disabled,
+            &observer,
+            ExchangeSegment::NseFno.binary_code(),
+        )
+        .await;
+        let legacy_orders = oms.active_orders();
+        assert_eq!(legacy_orders.len(), 1);
+        assert_eq!(legacy_orders[0].quantity, 150);
+        assert_eq!(legacy_orders[0].lot_size, 75);
+
+        // Path B: CloseAll via dispatch_exit_command (exit_execution enabled).
+        let mut oms_b = make_dry_run_oms();
+        let enabled = enabled_cfg(1800);
+        dispatch_exit_command(
+            &mut oms_b,
+            &mut risk,
+            ExitCommand::CloseAll {
+                security_id: 49081,
+                exchange_segment: ExchangeSegment::NseFno,
+                freeze_limit: 1800,
+            },
+            &enabled,
+        )
+        .await
+        .expect("CloseAll must succeed");
+        let close_orders = oms_b.active_orders();
+        assert_eq!(close_orders.len(), 1);
+        assert_eq!(close_orders[0].quantity, 150);
+        assert_eq!(close_orders[0].lot_size, 75);
     }
 }

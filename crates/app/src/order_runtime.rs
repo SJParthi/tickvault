@@ -1888,20 +1888,35 @@ async fn process_mark(
     // Until then the index was bare-sid and `segment_matches_first_seen`
     // closed that path; the key now closes it by construction.
     if paper_fill && oms.is_dry_run() && has_pending_paper {
-        // Only reached when THIS instrument has a pending paper order; the id
-        // Vec clone is bounded by its pending count (1-2 in practice —
-        // self-test legs). Since Cluster H3 a LIMIT the mark has not reached
-        // stays pending, so this clone repeats on every mark for that
-        // instrument until the order fills or is cancelled (the self-test's
-        // 180 s timeout cancels its own legs): O(pending) per mark, per-order
-        // runtime task only, never the frame drain.
+        // C1 O(1)/zero-alloc fast path: if every pending order on this
+        // instrument is a resting LIMIT whose trigger price the mark has not
+        // reached, count resting ticks without allocating or cloning a Vec.
+        let any_fillable = book
+            .pending_paper
+            .get(&(mark.security_id, mark_segment))
+            .is_some_and(|ids| {
+                ids.iter().any(|id| {
+                    oms.order(id).is_none_or(|o| {
+                        !(mark.price.is_finite()
+                            && mark.price > 0.0
+                            && !paper_limit_reached(o, mark.price))
+                    })
+                })
+            });
+        if !any_fillable {
+            if let Some(ids) = book.pending_paper.get(&(mark.security_id, mark_segment)) {
+                metrics::counter!("tv_paper_fills_resting_total").increment(ids.len() as u64);
+            }
+            return;
+        }
         let pending: Vec<String> = book
             .pending_paper
             .get(&(mark.security_id, mark_segment))
             .cloned()
             .unwrap_or_default();
+        let mut any_changed = false;
         for order_id in pending {
-            fill_paper_order(
+            if fill_paper_order(
                 oms,
                 risk,
                 book,
@@ -1911,13 +1926,21 @@ async fn process_mark(
                 price,
                 mark.segment_code,
             )
-            .await;
+            .await
+            {
+                any_changed = true;
+            }
+        }
+        if any_changed {
+            book.rebuild_pending_paper(oms);
         }
     }
 }
 
 /// Synthesize + route one paper fill through the CANONICAL arm-1 path
 /// (state machine, metrics, and fill code all exercised identically).
+/// Returns `true` when the order book changed (fill synthesized), so the
+/// caller refreshes `pending_paper` once per batch instead of once per order.
 // APPROVED: argument list mirrors the single-owner loop's split borrows
 #[allow(clippy::too_many_arguments)]
 async fn fill_paper_order(
@@ -1929,7 +1952,7 @@ async fn fill_paper_order(
     order_id: &str,
     mark: f64,
     segment_code: u8,
-) {
+) -> bool {
     // PAPER-prefix assertion (F12): a non-paper id in this path is a logic
     // bug — drop loudly, never synthesize a fill for a real order id.
     if !order_id.starts_with("PAPER-") {
@@ -1939,10 +1962,10 @@ async fn fill_paper_order(
             "OMS-GAP-06: paper filler reached a NON-PAPER order id — dropping \
              (synthetic fills are only ever produced for PAPER-n orders)"
         );
-        return;
+        return false;
     }
     let Some(order_ref) = oms.order(order_id) else {
-        return;
+        return false;
     };
     // Cluster H3: a LIMIT whose price the mark has not reached rests (no
     // fill); it is retried on the next mark. Not a deferral (the mark is
@@ -1950,13 +1973,13 @@ async fn fill_paper_order(
     // order costs no copy per mark.
     if mark.is_finite() && mark > 0.0 && !paper_limit_reached(order_ref, mark) {
         metrics::counter!("tv_paper_fills_resting_total").increment(1);
-        return;
+        return false;
     }
     let order = order_ref.clone();
     let Some(synthetic) = synthesize_paper_fill(&order, mark, segment_code) else {
         // F20: zero/absent/non-finite mark — defer, retry on the next mark.
         metrics::counter!("tv_paper_fills_deferred_total").increment(1);
-        return;
+        return false;
     };
     match oms.handle_order_update(&synthetic) {
         Ok(Some(fill)) => {
@@ -1965,20 +1988,20 @@ async fn fill_paper_order(
             if apply_fill(risk, book, &fill, ctx.leg_pnl_tx.as_ref()) {
                 advance_self_test_on_fill(oms, risk, self_test, ctx, &filled_order_id, true).await;
             }
+            true
         }
         Ok(None) => {
             metrics::counter!("tv_paper_fills_deferred_total").increment(1);
+            false
         }
         Err(err) => {
             debug!(
                 ?err,
                 order_id, "paper fill synthesis rejected by state machine"
             );
+            false
         }
     }
-    // HP-2: the fill (and any self-test close placement above) changed the
-    // pending set — refresh the per-sid index.
-    book.rebuild_pending_paper(oms);
 }
 
 /// Republish the hot-path marks gate: marks are wanted while ANY position,
@@ -2438,7 +2461,7 @@ mod tests {
     /// A REAL RuntimeCtx (disabled notifier, real calendar, empty token
     /// handle) so tests drive the actual production arm bodies —
     /// `process_mark` / `handle_order_update_event` — never replicas.
-    fn make_ctx() -> RuntimeCtx {
+    pub(super) fn make_ctx() -> RuntimeCtx {
         let config = load_test_config();
         let calendar = Arc::new(
             TradingCalendar::from_config(&config.trading).expect("calendar builds"), // APPROVED: test

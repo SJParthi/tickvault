@@ -473,8 +473,8 @@ cd /opt/tickvault/repo/deploy/docker \
   && (grep -q '^QDB_MEM_LIMIT=' .env \
         && sed -i 's/^QDB_MEM_LIMIT=.*/QDB_MEM_LIMIT=${QDB_MEM}/' .env \
         || echo 'QDB_MEM_LIMIT=${QDB_MEM}' >> .env) \
-  && export TV_QUESTDB_PG_USER=\$(aws ssm get-parameter --region ${REGION} --name /tickvault/prod/questdb/pg-user --with-decryption --output text --query Parameter.Value 2>/dev/null || echo admin) \
-  && export TV_QUESTDB_PG_PASSWORD=\$(aws ssm get-parameter --region ${REGION} --name /tickvault/prod/questdb/pg-password --with-decryption --output text --query Parameter.Value 2>/dev/null || echo quest) \
+  && export TV_QUESTDB_PG_USER=\$(aws ssm get-parameter --region ${REGION} --name /tickvault/prod/questdb/pg-user --with-decryption --output text --query Parameter.Value) && [ -n "\$TV_QUESTDB_PG_USER" ] \
+  && export TV_QUESTDB_PG_PASSWORD=\$(aws ssm get-parameter --region ${REGION} --name /tickvault/prod/questdb/pg-password --with-decryption --output text --query Parameter.Value) && [ -n "\$TV_QUESTDB_PG_PASSWORD" ] \
   && docker compose config -q \
   && docker compose up -d --no-deps tv-questdb \
   && echo "questdb restarted with mem_limit=${QDB_MEM}"

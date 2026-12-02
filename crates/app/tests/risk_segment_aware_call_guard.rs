@@ -47,7 +47,7 @@ const LEGACY_METHODS: &[&str] = &[
 /// A file whose count drops must be updated here in the same change; a file
 /// that reaches zero must be removed from the list entirely, so the baseline
 /// can never quietly outlive the thing it bounds.
-const LEGACY_CALL_BASELINE: &[(&str, usize)] = &[("crates/app/src/trading_pipeline.rs", 3)];
+const LEGACY_CALL_BASELINE: &[(&str, usize)] = &[("crates/app/src/trading_pipeline.rs", 1)];
 
 /// Everything before the first `#[cfg(test)]` line — this workspace puts its
 /// unit tests in a trailing `mod tests`, so that marker is the production edge.
