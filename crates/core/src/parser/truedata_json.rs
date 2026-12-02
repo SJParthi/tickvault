@@ -574,7 +574,7 @@ pub fn parse_iso_timestamp(s: &str) -> Option<i64> {
     if d < 1 || d > days_in_month(y, mo) {
         return None;
     }
-    if h > 23 || mi > 59 || sec > 60 {
+    if !matches!(h, 0..=23) || !matches!(mi, 0..=59) || !matches!(sec, 0..=60) {
         return None;
     }
     Some(civil_to_epoch_secs(y, mo, d, h, mi, sec))
@@ -619,7 +619,7 @@ pub fn parse_us_timestamp(s: &str) -> Option<i64> {
     if d < 1 || d > days_in_month(y, mo) {
         return None;
     }
-    if !matches!(h12, 1..=12) || mi > 59 || sec > 60 {
+    if !matches!(h12, 1..=12) || !matches!(mi, 0..=59) || !matches!(sec, 0..=60) {
         return None;
     }
 
@@ -1888,6 +1888,24 @@ mod nested_tests {
             if let Some(it) = JsonNestedArrayIter::new(f, b"\"symbollist\":") {
                 let _ = it.count();
             }
+        }
+    }
+
+    #[test]
+    fn test_parse_us_timestamp_rejects_negative_minute_and_second() {
+        // Fuzz regression #2085: negative minute/second values previously
+        // passed `mi > 59 || sec > 60` and overflowed i64 in release builds.
+        for bad in [
+            "01/15/2026 09:-1:00 AM",
+            "01/15/2026 09:00:-1 AM",
+            "01/15/2026 09:-9223372036854775808:00 AM",
+            "01/15/2026 09:00:-9223372036854775808 PM",
+        ] {
+            assert_eq!(
+                parse_us_timestamp(bad),
+                None,
+                "negative time component must return None, never panic: {bad}"
+            );
         }
     }
 }

@@ -159,13 +159,12 @@ fn contains_word(haystack: &str, word: &str) -> bool {
     false
 }
 
-/// First token per legacy `re.split(r"[^a-z]+", q, maxsplit=1)[0]` — the
-/// leading run of ascii `a-z` chars (empty when `q` starts with anything
-/// else).
+/// First SQL identifier token of an already-lowercased query (letters, digits,
+/// underscores) so `select_foo` / `select1` cannot match `select`.
 fn first_token(q: &str) -> &str {
     let end = q
         .char_indices()
-        .find(|(_, c)| !c.is_ascii_lowercase())
+        .find(|(_, c)| !(c.is_ascii_alphanumeric() || *c == '_'))
         .map_or(q.len(), |(i, _)| i);
     &q[..end]
 }
@@ -346,9 +345,21 @@ pub fn gate(method: &str, path: &str, raw_query: &str) -> Option<&'static str> {
     match classify_path(method, path) {
         PathKind::Deny | PathKind::Method => Some("denied"),
         PathKind::Sql => {
-            let q = query_param(raw_query, "query");
+            let mut found: Option<String> = None;
+            for (k, v) in form_urlencoded::parse(raw_query.as_bytes()) {
+                if k == "query" && !v.is_empty() {
+                    if found.is_some() {
+                        // Reject HTTP Parameter Pollution (duplicate query= params).
+                        return Some("denied_sql");
+                    }
+                    found = Some(v.into_owned());
+                }
+            }
+            let Some(q) = found else {
+                return Some("denied_sql");
+            };
             // Legacy `len(q)` counts CHARS, not bytes.
-            if q.is_empty() || q.chars().count() > MAX_SQL_LEN || !is_safe_sql(&q) {
+            if q.chars().count() > MAX_SQL_LEN || !is_safe_sql(&q) {
                 Some("denied_sql")
             } else {
                 None
@@ -1541,5 +1552,22 @@ mod tests {
         // The legacy runtime also asserted the front handler carries the same marker;
         // the front-side cross-pin lands with the qdb_console_front module
         // (its `build_marker_present` asserts equality against this const).
+    }
+
+    #[test]
+    fn gate_rejects_duplicate_query_hpp_and_identifier_prefix_bypass() {
+        assert_eq!(
+            gate("GET", "/exec", "query=SELECT+1&query=DROP+TABLE+ticks"),
+            Some("denied_sql"),
+            "duplicate query= params must be rejected (HTTP Parameter Pollution)"
+        );
+        assert!(
+            !is_safe_sql("select_foo 1"),
+            "select_foo must not match first keyword select"
+        );
+        assert!(
+            !is_safe_sql("select1 1"),
+            "select1 must not match first keyword select"
+        );
     }
 }

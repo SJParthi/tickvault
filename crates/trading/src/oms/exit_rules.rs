@@ -203,6 +203,41 @@ pub fn validate_super_order_request(r: &PlaceSuperOrderRequest) -> Result<(), Om
         });
     }
 
+    if r.target_price <= 0.0 || r.stop_loss_price <= 0.0 {
+        return Err(OmsError::RiskRejected {
+            reason: format!(
+                "super order targetPrice ({}) and stopLossPrice ({}) must be positive",
+                r.target_price, r.stop_loss_price
+            ),
+        });
+    }
+
+    if r.order_type == OrderType::Market {
+        match r.transaction_type {
+            tickvault_common::order_types::TransactionType::Buy
+                if r.target_price <= r.stop_loss_price =>
+            {
+                return Err(OmsError::RiskRejected {
+                    reason: format!(
+                        "BUY MARKET super order requires targetPrice ({}) > stopLossPrice ({})",
+                        r.target_price, r.stop_loss_price
+                    ),
+                });
+            }
+            tickvault_common::order_types::TransactionType::Sell
+                if r.target_price >= r.stop_loss_price =>
+            {
+                return Err(OmsError::RiskRejected {
+                    reason: format!(
+                        "SELL MARKET super order requires targetPrice ({}) < stopLossPrice ({})",
+                        r.target_price, r.stop_loss_price
+                    ),
+                });
+            }
+            _ => {}
+        }
+    }
+
     if r.trailing_jump < 0.0 {
         return Err(OmsError::RiskRejected {
             reason: format!(
@@ -212,34 +247,40 @@ pub fn validate_super_order_request(r: &PlaceSuperOrderRequest) -> Result<(), Om
         });
     }
     // Assumed A6: a trail wider than the entry↔SL distance would cancel or
-    // overshoot the stop on the first jump. Hard reject; relax only if a
-    // live probe contradicts.
-    if r.trailing_jump != 0.0 && r.trailing_jump >= (r.price - r.stop_loss_price).abs() {
+    // overshoot the stop on the first jump. For MARKET entries (price=0.0),
+    // bound against the target↔SL span instead of |0.0 - sl|.
+    let trail_span = if r.order_type == OrderType::Market {
+        (r.target_price - r.stop_loss_price).abs()
+    } else {
+        (r.price - r.stop_loss_price).abs()
+    };
+    if r.trailing_jump != 0.0 && r.trailing_jump >= trail_span {
         return Err(OmsError::RiskRejected {
             reason: format!(
-                "super order trailingJump {} must be below |entry - stopLoss| = {}",
-                r.trailing_jump,
-                (r.price - r.stop_loss_price).abs()
+                "super order trailingJump {} must be below span {}",
+                r.trailing_jump, trail_span
             ),
         });
     }
 
-    expiry_gate(
-        r.security_id,
-        r.expiry_date,
-        chrono::Utc::now().date_naive(),
-    )
+    let ist_today = (chrono::Utc::now()
+        + chrono::Duration::seconds(i64::from(
+            tickvault_common::constants::IST_UTC_OFFSET_SECONDS,
+        )))
+    .date_naive();
+    expiry_gate(r.security_id, r.expiry_date, ist_today)
 }
 
 /// Validates an engine-level Forever/OCO request before any gate is spent.
 ///
 /// Rules (07b §1): `product_type` ∈ {CNC, MTF} ONLY (Forever orders are
 /// structurally NOT the intraday F&O exit vehicle — wired for completeness);
-/// `order_type` ∈ {LIMIT, MARKET} (IOC refused, Cluster H2b); price + trigger positive AND finite;
+/// `order_type` ∈ {LIMIT, MARKET} (IOC refused, Cluster H2b); trigger positive AND finite
+/// (price positive/finite for LIMIT, non-negative/finite for MARKET);
 /// `quantity > 0`; when the OCO leg is present, all three of its fields
 /// positive/finite; I-P0-03 expiry gate.
 pub fn validate_forever_oco(r: &PlaceForeverOcoRequest) -> Result<(), OmsError> {
-    // Cluster H2b: MARKET / STOP_LOSS_MARKET / IOC refused first (before
+    // Cluster H2b: STOP_LOSS_MARKET / IOC refused first (before
     // H2b forever/OCO never checked validity, so IOC got through).
     refuse_retail_algo_disallowed(r.order_type, Some(r.validity))?;
     if !matches!(r.product_type, ProductType::Cnc | ProductType::Mtf) {
@@ -260,12 +301,31 @@ pub fn validate_forever_oco(r: &PlaceForeverOcoRequest) -> Result<(), OmsError> 
         });
     }
 
-    for (label, value) in [("price", r.price), ("triggerPrice", r.trigger_price)] {
-        if !(value.is_finite() && value > 0.0) {
-            return Err(OmsError::RiskRejected {
-                reason: format!("forever/OCO {label} must be positive and finite, got {value}"),
-            });
-        }
+    let price_ok = if r.order_type == OrderType::Market {
+        r.price.is_finite() && r.price >= 0.0
+    } else {
+        r.price.is_finite() && r.price > 0.0
+    };
+    if !price_ok {
+        return Err(OmsError::RiskRejected {
+            reason: format!(
+                "forever/OCO price must be {} and finite, got {}",
+                if r.order_type == OrderType::Market {
+                    "non-negative"
+                } else {
+                    "positive"
+                },
+                r.price
+            ),
+        });
+    }
+    if !(r.trigger_price.is_finite() && r.trigger_price > 0.0) {
+        return Err(OmsError::RiskRejected {
+            reason: format!(
+                "forever/OCO triggerPrice must be positive and finite, got {}",
+                r.trigger_price
+            ),
+        });
     }
 
     if r.quantity <= 0 {
@@ -294,11 +354,12 @@ pub fn validate_forever_oco(r: &PlaceForeverOcoRequest) -> Result<(), OmsError> 
         }
     }
 
-    expiry_gate(
-        r.security_id,
-        r.expiry_date,
-        chrono::Utc::now().date_naive(),
-    )
+    let ist_today = (chrono::Utc::now()
+        + chrono::Duration::seconds(i64::from(
+            tickvault_common::constants::IST_UTC_OFFSET_SECONDS,
+        )))
+    .date_naive();
+    expiry_gate(r.security_id, r.expiry_date, ist_today)
 }
 
 /// Splits `quantity` into slices of at most `freeze_limit` each.

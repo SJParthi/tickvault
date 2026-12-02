@@ -180,7 +180,6 @@ fn refusal_clears_with_time(err: &OmsError) -> bool {
         err,
         OmsError::RateLimited
             | OmsError::OrderBudgetExhausted { .. }
-            | OmsError::OrderBookFull { .. }
             | OmsError::CircuitBreakerOpen
     )
 }
@@ -364,6 +363,9 @@ impl OrderShape {
 /// is on, nor when the risk engine's pre-trade check refuses it (a halt, the
 /// daily loss, the position limit). O(1).
 fn plan_send(shape: &OrderShape, qty: i64, risk: &mut RiskEngine, ctx: &RuntimeCtx) -> SendPlan {
+    if qty <= 0 {
+        return SendPlan::Nothing("zero_qty");
+    }
     let net = risk.net_lots_for_in_segment(shape.security_id, shape.segment);
     let lot = i64::from(shape.lot_size.max(1));
     if reduces_position(shape.side, net) {
@@ -382,7 +384,8 @@ fn plan_send(shape: &OrderShape, qty: i64, risk: &mut RiskEngine, ctx: &RuntimeC
     {
         return SendPlan::Nothing("entry_blocked");
     }
-    let lots = i32::try_from(qty / lot).unwrap_or(i32::MAX);
+    let lots =
+        i32::try_from(qty.max(0).unsigned_abs().div_ceil(lot.unsigned_abs())).unwrap_or(i32::MAX);
     let signed = match shape.side {
         TransactionType::Buy => lots,
         TransactionType::Sell => lots.saturating_neg(),
@@ -771,9 +774,32 @@ mod tests {
     fn test_refusal_clears_with_time_only_for_passing_gates() {
         assert!(refusal_clears_with_time(&OmsError::RateLimited));
         assert!(refusal_clears_with_time(&OmsError::CircuitBreakerOpen));
+        assert!(!refusal_clears_with_time(&OmsError::OrderBookFull {
+            tracked: 25_000,
+            max: 25_000,
+        }));
         assert!(!refusal_clears_with_time(&OmsError::RiskRejected {
             reason: "x".to_owned()
         }));
+    }
+
+    #[test]
+    fn test_plan_send_rounds_up_off_lot_entry_quantity() {
+        let shape = OrderShape {
+            security_id: 49081,
+            segment: tickvault_common::types::ExchangeSegment::NseFno,
+            side: TransactionType::Buy,
+            product: tickvault_common::order_types::ProductType::Intraday,
+            lot_size: 75,
+        };
+        let mut risk = RiskEngine::new(2.0, 0, 1_000_000.0);
+        let ctx = super::super::tests::make_ctx();
+        // Off-lot qty=1 with lot_size=75 must round up to 1 lot (not truncate
+        // to 0 lots), so max_position_lots=0 rejects it.
+        assert_eq!(
+            plan_send(&shape, 1, &mut risk, &ctx),
+            SendPlan::Nothing("risk_rejected")
+        );
     }
 
     #[test]
