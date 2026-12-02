@@ -807,16 +807,6 @@ impl ReconcileScratch {
 /// O(mirror + positions + orders), cold: runs on the reconcile heartbeat.
 /// Its working sets live in `scratch` and are cleared, not rebuilt, so a run
 /// allocates only while the book is larger than on any earlier run.
-#[cfg(test)]
-fn local_reconcile(
-    oms: &OrderManagementSystem,
-    risk: &RiskEngine,
-    mirror: &HashMap<(u64, ExchangeSegment), i64>,
-    scratch: &mut ReconcileScratch,
-) -> LocalReconcileReport {
-    local_reconcile_with_baseline(oms, risk, mirror, None, scratch)
-}
-
 fn local_reconcile_with_baseline(
     oms: &OrderManagementSystem,
     risk: &RiskEngine,
@@ -2662,6 +2652,15 @@ mod tests {
     use super::*;
     use secrecy::SecretString;
     use tickvault_trading::oms::{OmsError, TokenProvider};
+
+    fn local_reconcile(
+        oms: &OrderManagementSystem,
+        risk: &RiskEngine,
+        mirror: &HashMap<(u64, ExchangeSegment), i64>,
+        scratch: &mut ReconcileScratch,
+    ) -> LocalReconcileReport {
+        local_reconcile_with_baseline(oms, risk, mirror, None, scratch)
+    }
 
     struct TestTokenProvider;
     impl TokenProvider for TestTokenProvider {
