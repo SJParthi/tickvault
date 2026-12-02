@@ -137,6 +137,19 @@ resource "aws_route_table_association" "public" {
   route_table_id = aws_route_table.public.id
 }
 
+# Free S3 Gateway VPC Endpoint ($0.00/mo) — routes all S3 traffic directly
+# inside ap-south-1 over AWS private backbone instead of traversing IGW.
+resource "aws_vpc_endpoint" "s3_gateway" {
+  vpc_id            = aws_vpc.dlt.id
+  service_name      = "com.amazonaws.${var.aws_region}.s3"
+  vpc_endpoint_type = "Gateway"
+  route_table_ids   = [aws_route_table.public.id]
+
+  tags = {
+    Name = "tv-${var.environment}-s3-gateway"
+  }
+}
+
 # ---------------------------------------------------------------------------
 # Security
 # ---------------------------------------------------------------------------
@@ -230,33 +243,45 @@ resource "aws_iam_role_policy" "tv_instance" {
         Action = [
           "ssm:GetParameter",
           "ssm:GetParameters",
-          # PutParameter is load-bearing for TWO things — do not narrow it
-          # without checking both:
-          #   1. the dual-instance lock (`crates/core/src/instance_lock.rs`);
-          #   2. the Dhan access-token publish (operator 2026-08-08,
-          #      `crates/core/src/auth/dhan_token_publisher.rs`) — tickvault is
-          #      the sole Dhan minter and publishes the token to
-          #      /tickvault/<env>/dhan/access-token so peer consumers READ it
-          #      instead of minting. Dhan allows ONE active token per account,
-          #      so a second minter would invalidate ours and start a re-mint
-          #      war. Contract: groww-shared-token-minter-2026-07-02.md §9.
-          # No extra KMS grant is needed for that param: it is written as a
-          # SecureString under the DEFAULT aws/ssm key. This role holds no
-          # kms:Decrypt statement at all since 2026-08-21 -- see the note below.
+        ]
+        Resource = [
+          # Read-only access to /tickvault/<env>/* secrets & config.
+          # Write/delete are split into dedicated least-privilege statements
+          # below so a compromised host cannot overwrite operator/control-secret,
+          # api/bearer-token, telegram/bot-token, or dhan/totp-secret.
+          "arn:aws:ssm:${var.aws_region}:${data.aws_caller_identity.current.account_id}:parameter/tickvault/${var.environment}/*"
+        ]
+      },
+      {
+        Effect = "Allow"
+        Action = [
           "ssm:PutParameter",
-          # DeleteParameter needed for graceful release of the
-          # dual-instance lock at shutdown — see PR #764
-          # `crates/core/src/instance_lock.rs::release_instance_lock`.
+        ]
+        Resource = [
+          # Exact operational parameters written by the EC2 host:
+          #   - instance-lock / instance-lock-* (dual-instance lock)
+          #   - dhan/access-token & dhan-depth/access-token (sole token minter)
+          #   - holiday-stop-date (holiday-gate intentional stop marker)
+          #   - drain-hold (post-close drain hold heartbeat)
+          #   - keep-alive-until (day-repair extension marker)
+          "arn:aws:ssm:${var.aws_region}:${data.aws_caller_identity.current.account_id}:parameter/tickvault/${var.environment}/instance-lock",
+          "arn:aws:ssm:${var.aws_region}:${data.aws_caller_identity.current.account_id}:parameter/tickvault/${var.environment}/instance-lock-*",
+          "arn:aws:ssm:${var.aws_region}:${data.aws_caller_identity.current.account_id}:parameter/tickvault/${var.environment}/dhan/access-token",
+          "arn:aws:ssm:${var.aws_region}:${data.aws_caller_identity.current.account_id}:parameter/tickvault/${var.environment}/dhan-depth/access-token",
+          "arn:aws:ssm:${var.aws_region}:${data.aws_caller_identity.current.account_id}:parameter/tickvault/${var.environment}/holiday-stop-date",
+          "arn:aws:ssm:${var.aws_region}:${data.aws_caller_identity.current.account_id}:parameter/tickvault/${var.environment}/drain-hold",
+          "arn:aws:ssm:${var.aws_region}:${data.aws_caller_identity.current.account_id}:parameter/tickvault/${var.environment}/keep-alive-until",
+        ]
+      },
+      {
+        Effect = "Allow"
+        Action = [
           "ssm:DeleteParameter",
         ]
         Resource = [
-          # Single real env (operator 2026-06-30): the app's TV_ENVIRONMENT=prod
-          # SSM prefix (systemd unit) and var.environment (prod, names the infra
-          # resources) AGREE, so one grant covers reading /tickvault/prod/*. The
-          # retired /tickvault/staging/* grant was dropped with the dev/staging
-          # consolidation. Least-privilege: only this one named env prefix, not
-          # /tickvault/*. NO real orders — production.toml locks dry_run=true.
-          "arn:aws:ssm:${var.aws_region}:*:parameter/tickvault/${var.environment}/*"
+          # Graceful release of dual-instance lock at shutdown only.
+          "arn:aws:ssm:${var.aws_region}:${data.aws_caller_identity.current.account_id}:parameter/tickvault/${var.environment}/instance-lock",
+          "arn:aws:ssm:${var.aws_region}:${data.aws_caller_identity.current.account_id}:parameter/tickvault/${var.environment}/instance-lock-*",
         ]
       },
       # 2026-08-21: a kms:Decrypt statement on alias/tickvault-groww lived here.
@@ -401,7 +426,10 @@ resource "aws_instance" "tv_app" {
   vpc_security_group_ids = [aws_security_group.tv_app.id]
   key_name               = var.key_name
   iam_instance_profile   = aws_iam_instance_profile.tv_instance.name
-  monitoring             = true
+  # Basic 5-minute EC2 monitoring is free; disabling paid 1-minute Detailed
+  # Monitoring saves CloudWatch custom/detailed metric spend without replacing
+  # the instance (CWAgent still ships host disk telemetry directly).
+  monitoring             = false
 
   # Terminate-protection ON (terminate destroys the EBS root volume + all
   # QuestDB data — the one truly irreversible action). To intentionally
@@ -762,35 +790,27 @@ resource "aws_s3_bucket_lifecycle_configuration" "tv_cold" {
     filter {}
 
     transition {
-      days          = 30
+      days          = 0
       storage_class = "INTELLIGENT_TIERING"
     }
 
     transition {
-      days          = 365
+      days          = 30
       storage_class = "GLACIER_IR"
     }
 
     # A version replaced or deleted is kept, on a cheaper tier.
     noncurrent_version_transition {
-      noncurrent_days = 30
+      noncurrent_days = 7
       storage_class   = "GLACIER_IR"
     }
   }
 
   # Raw capture-at-receipt WAL segments (ITEM 45e uploads them here). They are
-  # read back only to rebuild a day. Operator Quote 53 (2026-11-11, card
-  # "Cheaper S3 class for old raw frames (Recommended)"): after 30 days they
-  # move to S3 Glacier Instant Retrieval, readable at once, current and
-  # noncurrent versions alike; nothing is deleted or expired. Until Quote 53
-  # this rule sent them to Deep Archive (cheaper per GB, but a 12-hour restore
-  # before a read). An object already in Deep Archive stays there: lifecycle
-  # cannot move an object back up to Glacier IR. This rule overlaps the
-  # catch-all rule above on day 30; when two transitions to different classes
-  # fall due together, S3 takes the lower-cost class, which here is Glacier IR
-  # (Assumed from the AWS lifecycle documentation; not observed on this bucket
-  # yet). `questdb-partitions/` (the ticks and candles brutex reads) gets no
-  # rule of its own under Quote 53.
+  # read back only to rebuild a day. Operator Quote 53 (2026-11-11) + 2026-12-02
+  # sub-₹5,000 cost-cut mandate: move raw-frames/ to Glacier Instant Retrieval
+  # after 1 day (current and noncurrent alike; ~80% cheaper than Standard,
+  # readable at once, nothing deleted or expired).
   rule {
     id     = "raw-frames-glacier-ir"
     status = "Enabled"
@@ -800,12 +820,12 @@ resource "aws_s3_bucket_lifecycle_configuration" "tv_cold" {
     }
 
     transition {
-      days          = 30
+      days          = 1
       storage_class = "GLACIER_IR"
     }
 
     noncurrent_version_transition {
-      noncurrent_days = 30
+      noncurrent_days = 1
       storage_class   = "GLACIER_IR"
     }
   }

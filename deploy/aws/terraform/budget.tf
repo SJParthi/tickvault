@@ -258,7 +258,9 @@ resource "aws_budgets_budget" "tv_monthly" {
   #   (Recommended)"): November 2026 only, $90 -> $140, so the box keeps running
   #   ($60.83 spent by 14 Nov, AWS forecast $126). From 1 December this native
   #   stop moves to "62" exactly as Quote 54 set (follow-up on or after 1 Dec).
-  limit_amount      = "140"
+  # 2026-12-02 (Quote 54/59 scheduled cutover): November $140 allowance expired;
+  #   standing native stop moves to $62 (incl. 18% GST) matching the guard Lambda.
+  limit_amount      = "62"
   limit_unit        = "USD"
   time_unit         = "MONTHLY"
   time_period_start = "2026-05-01_00:00"
