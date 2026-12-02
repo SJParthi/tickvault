@@ -734,12 +734,26 @@ async fn run_trading_pipeline(
                             // risk engine, so net_lots/P&L/EXIT-close work on
                             // this (dormant, dhan-on) path too.
                             Ok(Some(fill)) => {
-                                risk_engine.record_fill(
-                                    fill.security_id,
-                                    fill.fill_lots,
-                                    fill.avg_price,
-                                    fill.lot_size,
-                                );
+                                if let Some(fill_segment) =
+                                    tickvault_common::types::ExchangeSegment::from_byte(
+                                        fill.segment_code,
+                                    )
+                                {
+                                    risk_engine.record_fill_in_segment(
+                                        fill.security_id,
+                                        fill_segment,
+                                        fill.fill_lots,
+                                        fill.avg_price,
+                                        fill.lot_size,
+                                    );
+                                } else {
+                                    error!(
+                                        code = tickvault_common::error_code::ErrorCode::RiskGapPositionPnl.code_str(),
+                                        security_id = fill.security_id,
+                                        segment_code = fill.segment_code,
+                                        "RISK-GAP-02: trading_pipeline refused fill with unmappable segment_code"
+                                    );
+                                }
                             }
                             Ok(None) => {}
                             Err(err) => {

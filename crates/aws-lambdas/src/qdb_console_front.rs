@@ -182,8 +182,8 @@ fn legacy_urlencode(pairs: &[(String, String)]) -> String {
 
 /// Trailing-`LIMIT` clause match — legacy
 /// `re.search(r"(?i)\blimit\s+(-?\d+)(\s*,\s*-?\d+)?\s*$", q)`.
-/// Returns `(byte_start_of_limit, lo_digits, hi_present)`.
-fn parse_trailing_limit(q: &str) -> Option<(usize, String, bool)> {
+/// Returns `(byte_start_of_limit, lo_digits, hi_digits_opt)`.
+fn parse_trailing_limit(q: &str) -> Option<(usize, String, Option<String>)> {
     let chars: Vec<(usize, char)> = q.char_indices().collect();
     'outer: for (pos, &(byte_at, c)) in chars.iter().enumerate() {
         // Case-insensitive ascii "limit" window.
@@ -227,21 +227,24 @@ fn parse_trailing_limit(q: &str) -> Option<(usize, String, bool)> {
         while j < chars.len() && chars[j].1.is_whitespace() {
             j += 1;
         }
-        let mut hi_present = false;
+        let mut hi_opt: Option<String> = None;
         if j < chars.len() && chars[j].1 == ',' {
             j += 1;
             while j < chars.len() && chars[j].1.is_whitespace() {
                 j += 1;
             }
+            let mut hi = String::new();
             if j < chars.len() && chars[j].1 == '-' {
+                hi.push('-');
                 j += 1;
             }
             let hi_start = j;
             while j < chars.len() && chars[j].1.is_ascii_digit() {
+                hi.push(chars[j].1);
                 j += 1;
             }
             if j > hi_start {
-                hi_present = true;
+                hi_opt = Some(hi);
                 i = j;
             }
             // A dangling "," with no digits: the optional group fails to
@@ -255,7 +258,7 @@ fn parse_trailing_limit(q: &str) -> Option<(usize, String, bool)> {
         if k != chars.len() {
             continue 'outer;
         }
-        return Some((byte_at, lo, hi_present));
+        return Some((byte_at, lo, hi_opt));
     }
     None
 }
@@ -279,21 +282,45 @@ fn first_token_lower(q: &str) -> String {
         .collect()
 }
 
-/// Enforce a server-side row cap on an already-validated read-only query —
-/// Legacy `_cap_sql_rows` parity. A trailing `LIMIT n` above the cap is
-/// clamped; a SELECT/WITH query with no trailing LIMIT gets `LIMIT <cap>`
-/// appended; SHOW/EXPLAIN are left untouched; QuestDB range/negative forms
-/// (`LIMIT lo,hi` / `LIMIT -n`) are left as-is.
+/// Enforce a server-side row cap on an already-validated read-only query.
+/// Positive, negative-tail (`LIMIT -n`), same-sign range (`LIMIT lo, hi`),
+/// and mixed-sign range (`LIMIT 0, -1`) forms are all clamped fail-closed to
+/// at most `SQL_MAX_ROWS`; SELECT/WITH without LIMIT get `LIMIT <cap>`.
 pub fn cap_sql_rows(query: &str) -> String {
     let cap = SQL_MAX_ROWS;
+    let cap_i128 = i128::from(cap);
     let stripped = query.trim();
     let q: String = if let Some(no_semi) = stripped.strip_suffix(';') {
         no_semi.trim_end().to_string()
     } else {
         stripped.to_string()
     };
-    if let Some((start, lo, hi_present)) = parse_trailing_limit(&q) {
-        if !hi_present && !lo.starts_with('-') && limit_exceeds_cap(&lo, cap) {
+    if let Some((start, lo, hi_opt)) = parse_trailing_limit(&q) {
+        if let Some(hi_s) = hi_opt {
+            return match (lo.parse::<i128>(), hi_s.parse::<i128>()) {
+                (Ok(lo_n), Ok(hi_n))
+                    if (lo_n >= 0) == (hi_n >= 0) && hi_n.saturating_sub(lo_n) <= cap_i128 =>
+                {
+                    q
+                }
+                (Ok(lo_n), Ok(hi_n)) if (lo_n >= 0) == (hi_n >= 0) => {
+                    format!(
+                        "{}LIMIT {lo_n}, {}",
+                        &q[..start],
+                        lo_n.saturating_add(cap_i128)
+                    )
+                }
+                _ => format!("{}LIMIT {cap}", &q[..start]),
+            };
+        }
+        if lo.starts_with('-') {
+            let over = lo.parse::<i128>().map_or(true, |n| n < -cap_i128);
+            if over {
+                return format!("{}LIMIT -{cap}", &q[..start]);
+            }
+            return q;
+        }
+        if limit_exceeds_cap(&lo, cap) {
             return format!("{}LIMIT {cap}", &q[..start]);
         }
         return q;
@@ -307,13 +334,13 @@ pub fn cap_sql_rows(query: &str) -> String {
 }
 
 /// Clamp the console's `limit` pagination param (`n` or `lo,hi`) so a
-/// single page can never exceed the row cap. Malformed → the cap.
-/// Legacy `_clamp_limit_param` parity (`int()` semantics via [`legacy_int`]).
+/// single page can never exceed the row cap. Malformed or mixed-sign ranges
+/// (`0,-1`) → the cap.
 pub fn clamp_limit_param(raw: &str) -> String {
     let cap = i128::from(SQL_MAX_ROWS);
     if let Some((lo_s, hi_s)) = raw.split_once(',') {
         return match (legacy_int(lo_s), legacy_int(hi_s)) {
-            (Some(lo), Some(mut hi)) => {
+            (Some(lo), Some(mut hi)) if (lo >= 0) == (hi >= 0) => {
                 if hi.saturating_sub(lo) > cap {
                     hi = lo.saturating_add(cap);
                 }
@@ -527,6 +554,8 @@ fn login_page(status: i64, err: &str) -> Value {
             "content-type": "text/html; charset=utf-8",
             "cache-control": "no-store",
             "referrer-policy": "no-referrer",
+            "x-content-type-options": "nosniff",
+            "x-frame-options": "SAMEORIGIN",
         },
         "body": body,
     })
@@ -1232,11 +1261,19 @@ mod tests {
             ),
             (
                 "select * from ticks limit 0,5000",
-                "select * from ticks limit 0,5000",
+                "select * from ticks LIMIT 0, 1000",
             ),
             (
                 "select * from ticks limit -5",
                 "select * from ticks limit -5",
+            ),
+            (
+                "select * from ticks limit -999999999",
+                "select * from ticks LIMIT -1000",
+            ),
+            (
+                "select * from ticks limit 0,-1",
+                "select * from ticks LIMIT 1000",
             ),
             ("show tables", "show tables"),
             ("explain select 1", "explain select 1"),
@@ -2205,10 +2242,12 @@ mod tests {
             ("10", "10"),
             ("-5", "-5"),
             ("-100000000", "-1000"),
+            ("-170141183460469231731687303715884105727,1", "1000"),
             (
-                "-170141183460469231731687303715884105727,1",
+                "-170141183460469231731687303715884105727,-1",
                 "-170141183460469231731687303715884105727,-170141183460469231731687303715884104727",
             ),
+            ("0,-1", "1000"),
             ("abc", "1000"),
             ("3,7", "3,7"),
             ("", "1000"),

@@ -534,14 +534,21 @@ pub fn cap_sql_rows_with(query: &str, cap: i64) -> String {
     {
         let start = m.get(0).map_or(q.len(), |g| g.start());
         let lo_str = m.get(1).map_or("", |g| g.as_str());
-        let hi_opt = m
-            .get(2)
-            .map(|g| g.as_str().trim_start_matches([',', ' ', '\t']));
+        let hi_opt = m.get(2).map(|g| {
+            g.as_str()
+                .trim_start_matches(|c: char| c == ',' || c.is_whitespace())
+        });
         if let Some(hi_str) = hi_opt {
-            // Range form `LIMIT lo, hi`: clamp span to at most `cap`.
+            // Range form `LIMIT lo, hi`: only same-sign ranges have a bounded
+            // row span (QuestDB treats positive lo + negative hi as [lo, N+hi),
+            // which would dump the whole table). Rewrite mixed-sign to `LIMIT cap`.
             let clamped = match (lo_str.parse::<i64>(), hi_str.parse::<i64>()) {
-                (Ok(lo), Ok(hi)) if hi.saturating_sub(lo) <= cap => return q.to_string(),
-                (Ok(lo), Ok(_)) => format!("{}LIMIT {lo}, {}", &q[..start], lo.saturating_add(cap)),
+                (Ok(lo), Ok(hi)) if (lo >= 0) == (hi >= 0) && hi.saturating_sub(lo) <= cap => {
+                    return q.to_string();
+                }
+                (Ok(lo), Ok(hi)) if (lo >= 0) == (hi >= 0) => {
+                    format!("{}LIMIT {lo}, {}", &q[..start], lo.saturating_add(cap))
+                }
                 _ => format!("{}LIMIT {cap}", &q[..start]),
             };
             return clamped;

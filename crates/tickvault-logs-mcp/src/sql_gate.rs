@@ -141,14 +141,21 @@ pub fn cap_sql_rows_with(query: &str, cap: i64) -> String {
     {
         let start = m.get(0).map_or(q.len(), |g| g.start());
         let lo_str = m.get(1).map_or("", |g| g.as_str());
-        let hi_opt = m
-            .get(2)
-            .map(|g| g.as_str().trim_start_matches([',', ' ', '\t']));
+        let hi_opt = m.get(2).map(|g| {
+            g.as_str()
+                .trim_start_matches(|c: char| c == ',' || c.is_whitespace())
+        });
         if let Some(hi_str) = hi_opt {
-            // Range form `LIMIT lo, hi`: clamp span to at most `cap`.
+            // Range form `LIMIT lo, hi`: only same-sign ranges have a bounded
+            // row span (QuestDB treats positive lo + negative hi as [lo, N+hi),
+            // which would dump the whole table). Rewrite mixed-sign to `LIMIT cap`.
             let clamped = match (lo_str.parse::<i64>(), hi_str.parse::<i64>()) {
-                (Ok(lo), Ok(hi)) if hi.saturating_sub(lo) <= cap => return q.to_string(),
-                (Ok(lo), Ok(_)) => format!("{}LIMIT {lo}, {}", &q[..start], lo.saturating_add(cap)),
+                (Ok(lo), Ok(hi)) if (lo >= 0) == (hi >= 0) && hi.saturating_sub(lo) <= cap => {
+                    return q.to_string();
+                }
+                (Ok(lo), Ok(hi)) if (lo >= 0) == (hi >= 0) => {
+                    format!("{}LIMIT {lo}, {}", &q[..start], lo.saturating_add(cap))
+                }
                 _ => format!("{}LIMIT {cap}", &q[..start]),
             };
             return clamped;
@@ -297,5 +304,61 @@ mod tests {
         assert_eq!(cap_sql_rows_with("select 1", 5), "select 1 LIMIT 5");
         assert_eq!(cap_sql_rows_with("select 1 limit 9", 5), "select 1 LIMIT 5");
         assert_eq!(cap_sql_rows_with("select 1 limit 3", 5), "select 1 limit 3");
+    }
+
+    #[test]
+    fn test_sql_gate_cap_negative_range_overflow_and_identifier_boundaries() {
+        // Identifier boundary: underscores and digits belong to the first word.
+        for bad in ["select_foo 1", "select1 1", "show_tables", "with_cte 1"] {
+            assert!(!is_safe_sql(bad), "must reject non-keyword prefix {bad:?}");
+        }
+        // Negative tail LIMIT -n: kept within [-cap, 0], clamped when < -cap or overflowing.
+        assert_eq!(
+            cap_sql_rows_with("select 1 limit -5", 5),
+            "select 1 limit -5"
+        );
+        assert_eq!(
+            cap_sql_rows_with("select 1 limit -6", 5),
+            "select 1 LIMIT -5"
+        );
+        assert_eq!(
+            cap_sql_rows_with("select 1 limit -99999999999999999999999999", 5),
+            "select 1 LIMIT -5"
+        );
+        // Range LIMIT lo, hi: kept when hi - lo <= cap, clamped when > cap, fallback on overflow.
+        assert_eq!(
+            cap_sql_rows_with("select 1 limit 10, 15", 5),
+            "select 1 limit 10, 15"
+        );
+        assert_eq!(
+            cap_sql_rows_with("select 1 limit 10, 500", 5),
+            "select 1 LIMIT 10, 15"
+        );
+        assert_eq!(
+            cap_sql_rows_with("select 1 limit 10, 99999999999999999999999999", 5),
+            "select 1 LIMIT 5"
+        );
+        assert_eq!(
+            cap_sql_rows_with("select 1 limit 99999999999999999999999999", 5),
+            "select 1 LIMIT 5"
+        );
+        // Mixed-sign range LIMIT 0, -1 must rewrite to LIMIT cap (QuestDB dumps N-1 rows otherwise).
+        assert_eq!(
+            cap_sql_rows_with("select 1 limit 0, -1", 5),
+            "select 1 LIMIT 5"
+        );
+        assert_eq!(
+            cap_sql_rows_with("select 1 limit -10, 5", 5),
+            "select 1 LIMIT 5"
+        );
+        assert_eq!(
+            cap_sql_rows_with("select 1 limit 10,\n15", 5),
+            "select 1 limit 10,\n15"
+        );
+        // Trailing semicolon stripped cleanly before capping.
+        assert_eq!(
+            cap_sql_rows_with("select 1 limit 99;", 5),
+            "select 1 LIMIT 5"
+        );
     }
 }

@@ -2404,8 +2404,8 @@ impl OrderManagementSystem {
 
         validate_modify_super_fields(&modify)?;
 
-        // Steps 1+2: rate limiter + circuit breaker.
-        self.check_order_gates()?;
+        // Steps 1+2: budget + rate limiter + circuit breaker (existing order: exempt from capacity cap).
+        self.check_existing_order_gates()?;
 
         // ---- DRY-RUN: update the registry only, no HTTP ----
         if self.dry_run {
@@ -2541,8 +2541,8 @@ impl OrderManagementSystem {
             });
         }
 
-        // Steps 1+2: rate limiter + circuit breaker.
-        self.check_order_gates()?;
+        // Steps 1+2: budget + rate limiter + circuit breaker (existing order: exempt from capacity cap).
+        self.check_existing_order_gates()?;
 
         // ---- DRY-RUN: update the registry only, no HTTP ----
         if self.dry_run {
@@ -3219,10 +3219,17 @@ impl OrderManagementSystem {
 
     // -- private exit-layer helpers --------------------------------------
 
-    /// Steps 1+2 of the pinned skeleton: rate limiter then circuit breaker,
-    /// with the place_order alert semantics.
+    /// Steps 1+2 of the pinned skeleton: capacity + budget + rate limiter +
+    /// circuit breaker for NEW orders.
     fn check_order_gates(&mut self) -> Result<(), OmsError> {
         self.check_order_book_capacity()?;
+        self.check_existing_order_gates()
+    }
+
+    /// Budget + rate limiter + circuit breaker for existing orders
+    /// (modify/cancel) — exempt from `MAX_TRACKED_ORDERS` capacity cap so
+    /// protective exits and cancellations are never blocked when full.
+    fn check_existing_order_gates(&mut self) -> Result<(), OmsError> {
         self.order_budget.try_consume(now_epoch_s())?;
 
         if let Err(err) = self.rate_limiter.check() {
@@ -3920,10 +3927,10 @@ fn validate_order_fields(request: &PlaceOrderRequest) -> Result<(), OmsError> {
             reason: format!("order quantity must be positive, got {}", request.quantity),
         });
     }
-    if !request.trigger_price.is_finite() {
+    if !request.trigger_price.is_finite() || request.trigger_price < 0.0 {
         return Err(OmsError::RiskRejected {
             reason: format!(
-                "order triggerPrice must be finite, got {}",
+                "order triggerPrice must be finite and non-negative, got {}",
                 request.trigger_price
             ),
         });
@@ -3953,7 +3960,7 @@ fn validate_order_fields(request: &PlaceOrderRequest) -> Result<(), OmsError> {
 ///
 /// Same rules as place: STOP_LOSS_MARKET / IOC refused (Cluster H2b), MARKET
 /// price 0.0, LIMIT / STOP_LOSS price finite and > 0, STOP_LOSS trigger
-/// finite and > 0, positive quantity, finite trigger_price.
+/// finite and > 0, positive quantity, finite non-negative trigger_price.
 fn validate_modify_fields(request: &ModifyOrderRequest) -> Result<(), OmsError> {
     refuse_retail_algo_disallowed(request.order_type, Some(request.validity))?;
     if request.quantity <= 0 {
@@ -3964,10 +3971,10 @@ fn validate_modify_fields(request: &ModifyOrderRequest) -> Result<(), OmsError> 
             ),
         });
     }
-    if !request.trigger_price.is_finite() {
+    if !request.trigger_price.is_finite() || request.trigger_price < 0.0 {
         return Err(OmsError::RiskRejected {
             reason: format!(
-                "modify order triggerPrice must be finite, got {}",
+                "modify order triggerPrice must be finite and non-negative, got {}",
                 request.trigger_price
             ),
         });
@@ -3987,7 +3994,7 @@ fn validate_priced_order(
     trigger_price: f64,
 ) -> Result<(), OmsError> {
     if order_type == OrderType::Market {
-        if price != 0.0 {
+        if price.to_bits() != 0.0_f64.to_bits() {
             return Err(OmsError::RiskRejected {
                 reason: format!("MARKET order must have price=0.0, got {price}"),
             });
@@ -4016,7 +4023,7 @@ fn validate_priced_order(
 ///
 /// For BUY orders: target must exceed entry, SL must be below entry.
 /// For SELL orders: target must be below entry, SL must exceed entry.
-/// All prices must be positive. Pure function — no I/O.
+/// All prices must be finite and positive. Pure function — no I/O.
 ///
 /// Wired by `place_super_order` Step 0b (Cluster B, 2026-07-14) for the
 /// relative-ordering check on LIMIT entries.
@@ -4027,19 +4034,23 @@ pub(crate) fn validate_super_order_prices(
     target_price: f64,
     stop_loss_price: f64,
 ) -> Result<(), OmsError> {
-    if price <= 0.0 {
+    if !price.is_finite() || price <= 0.0 {
         return Err(OmsError::RiskRejected {
-            reason: format!("super order entry price must be positive, got {price}"),
+            reason: format!("super order entry price must be finite and positive, got {price}"),
         });
     }
-    if target_price <= 0.0 {
+    if !target_price.is_finite() || target_price <= 0.0 {
         return Err(OmsError::RiskRejected {
-            reason: format!("super order target price must be positive, got {target_price}"),
+            reason: format!(
+                "super order target price must be finite and positive, got {target_price}"
+            ),
         });
     }
-    if stop_loss_price <= 0.0 {
+    if !stop_loss_price.is_finite() || stop_loss_price <= 0.0 {
         return Err(OmsError::RiskRejected {
-            reason: format!("super order stop loss price must be positive, got {stop_loss_price}"),
+            reason: format!(
+                "super order stop loss price must be finite and positive, got {stop_loss_price}"
+            ),
         });
     }
 
@@ -4089,12 +4100,18 @@ pub(crate) fn validate_super_order_prices(
 /// Validates disclosed quantity is at least 30% of total quantity (Dhan requirement).
 ///
 /// Returns `Ok(())` if `disclosed_quantity` is 0 (fully disclosed) or meets the
-/// minimum 30% threshold. Returns `Err(reason)` otherwise.
+/// minimum 30% threshold. Returns `Err(reason)` otherwise (including negative
+/// values or values exceeding `quantity`).
 ///
-/// Uses ceiling division to avoid floor-division undercount.
+/// Uses `i128` ceiling division to avoid overflow or floor-division undercount.
 /// Pure function — no I/O.
 fn validate_disclosed_quantity(quantity: i64, disclosed_quantity: i64) -> Result<(), String> {
-    if disclosed_quantity <= 0 {
+    if disclosed_quantity < 0 {
+        return Err(format!(
+            "disclosedQuantity ({disclosed_quantity}) must not be negative"
+        ));
+    }
+    if disclosed_quantity == 0 {
         return Ok(());
     }
     if disclosed_quantity > quantity {
@@ -4102,9 +4119,9 @@ fn validate_disclosed_quantity(quantity: i64, disclosed_quantity: i64) -> Result
             "disclosedQuantity ({disclosed_quantity}) must not exceed quantity ({quantity})"
         ));
     }
-    // Ceiling division: (qty * 3 + 9) / 10 to avoid floor-division undercount
-    let min_disclosed = quantity.saturating_mul(3).saturating_add(9) / 10;
-    if disclosed_quantity < min_disclosed {
+    // Exact i128 ceiling division: (qty * 3 + 9) / 10 to avoid overflow at high qty
+    let min_disclosed = (i128::from(quantity) * 3 + 9) / 10;
+    if i128::from(disclosed_quantity) < min_disclosed {
         Err(format!(
             "disclosedQuantity ({disclosed_quantity}) must be >=30% of quantity ({quantity})"
         ))
@@ -5920,8 +5937,12 @@ mod tests {
     }
 
     #[test]
-    fn test_disclosed_quantity_negative_always_ok() {
-        assert!(validate_disclosed_quantity(100, -1).is_ok());
+    fn test_disclosed_quantity_negative_and_overflow_rejected() {
+        assert!(validate_disclosed_quantity(100, -1).is_err());
+        assert!(validate_disclosed_quantity(100, i64::MIN).is_err());
+        assert!(validate_disclosed_quantity(100, 101).is_err());
+        // Must still enforce 30% floor at i64::MAX without saturating to 10%.
+        assert!(validate_disclosed_quantity(i64::MAX, i64::MAX / 10 + 1).is_err());
     }
 
     #[test]

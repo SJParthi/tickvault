@@ -363,6 +363,9 @@ impl OrderShape {
 /// is on, nor when the risk engine's pre-trade check refuses it (a halt, the
 /// daily loss, the position limit). O(1).
 fn plan_send(shape: &OrderShape, qty: i64, risk: &mut RiskEngine, ctx: &RuntimeCtx) -> SendPlan {
+    if qty <= 0 {
+        return SendPlan::Nothing("zero_qty");
+    }
     let net = risk.net_lots_for_in_segment(shape.security_id, shape.segment);
     let lot = i64::from(shape.lot_size.max(1));
     if reduces_position(shape.side, net) {
