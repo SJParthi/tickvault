@@ -8058,8 +8058,10 @@ mod tests {
         let loss = crate::tick_spill_replay::tests::OneCounterRecorder::new(
             "tv_depth_persist_errors_total",
         );
-        let (outcome, loss_moved) =
-            loss.count_during(&rt, ensure_market_depth_book_table(&lh01_cfg(port)));
+        let (outcome, loss_moved) = loss.count_during(
+            &rt,
+            ensure_market_depth_book_table_at(&lh01_cfg(port), DP5_OUT_OF_HOLD_UNIX),
+        );
         assert_eq!(outcome, BookEnsureOutcome::LayoutRefused);
         assert!(!outcome.is_ensured());
         assert_eq!(loss_moved, 0, "a no-loss refusal is not a persistence loss");
@@ -8067,8 +8069,11 @@ mod tests {
         let refused = crate::tick_spill_replay::tests::OneCounterRecorder::new(
             MARKET_DEPTH_BOOK_LAYOUT_REFUSED_COUNTER,
         );
-        let (_, refused_moved) =
-            refused.count_during(&rt, ensure_market_depth_book_table(&lh01_cfg(port)));
+        let (outcome2, refused_moved) = refused.count_during(
+            &rt,
+            ensure_market_depth_book_table_at(&lh01_cfg(port), DP5_OUT_OF_HOLD_UNIX),
+        );
+        assert_eq!(outcome2, BookEnsureOutcome::LayoutRefused);
         assert_eq!(refused_moved, 1);
     }
 
@@ -8239,7 +8244,7 @@ mod tests {
     const LH01_AUTO_CREATED_COLUMNS: &str = r#"{"query":"x","columns":[{"name":"column","type":"STRING"},{"name":"type","type":"STRING"},{"name":"designated","type":"BOOLEAN"}],"timestamp":-1,"dataset":[["feed","SYMBOL",false],["price","DOUBLE[]",false],["timestamp","TIMESTAMP",true]],"count":3}"#;
 
     fn lh01_http_200(body: &str) -> &'static str {
-        let resp = String::from("HTTP/1.1 200 OK\r\nContent-Length: ")
+        let resp = String::from("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: ")
             + &body.len().to_string()
             + "\r\n\r\n"
             + body;
@@ -8266,9 +8271,18 @@ mod tests {
                 let dedup_seen = std::sync::Arc::clone(&dedup_seen);
                 tokio::spawn(async move {
                     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-                    let mut buf = [0u8; 8192];
-                    let n = stream.read(&mut buf).await.unwrap_or(0);
-                    let request = String::from_utf8_lossy(&buf[..n]);
+                    let mut buf = Vec::with_capacity(2048);
+                    let mut tmp = [0u8; 2048];
+                    while let Ok(n) = stream.read(&mut tmp).await {
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() >= 16_384 {
+                            break;
+                        }
+                    }
+                    let request = String::from_utf8_lossy(&buf);
                     let first = request.lines().next().unwrap_or("");
                     if first.contains("DEDUP") {
                         dedup_seen.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -8279,6 +8293,7 @@ mod tests {
                         other
                     };
                     let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
                 });
             }
         });

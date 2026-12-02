@@ -21,12 +21,13 @@
 //!   the end of the timer arm, unchanged in text, codes, fields and order,
 //!   on the frozen values.
 //!
-//! A timer that fires with a sweep still pending (the drain had no idle time
-//! for 30 s) drops that stale sweep and its reconcile pass, counts it on
-//! [`SILENCE_SWEEP_OVERRUN_COUNTER`], and runs the new sweep to its end at
-//! once on the fresh instant, returning it for the page. So every timer
-//! period still yields exactly one judged sweep, on fresh data, and the
-//! worst case is the old one-go stop, counted.
+//! A timer that fires with a sweep still pending (the drain had too little idle
+//! time for 30 s) counts it on [`SILENCE_SWEEP_OVERRUN_COUNTER`], keeps the
+//! pending sweep's cursor and reconcile pass (matching `begin_catch_up_seal`:
+//! never resetting to 0, which would starve high slots permanently under
+//! sustained load), and advances at most ONE bounded `step_slots` chunk
+//! (~10–22 µs) so every slot makes guaranteed forward progress without an
+//! O(tracked) stall.
 //!
 //! Same counts as the one-go scan for the same instant when nothing touches
 //! the detector or the reconcile book between steps (proptest
@@ -58,8 +59,8 @@ use super::{
 pub const SILENCE_SWEEP_STEP_SLOTS: u32 = 1_024;
 
 /// Counter: 30 s timer fires that found the previous silence sweep still
-/// pending (the drain had no idle time for 30 s), dropped it as stale and
-/// ran the new sweep to its end at once.
+/// pending (the drain had too little idle time for 30 s); the pending sweep
+/// kept its cursor and advanced one bounded `step_slots` chunk.
 /// Local `/metrics` only, registered at 0 when the ingest is built; no alarm,
 /// filter or EMF name.
 pub const SILENCE_SWEEP_OVERRUN_COUNTER: &str = "tv_silence_sweep_overrun_total";
@@ -168,13 +169,14 @@ impl LiveIngest {
     /// Starts a silence sweep at `now_millis` (the 30 s timer arm). **O(1)**
     /// plus O(sockets) to open the chunked reconcile pass; no allocation.
     ///
-    /// If the previous sweep is still pending (the drain had no idle time for
-    /// a whole period), that stale sweep is dropped with its reconcile pass,
-    /// counted on [`SILENCE_SWEEP_OVERRUN_COUNTER`], and the new sweep runs to
-    /// its end at once on the fresh instant: O(tracked), the old one-go cost,
-    /// and its result is returned for the page. An empty detector also
-    /// finishes at once. So every timer period still yields exactly one
-    /// judged sweep, on fresh data.
+    /// If the previous sweep is still pending (the drain had too little idle
+    /// time for a whole period), the overrun is counted on
+    /// [`SILENCE_SWEEP_OVERRUN_COUNTER`], the pending sweep **keeps its cursor**
+    /// (matching `begin_catch_up_seal`: never reset to 0, which would starve
+    /// high slots permanently under sustained load), and advances at most ONE
+    /// bounded `step_slots` chunk (~10–22 µs) so every slot makes guaranteed
+    /// forward progress without an O(tracked) stall. An empty detector finishes
+    /// at once.
     #[must_use]
     pub fn begin_silence_sweep(&mut self, now_millis: u64) -> Option<SilenceDone> {
         let clock = (
@@ -201,7 +203,19 @@ impl LiveIngest {
         gate_secs: u64,
         page_allowed_today: bool,
     ) -> Option<SilenceDone> {
-        let overran = self.drop_overrun_silence_sweep();
+        if let Some(mut pending) = self.silence_sweep.pending.take() {
+            // C5 O(1) p99 + anti-starvation fix: keep the pending sweep's
+            // cursor and reconcile pass (never reset to 0 and never pass
+            // u32::MAX). Advance ONE bounded `step_slots` chunk so every slot
+            // reaches finish even with zero idle time, without stalling the
+            // drain at peak traffic.
+            self.record_overrun_silence_sweep(&pending);
+            if self.scan_silence_sweep_slots(&mut pending, self.silence_sweep.step_slots) {
+                return Some(self.finish_silence_sweep(&pending));
+            }
+            self.silence_sweep.pending = Some(pending);
+            return None;
+        }
         let end = u32::try_from(self.tracked_instruments()).unwrap_or(u32::MAX);
         let reconcile = match self.subscribe_reconcile.as_ref() {
             // A pass left pending by an earlier owner (a drain that died
@@ -214,7 +228,7 @@ impl LiveIngest {
             Some(_) => true,
             None => false,
         };
-        let mut sweep = SilenceSweep {
+        let sweep = SilenceSweep {
             now_millis,
             reconcile_clock,
             reconcile,
@@ -225,8 +239,7 @@ impl LiveIngest {
             tally: SilenceTally::default(),
             worst: [SilentInstrument::EMPTY; WORST_SILENT_NAMED],
         };
-        if overran || end == 0 {
-            let _ = self.scan_silence_sweep_slots(&mut sweep, u32::MAX);
+        if end == 0 {
             return Some(self.finish_silence_sweep(&sweep));
         }
         self.silence_sweep.pending = Some(sweep);
@@ -259,19 +272,11 @@ impl LiveIngest {
         }
     }
 
-    /// The overrun path: drops the stale pending sweep (its frozen instant is
-    /// a whole period old) and its reconcile pass, counts it, and warns at
-    /// powers of two. Returns whether one was pending. O(1).
-    fn drop_overrun_silence_sweep(&mut self) -> bool {
-        let Some(stale) = self.silence_sweep.pending.take() else {
-            return false;
-        };
-        if stale.reconcile
-            && let Some(book) = self.subscribe_reconcile.as_ref()
-        {
-            book.abandon_chunked();
-        }
-        let left = stale.end.saturating_sub(stale.cursor);
+    /// Records a silence-sweep timer overrun (counts it and warns at powers of
+    /// two) while preserving the pending sweep's cursor and reconcile pass so
+    /// high slots are never starved. O(1).
+    fn record_overrun_silence_sweep(&mut self, pending: &SilenceSweep) {
+        let left = pending.end.saturating_sub(pending.cursor);
         let slot = &mut self.silence_sweep;
         slot.overruns = slot.overruns.saturating_add(1);
         slot.overrun_counter.increment(1);
@@ -282,11 +287,11 @@ impl LiveIngest {
                 overruns = slot.overruns,
                 slots_left = left,
                 "silence check: the 30 s timer fired while the previous sweep was still \
-                 pending. That stale sweep was dropped and a fresh one ran at once, as before \
-                 the split. Sustained growth means the drain has no idle time."
+                 pending. Kept cursor and advanced one bounded chunk so every slot makes \
+                 forward progress without stalling the drain. Sustained growth means the \
+                 drain has little idle time."
             );
         }
-        true
     }
 
     /// Visits up to `count` slots of `sweep` from its cursor, noting each
@@ -988,28 +993,44 @@ mod tests {
         let clock = (IN_SESSION, DAY);
         let gate = u64::from(IN_SESSION);
         let at = Instant::now();
+        // Start sweep over 6 slots (0..6). One idle step advances cursor 0 -> 2.
         assert!(
             ingest
                 .begin_silence_sweep_at(LATE_MILLIS, at, clock, gate, true)
                 .is_none()
         );
         assert!(ingest.step_silence_sweep().is_none());
-        // A slot added after the stale sweep began: the fresh sweep sees it.
+        // A slot added mid-sweep waits for the next sweep (cursor preserved).
         assert!(ingest.seed(700, ExchangeSegment::NseFno, 0));
-        assert!(twin.seed(700, ExchangeSegment::NseFno, 0));
         let later = LATE_MILLIS + 30_000;
-        let fresh = ingest
-            .begin_silence_sweep_at(later, at, clock, gate, true)
-            .expect("the overrun runs the fresh sweep at once");
+        // C5 O(1) p99 + anti-starvation: overrun #1 keeps cursor (2 -> 4) and
+        // stays bounded to `step_slots = 2` (never resets to 0, never stalls
+        // with u32::MAX).
+        assert!(
+            ingest
+                .begin_silence_sweep_at(later, at, clock, gate, true)
+                .is_none(),
+            "overrun #1 advances slots 2..4 and stays bounded to step_slots"
+        );
         assert_eq!(ingest.silence_sweep.overruns, 1);
-        let want = run_one_go(&twin, later, at, clock, gate);
+        assert!(
+            ingest.idle_work_pending(),
+            "remaining 2 slots stay pending without losing cursor or reconcile"
+        );
+        // Even with ZERO idle steps between ticks, overrun #2 advances 4 -> 6
+        // and finishes the sweep (proving zero high-slot starvation!).
+        let finished = ingest
+            .begin_silence_sweep_at(later + 30_000, at, clock, gate, true)
+            .expect("overrun #2 finishes slots 4..6 with zero starvation");
+        assert_eq!(ingest.silence_sweep.overruns, 2);
+        let want = run_one_go(&twin, LATE_MILLIS, at, clock, gate);
         assert_eq!(
             (
-                fresh.silent,
-                fresh.never,
-                fresh.named,
-                fresh.worst,
-                fresh.tracked
+                finished.silent,
+                finished.never,
+                finished.named,
+                finished.worst,
+                finished.tracked
             ),
             (
                 want.silent,
@@ -1018,27 +1039,29 @@ mod tests {
                 want.worst,
                 want.tracked
             ),
-            "judged at the fresh instant on the current slots, not the stale sweep's"
+            "every slot 0..6 was judged with zero skips and zero starvation"
         );
-        assert_eq!((fresh.now_millis, fresh.tracked), (later, 7));
+        assert_eq!((finished.now_millis, finished.tracked), (LATE_MILLIS, 6));
         assert!(!ingest.idle_work_pending(), "nothing is left pending");
         assert!(
             book.chunk().is_none(),
-            "the stale reconcile pass was dropped and the fresh one finished"
+            "the preserved reconcile pass finished cleanly"
         );
-        // The next timer, with idle steps meanwhile, is no overrun.
+        // The next timer starts a fresh sweep seeing the newly seeded 7th slot
+        // and finishes in idle steps with no new overrun.
         assert!(
             ingest
-                .begin_silence_sweep_at(later + 30_000, at, clock, gate, true)
+                .begin_silence_sweep_at(later + 60_000, at, clock, gate, true)
                 .is_none()
         );
         let mut done = None;
         while done.is_none() {
             done = ingest.step_silence_sweep();
         }
-        assert_eq!(done.map(|d| d.now_millis), Some(later + 30_000));
+        let done = done.expect("fresh sweep finishes");
+        assert_eq!((done.now_millis, done.tracked), (later + 60_000, 7));
         assert_eq!(
-            ingest.silence_sweep.overruns, 1,
+            ingest.silence_sweep.overruns, 2,
             "a sweep that finished in steps is no overrun"
         );
     }

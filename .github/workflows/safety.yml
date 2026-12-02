@@ -421,7 +421,7 @@ jobs:
           # Order retained from the two-configuration era (PR-C3 collapsed
           # it to ONE configuration — the feature is deleted; order is now
           # cosmetic).
-          crates="tickvault-common tickvault-trading tickvault-api tickvault-storage tickvault-core tickvault-app"
+          crates="tickvault-common tickvault-trading tickvault-api tickvault-storage tickvault-core tickvault-app tickvault-aws-lambdas tickvault-logs-mcp"
           extra_args() {
             case "$1" in
               # PR-C3 (2026-07-14): the core/storage daily_universe_fetcher
@@ -710,7 +710,7 @@ jobs:
           # Order retained from the two-configuration era (PR-C3 collapsed
           # it to ONE configuration — the feature is deleted; order is now
           # cosmetic).
-          crates="tickvault-common tickvault-trading tickvault-api tickvault-storage tickvault-core tickvault-app"
+          crates="tickvault-common tickvault-trading tickvault-api tickvault-storage tickvault-core tickvault-app tickvault-aws-lambdas tickvault-logs-mcp"
           extra_args() {
             case "$1" in
               # PR-C3 (2026-07-14): the core/storage daily_universe_fetcher

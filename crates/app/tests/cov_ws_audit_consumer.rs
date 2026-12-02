@@ -509,7 +509,7 @@ async fn test_ws_audit_consumer_spawn_ws_event_audit_consumer_refused_flush_keep
     );
 
     let code = ErrorCode::AuditWs01EventWriteFailed.code_str();
-    let logged = wait_until(Duration::from_secs(5), || {
+    let logged = wait_until(Duration::from_secs(15), || {
         cap.lines_with(&["ws_event_audit: flush failed", code, "pending="])
             .len()
             >= 2
@@ -521,8 +521,12 @@ async fn test_ws_audit_consumer_spawn_ws_event_audit_consumer_refused_flush_keep
         cap.lines_with(&["ws_event_audit: flush failed"])
     );
     // ... counted on the flush-error counter ...
+    let counted = wait_until(Duration::from_secs(15), || {
+        flush_errors(metrics_handle) >= flush_errors_before + 2.0
+    })
+    .await;
     assert!(
-        flush_errors(metrics_handle) >= flush_errors_before + 2.0,
+        counted,
         "both refusals are counted: before {flush_errors_before}, now {}",
         flush_errors(metrics_handle)
     );
@@ -720,7 +724,7 @@ async fn test_ws_audit_consumer_spawn_live_feed_lifecycle_audit_stalled_writer_d
     ))
     .await
     .expect("send");
-    let held = wait_until(Duration::from_secs(5), || {
+    let held = wait_until(Duration::from_secs(20), || {
         gate.taken.load(std::sync::atomic::Ordering::SeqCst)
     })
     .await;

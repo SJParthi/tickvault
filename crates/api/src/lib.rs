@@ -894,11 +894,9 @@ mod tests {
 
         // Companion ratchet to the 401 test above: the gate OPENS for the real
         // token in BOTH modes, so the 2026-07-04 gating can never lock the
-        // operator out. The probe is a TrueData DISABLE: it is runtime-toggleable
-        // and narrowing is always permitted, so a 200 here means "past the auth
-        // gate" and nothing else. (It probed "groww" until 2026-08-21; that name
-        // now answers 400 "unknown feed", which would have passed the auth gate
-        // too but for the wrong reason.)
+        // operator out. The probe hits TrueData, which now fails closed with
+        // 409 CONFLICT (unwired runtime switch) instead of a false-OK 200 —
+        // reaching 409 proves the valid bearer token passed the auth gate.
         for feed_toggle_public in [true, false] {
             let auth = ApiAuthConfig::from_token(SecretString::from("secret-tok".to_string()));
             let router = build_router_with_auth(auth_test_state(), &[], auth, feed_toggle_public);
@@ -917,9 +915,9 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 response.status(),
-                axum::http::StatusCode::OK,
+                axum::http::StatusCode::CONFLICT,
                 "POST /api/feeds/{{feed}} with the valid bearer token must pass \
-                 the gate (feed_toggle_public={feed_toggle_public})"
+                 the gate and reach the handler refusal (feed_toggle_public={feed_toggle_public})"
             );
         }
     }

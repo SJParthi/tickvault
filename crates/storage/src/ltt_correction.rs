@@ -121,12 +121,17 @@ pub const DAY_SLOTS: usize = 32;
 /// loaded days share a slot).
 pub const BOOT_LOAD_DAYS: i64 = 31;
 /// A corrected time may be at most this far after the receipt.
-pub const RECEIPT_FUTURE_CAP_SECS: i64 = 5;
+/// Raised from 5 s to 300 s (matching `CAUSE_A_FAR_SECS = 300`) so transient
+/// host-clock lag (e.g. EC2 lagging Dhan/NSE by 6–60 s) never trips
+/// `LttRefusal::Cap` and drops or mis-partitions live ticks, while remaining
+/// 66× below the +19,800 s IST-reversion jump.
+pub const RECEIPT_FUTURE_CAP_SECS: i64 = 300;
 /// On a segment the entry did not confirm, only prints this fresh are
 /// corrected.
 pub const UNCONFIRMED_FRESH_SECS: i64 = 120;
-/// A vote counts a print this far ahead of the receipt.
-pub const VOTE_EARLY_SECS: i64 = 5;
+/// A vote counts a print this far ahead of the receipt (matches
+/// [`RECEIPT_FUTURE_CAP_SECS`] so host-clock lag does not blind reversion votes).
+pub const VOTE_EARLY_SECS: i64 = 300;
 /// A vote counts a print at most this far behind the receipt.
 pub const VOTE_LATE_SECS: i64 = 120;
 /// Votes a segment collects before the detector decides.
@@ -144,9 +149,12 @@ const NANOS_PER_SEC: i64 = 1_000_000_000;
 const IST_OFFSET_SECS: i64 = LTT_UTC_OFFSET_SECS as i64;
 /// 1970-01-01 as a day count from the common era (chrono's numbering).
 const UNIX_EPOCH_DAYS_FROM_CE: i64 = 719_163;
-/// Segment codes the detector votes on.
+/// Segment codes the detector votes on (IDX_I, NSE_EQ, NSE_FNO).
 pub const SEGMENT_IDX_I: u8 = 0;
 pub const SEGMENT_NSE_EQ: u8 = 1;
+pub const SEGMENT_NSE_FNO: u8 = 2;
+/// Fixed slot count for voting segments (`0..3`, zero heap allocation).
+const VOTING_SEGMENTS: usize = 3;
 /// The record line prefix (format version 1).
 const RECORD_PREFIX: &str = "TVLTT1";
 /// The record file name suffix.
@@ -1145,6 +1153,7 @@ fn segment_label(segment: u8) -> &'static str {
     match segment {
         SEGMENT_IDX_I => "index prices",
         SEGMENT_NSE_EQ => "NSE stock prices",
+        SEGMENT_NSE_FNO => "NSE F&O prices",
         _ => "prices",
     }
 }
@@ -1328,10 +1337,11 @@ struct SegmentWindow {
     normal: SideVotes,
 }
 
-/// The vote detector for the two voting segments. Pure and O(1) per vote.
+/// The vote detector for the three voting segments (`IDX_I`, `NSE_EQ`,
+/// `NSE_FNO`). Pure and O(1) per vote.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LttDetector {
-    windows: [SegmentWindow; 2],
+    windows: [SegmentWindow; VOTING_SEGMENTS],
 }
 
 impl LttDetector {
@@ -1473,7 +1483,7 @@ pub struct LttController {
     publishes: bool,
     detector: LttDetector,
     day: i64,
-    reported: [bool; 2],
+    reported: [bool; VOTING_SEGMENTS],
     publish_minute: i64,
     counts: ControllerCounts,
 }
@@ -1487,7 +1497,7 @@ impl LttController {
             publishes: true,
             detector: LttDetector::new(),
             day: i64::MIN,
-            reported: [false; 2],
+            reported: [false; VOTING_SEGMENTS],
             publish_minute: i64::MIN,
             counts: ControllerCounts::default(),
         }
@@ -1531,14 +1541,14 @@ impl LttController {
         if day != self.day {
             self.day = day;
             self.detector.reset();
-            self.reported = [false; 2];
+            self.reported = [false; VOTING_SEGMENTS];
         }
     }
 
-    /// One fresh print on a voting segment (index tick or NSE stock spot).
+    /// One fresh print on a voting segment (index tick, NSE stock spot, or NSE F&O).
     /// `raw` is the trade time as Dhan sent it. O(1).
     pub fn observe(&mut self, segment: u8, instrument: u64, raw: u32, receipt_nanos: i64) {
-        if self.mode == LttUtcAutocorrect::Off || segment > SEGMENT_NSE_EQ {
+        if self.mode == LttUtcAutocorrect::Off || segment > SEGMENT_NSE_FNO {
             return;
         }
         if receipt_ist_day(receipt_nanos) != self.day {

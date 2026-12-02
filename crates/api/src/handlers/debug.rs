@@ -195,18 +195,32 @@ pub async fn spill_status() -> impl IntoResponse {
     )
 }
 
-/// Builds the `spill_status` JSON body. Blocking: one `read_dir` and one
-/// `stat` per spill file, so callers run it on the blocking pool.
+/// Upper bound on directory entries inspected per spill directory per
+/// `/api/debug/spill/status` call so an outage backlog with thousands of rotated
+/// files cannot saturate Tokio's blocking pool.
+const MAX_SPILL_DIR_ENTRIES: usize = 4_096;
+
+/// Builds the `spill_status` JSON body. Blocking: bounded single-pass
+/// `read_dir` + `stat` per spill directory, run on Tokio's blocking pool.
 fn spill_status_body() -> String {
     let dir = resolve_spill_dir();
     let exists = dir.is_dir();
+
+    // Scan top-level `dir` ONCE, routing active candle `seals_v4-*` / `seals-*`
+    // files into `candles` and legacy `ticks-*.bin` into `legacy_top_level`.
+    let ((candle_count, candle_bytes, candle_newest), (legacy_count, legacy_bytes, legacy_newest)) =
+        scan_root_and_candles(&dir);
 
     let mut categories = String::from("{");
     let mut first = true;
     // `top_volume` added 2026-10-13 (top_volume spill plan item 7).
     for kind in ["ticks", "candles", "depth", "top_volume"] {
-        let cat_dir = dir.join(kind);
-        let (count, bytes, newest) = scan_spill_category(&cat_dir);
+        let (count, bytes, newest) = if kind == "candles" {
+            (candle_count, candle_bytes, candle_newest.clone())
+        } else {
+            let cat_dir = dir.join(kind);
+            scan_spill_category(&cat_dir)
+        };
         if !first {
             categories.push(',');
         }
@@ -221,83 +235,146 @@ fn spill_status_body() -> String {
     }
     categories.push('}');
 
-    // Also scan the top-level spill dir for legacy ticks-YYYYMMDD.bin
-    // files that pre-date the per-category subdirs.
-    let (legacy_count, legacy_bytes, legacy_newest) = scan_legacy_spill(&dir);
     let legacy_newest_field = match legacy_newest {
         Some(name) => format!("\"{}\"", json_escape(&name)),
         None => "null".to_string(),
     };
 
-    let body = format!(
+    format!(
         "{{\"spill_dir\":\"{}\",\"exists\":{},\"categories\":{},\"legacy_top_level\":{{\"file_count\":{legacy_count},\"total_bytes\":{legacy_bytes},\"newest_file\":{legacy_newest_field}}}}}",
         json_escape(&dir.display().to_string()),
         exists,
         categories
+    )
+}
+
+/// True for active candle seal-spill and candle DLQ filenames written by
+/// `SealSpillWriter` / `seal_writer_task` (`seals_v4-YYYY-MM-DD.bin`,
+/// `seals_v4-YYYY-MM-DD.ndjson`, rotated/collision copies `*.1`,
+/// `*.overflow.<nanos>`, or legacy `seals-*.bin`/`seals-*.ndjson`).
+fn is_seal_spill_filename(name: &str) -> bool {
+    if !(name.starts_with("seals_v4-") || name.starts_with("seals-")) {
+        return false;
+    }
+    let mut base = name;
+    loop {
+        if let Some(stripped) = base.strip_suffix(".overflow") {
+            base = stripped;
+            continue;
+        }
+        if let Some((prefix, tail)) = base.rsplit_once('.')
+            && !tail.is_empty()
+            && tail.bytes().all(|b| b.is_ascii_digit())
+        {
+            base = prefix;
+            continue;
+        }
+        break;
+    }
+    base.ends_with(".bin") || base.ends_with(".ndjson")
+}
+
+fn record_file_stat(
+    name: String,
+    meta: &std::fs::Metadata,
+    count: &mut u64,
+    bytes: &mut u64,
+    newest: &mut Option<(std::time::SystemTime, String)>,
+) {
+    *count += 1;
+    *bytes += meta.len();
+    if let Ok(mtime) = meta.modified() {
+        match newest {
+            Some((existing, _)) if mtime <= *existing => {}
+            _ => *newest = Some((mtime, name)),
+        }
+    }
+}
+
+/// Accumulates matching regular files in `dir` into `(count, bytes, newest)`,
+/// bounded to [`MAX_SPILL_DIR_ENTRIES`] entries per call.
+fn accumulate_matching_files(
+    dir: &Path,
+    predicate: impl Fn(&str) -> bool,
+    count: &mut u64,
+    bytes: &mut u64,
+    newest: &mut Option<(std::time::SystemTime, String)>,
+) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.filter_map(|e| e.ok()).take(MAX_SPILL_DIR_ENTRIES) {
+        let Ok(meta) = entry.metadata() else { continue };
+        if !meta.is_file() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if !predicate(&name) {
+            continue;
+        }
+        record_file_stat(name, &meta, count, bytes, newest);
+    }
+}
+
+type SpillScanSummary = (u64, u64, Option<String>);
+
+/// Single-pass scan of top-level `root` splitting active candle `seals_v4-*`
+/// spills/DLQs from legacy top-level `*.bin` files, plus `replaying/` and
+/// `candles/` (never `archive/` or `refused/`).
+fn scan_root_and_candles(root: &Path) -> (SpillScanSummary, SpillScanSummary) {
+    let (mut c_count, mut c_bytes, mut c_newest) = (0u64, 0u64, None);
+    let (mut l_count, mut l_bytes, mut l_newest) = (0u64, 0u64, None);
+    if let Ok(entries) = std::fs::read_dir(root) {
+        for entry in entries.filter_map(|e| e.ok()).take(MAX_SPILL_DIR_ENTRIES) {
+            let Ok(meta) = entry.metadata() else { continue };
+            if !meta.is_file() {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if is_seal_spill_filename(&name) {
+                record_file_stat(name, &meta, &mut c_count, &mut c_bytes, &mut c_newest);
+            } else if name.ends_with(".bin") {
+                record_file_stat(name, &meta, &mut l_count, &mut l_bytes, &mut l_newest);
+            }
+        }
+    }
+    accumulate_matching_files(
+        &root.join("replaying"),
+        is_seal_spill_filename,
+        &mut c_count,
+        &mut c_bytes,
+        &mut c_newest,
     );
-    body
+    accumulate_matching_files(
+        &root.join("candles"),
+        |name| name.ends_with(".bin") || name.ends_with(".ilp") || name.ends_with(".ndjson"),
+        &mut c_count,
+        &mut c_bytes,
+        &mut c_newest,
+    );
+    (
+        (c_count, c_bytes, c_newest.map(|(_, n)| n)),
+        (l_count, l_bytes, l_newest.map(|(_, n)| n)),
+    )
 }
 
 fn scan_spill_category(dir: &Path) -> (u64, u64, Option<String>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return (0, 0, None);
-    };
-    let mut count: u64 = 0;
-    let mut bytes: u64 = 0;
+    let mut count = 0u64;
+    let mut bytes = 0u64;
     let mut newest: Option<(std::time::SystemTime, String)> = None;
-    for entry in entries.filter_map(|e| e.ok()) {
-        let Ok(meta) = entry.metadata() else { continue };
-        if !meta.is_file() {
-            continue;
-        }
-        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-            continue;
-        };
-        // `.ilp` counted since 2026-10-13: the tick, depth and top_volume
-        // spill files are ILP text, so this scan read 0 for all three.
-        if !(name.ends_with(".bin") || name.ends_with(".ilp")) {
-            continue;
-        }
-        count += 1;
-        bytes += meta.len();
-        if let Ok(mtime) = meta.modified() {
-            match newest {
-                Some((existing, _)) if mtime <= existing => {}
-                _ => newest = Some((mtime, name)),
-            }
-        }
-    }
-    (count, bytes, newest.map(|(_, n)| n))
-}
-
-fn scan_legacy_spill(dir: &Path) -> (u64, u64, Option<String>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return (0, 0, None);
-    };
-    let mut count: u64 = 0;
-    let mut bytes: u64 = 0;
-    let mut newest: Option<(std::time::SystemTime, String)> = None;
-    for entry in entries.filter_map(|e| e.ok()) {
-        let Ok(meta) = entry.metadata() else { continue };
-        if !meta.is_file() {
-            continue;
-        }
-        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-            continue;
-        };
-        // Legacy pattern: ticks-YYYYMMDD.bin or candles-*.bin at top level.
-        if !name.ends_with(".bin") {
-            continue;
-        }
-        count += 1;
-        bytes += meta.len();
-        if let Ok(mtime) = meta.modified() {
-            match newest {
-                Some((existing, _)) if mtime <= existing => {}
-                _ => newest = Some((mtime, name)),
-            }
-        }
-    }
+    // `.ilp` counted since 2026-10-13; `.dspl` added for length-framed depth
+    // spills (`depth-{feed}-{hour}.dspl`) written by `depth_persistence.rs`.
+    accumulate_matching_files(
+        dir,
+        |name| name.ends_with(".bin") || name.ends_with(".ilp") || name.ends_with(".dspl"),
+        &mut count,
+        &mut bytes,
+        &mut newest,
+    );
     (count, bytes, newest.map(|(_, n)| n))
 }
 
@@ -1086,5 +1163,59 @@ mod tests {
             ),
             "{body}"
         );
+    }
+
+    #[test]
+    fn spill_status_counts_flat_replaying_candle_seals_and_depth_dspl() {
+        let _env = env_guard();
+        let tmp = mktemp("spill_status_seals_dspl");
+        let replaying = tmp.path().join("replaying");
+        let archive = tmp.path().join("archive");
+        let refused = tmp.path().join("refused");
+        let depth = tmp.path().join("depth");
+        fs::create_dir_all(&replaying).unwrap();
+        fs::create_dir_all(&archive).unwrap();
+        fs::create_dir_all(&refused).unwrap();
+        fs::create_dir_all(&depth).unwrap();
+
+        // Active flat seal spills + DLQ (.ndjson) + rotated + overflow + staged replaying
+        fs::write(tmp.path().join("seals_v4-2026-12-02.bin"), b"12345").unwrap();
+        fs::write(tmp.path().join("seals_v4-2026-12-02.bin.1"), b"1234").unwrap();
+        fs::write(tmp.path().join("seals_v4-2026-12-02.ndjson"), b"123456").unwrap();
+        fs::write(replaying.join("seals_v4-2026-12-01.bin.overflow"), b"123").unwrap();
+        // Ignored finished/refused folders
+        fs::write(archive.join("seals_v4-2026-11-30.bin"), b"999999").unwrap();
+        fs::write(refused.join("seals_v4-2026-11-29.bin"), b"888888").unwrap();
+        // Legacy top-level tick spill stays in legacy_top_level (not double-counted)
+        fs::write(tmp.path().join("ticks-20261202.bin"), b"ab").unwrap();
+        // Modern length-framed depth spill
+        fs::write(depth.join("depth-dhan-490000.dspl"), b"1234567").unwrap();
+
+        unsafe {
+            std::env::set_var(SPILL_DIR_ENV, tmp.path().to_str().unwrap());
+        }
+        let body = spill_status_body();
+        unsafe {
+            std::env::remove_var(SPILL_DIR_ENV);
+        }
+
+        let v: serde_json::Value = serde_json::from_str(&body).expect("valid json");
+        assert_eq!(v["categories"]["candles"]["file_count"], 4, "{body}");
+        assert_eq!(v["categories"]["candles"]["total_bytes"], 18, "{body}");
+        assert_eq!(v["categories"]["depth"]["file_count"], 1, "{body}");
+        assert_eq!(v["categories"]["depth"]["total_bytes"], 7, "{body}");
+        assert_eq!(
+            v["categories"]["depth"]["newest_file"],
+            "depth-dhan-490000.dspl"
+        );
+        assert_eq!(v["legacy_top_level"]["file_count"], 1, "{body}");
+        assert_eq!(v["legacy_top_level"]["total_bytes"], 2, "{body}");
+        assert!(is_seal_spill_filename("seals_v4-2026-12-02.bin.2.overflow"));
+        assert!(is_seal_spill_filename("seals_v4-2026-12-02.ndjson.1"));
+        assert!(is_seal_spill_filename(
+            "seals-2026-12-02.ndjson.overflow.12345"
+        ));
+        assert!(!is_seal_spill_filename("ticks-20261202.bin"));
+        assert!(!is_seal_spill_filename("seals_v4-2026-12-02.txt"));
     }
 }

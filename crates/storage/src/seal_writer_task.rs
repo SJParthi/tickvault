@@ -2741,9 +2741,24 @@ fn stage_live_spill_files(spill: &crate::seal_spill::SealSpillWriter, spill_dir:
         // failed, holds appends of the closing epoch; one more listing, under
         // the lock, says whether any is left. O(1) EXEMPT: one directory
         // listing per staging, at most once per scan interval.
-        let moved_every_live_file = every_rename_ok && live_spill_files(spill_dir).is_empty();
+        let moved_every_live_file = every_rename_ok && !has_any_live_spill_file(spill_dir);
         (moved, moved_every_live_file)
     })
+}
+
+/// Short-circuit check used under the append lock (stops on the first match
+/// without collecting a `Vec`): `true` as soon as any live `.bin` seal spill
+/// file is seen directly in `spill_dir`.
+fn has_any_live_spill_file(spill_dir: &Path) -> bool {
+    // O(1) EXEMPT: cold directory listing under staging pause, short-circuits on first match
+    std::fs::read_dir(spill_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|e| {
+            let p = e.path();
+            is_seal_file(&p) && staged_kind(&p) == Some(StagedKind::Spill)
+        })
 }
 
 /// Every live `.bin` seal spill file directly in `spill_dir`.

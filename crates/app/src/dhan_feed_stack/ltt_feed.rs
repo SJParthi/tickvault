@@ -30,8 +30,8 @@ use tickvault_core::parser::dispatcher::{
 use tickvault_core::parser::types::{ParseError, ParsedFrame};
 use tickvault_core::websocket::pool_supervisor::CapturedFrame;
 use tickvault_storage::ltt_correction::{
-    LttController, RecordWriterHandle, SEGMENT_IDX_I, SEGMENT_NSE_EQ, any_receipt_day_held,
-    publish_ltt_counters,
+    LttController, RecordWriterHandle, SEGMENT_IDX_I, SEGMENT_NSE_EQ, SEGMENT_NSE_FNO,
+    any_receipt_day_held, publish_ltt_counters,
 };
 use tracing::error;
 
@@ -107,15 +107,15 @@ impl LiveIngest {
         }
     }
 
-    /// One vote for a live index tick or NSE stock spot print, on Dhan's raw
-    /// trade time (read from the packet bytes, before the correction). O(1).
+    /// One vote for a live index tick, NSE stock spot, or NSE F&O print, on
+    /// Dhan's raw trade time (read from the packet bytes, before the correction). O(1).
     #[inline]
     // TEST-EXEMPT: covered by test_frames_without_a_wal_stamp_or_from_replay_never_vote (app/tests)
     pub(super) fn ltt_observe(&mut self, packet: &[u8], tick: &ParsedTick, frame: &CapturedFrame) {
         let segment = tick.exchange_segment_code;
         if frame.connection_index == u8::MAX
             || !self.frame_receipt_is_wal_stamp
-            || !(segment == SEGMENT_IDX_I || segment == SEGMENT_NSE_EQ)
+            || !matches!(segment, SEGMENT_IDX_I | SEGMENT_NSE_EQ | SEGMENT_NSE_FNO)
         {
             return;
         }

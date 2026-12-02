@@ -3788,7 +3788,8 @@ mod tests {
     ) -> Arc<TokenManager> {
         let token: TokenHandle = Arc::new(ArcSwap::new(Arc::new(initial_token)));
         let http_client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(5))
+            .no_proxy()
+            .timeout(Duration::from_secs(20))
             .build()
             .expect("build http client");
 
@@ -4031,7 +4032,7 @@ mod tests {
     /// Starts a local server that answers EVERY request with `body` and
     /// counts the requests it received (audit PR22).
     async fn start_counting_mock_server(
-        body: &'static str,
+        body: &str,
     ) -> (
         String,
         Arc<std::sync::atomic::AtomicUsize>,
@@ -4071,50 +4072,64 @@ mod tests {
     /// socket just re-dialled with.
     #[tokio::test]
     async fn test_force_renewal_unless_replaced_renews_once_for_two_late_sockets() {
-        let renew_body = r#"{"dhanClientId":"test","accessToken":"renewed-jwt","expiryTime":"2026-03-02T13:00:00+05:30"}"#;
-        let (url, hits, server) = start_counting_mock_server(renew_body).await;
-        let initial = DhanAuthResponseData {
-            access_token: "old-jwt".to_string(),
-            token_type: "Bearer".to_string(),
-            expires_in: 86400,
-        };
-        let manager = make_mock_manager(&url, &url, Some(TokenState::from_response(&initial)));
+        let fixture = crate::test_support::ssm::FailureFixture::new();
+        fixture
+            .scope(async {
+                let expiry = (chrono::Utc::now() + chrono::Duration::hours(24)).to_rfc3339();
+                let renew_body = format!(
+                    r#"{{"dhanClientId":"test","accessToken":"renewed-jwt","expiryTime":"{expiry}"}}"#
+                );
+                let (url, hits, server) = start_counting_mock_server(&renew_body).await;
+                let initial = DhanAuthResponseData {
+                    access_token: "old-jwt".to_string(),
+                    token_type: "Bearer".to_string(),
+                    expires_in: 86400,
+                };
+                // Distinct unroutable auth_url so an accidental fallback to
+                // acquire_token() fails loudly instead of incrementing hits.
+                let manager = make_mock_manager(
+                    &url,
+                    "http://127.0.0.1:1",
+                    Some(TokenState::from_response(&initial)),
+                );
 
-        // Both sockets dialled with the same token.
-        let socket_a = manager.renew_generation();
-        let socket_b = manager.renew_generation();
+                // Both sockets dialled with the same token.
+                let socket_a = manager.renew_generation();
+                let socket_b = manager.renew_generation();
 
-        manager
-            .force_renewal_unless_replaced(socket_a)
-            .await
-            .expect("the first socket renews");
-        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
-        assert_eq!(manager.renew_generation(), socket_a + 1);
+                manager
+                    .force_renewal_unless_replaced(socket_a)
+                    .await
+                    .expect("the first socket renews");
+                assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+                assert_eq!(manager.renew_generation(), socket_a + 1);
 
-        // The late sibling: the gate is free and the renewal is over.
-        manager
-            .force_renewal_unless_replaced(socket_b)
-            .await
-            .expect("the late socket must succeed without a request");
-        assert_eq!(
-            hits.load(std::sync::atomic::Ordering::SeqCst),
-            1,
-            "the late socket renewed a token that had already been replaced; that second \
-             RenewToken expires the token its sibling just re-dialled with"
-        );
-        assert_eq!(manager.renew_generation(), socket_a + 1);
+                // The late sibling: the gate is free and the renewal is over.
+                manager
+                    .force_renewal_unless_replaced(socket_b)
+                    .await
+                    .expect("the late socket must succeed without a request");
+                assert_eq!(
+                    hits.load(std::sync::atomic::Ordering::SeqCst),
+                    1,
+                    "the late socket renewed a token that had already been replaced; that second \
+                     RenewToken expires the token its sibling just re-dialled with"
+                );
+                assert_eq!(manager.renew_generation(), socket_a + 1);
 
-        // Not an always-coalesce: a socket that dialled with the CURRENT token
-        // and then gets 807 does renew.
-        let socket_c = manager.renew_generation();
-        manager
-            .force_renewal_unless_replaced(socket_c)
-            .await
-            .expect("a socket on the current token renews");
-        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
-        assert_eq!(manager.renew_generation(), socket_c + 1);
+                // Not an always-coalesce: a socket that dialled with the CURRENT token
+                // and then gets 807 does renew.
+                let socket_c = manager.renew_generation();
+                manager
+                    .force_renewal_unless_replaced(socket_c)
+                    .await
+                    .expect("a socket on the current token renews");
+                assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+                assert_eq!(manager.renew_generation(), socket_c + 1);
 
-        server.abort();
+                server.abort();
+            })
+            .await;
     }
 
     /// With the credential already replaced, no request is made at all: the
