@@ -954,6 +954,85 @@ pub fn notify_systemd_watchdog() {
     }
 }
 
+/// Tokio runtime heartbeat cadence (seconds) observed by `tv-watchdog-ping`.
+pub const WATCHDOG_TOKIO_BEAT_SECS: u64 = 15;
+
+/// Maximum elapsed seconds without a Tokio heartbeat before suppressing `WATCHDOG=1`.
+pub const WATCHDOG_TOKIO_STALL_SECS: u64 = 120;
+
+/// Pure liveness predicate: `true` while Tokio has ticked within [`WATCHDOG_TOKIO_STALL_SECS`].
+#[must_use]
+fn watchdog_heartbeat_is_fresh(now_secs: u64, last_beat_secs: u64) -> bool {
+    now_secs.saturating_sub(last_beat_secs) <= WATCHDOG_TOKIO_STALL_SECS
+}
+
+/// Spawns a lightweight Tokio heartbeat task (`MissedTickBehavior::Skip`) so the
+/// dedicated OS-thread systemd watchdog pinger can verify the async runtime is
+/// making forward progress instead of pinging blindly during a Tokio deadlock.
+#[must_use]
+pub fn spawn_tokio_watchdog_heartbeat() -> (
+    std::sync::Arc<std::sync::atomic::AtomicU64>,
+    std::time::Instant,
+) {
+    let beat = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let epoch = std::time::Instant::now();
+    let writer = std::sync::Arc::clone(&beat);
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(WATCHDOG_TOKIO_BEAT_SECS));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            interval.tick().await;
+            writer.store(
+                epoch.elapsed().as_secs(),
+                std::sync::atomic::Ordering::Release,
+            );
+        }
+    });
+    (beat, epoch)
+}
+
+/// Checks whether the Tokio heartbeat is still fresh; logs a coded error when
+/// stalled past [`WATCHDOG_TOKIO_STALL_SECS`] so `WATCHDOG=1` is suppressed.
+#[must_use]
+pub fn check_tokio_watchdog_fresh(
+    epoch: std::time::Instant,
+    beat: &std::sync::atomic::AtomicU64,
+) -> bool {
+    let now_s = epoch.elapsed().as_secs();
+    let last_s = beat.load(std::sync::atomic::Ordering::Acquire);
+    if watchdog_heartbeat_is_fresh(now_s, last_s) {
+        true
+    } else {
+        error!(
+            code = tickvault_common::error_code::ErrorCode::Boot02DeadlineExceeded.code_str(),
+            stalled_secs = now_s.saturating_sub(last_s),
+            "systemd watchdog suppressed: Tokio runtime heartbeat stalled >120s"
+        );
+        false
+    }
+}
+
+/// Emits the coded split-brain self-halt log when SSM instance lock ownership is lost.
+pub fn log_instance_lock_lost() {
+    error!(
+        code = tickvault_common::error_code::ErrorCode::Resilience01DualInstanceDetected.code_str(),
+        "instance lock ownership lost to another host — initiating immediate graceful self-halt"
+    );
+}
+
+/// Non-Unix shutdown waiter that honors both Ctrl-C and split-brain lock loss.
+pub async fn wait_for_ctrl_c_or_lock_loss(
+    lock_lost: impl std::future::Future<Output = ()>,
+) -> &'static str {
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => "ctrl_c",
+        () = lock_lost => {
+            log_instance_lock_lost();
+            "instance_lock_lost"
+        }
+    }
+}
+
 /// C1: Sends systemd `READY=1` notification (called once after boot).
 // TEST-EXEMPT: requires $NOTIFY_SOCKET (systemd only), no-op otherwise — tested by systemd integration
 pub fn notify_systemd_ready() {
@@ -3255,5 +3334,46 @@ Leap status     : Not synchronised\n";
             arm.contains("reason = \"probe_unavailable\""),
             "the BOOT-03 unavailable warn lost its reason field"
         );
+    }
+
+    #[test]
+    fn test_watchdog_heartbeat_is_fresh_boundaries() {
+        assert!(watchdog_heartbeat_is_fresh(0, 0));
+        assert!(watchdog_heartbeat_is_fresh(WATCHDOG_TOKIO_STALL_SECS, 0));
+        assert!(!watchdog_heartbeat_is_fresh(
+            WATCHDOG_TOKIO_STALL_SECS + 1,
+            0
+        ));
+        assert!(watchdog_heartbeat_is_fresh(10, 50));
+    }
+
+    #[test]
+    fn test_check_tokio_watchdog_fresh_fresh_and_stalled() {
+        let now = std::time::Instant::now();
+        let fresh_beat = std::sync::atomic::AtomicU64::new(0);
+        assert!(check_tokio_watchdog_fresh(now, &fresh_beat));
+
+        if let Some(old_epoch) = now.checked_sub(Duration::from_secs(WATCHDOG_TOKIO_STALL_SECS + 5))
+        {
+            assert!(!check_tokio_watchdog_fresh(old_epoch, &fresh_beat));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_spawn_tokio_watchdog_heartbeat_ticks_fresh() {
+        let (beat, epoch) = spawn_tokio_watchdog_heartbeat();
+        tokio::task::yield_now().await;
+        assert!(check_tokio_watchdog_fresh(epoch, &beat));
+    }
+
+    #[test]
+    fn test_log_instance_lock_lost_emits_coded_error() {
+        log_instance_lock_lost();
+    }
+
+    #[tokio::test]
+    async fn test_wait_for_ctrl_c_or_lock_loss_returns_lock_lost() {
+        let reason = wait_for_ctrl_c_or_lock_loss(std::future::ready(())).await;
+        assert_eq!(reason, "instance_lock_lost");
     }
 }

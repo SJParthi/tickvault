@@ -1293,7 +1293,7 @@ mod tests {
                 break;
             }
         }
-        assert!(caught_in_spin, "no round in 50 landed inside a 1 ms spin");
+        assert!(caught_in_spin, "no round in 50 landed inside a 500 µs spin");
     }
 
     /// The spin ends at once when the last sender is gone.
@@ -1432,7 +1432,7 @@ mod tests {
                 break;
             }
         }
-        assert!(rearmed, "a wake well under 1 ms must re-arm the spin");
+        assert!(rearmed, "a wake well under 500 µs must re-arm the spin");
     }
 
     /// Regression (US1-B review, 2026-11-24): a sleep right after a missed
@@ -1452,7 +1452,7 @@ mod tests {
             let mut fut = std::pin::pin!(rx.recv());
             assert!(
                 fut.as_mut().poll(&mut cx).is_pending(),
-                "spun 1 ms, missed, parked"
+                "spun 500 µs, missed, parked"
             );
             tx.try_send(5).expect("room");
             assert_eq!(fut.as_mut().poll(&mut cx), std::task::Poll::Ready(Some(5)));

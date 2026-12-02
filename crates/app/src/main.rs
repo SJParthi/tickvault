@@ -2882,24 +2882,7 @@ async fn async_main() -> Result<()> {
     // with QuestDB's pinned core and treats the symptom. The rider's blocking
     // I/O is the true cause and is a separate change; this one makes the beacon
     // truthful whether or not that lands.
-    const WATCHDOG_TOKIO_BEAT_SECS: u64 = 15;
-    const WATCHDOG_TOKIO_STALL_SECS: u64 = 120;
-    let tokio_beat = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let watchdog_epoch = std::time::Instant::now();
-    {
-        let beat = std::sync::Arc::clone(&tokio_beat);
-        tokio::spawn(async move {
-            let mut interval =
-                tokio::time::interval(std::time::Duration::from_secs(WATCHDOG_TOKIO_BEAT_SECS));
-            loop {
-                interval.tick().await;
-                beat.store(
-                    watchdog_epoch.elapsed().as_secs(),
-                    std::sync::atomic::Ordering::Release,
-                );
-            }
-        });
-    }
+    let (tokio_beat, watchdog_epoch) = infra::spawn_tokio_watchdog_heartbeat();
     let _process_global_watchdog_pinger = std::thread::Builder::new()
         .name("tv-watchdog-ping".to_string())
         .spawn(move || {
@@ -2908,17 +2891,8 @@ async fn async_main() -> Result<()> {
             // Skip the immediate first tick, matching the previous behaviour.
             std::thread::sleep(period);
             loop {
-                let now_s = watchdog_epoch.elapsed().as_secs();
-                let last_s = tokio_beat.load(std::sync::atomic::Ordering::Acquire);
-                if now_s.saturating_sub(last_s) <= WATCHDOG_TOKIO_STALL_SECS {
+                if infra::check_tokio_watchdog_fresh(watchdog_epoch, &tokio_beat) {
                     infra::notify_systemd_watchdog();
-                } else {
-                    error!(
-                        code = tickvault_common::error_code::ErrorCode::Boot02DeadlineExceeded
-                            .code_str(),
-                        stalled_secs = now_s.saturating_sub(last_s),
-                        "systemd watchdog suppressed: Tokio runtime heartbeat stalled >120s"
-                    );
                 }
                 std::thread::sleep(period);
             }
@@ -6180,18 +6154,14 @@ async fn wait_for_shutdown_signal() -> &'static str {
             // Split-brain protection: if another host took the SSM instance
             // lock, halt immediately rather than running duplicate feeds/orders.
             () = tickvault_core::instance_lock::ownership_lost() => {
-                error!(
-                    code = tickvault_common::error_code::ErrorCode::Resilience01DualInstanceDetected.code_str(),
-                    "instance lock ownership lost to another host — initiating immediate graceful self-halt"
-                );
+                infra::log_instance_lock_lost();
                 "instance_lock_lost"
             }
         }
     }
     #[cfg(not(unix))]
     {
-        let _ = tokio::signal::ctrl_c().await;
-        "ctrl_c"
+        infra::wait_for_ctrl_c_or_lock_loss(tickvault_core::instance_lock::ownership_lost()).await
     }
 }
 
