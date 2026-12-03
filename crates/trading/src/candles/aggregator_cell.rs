@@ -2127,7 +2127,7 @@ pub(crate) fn is_days_first_session_bucket(tf: TfIndex, bucket_start: u32) -> bo
 ///   price any exchange can quote: the smallest normal `f32` is ~1.2e-38.
 #[inline]
 fn usable_exchange_price(raw: f32) -> bool {
-    raw.is_normal() && raw > 0.0 && raw <= MAX_PLAUSIBLE_LTP
+    raw.is_normal() && raw > 0.0 && raw <= MAX_PLAUSIBLE_LTP && f32_to_f64_clean(raw) > 0.0
 }
 
 /// A tick's UTC receipt instant as IST-NAIVE nanoseconds, preserving the

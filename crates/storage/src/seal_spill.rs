@@ -1879,6 +1879,7 @@ impl SealSpillWriter {
             return 0;
         }
         let mut total_appended = 0usize;
+        let mut write_failed = false;
         for chunk in committed.chunks(MIRROR_BATCH_MAX_SEALS) {
             let queue_busy = self.escalation_pending.load(Ordering::SeqCst) > 0;
             if !queue_busy && !self.ledger_active.load(Ordering::Acquire) {
@@ -1906,13 +1907,24 @@ impl SealSpillWriter {
                     LiveCommit::Mirror => {}
                     LiveCommit::MirrorOverflow => overflow_mirrored += 1,
                 }
-                mirror_scratch.extend_from_slice(&serialized.to_bytes());
+                if !write_failed {
+                    mirror_scratch.extend_from_slice(&serialized.to_bytes());
+                }
                 mirror_seals.push(serialized);
             }
             self.ledger_active
                 .store(ledger.is_active(), Ordering::Release);
             let appended = mirror_seals.len();
             if appended == 0 {
+                continue;
+            }
+            if write_failed {
+                // An earlier chunk's write already failed; keep recording
+                // live-commit protection in the ledger and accurate failure
+                // accounting for remaining chunks without retrying a broken fd.
+                self.superseded
+                    .mirror_failed
+                    .increment(u64::try_from(appended).unwrap_or(u64::MAX));
                 continue;
             }
             let written = self
@@ -1938,7 +1950,8 @@ impl SealSpillWriter {
                     "seal spill: a fuller live copy of a spilled candle could not be appended — \
                      a later replay of the spill may write the older copy over the stored row"
                 );
-                break;
+                write_failed = true;
+                continue;
             }
             for serialized in mirror_seals.iter() {
                 if !ledger.record_on_disk(serialized, *epoch, false, true, mark) {

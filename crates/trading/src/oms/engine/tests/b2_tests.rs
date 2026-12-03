@@ -668,4 +668,55 @@ mod cases {
         let dry = body.find("if self.dry_run").expect("dry-run branch");
         assert!(dry < sandbox, "the paper branch still returns first");
     }
+
+    #[tokio::test]
+    async fn test_modify_and_cancel_reject_path_traversal_order_id() {
+        let mut oms = make_dry_oms();
+        let modify = ModifyOrderRequest {
+            order_type: OrderType::Limit,
+            quantity: 50,
+            price: 246.0,
+            trigger_price: 0.0,
+            validity: OrderValidity::Day,
+            disclosed_quantity: 0,
+        };
+        for bad_id in ["../positions", "123/../../positions", "", "id?x=1", "a b"] {
+            assert!(
+                matches!(
+                    oms.cancel_order(bad_id).await,
+                    Err(OmsError::RiskRejected { .. })
+                ),
+                "cancel_order must refuse malformed id {bad_id:?}"
+            );
+            assert!(
+                matches!(
+                    oms.modify_order(bad_id, modify.clone()).await,
+                    Err(OmsError::RiskRejected { .. })
+                ),
+                "modify_order must refuse malformed id {bad_id:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_place_order_sliced_refuses_book_cap_overshoot() {
+        let mut oms = make_dry_oms();
+        for i in 0..(OrderManagementSystem::MAX_TRACKED_ORDERS - 1) {
+            oms.orders.insert(
+                format!("O{i}"),
+                make_reconcile_order(&format!("O{i}"), OrderStatus::Pending),
+            );
+        }
+        let mut req = make_place_request();
+        req.quantity = 300;
+        let res = oms.place_order_sliced(req, 100).await;
+        assert!(
+            matches!(res, Err(OmsError::OrderBookFull { .. })),
+            "3-slice order with only 1 free slot must fail closed: {res:?}"
+        );
+        assert_eq!(
+            oms.orders.len(),
+            OrderManagementSystem::MAX_TRACKED_ORDERS - 1
+        );
+    }
 }

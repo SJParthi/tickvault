@@ -303,8 +303,8 @@ impl BoundedTtlCache {
             return;
         }
         let arc: Arc<str> = Arc::from(body);
-        let now = Instant::now();
         let mut guard = lock_recovering(&self.inner);
+        let now = Instant::now();
         self.shed_if_signalled(&mut guard);
         if let Some(&idx) = guard.map.get(&key) {
             guard.unlink(idx);

@@ -898,12 +898,15 @@ fn quarantine_stale_tmp_files(dir: &Path, table: AuditSpillTable) {
         let is_tmp = path
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case(TMP_EXTENSION));
+        if !is_tmp {
+            continue;
+        }
         let old_enough = std::fs::metadata(&path)
             .and_then(|m| m.modified())
             .ok()
             .and_then(|t| t.elapsed().ok())
             .is_some_and(|age| age >= stale);
-        if is_tmp && old_enough && path.is_file() {
+        if old_enough && path.is_file() {
             let moved = quarantine(dir, &path);
             // The process crashed before `spill` returned, so these rows were
             // never counted anywhere; they are not replayed, so they are lost.

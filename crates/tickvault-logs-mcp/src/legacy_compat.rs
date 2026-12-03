@@ -106,67 +106,93 @@ pub fn legacy_urllib_quote(s: &str) -> String {
 
 /// `fnmatch.fnmatch(name, pattern)` (posix, case-sensitive): `*` matches
 /// any run, `?` one char, `[seq]` a char class (`[!seq]` negated).
+///
+/// Iterative two-pointer / DP matcher (`O(|n| * |p|)` worst-case time,
+/// `O(1)` stack) so crafted patterns with repeated `*` cannot cause
+/// exponential backtracking or stack overflow.
 pub fn legacy_fnmatch(name: &str, pattern: &str) -> bool {
-    fn matches(n: &[char], p: &[char]) -> bool {
-        if p.is_empty() {
-            return n.is_empty();
-        }
-        match p[0] {
-            '*' => {
-                // Collapse consecutive stars.
-                let rest = &p[1..];
-                (0..=n.len()).any(|k| matches(&n[k..], rest))
-            }
-            '?' => !n.is_empty() && matches(&n[1..], &p[1..]),
-            '[' => {
-                if n.is_empty() {
-                    return false;
-                }
-                // Find closing ']' (a ']' immediately after '[' or '[!' is
-                // literal, per fnmatch/glob convention).
-                let negate = p.len() > 1 && p[1] == '!';
-                let class_start = if negate { 2 } else { 1 };
-                let mut close = None;
-                let mut j = class_start;
-                while j < p.len() {
-                    if p[j] == ']' && j > class_start {
-                        close = Some(j);
-                        break;
-                    }
-                    j += 1;
-                }
-                let Some(close) = close else {
-                    // Unterminated class: '[' is literal.
-                    return n[0] == '[' && matches(&n[1..], &p[1..]);
-                };
-                let class = &p[class_start..close];
-                let mut hit = false;
-                let mut k = 0;
-                while k < class.len() {
-                    if k + 2 < class.len() && class[k + 1] == '-' {
-                        if n[0] >= class[k] && n[0] <= class[k + 2] {
-                            hit = true;
-                        }
-                        k += 3;
-                    } else {
-                        if n[0] == class[k] {
-                            hit = true;
-                        }
-                        k += 1;
-                    }
-                }
-                if hit != negate {
-                    matches(&n[1..], &p[close + 1..])
-                } else {
-                    false
-                }
-            }
-            c => !n.is_empty() && n[0] == c && matches(&n[1..], &p[1..]),
-        }
-    }
     let n: Vec<char> = name.chars().collect();
     let p: Vec<char> = pattern.chars().collect();
-    matches(&n, &p)
+    let mut ni = 0usize;
+    let mut pi = 0usize;
+    let mut star_pi: Option<usize> = None;
+    let mut star_ni = 0usize;
+
+    while ni < n.len() {
+        if pi < p.len() {
+            match p[pi] {
+                '*' => {
+                    while pi < p.len() && p[pi] == '*' {
+                        pi += 1;
+                    }
+                    star_pi = Some(pi);
+                    star_ni = ni;
+                    continue;
+                }
+                '?' => {
+                    ni += 1;
+                    pi += 1;
+                    continue;
+                }
+                '[' => {
+                    let negate = pi + 1 < p.len() && p[pi + 1] == '!';
+                    let class_start = pi + if negate { 2 } else { 1 };
+                    let mut close = None;
+                    let mut j = class_start;
+                    while j < p.len() {
+                        if p[j] == ']' && j > class_start {
+                            close = Some(j);
+                            break;
+                        }
+                        j += 1;
+                    }
+                    let (matched, next_pi) = if let Some(close_idx) = close {
+                        let class = &p[class_start..close_idx];
+                        let mut hit = false;
+                        let mut k = 0;
+                        while k < class.len() {
+                            if k + 2 < class.len() && class[k + 1] == '-' {
+                                if n[ni] >= class[k] && n[ni] <= class[k + 2] {
+                                    hit = true;
+                                }
+                                k += 3;
+                            } else {
+                                if n[ni] == class[k] {
+                                    hit = true;
+                                }
+                                k += 1;
+                            }
+                        }
+                        (hit != negate, close_idx + 1)
+                    } else {
+                        (n[ni] == '[', pi + 1)
+                    };
+                    if matched {
+                        ni += 1;
+                        pi = next_pi;
+                        continue;
+                    }
+                }
+                c if n[ni] == c => {
+                    ni += 1;
+                    pi += 1;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        if let Some(sp) = star_pi {
+            star_ni += 1;
+            ni = star_ni;
+            pi = sp;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
 }
 
 /// Decode bytes as UTF-8 with legacy's `errors="ignore"` — invalid byte
@@ -349,5 +375,18 @@ mod tests {
         assert_eq!(ensure_ascii(&dumped), dumped);
         let already = "\"a\\u2014b\"";
         assert_eq!(ensure_ascii(already), already);
+    }
+
+    #[test]
+    fn fnmatch_repeated_stars_and_char_classes_never_backtrack_exponentially() {
+        assert!(!legacy_fnmatch(
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "****************************************b"
+        ));
+        assert!(legacy_fnmatch("order_runtime.rs", "*runtime*.rs"));
+        assert!(legacy_fnmatch("a1.rs", "a[0-9].rs"));
+        assert!(!legacy_fnmatch("a1.rs", "a[!0-9].rs"));
+        assert!(legacy_fnmatch("a].rs", "a[]].rs"));
+        assert!(legacy_fnmatch("a[.rs", "a[.rs"));
     }
 }
