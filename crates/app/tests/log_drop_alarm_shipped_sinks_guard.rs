@@ -613,10 +613,9 @@ fn bite_a_raw_name_default_value_or_extra_dimension_is_caught() {
         "default_value must fail"
     );
 
-    let sink_dim = tf.replacen(
+    let sink_dim = tf.replace(
         r#"      host = "$.host""#,
         "      host = \"$.host\"\n      sink = \"$.sink\"",
-        1,
     );
     assert_ne!(sink_dim, tf, "bite setup: the dimensions block moved");
     assert!(

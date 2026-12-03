@@ -144,7 +144,7 @@ resource "aws_lambda_function" "telegram_webhook" {
 
 resource "aws_cloudwatch_log_group" "telegram_webhook" {
   name              = "/aws/lambda/tv-${var.environment}-telegram-webhook"
-  retention_in_days = 14
+  retention_in_days = 7
   tags = {
     Project = "tickvault"
     Layer   = "L1-DETECT"

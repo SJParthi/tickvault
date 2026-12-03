@@ -199,7 +199,7 @@ resource "aws_lambda_function" "tv_boot_heartbeat_gate" {
 
 resource "aws_cloudwatch_log_group" "tv_boot_heartbeat_gate" {
   name              = "/aws/lambda/tv-${var.environment}-boot-heartbeat-gate"
-  retention_in_days = 14
+  retention_in_days = 7
 }
 
 # Open the boot-heartbeat window at 08:50 IST (03:20 UTC) Mon-Fri — 10 min after

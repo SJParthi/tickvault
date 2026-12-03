@@ -130,7 +130,7 @@ resource "aws_lambda_function" "dhan_token_minter" {
 
 resource "aws_cloudwatch_log_group" "dhan_token_minter" {
   name              = "/aws/lambda/tv-${var.environment}-dhan-token-minter"
-  retention_in_days = 30
+  retention_in_days = 7
   tags = {
     Project = "tickvault"
     Layer   = "L4-PREVENT"

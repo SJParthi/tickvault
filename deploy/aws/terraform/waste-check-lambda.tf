@@ -153,7 +153,7 @@ resource "aws_lambda_function_event_invoke_config" "aws_waste_check" {
 
 resource "aws_cloudwatch_log_group" "aws_waste_check" {
   name              = "/aws/lambda/tv-${var.environment}-aws-waste-check"
-  retention_in_days = 14
+  retention_in_days = 7
   tags = {
     Project = "tickvault"
     Layer   = "L5-AUDIT"
