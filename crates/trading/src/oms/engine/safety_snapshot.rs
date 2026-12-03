@@ -322,7 +322,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_oms_snapshot_restore_intraday_cross_epoch_and_corrupt_dry_run_block() {
-        let now_secs = 1_796_200_000_u64;
+        let now_ist_day = (chrono::Utc::now().timestamp() + 19_800).div_euclid(86_400);
+        let now_secs = (now_ist_day * 86_400 - 19_800 + 10 * 3_600) as u64;
         let mut oms = test_oms();
         let rev0 = oms.safety_state_revision_tuple();
         let order_id = oms

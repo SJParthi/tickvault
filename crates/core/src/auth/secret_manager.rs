@@ -1568,11 +1568,11 @@ mod tests {
             );
         }
         assert!(
-            production.contains("force_renewal("),
+            production.contains("force_renewal(") || production.contains("force_renewal_since("),
             "mid_session_watchdog.rs (production region) MUST call \
-             `force_renewal` — the AUTH-GAP-05 forced re-mint trigger \
-             reuses the EXISTING TokenManager renewal machinery (never a \
-             fork)."
+             `force_renewal` or `force_renewal_since` — the AUTH-GAP-05 forced \
+             re-mint trigger reuses the EXISTING TokenManager renewal machinery \
+             (never a fork)."
         );
         // COV-R6-1 (2026-07-07): the loop binds the decision once
         // (`let decision = decide_remint(`), applies the retry-once episode

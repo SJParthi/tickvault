@@ -852,10 +852,21 @@ mod tests {
     async fn spawn_kernel_rx_queue_sampler_scoped_stops_on_drop() {
         let guard = spawn_kernel_rx_queue_sampler_scoped();
         let shutdown = Arc::clone(&guard.shutdown);
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert!(
+            Arc::strong_count(&shutdown) >= 2,
+            "spawned sampler task must hold a clone of its scoped shutdown Notify"
+        );
         drop(guard);
-        // Verify another waiter never blocks forever once dropped; task exits cleanly.
-        shutdown.notify_one();
+        let exited = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while Arc::strong_count(&shutdown) > 1 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(
+            exited.is_ok(),
+            "scoped kernel_rx_queue_sampler task must exit promptly when guard drops"
+        );
     }
 
     // A trimmed /proc/net/netstat: TcpExt header, TcpExt values, then the

@@ -4275,9 +4275,7 @@ impl TickWriter {
                     // to disk on the drain below. Park them in RAM instead
                     // while the bound allows; the next flush retries. The
                     // floor stays held, since the batch is still on its way.
-                    if !(self.wal_defer_check)(range.0, range.1, unbacked)
-                        && self.park_rescue_fits(&returned)
-                    {
+                    if (range.0 == 0 || unbacked) && self.park_rescue_fits(&returned) {
                         self.park_rescue(returned);
                         wm.note_ticks_handed_off();
                         self.pending = 0;

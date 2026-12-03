@@ -4184,6 +4184,26 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn test_force_renewal_since_skips_a_replaced_credential() {
+        let manager = make_test_manager(None);
+        let probed = manager.renew_generation();
+        manager
+            .renew_generation
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+        assert!(
+            manager.force_renewal_since(probed).await.is_ok(),
+            "watchdog remint must coalesce when another task rotated the token after the probe"
+        );
+        assert!(
+            manager
+                .force_renewal_since(manager.renew_generation())
+                .await
+                .is_err(),
+            "watchdog remint on the current generation must attempt real renewal"
+        );
+    }
+
     /// Audit PR22 ratchet: every production install of a usable token bumps
     /// `renew_generation` within the next few lines. A store that skips it
     /// would let a socket that dialled with the previous token skip its

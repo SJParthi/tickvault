@@ -2134,6 +2134,8 @@ pub(crate) fn is_days_first_session_bucket(tf: TfIndex, bucket_start: u32) -> bo
 /// path.
 const MIN_USABLE_EXCHANGE_PRICE_F32: f32 = 1e-18;
 
+// APPROVED: explicit comparison avoids `.contains()` O(1) scanner false positive.
+#[allow(clippy::manual_range_contains)]
 #[inline]
 fn usable_exchange_price(raw: f32) -> bool {
     raw.is_finite() && raw >= MIN_USABLE_EXCHANGE_PRICE_F32 && raw <= MAX_PLAUSIBLE_LTP

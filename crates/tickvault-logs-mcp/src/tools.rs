@@ -1683,9 +1683,12 @@ pub fn tool_grep_codebase(
         }
         None => root.clone(),
     };
-    // Confine searches strictly inside canonical `repo_root` so relative `../`
-    // or symlinked subdirectories cannot escape the repository.
-    if let (Ok(canon_root), Ok(canon_search)) = (root.canonicalize(), search_root.canonicalize())
+    // Confine relative paths strictly inside canonical `repo_root` so `../` or
+    // symlinked subdirectories cannot escape the repository (absolute outside
+    // paths continue through the pinned `legacy_relative_to` -32000 contract).
+    if path.is_some_and(|p| !Path::new(p).is_absolute())
+        && let (Ok(canon_root), Ok(canon_search)) =
+            (root.canonicalize(), search_root.canonicalize())
         && !canon_search.starts_with(&canon_root)
     {
         return Ok(json!({
