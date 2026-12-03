@@ -3093,7 +3093,21 @@ pub const MAX_PACKET_INDEX: u64 = (1 << PACKET_INDEX_BITS) - 1;
 /// rates above ~7,600 frames/s the counter advances on `prev+1` faster than the
 /// wall clock. At 10,000 frames/s that drift is ≈113 days of clock-equivalent
 /// per calendar year, against ≈236 years of headroom.
-static WAL_FRAME_SEQ: AtomicU64 = AtomicU64::new(0);
+#[repr(align(64))]
+struct CacheAlignedAtomicU64(AtomicU64);
+impl CacheAlignedAtomicU64 {
+    const fn new(v: u64) -> Self {
+        Self(AtomicU64::new(v))
+    }
+}
+impl std::ops::Deref for CacheAlignedAtomicU64 {
+    type Target = AtomicU64;
+    fn deref(&self) -> &AtomicU64 {
+        &self.0
+    }
+}
+
+static WAL_FRAME_SEQ: CacheAlignedAtomicU64 = CacheAlignedAtomicU64::new(0);
 
 /// The highest frame sequence on disk when this process's WAL writer claimed
 /// its directory (audit PR31b-2). Every frame at or below it was captured by
@@ -3153,7 +3167,7 @@ pub(crate) const fn round_up_to_frame_base(seq: u64) -> u64 {
 /// episode by the minter ([`note_lead_began_in`]); cleared only by
 /// `wal_clock_step::record_pending_counter_lead`, after it recorded the
 /// episode as a step window.
-static LEAD_SINCE_NANOS: AtomicU64 = AtomicU64::new(0);
+static LEAD_SINCE_NANOS: CacheAlignedAtomicU64 = CacheAlignedAtomicU64::new(0);
 
 /// [`crate::wal_clock_step::COUNTER_LEAD_RECORD_NANOS`] in frame bases
 /// (3,814 bases of 131,072 ns, 499.9 ms).
