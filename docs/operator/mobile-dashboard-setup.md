@@ -115,17 +115,17 @@ we add the SELECT-only proxy as a second layer.
 ### 3.3 Health dashboard — metrics that already flow to CloudWatch
 Namespace `Tickvault/Prod`, dimension `host`. Add panels for:
 
-| Panel | Metric | Healthy = |
+| Panel | Metric (verified in `deploy/aws/cloudwatch-agent.json`) | Healthy = |
 |---|---|---|
-| Feed alive | `tv_websocket_pool_all_dead` | `0` |
-| Order feed alive | `tv_order_update_ws_active` | `≥ 1` |
+| Live feed stack up | `tv_dhan_feed_stack_up` | `1` |
+| Alive WS sockets | `tv_dhan_ws_alive_connections` | `≥ 1` |
+| Last tick age | `tv_dhan_feed_last_tick_age_secs` | `< 15s` |
 | QuestDB connected | `tv_questdb_disconnected_seconds` | `0` |
-| Silent instruments | `tv_tick_gap_instruments_silent` | `0` |
+| Suspended WAL tables | `tv_questdb_wal_suspended_tables` | `0` |
 | Token life left | `tv_token_remaining_seconds` | `> 14400` |
-| Ticks dropped | `tv_spill_dropped_total` *(retired 2026-07-18 — stage-4 dead-producer sweep; zero emit sites)* | `0` |
-| Candles sealed | `tv_aggregator_seals_emitted_total` | rising |
-| Overall score | `tv_realtime_guarantee_score` | `≥ 0.95` |
-| Clock skew | `tv_clock_skew_seconds` | `< 2` |
+| Spill free bytes | `tv_spill_dir_free_bytes` | `> 20 GiB` |
+| Ticks lost / critical drop | `tv_ticks_lost_total`, `tv_ws_frame_spill_drop_critical` | `0` |
+| Daily realized P&L | `tv_daily_pnl` | within daily limit |
 
 ### 3.4 Live ticks (QuestDB) — read-only, no public port
 1. In Grafana: **Connections → Private data source connect (PDC)** → follow the wizard. It gives a

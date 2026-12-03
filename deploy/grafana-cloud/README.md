@@ -10,20 +10,19 @@ One importable dashboard that shows **everything from your phone or laptop** —
 
 | Section | Panels | Source |
 |---|---|---|
-| **Health at a glance** | overall score, market feed, order feed, QuestDB-down, clock skew, token life, silent instruments, ticks dropped, orders rejected | CloudWatch `Tickvault/Prod` (19 real metrics) |
-| **Trends** | candles sealed (rising), health score + WS failures over time | CloudWatch |
-| **Live ticks** | total ticks, ticks-per-minute, latest 50 ticks | QuestDB (read-only) |
+| **Health at a glance** | Dhan live feed stack, alive WS sockets, last tick age, QuestDB disconnected, suspended WAL tables, token life, spill free bytes, daily P&L, boot completed, critical tick/WAL drops | CloudWatch `Tickvault/Prod` (live EMF metrics) |
+| **Zero-loss & persistence trends** | ticks dropped/spilled, depth drops/spills, WS socket park, tick/depth persist errors, ILP discards, seal-drain drops, spill replay quarantines | CloudWatch `Tickvault/Prod` |
+| **Live ticks** | ticks stored today, latest 50 ticks | QuestDB (read-only `SELECT` via PDC) |
 
-Every panel points at a **real metric the app already publishes** (verified against
-the DEPLOYED EMF declaration in `deploy/aws/terraform/user-data.sh.tftpl` — the single
-source of truth that `amazon-cloudwatch-agent-ctl -a fetch-config` actually loads on the
-box. `deploy/aws/cloudwatch-agent.json` is a byte-for-byte reference copy of that same
-declaration, kept in sync by the `cloudwatch_app_alarms_wiring.rs` drift-guard) — nothing invented.
+Every CloudWatch panel points at a **real metric the app already publishes** — verified against
+the single source of truth [`deploy/aws/cloudwatch-agent.json`](../aws/cloudwatch-agent.json)
+(pinned against Rust emit sites by `emf_selector_producer_guard.rs` and
+checked against this JSON by `grafana_dashboard_wiring.rs`) — nothing invented or retired.
 
 ## Import (one-time, ~1 min)
 
 1. In Grafana Cloud: **Dashboards → New → Import**.
-2. Upload `tickvault-operator-dashboard.json` (or paste its contents).
+2. Upload [`tickvault-operator-dashboard.json`](./tickvault-operator-dashboard.json) (or paste its contents).
 3. When prompted, pick your two datasources:
    - **CloudWatch (Tickvault/Prod)** — see mobile-dashboard-setup §3.2 (Assume Role, region `ap-south-1`, read-only).
    - **QuestDB (PostgreSQL via PDC)** — see §3.4 (Private Datasource Connect, host `localhost:8812`, DB `qdb`). *Install the PDC agent only after the box is stable.*
@@ -37,7 +36,7 @@ declaration, kept in sync by the `cloudwatch_app_alarms_wiring.rs` drift-guard) 
 
 - This is **view-only observability**. It cannot place orders and does not touch the
   O(1) tick hot path.
-- QuestDB read access is **read-only by convention** (panels only `SELECT`). For a
-  hard lock, see mobile-dashboard-setup §4 (SELECT-only proxy).
-- The 13 health metrics publish at the agent's 60s interval, so health tiles update
+- QuestDB read access is **read-only by convention** (panels only `SELECT`, enforced by
+  `grafana_dashboard_wiring.rs`). For a hard lock, see mobile-dashboard-setup §4 (SELECT-only proxy).
+- CloudWatch EMF metrics publish at the agent's 60s interval, so health tiles update
   ~once a minute; the QuestDB tick panels are as fresh as the live writes.

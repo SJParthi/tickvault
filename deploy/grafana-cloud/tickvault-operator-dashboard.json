@@ -1,0 +1,445 @@
+{
+  "__inputs": [
+    {
+      "name": "DS_CLOUDWATCH",
+      "label": "CloudWatch (Tickvault/Prod)",
+      "description": "AWS CloudWatch datasource reading Tickvault/Prod in ap-south-1 (read-only IAM role)",
+      "type": "datasource",
+      "pluginId": "cloudwatch",
+      "pluginName": "CloudWatch"
+    },
+    {
+      "name": "DS_QUESTDB",
+      "label": "QuestDB (PostgreSQL via PDC)",
+      "description": "Read-only QuestDB PostgreSQL wire datasource via Grafana Private Datasource Connect",
+      "type": "datasource",
+      "pluginId": "grafana-postgresql-datasource",
+      "pluginName": "PostgreSQL"
+    }
+  ],
+  "annotations": {
+    "list": []
+  },
+  "description": "TickVault operator mobile & desktop dashboard (₹0 Grafana Cloud, zero EC2 RAM). Every CloudWatch metric is verified against deploy/aws/cloudwatch-agent.json and every QuestDB panel is SELECT-only.",
+  "editable": true,
+  "fiscalYearStartMonth": 3,
+  "graphTooltip": 1,
+  "id": null,
+  "links": [],
+  "panels": [
+    {
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 0 },
+      "id": 1,
+      "title": "Health at a Glance (CloudWatch Tickvault/Prod — 60s EMF)",
+      "type": "row"
+    },
+    {
+      "datasource": { "type": "cloudwatch", "uid": "${DS_CLOUDWATCH}" },
+      "fieldConfig": {
+        "defaults": {
+          "mappings": [
+            { "options": { "0": { "color": "red", "text": "DOWN" }, "1": { "color": "green", "text": "UP" } }, "type": "value" }
+          ],
+          "thresholds": { "mode": "absolute", "steps": [{ "color": "red", "value": null }, { "color": "green", "value": 1 }] }
+        }
+      },
+      "gridPos": { "h": 4, "w": 4, "x": 0, "y": 1 },
+      "id": 2,
+      "title": "Dhan Live Feed Stack",
+      "type": "stat",
+      "targets": [
+        {
+          "dimensions": { "host": "tickvault-prod" },
+          "metricName": "tv_dhan_feed_stack_up",
+          "namespace": "Tickvault/Prod",
+          "period": "60",
+          "refId": "A",
+          "region": "ap-south-1",
+          "statistic": "Minimum"
+        }
+      ]
+    },
+    {
+      "datasource": { "type": "cloudwatch", "uid": "${DS_CLOUDWATCH}" },
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": { "mode": "absolute", "steps": [{ "color": "red", "value": null }, { "color": "green", "value": 1 }] }
+        }
+      },
+      "gridPos": { "h": 4, "w": 4, "x": 4, "y": 1 },
+      "id": 3,
+      "title": "Alive Dhan WS Sockets",
+      "type": "stat",
+      "targets": [
+        {
+          "dimensions": { "host": "tickvault-prod" },
+          "metricName": "tv_dhan_ws_alive_connections",
+          "namespace": "Tickvault/Prod",
+          "period": "60",
+          "refId": "A",
+          "region": "ap-south-1",
+          "statistic": "Minimum"
+        }
+      ]
+    },
+    {
+      "datasource": { "type": "cloudwatch", "uid": "${DS_CLOUDWATCH}" },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }, { "color": "yellow", "value": 15 }, { "color": "red", "value": 60 }] }
+        }
+      },
+      "gridPos": { "h": 4, "w": 4, "x": 8, "y": 1 },
+      "id": 4,
+      "title": "Last Tick Age",
+      "type": "stat",
+      "targets": [
+        {
+          "dimensions": { "host": "tickvault-prod" },
+          "metricName": "tv_dhan_feed_last_tick_age_secs",
+          "namespace": "Tickvault/Prod",
+          "period": "60",
+          "refId": "A",
+          "region": "ap-south-1",
+          "statistic": "Maximum"
+        }
+      ]
+    },
+    {
+      "datasource": { "type": "cloudwatch", "uid": "${DS_CLOUDWATCH}" },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }, { "color": "red", "value": 1 }] }
+        }
+      },
+      "gridPos": { "h": 4, "w": 4, "x": 12, "y": 1 },
+      "id": 5,
+      "title": "QuestDB Disconnected",
+      "type": "stat",
+      "targets": [
+        {
+          "dimensions": { "host": "tickvault-prod" },
+          "metricName": "tv_questdb_disconnected_seconds",
+          "namespace": "Tickvault/Prod",
+          "period": "60",
+          "refId": "A",
+          "region": "ap-south-1",
+          "statistic": "Maximum"
+        }
+      ]
+    },
+    {
+      "datasource": { "type": "cloudwatch", "uid": "${DS_CLOUDWATCH}" },
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }, { "color": "red", "value": 1 }] }
+        }
+      },
+      "gridPos": { "h": 4, "w": 4, "x": 16, "y": 1 },
+      "id": 6,
+      "title": "Suspended QuestDB WAL Tables",
+      "type": "stat",
+      "targets": [
+        {
+          "dimensions": { "host": "tickvault-prod" },
+          "metricName": "tv_questdb_wal_suspended_tables",
+          "namespace": "Tickvault/Prod",
+          "period": "60",
+          "refId": "A",
+          "region": "ap-south-1",
+          "statistic": "Maximum"
+        }
+      ]
+    },
+    {
+      "datasource": { "type": "cloudwatch", "uid": "${DS_CLOUDWATCH}" },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "thresholds": { "mode": "absolute", "steps": [{ "color": "red", "value": null }, { "color": "yellow", "value": 7200 }, { "color": "green", "value": 14400 }] }
+        }
+      },
+      "gridPos": { "h": 4, "w": 4, "x": 20, "y": 1 },
+      "id": 7,
+      "title": "Dhan Token Remaining",
+      "type": "stat",
+      "targets": [
+        {
+          "dimensions": { "host": "tickvault-prod" },
+          "metricName": "tv_token_remaining_seconds",
+          "namespace": "Tickvault/Prod",
+          "period": "60",
+          "refId": "A",
+          "region": "ap-south-1",
+          "statistic": "Minimum"
+        }
+      ]
+    },
+    {
+      "datasource": { "type": "cloudwatch", "uid": "${DS_CLOUDWATCH}" },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes",
+          "thresholds": { "mode": "absolute", "steps": [{ "color": "red", "value": null }, { "color": "yellow", "value": 10737418240 }, { "color": "green", "value": 21474836480 }] }
+        }
+      },
+      "gridPos": { "h": 4, "w": 6, "x": 0, "y": 5 },
+      "id": 8,
+      "title": "Spill Dir Free Space",
+      "type": "stat",
+      "targets": [
+        {
+          "dimensions": { "host": "tickvault-prod" },
+          "metricName": "tv_spill_dir_free_bytes",
+          "namespace": "Tickvault/Prod",
+          "period": "60",
+          "refId": "A",
+          "region": "ap-south-1",
+          "statistic": "Minimum"
+        }
+      ]
+    },
+    {
+      "datasource": { "type": "cloudwatch", "uid": "${DS_CLOUDWATCH}" },
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": { "mode": "absolute", "steps": [{ "color": "red", "value": null }, { "color": "green", "value": 0 }] }
+        }
+      },
+      "gridPos": { "h": 4, "w": 6, "x": 6, "y": 5 },
+      "id": 9,
+      "title": "Daily Realized P&L (INR)",
+      "type": "stat",
+      "targets": [
+        {
+          "dimensions": { "host": "tickvault-prod" },
+          "metricName": "tv_daily_pnl",
+          "namespace": "Tickvault/Prod",
+          "period": "60",
+          "refId": "A",
+          "region": "ap-south-1",
+          "statistic": "Average"
+        }
+      ]
+    },
+    {
+      "datasource": { "type": "cloudwatch", "uid": "${DS_CLOUDWATCH}" },
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": { "mode": "absolute", "steps": [{ "color": "red", "value": null }, { "color": "green", "value": 1 }] }
+        }
+      },
+      "gridPos": { "h": 4, "w": 6, "x": 12, "y": 5 },
+      "id": 10,
+      "title": "Boot Completed",
+      "type": "stat",
+      "targets": [
+        {
+          "dimensions": { "host": "tickvault-prod" },
+          "metricName": "tv_boot_completed",
+          "namespace": "Tickvault/Prod",
+          "period": "60",
+          "refId": "A",
+          "region": "ap-south-1",
+          "statistic": "Minimum"
+        }
+      ]
+    },
+    {
+      "datasource": { "type": "cloudwatch", "uid": "${DS_CLOUDWATCH}" },
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }, { "color": "red", "value": 1 }] }
+        }
+      },
+      "gridPos": { "h": 4, "w": 6, "x": 18, "y": 5 },
+      "id": 11,
+      "title": "Critical Tick / WAL / Spill Drops",
+      "type": "stat",
+      "targets": [
+        {
+          "dimensions": { "host": "tickvault-prod" },
+          "metricName": "tv_ticks_lost_total",
+          "namespace": "Tickvault/Prod",
+          "period": "60",
+          "refId": "A",
+          "region": "ap-south-1",
+          "statistic": "Sum"
+        },
+        {
+          "dimensions": { "host": "tickvault-prod" },
+          "metricName": "tv_dhan_ws_wal_dropped_total",
+          "namespace": "Tickvault/Prod",
+          "period": "60",
+          "refId": "B",
+          "region": "ap-south-1",
+          "statistic": "Sum"
+        }
+      ]
+    },
+    {
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 9 },
+      "id": 12,
+      "title": "Zero-Loss & Persistence Integrity Trends (CloudWatch)",
+      "type": "row"
+    },
+    {
+      "datasource": { "type": "cloudwatch", "uid": "${DS_CLOUDWATCH}" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 10 },
+      "id": 13,
+      "title": "Tick / Depth / WS Backpressure & Spills",
+      "type": "timeseries",
+      "targets": [
+        {
+          "dimensions": { "host": "tickvault-prod" },
+          "metricName": "tv_ticks_dropped_total",
+          "namespace": "Tickvault/Prod",
+          "period": "60",
+          "refId": "A",
+          "region": "ap-south-1",
+          "statistic": "Sum"
+        },
+        {
+          "dimensions": { "host": "tickvault-prod" },
+          "metricName": "tv_ticks_spilled_total",
+          "namespace": "Tickvault/Prod",
+          "period": "60",
+          "refId": "B",
+          "region": "ap-south-1",
+          "statistic": "Sum"
+        },
+        {
+          "dimensions": { "host": "tickvault-prod" },
+          "metricName": "tv_depth_rows_dropped_total",
+          "namespace": "Tickvault/Prod",
+          "period": "60",
+          "refId": "C",
+          "region": "ap-south-1",
+          "statistic": "Sum"
+        },
+        {
+          "dimensions": { "host": "tickvault-prod" },
+          "metricName": "tv_depth_rows_spilled_total",
+          "namespace": "Tickvault/Prod",
+          "period": "60",
+          "refId": "D",
+          "region": "ap-south-1",
+          "statistic": "Sum"
+        },
+        {
+          "dimensions": { "host": "tickvault-prod" },
+          "metricName": "tv_dhan_ws_park_total",
+          "namespace": "Tickvault/Prod",
+          "period": "60",
+          "refId": "E",
+          "region": "ap-south-1",
+          "statistic": "Sum"
+        }
+      ]
+    },
+    {
+      "datasource": { "type": "cloudwatch", "uid": "${DS_CLOUDWATCH}" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 10 },
+      "id": 14,
+      "title": "Persistence Errors, ILP Discards & Replay Quarantines",
+      "type": "timeseries",
+      "targets": [
+        {
+          "dimensions": { "host": "tickvault-prod" },
+          "metricName": "tv_tick_persist_errors_total",
+          "namespace": "Tickvault/Prod",
+          "period": "60",
+          "refId": "A",
+          "region": "ap-south-1",
+          "statistic": "Sum"
+        },
+        {
+          "dimensions": { "host": "tickvault-prod" },
+          "metricName": "tv_depth_persist_errors_total",
+          "namespace": "Tickvault/Prod",
+          "period": "60",
+          "refId": "B",
+          "region": "ap-south-1",
+          "statistic": "Sum"
+        },
+        {
+          "dimensions": { "host": "tickvault-prod" },
+          "metricName": "tv_ilp_rows_discarded_total",
+          "namespace": "Tickvault/Prod",
+          "period": "60",
+          "refId": "C",
+          "region": "ap-south-1",
+          "statistic": "Sum"
+        },
+        {
+          "dimensions": { "host": "tickvault-prod" },
+          "metricName": "tv_seal_writer_drain_dropped_total",
+          "namespace": "Tickvault/Prod",
+          "period": "60",
+          "refId": "D",
+          "region": "ap-south-1",
+          "statistic": "Sum"
+        },
+        {
+          "dimensions": { "host": "tickvault-prod" },
+          "metricName": "tv_tick_spill_replay_quarantined_total",
+          "namespace": "Tickvault/Prod",
+          "period": "60",
+          "refId": "E",
+          "region": "ap-south-1",
+          "statistic": "Sum"
+        }
+      ]
+    },
+    {
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 18 },
+      "id": 15,
+      "title": "Live Market Data (QuestDB Read-Only SELECT via PDC)",
+      "type": "row"
+    },
+    {
+      "datasource": { "type": "grafana-postgresql-datasource", "uid": "${DS_QUESTDB}" },
+      "gridPos": { "h": 6, "w": 8, "x": 0, "y": 19 },
+      "id": 16,
+      "title": "Ticks Stored Today",
+      "type": "stat",
+      "targets": [
+        {
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT count() AS ticks_today FROM ticks WHERE ts >= date_trunc('day', now());",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "datasource": { "type": "grafana-postgresql-datasource", "uid": "${DS_QUESTDB}" },
+      "gridPos": { "h": 6, "w": 16, "x": 8, "y": 19 },
+      "id": 17,
+      "title": "Latest 50 Ticks (Read-Only)",
+      "type": "table",
+      "targets": [
+        {
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT ts, security_id, segment, ltp, volume FROM ticks ORDER BY ts DESC LIMIT 50;",
+          "refId": "A"
+        }
+      ]
+    }
+  ],
+  "refresh": "30s",
+  "schemaVersion": 39,
+  "tags": ["tickvault", "operator", "cloudwatch", "questdb"],
+  "templating": { "list": [] },
+  "time": { "from": "now-6h", "to": "now" },
+  "timezone": "Asia/Kolkata",
+  "title": "TickVault — Operator Dashboard",
+  "uid": "tickvault-operator-v1",
+  "version": 1
+}
