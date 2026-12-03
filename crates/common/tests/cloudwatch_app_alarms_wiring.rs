@@ -1162,10 +1162,17 @@ fn test_emf_metric_selectors_name_count_is_pinned() {
     // two back (44 -> 46): tv_dhan_live_universe_fallback_total and
     // tv_tick_spill_replay_quarantined_total, read by the restored
     // live-universe-fallback and tick-spill-quarantined data-loss pages.
+    // 2026-12-03: 46 -> 23, a REMOVAL (Quote-53 Tier-1+2 consolidation, operator
+    // authorization): 13 multi-metric-math/log-drop counters moved onto free
+    // `/tickvault/prod/metrics` log metric filters (cold_backup_failing,
+    // order_audit_chain_loss, durable_floor_breach, log_lines_dropped_shipped)
+    // and 10 standalone counters folded into `loss-group-alarms.tf` (65 -> 75
+    // filters, total 93 <= 95). Zero paging coverage lost; local /metrics keeps all.
     assert_eq!(
         names.len(),
-        46,
-        "Z+ L2 VERIFY ratchet: expected exactly 46 names in the MAIN EMF \
+        23,
+        "Z+ L2 VERIFY ratchet: expected exactly 23 names in the MAIN EMF \
+         (2026-12-03: 46 -> 23, Quote-53 Tier-1+2 /metrics log-filter consolidation.) \
          (2026-11-11: 109 -> 46, the names no kept alarm reads after the Quote 53 \
          alarm review, docs/audits/2026-11-alarm-review.md, with the two names its \
          review put back for the restored fallback and quarantine pages.) \
@@ -1473,7 +1480,9 @@ fn test_emf_metric_selectors_name_count_is_pinned() {
         // surface dropping rows. A partial revert of the 2026-08-09 widening
         // still fails loudly on any of them.
         "tv_questdb_wal_suspended_tables", // QuestDB silently stops accepting writes
-        "tv_order_audit_rows_discarded_total", // SEBI 5-yr audit row loss
+                                           // tv_order_audit_rows_discarded_total moved 2026-12-03 (Quote-53
+                                           // Tier-1 consolidation) onto the free /metrics log filter feeding
+                                           // tv_order_audit_chain_loss_total in order-side-alarms.tf; checked below.
                                            // tv_oom_kills_total and tv_ram_store_dropped_total left 2026-11-11
                                            // (Quote 53, no kept alarm reads them; the OOM kill still pages through
                                            // the PROC-01 log filter).
@@ -1485,6 +1494,12 @@ fn test_emf_metric_selectors_name_count_is_pinned() {
              read them as real CloudWatch metrics)."
         );
     }
+    let order_side_tf = read("deploy/aws/terraform/order-side-alarms.tf");
+    assert!(
+        order_side_tf.contains("tv_order_audit_rows_discarded_total"),
+        "SEBI 5-yr audit row loss counter tv_order_audit_rows_discarded_total must stay \
+         routed by order-side-alarms.tf log metric filters"
+    );
 }
 
 #[test]

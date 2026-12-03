@@ -154,12 +154,8 @@ pub const GENERIC_SAFE_LINE: &str = "🔔 Alert received — details are in the 
 ///
 /// O(n) scan per lookup — cold path (a handful of alarm renders per SNS
 /// batch), deliberately not a hash map so the table stays a reviewable literal.
-pub const ALARM_PHRASES: [(&str, &str); 87] = [
+pub const ALARM_PHRASES: [(&str, &str); 77] = [
     // ---- capacity + candle building ----
-    (
-        "aggregator-slots-exhausted",
-        "🔷 DHAN: ran out of candle slots — some instruments are no longer getting candles",
-    ),
     (
         "seal-writer-dropped",
         "Finished candles were thrown away instead of being saved",
@@ -231,26 +227,6 @@ pub const ALARM_PHRASES: [(&str, &str); 87] = [
         "A rescue file of prices was set aside because the database refused it — those prices are not in the database until someone re-sends them",
     ),
     (
-        "wal-frames-not-recovered",
-        "Saved market data could not be recovered at start-up — that data is gone",
-    ),
-    (
-        "tick-rescue-abandoned",
-        "Prices marked as rescued may never have reached the disk file — treat this session's price count as unproven",
-    ),
-    (
-        "wal-spill-shutdown-incomplete",
-        "The app was cut off while still writing captured market data — those frames were never saved and cannot be recovered",
-    ),
-    (
-        "wal-replay-unknown-magic",
-        "A saved market data file is in a format this app cannot read — that data is gone",
-    ),
-    (
-        "offload-writer-shutdown-incomplete",
-        "The app shut down before it finished saving everything it was holding",
-    ),
-    (
         "cold-backup-failing",
         "Copies of captured market data are not reaching cloud storage — the files are kept on the server, but the disk will fill",
     ),
@@ -258,7 +234,7 @@ pub const ALARM_PHRASES: [(&str, &str); 87] = [
         "log-lines-dropped",
         "Log lines were dropped because the log writer fell behind — part of the record is missing",
     ),
-    // ---- loss groups (noise lock §2.10, 2026-10-05) ----
+    // ---- loss groups (noise lock §2.10, 2026-10-05; +10 folded Tier-2 2026-12-03) ----
     (
         "market-data-refused",
         "🔷 DHAN: some received market data could not be saved and was set aside or refused — part of the record is missing",
@@ -301,10 +277,6 @@ pub const ALARM_PHRASES: [(&str, &str); 87] = [
         "🔷 DHAN: live prices arrived but were never safely stored — that data is gone",
     ),
     (
-        "dhan-contract-universe-failed",
-        "🔷 DHAN: could not work out today's contract list — most instruments are unsubscribed",
-    ),
-    (
         "ws-no-alive-connections",
         "🔷 DHAN: no live market data connections are up",
     ),
@@ -313,23 +285,11 @@ pub const ALARM_PHRASES: [(&str, &str); 87] = [
         "🔷 DHAN: the live feed is not using today's full instrument list — some instruments are not being watched",
     ),
     (
-        "ws-ring-full",
-        "🔷 DHAN: the incoming price buffer is full — new prices are being refused",
-    ),
-    (
-        "ws-ring-bytes-full",
-        "🔷 DHAN: the incoming price buffer has hit its size limit — new prices are being refused",
-    ),
-    (
         "token-remaining-low",
         "🔷 DHAN: access token expires soon — the live price feed stops if it is not renewed",
     ),
     // ---- orders + risk ----
     ("order-audit-chain-loss", "Order history rows were lost"),
-    (
-        "order-update-dropped",
-        "🔷 DHAN: an order update from the broker reached nothing in the app — that update is missing",
-    ),
     // ---- helper Lambdas: is it erroring? ----
     (
         "budget-killswitch-errors",
@@ -2709,7 +2669,7 @@ mod tests {
 
         // A different alarm, deep inside the first one's active streak.
         let other = fold_records(
-            &[alarm("tv-prod-wal-frames-not-recovered", "ALARM")],
+            &[alarm("tv-prod-market-data-refused", "ALARM")],
             1_000_000.0 + 121.0,
             &mut cache,
         );
@@ -2721,7 +2681,7 @@ mod tests {
             other[0]
         );
         assert!(
-            other[0].contains("could not be recovered at start-up"),
+            other[0].contains("some received market data could not be saved"),
             "the second alarm must carry its OWN phrase: {:?}",
             other[0]
         );

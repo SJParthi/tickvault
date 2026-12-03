@@ -130,10 +130,11 @@ fn emf_selected() -> BTreeSet<String> {
             .unwrap_or(chunk.len());
         names.insert(format!("tv_{}", &chunk[..end]));
     }
-    // Floor 50 -> 30 on 2026-11-11: operator Quote 53 trimmed the selector to
-    // the 44 names a kept alarm reads (docs/audits/2026-11-alarm-review.md).
+    // Floor 50 -> 30 on 2026-11-11 (Quote 53); 30 -> 20 on 2026-12-03 (Quote-53
+    // Tier-1+2 consolidation moved 23 counters onto free /metrics log filters,
+    // leaving 23 EMF names).
     assert!(
-        names.len() > 30,
+        names.len() >= 20,
         "parsed only {} EMF names — the selector parser is broken",
         names.len()
     );
@@ -411,10 +412,11 @@ fn every_emf_selected_loss_series_is_seeded() {
         .iter()
         .filter(|n| LOSS_WORDS.iter().any(|w| n.contains(w)))
         .collect();
-    // Floor 30 -> 15 on 2026-11-11: operator Quote 53 left 19 loss-shaped
-    // names in the selector (the ones a kept alarm reads, measured).
+    // Floor 30 -> 15 on 2026-11-11 (Quote 53); 15 -> 5 on 2026-12-03 (Quote-53
+    // Tier-1+2 consolidation moved 23 counters onto free /metrics log filters,
+    // leaving 7 loss-shaped EMF names, measured).
     assert!(
-        loss.len() >= 15,
+        loss.len() >= 5,
         "only {} loss-shaped EMF series found — the filter or the selector \
          parse is broken and this test would pass vacuously",
         loss.len()

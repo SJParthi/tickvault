@@ -604,7 +604,7 @@ resource "aws_lambda_function" "tv_market_hours_liveness_gate" {
 
 resource "aws_cloudwatch_log_group" "tv_market_hours_liveness_gate" {
   name              = "/aws/lambda/tv-${var.environment}-market-hours-liveness-gate"
-  retention_in_days = 14
+  retention_in_days = 7
 }
 
 # ---------------------------------------------------------------------------

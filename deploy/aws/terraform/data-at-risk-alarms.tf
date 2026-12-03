@@ -43,60 +43,50 @@
 # loss. 2 of 3 periods because one failed upload is retried on the next pass
 # (every 2 minutes outside the session); a failure that lasts half an hour is
 # the page.
-resource "aws_cloudwatch_metric_alarm" "cold_backup_failing" {
-  alarm_name        = "tv-${var.environment}-cold-backup-failing"
-  alarm_description = "CAPTURED MARKET DATA IS NOT REACHING CLOUD STORAGE. Sums three counters: raw frame segment uploads that failed, seal-spill and quarantine file uploads that failed, and verified uploads whose local marker could not be written. Nothing is deleted without a verified copy, so the files stay on the server and the disk fills instead. DO: (1) check S3 reachability and the instance role (aws s3 ls s3://tv-prod-cold/raw-frames/ from the box). (2) grep /tickvault/<env>/app for STORAGE-GAP-04 lines; they name the set and the error. (3) df -h /data - the disk alarms are the next thing to fire if this persists. Runbook: docs/error-runbooks/wave-2-error-codes.md"
+# 2026-12-03 (Quote-53 Tier-1 consolidation, operator authorization):
+# Replaced the 3-metric EMF math alarm with 3 free `/tickvault/<env>/metrics`
+# log metric filters feeding one derived metric `tv_cold_backup_failures_total`.
+# Same 3 counters, same 2-of-3 15-min paging window, zero EMF custom-metric
+# charge and 1 alarm-metric instead of 3.
+locals {
+  cold_backup_failure_filters = {
+    "raw-frame-upload-failed"        = { counter = "tv_raw_frame_upload_failed_total", slice = "" }
+    "cold-file-upload-failed"        = { counter = "tv_cold_file_upload_failed_total", slice = "" }
+    "raw-upload-marker-write-failed" = { counter = "tv_raw_upload_marker_write_failed_total", slice = "" }
+  }
+}
 
+resource "aws_cloudwatch_log_metric_filter" "cold_backup_failures" {
+  for_each = local.cold_backup_failure_filters
+
+  name           = "tv-${var.environment}-cold-backup-${each.key}"
+  log_group_name = "/tickvault/${var.environment}/metrics"
+  pattern        = "{ $.${each.value.counter} = *${each.value.slice} }"
+  metric_transformation {
+    name      = "tv_cold_backup_failures_total"
+    namespace = local.app_namespace
+    value     = "$.${each.value.counter}"
+    dimensions = {
+      host = "$.host"
+    }
+  }
+}
+
+resource "aws_cloudwatch_metric_alarm" "cold_backup_failing" {
+  alarm_name          = "tv-${var.environment}-cold-backup-failing"
+  alarm_description   = "CAPTURED MARKET DATA IS NOT REACHING CLOUD STORAGE. Sums three counters: raw frame segment uploads that failed, seal-spill and quarantine file uploads that failed, and verified uploads whose local marker could not be written. Nothing is deleted without a verified copy, so the files stay on the server and the disk fills instead. DO: (1) check S3 reachability and the instance role (aws s3 ls s3://tv-prod-cold/raw-frames/ from the box). (2) grep /tickvault/<env>/app for STORAGE-GAP-04 lines; they name the set and the error. (3) df -h /data - the disk alarms are the next thing to fire if this persists. Runbook: docs/error-runbooks/wave-2-error-codes.md"
   comparison_operator = "GreaterThanOrEqualToThreshold"
   threshold           = 1
   evaluation_periods  = 3
   datapoints_to_alarm = 2
+  metric_name         = "tv_cold_backup_failures_total"
+  namespace           = local.app_namespace
+  period              = 900
+  statistic           = "Sum"
+  dimensions          = local.app_dimensions
   treat_missing_data  = "notBreaching"
   alarm_actions       = local.app_alarm_actions
   ok_actions          = []
-
-  metric_query {
-    id          = "cold_backup_failures"
-    expression  = "FILL(m1,0)+FILL(m2,0)+FILL(m3,0)"
-    label       = "cloud backup failures (segments, files, markers)"
-    return_data = true
-  }
-
-  metric_query {
-    id          = "m1"
-    return_data = false
-    metric {
-      metric_name = "tv_raw_frame_upload_failed_total"
-      namespace   = local.app_namespace
-      period      = 900
-      stat        = "Sum"
-      dimensions  = local.app_dimensions
-    }
-  }
-
-  metric_query {
-    id          = "m2"
-    return_data = false
-    metric {
-      metric_name = "tv_cold_file_upload_failed_total"
-      namespace   = local.app_namespace
-      period      = 900
-      stat        = "Sum"
-      dimensions  = local.app_dimensions
-    }
-  }
-
-  metric_query {
-    id          = "m3"
-    return_data = false
-    metric {
-      metric_name = "tv_raw_upload_marker_write_failed_total"
-      namespace   = local.app_namespace
-      period      = 900
-      stat        = "Sum"
-      dimensions  = local.app_dimensions
-    }
-  }
 }
 
 # ---------------------------------------------------------------------------
@@ -120,22 +110,10 @@ resource "aws_cloudwatch_metric_alarm" "cold_backup_failing" {
 # fails only when no receiver is subscribed, i.e. the consumer task died or the
 # channel was torn down. The broker does not replay order updates, so each one
 # is gone. Paper mode today; a breach now is the rehearsal failing.
-resource "aws_cloudwatch_metric_alarm" "order_update_dropped" {
-  alarm_name          = "tv-${var.environment}-order-update-dropped"
-  alarm_description   = "AN ORDER UPDATE FROM THE BROKER REACHED NOTHING IN THE APP. The order-update socket received an update and no consumer was subscribed to take it - the consumer task crashed or its channel was torn down. Dhan does not replay order updates, so that update is missing from the order book and the audit tables. DO: (1) grep /tickvault/<env>/app for 'order update broadcast dropped' - each line names the order number. (2) look for a panic or respawn of the order-push consumer just before. (3) reconcile the named orders against the Dhan order book by hand. Order push is receive-only PAPER today."
-  comparison_operator = "GreaterThanOrEqualToThreshold"
-  threshold           = 1
-  evaluation_periods  = 1
-  datapoints_to_alarm = 1
-  metric_name         = "tv_order_update_broadcast_drops_total"
-  namespace           = local.app_namespace
-  period              = 300
-  statistic           = "Sum"
-  dimensions          = local.app_dimensions
-  treat_missing_data  = "notBreaching"
-  alarm_actions       = local.app_alarm_actions
-  ok_actions          = []
-}
+# alarm "order_update_dropped" CONSOLIDATED 2026-12-03 (Quote-53 Tier-2
+# consolidation, operator authorization): `tv_order_update_broadcast_drops_total`
+# now routes through `loss-group-alarms.tf` (`order_path` pager, identical
+# 1/1 x 300s notBreaching alarm with zero paging coverage lost).
 
 # ---------------------------------------------------------------------------
 # 4. LOG LINES WERE DROPPED
@@ -146,17 +124,14 @@ resource "aws_cloudwatch_metric_alarm" "order_update_dropped" {
 # ERROR line is a coded page that never reached the log filter, which is why
 # this is a page and not a chart.
 #
-# 4a. THE SHIPPED-SINK SLICE (2026-10-10, noise lock §2.9-i, stage 1 of 3).
+# 4a. THE SHIPPED-SINK SLICE (2026-10-10, noise lock §2.9-i; completed
+# stages 2+3 on 2026-12-03 under Quote-53 Tier-1 consolidation).
 # Only two log files reach CloudWatch (cloudwatch-agent.json collect_list:
 # machine/app.2* and machine/errors.jsonl.2*), so only a drop on THOSE sinks
 # can hide a coded ERROR from its log filter. This filter slices the raw
 # per-sink series in the metrics log down to sink = app_log or errors_jsonl
-# and writes a DISTINCT derived name, on the seal-drop-alarm.tf naming rule:
-# the raw name is still EMF-selected, so reusing it would count twice.
-# Stage 1 adds the filter ONLY; the alarm below is unchanged and still reads
-# the raw all-sink sum. It switches (stage 2) only after a measured match:
-# SampleCount of the derived metric > 0 while the box runs, since both sliced
-# labels are seeded at 0 at boot and publish a zero every scrape.
+# and writes `tv_log_lines_dropped_shipped_total`, which `log_lines_dropped`
+# below reads directly (the raw all-sink EMF name left cloudwatch-agent.json).
 # Lockstep: crates/app/tests/log_drop_alarm_shipped_sinks_guard.rs.
 resource "aws_cloudwatch_log_metric_filter" "log_lines_dropped_shipped" {
   name = "tv-${var.environment}-log-lines-dropped-shipped"
@@ -183,7 +158,7 @@ resource "aws_cloudwatch_metric_alarm" "log_lines_dropped" {
   threshold           = 1
   evaluation_periods  = 1
   datapoints_to_alarm = 1
-  metric_name         = "tv_log_lines_dropped_total"
+  metric_name         = "tv_log_lines_dropped_shipped_total"
   namespace           = local.app_namespace
   period              = 300
   statistic           = "Sum"

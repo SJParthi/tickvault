@@ -126,7 +126,7 @@ resource "aws_lambda_function" "market_open_readiness" {
 
 resource "aws_cloudwatch_log_group" "market_open_readiness" {
   name              = "/aws/lambda/tv-${var.environment}-market-open-readiness"
-  retention_in_days = 30
+  retention_in_days = 7
   tags = {
     Project = "tickvault"
     Layer   = "L1-DETECT"
