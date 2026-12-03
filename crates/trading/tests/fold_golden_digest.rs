@@ -463,7 +463,12 @@ const EXPECTED: [(Class, u64); 8] = [
     (Class::DayClose, 0xbf71_5633_81d7_4970),
     (Class::NearWrap, 0x9e92_e6b4_2380_59c8),
     (Class::Disorder, 0x0683_1715_f4b8_140b),
-    (Class::Hostile, 0xaa08_40fe_708a_1d29),
+    // 2026-12-03 (Wave-5): updated from 0xaa08_40fe_708a_1d29 after
+    // multi_tf_aggregator hard-refuses corrupt (NaN/±Inf/negative/>MAX_LTP)
+    // prices even when paired with ts=0 or out-of-band timestamps instead of
+    // keeping them as benign timestamp sentinels. All 7 non-hostile classes
+    // remain bit-for-bit identical.
+    (Class::Hostile, 0x7f14_2006_e2ee_52b1),
     (Class::Withhold, 0x7b8a_e345_922c_6f78),
 ];
 

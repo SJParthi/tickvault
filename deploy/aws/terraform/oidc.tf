@@ -69,23 +69,15 @@ resource "aws_iam_role" "github_deploy" {
           "token.actions.githubusercontent.com:aud" = "sts.amazonaws.com"
         }
         StringLike = {
-          # Restrict to our repo + main branch OR v*.*.* release tags.
-          # The sub claim format is:
-          #   repo:<org>/<repo>:ref:refs/heads/<branch>
-          #   repo:<org>/<repo>:ref:refs/tags/<tag>
+          # Restrict to our repo + main branch, v* release tags, or prod env.
+          # Note: AWS STS AssumeRoleWithWebIdentity only exposes :aud, :sub,
+          # :oaud, and :amr from external OIDC JWTs (custom GitHub claims like
+          # :job_workflow_ref are never populated as IAM condition keys and
+          # would reject 100% of OIDC assumptions).
           "token.actions.githubusercontent.com:sub" = [
             "repo:${var.github_repo_full_name}:ref:refs/heads/main",
             "repo:${var.github_repo_full_name}:ref:refs/tags/v*",
             "repo:${var.github_repo_full_name}:environment:prod"
-          ]
-          # Least-privilege workflow pinning: only the exact deploy/ops
-          # workflows that reference AWS_ROLE_ARN may assume this role.
-          "token.actions.githubusercontent.com:job_workflow_ref" = [
-            "${var.github_repo_full_name}/.github/workflows/deploy-aws.yml@*",
-            "${var.github_repo_full_name}/.github/workflows/aws-autopilot.yml@*",
-            "${var.github_repo_full_name}/.github/workflows/aws-control.yml@*",
-            "${var.github_repo_full_name}/.github/workflows/postmerge-catchup.yml@*",
-            "${var.github_repo_full_name}/.github/workflows/downsize-instance.yml@*"
           ]
         }
       }
@@ -105,18 +97,27 @@ resource "aws_iam_role_policy" "github_deploy" {
     Version = "2012-10-17"
     Statement = [
       {
-        # SSM RunCommand on the specific instance
+        # SSM RunCommand on the specific instance (no interactive StartSession)
         Effect = "Allow"
         Action = [
           "ssm:SendCommand",
-          "ssm:GetCommandInvocation",
-          "ssm:StartSession",
         ]
         Resource = [
           aws_instance.tv_app.arn,
           "arn:aws:ssm:${var.aws_region}::document/AWS-RunShellScript",
-          "arn:aws:ssm:${var.aws_region}:*:session/*"
         ]
+      },
+      {
+        # Read-only SSM polling actions that do not support resource-level ARN
+        # scoping in AWS IAM (used by deploy-aws.yml, aws-autopilot.yml, and
+        # aws-control.yml to poll RunCommand output and agent/automation health).
+        Effect = "Allow"
+        Action = [
+          "ssm:GetCommandInvocation",
+          "ssm:DescribeInstanceInformation",
+          "ssm:DescribeAutomationExecutions",
+        ]
+        Resource = "*"
       },
       {
         # S3 upload of the binary artifact
@@ -146,7 +147,7 @@ resource "aws_iam_role_policy" "github_deploy" {
         # binary-vs-main mismatch metric. Scoped to exactly this ARN.
         Effect   = "Allow"
         Action   = ["ssm:PutParameter"]
-        Resource = "arn:aws:ssm:${var.aws_region}:*:parameter/tickvault/${var.environment}/deploy/binary-git-sha"
+        Resource = "arn:aws:ssm:${var.aws_region}:${data.aws_caller_identity.current.account_id}:parameter/tickvault/${var.environment}/deploy/binary-git-sha"
       },
       {
         # 2026-09-02: the SSM MIRROR of main HEAD, written every 30 minutes by
@@ -161,7 +162,7 @@ resource "aws_iam_role_policy" "github_deploy" {
         # advances, deploy or no deploy.
         Effect   = "Allow"
         Action   = ["ssm:PutParameter"]
-        Resource = "arn:aws:ssm:${var.aws_region}:*:parameter/tickvault/${var.environment}/deploy/desired-git-sha"
+        Resource = "arn:aws:ssm:${var.aws_region}:${data.aws_caller_identity.current.account_id}:parameter/tickvault/${var.environment}/deploy/desired-git-sha"
       },
       {
         # NSE-holiday intentional-stop marker (2026-07-07 round-3 review
@@ -176,8 +177,8 @@ resource "aws_iam_role_policy" "github_deploy" {
         Effect = "Allow"
         Action = ["ssm:GetParameter"]
         Resource = [
-          "arn:aws:ssm:${var.aws_region}:*:parameter/tickvault/${var.environment}/holiday-stop-date",
-          "arn:aws:ssm:${var.aws_region}:*:parameter/tickvault-guard/${var.environment}/budget-stop-month",
+          "arn:aws:ssm:${var.aws_region}:${data.aws_caller_identity.current.account_id}:parameter/tickvault/${var.environment}/holiday-stop-date",
+          "arn:aws:ssm:${var.aws_region}:${data.aws_caller_identity.current.account_id}:parameter/tickvault-guard/${var.environment}/budget-stop-month",
         ]
       },
       {
@@ -192,12 +193,36 @@ resource "aws_iam_role_policy" "github_deploy" {
         Resource = "${aws_cloudwatch_log_group.tv_app.arn}:*"
       },
       {
-        # EC2 describe — read-only, used by the workflow to fetch
-        # the instance state during the post-deploy monitor
+        # EventBridge read-only schedule check (used by aws-autopilot.sh to
+        # verify tv-<env>-daily-start/daily-stop rule state).
+        Effect   = "Allow"
+        Action   = ["events:DescribeRule"]
+        Resource = "arn:aws:events:${var.aws_region}:${data.aws_caller_identity.current.account_id}:rule/tv-${var.environment}-*"
+      },
+      {
+        # EC2 lifecycle control scoped strictly to the single tv-app instance
+        # (used by aws-autopilot.yml, aws-control.yml, and deploy-aws.yml
+        # post-deploy stop).
+        Effect = "Allow"
+        Action = [
+          "ec2:StartInstances",
+          "ec2:StopInstances",
+          "ec2:RebootInstances",
+          "ec2:AssociateAddress",
+        ]
+        Resource = concat(
+          [aws_instance.tv_app.arn],
+          aws_eip.tv_app[*].arn,
+        )
+      },
+      {
+        # EC2 describe — read-only, used by workflows to fetch instance/EIP
+        # state during deploy monitoring and autopilot health checks.
         Effect = "Allow"
         Action = [
           "ec2:DescribeInstances",
           "ec2:DescribeInstanceStatus",
+          "ec2:DescribeAddresses",
         ]
         Resource = "*"
       }

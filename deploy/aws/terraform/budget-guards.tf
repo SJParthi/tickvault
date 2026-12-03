@@ -122,6 +122,7 @@ resource "aws_cloudwatch_event_rule" "tv_daily_budget_digest" {
   name                = "tv-prod-daily-budget-digest"
   description         = "Run daily budget digest at 17:30 IST (12:00 UTC) Mon-Fri"
   schedule_expression = "cron(0 12 ? * MON-FRI *)"
+  state               = "ENABLED"
 }
 
 resource "aws_cloudwatch_event_target" "tv_daily_budget_digest" {
@@ -378,6 +379,7 @@ resource "aws_cloudwatch_event_rule" "tv_hard_stop_guard" {
   name                = "tv-prod-hard-stop-guard"
   description         = "Hourly out-of-window force-stop + in-window change-only budget ping — budget never-cross safety net"
   schedule_expression = "cron(50 * * * ? *)"
+  state               = "ENABLED"
 }
 
 resource "aws_cloudwatch_event_target" "tv_hard_stop_guard" {

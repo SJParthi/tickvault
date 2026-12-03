@@ -255,6 +255,7 @@ resource "aws_lambda_permission" "deploy_watchdog_postmarket" {
 resource "aws_cloudwatch_event_rule" "deploy_watchdog_instance_start" {
   name        = "tv-${var.environment}-deploy-watchdog-instance-start"
   description = "Instant deploy when the tv-app EC2 instance enters 'running' (08:00 auto-start)"
+  state       = "ENABLED"
   event_pattern = jsonencode({
     source        = ["aws.ec2"]
     "detail-type" = ["EC2 Instance State-change Notification"]

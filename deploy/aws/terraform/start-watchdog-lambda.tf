@@ -275,6 +275,7 @@ resource "aws_cloudwatch_event_rule" "start_watchdog_stop_check" {
   # daily_stop's move to 16:30, pinned to shutdown_class.rs
   # SCHEDULED_STOP_WINDOW_END_SECS_OF_DAY_IST (stop + 900 s).
   schedule_expression = "cron(15 11 ? * MON-FRI *)"
+  state               = "ENABLED"
 }
 
 resource "aws_cloudwatch_event_target" "start_watchdog_stop_check" {
@@ -306,6 +307,7 @@ resource "aws_cloudwatch_event_rule" "start_watchdog_curfew_check" {
   name                = "tv-${var.environment}-start-watchdog-curfew-check"
   description         = "Hourly out-of-hours curfew: stop a forgotten manually-started box (keep-alive override honored)"
   schedule_expression = "cron(5 * * * ? *)"
+  state               = "ENABLED"
 }
 
 resource "aws_cloudwatch_event_target" "start_watchdog_curfew_check" {

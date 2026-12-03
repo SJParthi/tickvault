@@ -82,10 +82,14 @@ impl NicIo for HostNic {
         nic_coalesce::set_coalesce(iface, value)
     }
     fn read_saved(&self) -> Option<String> {
-        std::fs::read_to_string(NIC_COALESCE_BEFORE_PATH).ok()
+        super::read_file_nofollow(std::path::Path::new(NIC_COALESCE_BEFORE_PATH)).ok()
     }
     fn save(&self, text: &str) -> bool {
-        std::fs::write(NIC_COALESCE_BEFORE_PATH, text).is_ok()
+        super::write_file_nofollow(
+            std::path::Path::new(NIC_COALESCE_BEFORE_PATH),
+            text.as_bytes(),
+        )
+        .is_ok()
     }
     fn remove_saved(&self) -> bool {
         std::fs::remove_file(NIC_COALESCE_BEFORE_PATH).is_ok()

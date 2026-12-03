@@ -3791,6 +3791,8 @@ impl LiveIngest {
     pub fn roll_trading_day(&mut self) -> (u64, u64) {
         let sealed = self.seal_open_buckets_at_close();
         self.reset_ranking_daily();
+        self.abandon_silence_sweep();
+        self.detector.reset_session();
         // Plan item PR23: the next wall reading rebuilds the day's sessions.
         self.close_plan = close_seal::ClosePlan::UNSET;
         sealed
@@ -24221,6 +24223,30 @@ mod tests {
             300,
             "with the roll the first D+1 trade seeds the fold and the second \
              adds its 300"
+        );
+    }
+
+    #[test]
+    fn roll_trading_day_resets_tick_gap_detector_session() {
+        let mut ingest = LiveIngest::new(TickWriter::for_test(Feed::Dhan), 4);
+        let packet = ticker_packet(13, 100.0, 1_779_355_000);
+        let ParsedFrame::Tick(tick) =
+            dispatch_frame(&packet, 1_779_355_000_000_000_000).expect("parse")
+        else {
+            panic!("expected a tick");
+        };
+        ingest.ingest_tick(&tick, 7, 1_779_355_000_000);
+        assert_eq!(
+            ingest.detector.tracked_instruments(),
+            1,
+            "precondition: tick seeded detector state"
+        );
+        let _ = ingest.roll_trading_day();
+        assert_eq!(
+            ingest.detector.tracked_instruments(),
+            0,
+            "daily rollover must clear TickGapDetector session state so next-day \
+             cumulative volume restarts cleanly"
         );
     }
 
