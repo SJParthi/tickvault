@@ -548,6 +548,36 @@ pub fn spawn_kernel_rx_queue_sampler(
     tokio::spawn(run_kernel_rx_queue_sampler(shutdown))
 }
 
+/// Owns a dedicated single-consumer shutdown [`tokio::sync::Notify`] for the
+/// kernel RX-queue sampler task and triggers `notify_one()` on drop.
+///
+/// Keeping the sampler on its own `Notify` leaves the Dhan feed stack's
+/// `shutdown` `Notify` single-consumer (first `wait_for_dial_preconditions`,
+/// then `run_frame_drain`), so `notify_one()` can never suffer permit theft or
+/// a lost wakeup (audit-findings Rule 16).
+pub struct KernelRxQueueSamplerGuard {
+    shutdown: Arc<tokio::sync::Notify>,
+    _handle: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for KernelRxQueueSamplerGuard {
+    fn drop(&mut self) {
+        self.shutdown.notify_one();
+    }
+}
+
+/// Spawns the sampler with a dedicated shutdown `Notify` signaled when the
+/// returned guard drops.
+#[must_use]
+pub fn spawn_kernel_rx_queue_sampler_scoped() -> KernelRxQueueSamplerGuard {
+    let shutdown = Arc::new(tokio::sync::Notify::new());
+    let handle = spawn_kernel_rx_queue_sampler(Arc::clone(&shutdown));
+    KernelRxQueueSamplerGuard {
+        shutdown,
+        _handle: handle,
+    }
+}
+
 async fn run_kernel_rx_queue_sampler(shutdown: Arc<tokio::sync::Notify>) {
     // Registered BEFORE the loop, so a `notify_waiters` that lands while a
     // sample is being taken is not lost (audit-findings Rule 16).
@@ -816,6 +846,27 @@ mod tests {
             .await
             .expect("the sampler must exit on shutdown")
             .expect("the sampler task must not panic");
+    }
+
+    #[tokio::test]
+    async fn spawn_kernel_rx_queue_sampler_scoped_stops_on_drop() {
+        let guard = spawn_kernel_rx_queue_sampler_scoped();
+        let shutdown = Arc::clone(&guard.shutdown);
+        assert!(
+            Arc::strong_count(&shutdown) >= 2,
+            "spawned sampler task must hold a clone of its scoped shutdown Notify"
+        );
+        drop(guard);
+        let exited = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while Arc::strong_count(&shutdown) > 1 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(
+            exited.is_ok(),
+            "scoped kernel_rx_queue_sampler task must exit promptly when guard drops"
+        );
     }
 
     // A trimmed /proc/net/netstat: TcpExt header, TcpExt values, then the

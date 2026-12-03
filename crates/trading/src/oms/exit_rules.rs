@@ -425,13 +425,20 @@ pub fn requires_slicing(quantity: i64, freeze_limit: i64) -> bool {
 /// effect on the live exit legs is UNVERIFIED-LIVE (naked-position risk
 /// U4) — it is NEVER exercised by design.
 pub fn entry_leg_cancel_allowed(entry_status_raw: &str) -> bool {
-    !matches!(entry_status_raw, "PART_TRADED" | "TRADED")
+    let s = entry_status_raw.trim();
+    !(s.eq_ignore_ascii_case("PART_TRADED")
+        || s.eq_ignore_ascii_case("PARTIALLY_FILLED")
+        || s.eq_ignore_ascii_case("TRADED"))
 }
 
 /// True when an ENTRY_LEG modify is allowed for the given raw entry status
 /// (07a §3: only PENDING / PART_TRADED; TRANSIT tolerated as pre-PENDING).
 pub fn entry_leg_modify_allowed(entry_status_raw: &str) -> bool {
-    matches!(entry_status_raw, "PENDING" | "PART_TRADED" | "TRANSIT")
+    let s = entry_status_raw.trim();
+    s.eq_ignore_ascii_case("PENDING")
+        || s.eq_ignore_ascii_case("PART_TRADED")
+        || s.eq_ignore_ascii_case("PARTIALLY_FILLED")
+        || s.eq_ignore_ascii_case("TRANSIT")
 }
 
 /// True when a TARGET/STOP_LOSS leg modify is allowed for the given raw
@@ -444,10 +451,12 @@ pub fn entry_leg_modify_allowed(entry_status_raw: &str) -> bool {
 /// design: an empty raw status is the synthesized-placeholder case and
 /// Dhan re-validates the leg server-side anyway.
 pub fn exit_leg_modify_allowed(leg_status_raw: &str) -> bool {
-    !matches!(
-        leg_status_raw,
-        "TRIGGERED" | "TRADED" | "CANCELLED" | "REJECTED" | "CLOSED"
-    )
+    let s = leg_status_raw.trim();
+    !(s.eq_ignore_ascii_case("TRIGGERED")
+        || s.eq_ignore_ascii_case("TRADED")
+        || s.eq_ignore_ascii_case("CANCELLED")
+        || s.eq_ignore_ascii_case("REJECTED")
+        || s.eq_ignore_ascii_case("CLOSED"))
 }
 
 /// L3 (2026-07-14 hostile review): order-id charset gate —
@@ -1482,5 +1491,16 @@ mod tests {
             validate_super_order_request(&r),
             Err(OmsError::RiskRejected { reason }) if reason.contains("STOP_LOSS_MARKET") && reason.contains("not allowed")
         ));
+    }
+
+    #[test]
+    fn test_u4_leg_guards_case_insensitive_and_partially_filled() {
+        assert!(!entry_leg_cancel_allowed("part_traded"));
+        assert!(!entry_leg_cancel_allowed("PARTIALLY_FILLED"));
+        assert!(!entry_leg_cancel_allowed(" traded "));
+        assert!(entry_leg_modify_allowed("partially_filled"));
+        assert!(entry_leg_modify_allowed(" pending "));
+        assert!(!exit_leg_modify_allowed("triggered"));
+        assert!(!exit_leg_modify_allowed(" Closed "));
     }
 }

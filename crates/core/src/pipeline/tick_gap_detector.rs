@@ -762,13 +762,12 @@ impl TickGapDetector {
         match self.slot_for(key) {
             Some(slot) => {
                 let state = &mut self.slots[slot as usize];
-                if state.samples == 0 && state.last_ltt.is_none() {
+                if state.samples == 0 && state.last_ltt.is_none() && state.attached_millis.is_none()
+                {
+                    // The FIRST seed stamps both silence clock and attach warmup;
+                    // a re-seed of a still-silent instrument never restarts either.
                     state.last_seen_millis = now_millis;
-                    // The FIRST seed starts the attach warmup; a re-seed of a
-                    // still-silent instrument never restarts it.
-                    if state.attached_millis.is_none() {
-                        state.attached_millis = Some(now_millis);
-                    }
+                    state.attached_millis = Some(now_millis);
                 }
                 true
             }
@@ -1025,6 +1024,25 @@ impl TickGapDetector {
             *slot = InstrumentState::EMPTY;
         }
         self.next_slot = 0;
+        self.refused_count = 0;
+    }
+
+    /// Resets per-session learned counters (LTT, cumulative volume, OI, EWMA
+    /// baselines) for every currently tracked instrument while KEEPING its
+    /// slot and index entry seeded at `now_millis`.
+    ///
+    /// Used on live IST midnight rollover (`roll_trading_day`): subscribed
+    /// sockets stay open across midnight, so clearing `index` completely would
+    /// lose `NeverTicked` visibility on Day D+1 for instruments that go silent
+    /// before their first tick of the new day.
+    pub fn reset_session_keep_seeded(&mut self, now_millis: u64) {
+        for slot in self.slots.iter_mut().take(self.next_slot as usize) {
+            let key = slot.key;
+            *slot = InstrumentState::EMPTY;
+            slot.key = key;
+            slot.last_seen_millis = now_millis;
+            slot.attached_millis = Some(now_millis);
+        }
         self.refused_count = 0;
     }
 
@@ -2640,5 +2658,26 @@ mod tests {
         }
         assert_eq!(new.refused_count(), 2);
         assert_eq!(new.tracked_instruments(), 1);
+    }
+
+    #[test]
+    fn test_seed_idempotence_and_reset_session_keep_seeded() {
+        let mut d = detector();
+        assert!(d.seed(NIFTY, 1_000));
+        // Re-seeding a silent instrument later must NOT advance last_seen_millis.
+        assert!(d.seed(NIFTY, 50_000));
+        let mut reports = Vec::new();
+        d.scan_silence(70_000, |r| reports.push(r));
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].verdict, SilenceVerdict::NeverTicked);
+        assert_eq!(reports[0].silent_millis, 69_000);
+
+        // After ticks arrive on Day D, reset_session_keep_seeded preserves the
+        // seeded slot while clearing cumulative volume so Day D+1 is FirstSight.
+        let _ = d.observe(obs(NIFTY, 1_779_355_000, 5_000_000, 100, 71_000));
+        d.reset_session_keep_seeded(100_000);
+        assert_eq!(d.tracked_instruments(), 1);
+        let day2 = d.observe(obs(NIFTY, 1_779_400_000, 500, 100, 101_000));
+        assert_eq!(day2.volume, VolumeVerdict::FirstSight);
     }
 }

@@ -6871,17 +6871,13 @@ impl SubscribeGuard {
         })
     }
 
-    /// Re-adds instruments an in-place change meant to remove but whose
-    /// unsubscribe never left: the socket still holds them, so the replay
-    /// must too. Skips any the guard already names, so it can never create a
-    /// duplicate. Cold path; O(held + put back).
+    /// Re-adds instruments whose unsubscribe never left. Cold path; O(held + put back).
     fn put_back(&mut self, instruments: &[SubscribeInstrument]) {
         // O(1) EXEMPT: begin — cold path, only after an in-place change stopped part-way.
-        for instrument in instruments {
-            if !self.instruments.contains(instrument) {
-                self.instruments.push(*instrument);
-            }
-        }
+        let k = |i: &SubscribeInstrument| (i.security_id, i.segment);
+        let mut held: std::collections::HashSet<_> = self.instruments.iter().map(k).collect();
+        self.instruments
+            .extend(instruments.iter().copied().filter(|i| held.insert(k(i))));
         // O(1) EXEMPT: end
     }
 }
@@ -9480,7 +9476,7 @@ where
             sink,
             throttle,
             ticket,
-            Some(tokio::time::Instant::now() + SWAP_WIRE_BUDGET),
+            Some(deadline.min(tokio::time::Instant::now() + SWAP_WIRE_BUDGET)),
         )
         .await;
         if let Some(decided) = wait.socket_decision {
@@ -11838,6 +11834,7 @@ where
                 // today. This path can improve that behaviour, never worsen
                 // it.
                 if supervisor.slot().endpoint.needs_client_keepalive_ping()
+                    && pending_ping.is_none()
                     && last_client_ping.elapsed() >= CLIENT_KEEPALIVE_PING_INTERVAL
                 {
                     last_client_ping = Instant::now();

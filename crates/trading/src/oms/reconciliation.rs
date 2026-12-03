@@ -123,7 +123,11 @@ where
                 // Paise are the natural unit: NSE ticks are 0.05, so half a
                 // paise is far below any real price difference and far above
                 // float-representation noise on any price we will ever see.
-                let fill_mismatch = oms_order.traded_qty != dhan_order.traded_quantity
+                // Dhan's `GET /v2/orders` REST payload populates `filledQty`
+                // (`filled_qty`), whereas `tradedQuantity` (`traded_quantity`)
+                // may default to 0; mirror `oms/engine.rs` by taking the max.
+                let dhan_traded_qty = dhan_order.filled_qty.max(dhan_order.traded_quantity);
+                let fill_mismatch = oms_order.traded_qty != dhan_traded_qty
                     || !prices_equal_within_paise(
                         oms_order.avg_traded_price,
                         dhan_order.average_traded_price,
@@ -152,7 +156,7 @@ where
                     updates.push(ReconciliationUpdate {
                         order_id: dhan_order.order_id.clone(),
                         status: dhan_status,
-                        traded_qty: dhan_order.traded_quantity,
+                        traded_qty: dhan_traded_qty,
                         avg_traded_price: dhan_order.average_traded_price,
                     });
                 }
@@ -844,5 +848,31 @@ mod tests {
             assert_eq!(report.missing_from_dhan, 1);
             assert_eq!(updates.len(), 1);
         });
+    }
+
+    #[test]
+    fn reconcile_uses_filled_qty_when_traded_quantity_zero() {
+        let mut oms = HashMap::new();
+        let mut tracked = make_managed_order("1", OrderStatus::Traded);
+        tracked.traded_qty = 50;
+        tracked.avg_traded_price = 100.0;
+        oms.insert("1".to_owned(), tracked);
+
+        let mut dhan = make_dhan_order("1", "TRADED");
+        dhan.traded_quantity = 0;
+        dhan.filled_qty = 50;
+        dhan.average_traded_price = 100.0;
+
+        let (report, updates) = reconcile_orders(&oms, &[dhan.clone()]);
+        assert_eq!(report.mismatches_found, 0);
+        assert!(
+            updates.is_empty(),
+            "matching filled_qty=50 must not emit a zeroing update when traded_quantity=0"
+        );
+
+        dhan.filled_qty = 75;
+        let (_, updates) = reconcile_orders(&oms, &[dhan]);
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].traded_qty, 75);
     }
 }

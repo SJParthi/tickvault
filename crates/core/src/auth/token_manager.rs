@@ -1592,7 +1592,17 @@ impl TokenManager {
                     "token renewal task sleeping until refresh window"
                 );
                 tokio::time::sleep(sleep_duration).await;
+                // Another task (e.g. mid-session watchdog or pre-market sweep)
+                // may have already minted a fresh token while we slept; skip
+                // renewal instead of invalidating the live token.
+                if self.time_until_next_refresh() > Duration::ZERO {
+                    continue;
+                }
             }
+
+            // Capture generation before retrying so a concurrent renewal by
+            // another task coalesces instead of replacing a newly minted token.
+            let seen_generation = self.renew_generation();
 
             // Retry with exponential backoff
             let mut attempts: u32 = 0;
@@ -1605,7 +1615,7 @@ impl TokenManager {
             while attempts < max_attempts {
                 attempts = attempts.saturating_add(1);
 
-                match self.renew_with_fallback().await {
+                match self.renew_with_fallback_since(seen_generation, false).await {
                     Ok(()) => {
                         // Update token remaining gauge after successful renewal.
                         {
@@ -1871,6 +1881,10 @@ impl TokenManager {
         let now =
             chrono::Utc::now().with_timezone(&tickvault_common::trading_calendar::ist_offset());
 
+        // Capture generation BEFORE reading token expiry so a concurrent
+        // renewal finishing between this check and the gate coalesces cleanly.
+        let seen_generation = self.renew_generation();
+
         // Snapshot the current token state without holding the lock
         // across an await.
         let remaining_secs: i64 = {
@@ -1904,7 +1918,7 @@ impl TokenManager {
         )
         .increment(1);
 
-        match self.renew_with_fallback().await {
+        match self.renew_with_fallback_since(seen_generation, false).await {
             Ok(()) => Ok(true),
             Err(e) => {
                 tracing::error!(
@@ -1938,6 +1952,22 @@ impl TokenManager {
         )
         .increment(1);
         self.renew_with_fallback().await
+    }
+
+    /// Like [`Self::force_renewal`], coalescing as `Ok(())` when another task
+    /// has already rotated the token past `seen_generation` since the caller
+    /// sampled it before running a failing probe (closes the TOCTOU window in
+    /// `mid_session_watchdog`).
+    ///
+    /// # Errors
+    /// Propagates the underlying renew/generate error.
+    pub async fn force_renewal_since(&self, seen_generation: u64) -> Result<(), ApplicationError> {
+        metrics::counter!(
+            "tv_token_force_renewal_total",
+            "trigger" => "explicit"
+        )
+        .increment(1);
+        self.renew_with_fallback_since(seen_generation, false).await
     }
 
     /// The number of successful token replacements so far (mints plus
@@ -4151,6 +4181,26 @@ mod tests {
                 .await
                 .is_err(),
             "a socket on the current token must take the real path (unroutable here)"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_force_renewal_since_skips_a_replaced_credential() {
+        let manager = make_test_manager(None);
+        let probed = manager.renew_generation();
+        manager
+            .renew_generation
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+        assert!(
+            manager.force_renewal_since(probed).await.is_ok(),
+            "watchdog remint must coalesce when another task rotated the token after the probe"
+        );
+        assert!(
+            manager
+                .force_renewal_since(manager.renew_generation())
+                .await
+                .is_err(),
+            "watchdog remint on the current generation must attempt real renewal"
         );
     }
 

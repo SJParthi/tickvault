@@ -1150,10 +1150,28 @@ impl SealSpillWriter {
             return true;
         }
         // The previous day's file first: its last seals are the oldest
-        // unsynced ones. It is dropped (closed) here, off the lock.
-        let rotated_outcome = rotated.map_or(Ok(()), |file| file.sync_data());
+        // unsynced ones. If flushing fails, re-park the handle so the next
+        // sync call retries instead of dropping an unsynced file descriptor.
+        let rotated_outcome = rotated.as_ref().map_or(Ok(()), File::sync_data);
         // A handle a failed write left behind (deep audit DA-14 review).
-        let failed_outcome = failed.map_or(Ok(()), |file| file.sync_data());
+        let failed_outcome = failed.as_ref().map_or(Ok(()), File::sync_data);
+        if (rotated_outcome.is_err() && rotated.is_some())
+            || (failed_outcome.is_err() && failed.is_some())
+        {
+            let mut state = self.lock_state();
+            if rotated_outcome.is_err()
+                && state.rotated.is_none()
+                && let Some(file) = rotated
+            {
+                state.rotated = Some(file);
+            }
+            if failed_outcome.is_err()
+                && state.failed_unsynced.is_none()
+                && let Some(file) = failed
+            {
+                state.failed_unsynced = Some(file);
+            }
+        }
         let open_outcome = handle
             .map_or(Ok(()), |file| file.and_then(|file| file.sync_data()))
             .inspect_err(|_| {

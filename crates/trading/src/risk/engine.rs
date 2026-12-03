@@ -1097,7 +1097,16 @@ impl RiskEngine {
         &mut self,
         snap: &crate::safety_state::RiskSafetySnapshot,
     ) -> Result<(), &'static str> {
-        if snap.positions.len() > Self::MAX_TRACKED_POSITIONS {
+        // When `on_fill` tripped `PositionCapacityExhausted` on the (MAX+1)th
+        // distinct instrument, it kept that real filled position in the book
+        // and halted; allow restoring such a halted snapshot (still bounded at
+        // 2x cap against untrusted oversized payloads).
+        let max_allowed = if snap.halt_reason == Some(RiskBreach::PositionCapacityExhausted) {
+            Self::MAX_TRACKED_POSITIONS.saturating_mul(2)
+        } else {
+            Self::MAX_TRACKED_POSITIONS
+        };
+        if snap.positions.len() > max_allowed {
             return Err("risk_positions_exceed_cap");
         }
         if !snap.total_realized_pnl.is_finite() {
@@ -1160,6 +1169,12 @@ impl RiskEngine {
     /// integrity or schema verification at boot. Never cleared by `reset_daily`.
     pub fn force_halt_corrupt_state(&mut self) {
         self.trigger_halt(RiskBreach::CorruptSafetyState);
+        // Even if already halted for a daily-clearable breach, upgrade the
+        // reason to `CorruptSafetyState` so 16:00 IST `reset_daily` can never
+        // clear a corrupt-state latch.
+        self.halted = true;
+        self.halt_reason = Some(RiskBreach::CorruptSafetyState);
+        self.state_revision = self.state_revision.wrapping_add(1);
     }
 
     /// Test-only accumulator poison — exercises the fail-closed non-finite
@@ -3013,5 +3028,21 @@ mod tests {
         );
         corrupt_engine.reset_halt();
         assert!(!corrupt_engine.is_halted());
+
+        // Upgrading an existing daily-clearable halt to CorruptSafetyState must
+        // survive reset_daily().
+        corrupt_engine.trigger_halt(RiskBreach::ManualHalt);
+        assert_eq!(corrupt_engine.halt_reason(), Some(RiskBreach::ManualHalt));
+        corrupt_engine.force_halt_corrupt_state();
+        assert_eq!(
+            corrupt_engine.halt_reason(),
+            Some(RiskBreach::CorruptSafetyState)
+        );
+        corrupt_engine.reset_daily();
+        assert!(corrupt_engine.is_halted());
+        assert_eq!(
+            corrupt_engine.halt_reason(),
+            Some(RiskBreach::CorruptSafetyState)
+        );
     }
 }

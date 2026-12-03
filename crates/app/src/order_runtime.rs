@@ -1739,6 +1739,13 @@ async fn run_order_runtime(
                         // tracked order; the reconcile is not gated on market
                         // hours here, since a lag is itself the signal.
                         run_reconcile_cycle(&mut oms, &risk, &mut book).await;
+                        maybe_publish_safety_state(
+                            safety_writer.as_ref(),
+                            &mut last_persisted_rev,
+                            &risk,
+                            &oms,
+                            chrono::Utc::now().timestamp(),
+                        );
                     }
                     Err(broadcast::error::RecvError::Closed) => {
                         // Structurally unreachable (the supervisor holds a
@@ -5249,8 +5256,10 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("mkdir");
         let path = dir.join("trading-safety.state.json");
 
-        // 2026-12-02 10:00 IST = 2026-12-02 04:30 UTC (inside trading epoch).
-        let now_utc: i64 = 1_796_185_800;
+        // 10:00 IST on the current IST day (strictly inside the trading epoch,
+        // matching OrderBudget's wall-clock IST day on every calendar date).
+        let now_ist_day = ist_day_number(chrono::Utc::now().timestamp());
+        let now_utc: i64 = now_ist_day * 86_400 - 19_800 + 10 * 3_600;
 
         let mut oms = make_oms();
         let mut risk = make_risk();
