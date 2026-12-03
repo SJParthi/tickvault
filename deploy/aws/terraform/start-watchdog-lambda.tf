@@ -323,6 +323,59 @@ resource "aws_lambda_permission" "start_watchdog_curfew_check" {
   source_arn    = aws_cloudwatch_event_rule.start_watchdog_curfew_check.arn
 }
 
+# Post-close 10-minute drain-hold sweep (16:55-17:55 IST Mon-Fri).
+# When evening Brutex drain holds the box past 16:45 stop_check and releases at
+# e.g. 16:50, the hourly cron(5 * * * ? *) rule previously left r8g.large idle
+# until 17:35 IST. Invoking the existing `curfew_check` mode every 10 minutes
+# stops the box within <=10 min of drain-hold release (silently, via
+# `drain_hold.silences_stop_of`), while still honoring keep-alive, Muhurat
+# sessions, and the 45-min manual launch grace. 12:05 UTC (17:35 IST) is
+# omitted so it never overlaps the hourly curfew rule. Cost: ~132 invokes/mo
+# (free tier, ₹0).
+resource "aws_cloudwatch_event_rule" "start_watchdog_post_close_sweep_11" {
+  name                = "tv-${var.environment}-start-watchdog-post-close-sweep-11"
+  description         = "16:55-17:25 IST (Mon-Fri, every 10 min) stop box promptly once evening drain-hold ends"
+  schedule_expression = "cron(25,35,45,55 11 ? * MON-FRI *)"
+  state               = "ENABLED"
+}
+
+resource "aws_cloudwatch_event_target" "start_watchdog_post_close_sweep_11" {
+  rule      = aws_cloudwatch_event_rule.start_watchdog_post_close_sweep_11.name
+  target_id = "start-watchdog-post-close-sweep-11"
+  arn       = aws_lambda_function.start_watchdog.arn
+  input     = jsonencode({ mode = "curfew_check" })
+}
+
+resource "aws_lambda_permission" "start_watchdog_post_close_sweep_11" {
+  statement_id  = "AllowExecutionFromEventBridgePostCloseSweep11"
+  action        = "lambda:InvokeFunction"
+  function_name = aws_lambda_function.start_watchdog.function_name
+  principal     = "events.amazonaws.com"
+  source_arn    = aws_cloudwatch_event_rule.start_watchdog_post_close_sweep_11.arn
+}
+
+resource "aws_cloudwatch_event_rule" "start_watchdog_post_close_sweep_12" {
+  name                = "tv-${var.environment}-start-watchdog-post-close-sweep-12"
+  description         = "17:45-17:55 IST (Mon-Fri, every 10 min) stop box promptly once late evening drain-hold ends"
+  schedule_expression = "cron(15,25 12 ? * MON-FRI *)"
+  state               = "ENABLED"
+}
+
+resource "aws_cloudwatch_event_target" "start_watchdog_post_close_sweep_12" {
+  rule      = aws_cloudwatch_event_rule.start_watchdog_post_close_sweep_12.name
+  target_id = "start-watchdog-post-close-sweep-12"
+  arn       = aws_lambda_function.start_watchdog.arn
+  input     = jsonencode({ mode = "curfew_check" })
+}
+
+resource "aws_lambda_permission" "start_watchdog_post_close_sweep_12" {
+  statement_id  = "AllowExecutionFromEventBridgePostCloseSweep12"
+  action        = "lambda:InvokeFunction"
+  function_name = aws_lambda_function.start_watchdog.function_name
+  principal     = "events.amazonaws.com"
+  source_arn    = aws_cloudwatch_event_rule.start_watchdog_post_close_sweep_12.arn
+}
+
 # NSE Muhurat sessions — plan item J8 (owner 2026-10-26: "yes capture
 # muhurat"). The weekday 08:30 start and 16:30 stop never run on a weekend
 # Muhurat date (2026: Sunday 2026-11-08), so each configured date gets ONE
