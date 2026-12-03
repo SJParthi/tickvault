@@ -92,9 +92,11 @@ check_cargo_test() {
 # =============================================================================
 # COVERAGE + TESTING (P — mechanically provable)
 # =============================================================================
-check_file_exists P "Line coverage threshold = 100%" \
-    quality/crate-coverage-thresholds.toml \
-    "quality/crate-coverage-thresholds.toml + scripts/coverage-gate.sh"
+if [[ -f quality/crate-coverage-thresholds.toml ]] && grep -q '^\[crates\]' quality/crate-coverage-thresholds.toml && grep -q '^\[production\]' quality/crate-coverage-thresholds.toml; then
+    record P PASS "Per-crate coverage floors configured" "quality/crate-coverage-thresholds.toml ([crates] + [production] floors enforced in CI Coverage & Perf)"
+else
+    record P GAP "Per-crate coverage floors configured" "missing [crates]/[production] floors in quality/crate-coverage-thresholds.toml"
+fi
 
 check_file_exists P "Mutation zero-survivors gate" \
     .github/workflows/mutation.yml \
@@ -262,25 +264,8 @@ check_file_exists P "M4 rollback dispatcher" \
 # =============================================================================
 # RUNTIME VERIFIABLE (R — requires live services, SKIP if sandbox)
 # =============================================================================
-if command -v curl >/dev/null 2>&1 && curl -fsS -m 2 http://127.0.0.1:9090/-/healthy >/dev/null 2>&1; then
-    record R PASS "Prometheus live" "http://127.0.0.1:9090/-/healthy"
-    # Tick processing rate > 0 during market hours
-    if curl -fsS -m 3 "http://127.0.0.1:9090/api/v1/query?query=rate(tv_ticks_processed_total\[1m\])" 2>/dev/null | grep -q '"value"'; then
-        record R PASS "Tick processing rate metric emitted" "tv_ticks_processed_total via Prometheus"
-    else
-        record R GAP "Tick processing rate" "metric not emitting — check tickvault app is running"
-    fi
-    # Zero-tick-loss alert rule exists
-    if curl -fsS -m 3 http://127.0.0.1:9093/api/v2/alerts 2>/dev/null | grep -q 'status'; then
-        record R PASS "Alertmanager live" "http://127.0.0.1:9093"
-    else
-        record R SKIP "Alertmanager live" "not reachable from this host"
-    fi
-else
-    record R SKIP "Prometheus live probe" "not reachable from this host (sandbox mode)"
-    record R SKIP "Tick processing rate" "prometheus not reachable"
-    record R SKIP "Alertmanager live" "not reachable"
-fi
+# CloudWatch-only observability (Prometheus/Alertmanager retired in #O1-#O3).
+record R SKIP "CloudWatch metrics/alarms live probe" "verified via AWS CloudWatch API / operator console"
 
 if command -v curl >/dev/null 2>&1 && curl -fsS -m 2 http://127.0.0.1:9000/ >/dev/null 2>&1; then
     record R PASS "QuestDB HTTP live" "http://127.0.0.1:9000/"
@@ -301,13 +286,13 @@ record L PASS "Zero WS disconnect (asymptotic)" \
     "Layers: 5 conns/pool + state machine + ping/pong + auto-reconnect + DATA-805 handler + kill-switch on cascade. NOT absolute — Dhan CAN send code 50."
 
 record L PASS "QuestDB never fails (asymptotic)" \
-    "Layers: docker healthcheck + spill-to-disk + auto-replay + self-heal ALTER TABLE + up{} alert + partition manager. NOT absolute — disk/hardware CAN fail."
+    "Layers: docker healthcheck + spill-to-disk + auto-replay + self-heal ALTER TABLE + CloudWatch liveness alarms + partition manager. NOT absolute — disk/hardware CAN fail."
 
 # =============================================================================
 # IMPOSSIBLE ABSOLUTE (I — math forbids, closest proxies listed)
 # =============================================================================
 record I ABS "Zero bugs ever" \
-    "Halting problem + Rice's theorem forbid absolute proof. Closest proxies: 100% line coverage + 0 mutation survivors + 24h fuzz + property tests + loom + sanitizers + code review + security review + hot-path DHAT."
+    "Halting problem + Rice's theorem forbid absolute proof. Closest proxies: per-crate coverage floors + 0 mutation survivors + 24h fuzz + property tests + loom + sanitizers + code review + security review + hot-path DHAT."
 
 record I ABS "O(1) on ALL paths (hot + cold)" \
     "Cold paths (CSV parse, ILP flush) are O(n) by construction — data size varies. Hot path O(1) enforced mechanically via DHAT + benchmarks + banned-pattern + hot-path-reviewer agent."

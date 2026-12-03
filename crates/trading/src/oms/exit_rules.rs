@@ -15,7 +15,7 @@
 use super::types::{
     ExecutionVerdict, ModifySuperOrderLeg, OmsError, PlaceForeverOcoRequest, PlaceSuperOrderRequest,
 };
-use tickvault_common::order_types::{OrderStatus, OrderType, ProductType};
+use tickvault_common::order_types::{OrderStatus, OrderType, OrderValidity, ProductType};
 
 /// Cap on the exponential verify backoff rung (seconds).
 ///
@@ -85,13 +85,69 @@ pub enum ExitCommand {
     },
 }
 
+/// Cluster H2b / H4a (2026-11-28, self-trader rule fit): refuses an order type
+/// or validity this system never sends — STOP_LOSS_MARKET and IOC.
+///
+/// MARKET orders ARE allowed (H4a, owner decision 2026-11-28, card "Send
+/// MARKET, Dhan converts": "always it should be market order"). Dhan converts
+/// an API MARKET order into a LIMIT with Market Price Protection before it
+/// reaches the exchange (Dhan support: "Market Orders placed via APIs are
+/// automatically converted into Limit Orders with Market Price Protection
+/// (MPP) applied"), and the order tracker follows every order until it
+/// executes. An IOC order can lapse silently and STOP_LOSS_MARKET was not
+/// part of that decision, so both stay refused. Called first by every OMS validator
+/// (place, modify, super place and modify, forever/OCO), before the dry-run
+/// branch and before any budget or rate slot is spent. `validity` is `None`
+/// where the request carries none (super orders).
+///
+/// Counts each refusal on `tv_oms_order_refused_total{kind}` (literal labels,
+/// no allocation) and logs one `warn!` per refusal (log-sink only, no page).
+///
+/// # Errors
+/// [`OmsError::RiskRejected`] naming the refused type or validity.
+pub(crate) fn refuse_retail_algo_disallowed(
+    order_type: OrderType,
+    validity: Option<OrderValidity>,
+) -> Result<(), OmsError> {
+    let refusal: Option<(&'static str, &'static str)> = match order_type {
+        OrderType::StopLossMarket => Some((
+            "stop_loss_market",
+            "STOP_LOSS_MARKET orders are not allowed (send STOP_LOSS with a limit price)",
+        )),
+        OrderType::Market | OrderType::Limit | OrderType::StopLoss => match validity {
+            Some(OrderValidity::Ioc) => Some(("ioc", "IOC validity is not allowed (send DAY)")),
+            Some(OrderValidity::Day) | None => None,
+        },
+    };
+    let Some((kind, reason)) = refusal else {
+        return Ok(());
+    };
+    match kind {
+        "stop_loss_market" => {
+            metrics::counter!("tv_oms_order_refused_total", "kind" => "stop_loss_market")
+        }
+        _ => metrics::counter!("tv_oms_order_refused_total", "kind" => "ioc"),
+    }
+    .increment(1);
+    // A refusal means some code built an order this system never sends:
+    // visible in the logs, never silent.
+    tracing::warn!(
+        kind,
+        reason,
+        "order refused before any slot is spent (Cluster H2b)"
+    );
+    Err(OmsError::RiskRejected {
+        reason: reason.to_owned(),
+    })
+}
+
 /// Validates an engine-level super-order request before any gate is spent.
 ///
 /// Rules (Ruling 3 / §3.2 of the 2026-07-14 design):
 /// - price / target / stop-loss / trailing must be FINITE (NaN/∞ slip
 ///   through the engine's ordering validator — Verified);
 /// - entry `order_type` ∈ {LIMIT, MARKET} (super orders reject SL/SLM —
-///   portal 04:51);
+///   portal 04:51; MARKET allowed again by H4a, Dhan converts it);
 /// - MARKET ⇒ `price == 0.0` (mirror of the plain-order rule; probe U1);
 /// - `quantity > 0` and a lot multiple when `lot_size > 1`;
 /// - `trailing_jump >= 0.0` and, when non-zero, strictly below
@@ -101,6 +157,9 @@ pub enum ExitCommand {
 /// Relative price ordering (BUY target > entry etc.) deliberately stays in
 /// `engine.rs::validate_super_order_prices` (wired there, not duplicated).
 pub fn validate_super_order_request(r: &PlaceSuperOrderRequest) -> Result<(), OmsError> {
+    // Cluster H2b: MARKET / STOP_LOSS_MARKET refused first (super orders
+    // carry no validity field).
+    refuse_retail_algo_disallowed(r.order_type, None)?;
     for (label, value) in [
         ("price", r.price),
         ("targetPrice", r.target_price),
@@ -144,6 +203,41 @@ pub fn validate_super_order_request(r: &PlaceSuperOrderRequest) -> Result<(), Om
         });
     }
 
+    if r.target_price <= 0.0 || r.stop_loss_price <= 0.0 {
+        return Err(OmsError::RiskRejected {
+            reason: format!(
+                "super order targetPrice ({}) and stopLossPrice ({}) must be positive",
+                r.target_price, r.stop_loss_price
+            ),
+        });
+    }
+
+    if r.order_type == OrderType::Market {
+        match r.transaction_type {
+            tickvault_common::order_types::TransactionType::Buy
+                if r.target_price <= r.stop_loss_price =>
+            {
+                return Err(OmsError::RiskRejected {
+                    reason: format!(
+                        "BUY MARKET super order requires targetPrice ({}) > stopLossPrice ({})",
+                        r.target_price, r.stop_loss_price
+                    ),
+                });
+            }
+            tickvault_common::order_types::TransactionType::Sell
+                if r.target_price >= r.stop_loss_price =>
+            {
+                return Err(OmsError::RiskRejected {
+                    reason: format!(
+                        "SELL MARKET super order requires targetPrice ({}) < stopLossPrice ({})",
+                        r.target_price, r.stop_loss_price
+                    ),
+                });
+            }
+            _ => {}
+        }
+    }
+
     if r.trailing_jump < 0.0 {
         return Err(OmsError::RiskRejected {
             reason: format!(
@@ -153,33 +247,42 @@ pub fn validate_super_order_request(r: &PlaceSuperOrderRequest) -> Result<(), Om
         });
     }
     // Assumed A6: a trail wider than the entry↔SL distance would cancel or
-    // overshoot the stop on the first jump. Hard reject; relax only if a
-    // live probe contradicts.
-    if r.trailing_jump != 0.0 && r.trailing_jump >= (r.price - r.stop_loss_price).abs() {
+    // overshoot the stop on the first jump. For MARKET entries (price=0.0),
+    // bound against the target↔SL span instead of |0.0 - sl|.
+    let trail_span = if r.order_type == OrderType::Market {
+        (r.target_price - r.stop_loss_price).abs()
+    } else {
+        (r.price - r.stop_loss_price).abs()
+    };
+    if r.trailing_jump != 0.0 && r.trailing_jump >= trail_span {
         return Err(OmsError::RiskRejected {
             reason: format!(
-                "super order trailingJump {} must be below |entry - stopLoss| = {}",
-                r.trailing_jump,
-                (r.price - r.stop_loss_price).abs()
+                "super order trailingJump {} must be below span {}",
+                r.trailing_jump, trail_span
             ),
         });
     }
 
-    expiry_gate(
-        r.security_id,
-        r.expiry_date,
-        chrono::Utc::now().date_naive(),
-    )
+    let ist_today = (chrono::Utc::now()
+        + chrono::Duration::seconds(i64::from(
+            tickvault_common::constants::IST_UTC_OFFSET_SECONDS,
+        )))
+    .date_naive();
+    expiry_gate(r.security_id, r.expiry_date, ist_today)
 }
 
 /// Validates an engine-level Forever/OCO request before any gate is spent.
 ///
 /// Rules (07b §1): `product_type` ∈ {CNC, MTF} ONLY (Forever orders are
 /// structurally NOT the intraday F&O exit vehicle — wired for completeness);
-/// `order_type` ∈ {LIMIT, MARKET}; price + trigger positive AND finite;
+/// `order_type` ∈ {LIMIT, MARKET} (IOC refused, Cluster H2b); trigger positive AND finite
+/// (price positive/finite for LIMIT, non-negative/finite for MARKET);
 /// `quantity > 0`; when the OCO leg is present, all three of its fields
 /// positive/finite; I-P0-03 expiry gate.
 pub fn validate_forever_oco(r: &PlaceForeverOcoRequest) -> Result<(), OmsError> {
+    // Cluster H2b: STOP_LOSS_MARKET / IOC refused first (before
+    // H2b forever/OCO never checked validity, so IOC got through).
+    refuse_retail_algo_disallowed(r.order_type, Some(r.validity))?;
     if !matches!(r.product_type, ProductType::Cnc | ProductType::Mtf) {
         return Err(OmsError::RiskRejected {
             reason: format!(
@@ -198,12 +301,31 @@ pub fn validate_forever_oco(r: &PlaceForeverOcoRequest) -> Result<(), OmsError> 
         });
     }
 
-    for (label, value) in [("price", r.price), ("triggerPrice", r.trigger_price)] {
-        if !(value.is_finite() && value > 0.0) {
-            return Err(OmsError::RiskRejected {
-                reason: format!("forever/OCO {label} must be positive and finite, got {value}"),
-            });
-        }
+    let price_ok = if r.order_type == OrderType::Market {
+        r.price.is_finite() && r.price >= 0.0
+    } else {
+        r.price.is_finite() && r.price > 0.0
+    };
+    if !price_ok {
+        return Err(OmsError::RiskRejected {
+            reason: format!(
+                "forever/OCO price must be {} and finite, got {}",
+                if r.order_type == OrderType::Market {
+                    "non-negative"
+                } else {
+                    "positive"
+                },
+                r.price
+            ),
+        });
+    }
+    if !(r.trigger_price.is_finite() && r.trigger_price > 0.0) {
+        return Err(OmsError::RiskRejected {
+            reason: format!(
+                "forever/OCO triggerPrice must be positive and finite, got {}",
+                r.trigger_price
+            ),
+        });
     }
 
     if r.quantity <= 0 {
@@ -232,11 +354,12 @@ pub fn validate_forever_oco(r: &PlaceForeverOcoRequest) -> Result<(), OmsError> 
         }
     }
 
-    expiry_gate(
-        r.security_id,
-        r.expiry_date,
-        chrono::Utc::now().date_naive(),
-    )
+    let ist_today = (chrono::Utc::now()
+        + chrono::Duration::seconds(i64::from(
+            tickvault_common::constants::IST_UTC_OFFSET_SECONDS,
+        )))
+    .date_naive();
+    expiry_gate(r.security_id, r.expiry_date, ist_today)
 }
 
 /// Splits `quantity` into slices of at most `freeze_limit` each.
@@ -522,6 +645,7 @@ mod tests {
 
     #[test]
     fn test_validate_super_order_request_accepts_market_with_zero_price() {
+        // H4a: a MARKET super entry at price 0 is accepted again.
         let mut r = super_req();
         r.order_type = OrderType::Market;
         r.price = 0.0;
@@ -1258,5 +1382,105 @@ mod tests {
             let cloned = cmd.clone();
             assert!(!format!("{cloned:?}").is_empty());
         }
+    }
+
+    // --- Cluster H2b: refuse MARKET, STOP_LOSS_MARKET and IOC ---
+
+    /// Every order type × every validity (and "no validity"): refused
+    /// exactly when STOP_LOSS_MARKET, or IOC on any other type. MARKET is
+    /// allowed (H4a, owner 2026-11-28).
+    /// The full product is 4 × 3 = 12 cases, so it is enumerated, not sampled.
+    #[test]
+    fn test_refuse_retail_algo_disallowed_every_type_and_validity() {
+        let order_types = [
+            OrderType::Limit,
+            OrderType::Market,
+            OrderType::StopLoss,
+            OrderType::StopLossMarket,
+        ];
+        let validities = [Some(OrderValidity::Day), Some(OrderValidity::Ioc), None];
+        let mut refused = 0_u32;
+        for order_type in order_types {
+            for validity in validities {
+                let expect_refused =
+                    order_type == OrderType::StopLossMarket || validity == Some(OrderValidity::Ioc);
+                let result = refuse_retail_algo_disallowed(order_type, validity);
+                assert_eq!(
+                    result.is_err(),
+                    expect_refused,
+                    "{order_type:?} / {validity:?} -> {result:?}"
+                );
+                if let Err(err) = result {
+                    refused += 1;
+                    assert!(
+                        matches!(err, OmsError::RiskRejected { .. }),
+                        "a refusal is RiskRejected, got {err:?}"
+                    );
+                }
+            }
+        }
+        // SLM ×3 + IOC on MARKET, LIMIT and STOP_LOSS = 6.
+        assert_eq!(refused, 6, "the refusal set must not silently shrink");
+    }
+
+    #[test]
+    fn test_refuse_retail_algo_disallowed_names_what_it_refused() {
+        let reason =
+            |order_type, validity| match refuse_retail_algo_disallowed(order_type, validity) {
+                Err(OmsError::RiskRejected { reason }) => reason,
+                other => panic!("expected a refusal, got {other:?}"),
+            };
+        assert!(
+            refuse_retail_algo_disallowed(OrderType::Market, Some(OrderValidity::Day)).is_ok(),
+            "a DAY MARKET is allowed (H4a)"
+        );
+        assert!(reason(OrderType::Market, Some(OrderValidity::Ioc)).contains("IOC"));
+        assert!(
+            reason(OrderType::StopLossMarket, Some(OrderValidity::Day))
+                .contains("STOP_LOSS_MARKET")
+        );
+        assert!(reason(OrderType::Limit, Some(OrderValidity::Ioc)).contains("IOC"));
+    }
+
+    #[test]
+    fn test_validate_forever_oco_refuses_slm_and_ioc_accepts_market() {
+        let mut market = forever_req();
+        market.order_type = OrderType::Market;
+        assert!(
+            validate_forever_oco(&market).is_ok(),
+            "MARKET allowed (H4a)"
+        );
+        {
+            let mut r = forever_req();
+            r.order_type = OrderType::StopLossMarket;
+            assert!(
+                matches!(
+                    validate_forever_oco(&r),
+                    Err(OmsError::RiskRejected { reason }) if reason.contains("not allowed")
+                ),
+                "STOP_LOSS_MARKET must be refused by the H2b refusal, not a later check"
+            );
+        }
+        // Before H2b forever/OCO never checked validity, so IOC got through.
+        let mut ioc = forever_req();
+        ioc.validity = OrderValidity::Ioc;
+        assert!(matches!(
+            validate_forever_oco(&ioc),
+            Err(OmsError::RiskRejected { reason }) if reason.contains("IOC")
+        ));
+        assert!(
+            validate_forever_oco(&forever_req()).is_ok(),
+            "a DAY LIMIT stays accepted"
+        );
+    }
+
+    #[test]
+    fn test_validate_super_order_request_refuses_slm_as_stop_loss_market() {
+        let mut r = super_req();
+        r.order_type = OrderType::StopLossMarket;
+        assert!(matches!(
+            validate_super_order_request(&r),
+            Err(OmsError::RiskRejected { reason }) if reason.contains("STOP_LOSS_MARKET") && reason.contains("not allowed")
+        ));
     }
 }

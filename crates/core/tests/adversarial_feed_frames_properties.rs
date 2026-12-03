@@ -380,8 +380,8 @@ fn ref_utc_ltt(raw: u64, recv: i64) -> u64 {
         return raw;
     }
     let receipt_utc_secs = recv.div_euclid(1_000_000_000) as u64;
-    // raw + 19,800 <= receipt_ist (= receipt_utc + 19,800) + 5
-    if raw > receipt_utc_secs + 5 {
+    // raw + 19,800 <= receipt_ist (= receipt_utc + 19,800) + 300
+    if raw > receipt_utc_secs + 300 {
         return raw;
     }
     raw + 19_800

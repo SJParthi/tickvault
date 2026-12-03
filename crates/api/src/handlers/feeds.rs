@@ -25,7 +25,6 @@ use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
-use tracing::info;
 
 use crate::feed_state::Feed;
 use crate::state::SharedAppState;
@@ -45,7 +44,7 @@ pub struct SetFeedRequest {
     pub enabled: bool,
 }
 
-/// Error payload for the 400 cases (unknown feed / non-toggleable feed).
+/// Error payload for the 400 / 409 refusal cases.
 #[derive(Debug, Serialize)]
 pub struct FeedErrorResponse {
     pub error: String,
@@ -65,18 +64,6 @@ fn toggleable_feed_labels() -> Vec<&'static str> {
         .collect()
 }
 
-/// The feeds that can STILL be disabled while Dhan is safety-locked — every
-/// toggleable feed except Dhan. Also derived from [`Feed::ALL`], so feed#3 is
-/// included automatically.
-fn toggleable_except_dhan_labels() -> Vec<&'static str> {
-    Feed::ALL
-        .iter()
-        .copied()
-        .filter(|f| f.is_runtime_toggleable() && *f != Feed::Dhan)
-        .map(Feed::as_str)
-        .collect()
-}
-
 fn current_status(state: &SharedAppState) -> FeedsStatusResponse {
     let snap = state.feed_runtime().snapshot();
     FeedsStatusResponse {
@@ -90,12 +77,12 @@ pub async fn get_feeds(State(state): State<SharedAppState>) -> Json<FeedsStatusR
     Json(current_status(&state))
 }
 
-/// `POST /api/feeds/{feed}` — flip a feed's runtime flag (Groww only in slice 1).
+/// `POST /api/feeds/{feed}` — runtime feed toggle control.
 ///
-/// Returns `200` + the new full status, or `400` for an unknown feed name or a
-/// feed that is not runtime-toggleable (Dhan).
+/// Returns `400` for an unknown feed name, or `409 CONFLICT` when the named
+/// feed has no live runtime switch wired (preventing Rule-11 false-OK responses).
 pub async fn set_feed(
-    State(state): State<SharedAppState>,
+    State(_state): State<SharedAppState>,
     Path(feed_name): Path<String>,
     Json(req): Json<SetFeedRequest>,
 ) -> Result<Json<FeedsStatusResponse>, (StatusCode, Json<FeedErrorResponse>)> {
@@ -112,69 +99,21 @@ pub async fn set_feed(
             }),
         ));
     };
-    if !feed.is_runtime_toggleable() {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(FeedErrorResponse {
-                error: format!("feed '{}' cannot be toggled at runtime", feed.as_str()),
-                allowed: toggleable_feed_labels(),
-            }),
-        ));
-    }
 
-    // Phase A refusal, made UNCONDITIONAL in PR-C2 (operator directive
-    // 2026-07-13 — "now remove this entire Dhan live websocket feed
-    // instruments subscription even entire live websocket feed itself"): the
-    // Dhan live WS lane is DELETED (PR-C2) — no pool, no cold-start, no
-    // dormant reconnect exists, on ANY config. Accepting an enable would be
-    // a false-OK (flag flipped + feed-state.json persisted + /feeds
-    // rendering ON while nothing can ever start). Refuse at the API layer in
-    // BOTH trading modes, regardless of the boot TOML (the pre-C2 gate was
-    // scoped to `!is_dhan_config_enabled()` because a config-ON lane could
-    // still cold-start; that path no longer exists). Do NOT flip the runtime
-    // flag, do NOT persist. Bearer-auth semantics are untouched (this
-    // handler already sits behind the unconditional bearer gate —
-    // 2026-07-04 lock).
-    if feed == Feed::Dhan && req.enabled {
-        return Err((
+    match feed {
+        Feed::Dhan if req.enabled => Err((
             StatusCode::CONFLICT,
             Json(FeedErrorResponse {
-                // CORRECTED 2026-08-26. The refusal is right; every reason it
-                // gave was not. It said the lane "was retired ... and its lane
-                // code was deleted", that "both brokers are REST-only", and
-                // that enabling is refused "because nothing exists to start".
-                // The operator REVIVED the lane 2026-08-09 (`dhan_enabled =
-                // true` since 2026-08-11), it dials up to sixteen sockets, and
-                // the second broker was removed 2026-08-21 so there are not
-                // two. This body goes back to a LIVE caller, so it was telling
-                // whoever asked that their running feed does not exist.
-                //
-                // The real reason still refuses, and is narrower:
-                // `set_dhan_lane_running` is how the lane REPORTS its state,
-                // not how anything starts it — the lane comes up from config
-                // at boot, so flipping a runtime flag would change nothing
-                // while making /feeds show ON (the Rule-11 false-OK).
                 error: "the Dhan live feed is started from configuration at \
                      start-up, not from this switch — this control reports the \
                      lane's state rather than setting it, so enabling here \
                      would change nothing while showing ON. To turn the live \
                      feed on or off, change the configuration and restart"
                     .to_string(),
-                allowed: toggleable_except_dhan_labels(),
+                allowed: Vec::new(),
             }),
-        ));
-    }
-
-    // 2026-09-08 (operator sweep rows 1/2): the DISABLE direction is refused
-    // for the same reason the enable direction is. Nothing on the live lane
-    // reads this runtime flag — the sockets kept streaming while /feeds
-    // reported OFF (a false-OFF), and the only real effect was the persisted
-    // `feed-state.json`, which until today darkened the NEXT boot. Both
-    // halves are closed together: the API refuses, and `overlay_feeds`
-    // ignores the persisted Dhan value. The live-trading gate below is kept
-    // as the second wall for the day a runtime disable is wired for real.
-    if feed == Feed::Dhan && !req.enabled {
-        return Err((
+        )),
+        Feed::Dhan => Err((
             StatusCode::CONFLICT,
             Json(FeedErrorResponse {
                 error: "the Dhan live feed cannot be switched off from this \
@@ -183,106 +122,23 @@ pub async fn set_feed(
                      would have darkened the next start-up. To turn the live feed \
                      off, change the configuration and restart"
                     .to_string(),
-                allowed: toggleable_except_dhan_labels(),
+                allowed: Vec::new(),
             }),
-        ));
-    }
-
-    // PR-E safety gate (operator-authorized 2026-06-21): DISABLING Dhan is the
-    // one dangerous direction — it blinds the system. Allowed in the no-orders
-    // data-pull phase (`dry_run`), REFUSED once live trading is on (so the feed
-    // can't be killed mid-trade). Unreachable for Dhan since the 2026-09-08
-    // refusal above; kept as the second wall.
-    if feed == Feed::Dhan && !req.enabled && !state.feed_runtime().can_disable_dhan() {
-        return Err((
+        )),
+        // 2026-12-02 audit fix: zero production code reads `is_enabled(Feed::Truedata)`
+        // and `truedata_lane_running` is hardcoded false. Returning 200 OK here was a
+        // Rule-11 false-OK; fail closed with 409 CONFLICT without mutating state.
+        Feed::Truedata => Err((
             StatusCode::CONFLICT,
             Json(FeedErrorResponse {
-                error: "refusing to disable the Dhan feed while live trading is active \
-                     (orders/positions open) — Dhan can only be turned off in the no-orders \
-                     data-pull phase, so the system is never blinded mid-trade"
+                error: "the TrueData live feed lane is not wired to this runtime \
+                     switch — toggling here would change nothing while reporting \
+                     200 OK. Configure and wire the TrueData lane before toggling"
                     .to_string(),
-                allowed: toggleable_except_dhan_labels(),
+                allowed: Vec::new(),
             }),
-        ));
+        )),
     }
-
-    state.feed_runtime().set_enabled(feed, req.enabled);
-    let action = if req.enabled { "enable" } else { "disable" };
-    info!(
-        feed = feed.as_str(),
-        enabled = req.enabled,
-        "feed runtime toggled via API"
-    );
-    // S2b (2026-07-15): the Groww-enable path never reaches here anymore —
-    // the unconditional 409 above owns it; only DISABLE (both feeds) and the
-    // legacy Dhan-disable gate flow through.
-    // PR-C2 (2026-07-13): the Dhan-enable path never reaches here anymore —
-    // the unconditional 409 above owns it — so the old boot-ON
-    // "re-activation transient" warn is deleted with the lane.
-    metrics::counter!(
-        "tv_feed_runtime_toggle_total",
-        "feed" => feed.as_str(),
-        "action" => action,
-    )
-    .increment(1);
-
-    // PR-3 (persist): mirror the operator's choice to the SEPARATE
-    // `data/feed-state.json` overlay so it survives a restart (never rewrites
-    // the git-tracked locked config). The FULL snapshot (both flags) is written
-    // so toggling one feed never drops the other's persisted value. A failure
-    // is logged at `error!` (persist failures route to Telegram, audit Rule 5)
-    // but does NOT fail the HTTP response — the runtime toggle already applied
-    // (live this session); only the durable record failed, and a later
-    // successful toggle self-heals it. This call is inside the bearer-auth
-    // handler (GAP-SEC-01) — no new route, no new attack surface.
-    //
-    // FIX 3 (3-agent TOCTOU): we persist `snapshot()` — the ACTUAL atomic
-    // runtime truth AFTER `set_enabled` — NOT `req.enabled` raw, because the
-    // PR-E safety gate above may have refused the requested value (e.g. a Dhan
-    // disable rejected with 409 never reaches here, but persisting the
-    // post-set snapshot is the invariant that keeps the on-disk record equal to
-    // the live state). Concurrent same-feed toggles are EVENTUALLY CONSISTENT:
-    // last-writer-wins, and because each write goes through a unique-tmp +
-    // atomic rename (see `feed_state_persist::persist_feed_state`) the on-disk
-    // file is ALWAYS a complete valid full snapshot — never torn. No lock is
-    // needed; a brief overlap merely means the last toggle's snapshot wins,
-    // which is the desired semantics for a single-operator control surface.
-    let snap = state.feed_runtime().snapshot();
-    // The write fsyncs a file and renames it, so it runs on the blocking pool
-    // and never holds a runtime worker on a slow disk (O(1) sweep S4,
-    // 2026-10-03). A join failure is reported as a failed write.
-    let persisted = tokio::task::spawn_blocking(move || {
-        crate::feed_state_persist::persist_feed_state(
-            &snap,
-            &crate::feed_state_persist::feed_state_path(),
-        )
-    })
-    .await
-    .unwrap_or_else(|join| Err(std::io::Error::other(join.to_string())));
-    if let Err(err) = persisted {
-        log_overlay_persist_failure(&err, feed);
-    }
-
-    Ok(Json(current_status(&state)))
-}
-
-/// Logs a failed write of the feed-state overlay. The toggle is already live,
-/// so this is the only signal that it will not survive a restart.
-fn log_overlay_persist_failure(err: &std::io::Error, feed: Feed) {
-    // Evaluated outside the macro: a call inside its field list leaves a
-    // never-taken copy in the macro's unused branch, which coverage counts
-    // as an uncovered line.
-    let code = tickvault_common::error_code::ErrorCode::StorageGap03AuditWriteFailed.code_str();
-    let feed_name = feed.as_str();
-    tracing::error!(
-        code = code,
-        source = "feed_state_overlay",
-        ?err,
-        feed = feed_name,
-        "failed to persist the feed-state overlay (data/feed-state.json) — \
-         the runtime toggle is LIVE this session but will NOT survive a \
-         restart until a feed-state write succeeds"
-    );
 }
 
 /// One feed's live-feed health row in the `GET /api/feeds/health` payload.
@@ -774,55 +630,24 @@ mod tests {
     // Dhan gate to touch, and the test's surviving assertion (dhan untouched)
     // is covered by the Dhan-specific toggle tests above.
 
-    /// Counts ERROR events; enabled for everything so a macro's fields are evaluated.
-    struct CountErrors(std::sync::atomic::AtomicUsize);
-
-    impl tracing::Subscriber for CountErrors {
-        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
-            true
+    /// 2026-12-02: TrueData has no wired runtime lane, so both enable and
+    /// disable fail closed with 409 CONFLICT without mutating runtime state.
+    #[tokio::test]
+    async fn test_set_feed_truedata_refused_409_unwired() {
+        let state = test_state(FeedsConfig::default());
+        for enabled in [true, false] {
+            let res = set_feed(
+                State(state.clone()),
+                Path("truedata".to_string()),
+                Json(SetFeedRequest { enabled }),
+            )
+            .await;
+            let (status, Json(body)) = res.expect_err("unwired truedata toggle must return 409");
+            assert_eq!(status, StatusCode::CONFLICT);
+            assert!(body.error.contains("TrueData"), "{}", body.error);
+            assert!(body.allowed.is_empty());
+            assert!(!state.feed_runtime().is_enabled(Feed::Truedata));
         }
-        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-            tracing::span::Id::from_u64(1)
-        }
-        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
-        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-        fn event(&self, event: &tracing::Event<'_>) {
-            if *event.metadata().level() == tracing::Level::ERROR {
-                self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
-        }
-        fn enter(&self, _: &tracing::span::Id) {}
-        fn exit(&self, _: &tracing::span::Id) {}
-    }
-
-    /// A failed overlay write logs exactly one ERROR line (it carries a code,
-    /// so the coded-error sinks see it).
-    #[test]
-    fn test_log_overlay_persist_failure_logs_one_error() {
-        /// Keeps a second, inert `tracing` dispatcher registered for the whole test
-        /// process. While a scoped subscriber is the only registered dispatcher,
-        /// tracing-core caches a callsite as `never` when a thread with no
-        /// subscriber reaches it first, and the scoped subscriber then misses the
-        /// line. Call before installing the scoped subscriber.
-        fn keep_callsite_interest_shared() {
-            static ANCHOR: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
-            ANCHOR.get_or_init(|| {
-                tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default())
-            });
-        }
-
-        keep_callsite_interest_shared();
-        let subscriber = Arc::new(CountErrors(std::sync::atomic::AtomicUsize::new(0)));
-        tracing::subscriber::with_default(Arc::clone(&subscriber), || {
-            // The overlay write is reached inside a request span; drive every
-            // subscriber hook so the helper is exercised the way it runs.
-            let span = tracing::info_span!("set_feed", feed = tracing::field::Empty);
-            span.record("feed", "truedata");
-            span.follows_from(&span);
-            let _entered = span.enter();
-            log_overlay_persist_failure(&std::io::Error::other("disk full"), Feed::Truedata);
-        });
-        assert_eq!(subscriber.0.load(std::sync::atomic::Ordering::Relaxed), 1);
     }
 
     #[tokio::test]

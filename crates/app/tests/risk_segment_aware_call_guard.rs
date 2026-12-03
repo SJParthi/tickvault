@@ -47,7 +47,7 @@ const LEGACY_METHODS: &[&str] = &[
 /// A file whose count drops must be updated here in the same change; a file
 /// that reaches zero must be removed from the list entirely, so the baseline
 /// can never quietly outlive the thing it bounds.
-const LEGACY_CALL_BASELINE: &[(&str, usize)] = &[("crates/app/src/trading_pipeline.rs", 3)];
+const LEGACY_CALL_BASELINE: &[(&str, usize)] = &[];
 
 /// Everything before the first `#[cfg(test)]` line — this workspace puts its
 /// unit tests in a trailing `mod tests`, so that marker is the production edge.
@@ -66,12 +66,13 @@ fn count_legacy_calls(src: &str) -> usize {
         .sum()
 }
 
-fn scan_workspace() -> BTreeMap<String, usize> {
+fn scan_workspace() -> (usize, BTreeMap<String, usize>) {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .and_then(Path::parent)
         .expect("workspace root is two levels above crates/app")
         .to_path_buf();
+    let mut files_scanned = 0usize;
     let mut found = BTreeMap::new();
     for crate_dir in ["crates/app/src", "crates/trading/src"] {
         let mut stack = vec![root.join(crate_dir)];
@@ -96,6 +97,7 @@ fn scan_workspace() -> BTreeMap<String, usize> {
                 let Ok(src) = std::fs::read_to_string(&path) else {
                     continue;
                 };
+                files_scanned += 1;
                 let n = count_legacy_calls(&src);
                 if n > 0 {
                     let rel = path
@@ -108,12 +110,12 @@ fn scan_workspace() -> BTreeMap<String, usize> {
             }
         }
     }
-    found
+    (files_scanned, found)
 }
 
 #[test]
 fn no_new_segment_less_risk_call_site() {
-    let found = scan_workspace();
+    let (_files_scanned, found) = scan_workspace();
     let baseline: BTreeMap<&str, usize> = LEGACY_CALL_BASELINE.iter().copied().collect();
 
     for (file, count) in &found {
@@ -139,7 +141,7 @@ fn no_new_segment_less_risk_call_site() {
 
 #[test]
 fn the_baseline_has_no_stale_entry() {
-    let found = scan_workspace();
+    let (_files_scanned, found) = scan_workspace();
     for (file, allowed) in LEGACY_CALL_BASELINE {
         let actual = found.get(*file).copied().unwrap_or(0);
         assert!(
@@ -159,7 +161,7 @@ fn the_baseline_has_no_stale_entry() {
 
 #[test]
 fn the_live_order_runtime_is_fully_segment_aware() {
-    let found = scan_workspace();
+    let (_files_scanned, found) = scan_workspace();
     assert!(
         !found.contains_key("crates/app/src/order_runtime.rs"),
         "order_runtime.rs is the LIVE risk caller ([order_runtime] enabled = \
@@ -185,11 +187,16 @@ fn the_scanner_is_not_vacuous() {
         0,
         "calls below the test marker are not production calls"
     );
-    // And the real scan must find something, or every assertion above is
-    // passing over an empty set.
+    // And the real scan must actually traverse the workspace tree, while
+    // confirming all production callers have been migrated to segment-aware APIs.
+    let (files_scanned, found) = scan_workspace();
     assert!(
-        !scan_workspace().is_empty(),
-        "the workspace scan found no legacy calls at all — the scanner is \
+        files_scanned >= 50,
+        "workspace scan read only {files_scanned} Rust files — scanner is \
          reading the wrong tree"
+    );
+    assert!(
+        found.is_empty(),
+        "expected zero remaining legacy RiskEngine calls in production, found: {found:?}"
     );
 }

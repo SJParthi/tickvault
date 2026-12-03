@@ -78,6 +78,15 @@ resource "aws_iam_role" "github_deploy" {
             "repo:${var.github_repo_full_name}:ref:refs/tags/v*",
             "repo:${var.github_repo_full_name}:environment:prod"
           ]
+          # Least-privilege workflow pinning: only the exact deploy/ops
+          # workflows that reference AWS_ROLE_ARN may assume this role.
+          "token.actions.githubusercontent.com:job_workflow_ref" = [
+            "${var.github_repo_full_name}/.github/workflows/deploy-aws.yml@*",
+            "${var.github_repo_full_name}/.github/workflows/aws-autopilot.yml@*",
+            "${var.github_repo_full_name}/.github/workflows/aws-control.yml@*",
+            "${var.github_repo_full_name}/.github/workflows/postmerge-catchup.yml@*",
+            "${var.github_repo_full_name}/.github/workflows/downsize-instance.yml@*"
+          ]
         }
       }
     }]

@@ -622,7 +622,13 @@ async fn stop_this_instance(imds_base: &str) -> i32 {
     ));
     let ec2 = aws_sdk_ec2::Client::new(&config);
     let stop = ec2.stop_instances().instance_ids(&facts.instance_id).send();
-    if !with_timeout(stop).await {
+    if with_timeout(stop).await {
+        // Hold the Before=tickvault.service barrier while EC2 powers off
+        // (typically 5–20s; bounded at 60s well inside TimeoutStartSec=300)
+        // so tickvault.service does not boot and connect during shutdown.
+        const HOLIDAY_STOP_SETTLE_SECS: u64 = 60;
+        tokio::time::sleep(Duration::from_secs(HOLIDAY_STOP_SETTLE_SECS)).await;
+    } else {
         emit(
             "aws ec2 stop-instances call failed (the next scheduled start tries again; a reboot \
              today starts the app, the marker already reads today)",

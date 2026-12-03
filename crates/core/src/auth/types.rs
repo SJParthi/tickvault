@@ -1169,11 +1169,12 @@ mod tests {
 
     #[test]
     fn test_from_generate_response_with_epoch_millis_expiry() {
-        // Use a future timestamp (2027-03-01T12:00:00 UTC) so is_valid() holds
+        // Dynamic future timestamp (+30d) so is_valid() holds regardless of calendar year
+        let future_ms = (chrono::Utc::now() + chrono::Duration::days(30)).timestamp_millis();
         let response = DhanGenerateTokenResponse {
             dhan_client_id: "test-client".to_string(),
             access_token: "test-jwt".to_string(),
-            expiry_time: serde_json::json!(1803902400000_i64),
+            expiry_time: serde_json::json!(future_ms),
         };
         let state = TokenState::from_generate_response(&response);
         assert_eq!(state.access_token().expose_secret(), "test-jwt");

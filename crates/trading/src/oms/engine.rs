@@ -31,7 +31,7 @@ use tickvault_common::types::ExchangeSegment;
 use super::api_client::OrderApiClient;
 use super::circuit_breaker::OrderCircuitBreaker;
 use super::error_taxonomy::{self, DhanErrorClass, OrderEndpoint, OrderErrorPolicy};
-use super::exit_rules;
+use super::exit_rules::{self, refuse_retail_algo_disallowed};
 use super::idempotency::CorrelationTracker;
 use super::order_readiness::{OrderReadinessState, ReadinessRefusal, evaluate_order_readiness};
 use super::placement_telemetry::{self, PaperTradeRecord, PlacementLatency};
@@ -470,7 +470,7 @@ impl OrderManagementSystem {
                     security_id: 0,
                     exchange_segment: ExchangeSegment::IdxI,
                     transaction_type: TransactionType::Buy,
-                    order_type: OrderType::Market,
+                    order_type: OrderType::Limit,
                     product_type: ProductType::Intraday,
                     validity: OrderValidity::Day,
                     quantity: 0,
@@ -1131,8 +1131,6 @@ impl OrderManagementSystem {
         validate_disclosed_quantity(request.quantity, request.disclosed_quantity)
             .map_err(|reason| OmsError::RiskRejected { reason })?;
 
-        self.check_order_book_capacity()?;
-
         self.order_budget.try_consume(now_epoch_s())?;
 
         self.rate_and_circuit_or_give_back()?;
@@ -1249,8 +1247,8 @@ impl OrderManagementSystem {
             });
         }
 
-        self.check_order_book_capacity()?;
-
+        // Cancel is exposure-reducing and creates no new order entry: never
+        // block it on MAX_TRACKED_ORDERS capacity.
         self.order_budget.try_consume(now_epoch_s())?;
 
         self.rate_and_circuit_or_give_back()?;
@@ -1855,6 +1853,21 @@ impl OrderManagementSystem {
         self.orders.active_values()
     }
 
+    /// Non-terminal `(&Arc<str>, &ManagedOrder)` pairs sharing the `OrderBook`
+    /// key with zero `String` allocation (C2 fix).
+    // TEST-EXEMPT: one-line delegation to OrderBook::active_entries; exercised by order_runtime_tracker & order_runtime tests.
+    pub fn active_order_entries(
+        &self,
+    ) -> impl Iterator<Item = (&std::sync::Arc<str>, &ManagedOrder)> {
+        self.orders.active_entries()
+    }
+
+    /// Returns a zero-alloc `Arc<str>` clone of an existing order's canonical key. O(1).
+    // TEST-EXEMPT: one-line delegation to OrderBook::get_key_arc; exercised by order_runtime_tracker tests.
+    pub fn order_key_arc(&self, order_id: &str) -> Option<std::sync::Arc<str>> {
+        self.orders.get_key_arc(order_id)
+    }
+
     /// Returns the number of active (non-terminal) orders WITHOUT the
     /// `Vec` allocation `active_orders()` pays (HP-2 fix-round 2026-07-14
     /// — the marks-gate republish runs per event arm).
@@ -2406,8 +2419,8 @@ impl OrderManagementSystem {
 
         validate_modify_super_fields(&modify)?;
 
-        // Steps 1+2: rate limiter + circuit breaker.
-        self.check_order_gates()?;
+        // Steps 1+2: budget + rate limiter + circuit breaker (existing order: exempt from capacity cap).
+        self.check_existing_order_gates()?;
 
         // ---- DRY-RUN: update the registry only, no HTTP ----
         if self.dry_run {
@@ -2543,8 +2556,8 @@ impl OrderManagementSystem {
             });
         }
 
-        // Steps 1+2: rate limiter + circuit breaker.
-        self.check_order_gates()?;
+        // Steps 1+2: budget + rate limiter + circuit breaker (existing order: exempt from capacity cap).
+        self.check_existing_order_gates()?;
 
         // ---- DRY-RUN: update the registry only, no HTTP ----
         if self.dry_run {
@@ -3083,7 +3096,8 @@ impl OrderManagementSystem {
         }
 
         // Step 1: the probe consumes the shared GCRA — dry-run included.
-        self.check_order_book_capacity()?;
+        // Read-only execution verification creates no new order entry and must
+        // never be blocked by MAX_TRACKED_ORDERS.
         self.order_budget.try_consume(now_epoch_s())?;
         if let Err(err) = self.rate_limiter.check() {
             self.order_budget.give_back(); // B2 review: nothing sent
@@ -3220,10 +3234,17 @@ impl OrderManagementSystem {
 
     // -- private exit-layer helpers --------------------------------------
 
-    /// Steps 1+2 of the pinned skeleton: rate limiter then circuit breaker,
-    /// with the place_order alert semantics.
+    /// Steps 1+2 of the pinned skeleton: capacity + budget + rate limiter +
+    /// circuit breaker for NEW orders.
     fn check_order_gates(&mut self) -> Result<(), OmsError> {
         self.check_order_book_capacity()?;
+        self.check_existing_order_gates()
+    }
+
+    /// Budget + rate limiter + circuit breaker for existing orders
+    /// (modify/cancel) — exempt from `MAX_TRACKED_ORDERS` capacity cap so
+    /// protective exits and cancellations are never blocked when full.
+    fn check_existing_order_gates(&mut self) -> Result<(), OmsError> {
         self.order_budget.try_consume(now_epoch_s())?;
 
         if let Err(err) = self.rate_limiter.check() {
@@ -3761,6 +3782,8 @@ fn validate_modify_super_fields(modify: &ModifySuperOrderLeg) -> Result<(), OmsE
             stop_loss_price,
             trailing_jump,
         } => {
+            // Cluster H2b: STOP_LOSS_MARKET refused first (MARKET allowed, H4a).
+            refuse_retail_algo_disallowed(*order_type, None)?;
             if !matches!(order_type, OrderType::Limit | OrderType::Market) {
                 return Err(OmsError::RiskRejected {
                     reason: format!(
@@ -3907,34 +3930,37 @@ fn build_forever_request(
 
 /// Validates order fields before submission to avoid wasting Dhan rate limits.
 ///
-/// - MARKET orders must have price = 0.0 (Dhan rejects non-zero → DH-905)
-/// - STOP_LOSS / STOP_LOSS_MARKET orders require triggerPrice > 0.0
+/// - Cluster H2b: STOP_LOSS_MARKET and IOC are refused
+///   ([`refuse_retail_algo_disallowed`]); MARKET is allowed (H4a, Dhan converts it)
+/// - MARKET price must be 0.0 (Dhan rejects non-zero, DH-905)
+/// - LIMIT / STOP_LOSS price must be finite and > 0
+/// - STOP_LOSS triggerPrice must be finite and > 0
 fn validate_order_fields(request: &PlaceOrderRequest) -> Result<(), OmsError> {
-    use tickvault_common::order_types::OrderType;
-
-    // MARKET orders: price must be 0 (Dhan API spec)
-    if request.order_type == OrderType::Market && request.price != 0.0 {
+    refuse_retail_algo_disallowed(request.order_type, Some(request.validity))?;
+    if request.quantity <= 0 {
         return Err(OmsError::RiskRejected {
-            reason: format!("MARKET order must have price=0.0, got {}", request.price),
+            reason: format!("order quantity must be positive, got {}", request.quantity),
         });
     }
-
-    // SL/SLM orders: triggerPrice is mandatory
-    if matches!(
-        request.order_type,
-        OrderType::StopLoss | OrderType::StopLossMarket
-    ) && request.trigger_price == 0.0
-    {
+    if !request.trigger_price.is_finite() || request.trigger_price < 0.0 {
         return Err(OmsError::RiskRejected {
-            reason: "STOP_LOSS/STOP_LOSS_MARKET orders require triggerPrice > 0".to_owned(),
+            reason: format!(
+                "order triggerPrice must be finite and non-negative, got {}",
+                request.trigger_price
+            ),
         });
     }
+    validate_priced_order(request.order_type, request.price, request.trigger_price)?;
 
-    // I-P0-03: Reject orders for expired derivative contracts.
-    // Stale universe → expired contract order → CRITICAL risk.
+    // I-P0-03: Reject orders for expired derivative contracts against IST date
+    // (NSE contracts expire in IST, never UTC).
     if let Some(expiry) = request.expiry_date {
-        let today = chrono::Utc::now().date_naive();
-        if expiry < today {
+        let ist_today = (chrono::Utc::now()
+            + chrono::Duration::seconds(i64::from(
+                tickvault_common::constants::IST_UTC_OFFSET_SECONDS,
+            )))
+        .date_naive();
+        if expiry < ist_today {
             return Err(OmsError::ExpiredContract {
                 security_id: request.security_id,
                 expiry_date: expiry.to_string(),
@@ -3947,26 +3973,64 @@ fn validate_order_fields(request: &PlaceOrderRequest) -> Result<(), OmsError> {
 
 /// Validates modify-order fields before submission to avoid wasting Dhan rate limits.
 ///
-/// Same rules as place: MARKET→price=0, SL→triggerPrice>0.
+/// Same rules as place: STOP_LOSS_MARKET / IOC refused (Cluster H2b), MARKET
+/// price 0.0, LIMIT / STOP_LOSS price finite and > 0, STOP_LOSS trigger
+/// finite and > 0, positive quantity, finite non-negative trigger_price.
 fn validate_modify_fields(request: &ModifyOrderRequest) -> Result<(), OmsError> {
-    use tickvault_common::order_types::OrderType;
-
-    if request.order_type == OrderType::Market && request.price != 0.0 {
+    refuse_retail_algo_disallowed(request.order_type, Some(request.validity))?;
+    if request.quantity <= 0 {
         return Err(OmsError::RiskRejected {
-            reason: format!("MARKET order must have price=0.0, got {}", request.price),
+            reason: format!(
+                "modify order quantity must be positive, got {}",
+                request.quantity
+            ),
         });
     }
-
-    if matches!(
-        request.order_type,
-        OrderType::StopLoss | OrderType::StopLossMarket
-    ) && request.trigger_price == 0.0
-    {
+    if !request.trigger_price.is_finite() || request.trigger_price < 0.0 {
         return Err(OmsError::RiskRejected {
-            reason: "STOP_LOSS/STOP_LOSS_MARKET orders require triggerPrice > 0".to_owned(),
+            reason: format!(
+                "modify order triggerPrice must be finite and non-negative, got {}",
+                request.trigger_price
+            ),
         });
     }
+    validate_priced_order(request.order_type, request.price, request.trigger_price)
+}
 
+/// Cluster H2b / H4a: the price rules of an order that passed
+/// [`refuse_retail_algo_disallowed`] (a MARKET, LIMIT or STOP_LOSS): a MARKET
+/// carries price 0.0 (Dhan prices it with market protection); a LIMIT or
+/// STOP_LOSS price must be finite and > 0, and a STOP_LOSS trigger finite and
+/// > 0. Before H2b a LIMIT priced 0 or NaN reached the wire; each caller
+/// checked it.
+fn validate_priced_order(
+    order_type: OrderType,
+    price: f64,
+    trigger_price: f64,
+) -> Result<(), OmsError> {
+    if order_type == OrderType::Market {
+        if price.to_bits() != 0.0_f64.to_bits() {
+            return Err(OmsError::RiskRejected {
+                reason: format!("MARKET order must have price=0.0, got {price}"),
+            });
+        }
+        return Ok(());
+    }
+    if !(price.is_finite() && price > 0.0) {
+        return Err(OmsError::RiskRejected {
+            reason: format!(
+                "{} order price must be positive and finite, got {price}",
+                order_type.as_str()
+            ),
+        });
+    }
+    if order_type == OrderType::StopLoss && !(trigger_price.is_finite() && trigger_price > 0.0) {
+        return Err(OmsError::RiskRejected {
+            reason: format!(
+                "STOP_LOSS orders require a positive, finite triggerPrice, got {trigger_price}"
+            ),
+        });
+    }
     Ok(())
 }
 
@@ -3974,7 +4038,7 @@ fn validate_modify_fields(request: &ModifyOrderRequest) -> Result<(), OmsError> 
 ///
 /// For BUY orders: target must exceed entry, SL must be below entry.
 /// For SELL orders: target must be below entry, SL must exceed entry.
-/// All prices must be positive. Pure function — no I/O.
+/// All prices must be finite and positive. Pure function — no I/O.
 ///
 /// Wired by `place_super_order` Step 0b (Cluster B, 2026-07-14) for the
 /// relative-ordering check on LIMIT entries.
@@ -3985,19 +4049,23 @@ pub(crate) fn validate_super_order_prices(
     target_price: f64,
     stop_loss_price: f64,
 ) -> Result<(), OmsError> {
-    if price <= 0.0 {
+    if !price.is_finite() || price <= 0.0 {
         return Err(OmsError::RiskRejected {
-            reason: format!("super order entry price must be positive, got {price}"),
+            reason: format!("super order entry price must be finite and positive, got {price}"),
         });
     }
-    if target_price <= 0.0 {
+    if !target_price.is_finite() || target_price <= 0.0 {
         return Err(OmsError::RiskRejected {
-            reason: format!("super order target price must be positive, got {target_price}"),
+            reason: format!(
+                "super order target price must be finite and positive, got {target_price}"
+            ),
         });
     }
-    if stop_loss_price <= 0.0 {
+    if !stop_loss_price.is_finite() || stop_loss_price <= 0.0 {
         return Err(OmsError::RiskRejected {
-            reason: format!("super order stop loss price must be positive, got {stop_loss_price}"),
+            reason: format!(
+                "super order stop loss price must be finite and positive, got {stop_loss_price}"
+            ),
         });
     }
 
@@ -4047,17 +4115,28 @@ pub(crate) fn validate_super_order_prices(
 /// Validates disclosed quantity is at least 30% of total quantity (Dhan requirement).
 ///
 /// Returns `Ok(())` if `disclosed_quantity` is 0 (fully disclosed) or meets the
-/// minimum 30% threshold. Returns `Err(reason)` otherwise.
+/// minimum 30% threshold. Returns `Err(reason)` otherwise (including negative
+/// values or values exceeding `quantity`).
 ///
-/// Uses ceiling division to avoid floor-division undercount.
+/// Uses `i128` ceiling division to avoid overflow or floor-division undercount.
 /// Pure function — no I/O.
 fn validate_disclosed_quantity(quantity: i64, disclosed_quantity: i64) -> Result<(), String> {
-    if disclosed_quantity <= 0 {
+    if disclosed_quantity < 0 {
+        return Err(format!(
+            "disclosedQuantity ({disclosed_quantity}) must not be negative"
+        ));
+    }
+    if disclosed_quantity == 0 {
         return Ok(());
     }
-    // Ceiling division: (qty * 3 + 9) / 10 to avoid floor-division undercount
-    let min_disclosed = quantity.saturating_mul(3).saturating_add(9) / 10;
-    if disclosed_quantity < min_disclosed {
+    if disclosed_quantity > quantity {
+        return Err(format!(
+            "disclosedQuantity ({disclosed_quantity}) must not exceed quantity ({quantity})"
+        ));
+    }
+    // Exact i128 ceiling division: (qty * 3 + 9) / 10 to avoid overflow at high qty
+    let min_disclosed = (i128::from(quantity) * 3 + 9) / 10;
+    if i128::from(disclosed_quantity) < min_disclosed {
         Err(format!(
             "disclosedQuantity ({disclosed_quantity}) must be >=30% of quantity ({quantity})"
         ))
@@ -4933,11 +5012,11 @@ mod tests {
             security_id: 52432,
             exchange_segment: ExchangeSegment::NseFno,
             transaction_type: TransactionType::Buy,
-            order_type: OrderType::Market,
+            order_type: OrderType::Limit,
             product_type: ProductType::Intraday,
             validity: OrderValidity::Day,
             quantity: 50,
-            price: 0.0,
+            price: 100.0,
             trigger_price: 0.0,
             lot_size: 25,
             expiry_date: None,
@@ -5145,7 +5224,12 @@ mod tests {
         };
 
         let result = oms.place_order(request).await;
-        assert!(result.is_ok(), "MARKET order with price=0 must be accepted");
+        // H4a (owner 2026-11-28): MARKET orders are sent; Dhan converts them.
+        assert!(
+            result.is_ok(),
+            "MARKET order with price=0 must be accepted, got {result:?}"
+        );
+        assert_eq!(oms.total_placed(), 1);
     }
 
     // -----------------------------------------------------------------------
@@ -5478,7 +5562,7 @@ mod tests {
     }
 
     #[test]
-    fn test_validate_order_fields_slm_with_trigger() {
+    fn test_validate_order_fields_slm_with_trigger_refused() {
         let request = PlaceOrderRequest {
             security_id: 52432,
             exchange_segment: ExchangeSegment::NseFno,
@@ -5492,7 +5576,216 @@ mod tests {
             lot_size: 25,
             expiry_date: None,
         };
-        assert!(validate_order_fields(&request).is_ok());
+        assert!(matches!(
+            validate_order_fields(&request),
+            Err(OmsError::RiskRejected { reason }) if reason.contains("STOP_LOSS_MARKET") && reason.contains("not allowed")
+        ));
+    }
+
+    // -----------------------------------------------------------------------
+    // Cluster H2b: IOC refused, LIMIT / STOP_LOSS priced
+    // -----------------------------------------------------------------------
+
+    fn h2b_request(
+        order_type: OrderType,
+        validity: OrderValidity,
+        price: f64,
+        trigger: f64,
+    ) -> PlaceOrderRequest {
+        PlaceOrderRequest {
+            security_id: 52432,
+            exchange_segment: ExchangeSegment::NseFno,
+            transaction_type: TransactionType::Buy,
+            order_type,
+            product_type: ProductType::Intraday,
+            validity,
+            quantity: 50,
+            price,
+            trigger_price: trigger,
+            lot_size: 25,
+            expiry_date: None,
+        }
+    }
+
+    #[test]
+    fn test_validate_order_fields_refuses_ioc_validity() {
+        for order_type in [OrderType::Limit, OrderType::StopLoss] {
+            let request = h2b_request(order_type, OrderValidity::Ioc, 250.0, 249.0);
+            assert!(
+                matches!(
+                    validate_order_fields(&request),
+                    Err(OmsError::RiskRejected { reason }) if reason.contains("IOC") && reason.contains("not allowed")
+                ),
+                "{order_type:?} with IOC must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn test_validate_order_fields_limit_needs_a_positive_finite_price() {
+        for price in [0.0, -0.05, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            for order_type in [OrderType::Limit, OrderType::StopLoss] {
+                let request = h2b_request(order_type, OrderValidity::Day, price, 249.0);
+                assert!(
+                    matches!(
+                        validate_order_fields(&request),
+                        Err(OmsError::RiskRejected { .. })
+                    ),
+                    "{order_type:?} at price {price} must be refused"
+                );
+            }
+        }
+        assert!(
+            validate_order_fields(&h2b_request(
+                OrderType::Limit,
+                OrderValidity::Day,
+                0.05,
+                0.0
+            ))
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn test_validate_order_fields_stop_loss_needs_a_positive_finite_trigger() {
+        for trigger in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            let request = h2b_request(OrderType::StopLoss, OrderValidity::Day, 250.0, trigger);
+            assert!(
+                matches!(
+                    validate_order_fields(&request),
+                    Err(OmsError::RiskRejected { .. })
+                ),
+                "STOP_LOSS with trigger {trigger} must be refused"
+            );
+        }
+        assert!(
+            validate_order_fields(&h2b_request(
+                OrderType::StopLoss,
+                OrderValidity::Day,
+                250.0,
+                249.0
+            ))
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn test_validate_modify_fields_refuses_ioc_and_unpriced_limit() {
+        let modify = |order_type, validity, price| ModifyOrderRequest {
+            order_type,
+            quantity: 50,
+            price,
+            trigger_price: 249.0,
+            validity,
+            disclosed_quantity: 0,
+        };
+        assert!(
+            validate_modify_fields(&modify(OrderType::Limit, OrderValidity::Ioc, 250.0)).is_err()
+        );
+        assert!(
+            validate_modify_fields(&modify(OrderType::Limit, OrderValidity::Day, 0.0)).is_err()
+        );
+        assert!(
+            validate_modify_fields(&modify(OrderType::StopLossMarket, OrderValidity::Day, 0.0))
+                .is_err()
+        );
+        assert!(
+            validate_modify_fields(&modify(OrderType::Limit, OrderValidity::Day, 250.0)).is_ok()
+        );
+    }
+
+    #[test]
+    fn test_validate_modify_super_fields_market_entry_and_slm() {
+        // H4a: a MARKET entry modify at price 0 is accepted, a priced one refused.
+        let entry = |order_type, price| ModifySuperOrderLeg::Entry {
+            order_type,
+            quantity: 75,
+            price,
+            target_price: 111.0,
+            stop_loss_price: 96.0,
+            trailing_jump: 0.0,
+        };
+        assert!(validate_modify_super_fields(&entry(OrderType::Market, 0.0)).is_ok());
+        assert!(validate_modify_super_fields(&entry(OrderType::Market, 101.0)).is_err());
+        {
+            let modify = ModifySuperOrderLeg::Entry {
+                order_type: OrderType::StopLossMarket,
+                quantity: 75,
+                price: 101.0,
+                target_price: 111.0,
+                stop_loss_price: 96.0,
+                trailing_jump: 0.0,
+            };
+            assert!(
+                matches!(
+                    validate_modify_super_fields(&modify),
+                    Err(OmsError::RiskRejected { reason }) if reason.contains("not allowed")
+                ),
+                "STOP_LOSS_MARKET super entry modify must be refused by the H2b refusal"
+            );
+        }
+    }
+
+    /// A priced STOP_LOSS_MARKET modify (price and trigger both set) passes
+    /// `validate_priced_order`, so only the H2b refusal stops it.
+    #[test]
+    fn test_validate_modify_fields_refuses_priced_stop_loss_market() {
+        let request = ModifyOrderRequest {
+            order_type: OrderType::StopLossMarket,
+            quantity: 50,
+            price: 250.0,
+            trigger_price: 249.0,
+            validity: OrderValidity::Day,
+            disclosed_quantity: 0,
+        };
+        assert!(matches!(
+            validate_modify_fields(&request),
+            Err(OmsError::RiskRejected { reason })
+                if reason.contains("STOP_LOSS_MARKET") && reason.contains("not allowed")
+        ));
+    }
+
+    /// Cluster H2b: an IOC order is refused before the budget, the rate slot
+    /// and the dry-run branch, so the paper book stays empty.
+    #[tokio::test]
+    async fn test_place_order_ioc_refused_before_any_slot() {
+        let api_client = OrderApiClient::new(
+            reqwest::Client::new(),
+            "https://api.dhan.co/v2".to_owned(),
+            "100".to_owned(),
+        );
+        let mut oms = OrderManagementSystem::new(
+            api_client,
+            OrderRateLimiter::new(10),
+            Box::new(TestTokenProvider),
+            "100".to_owned(),
+        );
+        let result = oms
+            .place_order(h2b_request(
+                OrderType::Limit,
+                OrderValidity::Ioc,
+                250.0,
+                0.0,
+            ))
+            .await;
+        assert!(
+            matches!(result, Err(OmsError::RiskRejected { .. })),
+            "got {result:?}"
+        );
+        assert_eq!(oms.total_placed(), 0);
+        // The refusal spent no rate slot: ten DAY orders still go through.
+        for _ in 0..10 {
+            let placed = oms
+                .place_order(h2b_request(
+                    OrderType::Limit,
+                    OrderValidity::Day,
+                    250.0,
+                    0.0,
+                ))
+                .await;
+            assert!(placed.is_ok(), "got {placed:?}");
+        }
+        assert_eq!(oms.total_placed(), 10);
     }
 
     // -----------------------------------------------------------------------
@@ -5659,8 +5952,12 @@ mod tests {
     }
 
     #[test]
-    fn test_disclosed_quantity_negative_always_ok() {
-        assert!(validate_disclosed_quantity(100, -1).is_ok());
+    fn test_disclosed_quantity_negative_and_overflow_rejected() {
+        assert!(validate_disclosed_quantity(100, -1).is_err());
+        assert!(validate_disclosed_quantity(100, i64::MIN).is_err());
+        assert!(validate_disclosed_quantity(100, 101).is_err());
+        // Must still enforce 30% floor at i64::MAX without saturating to 10%.
+        assert!(validate_disclosed_quantity(i64::MAX, i64::MAX / 10 + 1).is_err());
     }
 
     #[test]
@@ -6154,7 +6451,7 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[tokio::test]
-    async fn test_slm_order_valid_trigger_accepted() {
+    async fn test_slm_order_refused_before_any_slot() {
         let api_client = OrderApiClient::new(
             reqwest::Client::new(),
             "https://api.dhan.co/v2".to_owned(),
@@ -6183,9 +6480,10 @@ mod tests {
 
         let result = oms.place_order(request).await;
         assert!(
-            result.is_ok(),
-            "SLM order with valid trigger must be accepted"
+            matches!(&result, Err(OmsError::RiskRejected { reason }) if reason.contains("STOP_LOSS_MARKET") && reason.contains("not allowed")),
+            "STOP_LOSS_MARKET order must be refused, got {result:?}"
         );
+        assert_eq!(oms.total_placed(), 0, "a refused order places nothing");
     }
 
     // -----------------------------------------------------------------------

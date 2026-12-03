@@ -108,7 +108,7 @@ jobs:
           prefix-key: safety-${{ env.NIGHTLY_VERSION }}
 
       - name: Install cargo-careful
-        uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # cargo-careful
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # cargo-careful
         with:
           tool: cargo-careful
 
@@ -421,7 +421,7 @@ jobs:
           # Order retained from the two-configuration era (PR-C3 collapsed
           # it to ONE configuration — the feature is deleted; order is now
           # cosmetic).
-          crates="tickvault-common tickvault-trading tickvault-api tickvault-storage tickvault-core tickvault-app"
+          crates="tickvault-common tickvault-trading tickvault-api tickvault-storage tickvault-core tickvault-app tickvault-aws-lambdas tickvault-logs-mcp"
           extra_args() {
             case "$1" in
               # PR-C3 (2026-07-14): the core/storage daily_universe_fetcher
@@ -710,7 +710,7 @@ jobs:
           # Order retained from the two-configuration era (PR-C3 collapsed
           # it to ONE configuration — the feature is deleted; order is now
           # cosmetic).
-          crates="tickvault-common tickvault-trading tickvault-api tickvault-storage tickvault-core tickvault-app"
+          crates="tickvault-common tickvault-trading tickvault-api tickvault-storage tickvault-core tickvault-app tickvault-aws-lambdas tickvault-logs-mcp"
           extra_args() {
             case "$1" in
               # PR-C3 (2026-07-14): the core/storage daily_universe_fetcher

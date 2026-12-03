@@ -85,6 +85,20 @@ impl OrderBook {
         self.active.iter().filter_map(|key| self.map.get(key))
     }
 
+    /// Non-terminal `(&Arc<str>, &ManagedOrder)` pairs so callers (order
+    /// tracker, pending-paper index) can share the order id via O(1) `Arc::clone`
+    /// without allocating a fresh `String`.
+    pub(crate) fn active_entries(&self) -> impl Iterator<Item = (&Arc<str>, &ManagedOrder)> {
+        self.active
+            .iter()
+            .filter_map(|key| self.map.get(key).map(|order| (key, order)))
+    }
+
+    /// Returns a cheap `Arc<str>` handle to the stored order-id key if present. O(1).
+    pub(crate) fn get_key_arc(&self, key: &str) -> Option<Arc<str>> {
+        self.map.get_key_value(key).map(|(k, _)| Arc::clone(k))
+    }
+
     /// Number of map entries (active and terminal).
     pub(crate) fn len(&self) -> usize {
         self.map.len()
@@ -332,6 +346,21 @@ mod tests {
         assert!(book.contains_key("a"));
         assert_eq!(book.get("b").map(|o| o.status), Some(OrderStatus::Rejected));
         assert_eq!(book.active_count(), scan(&book));
+    }
+
+    #[test]
+    fn test_active_entries_and_get_key_arc() {
+        let mut book = OrderBook::with_capacity(4);
+        book.insert("a".to_owned(), order("a", OrderStatus::Pending));
+        book.insert("b".to_owned(), order("b", OrderStatus::Traded));
+        let active: Vec<(&str, OrderStatus)> = book
+            .active_entries()
+            .map(|(k, o)| (k.as_ref(), o.status))
+            .collect();
+        assert_eq!(active, vec![("a", OrderStatus::Pending)]);
+        assert_eq!(book.get_key_arc("a").as_deref(), Some("a"));
+        assert_eq!(book.get_key_arc("b").as_deref(), Some("b"));
+        assert!(book.get_key_arc("missing").is_none());
     }
 
     proptest! {

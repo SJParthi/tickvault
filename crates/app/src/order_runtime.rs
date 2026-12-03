@@ -563,6 +563,10 @@ struct RuntimeCtx {
 #[path = "order_runtime_live_fill.rs"]
 mod live_fill_arm;
 
+// H4b: follows every open order; cancels and re-sends one open 30 s.
+#[path = "order_runtime_tracker.rs"]
+mod tracker;
+
 // ---------------------------------------------------------------------------
 // Time helpers (pure)
 // ---------------------------------------------------------------------------
@@ -640,6 +644,34 @@ fn segment_code_to_chars(segment_code: u8) -> (&'static str, &'static str) {
     }
 }
 
+/// Cluster H3 (2026-11-28): whether a paper LIMIT order may fill at `mark`.
+/// A BUY fills only at a mark at or below its limit, a SELL only at or above
+/// it, as on the exchange; until then the order rests and is retried on the
+/// next mark. Before H3 every paper order filled at any mark. Other order
+/// types (STOP_LOSS, and the MARKET/SLM the OMS now refuses) keep the old
+/// behaviour.
+fn paper_limit_reached(order: &ManagedOrder, mark: f64) -> bool {
+    if order.order_type != OrderType::Limit {
+        return true;
+    }
+    match order.transaction_type {
+        TransactionType::Buy => mark <= order.price,
+        TransactionType::Sell => mark >= order.price,
+    }
+}
+
+/// The order-type label the vendor's order-update feed uses ("LMT", "MKT",
+/// "SL", "SLM"), stamped on a synthetic paper fill so it names the order it
+/// fills. Before Cluster H2 every paper fill was stamped "MKT".
+fn paper_order_type_label(order_type: OrderType) -> &'static str {
+    match order_type {
+        OrderType::Limit => "LMT",
+        OrderType::Market => "MKT",
+        OrderType::StopLoss => "SL",
+        OrderType::StopLossMarket => "SLM",
+    }
+}
+
 /// Builds the synthetic TRADED update for a pending paper order at `mark`.
 ///
 /// Returns `None` unless the mark is finite and > 0 (F20 — NEVER fabricate
@@ -662,7 +694,8 @@ fn synthesize_paper_fill(order: &ManagedOrder, mark: f64, segment_code: u8) -> O
         exch_order_no: String::new(),
         product: "I".to_string(),
         txn_type: txn.to_string(),
-        order_type: "MKT".to_string(),
+        // The order's own type, as the vendor's order-update feed labels it.
+        order_type: paper_order_type_label(order.order_type).to_string(),
         validity: "DAY".to_string(),
         quantity: order.quantity,
         traded_qty: order.quantity,
@@ -931,7 +964,10 @@ struct BookState {
     /// via [`Self::rebuild_pending_paper`] after every order-mutating
     /// event; per-mark reads are one HashMap lookup, zero alloc on the
     /// no-pending path.
-    pending_paper: HashMap<(u64, ExchangeSegment), Vec<String>>,
+    pending_paper: HashMap<(u64, ExchangeSegment), Vec<Arc<str>>, ahash::RandomState>,
+    /// Reusable scratch buffer for `process_mark`'s paper-fill loop so even the
+    /// fill-triggering slow-path performs zero heap allocation (C2 companion).
+    pending_scratch: Vec<Arc<str>>,
     /// The local reconcile's working sets, kept between heartbeats (PR18).
     reconcile_scratch: ReconcileScratch,
     /// LF-6b: live paper fill exits a time-rolling OMS gate refused, resent
@@ -1016,7 +1052,8 @@ impl BookState {
             mirror: HashMap::with_capacity(64),
             tripwire: HashMap::with_capacity(64),
             tripwire_reported: HashSet::with_capacity(8),
-            pending_paper: HashMap::with_capacity(8),
+            pending_paper: HashMap::with_capacity_and_hasher(8, ahash::RandomState::new()),
+            pending_scratch: Vec::with_capacity(8),
             reconcile_scratch: ReconcileScratch::default(),
             live_fill_exit_retry: Vec::new(),
         }
@@ -1027,26 +1064,23 @@ impl BookState {
         self.tripwire.clear();
         self.tripwire_reported.clear();
         self.pending_paper.clear();
+        self.pending_scratch.clear();
         self.reconcile_scratch.clear();
         self.live_fill_exit_retry.clear();
     }
 
     /// Rebuilds the sid → pending-PAPER-order index from the OMS book.
-    /// O(active-set capacity + active orders) + per-pending-id clones (O(N_all_orders) until
-    /// 2026-11-23, audit plan PR6) — COLD path (called on
-    /// order-mutating events only, never per mark). Honest trade-off: a
-    /// full rebuild per order event beats maintaining incremental deltas
-    /// across 6 mutation sites (drift there would silently kill fills).
+    /// O(active-set capacity + active orders), sharing `OrderBook`'s `Arc<str>`
+    /// keys with zero `String` allocation — COLD path (called on order-mutating
+    /// events only, never per mark).
     fn rebuild_pending_paper(&mut self, oms: &OrderManagementSystem) {
         self.pending_paper.clear();
-        // O(active-set capacity + active orders): the OMS keeps the active keys beside its map, so
-        // the terminal orders of the day are not visited (audit plan PR6).
-        for order in oms.active_orders_iter() {
-            if order.order_id.starts_with("PAPER-") {
+        for (key_arc, order) in oms.active_order_entries() {
+            if key_arc.starts_with("PAPER-") {
                 self.pending_paper
                     .entry((order.security_id, order.exchange_segment))
                     .or_default()
-                    .push(order.order_id.clone());
+                    .push(Arc::clone(key_arc));
             }
         }
     }
@@ -1405,6 +1439,7 @@ async fn run_order_runtime(
 
     let mut book = BookState::new();
     let mut self_test = SelfTestState::new();
+    let mut order_tracker = tracker::OrderTracker::new();
     // UTC-SAFETY: the edge log and gauge of the trade-safety switch, on this
     // 1 s tick (never the frame drain).
     let mut safety_edge = crate::trade_safety::EdgePublisher::new();
@@ -1572,6 +1607,17 @@ async fn run_order_runtime(
                     next = mark_rx.try_recv().ok();
                 }
                 marks_seen = marks_seen.saturating_add(processed as u64);
+                // H4b: each mark batch checks the open orders when a check is
+                // due (one compare otherwise).
+                let now_us = chrono::Utc::now().timestamp_micros();
+                if order_tracker.due(now_us) {
+                    let secs_of_day = ist_secs_of_day(now_us.div_euclid(1_000_000));
+                    tracker::drive_order_tracker_due_only(
+                        &mut order_tracker, &mut oms, &mut risk, &mut book, &mut self_test, &ctx,
+                        now_us, secs_of_day,
+                    )
+                    .await;
+                }
                 // Mark-to-market halt evaluation after the batch (≤1/sec by
                 // the batching + the housekeeping tick backstop).
                 risk.evaluate_daily_loss_halt();
@@ -1633,6 +1679,18 @@ async fn run_order_runtime(
                 // Mark-to-market halt backstop (marks may be idle).
                 risk.evaluate_daily_loss_halt();
 
+                // H4b: find new orders, check open ones, cancel and re-send
+                // one open 30 s as MARKET (at most twice).
+                // Both from one clock read (review: the 15:30 check uses the
+                // same instant as the order ages).
+                let tracker_now_us = chrono::Utc::now().timestamp_micros();
+                tracker::drive_order_tracker(
+                    &mut order_tracker, &mut oms, &mut risk, &mut book, &mut self_test, &ctx,
+                    tracker_now_us,
+                    ist_secs_of_day(tracker_now_us.div_euclid(1_000_000)),
+                )
+                .await;
+
                 // LF-6b: paper exits a rate or budget gate refused, sent
                 // again (O(1) when none wait).
                 live_fill_arm::retry_live_fill_exits(&mut oms, &mut risk, &mut book, &ctx).await;
@@ -1672,6 +1730,7 @@ async fn run_order_runtime(
                     perform_daily_reset(
                         &mut risk, &mut oms, &mut book, &mut self_test, &ctx.marks_wanted,
                     );
+                    order_tracker.clear();
                 }
 
                 // Self-test arm/start + timeout (F17 gates; C6 timeout
@@ -1830,32 +1889,58 @@ async fn process_mark(
     // Until then the index was bare-sid and `segment_matches_first_seen`
     // closed that path; the key now closes it by construction.
     if paper_fill && oms.is_dry_run() && has_pending_paper {
-        // Cold branch by construction (only reached when THIS instrument has
-        // a pending paper order); the id Vec clone is bounded by its pending
-        // count (1-2 in practice — self-test legs).
-        let pending: Vec<String> = book
-            .pending_paper
-            .get(&(mark.security_id, mark_segment))
-            .cloned()
-            .unwrap_or_default();
-        for order_id in pending {
-            fill_paper_order(
+        // C1 O(1)/zero-alloc fast path: if every pending order on this
+        // instrument is a resting PAPER- LIMIT whose trigger price the mark has
+        // not reached, count resting ticks without allocating or cloning a Vec.
+        let Some(ids) = book.pending_paper.get(&(mark.security_id, mark_segment)) else {
+            return;
+        };
+        let all_resting = mark.price.is_finite()
+            && mark.price > 0.0
+            && ids.iter().all(|id| {
+                id.starts_with("PAPER-")
+                    && oms
+                        .order(id)
+                        .is_some_and(|o| !o.is_terminal() && !paper_limit_reached(o, mark.price))
+            });
+        if all_resting {
+            metrics::counter!("tv_paper_fills_resting_total").increment(ids.len() as u64);
+            return;
+        }
+        let mut pending = std::mem::take(&mut book.pending_scratch);
+        pending.clear();
+        if let Some(ids) = book.pending_paper.get(&(mark.security_id, mark_segment)) {
+            pending.extend(ids.iter().cloned());
+        }
+        let mut any_changed = false;
+        for order_id in &pending {
+            if fill_paper_order(
                 oms,
                 risk,
                 book,
                 self_test,
                 ctx,
-                &order_id,
+                order_id,
                 price,
                 mark.segment_code,
             )
-            .await;
+            .await
+            {
+                any_changed = true;
+            }
+        }
+        pending.clear();
+        book.pending_scratch = pending;
+        if any_changed {
+            book.rebuild_pending_paper(oms);
         }
     }
 }
 
 /// Synthesize + route one paper fill through the CANONICAL arm-1 path
 /// (state machine, metrics, and fill code all exercised identically).
+/// Returns `true` when `pending_paper` should be refreshed post-loop (fill
+/// synthesized, or a stale missing/terminal id needs pruning).
 // APPROVED: argument list mirrors the single-owner loop's split borrows
 #[allow(clippy::too_many_arguments)]
 async fn fill_paper_order(
@@ -1867,7 +1952,7 @@ async fn fill_paper_order(
     order_id: &str,
     mark: f64,
     segment_code: u8,
-) {
+) -> bool {
     // PAPER-prefix assertion (F12): a non-paper id in this path is a logic
     // bug — drop loudly, never synthesize a fill for a real order id.
     if !order_id.starts_with("PAPER-") {
@@ -1877,15 +1962,24 @@ async fn fill_paper_order(
             "OMS-GAP-06: paper filler reached a NON-PAPER order id — dropping \
              (synthetic fills are only ever produced for PAPER-n orders)"
         );
-        return;
+        return true;
     }
-    let Some(order) = oms.order(order_id).cloned() else {
-        return;
+    let Some(order_ref) = oms.order(order_id) else {
+        return true;
     };
+    // Cluster H3: a LIMIT whose price the mark has not reached rests (no
+    // fill); it is retried on the next mark. Not a deferral (the mark is
+    // fine), counted on its own. Checked on the borrowed order, so a resting
+    // order costs no copy per mark.
+    if mark.is_finite() && mark > 0.0 && !paper_limit_reached(order_ref, mark) {
+        metrics::counter!("tv_paper_fills_resting_total").increment(1);
+        return false;
+    }
+    let order = order_ref.clone();
     let Some(synthetic) = synthesize_paper_fill(&order, mark, segment_code) else {
         // F20: zero/absent/non-finite mark — defer, retry on the next mark.
         metrics::counter!("tv_paper_fills_deferred_total").increment(1);
-        return;
+        return false;
     };
     match oms.handle_order_update(&synthetic) {
         Ok(Some(fill)) => {
@@ -1894,20 +1988,20 @@ async fn fill_paper_order(
             if apply_fill(risk, book, &fill, ctx.leg_pnl_tx.as_ref()) {
                 advance_self_test_on_fill(oms, risk, self_test, ctx, &filled_order_id, true).await;
             }
+            true
         }
         Ok(None) => {
             metrics::counter!("tv_paper_fills_deferred_total").increment(1);
+            true
         }
         Err(err) => {
             debug!(
                 ?err,
                 order_id, "paper fill synthesis rejected by state machine"
             );
+            true
         }
     }
-    // HP-2: the fill (and any self-test close placement above) changed the
-    // pending set — refresh the per-sid index.
-    book.rebuild_pending_paper(oms);
 }
 
 /// Republish the hot-path marks gate: marks are wanted while ANY position,
@@ -2180,6 +2274,11 @@ async fn drive_self_test_timers(
 
 /// Mark-arm half: the first usable mark picks the sid and places the entry
 /// paper order (qty 1 unit, lot_size 1 → 1 lot).
+///
+/// Cluster H4a (2026-11-28, owner: "always it shodu leb amrket roder"): a
+/// MARKET order at price 0. Dhan converts an API MARKET order to a LIMIT with
+/// market price protection; the paper filler fills it on the mark that placed
+/// it (process_mark fills pending orders with that same mark).
 async fn start_self_test_entry(
     oms: &mut OrderManagementSystem,
     self_test: &mut SelfTestState,
@@ -2362,7 +2461,7 @@ mod tests {
     /// A REAL RuntimeCtx (disabled notifier, real calendar, empty token
     /// handle) so tests drive the actual production arm bodies —
     /// `process_mark` / `handle_order_update_event` — never replicas.
-    fn make_ctx() -> RuntimeCtx {
+    pub(super) fn make_ctx() -> RuntimeCtx {
         let config = load_test_config();
         let calendar = Arc::new(
             TradingCalendar::from_config(&config.trading).expect("calendar builds"), // APPROVED: test
@@ -2406,11 +2505,11 @@ mod tests {
             security_id: sid,
             exchange_segment: tickvault_common::types::ExchangeSegment::IdxI,
             transaction_type: side,
-            order_type: OrderType::Market,
+            order_type: OrderType::Limit,
             product_type: ProductType::Intraday,
             validity: OrderValidity::Day,
             quantity: 1,
-            price: 0.0,
+            price: 100.0,
             trigger_price: 0.0,
             lot_size: 1,
             expiry_date: None,
@@ -2683,11 +2782,11 @@ mod tests {
                 security_id: 27,
                 exchange_segment: tickvault_common::types::ExchangeSegment::IdxI,
                 transaction_type: TransactionType::Buy,
-                order_type: OrderType::Market,
+                order_type: OrderType::Limit,
                 product_type: ProductType::Intraday,
                 validity: OrderValidity::Day,
                 quantity: 1,
-                price: 0.0,
+                price: 500.0, // marketable at the 500 mark (Cluster H3: a LIMIT fills only at its price)
                 trigger_price: 0.0,
                 lot_size: 1,
                 expiry_date: None,
@@ -2775,11 +2874,11 @@ mod tests {
             security_id: 13,
             exchange_segment: tickvault_common::types::ExchangeSegment::IdxI,
             transaction_type: side,
-            order_type: OrderType::Market,
+            order_type: OrderType::Limit,
             product_type: ProductType::Intraday,
             validity: OrderValidity::Day,
             quantity: 1,
-            price: 0.0,
+            price: 100.0,
             trigger_price: 0.0,
             status: tickvault_common::order_types::OrderStatus::Confirmed,
             traded_qty: 0,
@@ -3274,6 +3373,195 @@ mod tests {
         );
     }
 
+    /// Cluster H4a: the self-test sends MARKET orders only, entry and close,
+    /// each at price 0 (Dhan converts MARKET to LIMIT with price protection).
+    #[tokio::test]
+    async fn test_selftest_entry_and_close_are_market_orders() {
+        let ctx = make_ctx();
+        let mut oms = make_oms();
+        let mut risk = make_risk();
+        let mut book = BookState::new();
+        let mut self_test = SelfTestState::new();
+        self_test.phase = SelfTestPhase::AwaitingMark;
+        self_test.started_at = std::time::Instant::now();
+        process_mark(
+            &mut oms,
+            &mut risk,
+            &mut book,
+            &mut self_test,
+            &ctx,
+            MarkUpdate {
+                security_id: 13,
+                segment_code: 0,
+                price: 23146.45,
+            },
+            true,
+            None,
+        )
+        .await;
+        assert!(
+            matches!(self_test.phase, SelfTestPhase::AwaitingCloseFill { .. }),
+            "got {:?}",
+            self_test.phase
+        );
+        let orders = oms.all_orders();
+        assert_eq!(orders.len(), 2, "entry + close");
+        for order in orders.values() {
+            assert_eq!(order.order_type, OrderType::Market, "no LIMIT order");
+            assert_eq!(order.price, 0.0, "a MARKET order carries price 0");
+        }
+        let sides: Vec<TransactionType> = orders.values().map(|o| o.transaction_type).collect();
+        assert!(sides.contains(&TransactionType::Buy) && sides.contains(&TransactionType::Sell));
+    }
+
+    /// Cluster H3: a paper LIMIT fills only once the mark reaches its price —
+    /// a BUY at or below, a SELL at or above; other types fill at any mark.
+    #[test]
+    fn test_paper_limit_reached_buy_and_sell() {
+        let mut buy = make_paper_order("PAPER-1", TransactionType::Buy);
+        buy.order_type = OrderType::Limit;
+        buy.price = 100.0;
+        assert!(paper_limit_reached(&buy, 100.0), "at the limit");
+        assert!(paper_limit_reached(&buy, 99.95), "below the limit");
+        assert!(
+            !paper_limit_reached(&buy, 100.05),
+            "above a BUY limit rests"
+        );
+        let mut sell = make_paper_order("PAPER-2", TransactionType::Sell);
+        sell.order_type = OrderType::Limit;
+        sell.price = 100.0;
+        assert!(paper_limit_reached(&sell, 100.0));
+        assert!(paper_limit_reached(&sell, 100.05));
+        assert!(
+            !paper_limit_reached(&sell, 99.95),
+            "below a SELL limit rests"
+        );
+        let mut stop = make_paper_order("PAPER-3", TransactionType::Buy);
+        stop.order_type = OrderType::StopLoss;
+        stop.price = 100.0;
+        assert!(
+            paper_limit_reached(&stop, 150.0),
+            "non-LIMIT types keep the old rule"
+        );
+    }
+
+    /// Cluster H3: a paper BUY LIMIT rests while the mark is above its price
+    /// and fills (at the mark) once the mark comes down to it.
+    #[tokio::test]
+    async fn test_paper_limit_buy_rests_until_the_mark_reaches_it() {
+        let ctx = make_ctx();
+        let mut oms = make_oms();
+        let mut risk = make_risk();
+        let mut book = BookState::new();
+        let mut self_test = SelfTestState::new();
+        let order_id = place_paper(&mut oms, 13, TransactionType::Buy).await; // LIMIT at 100
+        book.rebuild_pending_paper(&oms);
+        let mark = |price| MarkUpdate {
+            security_id: 13,
+            segment_code: 0,
+            price,
+        };
+        process_mark(
+            &mut oms,
+            &mut risk,
+            &mut book,
+            &mut self_test,
+            &ctx,
+            mark(101.0),
+            true,
+            None,
+        )
+        .await;
+        assert_eq!(
+            oms.order(&order_id).map(|o| o.traded_qty),
+            Some(0),
+            "rests above its limit"
+        );
+        assert!(
+            book.has_pending_paper(13, ExchangeSegment::IdxI),
+            "still pending"
+        );
+        process_mark(
+            &mut oms,
+            &mut risk,
+            &mut book,
+            &mut self_test,
+            &ctx,
+            mark(99.5),
+            true,
+            None,
+        )
+        .await;
+        let order = oms.order(&order_id).expect("order");
+        assert_eq!(order.traded_qty, 1, "fills once the mark reaches the limit");
+        assert!((order.avg_traded_price - 99.5).abs() < 1e-9, "at the mark");
+    }
+
+    /// The self-test still passes when the index falls between the entry fill
+    /// and the close (the close is a MARKET order, it fills at any mark).
+    #[tokio::test]
+    async fn test_selftest_passes_when_the_index_falls_before_the_close() {
+        let ctx = make_ctx();
+        let mut oms = make_oms();
+        let mut risk = make_risk();
+        let mut book = BookState::new();
+        let mut self_test = SelfTestState::new();
+        self_test.phase = SelfTestPhase::AwaitingMark;
+        self_test.started_at = std::time::Instant::now();
+        let mark = |price| MarkUpdate {
+            security_id: 13,
+            segment_code: 0,
+            price,
+        };
+        process_mark(
+            &mut oms,
+            &mut risk,
+            &mut book,
+            &mut self_test,
+            &ctx,
+            mark(100.0),
+            true,
+            None,
+        )
+        .await;
+        assert!(matches!(
+            self_test.phase,
+            SelfTestPhase::AwaitingCloseFill { .. }
+        ));
+        process_mark(
+            &mut oms,
+            &mut risk,
+            &mut book,
+            &mut self_test,
+            &ctx,
+            mark(95.0),
+            true,
+            None,
+        )
+        .await;
+        assert_eq!(
+            self_test.phase,
+            SelfTestPhase::Idle,
+            "the close filled on a 5% fall"
+        );
+        assert_eq!(risk.net_lots_for(13), 0, "flat");
+    }
+
+    #[test]
+    fn test_paper_order_type_label_names_every_order_type() {
+        assert_eq!(paper_order_type_label(OrderType::Limit), "LMT");
+        assert_eq!(paper_order_type_label(OrderType::Market), "MKT");
+        assert_eq!(paper_order_type_label(OrderType::StopLoss), "SL");
+        assert_eq!(paper_order_type_label(OrderType::StopLossMarket), "SLM");
+        let fill =
+            synthesize_paper_fill(&make_paper_order("PAPER-1", TransactionType::Buy), 101.0, 0)
+                .expect("a positive mark fills");
+        assert_eq!(
+            fill.order_type, "LMT",
+            "the paper fill names the order's own type"
+        );
+    }
+
     /// E4: the self-test sid pick ignores NON-index marks (a far-month
     /// future with minutes of legitimate silence would false-FAIL the day).
     #[tokio::test]
@@ -3644,11 +3932,11 @@ mod tests {
                 security_id: 13,
                 exchange_segment: tickvault_common::types::ExchangeSegment::IdxI,
                 transaction_type: TransactionType::Buy,
-                order_type: OrderType::Market,
+                order_type: OrderType::Limit,
                 product_type: ProductType::Intraday,
                 validity: OrderValidity::Day,
                 quantity: 75,
-                price: 0.0,
+                price: 400.0, // marketable at the 400 mark (Cluster H3)
                 trigger_price: 0.0,
                 lot_size: 75,
                 expiry_date: None,
@@ -4134,7 +4422,7 @@ mod tests {
         // position entry and must emit nothing.
         book.pending_paper.insert(
             (555, ExchangeSegment::NseFno),
-            vec!["PAPER-PEND".to_string()],
+            vec![Arc::from("PAPER-PEND")],
         );
         process_mark(
             &mut oms,
@@ -4256,5 +4544,428 @@ mod tests {
              divergences; a non-zero count here is self-inflicted and would mask \
              a genuinely lost fill"
         );
+    }
+
+    // -------------------------------------------------------------------
+    // H4b order tracker, end to end on the paper OMS
+    // -------------------------------------------------------------------
+
+    /// 10:00 IST, inside the order window.
+    const TRK_SECS_OF_DAY: u32 = 10 * 3600;
+
+    async fn drive_tracker_at(
+        t: &mut tracker::OrderTracker,
+        oms: &mut OrderManagementSystem,
+        risk: &mut RiskEngine,
+        book: &mut BookState,
+        self_test: &mut SelfTestState,
+        ctx: &RuntimeCtx,
+        now_us: i64,
+        secs_of_day: u32,
+    ) {
+        tracker::drive_order_tracker(t, oms, risk, book, self_test, ctx, now_us, secs_of_day).await;
+    }
+
+    fn open_orders(oms: &OrderManagementSystem) -> Vec<ManagedOrder> {
+        oms.active_orders_iter().cloned().collect()
+    }
+
+    /// An order still open 30 s after placement is cancelled and sent again
+    /// as a MARKET order at price 0 for its unfilled quantity; before 30 s
+    /// nothing is sent.
+    #[tokio::test]
+    async fn test_tracker_resends_an_open_order_at_30_s_as_market() {
+        let ctx = make_ctx();
+        let mut oms = make_oms();
+        let mut risk = make_risk();
+        let mut book = BookState::new();
+        let mut self_test = SelfTestState::new();
+        let mut t = tracker::OrderTracker::new();
+        let id = place_paper(&mut oms, 13, TransactionType::Buy).await;
+        let placed = oms.order(&id).expect("placed").created_at_us;
+        for secs in [1, 2, 4, 8, 10, 29] {
+            drive_tracker_at(
+                &mut t,
+                &mut oms,
+                &mut risk,
+                &mut book,
+                &mut self_test,
+                &ctx,
+                placed + secs * 1_000_000,
+                TRK_SECS_OF_DAY,
+            )
+            .await;
+            assert_eq!(oms.all_orders().len(), 1, "nothing sent at {secs} s");
+        }
+        drive_tracker_at(
+            &mut t,
+            &mut oms,
+            &mut risk,
+            &mut book,
+            &mut self_test,
+            &ctx,
+            placed + 30_000_000,
+            TRK_SECS_OF_DAY,
+        )
+        .await;
+        assert!(
+            oms.order(&id).expect("old").is_terminal(),
+            "old order cancelled"
+        );
+        let open = open_orders(&oms);
+        assert_eq!(open.len(), 1, "one re-sent order open");
+        assert_eq!(open[0].order_type, OrderType::Market);
+        assert_eq!(open[0].price, 0.0);
+        assert_eq!(open[0].quantity, 1);
+        assert_eq!(open[0].transaction_type, TransactionType::Buy);
+        assert_eq!(t.tracked(), 1);
+        // Review fix: the acted-on watch no longer keeps the mark path due.
+        assert!(
+            !t.due(placed + 30_000_000),
+            "nothing due right after the re-send"
+        );
+        assert!(t.due(placed + 31_000_000), "the re-sent order's 1 s check");
+    }
+
+    /// A part-filled order re-sends only what is left.
+    #[tokio::test]
+    async fn test_tracker_resends_only_the_unfilled_quantity() {
+        let ctx = make_ctx();
+        let mut oms = make_oms();
+        let mut risk = make_risk();
+        let mut book = BookState::new();
+        let mut self_test = SelfTestState::new();
+        let mut t = tracker::OrderTracker::new();
+        let id = oms
+            .place_order(PlaceOrderRequest {
+                security_id: 13,
+                exchange_segment: ExchangeSegment::IdxI,
+                transaction_type: TransactionType::Sell,
+                order_type: OrderType::Market,
+                product_type: ProductType::Intraday,
+                validity: OrderValidity::Day,
+                quantity: 5,
+                price: 0.0,
+                trigger_price: 0.0,
+                lot_size: 1,
+                expiry_date: None,
+            })
+            .await
+            .expect("paper placement"); // APPROVED: test
+        let order = oms.order(&id).cloned().expect("placed");
+        let part = live_fill_arm::synthesize_paper_fill_qty(&order, 100.0, 0, 2).expect("part");
+        oms.handle_order_update(&part).expect("part fill applies");
+        drive_tracker_at(
+            &mut t,
+            &mut oms,
+            &mut risk,
+            &mut book,
+            &mut self_test,
+            &ctx,
+            order.created_at_us + 30_000_000,
+            TRK_SECS_OF_DAY,
+        )
+        .await;
+        let open = open_orders(&oms);
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].quantity, 3, "5 ordered, 2 filled, 3 sent again");
+        assert_eq!(open[0].order_type, OrderType::Market);
+    }
+
+    /// At most two re-sends; the third 30 s mark leaves the order open.
+    #[tokio::test]
+    async fn test_tracker_gives_up_after_two_resends() {
+        let ctx = make_ctx();
+        let mut oms = make_oms();
+        let mut risk = make_risk();
+        let mut book = BookState::new();
+        let mut self_test = SelfTestState::new();
+        let mut t = tracker::OrderTracker::new();
+        let id = place_paper(&mut oms, 13, TransactionType::Buy).await;
+        let mut now = oms.order(&id).expect("placed").created_at_us;
+        for _ in 0..4 {
+            now += 30_000_000;
+            drive_tracker_at(
+                &mut t,
+                &mut oms,
+                &mut risk,
+                &mut book,
+                &mut self_test,
+                &ctx,
+                now,
+                TRK_SECS_OF_DAY,
+            )
+            .await;
+        }
+        assert_eq!(oms.all_orders().len(), 3, "the original and two re-sends");
+        assert_eq!(open_orders(&oms).len(), 1, "the last re-send is left open");
+    }
+
+    /// The self-test waits on the re-sent order, not the cancelled one.
+    #[tokio::test]
+    async fn test_tracker_follows_the_self_test_order() {
+        let ctx = make_ctx();
+        let mut oms = make_oms();
+        let mut risk = make_risk();
+        let mut book = BookState::new();
+        let mut self_test = SelfTestState::new();
+        let mut t = tracker::OrderTracker::new();
+        let id = place_paper(&mut oms, 13, TransactionType::Buy).await;
+        self_test.phase = SelfTestPhase::AwaitingEntryFill {
+            order_id: id.clone(),
+            sid: 13,
+        };
+        let placed = oms.order(&id).expect("placed").created_at_us;
+        drive_tracker_at(
+            &mut t,
+            &mut oms,
+            &mut risk,
+            &mut book,
+            &mut self_test,
+            &ctx,
+            placed + 30_000_000,
+            TRK_SECS_OF_DAY,
+        )
+        .await;
+        let new_id = open_orders(&oms)[0].order_id.clone();
+        assert_ne!(new_id, id);
+        assert_eq!(
+            self_test.phase,
+            SelfTestPhase::AwaitingEntryFill {
+                order_id: new_id,
+                sid: 13
+            }
+        );
+    }
+
+    /// Nothing is sent at or after 15:30 IST; the close sweep cancels it.
+    #[tokio::test]
+    async fn test_tracker_sends_nothing_from_1530() {
+        let ctx = make_ctx();
+        let mut oms = make_oms();
+        let mut risk = make_risk();
+        let mut book = BookState::new();
+        let mut self_test = SelfTestState::new();
+        let mut t = tracker::OrderTracker::new();
+        let id = place_paper(&mut oms, 13, TransactionType::Buy).await;
+        let placed = oms.order(&id).expect("placed").created_at_us;
+        drive_tracker_at(
+            &mut t,
+            &mut oms,
+            &mut risk,
+            &mut book,
+            &mut self_test,
+            &ctx,
+            placed + 30_000_000,
+            15 * 3600 + 30 * 60,
+        )
+        .await;
+        assert_eq!(oms.all_orders().len(), 1);
+        assert!(
+            !oms.order(&id).expect("open").is_terminal(),
+            "left for the close sweep"
+        );
+    }
+
+    /// With the feed-time trade-safety switch on, an entry's remainder is
+    /// cancelled and not sent again.
+    #[tokio::test]
+    async fn test_tracker_cancels_an_entry_without_resend_while_safety_is_on() {
+        let ctx = make_ctx();
+        let mut oms = make_oms();
+        let mut risk = make_risk();
+        let mut book = BookState::new();
+        let mut self_test = SelfTestState::new();
+        let mut t = tracker::OrderTracker::new();
+        ctx.safety.engage(
+            crate::trade_safety::ist_day_now(),
+            crate::trade_safety::CAUSE_A,
+        );
+        let id = place_paper(&mut oms, 13, TransactionType::Buy).await;
+        let placed = oms.order(&id).expect("placed").created_at_us;
+        drive_tracker_at(
+            &mut t,
+            &mut oms,
+            &mut risk,
+            &mut book,
+            &mut self_test,
+            &ctx,
+            placed + 30_000_000,
+            TRK_SECS_OF_DAY,
+        )
+        .await;
+        assert!(
+            oms.order(&id).expect("old").is_terminal(),
+            "remainder cancelled"
+        );
+        assert!(open_orders(&oms).is_empty(), "no entry sent again");
+    }
+
+    /// A filled order stops being tracked and is never sent again.
+    #[tokio::test]
+    async fn test_tracker_drops_a_filled_order() {
+        let ctx = make_ctx();
+        let mut oms = make_oms();
+        let mut risk = make_risk();
+        let mut book = BookState::new();
+        let mut self_test = SelfTestState::new();
+        let mut t = tracker::OrderTracker::new();
+        let id = place_paper(&mut oms, 13, TransactionType::Buy).await;
+        let order = oms.order(&id).cloned().expect("placed");
+        drive_tracker_at(
+            &mut t,
+            &mut oms,
+            &mut risk,
+            &mut book,
+            &mut self_test,
+            &ctx,
+            order.created_at_us + 1_000_000,
+            TRK_SECS_OF_DAY,
+        )
+        .await;
+        assert_eq!(t.tracked(), 1);
+        let fill = synthesize_paper_fill(&order, 100.0, 0).expect("fill");
+        oms.handle_order_update(&fill).expect("fill applies");
+        drive_tracker_at(
+            &mut t,
+            &mut oms,
+            &mut risk,
+            &mut book,
+            &mut self_test,
+            &ctx,
+            order.created_at_us + 30_000_000,
+            TRK_SECS_OF_DAY,
+        )
+        .await;
+        assert_eq!(t.tracked(), 0);
+        assert_eq!(oms.all_orders().len(), 1, "nothing sent again");
+    }
+
+    async fn place_paper_qty(
+        oms: &mut OrderManagementSystem,
+        side: TransactionType,
+        quantity: i64,
+    ) -> String {
+        oms.place_order(PlaceOrderRequest {
+            security_id: 13,
+            exchange_segment: ExchangeSegment::IdxI,
+            transaction_type: side,
+            order_type: OrderType::Market,
+            product_type: ProductType::Intraday,
+            validity: OrderValidity::Day,
+            quantity,
+            price: 0.0,
+            trigger_price: 0.0,
+            lot_size: 1,
+            expiry_date: None,
+        })
+        .await
+        .expect("paper placement never fails") // APPROVED: test
+    }
+
+    /// Review fix: an exit is re-sent only up to the position held, so a
+    /// re-send never flips the position.
+    #[tokio::test]
+    async fn test_tracker_caps_an_exit_resend_at_the_position_held() {
+        let ctx = make_ctx();
+        let mut oms = make_oms();
+        let mut risk = make_risk();
+        let mut book = BookState::new();
+        let mut self_test = SelfTestState::new();
+        let mut t = tracker::OrderTracker::new();
+        risk.record_fill_in_segment(13, ExchangeSegment::IdxI, 2, 100.0, 1);
+        let id = place_paper_qty(&mut oms, TransactionType::Sell, 5).await;
+        let placed = oms.order(&id).expect("placed").created_at_us;
+        drive_tracker_at(
+            &mut t,
+            &mut oms,
+            &mut risk,
+            &mut book,
+            &mut self_test,
+            &ctx,
+            placed + 30_000_000,
+            TRK_SECS_OF_DAY,
+        )
+        .await;
+        let open = open_orders(&oms);
+        assert_eq!(open.len(), 1);
+        assert_eq!(
+            open[0].quantity, 2,
+            "long 2: the exit re-send is capped at 2"
+        );
+        assert_eq!(open[0].transaction_type, TransactionType::Sell);
+    }
+
+    /// Review fix: an entry is not re-sent once the risk engine has halted;
+    /// an exit still is.
+    #[tokio::test]
+    async fn test_tracker_resends_no_entry_after_a_halt_but_still_an_exit() {
+        let ctx = make_ctx();
+        let mut oms = make_oms();
+        let mut risk = make_risk();
+        let mut book = BookState::new();
+        let mut self_test = SelfTestState::new();
+        let mut t = tracker::OrderTracker::new();
+        risk.record_fill_in_segment(13, ExchangeSegment::IdxI, 1, 100.0, 1);
+        risk.manual_halt();
+        let entry = place_paper_qty(&mut oms, TransactionType::Buy, 1).await;
+        let exit = place_paper_qty(&mut oms, TransactionType::Sell, 1).await;
+        let placed = oms.order(&exit).expect("placed").created_at_us;
+        drive_tracker_at(
+            &mut t,
+            &mut oms,
+            &mut risk,
+            &mut book,
+            &mut self_test,
+            &ctx,
+            placed + 30_000_000,
+            TRK_SECS_OF_DAY,
+        )
+        .await;
+        assert!(
+            oms.order(&entry).expect("entry").is_terminal(),
+            "entry cancelled"
+        );
+        assert!(
+            oms.order(&exit).expect("exit").is_terminal(),
+            "old exit cancelled"
+        );
+        let open = open_orders(&oms);
+        assert_eq!(open.len(), 1, "only the exit is sent again");
+        assert_eq!(open[0].transaction_type, TransactionType::Sell);
+    }
+
+    /// Review fix: a self-test entry cancelled because the safety switch came
+    /// on is a skip for the day, not a failure at the 180 s timeout.
+    #[tokio::test]
+    async fn test_tracker_self_test_entry_blocked_is_a_skip() {
+        let ctx = make_ctx();
+        let mut oms = make_oms();
+        let mut risk = make_risk();
+        let mut book = BookState::new();
+        let mut self_test = SelfTestState::new();
+        let mut t = tracker::OrderTracker::new();
+        let id = place_paper_qty(&mut oms, TransactionType::Buy, 1).await;
+        self_test.phase = SelfTestPhase::AwaitingEntryFill {
+            order_id: id.clone(),
+            sid: 13,
+        };
+        let today = crate::trade_safety::ist_day_now();
+        ctx.safety.engage(today, crate::trade_safety::CAUSE_A);
+        let placed = oms.order(&id).expect("placed").created_at_us;
+        drive_tracker_at(
+            &mut t,
+            &mut oms,
+            &mut risk,
+            &mut book,
+            &mut self_test,
+            &ctx,
+            placed + 30_000_000,
+            TRK_SECS_OF_DAY,
+        )
+        .await;
+        assert_eq!(self_test.phase, SelfTestPhase::Idle);
+        assert_eq!(self_test.last_run_day, today, "latched as a skip");
+        assert!(open_orders(&oms).is_empty());
     }
 }

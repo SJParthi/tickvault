@@ -2882,15 +2882,18 @@ async fn async_main() -> Result<()> {
     // with QuestDB's pinned core and treats the symptom. The rider's blocking
     // I/O is the true cause and is a separate change; this one makes the beacon
     // truthful whether or not that lands.
+    let (tokio_beat, watchdog_epoch) = infra::spawn_tokio_watchdog_heartbeat();
     let _process_global_watchdog_pinger = std::thread::Builder::new()
         .name("tv-watchdog-ping".to_string())
-        .spawn(|| {
+        .spawn(move || {
             let period =
                 std::time::Duration::from_secs(tickvault_app::boot_helpers::WATCHDOG_INTERVAL_SECS);
             // Skip the immediate first tick, matching the previous behaviour.
             std::thread::sleep(period);
             loop {
-                infra::notify_systemd_watchdog();
+                if infra::check_tokio_watchdog_fresh(watchdog_epoch, &tokio_beat) {
+                    infra::notify_systemd_watchdog();
+                }
                 std::thread::sleep(period);
             }
         })
@@ -5238,14 +5241,6 @@ async fn build_shared_infra(
     };
     match bearer_boot_verdict {
         tickvault_api::middleware::BearerTokenBootVerdict::Accept => {}
-        tickvault_api::middleware::BearerTokenBootVerdict::PaperEmptyAuthDisabled => {
-            error!(
-                code = tickvault_common::error_code::ErrorCode::GapSecApiAuth.code_str(),
-                "the API bearer token in SSM is EMPTY — bearer auth is DISABLED for this paper-mode \
-                 session and every /api route including the feed toggle is open; store a token via \
-                 `aws ssm put-parameter --name /tickvault/<env>/api/bearer-token --type SecureString`"
-            );
-        }
         tickvault_api::middleware::BearerTokenBootVerdict::PaperWeakAuthEnabled => {
             error!(
                 code = tickvault_common::error_code::ErrorCode::GapSecApiAuth.code_str(),
@@ -5256,10 +5251,10 @@ async fn build_shared_infra(
                  random value of 32 or more visible ASCII characters (live within 5 minutes)"
             );
         }
-        tickvault_api::middleware::BearerTokenBootVerdict::RefuseLiveEmpty => {
+        tickvault_api::middleware::BearerTokenBootVerdict::RefuseEmpty => {
             anyhow::bail!(
-                "GAP-SEC-01: the API bearer token in SSM is EMPTY and this is LIVE mode — refusing to \
-                 boot with bearer auth disabled on a publicly funnelled port"
+                "GAP-SEC-01: the API bearer token in SSM is EMPTY — refusing to boot with \
+                 bearer auth disabled on a publicly funnelled port"
             );
         }
         tickvault_api::middleware::BearerTokenBootVerdict::RefuseLiveWeak => {
@@ -6148,12 +6143,17 @@ async fn wait_for_shutdown_signal() -> &'static str {
                 info!("evening drain restart requested — initiating graceful shutdown");
                 "self_restart"
             }
+            // Split-brain protection: if another host took the SSM instance
+            // lock, halt immediately rather than running duplicate feeds/orders.
+            () = tickvault_core::instance_lock::ownership_lost() => {
+                infra::log_instance_lock_lost();
+                "instance_lock_lost"
+            }
         }
     }
     #[cfg(not(unix))]
     {
-        let _ = tokio::signal::ctrl_c().await;
-        "ctrl_c"
+        infra::wait_for_ctrl_c_or_lock_loss(tickvault_core::instance_lock::ownership_lost()).await
     }
 }
 
@@ -6173,12 +6173,9 @@ mod tests {
     /// stream and the second wait never returned (bite: per-call streams fail
     /// the last assertion).
     ///
-    /// Sends a real SIGTERM to this test process with the system `kill`. The
-    /// handler stays installed for the rest of the test binary, so a later
-    /// SIGTERM or Ctrl+C to the binary is caught rather than killing it; under
-    /// nextest each test runs in its own process. This is the only test in
-    /// the binary that touches the signal streams, so they are bound to one
-    /// runtime.
+    /// Sends a thread-directed `SIGTERM` via `libc::raise` (never spawns `kill`,
+    /// and never routes to `libtest`'s futex-parked main thread where TSan defers
+    /// pending signals indefinitely). Under nextest each test runs in its own process.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_sigterm_between_two_waits_is_returned_by_the_next_wait() {
@@ -6193,12 +6190,10 @@ mod tests {
             SHUTDOWN_SIGNALS.lock().await.is_some(),
             "the streams outlive the wait that created them"
         );
-        // No wait is running now: the signal lands between two waits.
-        let status = std::process::Command::new("kill")
-            .args(["-TERM", &std::process::id().to_string()])
-            .status()
-            .expect("run kill");
-        assert!(status.success(), "kill delivered SIGTERM");
+        // SAFETY: Tokio's SIGTERM handler is installed above; raise() delivers SIGTERM
+        // to this test thread and flushes TSan's pending-signal queue on interceptor exit.
+        assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0, "raise SIGTERM");
+        std::thread::yield_now();
         let got = tokio::time::timeout(
             std::time::Duration::from_secs(5),
             wait_for_shutdown_signal(),

@@ -482,11 +482,8 @@ fn load_feed_state_returns_none_when_the_path_is_unreadable() {
 // ---------------------------------------------------------------------------
 
 /// feeds.rs:212 — the `info!` emitted when a toggleable non-Dhan feed is
-/// actually flipped carries the feed's label. TrueData is runtime-toggleable,
-/// so its enable runs `set_enabled` and the log.
-///
-/// The handler's fixed relative persistence path is exercised inside a child
-/// process whose working directory belongs to this test, never the checkout.
+/// Toggling the unwired TrueData switch fails closed with 409 CONFLICT: no
+/// runtime flag flips and no `data/feed-state.json` overlay is written.
 #[tokio::test]
 async fn enabling_truedata_flips_the_flag_and_logs_the_feed_label() {
     if child_case(FEED_CHILD_TEST).is_none() {
@@ -500,8 +497,8 @@ async fn enabling_truedata_flips_the_flag_and_logs_the_feed_label() {
         assert_eq!(std::env::current_dir().expect("parent cwd"), cwd_before);
         assert_eq!(std::fs::read(sentinel).expect("sentinel survives"), b"keep");
         assert!(
-            load_feed_state(&overlay).is_some(),
-            "child must persist into its owned cwd"
+            load_feed_state(&overlay).is_none(),
+            "refused TrueData toggle must not write a feed-state overlay"
         );
         return;
     }
@@ -509,7 +506,7 @@ async fn enabling_truedata_flips_the_flag_and_logs_the_feed_label() {
     let state = state_with_questdb("127.0.0.1", 9, Arc::new(SystemHealthStatus::new()));
     assert!(!state.feed_runtime().is_enabled(Feed::Truedata));
 
-    let (_guard, events) = capture();
+    let (_guard, _events) = capture();
     let result = set_feed(
         State(state.clone()),
         Path("truedata".to_string()),
@@ -517,31 +514,18 @@ async fn enabling_truedata_flips_the_flag_and_logs_the_feed_label() {
     )
     .await;
 
-    assert!(result.is_ok(), "enabling truedata must be accepted");
-    assert!(state.feed_runtime().is_enabled(Feed::Truedata));
-    let toggled = events_of(&events)
-        .into_iter()
-        .find(|e| e.message().contains("feed runtime toggled via API"))
-        .expect("the toggle must be logged");
-    assert_eq!(toggled.level, Level::INFO);
-    assert_eq!(toggled.field("feed"), Some("truedata"));
-    assert_eq!(toggled.field("enabled"), Some("true"));
-    let persisted = load_feed_state(
-        &std::env::current_dir()
-            .expect("child cwd")
-            .join("data/feed-state.json"),
-    )
-    .expect("the real handler must persist in the isolated cwd");
-    // The current on-disk schema stores only Dhan's enabled flag plus its
-    // write timestamp, not the runtime-only lane fields or TrueData flag.
-    assert_eq!(
-        persisted.dhan_enabled,
-        state.feed_runtime().snapshot().dhan_enabled
-    );
+    let (status, axum::Json(body)) = result.expect_err("unwired truedata toggle must fail closed");
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(body.error.contains("TrueData"), "{}", body.error);
+    assert!(!state.feed_runtime().is_enabled(Feed::Truedata));
     assert!(
-        chrono::NaiveDateTime::parse_from_str(&persisted.updated_at_ist, "%Y-%m-%d %H:%M:%S")
-            .is_ok(),
-        "the persisted snapshot carries its documented IST timestamp"
+        load_feed_state(
+            &std::env::current_dir()
+                .expect("child cwd")
+                .join("data/feed-state.json"),
+        )
+        .is_none(),
+        "refused toggle must not persist feed-state.json"
     );
 }
 

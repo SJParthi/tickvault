@@ -767,6 +767,11 @@ async fn run_ws_event_audit_consumer(
                 });
             }
             FlushStep::Failed { err, retry_in_secs } => {
+                // Increment the counter BEFORE emitting the log line so any
+                // observer awaiting the log line sees the updated counter
+                // without a cross-thread race (fixes TSan cov_ws_audit_consumer).
+                metrics::counter!("tv_ws_event_audit_write_errors_total", "stage" => "flush")
+                    .increment(1);
                 error!(
                     code = ErrorCode::AuditWs01EventWriteFailed.code_str(),
                     pending,
@@ -774,8 +779,6 @@ async fn run_ws_event_audit_consumer(
                     ?err,
                     "ws_event_audit: flush failed; rows kept for the next try"
                 );
-                metrics::counter!("tv_ws_event_audit_write_errors_total", "stage" => "flush")
-                    .increment(1);
                 if writer.pending() == 0 {
                     // The bounded buffer discarded them (counted by ilp_overflow).
                     tally.clear();

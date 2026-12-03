@@ -89,9 +89,23 @@ fn test_a_normal_print_is_never_shifted_into_the_future() {
 #[test]
 fn test_the_future_cap_is_receipt_plus_five_seconds() {
     let r = receipt(RECEIPT_1100_UTC_SECS);
-    assert!(correction_verdict(raw_utc(RECEIPT_1100_UTC_SECS + 5), r, true).is_some());
+    // Transient EC2 clock lag (6s..=300s) must still correct rather than
+    // falling back to raw UTC and dropping/mis-partitioning live ticks.
+    assert!(correction_verdict(raw_utc(RECEIPT_1100_UTC_SECS + 6), r, true).is_some());
+    assert!(
+        correction_verdict(
+            raw_utc(RECEIPT_1100_UTC_SECS + RECEIPT_FUTURE_CAP_SECS),
+            r,
+            true
+        )
+        .is_some()
+    );
     assert_eq!(
-        correction_verdict(raw_utc(RECEIPT_1100_UTC_SECS + 6), r, true),
+        correction_verdict(
+            raw_utc(RECEIPT_1100_UTC_SECS + RECEIPT_FUTURE_CAP_SECS + 1),
+            r,
+            true
+        ),
         None
     );
 }
@@ -570,7 +584,11 @@ fn test_classify_vote() {
         Vote::None
     );
     assert_eq!(
-        classify_vote(raw_normal(RECEIPT_1100_UTC_SECS + 6), r),
+        classify_vote(raw_normal(RECEIPT_1100_UTC_SECS + VOTE_EARLY_SECS), r),
+        Vote::Normal
+    );
+    assert_eq!(
+        classify_vote(raw_normal(RECEIPT_1100_UTC_SECS + VOTE_EARLY_SECS + 1), r),
         Vote::None
     );
     assert_eq!(classify_vote(0, r), Vote::None);
@@ -622,10 +640,17 @@ fn test_detector_needs_votes_distinct_instruments_and_agreement() {
     assert_eq!(feed(&mut det, 0, 5, 99, 1), Some(Verdict::Utc), "99%");
     let mut det = LttDetector::new();
     assert_eq!(feed(&mut det, 1, 5, 0, 100), Some(Verdict::Normal));
-    // Unknown segments and non-votes are ignored.
+    // SEGMENT_NSE_FNO (2) now participates in reversion detection too.
     let mut det = LttDetector::new();
     assert_eq!(
-        det.vote(2, 1, RAW_UTC_1100, receipt(RECEIPT_1100_UTC_SECS)),
+        feed(&mut det, SEGMENT_NSE_FNO, 5, 0, 100),
+        Some(Verdict::Normal)
+    );
+    assert_eq!(segment_label(SEGMENT_NSE_FNO), "NSE F&O prices");
+    // Unknown segments (3+) and non-votes are ignored.
+    let mut det = LttDetector::new();
+    assert_eq!(
+        det.vote(3, 1, RAW_UTC_1100, receipt(RECEIPT_1100_UTC_SECS)),
         None
     );
     assert_eq!(det.vote(0, 1, 0, receipt(RECEIPT_1100_UTC_SECS)), None);
@@ -669,12 +694,18 @@ fn test_utc_verdict_guards() {
         utc_verdict(RAW_UTC_1100, i64::MAX),
         Err(LttRefusal::Receipt)
     );
-    // The cap is exactly receipt + 5 s.
+    // Transient EC2 clock lag (6s..=300s) corrects instead of returning raw UTC;
+    // cap refuses strictly above RECEIPT_FUTURE_CAP_SECS.
+    let cap = u32::try_from(RECEIPT_FUTURE_CAP_SECS).expect("positive cap");
     assert_eq!(
-        utc_verdict(RAW_UTC_1100 + 5, r),
-        Ok(RAW_UTC_1100 + 5 + LTT_UTC_OFFSET_SECS)
+        utc_verdict(RAW_UTC_1100 + 6, r),
+        Ok(RAW_UTC_1100 + 6 + LTT_UTC_OFFSET_SECS)
     );
-    assert_eq!(utc_verdict(RAW_UTC_1100 + 6, r), Err(LttRefusal::Cap));
+    assert_eq!(
+        utc_verdict(RAW_UTC_1100 + cap, r),
+        Ok(RAW_UTC_1100 + cap + LTT_UTC_OFFSET_SECS)
+    );
+    assert_eq!(utc_verdict(RAW_UTC_1100 + cap + 1, r), Err(LttRefusal::Cap));
     assert_eq!(LttRefusal::Receipt.as_str(), "receipt");
     assert_eq!(LttRefusal::Band.as_str(), "band");
     assert_eq!(LttRefusal::Cap.as_str(), "cap");
@@ -914,8 +945,8 @@ fn test_guard_is_quiet_before_the_cutover_and_outside_the_window() {
         false,
     );
     assert_eq!(ctl.counts().reversion_reports, 0, "outside 09:00–15:40");
-    // Unknown segments never vote.
-    guard_frames(&mut ctl, RECEIPT_1100_UTC_SECS, 3, 2, false);
+    // Unknown segments (3+) never vote.
+    guard_frames(&mut ctl, RECEIPT_1100_UTC_SECS, 3, 3, false);
     assert!(in_guard_window(receipt(RECEIPT_1100_UTC_SECS)));
     assert!(!in_guard_window(receipt(RECEIPT_1100_UTC_SECS + 5 * 3_600)));
 }

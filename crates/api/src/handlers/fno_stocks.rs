@@ -632,7 +632,12 @@ pub(super) struct FnoStocksInputs<'a> {
 /// Computes the answer. Never panics; every failure is a status.
 async fn compute_fno_stocks(inputs: FnoStocksInputs<'_>) -> FnoStocksResponse {
     let date = inputs.now_ist.format("%Y-%m-%d").to_string();
-    let list = load_fno_underlyings(&fno_underlying_artifact_path(inputs.artifact_dir, &date));
+    let path = fno_underlying_artifact_path(inputs.artifact_dir, &date);
+    // File reads and JSON parsing are blocking work: run on the blocking pool,
+    // never on a shared Tokio runtime worker (matches `stock_movers.rs`).
+    let list = tokio::task::spawn_blocking(move || load_fno_underlyings(&path))
+        .await
+        .unwrap_or(None);
     compute_for_list(inputs, list).await
 }
 
