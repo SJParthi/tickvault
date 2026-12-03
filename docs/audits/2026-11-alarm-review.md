@@ -95,7 +95,7 @@ alarm together.
 | `tv-<env>-budget-killswitch-errors` | budget-killswitch-lambda.tf | The budget kill-switch failing | KEEP | Budget page (KEPT list). |
 | `tv-<env>-cold-backup-failing` | data-at-risk-alarms.tf | Raw frames not reaching S3 | KEEP | Data-loss family: the only off-box copy is failing. |
 | `tv-<env>-disk-kept-not-backed-up` | data-at-risk-alarms.tf | Old files kept because they have no S3 copy | REMOVE | Nothing is lost (files are kept); the cause is paged by `cold-backup-failing`, the effect by the disk-full pages. |
-| `tv-<env>-order-update-dropped` | data-at-risk-alarms.tf | Order updates reaching no consumer | KEEP | Data-loss page. |
+| `tv-<env>-order-update-dropped` | data-at-risk-alarms.tf | Order updates reaching no consumer | REMOVE | Consolidated 2026-12-03 (Quote-53 Tier-2) into `loss-group-alarms.tf` (`tv-<env>-order-path-dropped`, zero paging lost). |
 | `tv-<env>-log-lines-dropped` | data-at-risk-alarms.tf | Log lines dropped | KEEP | Data-loss page: lost ERROR lines would hide other pages. |
 | `tv-<env>-feed-thread-wrote-to-disk` | data-at-risk-alarms.tf | Feed thread writing a rescue file itself | REMOVE | Nothing is lost (rows written); a stall it causes is paged by `errcode-hot-path-stall-01`. |
 | `tv-<env>-binary-sha-stale` | deploy-watchdog-lambda.tf | Running binary a day behind main | KEEP | Not in the KEPT list, kept because the watchdog Lambda publishes its metric directly; removing it needs a Lambda code change (its metric would be shipped and unread). Candidate for the next round. |
@@ -135,26 +135,26 @@ alarm together.
 | `tv-<env>-dhan-live-lane-down` | live-lane-alarms.tf | Live lane not carrying data | KEEP | Lane-down page (KEPT list). |
 | `tv-<env>-dhan-socket-parked` | live-lane-alarms.tf | A socket parked for the session | KEEP | Socket-parked page (KEPT list). |
 | `tv-<env>-ticks-dropped` | live-lane-alarms.tf | Ticks lost before QuestDB | KEEP | Ticks-dropped page (KEPT list). |
-| `tv-<env>-ws-ring-full` | live-lane-alarms.tf | Frame ring refused frames (slots) | KEEP | Data-loss page. |
-| `tv-<env>-ws-ring-bytes-full` | live-lane-alarms.tf | Frame ring refused frames (bytes) | KEEP | Data-loss page. |
+| `tv-<env>-ws-ring-full` | live-lane-alarms.tf | Frame ring refused frames (slots) | REMOVE | Consolidated 2026-12-03 (Quote-53 Tier-2) into `loss-group-alarms.tf` (`tv-<env>-market-data-refused`, zero paging lost). |
+| `tv-<env>-ws-ring-bytes-full` | live-lane-alarms.tf | Frame ring refused frames (bytes) | REMOVE | Consolidated 2026-12-03 (Quote-53 Tier-2) into `loss-group-alarms.tf` (`tv-<env>-market-data-refused`, zero paging lost). |
 | `tv-<env>-live-universe-fallback` | live-lane-alarms.tf | Lane not using today's list | KEEP | Not a duplicate of `errcode-ws-gap-03-universe-collapse`: that filter matches only `fell_back_to_indices`, while this counter also counts `truncated_to_capacity` (the owner's D3a "fill 25,000 by priority with a critical page"), `artifact_unreadable`, `artifact_unparseable` and `no_usable_widening`. In each of those, contracts go unsubscribed for the session (data never captured). (Removed in the first draft; put back after its review.) |
 | `tv-<env>-ws-no-alive-connections` | live-lane-alarms.tf | Every socket gone | KEEP | Lane-down page. |
-| `tv-<env>-wal-frames-not-recovered` | live-lane-alarms.tf | Replayed frames not recovered | KEEP | Data-loss page. |
+| `tv-<env>-wal-frames-not-recovered` | live-lane-alarms.tf | Replayed frames not recovered | REMOVE | Consolidated 2026-12-03 (Quote-53 Tier-2) into `loss-group-alarms.tf` (`tv-<env>-market-data-refused`, zero paging lost). |
 | `tv-<env>-dhan-wal-dropped` | live-lane-alarms.tf | Frame missed the WAL | KEEP | Data-loss page. |
 | `tv-<env>-ticks-lost-spill` | live-lane-alarms.tf | Ticks lost after the rescue spill | KEEP | Data-loss page. |
 | `tv-<env>-dhan-no-ticks-flowing` | live-lane-alarms.tf | No tick persisted for 10 min in session | KEEP | Lane-down page. |
-| `tv-<env>-dhan-contract-universe-failed` | live-lane-alarms.tf | Option contracts not subscribed | KEEP | Live-lane page: no option data at all for the day. |
+| `tv-<env>-dhan-contract-universe-failed` | live-lane-alarms.tf | Option contracts not subscribed | REMOVE | Consolidated 2026-12-03 (Quote-53 Tier-2) into `loss-group-alarms.tf` (`tv-<env>-subscription-coverage-lost`, zero paging lost). |
 | `tv-<env>-tick-spill-replay-failing` | live-lane-alarms.tf | Rescued ticks not draining back | REMOVE | Rows are kept on disk, not lost; disk pressure is paged by the disk-full pages. |
 | `tv-<env>-ticks-spilling` | live-lane-alarms.tf | A tick flush rescued to disk | REMOVE | Nothing lost (the rescue worked); a real loss is paged by `ticks-dropped`. |
 | `tv-<env>-dhan-worst-socket-deaf` | live-lane-alarms.tf | One socket silent for 10 min | REMOVE | A deaf socket silences its instruments, which `errcode-risk-gap-03` pages once 1% of tracked instruments go quiet. |
-| `tv-<env>-wal-replay-unknown-magic` | live-lane-alarms.tf | WAL record format unreadable | KEEP | Data-loss page. |
+| `tv-<env>-wal-replay-unknown-magic` | live-lane-alarms.tf | WAL record format unreadable | REMOVE | Consolidated 2026-12-03 (Quote-53 Tier-2) into `loss-group-alarms.tf` (`tv-<env>-market-data-refused`, zero paging lost). |
 | `tv-<env>-seal-writer-rescued` | live-lane-alarms.tf | Candles escalated to disk | REMOVE | Nothing lost; a real candle loss is paged by `seal-writer-dropped` and `errcode-aggregator-drop-01`. |
-| `tv-<env>-aggregator-slots-exhausted` | live-lane-alarms.tf | An instrument refused a candle slot | KEEP | Data-loss page: that instrument gets no candles. |
+| `tv-<env>-aggregator-slots-exhausted` | live-lane-alarms.tf | An instrument refused a candle slot | REMOVE | Consolidated 2026-12-03 (Quote-53 Tier-2) into `loss-group-alarms.tf` (`tv-<env>-safety-bound-or-monitor-blind`, zero paging lost). |
 | `tv-<env>-tick-spill-quarantined` | live-lane-alarms.tf | A rescued tick file set aside | KEEP | Data-loss page: a whole quarantined file (often thousands of good rows) is not in QuestDB and is never replayed automatically. `market-data-refused` counts only single refused lines, not whole files, and TICK-SPILL-01 has no filter. (Removed in the first draft; put back after its review.) |
 | `tv-<env>-wal-catchup-budget-exhausted` | live-lane-alarms.tf | Boot catch-up ran out of time | REMOVE | Nothing lost; segments stay on disk for the next boot. |
-| `tv-<env>-offload-writer-shutdown-incomplete` | live-lane-alarms.tf | Writer died with batches at shutdown | KEEP | Data-loss page. |
-| `tv-<env>-tick-rescue-abandoned` | live-lane-alarms.tf | Rescue thread missed the shutdown budget | KEEP | Data-loss page. |
-| `tv-<env>-wal-spill-shutdown-incomplete` | live-lane-alarms.tf | WAL writer abandoned with frames queued | KEEP | Data-loss page. |
+| `tv-<env>-offload-writer-shutdown-incomplete` | live-lane-alarms.tf | Writer died with batches at shutdown | REMOVE | Consolidated 2026-12-03 (Quote-53 Tier-2) into `loss-group-alarms.tf` (`tv-<env>-market-data-refused`, zero paging lost). |
+| `tv-<env>-tick-rescue-abandoned` | live-lane-alarms.tf | Rescue thread missed the shutdown budget | REMOVE | Consolidated 2026-12-03 (Quote-53 Tier-2) into `loss-group-alarms.tf` (`tv-<env>-market-data-refused`, zero paging lost). |
+| `tv-<env>-wal-spill-shutdown-incomplete` | live-lane-alarms.tf | WAL writer abandoned with frames queued | REMOVE | Consolidated 2026-12-03 (Quote-53 Tier-2) into `loss-group-alarms.tf` (`tv-<env>-market-data-refused`, zero paging lost). |
 | `tv-<env>-wal-replay-restore-failed` | live-lane-alarms.tf | Deferred WAL segment not moved back | REMOVE | The November 25 replay fix holds the failed pass. The segment stays in `replaying/` until a later pass can recover it. Repeated failures delay replay and need operator attention. The page is kept: the same site logs a coded `WS-SPILL-02` ERROR, which `tv-<env>-errcode-ws-spill-02` (KEPT) matches with no source filter. That filter must stay unnarrowed; test 10 of `quote53_alarm_review_cover_guard.rs` pins the site, the filter and this row. |
 | `tv-<env>-aggregator-refusal-rate-high` | live-lane-alarms.tf | A quarter of ticks refused a candle bucket | REMOVE | Rows are still written; not loss. |
 | `tv-<env>-dhan-ring-dwell-high` | live-lane-alarms.tf | Frames waiting long in the ring | REMOVE | Early warning; refused frames are paged by the ring-full pages. |

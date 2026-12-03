@@ -178,7 +178,7 @@ resource "aws_lambda_function" "budget_killswitch" {
 
 resource "aws_cloudwatch_log_group" "budget_killswitch" {
   name              = "/aws/lambda/tv-${var.environment}-budget-killswitch"
-  retention_in_days = 30
+  retention_in_days = 7
   tags = {
     Project = "tickvault"
     Layer   = "L7-COOLDOWN"

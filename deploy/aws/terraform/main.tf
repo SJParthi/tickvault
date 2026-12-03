@@ -546,7 +546,7 @@ resource "aws_sns_topic" "tv_alerts" {
 
 resource "aws_cloudwatch_log_group" "tv_app" {
   name              = "/tickvault/${var.environment}/app"
-  retention_in_days = 14 # 14 days hot, S3 lifecycle handles cold
+  retention_in_days = 7 # 14 days hot, S3 lifecycle handles cold
 }
 
 # ---------------------------------------------------------------------------

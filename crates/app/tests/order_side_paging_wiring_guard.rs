@@ -334,27 +334,25 @@ fn test_order_push_lag_is_a_coded_error() {
 #[test]
 fn test_chain_loss_alarm_sums_the_chain_lost_counter() {
     let tf = compact(&strip_hcl_comments(&read_repo_file(ORDER_SIDE_TF)));
+    assert!(
+        tf.contains(&format!("counter=\"{CHAIN_LOST_COUNTER}\"")),
+        "order-side-alarms.tf log metric filters no longer route {CHAIN_LOST_COUNTER}"
+    );
+    assert!(
+        tf.contains("name=\"tv_order_audit_chain_loss_total\""),
+        "order-side-alarms.tf log metric filters no longer emit tv_order_audit_chain_loss_total"
+    );
     let block = tf
         .split("resource\"aws_cloudwatch_metric_alarm\"\"order_audit_chain_loss\"{")
         .nth(1)
         .expect("order_audit_chain_loss alarm is gone"); // APPROVED: test
     let block = block.split("resource\"").next().unwrap_or(block);
     assert!(
-        block.contains(&format!("metric_name=\"{CHAIN_LOST_COUNTER}\"")),
-        "order_audit_chain_loss no longer reads {CHAIN_LOST_COUNTER}"
-    );
-    assert!(
-        block.contains("+FILL(m6,0)"),
-        "order_audit_chain_loss expression no longer sums m6"
+        block.contains("metric_name=\"tv_order_audit_chain_loss_total\""),
+        "order_audit_chain_loss no longer reads tv_order_audit_chain_loss_total"
     );
     assert!(
         block.contains("ok_actions=[]"),
         "the chain-loss alarm gained ok_actions"
-    );
-
-    let agent = read_repo_file("../../deploy/aws/cloudwatch-agent.json");
-    assert!(
-        agent.contains(&format!("|{CHAIN_LOST_COUNTER}|")),
-        "{CHAIN_LOST_COUNTER} is not in the EMF selector, so the alarm reads nothing"
     );
 }
