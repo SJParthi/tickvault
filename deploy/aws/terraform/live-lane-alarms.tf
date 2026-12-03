@@ -268,56 +268,9 @@ resource "aws_cloudwatch_metric_alarm" "ticks_dropped" {
 # causes and different fixes — slots mean the fold is behind, bytes mean a few
 # large frames (depth-200 is 512 KiB, so 512 of them exhaust the whole budget
 # and starve the main feed).
-resource "aws_cloudwatch_metric_alarm" "ws_ring_full" {
-  alarm_name        = "tv-${var.environment}-ws-ring-full"
-  alarm_description = "The live-feed frame ring REFUSED frames because its 65,536 slots were full. Those frames are gone: boot replay deliberately drops live-feed WAL records, so nothing re-folds them into the ticks table. The cause is almost always downstream — a QuestDB stall or a slow ILP flush blocks the drain, so the ring backs up and the sink refuses the newest frames. Triage: check QuestDB health and flush latency first, then tv_ticks_dropped_total to see whether rows were also lost at the writer."
+# alarm "ws_ring_full" CONSOLIDATED 2026-12-03 (Quote-53 Tier-2): routed via loss-group-alarms.tf (market_data_refused).
 
-  comparison_operator = "GreaterThanOrEqualToThreshold"
-  threshold           = 1
-  # M-of-N since 2026-08-28. Was evaluation_periods = 1, which re-entered
-  # ALARM on every window with a non-zero delta: a flapping condition paged the
-  # operator once per period all session (five alarms on a ~7-minute loop on
-  # 2026-08-28). With 1-of-3 the FIRST breach still pages immediately - so
-  # detection is not delayed by a single second - but the alarm stays in ALARM
-  # through interleaved zero windows instead of resolving and re-firing.
-  evaluation_periods  = 3
-  datapoints_to_alarm = 1
-  metric_name         = "tv_dhan_ws_ring_full_total"
-  namespace           = local.app_namespace
-  period              = 300
-  statistic           = "Sum"
-  dimensions          = local.app_dimensions
-  treat_missing_data  = "notBreaching"
-
-  alarm_actions = local.app_alarm_actions
-  # NO ok_actions — a refused frame never comes back.
-  ok_actions = []
-}
-
-resource "aws_cloudwatch_metric_alarm" "ws_ring_bytes_full" {
-  alarm_name        = "tv-${var.environment}-ws-ring-bytes-full"
-  alarm_description = "The live-feed frame ring REFUSED frames because its 256 MiB byte budget was exhausted, even though slots remained. This is the LARGE-FRAME shape rather than the slow-drain shape: a depth-200 frame can be 512 KiB, so roughly 512 of them consume the entire budget and every main-feed frame is then refused behind them. The frames are permanently lost — boot replay drops live-feed WAL records. Triage: confirm whether depth sockets are attached, then check whether the drain is also stalled (tv_dhan_ws_ring_full_total)."
-
-  comparison_operator = "GreaterThanOrEqualToThreshold"
-  threshold           = 1
-  # M-of-N since 2026-08-28. Was evaluation_periods = 1, which re-entered
-  # ALARM on every window with a non-zero delta: a flapping condition paged the
-  # operator once per period all session (five alarms on a ~7-minute loop on
-  # 2026-08-28). With 1-of-3 the FIRST breach still pages immediately - so
-  # detection is not delayed by a single second - but the alarm stays in ALARM
-  # through interleaved zero windows instead of resolving and re-firing.
-  evaluation_periods  = 3
-  datapoints_to_alarm = 1
-  metric_name         = "tv_dhan_ws_ring_bytes_full_total"
-  namespace           = local.app_namespace
-  period              = 300
-  statistic           = "Sum"
-  dimensions          = local.app_dimensions
-  treat_missing_data  = "notBreaching"
-
-  alarm_actions = local.app_alarm_actions
-  ok_actions    = []
-}
+# alarm "ws_ring_bytes_full" CONSOLIDATED 2026-12-03 (Quote-53 Tier-2): routed via loss-group-alarms.tf (market_data_refused).
 
 # ---------------------------------------------------------------------------
 # 5. Master sourcing silently collapsed the universe (2026-08-14 — audit)
@@ -426,28 +379,7 @@ resource "aws_cloudwatch_metric_alarm" "ws_no_alive_connections" {
 # only when recovery did NOT happen — the feature is disabled, or the rows were
 # built and the ILP flush failed. Either way the ticks are on disk and not in
 # the database, which is precisely the state that needs a human.
-resource "aws_cloudwatch_metric_alarm" "wal_frames_not_recovered" {
-  alarm_name        = "tv-${var.environment}-wal-frames-not-recovered"
-  alarm_description = "Live-feed frames captured by a previous session were replayed from the write-ahead log and NOT recovered into the database. The raw frames are preserved in the WAL archive, so this is recoverable — but not automatically, and not after the segments are archived. Causes, in order of likelihood: [dhan_wal_replay] enabled is false; or the re-fold built the rows and the QuestDB flush failed. Triage: journalctl -u tickvault for the STAGE-C.2b line, which names which of the two it was and how many frames were involved."
-
-  comparison_operator = "GreaterThanOrEqualToThreshold"
-  threshold           = 1
-  evaluation_periods  = 1
-  metric_name         = "tv_ws_frame_wal_reinjected_dropped_total"
-  namespace           = local.app_namespace
-  # Boot-time only, so this fires at most once per restart. Threshold 1 with a
-  # single period catches that lone increment.
-  period             = 300
-  statistic          = "Sum"
-  dimensions         = local.app_dimensions
-  treat_missing_data = "notBreaching"
-
-  alarm_actions = local.app_alarm_actions
-  # NO ok_actions: the counter is cumulative and the window is already past.
-  # Only a deliberate manual recovery changes the outcome, and that is not an
-  # event this alarm can observe.
-  ok_actions = []
-}
+# alarm "wal_frames_not_recovered" CONSOLIDATED 2026-12-03 (Quote-53 Tier-2): routed via loss-group-alarms.tf (market_data_refused).
 
 # ---------------------------------------------------------------------------
 # 9. The DURABLE FLOOR was breached (2026-08-15)
@@ -679,37 +611,7 @@ resource "aws_cloudwatch_metric_alarm" "dhan_no_ticks_flowing" {
 # healthy day. Emitted ONCE per session at the terminal verdict, never per
 # retry — `no_ladders` before 09:16 is normal (no tick has landed yet) and a
 # per-attempt emit would page every trading morning.
-resource "aws_cloudwatch_metric_alarm" "dhan_contract_universe_failed" {
-  alarm_name        = "tv-${var.environment}-dhan-contract-universe-failed"
-  alarm_description = "The Dhan contract universe did not resolve cleanly for today's session. reason=no_contracts: nothing was selected at all, so the main feed carries its spot universe only - no futures, no option contracts. reason=artifact_unreadable or symbol_map_unreadable: the daily rider's output is missing or malformed. reason=no_ladders: the master lists stock options and NOT ONE underlying had a live spot price, so at-the-money could not be located and every stock option is absent - the 2026-08-20 shape. reason=no_room: the connection envelope could not fit even the at-the-money strike. reason=window_shrunk: the ATM window was narrowed below the authorized 25 strikes per side. Fires ONCE per session at the terminal verdict. Triage: journalctl -u tickvault for the 'contract universe resolved' line, which names the counts, the window, the reason and now underlyings_total; then check the daily rider wrote today's contract artifact and mapping files."
-
-  comparison_operator = "GreaterThanOrEqualToThreshold"
-  threshold           = 1
-  # Once-per-session emit, so one 300s window at threshold 1 catches the lone
-  # increment. A second period would only delay a page for a condition that
-  # cannot repeat.
-  evaluation_periods = 1
-  metric_name        = "tv_dhan_contract_universe_failed_total"
-  namespace          = local.app_namespace
-  period             = 300
-  statistic          = "Sum"
-  # `{host}` - the reason label folds, and folding is what this alarm wants:
-  # any defect on any reason pages. The label survives in the log line, which
-  # is where triage reads it.
-  dimensions = local.app_dimensions
-  # notBreaching, NOT breaching: the box is stopped overnight, so no-data is
-  # the normal off-hours state. This alarm reports a DEFECT, never silence -
-  # the dark-lane case belongs to alarms 1 and 11. No market-hours gate is
-  # needed for the same reason, which is why this one is NOT in the gate list.
-  treat_missing_data = "notBreaching"
-
-  alarm_actions = local.app_alarm_actions
-  # NO ok_actions. The universe is resolved ONCE per session. The counter
-  # falling back to zero deltas means no ADDITIONAL defect - never that this
-  # session's universe was repaired. Only a restart changes it, and that is a
-  # new session.
-  ok_actions = []
-}
+# alarm "dhan_contract_universe_failed" CONSOLIDATED 2026-12-03 (Quote-53 Tier-2): routed via loss-group-alarms.tf (subscription_gap).
 
 # ---------------------------------------------------------------------------
 # 12. The SPILL TIER is failing (2026-08-21)
@@ -819,35 +721,7 @@ resource "aws_cloudwatch_metric_alarm" "dhan_contract_universe_failed" {
 # morning, read by a rolled-back binary that knows only `TVW1` and `TVW2`,
 # is destroyed silently. That is capture-at-receipt failing in the one
 # direction nothing else in this system can see.
-resource "aws_cloudwatch_metric_alarm" "wal_replay_unknown_magic" {
-  alarm_name        = "tv-${var.environment}-wal-replay-unknown-magic"
-  alarm_description = "WAL replay met a record format this binary cannot read, and the frames in that segment are PERMANENTLY LOST — they are not recoverable by replay, backfill or cross-verification, and no other signal in this system reports them. The overwhelmingly likely cause is a DEPLOY ROLLBACK: a segment written by a newer binary (record magic TVW3, which carries a receipt timestamp) being read by an older one that knows only TVW1/TVW2. Triage: (1) confirm which binary is on the box and whether it was rolled back — compare the running version against the last deploy; (2) STOP rolling further back, since each older binary destroys more segments; (3) roll FORWARD to a binary that reads TVW3, then let the remaining staged segments replay. Do NOT clear the spill directory to make this alarm stop: that destroys the segments a forward-roll could still recover. Frames already reported here do not come back."
-
-  comparison_operator = "GreaterThanOrEqualToThreshold"
-  threshold           = 1
-  evaluation_periods  = 1
-  metric_name         = "tv_wal_replay_unknown_magic_total"
-  namespace           = local.app_namespace
-  # Threshold 1 / eval 1, for the same reason as alarm 9: there is no
-  # acceptable number of segments to destroy, and a second confirming window
-  # only lets the boot finish destroying the rest of them.
-  period     = 300
-  statistic  = "Sum"
-  dimensions = local.app_dimensions
-  # UNGATED, deliberately, and this differs from most of family (5).
-  # WAL replay runs at BOOT. The box boots at 08:30, before the market-hours
-  # gate opens at 09:20 — so gating this alarm would make it structurally
-  # incapable of firing on the only path it exists to watch. It is also the
-  # correct shape for an out-of-hours deploy, which is exactly when a rollback
-  # happens.
-  treat_missing_data = "notBreaching"
-
-  alarm_actions = local.app_alarm_actions
-  # NO ok_actions. The counter returning to zero means no ADDITIONAL segments
-  # were destroyed — never that the destroyed ones came back. An OK page here
-  # would be a false recovery of data that does not exist.
-  ok_actions = []
-}
+# alarm "wal_replay_unknown_magic" CONSOLIDATED 2026-12-03 (Quote-53 Tier-2): routed via loss-group-alarms.tf (market_data_refused).
 
 # ---------------------------------------------------------------------------
 # Family (5) alarm 16 — the seal writer is dead or saturated.
@@ -882,26 +756,7 @@ resource "aws_cloudwatch_metric_alarm" "wal_replay_unknown_magic" {
 # instrument ever logs) plus a dashboard chart. The metric was already
 # EMF-selected; it was simply never alarmed.
 # ---------------------------------------------------------------------------
-resource "aws_cloudwatch_metric_alarm" "aggregator_slots_exhausted" {
-  alarm_name        = "tv-${var.environment}-aggregator-slots-exhausted"
-  alarm_description = "An instrument was refused a candle slot and will produce NO candles for the rest of this process. The slot table holds 25,000 and is never released, while the per-minute at-the-money re-fit keeps adding instruments, so the count only climbs through a session. Its ticks are still being persisted - only the candles are missing - so no other signal reports it, and the log line latches after the first instrument, meaning instruments two onward are silent. Triage: (1) compare the subscribed universe against the slot ceiling; (2) a restart clears the table but will refill it the same way, so this is a sizing question, not a transient; (3) candles for the refused instruments cannot be backfilled from ticks after the session. Any non-zero reading means the universe outgrew the ceiling."
-
-  comparison_operator = "GreaterThanOrEqualToThreshold"
-  threshold           = 1
-  evaluation_periods  = 1
-  metric_name         = "tv_aggregator_slot_exhausted_total"
-  namespace           = local.app_namespace
-  period              = 300
-  statistic           = "Sum"
-  dimensions          = local.app_dimensions
-
-  # notBreaching, same reasoning as the alarm above.
-  treat_missing_data = "notBreaching"
-
-  alarm_actions = local.app_alarm_actions
-  # NO ok_actions. The candles for a refused instrument do not arrive later.
-  ok_actions = []
-}
+# alarm "aggregator_slots_exhausted" CONSOLIDATED 2026-12-03 (Quote-53 Tier-2): routed via loss-group-alarms.tf (bound_or_blind).
 
 # ---------------------------------------------------------------------------
 # Family (5) alarm 18 — tick rows set aside as permanently refused.
@@ -979,28 +834,7 @@ resource "aws_cloudwatch_metric_alarm" "tick_spill_quarantined" {
 # so any number here would be invented. It counts "a writer shutdown was
 # abandoned", once, per writer.
 # ---------------------------------------------------------------------------
-resource "aws_cloudwatch_metric_alarm" "offload_writer_shutdown_incomplete" {
-  alarm_name        = "tv-${var.environment}-offload-writer-shutdown-incomplete"
-  alarm_description = "A persistence writer did NOT finish its shutdown: it either ran past the join grace or panicked, and the batches it was still holding died with the process. At the depth writer's row threshold that is roughly 50,000 rows, and they are not recoverable - the queue is in memory, not on disk. This counts episodes, not rows, because the row counts are gone with the thread. Triage: (1) check the tick and depth spill directories - rows the writer REFUSED were rescued there and are re-ingestable, rows still queued were not; (2) look for a preceding QuestDB stall, which is what makes a drain overrun its grace; (3) if this repeats, the grace is too short for the observed flush latency, or the writer is panicking - the accompanying log line says which. Fires once at process exit, so a return to OK means the datapoint aged out, never that the rows arrived."
-
-  comparison_operator = "GreaterThanOrEqualToThreshold"
-  threshold           = 1
-  evaluation_periods  = 1
-  metric_name         = "tv_offload_writer_shutdown_incomplete_total"
-  namespace           = local.app_namespace
-  period              = 300
-  statistic           = "Sum"
-  dimensions          = local.app_dimensions
-
-  # notBreaching: the box is stopped overnight, so no-data is the normal
-  # off-hours state. The dark-lane case is owned by dhan-no-ticks-flowing.
-  treat_missing_data = "notBreaching"
-
-  alarm_actions = local.app_alarm_actions
-  # NO ok_actions. This fires once, at process exit. A return to OK is the
-  # datapoint aging out of its window - the abandoned queue does not come back.
-  ok_actions = []
-}
+# alarm "offload_writer_shutdown_incomplete" CONSOLIDATED 2026-12-03 (Quote-53 Tier-2): routed via loss-group-alarms.tf (market_data_refused).
 
 # ---------------------------------------------------------------------------
 # 2026-09-02 — the four loss counters that had emit sites and no route
@@ -1022,47 +856,13 @@ resource "aws_cloudwatch_metric_alarm" "offload_writer_shutdown_incomplete" {
 # zero windows instead of resolving and re-firing on a flapping condition.
 # ---------------------------------------------------------------------------
 
-resource "aws_cloudwatch_metric_alarm" "tick_rescue_abandoned" {
-  alarm_name        = "tv-${var.environment}-tick-rescue-abandoned"
-  alarm_description = "The tick RESCUE thread did not finish within the shutdown budget, so a payload counted as rescued may never have reached the spill file. This is the alarm that fires EXACTLY when 'dropped equals spilled' — the equality this system reports as proof that nothing was lost — stops being true. Those rows are not in QuestDB and may not be on disk either. Triage: check the spill directory for the named file before the next session, and treat any tick-count reconciliation for that session as unproven until you have."
-
-  comparison_operator = "GreaterThanOrEqualToThreshold"
-  threshold           = 1
-  evaluation_periods  = 3
-  datapoints_to_alarm = 1
-  metric_name         = "tv_tick_rescue_abandoned_total"
-  namespace           = local.app_namespace
-  period              = 300
-  statistic           = "Sum"
-  dimensions          = local.app_dimensions
-  treat_missing_data  = "notBreaching"
-
-  alarm_actions = local.app_alarm_actions
-  ok_actions    = []
-}
+# alarm "tick_rescue_abandoned" CONSOLIDATED 2026-12-03 (Quote-53 Tier-2): routed via loss-group-alarms.tf (market_data_refused).
 
 # 2026-10-22: `depth_rescue_abandoned` was REMOVED by the alarm review under
 # operator Quote 37 (noise-lock §2.14): with depth switched off no depth row is
 # written. The three alarms above and below stay.
 
-resource "aws_cloudwatch_metric_alarm" "wal_spill_shutdown_incomplete" {
-  alarm_name        = "tv-${var.environment}-wal-spill-shutdown-incomplete"
-  alarm_description = "The WAL frame-spill writer was abandoned at shutdown with frames still queued. Capture-at-receipt is the durable floor this whole architecture rests on, and this says the floor did not close cleanly: those raw frames were never written, so no later boot can re-glob them and no downstream counter can see the gap. Triage: this is un-recoverable loss for the frames in flight — record the session and check whether the shutdown was a deploy, a stop, or a kill."
-
-  comparison_operator = "GreaterThanOrEqualToThreshold"
-  threshold           = 1
-  evaluation_periods  = 3
-  datapoints_to_alarm = 1
-  metric_name         = "tv_wal_spill_shutdown_incomplete_total"
-  namespace           = local.app_namespace
-  period              = 300
-  statistic           = "Sum"
-  dimensions          = local.app_dimensions
-  treat_missing_data  = "notBreaching"
-
-  alarm_actions = local.app_alarm_actions
-  ok_actions    = []
-}
+# alarm "wal_spill_shutdown_incomplete" CONSOLIDATED 2026-12-03 (Quote-53 Tier-2): routed via loss-group-alarms.tf (market_data_refused).
 
 # alarm "wal_replay_restore_failed" REMOVED 2026-11-11 (operator Quote 53, alarm review
 # docs/audits/2026-11-alarm-review.md). The comments above are kept as history.

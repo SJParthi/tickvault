@@ -68,8 +68,10 @@ fn selector_names(body: &str, what: &str) -> Vec<String> {
         .trim_end_matches('$')
         .trim_end_matches(')');
     let names: Vec<String> = inner.split('|').map(|s| s.trim().to_string()).collect();
+    // 2026-12-03 (Quote-53 Tier-1+2 consolidation): 46 -> 23 EMF names as 23
+    // counters moved onto free /metrics log filters (zero paging lost).
     assert!(
-        names.len() > 40,
+        names.len() >= 20,
         "{what}: parsed only {} selector names -- the parser is wrong, not the file",
         names.len()
     );

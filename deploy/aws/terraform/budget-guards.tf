@@ -115,7 +115,7 @@ resource "aws_lambda_function" "tv_daily_budget_digest" {
 
 resource "aws_cloudwatch_log_group" "tv_daily_budget_digest" {
   name              = "/aws/lambda/tv-prod-daily-budget-digest"
-  retention_in_days = 14
+  retention_in_days = 7
 }
 
 resource "aws_cloudwatch_event_rule" "tv_daily_budget_digest" {
@@ -353,7 +353,7 @@ resource "aws_lambda_function" "tv_hard_stop_guard" {
 
 resource "aws_cloudwatch_log_group" "tv_hard_stop_guard" {
   name              = "/aws/lambda/tv-prod-hard-stop-guard"
-  retention_in_days = 14
+  retention_in_days = 7
 }
 
 # Run HOURLY, every day (2026-06-30 — was once-daily 17:00 IST). The Lambda is

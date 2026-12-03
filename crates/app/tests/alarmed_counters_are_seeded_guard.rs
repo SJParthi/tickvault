@@ -245,8 +245,28 @@ const DERIVED_LOSS_GROUP_METRICS: &[&str] = &[
 
 /// The number of source counters the loss groups read. Moves only with a dated
 /// row in noise lock §2.10 (§2.10-a, 2026-10-11: 55 to 69; 2026-10-22, plan item 62:
-/// 69 to 65, the four top_volume counters left with their writer).
-const LOSS_GROUP_FILTER_COUNT: usize = 65;
+/// 69 to 65; 2026-12-03, Quote-53 Tier-2 consolidation: 65 to 75, folding 10
+/// standalone ungated counters with zero paging loss).
+const LOSS_GROUP_FILTER_COUNT: usize = 75;
+
+/// Derived metrics produced by whole-counter `/tickvault/<env>/metrics` log
+/// metric filters for consolidated composite alarms (2026-12-03, Quote-53
+/// Tier-1 consolidation): `(derived_metric, terraform_file)`. Every source
+/// counter inside each file's filter map must stay zero-seeded at boot.
+const DERIVED_COMPOSITE_FILTER_METRICS: &[(&str, &str)] = &[
+    (
+        "tv_cold_backup_failures_total",
+        "deploy/aws/terraform/data-at-risk-alarms.tf",
+    ),
+    (
+        "tv_order_audit_chain_loss_total",
+        "deploy/aws/terraform/order-side-alarms.tf",
+    ),
+    (
+        "tv_durable_floor_breach_total",
+        "deploy/aws/terraform/loss-and-retention-alarms.tf",
+    ),
+];
 
 /// Derived metrics that are a LABEL SLICE of one source counter, written by a
 /// log metric filter over the metrics log (noise lock §2.9-i, 2026-10-10):
@@ -534,6 +554,9 @@ fn every_alarmed_counter_is_registered_at_boot() {
             || KNOWN_NO_PRODUCER.contains(&name.as_str())
             || SEEDED_VIA_HANDLE.iter().any(|(n, _)| n == name)
             || DERIVED_LOSS_GROUP_METRICS.contains(&name.as_str())
+            || DERIVED_COMPOSITE_FILTER_METRICS
+                .iter()
+                .any(|(d, _)| d == name)
             || DERIVED_SLICE_FILTER_METRICS.iter().any(|(d, ..)| d == name)
         {
             continue;
@@ -559,6 +582,53 @@ fn every_alarmed_counter_is_registered_at_boot() {
          its emit site) — NOT by adding the name to KNOWN_GAUGES unless it is \
          genuinely a gauge, nor to KNOWN_NO_PRODUCER unless it genuinely has none.",
         missing.join("\n")
+    );
+}
+
+#[test]
+fn every_composite_filter_source_counter_is_registered_at_boot() {
+    let registered = zero_registered_names();
+    let mut total_sources = 0usize;
+    let mut missing: Vec<String> = Vec::new();
+    for (derived, tf_rel) in DERIVED_COMPOSITE_FILTER_METRICS {
+        let src = read(tf_rel);
+        assert!(
+            src.contains(derived),
+            "{tf_rel} no longer emits derived composite metric {derived}"
+        );
+        for line in src.lines() {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with('#') {
+                continue;
+            }
+            let Some((_, after)) = line.split_once("counter") else {
+                continue;
+            };
+            let Some(rest) = after.trim_start().strip_prefix('=') else {
+                continue;
+            };
+            let Some(inner) = rest.trim().strip_prefix('"') else {
+                continue;
+            };
+            if let Some(counter) = inner.split('"').next()
+                && counter.starts_with("tv_")
+            {
+                total_sources += 1;
+                if !registered.contains(counter)
+                    && !SEEDED_VIA_HANDLE.iter().any(|(n, _)| *n == counter)
+                {
+                    missing.push(format!("{counter} (via {derived} in {tf_rel})"));
+                }
+            }
+        }
+    }
+    assert_eq!(
+        total_sources, 12,
+        "expected 12 composite filter source counters (3 cold-backup + 6 order-audit + 3 durable-floor), found {total_sources}"
+    );
+    assert!(
+        missing.is_empty(),
+        "COMPOSITE FILTER SOURCE COUNTER NEVER REGISTERED: {missing:?}"
     );
 }
 

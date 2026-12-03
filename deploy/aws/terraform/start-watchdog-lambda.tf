@@ -166,7 +166,7 @@ resource "aws_lambda_function" "start_watchdog" {
 
 resource "aws_cloudwatch_log_group" "start_watchdog" {
   name              = "/aws/lambda/tv-${var.environment}-start-watchdog"
-  retention_in_days = 30
+  retention_in_days = 7
   tags = {
     Project = "tickvault"
     Layer   = "L1-DETECT"

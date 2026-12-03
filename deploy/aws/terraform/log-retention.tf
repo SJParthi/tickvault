@@ -26,7 +26,7 @@ import {
 
 resource "aws_cloudwatch_log_group" "operator_control" {
   name              = "/aws/lambda/tv-${var.environment}-operator-control"
-  retention_in_days = 14
+  retention_in_days = 7
 }
 
 import {
@@ -36,7 +36,7 @@ import {
 
 resource "aws_cloudwatch_log_group" "tv_metrics" {
   name              = "/tickvault/${var.environment}/metrics"
-  retention_in_days = 14
+  retention_in_days = 3
 }
 
 # 2026-10-26 (audit PR M / M4): two more auto-created groups with NO retention,
@@ -54,7 +54,7 @@ import {
 resource "aws_cloudwatch_log_group" "questdb_console_front" {
   count             = var.enable_questdb_console ? 1 : 0
   name              = "/aws/lambda/tv-${var.environment}-questdb-console-front"
-  retention_in_days = 14
+  retention_in_days = 7
 }
 
 import {
@@ -66,7 +66,7 @@ import {
 resource "aws_cloudwatch_log_group" "questdb_console_proxy" {
   count             = var.enable_questdb_console ? 1 : 0
   name              = "/aws/lambda/tv-${var.environment}-questdb-console-proxy"
-  retention_in_days = 14
+  retention_in_days = 7
 }
 
 # ---------------------------------------------------------------------------

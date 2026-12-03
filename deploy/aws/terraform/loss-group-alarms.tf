@@ -148,6 +148,23 @@ locals {
     "tick-gap-tracker-refused" = { group = "bound_or_blind", counter = "tv_tick_gap_tracker_refused_total", slice = "" }
     "day-ohlc-reset-failures"  = { group = "bound_or_blind", counter = "tv_day_ohlc_reset_failures_total", slice = "" }
     "http-client-build-failed" = { group = "bound_or_blind", counter = "tv_http_client_build_failed_total", slice = "" }
+
+    # 2026-12-03 (Quote-53 Tier-2 consolidation, operator authorization):
+    # Ten standalone ungated 300s counters folded from live-lane-alarms.tf (9)
+    # and data-at-risk-alarms.tf (1) with zero paging coverage lost (65 -> 75
+    # loss-group filters; total /tickvault/prod/metrics filters = 93 <= 95 cap).
+    # The four flapping ring/rescue/WAL counters keep 1-of-3 anti-flap on
+    # `market_data_refused` below (first breach still pages immediately).
+    "ws-ring-full"                       = { group = "market_data_refused", counter = "tv_dhan_ws_ring_full_total", slice = "" }
+    "ws-ring-bytes-full"                 = { group = "market_data_refused", counter = "tv_dhan_ws_ring_bytes_full_total", slice = "" }
+    "wal-frames-not-recovered"           = { group = "market_data_refused", counter = "tv_ws_frame_wal_reinjected_dropped_total", slice = "" }
+    "wal-replay-unknown-magic"           = { group = "market_data_refused", counter = "tv_wal_replay_unknown_magic_total", slice = "" }
+    "offload-writer-shutdown-incomplete" = { group = "market_data_refused", counter = "tv_offload_writer_shutdown_incomplete_total", slice = "" }
+    "tick-rescue-abandoned"              = { group = "market_data_refused", counter = "tv_tick_rescue_abandoned_total", slice = "" }
+    "wal-spill-shutdown-incomplete"      = { group = "market_data_refused", counter = "tv_wal_spill_shutdown_incomplete_total", slice = "" }
+    "dhan-contract-universe-failed"      = { group = "subscription_gap", counter = "tv_dhan_contract_universe_failed_total", slice = "" }
+    "aggregator-slots-exhausted"         = { group = "bound_or_blind", counter = "tv_aggregator_slot_exhausted_total", slice = "" }
+    "order-update-broadcast-drops"       = { group = "order_path", counter = "tv_order_update_broadcast_drops_total", slice = "" }
   }
 }
 
@@ -177,11 +194,14 @@ resource "aws_cloudwatch_log_metric_filter" "loss_group" {
 # 1. MARKET DATA REFUSED
 # ---------------------------------------------------------------------------
 resource "aws_cloudwatch_metric_alarm" "market_data_refused" {
-  alarm_name          = "tv-${var.environment}-market-data-refused"
-  alarm_description   = "RECEIVED MARKET DATA WAS REFUSED, SET ASIDE OR DISCARDED. Sums six counters: frames drained from a stale socket at reconnect, open-interest/market-status rows refused, depth spill rows refused because the free-space probe was blind, spill replay lines QuestDB refused (kept in quarantine), candles refused on a table still on the old id type, and socket frames refused as larger than the size cap. DO: (1) grep /tickvault/<env>/app for STORAGE-GAP-01, STORAGE-GAP-03 and TICK-SPILL-01 lines; they name the table and the cause. (2) check QuestDB health and df -h /data. (3) re-ingest data/spill/quarantine/*.rejected-lines once the cause is fixed. Authority: dhan-rest-only-noise-lock-2026-07-14.md section 2.10."
+  alarm_name        = "tv-${var.environment}-market-data-refused"
+  alarm_description = "RECEIVED MARKET DATA WAS REFUSED, SET ASIDE OR DISCARDED. Sums refused/quarantined market-data counters plus folded ring-full, WAL replay/unknown-magic, rescue-abandoned, and shutdown-incomplete counters. DO: (1) grep /tickvault/<env>/app for STORAGE-GAP-01/03, TICK-SPILL-01, STAGE-C.2b, or unknown WAL magic. (2) On unknown WAL magic: STOP rolling back and DO NOT clear data/spill/. (3) Check QuestDB health, df -h /data, and re-ingest data/spill/quarantine/*.rejected-lines once fixed. Authority: noise-lock section 2.10 + Quote-53."
+  # 1-of-3 (M-of-N): first breach still pages immediately with zero delay, while
+  # preserving the 2026-08-28 anti-flap storm lock for folded ring/rescue/WAL
+  # counters across interleaved zero windows.
   comparison_operator = "GreaterThanOrEqualToThreshold"
   threshold           = 1
-  evaluation_periods  = 1
+  evaluation_periods  = 3
   datapoints_to_alarm = 1
   metric_name         = "tv_loss_market_data_refused_total"
   namespace           = local.app_namespace

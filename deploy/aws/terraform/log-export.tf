@@ -80,7 +80,7 @@ locals {
 # ---------------------------------------------------------------------------
 resource "aws_cloudwatch_log_group" "log_export_firehose" {
   name              = local.log_export_firehose_log_group
-  retention_in_days = 14
+  retention_in_days = 7
 }
 
 resource "aws_cloudwatch_log_stream" "log_export_app_delivery" {
