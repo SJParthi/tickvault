@@ -354,13 +354,42 @@ pub fn verify_this_host() -> (usize, String) {
     (v.failures, text)
 }
 
+/// Write `content` to `path` without following symlinks (defense against a
+/// symlink planted in an `ec2-user`-writable directory when `host-tuning` runs
+/// as root). Refuses symlinks both via `symlink_metadata` and Unix `O_NOFOLLOW`.
+pub(crate) fn write_file_nofollow(path: &Path, content: &[u8]) -> std::io::Result<()> {
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing to write through symlink",
+        ));
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+    }
+    let mut file = opts.open(path)?;
+    file.write_all(content)?;
+    Ok(())
+}
+
 fn run_verify() -> i32 {
     let v = verify_values(&read_proc_sys);
     let stamp = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
     let written = Path::new(NET_TUNING_STATUS_PATH)
         .parent()
         .map_or(Ok(()), std::fs::create_dir_all)
-        .and_then(|()| std::fs::write(NET_TUNING_STATUS_PATH, status_file_text(&stamp, &v)));
+        .and_then(|()| {
+            write_file_nofollow(
+                Path::new(NET_TUNING_STATUS_PATH),
+                status_file_text(&stamp, &v).as_bytes(),
+            )
+        });
     if let Err(err) = written {
         emit(&format!(
             "<3>{NET_TUNING_TAG}: could not write {NET_TUNING_STATUS_PATH}: {err}"
@@ -676,7 +705,7 @@ pub fn apply_questdb_host_env(set_mem_if_absent: bool) -> String {
     let written = Path::new(COMPOSE_ENV_PATH)
         .parent()
         .map_or(Ok(()), std::fs::create_dir_all)
-        .and_then(|()| std::fs::write(&tmp, &next))
+        .and_then(|()| write_file_nofollow(Path::new(&tmp), next.as_bytes()))
         .and_then(|()| std::fs::rename(&tmp, COMPOSE_ENV_PATH));
     match written {
         Ok(()) => format!(
@@ -1645,5 +1674,34 @@ mod tests {
             None
         );
         assert!(command_stdout(Command::new("git").args(["--version"])).is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_write_file_nofollow_refuses_symlinks() {
+        let dir =
+            std::env::temp_dir().join(format!("tv-host-tuning-nofollow-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let target = dir.join("target.txt");
+        let link = dir.join("link.txt");
+        std::fs::write(&target, b"keep-me").expect("seed target");
+        std::os::unix::fs::symlink(&target, &link).expect("create symlink");
+
+        let err = write_file_nofollow(&link, b"clobbered").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(
+            std::fs::read_to_string(&target).expect("read target"),
+            "keep-me",
+            "symlink target must remain untouched"
+        );
+
+        let regular = dir.join("regular.txt");
+        write_file_nofollow(&regular, b"ok").expect("regular file write");
+        assert_eq!(
+            std::fs::read_to_string(&regular).expect("read regular"),
+            "ok"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

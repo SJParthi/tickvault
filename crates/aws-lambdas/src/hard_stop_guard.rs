@@ -1164,16 +1164,48 @@ pub async fn run_guard<E: Ec2Api, N: SnsApi, V: EventsApi, B: BudgetsApi, P: Ssm
     // that ignores it.
     //
     // 1. The keep-alive marker: an explicit, timed operator override.
+    //    Like drain_hold and pre_open, the monthly budget hard cap is NEVER
+    //    gated on keep_alive: a breached budget still stops, latches, disables
+    //    daily_start, and pages.
     if let Some(until) = read_keep_alive_until(ssm, &env.keep_alive_param).await
         && now_utc < until
     {
+        let effective_env = GuardEnv {
+            budget_kill_usd: effective_budget_kill_usd(
+                env.budget_kill_usd,
+                now_utc.year(),
+                now_utc.month(),
+            ),
+            ..env.clone()
+        };
+        let (usd, freshness) = mtd_reading(budgets, effective_env.budget_kill_usd, now_utc).await;
+        let action = classify_in_window_action(usd, effective_env.budget_kill_usd);
+        if action == "breach_stop" {
+            return execute_breach_stop(
+                &effective_env,
+                ec2,
+                sns,
+                events,
+                ssm,
+                usd.unwrap_or(0.0),
+                &state,
+                now_utc,
+            )
+            .await
+            .map(|out| freshness.annotated(out));
+        }
         info!(
             keep_alive_until = %until,
-            "out-of-window guard — keep-alive override active; leaving the box alone"
+            budget_action = action,
+            budget_data_age_hours = freshness.age_hours(),
+            estimated_spend_now_usd = freshness.estimated_spend_now_usd,
+            "out-of-window guard — keep-alive override active, budget not breached; leaving the box alone"
         );
-        return Ok(json!({
-            "ok": true, "noop": true, "state": state, "skipped": "keep_alive"
-        }));
+        let out = json!({
+            "ok": true, "noop": true, "state": state, "skipped": "keep_alive",
+            "budget_action": action
+        });
+        return Ok(freshness.annotated(out));
     }
     // 1b. The drain hold (operator Quote 31, 2026-10-21): the app keeps the
     //     box up after the close until the day's data is in the database.
@@ -1280,19 +1312,49 @@ pub async fn run_guard<E: Ec2Api, N: SnsApi, V: EventsApi, B: BudgetsApi, P: Ssm
     }
     // 2. Launch grace: a box started minutes ago is a deliberate manual
     //    start still being used, not a 16:30 stop that failed. The same
-    //    grace the curfew uses, so the two guards cannot disagree on it.
+    //    grace the curfew uses, so the two guards cannot disagree on it —
+    //    still subject to the monthly budget hard cap.
     if let Some(launch_time) = inst.launch_time
         && now_utc.signed_duration_since(launch_time)
             < Duration::minutes(OUT_OF_WINDOW_START_GRACE_MINUTES)
     {
+        let effective_env = GuardEnv {
+            budget_kill_usd: effective_budget_kill_usd(
+                env.budget_kill_usd,
+                now_utc.year(),
+                now_utc.month(),
+            ),
+            ..env.clone()
+        };
+        let (usd, freshness) = mtd_reading(budgets, effective_env.budget_kill_usd, now_utc).await;
+        let action = classify_in_window_action(usd, effective_env.budget_kill_usd);
+        if action == "breach_stop" {
+            return execute_breach_stop(
+                &effective_env,
+                ec2,
+                sns,
+                events,
+                ssm,
+                usd.unwrap_or(0.0),
+                &state,
+                now_utc,
+            )
+            .await
+            .map(|out| freshness.annotated(out));
+        }
         info!(
             launch_time = %launch_time,
             grace_minutes = OUT_OF_WINDOW_START_GRACE_MINUTES,
-            "out-of-window guard — fresh manual start inside the grace window; not stopping"
+            budget_action = action,
+            budget_data_age_hours = freshness.age_hours(),
+            estimated_spend_now_usd = freshness.estimated_spend_now_usd,
+            "out-of-window guard — fresh manual start inside the grace window, budget not breached; not stopping"
         );
-        return Ok(json!({
-            "ok": true, "noop": true, "state": state, "skipped": "grace"
-        }));
+        let out = json!({
+            "ok": true, "noop": true, "state": state, "skipped": "grace",
+            "budget_action": action
+        });
+        return Ok(freshness.annotated(out));
     }
 
     // Force stop + alert (the legacy never-cross guard, unchanged by GAP 1).
@@ -2284,6 +2346,66 @@ aws events enable-rule --name tv-prod-daily-start\n"
         assert!(
             sns.published.borrow().is_empty(),
             "grace is silent — no page"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_out_of_window_keep_alive_does_not_bypass_budget_breach() {
+        let (ec2, sns, events) = (
+            FakeEc2::new("running"),
+            FakeSns::default(),
+            FakeEvents::new(),
+        );
+        let ssm = FakeSsm::empty().keep_alive("2026-07-07T18:00:00Z");
+        let out = run_scenario(
+            &ec2,
+            &sns,
+            &events,
+            &FakeBudgets {
+                amount: Some(200.0),
+            },
+            out_of_window(),
+            &ssm,
+        )
+        .await;
+        assert_eq!(out["noop"], json!(false));
+        assert_eq!(out["breach"], json!(true));
+        assert_eq!(*ec2.stopped.borrow(), vec![vec!["i-tvapp".to_string()]]);
+        assert_eq!(*ssm.writes.borrow(), vec!["2026-07".to_string()]);
+        assert!(
+            !sns.published.borrow().is_empty(),
+            "budget breach under keep_alive must still page"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_out_of_window_grace_does_not_bypass_budget_breach() {
+        let now = utc(2026, 7, 4, 3, 20);
+        let launched = now - Duration::minutes(20);
+        let (ec2, sns, events) = (
+            FakeEc2::launched_at("running", launched),
+            FakeSns::default(),
+            FakeEvents::new(),
+        );
+        let ssm = FakeSsm::empty();
+        let out = run_scenario(
+            &ec2,
+            &sns,
+            &events,
+            &FakeBudgets {
+                amount: Some(200.0),
+            },
+            now,
+            &ssm,
+        )
+        .await;
+        assert_eq!(out["noop"], json!(false));
+        assert_eq!(out["breach"], json!(true));
+        assert_eq!(*ec2.stopped.borrow(), vec![vec!["i-tvapp".to_string()]]);
+        assert_eq!(*ssm.writes.borrow(), vec!["2026-07".to_string()]);
+        assert!(
+            !sns.published.borrow().is_empty(),
+            "budget breach inside launch grace must still page"
         );
     }
 

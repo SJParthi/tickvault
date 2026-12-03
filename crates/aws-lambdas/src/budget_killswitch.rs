@@ -139,10 +139,10 @@ pub fn truncate_subject(subject: &str) -> String {
     subject.chars().take(SNS_SUBJECT_MAX).collect()
 }
 
-/// Env-var guards — legacy parity: empty `EC2_INSTANCE_ID` /
-/// `ALERTS_TOPIC_ARN` short-circuit with `{"ok": false, "reason": ...}`
-/// (checked in this order) BEFORE any AWS client is built.
-pub fn guard_config(instance_id: &str, topic_arn: &str) -> Result<(), Value> {
+/// Pre-stop guard: stopping the instance only requires `EC2_INSTANCE_ID`.
+/// A missing `ALERTS_TOPIC_ARN` must NEVER block the emergency EC2 stop or the
+/// monthly budget-stop latch — alert config is checked after the stop lands.
+pub fn guard_instance_id(instance_id: &str) -> Result<(), Value> {
     if instance_id.is_empty() {
         error!(
             code = "LAMBDA-CONFIG-01",
@@ -150,6 +150,14 @@ pub fn guard_config(instance_id: &str, topic_arn: &str) -> Result<(), Value> {
         );
         return Err(json!({"ok": false, "reason": "missing EC2_INSTANCE_ID"}));
     }
+    Ok(())
+}
+
+/// Env-var guards — legacy parity: empty `EC2_INSTANCE_ID` /
+/// `ALERTS_TOPIC_ARN` short-circuit with `{"ok": false, "reason": ...}`
+/// (checked in this order) BEFORE any AWS client is built.
+pub fn guard_config(instance_id: &str, topic_arn: &str) -> Result<(), Value> {
+    guard_instance_id(instance_id)?;
     if topic_arn.is_empty() {
         error!(
             code = "LAMBDA-CONFIG-01",
@@ -158,6 +166,18 @@ pub fn guard_config(instance_id: &str, topic_arn: &str) -> Result<(), Value> {
         return Err(json!({"ok": false, "reason": "missing ALERTS_TOPIC_ARN"}));
     }
     Ok(())
+}
+
+/// Result shape when the EC2 stop + budget-stop latch succeeded but
+/// `ALERTS_TOPIC_ARN` was empty so the operator page could not be published.
+pub fn missing_topic_after_stop(instance_id: &str, state_changes: &[StateTransition]) -> Value {
+    let mut out = success_result(instance_id, state_changes);
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert("ok".to_string(), json!(false));
+        obj.insert("stopped".to_string(), json!(true));
+        obj.insert("reason".to_string(), json!("missing ALERTS_TOPIC_ARN"));
+    }
+    out
 }
 
 /// Bound on the kill-switch's latch write (audit PR30). The stop and the
@@ -211,7 +231,7 @@ pub fn success_result(instance_id: &str, state_changes: &[StateTransition]) -> V
 pub async fn handle(event: Value) -> Result<Value, Error> {
     let instance_id = std::env::var("EC2_INSTANCE_ID").unwrap_or_default();
     let topic_arn = std::env::var("ALERTS_TOPIC_ARN").unwrap_or_default();
-    if let Err(not_ok) = guard_config(&instance_id, &topic_arn) {
+    if let Err(not_ok) = guard_instance_id(&instance_id) {
         return Ok(not_ok);
     }
 
@@ -285,6 +305,15 @@ pub async fn handle(event: Value) -> Result<Value, Error> {
             latch_note(Err("the SSM write timed out"))
         }
     };
+
+    if topic_arn.is_empty() {
+        error!(
+            code = "LAMBDA-CONFIG-01",
+            instance_id = %instance_id,
+            "ALERTS_TOPIC_ARN env var is empty — EC2 already stopped & latched, cannot send operator alert"
+        );
+        return Ok(missing_topic_after_stop(&instance_id, &state_changes));
+    }
 
     let mut payload = format_alert_payload(&instance_id, &state_changes, &budget_context);
     payload.message.push_str(&note);
@@ -492,6 +521,21 @@ mod tests {
         assert!(
             out.message
                 .contains("i-a: running -> stopping, i-b: running -> stopping")
+        );
+    }
+
+    #[test]
+    fn test_guard_instance_id_and_missing_topic_after_stop() {
+        assert!(guard_instance_id("").is_err());
+        assert!(guard_instance_id("i-abc").is_ok());
+        let out = missing_topic_after_stop("i-abc", &one_transition("i-abc"));
+        assert_eq!(out["ok"], json!(false));
+        assert_eq!(out["stopped"], json!(true));
+        assert_eq!(out["instance_id"], json!("i-abc"));
+        assert!(out["reason"].as_str().unwrap().contains("ALERTS_TOPIC_ARN"));
+        assert_eq!(
+            out["stop_state_changes"][0]["CurrentState"]["Name"],
+            json!("stopping")
         );
     }
 }

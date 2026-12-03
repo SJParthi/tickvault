@@ -105,11 +105,10 @@ resource "aws_iam_role_policy" "github_deploy" {
     Version = "2012-10-17"
     Statement = [
       {
-        # SSM RunCommand on the specific instance
+        # SSM RunCommand + Session Manager on the specific instance
         Effect = "Allow"
         Action = [
           "ssm:SendCommand",
-          "ssm:GetCommandInvocation",
           "ssm:StartSession",
         ]
         Resource = [
@@ -117,6 +116,18 @@ resource "aws_iam_role_policy" "github_deploy" {
           "arn:aws:ssm:${var.aws_region}::document/AWS-RunShellScript",
           "arn:aws:ssm:${var.aws_region}:*:session/*"
         ]
+      },
+      {
+        # Read-only SSM polling actions that do not support resource-level ARN
+        # scoping in AWS IAM (used by deploy-aws.yml, aws-autopilot.yml, and
+        # aws-control.yml to poll RunCommand output and agent/automation health).
+        Effect = "Allow"
+        Action = [
+          "ssm:GetCommandInvocation",
+          "ssm:DescribeInstanceInformation",
+          "ssm:DescribeAutomationExecutions",
+        ]
+        Resource = "*"
       },
       {
         # S3 upload of the binary artifact
@@ -192,12 +203,25 @@ resource "aws_iam_role_policy" "github_deploy" {
         Resource = "${aws_cloudwatch_log_group.tv_app.arn}:*"
       },
       {
-        # EC2 describe — read-only, used by the workflow to fetch
-        # the instance state during the post-deploy monitor
+        # EC2 lifecycle control scoped strictly to the single tv-app instance
+        # (used by aws-autopilot.yml, aws-control.yml, and deploy-aws.yml
+        # post-deploy stop).
+        Effect = "Allow"
+        Action = [
+          "ec2:StartInstances",
+          "ec2:StopInstances",
+          "ec2:RebootInstances",
+        ]
+        Resource = aws_instance.tv_app.arn
+      },
+      {
+        # EC2 describe — read-only, used by workflows to fetch instance/EIP
+        # state during deploy monitoring and autopilot health checks.
         Effect = "Allow"
         Action = [
           "ec2:DescribeInstances",
           "ec2:DescribeInstanceStatus",
+          "ec2:DescribeAddresses",
         ]
         Resource = "*"
       }

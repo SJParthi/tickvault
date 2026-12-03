@@ -609,6 +609,7 @@ resource "aws_cloudwatch_event_rule" "daily_stop" {
   name                = "tv-${var.environment}-daily-stop"
   description         = "Stop tickvault instance at 16:30 IST on trading weekdays (Mon-Fri)"
   schedule_expression = "cron(0 11 ? * MON-FRI *)"
+  state               = "ENABLED"
 }
 
 # ---------------------------------------------------------------------------

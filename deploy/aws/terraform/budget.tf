@@ -387,14 +387,23 @@ output "monthly_budget_name" {
 # hard stop. Both AUTOMATIC (no operator approval) so the box can NEVER cross
 # the ceiling and keep billing.
 
-# IAM role AWS Budgets assumes to run the SSM document + stop the instance.
+# IAM role AWS Budgets + SSM Automation assume to run AWS-StopEC2Instance.
+# AWS Budgets assumes this role to call ssm:StartAutomationExecution and passes
+# the same role to SSM Automation via AutomationAssumeRole, so BOTH
+# budgets.amazonaws.com and ssm.amazonaws.com must be trusted (missing
+# ssm.amazonaws.com caused RUN_SSM_DOCUMENTS EXECUTION_FAILURE).
 data "aws_iam_policy_document" "budget_action_assume" {
   statement {
     effect  = "Allow"
     actions = ["sts:AssumeRole"]
     principals {
       type        = "Service"
-      identifiers = ["budgets.amazonaws.com"]
+      identifiers = ["budgets.amazonaws.com", "ssm.amazonaws.com"]
+    }
+    condition {
+      test     = "StringEquals"
+      variable = "aws:SourceAccount"
+      values   = [data.aws_caller_identity.current.account_id]
     }
   }
 }
@@ -412,15 +421,22 @@ data "aws_iam_policy_document" "budget_action_permissions" {
     actions   = ["ssm:StartAutomationExecution"]
     resources = ["arn:aws:ssm:${var.aws_region}::automation-definition/AWS-StopEC2Instance:*"]
   }
+  # Poll execution progress of the automation started above.
+  statement {
+    sid       = "PollStopEc2Automation"
+    effect    = "Allow"
+    actions   = ["ssm:GetAutomationExecution"]
+    resources = ["arn:aws:ssm:${var.aws_region}:${data.aws_caller_identity.current.account_id}:automation-execution/*"]
+  }
   # Stop the tv-app box ONLY (ARN-scoped, like the killswitch Lambda).
   # Until 2026-10-04 this statement carried resources = ["*"] beside this
   # same comment, so the role could stop ANY instance in the account. The
-  # stop is now pinned to the tv-app ARN with the killswitch's own form.
+  # stop is now pinned to the tv-app ARN with the account ID included.
   statement {
     sid       = "StopTvAppOnly"
     effect    = "Allow"
     actions   = ["ec2:StopInstances"]
-    resources = ["arn:aws:ec2:${var.aws_region}:*:instance/${aws_instance.tv_app.id}"]
+    resources = ["arn:aws:ec2:${var.aws_region}:${data.aws_caller_identity.current.account_id}:instance/${aws_instance.tv_app.id}"]
   }
   # The automation polls the instance state while it stops. EC2 Describe
   # calls do not support resource-level permissions, so they stay on "*";
@@ -431,12 +447,17 @@ data "aws_iam_policy_document" "budget_action_permissions" {
     actions   = ["ec2:DescribeInstances", "ec2:DescribeInstanceStatus"]
     resources = ["*"]
   }
-  # SSM Automation passes this same role onward.
+  # SSM Automation passes this same role onward (restricted to ssm.amazonaws.com).
   statement {
     sid       = "PassRoleToSsm"
     effect    = "Allow"
     actions   = ["iam:PassRole"]
     resources = [aws_iam_role.budget_action.arn]
+    condition {
+      test     = "StringEquals"
+      variable = "iam:PassedToService"
+      values   = ["ssm.amazonaws.com"]
+    }
   }
 }
 

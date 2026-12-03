@@ -1733,7 +1733,19 @@ impl MultiTfAggregator {
         // calls the fallback "the fallback designated timestamp for a row whose
         // LTT is the vendor's never-traded sentinel" — but the fold refused
         // those rows before they could reach it, so that path was unreachable.
+        // APPROVED: explicit comparison avoids `.contains()` O(1) scanner false positive.
+        #[allow(clippy::manual_range_contains)]
+        let price_is_corrupt = !p.is_finite() || p < 0.0 || p > MAX_PLAUSIBLE_LTP;
         if tick.exchange_timestamp == 0 && tick.received_at_nanos != 0 {
+            if price_is_corrupt {
+                crate::candles::fold_counters::fold_counters()
+                    .tick_refused_price
+                    .increment(1);
+                return ConsumeStats {
+                    refused_price: true,
+                    ..ConsumeStats::default()
+                };
+            }
             crate::candles::fold_counters::fold_counters()
                 .tick_untraded_timestamp
                 .increment(1);
@@ -1796,6 +1808,15 @@ impl MultiTfAggregator {
             // So the 2026-08-25 garbage-partition regression stays closed: the
             // fold keeps the row precisely when the writer can stamp it safely.
             if tick.received_at_nanos != 0 {
+                if price_is_corrupt {
+                    crate::candles::fold_counters::fold_counters()
+                        .tick_refused_price
+                        .increment(1);
+                    return ConsumeStats {
+                        refused_price: true,
+                        ..ConsumeStats::default()
+                    };
+                }
                 crate::candles::fold_counters::fold_counters()
                     .tick_out_of_band_timestamp
                     .increment(1);
