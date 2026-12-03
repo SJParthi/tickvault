@@ -5720,7 +5720,11 @@ async fn run_process_runloop(
     // we lose the very tail this is here to save. On timeout we say so at
     // ERROR rather than exiting quietly — a flush that did not finish is not
     // the same as one that did, and the operator must be able to tell.
-    dhan_feed_shutdown.notify_one();
+    // Wake BOTH `run_frame_drain` and `kernel_rx_queue_sampler` (which shares
+    // this `Notify` and enables its waiter before entering its loop). Using
+    // `notify_one()` let the sampler steal the sole permit whenever any socket
+    // outlived the 5s close budget, stalling the drain for the full 30s timeout.
+    dhan_feed_shutdown.notify_waiters();
     // Audit CONC-2 (2026-10-11): whether this shutdown saw the whole sealed-
     // candle tail written. Cleared by a lane that overran its budget (it may
     // still seal, and those seals go to the durable spill) and by any seal
@@ -6126,8 +6130,10 @@ async fn wait_for_shutdown_signal() -> &'static str {
                         ?int_err,
                         "SIGTERM and SIGINT handlers failed — falling back to ctrl_c"
                     );
-                    let _ = tokio::signal::ctrl_c().await;
-                    return "ctrl_c";
+                    return infra::wait_for_ctrl_c_or_lock_loss(
+                        tickvault_core::instance_lock::ownership_lost(),
+                    )
+                    .await;
                 }
             }
         }

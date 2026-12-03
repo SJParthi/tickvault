@@ -2304,6 +2304,10 @@ pub fn prune_quarantine(spill_dir: &Path, spill_max_bytes: u64, require_upload: 
                 }
             }
             Err(err) => {
+                // Mirror ws_frame_spill::prune_wal_dir_at: treat the undeletable
+                // file as accounted-for this pass so a single sticky inode never
+                // cascades into over-deleting newer quarantined files.
+                total = total.saturating_sub(len);
                 error!(
                     code = ErrorCode::StorageGap05DiskPressureUnrelievable.code_str(),
                     path = %path.display(),

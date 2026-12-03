@@ -867,6 +867,12 @@ pub fn parse_view(stdout: &str) -> Value {
     }
     let get = |k: &str| fields.get(k).cloned().unwrap_or_default();
     let (ticks, depth) = (get("TICKS_TODAY"), get("DEPTH_TODAY"));
+    let dedup_keys = get("DEDUP_KEYS");
+    let dedup_keys = if !dedup_keys.is_empty() && dedup_keys.bytes().all(|b| b.is_ascii_digit()) {
+        dedup_keys
+    } else {
+        String::new()
+    };
     json!({
         "app": get("APP"),
         // Rows captured today by the LIVE socket lane — the two live tables,
@@ -902,7 +908,7 @@ pub fn parse_view(stdout: &str) -> Value {
         // `questdb_init_script_guard.rs`. The expectation moves 4 → 5 with the
         // re-point; keeping the 4 would have shown a red "DEDUP disabled /
         // schema drift" shield on a perfectly healthy box, every day.
-        "dedup_key_columns": get("DEDUP_KEYS"),
+        "dedup_key_columns": dedup_keys,
         "recent_errors": errors,
     })
 }
@@ -4780,6 +4786,27 @@ mod tests {
         assert_eq!(out["rows_today_total"], "");
         assert_eq!(out["rows_by_feed"], json!({"ticks": {}}));
         assert_eq!(out["recent_errors"], json!([]));
+    }
+
+    #[test]
+    fn test_parse_view_rejects_non_numeric_dedup_keys_xss() {
+        // Non-digit payloads (e.g. HTML/JS injection after a leading digit) must
+        // be rejected server-side before reaching the console DOM.
+        let xss_payload = concat!("DEDUP_KEYS=3<img src=x ", "on", "error=alert(1)>\n");
+        for bad in [
+            xss_payload,
+            "DEDUP_KEYS=5px\n",
+            "DEDUP_KEYS=-1\n",
+            "DEDUP_KEYS=not-a-number\n",
+        ] {
+            let out = parse_view(bad);
+            assert_eq!(
+                out["dedup_key_columns"], "",
+                "non-numeric DEDUP_KEYS must be stripped: {bad:?}"
+            );
+        }
+        assert_eq!(parse_view("DEDUP_KEYS=0\n")["dedup_key_columns"], "0");
+        assert_eq!(parse_view("DEDUP_KEYS=5\n")["dedup_key_columns"], "5");
     }
 
     #[test]

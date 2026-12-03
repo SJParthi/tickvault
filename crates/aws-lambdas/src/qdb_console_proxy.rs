@@ -268,16 +268,31 @@ fn percent_unquote(raw: &str) -> String {
 /// True = reject. Checks the raw path AND its URL-decoded form for `..`,
 /// `//`, `\`, encoded separators (%2e/%2f/%5c, any case) and control chars.
 pub fn bad_path(raw_path: &str) -> bool {
+    if !raw_path.is_empty() && !raw_path.starts_with('/') {
+        return true;
+    }
     let low = raw_path.to_lowercase();
-    if low.contains("%2e") || low.contains("%2f") || low.contains("%5c") {
+    if low.contains("%2e")
+        || low.contains("%2f")
+        || low.contains("%5c")
+        || low.contains("%3f")
+        || low.contains("%23")
+        || low.contains("%40")
+    {
         return true;
     }
     let decoded = percent_unquote(raw_path);
     for f in [raw_path, decoded.as_str()] {
-        if f.contains("..") || f.contains("//") || f.contains('\\') {
+        if f.contains("..")
+            || f.contains("//")
+            || f.contains('\\')
+            || f.contains('?')
+            || f.contains('#')
+            || f.contains('@')
+        {
             return true;
         }
-        if f.chars().any(|ch| (ch as u32) < 0x20) {
+        if f.chars().any(|ch| (ch as u32) < 0x20 || ch == '\x7f') {
             return true;
         }
     }
@@ -1110,6 +1125,11 @@ mod tests {
             "/%2e%2e%2fexec",
             "/a//b",
             "/x\\y",
+            "/exec?query=DROP+TABLE+ticks&x=.js",
+            "/exec%3fquery=drop+table+ticks&.js",
+            "@10.0.0.5:9000/a.js",
+            "assets/app.js",
+            "/index.html#frag",
         ] {
             let r = handle_core(
                 &event("GET", path, "query=drop+table+ticks"),
