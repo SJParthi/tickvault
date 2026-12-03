@@ -176,8 +176,11 @@ fn the_lane_row_actually_exists_and_is_substantial() {
             "{required} must stay EMF-selected: a page Quote 53 keeps reads it"
         );
     }
+    // 2026-12-03 (Quote-53 Tier-1+2 consolidation): 46 -> 23 EMF names as 23
+    // counters moved onto free `/tickvault/prod/metrics` log metric filters
+    // (zero paging lost). Floor sits at 20 (3 under the real 23).
     assert!(
-        selected.len() >= 30,
+        selected.len() >= 20,
         "only {} names parsed from the selector — the extractor is not matching",
         selected.len()
     );

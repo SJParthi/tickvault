@@ -546,13 +546,24 @@ fn shipped_names() -> BTreeSet<String> {
 /// sliced entry pages on one label value, and the rest of that counter still
 /// reaches no one.
 fn log_filter_shipped_names() -> BTreeSet<String> {
-    let path = repo_root().join("deploy/aws/terraform/loss-group-alarms.tf");
-    let src = fs::read_to_string(&path).expect("loss-group-alarms.tf must be readable");
-    src.lines()
-        .filter(|l| !l.trim_start().starts_with('#'))
-        .filter(|l| l.contains("counter = \"") && l.contains("slice = \"\""))
-        .flat_map(tv_names_in)
-        .collect()
+    let mut out = BTreeSet::new();
+    for rel in [
+        "deploy/aws/terraform/loss-group-alarms.tf",
+        "deploy/aws/terraform/data-at-risk-alarms.tf",
+        "deploy/aws/terraform/order-side-alarms.tf",
+        "deploy/aws/terraform/loss-and-retention-alarms.tf",
+    ] {
+        let path = repo_root().join(rel);
+        let src =
+            fs::read_to_string(&path).unwrap_or_else(|e| panic!("{rel} must be readable: {e}"));
+        out.extend(
+            src.lines()
+                .filter(|l| !l.trim_start().starts_with('#'))
+                .filter(|l| l.contains("counter = \"") && l.contains("slice = \"\""))
+                .flat_map(tv_names_in),
+        );
+    }
+    out
 }
 
 /// Names in the deployed EMF `metric_selectors` allowlist.

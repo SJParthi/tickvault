@@ -1692,44 +1692,49 @@ async fn async_main() -> Result<()> {
     metrics::gauge!(tickvault_storage::wal_replay_settle::WAL_REPLAY_SETTLE_UNREADABLE_BYTES_GAUGE)
         .increment(0.0);
     metrics::counter!("tv_seal_writer_drain_dropped_total").increment(0);
-    metrics::counter!("tv_ws_frame_spill_write_errors_total", "stage" => "write_record")
-        .increment(0);
-    metrics::counter!("tv_tick_rows_refused_total", "reason" => "security_id_width").increment(0);
-    metrics::counter!("tv_tick_rows_refused_total", "reason" => "price_not_finite").increment(0);
-
-    // Seven MORE alarmed counters found unregistered by the guard that was
-    // written for the four above (2026-08-28, same sweep).
-    //
-    // Writing the guard turned a four-item finding into a twenty-item one, and
-    // that is the point of writing it: the four were what one agent happened to
-    // look at, and the class was never four. Each of these is read by an alarm
-    // in `deploy/aws/terraform/` and emitted only at a failure site, so each was
-    // dead on arrival for the single-episode case exactly as the four were.
-    //
-    // One label value per name is enough — the EMF processor folds label values
-    // into one summed series per host, so the folded NAME is what an alarm
-    // reads and registering any member registers it. The value chosen is the
-    // one an operator is most likely to see first.
-    metrics::counter!("tv_order_audit_persist_errors_total", "stage" => "append").increment(0);
-    metrics::counter!("tv_order_update_events_persist_errors_total", "stage" => "append")
-        .increment(0);
-    metrics::counter!("tv_order_update_events_dropped_total", "reason" => "channel_full")
-        .increment(0);
-    metrics::counter!("tv_order_update_events_rows_discarded_total", "kind" => "order")
-        .increment(0);
+    for stage in [
+        "write_record",
+        "create_dir",
+        "open_segment",
+        "no_segment",
+        "flush",
+        "flush_on_close",
+        "flush_on_rotate",
+        "flush_on_stop",
+        "flush_on_seal",
+    ] {
+        metrics::counter!("tv_ws_frame_spill_write_errors_total", "stage" => stage).increment(0);
+    }
+    for reason in ["security_id_width", "price_not_finite"] {
+        metrics::counter!("tv_tick_rows_refused_total", "reason" => reason).increment(0);
+    }
+    // Seed EVERY label value emitted by Tier-1/order-side/data-at-risk counters
+    // at boot (CW agent drops the first sample per distinct label set).
+    for stage in ["append", "flush", "ensure_client_build", "ensure_ddl"] {
+        metrics::counter!("tv_order_audit_persist_errors_total", "stage" => stage).increment(0);
+    }
+    for stage in ["append", "flush"] {
+        metrics::counter!("tv_order_update_events_persist_errors_total", "stage" => stage)
+            .increment(0);
+    }
+    for reason in ["full", "closed"] {
+        metrics::counter!("tv_order_update_events_dropped_total", "reason" => reason).increment(0);
+    }
+    for kind in ["order", "position"] {
+        metrics::counter!("tv_order_update_events_rows_discarded_total", "kind" => kind)
+            .increment(0);
+    }
     metrics::counter!("tv_partition_archive_failed_total", "stage" => "drop").increment(0);
     metrics::counter!("tv_wal_replay_corrupted_segments_total").increment(0);
     metrics::counter!("tv_disk_watcher_respawn_total").increment(0);
     metrics::counter!("tv_ws_frame_spill_drop_critical", "ws_type" => "live_feed").increment(0);
-    // The ten data-at-risk counters paged on 2026-10-04
-    // (deploy/aws/terraform/data-at-risk-alarms.tf, authority
-    // dhan-rest-only-noise-lock-2026-07-14.md §2.9). Several are emitted only at
-    // the failure site or only from a task that starts minutes after boot, so
-    // without these the first failure is the dropped baseline sample. Every
-    // label value the emit sites use is seeded, because the agent drops the
-    // first sample of each label set, not of each name.
     metrics::counter!("tv_raw_frame_upload_failed_total").increment(0);
-    for set in ["seal_spill", "tick_quarantine", "depth_quarantine"] {
+    for set in [
+        "seal_spill",
+        "tick_quarantine",
+        "depth_quarantine",
+        "top_volume_quarantine",
+    ] {
         metrics::counter!("tv_cold_file_upload_failed_total", "set" => set).increment(0);
     }
     metrics::counter!("tv_raw_upload_marker_write_failed_total").increment(0);

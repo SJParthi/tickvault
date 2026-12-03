@@ -266,14 +266,47 @@ resource "aws_cloudwatch_metric_alarm" "market_data_persistence_loss" {
 # ALWAYS ARMED. A WAL breach is unrecoverable at any hour by definition, and the
 # boot-time replay leg fires at 08:30 - before the market-hours gate opens at
 # 09:20, so gating would blind exactly the corrupted-segment case.
-resource "aws_cloudwatch_metric_alarm" "durable_floor_breach" {
-  alarm_name        = "tv-${var.environment}-durable-floor-breach"
-  alarm_description = "THE WRITE-AHEAD LOG FAILED - the tier every other recovery path assumes is intact. Sums three counters: WAL append write errors, raw frames dropped at the WAL, and WAL segments that could not be read back at replay. This is loss BEFORE the durable floor, so unlike a persistence failure there is no lower tier and nothing to re-ingest: the bytes were never written, or were written and are unreadable. DO: (1) df -h /data and ls -la data/spill/ - a full or unwritable spill dir is the usual cause. (2) grep /tickvault/<env>/app for WS-SPILL-01 / WS-SPILL-02 lines. (3) corrupted segments at boot mean a prior session died mid-append; record the window, because those frames are not recoverable. Runbook: docs/error-runbooks/ws-frame-spill-error-codes.md"
+# 2026-12-03 (Quote-53 Tier-1 consolidation, operator authorization):
+# Replaced the 3-metric EMF math alarm with 3 free `/tickvault/<env>/metrics`
+# log metric filters feeding one derived metric `tv_durable_floor_breach_total`.
+# Same 3 WAL durable-floor counters, same always-armed 1/1 x 300s paging,
+# 1 alarm-metric instead of 3, and zero EMF custom-metric charge on the 3 raw counters.
+locals {
+  durable_floor_breach_filters = {
+    "wal-write-errors"     = { counter = "tv_ws_frame_spill_write_errors_total", slice = "" }
+    "wal-drop-critical"    = { counter = "tv_ws_frame_spill_drop_critical", slice = "" }
+    "wal-corrupted-replay" = { counter = "tv_wal_replay_corrupted_segments_total", slice = "" }
+  }
+}
 
+resource "aws_cloudwatch_log_metric_filter" "durable_floor_breach" {
+  for_each = local.durable_floor_breach_filters
+
+  name           = "tv-${var.environment}-durable-floor-${each.key}"
+  log_group_name = "/tickvault/${var.environment}/metrics"
+  pattern        = "{ $.${each.value.counter} = *${each.value.slice} }"
+  metric_transformation {
+    name      = "tv_durable_floor_breach_total"
+    namespace = local.app_namespace
+    value     = "$.${each.value.counter}"
+    dimensions = {
+      host = "$.host"
+    }
+  }
+}
+
+resource "aws_cloudwatch_metric_alarm" "durable_floor_breach" {
+  alarm_name          = "tv-${var.environment}-durable-floor-breach"
+  alarm_description   = "THE WRITE-AHEAD LOG FAILED - the tier every other recovery path assumes is intact. Sums three counters: WAL append write errors, raw frames dropped at the WAL, and WAL segments that could not be read back at replay. This is loss BEFORE the durable floor, so unlike a persistence failure there is no lower tier and nothing to re-ingest: the bytes were never written, or were written and are unreadable. DO: (1) df -h /data and ls -la data/spill/ - a full or unwritable spill dir is the usual cause. (2) grep /tickvault/<env>/app for WS-SPILL-01 / WS-SPILL-02 lines. (3) corrupted segments at boot mean a prior session died mid-append; record the window, because those frames are not recoverable. Runbook: docs/error-runbooks/ws-frame-spill-error-codes.md"
   comparison_operator = "GreaterThanOrEqualToThreshold"
   threshold           = 1
   evaluation_periods  = 1
   datapoints_to_alarm = 1
+  metric_name         = "tv_durable_floor_breach_total"
+  namespace           = local.app_namespace
+  period              = 300
+  statistic           = "Sum"
+  dimensions          = local.app_dimensions
   # notBreaching for the same reason as #2: the box is off outside the trading
   # window, so no-data is normal. This alarm reports a BREACH, never silence.
   treat_missing_data = "notBreaching"
@@ -281,49 +314,6 @@ resource "aws_cloudwatch_metric_alarm" "durable_floor_breach" {
   # NO ok_actions - the frames are gone; nothing about a zero delta restores
   # them (Rule 11).
   ok_actions = []
-
-  metric_query {
-    id          = "durable_floor_total"
-    expression  = "FILL(m1,0)+FILL(m2,0)+FILL(m3,0)"
-    label       = "write-ahead log breaches (write, drop, replay)"
-    return_data = true
-  }
-
-  metric_query {
-    id          = "m1"
-    return_data = false
-    metric {
-      metric_name = "tv_ws_frame_spill_write_errors_total"
-      namespace   = local.app_namespace
-      period      = 300
-      stat        = "Sum"
-      dimensions  = local.app_dimensions
-    }
-  }
-
-  metric_query {
-    id          = "m2"
-    return_data = false
-    metric {
-      metric_name = "tv_ws_frame_spill_drop_critical"
-      namespace   = local.app_namespace
-      period      = 300
-      stat        = "Sum"
-      dimensions  = local.app_dimensions
-    }
-  }
-
-  metric_query {
-    id          = "m3"
-    return_data = false
-    metric {
-      metric_name = "tv_wal_replay_corrupted_segments_total"
-      namespace   = local.app_namespace
-      period      = 300
-      stat        = "Sum"
-      dimensions  = local.app_dimensions
-    }
-  }
 }
 
 # =============================================================================

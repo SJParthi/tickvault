@@ -286,6 +286,38 @@ resource "aws_cloudwatch_metric_alarm" "daily_loss_breach" {
 # receive-only; GROWW_ORDER_LIVE_FIRE is false). So a breach today means the
 # PAPER forensic chain lost a row — which is exactly the rehearsal you want to
 # have working before live orders, not a reason to leave it unwatched.
+# 2026-12-03 (Quote-53 Tier-1 consolidation, operator authorization):
+# Replaced the 6-metric EMF math alarm with 6 free `/tickvault/<env>/metrics`
+# log metric filters feeding one derived metric `tv_order_audit_chain_loss_total`.
+# Same 6 SEBI forensic counters, same 1-period 300s paging semantics, 1 alarm-metric
+# instead of 6, and zero EMF custom-metric charge on the 6 raw counters.
+locals {
+  order_audit_chain_loss_filters = {
+    "order-audit-rows-discarded"  = { counter = "tv_order_audit_rows_discarded_total", slice = "" }
+    "order-audit-persist-errors"  = { counter = "tv_order_audit_persist_errors_total", slice = "" }
+    "order-update-events-dropped" = { counter = "tv_order_update_events_dropped_total", slice = "" }
+    "order-update-persist-errors" = { counter = "tv_order_update_events_persist_errors_total", slice = "" }
+    "order-update-rows-discarded" = { counter = "tv_order_update_events_rows_discarded_total", slice = "" }
+    "order-audit-chain-lost"      = { counter = "tv_order_audit_chain_lost_total", slice = "" }
+  }
+}
+
+resource "aws_cloudwatch_log_metric_filter" "order_audit_chain_loss" {
+  for_each = local.order_audit_chain_loss_filters
+
+  name           = "tv-${var.environment}-order-audit-chain-${each.key}"
+  log_group_name = "/tickvault/${var.environment}/metrics"
+  pattern        = "{ $.${each.value.counter} = *${each.value.slice} }"
+  metric_transformation {
+    name      = "tv_order_audit_chain_loss_total"
+    namespace = local.app_namespace
+    value     = "$.${each.value.counter}"
+    dimensions = {
+      host = "$.host"
+    }
+  }
+}
+
 resource "aws_cloudwatch_metric_alarm" "order_audit_chain_loss" {
   alarm_name = "tv-${var.environment}-order-audit-chain-loss"
   # NOTE: AWS caps alarm_description at 1024 characters (terraform validate
@@ -296,6 +328,11 @@ resource "aws_cloudwatch_metric_alarm" "order_audit_chain_loss" {
   comparison_operator = "GreaterThanOrEqualToThreshold"
   threshold           = 1
   evaluation_periods  = 1
+  metric_name         = "tv_order_audit_chain_loss_total"
+  namespace           = local.app_namespace
+  period              = 300
+  statistic           = "Sum"
+  dimensions          = local.app_dimensions
   # notBreaching: the box is stopped outside 08:30-17:30 IST weekdays and the
   # push channels only publish in-session, so no-data is the normal overnight
   # state. `breaching` here would page every single night. This alarm reports
@@ -308,89 +345,4 @@ resource "aws_cloudwatch_metric_alarm" "order_audit_chain_loss" {
   # back. An OK page would tell the operator a regulator-facing record was
   # restored when it was not (Rule 11, no false recovery).
   ok_actions = []
-
-  # Metric math: SUM of the six (five until 2026-10-01), with each leg's own metric NOT returned, so
-  # only the total drives the alarm state and CloudWatch charges for one alarm.
-  # FILL(m, 0) on each leg is load-bearing: an expression over several series
-  # evaluates to no-data if ANY leg is missing, and a counter that never
-  # incremented in the window legitimately has no sample — without FILL, the
-  # arithmetic would be silenced by the healthy legs.
-  metric_query {
-    id          = "audit_loss_total"
-    expression  = "FILL(m1,0)+FILL(m2,0)+FILL(m3,0)+FILL(m4,0)+FILL(m5,0)+FILL(m6,0)"
-    label       = "order/P&L audit rows lost (all six legs)"
-    return_data = true
-  }
-
-  metric_query {
-    id          = "m1"
-    return_data = false
-    metric {
-      metric_name = "tv_order_audit_rows_discarded_total"
-      namespace   = local.app_namespace
-      period      = 300
-      stat        = "Sum"
-      dimensions  = local.app_dimensions
-    }
-  }
-
-  metric_query {
-    id          = "m2"
-    return_data = false
-    metric {
-      metric_name = "tv_order_audit_persist_errors_total"
-      namespace   = local.app_namespace
-      period      = 300
-      stat        = "Sum"
-      dimensions  = local.app_dimensions
-    }
-  }
-
-  metric_query {
-    id          = "m3"
-    return_data = false
-    metric {
-      metric_name = "tv_order_update_events_dropped_total"
-      namespace   = local.app_namespace
-      period      = 300
-      stat        = "Sum"
-      dimensions  = local.app_dimensions
-    }
-  }
-
-  metric_query {
-    id          = "m4"
-    return_data = false
-    metric {
-      metric_name = "tv_order_update_events_persist_errors_total"
-      namespace   = local.app_namespace
-      period      = 300
-      stat        = "Sum"
-      dimensions  = local.app_dimensions
-    }
-  }
-
-  metric_query {
-    id          = "m5"
-    return_data = false
-    metric {
-      metric_name = "tv_order_update_events_rows_discarded_total"
-      namespace   = local.app_namespace
-      period      = 300
-      stat        = "Sum"
-      dimensions  = local.app_dimensions
-    }
-  }
-
-  metric_query {
-    id          = "m6"
-    return_data = false
-    metric {
-      metric_name = "tv_order_audit_chain_lost_total"
-      namespace   = local.app_namespace
-      period      = 300
-      stat        = "Sum"
-      dimensions  = local.app_dimensions
-    }
-  }
 }
