@@ -113,6 +113,7 @@ pub fn legacy_urllib_quote(s: &str) -> String {
 pub fn legacy_fnmatch(name: &str, pattern: &str) -> bool {
     let n: Vec<char> = name.chars().collect();
     let p: Vec<char> = pattern.chars().collect();
+    let last_close_bracket = p.iter().rposition(|&c| c == ']');
     let mut ni = 0usize;
     let mut pi = 0usize;
     let mut star_pi: Option<usize> = None;
@@ -138,13 +139,15 @@ pub fn legacy_fnmatch(name: &str, pattern: &str) -> bool {
                     let negate = pi + 1 < p.len() && p[pi + 1] == '!';
                     let class_start = pi + if negate { 2 } else { 1 };
                     let mut close = None;
-                    let mut j = class_start;
-                    while j < p.len() {
-                        if p[j] == ']' && j > class_start {
-                            close = Some(j);
-                            break;
+                    if last_close_bracket.is_some_and(|last| last > class_start) {
+                        let mut j = class_start;
+                        while j < p.len() {
+                            if p[j] == ']' && j > class_start {
+                                close = Some(j);
+                                break;
+                            }
+                            j += 1;
                         }
-                        j += 1;
                     }
                     let (matched, next_pi) = if let Some(close_idx) = close {
                         let class = &p[class_start..close_idx];

@@ -3792,7 +3792,10 @@ impl LiveIngest {
         let sealed = self.seal_open_buckets_at_close();
         self.reset_ranking_daily();
         self.abandon_silence_sweep();
-        self.detector.reset_session();
+        let now_millis =
+            u64::try_from(chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0).max(0) / 1_000_000)
+                .unwrap_or(0);
+        self.detector.reset_session_keep_seeded(now_millis);
         // Plan item PR23: the next wall reading rebuilds the day's sessions.
         self.close_plan = close_seal::ClosePlan::UNSET;
         sealed
@@ -18940,7 +18943,7 @@ async fn run_dhan_feed_stack(mut params: DhanFeedStackParams) {
     // socket buffer, until Dhan skips a slow consumer forward. Gauges plus one
     // edge-triggered coded line; it never touches the drain.
     let _kernel_rx_queue_sampler =
-        crate::kernel_rx_queue_sampler::spawn_kernel_rx_queue_sampler(Arc::clone(&params.shutdown));
+        crate::kernel_rx_queue_sampler::spawn_kernel_rx_queue_sampler_scoped();
 
     // ---- socket lifecycle audit -------------------------------------------
     //
@@ -24244,9 +24247,26 @@ mod tests {
         let _ = ingest.roll_trading_day();
         assert_eq!(
             ingest.detector.tracked_instruments(),
-            0,
-            "daily rollover must clear TickGapDetector session state so next-day \
-             cumulative volume restarts cleanly"
+            1,
+            "daily rollover must keep subscribed instruments seeded for NeverTicked detection"
+        );
+        // First Day D+1 tick with smaller cumulative volume must be FirstSight, not Regressed.
+        let key = (
+            13u64,
+            ExchangeSegment::from_byte(tick.exchange_segment_code).expect("segment"),
+        );
+        let day2 = ingest.detector.observe(
+            tickvault_core::pipeline::tick_gap_detector::TickObservation {
+                key,
+                ltt_epoch_secs: 1_779_441_400,
+                volume: 100,
+                open_interest: 0,
+                recv_monotonic_millis: 1_779_441_400_000,
+            },
+        );
+        assert_eq!(
+            day2.volume,
+            tickvault_core::pipeline::tick_gap_detector::VolumeVerdict::FirstSight
         );
     }
 

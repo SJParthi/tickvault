@@ -361,7 +361,7 @@ fn shutdown_closes_the_sockets_before_the_lane_and_the_wal() {
         .find("stop_feed_sockets(DHAN_SOCKET_STOP_BUDGET)")
         .expect("shutdown must close the Dhan feed sockets");
     let lane = main_rs
-        .find("dhan_feed_shutdown.notify_waiters()")
+        .find("dhan_feed_shutdown.notify_one()")
         .expect("shutdown signals the lane drain");
     let wal = main_rs
         .find("spill.shutdown(")

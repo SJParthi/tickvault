@@ -183,17 +183,17 @@ fn run_loop_with_limit<R: BufRead, W: Write>(
         };
         if (n as u64) > max_line_bytes && !buf.ends_with(b"\n") {
             // Drain the remainder of the oversized line without buffering it.
-            let mut sink = [0u8; 4096];
             loop {
                 match input.fill_buf() {
-                    Ok([]) | Err(_) => break,
+                    Ok([]) => break,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
                     Ok(avail) => {
                         if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
                             input.consume(pos + 1);
                             break;
                         }
-                        let len = avail.len().min(sink.len());
-                        sink[..len].copy_from_slice(&avail[..len]);
+                        let len = avail.len();
                         input.consume(len);
                     }
                 }

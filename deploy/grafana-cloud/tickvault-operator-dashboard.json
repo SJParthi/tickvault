@@ -412,7 +412,7 @@
         {
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT count() AS ticks_today FROM ticks WHERE ts >= date_trunc('day', now());",
+          "rawSql": "SELECT count() AS ticks_today FROM ticks WHERE ts >= date_trunc('day', dateadd('m', 330, now()));",
           "refId": "A"
         }
       ]

@@ -575,7 +575,7 @@ pub async fn require_bearer_auth(
     // by the three 401 arms, and `.to_string()` allocated it on every
     // request, accepted ones included. The borrow ends before the accept
     // arm moves `request` into `next.run`, so the logged text is unchanged.
-    let request_path = request.uri().path();
+    let request_path = truncate_log_path(request.uri().path());
 
     // Extract Authorization header
     let auth_header = request
@@ -643,6 +643,21 @@ pub async fn require_bearer_auth(
             );
             Err(StatusCode::UNAUTHORIZED)
         }
+    }
+}
+
+/// Cap logged URI paths at 128 UTF-8 bytes (allocation-free when within cap)
+/// so unauthenticated long-path floods cannot amplify CloudWatch log ingestion
+/// or saturate the non-blocking app_log buffer.
+fn truncate_log_path(raw_path: &str) -> std::borrow::Cow<'_, str> {
+    if raw_path.len() <= 128 {
+        std::borrow::Cow::Borrowed(raw_path)
+    } else {
+        let mut end = 128;
+        while !raw_path.is_char_boundary(end) {
+            end -= 1;
+        }
+        std::borrow::Cow::Owned(format!("{}...", &raw_path[..end]))
     }
 }
 
@@ -750,20 +765,8 @@ fn status_label(status: u16) -> &'static str {
 // WIRING-EXEMPT: axum middleware — passed as a VALUE to `from_fn(request_tracing)` at crates/api/src/lib.rs:314, never called with parens, so the guard's call-site pattern cannot see it. Verified wired, not dormant.
 pub async fn request_tracing(request: Request, next: Next) -> Response {
     let start = std::time::Instant::now();
-    let method = request.method().clone();
-    // Cap logged URI path at 128 bytes (UTF-8 char boundary) so unauthenticated
-    // long-path 404 floods cannot amplify CloudWatch log ingestion or saturate
-    // the non-blocking app_log buffer.
-    let raw_path = request.uri().path();
-    let path = if raw_path.len() <= 128 {
-        raw_path.to_owned()
-    } else {
-        let mut end = 128;
-        while !raw_path.is_char_boundary(end) {
-            end -= 1;
-        }
-        format!("{}...", &raw_path[..end])
-    };
+    let method = method_label(request.method());
+    let path = truncate_log_path(request.uri().path()).into_owned();
 
     let response = next.run(request).await;
 
@@ -772,14 +775,14 @@ pub async fn request_tracing(request: Request, next: Next) -> Response {
 
     // Emit histogram for Grafana dashboards (P99 latency, throughput, etc.)
     metrics::histogram!("tv_api_request_duration_ms",
-        "method" => method_label(&method),
+        "method" => method,
         "status" => status_label(status),
     )
     .record(duration_ms);
 
     // Structured log for audit trail — includes all 5W fields.
     tracing::info!(
-        http.method = %method,
+        http.method = method,
         http.path = %path,
         http.status = status,
         duration_ms = format!("{duration_ms:.2}"),

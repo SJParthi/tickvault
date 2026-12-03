@@ -261,11 +261,9 @@ impl AuditSpillUsageCache {
                     if guard.files >= AUDIT_SPILL_CACHE_MIN_FILES
                         && current_fp.is_some()
                         && guard.dir_fp == current_fp
-                        && now.saturating_duration_since(ts) < AUDIT_SPILL_USAGE_CACHE_TTL
-                        && guard.files < AUDIT_SPILL_MAX_FILES_PER_TABLE
-                        && guard.bytes.saturating_add(new_bytes)
-                            <= AUDIT_SPILL_MAX_BYTES_PER_TABLE =>
+                        && now.saturating_duration_since(ts) < AUDIT_SPILL_USAGE_CACHE_TTL =>
                 {
+                    let _ = new_bytes;
                     Some((guard.bytes, guard.files))
                 }
                 _ => None,
@@ -608,7 +606,8 @@ async fn drain_with_streak(
     // B1 review 2: whether this round already kept a refused head file in
     // place and went on to probe the next file once.
     let mut probed_past_head = false;
-    quarantine_stale_tmp_files(dir, table);
+    let dir_tmp = dir.to_path_buf();
+    crate::off_worker::off_worker(move || quarantine_stale_tmp_files(&dir_tmp, table));
     for path in crate::off_worker::off_worker(|| list_spill_files(dir)) {
         let _receipt_owner = if table == AuditSpillTable::TickConservationAudit {
             Some(
@@ -716,7 +715,7 @@ async fn drain_with_streak(
             PostVerdict::Refused {
                 status,
                 accepted_rows,
-            } => match quarantine(dir, &path) {
+            } => match crate::off_worker::off_worker(|| quarantine(dir, &path)) {
                 Ok(target) => {
                     // Rows of earlier chunks of the same file already landed;
                     // only the rest are out of the database (B1).
