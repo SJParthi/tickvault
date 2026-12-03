@@ -3791,6 +3791,7 @@ impl LiveIngest {
     pub fn roll_trading_day(&mut self) -> (u64, u64) {
         let sealed = self.seal_open_buckets_at_close();
         self.reset_ranking_daily();
+        self.abandon_silence_sweep();
         self.detector.reset_session();
         // Plan item PR23: the next wall reading rebuilds the day's sessions.
         self.close_plan = close_seal::ClosePlan::UNSET;

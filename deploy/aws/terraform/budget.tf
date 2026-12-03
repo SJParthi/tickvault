@@ -414,12 +414,18 @@ resource "aws_iam_role" "budget_action" {
 }
 
 data "aws_iam_policy_document" "budget_action_permissions" {
-  # Run the AWS-managed Stop automation document.
+  # Run the AWS-managed Stop automation document. IAM evaluates
+  # ssm:StartAutomationExecution against the automation-definition, document,
+  # and automation-execution ARNs (see main.tf CloudTrail note).
   statement {
-    sid       = "RunStopEc2Automation"
-    effect    = "Allow"
-    actions   = ["ssm:StartAutomationExecution"]
-    resources = ["arn:aws:ssm:${var.aws_region}::automation-definition/AWS-StopEC2Instance:*"]
+    sid     = "RunStopEc2Automation"
+    effect  = "Allow"
+    actions = ["ssm:StartAutomationExecution"]
+    resources = [
+      "arn:aws:ssm:${var.aws_region}::automation-definition/AWS-StopEC2Instance:*",
+      "arn:aws:ssm:${var.aws_region}::document/AWS-StopEC2Instance",
+      "arn:aws:ssm:${var.aws_region}:${data.aws_caller_identity.current.account_id}:automation-execution/*",
+    ]
   }
   # Poll execution progress of the automation started above.
   statement {

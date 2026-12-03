@@ -253,6 +253,18 @@ resource "aws_iam_role_policy" "tv_instance" {
         ]
       },
       {
+        # Explicit Deny: the EC2 trading app never reads operator portal
+        # master auth or GitHub PAT parameters, so a compromised host cannot
+        # escalate to the operator console or GitHub workflows.
+        Effect = "Deny"
+        Action = [
+          "ssm:GetParameter",
+          "ssm:GetParameters",
+          "ssm:GetParametersByPath",
+        ]
+        Resource = "arn:aws:ssm:${var.aws_region}:${data.aws_caller_identity.current.account_id}:parameter/tickvault/${var.environment}/operator/*"
+      },
+      {
         Effect = "Allow"
         Action = [
           "ssm:PutParameter",
@@ -337,6 +349,17 @@ resource "aws_iam_role_policy" "tv_instance" {
           "arn:aws:s3:::tv-${var.environment}-cold/*",
           "arn:aws:s3:::tv-${var.environment}-cold"
         ]
+      },
+      {
+        # Explicit Deny: only CI deploy-aws.yml may upload release artifacts
+        # under deploys/*; the EC2 host must only read them, never overwrite.
+        Effect = "Deny"
+        Action = [
+          "s3:PutObject",
+          "s3:DeleteObject",
+          "s3:DeleteObjectVersion",
+        ]
+        Resource = "arn:aws:s3:::tv-${var.environment}-cold/deploys/*"
       },
       {
         # Plan item LF-7 (2026-11-12, owner Quote 57): the daily live paper fill
@@ -530,6 +553,10 @@ resource "aws_eip" "tv_app" {
   tags = {
     Name = "tv-${var.environment}-eip"
   }
+
+  lifecycle {
+    prevent_destroy = true
+  }
 }
 
 # ---------------------------------------------------------------------------
@@ -645,6 +672,11 @@ resource "aws_iam_role" "eventbridge_ec2_scheduler" {
           Service = ["events.amazonaws.com", "ssm.amazonaws.com"]
         }
         Action = "sts:AssumeRole"
+        Condition = {
+          StringEquals = {
+            "aws:SourceAccount" = data.aws_caller_identity.current.account_id
+          }
+        }
       }
     ]
   })

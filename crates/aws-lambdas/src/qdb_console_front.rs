@@ -834,7 +834,6 @@ pub async fn handle_core<D: FrontDeps>(event: &Value, now_epoch: i128, deps: &mu
         Some(Value::Object(o)) => o.clone(),
         _ => Map::new(),
     };
-    let secret = deps.control_secret().await;
 
     // ---- path-confusion / traversal reject FIRST (before /open, /login,
     // auth, and any classification) — deny-by-default, leaks nothing.
@@ -847,6 +846,8 @@ pub async fn handle_core<D: FrontDeps>(event: &Value, now_epoch: i128, deps: &mu
     }
 
     // ---- brute-force rate limit parity with operator_control::AuthFailureGuard
+    // Checked BEFORE reading the SSM secret so locked-out sources never incur
+    // SSM calls.
     let source = source_ip(event);
     let now_secs = i64::try_from(now_epoch).unwrap_or(i64::MAX);
     if let AuthGate::Refused { retry_after_secs } = deps.auth_failures().check(&source, now_secs) {
@@ -865,6 +866,8 @@ pub async fn handle_core<D: FrontDeps>(event: &Value, now_epoch: i128, deps: &mu
         });
     }
 
+    let secret = deps.control_secret().await;
+
     let record_auth_failure = |guard: &AuthFailureGuard, src: &str, now: i64| {
         if secret.is_empty() {
             return;
@@ -872,7 +875,7 @@ pub async fn handle_core<D: FrontDeps>(event: &Value, now_epoch: i128, deps: &mu
         match guard.record_failure(src, now) {
             AuthFailureRecord::LockedOut => {
                 tracing::error!(
-                    code = "LAMBDA-QDB-01",
+                    code = "LAMBDA-PORTAL-01",
                     source = %src,
                     failures = AUTH_FAILURE_LIMIT,
                     window_secs = AUTH_FAILURE_WINDOW_SECS,
@@ -883,7 +886,7 @@ pub async fn handle_core<D: FrontDeps>(event: &Value, now_epoch: i128, deps: &mu
                 if untracked_total.is_power_of_two() =>
             {
                 tracing::error!(
-                    code = "LAMBDA-QDB-01",
+                    code = "LAMBDA-PORTAL-01",
                     source = %src,
                     untracked_total,
                     max_sources = AUTH_FAILURE_MAX_SOURCES,
