@@ -463,7 +463,7 @@ pub fn read_capped(fp: &mut dyn BodyRead) -> Result<(Vec<u8>, bool), BodyReadErr
             return Ok((out, false));
         }
         let room = MAX_BODY_BYTES - total;
-        if chunk.len() >= room {
+        if chunk.len() > room {
             out.extend_from_slice(&chunk[..room]);
             return Ok((out, true));
         }

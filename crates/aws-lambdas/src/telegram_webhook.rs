@@ -1442,12 +1442,16 @@ pub async fn handle(event: Value) -> Result<Value, Error> {
         .map(|d| d.as_secs_f64())
         .unwrap_or(0.0);
 
-    // The warm-cache lock is scoped to the synchronous fold — never held
-    // across an await (the send loop below is lock-free).
-    let texts = {
+    // Stage warm-cache updates against a snapshot and commit to LAST_SENT ONLY
+    // after Telegram accepts at least one message — never held across an await,
+    // and a failed batch (SNS retry on the same warm container) will not drop
+    // lone OKs or downgrade ALARM #1 to "still down (page 2)".
+    let (texts, staged_cache) = {
         let mut guard = LAST_SENT.lock().unwrap_or_else(|e| e.into_inner());
-        let cache = guard.get_or_insert_with(HashMap::new);
-        fold_for_delivery(&records, now, cache)
+        let mut staged = guard.get_or_insert_with(HashMap::new).clone();
+        let cache = &mut staged;
+        let texts = fold_for_delivery(&records, now, cache);
+        (texts, staged)
     };
     // (legacy backstopped a fold crash with one generic line per record;
     //  the Rust fold has no panicking path — ledger.)
@@ -1470,6 +1474,11 @@ pub async fn handle(event: Value) -> Result<Value, Error> {
             "telegram delivery failed for every message in the batch: {}",
             result["failures"]
         )));
+    }
+
+    {
+        let mut guard = LAST_SENT.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(staged_cache);
     }
 
     Ok(result)

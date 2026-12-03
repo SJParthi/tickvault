@@ -209,11 +209,107 @@ const BACKLOG_PAGE_COUNTER: &str = "tv_order_audit_persist_errors_total";
 /// The `stage` label of a backlog page on [`BACKLOG_PAGE_COUNTER`].
 const BACKLOG_PAGE_STAGE: &str = "spill_backlog";
 
+/// Cache refresh window for [`AuditSpillUsageCache`], in seconds. Mirrors the
+/// 5-second TTL used by `SpillHeldBytesCache` in tick/depth persistence so an
+/// outage burst of thousands of audit spills stays O(1) instead of scanning up
+/// to 50,000 files on every single spill (`O(N^2)` `stat(2)` syscalls).
+const AUDIT_SPILL_USAGE_CACHE_TTL_SECS: u64 = 5;
+const AUDIT_SPILL_USAGE_CACHE_TTL: Duration = Duration::from_secs(AUDIT_SPILL_USAGE_CACHE_TTL_SECS);
+/// Below this file count, `dir_usage` is bounded O(<=64) (~20 µs) and runs
+/// directly so external single-file sparse fillers or deletes inside the same
+/// coarse filesystem clock tick are observed with 1-byte exactness. Above it,
+/// steady-state outage bursts use the O(1) cached counters gated by a single
+/// `stat(dir)` `(mtime, len)` fingerprint.
+const AUDIT_SPILL_CACHE_MIN_FILES: usize = 64;
+
+fn dir_fingerprint(dir: &Path) -> Option<(std::time::SystemTime, u64)> {
+    let meta = std::fs::metadata(dir).ok()?;
+    let modified = meta.modified().ok()?;
+    Some((modified, meta.len()))
+}
+
+#[derive(Debug, Default)]
+struct AuditSpillUsageState {
+    bytes: u64,
+    files: usize,
+    refreshed_at: Option<std::time::Instant>,
+    dir_fp: Option<(std::time::SystemTime, u64)>,
+}
+
+/// Shared O(1) cached `(bytes, files)` counter for one [`AuditSpill`] target.
+#[derive(Debug, Default)]
+struct AuditSpillUsageCache {
+    inner: std::sync::Mutex<AuditSpillUsageState>,
+}
+
+impl AuditSpillUsageCache {
+    /// Returns cached `(bytes, files)`, refreshing via `dir_usage` when:
+    /// - uninitialized or stale (> 5s),
+    /// - file count is below [`AUDIT_SPILL_CACHE_MIN_FILES`] (bounded O(1) scan),
+    /// - directory `(mtime, len)` changed externally (e.g. drain or sibling writer),
+    /// - or the cached value would refuse the incoming spill.
+    fn check_usage(&self, dir: &Path, new_bytes: u64) -> (u64, usize) {
+        let now = std::time::Instant::now();
+        let current_fp = dir_fingerprint(dir);
+        let cached = {
+            let guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match guard.refreshed_at {
+                Some(ts)
+                    if guard.files >= AUDIT_SPILL_CACHE_MIN_FILES
+                        && current_fp.is_some()
+                        && guard.dir_fp == current_fp
+                        && now.saturating_duration_since(ts) < AUDIT_SPILL_USAGE_CACHE_TTL
+                        && guard.files < AUDIT_SPILL_MAX_FILES_PER_TABLE
+                        && guard.bytes.saturating_add(new_bytes)
+                            <= AUDIT_SPILL_MAX_BYTES_PER_TABLE =>
+                {
+                    Some((guard.bytes, guard.files))
+                }
+                _ => None,
+            }
+        };
+        if let Some(hit) = cached {
+            return hit;
+        }
+        // Perform directory scan OUTSIDE the mutex so concurrent callers never
+        // serialize on filesystem I/O.
+        let (bytes, files) = dir_usage(dir);
+        let post_fp = dir_fingerprint(dir);
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.bytes = bytes;
+        guard.files = files;
+        guard.refreshed_at = Some(now);
+        guard.dir_fp = post_fp;
+        (bytes, files)
+    }
+
+    /// O(1) incremental update after a spill file lands on disk.
+    fn record_added(&self, dir: &Path, added_bytes: u64) {
+        let post_fp = dir_fingerprint(dir);
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.refreshed_at.is_some() {
+            guard.bytes = guard.bytes.saturating_add(added_bytes);
+            guard.files = guard.files.saturating_add(1);
+            guard.dir_fp = post_fp;
+        }
+    }
+}
+
 /// One table's spill target, held by a writer.
 #[derive(Debug, Clone)]
 pub struct AuditSpill {
     dir: PathBuf,
     table: AuditSpillTable,
+    usage_cache: std::sync::Arc<AuditSpillUsageCache>,
 }
 
 impl AuditSpill {
@@ -224,6 +320,7 @@ impl AuditSpill {
         Self {
             dir: table.default_dir(),
             table,
+            usage_cache: std::sync::Arc::new(AuditSpillUsageCache::default()),
         }
     }
 
@@ -231,7 +328,11 @@ impl AuditSpill {
     #[cfg(test)]
     #[must_use]
     pub(crate) fn in_dir(table: AuditSpillTable, dir: PathBuf) -> Self {
-        Self { dir, table }
+        Self {
+            dir,
+            table,
+            usage_cache: std::sync::Arc::new(AuditSpillUsageCache::default()),
+        }
     }
 
     /// The directory this target writes to (tests).
@@ -244,10 +345,12 @@ impl AuditSpill {
     /// Writes one failed batch (`payload`, holding `rows` whole rows) to a new
     /// immutable spill file and returns its path.
     ///
-    /// O(files in the directory) for the cap check, bounded by
-    /// [`AUDIT_SPILL_MAX_FILES_PER_TABLE`]; one file write, one `fsync` of the
-    /// file and one of the directory. Order writers call it after a failed
-    /// flush. The daily conservation task calls it before sending its receipt.
+    /// O(1) steady-state cap check via a 5-second cached `(bytes, files)`
+    /// tracker (rescanned lazily on init/TTL or when approaching the ceiling so
+    /// drain completions never cause false `StorageFull` refusals); one file
+    /// write, one `fsync` of the file and one of the directory. Order writers
+    /// call it after a failed flush. The daily conservation task calls it
+    /// before sending its receipt.
     ///
     /// # Errors
     /// `StorageFull` when the directory is at its byte or file ceiling,
@@ -260,8 +363,8 @@ impl AuditSpill {
             ));
         }
         std::fs::create_dir_all(&self.dir)?;
-        let (bytes, files) = dir_usage(&self.dir);
         let new_bytes = u64::try_from(payload.len()).unwrap_or(u64::MAX);
+        let (bytes, files) = self.usage_cache.check_usage(&self.dir, new_bytes);
         if files >= AUDIT_SPILL_MAX_FILES_PER_TABLE
             || bytes.saturating_add(new_bytes) > AUDIT_SPILL_MAX_BYTES_PER_TABLE
         {
@@ -287,6 +390,7 @@ impl AuditSpill {
             }
             return Err(err);
         }
+        self.usage_cache.record_added(&self.dir, new_bytes);
         // The file is complete and in place, so the drain will replay it.
         // A failed directory sync only weakens its survival of a power cut;
         // reporting the batch as refused would count rows as lost that are

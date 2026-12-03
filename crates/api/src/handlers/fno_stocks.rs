@@ -556,7 +556,11 @@ fn change_against(ltp: f64, prev_close: Option<f64>) -> (Option<f64>, Option<f64
     match prev_close {
         Some(prev) if prev.is_finite() && prev > 0.0 && ltp.is_finite() && ltp > 0.0 => {
             let change = ltp - prev;
-            (Some(change), Some(change / prev * 100.0))
+            let pct = change / prev * 100.0;
+            (
+                change.is_finite().then_some(change),
+                pct.is_finite().then_some(pct),
+            )
         }
         _ => (None, None),
     }
@@ -570,7 +574,7 @@ fn value_crore(volume: Option<u64>, avg_price: Option<f64>) -> Option<f64> {
     // A day volume fits in f64 exactly up to 2^53 shares; the column is an
     // estimate in any case.
     let value = volume as f64 * avg / RUPEES_PER_CRORE;
-    Some(value)
+    value.is_finite().then_some(value)
 }
 
 /// Builds the page rows from the query rows: drops rows not on the list
