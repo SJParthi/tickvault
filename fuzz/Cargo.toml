@@ -10,7 +10,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4.9"
-toml = "1.0.4"
+toml = "=1.2.3"
 tickvault-core = { path = "../crates/core" }
 tickvault-common = { path = "../crates/common" }
 tickvault-storage = { path = "../crates/storage" }

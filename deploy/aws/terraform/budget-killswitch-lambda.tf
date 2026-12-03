@@ -51,6 +51,11 @@ data "aws_iam_policy_document" "tv_budget_kill_topic_policy" {
       type        = "Service"
       identifiers = ["budgets.amazonaws.com"]
     }
+    condition {
+      test     = "StringEquals"
+      variable = "aws:SourceAccount"
+      values   = [data.aws_caller_identity.current.account_id]
+    }
     resources = [aws_sns_topic.tv_budget_kill.arn]
   }
 }

@@ -39,13 +39,17 @@
 //! Never logs secrets, tokens, or cookie values. Structured JSON log per
 //! request (tracing → CloudWatch, replacing the legacy `print`).
 
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use serde_json::{Map, Value, json};
 use tracing::info;
 
+use crate::operator_control::{
+    AUTH_FAILURE_LIMIT, AUTH_FAILURE_MAX_SOURCES, AUTH_FAILURE_WINDOW_SECS, AuthFailureGuard,
+    AuthFailureRecord, AuthGate, source_ip,
+};
 use crate::qdb_console_proxy::{self as back_gate, PathKind, bad_path, classify_path, is_safe_sql};
 
 // ------------------------------------------------------------------ consts
@@ -661,6 +665,9 @@ pub trait FrontDeps {
     /// (RequestResponse) to the VPC back Lambda; `{"err": "..."}` on any
     /// invoke failure.
     async fn invoke_back(&mut self, payload: Value) -> Value;
+    /// Per-container failed-authentication throttle shared with
+    /// `operator_control::AuthFailureGuard`.
+    fn auth_failures(&self) -> &AuthFailureGuard;
 }
 
 /// Legacy `_relay` — forward to the back, translate its typed errors,
@@ -827,7 +834,6 @@ pub async fn handle_core<D: FrontDeps>(event: &Value, now_epoch: i128, deps: &mu
         Some(Value::Object(o)) => o.clone(),
         _ => Map::new(),
     };
-    let secret = deps.control_secret().await;
 
     // ---- path-confusion / traversal reject FIRST (before /open, /login,
     // auth, and any classification) — deny-by-default, leaks nothing.
@@ -839,6 +845,58 @@ pub async fn handle_core<D: FrontDeps>(event: &Value, now_epoch: i128, deps: &mu
         );
     }
 
+    // ---- brute-force rate limit parity with operator_control::AuthFailureGuard
+    // Checked BEFORE reading the SSM secret so locked-out sources never incur
+    // SSM calls.
+    let source = source_ip(event);
+    let now_secs = i64::try_from(now_epoch).unwrap_or(i64::MAX);
+    if let AuthGate::Refused { retry_after_secs } = deps.auth_failures().check(&source, now_secs) {
+        log_req(&path, &method, "denied_rate_limit", 429, "");
+        return json!({
+            "statusCode": 429,
+            "headers": {
+                "content-type": "application/json",
+                "cache-control": "no-store",
+                "retry-after": retry_after_secs.to_string(),
+            },
+            "body": json!({
+                "error": "too many wrong keys from this address — try again later",
+                "retry_after_secs": retry_after_secs,
+            }).to_string(),
+        });
+    }
+
+    let secret = deps.control_secret().await;
+
+    let record_auth_failure = |guard: &AuthFailureGuard, src: &str, now: i64| {
+        if secret.is_empty() {
+            return;
+        }
+        match guard.record_failure(src, now) {
+            AuthFailureRecord::LockedOut => {
+                tracing::error!(
+                    code = "LAMBDA-PORTAL-01",
+                    source = %src,
+                    failures = AUTH_FAILURE_LIMIT,
+                    window_secs = AUTH_FAILURE_WINDOW_SECS,
+                    "qdb-console-front: source refused after repeated wrong keys (per-container count)"
+                );
+            }
+            AuthFailureRecord::Untracked { untracked_total }
+                if untracked_total.is_power_of_two() =>
+            {
+                tracing::error!(
+                    code = "LAMBDA-PORTAL-01",
+                    source = %src,
+                    untracked_total,
+                    max_sources = AUTH_FAILURE_MAX_SOURCES,
+                    "qdb-console-front: failed-key table full, wrong key not counted"
+                );
+            }
+            AuthFailureRecord::Counted(_) | AuthFailureRecord::Untracked { .. } => {}
+        }
+    };
+
     // ---- unauthenticated endpoints: /open (link token) + /login (paste key)
     if method == "GET" && path == "/open" {
         let tok = match params.get("tok") {
@@ -846,9 +904,11 @@ pub async fn handle_core<D: FrontDeps>(event: &Value, now_epoch: i128, deps: &mu
             _ => String::new(),
         };
         if !secret.is_empty() && verify_signed(&secret, "qdblink", &tok, now_epoch) {
+            deps.auth_failures().record_success(&source);
             log_req(&path, &method, "ok", 302, "");
             return session_redirect(&secret, now_epoch);
         }
+        record_auth_failure(deps.auth_failures(), &source, now_secs);
         log_req(&path, &method, "denied_auth", 401, "");
         return login_page(401, "link expired — paste your device key instead");
     }
@@ -863,18 +923,22 @@ pub async fn handle_core<D: FrontDeps>(event: &Value, now_epoch: i128, deps: &mu
             .to_lowercase();
         let key = login_key(&body, &ctype);
         if !secret.is_empty() && !key.is_empty() && ct_eq(&key, &secret) {
+            deps.auth_failures().record_success(&source);
             log_req(&path, &method, "ok", 302, "");
             return session_redirect(&secret, now_epoch);
         }
+        record_auth_failure(deps.auth_failures(), &source, now_secs);
         log_req(&path, &method, "denied_auth", 401, "");
         return login_page(401, "wrong key");
     }
 
     // ---- everything else requires auth (cookie or Bearer) — fail closed
     if !authenticated(event, now_epoch, &secret) {
+        record_auth_failure(deps.auth_failures(), &source, now_secs);
         log_req(&path, &method, "denied_auth", 401, "");
         return login_page(401, "");
     }
+    deps.auth_failures().record_success(&source);
 
     let kind = classify_path(&method, &path);
     if kind == PathKind::Deny {
@@ -1032,6 +1096,11 @@ impl FrontDeps for LiveDeps {
             Err(_) => json!({"err": "back_invoke_failed"}),
         }
     }
+
+    fn auth_failures(&self) -> &AuthFailureGuard {
+        static AUTH_FAILURES: OnceLock<AuthFailureGuard> = OnceLock::new();
+        AUTH_FAILURES.get_or_init(AuthFailureGuard::new)
+    }
 }
 
 /// Live entrypoint for the bin. Legacy `lambda_handler` used
@@ -1065,6 +1134,7 @@ mod tests {
         secret: String,
         back_calls: Vec<Value>,
         back: Box<dyn FnMut(&Value) -> Value + Send>,
+        auth_failures: AuthFailureGuard,
     }
 
     impl FakeDeps {
@@ -1079,6 +1149,7 @@ mod tests {
                         "body_b64": base64::engine::general_purpose::STANDARD.encode(b"ok"),
                     })
                 }),
+                auth_failures: AuthFailureGuard::new(),
             }
         }
 
@@ -1097,6 +1168,10 @@ mod tests {
         async fn invoke_back(&mut self, payload: Value) -> Value {
             self.back_calls.push(payload.clone());
             (self.back)(&payload)
+        }
+
+        fn auth_failures(&self) -> &AuthFailureGuard {
+            &self.auth_failures
         }
     }
 
@@ -2254,5 +2329,65 @@ mod tests {
         ] {
             assert_eq!(clamp_limit_param(raw), expected, "{raw:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn auth_failure_guard_throttles_brute_force_and_resets_on_success() {
+        let mut deps = FakeDeps::new();
+        let t0: i128 = 1_780_000_000;
+        let bad_login = |ip: &str| {
+            let mut ev = event_full(
+                "POST",
+                "/login",
+                None,
+                Some(&[("content-type", "application/json")]),
+                None,
+                Some(r#"{"key":"wrong-key"}"#),
+                false,
+            );
+            ev["requestContext"] = json!({"http": {"sourceIp": ip}});
+            ev
+        };
+
+        // 10 bad attempts return 401 and trip lockout.
+        for i in 0..AUTH_FAILURE_LIMIT {
+            let r = handle_core(&bad_login("203.0.113.9"), t0 + i128::from(i), &mut deps).await;
+            assert_eq!(r["statusCode"], json!(401), "attempt {i}");
+        }
+        // 11th attempt from the same IP is refused with 429 before checking the key.
+        let throttled = handle_core(&bad_login("203.0.113.9"), t0 + 20, &mut deps).await;
+        assert_eq!(throttled["statusCode"], json!(429));
+        assert!(throttled["headers"]["retry-after"].as_str().is_some());
+
+        // Another IP with fewer failures resets cleanly upon a valid login.
+        for _ in 0..(AUTH_FAILURE_LIMIT - 1) {
+            let r = handle_core(&bad_login("203.0.113.10"), t0, &mut deps).await;
+            assert_eq!(r["statusCode"], json!(401));
+        }
+        let mut ok_login = event_full(
+            "POST",
+            "/login",
+            None,
+            Some(&[("content-type", "application/json")]),
+            None,
+            Some(&format!(r#"{{"key":"{SECRET}"}}"#)),
+            false,
+        );
+        ok_login["requestContext"] = json!({"http": {"sourceIp": "203.0.113.10"}});
+        let ok_resp = handle_core(&ok_login, t0 + 1, &mut deps).await;
+        assert_eq!(ok_resp["statusCode"], json!(302));
+        assert_eq!(
+            deps.auth_failures.check("203.0.113.10", (t0 + 2) as i64),
+            AuthGate::Allowed
+        );
+
+        // Unreadable SSM secret (empty) never locks out an operator IP.
+        let mut outage_deps = FakeDeps::new();
+        outage_deps.secret.clear();
+        for _ in 0..(AUTH_FAILURE_LIMIT + 2) {
+            let r = handle_core(&bad_login("203.0.113.11"), t0, &mut outage_deps).await;
+            assert_eq!(r["statusCode"], json!(401));
+        }
+        assert_eq!(outage_deps.auth_failures.tracked_sources(), 0);
     }
 }

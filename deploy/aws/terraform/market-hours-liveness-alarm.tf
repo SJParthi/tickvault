@@ -716,6 +716,7 @@ resource "aws_cloudwatch_event_rule" "tv_market_hours_liveness_close" {
   name                = "tv-${var.environment}-market-hours-liveness-close"
   description         = "Disable market-hours liveness alarm actions at 15:40 IST (Mon-Fri)"
   schedule_expression = "cron(10 10 ? * MON-FRI *)"
+  state               = "ENABLED"
 }
 
 resource "aws_cloudwatch_event_target" "tv_market_hours_liveness_open" {

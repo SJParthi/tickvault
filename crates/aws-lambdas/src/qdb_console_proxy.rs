@@ -557,6 +557,17 @@ pub fn handle_core(event: &Value, qdb_base: &str, upstream: &mut dyn Upstream) -
         return err_json("bad_path");
     }
 
+    // WHATWG URL parsing strips ASCII \t/\r/\n from query strings before
+    // transmission, while `form_urlencoded::parse` keeps them — reject any
+    // control byte or '#' fragment delimiter so a direct caller cannot split a
+    // keyword or duplicate `query` key past `gate()`.
+    if raw_query
+        .bytes()
+        .any(|b| b < 0x20 || b == 0x7f || b == b'#')
+    {
+        return err_json("bad_path");
+    }
+
     if let Some(denied) = gate(&method, &path, &raw_query) {
         return err_json(denied);
     }
@@ -1589,5 +1600,26 @@ mod tests {
             !is_safe_sql("select1 1"),
             "select1 must not match first keyword select"
         );
+    }
+
+    #[test]
+    fn raw_query_control_bytes_and_fragment_rejected_before_gate() {
+        let mut up = FakeUpstream::never_called();
+        for bad_q in [
+            "query=SE\tLECT+1",
+            "query=SELECT+1\r\n&query=DROP+TABLE+t",
+            "query=SELECT+1\n",
+            "query=SELECT+1#fragment",
+            "query=SELECT+\x001",
+            "query=SELECT+\x7f1",
+        ] {
+            let r = handle_core(&event("GET", "/exec", bad_q), FAKE_BASE, &mut up);
+            assert_eq!(
+                r,
+                json!({"err": "bad_path"}),
+                "rawQuery {bad_q:?} must be rejected before gate()"
+            );
+        }
+        assert!(up.calls.borrow().is_empty());
     }
 }

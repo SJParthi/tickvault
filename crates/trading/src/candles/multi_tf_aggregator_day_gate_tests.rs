@@ -348,6 +348,27 @@ fn an_out_of_band_stamp_never_reaches_the_day_gate() {
     );
 }
 
+#[test]
+fn corrupt_prices_with_zero_or_out_of_band_timestamp_are_hard_refused() {
+    let mut agg = MultiTfAggregator::default();
+    let receipt = receipt_at_ist(i64::from(TODAY_0916));
+    for bad_price in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1.0] {
+        for ts in [0u32, MIN_PLAUSIBLE_EXCHANGE_TS_SECS - 1] {
+            let mut t = tick(13, SEG_IDX, ts, bad_price, 1);
+            t.received_at_nanos = receipt;
+            let stats = agg.consume_tick(Feed::Dhan, &t, None, ignore_seal);
+            assert!(
+                stats.refused_price,
+                "corrupt price {bad_price:?} with ts={ts} must hard-refuse as refused_price"
+            );
+            assert!(
+                !stats.untraded_timestamp && !stats.out_of_band_timestamp,
+                "corrupt price {bad_price:?} with ts={ts} must not be kept as a benign timestamp sentinel"
+            );
+        }
+    }
+}
+
 // -- the grid -----------------------------------------------------------
 
 /// STALE and FUTURE can never both be true, across the whole grid.
