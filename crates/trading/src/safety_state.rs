@@ -1,0 +1,1172 @@
+//! Crash-safe daily persistence for [`RiskEngine`], [`OrderBudget`], and active
+//! [`ManagedOrder`]s.
+//!
+//! # Why this exists
+//! Previously, `RiskEngine` (daily P&L, open positions, daily-loss halt latch),
+//! `OrderBudget` (SEBI/broker 250/min, 1,000/hr, 7,000/day counters), and open
+//! `ManagedOrder`s lived solely in RAM. A crash, OOM kill, `panic = "abort"`,
+//! or mid-day deploy silently wiped the daily-loss halt latch, positions, and
+//! daily order budget.
+//!
+//! # Integrity, durability, and latency contract
+//! - **Format:** `TVSAFETY1 <64-lower-hex-sha256>\n<compact JSON>\n`
+//! - **Size cap:** [`MAX_STATE_FILE_BYTES`] (16 MiB) enforced before allocating.
+//! - **Symlink guard:** `symlink_metadata` refuses symlinks and non-regular files.
+//! - **Atomic write:** `<file>.<pid>.<seq>.tmp` (`0o600` on Unix) -> `write_all`
+//!   -> `sync_all` -> epoch-fenced `rename` -> parent directory `sync_all`.
+//! - **Fail-closed on corruption:** A corrupted, truncated, tampered, or
+//!   schema-mismatched file returns [`SafetyLoadOutcome::Corrupt`]. The caller
+//!   halts BOTH [`RiskEngine`] (`RiskBreach::CorruptSafetyState`, never cleared
+//!   by `reset_daily`) and [`OrderManagementSystem`] (`"CORRUPT_STATE"` +
+//!   exhausted daily `OrderBudget`) and does NOT spawn a writer so the corrupt
+//!   file is preserved intact for forensic inspection.
+//! - **O(1) hot path / zero Tokio-worker disk I/O:** [`SafetyStateWriter`] runs
+//!   a single dedicated OS thread (`tv-safety-state`) fed by a 1-slot coalescing
+//!   `Condvar` hand-off (`publish` overwrites the pending slot in O(1) and never
+//!   touches disk on the calling thread), retains failed checkpoints across
+//!   transient ENOSPC/I/O errors for periodic retry, and fences renames on a
+//!   process-wide monotonic writer epoch so a detached thread from a respawned
+//!   runtime can never clobber a newer writer's checkpoint.
+
+// O(1) EXEMPT: begin — cold-path boot load (spawn_blocking) and dedicated tv-safety-state OS thread (never runs on tick/order hot path)
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tickvault_common::error_code::ErrorCode;
+use tickvault_common::types::ExchangeSegment;
+use tracing::{error, info, warn};
+
+use crate::oms::rate_limiter::OrderBudgetSnapshot;
+use crate::oms::types::ManagedOrder;
+use crate::risk::engine::RiskAlertSink;
+use crate::risk::types::{PositionInfo, RiskBreach};
+
+/// Default on-disk checkpoint path (sibling to `data/state/evening-drain.state`).
+pub const DEFAULT_SAFETY_STATE_PATH: &str = "data/state/trading-safety.state.json";
+
+/// Wire framing magic prefix followed by 64 lowercase SHA-256 hex chars and `\n`.
+const MAGIC_PREFIX: &str = "TVSAFETY1 ";
+/// Current schema version.
+pub const SAFETY_STATE_SCHEMA_VERSION: u32 = 1;
+/// Hard ceiling on file size read from / written to disk (16 MiB DoS cap,
+/// sized to hold full 25K active orders + 25K positions + aliases).
+const MAX_STATE_FILE_BYTES: u64 = 16 * 1024 * 1024;
+/// Bounded flush wait on graceful shutdown (`Drop`), in milliseconds.
+const DROP_FLUSH_TIMEOUT_MS: u64 = 500;
+/// Bounded wait when flushing the last snapshot on graceful shutdown (`Drop`).
+const DROP_FLUSH_TIMEOUT: Duration = Duration::from_millis(DROP_FLUSH_TIMEOUT_MS);
+/// Retry cadence on transient disk/ENOSPC checkpoint write errors.
+const WRITE_RETRY_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Monotonic sequence suffix for collision-free atomic temp file names.
+static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
+/// Per-path monotonic writer epoch fencing detached shutdown threads from
+/// clobbering a freshly respawned writer's newer checkpoint for the same file.
+static PATH_WRITER_EPOCHS: std::sync::OnceLock<Mutex<std::collections::HashMap<PathBuf, u64>>> =
+    std::sync::OnceLock::new();
+
+fn next_path_writer_epoch(path: &Path) -> u64 {
+    let map = PATH_WRITER_EPOCHS.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    let mut guard = match map.lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let entry = guard.entry(path.to_path_buf()).or_insert(0);
+    *entry = entry.wrapping_add(1);
+    *entry
+}
+
+fn current_path_writer_epoch(path: &Path) -> u64 {
+    let map = PATH_WRITER_EPOCHS.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    let guard = match map.lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    guard.get(path).copied().unwrap_or(0)
+}
+
+// ---------------------------------------------------------------------------
+// Serializable snapshots
+// ---------------------------------------------------------------------------
+
+/// Serializable position entry for composite `(security_id, exchange_segment)` key.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PositionSnapshotEntry {
+    pub security_id: u64,
+    pub exchange_segment: ExchangeSegment,
+    pub info: PositionInfo,
+}
+
+/// Serializable checkpoint of [`crate::risk::engine::RiskEngine`] daily state.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RiskSafetySnapshot {
+    pub total_realized_pnl: f64,
+    pub halted: bool,
+    pub halt_reason: Option<RiskBreach>,
+    pub positions: Vec<PositionSnapshotEntry>,
+}
+
+/// Serializable checkpoint of an active OMS halt latch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OmsHaltSnapshot {
+    pub cause: String,
+    pub detail: String,
+    pub at_epoch_us: i64,
+}
+
+/// Serializable checkpoint of [`crate::oms::engine::OrderManagementSystem`] safety state.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OmsSafetySnapshot {
+    pub order_budget: OrderBudgetSnapshot,
+    pub paper_order_counter: u64,
+    pub halt: Option<OmsHaltSnapshot>,
+    pub active_orders: Vec<ManagedOrder>,
+    /// Active broker `order_no` -> canonical `order_id` aliases so post-crash
+    /// updates carrying a broker-reassigned `order_no` still resolve cleanly.
+    #[serde(default)]
+    pub order_no_aliases: Vec<(String, String)>,
+}
+
+/// Complete crash-safe trading safety checkpoint written atomically to disk.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TradingSafetyState {
+    pub schema_version: u32,
+    pub ist_day_ordinal: i64,
+    pub reset_epoch: i64,
+    pub saved_at_epoch_secs: u64,
+    pub risk: RiskSafetySnapshot,
+    pub oms: OmsSafetySnapshot,
+}
+
+/// Outcome of loading [`TradingSafetyState`] at boot.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SafetyLoadOutcome {
+    /// No checkpoint file exists yet (clean first boot or fresh directory).
+    Absent,
+    /// Valid SHA-256 verified checkpoint loaded from disk.
+    Loaded(Box<TradingSafetyState>),
+    /// File exists but failed symlink, size, SHA-256, JSON, or schema checks.
+    /// Caller MUST fail closed (halt both RiskEngine and OMS) and preserve file.
+    Corrupt { reason: String },
+}
+
+/// Internal classification of an atomic checkpoint write failure.
+#[derive(Debug, PartialEq, Eq)]
+enum WriteError {
+    /// A newer [`SafetyStateWriter`] epoch superseded this detached thread
+    /// before `fs::rename`; temp file was removed and the old writer must exit.
+    Superseded,
+    /// Encoding, symlink, size, I/O, fsync, or rename failure (retried on ENOSPC).
+    Failed(String),
+}
+
+// ---------------------------------------------------------------------------
+// Pure SHA-256 framing
+// ---------------------------------------------------------------------------
+
+fn sha256_hex(payload: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let digest = Sha256::digest(payload);
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        out.push(HEX[usize::from(byte >> 4)] as char);
+        out.push(HEX[usize::from(byte & 0x0f)] as char);
+    }
+    out
+}
+
+fn validate_state_semantics(state: &TradingSafetyState) -> Result<(), String> {
+    if state.schema_version != SAFETY_STATE_SCHEMA_VERSION {
+        return Err(format!(
+            "unsupported schema_version {} (expected {})",
+            state.schema_version, SAFETY_STATE_SCHEMA_VERSION
+        ));
+    }
+    if !state.risk.total_realized_pnl.is_finite() {
+        return Err("non-finite risk.total_realized_pnl".to_owned());
+    }
+    for entry in &state.risk.positions {
+        if !entry.info.avg_entry_price.is_finite()
+            || !entry.info.realized_pnl.is_finite()
+            || entry.info.avg_entry_price < 0.0
+        {
+            return Err(format!(
+                "invalid position floats for security_id={}",
+                entry.security_id
+            ));
+        }
+        if entry.info.net_lots != 0 && entry.info.lot_size == 0 {
+            return Err(format!(
+                "non-flat position has zero lot_size for security_id={}",
+                entry.security_id
+            ));
+        }
+    }
+    for order in &state.oms.active_orders {
+        if order.order_id.is_empty() || order.is_terminal() {
+            return Err("invalid or terminal order in oms.active_orders".to_owned());
+        }
+        // Tolerate broker overfills (`traded_qty > quantity`) so an exchange
+        // fill anomaly cannot permanently block checkpoint persistence; only
+        // negative `traded_qty` is impossible.
+        if order.lot_size == 0 || order.quantity <= 0 || order.traded_qty < 0 {
+            return Err(format!(
+                "invalid order quantity/lot_size for order_id={}",
+                order.order_id
+            ));
+        }
+        if !order.price.is_finite()
+            || !order.trigger_price.is_finite()
+            || !order.avg_traded_price.is_finite()
+            || order.price < 0.0
+            || order.trigger_price < 0.0
+            || order.avg_traded_price < 0.0
+        {
+            return Err(format!(
+                "invalid order floats for order_id={}",
+                order.order_id
+            ));
+        }
+    }
+    for (alias, canonical) in &state.oms.order_no_aliases {
+        if alias.is_empty() || canonical.is_empty() {
+            return Err("empty alias or canonical order_id in oms.order_no_aliases".to_owned());
+        }
+    }
+    Ok(())
+}
+
+/// Serializes `state` into the SHA-256 framed wire format:
+/// `TVSAFETY1 <64-hex-sha256>\n<compact JSON>\n`.
+///
+/// # Errors
+/// Returns an error if semantic validation fails or JSON encoding fails.
+fn encode_framed_safety_state(state: &TradingSafetyState) -> Result<Vec<u8>, String> {
+    validate_state_semantics(state)?;
+    let json = serde_json::to_string(state).map_err(|e| format!("json encode failed: {e}"))?;
+    let digest = sha256_hex(json.as_bytes());
+    let mut bytes = Vec::with_capacity(MAGIC_PREFIX.len() + 64 + 1 + json.len() + 1);
+    bytes.extend_from_slice(MAGIC_PREFIX.as_bytes());
+    bytes.extend_from_slice(digest.as_bytes());
+    bytes.push(b'\n');
+    bytes.extend_from_slice(json.as_bytes());
+    bytes.push(b'\n');
+    Ok(bytes)
+}
+
+/// Verifies framing, SHA-256 digest, JSON syntax, and finite-float/schema
+/// invariants before returning the decoded [`TradingSafetyState`].
+///
+/// # Errors
+/// Returns a descriptive reason string on any corruption or tampering.
+fn decode_framed_safety_state(bytes: &[u8]) -> Result<TradingSafetyState, String> {
+    let text = std::str::from_utf8(bytes).map_err(|e| format!("invalid utf-8: {e}"))?;
+    let Some(newline_pos) = text.find('\n') else {
+        return Err("missing header newline".to_owned());
+    };
+    let header = &text[..newline_pos];
+    let rest = &text[newline_pos + 1..];
+    let Some(expected_hex) = header.strip_prefix(MAGIC_PREFIX) else {
+        return Err("missing or invalid TVSAFETY1 magic header".to_owned());
+    };
+    if expected_hex.len() != 64
+        || !expected_hex
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err("malformed sha256 hex header".to_owned());
+    }
+    let Some(payload) = rest.strip_suffix('\n') else {
+        return Err("missing trailing newline (truncated write)".to_owned());
+    };
+    if payload.contains('\n') {
+        return Err("unexpected embedded newline in payload".to_owned());
+    }
+    let actual_hex = sha256_hex(payload.as_bytes());
+    if actual_hex != expected_hex {
+        return Err("sha256 digest mismatch (file corrupted or tampered)".to_owned());
+    }
+    let state: TradingSafetyState =
+        serde_json::from_str(payload).map_err(|e| format!("json decode failed: {e}"))?;
+    validate_state_semantics(&state)?;
+    Ok(state)
+}
+
+// ---------------------------------------------------------------------------
+// Atomic disk I/O (blocking — run at boot via spawn_blocking or on writer thread)
+// ---------------------------------------------------------------------------
+
+/// Loads and verifies a [`TradingSafetyState`] checkpoint from `path`.
+///
+/// Never returns `Err`; classifies cleanly into `Absent`, `Loaded`, or `Corrupt`
+/// so callers handle missing vs corrupted files deterministically.
+#[must_use]
+pub fn load_safety_state(path: &Path) -> SafetyLoadOutcome {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return SafetyLoadOutcome::Absent;
+        }
+        Err(err) => {
+            return SafetyLoadOutcome::Corrupt {
+                reason: format!("symlink_metadata failed: {err}"),
+            };
+        }
+    };
+    if !meta.file_type().is_file() {
+        return SafetyLoadOutcome::Corrupt {
+            reason: "safety state path is a symlink or non-regular file".to_owned(),
+        };
+    }
+    if meta.len() > MAX_STATE_FILE_BYTES {
+        return SafetyLoadOutcome::Corrupt {
+            reason: format!(
+                "safety state file exceeds {} byte cap ({} bytes)",
+                MAX_STATE_FILE_BYTES,
+                meta.len()
+            ),
+        };
+    }
+    let file = match File::open(path) {
+        Ok(f) => f,
+        Err(err) => {
+            return SafetyLoadOutcome::Corrupt {
+                reason: format!("open failed: {err}"),
+            };
+        }
+    };
+    let mut buf = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(4096));
+    let mut limited = file.take(MAX_STATE_FILE_BYTES.saturating_add(1));
+    if let Err(err) = limited.read_to_end(&mut buf) {
+        return SafetyLoadOutcome::Corrupt {
+            reason: format!("read failed: {err}"),
+        };
+    }
+    if (buf.len() as u64) > MAX_STATE_FILE_BYTES {
+        return SafetyLoadOutcome::Corrupt {
+            reason: format!("safety state grew past {MAX_STATE_FILE_BYTES} byte cap during read"),
+        };
+    }
+    match decode_framed_safety_state(&buf) {
+        Ok(state) => SafetyLoadOutcome::Loaded(Box::new(state)),
+        Err(reason) => SafetyLoadOutcome::Corrupt { reason },
+    }
+}
+
+/// Writes `state` atomically to `path` using a sibling temp file (`0o600` on
+/// Unix), `sync_all`, optional epoch-fenced atomic `rename`, and parent
+/// directory `sync_all`.
+fn write_safety_state_atomic_fenced(
+    path: &Path,
+    state: &TradingSafetyState,
+    expected_epoch: Option<u64>,
+) -> Result<(), WriteError> {
+    let encoded = encode_framed_safety_state(state).map_err(WriteError::Failed)?;
+    if (encoded.len() as u64) > MAX_STATE_FILE_BYTES {
+        return Err(WriteError::Failed(format!(
+            "encoded safety state ({} bytes) exceeds {} byte cap",
+            encoded.len(),
+            MAX_STATE_FILE_BYTES
+        )));
+    }
+    // Refuse replacing a symlink target.
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && !meta.file_type().is_file()
+    {
+        return Err(WriteError::Failed(
+            "refusing to overwrite non-regular/symlink safety state path".to_owned(),
+        ));
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)
+        .map_err(|e| WriteError::Failed(format!("create_dir_all failed: {e}")))?;
+
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| WriteError::Failed("safety state path has no valid file name".to_owned()))?;
+    let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
+
+    let mut open_opts = OpenOptions::new();
+    open_opts.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        open_opts.mode(0o600);
+    }
+
+    let mut tmp_file = open_opts
+        .open(&tmp_path)
+        .map_err(|e| WriteError::Failed(format!("create tmp file failed: {e}")))?;
+
+    let write_res = tmp_file
+        .write_all(&encoded)
+        .and_then(|()| tmp_file.sync_all());
+    drop(tmp_file);
+    if let Err(err) = write_res {
+        if let Err(rm_err) = fs::remove_file(&tmp_path) {
+            // APPROVED: best-effort orphan tmp cleanup; primary write error is already returned to caller
+            warn!(?rm_err, path = %tmp_path.display(), "safety state tmp cleanup failed");
+        }
+        return Err(WriteError::Failed(format!("tmp write/fsync failed: {err}")));
+    }
+
+    // Fence detached shutdown writers: if a newer `SafetyStateWriter` has
+    // already been spawned for `path`, abort before `fs::rename` so stale
+    // state can never overwrite a fresher checkpoint.
+    if let Some(epoch) = expected_epoch
+        && current_path_writer_epoch(path) != epoch
+    {
+        if let Err(rm_err) = fs::remove_file(&tmp_path) {
+            // APPROVED: best-effort orphan tmp cleanup on superseded writer exit
+            warn!(?rm_err, path = %tmp_path.display(), "superseded safety state tmp cleanup failed");
+        }
+        return Err(WriteError::Superseded);
+    }
+
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        if let Err(rm_err) = fs::remove_file(&tmp_path) {
+            // APPROVED: best-effort orphan tmp cleanup after rename failed; primary rename error is returned and escalated via coded error!
+            warn!(?rm_err, path = %tmp_path.display(), "safety state tmp cleanup after rename err failed");
+        }
+        return Err(WriteError::Failed(format!("atomic rename failed: {err}")));
+    }
+
+    // Best-effort parent directory fsync so the directory entry survives power loss.
+    if let Ok(dir_file) = File::open(parent)
+        && let Err(err) = dir_file.sync_all()
+    {
+        // APPROVED: best-effort directory metadata sync after file write+sync_all+atomic rename already succeeded
+        warn!(?err, dir = %parent.display(), "safety state parent dir fsync failed");
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+fn write_safety_state_atomic(path: &Path, state: &TradingSafetyState) -> Result<(), String> {
+    write_safety_state_atomic_fenced(path, state, None).map_err(|e| match e {
+        WriteError::Superseded => "superseded".to_owned(),
+        WriteError::Failed(msg) => msg,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Dedicated O(1) non-blocking coalescing background writer (`tv-safety-state`)
+// ---------------------------------------------------------------------------
+
+struct WriterSlot {
+    latest: Option<TradingSafetyState>,
+    in_flight: bool,
+    shutdown: bool,
+    write_ok_count: u64,
+    write_err_count: u64,
+}
+
+/// Non-blocking 1-slot coalescing persistence writer backed by a single OS thread
+/// (`tv-safety-state`). Calling [`Self::publish`] never performs disk I/O on
+/// the caller's thread (safe for Tokio workers and single-owner order loops).
+pub struct SafetyStateWriter {
+    shared: Arc<(Mutex<WriterSlot>, Condvar)>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl SafetyStateWriter {
+    /// Spawns the dedicated `tv-safety-state` writer thread for `path` without
+    /// an external alert sink (suitable for unit tests and standalone callers).
+    ///
+    /// # Errors
+    /// Returns an error if OS thread spawning fails (caller must fail closed).
+    pub fn spawn(path: PathBuf) -> Result<Self, String> {
+        Self::spawn_with_alert_sink(path, None)
+    }
+
+    /// Spawns the dedicated `tv-safety-state` writer thread for `path` with an
+    /// optional [`RiskAlertSink`] paged (edge-latched) if checkpoint writes fail.
+    ///
+    /// # Errors
+    /// Returns an error if OS thread spawning fails (caller must fail closed).
+    pub fn spawn_with_alert_sink(
+        path: PathBuf,
+        alert_sink: Option<Arc<dyn RiskAlertSink>>,
+    ) -> Result<Self, String> {
+        Self::spawn_inner(path, alert_sink, WRITE_RETRY_INTERVAL)
+    }
+
+    fn spawn_inner(
+        path: PathBuf,
+        alert_sink: Option<Arc<dyn RiskAlertSink>>,
+        retry_interval: Duration,
+    ) -> Result<Self, String> {
+        // Zero-baseline counter registration (first-sample delta discipline).
+        metrics::counter!("tv_safety_state_writes_total", "outcome" => "ok").absolute(0);
+        metrics::counter!("tv_safety_state_writes_total", "outcome" => "err").absolute(0);
+
+        let epoch = next_path_writer_epoch(&path);
+        let shared = Arc::new((
+            Mutex::new(WriterSlot {
+                latest: None,
+                in_flight: false,
+                shutdown: false,
+                write_ok_count: 0,
+                write_err_count: 0,
+            }),
+            Condvar::new(),
+        ));
+        let worker_shared = Arc::clone(&shared);
+        let handle = thread::Builder::new()
+            .name("tv-safety-state".to_owned())
+            .spawn(move || {
+                writer_loop_with_retry(
+                    &path,
+                    &worker_shared,
+                    epoch,
+                    alert_sink.as_deref(),
+                    retry_interval,
+                );
+            })
+            .map_err(|e| format!("failed to spawn tv-safety-state thread: {e}"))?;
+        Ok(Self {
+            shared,
+            thread: Some(handle),
+        })
+    }
+
+    /// Publishes the latest safety snapshot for background atomic persistence.
+    /// Strictly O(1) (overwrites any un-started pending slot); zero disk I/O.
+    pub fn publish(&self, state: TradingSafetyState) {
+        let (lock, cv) = &*self.shared;
+        let mut slot = match lock.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        slot.latest = Some(state);
+        cv.notify_all();
+    }
+
+    /// Blocks up to `timeout` waiting for any pending or in-flight checkpoint
+    /// write to reach disk. Call only off Tokio workers (or during shutdown).
+    fn flush_blocking(&self, timeout: Duration) -> bool {
+        let (lock, cv) = &*self.shared;
+        let deadline = Instant::now() + timeout;
+        let mut slot = match lock.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        while slot.latest.is_some() || slot.in_flight {
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let wait_res = cv.wait_timeout(slot, remaining);
+            slot = match wait_res {
+                Ok((g, _)) => g,
+                Err(poisoned) => poisoned.into_inner().0,
+            };
+        }
+        true
+    }
+}
+
+impl Drop for SafetyStateWriter {
+    fn drop(&mut self) {
+        {
+            let (lock, cv) = &*self.shared;
+            let mut slot = match lock.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            slot.shutdown = true;
+            cv.notify_all();
+        }
+        let flushed = self.flush_blocking(DROP_FLUSH_TIMEOUT);
+        if let Some(handle) = self.thread.take() {
+            if flushed {
+                if let Err(err) = handle.join() {
+                    warn!(?err, "tv-safety-state writer thread panicked during join");
+                }
+            } else {
+                // Do not block indefinitely if disk/fsync is wedged past
+                // DROP_FLUSH_TIMEOUT; detach the OS thread cleanly (fenced by
+                // WRITER_EPOCH so it cannot clobber a respawned writer).
+                warn!(
+                    timeout_ms = DROP_FLUSH_TIMEOUT_MS,
+                    "tv-safety-state did not finish flushing within shutdown budget — detaching writer thread"
+                );
+            }
+        }
+    }
+}
+
+fn writer_loop_with_retry(
+    path: &Path,
+    shared: &Arc<(Mutex<WriterSlot>, Condvar)>,
+    epoch: u64,
+    alert_sink: Option<&dyn RiskAlertSink>,
+    retry_interval: Duration,
+) {
+    let (lock, cv) = &**shared;
+    let mut pending_retry: Option<TradingSafetyState> = None;
+    let mut alerted_degraded = false;
+
+    loop {
+        let next_state = {
+            let mut slot = match lock.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            loop {
+                if let Some(fresh) = slot.latest.take() {
+                    pending_retry = None;
+                    slot.in_flight = true;
+                    break Some(fresh);
+                }
+                if slot.shutdown {
+                    if let Some(retry_state) = pending_retry.take() {
+                        slot.in_flight = true;
+                        break Some(retry_state);
+                    }
+                    break None;
+                }
+                if pending_retry.is_some() {
+                    let wait_res = cv.wait_timeout(slot, retry_interval);
+                    let (guard, timed_out) = match wait_res {
+                        Ok((g, status)) => (g, status.timed_out()),
+                        Err(poisoned) => {
+                            let (g, status) = poisoned.into_inner();
+                            (g, status.timed_out())
+                        }
+                    };
+                    slot = guard;
+                    if let Some(fresh) = slot.latest.take() {
+                        pending_retry = None;
+                        slot.in_flight = true;
+                        break Some(fresh);
+                    }
+                    if timed_out && let Some(retry_state) = pending_retry.take() {
+                        slot.in_flight = true;
+                        break Some(retry_state);
+                    }
+                } else {
+                    slot = match cv.wait(slot) {
+                        Ok(g) => g,
+                        Err(poisoned) => poisoned.into_inner(),
+                    };
+                }
+            }
+        };
+
+        let Some(state) = next_state else {
+            break;
+        };
+
+        let write_result = write_safety_state_atomic_fenced(path, &state, Some(epoch));
+        let mut slot = match lock.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        slot.in_flight = false;
+        let should_exit = match write_result {
+            Ok(()) => {
+                alerted_degraded = false;
+                slot.write_ok_count = slot.write_ok_count.saturating_add(1);
+                metrics::counter!("tv_safety_state_writes_total", "outcome" => "ok").increment(1);
+                false
+            }
+            Err(WriteError::Superseded) => {
+                warn!(
+                    path = %path.display(),
+                    epoch,
+                    "tv-safety-state writer superseded by newer writer epoch — exiting without overwrite"
+                );
+                true
+            }
+            Err(WriteError::Failed(reason)) => {
+                slot.write_err_count = slot.write_err_count.saturating_add(1);
+                metrics::counter!("tv_safety_state_writes_total", "outcome" => "err").increment(1);
+                error!(
+                    code = ErrorCode::RiskGapPreTrade.code_str(),
+                    path = %path.display(),
+                    reason = %reason,
+                    "RISK-GAP-01: trading safety state checkpoint write FAILED — retaining \
+                     snapshot for periodic retry until disk recovers"
+                );
+                if !alerted_degraded {
+                    alerted_degraded = true;
+                    if let Some(sink) = alert_sink {
+                        sink.fire_risk_halt("SafetyStateWriteFailed");
+                    }
+                }
+                // Retain the failed snapshot for retry unless shutting down or
+                // a newer snapshot has already been queued.
+                if !slot.shutdown && slot.latest.is_none() {
+                    pending_retry = Some(state);
+                }
+                false
+            }
+        };
+        cv.notify_all();
+        if should_exit {
+            break;
+        }
+    }
+    info!(path = %path.display(), "tv-safety-state writer thread exited cleanly");
+}
+
+// O(1) EXEMPT: end
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::oms::rate_limiter::TierWindowSnapshot;
+    use tickvault_common::order_types::{
+        OrderStatus, OrderType, OrderValidity, ProductType, TransactionType,
+    };
+
+    fn sample_state() -> TradingSafetyState {
+        TradingSafetyState {
+            schema_version: SAFETY_STATE_SCHEMA_VERSION,
+            ist_day_ordinal: 20_800,
+            reset_epoch: 20_799,
+            saved_at_epoch_secs: 1_796_200_000,
+            risk: RiskSafetySnapshot {
+                total_realized_pnl: -12_500.5,
+                halted: true,
+                halt_reason: Some(RiskBreach::MaxDailyLossExceeded),
+                positions: vec![PositionSnapshotEntry {
+                    security_id: 49_081,
+                    exchange_segment: ExchangeSegment::NseFno,
+                    info: PositionInfo {
+                        net_lots: -2,
+                        avg_entry_price: 155.25,
+                        realized_pnl: -12_500.5,
+                        lot_size: 75,
+                    },
+                }],
+            },
+            oms: OmsSafetySnapshot {
+                order_budget: OrderBudgetSnapshot {
+                    minute: TierWindowSnapshot {
+                        used: 7,
+                        window_start_secs: 1_796_199_980,
+                    },
+                    hour: TierWindowSnapshot {
+                        used: 42,
+                        window_start_secs: 1_796_198_000,
+                    },
+                    day: TierWindowSnapshot {
+                        used: 188,
+                        window_start_secs: 1_796_150_400,
+                    },
+                },
+                paper_order_counter: 19,
+                halt: Some(OmsHaltSnapshot {
+                    cause: "DH-902".to_owned(),
+                    detail: "broker account inactive".to_owned(),
+                    at_epoch_us: 1_796_200_000_000_000,
+                }),
+                active_orders: vec![ManagedOrder {
+                    order_id: "PAPER-19".to_owned(),
+                    correlation_id: "corr-19".to_owned(),
+                    security_id: 49_081,
+                    exchange_segment: ExchangeSegment::NseFno,
+                    transaction_type: TransactionType::Buy,
+                    order_type: OrderType::Limit,
+                    product_type: ProductType::Intraday,
+                    validity: OrderValidity::Day,
+                    quantity: 75,
+                    price: 140.0,
+                    trigger_price: 0.0,
+                    status: OrderStatus::Pending,
+                    traded_qty: 0,
+                    avg_traded_price: 0.0,
+                    lot_size: 75,
+                    created_at_us: 1_796_199_000_000_000,
+                    updated_at_us: 1_796_199_000_000_000,
+                    needs_reconciliation: false,
+                    modification_count: 0,
+                }],
+                order_no_aliases: vec![("DHAN-ALIAS-19".to_owned(), "PAPER-19".to_owned())],
+            },
+        }
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "tv-safety-state-test-{tag}-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp test dir");
+        dir
+    }
+
+    #[test]
+    fn test_framed_encode_decode_roundtrip_and_corruption_permutations() {
+        let state = sample_state();
+        let encoded = encode_framed_safety_state(&state).expect("encode valid state");
+        let decoded = decode_framed_safety_state(&encoded).expect("decode valid state");
+        assert_eq!(decoded, state);
+
+        // 1. Single-bit flip in JSON body -> SHA-256 mismatch.
+        let mut flipped = encoded.clone();
+        let mid = flipped.len() - 10;
+        flipped[mid] ^= 0x01;
+        assert!(decode_framed_safety_state(&flipped).is_err());
+
+        // 2. Truncated file (missing trailing newline) -> rejected.
+        let truncated = &encoded[..encoded.len() - 1];
+        assert!(decode_framed_safety_state(truncated).is_err());
+
+        // 3. Wrong magic prefix -> rejected.
+        let mut bad_magic = encoded.clone();
+        bad_magic[0] = b'X';
+        assert!(decode_framed_safety_state(&bad_magic).is_err());
+
+        // 4. Unsupported schema version -> rejected at encode & decode.
+        let mut bad_schema = state.clone();
+        bad_schema.schema_version = 99;
+        assert!(encode_framed_safety_state(&bad_schema).is_err());
+
+        // 5. Non-finite float / negative price / zero lot_size / negative traded_qty -> rejected.
+        let mut nan_state = state.clone();
+        nan_state.risk.total_realized_pnl = f64::NAN;
+        assert!(encode_framed_safety_state(&nan_state).is_err());
+
+        let mut zero_lot = state.clone();
+        zero_lot.risk.positions[0].info.lot_size = 0;
+        assert!(encode_framed_safety_state(&zero_lot).is_err());
+
+        let mut neg_traded = state.clone();
+        neg_traded.oms.active_orders[0].traded_qty = -1;
+        assert!(encode_framed_safety_state(&neg_traded).is_err());
+
+        let mut empty_alias = state.clone();
+        empty_alias
+            .oms
+            .order_no_aliases
+            .push((String::new(), "PAPER-19".to_owned()));
+        assert!(encode_framed_safety_state(&empty_alias).is_err());
+
+        // 6. Broker overfill (`traded_qty > quantity`) is tolerated so an
+        // exchange anomaly cannot permanently poison checkpoints.
+        let mut overfill = state.clone();
+        overfill.oms.active_orders[0].traded_qty = 150;
+        let overfill_bytes = encode_framed_safety_state(&overfill).expect("overfill encodes");
+        assert_eq!(
+            decode_framed_safety_state(&overfill_bytes).expect("overfill decodes"),
+            overfill
+        );
+
+        let mut terminal_order = state;
+        terminal_order.oms.active_orders[0].status = OrderStatus::Traded;
+        assert!(encode_framed_safety_state(&terminal_order).is_err());
+    }
+
+    #[test]
+    fn test_load_safety_state_absent_valid_corrupt_oversize_symlink() {
+        let dir = temp_dir("io");
+        let path = dir.join("nested/trading-safety.state.json");
+
+        // Absent returns Absent cleanly.
+        assert_eq!(load_safety_state(&path), SafetyLoadOutcome::Absent);
+
+        // Atomic write creates parent dir and roundtrips cleanly.
+        let state = sample_state();
+        write_safety_state_atomic(&path, &state).expect("atomic write");
+        assert_eq!(
+            load_safety_state(&path),
+            SafetyLoadOutcome::Loaded(Box::new(state))
+        );
+
+        // Corrupt bytes -> Corrupt outcome (and leaves file untouched for forensics).
+        fs::write(&path, b"corrupted-garbage").expect("write corrupt");
+        assert!(matches!(
+            load_safety_state(&path),
+            SafetyLoadOutcome::Corrupt { .. }
+        ));
+        assert_eq!(fs::read(&path).expect("read corrupt"), b"corrupted-garbage");
+
+        // Oversize (> 16 MiB) -> Corrupt outcome (sparse file avoids 16 MiB alloc in tests).
+        assert_eq!(MAX_STATE_FILE_BYTES, 16 * 1024 * 1024);
+        let oversize = File::create(&path).expect("create oversize");
+        oversize
+            .set_len(MAX_STATE_FILE_BYTES + 16)
+            .expect("set oversize len");
+        drop(oversize);
+        assert!(matches!(
+            load_safety_state(&path),
+            SafetyLoadOutcome::Corrupt { .. }
+        ));
+
+        // Symlink refusal on both load and write.
+        #[cfg(unix)]
+        {
+            let target = dir.join("real.txt");
+            fs::write(&target, b"hello").expect("write target");
+            let link = dir.join("symlink-state.json");
+            std::os::unix::fs::symlink(&target, &link).expect("create symlink");
+            assert!(matches!(
+                load_safety_state(&link),
+                SafetyLoadOutcome::Corrupt { .. }
+            ));
+            assert!(write_safety_state_atomic(&link, &sample_state()).is_err());
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_safety_state_writer_coalesces_and_flushes_on_drop() {
+        let dir = temp_dir("writer");
+        let path = dir.join("trading-safety.state.json");
+
+        let writer = SafetyStateWriter::spawn(path.clone()).expect("spawn writer");
+        let mut final_state = sample_state();
+        for n in 1..=25_u64 {
+            let mut s = sample_state();
+            s.oms.paper_order_counter = n;
+            s.oms.order_budget.day.used = n as u32;
+            writer.publish(s.clone());
+            final_state = s;
+        }
+        assert!(
+            writer.flush_blocking(Duration::from_secs(2)),
+            "writer must flush pending snapshot"
+        );
+        drop(writer);
+
+        assert_eq!(
+            load_safety_state(&path),
+            SafetyLoadOutcome::Loaded(Box::new(final_state))
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    struct CountingAlertSink {
+        fires: AtomicU64,
+    }
+
+    impl RiskAlertSink for CountingAlertSink {
+        fn fire_risk_halt(&self, _reason: &'static str) {
+            self.fires.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn test_safety_state_writer_retries_failed_snapshot_and_alerts_edge_latched() {
+        let dir = temp_dir("retry");
+        // Block parent directory creation by placing a regular file at `dir/blocked`.
+        let blocker = dir.join("blocked");
+        fs::write(&blocker, b"not-a-dir").expect("create blocker file");
+        let path = blocker.join("trading-safety.state.json");
+
+        let sink = Arc::new(CountingAlertSink {
+            fires: AtomicU64::new(0),
+        });
+        let writer = SafetyStateWriter::spawn_inner(
+            path.clone(),
+            Some(sink.clone()),
+            Duration::from_millis(20),
+        )
+        .expect("spawn retry writer");
+
+        let halted_state = sample_state();
+        writer.publish(halted_state.clone());
+
+        // Wait until at least 2 write errors occur; edge-latched alert sink must fire ONCE.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let errs = writer.shared.0.lock().expect("lock slot").write_err_count;
+            if errs >= 2 {
+                break;
+            }
+            assert!(Instant::now() < deadline, "expected write error retries");
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            sink.fires.load(Ordering::Relaxed),
+            1,
+            "write failure alert must be edge-latched across retries"
+        );
+
+        // Clear the transient disk failure without publishing any new state;
+        // the retained snapshot must flush automatically on the next retry.
+        fs::remove_file(&blocker).expect("remove blocker file");
+        let recover_deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if let SafetyLoadOutcome::Loaded(loaded) = load_safety_state(&path) {
+                assert_eq!(*loaded, halted_state);
+                break;
+            }
+            assert!(
+                Instant::now() < recover_deadline,
+                "retained halted checkpoint must persist once disk recovers"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        drop(writer);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_epoch_fence_blocks_stale_detached_writer_rename() {
+        let dir = temp_dir("epoch");
+        let path = dir.join("trading-safety.state.json");
+
+        let stale_epoch = next_path_writer_epoch(&path);
+        let newer_epoch = next_path_writer_epoch(&path);
+
+        let mut fresh = sample_state();
+        fresh.oms.paper_order_counter = 99;
+        write_safety_state_atomic_fenced(&path, &fresh, Some(newer_epoch))
+            .expect("newer epoch write succeeds");
+
+        let mut stale = sample_state();
+        stale.oms.paper_order_counter = 1;
+        assert_eq!(
+            write_safety_state_atomic_fenced(&path, &stale, Some(stale_epoch)),
+            Err(WriteError::Superseded)
+        );
+        // Newer checkpoint must remain intact and no stray .tmp files left behind.
+        assert_eq!(
+            load_safety_state(&path),
+            SafetyLoadOutcome::Loaded(Box::new(fresh))
+        );
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .expect("read dir")
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "superseded write must unlink tmp file"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_spawn_with_alert_sink_persists_checkpoint() {
+        let dir = temp_dir("alert_sink");
+        let path = dir.join("trading-safety.state.json");
+        let sink = Arc::new(CountingAlertSink {
+            fires: AtomicU64::new(0),
+        });
+        let writer = SafetyStateWriter::spawn_with_alert_sink(path.clone(), Some(sink.clone()))
+            .expect("spawn_with_alert_sink");
+        let state = sample_state();
+        writer.publish(state.clone());
+        assert!(writer.flush_blocking(Duration::from_secs(2)));
+        drop(writer);
+        assert_eq!(sink.fires.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            load_safety_state(&path),
+            SafetyLoadOutcome::Loaded(Box::new(state))
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_exhaustive_decode_validate_io_and_superseded_thread_branches() {
+        let state = sample_state();
+
+        // Decode framing & JSON error branches.
+        assert!(decode_framed_safety_state(&[0xff, 0xfe]).is_err());
+        assert!(decode_framed_safety_state(b"TVSAFETY1 no-newline").is_err());
+        assert!(decode_framed_safety_state(b"TVSAFETY1 shorthex\n{}\n").is_err());
+        assert!(
+            decode_framed_safety_state(format!("TVSAFETY1 {}\n{{}}\n", "G".repeat(64)).as_bytes())
+                .is_err()
+        );
+        assert!(
+            decode_framed_safety_state(
+                format!("TVSAFETY1 {}\nline1\nline2\n", "0".repeat(64)).as_bytes()
+            )
+            .is_err()
+        );
+        let bad_json = "{not-valid-json";
+        let bad_json_framed = format!(
+            "TVSAFETY1 {}\n{bad_json}\n",
+            sha256_hex(bad_json.as_bytes())
+        );
+        assert!(decode_framed_safety_state(bad_json_framed.as_bytes()).is_err());
+
+        // Semantic validation error branches (position & order floats/quantities/ids).
+        let mut neg_pos_price = state.clone();
+        neg_pos_price.risk.positions[0].info.avg_entry_price = -1.0;
+        assert!(encode_framed_safety_state(&neg_pos_price).is_err());
+
+        let mut nan_pos_pnl = state.clone();
+        nan_pos_pnl.risk.positions[0].info.realized_pnl = f64::INFINITY;
+        assert!(encode_framed_safety_state(&nan_pos_pnl).is_err());
+
+        let mut empty_id = state.clone();
+        empty_id.oms.active_orders[0].order_id.clear();
+        assert!(encode_framed_safety_state(&empty_id).is_err());
+
+        let mut zero_qty = state.clone();
+        zero_qty.oms.active_orders[0].quantity = 0;
+        assert!(encode_framed_safety_state(&zero_qty).is_err());
+
+        let mut neg_order_price = state.clone();
+        neg_order_price.oms.active_orders[0].avg_traded_price = -0.5;
+        assert!(encode_framed_safety_state(&neg_order_price).is_err());
+
+        let mut empty_canon = state.clone();
+        empty_canon
+            .oms
+            .order_no_aliases
+            .push(("ALIAS".to_owned(), String::new()));
+        assert!(encode_framed_safety_state(&empty_canon).is_err());
+
+        // Non-regular directory target & missing filename rejected on load and write.
+        let dir = temp_dir("branches");
+        assert!(matches!(
+            load_safety_state(&dir),
+            SafetyLoadOutcome::Corrupt { .. }
+        ));
+        assert!(write_safety_state_atomic(&dir, &state).is_err());
+        assert!(write_safety_state_atomic(Path::new("/"), &state).is_err());
+
+        // Live superseded writer thread exits cleanly without clobbering newer writer.
+        let path = dir.join("superseded-live.state.json");
+        let writer_a = SafetyStateWriter::spawn(path.clone()).expect("spawn writer A");
+        let writer_b = SafetyStateWriter::spawn(path.clone()).expect("spawn writer B");
+        let mut state_b = sample_state();
+        state_b.oms.paper_order_counter = 777;
+        writer_b.publish(state_b.clone());
+        assert!(writer_b.flush_blocking(Duration::from_secs(2)));
+
+        let mut state_a = sample_state();
+        state_a.oms.paper_order_counter = 111;
+        writer_a.publish(state_a);
+        assert!(writer_a.flush_blocking(Duration::from_secs(2)));
+        drop(writer_a);
+        drop(writer_b);
+
+        assert_eq!(
+            load_safety_state(&path),
+            SafetyLoadOutcome::Loaded(Box::new(state_b))
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

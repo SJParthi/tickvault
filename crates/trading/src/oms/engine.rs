@@ -39,6 +39,7 @@ use super::rate_limiter::{OrderBudget, OrderRateLimiter};
 use super::reconciliation::reconcile_orders;
 
 mod order_book;
+mod safety_snapshot;
 use super::state_machine::{
     UNKNOWN_ORDER_STATUS_COUNTER, UNKNOWN_STATUS_LOG_MAX_CHARS, is_valid_transition,
     parse_order_status,
@@ -220,6 +221,9 @@ pub struct OrderManagementSystem {
     total_placed: u64,
     /// Total order updates processed.
     total_updates: u64,
+    /// Monotonic revision bumped on state mutations not covered by
+    /// `total_placed`/`total_updates` (reconcile, modify, cancel, halt, reset).
+    state_revision: u64,
     /// Dry-run mode: when true, NO HTTP calls are made. All orders are simulated.
     /// DEFAULT: true. Must be explicitly set to false for live trading.
     dry_run: bool,
@@ -425,6 +429,7 @@ impl OrderManagementSystem {
             client_id,
             total_placed: 0,
             total_updates: 0,
+            state_revision: 0,
             dry_run: true,
             paper_order_counter: 0,
             alert_sink: None,
@@ -552,6 +557,7 @@ impl OrderManagementSystem {
             // record); without this the CB stays stuck HalfOpen after the halt is
             // cleared and every later order is refused with CircuitBreakerOpen.
             self.circuit_breaker.reset();
+            self.state_revision = self.state_revision.wrapping_add(1);
             // 2026-11-13 (audit B2 finding 9): the order budget is NOT reset here.
             // Clearing a halt mid-day used to zero the 250/min, 1000/hr and
             // 7000/day counters on top of what was already sent today. Nothing
@@ -578,6 +584,7 @@ impl OrderManagementSystem {
             detail,
             at_epoch_us: now_epoch_us(),
         });
+        self.state_revision = self.state_revision.wrapping_add(1);
         metrics::gauge!("tv_oms_halted").set(1.0);
         metrics::counter!(
             "tv_oms_halt_engaged_total",
@@ -847,6 +854,11 @@ impl OrderManagementSystem {
         let start = std::time::Instant::now();
 
         // Step 0: Pre-submission validation gates (before consuming rate limit)
+        if let Some(ref info) = self.halt
+            && info.cause == "CORRUPT_STATE"
+        {
+            return Err(OmsError::OrderPathHalted { cause: info.cause });
+        }
         validate_order_fields(&request)?;
 
         // Step 1: Rate limiter check (runs even in dry-run for realistic simulation)
@@ -1145,6 +1157,7 @@ impl OrderManagementSystem {
                 order.validity = request.validity;
                 order.modification_count = order.modification_count.saturating_add(1);
                 order.updated_at_us = now_epoch_us();
+                self.state_revision = self.state_revision.wrapping_add(1);
             }
             info!(order_id = %order_id, "PAPER TRADE: order modify simulated (no HTTP call)");
             return Ok(());
@@ -1220,6 +1233,7 @@ impl OrderManagementSystem {
             order.validity = request.validity;
             order.modification_count = order.modification_count.saturating_add(1);
             order.updated_at_us = now_epoch_us();
+            self.state_revision = self.state_revision.wrapping_add(1);
         }
 
         info!(order_id = %order_id, "order modified successfully");
@@ -1258,6 +1272,7 @@ impl OrderManagementSystem {
             if let Some(mut order) = self.orders.get_mut(order_id) {
                 order.status = OrderStatus::Cancelled;
                 order.updated_at_us = now_epoch_us();
+                self.state_revision = self.state_revision.wrapping_add(1);
             }
             info!(order_id = %order_id, "PAPER TRADE: order cancel simulated (no HTTP call)");
             return Ok(());
@@ -1309,6 +1324,7 @@ impl OrderManagementSystem {
         if let Some(mut order) = self.orders.get_mut(order_id) {
             order.needs_reconciliation = true;
             order.updated_at_us = now_epoch_us();
+            self.state_revision = self.state_revision.wrapping_add(1);
         }
 
         info!(order_id = %order_id, "order cancel request sent");
@@ -1712,8 +1728,10 @@ impl OrderManagementSystem {
         // status). Routing corrections through the state machine proper is
         // the umbrella follow-up. Non-terminal corrections apply as before.
         let mut skipped_local_terminal: u64 = 0;
+        let mut reconciled_any = false;
         for update in updates {
             if let Some(mut order) = self.orders.get_mut(&update.order_id) {
+                reconciled_any = true;
                 // C8 (fix-round 2026-07-14, honest envelope): an UPWARD
                 // traded_qty correction here raises the delta baseline
                 // WITHOUT emitting a FillEvent — the missed fill can never
@@ -1738,8 +1756,12 @@ impl OrderManagementSystem {
                 }
                 if order.is_terminal() {
                     let status_suppressed = order.status != update.status;
-                    order.traded_qty = update.traded_qty;
-                    order.avg_traded_price = update.avg_traded_price;
+                    if update.traded_qty >= 0 {
+                        order.traded_qty = update.traded_qty;
+                    }
+                    if update.avg_traded_price.is_finite() && update.avg_traded_price >= 0.0 {
+                        order.avg_traded_price = update.avg_traded_price;
+                    }
                     order.updated_at_us = now_epoch_us();
                     if status_suppressed {
                         counter!(
@@ -1795,10 +1817,15 @@ impl OrderManagementSystem {
                     continue;
                 }
                 order.traded_qty = update.traded_qty;
-                order.avg_traded_price = update.avg_traded_price;
+                if update.avg_traded_price.is_finite() && update.avg_traded_price >= 0.0 {
+                    order.avg_traded_price = update.avg_traded_price;
+                }
                 order.needs_reconciliation = false;
                 order.updated_at_us = now_epoch_us();
             }
+        }
+        if reconciled_any {
+            self.state_revision = self.state_revision.wrapping_add(1);
         }
         if skipped_local_terminal > 0 {
             // ONE coalesced warn per reconcile run — never per order.
@@ -1915,6 +1942,7 @@ impl OrderManagementSystem {
         self.total_updates = 0;
         self.paper_order_counter = 0;
         self.circuit_breaker.reset();
+        self.state_revision = self.state_revision.wrapping_add(1);
         // 2026-11-13 (audit B2 finding 9, then its follow-up): the order
         // budget is NOT cleared here. Its day tier is the IST calendar date
         // and opens a new window at 00:00 IST by itself; clearing it at this

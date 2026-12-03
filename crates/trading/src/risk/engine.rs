@@ -163,6 +163,10 @@ pub struct RiskEngine {
     /// Implemented by the app crate to bridge to `NotificationService`.
     // O(1) EXEMPT: cold path — risk halt fires at most once per day, not per-tick
     alert_sink: Option<Box<dyn RiskAlertSink>>,
+    /// Monotonic revision bumped on fills, halts, halt clears, resets, and
+    /// restores so callers detect persistence-worthy mutations in O(1) without
+    /// touching `check_order` or `update_market_price`.
+    state_revision: u64,
 }
 
 /// Callback trait for Risk Engine → Telegram alerts.
@@ -238,6 +242,7 @@ impl RiskEngine {
             total_checks: 0,
             total_rejections: 0,
             alert_sink: None,
+            state_revision: 0,
         }
     }
 
@@ -561,6 +566,7 @@ impl RiskEngine {
         // unrealized contribution is recomputed here, after every early
         // return above (same reason as the two indexes).
         self.refresh_unrealized(key);
+        self.state_revision = self.state_revision.wrapping_add(1);
     }
 
     /// Recomputes one position's unrealized P&L contribution and moves the
@@ -814,10 +820,15 @@ impl RiskEngine {
             info!(reason = ?self.halt_reason, "risk halt reset by operator");
             self.halted = false;
             self.halt_reason = None;
+            self.state_revision = self.state_revision.wrapping_add(1);
         }
     }
 
     /// Resets all daily state (P&L, positions, halt) for a new trading day.
+    ///
+    /// Fail-closed exception: `RiskBreach::CorruptSafetyState` is NOT cleared
+    /// automatically at 16:00 IST — a corrupt on-disk checkpoint requires
+    /// explicit operator inspection (`reset_halt()` or file recovery).
     pub fn reset_daily(&mut self) {
         self.positions.clear();
         self.non_flat.clear();
@@ -826,8 +837,10 @@ impl RiskEngine {
         self.unrealized_by_key.clear();
         self.unrealized_total = 0.0;
         self.total_realized_pnl = 0.0;
-        self.halted = false;
-        self.halt_reason = None;
+        if self.halt_reason != Some(RiskBreach::CorruptSafetyState) {
+            self.halted = false;
+            self.halt_reason = None;
+        }
         self.total_checks = 0;
         // Re-arms the log throttle: a NaN episode on a NEW day must report
         // from 1 again rather than inheriting yesterday's power-of-two stride,
@@ -835,7 +848,11 @@ impl RiskEngine {
         self.marks_rejected = 0;
         self.mark_capacity_reported = false;
         self.total_rejections = 0;
-        info!("risk engine daily state reset");
+        self.state_revision = self.state_revision.wrapping_add(1);
+        info!(
+            corrupt_halt_preserved = (self.halt_reason == Some(RiskBreach::CorruptSafetyState)),
+            "risk engine daily state reset"
+        );
     }
 
     /// Returns true if trading is currently halted.
@@ -1020,6 +1037,7 @@ impl RiskEngine {
             );
             self.halted = true;
             self.halt_reason = Some(breach);
+            self.state_revision = self.state_revision.wrapping_add(1);
             // Fire immediate Telegram notification (not just ERROR log with 2-min delay).
             // O(1) EXEMPT: cold path — risk halt fires at most once per day
             if let Some(ref sink) = self.alert_sink {
@@ -1028,10 +1046,120 @@ impl RiskEngine {
                     RiskBreach::PositionSizeLimitExceeded => "PositionSizeLimitExceeded",
                     RiskBreach::ManualHalt => "ManualHalt",
                     RiskBreach::PositionCapacityExhausted => "PositionCapacityExhausted",
+                    RiskBreach::CorruptSafetyState => "CorruptSafetyState",
                 };
                 sink.fire_risk_halt(reason);
             }
         }
+    }
+
+    /// Monotonic revision incremented on fills, halts, resets, and restores.
+    /// O(1), zero-alloc change detection for crash-safe persistence.
+    #[must_use]
+    pub const fn state_revision(&self) -> u64 {
+        self.state_revision
+    }
+
+    /// Captures daily risk state (realized P&L, halt latch, composite positions)
+    /// for crash-safe atomic persistence.
+    #[must_use]
+    pub fn snapshot_safety_state(&self) -> crate::safety_state::RiskSafetySnapshot {
+        // O(1) EXEMPT: cold-path crash-safe checkpoint snapshot (only invoked on fill/halt mutations)
+        let positions = self
+            .positions
+            .iter()
+            .map(|(&(security_id, exchange_segment), &info)| {
+                crate::safety_state::PositionSnapshotEntry {
+                    security_id,
+                    exchange_segment,
+                    info,
+                }
+            })
+            .collect(); // O(1) EXEMPT: cold-path snapshot
+        crate::safety_state::RiskSafetySnapshot {
+            total_realized_pnl: self.total_realized_pnl,
+            halted: self.halted,
+            halt_reason: self.halt_reason,
+            positions,
+        }
+    }
+
+    /// Restores daily risk state from a verified on-disk snapshot, rebuilding
+    /// `non_flat` and `by_sid` in exact lockstep with `positions`.
+    ///
+    /// Validates ALL entries before mutating `self` (atomic fail-closed).
+    ///
+    /// # Errors
+    /// Returns an error tag if any float is non-finite/negative, any composite
+    /// key is duplicated, any non-flat row has `lot_size == 0`, or the snapshot
+    /// exceeds [`Self::MAX_TRACKED_POSITIONS`] (caller must fail closed).
+    pub fn restore_safety_state(
+        &mut self,
+        snap: &crate::safety_state::RiskSafetySnapshot,
+    ) -> Result<(), &'static str> {
+        if snap.positions.len() > Self::MAX_TRACKED_POSITIONS {
+            return Err("risk_positions_exceed_cap");
+        }
+        if !snap.total_realized_pnl.is_finite() {
+            return Err("risk_non_finite_realized_pnl");
+        }
+        // O(1) EXEMPT: boot-once duplicate-key integrity check before mutating RiskEngine
+        let mut seen_keys = HashSet::with_capacity(snap.positions.len());
+        for entry in &snap.positions {
+            if !entry.info.avg_entry_price.is_finite()
+                || !entry.info.realized_pnl.is_finite()
+                || entry.info.avg_entry_price < 0.0
+            {
+                return Err("risk_invalid_position_float");
+            }
+            if entry.info.net_lots != 0 && entry.info.lot_size == 0 {
+                return Err("risk_non_flat_zero_lot_size");
+            }
+            if !seen_keys.insert((entry.security_id, entry.exchange_segment)) {
+                return Err("risk_duplicate_position_key");
+            }
+        }
+
+        self.positions.clear();
+        self.non_flat.clear();
+        self.by_sid.clear();
+        self.market_prices.clear();
+        self.unrealized_by_key.clear();
+        self.unrealized_total = 0.0;
+
+        for entry in &snap.positions {
+            let key = (entry.security_id, entry.exchange_segment);
+            self.positions.insert(key, entry.info);
+            if entry.info.net_lots != 0 {
+                self.non_flat.insert(key);
+            }
+            let by_sid = self.by_sid.entry(entry.security_id).or_insert(0);
+            *by_sid = by_sid.saturating_add(i64::from(entry.info.net_lots));
+        }
+        self.total_realized_pnl = snap.total_realized_pnl;
+        self.halted = snap.halted || snap.halt_reason.is_some();
+        self.halt_reason = if self.halted {
+            Some(snap.halt_reason.unwrap_or(RiskBreach::ManualHalt))
+        } else {
+            None
+        };
+        metrics::gauge!("tv_realized_pnl").set(self.total_realized_pnl);
+        self.state_revision = self.state_revision.wrapping_add(1);
+        info!(
+            positions = self.positions.len(),
+            open = self.non_flat.len(),
+            realized_pnl = self.total_realized_pnl,
+            halted = self.halted,
+            halt_reason = ?self.halt_reason,
+            "risk engine crash-safe daily state restored"
+        );
+        Ok(())
+    }
+
+    /// Fail-closed halt when the on-disk trading safety checkpoint fails
+    /// integrity or schema verification at boot. Never cleared by `reset_daily`.
+    pub fn force_halt_corrupt_state(&mut self) {
+        self.trigger_halt(RiskBreach::CorruptSafetyState);
     }
 
     /// Test-only accumulator poison — exercises the fail-closed non-finite
@@ -2818,5 +2946,72 @@ mod tests {
             "unrealized_total must stay finite across extreme sign flip, got {}",
             engine.total_unrealized_pnl()
         );
+    }
+
+    #[test]
+    fn test_snapshot_safety_state_and_restore_safety_state_invariants() {
+        let mut engine = RiskEngine::new(2.0, 100, 1_000_000.0);
+        let rev0 = engine.state_revision();
+        engine.record_fill_in_segment(50001, ExchangeSegment::NseFno, 2, 200.0, 75);
+        engine.record_fill_in_segment(50001, ExchangeSegment::NseFno, -1, 150.0, 75);
+        engine.record_fill_in_segment(50001, ExchangeSegment::NseEquity, 3, 100.0, 1);
+        let rev1 = engine.state_revision();
+        assert!(rev1 > rev0);
+
+        engine.manual_halt();
+        let snap = engine.snapshot_safety_state();
+
+        let mut restored = RiskEngine::new(2.0, 100, 1_000_000.0);
+        restored
+            .restore_safety_state(&snap)
+            .expect("valid snapshot restores");
+        assert!(restored.is_halted());
+        assert_eq!(restored.halt_reason(), Some(RiskBreach::ManualHalt));
+        assert_eq!(
+            restored.net_lots_for_in_segment(50001, ExchangeSegment::NseFno),
+            1
+        );
+        assert_eq!(
+            restored.net_lots_for_in_segment(50001, ExchangeSegment::NseEquity),
+            3
+        );
+        assert_eq!(restored.net_lots_for_any_segment(50001), 4);
+        assert!((restored.total_realized_pnl() - (-3_750.0)).abs() < 1e-6);
+        assert_index_matches_map(&restored, "after restore_safety_state");
+
+        // Non-finite realized P&L fails closed.
+        let mut bad = snap.clone();
+        bad.total_realized_pnl = f64::NAN;
+        assert!(restored.restore_safety_state(&bad).is_err());
+
+        // Duplicate composite key fails closed.
+        let mut dup = snap.clone();
+        dup.positions.push(dup.positions[0].clone());
+        assert!(restored.restore_safety_state(&dup).is_err());
+
+        // Zero lot_size on non-flat position fails closed.
+        let mut zero_lot = snap;
+        zero_lot.positions[0].info.lot_size = 0;
+        assert!(restored.restore_safety_state(&zero_lot).is_err());
+
+        // CorruptSafetyState must NOT be cleared by reset_daily(), only by reset_halt().
+        let mut corrupt_engine = RiskEngine::new(2.0, 100, 1_000_000.0);
+        corrupt_engine.force_halt_corrupt_state();
+        assert!(corrupt_engine.is_halted());
+        assert_eq!(
+            corrupt_engine.halt_reason(),
+            Some(RiskBreach::CorruptSafetyState)
+        );
+        corrupt_engine.reset_daily();
+        assert!(
+            corrupt_engine.is_halted(),
+            "reset_daily must preserve CorruptSafetyState fail-closed halt"
+        );
+        assert_eq!(
+            corrupt_engine.halt_reason(),
+            Some(RiskBreach::CorruptSafetyState)
+        );
+        corrupt_engine.reset_halt();
+        assert!(!corrupt_engine.is_halted());
     }
 }

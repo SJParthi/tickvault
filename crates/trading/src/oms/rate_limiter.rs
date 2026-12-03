@@ -469,6 +469,83 @@ impl OrderBudget {
     pub const fn used_today(&self) -> u32 {
         self.day.used
     }
+
+    /// Captures all three tier windows for crash-safe persistence. O(1), zero alloc.
+    #[must_use]
+    pub const fn snapshot(&self) -> OrderBudgetSnapshot {
+        OrderBudgetSnapshot {
+            minute: TierWindowSnapshot {
+                used: self.minute.used,
+                window_start_secs: self.minute.window_start_secs,
+            },
+            hour: TierWindowSnapshot {
+                used: self.hour.used,
+                window_start_secs: self.hour.window_start_secs,
+            },
+            day: TierWindowSnapshot {
+                used: self.day.used,
+                window_start_secs: self.day.window_start_secs,
+            },
+        }
+    }
+
+    /// Restores persisted tier counters at boot.
+    ///
+    /// - The IST calendar-day tier survives any restart within the same IST day
+    ///   (including after the 16:00 IST trading reset) and rolls cleanly at 00:00 IST.
+    ///   A backward NTP step of up to 1 day preserves the count while clamping
+    ///   `window_start_secs` to `today_start` so future timestamps can never pin
+    ///   the day window forever.
+    /// - The rolling minute/hour tiers are restored only while their saved window
+    ///   has not yet expired at `now_secs`, clamping `window_start_secs` to
+    ///   `now_secs` so backward clock skew never extends a lockout past 1 window.
+    pub fn restore_from(&mut self, snap: OrderBudgetSnapshot, now_secs: u64) {
+        let today_start = ist_day_start_secs(now_secs);
+        let max_sane_day_start = today_start.saturating_add(self.day.window_secs);
+        if snap.day.window_start_secs >= today_start
+            && snap.day.window_start_secs <= max_sane_day_start
+        {
+            self.day.window_start_secs = today_start;
+            self.day.used = snap.day.used.min(self.day.limit);
+        }
+        if snap.hour.window_start_secs > 0
+            && now_secs.saturating_sub(snap.hour.window_start_secs) < self.hour.window_secs
+            && snap.hour.window_start_secs <= now_secs.saturating_add(self.hour.window_secs)
+        {
+            self.hour.window_start_secs = snap.hour.window_start_secs.min(now_secs);
+            self.hour.used = snap.hour.used.min(self.hour.limit);
+        }
+        if snap.minute.window_start_secs > 0
+            && now_secs.saturating_sub(snap.minute.window_start_secs) < self.minute.window_secs
+            && snap.minute.window_start_secs <= now_secs.saturating_add(self.minute.window_secs)
+        {
+            self.minute.window_start_secs = snap.minute.window_start_secs.min(now_secs);
+            self.minute.used = snap.minute.used.min(self.minute.limit);
+        }
+    }
+
+    /// Fail-closed lock when the on-disk safety state file is corrupted:
+    /// saturates the current IST calendar day's order budget so zero orders
+    /// can be admitted even if any other gate were bypassed.
+    pub const fn exhaust_day_for_corrupt_state(&mut self, now_secs: u64) {
+        self.day.window_start_secs = ist_day_start_secs(now_secs);
+        self.day.used = self.day.limit;
+    }
+}
+
+/// Serializable snapshot of one fixed-window [`OrderBudget`] tier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TierWindowSnapshot {
+    pub used: u32,
+    pub window_start_secs: u64,
+}
+
+/// Serializable snapshot of all three [`OrderBudget`] tiers (minute/hour/day).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct OrderBudgetSnapshot {
+    pub minute: TierWindowSnapshot,
+    pub hour: TierWindowSnapshot,
+    pub day: TierWindowSnapshot,
 }
 
 // ---------------------------------------------------------------------------
@@ -1017,5 +1094,65 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_restore_from_preserves_day_and_clamps_future_clock_skew() {
+        let now_secs = 1_796_200_000_u64;
+        let mut budget = OrderBudget::new();
+        for _ in 0..5 {
+            budget.try_consume(now_secs).expect("within budget");
+        }
+        let snap = budget.snapshot();
+        assert_eq!(snap.minute.used, 5);
+        assert_eq!(snap.hour.used, 5);
+        assert_eq!(snap.day.used, 5);
+
+        // Same minute/hour/day restores all three tiers.
+        let mut same_window = OrderBudget::new();
+        same_window.restore_from(snap, now_secs + 10);
+        assert_eq!(same_window.snapshot().minute.used, 5);
+        assert_eq!(same_window.snapshot().hour.used, 5);
+        assert_eq!(same_window.used_today(), 5);
+
+        // 2 hours later (same IST day) expires minute & hour but preserves day tier.
+        let mut later_same_day = OrderBudget::new();
+        later_same_day.restore_from(snap, now_secs + 7_200);
+        assert_eq!(later_same_day.snapshot().minute.used, 0);
+        assert_eq!(later_same_day.snapshot().hour.used, 0);
+        assert_eq!(later_same_day.used_today(), 5);
+
+        // Next IST day starts clean at 0.
+        let mut next_day = OrderBudget::new();
+        next_day.restore_from(snap, now_secs + 90_000);
+        assert_eq!(next_day.used_today(), 0);
+
+        // Far-future corrupt window_start_secs = u64::MAX must NOT lock out orders forever.
+        let far_future = OrderBudgetSnapshot {
+            minute: TierWindowSnapshot {
+                used: OrderBudget::MAX_PER_MINUTE,
+                window_start_secs: u64::MAX,
+            },
+            hour: TierWindowSnapshot {
+                used: OrderBudget::MAX_PER_HOUR,
+                window_start_secs: u64::MAX,
+            },
+            day: TierWindowSnapshot {
+                used: OrderBudget::MAX_PER_DAY,
+                window_start_secs: u64::MAX,
+            },
+        };
+        let mut skew_safe = OrderBudget::new();
+        skew_safe.restore_from(far_future, now_secs);
+        assert!(skew_safe.try_consume(now_secs).is_ok());
+
+        // Corrupt state exhausts the current IST day completely.
+        let mut corrupt = OrderBudget::new();
+        corrupt.exhaust_day_for_corrupt_state(now_secs);
+        assert_eq!(corrupt.used_today(), OrderBudget::MAX_PER_DAY);
+        assert!(matches!(
+            corrupt.try_consume(now_secs),
+            Err(OmsError::OrderBudgetExhausted { tier: "day", .. })
+        ));
     }
 }

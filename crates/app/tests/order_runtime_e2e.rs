@@ -114,6 +114,7 @@ async fn order_runtime_e2e_orphan_updates_and_mark_drain() {
         token_handle,
         client_id: "1106656882".to_string(),
         auth_notify,
+        safety_state_path: None,
     });
 
     // (2) Orphan fill-carrying update: tolerated loudly, never a position.
@@ -214,6 +215,7 @@ async fn order_runtime_e2e_mark_channel_close_does_not_exit_the_loop() {
         token_handle,
         client_id: "1106656882".to_string(),
         auth_notify,
+        safety_state_path: None,
     });
 
     // Prove the runtime is up first (the receiver is alive).

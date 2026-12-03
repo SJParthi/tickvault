@@ -411,6 +411,9 @@ pub struct OrderRuntimeParams {
     /// LF-6b). `None` unless the chain runs, which needs an approved strategy
     /// engine: never today.
     pub live_fill: Option<crate::live_fill::PaperLink>,
+    /// Crash-safe daily persistence path for `RiskEngine` + `OrderBudget` +
+    /// active `ManagedOrder`s (`None` in disk-isolated unit/E2E tests).
+    pub safety_state_path: Option<std::path::PathBuf>,
 }
 
 /// Spawn the supervised order runtime. Returns the SUPERVISOR handle.
@@ -431,6 +434,7 @@ pub fn spawn_order_runtime(params: OrderRuntimeParams) -> tokio::task::JoinHandl
             auth_notify,
             leg_pnl_tx,
             live_fill,
+            safety_state_path,
         } = params;
         // LF-6b: like the mark receiver, the paper-command receiver survives
         // inner respawns behind a tokio Mutex.
@@ -470,6 +474,7 @@ pub fn spawn_order_runtime(params: OrderRuntimeParams) -> tokio::task::JoinHandl
                 live_fill_events: live_fill_events.clone(),
                 live_fill_positions: live_fill_positions.clone(),
                 safety: crate::trade_safety::default_switch(),
+                safety_state_path: safety_state_path.clone(),
             };
             let mark_rx_shared = Arc::clone(&mark_rx);
             let live_fill_shared = live_fill_rx.clone();
@@ -557,6 +562,8 @@ struct RuntimeCtx {
     /// The trade-safety switch (UTC-SAFETY, §28.7): gates C and D read it
     /// for entries only. `trade_safety::SWITCH` in production.
     safety: &'static crate::trade_safety::SafetySwitch,
+    /// Optional on-disk crash-safe daily persistence path.
+    safety_state_path: Option<std::path::PathBuf>,
 }
 
 // LF-6b: the live paper fill chain's arm (paper commands → dry-run OMS).
@@ -800,10 +807,11 @@ impl ReconcileScratch {
 /// O(mirror + positions + orders), cold: runs on the reconcile heartbeat.
 /// Its working sets live in `scratch` and are cleared, not rebuilt, so a run
 /// allocates only while the book is larger than on any earlier run.
-fn local_reconcile(
+fn local_reconcile_with_baseline(
     oms: &OrderManagementSystem,
     risk: &RiskEngine,
     mirror: &HashMap<(u64, ExchangeSegment), i64>,
+    restored_order_fold_baseline: Option<&HashMap<(u64, ExchangeSegment), i64>>,
     scratch: &mut ReconcileScratch,
 ) -> LocalReconcileReport {
     let mut report = LocalReconcileReport::default();
@@ -821,7 +829,14 @@ fn local_reconcile(
         }
     }
     // Leg 2: per-instrument signed order fold (floor of cumulatives — the
-    // same math the engine's fill delta uses) vs risk net lots.
+    // same math the engine's fill delta uses) + restored pre-restart baseline
+    // (for terminal orders filled before a crash restart) vs risk net lots.
+    if let Some(baseline) = restored_order_fold_baseline {
+        for (&key, &lots) in baseline {
+            let entry = folded.entry(key).or_insert(0);
+            *entry = entry.saturating_add(lots);
+        }
+    }
     for order in oms.all_orders().values() {
         let lot = i64::from(order.lot_size.max(1));
         let lots = order.traded_qty.max(0) / lot;
@@ -829,9 +844,10 @@ fn local_reconcile(
             TransactionType::Buy => lots,
             TransactionType::Sell => -lots,
         };
-        *folded
+        let entry = folded
             .entry((order.security_id, order.exchange_segment))
-            .or_insert(0) += signed;
+            .or_insert(0);
+        *entry = entry.saturating_add(signed);
     }
     // The same set is reused for leg 2's union of keys.
     keys.clear();
@@ -975,6 +991,10 @@ struct BookState {
     /// `live_fill_arm::LIVE_FILL_EXIT_RETRY_CAPACITY`; emptied at the daily
     /// reset).
     live_fill_exit_retry: Vec<live_fill_arm::ExitRetry>,
+    /// Per-instrument net-lot delta carried over from terminal orders filled
+    /// before a crash restart (only active orders are persisted in the OMS
+    /// checkpoint), keeping `local_reconcile` Leg 2 exact after recovery.
+    restored_order_fold_baseline: HashMap<(u64, ExchangeSegment), i64>,
 }
 
 impl BookState {
@@ -1056,6 +1076,7 @@ impl BookState {
             pending_scratch: Vec::with_capacity(8),
             reconcile_scratch: ReconcileScratch::default(),
             live_fill_exit_retry: Vec::new(),
+            restored_order_fold_baseline: HashMap::new(),
         }
     }
 
@@ -1067,6 +1088,7 @@ impl BookState {
         self.pending_scratch.clear();
         self.reconcile_scratch.clear();
         self.live_fill_exit_retry.clear();
+        self.restored_order_fold_baseline.clear();
     }
 
     /// Rebuilds the sid → pending-PAPER-order index from the OMS book.
@@ -1377,6 +1399,134 @@ fn apply_fill(
     true
 }
 
+/// O(1) combined revision key covering both `RiskEngine` and `OrderManagementSystem`.
+type SafetyStateRevision = (u64, (u64, u64, u64, u32, usize, bool));
+
+fn current_safety_revision(risk: &RiskEngine, oms: &OrderManagementSystem) -> SafetyStateRevision {
+    (risk.state_revision(), oms.safety_state_revision_tuple())
+}
+
+/// Applies the result of loading the on-disk safety checkpoint at boot.
+///
+/// Returns `(allow_writes, initial_reset_epoch)`:
+/// - `allow_writes == true` on `Absent` or cleanly `Loaded`; `false` on `Corrupt`
+///   (fail-closed: halts both `RiskEngine` and `OMS` and locks out writes so the
+///   corrupted file is preserved intact for forensics).
+/// - `initial_reset_epoch` anchors `last_reset_epoch` at boot so booting just
+///   before 16:00 IST still triggers the 16:00 daily reset, while a minor
+///   backward NTP jump across 16:00 preserves the restored session state.
+fn apply_safety_boot_outcome(
+    outcome: tickvault_trading::safety_state::SafetyLoadOutcome,
+    risk: &mut RiskEngine,
+    oms: &mut OrderManagementSystem,
+    book: &mut BookState,
+    now_utc_secs: i64,
+) -> (bool, i64) {
+    use tickvault_trading::risk::types::RiskBreach;
+    use tickvault_trading::safety_state::SafetyLoadOutcome;
+
+    let now_u64 = u64::try_from(now_utc_secs).unwrap_or(0);
+    let secs_of_day = ist_secs_of_day(now_utc_secs);
+    let today = ist_day_number(now_utc_secs);
+    let current_epoch = reset_epoch(secs_of_day, today);
+
+    let fail_closed = |reason: &str, risk: &mut RiskEngine, oms: &mut OrderManagementSystem| {
+        error!(
+            code = ErrorCode::RiskGapPreTrade.code_str(),
+            reason,
+            "RISK-GAP-01 CRITICAL: on-disk trading safety checkpoint is CORRUPT — \
+             failing CLOSED (halting RiskEngine + OMS, exhausting daily order budget, \
+             and preserving the corrupt checkpoint file untouched for inspection)"
+        );
+        risk.force_halt_corrupt_state();
+        oms.force_halt_corrupt_state(now_u64);
+    };
+
+    match outcome {
+        SafetyLoadOutcome::Absent => (true, current_epoch),
+        SafetyLoadOutcome::Corrupt { reason } => {
+            fail_closed(&reason, risk, oms);
+            (false, current_epoch)
+        }
+        SafetyLoadOutcome::Loaded(snap) => {
+            // Far-future epoch (> 1 day ahead of wall clock) indicates severe
+            // clock/file corruption — fail closed rather than silently resetting.
+            if snap.reset_epoch > current_epoch.saturating_add(1) {
+                fail_closed("safety_state_reset_epoch_far_in_future", risk, oms);
+                return (false, current_epoch);
+            }
+            // Preserve intraday state on exact epoch match OR a minor backward
+            // NTP step across 16:00 IST (`snap.reset_epoch == current_epoch + 1`).
+            let restore_intraday = snap.reset_epoch >= current_epoch;
+            if let Err(err) = oms.restore_safety_state(&snap.oms, now_u64, restore_intraday) {
+                fail_closed(err, risk, oms);
+                return (false, current_epoch);
+            }
+            if restore_intraday {
+                if let Err(err) = risk.restore_safety_state(&snap.risk) {
+                    fail_closed(err, risk, oms);
+                    return (false, current_epoch);
+                }
+                // Populate mirror + Leg-2 restored order-fold baseline so
+                // `local_reconcile_with_baseline` stays exact across restart.
+                let mut active_fold: HashMap<(u64, ExchangeSegment), i64> = HashMap::new();
+                for order in oms.all_orders().values() {
+                    let lot = i64::from(order.lot_size.max(1));
+                    let lots = order.traded_qty.max(0) / lot;
+                    let signed = match order.transaction_type {
+                        TransactionType::Buy => lots,
+                        TransactionType::Sell => -lots,
+                    };
+                    let entry = active_fold
+                        .entry((order.security_id, order.exchange_segment))
+                        .or_insert(0);
+                    *entry = entry.saturating_add(signed);
+                }
+                for key in risk.position_keys() {
+                    let net = i64::from(risk.net_lots_for_in_segment(key.0, key.1));
+                    book.mirror.insert(key, net);
+                    let active_lots = active_fold.get(&key).copied().unwrap_or(0);
+                    let baseline = net.saturating_sub(active_lots);
+                    if baseline != 0 {
+                        book.restored_order_fold_baseline.insert(key, baseline);
+                    }
+                }
+                book.rebuild_pending_paper(oms);
+            } else if snap.risk.halt_reason == Some(RiskBreach::CorruptSafetyState) {
+                risk.force_halt_corrupt_state();
+            }
+            (true, snap.reset_epoch.max(current_epoch))
+        }
+    }
+}
+
+/// O(1) revision check; publishes a fresh snapshot to the dedicated
+/// `tv-safety-state` writer thread ONLY when risk or OMS state changed.
+fn maybe_publish_safety_state(
+    writer: Option<&tickvault_trading::safety_state::SafetyStateWriter>,
+    last_rev: &mut SafetyStateRevision,
+    risk: &RiskEngine,
+    oms: &OrderManagementSystem,
+    now_utc_secs: i64,
+) {
+    let Some(writer) = writer else { return };
+    let cur = current_safety_revision(risk, oms);
+    if cur == *last_rev {
+        return;
+    }
+    *last_rev = cur;
+    let secs_of_day = ist_secs_of_day(now_utc_secs);
+    let today = ist_day_number(now_utc_secs);
+    writer.publish(tickvault_trading::safety_state::TradingSafetyState {
+        schema_version: tickvault_trading::safety_state::SAFETY_STATE_SCHEMA_VERSION,
+        ist_day_ordinal: today,
+        reset_epoch: reset_epoch(secs_of_day, today),
+        saved_at_epoch_secs: u64::try_from(now_utc_secs).unwrap_or(0),
+        risk: risk.snapshot_safety_state(),
+        oms: oms.snapshot_safety_state(),
+    });
+}
+
 // APPROVED: single-owner task orchestration — every helper is unit-tested; the loop is exercised by order_runtime_e2e
 #[allow(clippy::too_many_lines)]
 async fn run_order_runtime(
@@ -1440,6 +1590,55 @@ async fn run_order_runtime(
     let mut book = BookState::new();
     let mut self_test = SelfTestState::new();
     let mut order_tracker = tracker::OrderTracker::new();
+
+    // Crash-safe daily persistence restore (disk read offloaded off Tokio worker).
+    let now_boot = chrono::Utc::now().timestamp();
+    let default_boot_epoch = reset_epoch(ist_secs_of_day(now_boot), ist_day_number(now_boot));
+    let (mut safety_writer, boot_reset_epoch) = if let Some(ref path) = ctx.safety_state_path {
+        let load_path = path.clone();
+        let outcome = match tokio::task::spawn_blocking(move || {
+            tickvault_trading::safety_state::load_safety_state(&load_path)
+        })
+        .await
+        {
+            Ok(outcome) => outcome,
+            Err(err) => tickvault_trading::safety_state::SafetyLoadOutcome::Corrupt {
+                reason: format!("spawn_blocking safety state load join error: {err}"),
+            },
+        };
+        let (allow_writes, initial_epoch) =
+            apply_safety_boot_outcome(outcome, &mut risk, &mut oms, &mut book, now_boot);
+        let writer = if allow_writes {
+            let alert_sink: Arc<dyn RiskAlertSink> =
+                Arc::new(NotifierAlertSink(Arc::clone(&ctx.notifier)));
+            match tickvault_trading::safety_state::SafetyStateWriter::spawn_with_alert_sink(
+                path.clone(),
+                Some(alert_sink),
+            ) {
+                Ok(writer) => Some(writer),
+                Err(reason) => {
+                    error!(
+                        code = ErrorCode::RiskGapPreTrade.code_str(),
+                        path = %path.display(),
+                        %reason,
+                        "RISK-GAP-01 CRITICAL: failed to spawn tv-safety-state writer thread — \
+                         failing CLOSED (halting RiskEngine + OMS and exhausting daily order budget)"
+                    );
+                    risk.force_halt_corrupt_state();
+                    oms.force_halt_corrupt_state(u64::try_from(now_boot).unwrap_or(0));
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        (writer, initial_epoch)
+    } else {
+        (None, default_boot_epoch)
+    };
+    let mut last_persisted_rev = current_safety_revision(&risk, &oms);
+    republish_marks_wanted(&ctx.marks_wanted, &oms, &risk, &self_test);
+
     // UTC-SAFETY: the edge log and gauge of the trade-safety switch, on this
     // 1 s tick (never the frame drain).
     let mut safety_edge = crate::trade_safety::EdgePublisher::new();
@@ -1454,7 +1653,7 @@ async fn run_order_runtime(
     let reconcile_interval = config.order_runtime.reconcile_interval_secs.max(60);
     let mut next_reconcile =
         std::time::Instant::now() + Duration::from_secs(ORDER_RUNTIME_BOOT_RECONCILE_DELAY_SECS);
-    let mut last_reset_epoch: i64 = i64::MIN;
+    let mut last_reset_epoch: i64 = boot_reset_epoch;
     let mut last_close_sweep_day: i64 = i64::MIN;
     // High-water mark of reported mark drops, so each heartbeat reports the
     // DELTA rather than re-reporting a cumulative total forever.
@@ -1488,10 +1687,11 @@ async fn run_order_runtime(
         paper_fill = config.order_runtime.paper_fill,
         self_test = config.order_runtime.self_test,
         reconcile_interval_secs = reconcile_interval,
+        safety_persistence_armed = safety_writer.is_some(),
+        restored_open_positions = risk.open_position_count(),
+        restored_active_orders = oms.active_order_count(),
         "order runtime started (paper book live — order updates + Dhan marks now \
-         reach the OMS/RiskEngine; alert sinks wired). Paper book starts EMPTY: \
-         paper fills are in-RAM only, so a restart zeroes paper positions + day \
-         P&L (socket-free shape: no order-event frames are captured or replayed)"
+         reach the OMS/RiskEngine; alert sinks wired; crash-safe daily persistence active)"
     );
 
     loop {
@@ -1505,6 +1705,13 @@ async fn run_order_runtime(
                             &ctx, &update, config.order_runtime.paper_fill,
                         ).await;
                         republish_marks_wanted(&ctx.marks_wanted, &oms, &risk, &self_test);
+                        maybe_publish_safety_state(
+                            safety_writer.as_ref(),
+                            &mut last_persisted_rev,
+                            &risk,
+                            &oms,
+                            chrono::Utc::now().timestamp(),
+                        );
                     }
                     Err(broadcast::error::RecvError::Lagged(skipped)) => {
                         metrics::counter!("tv_order_update_receiver_lagged_total")
@@ -1536,8 +1743,19 @@ async fn run_order_runtime(
                     Err(broadcast::error::RecvError::Closed) => {
                         // Structurally unreachable (the supervisor holds a
                         // sender clone); surface loudly via the supervisor's
-                        // clean_exit respawn arm.
+                        // clean_exit respawn arm. Offload writer drop off the
+                        // Tokio worker so its bounded flush never blocks runtime threads.
                         warn!("order runtime: order-update broadcast closed");
+                        if let Some(writer) = safety_writer.take()
+                            && let Err(err) =
+                                tokio::task::spawn_blocking(move || drop(writer)).await
+                        {
+                            error!(
+                                code = ErrorCode::RiskGapPreTrade.code_str(),
+                                ?err,
+                                "RISK-GAP-01: order runtime safety writer shutdown flush join failed"
+                            );
+                        }
                         return;
                     }
                 }
@@ -1622,6 +1840,13 @@ async fn run_order_runtime(
                 // the batching + the housekeeping tick backstop).
                 risk.evaluate_daily_loss_halt();
                 republish_marks_wanted(&ctx.marks_wanted, &oms, &risk, &self_test);
+                maybe_publish_safety_state(
+                    safety_writer.as_ref(),
+                    &mut last_persisted_rev,
+                    &risk,
+                    &oms,
+                    now_us.div_euclid(1_000_000),
+                );
             }
 
             // ---- Arm 2b (LF-6b): live paper fill commands (dry-run only) ----
@@ -1638,6 +1863,16 @@ async fn run_order_runtime(
                         if changes_orders {
                             republish_marks_wanted(&ctx.marks_wanted, &oms, &risk, &self_test);
                         }
+                        // Run unconditionally after handle_live_fill_cmd so a rising-edge
+                        // MaxDailyLossExceeded halt triggered by PaperCmd::Mark persists
+                        // immediately; unchanged marks pay only an O(1) revision compare.
+                        maybe_publish_safety_state(
+                            safety_writer.as_ref(),
+                            &mut last_persisted_rev,
+                            &risk,
+                            &oms,
+                            chrono::Utc::now().timestamp(),
+                        );
                     }
                     None => {
                         warn!("order runtime: live paper fill channel closed — arm disarmed");
@@ -1650,6 +1885,13 @@ async fn run_order_runtime(
             _ = ctx.auth_notify.notified() => {
                 info!("order runtime: order-update WS authenticated — running reconcile cycle");
                 run_reconcile_cycle(&mut oms, &risk, &mut book).await;
+                maybe_publish_safety_state(
+                    safety_writer.as_ref(),
+                    &mut last_persisted_rev,
+                    &risk,
+                    &oms,
+                    chrono::Utc::now().timestamp(),
+                );
             }
 
             // ---- Arm 4: 1s housekeeping (timers ride one cold tick) ----
@@ -1744,6 +1986,13 @@ async fn run_order_runtime(
                 ).await;
                 republish_marks_wanted(&ctx.marks_wanted, &oms, &risk, &self_test);
                 safety_edge.tick(ctx.safety, today);
+                maybe_publish_safety_state(
+                    safety_writer.as_ref(),
+                    &mut last_persisted_rev,
+                    &risk,
+                    &oms,
+                    now_utc,
+                );
             }
         }
     }
@@ -2061,7 +2310,13 @@ async fn run_reconcile_cycle(
 ) {
     if oms.is_dry_run() {
         metrics::counter!("tv_oms_reconcile_runs_total", "mode" => "paper_noop").increment(1);
-        let report = local_reconcile(oms, risk, &book.mirror, &mut book.reconcile_scratch);
+        let report = local_reconcile_with_baseline(
+            oms,
+            risk,
+            &book.mirror,
+            Some(&book.restored_order_fold_baseline),
+            &mut book.reconcile_scratch,
+        );
         if report.divergences > 0 || report.order_fold_divergences > 0 {
             error!(
                 code = ErrorCode::OmsGapReconciliation.code_str(),
@@ -2416,6 +2671,15 @@ mod tests {
     use secrecy::SecretString;
     use tickvault_trading::oms::{OmsError, TokenProvider};
 
+    fn local_reconcile(
+        oms: &OrderManagementSystem,
+        risk: &RiskEngine,
+        mirror: &HashMap<(u64, ExchangeSegment), i64>,
+        scratch: &mut ReconcileScratch,
+    ) -> LocalReconcileReport {
+        local_reconcile_with_baseline(oms, risk, mirror, None, scratch)
+    }
+
     struct TestTokenProvider;
     impl TokenProvider for TestTokenProvider {
         fn get_access_token(&self) -> Result<SecretString, OmsError> {
@@ -2479,6 +2743,7 @@ mod tests {
             live_fill_events: None,
             live_fill_positions: None,
             safety: crate::trade_safety::default_switch(),
+            safety_state_path: None,
         }
     }
 
@@ -4967,5 +5232,153 @@ mod tests {
         assert_eq!(self_test.phase, SelfTestPhase::Idle);
         assert_eq!(self_test.last_run_day, today, "latched as a skip");
         assert!(open_orders(&oms).is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_safety_state_crash_restore_reconcile_baseline_and_corrupt_fail_closed() {
+        use tickvault_trading::risk::types::RiskBreach;
+        use tickvault_trading::safety_state::{
+            SafetyLoadOutcome, SafetyStateWriter, load_safety_state,
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "tv-order-runtime-safety-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let path = dir.join("trading-safety.state.json");
+
+        // 2026-12-02 10:00 IST = 2026-12-02 04:30 UTC (inside trading epoch).
+        let now_utc: i64 = 1_796_185_800;
+
+        let mut oms = make_oms();
+        let mut risk = make_risk();
+
+        // Simulate a pre-crash filled position (terminal order no longer in active set)
+        // plus an active resting paper order and a daily-loss halt.
+        let order_id = place_paper_qty(&mut oms, TransactionType::Buy, 1).await;
+        risk.record_fill_in_segment(50_001, ExchangeSegment::NseFno, 2, 180.0, 75);
+        risk.manual_halt();
+
+        let writer = SafetyStateWriter::spawn(path.clone()).expect("spawn writer");
+        let mut last_rev = (
+            u64::MAX,
+            (u64::MAX, u64::MAX, u64::MAX, u32::MAX, usize::MAX, false),
+        );
+        maybe_publish_safety_state(Some(&writer), &mut last_rev, &risk, &oms, now_utc);
+        // Drop flushes the pending checkpoint atomically to disk.
+        drop(writer);
+
+        // Simulated process restart in the SAME trading epoch.
+        let mut oms2 = make_oms();
+        let mut risk2 = make_risk();
+        let mut book2 = BookState::new();
+        let outcome = load_safety_state(&path);
+        assert!(matches!(outcome, SafetyLoadOutcome::Loaded(_)));
+        let (allow_writes, boot_epoch) =
+            apply_safety_boot_outcome(outcome, &mut risk2, &mut oms2, &mut book2, now_utc + 30);
+        assert!(allow_writes);
+        assert_eq!(
+            boot_epoch,
+            reset_epoch(ist_secs_of_day(now_utc), ist_day_number(now_utc))
+        );
+        assert!(risk2.is_halted());
+        assert_eq!(risk2.halt_reason(), Some(RiskBreach::ManualHalt));
+        assert_eq!(
+            risk2.net_lots_for_in_segment(50_001, ExchangeSegment::NseFno),
+            2
+        );
+        assert!(oms2.order(&order_id).is_some());
+        assert_eq!(oms2.snapshot_safety_state().order_budget.day.used, 1);
+
+        // Local reconcile MUST report 0 divergences on BOTH Leg 1 and Leg 2
+        // even though the filled 50_001 order is no longer in OMS.
+        let report = local_reconcile_with_baseline(
+            &oms2,
+            &risk2,
+            &book2.mirror,
+            Some(&book2.restored_order_fold_baseline),
+            &mut book2.reconcile_scratch,
+        );
+        assert_eq!(report.divergences, 0);
+        assert_eq!(report.order_fold_divergences, 0);
+
+        // Minor backward NTP jump across 16:00 IST (snap.reset_epoch == current_epoch + 1)
+        // must preserve restored halt + positions instead of wiping them.
+        if let SafetyLoadOutcome::Loaded(mut backward_snap) = load_safety_state(&path) {
+            let cur_ep = reset_epoch(ist_secs_of_day(now_utc), ist_day_number(now_utc));
+            backward_snap.reset_epoch = cur_ep + 1;
+            let mut oms_bw = make_oms();
+            let mut risk_bw = make_risk();
+            let mut book_bw = BookState::new();
+            let (bw_ok, bw_ep) = apply_safety_boot_outcome(
+                SafetyLoadOutcome::Loaded(backward_snap),
+                &mut risk_bw,
+                &mut oms_bw,
+                &mut book_bw,
+                now_utc,
+            );
+            assert!(bw_ok);
+            assert_eq!(bw_ep, cur_ep + 1);
+            assert!(risk_bw.is_halted());
+        } else {
+            panic!("expected loaded state");
+        }
+
+        // Far-future epoch (> 1 day ahead) must fail closed.
+        if let SafetyLoadOutcome::Loaded(mut future_snap) = load_safety_state(&path) {
+            future_snap.reset_epoch += 10;
+            let mut oms_f = make_oms();
+            let mut risk_f = make_risk();
+            let mut book_f = BookState::new();
+            let (f_ok, _) = apply_safety_boot_outcome(
+                SafetyLoadOutcome::Loaded(future_snap),
+                &mut risk_f,
+                &mut oms_f,
+                &mut book_f,
+                now_utc,
+            );
+            assert!(!f_ok);
+            assert_eq!(risk_f.halt_reason(), Some(RiskBreach::CorruptSafetyState));
+            assert!(oms_f.is_order_halted());
+        }
+
+        // Daily reset clears restored baseline and mirror cleanly.
+        let marks_wanted = AtomicBool::new(true);
+        let mut self_test = SelfTestState::new();
+        perform_daily_reset(
+            &mut risk2,
+            &mut oms2,
+            &mut book2,
+            &mut self_test,
+            &marks_wanted,
+        );
+        assert!(book2.restored_order_fold_baseline.is_empty());
+
+        // Corrupted file MUST fail closed: halt Risk + OMS, exhaust day budget,
+        // return allow_writes = false, and leave the corrupt file intact.
+        std::fs::write(&path, b"TVSAFETY1 deadbeef\n{\"corrupt\":true}\n").expect("corrupt write");
+        let mut oms3 = make_oms();
+        let mut risk3 = make_risk();
+        let mut book3 = BookState::new();
+        let corrupt = load_safety_state(&path);
+        assert!(matches!(corrupt, SafetyLoadOutcome::Corrupt { .. }));
+        let (allow_writes_corrupt, _) =
+            apply_safety_boot_outcome(corrupt, &mut risk3, &mut oms3, &mut book3, now_utc + 60);
+        assert!(!allow_writes_corrupt, "corrupt boot must lock out writer");
+        assert!(risk3.is_halted());
+        assert_eq!(risk3.halt_reason(), Some(RiskBreach::CorruptSafetyState));
+        assert!(oms3.is_order_halted());
+        assert_eq!(
+            oms3.snapshot_safety_state().order_budget.day.used,
+            tickvault_trading::oms::rate_limiter::OrderBudget::MAX_PER_DAY
+        );
+        assert_eq!(
+            std::fs::read(&path).expect("corrupt file preserved"),
+            b"TVSAFETY1 deadbeef\n{\"corrupt\":true}\n"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
