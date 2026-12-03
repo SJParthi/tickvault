@@ -1854,27 +1854,19 @@ fn cloudwatch_via_sigv4(
             "error": format!("CloudWatch FilterLogEvents HTTP {}: {}", status.as_u16(), detail),
         });
     }
-    let payload = match read_body_capped(resp, HTTP_REPLY_MAX_BYTES) {
-        Ok((b, false)) => decode_utf8_replace(&b),
-        Ok((_, true)) => {
-            return json!({
-                "ok": false,
-                "source": "cloudwatch_sigv4",
-                "log_group": group,
-                "region": region,
-                "error": "cloudwatch response exceeded HTTP_REPLY_MAX_BYTES cap",
-            });
-        }
-        Err(e) => {
-            return json!({
-                "ok": false,
-                "source": "cloudwatch_sigv4",
-                "log_group": group,
-                "region": region,
-                "error": format!("cloudwatch response read failed: {e}"),
-            });
-        }
-    };
+    let payload =
+        match decode_capped_reply(read_body_capped(resp, HTTP_REPLY_MAX_BYTES), "cloudwatch") {
+            Ok(text) => text,
+            Err(error) => {
+                return json!({
+                    "ok": false,
+                    "source": "cloudwatch_sigv4",
+                    "log_group": group,
+                    "region": region,
+                    "error": error,
+                });
+            }
+        };
     let events = parse_cloudwatch_events(&payload, limit);
     json!({
         "ok": true,
@@ -1886,6 +1878,19 @@ fn cloudwatch_via_sigv4(
         "returned": events.len(),
         "events": events,
     })
+}
+
+fn decode_capped_reply<E: std::fmt::Display>(
+    res: Result<(Vec<u8>, bool), E>,
+    label: &str,
+) -> Result<String, String> {
+    match res {
+        Ok((b, false)) => Ok(decode_utf8_replace(&b)),
+        Ok((_, true)) => Err(format!(
+            "{label} response exceeded HTTP_REPLY_MAX_BYTES cap"
+        )),
+        Err(e) => Err(format!("{label} response read failed: {e}")),
+    }
 }
 
 fn cloudwatch_via_portal(env: &dyn Env, filter_pattern: Option<&str>, limit: i64) -> Value {
@@ -1940,25 +1945,19 @@ fn cloudwatch_via_portal(env: &dyn Env, filter_pattern: Option<&str>, limit: i64
                     ),
                 });
             }
-            let body = match read_body_capped(r, HTTP_REPLY_MAX_BYTES) {
-                Ok((b, false)) => decode_utf8_replace(&b),
-                Ok((_, true)) => {
-                    return json!({
-                        "ok": false,
-                        "source": "portal",
-                        "portal_url": url,
-                        "error": "portal logs response exceeded HTTP_REPLY_MAX_BYTES cap",
-                    });
-                }
-                Err(e) => {
-                    return json!({
-                        "ok": false,
-                        "source": "portal",
-                        "portal_url": url,
-                        "error": format!("portal logs response read failed: {e}"),
-                    });
-                }
-            };
+            let body =
+                match decode_capped_reply(read_body_capped(r, HTTP_REPLY_MAX_BYTES), "portal logs")
+                {
+                    Ok(text) => text,
+                    Err(error) => {
+                        return json!({
+                            "ok": false,
+                            "source": "portal",
+                            "portal_url": url,
+                            "error": error,
+                        });
+                    }
+                };
             if body.trim().is_empty() {
                 Value::Object(Map::new())
             } else {
@@ -3498,5 +3497,46 @@ mod failure_arm_tests {
         assert!(legacy_truthy(&json!([0])));
         assert!(!legacy_truthy(&json!({})));
         assert!(legacy_truthy(&json!({"a": 1})));
+    }
+
+    #[test]
+    fn decode_capped_reply_covers_ok_cap_and_error() {
+        let ok: Result<(Vec<u8>, bool), &str> = Ok((b"hello".to_vec(), false));
+        assert_eq!(decode_capped_reply(ok, "cloudwatch").unwrap(), "hello");
+
+        let over: Result<(Vec<u8>, bool), &str> = Ok((b"truncated".to_vec(), true));
+        let over_err = decode_capped_reply(over, "portal logs").unwrap_err();
+        assert!(over_err.contains("HTTP_REPLY_MAX_BYTES"));
+
+        let err: Result<(Vec<u8>, bool), &str> = Err("io timeout");
+        let io_err = decode_capped_reply(err, "cloudwatch").unwrap_err();
+        assert!(io_err.contains("io timeout"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn grep_walk_skips_symlinks_and_oversized_files() {
+        let base = std::env::temp_dir().join(format!("tv-mcp-sym-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        let outside = base.join("secret.txt");
+        std::fs::write(&outside, "SECRET_SYMLINK_NEEDLE\n").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("link.txt")).unwrap();
+        std::fs::write(root.join("big.txt"), vec![b'a'; 2_000_005]).unwrap();
+        std::fs::write(root.join("ok.txt"), "OK_REGULAR_NEEDLE\n").unwrap();
+
+        let ctx = Ctx {
+            repo_root: root,
+            cfg: config::EndpointsConfig::default(),
+        };
+        let sym_out = tool_grep_codebase(&ctx, "SECRET_SYMLINK_NEEDLE", None, None).unwrap();
+        assert_eq!(sym_out["ok"], json!(true));
+        assert_eq!(sym_out["match_count"], json!(0));
+
+        let ok_out = tool_grep_codebase(&ctx, "OK_REGULAR_NEEDLE", None, None).unwrap();
+        assert_eq!(ok_out["ok"], json!(true));
+        assert_eq!(ok_out["match_count"], json!(1));
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
