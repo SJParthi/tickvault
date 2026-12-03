@@ -1400,7 +1400,7 @@ fn apply_fill(
 }
 
 /// O(1) combined revision key covering both `RiskEngine` and `OrderManagementSystem`.
-type SafetyStateRevision = (u64, (u64, u64, u32, usize, bool));
+type SafetyStateRevision = (u64, (u64, u64, u64, u32, usize, bool));
 
 fn current_safety_revision(risk: &RiskEngine, oms: &OrderManagementSystem) -> SafetyStateRevision {
     (risk.state_revision(), oms.safety_state_revision_tuple())
@@ -1594,7 +1594,7 @@ async fn run_order_runtime(
     // Crash-safe daily persistence restore (disk read offloaded off Tokio worker).
     let now_boot = chrono::Utc::now().timestamp();
     let default_boot_epoch = reset_epoch(ist_secs_of_day(now_boot), ist_day_number(now_boot));
-    let (safety_writer, boot_reset_epoch) = if let Some(ref path) = ctx.safety_state_path {
+    let (mut safety_writer, boot_reset_epoch) = if let Some(ref path) = ctx.safety_state_path {
         let load_path = path.clone();
         let outcome = match tokio::task::spawn_blocking(move || {
             tickvault_trading::safety_state::load_safety_state(&load_path)
@@ -1609,16 +1609,23 @@ async fn run_order_runtime(
         let (allow_writes, initial_epoch) =
             apply_safety_boot_outcome(outcome, &mut risk, &mut oms, &mut book, now_boot);
         let writer = if allow_writes {
-            match tickvault_trading::safety_state::SafetyStateWriter::spawn(path.clone()) {
+            let alert_sink: Arc<dyn RiskAlertSink> =
+                Arc::new(NotifierAlertSink(Arc::clone(&ctx.notifier)));
+            match tickvault_trading::safety_state::SafetyStateWriter::spawn_with_alert_sink(
+                path.clone(),
+                Some(alert_sink),
+            ) {
                 Ok(writer) => Some(writer),
                 Err(reason) => {
                     error!(
                         code = ErrorCode::RiskGapPreTrade.code_str(),
                         path = %path.display(),
                         %reason,
-                        "RISK-GAP-01: failed to spawn tv-safety-state writer thread — \
-                         continuing without disk checkpoints"
+                        "RISK-GAP-01 CRITICAL: failed to spawn tv-safety-state writer thread — \
+                         failing CLOSED (halting RiskEngine + OMS and exhausting daily order budget)"
                     );
+                    risk.force_halt_corrupt_state();
+                    oms.force_halt_corrupt_state(u64::try_from(now_boot).unwrap_or(0));
                     None
                 }
             }
@@ -1736,8 +1743,19 @@ async fn run_order_runtime(
                     Err(broadcast::error::RecvError::Closed) => {
                         // Structurally unreachable (the supervisor holds a
                         // sender clone); surface loudly via the supervisor's
-                        // clean_exit respawn arm.
+                        // clean_exit respawn arm. Offload writer drop off the
+                        // Tokio worker so its bounded flush never blocks runtime threads.
                         warn!("order runtime: order-update broadcast closed");
+                        if let Some(writer) = safety_writer.take()
+                            && let Err(err) =
+                                tokio::task::spawn_blocking(move || drop(writer)).await
+                        {
+                            error!(
+                                code = ErrorCode::RiskGapPreTrade.code_str(),
+                                ?err,
+                                "RISK-GAP-01: order runtime safety writer shutdown flush join failed"
+                            );
+                        }
                         return;
                     }
                 }
@@ -5244,7 +5262,10 @@ mod tests {
         risk.manual_halt();
 
         let writer = SafetyStateWriter::spawn(path.clone()).expect("spawn writer");
-        let mut last_rev = (u64::MAX, (u64::MAX, u64::MAX, u32::MAX, usize::MAX, false));
+        let mut last_rev = (
+            u64::MAX,
+            (u64::MAX, u64::MAX, u64::MAX, u32::MAX, usize::MAX, false),
+        );
         maybe_publish_safety_state(Some(&writer), &mut last_rev, &risk, &oms, now_utc);
         // Drop flushes the pending checkpoint atomically to disk.
         drop(writer);

@@ -32,10 +32,11 @@ impl OrderManagementSystem {
     /// O(1), zero-alloc change-detection tuple for deciding whether the OMS
     /// portion of the crash-safe checkpoint needs to be republished.
     #[must_use]
-    pub fn safety_state_revision_tuple(&self) -> (u64, u64, u32, usize, bool) {
+    pub fn safety_state_revision_tuple(&self) -> (u64, u64, u64, u32, usize, bool) {
         (
             self.total_placed,
             self.total_updates,
+            self.state_revision,
             self.order_budget.used_today(),
             self.orders.active_count(),
             self.halt.is_some(),
@@ -43,10 +44,23 @@ impl OrderManagementSystem {
     }
 
     /// Captures daily OMS safety state (broker order budget tiers, active
-    /// non-terminal orders, paper order counter, and any active halt latch).
+    /// non-terminal orders, active broker `order_no` aliases, paper order
+    /// counter, and any active halt latch).
     #[must_use]
     pub fn snapshot_safety_state(&self) -> OmsSafetySnapshot {
         let active_orders = self.orders.active_values().cloned().collect();
+        // O(1) EXEMPT: cold-path crash-safe snapshot (only runs on OMS state mutation)
+        let mut order_no_aliases: Vec<(String, String)> = self
+            .order_no_aliases
+            .iter()
+            .filter(|(_, canonical)| {
+                self.orders
+                    .get(canonical.as_str())
+                    .is_some_and(|order| !order.is_terminal())
+            })
+            .map(|(alias, canonical)| (alias.clone(), canonical.clone()))
+            .collect();
+        order_no_aliases.sort();
         let halt = self.halt.as_ref().map(|h| OmsHaltSnapshot {
             cause: h.cause.to_owned(),
             detail: h.detail.clone(),
@@ -57,22 +71,25 @@ impl OrderManagementSystem {
             paper_order_counter: self.paper_order_counter,
             halt,
             active_orders,
+            order_no_aliases,
         }
     }
 
     /// Restores persisted OMS safety state at boot.
     ///
-    /// Validates ALL orders BEFORE mutating `self` (atomic fail-closed):
-    /// rejects cap overflow, duplicate/empty `order_id`s, terminal orders inside
-    /// `active_orders`, `lot_size == 0`, `quantity <= 0`, out-of-range
-    /// `traded_qty`, and non-finite or negative floats.
+    /// Validates ALL orders and aliases BEFORE mutating `self` (atomic
+    /// fail-closed): rejects cap overflow, duplicate/empty `order_id`s,
+    /// terminal orders inside `active_orders`, `lot_size == 0`, `quantity <= 0`,
+    /// negative `traded_qty`, non-finite or negative floats, and dangling or
+    /// empty `order_no_aliases`.
     ///
     /// - `order_budget` is ALWAYS restored for the current IST calendar day
     ///   (survives 16:00 IST evening restarts; rolls cleanly at 00:00 IST).
     /// - An active OMS `halt` latch is ALWAYS restored (Cluster F R8: persists
     ///   across daily resets until explicit `clear_order_halt()`).
-    /// - `active_orders`, `correlations`, and `paper_order_counter` are restored
-    ///   ONLY when `restore_intraday_orders` is `true` (same trading reset epoch).
+    /// - `active_orders`, `order_no_aliases`, `correlations`, and
+    ///   `paper_order_counter` are restored ONLY when `restore_intraday_orders`
+    ///   is `true` (same trading reset epoch).
     ///
     /// # Errors
     /// Returns an error tag if the snapshot violates any integrity invariant
@@ -86,6 +103,9 @@ impl OrderManagementSystem {
         if snap.active_orders.len() > Self::MAX_TRACKED_ORDERS {
             return Err("oms_active_orders_exceed_cap");
         }
+        if snap.order_no_aliases.len() > Self::MAX_TRACKED_ORDER_ALIASES {
+            return Err("oms_order_no_aliases_exceed_cap");
+        }
         let mut seen_ids = HashSet::with_capacity(snap.active_orders.len());
         for order in &snap.active_orders {
             if order.order_id.is_empty() {
@@ -97,11 +117,10 @@ impl OrderManagementSystem {
             if !seen_ids.insert(order.order_id.as_str()) {
                 return Err("oms_duplicate_order_id");
             }
-            if order.lot_size == 0
-                || order.quantity <= 0
-                || order.traded_qty < 0
-                || order.traded_qty > order.quantity
-            {
+            // Note: broker overfills (`traded_qty > quantity`) are tolerated so
+            // an exchange anomaly cannot permanently poison checkpoints; only
+            // negative `traded_qty` is impossible.
+            if order.lot_size == 0 || order.quantity <= 0 || order.traded_qty < 0 {
                 return Err("oms_invalid_order_quantity_or_lot_size");
             }
             if !order.price.is_finite()
@@ -112,6 +131,11 @@ impl OrderManagementSystem {
                 || order.avg_traded_price < 0.0
             {
                 return Err("oms_order_invalid_float");
+            }
+        }
+        for (alias, canonical) in &snap.order_no_aliases {
+            if alias.is_empty() || canonical.is_empty() || !seen_ids.contains(canonical.as_str()) {
+                return Err("oms_invalid_order_no_alias");
             }
         }
 
@@ -140,8 +164,13 @@ impl OrderManagementSystem {
                 }
                 restored_active += 1;
             }
+            for (alias, canonical) in &snap.order_no_aliases {
+                self.order_no_aliases
+                    .insert(alias.clone(), canonical.clone());
+            }
             info!(
                 restored_active,
+                restored_aliases = snap.order_no_aliases.len(),
                 paper_order_counter = self.paper_order_counter,
                 used_today = self.order_budget.used_today(),
                 oms_halted = self.halt.is_some(),
@@ -154,6 +183,7 @@ impl OrderManagementSystem {
                 "OMS cross-epoch restore: preserved IST day order budget and halt latch"
             );
         }
+        self.state_revision = self.state_revision.wrapping_add(1);
         Ok(())
     }
 
@@ -164,6 +194,7 @@ impl OrderManagementSystem {
     /// `OrderBudget`.
     pub fn force_halt_corrupt_state(&mut self, now_epoch_secs: u64) {
         self.orders.clear();
+        self.order_no_aliases.clear();
         self.correlations.clear();
         self.halt = Some(HaltInfo {
             cause: "CORRUPT_STATE",
@@ -176,6 +207,7 @@ impl OrderManagementSystem {
         metrics::counter!("tv_oms_halt_engaged_total", "cause" => "other").increment(1);
         self.order_budget
             .exhaust_day_for_corrupt_state(now_epoch_secs);
+        self.state_revision = self.state_revision.wrapping_add(1);
         error!(
             code = ErrorCode::OmsGapDryRunSafety.code_str(),
             "OMS fail-closed halt engaged (CORRUPT_STATE) and daily order budget exhausted"
@@ -386,6 +418,7 @@ mod tests {
         let now_secs = 1_796_200_000_u64;
         let mut oms = test_oms();
         assert!(!oms.is_order_halted());
+        let rev_before = oms.safety_state_revision_tuple();
         oms.force_halt_corrupt_state(now_secs);
         assert!(oms.is_order_halted());
         assert_eq!(
@@ -397,11 +430,21 @@ mod tests {
             (
                 0,
                 0,
+                1,
                 crate::oms::rate_limiter::OrderBudget::MAX_PER_DAY,
                 0,
                 true
             )
         );
+        assert_ne!(rev_before, oms.safety_state_revision_tuple());
+
+        // clear_order_halt and reset_daily both bump state_revision.
+        let rev_halted = oms.safety_state_revision_tuple();
+        oms.clear_order_halt();
+        let rev_cleared = oms.safety_state_revision_tuple();
+        assert!(rev_cleared.2 > rev_halted.2);
+        oms.reset_daily();
+        assert!(oms.safety_state_revision_tuple().2 > rev_cleared.2);
 
         // Non-finite order price in snapshot must fail closed.
         let mut bad_snap = oms.snapshot_safety_state();
@@ -414,5 +457,83 @@ mod tests {
                 .restore_safety_state(&bad_snap, now_secs, true)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn test_oms_order_no_aliases_and_broker_overfill_roundtrip() {
+        let now_secs = 1_796_200_000_u64;
+        let mut oms = test_oms();
+        let mut snap = oms.snapshot_safety_state();
+        let mut overfilled = sample_active_order("LIVE-1");
+        overfilled.traded_qty = 150; // broker overfill (> quantity 75) must not poison restore
+        snap.active_orders.push(overfilled);
+        snap.order_no_aliases
+            .push(("BROKER-ALIAS-1".to_owned(), "LIVE-1".to_owned()));
+
+        oms.restore_safety_state(&snap, now_secs, true)
+            .expect("alias + overfill snapshot must restore");
+        assert_eq!(
+            oms.order("BROKER-ALIAS-1").map(|o| o.order_id.as_str()),
+            Some("LIVE-1")
+        );
+        let roundtripped = oms.snapshot_safety_state();
+        assert_eq!(
+            roundtripped.order_no_aliases,
+            vec![("BROKER-ALIAS-1".to_owned(), "LIVE-1".to_owned())]
+        );
+
+        // Dangling alias pointing to non-existent canonical order fails closed.
+        let mut dangling = snap.clone();
+        dangling
+            .order_no_aliases
+            .push(("GHOST-ALIAS".to_owned(), "MISSING-ORDER".to_owned()));
+        assert_eq!(
+            test_oms().restore_safety_state(&dangling, now_secs, true),
+            Err("oms_invalid_order_no_alias")
+        );
+
+        // Empty order_id and negative traded_qty fail closed.
+        let mut empty_id = snap.clone();
+        empty_id.active_orders[0].order_id.clear();
+        assert_eq!(
+            test_oms().restore_safety_state(&empty_id, now_secs, true),
+            Err("oms_empty_order_id")
+        );
+        let mut neg_traded = snap.clone();
+        neg_traded.active_orders[0].traded_qty = -5;
+        assert_eq!(
+            test_oms().restore_safety_state(&neg_traded, now_secs, true),
+            Err("oms_invalid_order_quantity_or_lot_size")
+        );
+
+        // All canonical_halt_cause mappings restore without leaking heap strings.
+        for (raw, expected) in [
+            ("DH-901", "DH-901"),
+            ("DH-902", "DH-902"),
+            ("DH-903", "DH-903"),
+            ("DATA-810", "DATA-810"),
+            ("CORRUPT_STATE", "CORRUPT_STATE"),
+            ("UNKNOWN_BROKER_CODE", "RESTORED_HALT"),
+        ] {
+            let mut h_snap = snap.clone();
+            h_snap.halt = Some(OmsHaltSnapshot {
+                cause: raw.to_owned(),
+                detail: "test".to_owned(),
+                at_epoch_us: 1_796_200_000_000_000,
+            });
+            let mut restored = test_oms();
+            restored
+                .restore_safety_state(&h_snap, now_secs, false)
+                .expect("halt restore");
+            assert!(restored.is_order_halted());
+            assert_eq!(
+                restored
+                    .snapshot_safety_state()
+                    .halt
+                    .as_ref()
+                    .map(|h| h.cause.as_str()),
+                Some(expected)
+            );
+        }
     }
 }
