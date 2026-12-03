@@ -1828,9 +1828,8 @@ fn cloudwatch_via_sigv4(
     let status = resp.status();
     if status.as_u16() >= 400 {
         let reason = status.canonical_reason().unwrap_or("").to_string();
-        let err_body = resp
-            .bytes()
-            .map(|b| legacy_slice_chars(&decode_utf8_replace(&b), 400).to_string())
+        let err_body = read_body_capped(resp, HTTP_REPLY_MAX_BYTES)
+            .map(|(b, _)| legacy_slice_chars(&decode_utf8_replace(&b), 400).to_string())
             .unwrap_or_default();
         let detail = if err_body.is_empty() {
             reason
@@ -1845,9 +1844,8 @@ fn cloudwatch_via_sigv4(
             "error": format!("CloudWatch FilterLogEvents HTTP {}: {}", status.as_u16(), detail),
         });
     }
-    let payload = resp
-        .bytes()
-        .map(|b| decode_utf8_replace(&b))
+    let payload = read_body_capped(resp, HTTP_REPLY_MAX_BYTES)
+        .map(|(b, _)| decode_utf8_replace(&b))
         .unwrap_or_default();
     let events = parse_cloudwatch_events(&payload, limit);
     json!({
@@ -1914,9 +1912,8 @@ fn cloudwatch_via_portal(env: &dyn Env, filter_pattern: Option<&str>, limit: i64
                     ),
                 });
             }
-            let body = r
-                .bytes()
-                .map(|b| decode_utf8_replace(&b))
+            let body = read_body_capped(r, HTTP_REPLY_MAX_BYTES)
+                .map(|(b, _)| decode_utf8_replace(&b))
                 .unwrap_or_default();
             if body.trim().is_empty() {
                 Value::Object(Map::new())

@@ -107,7 +107,8 @@ pub fn evaluate_orphan_positions(positions: &[DhanPositionResponse]) -> OrphanPo
         if pos.net_qty == 0 {
             continue;
         }
-        total_abs_net_qty = total_abs_net_qty.saturating_add(pos.net_qty.unsigned_abs() as i64);
+        let abs_qty = i64::try_from(pos.net_qty.unsigned_abs()).unwrap_or(i64::MAX);
+        total_abs_net_qty = total_abs_net_qty.saturating_add(abs_qty);
         orphans.push(OrphanPositionInfo {
             security_id: pos.security_id.parse::<i64>().unwrap_or(0),
             // APPROVED: daily compliance gate (15:25 IST, once/day).
@@ -142,10 +143,13 @@ pub fn evaluate_orphan_positions(positions: &[DhanPositionResponse]) -> OrphanPo
 /// `0` only when `now == 15:25:00` exactly.
 #[must_use]
 pub fn seconds_until_orphan_watchdog_ist(now_secs_of_day_ist: u32) -> u32 {
-    if now_secs_of_day_ist <= ORPHAN_POSITION_WATCHDOG_TIME_SECS_IST {
-        ORPHAN_POSITION_WATCHDOG_TIME_SECS_IST - now_secs_of_day_ist
+    let now = now_secs_of_day_ist % SECONDS_PER_DAY;
+    if now <= ORPHAN_POSITION_WATCHDOG_TIME_SECS_IST {
+        ORPHAN_POSITION_WATCHDOG_TIME_SECS_IST.saturating_sub(now)
     } else {
-        SECONDS_PER_DAY - now_secs_of_day_ist + ORPHAN_POSITION_WATCHDOG_TIME_SECS_IST
+        SECONDS_PER_DAY
+            .saturating_sub(now)
+            .saturating_add(ORPHAN_POSITION_WATCHDOG_TIME_SECS_IST)
     }
 }
 
@@ -185,7 +189,7 @@ mod tests {
             }
             .to_string(),
             buy_qty: net_qty.max(0),
-            sell_qty: (-net_qty).max(0),
+            sell_qty: net_qty.saturating_neg().max(0),
             net_qty,
             buy_avg: 100.0,
             sell_avg: 0.0,
@@ -203,7 +207,7 @@ mod tests {
             carry_forward_buy_value: 0.0,
             carry_forward_sell_value: 0.0,
             day_buy_qty: net_qty.max(0),
-            day_sell_qty: (-net_qty).max(0),
+            day_sell_qty: net_qty.saturating_neg().max(0),
             day_buy_value: 0.0,
             day_sell_value: 0.0,
             cross_currency: false,
@@ -381,5 +385,29 @@ mod tests {
             }
             v => panic!("expected OrphansDetected, got {:?}", v),
         }
+    }
+
+    #[test]
+    fn test_orphan_positions_handles_i64_min_and_out_of_range_seconds() {
+        let positions = vec![position("72271", "NSE_FNO", i64::MIN)];
+        match evaluate_orphan_positions(&positions) {
+            OrphanPositionVerdict::OrphansDetected {
+                total_abs_net_qty, ..
+            } => {
+                assert_eq!(
+                    total_abs_net_qty,
+                    i64::MAX,
+                    "i64::MIN abs qty must saturate to i64::MAX, never wrap negative"
+                );
+            }
+            v => panic!("expected OrphansDetected, got {:?}", v),
+        }
+        // Out-of-range now_secs_of_day_ist (> 86_400) must normalize safely without underflow.
+        assert_eq!(
+            seconds_until_orphan_watchdog_ist(
+                SECONDS_PER_DAY + ORPHAN_POSITION_WATCHDOG_TIME_SECS_IST
+            ),
+            0
+        );
     }
 }

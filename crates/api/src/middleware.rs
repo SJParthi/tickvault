@@ -751,7 +751,19 @@ fn status_label(status: u16) -> &'static str {
 pub async fn request_tracing(request: Request, next: Next) -> Response {
     let start = std::time::Instant::now();
     let method = request.method().clone();
-    let path = request.uri().path().to_string();
+    // Cap logged URI path at 128 bytes (UTF-8 char boundary) so unauthenticated
+    // long-path 404 floods cannot amplify CloudWatch log ingestion or saturate
+    // the non-blocking app_log buffer.
+    let raw_path = request.uri().path();
+    let path = if raw_path.len() <= 128 {
+        raw_path.to_owned()
+    } else {
+        let mut end = 128;
+        while !raw_path.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}...", &raw_path[..end])
+    };
 
     let response = next.run(request).await;
 

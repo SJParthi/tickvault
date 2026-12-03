@@ -469,19 +469,25 @@ impl RiskEngine {
             // normalized `max(1)` above) — the raw `lot_size` arg could be 0,
             // silently zeroing realized P&L on a close.
             let realized = pnl_per_lot * f64::from(closing_lots) * f64::from(pos.lot_size);
-            // S1 overflow guard: an extreme-but-finite price can overflow the
-            // product to ±inf; skipping the add (loudly) beats poisoning the
-            // accumulator the halt comparison reads.
-            if realized.is_finite() {
-                pos.realized_pnl += realized;
-                self.total_realized_pnl += realized;
+            // S1 overflow guard: an extreme-but-finite price can overflow either
+            // the product OR the running accumulator sum to ±inf; skipping the
+            // add (loudly) beats poisoning the accumulator the halt comparison
+            // and crash-safe snapshot read.
+            let next_pos_realized = pos.realized_pnl + realized;
+            let next_total_realized = self.total_realized_pnl + realized;
+            if realized.is_finite()
+                && next_pos_realized.is_finite()
+                && next_total_realized.is_finite()
+            {
+                pos.realized_pnl = next_pos_realized;
+                self.total_realized_pnl = next_total_realized;
             } else {
                 error!(
                     code = ErrorCode::RiskGapPositionPnl.code_str(),
                     security_id,
                     fill_price,
                     closing_lots,
-                    "RISK-GAP-02: realized P&L product overflowed to non-finite — \
+                    "RISK-GAP-02: realized P&L product or accumulator overflowed to non-finite — \
                      SKIPPED (accumulator kept finite; investigate the fill price)"
                 );
                 metrics::counter!("tv_risk_fill_rejected_total", "reason" => "pnl_overflow")
@@ -592,7 +598,25 @@ impl RiskEngine {
         if self.unrealized_by_key.is_empty() {
             self.unrealized_total = 0.0;
         } else {
-            self.unrealized_total += contribution - previous;
+            // Subtract `previous` BEFORE adding `contribution`: computing
+            // `(contribution - previous)` first overflows to ±Inf when a
+            // position flips between extreme finite opposite signs (e.g.
+            // -1e308 -> +1e308), permanently poisoning `unrealized_total`.
+            let next = (self.unrealized_total - previous) + contribution;
+            if next.is_finite() {
+                self.unrealized_total = next;
+            } else {
+                // Cold-path fallback: only reachable on extreme near-f64::MAX
+                // synthetic positions where intermediate order overflowed.
+                let mut recomputed = 0.0_f64;
+                for &val in self.unrealized_by_key.values() {
+                    let candidate = recomputed + val;
+                    if candidate.is_finite() {
+                        recomputed = candidate;
+                    }
+                }
+                self.unrealized_total = recomputed;
+            }
         }
     }
 
@@ -2759,6 +2783,40 @@ mod tests {
             (engine.total_realized_pnl() - (-15_000.0)).abs() < 1e-6,
             "realized P&L must preserve held lot_size=75, got {}",
             engine.total_realized_pnl()
+        );
+    }
+
+    #[test]
+    fn test_extreme_finite_fills_never_poison_realized_or_unrealized_accumulators() {
+        let mut engine = RiskEngine::new(2.0, 100, 1_000_000.0);
+        // First close realizes ~+1e308 (finite); second would overflow sum to +Inf.
+        engine.record_fill_in_segment(901, ExchangeSegment::NseFno, 1, 1.0, 1);
+        engine.record_fill_in_segment(901, ExchangeSegment::NseFno, -1, 1.0e308, 1);
+        assert!(engine.total_realized_pnl().is_finite());
+
+        engine.record_fill_in_segment(901, ExchangeSegment::NseFno, 1, 1.0, 1);
+        engine.record_fill_in_segment(901, ExchangeSegment::NseFno, -1, 1.0e308, 1);
+        assert!(
+            engine.total_realized_pnl().is_finite(),
+            "running total_realized_pnl must never overflow to +Inf"
+        );
+
+        // Flip an open position's unrealized P&L between -1e308 and +1e308 across
+        // two open positions so unrealized_by_key stays non-empty.
+        engine.record_fill_in_segment(902, ExchangeSegment::NseFno, 1, 1.0e308, 1);
+        engine.record_fill_in_segment(903, ExchangeSegment::NseFno, 1, 100.0, 1);
+        engine.update_market_price_in_segment(903, ExchangeSegment::NseFno, 101.0);
+        engine.update_market_price_in_segment(902, ExchangeSegment::NseFno, 1.0);
+        assert!(engine.total_unrealized_pnl().is_finite());
+        // Now reverse 902 into a +1e308 mark flip (-1e308 -> +1e308: delta would overflow).
+        engine.record_fill_in_segment(902, ExchangeSegment::NseFno, -2, 1.0, 1);
+        engine.update_market_price_in_segment(902, ExchangeSegment::NseFno, 1.0);
+        engine.record_fill_in_segment(902, ExchangeSegment::NseFno, 2, 1.0, 1);
+        engine.update_market_price_in_segment(902, ExchangeSegment::NseFno, 1.0e308);
+        assert!(
+            engine.total_unrealized_pnl().is_finite(),
+            "unrealized_total must stay finite across extreme sign flip, got {}",
+            engine.total_unrealized_pnl()
         );
     }
 }

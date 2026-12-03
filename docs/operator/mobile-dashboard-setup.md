@@ -124,7 +124,7 @@ Namespace `Tickvault/Prod`, dimension `host`. Add panels for:
 | Suspended WAL tables | `tv_questdb_wal_suspended_tables` | `0` |
 | Token life left | `tv_token_remaining_seconds` | `> 14400` |
 | Spill free bytes | `tv_spill_dir_free_bytes` | `> 20 GiB` |
-| Ticks lost / critical drop | `tv_ticks_lost_total`, `tv_ws_frame_spill_drop_critical` | `0` |
+| Ticks lost / WAL frame drop | `tv_ticks_lost_total`, `tv_ws_frame_spill_dropped_total` | `0` |
 | Daily realized P&L | `tv_daily_pnl` | within daily limit |
 
 ### 3.4 Live ticks (QuestDB) — read-only, no public port
@@ -137,7 +137,7 @@ Namespace `Tickvault/Prod`, dimension `host`. Add panels for:
 3. Panels / Explore — example read-only queries (these only ever SELECT):
 ```sql
 SELECT count(*) FROM ticks;                                  -- total ticks today
-SELECT * FROM ticks ORDER BY exchange_timestamp DESC LIMIT 50;  -- latest 50
+SELECT * FROM ticks ORDER BY ts DESC LIMIT 50;               -- latest 50
 SELECT security_id, count(*) FROM ticks GROUP BY security_id;   -- per-instrument
 ```
 
