@@ -155,3 +155,27 @@ fn test_end_counter_lead_episode_on_reopens_a_lead_still_standing() {
     end_counter_lead_episode_on(&cell, 7, &leading, || wall);
     assert_eq!(cell.load(Ordering::SeqCst), 9, "an open episode is kept");
 }
+
+#[test]
+fn test_wal_frame_seq_and_lead_since_nanos_are_cache_line_isolated() {
+    assert!(
+        std::mem::align_of::<CacheAlignedAtomicU64>() >= 64,
+        "CacheAlignedAtomicU64 must be at least 64-byte aligned"
+    );
+    let seq_addr = std::ptr::from_ref(&*WAL_FRAME_SEQ) as usize;
+    let lead_addr = std::ptr::from_ref(&*LEAD_SINCE_NANOS) as usize;
+    assert_eq!(
+        seq_addr % 64,
+        0,
+        "WAL_FRAME_SEQ must start on a 64-byte boundary"
+    );
+    assert_eq!(
+        lead_addr % 64,
+        0,
+        "LEAD_SINCE_NANOS must start on a 64-byte boundary"
+    );
+    assert!(
+        seq_addr.abs_diff(lead_addr) >= 64,
+        "WAL_FRAME_SEQ and LEAD_SINCE_NANOS must not share a 64-byte cache line"
+    );
+}

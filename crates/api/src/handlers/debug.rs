@@ -36,6 +36,21 @@ const LOGS_DIR_ENV: &str = "TV_LOGS_DIR";
 const DEFAULT_SPILL_DIR: &str = "data/spill";
 const SPILL_DIR_ENV: &str = "TV_SPILL_DIR";
 
+/// Default sibling seal-DLQ directory. Matches `SEAL_DLQ_DIR` in
+/// `crates/storage/src/seal_dlq.rs`.
+const DEFAULT_DLQ_DIR: &str = "data/dlq";
+const DLQ_DIR_ENV: &str = "TV_DLQ_DIR";
+
+/// Fixed audit spill table subdirectories under `<spill_dir>/audit/`.
+/// Mirrors `AuditSpillTable::ALL` in `crates/storage/src/audit_spill.rs`.
+const AUDIT_SPILL_TABLES: &[&str] = &[
+    "order_audit",
+    "pnl_audit",
+    "order_leg_pnl",
+    "live_order_events",
+    "tick_conservation_audit",
+];
+
 fn resolve_logs_dir() -> PathBuf {
     if let Ok(custom) = std::env::var(LOGS_DIR_ENV)
         && !custom.trim().is_empty()
@@ -163,6 +178,26 @@ fn resolve_spill_dir() -> PathBuf {
     PathBuf::from(DEFAULT_SPILL_DIR)
 }
 
+fn resolve_dlq_dir(spill_dir: &Path) -> PathBuf {
+    if let Ok(custom) = std::env::var(DLQ_DIR_ENV)
+        && !custom.trim().is_empty()
+    {
+        return PathBuf::from(custom);
+    }
+    let spill_overridden = std::env::var(SPILL_DIR_ENV).is_ok_and(|v| !v.trim().is_empty());
+    if !spill_overridden {
+        return PathBuf::from(DEFAULT_DLQ_DIR);
+    }
+    // Keep isolated temp-dir tests from reading host `data/dlq`: if the
+    // custom spill path ends in `spill` (e.g. `<tmp>/spill`), check sibling
+    // `<tmp>/dlq`; otherwise look under `<custom>/dlq`.
+    if spill_dir.file_name().is_some_and(|n| n == "spill") {
+        spill_dir.with_file_name("dlq")
+    } else {
+        spill_dir.join("dlq")
+    }
+}
+
 /// GET /api/debug/spill/status — read-only spill-directory diagnostics.
 ///
 /// Returns JSON of the form:
@@ -204,6 +239,7 @@ const MAX_SPILL_DIR_ENTRIES: usize = 4_096;
 /// `read_dir` + `stat` per spill directory, run on Tokio's blocking pool.
 fn spill_status_body() -> String {
     let dir = resolve_spill_dir();
+    let dlq_dir = resolve_dlq_dir(&dir);
     let exists = dir.is_dir();
 
     // Scan top-level `dir` ONCE, routing active candle `seals_v4-*` / `seals-*`
@@ -214,12 +250,17 @@ fn spill_status_body() -> String {
     let mut categories = String::from("{");
     let mut first = true;
     // `top_volume` added 2026-10-13 (top_volume spill plan item 7).
-    for kind in ["ticks", "candles", "depth", "top_volume"] {
-        let (count, bytes, newest) = if kind == "candles" {
-            (candle_count, candle_bytes, candle_newest.clone())
-        } else {
-            let cat_dir = dir.join(kind);
-            scan_spill_category(&cat_dir)
+    // `audit` (data/spill/audit/<5 tables>) and `dlq` (data/dlq + replaying)
+    // added 2026-12-03 so all disk-spill tiers are visible in one O(1)-capped call.
+    for kind in ["ticks", "candles", "depth", "top_volume", "audit", "dlq"] {
+        let (count, bytes, newest) = match kind {
+            "candles" => (candle_count, candle_bytes, candle_newest.clone()),
+            "audit" => scan_audit_spill(&dir.join("audit")),
+            "dlq" => scan_dlq_dir(&dlq_dir),
+            _ => {
+                let cat_dir = dir.join(kind);
+                scan_spill_category(&cat_dir)
+            }
         };
         if !first {
             categories.push(',');
@@ -292,18 +333,27 @@ fn record_file_stat(
 }
 
 /// Accumulates matching regular files in `dir` into `(count, bytes, newest)`,
-/// bounded to [`MAX_SPILL_DIR_ENTRIES`] entries per call.
-fn accumulate_matching_files(
+/// decrementing a shared `remaining` entry budget so multi-directory scans stay
+/// strictly bounded to [`MAX_SPILL_DIR_ENTRIES`] total entries.
+fn accumulate_matching_files_budgeted(
     dir: &Path,
     predicate: impl Fn(&str) -> bool,
+    remaining: &mut usize,
     count: &mut u64,
     bytes: &mut u64,
     newest: &mut Option<(std::time::SystemTime, String)>,
 ) {
+    if *remaining == 0 {
+        return;
+    }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
-    for entry in entries.filter_map(|e| e.ok()).take(MAX_SPILL_DIR_ENTRIES) {
+    for entry in entries.filter_map(|e| e.ok()) {
+        if *remaining == 0 {
+            break;
+        }
+        *remaining -= 1;
         let Ok(meta) = entry.metadata() else { continue };
         if !meta.is_file() {
             continue;
@@ -316,6 +366,19 @@ fn accumulate_matching_files(
         }
         record_file_stat(name, &meta, count, bytes, newest);
     }
+}
+
+/// Accumulates matching regular files in `dir` into `(count, bytes, newest)`,
+/// bounded to [`MAX_SPILL_DIR_ENTRIES`] entries per call.
+fn accumulate_matching_files(
+    dir: &Path,
+    predicate: impl Fn(&str) -> bool,
+    count: &mut u64,
+    bytes: &mut u64,
+    newest: &mut Option<(std::time::SystemTime, String)>,
+) {
+    let mut remaining = MAX_SPILL_DIR_ENTRIES;
+    accumulate_matching_files_budgeted(dir, predicate, &mut remaining, count, bytes, newest);
 }
 
 type SpillScanSummary = (u64, u64, Option<String>);
@@ -371,6 +434,63 @@ fn scan_spill_category(dir: &Path) -> (u64, u64, Option<String>) {
     accumulate_matching_files(
         dir,
         |name| name.ends_with(".bin") || name.ends_with(".ilp") || name.ends_with(".dspl"),
+        &mut count,
+        &mut bytes,
+        &mut newest,
+    );
+    (count, bytes, newest.map(|(_, n)| n))
+}
+
+/// Per-table O(1) entry ceiling for `scan_audit_spill` (5 tables x 1,024 = 5,120 max),
+/// so a backlog in one table (`order_audit`) can never starve sibling tables.
+const MAX_AUDIT_TABLE_ENTRIES: usize = 1_024;
+
+/// Per-directory O(1) entry ceiling for `scan_dlq_dir` (`dlq/` + `dlq/replaying/` = 4,096 max),
+/// so files in `dlq/` can never starve `dlq/replaying/`.
+const MAX_DLQ_DIR_ENTRIES: usize = 2_048;
+
+/// Scans `<spill_dir>/audit/<table_name>/` for waiting `.ilp` audit spills
+/// across the 5 fixed audit tables (excluding `.ilp.tmp` and `quarantine/`),
+/// bounded per table to [`MAX_AUDIT_TABLE_ENTRIES`] directory entries.
+fn scan_audit_spill(audit_root: &Path) -> (u64, u64, Option<String>) {
+    let mut count = 0u64;
+    let mut bytes = 0u64;
+    let mut newest: Option<(std::time::SystemTime, String)> = None;
+    for table in AUDIT_SPILL_TABLES {
+        let mut per_table_budget = MAX_AUDIT_TABLE_ENTRIES;
+        accumulate_matching_files_budgeted(
+            &audit_root.join(table),
+            |name| name.ends_with(".ilp"),
+            &mut per_table_budget,
+            &mut count,
+            &mut bytes,
+            &mut newest,
+        );
+    }
+    (count, bytes, newest.map(|(_, n)| n))
+}
+
+/// Scans `<dlq_dir>` and `<dlq_dir>/replaying` for active candle seal-DLQ
+/// files (excluding `archive/` and `refused/`), bounded per directory to
+/// [`MAX_DLQ_DIR_ENTRIES`] entries.
+fn scan_dlq_dir(dlq_root: &Path) -> (u64, u64, Option<String>) {
+    let mut count = 0u64;
+    let mut bytes = 0u64;
+    let mut newest: Option<(std::time::SystemTime, String)> = None;
+    let mut top_budget = MAX_DLQ_DIR_ENTRIES;
+    accumulate_matching_files_budgeted(
+        dlq_root,
+        is_seal_spill_filename,
+        &mut top_budget,
+        &mut count,
+        &mut bytes,
+        &mut newest,
+    );
+    let mut replay_budget = MAX_DLQ_DIR_ENTRIES;
+    accumulate_matching_files_budgeted(
+        &dlq_root.join("replaying"),
+        is_seal_spill_filename,
+        &mut replay_budget,
         &mut count,
         &mut bytes,
         &mut newest,
@@ -473,7 +593,7 @@ pub async fn cross_verify_latest() -> impl IntoResponse {
     let (csv, mismatch_rows) = if csv_bytes > MAX_CROSS_VERIFY_CSV_BYTES {
         (serde_json::Value::Null, serde_json::Value::Null)
     } else {
-        let Ok(csv) = tokio::fs::read_to_string(&csv_path).await else {
+        let Ok(csv) = read_to_string_capped(&csv_path, MAX_CROSS_VERIFY_CSV_BYTES).await else {
             return not_found();
         };
         // The CSV is header + one line per mismatched field-cell.
@@ -498,10 +618,11 @@ pub async fn cross_verify_latest() -> impl IntoResponse {
     let summary_path = dir.join(format!(
         "{CROSS_VERIFY_CSV_PREFIX}{date}{CROSS_VERIFY_SUMMARY_SUFFIX}"
     ));
-    let summary: serde_json::Value = match tokio::fs::read_to_string(&summary_path).await {
-        Ok(body) => serde_json::from_str(&body).unwrap_or(serde_json::Value::Null),
-        Err(_) => serde_json::Value::Null,
-    };
+    let summary: serde_json::Value =
+        match read_to_string_capped(&summary_path, MAX_CROSS_VERIFY_CSV_BYTES).await {
+            Ok(body) => serde_json::from_str(&body).unwrap_or(serde_json::Value::Null),
+            Err(_) => serde_json::Value::Null,
+        };
     // serde_json builds the body — the CSV payload (newlines, quotes) is
     // escaped correctly by construction, never by hand.
     let body = serde_json::json!({
@@ -516,8 +637,26 @@ pub async fn cross_verify_latest() -> impl IntoResponse {
     (StatusCode::OK, headers(), body)
 }
 
+/// RFC-8259-complete JSON string interior escaping (covers `\`, `"`, and all
+/// control characters `\x00..=\x1f` via `serde_json`).
 fn json_escape(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
+    match serde_json::to_string(s) {
+        Ok(quoted) => quoted
+            .strip_prefix('"')
+            .and_then(|inner| inner.strip_suffix('"'))
+            .unwrap_or(&quoted)
+            .to_owned(),
+        Err(_) => s.replace('\\', "\\\\").replace('"', "\\\""),
+    }
+}
+
+/// Reads at most `max_bytes` from `path` into a UTF-8 `String` (TOCTOU-safe).
+async fn read_to_string_capped(path: &Path, max_bytes: u64) -> std::io::Result<String> {
+    use tokio::io::AsyncReadExt as _;
+    let file = tokio::fs::File::open(path).await?;
+    let mut buf = Vec::new();
+    file.take(max_bytes).read_to_end(&mut buf).await?;
+    String::from_utf8(buf).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
 fn newest_jsonl(dir: &Path) -> Option<PathBuf> {
@@ -547,14 +686,14 @@ async fn read_text_file(
     path: &Path,
     content_type: &'static str,
 ) -> (StatusCode, [(header::HeaderName, &'static str); 1], String) {
-    match tokio::fs::read_to_string(path).await {
+    match read_to_string_capped(path, MAX_CROSS_VERIFY_CSV_BYTES).await {
         Ok(body) => (StatusCode::OK, [(header::CONTENT_TYPE, content_type)], body),
         Err(_) => (
             StatusCode::NOT_FOUND,
             [(header::CONTENT_TYPE, "application/json")],
             format!(
                 "{{\"error\":\"file not found\",\"path\":\"{}\"}}",
-                path.display()
+                json_escape(&path.display().to_string())
             ),
         ),
     }
@@ -1217,5 +1356,83 @@ mod tests {
         ));
         assert!(!is_seal_spill_filename("ticks-20261202.bin"));
         assert!(!is_seal_spill_filename("seals_v4-2026-12-02.txt"));
+    }
+
+    #[test]
+    fn spill_status_counts_audit_tables_and_sibling_dlq_excluding_tmp_quarantine_and_archive() {
+        let _env = env_guard();
+        let root = mktemp("spill_status_audit_dlq");
+        let spill = root.path().join("spill");
+        let dlq = root.path().join("dlq");
+        let audit_order = spill.join("audit").join("order_audit");
+        let audit_pnl = spill.join("audit").join("pnl_audit");
+        let audit_quarantine = audit_order.join("quarantine");
+        let dlq_replaying = dlq.join("replaying");
+        let dlq_archive = dlq.join("archive");
+        let dlq_refused = dlq.join("refused");
+
+        for d in [
+            &audit_order,
+            &audit_pnl,
+            &audit_quarantine,
+            &dlq_replaying,
+            &dlq_archive,
+            &dlq_refused,
+        ] {
+            fs::create_dir_all(d).unwrap();
+        }
+
+        fs::write(
+            audit_order.join("00000000000000000001-10-0000000001-5.ilp"),
+            b"1234",
+        )
+        .unwrap();
+        fs::write(
+            audit_pnl.join("00000000000000000002-10-0000000002-3.ilp"),
+            b"12345",
+        )
+        .unwrap();
+        // In-progress .ilp.tmp and quarantined files must NOT be counted
+        fs::write(audit_order.join("partial.ilp.tmp"), b"999999").unwrap();
+        fs::write(audit_quarantine.join("bad.ilp"), b"888888").unwrap();
+
+        // Active DLQ + staged replaying files
+        fs::write(dlq.join("seals_v4-2026-12-03.ndjson"), b"abcdef").unwrap();
+        fs::write(dlq_replaying.join("seals_v4-2026-12-02.ndjson.1"), b"xyz").unwrap();
+        // Archived / refused DLQ files must NOT be counted
+        fs::write(dlq_archive.join("seals_v4-2026-12-01.ndjson"), b"777777").unwrap();
+        fs::write(dlq_refused.join("seals_v4-2026-11-30.ndjson"), b"666666").unwrap();
+
+        unsafe {
+            std::env::set_var(SPILL_DIR_ENV, spill.to_str().unwrap());
+            std::env::remove_var(DLQ_DIR_ENV);
+        }
+        let body = spill_status_body();
+        unsafe {
+            std::env::remove_var(SPILL_DIR_ENV);
+        }
+
+        let v: serde_json::Value = serde_json::from_str(&body).expect("valid json");
+        assert_eq!(v["categories"]["audit"]["file_count"], 2, "{body}");
+        assert_eq!(v["categories"]["audit"]["total_bytes"], 9, "{body}");
+        assert_eq!(v["categories"]["dlq"]["file_count"], 2, "{body}");
+        assert_eq!(v["categories"]["dlq"]["total_bytes"], 9, "{body}");
+
+        // Explicit TV_DLQ_DIR override works independently of TV_SPILL_DIR
+        let custom_dlq = root.path().join("custom_dlq");
+        fs::create_dir_all(&custom_dlq).unwrap();
+        fs::write(custom_dlq.join("seals_v4-2026-12-03.ndjson"), b"12345678").unwrap();
+        unsafe {
+            std::env::set_var(SPILL_DIR_ENV, spill.to_str().unwrap());
+            std::env::set_var(DLQ_DIR_ENV, custom_dlq.to_str().unwrap());
+        }
+        let body2 = spill_status_body();
+        unsafe {
+            std::env::remove_var(SPILL_DIR_ENV);
+            std::env::remove_var(DLQ_DIR_ENV);
+        }
+        let v2: serde_json::Value = serde_json::from_str(&body2).expect("valid json");
+        assert_eq!(v2["categories"]["dlq"]["file_count"], 1, "{body2}");
+        assert_eq!(v2["categories"]["dlq"]["total_bytes"], 8, "{body2}");
     }
 }

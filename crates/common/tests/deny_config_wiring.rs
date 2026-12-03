@@ -72,3 +72,77 @@ fn deny_config_not_empty() {
         content.len()
     );
 }
+
+fn read_audit_toml() -> String {
+    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .map(std::path::PathBuf::from)
+        .expect("workspace root must exist above crates/common"); // APPROVED: test
+    let path = workspace_root.join(".cargo/audit.toml");
+    std::fs::read_to_string(&path).unwrap_or_else(|e| {
+        panic!(
+            "S3-6: .cargo/audit.toml not found at {} — restore it from git history. Error: {e}",
+            path.display()
+        )
+    })
+}
+
+fn extract_active_rustsec_ids(toml_text: &str) -> std::collections::BTreeSet<String> {
+    let mut ids = std::collections::BTreeSet::new();
+    for raw_line in toml_text.lines() {
+        let code = raw_line.split('#').next().unwrap_or("");
+        let mut rest = code;
+        while let Some(pos) = rest.find("RUSTSEC-") {
+            let candidate = &rest[pos..];
+            let end = candidate
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
+                .unwrap_or(candidate.len());
+            let id = &candidate[..end];
+            if id.len() >= "RUSTSEC-2020-0001".len() {
+                ids.insert(id.to_owned());
+            }
+            rest = &candidate[end..];
+        }
+    }
+    ids
+}
+
+#[test]
+fn audit_config_exists_denies_unsound_and_matches_deny_toml_ignores() {
+    let audit = read_audit_toml();
+    let deny = read_deny_toml();
+
+    assert!(
+        audit.contains("[advisories]") && audit.contains("[output]"),
+        "S3-6: .cargo/audit.toml must retain [advisories] and [output] sections"
+    );
+    assert!(
+        audit.lines().any(|line| {
+            let code = line.split('#').next().unwrap_or("");
+            code.contains("deny") && code.contains("\"unsound\"")
+        }),
+        "S3-6: .cargo/audit.toml must keep `deny = [\"unsound\"]` under [output]"
+    );
+
+    let deny_ids = extract_active_rustsec_ids(&deny);
+    let audit_ids = extract_active_rustsec_ids(&audit);
+    for id in &deny_ids {
+        assert!(
+            audit_ids.contains(id),
+            "S3-6: {id} is ignored in deny.toml but missing from .cargo/audit.toml"
+        );
+    }
+    for id in &audit_ids {
+        if !deny_ids.contains(id) {
+            let marked_audit_only = audit
+                .lines()
+                .any(|line| line.contains(id) && line.to_ascii_uppercase().contains("AUDIT-ONLY"));
+            assert!(
+                marked_audit_only,
+                "S3-6: {id} is ignored in .cargo/audit.toml without a matching dated reason \
+                 in deny.toml (or an explicit `AUDIT-ONLY` marker for phantom lockfile entries)"
+            );
+        }
+    }
+}

@@ -1053,8 +1053,17 @@ async fn probe_market_depth_book_ts(
         "http://{}:{}/exec",
         questdb_config.host, questdb_config.http_port
     );
+    // Under TSan instrumentation, building a fresh client + loopback round-trip
+    // under heavy parallel test contention can exceed 10s; keep 10s in prod and
+    // avoid unnecessary OS proxy lookup on localhost QuestDB.
+    let probe_timeout_secs = if cfg!(test) {
+        60
+    } else {
+        QUESTDB_DDL_TIMEOUT_SECS
+    };
     let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(QUESTDB_DDL_TIMEOUT_SECS))
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(probe_timeout_secs))
         .build()
         .ok()?;
     // APPROVED: boot-only probe query
@@ -8293,6 +8302,7 @@ mod tests {
                         other
                     };
                     let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.flush().await;
                     let _ = stream.shutdown().await;
                 });
             }
