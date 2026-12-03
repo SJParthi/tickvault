@@ -40,6 +40,7 @@ use super::reconciliation::reconcile_orders;
 
 mod order_book;
 mod safety_snapshot;
+mod validation;
 use super::state_machine::{
     UNKNOWN_ORDER_STATUS_COUNTER, UNKNOWN_STATUS_LOG_MAX_CHARS, is_valid_transition,
     parse_order_status,
@@ -1118,6 +1119,7 @@ impl OrderManagementSystem {
         order_id: &str,
         request: ModifyOrderRequest,
     ) -> Result<(), OmsError> {
+        validation::validate_url_order_id(order_id, "modify")?;
         // Validate order exists and is modifiable
         let order = self
             .orders
@@ -1247,6 +1249,7 @@ impl OrderManagementSystem {
     /// - `OmsError::OrderTerminal` — order already in terminal state
     /// - Other API/rate/circuit errors
     pub async fn cancel_order(&mut self, order_id: &str) -> Result<(), OmsError> {
+        validation::validate_url_order_id(order_id, "cancel")?;
         let order = self
             .orders
             .get(order_id)
@@ -2843,6 +2846,12 @@ impl OrderManagementSystem {
         // typed non-positive-freeze refusal via compute_slices).
         validate_order_fields(&request)?;
         let slices = exit_rules::compute_slices(request.quantity, freeze_limit)?;
+
+        validation::check_sliced_book_capacity(
+            self.orders.len(),
+            slices.len(),
+            Self::MAX_TRACKED_ORDERS,
+        )?;
 
         // Steps 1+2: rate limiter + circuit breaker.
         self.check_order_gates()?;
