@@ -964,7 +964,10 @@ struct BookState {
     /// via [`Self::rebuild_pending_paper`] after every order-mutating
     /// event; per-mark reads are one HashMap lookup, zero alloc on the
     /// no-pending path.
-    pending_paper: HashMap<(u64, ExchangeSegment), Vec<String>>,
+    pending_paper: HashMap<(u64, ExchangeSegment), Vec<Arc<str>>, ahash::RandomState>,
+    /// Reusable scratch buffer for `process_mark`'s paper-fill loop so even the
+    /// fill-triggering slow-path performs zero heap allocation (C2 companion).
+    pending_scratch: Vec<Arc<str>>,
     /// The local reconcile's working sets, kept between heartbeats (PR18).
     reconcile_scratch: ReconcileScratch,
     /// LF-6b: live paper fill exits a time-rolling OMS gate refused, resent
@@ -1049,7 +1052,8 @@ impl BookState {
             mirror: HashMap::with_capacity(64),
             tripwire: HashMap::with_capacity(64),
             tripwire_reported: HashSet::with_capacity(8),
-            pending_paper: HashMap::with_capacity(8),
+            pending_paper: HashMap::with_capacity_and_hasher(8, ahash::RandomState::new()),
+            pending_scratch: Vec::with_capacity(8),
             reconcile_scratch: ReconcileScratch::default(),
             live_fill_exit_retry: Vec::new(),
         }
@@ -1060,26 +1064,23 @@ impl BookState {
         self.tripwire.clear();
         self.tripwire_reported.clear();
         self.pending_paper.clear();
+        self.pending_scratch.clear();
         self.reconcile_scratch.clear();
         self.live_fill_exit_retry.clear();
     }
 
     /// Rebuilds the sid → pending-PAPER-order index from the OMS book.
-    /// O(active-set capacity + active orders) + per-pending-id clones (O(N_all_orders) until
-    /// 2026-11-23, audit plan PR6) — COLD path (called on
-    /// order-mutating events only, never per mark). Honest trade-off: a
-    /// full rebuild per order event beats maintaining incremental deltas
-    /// across 6 mutation sites (drift there would silently kill fills).
+    /// O(active-set capacity + active orders), sharing `OrderBook`'s `Arc<str>`
+    /// keys with zero `String` allocation — COLD path (called on order-mutating
+    /// events only, never per mark).
     fn rebuild_pending_paper(&mut self, oms: &OrderManagementSystem) {
         self.pending_paper.clear();
-        // O(active-set capacity + active orders): the OMS keeps the active keys beside its map, so
-        // the terminal orders of the day are not visited (audit plan PR6).
-        for order in oms.active_orders_iter() {
-            if order.order_id.starts_with("PAPER-") {
+        for (key_arc, order) in oms.active_order_entries() {
+            if key_arc.starts_with("PAPER-") {
                 self.pending_paper
                     .entry((order.security_id, order.exchange_segment))
                     .or_default()
-                    .push(order.order_id.clone());
+                    .push(Arc::clone(key_arc));
             }
         }
     }
@@ -1611,7 +1612,7 @@ async fn run_order_runtime(
                 let now_us = chrono::Utc::now().timestamp_micros();
                 if order_tracker.due(now_us) {
                     let secs_of_day = ist_secs_of_day(now_us.div_euclid(1_000_000));
-                    tracker::drive_order_tracker(
+                    tracker::drive_order_tracker_due_only(
                         &mut order_tracker, &mut oms, &mut risk, &mut book, &mut self_test, &ctx,
                         now_us, secs_of_day,
                     )
@@ -1906,16 +1907,20 @@ async fn process_mark(
             metrics::counter!("tv_paper_fills_resting_total").increment(ids.len() as u64);
             return;
         }
-        let pending: Vec<String> = ids.clone();
+        let mut pending = std::mem::take(&mut book.pending_scratch);
+        pending.clear();
+        if let Some(ids) = book.pending_paper.get(&(mark.security_id, mark_segment)) {
+            pending.extend(ids.iter().cloned());
+        }
         let mut any_changed = false;
-        for order_id in pending {
+        for order_id in &pending {
             if fill_paper_order(
                 oms,
                 risk,
                 book,
                 self_test,
                 ctx,
-                &order_id,
+                order_id,
                 price,
                 mark.segment_code,
             )
@@ -1924,6 +1929,8 @@ async fn process_mark(
                 any_changed = true;
             }
         }
+        pending.clear();
+        book.pending_scratch = pending;
         if any_changed {
             book.rebuild_pending_paper(oms);
         }
@@ -4415,7 +4422,7 @@ mod tests {
         // position entry and must emit nothing.
         book.pending_paper.insert(
             (555, ExchangeSegment::NseFno),
-            vec!["PAPER-PEND".to_string()],
+            vec![Arc::from("PAPER-PEND")],
         );
         process_mark(
             &mut oms,

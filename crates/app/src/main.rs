@@ -6173,12 +6173,9 @@ mod tests {
     /// stream and the second wait never returned (bite: per-call streams fail
     /// the last assertion).
     ///
-    /// Sends a real SIGTERM to this test process with the system `kill`. The
-    /// handler stays installed for the rest of the test binary, so a later
-    /// SIGTERM or Ctrl+C to the binary is caught rather than killing it; under
-    /// nextest each test runs in its own process. This is the only test in
-    /// the binary that touches the signal streams, so they are bound to one
-    /// runtime.
+    /// Sends a thread-directed `SIGTERM` via `libc::raise` (never spawns `kill`,
+    /// and never routes to `libtest`'s futex-parked main thread where TSan defers
+    /// pending signals indefinitely). Under nextest each test runs in its own process.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_sigterm_between_two_waits_is_returned_by_the_next_wait() {
@@ -6193,12 +6190,10 @@ mod tests {
             SHUTDOWN_SIGNALS.lock().await.is_some(),
             "the streams outlive the wait that created them"
         );
-        // No wait is running now: the signal lands between two waits.
-        let status = std::process::Command::new("kill")
-            .args(["-TERM", &std::process::id().to_string()])
-            .status()
-            .expect("run kill");
-        assert!(status.success(), "kill delivered SIGTERM");
+        // SAFETY: Tokio's SIGTERM handler is installed above; raise() delivers SIGTERM
+        // to this test thread and flushes TSan's pending-signal queue on interceptor exit.
+        assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0, "raise SIGTERM");
+        std::thread::yield_now();
         let got = tokio::time::timeout(
             std::time::Duration::from_secs(5),
             wait_for_shutdown_signal(),

@@ -1853,6 +1853,21 @@ impl OrderManagementSystem {
         self.orders.active_values()
     }
 
+    /// Non-terminal `(&Arc<str>, &ManagedOrder)` pairs sharing the `OrderBook`
+    /// key with zero `String` allocation (C2 fix).
+    // TEST-EXEMPT: one-line delegation to OrderBook::active_entries; exercised by order_runtime_tracker & order_runtime tests.
+    pub fn active_order_entries(
+        &self,
+    ) -> impl Iterator<Item = (&std::sync::Arc<str>, &ManagedOrder)> {
+        self.orders.active_entries()
+    }
+
+    /// Returns a zero-alloc `Arc<str>` clone of an existing order's canonical key. O(1).
+    // TEST-EXEMPT: one-line delegation to OrderBook::get_key_arc; exercised by order_runtime_tracker tests.
+    pub fn order_key_arc(&self, order_id: &str) -> Option<std::sync::Arc<str>> {
+        self.orders.get_key_arc(order_id)
+    }
+
     /// Returns the number of active (non-terminal) orders WITHOUT the
     /// `Vec` allocation `active_orders()` pays (HP-2 fix-round 2026-07-14
     /// — the marks-gate republish runs per event arm).

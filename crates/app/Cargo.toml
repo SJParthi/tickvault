@@ -72,6 +72,9 @@ aws-sdk-ssm = { workspace = true }
 # strategy hot-reloader uses (`crates/trading/src/strategy/hot_reload.rs`) —
 # cross-platform inotify/FSEvents, so Mac dev == AWS prod (common runtime).
 notify = { workspace = true }
+# Pure-Rust zero-unsafe Linux fallocate for the 3 GiB emergency disk ballast
+# (`host_tuning/disk_ballast.rs`). Already pinned in workspace Cargo.toml.
+rustix = { workspace = true }
 # Only the feature-gated daily-universe boot orchestrator hashes the CSV
 # (source_csv_sha256 provenance); optional so the default build stays lean.
 
@@ -94,6 +97,11 @@ dhat = { workspace = true }
 # nobody wrote down. An existing workspace pin used by core/trading/storage
 # already, so no new dependency root.
 proptest = { workspace = true }
+
+[target.'cfg(unix)'.dev-dependencies]
+# Thread-directed `libc::raise(SIGTERM)` in main.rs shutdown test (replaces
+# `Command::new("kill")` and fixes TSan deferred-signal deadlock). Existing pin.
+libc = { workspace = true }
 
 [features]
 # PR-C3 (2026-07-14): the `daily_universe_fetcher` feature (and its sha2

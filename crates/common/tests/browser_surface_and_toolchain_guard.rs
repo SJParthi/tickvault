@@ -450,13 +450,9 @@ const SPAWN_ALLOWLIST: &[(&str, &str)] = &[
     // free space with one `statvfs` call now, so no literal `df` spawn
     // remains. (`tv_doctor` still runs `df -h` through a non-literal helper,
     // which this literal scan does not see; that is an operator report.)
-    (
-        "kill",
-        "test only (audit G3, 2026-10-11): main.rs sends SIGTERM to the test's \
-         own process to prove a signal landing between two shutdown waits is \
-         returned by the next wait. A POSIX process utility, not a language \
-         runtime; nothing in production spawns it.",
-    ),
+    // `kill` LEFT 2026-12-02: main.rs now calls thread-directed `libc::raise(SIGTERM)`
+    // directly (fixing the TSan futex-thread pending-signal deadlock), so no
+    // literal `kill` spawn remains anywhere in the workspace.
     ("open", "operator convenience — opens a URL on the dev box"),
     (
         "chronyc",
@@ -707,8 +703,7 @@ fn spawn_allowlist_is_documented_and_has_no_language_runtime() {
         "sh",
         "docker",
         // "df" left 2026-10-12 (deep audit DA-12): statvfs replaced the fork.
-        // 2026-10-11 (audit G3): test-only SIGTERM to the test's own process.
-        "kill",
+        // "kill" left 2026-12-02: libc::raise(SIGTERM) replaced the fork.
         "open",
         "chronyc",
         "systemctl",
