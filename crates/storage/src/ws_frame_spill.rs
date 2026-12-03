@@ -1934,10 +1934,6 @@ impl WalSyncer {
         }
     }
 
-    fn clear_current(&self) {
-        self.current.store(None);
-    }
-
     fn has_current(&self) -> bool {
         self.current.load().is_some()
     }
@@ -1987,6 +1983,7 @@ impl WalSyncer {
     }
 
     fn request_stop(&self) {
+        self.current.store(None);
         self.stop.store(true, Ordering::Release);
         self.wake();
     }
@@ -2681,7 +2678,7 @@ fn writer_loop(
                     let t = &mut tally;
                     let to = Some(syncer);
                     finalise_segment(&mut current, "flush_on_seal", "fsync_on_seal", to, t);
-                    syncer.clear_current();
+                    syncer.current.store(None);
                     bytes_written = 0;
                     clear_open_segment_under(wal_dir);
                     info!("ws-frame-spill-writer: idle segment sealed on request");
@@ -2719,7 +2716,6 @@ fn writer_loop(
                 // the rotation arm were the two that did not.
                 let t = &mut tally;
                 finalise_segment(&mut current, "flush_on_close", "fsync_on_close", None, t);
-                syncer.clear_current();
                 info!("ws-frame-spill-writer channel closed; exiting");
                 clear_open_segment_under(wal_dir);
                 return Ok(());
@@ -2761,7 +2757,7 @@ fn writer_loop(
                 // reopens a segment.
                 if let Some(w) = current.take() {
                     discard_segment_writer(w, &mut tally, "flush");
-                    syncer.clear_current();
+                    syncer.current.store(None);
                     clear_open_segment_under(wal_dir);
                     // K2: the next segment starts its rotation count at zero.
                     bytes_written = 0;
@@ -2905,10 +2901,9 @@ fn open_segment_resilient(wal_dir: &Path) -> Option<BufWriter<File>> {
 /// Segment-open path only (cold), never per record.
 fn open_segment_tracked(wal_dir: &Path, syncer: &WalSyncer) -> Option<BufWriter<File>> {
     let opened = open_segment_resilient(wal_dir);
-    if let Some(w) = opened.as_ref() {
-        syncer.track(w.get_ref());
-    } else {
-        syncer.clear_current();
+    match opened.as_ref() {
+        Some(w) => syncer.track(w.get_ref()),
+        None => syncer.current.store(None),
     }
     opened
 }
@@ -2980,7 +2975,7 @@ fn persist_record_resilient(
             // record.
             if let Some(w) = current.take() {
                 discard_segment_writer(w, tally, "write_record");
-                syncer.clear_current();
+                syncer.current.store(None);
                 clear_open_segment_under(wal_dir);
             }
             thread::sleep(WAL_WRITER_IO_RETRY_BACKOFF);

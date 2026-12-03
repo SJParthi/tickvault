@@ -40,6 +40,7 @@ use super::reconciliation::reconcile_orders;
 
 mod order_book;
 mod safety_snapshot;
+mod validation;
 use super::state_machine::{
     UNKNOWN_ORDER_STATUS_COUNTER, UNKNOWN_STATUS_LOG_MAX_CHARS, is_valid_transition,
     parse_order_status,
@@ -1118,15 +1119,7 @@ impl OrderManagementSystem {
         order_id: &str,
         request: ModifyOrderRequest,
     ) -> Result<(), OmsError> {
-        // L3: order_id is URL-embedded on the live arm (`/v2/orders/{id}`);
-        // refuse path-traversal or malformed IDs before any lookup or gate.
-        if !exit_rules::is_valid_order_id(order_id) {
-            return Err(OmsError::RiskRejected {
-                reason: "order modify refused: malformed order id \
-                         (charset [A-Za-z0-9_-]{1,64})"
-                    .to_owned(),
-            });
-        }
+        validation::validate_url_order_id(order_id, "modify")?;
         // Validate order exists and is modifiable
         let order = self
             .orders
@@ -1256,15 +1249,7 @@ impl OrderManagementSystem {
     /// - `OmsError::OrderTerminal` — order already in terminal state
     /// - Other API/rate/circuit errors
     pub async fn cancel_order(&mut self, order_id: &str) -> Result<(), OmsError> {
-        // L3: order_id is URL-embedded on the live arm (`/v2/orders/{id}`);
-        // refuse traversal like `../positions` (`DELETE /v2/positions`).
-        if !exit_rules::is_valid_order_id(order_id) {
-            return Err(OmsError::RiskRejected {
-                reason: "order cancel refused: malformed order id \
-                         (charset [A-Za-z0-9_-]{1,64})"
-                    .to_owned(),
-            });
-        }
+        validation::validate_url_order_id(order_id, "cancel")?;
         let order = self
             .orders
             .get(order_id)
@@ -2862,24 +2847,11 @@ impl OrderManagementSystem {
         validate_order_fields(&request)?;
         let slices = exit_rules::compute_slices(request.quantity, freeze_limit)?;
 
-        // Ensure all planned slices fit within MAX_TRACKED_ORDERS so a
-        // multi-slice call near 25,000 cannot overshoot the book cap by up to
-        // MAX_ORDER_SLICES - 1 entries.
-        let tracked = self.orders.len();
-        if tracked.saturating_add(slices.len()) > Self::MAX_TRACKED_ORDERS {
-            metrics::counter!("tv_oms_order_book_full_total").increment(1);
-            error!(
-                code = ErrorCode::OmsGapRateLimit.code_str(),
-                tracked,
-                slices = slices.len(),
-                max = Self::MAX_TRACKED_ORDERS,
-                "OMS order book cannot fit all planned slices — refusing sliced placement"
-            );
-            return Err(OmsError::OrderBookFull {
-                tracked,
-                max: Self::MAX_TRACKED_ORDERS,
-            });
-        }
+        validation::check_sliced_book_capacity(
+            self.orders.len(),
+            slices.len(),
+            Self::MAX_TRACKED_ORDERS,
+        )?;
 
         // Steps 1+2: rate limiter + circuit breaker.
         self.check_order_gates()?;

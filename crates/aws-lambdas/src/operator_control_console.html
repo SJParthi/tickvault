@@ -621,13 +621,13 @@ async function loadOverview(){ $('refbtn').innerHTML='<span class="spin">🔄</s
   if(!running){
     $('shields').innerHTML=shieldIdle('Dedup key columns');
   } else {
-  const dkRaw=String(j.dedup_key_columns||'').trim(), dkValid=/^\d+$/.test(dkRaw), dkN=dkValid?parseInt(dkRaw,10):NaN;
-  const dkUnknown=(dkRaw===''||!dkValid), keysOk=dkN===5;
+  const dkRaw=String(j.dedup_key_columns||'').trim(), dkN=parseInt(dkRaw,10);
+  const dkUnknown=(dkRaw===''||isNaN(dkN)), keysOk=dkN===5;
   let dkTxt,dkCls;
   if(dkUnknown){ dkTxt='unreachable'; dkCls='warn'; }
   else if(dkN===5){ dkTxt='5 ✅'; dkCls='ok'; }
   else if(dkN===0){ dkTxt='0 — DEDUP disabled!'; dkCls='bad'; }
-  else { dkTxt=esc(dkRaw)+' — schema drift (expected 5)'; dkCls='warn'; }
+  else { dkTxt=dkRaw+' — schema drift (expected 5)'; dkCls='warn'; }
   $('shields').innerHTML=shield('Dedup key columns',dkTxt,keysOk,dkCls);
   }
   if(!viewerExpires){
