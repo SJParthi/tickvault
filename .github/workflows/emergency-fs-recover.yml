@@ -238,7 +238,7 @@ jobs:
           # Sizes are printed so the operator can see what fills the disk; the
           # WAL, spill and DLQ are KEPT (no verified S3 copy is checked here).
           sudo du -sBG /opt/tickvault/data/spill /opt/tickvault/data/dlq /opt/tickvault/data/ws_wal /opt/tickvault/data/spill-hold 2>/dev/null || true
-          sudo journalctl --vacuum-size=200M || true
+          sudo rm -f /var/lib/tickvault/emergency-ballast.bin || true; sudo journalctl --vacuum-size=200M || true
           sudo dnf clean all >/dev/null 2>&1 || true
           sync
           echo "AFTER-VACUUM"; df -B1G / | tail -1

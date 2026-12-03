@@ -193,6 +193,12 @@ const SUDO: &str = r#"
 case "$1" in
  systemctl) shift; exec "$FIXTURE/bin/systemctl" "$@";;
  du|journalctl|dnf|growpart|xfs_growfs|resize2fs|docker) printf '%s\n' "$*" >> "$FIXTURE/other-commands";;
+ rm)
+   if [ "$*" = "rm -f /var/lib/tickvault/emergency-ballast.bin" ]; then
+     printf '%s\n' "$*" >> "$FIXTURE/other-commands"
+   else
+     printf forbidden > "$FIXTURE/forbidden-command"; exit 99
+   fi;;
  *) printf forbidden > "$FIXTURE/forbidden-command"; exit 99;;
 esac
 "#;

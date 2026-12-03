@@ -16,8 +16,8 @@
 //! on this cold path, and there is zero `unwrap`/`expect` in prod code.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use axum::response::{IntoResponse, Response};
@@ -59,9 +59,11 @@ fn lock_recovering<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 // ---------------------------------------------------------------------------
 
 /// One cached response body with a TTL. Overwritten in place on every
-/// store; memory is bounded at exactly one body.
+/// store; memory is bounded at exactly one body. Stores `Arc<str>` so the
+/// mutex is released via an O(1) refcount bump without copying the payload
+/// under the lock.
 pub struct SingleSlotTtlCache {
-    slot: Mutex<Option<(Instant, String)>>,
+    slot: Mutex<Option<(Instant, Arc<str>)>>,
     ttl: Duration,
 }
 
@@ -75,18 +77,23 @@ impl SingleSlotTtlCache {
     }
 
     /// Returns the cached body when the slot is fresh (age < TTL).
+    /// Lock hold is O(1) (`Arc::clone` only; any `String` copy happens outside the lock).
     pub fn get(&self) -> Option<String> {
-        let guard = lock_recovering(&self.slot);
-        match guard.as_ref() {
-            Some((stored_at, body)) if stored_at.elapsed() < self.ttl => Some(body.clone()),
-            _ => None,
-        }
+        let hit = {
+            let guard = lock_recovering(&self.slot);
+            match guard.as_ref() {
+                Some((stored_at, body)) if stored_at.elapsed() < self.ttl => Some(Arc::clone(body)),
+                _ => None,
+            }
+        };
+        hit.map(|arc| (*arc).to_owned())
     }
 
     /// Stores a body, replacing whatever was in the slot.
     pub fn put(&self, body: String) {
+        let arc: Arc<str> = Arc::from(body);
         let mut guard = lock_recovering(&self.slot);
-        *guard = Some((Instant::now(), body));
+        *guard = Some((Instant::now(), arc));
     }
 }
 
@@ -97,23 +104,10 @@ impl SingleSlotTtlCache {
 /// Hard cap on cached quote entries.
 ///
 /// **CORRECTED 2026-09-01 — this cap is a CONCURRENCY bound, not universe
-/// headroom, and the sentence that stood here said the opposite.** It read:
-/// *"The only-200 caching policy already bounds the key space to real
-/// instruments (the ~250-1200 daily universe); this cap is defence-in-depth
-/// against any future policy drift."* The subscribed universe is now
-/// ~24,600 instruments (the 2026-08-15 full-mode authorization), so 2048 is
-/// roughly **8% of it**, not headroom above it. A reader trusting the old
-/// text would conclude the cap can never bind. It can.
-///
-/// What actually keeps it from binding is the **1-second TTL**
-/// (`QUOTE_CACHE_TTL_SECS`), not the key space: reaching the cap with every
-/// entry still fresh requires 2,048 DISTINCT security-ids queried inside one
-/// second. At that point each further new-key `put` pays a full O(cap)
-/// `retain` under the lock and frees nothing, because nothing has expired
-/// yet — see the note on [`BoundedTtlCache::put`]. That is a real
-/// degradation and it is flagged rather than relabelled; it is also
-/// self-limiting, since sustaining it means sustaining 2,048 requests per
-/// second at the endpoint, which is a larger problem than the scan.
+/// headroom.** The subscribed universe is ~24,600 instruments, so 2048 is ~8%
+/// of it. Paired with a monotonic FIFO expiry queue so eviction at cap checks
+/// only expired front entries and returns in O(1) when all entries are fresh
+/// (no O(2048) `retain` scan under the mutex).
 pub const QUOTE_CACHE_MAX_ENTRIES: usize = 2048;
 
 /// The quote cache key: `(security_id, segment code)` per I-P1-11.
@@ -129,15 +123,130 @@ pub type QuoteCacheKey = (u64, u8);
 /// segment. `u8::MAX` is not an exchange segment code (they are 0..=8).
 pub const QUOTE_SEGMENT_UNSPECIFIED: u8 = u8::MAX;
 
-/// Per-key TTL cache with a hard entry cap. At cap, NEW keys are
-/// skip-inserted (served fresh, never cached) — existing keys keep being
-/// overwritten in place, so the map can never exceed the cap and never
-/// evict-thrashes under attacker probing.
+struct CacheNode {
+    key: QuoteCacheKey,
+    stored_at: Instant,
+    body: Arc<str>,
+    prev: Option<usize>,
+    next: Option<usize>,
+}
+
+/// Fixed-cap intrusive doubly-linked arena ordered monotonically by `stored_at`
+/// (oldest at `head`, newest at `tail`). Every live key occupies exactly one
+/// slot (`nodes.len() <= max_entries` always), eliminating head-of-line FIFO
+/// bloat and guaranteeing strict worst-case O(1) `get`/`put`/eviction.
+struct BoundedCacheInner {
+    map: HashMap<QuoteCacheKey, usize>,
+    nodes: Vec<Option<CacheNode>>,
+    free: Vec<usize>,
+    head: Option<usize>,
+    tail: Option<usize>,
+}
+
+impl BoundedCacheInner {
+    fn new() -> Self {
+        Self {
+            map: HashMap::new(),
+            nodes: Vec::new(),
+            free: Vec::new(),
+            head: None,
+            tail: None,
+        }
+    }
+
+    fn unlink(&mut self, idx: usize) {
+        let Some((prev, next)) = self
+            .nodes
+            .get(idx)
+            .and_then(Option::as_ref)
+            .map(|n| (n.prev, n.next))
+        else {
+            return;
+        };
+        if let Some(p) = prev {
+            if let Some(pn) = self.nodes.get_mut(p).and_then(Option::as_mut) {
+                pn.next = next;
+            }
+        } else {
+            self.head = next;
+        }
+        if let Some(n) = next {
+            if let Some(nn) = self.nodes.get_mut(n).and_then(Option::as_mut) {
+                nn.prev = prev;
+            }
+        } else {
+            self.tail = prev;
+        }
+        if let Some(node) = self.nodes.get_mut(idx).and_then(Option::as_mut) {
+            node.prev = None;
+            node.next = None;
+        }
+    }
+
+    fn push_tail(&mut self, idx: usize) {
+        let prev_tail = self.tail;
+        if let Some(node) = self.nodes.get_mut(idx).and_then(Option::as_mut) {
+            node.prev = prev_tail;
+            node.next = None;
+        }
+        if let Some(t) = prev_tail {
+            if let Some(tn) = self.nodes.get_mut(t).and_then(Option::as_mut) {
+                tn.next = Some(idx);
+            }
+        } else {
+            self.head = Some(idx);
+        }
+        self.tail = Some(idx);
+    }
+
+    fn remove_slot(&mut self, idx: usize) {
+        self.unlink(idx);
+        if let Some(slot) = self.nodes.get_mut(idx)
+            && let Some(node) = slot.take()
+        {
+            self.map.remove(&node.key);
+            self.free.push(idx);
+        }
+    }
+
+    /// Strict O(1) eviction of the single oldest entry if expired.
+    /// Because all entries share one fixed `ttl` and every insert/overwrite
+    /// appends to `tail`, `head` is always the earliest-expiring entry.
+    fn evict_one_expired_head(&mut self, ttl: Duration) {
+        let Some(head_idx) = self.head else {
+            return;
+        };
+        let expired = self
+            .nodes
+            .get(head_idx)
+            .and_then(Option::as_ref)
+            .is_some_and(|n| n.stored_at.elapsed() >= ttl);
+        if expired {
+            self.remove_slot(head_idx);
+        }
+    }
+
+    fn clear_and_shrink(&mut self) {
+        self.map.clear();
+        self.map.shrink_to_fit();
+        self.nodes.clear();
+        self.nodes.shrink_to_fit();
+        self.free.clear();
+        self.free.shrink_to_fit();
+        self.head = None;
+        self.tail = None;
+    }
+}
+
+/// Per-key TTL cache with a hard entry cap. All operations (`get`, `put`
+/// overwrite, `put` at cap, and expired-head eviction) are strict worst-case
+/// O(1) using an intrusive doubly-linked arena capped at `max_entries` (zero
+/// O(cap) scans, zero stale FIFO nodes, zero evict-thrash).
 ///
 /// Key = [`QuoteCacheKey`], the composite `(security_id, segment code)`, so
 /// two segments that share a `security_id` are two entries (I-P1-11).
 pub struct BoundedTtlCache {
-    map: Mutex<HashMap<QuoteCacheKey, (Instant, String)>>,
+    inner: Mutex<BoundedCacheInner>,
     ttl: Duration,
     max_entries: usize,
     /// The memory watchdog's shed signal last seen (plan item 4): when it
@@ -149,7 +258,7 @@ impl BoundedTtlCache {
     /// Creates an empty cache with the given TTL and entry cap.
     pub fn new(ttl: Duration, max_entries: usize) -> Self {
         Self {
-            map: Mutex::new(HashMap::new()),
+            inner: Mutex::new(BoundedCacheInner::new()),
             ttl,
             max_entries,
             shed_seen: AtomicU64::new(tickvault_storage::memory_watchdog::shed_generation()),
@@ -157,69 +266,96 @@ impl BoundedTtlCache {
     }
 
     /// Returns the cached body for `key` when fresh. Lazily evicts an
-    /// expired entry for that key so dead entries free their slot.
+    /// expired entry for that key in strict O(1) so dead entries free their slot.
+    /// Lock hold is O(1) (`Arc::clone` only; any `String` copy happens outside the lock).
     pub fn get(&self, key: QuoteCacheKey) -> Option<String> {
-        let mut guard = lock_recovering(&self.map);
-        self.shed_if_signalled(&mut guard);
-        match guard.get(&key) {
-            Some((stored_at, body)) if stored_at.elapsed() < self.ttl => Some(body.clone()),
-            Some(_) => {
-                // Expired — free the slot (lazy eviction).
-                guard.remove(&key);
-                None
+        let hit = {
+            let mut guard = lock_recovering(&self.inner);
+            self.shed_if_signalled(&mut guard);
+            let idx = guard.map.get(&key).copied();
+            match idx {
+                Some(i) => {
+                    let fresh = guard
+                        .nodes
+                        .get(i)
+                        .and_then(Option::as_ref)
+                        .filter(|n| n.stored_at.elapsed() < self.ttl)
+                        .map(|n| Arc::clone(&n.body));
+                    if fresh.is_some() {
+                        fresh
+                    } else {
+                        guard.remove_slot(i);
+                        None
+                    }
+                }
+                None => None,
             }
-            None => None,
-        }
+        };
+        hit.map(|arc| (*arc).to_owned())
     }
 
-    /// Stores a body for `key`. At cap, EXPIRED entries are swept first
-    /// (adversarial-review 2026-07-09 fix: with daily SID churn —
-    /// derivative SecurityIds are unstable per `instrument-master.md`
-    /// rule 3 — dead keys would otherwise accumulate toward the cap and
-    /// permanently skip-insert every new SID, silently self-disabling the
-    /// cache). If still at cap after the sweep, a NEW key is skip-inserted
-    /// (the response was already served fresh — only the cache write is
-    /// skipped); an EXISTING key is always overwritten in place. The sweep
-    /// is O(cap) on this cold path and runs only at the cap boundary.
-    ///
-    /// **Honest cost at the boundary (added 2026-09-01).** "Runs only at the
-    /// cap boundary" is true and understates the worst case: once the map is
-    /// AT cap with every entry still inside the 1-second TTL, the sweep frees
-    /// nothing, so EVERY subsequent new-key `put` pays a full O(cap) `retain`
-    /// under the lock and then skip-inserts. It is O(1) amortized in every
-    /// realistic pattern and O(cap) per call in that one, which needs 2,048
-    /// distinct security-ids inside one second to reach — see
-    /// [`QUOTE_CACHE_MAX_ENTRIES`]. Flagged, not relabelled; recorded in
-    /// CLAUDE.md's non-O(1) table so a complexity claim elsewhere cannot
-    /// read as covering it.
+    /// Stores a body for `key` in strict worst-case O(1). An existing key
+    /// overwrites in place and moves to the newest tail with zero extra nodes.
+    /// At cap, if the oldest head entry has expired it is evicted in O(1); if
+    /// all entries are still fresh, a new key skip-inserts immediately in O(1).
     pub fn put(&self, key: QuoteCacheKey, body: String) {
-        let mut guard = lock_recovering(&self.map);
+        if self.max_entries == 0 {
+            return;
+        }
+        let arc: Arc<str> = Arc::from(body);
+        let now = Instant::now();
+        let mut guard = lock_recovering(&self.inner);
         self.shed_if_signalled(&mut guard);
-        if guard.len() >= self.max_entries && !guard.contains_key(&key) {
-            let ttl = self.ttl;
-            guard.retain(|_, (stored_at, _)| stored_at.elapsed() < ttl);
-            if guard.len() >= self.max_entries {
+        if let Some(&idx) = guard.map.get(&key) {
+            guard.unlink(idx);
+            if let Some(node) = guard.nodes.get_mut(idx).and_then(Option::as_mut) {
+                node.stored_at = now;
+                node.body = arc;
+            }
+            guard.push_tail(idx);
+            return;
+        }
+        if guard.map.len() >= self.max_entries {
+            guard.evict_one_expired_head(self.ttl);
+            if guard.map.len() >= self.max_entries {
                 return;
             }
         }
-        guard.insert(key, (Instant::now(), body));
+        let node = CacheNode {
+            key,
+            stored_at: now,
+            body: arc,
+            prev: None,
+            next: None,
+        };
+        let idx = if let Some(free_idx) = guard.free.pop() {
+            if let Some(slot) = guard.nodes.get_mut(free_idx) {
+                *slot = Some(node);
+            }
+            free_idx
+        } else {
+            let new_idx = guard.nodes.len();
+            guard.nodes.push(Some(node));
+            new_idx
+        };
+        guard.map.insert(key, idx);
+        guard.push_tail(idx);
     }
 
     /// Empties the map and frees its table when the memory watchdog has sent
     /// a shed signal since the last look (plan item 4). One relaxed load per
     /// call; the clear is O(entries) and runs at most once per signal.
-    fn shed_if_signalled(&self, map: &mut HashMap<QuoteCacheKey, (Instant, String)>) {
+    fn shed_if_signalled(&self, inner: &mut BoundedCacheInner) {
         let generation = tickvault_storage::memory_watchdog::shed_generation();
         if self.shed_seen.load(Ordering::Relaxed) != generation {
             self.shed_seen.store(generation, Ordering::Relaxed);
-            map.clear();
-            map.shrink_to_fit();
+            inner.clear_and_shrink();
         }
     }
 
     /// Current entry count (tests + observability).
     pub fn len(&self) -> usize {
-        lock_recovering(&self.map).len()
+        lock_recovering(&self.inner).map.len()
     }
 
     /// Whether the cache holds no entries.
@@ -440,5 +576,42 @@ mod tests {
             QUOTE_CACHE_MAX_ENTRIES <= 10_000,
             "must stay memory-bounded"
         );
+    }
+
+    #[test]
+    fn test_bounded_cache_arena_stays_strictly_bounded_under_head_of_line_overwrites() {
+        let cache = BoundedTtlCache::new(Duration::from_secs(60), 4);
+        // Pin a fresh head key A, then overwrite key B 2,000 times inside A's TTL.
+        cache.put((1, NSE_EQ), "pin".to_string());
+        for i in 0..2_000 {
+            cache.put((2, NSE_EQ), format!("v{i}"));
+        }
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.get((1, NSE_EQ)).as_deref(), Some("pin"));
+        assert_eq!(cache.get((2, NSE_EQ)).as_deref(), Some("v1999"));
+        let guard = lock_recovering(&cache.inner);
+        assert_eq!(
+            guard.nodes.len(),
+            2,
+            "intrusive arena must allocate zero stale nodes under head-of-line overwrites"
+        );
+        assert!(guard.free.is_empty());
+        // Head must remain the older pinned key (1) and tail the refreshed key (2).
+        let head_key = guard
+            .head
+            .and_then(|i| guard.nodes[i].as_ref())
+            .map(|n| n.key);
+        let tail_key = guard
+            .tail
+            .and_then(|i| guard.nodes[i].as_ref())
+            .map(|n| n.key);
+        assert_eq!(head_key, Some((1, NSE_EQ)));
+        assert_eq!(tail_key, Some((2, NSE_EQ)));
+        drop(guard);
+
+        // max_entries == 0 must stay empty and never allocate.
+        let zero = BoundedTtlCache::new(Duration::from_secs(60), 0);
+        zero.put((1, NSE_EQ), "ignored".to_string());
+        assert!(zero.is_empty());
     }
 }

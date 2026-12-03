@@ -495,8 +495,20 @@ impl TickGapTracker {
     /// leaving a stale entry behind under another segment would resurrect the
     /// masking this composite key exists to prevent.
     pub fn reset_for_securities(&mut self, ids: &[u64]) {
+        if ids.is_empty() {
+            return;
+        }
         // O(1) EXEMPT: cold path, once per dispatch, never per tick
-        self.states.retain(|(sid, _seg), _| !ids.contains(sid));
+        if ids.len() <= 16 {
+            self.states.retain(|(sid, _seg), _| !ids.contains(sid));
+        } else {
+            let mut drop_set = std::collections::HashSet::with_capacity_and_hasher(
+                ids.len(),
+                ahash::RandomState::new(),
+            );
+            drop_set.extend(ids.iter().copied());
+            self.states.retain(|(sid, _seg), _| !drop_set.contains(sid));
+        }
     }
 
     /// **P8.1 primitive** — snapshots the set of securities that have

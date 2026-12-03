@@ -332,6 +332,13 @@ impl Slot {
     };
 }
 
+/// Min-heap entry for a frame's open bars, ordered by earliest `end_ns`.
+#[derive(Debug, Clone, Copy)]
+struct OpenEntry {
+    end_ns: i64,
+    ki: u32,
+}
+
 #[derive(Debug)]
 struct Frame {
     secs: u32,
@@ -342,10 +349,11 @@ struct Frame {
     /// Buckets below this the clock has passed (the bucket key of the clock's
     /// second).
     min_live_bucket: i64,
-    /// A lower bound on the earliest end (ns) of any open bar.
+    /// Exact earliest end (ns) of any open bar (`i64::MAX` when empty).
     next_due_ns: i64,
-    /// Key indices of the open bars, pre-sized to the key count.
-    open_list: Vec<u32>,
+    /// Indexed binary min-heap of open bars ordered by `end_ns`, pre-sized to
+    /// the key count so `on_clock` visits strictly due bars with zero alloc.
+    open_heap: Vec<OpenEntry>,
 }
 
 impl Frame {
@@ -436,7 +444,7 @@ impl LiveCandleBook {
                 per_day: i64::from(86_400u32.div_ceil(secs)),
                 min_live_bucket: NO_BUCKET,
                 next_due_ns: i64::MAX,
-                open_list: Vec::with_capacity(keys.len()),
+                open_heap: Vec::with_capacity(keys.len()),
             });
         }
         let mut index = HashMap::with_capacity_and_hasher(keys.len(), ahash::RandomState::new());
@@ -489,7 +497,7 @@ impl LiveCandleBook {
     /// Bars currently open across all frames.
     #[must_use]
     pub fn open_bars(&self) -> usize {
-        self.frames.iter().map(|f| f.open_list.len()).sum()
+        self.frames.iter().map(|f| f.open_heap.len()).sum()
     }
 
     /// [`Self::on_tick`] for a [`TickInput`].
@@ -710,17 +718,11 @@ impl LiveCandleBook {
                 self.close_slot(ki, fi, CloseBy::Tick, receipt_ns, out);
                 self.unlink_open(fi, si);
             }
-            let frame = &mut self.frames[fi];
-            let end_ns = frame.end_ns(bucket);
-            let pos = u32::try_from(frame.open_list.len()).unwrap_or(u32::MAX);
-            frame.open_list.push(ki as u32);
-            if end_ns < frame.next_due_ns {
-                frame.next_due_ns = end_ns;
-            }
+            let end_ns = self.frames[fi].end_ns(bucket);
             self.slots[si] = Slot {
                 bucket,
                 is_open: true,
-                open_pos: pos,
+                open_pos: u32::MAX,
                 open: ltp,
                 high: ltp,
                 low: ltp,
@@ -733,16 +735,17 @@ impl LiveCandleBook {
                 last_receipt_ns: receipt_ns,
                 chain_broken: false,
             };
+            self.push_open(fi, si, ki as u32, end_ns);
         }
         TickVerdict::Accepted { late_frames }
     }
 
     /// The synced wall clock, IST epoch ns. Closes every open bar whose end
     /// boundary is at or before `now_ns`. A reading at or before an earlier
-    /// one does nothing. O(frames) while no frame's due bound has passed;
-    /// once a frame's bound passes, one O(open bars of that frame) scan for
-    /// it (the bound is never raised by a tick close, so the scan can run
-    /// and find nothing due). No allocation.
+    /// one does nothing. C6 fix: O(frames) when nothing is due (`next_due_ns`
+    /// is exact, updated on every tick-close via the indexed binary min-heap),
+    /// and O(K_due log K_open) when due (never scans un-due open bars). No
+    /// allocation.
     pub fn on_clock(&mut self, now_ns: i64, out: &mut ClosedBars) {
         if now_ns <= self.last_clock_ns {
             return;
@@ -756,24 +759,15 @@ impl LiveCandleBook {
             if self.frames[fi].next_due_ns > now_ns {
                 continue;
             }
-            let mut next_due = i64::MAX;
-            let mut i = 0;
-            while i < self.frames[fi].open_list.len() {
-                let ki = self.frames[fi].open_list[i] as usize;
-                let si = ki * nf + fi;
-                let end_ns = self.frames[fi].end_ns(self.slots[si].bucket);
-                if end_ns <= now_ns {
-                    self.close_slot(ki, fi, CloseBy::Clock, now_ns, out);
-                    self.unlink_open(fi, si);
-                    // The last entry moved into `i`; look at it next.
-                } else {
-                    if end_ns < next_due {
-                        next_due = end_ns;
-                    }
-                    i += 1;
+            while let Some(&top) = self.frames[fi].open_heap.first() {
+                if top.end_ns > now_ns {
+                    break;
                 }
+                let ki = top.ki as usize;
+                let si = ki * nf + fi;
+                self.close_slot(ki, fi, CloseBy::Clock, now_ns, out);
+                self.unlink_open(fi, si);
             }
-            self.frames[fi].next_due_ns = next_due;
         }
     }
 
@@ -822,18 +816,84 @@ impl LiveCandleBook {
         }
     }
 
-    /// Removes slot `si` from frame `fi`'s open list (swap-remove, O(1)).
+    #[inline]
+    fn heap_swap(&mut self, fi: usize, a: usize, b: usize) {
+        let nf = self.frames.len();
+        let heap = &mut self.frames[fi].open_heap;
+        heap.swap(a, b);
+        let ka = heap[a].ki as usize;
+        let kb = heap[b].ki as usize;
+        self.slots[ka * nf + fi].open_pos = a as u32;
+        self.slots[kb * nf + fi].open_pos = b as u32;
+    }
+
+    #[inline]
+    fn heap_sift_up(&mut self, fi: usize, mut idx: usize) {
+        while idx > 0 {
+            let parent = (idx - 1) / 2;
+            if self.frames[fi].open_heap[idx].end_ns < self.frames[fi].open_heap[parent].end_ns {
+                self.heap_swap(fi, idx, parent);
+                idx = parent;
+            } else {
+                break;
+            }
+        }
+    }
+
+    #[inline]
+    fn heap_sift_down(&mut self, fi: usize, mut idx: usize) {
+        let len = self.frames[fi].open_heap.len();
+        loop {
+            let left = idx * 2 + 1;
+            if left >= len {
+                break;
+            }
+            let right = left + 1;
+            let heap = &self.frames[fi].open_heap;
+            let smallest = if right < len && heap[right].end_ns < heap[left].end_ns {
+                right
+            } else {
+                left
+            };
+            if heap[smallest].end_ns < heap[idx].end_ns {
+                self.heap_swap(fi, idx, smallest);
+                idx = smallest;
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// Inserts slot `si` into frame `fi`'s indexed min-heap. O(log K_open)
+    /// worst-case, O(1) for monotonic ticks, zero allocation.
+    fn push_open(&mut self, fi: usize, si: usize, ki: u32, end_ns: i64) {
+        let pos = self.frames[fi].open_heap.len();
+        self.frames[fi].open_heap.push(OpenEntry { end_ns, ki });
+        self.slots[si].open_pos = pos as u32;
+        self.heap_sift_up(fi, pos);
+        self.frames[fi].next_due_ns = self.frames[fi].open_heap[0].end_ns;
+    }
+
+    /// Removes slot `si` from frame `fi`'s indexed min-heap. O(log K_open),
+    /// keeps `next_due_ns` exact, zero allocation.
     fn unlink_open(&mut self, fi: usize, si: usize) {
         let pos = self.slots[si].open_pos as usize;
-        let list = &mut self.frames[fi].open_list;
-        if pos >= list.len() {
+        if pos >= self.frames[fi].open_heap.len() {
             return;
         }
-        list.swap_remove(pos);
-        if let Some(&moved) = list.get(pos) {
+        self.frames[fi].open_heap.swap_remove(pos);
+        self.slots[si].open_pos = u32::MAX;
+        if pos < self.frames[fi].open_heap.len() {
+            let moved_ki = self.frames[fi].open_heap[pos].ki as usize;
             let nf = self.frames.len();
-            self.slots[moved as usize * nf + fi].open_pos = pos as u32;
+            self.slots[moved_ki * nf + fi].open_pos = pos as u32;
+            self.heap_sift_up(fi, pos);
+            self.heap_sift_down(fi, pos);
         }
+        self.frames[fi].next_due_ns = self.frames[fi]
+            .open_heap
+            .first()
+            .map_or(i64::MAX, |e| e.end_ns);
     }
 }
 
