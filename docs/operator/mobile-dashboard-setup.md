@@ -124,7 +124,7 @@ Namespace `Tickvault/Prod`, dimension `host`. Add panels for:
 | Suspended WAL tables | `tv_questdb_wal_suspended_tables` | `0` |
 | Token life left | `tv_token_remaining_seconds` | `> 14400` |
 | Spill free bytes | `tv_spill_dir_free_bytes` | `> 20 GiB` |
-| Ticks lost / WAL frame drop | `tv_ticks_lost_total`, `tv_ws_frame_spill_dropped_total` | `0` |
+| Ticks lost / WAL frame drop | `tv_ticks_lost_total`, `tv_dhan_ws_wal_dropped_total` | `0` |
 | Daily realized P&L | `tv_daily_pnl` | within daily limit |
 
 ### 3.4 Live ticks (QuestDB) — read-only, no public port
@@ -133,7 +133,7 @@ Namespace `Tickvault/Prod`, dimension `host`. Add panels for:
    inbound port** — Grafana reaches QuestDB *through* the agent's outbound tunnel.
    > ⚠️ Install this agent **only after the box is stable** (post-cooldown) so it doesn't disturb recovery.
 2. Add a **PostgreSQL datasource** → host `localhost:8812` (via PDC) → DB `qdb` → creds from
-   SSM `/tickvault/staging/questdb/*`.
+   SSM `/tickvault/prod/questdb/*`.
 3. Panels / Explore — example read-only queries (these only ever SELECT):
 ```sql
 SELECT count(*) FROM ticks;                                  -- total ticks today

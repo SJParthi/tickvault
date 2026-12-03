@@ -470,6 +470,7 @@ fn write_safety_state_atomic(path: &Path, state: &TradingSafetyState) -> Result<
 struct WriterSlot {
     latest: Option<TradingSafetyState>,
     in_flight: bool,
+    has_pending_retry: bool,
     shutdown: bool,
     write_ok_count: u64,
     write_err_count: u64,
@@ -519,6 +520,7 @@ impl SafetyStateWriter {
             Mutex::new(WriterSlot {
                 latest: None,
                 in_flight: false,
+                has_pending_retry: false,
                 shutdown: false,
                 write_ok_count: 0,
                 write_err_count: 0,
@@ -565,7 +567,7 @@ impl SafetyStateWriter {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
         };
-        while slot.latest.is_some() || slot.in_flight {
+        while slot.latest.is_some() || slot.in_flight || slot.has_pending_retry {
             let now = Instant::now();
             if now >= deadline {
                 return false;
@@ -631,14 +633,17 @@ fn writer_loop_with_retry(
             loop {
                 if let Some(fresh) = slot.latest.take() {
                     pending_retry = None;
+                    slot.has_pending_retry = false;
                     slot.in_flight = true;
                     break Some(fresh);
                 }
                 if slot.shutdown {
                     if let Some(retry_state) = pending_retry.take() {
+                        slot.has_pending_retry = false;
                         slot.in_flight = true;
                         break Some(retry_state);
                     }
+                    slot.has_pending_retry = false;
                     break None;
                 }
                 if pending_retry.is_some() {
@@ -653,10 +658,12 @@ fn writer_loop_with_retry(
                     slot = guard;
                     if let Some(fresh) = slot.latest.take() {
                         pending_retry = None;
+                        slot.has_pending_retry = false;
                         slot.in_flight = true;
                         break Some(fresh);
                     }
                     if timed_out && let Some(retry_state) = pending_retry.take() {
+                        slot.has_pending_retry = false;
                         slot.in_flight = true;
                         break Some(retry_state);
                     }
@@ -714,6 +721,7 @@ fn writer_loop_with_retry(
                 // a newer snapshot has already been queued.
                 if !slot.shutdown && slot.latest.is_none() {
                     pending_retry = Some(state);
+                    slot.has_pending_retry = true;
                 }
                 false
             }

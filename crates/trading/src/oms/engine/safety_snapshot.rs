@@ -536,4 +536,96 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn synchronous_traded_emits_first_fill_then_preserves_c3_guard() {
+        let mut oms = test_oms();
+        let order = crate::oms::ManagedOrder {
+            order_id: "SYNC-1".to_owned(),
+            correlation_id: "CORR-SYNC-1".to_owned(),
+            security_id: 50001,
+            exchange_segment: ExchangeSegment::NseFno,
+            transaction_type: TransactionType::Buy,
+            order_type: OrderType::Limit,
+            product_type: ProductType::Intraday,
+            validity: OrderValidity::Day,
+            quantity: 75,
+            price: 100.0,
+            trigger_price: 0.0,
+            status: OrderStatus::Traded,
+            traded_qty: 0,
+            avg_traded_price: 0.0,
+            lot_size: 75,
+            created_at_us: 1_796_200_000_000_000,
+            updated_at_us: 1_796_200_000_000_000,
+            needs_reconciliation: false,
+            modification_count: 0,
+        };
+        oms.orders.insert("SYNC-1", order);
+
+        let first_ws = tickvault_common::order_types::OrderUpdate {
+            order_no: "SYNC-1".to_owned(),
+            status: "TRADED".to_owned(),
+            correlation_id: "CORR-SYNC-1".to_owned(),
+            exchange: String::new(),
+            segment: "NSE_FNO".to_owned(),
+            security_id: "50001".to_owned(),
+            client_id: String::new(),
+            exch_order_no: String::new(),
+            product: "INTRADAY".to_owned(),
+            txn_type: "BUY".to_owned(),
+            order_type: "LIMIT".to_owned(),
+            validity: "DAY".to_owned(),
+            quantity: 75,
+            traded_qty: 75,
+            remaining_quantity: 0,
+            price: 100.0,
+            trigger_price: 0.0,
+            traded_price: 101.25,
+            avg_traded_price: 101.25,
+            symbol: String::new(),
+            display_name: String::new(),
+            remarks: String::new(),
+            reason_description: String::new(),
+            order_date_time: String::new(),
+            exch_order_time: String::new(),
+            last_updated_time: String::new(),
+            instrument: String::new(),
+            lot_size: 75,
+            strike_price: 0.0,
+            expiry_date: String::new(),
+            opt_type: String::new(),
+            isin: String::new(),
+            disc_quantity: 0,
+            disc_qty_rem: 0,
+            leg_no: 0,
+            product_name: String::new(),
+            ref_ltp: 0.0,
+            tick_size: 0.0,
+            source: String::new(),
+            off_mkt_flag: String::new(),
+            algo_ord_no: String::new(),
+            mkt_type: String::new(),
+            series: String::new(),
+            good_till_days_date: String::new(),
+            algo_id: String::new(),
+            multiplier: 0,
+        };
+        let fill = oms
+            .handle_order_update(&first_ws)
+            .expect("first fill succeeds")
+            .expect("synchronous TRADED must emit initial FillEvent");
+        assert_eq!(fill.fill_lots, 1);
+        assert_eq!(fill.lot_size, 75);
+        assert!((fill.avg_price - 101.25).abs() < f64::EPSILON);
+
+        // Second TRADED redelivery with higher qty MUST still hit C3 refusal.
+        let mut second_ws = first_ws;
+        second_ws.traded_qty = 150;
+        let second = oms.handle_order_update(&second_ws).expect("no error");
+        assert!(second.is_none(), "C3: terminal order must never re-fill");
+        let tracked = oms.order("SYNC-1").expect("tracked");
+        assert_eq!(tracked.traded_qty, 75);
+        assert!(tracked.needs_reconciliation);
+    }
 }

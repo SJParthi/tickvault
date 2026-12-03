@@ -203,6 +203,7 @@ async fn run_watchdog_loop(
             // condition persists.
             continue;
         }
+        let probed_generation = token_manager.renew_generation();
         let check_result = token_manager.pre_market_check().await;
         // R6-CPLX-1 (2026-07-07): classify ONCE per cycle — `classify_cycle`
         // renders the error Display once and runs the 4-way classifier once;
@@ -291,7 +292,7 @@ async fn run_watchdog_loop(
                 );
                 metrics::counter!("tv_token_forced_remint_total", "outcome" => "triggered")
                     .increment(1);
-                match token_manager.force_renewal().await {
+                match token_manager.force_renewal_since(probed_generation).await {
                     Ok(()) => {
                         info!(
                             code = ErrorCode::AuthGap05ForcedRemintTriggered.code_str(),

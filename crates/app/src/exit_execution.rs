@@ -627,6 +627,22 @@ async fn run_verify_ladder(
         }
     }
 
+    finalize_verify_ladder(
+        order_id,
+        last_verdict,
+        last_probe_error,
+        started.elapsed().as_secs(),
+        cfg,
+    )
+}
+
+fn finalize_verify_ladder(
+    order_id: &str,
+    last_verdict: Option<ExecutionVerdict>,
+    last_probe_error: Option<OmsError>,
+    elapsed_secs: u64,
+    cfg: &ExitOrdersConfig,
+) -> Result<ExecutionVerdict, OmsError> {
     match (last_verdict, last_probe_error) {
         // H1 exhaustion fallback: normally unreachable — the final rung's
         // at-limit floor makes the last SUCCESSFUL probe classify
@@ -644,11 +660,30 @@ async fn run_verify_ladder(
                  classified at-limit, never assumed filled"
             );
             Ok(ExecutionVerdict::PendingAtLimit {
-                elapsed_secs: started
-                    .elapsed()
-                    .as_secs()
-                    .max(cfg.mpp_verify_deadline_secs),
+                elapsed_secs: elapsed_secs.max(cfg.mpp_verify_deadline_secs),
             })
+        }
+        (Some(ExecutionVerdict::PartiallyFilled { .. }), Some(err)) => {
+            error!(
+                code = ErrorCode::ExitVerify01Degraded.code_str(),
+                order_id = %order_id,
+                error = %sanitize_oms_error(&err),
+                "EXIT-VERIFY-01: verify ladder final probe failed after PARTIAL fill — \
+                 returning error instead of masking transport failure"
+            );
+            Err(err)
+        }
+        (Some(ExecutionVerdict::Unknown { ref raw_status }), Some(err))
+            if raw_status == exit_rules::VERIFY_RAW_NOT_IN_SUPER_LIST =>
+        {
+            error!(
+                code = ErrorCode::ExitVerify01Degraded.code_str(),
+                order_id = %order_id,
+                error = %sanitize_oms_error(&err),
+                "EXIT-VERIFY-01: verify ladder final probe failed after NOT_IN_SUPER_LIST — \
+                 returning error instead of masking transport failure"
+            );
+            Err(err)
         }
         (Some(verdict), _) => Ok(verdict),
         (None, Some(err)) => Err(err),
@@ -1368,5 +1403,79 @@ mod tests {
         assert_eq!(close_orders.len(), 1);
         assert_eq!(close_orders[0].quantity, 150);
         assert_eq!(close_orders[0].lot_size, 75);
+    }
+
+    #[test]
+    fn test_finalize_verify_ladder_preserves_final_probe_errors_and_fallbacks() {
+        let cfg = enabled_cfg(1800);
+        let err = || OmsError::RateLimited;
+
+        let partial_err = finalize_verify_ladder(
+            "OID-1",
+            Some(ExecutionVerdict::PartiallyFilled {
+                traded_qty: 25,
+                remaining: 50,
+            }),
+            Some(err()),
+            2,
+            &cfg,
+        );
+        assert!(
+            partial_err.is_err(),
+            "final probe error after PartiallyFilled must return Err"
+        );
+
+        let missing_err = finalize_verify_ladder(
+            "OID-2",
+            Some(ExecutionVerdict::Unknown {
+                raw_status: exit_rules::VERIFY_RAW_NOT_IN_SUPER_LIST.to_owned(),
+            }),
+            Some(err()),
+            2,
+            &cfg,
+        );
+        assert!(
+            missing_err.is_err(),
+            "final probe error after NOT_IN_SUPER_LIST must return Err"
+        );
+
+        let pending_at_limit = finalize_verify_ladder(
+            "OID-3",
+            Some(ExecutionVerdict::Pending { elapsed_secs: 1 }),
+            Some(err()),
+            1,
+            &cfg,
+        )
+        .expect("Pending exhausts to PendingAtLimit");
+        assert_eq!(
+            pending_at_limit,
+            ExecutionVerdict::PendingAtLimit {
+                elapsed_secs: cfg.mpp_verify_deadline_secs,
+            }
+        );
+
+        let filled = finalize_verify_ladder(
+            "OID-4",
+            Some(ExecutionVerdict::Filled {
+                traded_qty: 75,
+                avg_price: 250.0,
+            }),
+            None,
+            1,
+            &cfg,
+        )
+        .expect("decisive verdict returns Ok");
+        assert!(matches!(filled, ExecutionVerdict::Filled { .. }));
+
+        assert!(finalize_verify_ladder("OID-5", None, Some(err()), 1, &cfg).is_err());
+
+        let empty = finalize_verify_ladder("OID-6", None, None, 1, &cfg)
+            .expect("empty ladder returns fail-closed Unknown");
+        assert_eq!(
+            empty,
+            ExecutionVerdict::Unknown {
+                raw_status: "VERIFY_LADDER_EMPTY".to_owned(),
+            }
+        );
     }
 }

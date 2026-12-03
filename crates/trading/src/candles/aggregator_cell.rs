@@ -2125,9 +2125,18 @@ pub(crate) fn is_days_first_session_bucket(tf: TfIndex, bucket_start: u32) -> bo
 ///   wins the `<` comparison and sets a bar's `low` to zero. `is_normal()`
 ///   excludes exactly the subnormals (and `NaN`, `±∞`, `0.0`) and excludes no
 ///   price any exchange can quote: the smallest normal `f32` is ~1.2e-38.
+/// Minimum plausible exchange price accepted by [`usable_exchange_price`].
+///
+/// Any value below `1e-18` (including `0.0`, negative values, all subnormals,
+/// and near-underflow normals like `f32::MIN_POSITIVE` `~1.175e-38` that
+/// `f32_to_f64_clean` would truncate to `0.0` in its fixed decimal buffer) is
+/// rejected in one O(1) float compare with zero decimal formatting on the hot
+/// path.
+const MIN_USABLE_EXCHANGE_PRICE_F32: f32 = 1e-18;
+
 #[inline]
 fn usable_exchange_price(raw: f32) -> bool {
-    raw.is_normal() && raw > 0.0 && raw <= MAX_PLAUSIBLE_LTP && f32_to_f64_clean(raw) > 0.0
+    raw.is_finite() && raw >= MIN_USABLE_EXCHANGE_PRICE_F32 && raw <= MAX_PLAUSIBLE_LTP
 }
 
 /// A tick's UTC receipt instant as IST-NAIVE nanoseconds, preserving the
@@ -6228,5 +6237,27 @@ mod open_bucket_ordering_tests {
             "the discarded tick's unit plus the new bucket's own 9 — a discard \
              that forgot to carry would report 9"
         );
+    }
+
+    #[test]
+    fn usable_exchange_price_exact_boundaries_and_subnormals() {
+        // Exact inclusive lower & upper bounds (kills >= vs > and <= vs < mutants).
+        assert!(usable_exchange_price(MIN_USABLE_EXCHANGE_PRICE_F32));
+        assert!(usable_exchange_price(MAX_PLAUSIBLE_LTP));
+        // One step outside both bounds must be rejected.
+        assert!(!usable_exchange_price(f32::from_bits(
+            MIN_USABLE_EXCHANGE_PRICE_F32.to_bits() - 1
+        )));
+        assert!(!usable_exchange_price(f32::from_bits(
+            MAX_PLAUSIBLE_LTP.to_bits() + 1
+        )));
+        // Zero, negative, subnormal, near-underflow normal, NaN, and infinities.
+        assert!(!usable_exchange_price(0.0));
+        assert!(!usable_exchange_price(-100.0));
+        assert!(!usable_exchange_price(f32::from_bits(1)));
+        assert!(!usable_exchange_price(f32::MIN_POSITIVE));
+        assert!(!usable_exchange_price(f32::NAN));
+        assert!(!usable_exchange_price(f32::INFINITY));
+        assert!(!usable_exchange_price(f32::NEG_INFINITY));
     }
 }

@@ -855,11 +855,7 @@ impl OrderManagementSystem {
         let start = std::time::Instant::now();
 
         // Step 0: Pre-submission validation gates (before consuming rate limit)
-        if let Some(ref info) = self.halt
-            && info.cause == "CORRUPT_STATE"
-        {
-            return Err(OmsError::OrderPathHalted { cause: info.cause });
-        }
+        validation::refuse_corrupt_state_halt(self.halt.as_ref().map(|h| h.cause))?;
         validate_order_fields(&request)?;
 
         // Step 1: Rate limiter check (runs even in dry-run for realistic simulation)
@@ -1062,6 +1058,7 @@ impl OrderManagementSystem {
 
         // Step 6: Create ManagedOrder with status from Dhan response.
         // Dhan can return TRADED or REJECTED immediately; default to Transit if unparsable.
+        validation::validate_live_response_order_id(&response.order_id)?;
         let initial_status = resolve_initial_status(&response.order_status);
 
         let order = ManagedOrder {
@@ -1119,6 +1116,7 @@ impl OrderManagementSystem {
         order_id: &str,
         request: ModifyOrderRequest,
     ) -> Result<(), OmsError> {
+        validation::refuse_corrupt_state_halt(self.halt.as_ref().map(|h| h.cause))?;
         validation::validate_url_order_id(order_id, "modify")?;
         // Validate order exists and is modifiable
         let order = self
@@ -1490,12 +1488,12 @@ impl OrderManagementSystem {
         // Validate transition
         let old_status = order.status;
         if old_status == new_status {
-            // C3 (fix-round 2026-07-14): a TERMINAL order must never re-fill
-            // via the same-status arm — a second TRADED update with a HIGHER
-            // traded_qty would otherwise emit a second FillEvent (the pinned
-            // terminal-never-refills test only covered byte-identical
-            // redeliveries). Terminal state is final: no copy, no fill.
-            if order.is_terminal() {
+            // Synchronous REST `place_order` can answer `TRADED` with no fill
+            // qty/price yet (`order.traded_qty == 0`); deliver that single
+            // initial fill while keeping C3 intact for `order.traded_qty > 0`.
+            let initial_sync_traded_fill =
+                old_status == OrderStatus::Traded && order.traded_qty == 0 && update.traded_qty > 0;
+            if order.is_terminal() && !initial_sync_traded_fill {
                 if update.traded_qty > order.traded_qty {
                     warn!(
                         code = ErrorCode::OmsGapStateMachine.code_str(),
@@ -1511,9 +1509,7 @@ impl OrderManagementSystem {
                 }
                 return Ok(None);
             }
-            // Same status — just update fields (e.g., partial fill qty update).
-            // Fill delta is computed BEFORE the copy so incremental
-            // PART_TRADED quantity refreshes still produce a FillEvent.
+            // Same status — update fields (e.g., partial fill qty or sync TRADED first fill).
             let fill = Self::extract_fill_delta(&order, update);
             Self::apply_fill_fields(&mut order, update);
             return Ok(fill);
@@ -2008,6 +2004,7 @@ impl OrderManagementSystem {
         freeze_limit: i64,
     ) -> Result<SuperOrderPlacement, OmsError> {
         // Step 0a: pure-rule validation (exit_rules — zero I/O).
+        validation::refuse_corrupt_state_halt(self.halt.as_ref().map(|h| h.cause))?;
         exit_rules::validate_super_order_request(&request)?;
 
         // I-P1-11: the segment this order is booked under is the one its wire
@@ -2669,12 +2666,11 @@ impl OrderManagementSystem {
         &mut self,
         request: PlaceForeverOcoRequest,
     ) -> Result<String, OmsError> {
-        // Step 0: pure-rule validation (CNC/MTF hard gate, finite prices,
-        // OCO-leg completeness, I-P0-03 expiry gate).
+        // Step 0: pure-rule validation (CNC/MTF hard gate, finite prices, OCO-leg, expiry).
+        validation::refuse_corrupt_state_halt(self.halt.as_ref().map(|h| h.cause))?;
         exit_rules::validate_forever_oco(&request)?;
 
-        // I-P1-11: booked under the segment the forever body carries (see
-        // `build_forever_request`). Parsed, never assumed.
+        // I-P1-11: booked under the segment the forever body carries (`build_forever_request`).
         let order_segment = wire_order_segment(EXCHANGE_SEGMENT_NSE_FNO, request.security_id)?;
 
         // Steps 1+2: rate limiter + circuit breaker.
@@ -2705,8 +2701,8 @@ impl OrderManagementSystem {
                 status: OrderStatus::Triggered,
                 traded_qty: 0,
                 avg_traded_price: 0.0,
-                // Forever/OCO is CNC/MTF (equity-class) — no lot size known.
-                lot_size: 0,
+                // Forever/OCO is CNC/MTF (equity-class, 1 share per unit).
+                lot_size: 1,
                 created_at_us: now_us,
                 updated_at_us: now_us,
                 needs_reconciliation: false,
@@ -2798,7 +2794,7 @@ impl OrderManagementSystem {
             status: initial_status,
             traded_qty: 0,
             avg_traded_price: 0.0,
-            lot_size: 0,
+            lot_size: 1,
             created_at_us: now_us,
             updated_at_us: now_us,
             needs_reconciliation: false,
@@ -2823,19 +2819,17 @@ impl OrderManagementSystem {
 
     /// Places an order with the freeze-limit escape hatch.
     ///
-    /// `quantity <= freeze_limit` ⇒ delegates to the plain [`Self::place_order`]
-    /// flow (ONE id — never call `/orders/slicing` under-freeze, behavior
-    /// undocumented, live-probe U5). `quantity > freeze_limit` ⇒ ONE
-    /// `POST /orders/slicing` (server-side split), array-tolerant
-    /// (`SlicingResponse`), EVERY returned id tracked as its own
-    /// `ManagedOrder` sharing one correlation_id. Dry-run oversize:
-    /// `compute_slices` ⇒ N paper orders.
+    /// `quantity <= freeze_limit` ⇒ delegates to [`Self::place_order`] (never call
+    /// `/orders/slicing` under-freeze, U5). `quantity > freeze_limit` ⇒ ONE
+    /// `POST /orders/slicing` (`SlicingResponse`), every returned id tracked under
+    /// one correlation_id. Dry-run oversize: `compute_slices` ⇒ N paper orders.
     #[instrument(skip_all, fields(security_id = request.security_id))]
     pub async fn place_order_sliced(
         &mut self,
         request: PlaceOrderRequest,
         freeze_limit: i64,
     ) -> Result<Vec<String>, OmsError> {
+        validation::refuse_corrupt_state_halt(self.halt.as_ref().map(|h| h.cause))?;
         // Within the freeze limit → the proven single-order flow.
         if !exit_rules::requires_slicing(request.quantity, freeze_limit) {
             let order_id = self.place_order(request).await?;
@@ -3623,8 +3617,16 @@ impl OrderManagementSystem {
                 avg_price,
             } => {
                 if let Some(mut order) = self.orders.get_mut(order_id) {
-                    order.traded_qty = *traded_qty;
-                    order.avg_traded_price = *avg_price;
+                    if validation::verify_fill_is_sane(
+                        order.traded_qty,
+                        *traded_qty,
+                        Some(*avg_price),
+                    ) {
+                        order.traded_qty = *traded_qty;
+                        order.avg_traded_price = *avg_price;
+                    } else {
+                        order.needs_reconciliation = true;
+                    }
                     if order.status != OrderStatus::Traded {
                         if is_valid_transition(order.status, OrderStatus::Traded) {
                             order.status = OrderStatus::Traded;
@@ -3637,7 +3639,11 @@ impl OrderManagementSystem {
             }
             ExecutionVerdict::PartiallyFilled { traded_qty, .. } => {
                 if let Some(mut order) = self.orders.get_mut(order_id) {
-                    order.traded_qty = *traded_qty;
+                    if validation::verify_fill_is_sane(order.traded_qty, *traded_qty, None) {
+                        order.traded_qty = *traded_qty;
+                    } else {
+                        order.needs_reconciliation = true;
+                    }
                     if order.status != OrderStatus::PartTraded
                         && is_valid_transition(order.status, OrderStatus::PartTraded)
                     {
@@ -3646,10 +3652,7 @@ impl OrderManagementSystem {
                     order.updated_at_us = now_us;
                 }
                 if elapsed_secs >= deadline_secs {
-                    // Partial-terminal: the remainder is NEVER silently
-                    // forgotten. Live policy actions (modify-to-aggressive /
-                    // cancel-remainder) are deliberately NOT implemented in
-                    // this dry-run PR — logged + flagged only.
+                    // Partial-terminal: flagged + logged for reconciliation (never forgotten).
                     if let Some(mut order) = self.orders.get_mut(order_id) {
                         order.needs_reconciliation = true;
                     }

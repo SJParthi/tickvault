@@ -162,7 +162,7 @@ pub fn build_router_with_auth(
             FEED_TOGGLE_PATH,
             axum::routing::post(handlers::feeds::set_feed),
         )
-        .layer(axum::middleware::from_fn_with_state(
+        .route_layer(axum::middleware::from_fn_with_state(
             auth_config.clone(),
             require_bearer_auth,
         ));
@@ -1288,7 +1288,7 @@ mod tests {
             },
             std::sync::Arc::new(state::SystemHealthStatus::new()),
         );
-        let router = build_router(state, &[], true);
+        let router = build_router(state.clone(), &[], true);
 
         let response = router
             .oneshot(
@@ -1301,5 +1301,19 @@ mod tests {
             .unwrap();
 
         assert_eq!(response.status(), axum::http::StatusCode::NOT_FOUND);
+
+        // Regression: protected_routes must use `.route_layer` (not `.layer`)
+        // so unmatched routes still return 404 when bearer auth is enabled.
+        let authed_router = build_router(state, &[], false);
+        let authed_404 = authed_router
+            .oneshot(
+                Request::builder()
+                    .uri("/nonexistent-with-auth")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(authed_404.status(), axum::http::StatusCode::NOT_FOUND);
     }
 }

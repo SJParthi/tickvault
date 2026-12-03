@@ -12623,6 +12623,44 @@ mod out_of_band_timestamp_tests {
             "id 27 on IDX_I is a DIFFERENT instrument"
         );
     }
+
+    #[test]
+    fn consume_tick_price_is_corrupt_exact_boundaries() {
+        let mut agg = MultiTfAggregator::with_capacity(FeedStrategy::REFOLD, 4);
+        let receipt = (i64::from(CANDLE_OPEN) + 962 - 19_800) * 1_000_000_000;
+
+        let mut at_max = tick(13, SEG_IDX, 0, MAX_PLAUSIBLE_LTP, 0);
+        at_max.received_at_nanos = receipt;
+        let s_max = agg.consume_tick(Feed::Dhan, &at_max, None, ignore_seal);
+        assert!(
+            !s_max.refused_price && s_max.untraded_timestamp,
+            "exact MAX_PLAUSIBLE_LTP must be accepted as untraded, not refused"
+        );
+
+        let mut above_max = tick(13, SEG_IDX, 0, MAX_PLAUSIBLE_LTP * 2.0, 0);
+        above_max.received_at_nanos = receipt;
+        let s_above = agg.consume_tick(Feed::Dhan, &above_max, None, ignore_seal);
+        assert!(
+            s_above.refused_price && !s_above.untraded_timestamp,
+            "price strictly above MAX_PLAUSIBLE_LTP must be refused"
+        );
+
+        let mut at_zero = tick(13, SEG_IDX, 0, 0.0, 0);
+        at_zero.received_at_nanos = receipt;
+        let s_zero = agg.consume_tick(Feed::Dhan, &at_zero, None, ignore_seal);
+        assert!(
+            !s_zero.refused_price && s_zero.untraded_timestamp,
+            "zero price on ts=0 tick must be accepted as untraded"
+        );
+
+        let mut below_zero = tick(13, SEG_IDX, 0, -0.01, 0);
+        below_zero.received_at_nanos = receipt;
+        let s_neg = agg.consume_tick(Feed::Dhan, &below_zero, None, ignore_seal);
+        assert!(
+            s_neg.refused_price && !s_neg.untraded_timestamp,
+            "negative price on ts=0 tick must be refused"
+        );
+    }
 }
 
 /// The day-gate permutation sweep (moved to its own file, LF-9).

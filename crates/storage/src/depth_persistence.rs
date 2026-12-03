@@ -3441,7 +3441,9 @@ impl DepthWriter {
                     // written on the drain below; park them in RAM instead
                     // while the bound allows. Counted as rescued now, like a
                     // queued batch; the floor stays held.
-                    if (range.0 == 0 || unbacked) && self.park_rescue_fits(&returned) {
+                    if !(self.wal_defer_check)(range.0, range.1, unbacked)
+                        && self.park_rescue_fits(&returned)
+                    {
                         self.park_rescue(returned);
                         wm.note_depth_handed_off();
                         self.rescued = self.rescued.saturating_add(rows as u64);

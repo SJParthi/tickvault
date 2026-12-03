@@ -1587,47 +1587,34 @@ fn grep_walk(
             }
             continue;
         }
+        // Only read regular files (never follow symlinks or block on FIFOs/devices).
+        if !ft.is_file() {
+            continue;
+        }
         if let Some(glob) = file_glob
             && !legacy_fnmatch(&name, glob)
         {
             continue;
         }
-        let Ok(meta) = std::fs::metadata(&path) else {
+        let Ok(file) = std::fs::File::open(&path) else {
             continue;
         };
-        if meta.len() > 2_000_000 {
+        let Ok(meta) = file.metadata() else {
+            continue;
+        };
+        if !meta.file_type().is_file() || meta.len() > 2_000_000 {
             continue;
         }
-        let Ok(bytes) = std::fs::read(&path) else {
+        let mut bytes = Vec::new();
+        if std::io::Read::read_to_end(&mut std::io::Read::take(file, 2_000_001), &mut bytes)
+            .is_err()
+            || bytes.len() > 2_000_000
+        {
             continue;
-        };
+        }
         let text = legacy_textmode(&decode_utf8_ignore(&bytes));
         for (idx, line) in legacy_file_lines(&text).iter().enumerate() {
             if regex.is_match(line) {
-                // PARITY (review r3 LOW-a): legacy's
-                // `full_path.relative_to(root)` raises ValueError on the
-                // FIRST match under an absolute `path` arg outside the repo
-                // root; the dispatcher wraps it as the -32000
-                // `tool grep_codebase failed: ...` error. Mirror the legacy runtime
-                // 3.11 text byte-for-byte (verified live:
-                // `'/x/y' is not in the subpath of '/a' OR one path is
-                // relative and the other is absolute.`). Relative `../`
-                // escapes NEVER take this arm on either side — both are
-                // lexical prefix matches that yield ../-prefixed rel paths.
-                // Residual (ledger): the legacy runtime formats via repr(), which would
-                // escape a quote/control char inside a path — unreachable
-                // for real repo/fixture paths.
-                //
-                // PARITY (review r4 LOW-1): the check is a pathlib-PARTS
-                // string prefix, NOT Rust `strip_prefix` — Rust components
-                // collapse the POSIX `//` root into `/`, so a
-                // `//<root>/sub` path arg would strip successfully and
-                // fail OPEN (ok:true) where the legacy runtime raises ('//' and '/'
-                // are DIFFERENT root parts to pathlib). Both sides of the
-                // comparison are pathlib-normalized already (search_root
-                // via pathlib_lexical; repo root at config load), so a
-                // plain `<root>/` string prefix is exactly pathlib's
-                // parts-prefix rule for a multi-component root.
                 let rel = match legacy_relative_to(&path, root) {
                     Some(p) => p,
                     None => {
@@ -1675,6 +1662,15 @@ pub fn tool_grep_codebase(
     file_glob: Option<&str>,
 ) -> Result<Value, String> {
     let max_matches = 200usize;
+    if let Some(glob) = file_glob
+        && glob.chars().count() > 256
+    {
+        return Ok(json!({
+            "ok": false,
+            "pattern": pattern,
+            "error": "file_glob exceeds 256-character limit",
+        }));
+    }
     let root = &ctx.repo_root;
     // pathlib-normalize the arg-derived search root (legacy's
     // `root / path` drops `.` components at Path construction) so every
@@ -1687,6 +1683,17 @@ pub fn tool_grep_codebase(
         }
         None => root.clone(),
     };
+    // Confine searches strictly inside canonical `repo_root` so relative `../`
+    // or symlinked subdirectories cannot escape the repository.
+    if let (Ok(canon_root), Ok(canon_search)) = (root.canonicalize(), search_root.canonicalize())
+        && !canon_search.starts_with(&canon_root)
+    {
+        return Ok(json!({
+            "ok": false,
+            "pattern": pattern,
+            "error": "path escapes repository root",
+        }));
+    }
     let regex = match regex::Regex::new(pattern) {
         Ok(r) => r,
         Err(err) => {
@@ -1844,9 +1851,27 @@ fn cloudwatch_via_sigv4(
             "error": format!("CloudWatch FilterLogEvents HTTP {}: {}", status.as_u16(), detail),
         });
     }
-    let payload = read_body_capped(resp, HTTP_REPLY_MAX_BYTES)
-        .map(|(b, _)| decode_utf8_replace(&b))
-        .unwrap_or_default();
+    let payload = match read_body_capped(resp, HTTP_REPLY_MAX_BYTES) {
+        Ok((b, false)) => decode_utf8_replace(&b),
+        Ok((_, true)) => {
+            return json!({
+                "ok": false,
+                "source": "cloudwatch_sigv4",
+                "log_group": group,
+                "region": region,
+                "error": "cloudwatch response exceeded HTTP_REPLY_MAX_BYTES cap",
+            });
+        }
+        Err(e) => {
+            return json!({
+                "ok": false,
+                "source": "cloudwatch_sigv4",
+                "log_group": group,
+                "region": region,
+                "error": format!("cloudwatch response read failed: {e}"),
+            });
+        }
+    };
     let events = parse_cloudwatch_events(&payload, limit);
     json!({
         "ok": true,
@@ -1912,9 +1937,25 @@ fn cloudwatch_via_portal(env: &dyn Env, filter_pattern: Option<&str>, limit: i64
                     ),
                 });
             }
-            let body = read_body_capped(r, HTTP_REPLY_MAX_BYTES)
-                .map(|(b, _)| decode_utf8_replace(&b))
-                .unwrap_or_default();
+            let body = match read_body_capped(r, HTTP_REPLY_MAX_BYTES) {
+                Ok((b, false)) => decode_utf8_replace(&b),
+                Ok((_, true)) => {
+                    return json!({
+                        "ok": false,
+                        "source": "portal",
+                        "portal_url": url,
+                        "error": "portal logs response exceeded HTTP_REPLY_MAX_BYTES cap",
+                    });
+                }
+                Err(e) => {
+                    return json!({
+                        "ok": false,
+                        "source": "portal",
+                        "portal_url": url,
+                        "error": format!("portal logs response read failed: {e}"),
+                    });
+                }
+            };
             if body.trim().is_empty() {
                 Value::Object(Map::new())
             } else {
@@ -2905,10 +2946,9 @@ mod tests {
     }
 
     #[test]
-    fn grep_relative_escape_still_returns_dotdot_prefixed_paths() {
-        // Review r3 nuance pin: a RELATIVE `../` escape is a lexical prefix
-        // match on both sides (pathlib keeps `..` verbatim) — it must stay
-        // ok:true with ../-prefixed rel paths, never the ValueError arm.
+    fn grep_refuses_relative_escape_and_long_glob() {
+        // Replaces the legacy parity test that followed `../` outside repo_root:
+        // canonical containment now refuses directory escapes before walking.
         let base = std::env::temp_dir().join(format!("tv-mcp-grepdd-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(base.join("root")).unwrap();
@@ -2919,9 +2959,10 @@ mod tests {
             cfg: config::EndpointsConfig::default(),
         };
         let out = tool_grep_codebase(&ctx, "GREP_DD_NEEDLE", Some("../sibling"), None).unwrap();
-        assert_eq!(out["ok"], json!(true));
-        assert_eq!(out["match_count"], json!(1));
-        assert_eq!(out["matches"][0]["file"], json!("../sibling/f.txt"));
+        assert_eq!(out["ok"], json!(false));
+        let long_glob = "*".repeat(257);
+        let glob_err = tool_grep_codebase(&ctx, "GREP_DD_NEEDLE", None, Some(&long_glob)).unwrap();
+        assert_eq!(glob_err["ok"], json!(false));
         let _ = std::fs::remove_dir_all(&base);
     }
 

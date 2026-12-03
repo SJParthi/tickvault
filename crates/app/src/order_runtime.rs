@@ -1739,6 +1739,13 @@ async fn run_order_runtime(
                         // tracked order; the reconcile is not gated on market
                         // hours here, since a lag is itself the signal.
                         run_reconcile_cycle(&mut oms, &risk, &mut book).await;
+                        maybe_publish_safety_state(
+                            safety_writer.as_ref(),
+                            &mut last_persisted_rev,
+                            &risk,
+                            &oms,
+                            chrono::Utc::now().timestamp(),
+                        );
                     }
                     Err(broadcast::error::RecvError::Closed) => {
                         // Structurally unreachable (the supervisor holds a
