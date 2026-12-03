@@ -692,6 +692,7 @@ mod tests {
             live_fill_events: Some(events),
             live_fill_positions: None,
             safety: crate::trade_safety::default_switch(),
+            safety_state_path: None,
         }
     }
 

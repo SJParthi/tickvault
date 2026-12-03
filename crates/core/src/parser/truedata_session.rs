@@ -234,6 +234,8 @@ fn itoa_u16(mut value: u16) -> SmallNum {
 fn push_query_escaped(out: &mut String, raw: &str) {
     for ch in raw.chars() {
         match ch {
+            '%' => out.push_str("%25"),
+            '+' => out.push_str("%2B"),
             '&' => out.push_str("%26"),
             '=' => out.push_str("%3D"),
             '?' => out.push_str("%3F"),

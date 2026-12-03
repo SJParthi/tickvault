@@ -1858,13 +1858,33 @@ pub async fn route<S: OpsShell>(event: &Value, shell: &S) -> Value {
     // json.loads (fail → 400). Ledger deviation: a parsed NON-OBJECT payload
     // (e.g. `[1]`) is treated as {} — the legacy runtime would AttributeError → 502
     // (untested edge, no real caller sends one).
+    let is_b64 = event
+        .get("isBase64Encoded")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let payload: Value = match event.get("body") {
         Some(Value::Object(o)) => Value::Object(o.clone()),
-        Some(Value::String(s)) if !s.is_empty() => match serde_json::from_str::<Value>(s) {
-            Ok(Value::Object(o)) => Value::Object(o),
-            Ok(_) => json!({}),
-            Err(_) => return resp(400, &json!({"error": "invalid JSON body"})),
-        },
+        Some(Value::String(s)) if !s.is_empty() => {
+            let decoded_owned;
+            let json_str: &str = if is_b64 {
+                use base64::Engine as _;
+                let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(s) else {
+                    return resp(400, &json!({"error": "invalid base64 body"}));
+                };
+                let Ok(text) = String::from_utf8(bytes) else {
+                    return resp(400, &json!({"error": "invalid UTF-8 body"}));
+                };
+                decoded_owned = text;
+                &decoded_owned
+            } else {
+                s.as_str()
+            };
+            match serde_json::from_str::<Value>(json_str) {
+                Ok(Value::Object(o)) => Value::Object(o),
+                Ok(_) => json!({}),
+                Err(_) => return resp(400, &json!({"error": "invalid JSON body"})),
+            }
+        }
         _ => json!({}),
     };
 

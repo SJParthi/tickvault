@@ -550,7 +550,13 @@ const fn civil_to_epoch_secs(y: i64, mo: i64, d: i64, h: i64, mi: i64, s: i64) -
 #[must_use]
 pub fn parse_iso_timestamp(s: &str) -> Option<i64> {
     let b = s.as_bytes();
-    if b.len() < 19 {
+    if b.len() < 19
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || (b[10] != b'T' && b[10] != b' ')
+        || b[13] != b':'
+        || b[16] != b':'
+    {
         return None;
     }
     let num = |from: usize, to: usize| -> Option<i64> {

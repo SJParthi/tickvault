@@ -154,16 +154,60 @@ pub fn run_stdio_loop(ctx: &Ctx) {
     run_loop(ctx, stdin.lock(), stdout.lock());
 }
 
+/// Maximum JSON-RPC line length accepted on stdin (4 MiB). Protects against
+/// unbounded allocation on an unterminated giant line while leaving every
+/// legitimate MCP request untouched.
+const MAX_RPC_LINE_BYTES: u64 = 4 * 1024 * 1024;
+
 /// Generic body of [`run_stdio_loop`] over any reader/writer so the
-/// invalid-UTF-8 continuation behavior is unit-testable.
-fn run_loop<R: BufRead, W: Write>(ctx: &Ctx, mut input: R, mut out: W) {
+/// invalid-UTF-8 continuation and oversized-line cap behaviors are unit-testable.
+fn run_loop<R: BufRead, W: Write>(ctx: &Ctx, input: R, out: W) {
+    run_loop_with_limit(ctx, input, out, MAX_RPC_LINE_BYTES);
+}
+
+fn run_loop_with_limit<R: BufRead, W: Write>(
+    ctx: &Ctx,
+    mut input: R,
+    mut out: W,
+    max_line_bytes: u64,
+) {
     let mut buf: Vec<u8> = Vec::new();
     loop {
         buf.clear();
-        match input.read_until(b'\n', &mut buf) {
+        let n = match std::io::Read::take(&mut input, max_line_bytes.saturating_add(1))
+            .read_until(b'\n', &mut buf)
+        {
             Ok(0) => break, // EOF
-            Ok(_) => {}
+            Ok(n) => n,
             Err(_) => break, // genuine I/O error — not a decode error
+        };
+        if (n as u64) > max_line_bytes && !buf.ends_with(b"\n") {
+            // Drain the remainder of the oversized line without buffering it.
+            let mut sink = [0u8; 4096];
+            loop {
+                match input.fill_buf() {
+                    Ok([]) | Err(_) => break,
+                    Ok(avail) => {
+                        if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+                            input.consume(pos + 1);
+                            break;
+                        }
+                        let len = avail.len().min(sink.len());
+                        sink[..len].copy_from_slice(&avail[..len]);
+                        input.consume(len);
+                    }
+                }
+            }
+            let err = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": serde_json::Value::Null,
+                "error": { "code": -32700, "message": "request line exceeds 4 MiB limit" }
+            });
+            if let Ok(s) = serde_json::to_string(&err) {
+                let _ignored = writeln!(out, "{s}");
+                let _ignored = out.flush();
+            }
+            continue;
         }
         let raw = String::from_utf8_lossy(&buf);
         let Some(resp) = process_line(ctx, &raw) else {
@@ -414,5 +458,40 @@ mod tests {
             line.bytes().all(|b| b < 0x7f),
             "wire line must be pure ASCII after ensure_ascii: {line}"
         );
+    }
+
+    #[test]
+    fn oversized_line_drains_multi_chunk_and_serves_next_request() {
+        let ctx = test_ctx();
+        let mut input: Vec<u8> = vec![b'x'; 10_000];
+        input.push(b'\n');
+        input.extend_from_slice(
+            format!("{}\n", json!({"id": 42, "method": "initialize"})).as_bytes(),
+        );
+        let mut out: Vec<u8> = Vec::new();
+        run_loop_with_limit(&ctx, std::io::Cursor::new(input), &mut out, 128);
+        let text = String::from_utf8(out).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(
+            lines.len(),
+            2,
+            "expected parse error + next response: {text}"
+        );
+        let err_resp: Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(err_resp["error"]["code"], -32700);
+        let ok_resp: Value = serde_json::from_str(lines[1]).unwrap();
+        assert_eq!(ok_resp["id"], 42);
+        assert_eq!(ok_resp["result"]["serverInfo"]["name"], "tickvault-logs");
+    }
+
+    #[test]
+    fn oversized_line_without_trailing_newline_drains_cleanly_to_eof() {
+        let ctx = test_ctx();
+        let input: Vec<u8> = vec![b'y'; 5_000];
+        let mut out: Vec<u8> = Vec::new();
+        run_loop_with_limit(&ctx, std::io::Cursor::new(input), &mut out, 64);
+        let text = String::from_utf8(out).unwrap();
+        let resp: Value = serde_json::from_str(text.trim()).unwrap();
+        assert_eq!(resp["error"]["code"], -32700);
     }
 }
