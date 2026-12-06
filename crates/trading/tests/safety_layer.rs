@@ -1092,13 +1092,22 @@ mod proptest_oms_state_machine {
             }
         }
 
-        /// INVARIANT: Transit can only reach Pending or Rejected.
+        /// INVARIANT: Transit reaches broker ack/fill/terminal states only (never self, Triggered, or Closed).
         #[test]
-        fn transit_only_reaches_pending_or_rejected(
+        fn transit_only_reaches_broker_ack_or_fill_states(
             to in arb_order_status(),
         ) {
             let valid = is_valid_transition(OrderStatus::Transit, to);
-            let expected = to == OrderStatus::Pending || to == OrderStatus::Rejected;
+            let expected = matches!(
+                to,
+                OrderStatus::Pending
+                    | OrderStatus::Confirmed
+                    | OrderStatus::PartTraded
+                    | OrderStatus::Traded
+                    | OrderStatus::Cancelled
+                    | OrderStatus::Rejected
+                    | OrderStatus::Expired
+            );
             prop_assert_eq!(
                 valid,
                 expected,

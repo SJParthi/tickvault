@@ -271,21 +271,29 @@ mod oms_state_machine {
         }
     }
 
-    // -- Transit cannot skip to non-Pending/Rejected -----------------------
+    // -- Transit allows fast-fill broker states; still rejects Closed/Triggered --
 
     #[test]
-    fn transit_cannot_skip_to_traded() {
-        assert!(!is_valid_transition(
+    fn transit_allows_fast_fill_to_traded_and_blocks_closed() {
+        assert!(is_valid_transition(
             OrderStatus::Transit,
             OrderStatus::Traded
+        ));
+        assert!(!is_valid_transition(
+            OrderStatus::Transit,
+            OrderStatus::Closed
         ));
     }
 
     #[test]
-    fn transit_cannot_skip_to_confirmed() {
-        assert!(!is_valid_transition(
+    fn transit_allows_fast_ack_to_confirmed_and_blocks_triggered() {
+        assert!(is_valid_transition(
             OrderStatus::Transit,
             OrderStatus::Confirmed
+        ));
+        assert!(!is_valid_transition(
+            OrderStatus::Transit,
+            OrderStatus::Triggered
         ));
     }
 
