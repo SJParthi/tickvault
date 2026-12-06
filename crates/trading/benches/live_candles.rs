@@ -12,15 +12,16 @@
 //!   bound and walks all 500 open 1 s bars (and the 5 s frame's every fifth
 //!   second). That O(open bars) scan is in the Criterion figure, not in the
 //!   manual per-tick percentiles.
-//! * After Criterion, under `cargo bench` only, 1,000,000 `on_tick` calls are
-//!   timed one by one with `Instant` and p50 / p99 / p99.9 / max printed (each
-//!   figure includes one `Instant` pair, so it reads slightly high). No budget
-//!   key exists for this bench; nothing is gated.
+//! * After Criterion, under `cargo bench` only, 200,000 `on_tick` calls are
+//!   timed one by one and gated against the `live_candles` budget in
+//!   `quality/benchmark-budgets.toml` via `tail_gate`.
 //!
 //! Run: `cargo bench -p tickvault-trading --bench live_candles`
 
+#[path = "../../core/benches/support/tail_gate.rs"]
+mod tail_gate;
+
 use std::hint::black_box;
-use std::time::Instant;
 
 use criterion::{Criterion, Throughput, criterion_group};
 
@@ -34,8 +35,6 @@ const OPEN: u32 = DAY + 33_300;
 const NS: i64 = 1_000_000_000;
 const KEYS: u32 = 500;
 const FRAMES: [u32; 3] = [1, 5, 60];
-/// Timed calls in the manual percentile loop.
-const MANUAL_CALLS: usize = 1_000_000;
 
 fn key(id: u32) -> InstrumentKey {
     InstrumentKey {
@@ -101,35 +100,24 @@ fn bench_on_tick(c: &mut Criterion) {
     group.finish();
 }
 
-fn manual_percentiles() {
+fn live_candles_tail_gate() -> Result<(), String> {
     let mut feed = Feed::new();
-    let mut samples: Vec<u64> = Vec::with_capacity(MANUAL_CALLS);
-    for _ in 0..MANUAL_CALLS {
+    let mut gate = tail_gate::Gate::new("live_candles", "live_candles")?;
+    // `on_clock` + `out.clear()` run once per 500 ticks (0.2% of samples),
+    // strictly above the 99th percentile (rank 198,000 of 200,000).
+    gate.case("on_tick_500x3", |_| {
         let (k, s, r, px, cum, last) = feed.next();
-        let t0 = Instant::now();
-        let v = feed.book.on_tick(k, s, r, px, cum, &mut feed.out);
-        let dt = t0.elapsed();
-        black_box(v);
-        samples.push(u64::try_from(dt.as_nanos()).unwrap_or(u64::MAX));
+        let v = black_box(feed.book.on_tick(k, s, r, px, cum, &mut feed.out));
         if last {
             feed.book.on_clock(i64::from(s) * NS, &mut feed.out);
             feed.out.clear();
         }
-    }
-    samples.sort_unstable();
-    let at = |num: usize, den: usize| samples[(samples.len() * num / den).min(samples.len() - 1)];
-    let c = feed.book.counters();
-    println!(
-        "live_candles on_tick ({KEYS} keys x {} frames, {MANUAL_CALLS} calls): \
-         p50 {} ns, p99 {} ns, p99.9 {} ns, max {} ns; closed by tick {}, by clock {}",
-        FRAMES.len(),
-        at(50, 100),
-        at(99, 100),
-        at(999, 1_000),
-        samples.last().copied().unwrap_or(0),
-        c.closed_by_tick,
-        c.closed_by_clock,
-    );
+        matches!(
+            v,
+            tickvault_trading::brutex_host::live_candles::TickVerdict::Accepted { .. }
+        )
+    });
+    gate.finish()
 }
 
 criterion_group!(benches, bench_on_tick);
@@ -137,7 +125,5 @@ criterion_group!(benches, bench_on_tick);
 fn main() {
     benches();
     Criterion::default().configure_from_args().final_summary();
-    if std::env::args().any(|a| a == "--bench") {
-        manual_percentiles();
-    }
+    tail_gate::run_under_bench("live_candles", live_candles_tail_gate);
 }

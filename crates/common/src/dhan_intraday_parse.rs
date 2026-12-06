@@ -539,4 +539,101 @@ mod tests {
             IntradayCellFaults::default()
         );
     }
+
+    #[test]
+    fn parse_intraday_1m_candles_rejects_each_single_column_length_mismatch() {
+        // Every individual column mismatch (while the other five arrays all
+        // have length 2) must reject the whole body cleanly.
+        let cases = [
+            (
+                "open",
+                r#"{"open":[1.0],"high":[1.0,2.0],"low":[1.0,2.0],"close":[1.0,2.0],"volume":[1,2],"timestamp":[1780380120,1780380180]}"#,
+            ),
+            (
+                "high",
+                r#"{"open":[1.0,2.0],"high":[1.0],"low":[1.0,2.0],"close":[1.0,2.0],"volume":[1,2],"timestamp":[1780380120,1780380180]}"#,
+            ),
+            (
+                "low",
+                r#"{"open":[1.0,2.0],"high":[1.0,2.0],"low":[1.0],"close":[1.0,2.0],"volume":[1,2],"timestamp":[1780380120,1780380180]}"#,
+            ),
+            (
+                "close",
+                r#"{"open":[1.0,2.0],"high":[1.0,2.0],"low":[1.0,2.0],"close":[1.0],"volume":[1,2],"timestamp":[1780380120,1780380180]}"#,
+            ),
+            (
+                "volume",
+                r#"{"open":[1.0,2.0],"high":[1.0,2.0],"low":[1.0,2.0],"close":[1.0,2.0],"volume":[1],"timestamp":[1780380120,1780380180]}"#,
+            ),
+        ];
+        for (col, body) in cases {
+            let (candles, faults) = parse_intraday_1m_candles(body);
+            assert!(
+                candles.is_empty(),
+                "single-column length mismatch on `{col}` must return zero candles"
+            );
+            assert_eq!(
+                faults,
+                IntradayCellFaults::default(),
+                "whole-body mismatch on `{col}` must count zero cell faults"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_intraday_1m_candles_volume_float_max_abs_is_strictly_exclusive() {
+        // Exact boundary ±VOLUME_FLOAT_MAX_ABS (9.2e18) MUST be coerced to 0
+        // (strict `<`, not `<=`), while a slightly smaller finite float parses.
+        let body = r#"{"open":[1.0,2.0,3.0],"high":[1.0,2.0,3.0],"low":[1.0,2.0,3.0],
+                       "close":[1.0,2.0,3.0],"volume":[9.2e18,-9.2e18,9.1e18],
+                       "timestamp":[1780380120,1780380180,1780380240]}"#;
+        let (candles, faults) = parse_intraday_1m_candles(body);
+        assert_eq!(candles.len(), 3);
+        assert_eq!(candles[0].volume, 0, "+VOLUME_FLOAT_MAX_ABS must coerce");
+        assert_eq!(candles[1].volume, 0, "-VOLUME_FLOAT_MAX_ABS must coerce");
+        assert_eq!(
+            candles[2].volume, 9_100_000_000_000_000_000,
+            "strictly below VOLUME_FLOAT_MAX_ABS must parse"
+        );
+        assert_eq!(faults.coerced_volumes, 2);
+        assert_eq!(faults.skipped_rows, 0);
+    }
+
+    #[test]
+    fn zero_candle_body_is_malformed_rejects_each_single_non_empty_column() {
+        // Only all-six-empty is benign; ANY single non-empty column while the
+        // other five are empty must classify as malformed.
+        let cases = [
+            (
+                "open",
+                r#"{"open":[1.0],"high":[],"low":[],"close":[],"volume":[],"timestamp":[]}"#,
+            ),
+            (
+                "high",
+                r#"{"open":[],"high":[1.0],"low":[],"close":[],"volume":[],"timestamp":[]}"#,
+            ),
+            (
+                "low",
+                r#"{"open":[],"high":[],"low":[1.0],"close":[],"volume":[],"timestamp":[]}"#,
+            ),
+            (
+                "close",
+                r#"{"open":[],"high":[],"low":[],"close":[1.0],"volume":[],"timestamp":[]}"#,
+            ),
+            (
+                "volume",
+                r#"{"open":[],"high":[],"low":[],"close":[],"volume":[1],"timestamp":[]}"#,
+            ),
+            (
+                "timestamp",
+                r#"{"open":[],"high":[],"low":[],"close":[],"volume":[],"timestamp":[1780380120]}"#,
+            ),
+        ];
+        for (col, body) in cases {
+            assert!(
+                zero_candle_body_is_malformed(body),
+                "single non-empty `{col}` array must classify as malformed"
+            );
+        }
+    }
 }

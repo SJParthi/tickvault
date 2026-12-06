@@ -630,6 +630,13 @@ impl DeferredDepth {
         let path = wal_dir.join(DEFERRED_DEPTH_FILE);
         let aside = wal_dir.join(format!("{DEFERRED_DEPTH_FILE}.rejected.{}", wall_nanos())); // APPROVED: boot-time, once
         let moved = std::fs::rename(&path, &aside).is_ok();
+        if moved && let Err(err) = crate::seal_spill::sync_directory(wal_dir) {
+            tracing::debug!(
+                dir = ?wal_dir,
+                error = %err,
+                "deferred-depth rejected-rename parent directory sync unsupported"
+            );
+        }
         let high = crate::ws_frame_spill::highest_frame_seq_on_disk(wal_dir);
         self.overflow_high_seq
             .fetch_max(if high == 0 { u64::MAX } else { high }, Ordering::AcqRel);
@@ -948,6 +955,17 @@ impl DeferredDepth {
                  a crash before the next successful persist would lose the newest marks"
             );
             return false;
+        }
+        // Durable directory entry after rename so a host power cut cannot
+        // revert the directory metadata (matching `wal_unapplied_ranges.rs`).
+        if let Some(parent) = path.parent()
+            && let Err(err) = crate::seal_spill::sync_directory(parent)
+        {
+            tracing::debug!(
+                dir = ?parent,
+                error = %err,
+                "deferred-depth parent directory sync unsupported"
+            );
         }
         if self.persist_failing.swap(false, Ordering::AcqRel) {
             tracing::info!(
