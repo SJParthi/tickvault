@@ -888,6 +888,18 @@ If you do NOT get a 'tickvault started' message by 8:40 AM, the \
                 "skipped": "drain_hold"
             }));
         }
+        if let Some(until) = read_keep_alive_until(ssm, &env.keep_alive_param).await
+            && now < until
+        {
+            info!(
+                keep_alive_until = %until,
+                "daily_stop — keep-alive override active, box kept running"
+            );
+            return Ok(json!({
+                "mode": "daily_stop", "state": state, "stopped": false,
+                "skipped": "keep_alive"
+            }));
+        }
         let stopped = try_self_stop(ec2, &env.instance_id).await;
         if !stopped {
             error!(
@@ -936,6 +948,18 @@ If you do NOT get a 'tickvault started' message by 8:40 AM, the \
             return Ok(json!({
                 "mode": "stop_check", "state": state, "alerted": false,
                 "skipped": "drain_hold"
+            }));
+        }
+        if let Some(until) = read_keep_alive_until(ssm, &env.keep_alive_param).await
+            && now < until
+        {
+            info!(
+                keep_alive_until = %until,
+                "stop_check — keep-alive override active; box deliberately still running"
+            );
+            return Ok(json!({
+                "mode": "stop_check", "state": state, "alerted": false,
+                "skipped": "keep_alive"
             }));
         }
         let Some(_) = launch_time else {

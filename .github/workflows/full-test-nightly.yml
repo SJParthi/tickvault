@@ -225,8 +225,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo test -p tickvault-core --features loom --test loom_activity_watchdog \
-            --test loom_ghost_register --test loom_ws_decoupling
+          cargo test -p tickvault-core --features loom --test loom_activity_watchdog --test loom_ghost_register --test loom_ws_decoupling
+          cargo test -p tickvault-storage --features loom --test loom_wal_applied_watermark --test loom_wal_deferred_depth --test loom_wal_frame_fate
           cargo test -p tickvault-trading --features loom --test loom_circuit_breaker
 
       - name: Open regression issue on failure

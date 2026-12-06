@@ -427,7 +427,7 @@
         {
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT ts, security_id, segment, ltp, volume FROM ticks ORDER BY ts DESC LIMIT 50;",
+          "rawSql": "SELECT dateadd('m', -330, ts) AS trade_time, security_id, segment, ltp, volume FROM ticks WHERE ts >= date_trunc('day', dateadd('m', 330, now())) ORDER BY ts DESC LIMIT 50;",
           "refId": "A"
         }
       ]

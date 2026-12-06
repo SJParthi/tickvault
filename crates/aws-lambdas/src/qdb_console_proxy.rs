@@ -79,7 +79,7 @@ pub const READ_CHUNK: usize = 262_144;
 pub const SQL_ALLOWED_PREFIXES: [&str; 4] = ["select", "show", "explain", "with"];
 
 /// Banned mutating keywords, whole-word, anywhere (parity: `_SQL_BANNED`).
-pub const SQL_BANNED: [&str; 25] = [
+pub const SQL_BANNED: [&str; 26] = [
     "insert",
     "update",
     "delete",
@@ -97,6 +97,7 @@ pub const SQL_BANNED: [&str; 25] = [
     "checkpoint",
     "snapshot",
     "cancel",
+    "cancel_query",
     "set",
     "refresh",
     "detach",
@@ -580,7 +581,7 @@ pub fn handle_core(event: &Value, qdb_base: &str, upstream: &mut dyn Upstream) -
     // (QuestDB answers a FRAMED chunked 405 in 1.2ms; HEAD /index.html is
     // live-unverified — don't change untested behavior). The browser URL
     // stays "/"; the shell's RELATIVE asset refs resolve identically.
-    if method == "GET" && path == "/" {
+    if method == "GET" && (path == "/" || path.is_empty()) {
         path = "/index.html".to_string();
     }
 
@@ -1070,6 +1071,7 @@ mod tests {
                 "checkpoint",
                 "snapshot",
                 "cancel",
+                "cancel_query",
                 "set",
                 "refresh",
                 "detach",

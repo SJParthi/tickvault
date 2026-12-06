@@ -455,11 +455,24 @@ fn redact_json_string_field(input: &str, key: &str) -> String {
         let consumed_len = rest.len() - value_body.len();
         out.push_str(&rest[..consumed_len]);
         out.push_str("[REDACTED]");
-        // Skip the original value up to the closing quote (no escapes in
-        // token material; a backslash would end the redacted span early but
-        // never RE-EXPOSE anything — the value chars are skipped, not kept).
-        let value_end = value_body.find('"').unwrap_or(value_body.len());
-        rest = &value_body[value_end..];
+        // Skip the original value up to the unescaped closing quote so an
+        // escaped quote (`\"`) inside a string value cannot terminate
+        // redaction early and expose the remainder of the secret.
+        let bytes = value_body.as_bytes();
+        let mut idx = 0;
+        let mut escaped = false;
+        while idx < bytes.len() {
+            let b = bytes[idx];
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                break;
+            }
+            idx += 1;
+        }
+        rest = &value_body[idx..];
     }
     out.push_str(rest);
     out
@@ -1599,5 +1612,33 @@ mod tests {
         assert!(ilp_symbol_is_clean(
             sanitize_ilp_symbol("NIF\u{200b}TY").as_ref()
         ));
+    }
+
+    #[test]
+    fn test_redact_json_string_field_handles_escaped_quotes_and_backslashes() {
+        let escaped_quote = r#"{"accessToken":"secret\"part_two\"tail","status":"ok"}"#;
+        let out = capture_rest_error_body(escaped_quote);
+        assert!(!out.contains("secret"), "prefix leaked: {out}");
+        assert!(
+            !out.contains("part_two"),
+            "escaped-quote suffix leaked: {out}"
+        );
+        assert!(!out.contains("tail"), "post-escape tail leaked: {out}");
+        assert!(
+            out.contains("\"accessToken\":\"[REDACTED]\""),
+            "missing marker: {out}"
+        );
+        assert!(
+            out.contains("\"status\":\"ok\""),
+            "sibling field corrupted: {out}"
+        );
+
+        let escaped_backslash = r#"{"accessToken":"secret\\","status":"visible"}"#;
+        let out2 = capture_rest_error_body(escaped_backslash);
+        assert!(!out2.contains("secret"), "secret leaked: {out2}");
+        assert!(
+            out2.contains("\"status\":\"visible\""),
+            "escaped trailing backslash swallowed sibling field: {out2}"
+        );
     }
 }

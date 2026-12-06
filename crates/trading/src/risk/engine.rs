@@ -217,6 +217,12 @@ impl RiskEngine {
     /// number.
     pub const MAX_TRACKED_POSITIONS: usize = 25_000;
 
+    /// Upper plausibility ceiling for a single instrument's mark-to-market price
+    /// (₹10 crore per unit — matching `MAX_PLAUSIBLE_LTP`). Any larger finite
+    /// value (e.g. a corrupt `1e25` wire float) is rejected before it can
+    /// saturate `unrealized_total` and erase real losses (CRIT-02).
+    pub const MAX_PLAUSIBLE_MARK_PRICE: f64 = 100_000_000.0;
+
     /// Creates a new risk engine with the given configuration.
     ///
     /// # Arguments
@@ -224,10 +230,20 @@ impl RiskEngine {
     /// * `max_position_lots` — maximum lots for any single instrument
     /// * `capital` — trading capital in rupees (for daily loss threshold calculation)
     pub fn new(max_daily_loss_percent: f64, max_position_lots: u32, capital: f64) -> Self {
+        let safe_pct = if max_daily_loss_percent.is_finite() && max_daily_loss_percent >= 0.0 {
+            max_daily_loss_percent
+        } else {
+            0.0
+        };
+        let safe_capital = if capital.is_finite() && capital >= 0.0 {
+            capital
+        } else {
+            0.0
+        };
         Self {
-            max_daily_loss_fraction: max_daily_loss_percent / 100.0,
+            max_daily_loss_fraction: safe_pct / 100.0,
             max_position_lots,
-            capital,
+            capital: safe_capital,
             positions: HashMap::with_capacity(POSITIONS_INITIAL_CAPACITY),
             market_prices: HashMap::with_capacity(POSITIONS_INITIAL_CAPACITY),
             non_flat: HashSet::with_capacity(POSITIONS_INITIAL_CAPACITY),
@@ -664,14 +680,19 @@ impl RiskEngine {
         segment: ExchangeSegment,
         current_price: f64,
     ) {
-        // RISK-GAP-02: Reject non-positive and non-finite prices.
-        if !current_price.is_finite() || current_price <= 0.0 {
+        // RISK-GAP-02: Reject non-positive, non-finite, and implausibly high prices.
+        if !current_price.is_finite()
+            || current_price <= 0.0
+            || current_price > Self::MAX_PLAUSIBLE_MARK_PRICE
+        {
             let reason = if current_price.is_nan() {
                 "nan"
             } else if current_price.is_infinite() {
                 "infinite"
-            } else {
+            } else if current_price <= 0.0 {
                 "non_positive"
+            } else {
+                "implausible_high"
             };
             // One literal label per arm: a non-literal label value sends the
             // macro down its allocating arm (a label `Vec` per call), so a NaN
@@ -681,8 +702,12 @@ impl RiskEngine {
                 "infinite" => {
                     metrics::counter!(MARK_REJECTED_COUNTER, "reason" => "infinite").increment(1);
                 }
-                _ => {
+                "non_positive" => {
                     metrics::counter!(MARK_REJECTED_COUNTER, "reason" => "non_positive")
+                        .increment(1);
+                }
+                _ => {
+                    metrics::counter!(MARK_REJECTED_COUNTER, "reason" => "implausible_high")
                         .increment(1);
                 }
             }
@@ -1101,7 +1126,7 @@ impl RiskEngine {
         // distinct instrument, it kept that real filled position in the book
         // and halted; allow restoring such a halted snapshot (still bounded at
         // 2x cap against untrusted oversized payloads).
-        let max_allowed = if snap.halt_reason == Some(RiskBreach::PositionCapacityExhausted) {
+        let max_allowed = if snap.halted || snap.halt_reason.is_some() {
             Self::MAX_TRACKED_POSITIONS.saturating_mul(2)
         } else {
             Self::MAX_TRACKED_POSITIONS
@@ -1168,10 +1193,23 @@ impl RiskEngine {
     /// Fail-closed halt when the on-disk trading safety checkpoint fails
     /// integrity or schema verification at boot. Never cleared by `reset_daily`.
     pub fn force_halt_corrupt_state(&mut self) {
+        let was_halted = self.halted;
+        let prior_reason = self.halt_reason;
         self.trigger_halt(RiskBreach::CorruptSafetyState);
         // Even if already halted for a daily-clearable breach, upgrade the
         // reason to `CorruptSafetyState` so 16:00 IST `reset_daily` can never
-        // clear a corrupt-state latch.
+        // clear a corrupt-state latch, and still alert loudly on the upgrade.
+        if was_halted && prior_reason != Some(RiskBreach::CorruptSafetyState) {
+            error!(
+                code = ErrorCode::RiskGapPreTrade.code_str(),
+                prior_reason = ?prior_reason,
+                realized_pnl = self.total_realized_pnl,
+                "RISK-GAP-01 CRITICAL: escalating existing halt to permanent CorruptSafetyState latch"
+            );
+            if let Some(ref sink) = self.alert_sink {
+                sink.fire_risk_halt("CorruptSafetyState");
+            }
+        }
         self.halted = true;
         self.halt_reason = Some(RiskBreach::CorruptSafetyState);
         self.state_revision = self.state_revision.wrapping_add(1);

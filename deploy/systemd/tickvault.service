@@ -555,10 +555,17 @@ PrivateTmp=true
 #
 #   5 + 30 + 75 + 5 + 2 + 10 + 3 + 10       = 140s
 #
-# and the timeout moves to 165 = 140 + the 25s margin this file prefers. No
-# drain budget is shrunk. OpenTelemetry adds nothing while tracing is off in
-# config/base.toml. The longest `systemctl stop` or `restart` can now take up
-# to 165s; the 17:30 stop still ends long before the 17:45 stop-verify.
+# Wave-12 adds two bounded 2s flushes on the same sequential shutdown path:
+#   ORDER_RUNTIME_SHUTDOWN_BUDGET_SECS      = 2   (flush SafetyStateWriter on exit;
+#                                                  crates/app/src/order_runtime.rs)
+#   LOG_GUARD_FLUSH_BUDGET_SECS             = 2   (flush tracing WorkerGuards instead
+#                                                  of Box::leak; observability.rs)
+#   5 + 30 + 75 + 5 + 2 + 10 + 3 + 2 + 10 + 2 = 144s (21s margin inside 165s >= 20s floor).
+#
+# and the timeout stays at 165 = 144 + 21s margin. No drain budget is shrunk.
+# OpenTelemetry adds nothing while tracing is off in config/base.toml. The longest
+# `systemctl stop` or `restart` can take up to 165s; the 17:30 stop still ends
+# long before the 17:45 stop-verify.
 #
 # Pinned by crates/app/tests/shutdown_budget_fits_systemd_guard.rs — the
 # relationship, not the number: raising any app budget past this timeout

@@ -201,16 +201,14 @@ const BOARD_HTML: &str = r##"<!DOCTYPE html>
   tokenEl.value = sessionStorage.getItem("tv_api_token") || "";
   document.getElementById("saveToken").addEventListener("click", function () {
     sessionStorage.setItem("tv_api_token", tokenEl.value.trim());
+    probDenied = false;
     refresh();
   });
   function authHeaders() {
-    var h = {};
-    var t = tokenEl.value.trim();
+    var h = {}, t = tokenEl.value.trim();
     if (t) { h["Authorization"] = "Bearer " + t; }
     return h;
   }
-
-  // ---------- tiny DOM helpers (textContent only) ----------
   function el(tag, cls, text) {
     var n = document.createElement(tag);
     if (cls) n.className = cls;
@@ -366,7 +364,8 @@ const BOARD_HTML: &str = r##"<!DOCTYPE html>
     strip.appendChild(xfCell);
   }
 
-  // ---------- 6. problems (bearer-gated error log) ----------
+  // 6. problems (bearer-gated error log)
+  var probDenied = false;
   function probRow(sevCls, timeText, mainText, subText) {
     var p = el("div", "prob");
     p.appendChild(el("span", "sev " + sevCls));
@@ -382,10 +381,12 @@ const BOARD_HTML: &str = r##"<!DOCTYPE html>
     box.appendChild(probRow(sev, "—", msg, sub));
   }
   async function refreshProblems() {
+    if (probDenied) return;
     var box = document.getElementById("probList");
     try {
       var res = await fetch("/api/debug/logs/jsonl/latest", { headers: authHeaders() });
       if (res.status === 401) {
+        probDenied = true;
         renderProblemsMessage("a", "This panel needs the operator token.",
           "Paste it in the box at the top and press Save — everything else on this page works without it.");
         return;
@@ -418,7 +419,7 @@ const BOARD_HTML: &str = r##"<!DOCTYPE html>
           }
           mainText = String(msg).slice(0, 300) || "(no message)";
           subText = (code ? "code " + code + " · " : "") + (obj.target || "");
-        } catch (e) { /* raw line already set */ }
+        } catch (e) {}
         box.appendChild(probRow(sev, timeText, mainText, subText));
       });
     } catch (e) {
@@ -426,7 +427,6 @@ const BOARD_HTML: &str = r##"<!DOCTYPE html>
     }
   }
 
-  // ---------- poll loop ----------
   var updatedText = document.getElementById("updatedText");
   var updatedBox = document.getElementById("updated");
   var refreshing = false;
@@ -434,7 +434,7 @@ const BOARD_HTML: &str = r##"<!DOCTYPE html>
     if (refreshing) return;
     refreshing = true;
     try {
-      var res = await fetch("/api/board/data", { headers: authHeaders() });
+      var res = await fetch("/api/board/data");
       if (!res.ok) throw new Error("bad status");
       var d = await res.json();
       renderStatus(d);
@@ -442,7 +442,7 @@ const BOARD_HTML: &str = r##"<!DOCTYPE html>
       renderDb(d);
       updatedBox.className = "updated";
       updatedText.textContent = "Updated " + new Date().toLocaleTimeString();
-      refreshProblems();
+      await refreshProblems();
     } catch (e) {
       updatedBox.className = "updated err";
       updatedText.textContent = "reconnecting…";

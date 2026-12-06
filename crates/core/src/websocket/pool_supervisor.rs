@@ -896,7 +896,8 @@ pub fn depth200_held(connection_index: u8) -> Option<(u64, ExchangeSegment, i64)
     if first == 0 {
         return None;
     }
-    let since = since_slot.load(std::sync::atomic::Ordering::Relaxed);
+    let since = since_slot.load(std::sync::atomic::Ordering::Acquire);
+    std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
     let second = id_slot.load(std::sync::atomic::Ordering::Acquire);
     if first != second || since <= 0 {
         return None;
@@ -11812,6 +11813,21 @@ where
 
         tokio::select! {
             biased;
+            // Poll completed keepalive ping FIRST (plan item 44f + Wave-11):
+            // guarded by `pending_ping.is_some()` (one bool check when idle);
+            // when ready it clears `pending_ping = None` in O(1) so continuous
+            // `socket.recv()` traffic can never starve ping completion and
+            // stall commands, ghost unsubscribes, or future pings.
+            () = async {
+                match pending_ping.as_mut() {
+                    Some(ticket) => match ticket.await {
+                        Ok(()) | Err(SocketFailure) => {}
+                    },
+                    None => std::future::pending::<()>().await,
+                }
+            }, if pending_ping.is_some() => {
+                pending_ping = None;
+            }
             event = socket.recv() => {
                 action = handle_socket_event(event, supervisor, sink, throttle);
             }
@@ -11922,22 +11938,6 @@ where
                 if action == SupervisorAction::Continue {
                     action = overflow_probe_tick(supervisor, sink);
                 }
-            }
-            // The keepalive ping's answer, polled IN the select so the read
-            // arm above keeps running while the ping is on the wire (plan
-            // item 44f). Its outcome is counted and logged by the socket; there
-            // is nothing more for the supervisor to do with it — escalating a
-            // failed ping would turn "Dhan does not answer pings here" into a
-            // disconnect, worse than the behaviour being fixed.
-            () = async {
-                match pending_ping.as_mut() {
-                    Some(ticket) => match ticket.await {
-                        Ok(()) | Err(SocketFailure) => {}
-                    },
-                    None => std::future::pending::<()>().await,
-                }
-            }, if pending_ping.is_some() => {
-                pending_ping = None;
             }
         }
     }

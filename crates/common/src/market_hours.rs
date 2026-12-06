@@ -85,12 +85,10 @@ pub fn set_market_calendar_for_session(calendar: Arc<TradingCalendar>) -> bool {
 #[must_use]
 #[inline]
 pub fn is_trading_session_now() -> bool {
-    // If a calendar is installed, the trading-day answer is its real-clock
-    // `is_trading_day_today` (covers weekends AND NSE weekday holidays). No
-    // calendar → `None`, and the pure combiner falls back to the weekday-only
-    // in-session gate.
-    let calendar_trading_day_today = SESSION_CALENDAR.get().map(|c| c.is_trading_day_today());
+    let cal = SESSION_CALENDAR.get().map(Arc::as_ref);
+    let calendar_trading_day_today = cal.map(TradingCalendar::is_trading_day_today);
     combine_trading_session(is_within_trading_session_ist(), calendar_trading_day_today)
+        || in_muhurat_session_at(cal, chrono::Utc::now().timestamp())
 }
 
 /// [`is_trading_session_now`] for a given Unix second (UTC), so a caller that
@@ -103,7 +101,8 @@ pub fn is_trading_session_at(utc_secs: i64) -> bool {
     if TEST_FORCE_IN_MARKET_HOURS.load(std::sync::atomic::Ordering::Relaxed) {
         return true;
     }
-    let calendar_trading_day = SESSION_CALENDAR.get().map(|c| {
+    let cal = SESSION_CALENDAR.get().map(Arc::as_ref);
+    let calendar_trading_day = cal.map(|c| {
         chrono::DateTime::from_timestamp(
             utc_secs.saturating_add(i64::from(IST_UTC_OFFSET_SECONDS)),
             0,
@@ -111,6 +110,26 @@ pub fn is_trading_session_at(utc_secs: i64) -> bool {
         .is_none_or(|ist| c.is_trading_day(ist.date_naive()))
     });
     combine_trading_session(in_trading_session_at(utc_secs), calendar_trading_day)
+        || in_muhurat_session_at(cal, utc_secs)
+}
+
+/// Whether `utc_secs` falls inside a configured Muhurat trading session on its
+/// IST calendar date. Pure, O(1).
+#[must_use]
+pub fn in_muhurat_session_at(calendar: Option<&TradingCalendar>, utc_secs: i64) -> bool {
+    let Some(cal) = calendar else {
+        return false;
+    };
+    let Some(ist) = chrono::DateTime::from_timestamp(
+        utc_secs.saturating_add(i64::from(IST_UTC_OFFSET_SECONDS)),
+        0,
+    ) else {
+        return false;
+    };
+    let date = ist.date_naive();
+    let secs = ist_secs_of_day_at(utc_secs);
+    cal.muhurat_session_secs(date)
+        .is_some_and(|(start, end)| (start..end).contains(&secs))
 }
 
 /// Whether IST `date` had (or has) a Muhurat session, by the calendar
@@ -1194,4 +1213,70 @@ fn test_calendar_session_day_reports_trading_and_muhurat_end() {
             muhurat_end_secs: None,
         })
     );
+}
+
+#[cfg(test)]
+#[test]
+fn test_in_muhurat_session_at_boundaries() {
+    use crate::config::{MuhuratTradingEntry, TradingConfig};
+    let cfg = TradingConfig {
+        market_open_time: "09:00:00".to_string(),
+        market_close_time: "15:30:00".to_string(),
+        order_cutoff_time: "15:29:00".to_string(),
+        data_collection_start: "09:00:00".to_string(),
+        data_collection_end: "15:30:00".to_string(),
+        timezone: "Asia/Kolkata".to_string(),
+        max_orders_per_second: 10,
+        nse_holidays: vec![],
+        muhurat_trading_dates: vec![MuhuratTradingEntry {
+            date: "2026-11-08".to_string(),
+            name: "Diwali 2026".to_string(),
+            session_start_ist: "18:00".to_string(),
+            session_end_ist: "19:15".to_string(),
+        }],
+        nse_mock_trading_dates: vec![],
+    };
+    let cal = TradingCalendar::from_config(&cfg).expect("calendar");
+    let ist_unix = |y, m, d, h, min, s| {
+        chrono::NaiveDate::from_ymd_opt(y, m, d)
+            .expect("date")
+            .and_hms_opt(h, min, s)
+            .expect("hms")
+            .and_utc()
+            .timestamp()
+            - i64::from(IST_UTC_OFFSET_SECONDS)
+    };
+    // No calendar -> false.
+    assert!(!in_muhurat_session_at(
+        None,
+        ist_unix(2026, 11, 8, 18, 30, 0)
+    ));
+    // Before Muhurat start (17:59:59 IST) -> false.
+    assert!(!in_muhurat_session_at(
+        Some(&cal),
+        ist_unix(2026, 11, 8, 17, 59, 59)
+    ));
+    // Exact Muhurat start (18:00:00 IST) -> true.
+    assert!(in_muhurat_session_at(
+        Some(&cal),
+        ist_unix(2026, 11, 8, 18, 0, 0)
+    ));
+    // Inside Muhurat (18:45:00 IST) -> true.
+    assert!(in_muhurat_session_at(
+        Some(&cal),
+        ist_unix(2026, 11, 8, 18, 45, 0)
+    ));
+    // Exact Muhurat end (19:15:00 IST, half-open) -> false.
+    assert!(!in_muhurat_session_at(
+        Some(&cal),
+        ist_unix(2026, 11, 8, 19, 15, 0)
+    ));
+    // Non-Muhurat regular weekday at 18:30 IST -> false.
+    assert!(!in_muhurat_session_at(
+        Some(&cal),
+        ist_unix(2026, 11, 9, 18, 30, 0)
+    ));
+    // Out-of-range timestamps (DateTime::from_timestamp returns None) -> false.
+    assert!(!in_muhurat_session_at(Some(&cal), i64::MAX));
+    assert!(!in_muhurat_session_at(Some(&cal), i64::MIN));
 }

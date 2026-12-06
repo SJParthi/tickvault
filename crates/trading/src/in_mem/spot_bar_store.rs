@@ -144,7 +144,7 @@ pub fn total_bars_per_day_all_tfs() -> u32 {
         if tf.is_second_scale() {
             continue; // GDF-gated placeholder — zero rows until the GDF feed.
         }
-        total += bars_per_day(tf);
+        total = total.saturating_add(bars_per_day(tf));
     }
     total
 }
@@ -154,9 +154,10 @@ pub fn total_bars_per_day_all_tfs() -> u32 {
 /// 8-slot × 35-day envelope).
 #[must_use]
 pub fn estimated_capacity_bytes(spot_days: u32, slot_count: u32) -> u64 {
-    let bars =
-        u64::from(total_bars_per_day_all_tfs()) * u64::from(spot_days) * u64::from(slot_count);
-    bars * (core::mem::size_of::<RamBar>() as u64)
+    u64::from(total_bars_per_day_all_tfs())
+        .saturating_mul(u64::from(spot_days))
+        .saturating_mul(u64::from(slot_count))
+        .saturating_mul(core::mem::size_of::<RamBar>() as u64)
 }
 
 /// Outcome of one live upsert (test/forensics surface).
@@ -447,7 +448,7 @@ impl SpotBarStore {
             let capacity = if tf.is_second_scale() {
                 1
             } else {
-                (bars_per_day(tf) as usize) * (self.spot_days as usize)
+                (bars_per_day(tf) as usize).saturating_mul(self.spot_days as usize)
             };
             rings.push(TfRing::new(capacity.max(1)));
         }

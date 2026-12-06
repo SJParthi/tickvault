@@ -416,9 +416,91 @@ pub struct OrderRuntimeParams {
     pub safety_state_path: Option<std::path::PathBuf>,
 }
 
+/// Bounded wall-clock budget for cleanly shutting down the order runtime
+/// and flushing its crash-safe [`SafetyStateWriter`] checkpoint before exit
+/// (Wave-12). Counted in `shutdown_budget_fits_systemd_guard.rs`.
+pub const ORDER_RUNTIME_SHUTDOWN_BUDGET_SECS: u64 = 2;
+
+/// [`ORDER_RUNTIME_SHUTDOWN_BUDGET_SECS`] as a `Duration`.
+pub const ORDER_RUNTIME_SHUTDOWN_BUDGET: Duration =
+    Duration::from_secs(ORDER_RUNTIME_SHUTDOWN_BUDGET_SECS);
+
+/// Process-wide shutdown sender + registered supervisor handle for the single
+/// production order runtime (Wave-12).
+static ORDER_RUNTIME_SHUTDOWN_TX: std::sync::Mutex<Option<tokio::sync::watch::Sender<bool>>> =
+    std::sync::Mutex::new(None);
+static ORDER_RUNTIME_SUPERVISOR_HANDLE: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>> =
+    std::sync::Mutex::new(None);
+
+/// Registers the production supervisor handle returned by [`spawn_order_runtime`]
+/// so graceful shutdown can signal it and await its final safety-state flush.
+pub fn register_order_runtime_handle(handle: tokio::task::JoinHandle<()>) {
+    *ORDER_RUNTIME_SUPERVISOR_HANDLE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(handle);
+}
+
+/// Signals the registered order runtime to flush its final safety checkpoint
+/// and exit cleanly within `budget`. Returns `true` if no runtime was running
+/// or if it exited cleanly within `budget`.
+pub async fn shutdown_order_runtime(budget: Duration) -> bool {
+    let tx = ORDER_RUNTIME_SHUTDOWN_TX
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    let handle = ORDER_RUNTIME_SUPERVISOR_HANDLE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    match (tx, handle) {
+        (Some(tx), Some(handle)) => shutdown_order_runtime_with(tx, handle, budget).await,
+        (Some(tx), None) => {
+            if tx.send(true).is_err() {
+                tracing::debug!("order_runtime shutdown receiver already dropped");
+            }
+            true
+        }
+        (None, Some(handle)) => {
+            handle.abort();
+            tokio::time::timeout(budget, handle).await.is_ok()
+        }
+        (None, None) => true,
+    }
+}
+
+/// Pure testable core of [`shutdown_order_runtime`]: signals `tx` and awaits
+/// `handle` within `budget`, aborting on timeout so exit never stalls.
+pub async fn shutdown_order_runtime_with(
+    tx: tokio::sync::watch::Sender<bool>,
+    handle: tokio::task::JoinHandle<()>,
+    budget: Duration,
+) -> bool {
+    if tx.send(true).is_err() {
+        tracing::debug!("order_runtime shutdown receiver already dropped");
+    }
+    let abort_handle = handle.abort_handle();
+    if tokio::time::timeout(budget, handle).await.is_ok() {
+        true
+    } else {
+        abort_handle.abort();
+        false
+    }
+}
+
 /// Spawn the supervised order runtime. Returns the SUPERVISOR handle.
 // TEST-EXEMPT: orchestration spawn (supervisor loop around live channels); the pure helpers + state machine below are unit-tested, wiring pinned by test_rest_stack_wires_order_runtime
 pub fn spawn_order_runtime(params: OrderRuntimeParams) -> tokio::task::JoinHandle<()> {
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    *ORDER_RUNTIME_SHUTDOWN_TX
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(shutdown_tx);
+    spawn_order_runtime_with_shutdown(params, shutdown_rx)
+}
+
+fn spawn_order_runtime_with_shutdown(
+    params: OrderRuntimeParams,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let OrderRuntimeParams {
             config,
@@ -455,6 +537,10 @@ pub fn spawn_order_runtime(params: OrderRuntimeParams) -> tokio::task::JoinHandl
         // (5s → 300s cap) so a permanently-broken channel cannot storm.
         let mut consecutive_abnormal_exits: u32 = 0;
         loop {
+            if *shutdown_rx.borrow() {
+                metrics::gauge!("tv_order_runtime_up").set(0.0);
+                return;
+            }
             let order_rx = match pending_first_rx.take() {
                 Some(rx) => rx,
                 // Respawn path: re-subscribe (events during the dead window
@@ -478,13 +564,26 @@ pub fn spawn_order_runtime(params: OrderRuntimeParams) -> tokio::task::JoinHandl
             };
             let mark_rx_shared = Arc::clone(&mark_rx);
             let live_fill_shared = live_fill_rx.clone();
+            let inner_shutdown = shutdown_rx.clone();
             let run_started = std::time::Instant::now();
             let inner = tokio::spawn(async move {
-                run_order_runtime(ctx, order_rx, mark_rx_shared, live_fill_shared).await
+                run_order_runtime(
+                    ctx,
+                    order_rx,
+                    mark_rx_shared,
+                    live_fill_shared,
+                    inner_shutdown,
+                )
+                .await
             });
             let reason = match inner.await {
-                // The inner loop is infinite; a clean return means the
-                // order-update broadcast CLOSED — structurally impossible
+                Ok(()) if *shutdown_rx.borrow() => {
+                    info!("order runtime supervisor: graceful shutdown complete");
+                    metrics::gauge!("tv_order_runtime_up").set(0.0);
+                    return;
+                }
+                // The inner loop is infinite; a clean return without shutdown means
+                // the order-update broadcast CLOSED — structurally impossible
                 // while this supervisor holds a sender clone, so treat it
                 // as an abnormal exit (WS-GAP-05 semantics).
                 Ok(()) => "clean_exit",
@@ -530,7 +629,14 @@ pub fn spawn_order_runtime(params: OrderRuntimeParams) -> tokio::task::JoinHandl
                  respawn; replayed REAL-account fill frames on the fresh book surface as \
                  loud orphan warns"
             );
-            tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        return;
+                    }
+                }
+            }
         }
     })
 }
@@ -627,6 +733,46 @@ fn self_test_window_ok(secs_of_day: u32) -> bool {
 /// positions + a latched HALT through day-2's entire session).
 fn reset_epoch(secs_of_day: u32, today: i64) -> i64 {
     if secs_of_day >= DAILY_RESET_SECS_OF_DAY_IST {
+        today
+    } else {
+        today.saturating_sub(1)
+    }
+}
+
+/// Post-Muhurat buffer before the daily risk/OMS reset fires (30 min after
+/// Muhurat session end, mirroring the regular 15:30 -> 16:00 gap).
+const MUHURAT_DAILY_RESET_MARGIN_SECS: u32 = 30 * 60;
+
+/// Wave-12: returns the IST seconds-of-day when the daily reset should fire for
+/// `date`. On an ordinary day this is [`DAILY_RESET_SECS_OF_DAY_IST`] (16:00 IST).
+/// On a configured Diwali Muhurat trading day, defers the reset until
+/// `muhurat_end + 30m` (clamped at 86,400 so it rolls cleanly after midnight if
+/// session end is unpublished), preventing a 16:00 reset from wiping live
+/// Muhurat positions or daily-loss latches. O(1).
+#[must_use]
+pub fn daily_reset_secs_for_date(calendar: &TradingCalendar, date: chrono::NaiveDate) -> u32 {
+    if !calendar.is_muhurat_trading_day(date) {
+        return DAILY_RESET_SECS_OF_DAY_IST;
+    }
+    match calendar.muhurat_session_secs(date) {
+        Some((_start, end)) => end
+            .saturating_add(MUHURAT_DAILY_RESET_MARGIN_SECS)
+            .clamp(DAILY_RESET_SECS_OF_DAY_IST, SECONDS_PER_DAY),
+        None => SECONDS_PER_DAY,
+    }
+}
+
+/// Calendar- and Muhurat-aware reset epoch for `now_utc_secs`. O(1).
+#[must_use]
+pub fn reset_epoch_at(calendar: &TradingCalendar, now_utc_secs: i64) -> i64 {
+    let secs_of_day = ist_secs_of_day(now_utc_secs);
+    let today = ist_day_number(now_utc_secs);
+    let ist_secs = now_utc_secs.saturating_add(i64::from(IST_UTC_OFFSET_SECONDS));
+    let reset_secs = chrono::DateTime::from_timestamp(ist_secs, 0)
+        .map_or(DAILY_RESET_SECS_OF_DAY_IST, |dt| {
+            daily_reset_secs_for_date(calendar, dt.date_naive())
+        });
+    if secs_of_day >= reset_secs {
         today
     } else {
         today.saturating_sub(1)
@@ -1500,6 +1646,26 @@ fn apply_safety_boot_outcome(
     }
 }
 
+/// Wave-12: fail-closed runtime ENOSPC / disk-write halt check.
+///
+/// O(1) — single `AtomicBool::load(Acquire)` on [`SafetyStateWriter::has_write_failure`].
+/// If the background `tv-safety-state` thread has suffered an on-disk checkpoint
+/// write failure, halts BOTH [`RiskEngine`] (`CorruptSafetyState`) AND
+/// [`OrderManagementSystem`] (`SAFETY_STATE_WRITE_FAILED`, which preserves live
+/// open orders in RAM for exit/reconciliation while blocking every new placement).
+pub fn enforce_safety_writer_halt(
+    writer: Option<&tickvault_trading::safety_state::SafetyStateWriter>,
+    risk: &mut RiskEngine,
+    oms: &mut OrderManagementSystem,
+) -> bool {
+    if !writer.is_some_and(tickvault_trading::safety_state::SafetyStateWriter::has_write_failure) {
+        return false;
+    }
+    risk.force_halt_corrupt_state();
+    oms.halt_safety_state_write_failed();
+    true
+}
+
 /// O(1) revision check; publishes a fresh snapshot to the dedicated
 /// `tv-safety-state` writer thread ONLY when risk or OMS state changed.
 fn maybe_publish_safety_state(
@@ -1507,6 +1673,7 @@ fn maybe_publish_safety_state(
     last_rev: &mut SafetyStateRevision,
     risk: &RiskEngine,
     oms: &OrderManagementSystem,
+    calendar: &TradingCalendar,
     now_utc_secs: i64,
 ) {
     let Some(writer) = writer else { return };
@@ -1515,12 +1682,11 @@ fn maybe_publish_safety_state(
         return;
     }
     *last_rev = cur;
-    let secs_of_day = ist_secs_of_day(now_utc_secs);
     let today = ist_day_number(now_utc_secs);
     writer.publish(tickvault_trading::safety_state::TradingSafetyState {
         schema_version: tickvault_trading::safety_state::SAFETY_STATE_SCHEMA_VERSION,
         ist_day_ordinal: today,
-        reset_epoch: reset_epoch(secs_of_day, today),
+        reset_epoch: reset_epoch_at(calendar, now_utc_secs),
         saved_at_epoch_secs: u64::try_from(now_utc_secs).unwrap_or(0),
         risk: risk.snapshot_safety_state(),
         oms: oms.snapshot_safety_state(),
@@ -1542,6 +1708,7 @@ async fn run_order_runtime(
             >,
         >,
     >,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) {
     let config = &ctx.config;
     // ---- Construction (the proven trading_pipeline template) ----
@@ -1593,7 +1760,7 @@ async fn run_order_runtime(
 
     // Crash-safe daily persistence restore (disk read offloaded off Tokio worker).
     let now_boot = chrono::Utc::now().timestamp();
-    let default_boot_epoch = reset_epoch(ist_secs_of_day(now_boot), ist_day_number(now_boot));
+    let default_boot_epoch = reset_epoch_at(&ctx.calendar, now_boot);
     let (mut safety_writer, boot_reset_epoch) = if let Some(ref path) = ctx.safety_state_path {
         let load_path = path.clone();
         let outcome = match tokio::task::spawn_blocking(move || {
@@ -1696,10 +1863,38 @@ async fn run_order_runtime(
 
     loop {
         tokio::select! {
+            // ---- Arm 0 (Wave-12): graceful shutdown + final SafetyStateWriter flush ----
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    let now_utc = chrono::Utc::now().timestamp();
+                    maybe_publish_safety_state(
+                        safety_writer.as_ref(),
+                        &mut last_persisted_rev,
+                        &risk,
+                        &oms,
+                        &ctx.calendar,
+                        now_utc,
+                    );
+                    if let Some(writer) = safety_writer.take()
+                        && let Err(err) =
+                            tokio::task::spawn_blocking(move || drop(writer)).await
+                    {
+                        error!(
+                            code = ErrorCode::RiskGapPreTrade.code_str(),
+                            ?err,
+                            "RISK-GAP-01: order runtime safety writer shutdown flush join failed"
+                        );
+                    }
+                    info!("order runtime: graceful shutdown — final safety checkpoint flushed");
+                    return;
+                }
+            }
+
             // ---- Arm 1: order updates (Source=P filter at this boundary) ----
             update_result = order_rx.recv() => {
                 match update_result {
                     Ok(update) => {
+                        enforce_safety_writer_halt(safety_writer.as_ref(), &mut risk, &mut oms);
                         handle_order_update_event(
                             &mut oms, &mut risk, &mut book, &mut self_test,
                             &ctx, &update, config.order_runtime.paper_fill,
@@ -1710,6 +1905,7 @@ async fn run_order_runtime(
                             &mut last_persisted_rev,
                             &risk,
                             &oms,
+                            &ctx.calendar,
                             chrono::Utc::now().timestamp(),
                         );
                     }
@@ -1744,6 +1940,7 @@ async fn run_order_runtime(
                             &mut last_persisted_rev,
                             &risk,
                             &oms,
+                            &ctx.calendar,
                             chrono::Utc::now().timestamp(),
                         );
                     }
@@ -1816,6 +2013,7 @@ async fn run_order_runtime(
                     mark_channel_open = false;
                     continue;
                 };
+                enforce_safety_writer_halt(safety_writer.as_ref(), &mut risk, &mut oms);
                 let mut processed = 0usize;
                 let mut next = Some(first);
                 while let Some(m) = next {
@@ -1852,6 +2050,7 @@ async fn run_order_runtime(
                     &mut last_persisted_rev,
                     &risk,
                     &oms,
+                    &ctx.calendar,
                     now_us.div_euclid(1_000_000),
                 );
             }
@@ -1860,6 +2059,7 @@ async fn run_order_runtime(
             cmd = live_fill_arm::recv_live_fill(&mut live_fill_rx), if live_fill_open => {
                 match cmd {
                     Some(cmd) => {
+                        enforce_safety_writer_halt(safety_writer.as_ref(), &mut risk, &mut oms);
                         // LF-9 finding 4: a Mark changes no order and no
                         // position, so it skips the O(orders) republish scan
                         // (one per marked second per traded instrument).
@@ -1878,6 +2078,7 @@ async fn run_order_runtime(
                             &mut last_persisted_rev,
                             &risk,
                             &oms,
+                            &ctx.calendar,
                             chrono::Utc::now().timestamp(),
                         );
                     }
@@ -1897,6 +2098,7 @@ async fn run_order_runtime(
                     &mut last_persisted_rev,
                     &risk,
                     &oms,
+                    &ctx.calendar,
                     chrono::Utc::now().timestamp(),
                 );
             }
@@ -1906,6 +2108,8 @@ async fn run_order_runtime(
                 let now_utc = chrono::Utc::now().timestamp();
                 let secs_of_day = ist_secs_of_day(now_utc);
                 let today = ist_day_number(now_utc);
+
+                enforce_safety_writer_halt(safety_writer.as_ref(), &mut risk, &mut oms);
 
                 // Reconcile scheduler (market-hours gated + boot-once).
                 // E5: trading-day gated too — no weekend/holiday heartbeats.
@@ -1962,14 +2166,11 @@ async fn run_order_runtime(
                     republish_marks_wanted(&ctx.marks_wanted, &oms, &risk, &self_test);
                 }
 
-                // 16:00 IST daily reset — ONE block clears risk + oms +
+                // 16:00 IST daily reset (deferred past Muhurat close + 30m on
+                // Diwali Muhurat trading days) — ONE block clears risk + oms +
                 // mirror + tripwire + the marks gate (F16: single-task
                 // serialization makes this atomic vs in-flight fills).
-                // E1: EPOCH-keyed — a process suspended across [16:00,
-                // midnight) catches up on its first tick of the new day
-                // instead of carrying day-1 positions + a latched halt
-                // through day-2's whole session.
-                let epoch = reset_epoch(secs_of_day, today);
+                let epoch = reset_epoch_at(&ctx.calendar, now_utc);
                 if last_reset_epoch == i64::MIN {
                     // Boot: initialize the epoch only (empty book — nothing
                     // to reset; today's 16:00 boundary still fires).
@@ -1998,6 +2199,7 @@ async fn run_order_runtime(
                     &mut last_persisted_rev,
                     &risk,
                     &oms,
+                    &ctx.calendar,
                     now_utc,
                 );
             }
@@ -5275,7 +5477,9 @@ mod tests {
             u64::MAX,
             (u64::MAX, u64::MAX, u64::MAX, u32::MAX, usize::MAX, false),
         );
-        maybe_publish_safety_state(Some(&writer), &mut last_rev, &risk, &oms, now_utc);
+        let cal =
+            TradingCalendar::from_config(&load_test_config().trading).expect("default calendar");
+        maybe_publish_safety_state(Some(&writer), &mut last_rev, &risk, &oms, &cal, now_utc);
         // Drop flushes the pending checkpoint atomically to disk.
         drop(writer);
 

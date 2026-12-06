@@ -331,7 +331,7 @@ pub fn next_readiness_probe_wait_secs(now_ist_secs_of_day: u32) -> u64 {
     } else if now_ist_secs_of_day < close {
         0
     } else {
-        u64::from(SECONDS_PER_DAY - now_ist_secs_of_day) + u64::from(trigger)
+        u64::from(SECONDS_PER_DAY.saturating_sub(now_ist_secs_of_day)) + u64::from(trigger)
     }
 }
 

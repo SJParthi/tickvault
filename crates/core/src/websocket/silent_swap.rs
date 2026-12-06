@@ -171,6 +171,11 @@ pub struct SilentSwapRegister {
     elapsed_nanos: [AtomicI64; GHOST_REDIAL_SLOTS],
 }
 
+/// Transient state held in `awaiting` while the CAS winner computes and
+/// publishes `elapsed_nanos`, preventing `holds()`/`take_elapsed()` from
+/// reading `-1` before the measurement is stored.
+const CLEARING_SENTINEL: u64 = 1;
+
 impl SilentSwapRegister {
     /// An empty register: nothing awaited on any slot.
     #[must_use]
@@ -211,24 +216,33 @@ impl SilentSwapRegister {
         let idx = usize::from(connection_index);
         let slot = self.awaiting.get(idx)?;
         let armed = slot.load(Ordering::Acquire);
-        if armed == 0 || pack(security_id, segment_code) != Some(armed) {
+        if armed == 0
+            || armed == CLEARING_SENTINEL
+            || pack(security_id, segment_code) != Some(armed)
+        {
             return None;
         }
         let armed_at = self
             .armed_at_nanos
             .get(idx)
             .map_or(0, |a| a.load(Ordering::Relaxed));
-        // From the exact armed word only: a newer arm of another contract in
-        // between is never cleared by a packet for this one, and exactly one
-        // packet wins the claim.
-        slot.compare_exchange(armed, 0, Ordering::Relaxed, Ordering::Relaxed)
-            .ok()?;
+        // Transition `armed -> CLEARING_SENTINEL` so only one packet wins,
+        // write `elapsed_nanos`, then publish `0` with Release so any reader
+        // observing cleared via `holds()` is guaranteed to see `elapsed_nanos`.
+        slot.compare_exchange(
+            armed,
+            CLEARING_SENTINEL,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        )
+        .ok()?;
         let elapsed = received_at_nanos()
             .checked_sub(armed_at)
             .filter(|e| *e >= 0 && armed_at > 0);
         if let Some(cell) = self.elapsed_nanos.get(idx) {
-            cell.store(elapsed.unwrap_or(-1), Ordering::Relaxed);
+            cell.store(elapsed.unwrap_or(-1), Ordering::Release);
         }
+        slot.store(0, Ordering::Release);
         elapsed
     }
 
@@ -239,7 +253,8 @@ impl SilentSwapRegister {
         let Some(slot) = self.awaiting.get(usize::from(connection_index)) else {
             return;
         };
-        if slot.load(Ordering::Acquire) == 0 {
+        let state = slot.load(Ordering::Acquire);
+        if state == 0 || state == CLEARING_SENTINEL {
             return;
         }
         let Ok(header) = parse_depth_header(frame) else {
@@ -261,7 +276,7 @@ impl SilentSwapRegister {
     /// Takes the first-packet time the read task left for this slot.
     fn take_elapsed(&self, connection_index: u8) -> Option<i64> {
         let cell = self.elapsed_nanos.get(usize::from(connection_index))?;
-        let v = cell.swap(-1, Ordering::Relaxed);
+        let v = cell.swap(-1, Ordering::Acquire);
         (v >= 0).then_some(v)
     }
 
@@ -272,6 +287,9 @@ impl SilentSwapRegister {
             self.armed_at_nanos.get(idx),
             self.elapsed_nanos.get(idx),
         ) {
+            while slot.load(Ordering::Acquire) == CLEARING_SENTINEL {
+                std::hint::spin_loop();
+            }
             el.store(-1, Ordering::Relaxed);
             at.store(armed_at_nanos, Ordering::Relaxed);
             slot.store(word, Ordering::Release);
@@ -281,7 +299,10 @@ impl SilentSwapRegister {
     fn holds(&self, connection_index: u8, word: u64) -> bool {
         self.awaiting
             .get(usize::from(connection_index))
-            .is_some_and(|slot| slot.load(Ordering::Relaxed) == word)
+            .is_some_and(|slot| {
+                let state = slot.load(Ordering::Acquire);
+                state == word || state == CLEARING_SENTINEL
+            })
     }
 }
 

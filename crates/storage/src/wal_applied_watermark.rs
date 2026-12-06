@@ -107,9 +107,10 @@
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 use std::time::Duration;
+
+use crate::sync::{AtomicBool, AtomicU64, Mutex, MutexGuard, Ordering};
 
 use tracing::warn;
 
@@ -131,7 +132,13 @@ const APPLIED_VERSION: u8 = 1;
 pub const UNAPPLIED_BUCKET_SHIFT: u32 = 38;
 /// Slots in the fixed-size bucket table: `128 × 4.6 min ≈ 9.8 h` before ids
 /// wrap onto occupied slots, which is longer than any session this box runs.
+#[cfg(not(feature = "loom"))]
 pub const UNAPPLIED_BUCKETS: usize = 128;
+/// Compact bucket table under the `loom` model-checker feature so exhaustive
+/// interleavings exercise collisions and Dekker resets within loom's atomic
+/// object budget. Production builds always use `128`.
+#[cfg(feature = "loom")]
+pub const UNAPPLIED_BUCKETS: usize = 2;
 /// Persist at most this often from the sink threads.
 pub const APPLIED_PERSIST_INTERVAL_NANOS: u64 = 1_000_000_000;
 /// Frames within this much of the watermark are re-replayed rather than
@@ -1503,12 +1510,23 @@ impl Default for AppliedWatermark {
     }
 }
 
+#[cfg(not(feature = "loom"))]
 static APPLIED: AppliedWatermark = AppliedWatermark::new();
 
 /// The one process-global watermark.
+#[cfg(not(feature = "loom"))]
 #[must_use]
 pub fn applied_watermark() -> &'static AppliedWatermark {
     &APPLIED
+}
+
+/// The one process-global watermark (loom build: loom atomics are non-`const`;
+/// loom model tests construct isolated [`AppliedWatermark::new`] instances).
+#[cfg(feature = "loom")]
+#[must_use]
+pub fn applied_watermark() -> &'static AppliedWatermark {
+    static APPLIED: OnceLock<AppliedWatermark> = OnceLock::new();
+    APPLIED.get_or_init(AppliedWatermark::new)
 }
 
 /// `fate` of a tick or depth batch whose spill rescue FAILED, when the batch
@@ -1580,8 +1598,13 @@ pub(crate) const fn rescue_failure_fate_at(
 
 impl AppliedWatermark {
     /// A fresh, unbound instance for tests that must not share the global.
-    #[cfg(test)]
+    #[cfg(all(test, not(feature = "loom")))]
     pub(crate) const fn new_for_tests() -> Self {
+        Self::new()
+    }
+
+    #[cfg(all(test, feature = "loom"))]
+    pub(crate) fn new_for_tests() -> Self {
         Self::new()
     }
 
@@ -1591,6 +1614,7 @@ impl AppliedWatermark {
     /// instances without sharing the global. Hidden from the docs (PR W
     /// review round 4): public only for
     /// `tests/wal_unapplied_ranges_properties.rs`.
+    #[cfg(not(feature = "loom"))]
     #[doc(hidden)]
     #[must_use]
     pub const fn new() -> Self {
@@ -1632,6 +1656,61 @@ impl AppliedWatermark {
             unlanded_depth_deferred: AtomicU64::new(0),
             rescue_floors_ticks: [const { AtomicU64::new(0) }; RESCUE_FLOOR_SLOTS],
             rescue_floors_depth: [const { AtomicU64::new(0) }; RESCUE_FLOOR_SLOTS],
+            ranges: Mutex::new(RangesState::new()),
+            ranges_paths: OnceLock::new(),
+            boot_applied_floor: AtomicU64::new(0),
+            boot_own_floor: AtomicU64::new(0),
+            boot_frame_high: AtomicU64::new(0),
+            boot_folded: AtomicBool::new(false),
+            boot_gap_lo: AtomicU64::new(0),
+            boot_gap_hi: AtomicU64::new(0),
+            ranges_failing: AtomicBool::new(false),
+        }
+    }
+
+    /// A fresh, unbound watermark (loom build: loom atomics have no `const` constructor).
+    #[cfg(feature = "loom")]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            hwm_ticks: AtomicU64::new(0),
+            hwm_depth: AtomicU64::new(0),
+            depth_untracked: AtomicBool::new(false),
+            overflowed: AtomicBool::new(false),
+            overflow_high_seq: AtomicU64::new(0),
+            overflow_low_seq: AtomicU64::new(u64::MAX),
+            bucket_ids: std::array::from_fn(|_| AtomicU64::new(0)),
+            bucket_counts: std::array::from_fn(|_| AtomicU64::new(0)),
+            ticks_handed_off: AtomicU64::new(0),
+            ticks_completed: AtomicU64::new(0),
+            depth_handed_off: AtomicU64::new(0),
+            depth_completed: AtomicU64::new(0),
+            last_persist_nanos: AtomicU64::new(0),
+            paths: OnceLock::new(),
+            persist_lock: Mutex::new(DurabilityLag::new()),
+            ack_gate: Mutex::new(()),
+            dir_tag: AtomicU64::new(0),
+            sink_suspect: AtomicBool::new(false),
+            persist_failing: AtomicBool::new(false),
+            healthy_ticks: AtomicU64::new(0),
+            healthy_depth: AtomicU64::new(0),
+            suspect_max_ticks: AtomicU64::new(0),
+            suspect_max_depth: AtomicU64::new(0),
+            episode_lag_only: AtomicBool::new(false),
+            clean_probes: AtomicU64::new(0),
+            suspect_episodes: AtomicU64::new(0),
+            suspect_accounted_nanos: AtomicU64::new(0),
+            suspect_seconds: AtomicU64::new(0),
+            episode_start_tag: AtomicU64::new(0),
+            episode_start_probes: AtomicU64::new(0),
+            episode_start_secs: AtomicU64::new(0),
+            probe_expected: AtomicBool::new(false),
+            unlanded: AtomicU64::new(0),
+            unlanded_depth: AtomicU64::new(0),
+            unlanded_depth_deferred: AtomicU64::new(0),
+            rescue_floors_ticks: std::array::from_fn(|_| AtomicU64::new(0)),
+            rescue_floors_depth: std::array::from_fn(|_| AtomicU64::new(0)),
             ranges: Mutex::new(RangesState::new()),
             ranges_paths: OnceLock::new(),
             boot_applied_floor: AtomicU64::new(0),
@@ -1819,7 +1898,7 @@ impl AppliedWatermark {
     }
 
     /// The ack gate, recovered from poison (it guards no data of its own).
-    fn lock_ack_gate(&self) -> std::sync::MutexGuard<'_, ()> {
+    fn lock_ack_gate(&self) -> MutexGuard<'_, ()> {
         self.ack_gate
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2329,9 +2408,9 @@ impl AppliedWatermark {
             // high (Acquire) then reads this low, so it never pairs the new
             // high with a stale low.
             self.overflow_low_seq
-                .fetch_min(id << UNAPPLIED_BUCKET_SHIFT, Ordering::AcqRel);
+                .fetch_min(id << UNAPPLIED_BUCKET_SHIFT, Ordering::SeqCst);
             self.overflow_high_seq
-                .fetch_max(bucket_top, Ordering::AcqRel);
+                .fetch_max(bucket_top, Ordering::SeqCst);
             self.raise_overflow();
         }
     }
@@ -2352,13 +2431,12 @@ impl AppliedWatermark {
 
     /// Sets the overflow flag after an arm recorded its bounds, and counts an
     /// episode on [`UNAPPLIED_OVERFLOW_EPISODES_COUNTER`] only when the flag
-    /// was clear (audit PR32). The swap writes `true` with Release, as the
-    /// store it replaces did, so a reader that sees the flag still sees the
-    /// bounds written before it. Overflow arms only: the per-frame shed path
-    /// that records its bucket never reaches here. Returns `true` on a new
-    /// episode.
+    /// was clear (audit PR32). The swap writes `true` with SeqCst, so a reader
+    /// or Dekker clearer that sees the flag/bounds never loses an overflow.
+    /// Overflow arms only: the per-frame shed path that records its bucket
+    /// never reaches here. Returns `true` on a new episode.
     fn raise_overflow(&self) -> bool {
-        let new_episode = !self.overflowed.swap(true, Ordering::AcqRel);
+        let new_episode = !self.overflowed.swap(true, Ordering::SeqCst);
         if new_episode {
             metrics::counter!(UNAPPLIED_OVERFLOW_EPISODES_COUNTER).increment(1);
         }
@@ -2386,8 +2464,8 @@ impl AppliedWatermark {
             // confirmed drain would clear that on the strength of a bucket count
             // that never included these frames.
             // Low before high, as in `note_unapplied`.
-            self.overflow_low_seq.fetch_min(lo, Ordering::AcqRel);
-            self.overflow_high_seq.fetch_max(hi, Ordering::AcqRel);
+            self.overflow_low_seq.fetch_min(lo, Ordering::SeqCst);
+            self.overflow_high_seq.fetch_max(hi, Ordering::SeqCst);
             self.raise_overflow();
             return;
         }
@@ -2432,39 +2510,52 @@ impl AppliedWatermark {
                 continue;
             }
             if id < ceiling_id {
-                self.bucket_ids[i].store(0, Ordering::Release);
-                self.bucket_counts[i].store(0, Ordering::Release);
+                if self.bucket_ids[i]
+                    .compare_exchange(id, 0, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    self.bucket_counts[i].store(0, Ordering::Release);
+                } else {
+                    kept += 1;
+                }
             } else {
                 kept += 1;
             }
         }
-        // `kept` counts the buckets this table DID record at or above the
-        // ceiling. It is silent about the ones it could NOT record, and
-        // those are precisely what `overflowed` exists to flag — so
-        // clearing on `kept == 0` alone erased the only protection the
-        // unrecorded frames had. A later ack then lifted the high-water
-        // mark past them, `range_has_unapplied` answered false, and the
-        // replay renamed their whole segment to archive/ UNREAD: silent,
-        // permanent loss of every tick and depth row in it, with no
-        // counter anywhere. Found by an adversarial sweep on 2026-09-05,
-        // the same day this module landed, and reproduced before fixing.
-        //
-        // The flag may only be cleared once the confirmed ceiling has
-        // provably passed everything the table failed to record.
-        if kept == 0 && self.overflow_high_seq.load(Ordering::Acquire) < ceiling_seq {
-            self.overflow_high_seq.store(0, Ordering::Release);
-            self.overflow_low_seq.store(u64::MAX, Ordering::Release);
-            self.overflowed.store(false, Ordering::Release);
-        }
-        // 2026-10-20: the bounded ranges below the ceiling go too. The boot
-        // fold, the boot tail and the backlog guard cover frames of EARLIER
-        // processes only, all at or below the boot fold's `boot_frame_high`.
-        // A range over THIS process's frames (a QuestDB suspension episode,
-        // the settle recovery) is cut below the drain ceiling only, exactly
-        // like a bucket. `migrated_overflow` and, with it, the file's overflow
-        // bit clear once no range is left over the migrated span.
+        // 2026-10-20 + Wave-11 (CRIT-04): clear overflow INSIDE `lock_ranges()`
+        // using compare_exchange + SeqCst Dekker re-checks so a concurrent
+        // `note_unapplied` overflow or `bound_known_overflow_locked` can never
+        // have its bounds or `overflowed` latch silently wiped.
         let range_ceiling = self.range_reset_ceiling(ceiling_seq);
         let mut state = self.lock_ranges();
+        if kept == 0 {
+            let high = self.overflow_high_seq.load(Ordering::SeqCst);
+            if high < ceiling_seq {
+                let low = self.overflow_low_seq.load(Ordering::SeqCst);
+                self.overflowed.swap(false, Ordering::SeqCst);
+                let high_cleared = if high == 0 {
+                    self.overflow_high_seq.load(Ordering::SeqCst) == 0
+                } else {
+                    self.overflow_high_seq
+                        .compare_exchange(high, 0, Ordering::SeqCst, Ordering::SeqCst)
+                        .is_ok()
+                };
+                if !high_cleared {
+                    self.overflowed.swap(true, Ordering::SeqCst);
+                } else {
+                    let low_cleared = if low == u64::MAX {
+                        self.overflow_low_seq.load(Ordering::SeqCst) == u64::MAX
+                    } else {
+                        self.overflow_low_seq
+                            .compare_exchange(low, u64::MAX, Ordering::SeqCst, Ordering::SeqCst)
+                            .is_ok()
+                    };
+                    if !low_cleared || self.overflow_high_seq.load(Ordering::SeqCst) != 0 {
+                        self.overflowed.swap(true, Ordering::SeqCst);
+                    }
+                }
+            }
+        }
         let changed = if range_ceiling == u64::MAX {
             let had = !state.ranges.is_empty();
             state.ranges = UnappliedRanges::new();
@@ -2678,9 +2769,10 @@ impl AppliedWatermark {
             oldest_waiting.map(|oldest| oldest.saturating_sub(REPLAY_REORDER_SLACK_SEQ).max(1));
         let mut state = self.lock_ranges();
         let before = state.ranges;
-        if self.overflowed.load(Ordering::Acquire) {
-            let height = self.overflow_high_seq.load(Ordering::Acquire);
+        if self.overflowed.load(Ordering::SeqCst) {
+            let height = self.overflow_high_seq.load(Ordering::SeqCst);
             if height == u64::MAX || height <= own_floor {
+                let low = self.overflow_low_seq.load(Ordering::SeqCst);
                 let hi = if height == u64::MAX || height == 0 {
                     own_floor
                 } else {
@@ -2689,9 +2781,28 @@ impl AppliedWatermark {
                 let lo = oldest_lo.unwrap_or(1).clamp(1, hi.max(1));
                 state.ranges.add_range_avoiding(lo, hi, spans);
                 state.widen_migrated((lo, hi));
-                self.overflow_high_seq.store(0, Ordering::Release);
-                self.overflow_low_seq.store(u64::MAX, Ordering::Release);
-                self.overflowed.store(false, Ordering::Release);
+                self.overflowed.store(false, Ordering::SeqCst);
+                let high_cleared = if height == 0 {
+                    self.overflow_high_seq.load(Ordering::SeqCst) == 0
+                } else {
+                    self.overflow_high_seq
+                        .compare_exchange(height, 0, Ordering::SeqCst, Ordering::SeqCst)
+                        .is_ok()
+                };
+                if !high_cleared {
+                    self.overflowed.store(true, Ordering::SeqCst);
+                } else {
+                    let low_cleared = if low == u64::MAX {
+                        self.overflow_low_seq.load(Ordering::SeqCst) == u64::MAX
+                    } else {
+                        self.overflow_low_seq
+                            .compare_exchange(low, u64::MAX, Ordering::SeqCst, Ordering::SeqCst)
+                            .is_ok()
+                    };
+                    if !low_cleared || self.overflow_high_seq.load(Ordering::SeqCst) != 0 {
+                        self.overflowed.store(true, Ordering::SeqCst);
+                    }
+                }
                 out.migrated_overflow = true;
             }
         }
@@ -2739,7 +2850,7 @@ impl AppliedWatermark {
 
     /// The ranges lock, recovered from poison (plain integers; every mutation
     /// builds the new set before storing it, so a panic leaves a whole set).
-    fn lock_ranges(&self) -> std::sync::MutexGuard<'_, RangesState> {
+    fn lock_ranges(&self) -> MutexGuard<'_, RangesState> {
         self.ranges
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2900,6 +3011,9 @@ impl AppliedWatermark {
             if self.ticks_completed.load(Ordering::Acquire) >= target_ticks
                 && self.depth_completed.load(Ordering::Acquire) >= target_depth
             {
+                if self.unlanded_total() != unlanded_before {
+                    return false;
+                }
                 return true;
             }
             if std::time::Instant::now() >= deadline {
@@ -3073,7 +3187,7 @@ impl AppliedWatermark {
 
     /// The persist lock, recovered from poison (the guarded data is a ring of
     /// plain integers; a panic mid-update can only leave it conservative).
-    fn lock_lag(&self) -> std::sync::MutexGuard<'_, DurabilityLag> {
+    fn lock_lag(&self) -> MutexGuard<'_, DurabilityLag> {
         self.persist_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

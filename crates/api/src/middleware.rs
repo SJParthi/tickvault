@@ -231,12 +231,14 @@ fn should_request_oob_reload(now_epoch_secs: u64, last_trigger_epoch_secs: u64) 
 /// and the rotation same-value check so there is exactly ONE comparison
 /// implementation to audit.
 fn constant_time_token_eq(candidate: &[u8], expected: &[u8]) -> bool {
-    candidate.len() == expected.len()
-        && candidate
-            .iter()
-            .zip(expected.iter())
-            .fold(0u8, |acc, (a, b)| acc | (a ^ b))
-            == 0
+    let mut diff: usize = candidate.len() ^ expected.len();
+    let max_len = candidate.len().max(expected.len());
+    for i in 0..max_len {
+        let a = candidate.get(i).copied().unwrap_or(0);
+        let b = expected.get(i).copied().unwrap_or(0);
+        diff |= usize::from(a ^ b);
+    }
+    diff == 0
 }
 
 impl std::fmt::Debug for ApiAuthConfig {
@@ -356,14 +358,14 @@ impl ApiAuthConfig {
         let last = self
             .reload_hint
             .last_trigger_epoch_secs
-            .load(Ordering::Relaxed);
+            .load(Ordering::Acquire);
         if !should_request_oob_reload(now_epoch_secs, last) {
             return false;
         }
         if self
             .reload_hint
             .last_trigger_epoch_secs
-            .compare_exchange(last, now_epoch_secs, Ordering::Relaxed, Ordering::Relaxed)
+            .compare_exchange(last, now_epoch_secs, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
         {
             // notify_one stores a permit when no waiter is parked, so a
@@ -592,8 +594,16 @@ pub async fn require_bearer_auth(
             // the CURRENT token (W2#7); the guard briefly accesses the
             // SecretString inner bytes — kept inside the secrecy boundary.
             let current_token = config.load_bearer_token();
-            let token_match =
-                constant_time_token_eq(token.as_bytes(), current_token.expose_secret().as_bytes());
+            let expected = current_token.expose_secret().as_bytes();
+            if expected.is_empty() {
+                warn!(
+                    path = %request_path,
+                    peer = %client_peer_label(&request),
+                    "GAP-SEC-01: API auth enabled with empty token — failing closed (503)"
+                );
+                return Err(StatusCode::SERVICE_UNAVAILABLE);
+            }
+            let token_match = constant_time_token_eq(token.as_bytes(), expected);
             if token_match {
                 Ok(next.run(request).await)
             } else {

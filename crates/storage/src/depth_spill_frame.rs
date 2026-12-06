@@ -270,7 +270,12 @@ pub fn find_next_record(
         file.read_exact_at(&mut window[..want], start)?;
         let mut i = 0_usize;
         while i < want {
-            if window[i] == FRAME_MAGIC[0] {
+            let magic_matches = if i + FRAME_MAGIC.len() <= want {
+                window[i..i + FRAME_MAGIC.len()] == FRAME_MAGIC
+            } else {
+                window[i] == FRAME_MAGIC[0]
+            };
+            if magic_matches {
                 let candidate = start + i as u64;
                 if matches!(
                     read_record_at(file, candidate, file_len, scratch)?,
@@ -361,7 +366,8 @@ fn set_aside(dir: &Path, spill_path: &Path, suffix: &str, bytes: &[u8]) -> std::
     out.sync_data()
 }
 
-/// Copies `[from, to)` of `file` to the corrupt-bytes quarantine file.
+/// Copies `[from, to)` of `file` to the corrupt-bytes quarantine file in fixed
+/// 64 KiB chunks so a large corrupt span never triggers an unbounded allocation.
 fn set_aside_region(
     dir: &Path,
     spill_path: &Path,
@@ -369,12 +375,32 @@ fn set_aside_region(
     from: u64,
     to: u64,
 ) -> std::io::Result<u64> {
-    // O(1) EXEMPT: begin — cold, after corruption; bounded by the region.
-    let len = usize::try_from(to.saturating_sub(from)).unwrap_or(usize::MAX);
-    let mut region = vec![0_u8; len]; // APPROVED: cold path, after corruption
-    file.read_exact_at(&mut region, from)?;
-    set_aside(dir, spill_path, CORRUPT_BYTES_SUFFIX, &region)?;
-    Ok(len as u64)
+    // O(1) EXEMPT: begin — cold, after corruption; bounded fixed chunk buffer.
+    const CHUNK_BYTES: usize = 64 * 1024;
+    let total = to.saturating_sub(from);
+    let quarantine = dir.join(QUARANTINE_DIR);
+    std::fs::create_dir_all(&quarantine)?;
+    let name = spill_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("depth-spill");
+    let target = quarantine.join(format!("{name}{CORRUPT_BYTES_SUFFIX}"));
+    let mut out = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&target)?;
+    let mut buf = vec![0_u8; CHUNK_BYTES]; // APPROVED: cold path, fixed 64 KiB buffer
+    let mut pos = from;
+    while pos < to {
+        let want = usize::try_from(to - pos)
+            .unwrap_or(CHUNK_BYTES)
+            .min(CHUNK_BYTES);
+        file.read_exact_at(&mut buf[..want], pos)?;
+        out.write_all(&buf[..want])?;
+        pos = pos.saturating_add(want as u64);
+    }
+    out.sync_data()?;
+    Ok(total)
     // O(1) EXEMPT: end
 }
 

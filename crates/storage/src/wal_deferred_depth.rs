@@ -91,8 +91,9 @@
 //! rename, so a host crash cannot leave a renamed-but-empty file.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
+
+use crate::sync::{AtomicBool, AtomicU64, Mutex, Ordering};
 
 use tracing::{error, warn};
 
@@ -112,7 +113,13 @@ const DEFERRED_VERSION: u8 = 1;
 pub const DEFERRED_BUCKET_SHIFT: u32 = crate::wal_applied_watermark::UNAPPLIED_BUCKET_SHIFT;
 /// Slots in the direct-mapped table: `2048 × 4.6 min ≈ 6.5 days` of marked
 /// buckets before two can collide. A full shed session marks ~85.
+#[cfg(not(feature = "loom"))]
 pub const DEFERRED_BUCKETS: usize = 2048;
+/// Compact table size under the `loom` model-checker feature so exhaustive
+/// interleavings cover slot collisions and Dekker clears within loom's atomic
+/// object budget. Production builds always use `2048`.
+#[cfg(feature = "loom")]
+pub const DEFERRED_BUCKETS: usize = 2;
 /// Persist at most this often.
 pub const DEFERRED_PERSIST_INTERVAL_NANOS: u64 = 1_000_000_000;
 
@@ -447,10 +454,40 @@ const fn slot_of(bucket_id: u64) -> usize {
     (bucket_id % DEFERRED_BUCKETS as u64) as usize
 }
 
+/// Number of low bits reserved in each packed slot for [`ShedDepth`] flags.
+const SLOT_KINDS_BITS: u32 = 2;
+const SLOT_KINDS_MASK: u64 = (1u64 << SLOT_KINDS_BITS) - 1;
+const _: () = assert!(
+    MAX_BUCKET_ID <= (u64::MAX >> SLOT_KINDS_BITS),
+    "bucket id must fit in the upper 62 bits of a packed slot"
+);
+const _: () = assert!(
+    (SHED_DEPTH_ALL as u64) <= SLOT_KINDS_MASK,
+    "ShedDepth bitmask must fit in the low 2 bits of a packed slot"
+);
+
+#[inline]
+const fn pack_slot(id: u64, kinds: u8) -> u64 {
+    (id << SLOT_KINDS_BITS) | (kinds as u64 & SLOT_KINDS_MASK)
+}
+
+#[inline]
+const fn unpack_slot(packed: u64) -> (u64, u8) {
+    (packed >> SLOT_KINDS_BITS, (packed & SLOT_KINDS_MASK) as u8)
+}
+
 /// The process-wide marks table.
+///
+/// Wave-12 (Loom-verified): each slot packs `(bucket_id << 2) | kinds` into a
+/// single `AtomicU64`. Previously `ids` and `kinds` were two separate atomic
+/// arrays updated with `AcqRel`/`Acquire`; Loom proved that concurrent
+/// `note_shed` + `clear` on the same bucket could undergo store-load
+/// reordering on ARM64 and orphan a `kinds` bit in a zeroed-id slot (silently
+/// dropping a deferred-depth mark). Packing both fields into one atomic word
+/// makes `note_shed`, `clear`, and `snapshot` single-word linearizable and
+/// cuts hot-path loads from 3 to 1.
 pub struct DeferredDepth {
-    ids: [AtomicU64; DEFERRED_BUCKETS],
-    kinds: [AtomicU8; DEFERRED_BUCKETS],
+    slots: [AtomicU64; DEFERRED_BUCKETS],
     overflowed: AtomicBool,
     overflow_high_seq: AtomicU64,
     /// Sheds of a frame with no sequence (a v1-era record). Nothing can be
@@ -468,12 +505,23 @@ pub struct DeferredDepth {
     persist_failing: AtomicBool,
 }
 
+#[cfg(not(feature = "loom"))]
 static DEFERRED: DeferredDepth = DeferredDepth::new();
 
 /// The one process-global marks table.
+#[cfg(not(feature = "loom"))]
 #[must_use]
 pub fn deferred_depth() -> &'static DeferredDepth {
     &DEFERRED
+}
+
+/// The one process-global marks table (loom build: loom atomics are non-`const`;
+/// loom model tests construct isolated [`DeferredDepth::new_for_tests`] instances).
+#[cfg(feature = "loom")]
+#[must_use]
+pub fn deferred_depth() -> &'static DeferredDepth {
+    static DEFERRED: OnceLock<DeferredDepth> = OnceLock::new();
+    DEFERRED.get_or_init(DeferredDepth::new)
 }
 
 /// The table a failed depth rescue marks (plan item PR RD, RD-3,
@@ -486,29 +534,60 @@ pub fn deferred_depth() -> &'static DeferredDepth {
 #[cfg(not(test))]
 #[must_use]
 pub fn lost_depth_marks() -> &'static DeferredDepth {
-    &DEFERRED
+    deferred_depth()
 }
 
 /// See the production [`lost_depth_marks`]: this crate's unit tests mark a
 /// table of their own.
-#[cfg(test)]
+#[cfg(all(test, not(feature = "loom")))]
 #[must_use]
 pub fn lost_depth_marks() -> &'static DeferredDepth {
     static LOST_FOR_UNIT_TESTS: DeferredDepth = DeferredDepth::new();
     &LOST_FOR_UNIT_TESTS
 }
 
+#[cfg(all(test, feature = "loom"))]
+#[must_use]
+pub fn lost_depth_marks() -> &'static DeferredDepth {
+    static LOST_FOR_UNIT_TESTS: OnceLock<DeferredDepth> = OnceLock::new();
+    LOST_FOR_UNIT_TESTS.get_or_init(DeferredDepth::new)
+}
+
 impl DeferredDepth {
     /// A fresh, unbound instance for tests that must not share the global.
+    #[cfg(not(feature = "loom"))]
     #[must_use]
     pub const fn new_for_tests() -> Self {
         Self::new()
     }
 
+    /// A fresh, unbound instance for loom model tests (loom atomics have no `const` constructor).
+    #[cfg(feature = "loom")]
+    #[must_use]
+    pub fn new_for_tests() -> Self {
+        Self::new()
+    }
+
+    #[cfg(not(feature = "loom"))]
     const fn new() -> Self {
         Self {
-            ids: [const { AtomicU64::new(0) }; DEFERRED_BUCKETS],
-            kinds: [const { AtomicU8::new(0) }; DEFERRED_BUCKETS],
+            slots: [const { AtomicU64::new(0) }; DEFERRED_BUCKETS],
+            overflowed: AtomicBool::new(false),
+            overflow_high_seq: AtomicU64::new(0),
+            unrecordable: AtomicU64::new(0),
+            last_persist_nanos: AtomicU64::new(0),
+            paths: OnceLock::new(),
+            persist_lock: Mutex::new(()),
+            dir_tag: AtomicU64::new(0),
+            dirty: AtomicBool::new(false),
+            persist_failing: AtomicBool::new(false),
+        }
+    }
+
+    #[cfg(feature = "loom")]
+    fn new() -> Self {
+        Self {
+            slots: std::array::from_fn(|_| AtomicU64::new(0)),
             overflowed: AtomicBool::new(false),
             overflow_high_seq: AtomicU64::new(0),
             unrecordable: AtomicU64::new(0),
@@ -606,9 +685,8 @@ impl DeferredDepth {
         }
         let slot = slot_of(id);
         let bit = kind as u8;
-        if self.ids[slot].load(Ordering::Acquire) == id
-            && self.kinds[slot].load(Ordering::Relaxed) & bit != 0
-        {
+        let (cur_id, cur_kinds) = unpack_slot(self.slots[slot].load(Ordering::Acquire));
+        if cur_id == id && (cur_kinds & bit) != 0 {
             return;
         }
         if !self.mark(id, bit) {
@@ -656,17 +734,21 @@ impl DeferredDepth {
 
     /// Records that bucket `id` could not be held: every range now reads as
     /// deferred until a complete sweep covers it.
+    ///
+    /// Uses RMW `swap(true, SeqCst)` paired with `swap(false, SeqCst)` in
+    /// [`Self::clear_overflow_through`]: every RMW on `overflowed` synchronizes
+    /// with the prior RMW in modification order, so if `clear_overflow_through`
+    /// orders after `note_overflow`, `fetch_max` happens-before its re-check
+    /// load and it is guaranteed to re-arm `overflowed`.
     fn note_overflow(&self, id: u64) {
         self.overflow_high_seq
-            .fetch_max(bucket_top(id), Ordering::AcqRel);
-        self.overflowed.store(true, Ordering::Release);
+            .fetch_max(bucket_top(id), Ordering::SeqCst);
+        self.overflowed.swap(true, Ordering::SeqCst);
         self.dirty.store(true, Ordering::Release);
     }
 
     /// Sets `bits` on bucket `id`, claiming an empty slot. `false` when the
-    /// slot holds a different bucket. The kinds are written BEFORE the id is
-    /// published on a fresh claim, so a reader that sees the id also sees at
-    /// least those bits.
+    /// slot holds a different bucket.
     fn mark(&self, id: u64, bits: u8) -> bool {
         let marked = self.mark_inner(id, bits);
         if marked {
@@ -676,51 +758,66 @@ impl DeferredDepth {
     }
 
     fn mark_inner(&self, id: u64, bits: u8) -> bool {
+        let bits = bits & SHED_DEPTH_ALL;
+        if bits == 0 {
+            return true;
+        }
         let slot = slot_of(id);
-        let current = self.ids[slot].load(Ordering::Acquire);
-        if current == id {
-            self.kinds[slot].fetch_or(bits, Ordering::AcqRel);
-            return true;
-        }
-        if current == 0 {
-            self.kinds[slot].fetch_or(bits, Ordering::AcqRel);
-            match self.ids[slot].compare_exchange(0, id, Ordering::AcqRel, Ordering::Acquire) {
+        let mut cur = self.slots[slot].load(Ordering::Acquire);
+        loop {
+            let (cur_id, cur_kinds) = unpack_slot(cur);
+            let next = if cur == 0 || cur_id == 0 || cur_kinds == 0 {
+                pack_slot(id, bits)
+            } else if cur_id == id {
+                let merged = cur_kinds | bits;
+                if merged == cur_kinds {
+                    return true;
+                }
+                pack_slot(id, merged)
+            } else {
+                return false;
+            };
+            match self.slots[slot].compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
                 Ok(_) => return true,
-                Err(now) if now == id => return true,
-                Err(_) => {}
+                Err(observed) => cur = observed,
             }
-        } else if self.ids[slot].load(Ordering::Acquire) == id {
-            self.kinds[slot].fetch_or(bits, Ordering::AcqRel);
-            return true;
         }
-        false
     }
 
     /// Clears `done` bits from bucket `id` once the after-close pass has
     /// written those rows back and they are acknowledged. The slot is freed
-    /// when no bits remain. A bucket re-marked meanwhile keeps its new bits.
+    /// when no bits remain. A bucket re-marked concurrently retries the CAS
+    /// and preserves its new bits without ever orphaning them.
     pub fn clear(&self, id: u64, done: u8) {
         let slot = slot_of(id);
-        if self.ids[slot].load(Ordering::Acquire) != id {
-            return;
-        }
-        let before = self.kinds[slot].fetch_and(!done, Ordering::AcqRel);
-        self.dirty.store(true, Ordering::Release);
-        if before & !done == 0 {
-            // Free the slot only if nothing re-marked it in between; a
-            // failed CAS means another bucket or a re-mark owns it now.
-            let freed = self.ids[slot]
-                .compare_exchange(id, 0, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok();
-            if freed && self.kinds[slot].load(Ordering::Acquire) != 0 {
-                // A shed landed between the fetch_and and the CAS: put the id
-                // back so its bits are not orphaned. If another bucket took
-                // the slot first, the bits cannot be attributed: fail towards
-                // keeping everything.
-                let bits = self.kinds[slot].load(Ordering::Acquire);
-                if !self.mark(id, bits) {
-                    self.note_overflow(id);
+        let mut cur = self.slots[slot].load(Ordering::Acquire);
+        loop {
+            let (cur_id, cur_kinds) = unpack_slot(cur);
+            if cur_id != id {
+                return;
+            }
+            let remaining = cur_kinds & !done;
+            let next = if remaining == 0 {
+                0
+            } else {
+                pack_slot(id, remaining)
+            };
+            match self.slots[slot].compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    self.dirty.store(true, Ordering::Release);
+                    return;
                 }
+                Err(observed) => cur = observed,
             }
         }
     }
@@ -728,8 +825,15 @@ impl DeferredDepth {
     /// Clears the overflow flag. Only the after-close pass calls this, after
     /// a complete sweep of every segment at or below `overflow_high_seq`.
     pub fn clear_overflow_through(&self, covered_seq: u64) {
-        if covered_seq >= self.overflow_high_seq.load(Ordering::Acquire) {
-            self.overflowed.store(false, Ordering::Release);
+        if covered_seq >= self.overflow_high_seq.load(Ordering::SeqCst) {
+            self.overflowed.swap(false, Ordering::SeqCst);
+            // Synchronized re-check against `note_overflow`: because both
+            // sides use RMW `swap` on `overflowed`, if this `swap(false)`
+            // ordered after `note_overflow`'s `swap(true)`, `fetch_max`
+            // happens-before this load and re-arms `overflowed`.
+            if self.overflow_high_seq.load(Ordering::SeqCst) > covered_seq {
+                self.overflowed.swap(true, Ordering::SeqCst);
+            }
             self.dirty.store(true, Ordering::Release);
         }
     }
@@ -746,10 +850,7 @@ impl DeferredDepth {
         let mut slots = vec![(0u64, 0u8); DEFERRED_BUCKETS]; // APPROVED: cold snapshot
         // O(1) EXEMPT: fixed DEFERRED_BUCKETS iterations, cold path
         for (i, slot) in slots.iter_mut().enumerate() {
-            *slot = (
-                self.ids[i].load(Ordering::Acquire),
-                self.kinds[i].load(Ordering::Acquire),
-            );
+            *slot = unpack_slot(self.slots[i].load(Ordering::Acquire));
         }
         DeferredDepthSnapshot {
             overflowed: self.overflowed.load(Ordering::Acquire),

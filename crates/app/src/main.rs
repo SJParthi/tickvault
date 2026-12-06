@@ -1929,7 +1929,7 @@ async fn async_main() -> Result<()> {
             .increment(0);
     }
     metrics::counter!("tv_oms_stop_all_refusals_total").increment(0);
-    for reason in ["nan", "infinite", "non_positive"] {
+    for reason in ["nan", "infinite", "non_positive", "implausible_high"] {
         metrics::counter!(
             tickvault_trading::risk::engine::MARK_REJECTED_COUNTER,
             "reason" => reason
@@ -2081,7 +2081,7 @@ async fn async_main() -> Result<()> {
             // including the frame-drain task.
             let (stdout_writer, stdout_guard) =
                 tickvault_app::observability::init_lossy_non_blocking(std::io::stdout(), "stdout");
-            Box::leak(Box::new(stdout_guard));
+            tickvault_app::observability::register_log_worker_guard(stdout_guard);
             let fmt_layer = tracing_subscriber::fmt::layer()
                 .with_target(true)
                 .with_thread_ids(true)
@@ -2106,15 +2106,11 @@ async fn async_main() -> Result<()> {
     // ergonomics. Hourly chunks bound any single file to ~5–10 MB.
     // The retention sweeper (below the subscriber init) deletes files
     // older than `APP_LOG_RETENTION_HOURS` to bound disk use.
-    //
-    // The WorkerGuard MUST live for the whole process — leaking into
-    // the static binds it to program lifetime without threading it
-    // through shutdown (mirrors the errors.jsonl pattern below).
     let file_log_layer: Option<Box<dyn tracing_subscriber::Layer<_> + Send + Sync + 'static>> =
         match observability::init_app_log_appender(observability::ERRORS_JSONL_DIR) {
             Ok((writer, guard)) => {
                 use tracing_subscriber::Layer as _;
-                Box::leak(Box::new(guard));
+                tickvault_app::observability::register_log_worker_guard(guard);
                 tickvault_app::observability::register_log_drop_counter("app_log", &writer);
                 // Per-target DEBUG suppression for the FILE appender only.
                 // Stdout + errors.log + errors.jsonl keep the configured
@@ -2167,7 +2163,7 @@ async fn async_main() -> Result<()> {
                 // file synchronously, so a crash is never lost in the queue.
                 let (error_writer, error_guard) =
                     tickvault_app::observability::init_lossy_non_blocking(file, "errors_log");
-                Box::leak(Box::new(error_guard));
+                tickvault_app::observability::register_log_worker_guard(error_guard);
                 let error_fmt = tracing_subscriber::fmt::layer()
                     .with_target(true)
                     .with_thread_ids(true)
@@ -2186,18 +2182,12 @@ async fn async_main() -> Result<()> {
     // data/logs/machine/errors.jsonl.YYYY-MM-DD-HH for Claude triage daemon,
     // Loki/Alloy scraper, and the upcoming summary_writer. Hourly rotation,
     // 48h retention enforced by the background sweeper below.
-    //
-    // The WorkerGuard MUST live for the whole process — it owns the
-    // non-blocking flush thread. Leaking into the static binds it to
-    // program lifetime without needing to thread it through shutdown.
     let errors_jsonl_layer: Option<Box<dyn tracing_subscriber::Layer<_> + Send + Sync + 'static>> =
         match observability::init_errors_jsonl_appender(observability::ERRORS_JSONL_DIR) {
             Ok((writer, guard)) => {
                 use tracing_subscriber::Layer as _;
                 use tracing_subscriber::filter::FilterExt as _;
-                // Keep the worker guard alive for the process lifetime —
-                // dropping it stops the background flush thread.
-                Box::leak(Box::new(guard));
+                tickvault_app::observability::register_log_worker_guard(guard);
                 tickvault_app::observability::register_log_drop_counter("errors_jsonl", &writer);
                 let layer = tracing_subscriber::fmt::layer()
                     .json()
@@ -2257,7 +2247,7 @@ async fn async_main() -> Result<()> {
             match tickvault_app::observability::init_category_log_appender(cat.dir(), cat.prefix())
             {
                 Ok((writer, guard)) => {
-                    Box::leak(Box::new(guard));
+                    tickvault_app::observability::register_log_worker_guard(guard);
                     tickvault_app::observability::register_log_drop_counter(cat.prefix(), &writer);
                     let mut targets = tracing_subscriber::filter::Targets::new();
                     for prefix in tickvault_app::observability::build_category_targets(cat) {
@@ -6021,6 +6011,10 @@ async fn run_process_runloop(
         INSTANCE_LOCK_RELEASE_BUDGET,
     )
     .await;
+    let _ = tickvault_app::order_runtime::shutdown_order_runtime(
+        tickvault_app::order_runtime::ORDER_RUNTIME_SHUTDOWN_BUDGET,
+    )
+    .await;
 
     // 5c. Telegram UX overhaul (2026-07-07): flush pending coalesced
     // summaries + write the final episode snapshot (bounded 10s inside
@@ -6036,6 +6030,10 @@ async fn run_process_runloop(
     drop(otel_provider);
 
     info!("tickvault stopped");
+    let _ = tickvault_app::observability::flush_log_worker_guards(
+        tickvault_app::observability::LOG_GUARD_FLUSH_BUDGET,
+    )
+    .await;
     Ok(())
 }
 

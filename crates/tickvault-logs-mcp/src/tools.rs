@@ -312,6 +312,10 @@ fn read_tail_capped(path: &Path, cap: u64) -> std::io::Result<(Vec<u8>, bool)> {
 fn keep_last_lines(bytes: &mut Vec<u8>, limit: i64) -> usize {
     let unterminated = usize::from(bytes.last().is_some_and(|&b| b != b'\n'));
     let total = bytes.iter().filter(|&&b| b == b'\n').count() + unterminated;
+    if limit <= 0 {
+        bytes.clear();
+        return total;
+    }
     let keep = usize::try_from(limit).unwrap_or(usize::MAX);
     if total > keep {
         // The newline that ends line (total - keep - 1), counting from 0.
@@ -340,17 +344,20 @@ fn clamp_tail_limit(limit: i64) -> i64 {
 /// Read a whole UTF-8 file through ONE open, refusing it past `cap`:
 /// `Ok(None)` when the file holds more than `cap` bytes. A separate size
 /// check followed by `read_to_string` would still load a file that grew in
-/// between.
+/// between. Reading raw bytes first avoids false `InvalidData` errors when a
+/// multi-byte UTF-8 sequence straddles `cap + 1`.
 fn read_whole_capped(path: &Path, cap: u64) -> std::io::Result<Option<String>> {
     use std::io::Read;
-    let mut out = String::new();
+    let mut bytes = Vec::new();
     std::fs::File::open(path)?
         .take(cap.saturating_add(1))
-        .read_to_string(&mut out)?;
-    if out.len() as u64 > cap {
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > cap {
         return Ok(None);
     }
-    Ok(Some(out))
+    let text = String::from_utf8(bytes)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    Ok(Some(text))
 }
 
 /// the retired reference implementation `tool_tail_errors`.
@@ -1186,13 +1193,16 @@ fn spawn_bounded_pipe_reader<R: std::io::Read + Send + 'static>(
     std::thread::spawn(move || {
         if let Some(mut pipe) = pipe {
             let mut chunk = [0_u8; 8192];
-            // A read error ends the capture exactly as EOF does: there is
-            // nothing further to collect either way, and looping on a failing
-            // pipe is the busy-wait version of the hang this function bounds.
-            while let Ok(read) = pipe.read(&mut chunk) {
-                if read == 0 {
-                    break;
-                }
+            // A non-EINTR read error ends the capture exactly as EOF does:
+            // looping on a failing pipe is the busy-wait version of the hang
+            // this function bounds, while EINTR is a transient signal wake.
+            loop {
+                let read = match pipe.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                };
                 // A poisoned lock means the parent panicked; stop rather than
                 // spin, and let the parent's own unwind be the report.
                 let Ok(mut held) = sink.lock() else { break };
@@ -1384,6 +1394,7 @@ pub fn parse_git_log_stdout(stdout: &str) -> Vec<Value> {
 
 /// the retired reference implementation `tool_git_recent_log`.
 pub fn tool_git_recent_log(ctx: &Ctx, limit: i64) -> Value {
+    let limit = limit.clamp(1, 200);
     let fmt = "%H%x1f%an%x1f%aI%x1f%s";
     let out = match run_with_timeout(
         "git",
@@ -1784,11 +1795,13 @@ fn cloudwatch_via_sigv4(
         });
     }
     let (access_key, secret_key, session_token) = aws_credentials(env);
+    let minutes = minutes.clamp(1, 43_200);
+    let limit = limit.clamp(1, 10_000);
     let now_unix = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs_f64();
-    let start_ms = ((now_unix - (minutes.max(1) as f64) * 60.0) * 1000.0) as i64;
+    let start_ms = ((now_unix - (minutes as f64) * 60.0).max(0.0) * 1000.0) as i64;
     let amz = AmzNow::from_utc(chrono::Utc::now());
     let (url, body, headers) = build_cloudwatch_sigv4_request(
         &region,

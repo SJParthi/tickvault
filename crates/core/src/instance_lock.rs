@@ -134,9 +134,39 @@ pub const INSTANCE_LOCK_RENEW_TIMEOUT_SECS: u64 = 20;
 /// stale. Edge-latched: once per failure episode; a success re-arms it.
 pub const INSTANCE_LOCK_RENEW_FAILURES_BEFORE_ERROR: u32 = 2;
 
-// The renewal bound must leave the next tick free, and the escalation must
-// land before a peer can judge the lock stale.
+/// Local bound, in seconds, on one boot-time acquire attempt (Wave-12 CRIT-07).
+/// Covers the initial `PutParameter`, stale read, takeover put, 10 s Fischer
+/// settle, and read-back while staying strictly inside `BOOT_TIMEOUT_SECS`.
+pub const INSTANCE_LOCK_ACQUIRE_TIMEOUT_SECS: u64 = 30;
+
+/// Freshness margin subtracted from [`INSTANCE_LOCK_TTL_SECS`] during
+/// shutdown release so we never issue an unconditional `DeleteParameter` on a
+/// lock that is already close enough to expiry for a booting peer to be
+/// performing a stale takeover (`max_skew + max_window + settle = 20 s`,
+/// leaving a safe release window of `age <= 70 s`).
+const INSTANCE_LOCK_RELEASE_TTL_MARGIN_SECS: u64 = INSTANCE_LOCK_MAX_CLOCK_SKEW_SECS
+    + INSTANCE_LOCK_TAKEOVER_MAX_WINDOW_SECS
+    + INSTANCE_LOCK_TAKEOVER_SETTLE_SECS;
+
+/// Longest `GetParameter` read latency tolerated before issuing
+/// `DeleteParameter` during release; a slow read makes the ownership check
+/// stale before the delete hits SSM.
+const INSTANCE_LOCK_RELEASE_MAX_GET_SECS: u64 = 2;
+
+// The renewal bound must leave the next tick free, accommodate Fischer's
+// `max_window + settle` timing with read-back headroom, and ensure escalation
+// lands before a peer can judge the lock stale.
 const _: () = assert!(INSTANCE_LOCK_RENEW_TIMEOUT_SECS < INSTANCE_LOCK_HEARTBEAT_INTERVAL_SECS);
+const _: () = assert!(
+    INSTANCE_LOCK_TAKEOVER_MAX_WINDOW_SECS + INSTANCE_LOCK_TAKEOVER_SETTLE_SECS
+        < INSTANCE_LOCK_RENEW_TIMEOUT_SECS
+);
+const _: () = assert!(
+    INSTANCE_LOCK_TAKEOVER_MAX_WINDOW_SECS + INSTANCE_LOCK_TAKEOVER_SETTLE_SECS
+        < INSTANCE_LOCK_ACQUIRE_TIMEOUT_SECS
+);
+const _: () =
+    assert!(INSTANCE_LOCK_ACQUIRE_TIMEOUT_SECS <= tickvault_common::constants::BOOT_TIMEOUT_SECS);
 const _: () = assert!(
     (INSTANCE_LOCK_RENEW_FAILURES_BEFORE_ERROR as u64) * INSTANCE_LOCK_HEARTBEAT_INTERVAL_SECS
         + INSTANCE_LOCK_RENEW_TIMEOUT_SECS
@@ -463,13 +493,35 @@ pub async fn try_acquire_instance_lock(
     env: &str,
     host_id: &str,
 ) -> Result<AcquireOutcome> {
-    try_acquire_lock_at_path(
+    try_acquire_lock_at_path_bounded(
         ssm,
         &compute_instance_lock_path(env),
         host_id,
         Duration::from_secs(INSTANCE_LOCK_TAKEOVER_SETTLE_SECS),
+        Duration::from_secs(INSTANCE_LOCK_ACQUIRE_TIMEOUT_SECS),
     )
     .await
+}
+
+async fn try_acquire_lock_at_path_bounded(
+    ssm: &SsmClient,
+    path: &str,
+    host_id: &str,
+    settle: Duration,
+    timeout: Duration,
+) -> Result<AcquireOutcome> {
+    match tokio::time::timeout(
+        timeout,
+        try_acquire_lock_at_path(ssm, path, host_id, settle),
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(_elapsed) => Err(anyhow!(
+            "instance-lock acquire timed out after {}s for path={path}",
+            timeout.as_secs()
+        )),
+    }
 }
 
 /// Shared acquire body — the SSM `PutParameter(overwrite=false)` atomic
@@ -662,11 +714,10 @@ async fn try_acquire_lock_at_path(
 /// refreshed `last_heartbeat_unix`.
 ///
 /// Implements an ownership-checked overwrite: the Get-then-Put dance is
-/// NOT atomic, but the worst case is that a renewal we own is briefly
-/// reset to the same `host_id` — never that a different instance's lock
-/// gets stomped. The 90 s TTL + 30 s renewal interval gives 3 attempts
-/// before staleness, so a single transient SSM error does not lose the
-/// lock.
+/// NOT atomic, so since Wave-12 (CRIT-07) renewal enforces Fischer's timing
+/// invariant (`get -> put <= 5 s` followed by a `10 s` settle before
+/// read-back, fitting strictly inside the 20 s renewal timeout and 30 s
+/// heartbeat interval).
 ///
 /// Returns `false` if the lock no longer belongs to this process
 /// (someone else won a race or the lock was deleted) — the caller MUST
@@ -674,19 +725,28 @@ async fn try_acquire_lock_at_path(
 /// has broken.
 // TEST-EXEMPT: end-to-end behaviour requires a real AWS SSM endpoint.
 pub async fn renew_instance_lock(ssm: &SsmClient, env: &str, host_id: &str) -> Result<bool> {
-    renew_lock_at_path(ssm, &compute_instance_lock_path(env), host_id).await
+    renew_lock_at_path(
+        ssm,
+        &compute_instance_lock_path(env),
+        host_id,
+        Duration::from_secs(INSTANCE_LOCK_TAKEOVER_SETTLE_SECS),
+    )
+    .await
 }
 
 /// Shared ownership-checked renewal body against an explicit parameter path.
 ///
-/// Since 2026-10-01 (R7) the put is checked by reading it back and
-/// classifying the versions with [`classify_write`]: `Held` → `Ok(true)`;
-/// `HeldAfterContention` → counted + coded `error!`, still `Ok(true)` (the
-/// stored value is ours, so the interloper's own read-back yields);
-/// `Lost` → `Ok(false)`; `Inconclusive` → `Err` so the heartbeat takes its
-/// existing transient-retry path and never reports "held" on a read it
-/// cannot trust. Renewal does NOT settle — see the runbook's honest limit.
-async fn renew_lock_at_path(ssm: &SsmClient, path: &str, host_id: &str) -> Result<bool> {
+/// Enforces the Fischer `get -> put <= INSTANCE_LOCK_TAKEOVER_MAX_WINDOW_SECS`
+/// bound and post-put `settle` before read-back so a stalled renewal can never
+/// race past a booting peer's stale takeover without being caught as `Lost` or
+/// `Inconclusive`.
+async fn renew_lock_at_path(
+    ssm: &SsmClient,
+    path: &str,
+    host_id: &str,
+    settle: Duration,
+) -> Result<bool> {
+    let read_at = tokio::time::Instant::now();
     let raw = get_parameter_versioned(ssm, path).await.with_context(|| {
         format!("GetParameter failed for instance lock path={path} during renewal")
     })?;
@@ -713,16 +773,24 @@ async fn renew_lock_at_path(ssm: &SsmClient, path: &str, host_id: &str) -> Resul
         .with_context(|| {
             format!("PutParameter(overwrite=true) failed for path={path} during renewal")
         })?;
+    let window = read_at.elapsed();
+    if !settle.is_zero() {
+        tokio::time::sleep(settle).await;
+    }
     let post = get_parameter_versioned(ssm, path).await.with_context(|| {
         format!("GetParameter read-back failed for instance lock path={path} during renewal")
     })?;
     let post_host = post.as_ref().map(|(raw, v)| (stored_host_id(raw), *v));
-    let verdict = classify_write(
-        read_v,
-        put_v,
-        post_host.as_ref().map(|(h, v)| (h.as_str(), *v)),
-        host_id,
-    );
+    let verdict = if window > Duration::from_secs(INSTANCE_LOCK_TAKEOVER_MAX_WINDOW_SECS) {
+        WriteVerdict::Inconclusive
+    } else {
+        classify_write(
+            read_v,
+            put_v,
+            post_host.as_ref().map(|(h, v)| (h.as_str(), *v)),
+            host_id,
+        )
+    };
     match verdict {
         WriteVerdict::Held => Ok(true),
         WriteVerdict::HeldAfterContention => {
@@ -750,8 +818,9 @@ async fn renew_lock_at_path(ssm: &SsmClient, path: &str, host_id: &str) -> Resul
         WriteVerdict::Lost => Ok(false),
         WriteVerdict::Inconclusive => Err(anyhow!(
             "instance-lock read-back inconclusive read_v={read_v} put_v={put_v} \
-             post_v={} path={path} (during renewal)",
-            post_host.as_ref().map_or(0, |(_, v)| *v)
+             post_v={} window_ms={} path={path} (during renewal)",
+            post_host.as_ref().map_or(0, |(_, v)| *v),
+            u64::try_from(window.as_millis()).unwrap_or(u64::MAX),
         )),
     }
 }
@@ -892,9 +961,13 @@ enum ReleaseFound {
     HeldByOther,
     /// The value could not be read as a lock; left intact, so it stays in SSM.
     Unparseable,
+    /// Our lock was too close to TTL expiry, future-skewed, or the read took
+    /// too long to safely issue an unconditional `DeleteParameter` (CRIT-07).
+    SkippedUnsafe,
 }
 
 async fn release_lock_at_path(ssm: &SsmClient, path: &str, host_id: &str) -> Result<ReleaseFound> {
+    let read_at = tokio::time::Instant::now();
     let raw = get_parameter(ssm, path).await.with_context(|| {
         format!("GetParameter failed for instance lock path={path} during release")
     })?;
@@ -929,11 +1002,50 @@ async fn release_lock_at_path(ssm: &SsmClient, path: &str, host_id: &str) -> Res
         );
         return Ok(ReleaseFound::HeldByOther);
     }
-    ssm.delete_parameter()
-        .name(path)
-        .send()
-        .await
-        .map_err(|err| anyhow!("DeleteParameter failed for path={path}: {err}"))?;
+    let read_elapsed = read_at.elapsed();
+    if read_elapsed > Duration::from_secs(INSTANCE_LOCK_RELEASE_MAX_GET_SECS) {
+        warn!(
+            target: "tickvault::instance_lock",
+            path = %path,
+            read_ms = u64::try_from(read_elapsed.as_millis()).unwrap_or(u64::MAX),
+            max_get_secs = INSTANCE_LOCK_RELEASE_MAX_GET_SECS,
+            "instance-lock GetParameter at release time was too slow to safely \
+             delete without TOCTOU risk; leaving parameter for TTL expiry"
+        );
+        return Ok(ReleaseFound::SkippedUnsafe);
+    }
+    let safe_release_ttl =
+        INSTANCE_LOCK_TTL_SECS.saturating_sub(INSTANCE_LOCK_RELEASE_TTL_MARGIN_SECS);
+    match existing.freshness(
+        now_unix_secs(),
+        safe_release_ttl,
+        INSTANCE_LOCK_MAX_CLOCK_SKEW_SECS,
+    ) {
+        LockFreshness::Fresh { .. } => {}
+        verdict @ (LockFreshness::Stale { .. } | LockFreshness::ClockSkewFuture { .. }) => {
+            warn!(
+                target: "tickvault::instance_lock",
+                path = %path,
+                verdict = verdict.as_str(),
+                safe_release_ttl,
+                "instance lock is near/past TTL or clock-skewed at release time; \
+                 refusing unconditional DeleteParameter to avoid deleting a peer takeover"
+            );
+            return Ok(ReleaseFound::SkippedUnsafe);
+        }
+    }
+    if let Err(err) = ssm.delete_parameter().name(path).send().await {
+        let msg = format!("{}", aws_sdk_ssm::error::DisplayErrorContext(&err));
+        if msg.contains("ParameterNotFound") {
+            warn!(
+                target: "tickvault::instance_lock",
+                path = %path,
+                "instance lock vanished before DeleteParameter completed"
+            );
+            return Ok(ReleaseFound::AlreadyGone);
+        }
+        return Err(anyhow!("DeleteParameter failed for path={path}: {msg}"));
+    }
     info!(
         target: "tickvault::instance_lock",
         path = %path,
@@ -1190,6 +1302,13 @@ where
         );
     }
     if let Some(secs_since_renewal) = tracker.lapse_edge(tokio::time::Instant::now()) {
+        // Wave-12 CRIT-07 self-fence: once renewal has failed across the full
+        // TTL, a booting peer can legally take over the SSM parameter. Clear
+        // `held_flag` BEFORE logging (arming the RESILIENCE-03 mint tripwire
+        // and WS dial refusal immediately) and return `HeartbeatStep::Exit` so
+        // `spawn_instance_lock_heartbeat` fires `OWNERSHIP_LOST` and halts
+        // cleanly instead of running split-brain.
+        held_flag.store(false, std::sync::atomic::Ordering::Release);
         error!(
             target: "tickvault::instance_lock",
             code = ErrorCode::Resilience01DualInstanceDetected.code_str(),
@@ -1204,9 +1323,10 @@ where
             error = %error_chain,
             "instance-lock renewal has not succeeded for {secs_since_renewal}s, at or \
              past the {INSTANCE_LOCK_TTL_SECS}s TTL: a booting peer may now take the \
-             lock over; this process still holds its flag (no self-fence, runbook \
-             section 3.6)"
+             lock over — self-fencing (held_flag=false, exiting heartbeat to trigger \
+             graceful shutdown)"
         );
+        return HeartbeatStep::Exit;
     }
     HeartbeatStep::Continue
 }
@@ -1351,7 +1471,9 @@ pub fn spawn_instance_lock_heartbeat(
                         Ok(ReleaseFound::AlreadyGone | ReleaseFound::HeldByOther) => {
                             HeartbeatExit::NothingToRelease
                         }
-                        Ok(ReleaseFound::Unparseable) => HeartbeatExit::ReleaseFailed,
+                        Ok(ReleaseFound::Unparseable | ReleaseFound::SkippedUnsafe) => {
+                            HeartbeatExit::ReleaseFailed
+                        }
                         Err(err) => {
                             warn!(
                                 target: "tickvault::instance_lock",
@@ -1810,9 +1932,9 @@ mod tests {
         let mut tracker = RenewFailureTracker::starting_at(tokio::time::Instant::now());
         let held = AtomicBool::new(true);
         let ticks_to_ttl = INSTANCE_LOCK_TTL_SECS / INSTANCE_LOCK_HEARTBEAT_INTERVAL_SECS;
-        for tick in 1..=ticks_to_ttl + 1 {
+        for tick in 1..=ticks_to_ttl {
             tokio::time::advance(Duration::from_secs(INSTANCE_LOCK_HEARTBEAT_INTERVAL_SECS)).await;
-            heartbeat_tick(
+            let step = heartbeat_tick(
                 async { Err(anyhow!("ssm unreachable")) },
                 &mut tracker,
                 &held,
@@ -1825,13 +1947,30 @@ mod tests {
                 tick >= ticks_to_ttl,
                 "lapse latches at the tick that reaches the TTL (tick {tick})"
             );
+            if tick < ticks_to_ttl {
+                assert_eq!(
+                    step,
+                    HeartbeatStep::Continue,
+                    "transient tick {tick} continues"
+                );
+                assert!(held.load(Ordering::Acquire), "held stays true before TTL");
+            } else {
+                assert_eq!(
+                    step,
+                    HeartbeatStep::Exit,
+                    "90s TTL lapse self-fences and exits"
+                );
+                assert!(
+                    !held.load(Ordering::Acquire),
+                    "90s TTL lapse clears held_flag"
+                );
+            }
         }
         let out = sink.text();
         let lapsed: Vec<&str> = out.lines().filter(|l| l.contains("renew_lapsed")).collect();
         assert_eq!(lapsed.len(), 1, "edge-latched once per episode:\n{out}");
         assert!(lapsed[0].contains("ERROR"), "{}", lapsed[0]);
         assert!(lapsed[0].contains("severity=\"high\""), "{}", lapsed[0]);
-        assert!(held.load(Ordering::Acquire), "no self-fence on a lapse");
 
         // A success re-arms the lapse latch from that renewal's start.
         heartbeat_tick(async { Ok(true) }, &mut tracker, &held, "test", "host-a").await;
@@ -2669,7 +2808,7 @@ mod tests {
         assert_eq!(INSTANCE_LOCK_TAKEOVER_MAX_WINDOW_SECS, 5);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_renew_true_when_read_back_confirms() {
         let ours = lock_json("host-a", now_unix_secs());
         let (url, _stub) =
@@ -2680,7 +2819,7 @@ mod tests {
         assert!(renewed);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_renew_false_when_peer_writes_after_our_put() {
         let ours = lock_json("host-a", now_unix_secs());
         let peer = lock_json("peer", now_unix_secs());
@@ -2692,7 +2831,7 @@ mod tests {
         assert!(!renewed, "a write after ours = lost ownership");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_renew_true_after_clobbering_interleaved_write() {
         // put version 7 after reading 5 — a peer wrote version 6 in between
         // and we overwrote it. Our value is stored: still held (counted +
@@ -2706,7 +2845,7 @@ mod tests {
         assert!(renewed);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_renew_err_when_read_back_lags() {
         let ours = lock_json("host-a", now_unix_secs());
         let (url, _stub) =
@@ -2971,7 +3110,7 @@ mod tests {
     // renew_instance_lock — ownership-checked renewal against the stub
     // -----------------------------------------------------------------------
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_renew_instance_lock_true_when_owned() {
         let ours = LockValue::new("host-a", now_unix_secs())
             .to_json()
@@ -3102,12 +3241,49 @@ mod tests {
             .expect("corrupt value is left alone, not an error");
     }
 
+    #[tokio::test]
+    async fn test_release_lock_skips_delete_when_near_ttl_or_future_skewed() {
+        // Only ONE stub response per case proves zero DeleteParameter calls.
+        let near_expiry = LockValue::new(
+            "host-a",
+            now_unix_secs()
+                .saturating_sub(INSTANCE_LOCK_TTL_SECS - INSTANCE_LOCK_RELEASE_TTL_MARGIN_SECS + 1),
+        )
+        .to_json()
+        .expect("serialise near-expiry value");
+        let (url1, _s1) = start_ssm_stub(vec![get_parameter_response(&near_expiry)]).await;
+        let found1 = release_lock_at_path(
+            &stub_ssm_client(&url1),
+            "/tickvault/testenv/instance-lock",
+            "host-a",
+        )
+        .await
+        .expect("near-expiry release returns Ok(SkippedUnsafe)");
+        assert_eq!(found1, ReleaseFound::SkippedUnsafe);
+
+        let future_skewed = LockValue::new(
+            "host-a",
+            now_unix_secs().saturating_add(INSTANCE_LOCK_MAX_CLOCK_SKEW_SECS + 30),
+        )
+        .to_json()
+        .expect("serialise future-skewed value");
+        let (url2, _s2) = start_ssm_stub(vec![get_parameter_response(&future_skewed)]).await;
+        let found2 = release_lock_at_path(
+            &stub_ssm_client(&url2),
+            "/tickvault/testenv/instance-lock",
+            "host-a",
+        )
+        .await
+        .expect("future-skewed release returns Ok(SkippedUnsafe)");
+        assert_eq!(found2, ReleaseFound::SkippedUnsafe);
+    }
+
     // -----------------------------------------------------------------------
     // Legacy Dhan wrappers + force takeover — delegate to the same shared
     // bodies; exercised once each so the thin wrappers stay covered.
     // -----------------------------------------------------------------------
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_legacy_dhan_wrappers_delegate_to_shared_bodies() {
         // Acquire (clean slate).
         let (url, _s1) = start_ssm_stub(vec![put_ok_response()]).await;

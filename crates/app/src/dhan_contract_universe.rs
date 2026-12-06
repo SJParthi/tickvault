@@ -462,7 +462,7 @@ pub const CONTRACT_UNIVERSE_FAILED_COUNTER: &str = "tv_dhan_contract_universe_fa
 /// drops each series' FIRST observed sample as its baseline, so a reason that
 /// is not pre-registered loses its first increment — and on a once-per-session
 /// counter, its first increment is its only one.
-pub const CONTRACT_FAILURE_REASONS: [&str; 9] = [
+pub const CONTRACT_FAILURE_REASONS: [&str; 10] = [
     "artifact_unreadable",
     // The price SOURCE returned zero rows. Split out of `no_ladders` on
     // 2026-09-08: that reason fires for BOTH "no prices arrived" and "prices
@@ -487,6 +487,10 @@ pub const CONTRACT_FAILURE_REASONS: [&str; 9] = [
     "no_ladders",
     "no_room",
     "window_shrunk",
+    // Wave-12: emitted by `contract_verdict_reasons` whenever index futures,
+    // stock futures, or index-option chains hit capacity; must be pre-registered
+    // so CloudWatch delta metrics never swallow the first capacity drop of a session.
+    "dropped_for_capacity",
 ];
 
 /// Publish a 0 baseline for every reason. Call ONCE, before the first attempt.

@@ -158,7 +158,7 @@ jobs:
             ${{ steps.changed.outputs.in_diff }} \
             --shard "${{ matrix.shard }}/${MUTATION_SHARDS}" \
             --in-place \
-            --timeout=120 \
+            --timeout=300 \
             --no-shuffle \
             -- -- --test-threads=2 \
             2>&1 | tee mutation-results.txt

@@ -534,10 +534,10 @@ fn each_sliced_label_is_the_label_its_shipped_writer_registers_under() {
             .map(|(b, _)| b)
             .unwrap_or_else(|| panic!("observability.rs no longer defines `{appender}`"));
         assert!(
-            body.contains(&format!(
-                "RollingFileAppender::new(Rotation::HOURLY, &dir, {prefix_const})"
-            )),
-            "`{appender}` no longer opens {prefix_const}"
+            body.contains("RollingFileAppender::builder()")
+                && body.contains(".rotation(Rotation::HOURLY)")
+                && body.contains(&format!(".filename_prefix({prefix_const})")),
+            "`{appender}` no longer opens {prefix_const} via fallible hourly RollingFileAppender::builder()"
         );
         let mapped = SHIP_MAP.iter().find(|(_, l)| l == label).map(|(p, _)| *p);
         let expected = match *prefix_const {

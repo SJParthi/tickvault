@@ -412,6 +412,47 @@ pub const fn in_restart_window(secs_ist: u64) -> bool {
     secs_ist >= EVENING_DRAIN_FIRST_SECS_IST || secs_ist < EVENING_DRAIN_LAST_RESTART_SECS_IST
 }
 
+/// Post-Muhurat settle margin before an evening WAL drain restart may fire
+/// (10 minutes past Muhurat session close, matching the regular 15:40 → 15:50 gap).
+pub const MUHURAT_RESTART_SETTLE_MARGIN_SECS: u64 = 600;
+
+/// Wave-12: returns `true` when an evening drain restart at `(date, secs_ist)`
+/// would interrupt an upcoming or live Diwali Muhurat session on `date`.
+///
+/// Pure given the calendar's Muhurat info (`muhurat_day`, `session_secs`).
+/// O(1), fail-closed: if `date` is a Muhurat day whose session times are not
+/// published, holds off evening restarts until after midnight.
+#[must_use]
+pub const fn restart_blocked_by_muhurat_info(
+    is_muhurat_day: bool,
+    session_secs: Option<(u32, u32)>,
+    secs_ist: u64,
+) -> bool {
+    if !is_muhurat_day {
+        return false;
+    }
+    // After midnight (`secs_ist < 05:00`), the previous evening's Muhurat is over.
+    if secs_ist < EVENING_DRAIN_LAST_RESTART_SECS_IST {
+        return false;
+    }
+    match session_secs {
+        Some((_start, end)) => {
+            secs_ist < (end as u64).saturating_add(MUHURAT_RESTART_SETTLE_MARGIN_SECS)
+        }
+        None => true,
+    }
+}
+
+/// Checks [`restart_blocked_by_muhurat_info`] against the process-installed
+/// trading calendar. O(1).
+#[must_use]
+pub fn evening_restart_blocked_by_muhurat(date: chrono::NaiveDate, secs_ist: u64) -> bool {
+    let is_muhurat =
+        tickvault_common::market_hours::installed_calendar_says_muhurat(date).unwrap_or(false);
+    let session_secs = tickvault_common::market_hours::installed_muhurat_session_secs(date);
+    restart_blocked_by_muhurat_info(is_muhurat, session_secs, secs_ist)
+}
+
 /// One evening decision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EveningStep {

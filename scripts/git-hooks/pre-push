@@ -222,7 +222,7 @@ fi
 
 # Gate 8: Loom concurrency tests
 echo "  [8/11] Loom concurrency tests (hot-path crates)..." >&2
-HOT_CRATES="core trading"
+HOT_CRATES="core storage trading"
 LOOM_FOUND=false
 for crate in $HOT_CRATES; do
   # Run ONLY the dedicated loom test targets (tests/loom_*.rs), gated behind the

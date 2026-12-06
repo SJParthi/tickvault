@@ -205,6 +205,14 @@ async fn run_watchdog_loop(
         }
         let probed_generation = token_manager.renew_generation();
         let check_result = token_manager.pre_market_check().await;
+        if token_manager.renew_generation() != probed_generation {
+            info!(
+                probed_generation,
+                current_generation = token_manager.renew_generation(),
+                "AUTH-GAP-05 watchdog skipping superseded probe — token renewed while pre_market_check was in flight"
+            );
+            continue;
+        }
         // R6-CPLX-1 (2026-07-07): classify ONCE per cycle — `classify_cycle`
         // renders the error Display once and runs the 4-way classifier once;
         // `report_cycle` derives the rising-edge boolean (+ the transient /

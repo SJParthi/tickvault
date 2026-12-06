@@ -316,7 +316,7 @@ fn bench_target(file_name: &str) -> Option<&str> {
 /// folder. Anything else is refused, so this tool can only ever start a bench
 /// binary cargo built for this workspace. Each of the three conditions is
 /// pinned by its own unit test on real files.
-fn checked_bench_exe(path: &Path, saved_bins: &Path) -> Result<PathBuf, String> {
+fn checked_bench_exe(path: &Path, root: &Path, saved_bins: &Path) -> Result<PathBuf, String> {
     let refuse = |why: &str| {
         Err(format!(
             "{}: not a bench binary this tool may run ({why})",
@@ -330,8 +330,21 @@ fn checked_bench_exe(path: &Path, saved_bins: &Path) -> Result<PathBuf, String> 
     if bench_target(&name).is_none() {
         return refuse("name is not <target>-<16 hex>");
     }
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return refuse("not in release/deps or the saved-binaries folder");
+    }
     let parent = path.parent().unwrap_or(Path::new(""));
-    if !(parent.ends_with("release/deps") || parent == saved_bins) {
+    let Ok(canon_parent) = std::fs::canonicalize(parent) else {
+        return refuse("not in release/deps or the saved-binaries folder");
+    };
+    let expected_deps = std::fs::canonicalize(root.join("target/release/deps")).ok();
+    let expected_saved = std::fs::canonicalize(saved_bins).ok();
+    let in_allowed_dir = expected_deps.as_deref() == Some(canon_parent.as_path())
+        || expected_saved.as_deref() == Some(canon_parent.as_path());
+    if !in_allowed_dir {
         return refuse("not in release/deps or the saved-binaries folder");
     }
     let regular = std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file());
@@ -430,7 +443,7 @@ fn resolve(inp: &Inputs) -> Result<Vec<Flagged>, String> {
 
 /// Runs one bench binary on the flagged ids.
 fn run_bench(inp: &Inputs, exe: &Path, mode: &str, filter: &str) -> Result<(), String> {
-    let program = checked_bench_exe(exe, &inp.criterion.join(SAVED_BINS))?;
+    let program = checked_bench_exe(exe, &inp.root, &inp.criterion.join(SAVED_BINS))?;
     let now = Instant::now();
     let left = inp.deadline.saturating_duration_since(now);
     if left.is_zero() {
@@ -502,6 +515,27 @@ fn ab_pair(inp: &Inputs, base: &Path, head: &Path, members: &[&Flagged]) -> Resu
     Ok(())
 }
 
+/// Rejects absolute paths or `..`/root/prefix components in bench map entries
+/// before joining with `inp.root`.
+fn validate_relative_bench_exe(exe: &str) -> Result<&Path, String> {
+    let exe_path = Path::new(exe);
+    if exe_path.is_absolute()
+        || exe_path.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+            )
+        })
+    {
+        return Err(format!(
+            "{exe}: not a bench binary this tool may run (not in release/deps or the saved-binaries folder)"
+        ));
+    }
+    Ok(exe_path)
+}
+
 /// The A/B re-measure. Returns a one-line summary per benchmark.
 fn recheck(inp: &Inputs) -> Result<Vec<String>, String> {
     let flagged = resolve(inp)?;
@@ -515,7 +549,8 @@ fn recheck(inp: &Inputs) -> Result<Vec<String>, String> {
     }
     let mut lines = Vec::new();
     for (exe, members) in groups {
-        let head = inp.root.join(exe);
+        let exe_path = validate_relative_bench_exe(exe)?;
+        let head = inp.root.join(exe_path);
         let name = head
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
@@ -741,8 +776,15 @@ mod tests {
     fn only_bench_binaries_in_the_two_places_may_run() {
         // Missing files of the right shape, in the right places: refused.
         let saved = Path::new("/nonexistent/criterion/tv_ab_bins");
-        assert!(checked_bench_exe(&saved.join(BENCH), saved).is_err());
-        assert!(checked_bench_exe(&Path::new("target/release/deps").join(BENCH), saved).is_err());
+        assert!(checked_bench_exe(&saved.join(BENCH), Path::new("."), saved).is_err());
+        assert!(
+            checked_bench_exe(
+                &Path::new("target/release/deps").join(BENCH),
+                Path::new("."),
+                saved
+            )
+            .is_err()
+        );
     }
 
     const BENCH: &str = "pipeline-6d4df94fc326a801";
@@ -786,8 +828,11 @@ mod tests {
         let s = Scratch::new("ok");
         let deps = s.file(&format!("target/release/deps/{BENCH}"));
         let saved = s.file(&format!("target/criterion/tv_ab_bins/{BENCH}"));
-        assert_eq!(checked_bench_exe(&deps, &s.saved()), Ok(deps.clone()));
-        assert_eq!(checked_bench_exe(&saved, &s.saved()), Ok(saved.clone()));
+        assert_eq!(checked_bench_exe(&deps, &s.0, &s.saved()), Ok(deps.clone()));
+        assert_eq!(
+            checked_bench_exe(&saved, &s.0, &s.saved()),
+            Ok(saved.clone())
+        );
     }
 
     #[test]
@@ -795,7 +840,25 @@ mod tests {
         // Right name, real regular file: only the folder check can refuse it.
         let s = Scratch::new("folder");
         let elsewhere = s.file(&format!("elsewhere/{BENCH}"));
-        let err = checked_bench_exe(&elsewhere, &s.saved()).unwrap_err();
+        let err = checked_bench_exe(&elsewhere, &s.0, &s.saved()).unwrap_err();
+        assert!(err.contains("not in release/deps"), "{err}");
+    }
+
+    #[test]
+    fn a_foreign_release_deps_folder_outside_root_is_refused() {
+        let s = Scratch::new("foreign-deps");
+        let evil = Scratch::new("foreign-deps-evil");
+        let rogue = evil.file(&format!("target/release/deps/{BENCH}"));
+        let err = checked_bench_exe(&rogue, &s.0, &s.saved()).unwrap_err();
+        assert!(err.contains("not in release/deps"), "{err}");
+    }
+
+    #[test]
+    fn a_parent_dir_traversal_into_release_deps_is_refused() {
+        let s = Scratch::new("dotdot");
+        let _real = s.file(&format!("target/release/deps/{BENCH}"));
+        let traversed = s.0.join("elsewhere/../target/release/deps").join(BENCH);
+        let err = checked_bench_exe(&traversed, &s.0, &s.saved()).unwrap_err();
         assert!(err.contains("not in release/deps"), "{err}");
     }
 
@@ -811,7 +874,7 @@ mod tests {
         ] {
             for dir in ["target/release/deps", "target/criterion/tv_ab_bins"] {
                 let path = s.file(&format!("{dir}/{name}"));
-                let err = checked_bench_exe(&path, &s.saved()).unwrap_err();
+                let err = checked_bench_exe(&path, &s.0, &s.saved()).unwrap_err();
                 assert!(err.contains("name is not"), "{name}: {err}");
             }
         }
@@ -827,7 +890,7 @@ mod tests {
         let link = s.0.join(format!("target/release/deps/{BENCH}"));
         std::os::unix::fs::symlink(&target, &link).unwrap();
         assert!(link.is_file(), "is_file() follows the link");
-        let err = checked_bench_exe(&link, &s.saved()).unwrap_err();
+        let err = checked_bench_exe(&link, &s.0, &s.saved()).unwrap_err();
         assert!(err.contains("not a regular file"), "{err}");
     }
 
@@ -895,5 +958,23 @@ mod tests {
         assert!(err.contains("plain.txt"), "{err}");
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn relative_bench_exe_rejects_absolute_and_parent_traversal() {
+        let ok = format!("target/release/deps/{BENCH}");
+        assert_eq!(validate_relative_bench_exe(&ok), Ok(Path::new(&ok)));
+        let abs = format!("/tmp/evil/target/release/deps/{BENCH}");
+        assert!(
+            validate_relative_bench_exe(&abs)
+                .unwrap_err()
+                .contains("not in release/deps")
+        );
+        let dotdot = format!("../target/release/deps/{BENCH}");
+        assert!(
+            validate_relative_bench_exe(&dotdot)
+                .unwrap_err()
+                .contains("not in release/deps")
+        );
     }
 }

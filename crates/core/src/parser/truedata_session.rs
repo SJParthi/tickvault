@@ -333,6 +333,14 @@ pub struct TruedataSession {
     /// state-carried count and reset the budget to zero on every cycle —
     /// the ghost loop would still be unbounded, just less obviously.
     force_logouts: u32,
+    /// Last backoff attempt scheduled in the current disconnect streak.
+    ///
+    /// Carried on the session (like `force_logouts`) because
+    /// [`Self::on_connect_started`] transitions `Backoff -> Connecting`, which
+    /// previously discarded the state-carried `attempt` and pinned every
+    /// failed reconnect at 5 s forever. Cleared only on real authentication
+    /// ([`Self::on_connected`]), force-logout cooldown, or lock loss.
+    backoff_attempt: Option<u32>,
 }
 
 impl Default for TruedataSession {
@@ -349,6 +357,7 @@ impl TruedataSession {
             state: SessionState::Idle,
             lock_held: false,
             force_logouts: 0,
+            backoff_attempt: None,
         }
     }
 
@@ -452,7 +461,10 @@ impl TruedataSession {
     pub const fn on_connected(&mut self) {
         match self.state {
             SessionState::CoolingDown { .. } | SessionState::ParkedGhost { .. } => {}
-            _ => self.state = SessionState::Connected,
+            _ => {
+                self.state = SessionState::Connected;
+                self.backoff_attempt = None;
+            }
         }
     }
 
@@ -478,12 +490,17 @@ impl TruedataSession {
     /// force-logout endpoint hundreds of times an hour and never obtaining
     /// the one login. Exactly the bug this module exists to prevent.
     pub const fn on_disconnected(&mut self) {
-        let attempt = match self.state {
-            // The cooldown and the parked state are not overwritable.
-            SessionState::CoolingDown { .. } | SessionState::ParkedGhost { .. } => return,
-            SessionState::Backoff { attempt, .. } => attempt.saturating_add(1),
-            _ => 0,
+        if matches!(
+            self.state,
+            SessionState::CoolingDown { .. } | SessionState::ParkedGhost { .. }
+        ) {
+            return;
+        }
+        let attempt = match self.backoff_attempt {
+            Some(prev) => prev.saturating_add(1),
+            None => 0,
         };
+        self.backoff_attempt = Some(attempt);
         self.state = SessionState::Backoff {
             waited_secs: 0,
             step_secs: backoff_step_secs(attempt),
@@ -511,6 +528,7 @@ impl TruedataSession {
     /// keeps a session.
     pub const fn on_force_logout_fired(&mut self) {
         self.force_logouts = self.force_logouts.saturating_add(1);
+        self.backoff_attempt = None;
         self.state = if self.force_logouts >= TD_MAX_FORCE_LOGOUTS_PER_SESSION {
             SessionState::ParkedGhost {
                 force_logouts: self.force_logouts,
@@ -537,7 +555,10 @@ impl TruedataSession {
         self.lock_held = false;
         match self.state {
             SessionState::CoolingDown { .. } | SessionState::ParkedGhost { .. } => {}
-            _ => self.state = SessionState::Idle,
+            _ => {
+                self.backoff_attempt = None;
+                self.state = SessionState::Idle;
+            }
         }
     }
 
@@ -1299,5 +1320,42 @@ mod watchdog_tests {
         assert!(!LinkHealth::Healthy.should_reconnect());
         assert!(!LinkHealth::Late { silent_secs: 20 }.should_reconnect());
         assert!(LinkHealth::Stalled { silent_secs: 40 }.should_reconnect());
+    }
+
+    #[test]
+    fn test_reconnect_loop_advances_backoff_across_on_connect_started() {
+        let mut s = TruedataSession::new();
+        s.set_lock_held(true);
+        let expected_steps = [5_u64, 10, 20, 40, 60, 60];
+        for (idx, expected) in expected_steps.into_iter().enumerate() {
+            s.on_connect_started();
+            assert_eq!(s.state(), SessionState::Connecting);
+            s.on_disconnected();
+            assert_eq!(
+                s.state(),
+                SessionState::Backoff {
+                    waited_secs: 0,
+                    step_secs: expected,
+                    attempt: u32::try_from(idx).unwrap(),
+                },
+                "failed reconnect #{idx} must escalate to {expected}s"
+            );
+            s.tick(expected);
+            assert_eq!(s.may_connect(), Ok(()));
+        }
+
+        // Real authentication clears the backoff streak back to 5s on next drop.
+        s.on_connect_started();
+        s.on_connected();
+        assert_eq!(s.state(), SessionState::Connected);
+        s.on_disconnected();
+        assert_eq!(
+            s.state(),
+            SessionState::Backoff {
+                waited_secs: 0,
+                step_secs: 5,
+                attempt: 0,
+            }
+        );
     }
 }
