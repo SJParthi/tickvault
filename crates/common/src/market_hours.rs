@@ -1276,4 +1276,7 @@ fn test_in_muhurat_session_at_boundaries() {
         Some(&cal),
         ist_unix(2026, 11, 9, 18, 30, 0)
     ));
+    // Out-of-range timestamps (DateTime::from_timestamp returns None) -> false.
+    assert!(!in_muhurat_session_at(Some(&cal), i64::MAX));
+    assert!(!in_muhurat_session_at(Some(&cal), i64::MIN));
 }

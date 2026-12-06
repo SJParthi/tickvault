@@ -515,6 +515,27 @@ fn ab_pair(inp: &Inputs, base: &Path, head: &Path, members: &[&Flagged]) -> Resu
     Ok(())
 }
 
+/// Rejects absolute paths or `..`/root/prefix components in bench map entries
+/// before joining with `inp.root`.
+fn validate_relative_bench_exe(exe: &str) -> Result<&Path, String> {
+    let exe_path = Path::new(exe);
+    if exe_path.is_absolute()
+        || exe_path.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+            )
+        })
+    {
+        return Err(format!(
+            "{exe}: not a bench binary this tool may run (not in release/deps or the saved-binaries folder)"
+        ));
+    }
+    Ok(exe_path)
+}
+
 /// The A/B re-measure. Returns a one-line summary per benchmark.
 fn recheck(inp: &Inputs) -> Result<Vec<String>, String> {
     let flagged = resolve(inp)?;
@@ -528,21 +549,7 @@ fn recheck(inp: &Inputs) -> Result<Vec<String>, String> {
     }
     let mut lines = Vec::new();
     for (exe, members) in groups {
-        let exe_path = Path::new(exe);
-        if exe_path.is_absolute()
-            || exe_path.components().any(|c| {
-                matches!(
-                    c,
-                    std::path::Component::ParentDir
-                        | std::path::Component::RootDir
-                        | std::path::Component::Prefix(_)
-                )
-            })
-        {
-            return Err(format!(
-                "{exe}: not a bench binary this tool may run (not in release/deps or the saved-binaries folder)"
-            ));
-        }
+        let exe_path = validate_relative_bench_exe(exe)?;
         let head = inp.root.join(exe_path);
         let name = head
             .file_name()
@@ -951,5 +958,23 @@ mod tests {
         assert!(err.contains("plain.txt"), "{err}");
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn relative_bench_exe_rejects_absolute_and_parent_traversal() {
+        let ok = format!("target/release/deps/{BENCH}");
+        assert_eq!(validate_relative_bench_exe(&ok), Ok(Path::new(&ok)));
+        let abs = format!("/tmp/evil/target/release/deps/{BENCH}");
+        assert!(
+            validate_relative_bench_exe(&abs)
+                .unwrap_err()
+                .contains("not in release/deps")
+        );
+        let dotdot = format!("../target/release/deps/{BENCH}");
+        assert!(
+            validate_relative_bench_exe(&dotdot)
+                .unwrap_err()
+                .contains("not in release/deps")
+        );
     }
 }

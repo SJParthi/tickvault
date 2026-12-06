@@ -397,10 +397,7 @@ impl TradingCalendar {
                 chosen = Some((candidate, i64::from(m_start)));
                 break;
             }
-            candidate = match candidate.succ_opt() {
-                Some(next) => next,
-                None => break,
-            };
+            candidate = candidate.succ_opt()?;
         }
         let (next_day, open_sec_of_day) = chosen.unwrap_or((candidate, MARKET_OPEN_SEC_OF_DAY_IST));
 
@@ -1686,6 +1683,11 @@ mod tests {
                 - i64::from(IST_UTC_OFFSET_SECONDS)
         };
 
+        // Friday 2026-11-06 16:00 IST -> skips Saturday (weekend) and wakes Sunday 18:00 Muhurat (50h).
+        assert_eq!(
+            cal.secs_until_next_market_open(ist_unix(2026, 11, 6, 16, 0, 0)),
+            Some(50 * 3_600)
+        );
         // Saturday 2026-11-07 18:00 IST -> wakes Sunday 2026-11-08 18:00 IST (24h).
         assert_eq!(
             cal.secs_until_next_market_open(ist_unix(2026, 11, 7, 18, 0, 0)),
