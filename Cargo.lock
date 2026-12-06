@@ -2612,6 +2612,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "metrics"
+version = "0.25.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eb1b882a87a42420c952fbb7173ff4fa5d380b51eb26c95bf77435811201db7a"
+dependencies = [
+ "portable-atomic",
+ "rapidhash",
+]
+
+[[package]]
 name = "metrics-exporter-prometheus"
 version = "0.18.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2625,7 +2635,7 @@ dependencies = [
  "hyper-util",
  "indexmap",
  "ipnet",
- "metrics",
+ "metrics 0.24.6",
  "metrics-util",
  "quanta",
  "rustls",
@@ -2643,7 +2653,7 @@ dependencies = [
  "crossbeam-epoch",
  "crossbeam-utils",
  "hashbrown 0.16.1",
- "metrics",
+ "metrics 0.24.6",
  "quanta",
  "rand 0.9.4",
  "rand_xoshiro",
@@ -4175,7 +4185,7 @@ dependencies = [
  "axum",
  "chrono",
  "governor",
- "metrics",
+ "metrics 0.25.1",
  "proptest",
  "reqwest",
  "secrecy",
@@ -4211,7 +4221,7 @@ dependencies = [
  "dhat",
  "figment",
  "libc",
- "metrics",
+ "metrics 0.25.1",
  "metrics-exporter-prometheus",
  "notify",
  "opentelemetry",
@@ -4316,7 +4326,7 @@ dependencies = [
  "futures-util",
  "libc",
  "loom",
- "metrics",
+ "metrics 0.25.1",
  "proptest",
  "reqwest",
  "rkyv",
@@ -4367,7 +4377,7 @@ dependencies = [
  "flate2",
  "libc",
  "loom",
- "metrics",
+ "metrics 0.25.1",
  "proptest",
  "questdb-rs",
  "reqwest",
@@ -4395,7 +4405,7 @@ dependencies = [
  "dhat",
  "governor",
  "loom",
- "metrics",
+ "metrics 0.25.1",
  "notify",
  "papaya",
  "parking_lot",

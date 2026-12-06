@@ -64,7 +64,7 @@ parking_lot = "=0.12.5"
 questdb-rs = { version = "=6.1.0", features = ["chrono_timestamp"] }
 
 # ---- Section 5: Observability — Metrics ----
-metrics = "=0.24.6"
+metrics = "=0.25.1"
 metrics-exporter-prometheus = "=0.18.3"
 
 # ---- Section 5: Observability — OpenTelemetry ----
