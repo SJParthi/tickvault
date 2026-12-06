@@ -703,7 +703,7 @@ jobs:
           printf '%s\n' \
             'race:tokio::runtime::io::registration_set::RegistrationSet>::allocate' \
             > "$tsan_supp"
-          export TSAN_OPTIONS="${TSAN_OPTIONS}:suppressions=${tsan_supp}:print_suppressions=1"
+          export TSAN_OPTIONS="${TSAN_OPTIONS}:suppressions=${tsan_supp}:print_suppressions=1:external_symbolizer_path=$(command -v llvm-symbolizer || true)"
           : > /tmp/tsan-test.log
           declare -A verdict
           failed=()

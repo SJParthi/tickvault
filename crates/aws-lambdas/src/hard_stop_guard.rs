@@ -514,8 +514,12 @@ pub async fn mtd_reading<B: BudgetsApi>(
 /// Legacy `classify_in_window_action` — pure decision for the in-window arm
 /// (GAP 1 fix): breach_stop / cost_unknown (fail-safe) / below_budget.
 pub fn classify_in_window_action(mtd: Option<f64>, budget_kill_usd: f64) -> &'static str {
+    if !budget_kill_usd.is_finite() || budget_kill_usd <= 0.0 {
+        return "breach_stop";
+    }
     match mtd {
         None => "cost_unknown",
+        Some(v) if !v.is_finite() => "cost_unknown",
         Some(v) if v >= budget_kill_usd => "breach_stop",
         Some(_) => "below_budget",
     }
@@ -849,8 +853,7 @@ aws ssm delete-parameter --name {param}\n  aws events enable-rule --name {rule}\
         rule = env.start_rule_name,
         param = env.budget_stop_param,
     );
-    sns.publish(&env.alerts_topic_arn, &subject_capped, &message)
-        .await?;
+    publish_if_topic_configured(sns, &env.alerts_topic_arn, &subject_capped, &message).await?;
     Ok(json!({
         "ok": true,
         "noop": false,
@@ -910,13 +913,13 @@ pub async fn release_expired_budget_stop<N: SnsApi, V: EventsApi, P: SsmApi>(
 The morning auto-start is back on, so the box starts at 8:30 AM on the next \
 trading day. Nothing to do.\n"
     );
-    if let Err(e) = sns
-        .publish(
-            &env.alerts_topic_arn,
-            "[BUDGET] new month — auto-start re-enabled",
-            &message,
-        )
-        .await
+    if let Err(e) = publish_if_topic_configured(
+        sns,
+        &env.alerts_topic_arn,
+        "[BUDGET] new month — auto-start re-enabled",
+        &message,
+    )
+    .await
     {
         warn!(error = %e, "could not send the budget-stop release note");
     }
@@ -1013,6 +1016,23 @@ fn launched_on_this_ist_date(launch_time: Option<DateTime<Utc>>, now_utc: DateTi
     })
 }
 
+async fn publish_if_topic_configured<N: SnsApi>(
+    sns: &N,
+    topic_arn: &str,
+    subject: &str,
+    message: &str,
+) -> Result<(), String> {
+    if topic_arn.is_empty() {
+        error!(
+            code = "LAMBDA-CONFIG-01",
+            subject,
+            "ALERTS_TOPIC_ARN env var is empty — skipping SNS publish while keeping guard active"
+        );
+        return Ok(());
+    }
+    sns.publish(topic_arn, subject, message).await
+}
+
 /// Legacy `lambda_handler` — hourly EventBridge cron entry (event unused).
 pub async fn run_guard<E: Ec2Api, N: SnsApi, V: EventsApi, B: BudgetsApi, P: SsmApi>(
     env: &GuardEnv,
@@ -1028,14 +1048,13 @@ pub async fn run_guard<E: Ec2Api, N: SnsApi, V: EventsApi, B: BudgetsApi, P: Ssm
             code = "LAMBDA-CONFIG-01",
             "INSTANCE_ID env var is empty — cannot guard instance"
         );
-        return Ok(json!({"ok": false, "reason": "missing INSTANCE_ID"}));
+        return Err("missing INSTANCE_ID".to_string());
     }
     if env.alerts_topic_arn.is_empty() {
         error!(
             code = "LAMBDA-CONFIG-01",
-            "ALERTS_TOPIC_ARN env var is empty — cannot page operator"
+            "ALERTS_TOPIC_ARN env var is empty — guard remains armed without SNS paging"
         );
-        return Ok(json!({"ok": false, "reason": "missing ALERTS_TOPIC_ARN"}));
     }
 
     // The legacy runtime indexes Reservations[0].Instances[0] — an absent instance
@@ -1128,7 +1147,7 @@ pub async fn run_guard<E: Ec2Api, N: SnsApi, V: EventsApi, B: BudgetsApi, P: Ssm
                 &env.instance_id,
             );
             let subject_capped: String = subject.chars().take(99).collect();
-            sns.publish(&env.alerts_topic_arn, &subject_capped, &message)
+            publish_if_topic_configured(sns, &env.alerts_topic_arn, &subject_capped, &message)
                 .await?;
             // Save only when something was said — a silent hour by
             // construction leaves the state semantically unchanged.
@@ -1373,7 +1392,8 @@ pub async fn run_guard<E: Ec2Api, N: SnsApi, V: EventsApi, B: BudgetsApi, P: Ssm
             "ok": true, "noop": false, "was_state": state, "drain_hold": "ended"
         }));
     }
-    sns.publish(
+    publish_if_topic_configured(
+        sns,
         &env.alerts_topic_arn,
         "[BUDGET] hard auto-stop guard fired",
         &format!(
@@ -1992,12 +2012,12 @@ mod tests {
     // --- LambdaHandlerEnvGuards --------------------------------------------
 
     #[tokio::test]
-    async fn test_missing_instance_id_returns_not_ok() {
+    async fn test_missing_instance_id_returns_err() {
         let env = GuardEnv {
             instance_id: String::new(),
             ..test_env()
         };
-        let out = run_guard(
+        let err = run_guard(
             &env,
             &FakeEc2::new("running"),
             &FakeSns::default(),
@@ -2007,35 +2027,36 @@ mod tests {
             in_window(),
         )
         .await
-        .expect("ok");
-        assert_eq!(out["ok"], json!(false));
-        assert!(out["reason"].as_str().expect("str").contains("INSTANCE_ID"));
+        .expect_err("missing INSTANCE_ID must fail loudly so Lambda Errors alarm fires");
+        assert!(err.contains("INSTANCE_ID"));
     }
 
     #[tokio::test]
-    async fn test_missing_topic_arn_returns_not_ok() {
+    async fn test_missing_topic_arn_keeps_guard_armed_without_sns() {
         let env = GuardEnv {
             alerts_topic_arn: String::new(),
             ..test_env()
         };
+        let ec2 = FakeEc2::new("running");
+        let sns = FakeSns::default();
+        let events = FakeEvents::new();
         let out = run_guard(
             &env,
-            &FakeEc2::new("running"),
-            &FakeSns::default(),
-            &FakeEvents::new(),
-            &FakeBudgets { amount: Some(1.0) },
+            &ec2,
+            &sns,
+            &events,
+            &FakeBudgets {
+                amount: Some(500.0),
+            },
             &FakeSsm::empty(),
             in_window(),
         )
         .await
-        .expect("ok");
-        assert_eq!(out["ok"], json!(false));
-        assert!(
-            out["reason"]
-                .as_str()
-                .expect("str")
-                .contains("ALERTS_TOPIC_ARN")
-        );
+        .expect("guard stays armed even without ALERTS_TOPIC_ARN");
+        assert_eq!(out["ok"], json!(true));
+        assert_eq!(out["breach"], json!(true));
+        assert_eq!(*ec2.stopped.borrow(), vec![vec!["i-tvapp".to_string()]]);
+        assert!(sns.published.borrow().is_empty());
     }
 
     // --- HandlerScenarios (the three GAP 1 contract scenarios + legacy) ----

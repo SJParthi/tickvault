@@ -9,7 +9,7 @@ rust-version = "1.95.0"
 cargo-fuzz = true
 
 [dependencies]
-libfuzzer-sys = "0.4.9"
+libfuzzer-sys = "=0.4.13"
 toml = "=1.2.3"
 tickvault-core = { path = "../crates/core" }
 tickvault-common = { path = "../crates/common" }

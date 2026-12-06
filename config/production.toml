@@ -22,7 +22,7 @@ sandbox_only_until = "2099-12-31"
 
 [risk]
 max_daily_loss_percent = 2.0
-max_position_lots = 50
+max_position_size_lots = 50
 auto_halt_on_error = true
 
 [dhan]
