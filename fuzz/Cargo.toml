@@ -15,7 +15,6 @@ tickvault-core = { path = "../crates/core" }
 tickvault-common = { path = "../crates/common" }
 tickvault-storage = { path = "../crates/storage" }
 tickvault-trading = { path = "../crates/trading" }
-tickvault-app = { path = "../crates/app" }
 serde_json = "=1.0.154"
 
 [[bin]]

@@ -151,7 +151,7 @@ pub mod dhan_feed_stack;
 /// relocated from `cross_verify_1m_boot.rs` in Phase C1 of the 2026-07-13
 /// Dhan live-WS retirement (the spot-1m legs must outlive the cross-verify
 /// module the Phase C deletion PRs remove). Pure move, zero behavior change.
-pub mod dhan_intraday_parse;
+pub use tickvault_common::dhan_intraday_parse;
 /// Daily post-market 1-minute cross-verification: our `candles_1m`
 /// (feed=dhan) against Dhan's own `charts/intraday` tape, integer paise
 /// (no-rest-except-live-feed §12.15, 2026-09-24).

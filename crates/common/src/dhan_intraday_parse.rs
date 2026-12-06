@@ -17,7 +17,7 @@
 use chrono::NaiveDate;
 use serde_json::json;
 
-use tickvault_common::constants::IST_UTC_OFFSET_SECONDS;
+use crate::constants::IST_UTC_OFFSET_SECONDS;
 
 /// Seconds per minute (local const — mirrors the previous home's literal).
 const SECONDS_PER_MINUTE: i64 = 60;
@@ -321,7 +321,7 @@ mod tests {
     /// rows>0 body whose every row fails value parsing (the 2026-07-15
     /// float-timestamp incident class).
     #[test]
-    fn zero_candle_body_discriminates_malformed_vs_empty() {
+    fn zero_candle_body_is_malformed_discriminates_malformed_vs_empty() {
         // Well-formed empty day: NOT malformed.
         let empty = r#"{"open":[],"high":[],"low":[],"close":[],"volume":[],"timestamp":[]}"#;
         assert!(parse_intraday_1m_candles(empty).0.is_empty());

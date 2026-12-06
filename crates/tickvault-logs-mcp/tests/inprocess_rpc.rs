@@ -689,9 +689,9 @@ fn grep_codebase_success_and_error_paths() {
             .starts_with("invalid regex: ")
     );
 
-    // Absolute path OUTSIDE the repo root, WITH a match, must error via the
-    // -32000 dispatcher wrap (fail-closed: never silently succeeds with a
-    // path that escapes the intended search root).
+    // Absolute path OUTSIDE the repo root must fail closed BEFORE walking
+    // whether or not the pattern would match (eliminates arbitrary-file regex
+    // presence oracle across the host filesystem).
     let outside = fixture_root("grep-outside");
     write_fixture(
         &outside.join("needle.txt"),
@@ -711,17 +711,21 @@ fn grep_codebase_success_and_error_paths() {
             .contains("is not in the subpath of")
     );
 
-    // Same outside directory, but with NO match: the outside-root check is
-    // only reached on a hit, so this stays a normal empty success.
+    // Same outside directory with a non-matching pattern must ALSO fail closed
+    // before walking (no match/non-match oracle).
     let resp = call_tool_via_line(
         &ctx,
         4,
         "grep_codebase",
         json!({"pattern": "NO_SUCH_NEEDLE_ANYWHERE", "path": outside.to_string_lossy()}),
     );
-    let out = inner_result(&resp);
-    assert_eq!(out["ok"], true);
-    assert_eq!(out["match_count"], 0);
+    assert_eq!(resp["error"]["code"], -32000);
+    assert!(
+        resp["error"]["message"]
+            .as_str()
+            .expect("error message is a string")
+            .contains("is not in the subpath of")
+    );
 }
 
 // ---------------------------------------------------------------------------
