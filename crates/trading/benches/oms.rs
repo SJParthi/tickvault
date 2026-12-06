@@ -3,9 +3,12 @@
 //! Measures `is_valid_transition()` performance — must be O(1) with no allocation.
 //! Budget from quality/benchmark-budgets.toml: < 100ns per transition check.
 
+#[path = "../../core/benches/support/tail_gate.rs"]
+mod tail_gate;
+
 use std::hint::black_box;
 
-use criterion::{Criterion, criterion_group, criterion_main};
+use criterion::{Criterion, criterion_group};
 
 use tickvault_common::order_types::OrderStatus;
 use tickvault_trading::oms::state_machine::is_valid_transition;
@@ -67,5 +70,25 @@ fn bench_invalid_transition(c: &mut Criterion) {
     });
 }
 
+fn oms_tail_gate() -> Result<(), String> {
+    let mut gate = tail_gate::Gate::new("oms", "oms_state_transition")?;
+    gate.case("valid_transition", |n| {
+        let (from, to) = VALID_TRANSITIONS[(n as usize) % VALID_TRANSITIONS.len()];
+        black_box(is_valid_transition(black_box(from), black_box(to)))
+    });
+    gate.case("invalid_transition", |_| {
+        !black_box(is_valid_transition(
+            black_box(OrderStatus::Traded),
+            black_box(OrderStatus::Pending),
+        ))
+    });
+    gate.finish()
+}
+
 criterion_group!(benches, bench_valid_transition, bench_invalid_transition);
-criterion_main!(benches);
+
+fn main() {
+    benches();
+    Criterion::default().configure_from_args().final_summary();
+    tail_gate::run_under_bench("oms", oms_tail_gate);
+}

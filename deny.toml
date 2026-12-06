@@ -102,19 +102,16 @@ deny = [
     { crate = "openssl" },  # Use rustls instead
 ]
 skip = [
-    # --- AWS SDK transitive duplicates ---
-    # AWS SDK Rust uses older HTTP/TLS stack internally.
-    # These cannot be resolved until AWS SDK updates upstream.
+    # --- AWS SDK / HTTP / TLS transitive duplicates ---
+    # 2026-12-06 (Wave-13 audit): removed 13 dead single-version skips
+    # (`h2`, `hyper`, `hyper-rustls`, `rustls`, `rustls-webpki`,
+    # `tokio-rustls`, `socket2`, `rand_chacha`, `aws-lc-sys`, `aws-lc-rs`,
+    # `tokio-tungstenite`, `tungstenite`, `typenum`) that unified to a single
+    # version in Cargo.lock. Removing them tightens `multiple-versions = "deny"`
+    # so any reintroduced duplicate fails CI immediately.
     { crate = "getrandom", reason = "AWS SDK + ring use 0.2.x/0.3.x, our deps use 0.4.x" },
-    { crate = "h2", reason = "AWS SDK uses h2 0.3.x, axum uses 0.4.x" },
     { crate = "http", reason = "AWS SDK uses http 0.2.x, axum uses 1.x" },
     { crate = "http-body", reason = "follows http version split" },
-    { crate = "hyper", reason = "AWS SDK uses hyper 0.14.x, axum uses 1.x" },
-    { crate = "hyper-rustls", reason = "follows hyper version split" },
-    { crate = "rustls", reason = "AWS SDK uses rustls 0.21.x, we pin 0.23.x" },
-    { crate = "rustls-webpki", reason = "follows rustls version split" },
-    { crate = "tokio-rustls", reason = "follows rustls version split" },
-    { crate = "socket2", reason = "AWS SDK + tokio version split" },
     # 2026-09-09: the API server pins tower-http 0.7.1 directly (it uses only
     # CorsLayer), while reqwest 0.13.4 still pulls 0.6.x transitively. Both
     # versions therefore compile. Accepted deliberately rather than pinning
@@ -127,44 +124,13 @@ skip = [
     # --- Other transitive duplicates ---
     { crate = "hashbrown", reason = "different indexmap versions via transitive deps" },
     { crate = "rand", reason = "failsafe uses rand 0.8.x via transitive deps" },
-    { crate = "rand_chacha", reason = "follows rand version split" },
     { crate = "rand_core", reason = "follows rand version split" },
-    { crate = "untrusted", reason = "aws-lc-rs 1.16.3 pins untrusted 0.7.x while ring/aws-credential-types use 0.9.x" },
-    # --- aws-lc dual-version while AWS SDK is on rustls 0.23.x + aws-lc-rs 1.16.3 ---
-    # Dependabot bumps `aws-lc-sys 0.40 → 0.41` (PR #686) and
-    # `aws-lc-rs 1.16.3 → 1.17.0` (PR #685) but the AWS SDK suite
-    # (aws-smithy-http-client 1.1.12 → rustls 0.23.40) still pins the
-    # older aws-lc-rs 1.16.3 → aws-lc-sys 0.40.0. Cargo.lock ends up
-    # with TWO versions of each crate, which `multiple-versions = "deny"`
-    # rejects. The dependabot bumps still ship the CVE fixes for new
-    # call sites on our primary TLS path (rustls 0.23.x → webpki 0.103.13);
-    # the AWS SDK transitive copy is on its own quarantined TLS path.
-    # Skip the duplicate-version error here until the AWS SDK suite
-    # bump lands (which will retire the four `RUSTSEC-2026-009*`
-    # ignores above in one sweep — see comments at lines 36-40).
-    { crate = "aws-lc-sys", reason = "dual-version while AWS SDK still pulls aws-lc-rs 1.16.3" },
-    { crate = "aws-lc-rs", reason = "dual-version while AWS SDK pins 1.16.3 transitively" },
+    { crate = "untrusted", reason = "aws-lc-rs/ring/aws-credential-types untrusted 0.7.x vs 0.9.x split" },
     { crate = "serde_spanned", reason = "figment + toml crate version split" },
     { crate = "toml", reason = "figment uses older toml, we pin newer" },
     { crate = "toml_datetime", reason = "follows toml version split" },
-    # axum 0.8.8 (tickvault-api) pins tokio-tungstenite 0.28.0 while
-    # crates/core pins 0.29.0 directly for Dhan WebSocket. Two distinct
-    # call sites, intentional.
-    { crate = "tokio-tungstenite", reason = "axum 0.8 uses 0.28, core uses 0.29 for Dhan WS" },
-    { crate = "tungstenite", reason = "follows tokio-tungstenite version split" },
     # --- Crypto stack version split (introduced 2026-04-25 by aws-sigv4 1.4.3 + rand 0.10) ---
-    # aws-sigv4 1.4.3 bumped to sha2 0.11 / digest 0.11 family while many
-    # other transitive deps (sha1, criterion, etc.) still use the 0.10
-    # family. rand 0.10's chacha20 brings cpufeatures 0.3 alongside
-    # the existing 0.2 used by sha2 0.10.x. All transitive — not on our
-    # direct dep tree. Cannot be unified until upstream consolidates.
-    # 2026-08-10 (totp-rs 5.7.2 -> 6.0.0): totp-rs moved onto hmac 0.13 and
-    # sha2 0.11, which UNIFIED both crates with the aws-sigv4 side. `hmac`
-    # and `sha2` are now single-version in Cargo.lock, so their skips were
-    # dead entries that would silently absorb a future regression. Removing
-    # them TIGHTENS this gate — `multiple-versions = "deny"` now catches any
-    # reintroduced duplicate of either. The `sha1` entry below was also
-    # duplicated (two rows for the same crate); consolidated into one.
+    # 2026-08-10 (totp-rs 5.7.2 -> 6.0.0): `hmac` and `sha2` unified to single versions.
     { crate = "cpufeatures", reason = "rand 0.10 chacha20 uses 0.3, sha1 0.10.6 uses 0.2" },
     { crate = "digest", reason = "aws-sigv4 1.4.3 uses 0.11, sha1 0.10/criterion use 0.10" },
     { crate = "block-buffer", reason = "follows digest version split (0.10/0.12)" },
@@ -174,18 +140,11 @@ skip = [
     # while aws-config/axum/tungstenite still sit on sha1 0.10.6. Advisories
     # still cover BOTH versions.
     { crate = "sha1", reason = "aws-smithy-checksums (aws-sdk-s3) uses 0.11, aws-config/axum/tungstenite use 0.10" },
-    { crate = "typenum", reason = "transitive splits 1.19/1.20 across digest 0.10/0.11" },
     # toml_edit 0.22 (direct) + toml_edit 0.23 (via cargo-deny internal) etc.
     # causes winnow 0.6 + 0.7 duplicate through toml_edit's parser stack.
     { crate = "winnow", reason = "toml_edit + figment parser version split" },
-    # 2026-09-16: reqwest 0.13.5 moved to base64 0.23.x. MEASURED against the
-    # lockfile, the 0.22.1 line is still held by eight crates including our
-    # OWN `tickvault-aws-lambdas`, plus axum, hyper-util, lambda_runtime,
-    # metrics-exporter-prometheus, tonic, ureq and ureq-proto. Both versions
-    # therefore compile. Accepted deliberately rather than pinning reqwest
-    # back, which would forfeit the rustls 0.23.44 bump in the same group:
-    # base64 carries no advisory on either line, and nothing in this
-    # workspace passes a base64 type across the boundary.
+    # 2026-09-16: reqwest 0.13.5 moved to base64 0.23.x while axum/lambda/tonic
+    # and `tickvault-aws-lambdas` stay on 0.22.x.
     { crate = "base64", reason = "reqwest 0.13.5 uses 0.23.x, axum/lambda/tonic/our own aws-lambdas use 0.22.x" },
     # 2026-06-10: the reqwest duplicate-version skip (opentelemetry-http 0.31
     # pulled reqwest 0.12) was removed — the otel 0.32 quartet bump leaves a

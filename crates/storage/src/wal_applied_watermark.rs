@@ -3374,11 +3374,22 @@ impl AppliedWatermark {
                 "WAL applied-watermark could not be persisted — the RAM value is kept and \
                  the next boot replays MORE than it needs to, never less"
             );
-        } else if self.persist_failing.swap(false, Ordering::AcqRel) {
-            tracing::info!(
-                path = %path.display(),
-                "WAL applied-watermark is persisting again"
-            );
+        } else {
+            if let Some(parent) = path.parent()
+                && let Err(err) = crate::seal_spill::sync_directory(parent)
+            {
+                tracing::debug!(
+                    dir = ?parent,
+                    error = %err,
+                    "applied-watermark parent directory sync unsupported"
+                );
+            }
+            if self.persist_failing.swap(false, Ordering::AcqRel) {
+                tracing::info!(
+                    path = %path.display(),
+                    "WAL applied-watermark is persisting again"
+                );
+            }
         }
     }
 
