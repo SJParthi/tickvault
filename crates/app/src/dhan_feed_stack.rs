@@ -7324,7 +7324,7 @@ async fn run_frame_drain(
     // which is why the first pass adopts the day SILENTLY: logging a rollover
     // on the first 30-second tick of every session would report a midnight
     // crossing that did not happen.
-    let mut ranking_day: i64 = 0;
+    let mut ranking_day: i64 = ingest.spot_prices().trading_day();
     // A CLOSED seed channel is `Poll::Ready(None)` immediately and FOREVER.
     // Under `biased;` that arm would then win every poll and permanently
     // shadow every arm below it -- the 1s snapshot, the 5s depth-steering
@@ -7971,7 +7971,7 @@ async fn run_frame_drain(
                 // insufficient (the Groww per-contract map and the intent
                 // ledger both carry that note, and neither was ever fixed).
                 let today = ist_day_number_now();
-                if ranking_day != today {
+                if today > ranking_day {
                     if ranking_day != 0 {
                         info!(
                             previous_day = ranking_day,

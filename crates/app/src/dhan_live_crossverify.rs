@@ -1465,7 +1465,7 @@ pub fn compare_day_in_scope(
                 for ((field, l_paise, l_r), (_, r_paise, r_r)) in
                     l.bar.fields().iter().zip(r.bar.fields().iter())
                 {
-                    let diff = l_paise.saturating_sub(*r_paise).abs();
+                    let diff = i64::try_from(l_paise.abs_diff(*r_paise)).unwrap_or(i64::MAX);
                     if diff > 0 {
                         // Every non-zero delta feeds the noise profile, even
                         // inside tolerance — that is HOW we quantify normal.

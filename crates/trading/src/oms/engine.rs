@@ -51,9 +51,8 @@ use super::types::{
     EXCHANGE_SEGMENT_NSE_FNO, ExecutionVerdict, FillEvent, LegState, MAX_MODIFICATIONS_PER_ORDER,
     ManagedOrder, ManagedSuperOrder, ModifyOrderRequest, ModifySuperOrderLeg, OmsError, OrderLeg,
     PlaceForeverOcoRequest, PlaceOrderRequest, PlaceSuperOrderRequest, ReconciliationReport,
-    SEGMENT_CODE_UNKNOWN, SUPER_ORDER_STATUS_ACCEPTED_UNPARSED_BODY, SlicingResponse,
-    SuperOrderLegSnapshot, SuperOrderPlacement, VerifyState, parse_segment_chars,
-    resolve_order_segment_str,
+    SUPER_ORDER_STATUS_ACCEPTED_UNPARSED_BODY, SlicingResponse, SuperOrderLegSnapshot,
+    SuperOrderPlacement, VerifyState, parse_segment_chars, resolve_order_segment_str,
 };
 use order_book::{OrderBook, OrderMap};
 
@@ -1649,40 +1648,42 @@ impl OrderManagementSystem {
         if lots_abs <= 0 {
             return None;
         }
-        // C1/C5: delta-slice price from the cumulative VWAPs; reject garbage.
-        let old_avg = if order.avg_traded_price.is_finite() && order.avg_traded_price > 0.0 {
-            order.avg_traded_price
-        } else {
-            0.0
-        };
-        let delta_value = (new_qty as f64) * update.avg_traded_price - (old_qty as f64) * old_avg;
-        let delta_price = delta_value / (qty_delta as f64);
-        if !delta_price.is_finite() || delta_price <= 0.0 {
+        // C1/C5 + CRIT-14: delta-slice price from cumulative VWAPs, with
+        // 2-dp broker VWAP rounding fallback; reject non-finite / <= 0 wire avg.
+        let Some((delta_price, used_vwap_fallback)) = validation::resolve_fill_delta_price(
+            old_qty,
+            order.avg_traded_price,
+            new_qty,
+            update.avg_traded_price,
+            qty_delta,
+        ) else {
             error!(
                 code = ErrorCode::OmsGapStateMachine.code_str(),
                 order_id = %order.order_id,
                 qty_delta,
                 wire_avg_price = update.avg_traded_price,
-                delta_price,
-                "OMS-GAP-01: fill delta price is non-finite or non-positive — \
-                 REJECTING the fill event (never a poisoned price into the risk \
-                 book; the qty copy still advances — reconcile() corrects the \
-                 QTY only, and the NEXT valid slice's delta over-attributes the \
-                 rejected slice's value: pre-live doc note, paper fills are \
-                 always finite>0)"
+                "OMS-GAP-01: fill wire avg price is non-finite or non-positive — REJECTING fill"
             );
             counter!("tv_oms_fill_price_rejected_total").increment(1);
             return None;
+        };
+        if used_vwap_fallback {
+            warn!(
+                order_id = %order.order_id,
+                qty_delta,
+                wire_avg_price = update.avg_traded_price,
+                "OMS: 2-dp cumulative VWAP rounding made incremental delta_value <= 0 — using wire_avg_price"
+            );
         }
-        // i64 → i32 clamp: a real fill can never approach i32::MAX lots;
-        // saturate defensively instead of panicking (annexure rule 15 class).
+        // i64 → i32 clamp: saturate defensively instead of panicking.
         let lots = i32::try_from(lots_abs).unwrap_or(i32::MAX);
         let fill_lots = match order.transaction_type {
             TransactionType::Buy => lots,
             TransactionType::Sell => lots.saturating_neg(),
         };
         let segment_code = parse_segment_chars(&update.exchange, &update.segment)
-            .map_or(SEGMENT_CODE_UNKNOWN, |seg| seg.binary_code());
+            .unwrap_or(order.exchange_segment)
+            .binary_code();
         Some(FillEvent {
             security_id: order.security_id,
             segment_code,
@@ -1755,10 +1756,15 @@ impl OrderManagementSystem {
                 }
                 if order.is_terminal() {
                     let status_suppressed = order.status != update.status;
-                    if update.traded_qty >= 0 {
+                    if update.traded_qty > order.traded_qty {
                         order.traded_qty = update.traded_qty;
-                    }
-                    if update.avg_traded_price.is_finite() && update.avg_traded_price >= 0.0 {
+                        if update.avg_traded_price.is_finite() && update.avg_traded_price > 0.0 {
+                            order.avg_traded_price = update.avg_traded_price;
+                        }
+                    } else if update.traded_qty == order.traded_qty
+                        && update.avg_traded_price.is_finite()
+                        && update.avg_traded_price > 0.0
+                    {
                         order.avg_traded_price = update.avg_traded_price;
                     }
                     order.updated_at_us = now_epoch_us();
@@ -2343,6 +2349,7 @@ impl OrderManagementSystem {
         order_id: &str,
         modify: ModifySuperOrderLeg,
     ) -> Result<(), OmsError> {
+        validation::refuse_corrupt_state_halt(self.halt.as_ref().map(|h| h.cause))?;
         // L3: the id is URL-embedded on the live arm — refuse malformed
         // input before any lookup/gate (never echoed raw).
         if !exit_rules::is_valid_order_id(order_id) {
@@ -3991,24 +3998,11 @@ fn validate_order_fields(request: &PlaceOrderRequest) -> Result<(), OmsError> {
         });
     }
     validate_priced_order(request.order_type, request.price, request.trigger_price)?;
-
-    // I-P0-03: Reject orders for expired derivative contracts against IST date
-    // (NSE contracts expire in IST, never UTC).
-    if let Some(expiry) = request.expiry_date {
-        let ist_today = (chrono::Utc::now()
-            + chrono::Duration::seconds(i64::from(
-                tickvault_common::constants::IST_UTC_OFFSET_SECONDS,
-            )))
-        .date_naive();
-        if expiry < ist_today {
-            return Err(OmsError::ExpiredContract {
-                security_id: request.security_id,
-                expiry_date: expiry.to_string(),
-            });
-        }
-    }
-
-    Ok(())
+    validation::validate_place_lot_size_and_expiry(
+        request.security_id,
+        request.lot_size,
+        request.expiry_date,
+    )
 }
 
 /// Validates modify-order fields before submission to avoid wasting Dhan rate limits.
@@ -4837,10 +4831,17 @@ mod tests {
         assert_eq!(fill.fill_lots, -2, "Sell order → negative lots");
     }
 
-    /// Unknown exchange/segment chars map to the sentinel, never a panic.
+    /// Unknown/empty wire exchange/segment chars fall back to the tracked
+    /// order's authoritative `exchange_segment` (CRIT-13: preserves MCX/Currency
+    /// and sparse wire fills instead of dropping them as unknown).
     #[test]
-    fn test_fill_event_unknown_segment_uses_sentinel() {
+    fn test_fill_event_unknown_segment_falls_back_to_tracked_order_segment() {
         let mut oms = make_oms_with_order("1", OrderStatus::Pending);
+        let expected_seg = oms
+            .order("1")
+            .expect("tracked order")
+            .exchange_segment
+            .binary_code();
         let mut update = make_order_update("1", "TRADED");
         update.traded_qty = 25;
         update.avg_traded_price = 100.0;
@@ -4850,7 +4851,7 @@ mod tests {
             .ok()
             .flatten()
             .expect("fill expected"); // APPROVED: test
-        assert_eq!(fill.segment_code, SEGMENT_CODE_UNKNOWN);
+        assert_eq!(fill.segment_code, expected_seg);
     }
 
     #[test]
@@ -7176,12 +7177,12 @@ mod tests {
         )
     }
 
-    /// M2/B1 scenario 1: local TRADED + stale broker PART_TRADED snapshot
-    /// with qty drift → the FILL fields apply (broker fill accounting is
-    /// authoritative), but the terminal STATUS never regresses; the
-    /// suppressed status change keeps needs_reconciliation set.
+    /// M2/B1 + Wave-11 CRIT-11: local TRADED qty=50 + stale broker PART_TRADED
+    /// qty=25 → neither terminal STATUS nor cumulative `traded_qty` may regress
+    /// downward (a downward overwrite would let a later WS redelivery double-fill
+    /// the risk book); upward fills still apply (tested right below).
     #[tokio::test]
-    async fn live_mode_reconcile_terminal_applies_fill_but_never_status() {
+    async fn live_mode_reconcile_terminal_never_regresses_status_or_qty() {
         let body = format!("[{}]", broker_order_json("1", "PART_TRADED", 25));
         let (base_url, handle) = start_oms_mock(200, &body).await;
 
@@ -7195,10 +7196,9 @@ mod tests {
         // The mismatch is still REPORTED (OMS-GAP-02 visibility)…
         assert_eq!(report.mismatches_found, 1);
         let local = oms.order("1").unwrap();
-        // …the terminal STATUS never regresses…
+        // …neither terminal STATUS nor cumulative traded_qty may regress…
         assert_eq!(local.status, OrderStatus::Traded);
-        // …but the broker's fill fields DO apply (B1 — no fill-data loss).
-        assert_eq!(local.traded_qty, 25);
+        assert_eq!(local.traded_qty, 50);
         assert!(
             local.needs_reconciliation,
             "a suppressed status change must not clear needs_reconciliation"

@@ -1309,6 +1309,14 @@ impl TokenManager {
     /// Expires the current token and returns a new one with 24h validity.
     #[instrument(skip_all)]
     async fn try_renew_token(&self) -> Result<(), ApplicationError> {
+        if mint_refused_by_instance_lock(self.instance_lock_held.as_deref()) {
+            return Err(ApplicationError::TokenRenewalFailed {
+                attempts: 0,
+                reason: format!(
+                    "{RESILIENCE03_MINT_REFUSAL_REASON_PREFIX} — RenewToken skipped (fail-closed)"
+                ),
+            });
+        }
         let current_token = self.token.load();
         let token_state = current_token.as_ref().as_ref().ok_or_else(|| {
             ApplicationError::AuthenticationFailed {

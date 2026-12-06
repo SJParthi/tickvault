@@ -259,11 +259,13 @@ impl AuditSpillUsageCache {
             match guard.refreshed_at {
                 Some(ts)
                     if guard.files >= AUDIT_SPILL_CACHE_MIN_FILES
+                        && guard.files < AUDIT_SPILL_MAX_FILES_PER_TABLE
+                        && guard.bytes.saturating_add(new_bytes)
+                            <= AUDIT_SPILL_MAX_BYTES_PER_TABLE
                         && current_fp.is_some()
                         && guard.dir_fp == current_fp
                         && now.saturating_duration_since(ts) < AUDIT_SPILL_USAGE_CACHE_TTL =>
                 {
-                    let _ = new_bytes;
                     Some((guard.bytes, guard.files))
                 }
                 _ => None,
@@ -302,6 +304,18 @@ impl AuditSpillUsageCache {
     }
 }
 
+/// Process-wide shared usage caches per production audit spill table so
+/// multiple writers targeting the same table share O(1) accounting.
+static SHARED_TABLE_CACHES: [std::sync::OnceLock<std::sync::Arc<AuditSpillUsageCache>>; 5] =
+    [const { std::sync::OnceLock::new() }; 5];
+
+fn shared_table_cache(table: AuditSpillTable) -> std::sync::Arc<AuditSpillUsageCache> {
+    std::sync::Arc::clone(
+        SHARED_TABLE_CACHES[table.index()]
+            .get_or_init(|| std::sync::Arc::new(AuditSpillUsageCache::default())),
+    )
+}
+
 /// One table's spill target, held by a writer.
 #[derive(Debug, Clone)]
 pub struct AuditSpill {
@@ -318,7 +332,7 @@ impl AuditSpill {
         Self {
             dir: table.default_dir(),
             table,
-            usage_cache: std::sync::Arc::new(AuditSpillUsageCache::default()),
+            usage_cache: shared_table_cache(table),
         }
     }
 

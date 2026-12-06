@@ -1929,7 +1929,7 @@ async fn async_main() -> Result<()> {
             .increment(0);
     }
     metrics::counter!("tv_oms_stop_all_refusals_total").increment(0);
-    for reason in ["nan", "infinite", "non_positive"] {
+    for reason in ["nan", "infinite", "non_positive", "implausible_high"] {
         metrics::counter!(
             tickvault_trading::risk::engine::MARK_REJECTED_COUNTER,
             "reason" => reason

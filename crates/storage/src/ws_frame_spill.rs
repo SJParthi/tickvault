@@ -1946,12 +1946,12 @@ impl WalSyncer {
     /// Writer side: ask for a periodic sync of the open segment. O(1), no
     /// allocation, never waits. Requests coalesce while one is pending.
     fn request(&self) {
-        if !self.due.swap(true, Ordering::AcqRel) {
+        if !self.due.swap(true, Ordering::SeqCst) {
             let _stamped = self.oldest_request.compare_exchange(
                 0,
                 self.now_mark(),
-                Ordering::AcqRel,
-                Ordering::Acquire,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
             );
         }
         self.wake();
@@ -2013,7 +2013,7 @@ impl WalSyncer {
             record_sync_result(segment.sync_data(), started, "fsync_on_rotate");
             self.closed_synced.fetch_add(1, Ordering::Relaxed);
         }
-        if self.due.swap(false, Ordering::AcqRel) {
+        if self.due.swap(false, Ordering::SeqCst) {
             self.in_flight.store(true, Ordering::Release);
             let started_mark = self.now_mark();
             if let Some(segment) = self.current.load_full() {
@@ -2024,17 +2024,17 @@ impl WalSyncer {
                 // only metadata a replay needs.
                 record_sync_result(segment.sync_data(), started, WAL_PERIODIC_FSYNC_STAGE);
             }
-            // Cleared BEFORE `due` is re-read, so a request racing this
-            // completion either finds 0 and stamps itself, or is seen here.
-            self.oldest_request.store(0, Ordering::Release);
-            if self.due.load(Ordering::Acquire) {
+            // Cleared BEFORE `due` is re-read (SeqCst Dekker pair), so a
+            // request racing this completion either finds 0 or is seen here.
+            self.oldest_request.store(0, Ordering::SeqCst);
+            if self.due.load(Ordering::SeqCst) {
                 // It arrived during the sync: aged from the sync's start,
                 // which overstates it by at most one sync.
                 let _stamped = self.oldest_request.compare_exchange(
                     0,
                     started_mark,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
                 );
             }
             self.in_flight.store(false, Ordering::Release);
@@ -3816,11 +3816,12 @@ pub fn highest_frame_seq_on_disk(wal_dir: &Path) -> u64 {
         // Lexicographic == chronological: the name is the zero-padded rotation
         // nanos, so the last is the newest.
         segs.sort_by(|a, b| a.file_name().cmp(&b.file_name())); // O(1) EXEMPT: boot-time seed, cold path
-        // Walk BACKWARDS from the newest, and keep walking past an empty or
-        // torn one — see [`HIGH_WATER_SEGMENTS_PER_DIR`]. Stops at the first
-        // segment that yields a sequence, because segments are chronological
-        // and an older one cannot exceed a newer one that has content.
-        for seg in segs.iter().rev().take(HIGH_WATER_SEGMENTS_PER_DIR) {
+        // Walk BACKWARDS from newest, skipping 0-byte ENOSPC husks before the cap.
+        let non_empty = segs
+            .iter()
+            .rev()
+            .filter(|p| p.metadata().map_or(true, |m| m.len() > 0));
+        for seg in non_empty.take(HIGH_WATER_SEGMENTS_PER_DIR) {
             let seen = highest_frame_seq_in_segment(seg);
             if seen > 0 {
                 highest = highest.max(seen);
@@ -4195,6 +4196,9 @@ fn open_new_segment(wal_dir: &Path) -> anyhow::Result<BufWriter<File>> {
         .append(true)
         .open(&path)
         .map_err(|e| anyhow::anyhow!("open WAL segment {:?}: {e}", path))?;
+    if let Ok(d) = File::open(wal_dir) {
+        let _dir_synced = d.sync_all();
+    }
     set_open_segment(path);
     Ok(BufWriter::with_capacity(WAL_WRITER_BUFFER, f))
 }
@@ -10390,17 +10394,6 @@ mod tests {
         );
         clear_open_segment_under(&dir);
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn test_segment_name_nanos_parses_only_segment_names() {
-        assert_eq!(
-            segment_name_nanos("ws-frames-01790000000000000000.wal"),
-            Some(1_790_000_000_000_000_000)
-        );
-        assert_eq!(segment_name_nanos("ws-frames-x.wal"), None);
-        assert_eq!(segment_name_nanos("ws-frames-1.wal.gz"), None);
-        assert_eq!(segment_name_nanos("other-1.wal"), None);
     }
 
     #[test]

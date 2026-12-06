@@ -1037,9 +1037,13 @@ impl TickGapDetector {
     /// before their first tick of the new day.
     pub fn reset_session_keep_seeded(&mut self, now_millis: u64) {
         for slot in self.slots.iter_mut().take(self.next_slot as usize) {
+            if !slot.used {
+                continue;
+            }
             let key = slot.key;
             *slot = InstrumentState::EMPTY;
             slot.key = key;
+            slot.used = true;
             slot.last_seen_millis = now_millis;
             slot.attached_millis = Some(now_millis);
         }
@@ -2679,5 +2683,49 @@ mod tests {
         assert_eq!(d.tracked_instruments(), 1);
         let day2 = d.observe(obs(NIFTY, 1_779_400_000, 500, 100, 101_000));
         assert_eq!(day2.volume, VolumeVerdict::FirstSight);
+    }
+
+    #[test]
+    fn test_reset_session_keep_seeded_preserves_slot_used_for_silence_scans() {
+        let mut d = detector();
+        assert!(d.seed(NIFTY, 1_000));
+        assert!(d.seed(BANKNIFTY, 1_000));
+        let _ = d.observe(obs(NIFTY, 1_779_355_000, 100, 10, 2_000));
+        let _ = d.observe(obs(BANKNIFTY, 1_779_355_000, 100, 10, 2_000));
+
+        // Midnight rollover keeps slots seeded at t = 100_000.
+        d.reset_session_keep_seeded(100_000);
+        assert_eq!(d.tracked_instruments(), 2);
+
+        // Before any Day D+1 tick arrives, scan_silence MUST report NeverTicked
+        // for both instruments (previously silently returned 0 because slot.used was cleared).
+        let mut reports = Vec::new();
+        d.scan_silence(170_000, |r| reports.push(r));
+        assert_eq!(reports.len(), 2);
+        assert!(
+            reports
+                .iter()
+                .all(|r| r.verdict == SilenceVerdict::NeverTicked)
+        );
+
+        // Warm up NIFTY on Day D+1 then let it go silent; BANKNIFTY stays NeverTicked.
+        for i in 1..=25u32 {
+            let t = 171_000 + u64::from(i) * 1_000;
+            let _ = d.observe(obs(NIFTY, 1_779_400_000 + i, i * 100, 50, t));
+        }
+        reports.clear();
+        d.scan_silence(300_000, |r| reports.push(r));
+        assert!(
+            reports
+                .iter()
+                .any(|r| r.key == NIFTY && r.verdict == SilenceVerdict::Exceeded),
+            "warmed Day D+1 instrument must trigger Exceeded after silence: {reports:?}"
+        );
+        assert!(
+            reports
+                .iter()
+                .any(|r| r.key == BANKNIFTY && r.verdict == SilenceVerdict::NeverTicked),
+            "unticked Day D+1 instrument must still trigger NeverTicked: {reports:?}"
+        );
     }
 }

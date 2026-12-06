@@ -194,7 +194,10 @@ async fn detect_public_ip() -> Result<String, String> {
 #[cfg(not(test))]
 async fn fetch_ip_from_url(url: &str, timeout: Duration) -> Result<String, String> {
     let client = reqwest::Client::builder()
+        .connect_timeout(timeout)
         .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none())
+        .https_only(true)
         .build()
         .map_err(|err| format!("HTTP client build failed: {err}"))?;
 
@@ -334,6 +337,21 @@ pub fn classify_ip_error(reason: &str) -> IpVerificationErrorKind {
 // Source: docs/dhan-ref/02-authentication.md Section 2.4
 // ---------------------------------------------------------------------------
 
+const DHAN_IP_CONNECT_TIMEOUT_SECS: u64 = 10;
+const DHAN_IP_REQUEST_TIMEOUT_SECS: u64 = 30;
+
+/// Builds a bounded-timeout, redirect-disabled HTTP client for Dhan IP APIs.
+fn build_dhan_ip_client(op: &str) -> Result<reqwest::Client, ApplicationError> {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(DHAN_IP_CONNECT_TIMEOUT_SECS))
+        .timeout(Duration::from_secs(DHAN_IP_REQUEST_TIMEOUT_SECS))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|err| ApplicationError::IpVerificationFailed {
+            reason: format!("{op} HTTP client build failed: {err}"),
+        })
+}
+
 /// Sets a static IP for Dhan Order APIs.
 ///
 /// Endpoint: `POST /v2/ip/setIP`
@@ -350,7 +368,7 @@ pub async fn set_ip(
         tickvault_common::constants::DHAN_SET_IP_PATH,
     );
 
-    let client = reqwest::Client::new();
+    let client = build_dhan_ip_client("set_ip")?;
     let response = client
         .post(&url)
         .header("access-token", access_token)
@@ -398,7 +416,7 @@ pub async fn modify_ip(
 
     warn!("modifying Dhan IP — 7-day cooldown applies after this operation");
 
-    let client = reqwest::Client::new();
+    let client = build_dhan_ip_client("modify_ip")?;
     let response = client
         .put(&url)
         .header("access-token", access_token)
@@ -445,7 +463,7 @@ pub async fn get_ip(
         tickvault_common::constants::DHAN_GET_IP_PATH,
     );
 
-    let client = reqwest::Client::new();
+    let client = build_dhan_ip_client("get_ip")?;
     let response = client
         .get(&url)
         .header("access-token", access_token)

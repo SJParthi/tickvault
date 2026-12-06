@@ -693,8 +693,11 @@ mod stress_state_machine {
             }
         }
 
-        // The state machine has exactly 23 valid transitions implemented:
-        // Transit->Pending, Transit->Rejected
+        // The state machine has exactly 28 valid transitions implemented:
+        // Transit->Pending, Transit->Confirmed, Transit->PartTraded, Transit->Traded,
+        // Transit->Cancelled, Transit->Rejected, Transit->Expired
+        // (fast-fill Transit direct transitions added in Wave-11 so broker WS
+        // fills arriving before Pending ack are never dropped)
         // Pending->Confirmed, Pending->PartTraded, Pending->Traded, Pending->Cancelled,
         // Pending->Rejected, Pending->Expired, Pending->Closed
         // Confirmed->PartTraded, Confirmed->Traded, Confirmed->Cancelled, Confirmed->Expired,
@@ -705,8 +708,8 @@ mod stress_state_machine {
         // (the 4 into-Closed arms landed with the exit-order layer —
         // Cluster B Ruling 4, 2026-07-14; Traded->Closed stays INVALID.)
         assert_eq!(
-            valid_count, 23,
-            "expected 23 valid transitions in the DAG, found {valid_count}"
+            valid_count, 28,
+            "expected 28 valid transitions in the DAG, found {valid_count}"
         );
     }
 
@@ -759,11 +762,20 @@ mod stress_state_machine {
         }
         assert_eq!(
             valid.len(),
-            2,
-            "Transit should have exactly 2 outgoing transitions"
+            7,
+            "Transit should have exactly 7 outgoing transitions (Pending, Rejected, plus fast-fill Confirmed/PartTraded/Traded/Cancelled/Expired)"
         );
-        assert!(valid.contains(&OrderStatus::Pending));
-        assert!(valid.contains(&OrderStatus::Rejected));
+        for expected in [
+            OrderStatus::Pending,
+            OrderStatus::Confirmed,
+            OrderStatus::PartTraded,
+            OrderStatus::Traded,
+            OrderStatus::Cancelled,
+            OrderStatus::Rejected,
+            OrderStatus::Expired,
+        ] {
+            assert!(valid.contains(&expected), "Transit must allow {expected:?}");
+        }
     }
 
     #[test]

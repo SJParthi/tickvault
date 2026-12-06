@@ -76,8 +76,8 @@ pub(super) fn validate_live_response_order_id(order_id: &str) -> Result<(), OmsE
 }
 
 /// Returns `true` when verify-probe fill numbers are monotone, non-negative,
-/// and finite; malformed broker values trigger `needs_reconciliation` instead
-/// of corrupting tracked order state.
+/// and finite; malformed broker values (including `0.0` avg price on a real
+/// fill) trigger `needs_reconciliation` instead of corrupting tracked state.
 pub(super) fn verify_fill_is_sane(
     current_traded_qty: i64,
     new_traded_qty: i64,
@@ -85,7 +85,68 @@ pub(super) fn verify_fill_is_sane(
 ) -> bool {
     new_traded_qty >= 0
         && new_traded_qty >= current_traded_qty
-        && avg_price.is_none_or(|p| p.is_finite() && p >= 0.0)
+        && avg_price.is_none_or(|p| p.is_finite() && (p > 0.0 || (new_traded_qty == 0 && p >= 0.0)))
+}
+
+/// Computes the incremental slice fill price from cumulative broker VWAPs.
+///
+/// Rejects non-finite or non-positive `wire_avg_price` outright (`None`).
+/// When 2-decimal-place broker VWAP rounding makes
+/// `(new_qty * wire_avg - old_qty * old_avg) <= 0.0` on a subsequent partial
+/// slice despite a positive finite `wire_avg_price`, falls back to
+/// `wire_avg_price` so valid partial fills are never silently dropped.
+pub(super) fn resolve_fill_delta_price(
+    old_qty: i64,
+    old_avg: f64,
+    new_qty: i64,
+    wire_avg_price: f64,
+    qty_delta: i64,
+) -> Option<(f64, bool)> {
+    if !wire_avg_price.is_finite() || wire_avg_price <= 0.0 || qty_delta <= 0 {
+        return None;
+    }
+    let safe_old_avg = if old_avg.is_finite() && old_avg > 0.0 {
+        old_avg
+    } else {
+        0.0
+    };
+    let delta_value = (new_qty as f64) * wire_avg_price - (old_qty as f64) * safe_old_avg;
+    let delta_price = delta_value / (qty_delta as f64);
+    if delta_price.is_finite() && delta_price > 0.0 {
+        Some((delta_price, false))
+    } else if old_qty > 0 {
+        Some((wire_avg_price, true))
+    } else {
+        None
+    }
+}
+
+/// Rejects `lot_size == 0` (prevents SafetyStateWriter checkpoint poisoning)
+/// and expired derivative contracts against IST date.
+pub(super) fn validate_place_lot_size_and_expiry(
+    security_id: u64,
+    lot_size: u32,
+    expiry_date: Option<chrono::NaiveDate>,
+) -> Result<(), OmsError> {
+    if lot_size == 0 {
+        return Err(OmsError::RiskRejected {
+            reason: "order lot_size must be positive, got 0".to_owned(),
+        });
+    }
+    if let Some(expiry) = expiry_date {
+        let ist_today = (chrono::Utc::now()
+            + chrono::Duration::seconds(i64::from(
+                tickvault_common::constants::IST_UTC_OFFSET_SECONDS,
+            )))
+        .date_naive();
+        if expiry < ist_today {
+            return Err(OmsError::ExpiredContract {
+                security_id,
+                expiry_date: expiry.to_string(),
+            });
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -136,5 +197,36 @@ mod tests {
         assert!(!verify_fill_is_sane(0, -1, Some(100.5)));
         assert!(!verify_fill_is_sane(0, 10, Some(f64::NAN)));
         assert!(!verify_fill_is_sane(0, 10, Some(-1.0)));
+        assert!(!verify_fill_is_sane(0, 10, Some(0.0)));
+        assert!(verify_fill_is_sane(0, 0, Some(0.0)));
+    }
+
+    #[test]
+    fn resolve_fill_delta_price_handles_exact_and_2dp_rounding_fallback() {
+        // Exact two-slice calculation: 25@100 + 25@110 => cum 50@105 => delta 110.
+        let (p, used_fb) = resolve_fill_delta_price(25, 100.0, 50, 105.0, 25).unwrap();
+        assert!((p - 110.0).abs() < 1e-9);
+        assert!(!used_fb);
+
+        // 2-dp broker VWAP rounding makes delta_value <= 0 on a large partial fill:
+        // 100_000 @ 100.01 -> 100_001 @ 100.00 => delta_value = -900 <= 0.
+        let (p_fb, used_fb2) =
+            resolve_fill_delta_price(100_000, 100.01, 100_001, 100.00, 1).unwrap();
+        assert!((p_fb - 100.00).abs() < 1e-9);
+        assert!(used_fb2);
+
+        // Non-finite / <= 0 wire avg price is still rejected outright.
+        assert!(resolve_fill_delta_price(0, 0.0, 25, 0.0, 25).is_none());
+        assert!(resolve_fill_delta_price(25, 100.0, 50, f64::NAN, 25).is_none());
+        assert!(resolve_fill_delta_price(25, 100.0, 50, -10.0, 25).is_none());
+    }
+
+    #[test]
+    fn validate_place_lot_size_and_expiry_rejects_zero_lot_size() {
+        assert!(matches!(
+            validate_place_lot_size_and_expiry(13, 0, None),
+            Err(OmsError::RiskRejected { .. })
+        ));
+        assert!(validate_place_lot_size_and_expiry(13, 25, None).is_ok());
     }
 }

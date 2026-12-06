@@ -48,8 +48,14 @@ use tickvault_common::order_types::OrderStatus;
 pub fn is_valid_transition(from: OrderStatus, to: OrderStatus) -> bool {
     matches!(
         (from, to),
-        // Transit can go to Pending or Rejected
+        // Transit can go to Pending, Rejected, or directly to Confirmed / fill /
+        // terminal states when a fast market fill skips the intermediate WS frame.
         (OrderStatus::Transit, OrderStatus::Pending)
+            | (OrderStatus::Transit, OrderStatus::Confirmed)
+            | (OrderStatus::Transit, OrderStatus::PartTraded)
+            | (OrderStatus::Transit, OrderStatus::Traded)
+            | (OrderStatus::Transit, OrderStatus::Cancelled)
+            | (OrderStatus::Transit, OrderStatus::Expired)
             | (OrderStatus::Transit, OrderStatus::Rejected)
             // Pending can go to Confirmed, PartTraded, Traded, Cancelled, Rejected, or Expired
             | (OrderStatus::Pending, OrderStatus::Confirmed)
@@ -355,7 +361,7 @@ mod tests {
             .flat_map(|from| all_statuses.iter().map(move |to| (*from, *to)))
             .filter(|(from, to)| is_valid_transition(*from, *to))
             .count();
-        assert_eq!(valid_count, 23);
+        assert_eq!(valid_count, 28);
     }
 
     // --- Closed is terminal ---
@@ -423,18 +429,30 @@ mod tests {
     }
 
     #[test]
-    fn transit_to_traded_invalid() {
-        // Cannot skip directly from Transit to Traded
-        assert!(!is_valid_transition(
+    fn transit_to_traded_fast_fill_valid() {
+        // Fast market fills on Dhan can jump directly from Transit to Traded/PartTraded/Cancelled/Expired.
+        assert!(is_valid_transition(
             OrderStatus::Transit,
             OrderStatus::Traded
+        ));
+        assert!(is_valid_transition(
+            OrderStatus::Transit,
+            OrderStatus::PartTraded
+        ));
+        assert!(is_valid_transition(
+            OrderStatus::Transit,
+            OrderStatus::Cancelled
+        ));
+        assert!(is_valid_transition(
+            OrderStatus::Transit,
+            OrderStatus::Expired
         ));
     }
 
     #[test]
-    fn transit_to_confirmed_invalid() {
-        // Must go through Pending first
-        assert!(!is_valid_transition(
+    fn transit_to_confirmed_fast_ack_valid() {
+        // Direct broker confirmation skipping intermediate Pending WS frame.
+        assert!(is_valid_transition(
             OrderStatus::Transit,
             OrderStatus::Confirmed
         ));

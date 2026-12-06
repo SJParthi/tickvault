@@ -194,6 +194,12 @@ pub fn validate_super_order_request(r: &PlaceSuperOrderRequest) -> Result<(), Om
         });
     }
 
+    if r.lot_size == 0 {
+        return Err(OmsError::RiskRejected {
+            reason: "super order lot_size must be positive, got 0".to_owned(),
+        });
+    }
+
     if r.lot_size > 1 && r.quantity % i64::from(r.lot_size) != 0 {
         return Err(OmsError::RiskRejected {
             reason: format!(
