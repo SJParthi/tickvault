@@ -165,7 +165,7 @@ pub const SQL_ALLOWED_PREFIXES: [&str; 4] = ["select", "show", "explain", "with"
 /// anywhere (whole-word). The tail 12 are QuestDB-specific mutators
 /// (DB-console hardening 2026-07-02) kept banned anywhere as belt-and-braces
 /// on top of the single-statement rule.
-pub const SQL_BANNED: [&str; 25] = [
+pub const SQL_BANNED: [&str; 26] = [
     "insert",
     "update",
     "delete",
@@ -183,6 +183,7 @@ pub const SQL_BANNED: [&str; 25] = [
     "checkpoint",
     "snapshot",
     "cancel",
+    "cancel_query",
     "set",
     "refresh",
     "detach",
@@ -525,6 +526,7 @@ pub fn is_safe_sql(query: &str) -> bool {
 /// is clamped to the cap; a SELECT/WITH query with no trailing LIMIT gets
 /// `LIMIT <cap>` appended. SHOW/EXPLAIN are left untouched.
 pub fn cap_sql_rows_with(query: &str, cap: i64) -> String {
+    let cap = cap.max(1);
     let mut q = query.trim();
     if let Some(stripped) = q.strip_suffix(';') {
         q = stripped.trim_end();
@@ -1461,7 +1463,10 @@ pub fn resolve_main_sha_after_failed_fetch(cached: &str, age_secs: f64) -> Strin
 pub fn resp(status: u16, body: &Value) -> Value {
     json!({
         "statusCode": status,
-        "headers": {"content-type": "application/json"},
+        "headers": {
+            "content-type": "application/json",
+            "cache-control": "no-store",
+        },
         "body": body.to_string(),
     })
 }
@@ -6154,9 +6159,10 @@ mod tests {
 
         let mut out = Vec::new();
         for konst in ["DAY_PARTITIONED_TABLES", "RETENTION_EXEMPT_TABLES"] {
+            let decl = format!("pub(crate) const {konst}");
             let start = src
-                .find(konst)
-                .unwrap_or_else(|| panic!("{konst} must exist — if it was renamed, update this"));
+                .find(&decl)
+                .unwrap_or_else(|| panic!("{decl} must exist — if it was renamed, update this"));
             let body = &src[start..];
             let end = body
                 .find("\n];")

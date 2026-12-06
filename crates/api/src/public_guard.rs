@@ -103,18 +103,29 @@ impl Default for PublicEndpointLimiter {
     }
 }
 
+fn path_matches_route(path: &str, route: &str) -> bool {
+    path == route
+        || path
+            .strip_prefix(route)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
 /// Maps a request path to a STATIC endpoint label for the
 /// `tv_api_rate_limited_total{endpoint}` counter. Total function —
-/// attacker-controlled paths can only ever produce one of four fixed
+/// attacker-controlled paths can only ever produce one of six fixed
 /// `&'static str` values (no per-request label allocation, no cardinality
 /// explosion).
 fn endpoint_label(path: &str) -> &'static str {
-    if path.starts_with("/api/stats") {
+    if path_matches_route(path, "/api/stats") {
         "stats"
-    } else if path.starts_with("/api/quote") {
+    } else if path_matches_route(path, "/api/quote") {
         "quote"
-    } else if path.starts_with("/api/board") {
+    } else if path_matches_route(path, "/api/board") {
         "board"
+    } else if path_matches_route(path, "/api/fno-stocks") {
+        "fno_stocks"
+    } else if path_matches_route(path, "/api/stock-movers") {
+        "stock_movers"
     } else {
         "other"
     }
@@ -193,9 +204,13 @@ mod tests {
     #[test]
     fn test_endpoint_label_is_static_and_total() {
         assert_eq!(endpoint_label("/api/stats"), "stats");
+        assert_eq!(endpoint_label("/api/stats/extra"), "stats");
+        assert_eq!(endpoint_label("/api/stats_evil"), "other");
         assert_eq!(endpoint_label("/api/quote/12345"), "quote");
         // 2026-07-09 follow-up: the board snapshot route is limited too.
         assert_eq!(endpoint_label("/api/board/data"), "board");
+        assert_eq!(endpoint_label("/api/fno-stocks"), "fno_stocks");
+        assert_eq!(endpoint_label("/api/stock-movers"), "stock_movers");
         // Attacker-shaped garbage maps to the fixed "other" label — never
         // an attacker-controlled label value.
         assert_eq!(endpoint_label("/api/quote"), "quote");

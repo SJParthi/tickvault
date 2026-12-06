@@ -307,10 +307,11 @@ pub fn build_router_with_auth(
         ));
     // Owner 2026-10-30 ("yes add the fno stocks page to dashboard dude"): the
     // F&O stocks movers JSON the /dashboard page polls. One bounded QuestDB
-    // query per miss (2 s cache), so it is bearer-gated AND on the SAME
-    // shared limiter as the three routes above (one budget, not a second).
-    // `route_layer` order: the last one added runs first, so a request
-    // without a valid token is refused before it spends rate budget.
+    // query per miss (2 s cache), bearer-gated AND given its own limiter cell
+    // so an unauthenticated 429 flood on /api/stats or /api/quote cannot
+    // starve the authenticated operator dashboard. `route_layer` order: the
+    // last one added runs first, so invalid tokens fail before spending budget.
+    let fno_limiter = Arc::new(PublicEndpointLimiter::new());
     let fno_stocks_routes: Router<SharedAppState> = Router::new()
         .route(
             "/api/stock-movers",
@@ -321,7 +322,7 @@ pub fn build_router_with_auth(
             axum::routing::get(handlers::fno_stocks::get_fno_stocks),
         )
         .route_layer(axum::middleware::from_fn_with_state(
-            public_limiter,
+            fno_limiter,
             public_rate_limit,
         ))
         .route_layer(axum::middleware::from_fn_with_state(
@@ -365,9 +366,9 @@ pub fn build_router_with_auth(
 ///                         and would take the API dark rather than fail loudly)
 /// * mixed valid/invalid -> only the valid ones, invalid dropped individually
 ///
-/// A wildcard is NEVER synthesised here; if the operator configures one it is
-/// their explicit choice, and `cors_origins_are_never_empty_and_never_a_wildcard`
-/// pins that this function does not invent one on any fallback path.
+/// Empty/whitespace strings and bare `"*"` wildcards are rejected individually
+/// (passing `"*"` to `tower_http::cors::AllowOrigin::list` panics at boot, and
+/// port 3001 is publicly funnelled).
 // O(1) EXEMPT: begin — cold path, called once at boot
 fn resolve_cors_origins(allowed_origins: &[String]) -> Vec<axum::http::HeaderValue> {
     use axum::http::HeaderValue;
@@ -386,7 +387,13 @@ fn resolve_cors_origins(allowed_origins: &[String]) -> Vec<axum::http::HeaderVal
 
     let parsed: Vec<HeaderValue> = allowed_origins
         .iter()
-        .filter_map(|o| o.parse::<HeaderValue>().ok())
+        .filter_map(|o| {
+            let trimmed = o.trim();
+            if trimmed.is_empty() || trimmed == "*" {
+                return None;
+            }
+            trimmed.parse::<HeaderValue>().ok()
+        })
         .collect();
 
     if parsed.is_empty() {

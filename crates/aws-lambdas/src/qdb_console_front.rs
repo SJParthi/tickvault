@@ -467,12 +467,51 @@ fn cookie_get(event: &Value, name: &str) -> String {
     out
 }
 
-/// The event's `headers` object (legacy `event.get("headers") or {}`).
+/// The event's `headers` object with ASCII-lowercased keys so direct Lambda
+/// invokes or proxies sending mixed-case headers (`Authorization`,
+/// `Content-Type`) resolve identically to API Gateway v2.
 fn headers_of(event: &Value) -> Map<String, Value> {
     match event.get("headers") {
-        Some(Value::Object(o)) => o.clone(),
+        Some(Value::Object(o)) => o
+            .iter()
+            .map(|(k, v)| (k.to_ascii_lowercase(), v.clone()))
+            .collect(),
         _ => Map::new(),
     }
+}
+
+/// True when `value` carries a valid HMAC signature for `(secret, prefix)`
+/// regardless of expiry — used to distinguish an operator's legitimately
+/// expired browser session cookie from a forged brute-force guess.
+fn has_valid_signature(secret: &str, prefix: &str, value: &str) -> bool {
+    if secret.is_empty() || value.is_empty() {
+        return false;
+    }
+    let Some((exp_s, sig)) = value.split_once('.') else {
+        return false;
+    };
+    let Some(exp) = legacy_int(exp_s) else {
+        return false;
+    };
+    let expected = hmac_hex(secret, &format!("{prefix}|{exp}"));
+    ct_eq(sig, &expected)
+}
+
+/// True only when an unauthenticated request actually presented a credential
+/// attempt (a non-empty `Authorization` header or a forged/malformed `qdb_sess`
+/// cookie). Plain unauthenticated `GET /` / favicon visits and legitimately
+/// expired browser cookies return `false` so operators never self-lockout.
+fn presented_invalid_credential(event: &Value, secret: &str) -> bool {
+    let headers = headers_of(event);
+    let auth = headers
+        .get("authorization")
+        .map(legacy_str)
+        .unwrap_or_default();
+    if !auth.trim().is_empty() {
+        return true;
+    }
+    let sess = cookie_get(event, "qdb_sess");
+    !sess.is_empty() && !has_valid_signature(secret, "qdbsess", &sess)
 }
 
 /// Legacy `_authenticated` — Bearer header (constant-time) OR a valid
@@ -934,10 +973,13 @@ pub async fn handle_core<D: FrontDeps>(event: &Value, now_epoch: i128, deps: &mu
 
     // ---- everything else requires auth (cookie or Bearer) — fail closed
     if !authenticated(event, now_epoch, &secret) {
-        record_auth_failure(deps.auth_failures(), &source, now_secs);
+        if presented_invalid_credential(event, &secret) {
+            record_auth_failure(deps.auth_failures(), &source, now_secs);
+        }
         log_req(&path, &method, "denied_auth", 401, "");
         return login_page(401, "");
     }
+    deps.auth_failures().record_success(&source);
     deps.auth_failures().record_success(&source);
 
     let kind = classify_path(&method, &path);
@@ -1001,6 +1043,7 @@ const SECRET_TTL: Duration = Duration::from_secs(SECRET_TTL_SECS);
 /// The live dependency set — real SSM + Lambda clients. UNPROVEN until
 /// deploy: both legs run only in a live Lambda invoke; the pure logic they
 /// feed is what the unit tests cover.
+#[derive(Clone)]
 pub struct LiveDeps {
     ssm: aws_sdk_ssm::Client,
     lambda: aws_sdk_lambda::Client,
@@ -1106,10 +1149,11 @@ impl FrontDeps for LiveDeps {
 /// Live entrypoint for the bin. Legacy `lambda_handler` used
 /// `int(time.time())` for `now`.
 pub async fn handle(event: Value) -> Result<Value, lambda_runtime::Error> {
+    static LIVE_DEPS: tokio::sync::OnceCell<LiveDeps> = tokio::sync::OnceCell::const_new();
     let now_epoch = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| i128::from(d.as_secs()));
-    let mut deps = LiveDeps::new().await;
+    let mut deps = LIVE_DEPS.get_or_init(LiveDeps::new).await.clone();
     Ok(handle_core(&event, now_epoch, &mut deps).await)
 }
 
@@ -1310,7 +1354,7 @@ mod tests {
             back::SQL_ALLOWED_PREFIXES,
             ["select", "show", "explain", "with"]
         );
-        assert_eq!(back::SQL_BANNED.len(), 25);
+        assert_eq!(back::SQL_BANNED.len(), 26);
         for (q, opctl_verdict) in sql_corpus() {
             assert_eq!(
                 is_safe_sql(&q),
