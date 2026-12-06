@@ -24,11 +24,21 @@ const fn canonical_halt_cause(raw: &str) -> &'static str {
         b"DH-903" => "DH-903",
         b"DATA-810" => "DATA-810",
         b"CORRUPT_STATE" => "CORRUPT_STATE",
+        b"SAFETY_STATE_WRITE_FAILED" => "SAFETY_STATE_WRITE_FAILED",
         _ => "RESTORED_HALT",
     }
 }
 
 impl OrderManagementSystem {
+    /// Drains any [`super::FillEvent`]s emitted by REST verify probes
+    /// (`verify_order_execution` → `apply_verify_verdict`) so callers can
+    /// forward them to `RiskEngine::record_fill` without ever double-counting
+    /// or swallowing verify-detected fills.
+    #[must_use]
+    pub fn drain_verify_fills(&mut self) -> Vec<super::FillEvent> {
+        std::mem::take(&mut self.pending_verify_fills)
+    }
+
     /// O(1), zero-alloc change-detection tuple for deciding whether the OMS
     /// portion of the crash-safe checkpoint needs to be republished.
     #[must_use]
@@ -212,6 +222,38 @@ impl OrderManagementSystem {
             code = ErrorCode::OmsGapDryRunSafety.code_str(),
             "OMS fail-closed halt engaged (CORRUPT_STATE) and daily order budget exhausted"
         );
+    }
+
+    /// Runtime fail-closed halt invoked when [`crate::safety_state::SafetyStateWriter`]
+    /// fails to persist a checkpoint (e.g. ENOSPC / EIO).
+    ///
+    /// Unlike [`Self::force_halt_corrupt_state`] (boot-only), this **preserves**
+    /// all live open orders, `order_no_aliases`, and `correlations` in RAM so
+    /// in-flight fills and cancellations continue to be tracked while blocking
+    /// all new dry-run and live placements/modifications. Idempotent.
+    pub fn halt_safety_state_write_failed(&mut self) -> bool {
+        if self
+            .halt
+            .as_ref()
+            .is_some_and(|h| h.cause == "CORRUPT_STATE" || h.cause == "SAFETY_STATE_WRITE_FAILED")
+        {
+            return false;
+        }
+        self.halt = Some(HaltInfo {
+            cause: "SAFETY_STATE_WRITE_FAILED",
+            detail: "runtime safety-state checkpoint write failed (ENOSPC/EIO) — \
+                     new order placements halted while open orders remain tracked"
+                .to_owned(),
+            at_epoch_us: now_epoch_us(),
+        });
+        metrics::gauge!("tv_oms_halted").set(1.0);
+        metrics::counter!("tv_oms_halt_engaged_total", "cause" => "other").increment(1);
+        self.state_revision = self.state_revision.wrapping_add(1);
+        error!(
+            code = ErrorCode::RiskGapPreTrade.code_str(),
+            "OMS fail-closed halt engaged (SAFETY_STATE_WRITE_FAILED) — live open orders preserved"
+        );
+        true
     }
 }
 

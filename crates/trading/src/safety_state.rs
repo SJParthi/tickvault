@@ -481,6 +481,7 @@ struct WriterSlot {
 /// the caller's thread (safe for Tokio workers and single-owner order loops).
 pub struct SafetyStateWriter {
     shared: Arc<(Mutex<WriterSlot>, Condvar)>,
+    write_failed_latch: Arc<std::sync::atomic::AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -527,13 +528,16 @@ impl SafetyStateWriter {
             }),
             Condvar::new(),
         ));
+        let write_failed_latch = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let worker_shared = Arc::clone(&shared);
+        let worker_latch = Arc::clone(&write_failed_latch);
         let handle = thread::Builder::new()
             .name("tv-safety-state".to_owned())
             .spawn(move || {
                 writer_loop_with_retry(
                     &path,
                     &worker_shared,
+                    &worker_latch,
                     epoch,
                     alert_sink.as_deref(),
                     retry_interval,
@@ -542,8 +546,19 @@ impl SafetyStateWriter {
             .map_err(|e| format!("failed to spawn tv-safety-state thread: {e}"))?;
         Ok(Self {
             shared,
+            write_failed_latch,
             thread: Some(handle),
         })
+    }
+
+    /// O(1) atomic latch indicating that at least one runtime safety-state
+    /// checkpoint write failed (e.g. ENOSPC / EIO). Fail-closed: callers MUST
+    /// halt new order placements once latched so unpersisted risk/OMS state
+    /// cannot be reopened after a crash.
+    #[must_use]
+    pub fn has_write_failure(&self) -> bool {
+        self.write_failed_latch
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Publishes the latest safety snapshot for background atomic persistence.
@@ -616,6 +631,7 @@ impl Drop for SafetyStateWriter {
 fn writer_loop_with_retry(
     path: &Path,
     shared: &Arc<(Mutex<WriterSlot>, Condvar)>,
+    write_failed_latch: &Arc<std::sync::atomic::AtomicBool>,
     epoch: u64,
     alert_sink: Option<&dyn RiskAlertSink>,
     retry_interval: Duration,
@@ -703,13 +719,14 @@ fn writer_loop_with_retry(
             }
             Err(WriteError::Failed(reason)) => {
                 slot.write_err_count = slot.write_err_count.saturating_add(1);
+                write_failed_latch.store(true, std::sync::atomic::Ordering::Release);
                 metrics::counter!("tv_safety_state_writes_total", "outcome" => "err").increment(1);
                 error!(
                     code = ErrorCode::RiskGapPreTrade.code_str(),
                     path = %path.display(),
                     reason = %reason,
-                    "RISK-GAP-01: trading safety state checkpoint write FAILED — retaining \
-                     snapshot for periodic retry until disk recovers"
+                    "RISK-GAP-01: trading safety state checkpoint write FAILED — latching \
+                     runtime halt and retaining snapshot for periodic retry until disk recovers"
                 );
                 if !alerted_degraded {
                     alerted_degraded = true;

@@ -61,6 +61,10 @@ const EXEMPT_ARMS: &[(&str, &str)] = &[
         "shutdown.notified()",
         "shutdown: once per process, ends the loop or starts the tail",
     ),
+    (
+        "std::future::ready(()), if frame_burst >= FRAME_DRAIN_BURST_QUOTA",
+        "burst-quota reset: O(1) counter zero after FRAME_DRAIN_BURST_QUOTA frames so biased select never starves timers",
+    ),
 ];
 
 const IMPORT: &str =

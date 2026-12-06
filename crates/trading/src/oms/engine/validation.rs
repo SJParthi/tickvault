@@ -48,12 +48,11 @@ pub(super) fn check_sliced_book_capacity(
 }
 
 /// Fail closed on ALL order paths (dry-run AND live) when a corrupt on-disk
-/// safety checkpoint halted the engine.
+/// safety checkpoint OR a runtime safety-state write failure (ENOSPC/EIO)
+/// halted the engine.
 pub(super) fn refuse_corrupt_state_halt(cause: Option<&'static str>) -> Result<(), OmsError> {
-    if cause == Some("CORRUPT_STATE") {
-        return Err(OmsError::OrderPathHalted {
-            cause: "CORRUPT_STATE",
-        });
+    if let Some(c @ ("CORRUPT_STATE" | "SAFETY_STATE_WRITE_FAILED")) = cause {
+        return Err(OmsError::OrderPathHalted { cause: c });
     }
     Ok(())
 }
@@ -86,6 +85,148 @@ pub(super) fn verify_fill_is_sane(
     new_traded_qty >= 0
         && new_traded_qty >= current_traded_qty
         && avg_price.is_none_or(|p| p.is_finite() && (p > 0.0 || (new_traded_qty == 0 && p >= 0.0)))
+}
+
+/// Computes a conservative positive placeholder quantity (`>= 1`) for sliced
+/// broker responses whose returned slice count diverges from our planned
+/// slices so `SafetyStateWriter` checkpoints (`quantity > 0`) are never
+/// poisoned while waiting for REST `reconcile()`.
+pub(super) fn resolve_sliced_order_qty(
+    request_qty: i64,
+    lot_size: u32,
+    slices: &[i64],
+    idx: usize,
+    counts_match: bool,
+    single_object: bool,
+    returned_count: usize,
+) -> i64 {
+    if counts_match {
+        slices.get(idx).copied().unwrap_or(request_qty).max(1)
+    } else if single_object {
+        request_qty.max(1)
+    } else {
+        let count = i64::try_from(returned_count.max(1)).unwrap_or(i64::MAX);
+        (request_qty / count)
+            .max(i64::from(lot_size.max(1)).min(request_qty.max(1)))
+            .max(1)
+    }
+}
+
+/// Builds a [`super::FillEvent`] for an upward `traded_qty` transition observed
+/// by REST `verify_order_execution` (`apply_verify_verdict`) so `RiskEngine`
+/// never misses fills detected via REST verification.
+pub(super) fn extract_verify_fill_event(
+    order: &super::ManagedOrder,
+    new_traded_qty: i64,
+    wire_avg_price: f64,
+) -> Option<super::FillEvent> {
+    let qty_delta = new_traded_qty.saturating_sub(order.traded_qty);
+    if qty_delta <= 0 {
+        return None;
+    }
+    let (delta_price, _) = resolve_fill_delta_price(
+        order.traded_qty,
+        order.avg_traded_price,
+        new_traded_qty,
+        wire_avg_price,
+        qty_delta,
+    )?;
+    let lot_size = order.lot_size.max(1);
+    let lot_i64 = i64::from(lot_size);
+    let lots_abs = (new_traded_qty / lot_i64).saturating_sub(order.traded_qty / lot_i64);
+    if lots_abs <= 0 {
+        return None;
+    }
+    let lots = i32::try_from(lots_abs).unwrap_or(i32::MAX);
+    let fill_lots = match order.transaction_type {
+        tickvault_common::order_types::TransactionType::Buy => lots,
+        tickvault_common::order_types::TransactionType::Sell => lots.saturating_neg(),
+    };
+    Some(super::FillEvent {
+        security_id: order.security_id,
+        segment_code: order.exchange_segment.binary_code(),
+        fill_lots,
+        avg_price: delta_price,
+        lot_size,
+        order_id: order.order_id.clone(),
+    })
+}
+
+/// Applies a verify-probe fill update to `order`, pushing any newly observed
+/// [`super::FillEvent`] to `pending_fills` BEFORE advancing `order.traded_qty`
+/// so `RiskEngine` never misses a fill and partial probes without a valid
+/// `probe_avg_price` never poison subsequent VWAP delta math.
+///
+/// Returns `true` if `order.traded_qty` or `order.avg_traded_price` changed.
+pub(super) fn apply_verify_fill_mutation(
+    order: &mut super::ManagedOrder,
+    verdict: &super::ExecutionVerdict,
+    probe_avg_price: Option<f64>,
+    pending_fills: &mut Vec<super::FillEvent>,
+) -> bool {
+    match verdict {
+        super::ExecutionVerdict::Filled {
+            traded_qty,
+            avg_price,
+        } => {
+            if *traded_qty <= 0 && order.traded_qty == 0 {
+                order.needs_reconciliation = true;
+                return false;
+            }
+            if !verify_fill_is_sane(order.traded_qty, *traded_qty, Some(*avg_price)) {
+                order.needs_reconciliation = true;
+                return false;
+            }
+            if *traded_qty > order.traded_qty {
+                let Some(fill) = extract_verify_fill_event(order, *traded_qty, *avg_price) else {
+                    error!(
+                        code = ErrorCode::OmsGapReconciliation.code_str(),
+                        order_id = %order.order_id,
+                        traded_qty,
+                        avg_price,
+                        "OMS-GAP-02: verify probe Filled could not derive FillEvent — leaving baseline for reconcile"
+                    );
+                    order.needs_reconciliation = true;
+                    return false;
+                };
+                pending_fills.push(fill);
+                order.traded_qty = *traded_qty;
+                order.avg_traded_price = *avg_price;
+                true
+            } else if *avg_price > 0.0 && (order.avg_traded_price - *avg_price).abs() > f64::EPSILON
+            {
+                order.avg_traded_price = *avg_price;
+                true
+            } else {
+                false
+            }
+        }
+        super::ExecutionVerdict::PartiallyFilled { traded_qty, .. } => {
+            if *traded_qty > order.traded_qty {
+                let valid_price = probe_avg_price.filter(|p| p.is_finite() && *p > 0.0);
+                if let Some(p) = valid_price
+                    && verify_fill_is_sane(order.traded_qty, *traded_qty, Some(p))
+                    && let Some(fill) = extract_verify_fill_event(order, *traded_qty, p)
+                {
+                    pending_fills.push(fill);
+                    order.traded_qty = *traded_qty;
+                    order.avg_traded_price = p;
+                    return true;
+                }
+                // Missing or invalid avg price on a partial probe: keep
+                // `order.traded_qty` untouched so a later WS fill computes the
+                // true VWAP instead of a 2x-corrupted delta, and flag reconcile.
+                order.needs_reconciliation = true;
+                false
+            } else {
+                if !verify_fill_is_sane(order.traded_qty, *traded_qty, None) {
+                    order.needs_reconciliation = true;
+                }
+                false
+            }
+        }
+        _ => false,
+    }
 }
 
 /// Computes the incremental slice fill price from cumulative broker VWAPs.
@@ -186,6 +327,26 @@ mod tests {
                 cause: "CORRUPT_STATE"
             })
         ));
+        assert!(matches!(
+            refuse_corrupt_state_halt(Some("SAFETY_STATE_WRITE_FAILED")),
+            Err(OmsError::OrderPathHalted {
+                cause: "SAFETY_STATE_WRITE_FAILED"
+            })
+        ));
+    }
+
+    #[test]
+    fn resolve_sliced_order_qty_is_always_positive() {
+        assert_eq!(
+            resolve_sliced_order_qty(500, 25, &[250, 250], 1, true, false, 2),
+            250
+        );
+        assert_eq!(
+            resolve_sliced_order_qty(500, 25, &[250, 250], 0, false, true, 1),
+            500
+        );
+        assert!(resolve_sliced_order_qty(500, 25, &[250, 250], 0, false, false, 5) >= 25);
+        assert_eq!(resolve_sliced_order_qty(1, 0, &[], 0, false, false, 10), 1);
     }
 
     #[test]

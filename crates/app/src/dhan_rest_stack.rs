@@ -1268,7 +1268,7 @@ async fn run_dhan_rest_stack(params: DhanRestStackParams) {
                 rx
             }
         };
-        let _order_runtime_supervisor =
+        let order_runtime_supervisor =
             crate::order_runtime::spawn_order_runtime(crate::order_runtime::OrderRuntimeParams {
                 config: Arc::clone(&params.config),
                 notifier: params.notifier.clone(),
@@ -1290,6 +1290,7 @@ async fn run_dhan_rest_stack(params: DhanRestStackParams) {
                     tickvault_trading::safety_state::DEFAULT_SAFETY_STATE_PATH,
                 )),
             });
+        crate::order_runtime::register_order_runtime_handle(order_runtime_supervisor);
         info!(
             "Dhan REST-only stack: DRY-RUN order runtime spawned (socket-free — \
              paper fills + Groww marks + daily-loss halt + reconcile heartbeat; \

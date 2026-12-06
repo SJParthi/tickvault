@@ -4365,6 +4365,7 @@ dependencies = [
  "dhat",
  "flate2",
  "libc",
+ "loom",
  "metrics",
  "proptest",
  "questdb-rs",

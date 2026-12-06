@@ -1282,12 +1282,16 @@ const DATA_COLLECTION_END: (u32, u32) = (16, 0);
 ///
 /// Cold path — called once per connection lifecycle. Allocation-free.
 fn is_within_market_hours(calendar: &TradingCalendar) -> bool {
+    let now_utc = Utc::now();
+    if tickvault_common::market_hours::in_muhurat_session_at(Some(calendar), now_utc.timestamp()) {
+        return true;
+    }
     // Check trading day first (weekend + holiday check via calendar).
     if !calendar.is_trading_day_today() {
         return false;
     }
 
-    let now_ist = Utc::now().with_timezone(&ist_offset()).time();
+    let now_ist = now_utc.with_timezone(&ist_offset()).time();
     is_time_within_data_collection_window(now_ist)
 }
 

@@ -109,6 +109,8 @@ fn timeout_stop_secs(unit: &str) -> u64 {
 fn app_shutdown_budgets_fit_inside_systemd_stop_timeout() {
     let main_rs = read("crates/app/src/main.rs");
     let spill_rs = read("crates/storage/src/ws_frame_spill.rs");
+    let order_rt_rs = read("crates/app/src/order_runtime.rs");
+    let obs_rs = read("crates/app/src/observability.rs");
     let unit = read("deploy/systemd/tickvault.service");
 
     // Z11d (2026-10-02): the socket close now runs BEFORE everything else.
@@ -127,29 +129,35 @@ fn app_shutdown_budgets_fit_inside_systemd_stop_timeout() {
     // in core and is reached through `NotificationService::shutdown_flush`.
     let mark = const_secs(&main_rs, "SEAL_UNWRITTEN_MARK_FINISH_BUDGET_SECS");
     let lock = const_secs(&main_rs, "INSTANCE_LOCK_RELEASE_BUDGET_SECS");
+    // Wave-12: bounded order-runtime safety-state flush + log WorkerGuard flush.
+    let order_rt = const_secs(&order_rt_rs, "ORDER_RUNTIME_SHUTDOWN_BUDGET_SECS");
     let telegram = const_secs(&notifier_rs(), "SHUTDOWN_FLUSH_TIMEOUT_SECS");
+    let log_guards = const_secs(&obs_rs, "LOG_GUARD_FLUSH_BUDGET_SECS");
     let timeout = timeout_stop_secs(&unit);
 
     // The waits are SEQUENTIAL on the same path, so the worst case is the
     // SUM. Summing (rather than taking the max) is the whole point: the bug
     // was that the seal writer inherited only the remainder after the lane
     // flush had already spent its budget.
-    let worst_case = sockets + lane + seal + escalation + mark + wal + lock + telegram;
+    let worst_case =
+        sockets + lane + seal + escalation + mark + wal + lock + order_rt + telegram + log_guards;
 
     assert!(
         worst_case < timeout,
         "SHUTDOWN BUDGET OVERRUN — systemd will SIGKILL the app mid-drain.\n\
          \n\
-           DHAN_SOCKET_STOP_BUDGET_SECS         = {sockets}s (runs first)\n\
-           DHAN_LANE_SHUTDOWN_FLUSH_BUDGET_SECS = {lane}s (then this)\n\
-           SEAL_WRITER_SHUTDOWN_BUDGET_SECS     = {seal}s (runs second)\n\
-           SEAL_ESCALATION_SHUTDOWN_BUDGET_SECS = {escalation}s (runs third)\n\
+           DHAN_SOCKET_STOP_BUDGET_SECS           = {sockets}s (runs first)\n\
+           DHAN_LANE_SHUTDOWN_FLUSH_BUDGET_SECS   = {lane}s (then this)\n\
+           SEAL_WRITER_SHUTDOWN_BUDGET_SECS       = {seal}s (runs second)\n\
+           SEAL_ESCALATION_SHUTDOWN_BUDGET_SECS   = {escalation}s (runs third)\n\
            SEAL_UNWRITTEN_MARK_FINISH_BUDGET_SECS = {mark}s (crash marker)\n\
-           WAL_SPILL_SHUTDOWN_BUDGET_SECS       = {wal}s (runs fourth)\n\
-           INSTANCE_LOCK_RELEASE_BUDGET_SECS    = {lock}s (lock release)\n\
-           SHUTDOWN_FLUSH_TIMEOUT_SECS          = {telegram}s (Telegram flush, last)\n\
-           worst-case app shutdown              = {worst_case}s\n\
-           systemd TimeoutStopSec               = {timeout}s\n\
+           WAL_SPILL_SHUTDOWN_BUDGET_SECS         = {wal}s (runs fourth)\n\
+           INSTANCE_LOCK_RELEASE_BUDGET_SECS      = {lock}s (lock release)\n\
+           ORDER_RUNTIME_SHUTDOWN_BUDGET_SECS     = {order_rt}s (order runtime safety flush)\n\
+           SHUTDOWN_FLUSH_TIMEOUT_SECS            = {telegram}s (Telegram flush)\n\
+           LOG_GUARD_FLUSH_BUDGET_SECS            = {log_guards}s (log WorkerGuard flush, last)\n\
+           worst-case app shutdown                = {worst_case}s\n\
+           systemd TimeoutStopSec                 = {timeout}s\n\
          \n\
          A SIGKILL here destroys the day's final bar for every instrument and\n\
          every timeframe still buffered, and the process cannot log its own\n\
@@ -166,6 +174,8 @@ fn app_shutdown_budgets_fit_inside_systemd_stop_timeout() {
 fn stop_timeout_keeps_a_real_margin_not_a_hairline() {
     let main_rs = read("crates/app/src/main.rs");
     let spill_rs = read("crates/storage/src/ws_frame_spill.rs");
+    let order_rt_rs = read("crates/app/src/order_runtime.rs");
+    let obs_rs = read("crates/app/src/observability.rs");
     let unit = read("deploy/systemd/tickvault.service");
 
     let worst_case = const_secs(&main_rs, "DHAN_SOCKET_STOP_BUDGET_SECS")
@@ -175,7 +185,9 @@ fn stop_timeout_keeps_a_real_margin_not_a_hairline() {
         + const_secs(&main_rs, "SEAL_UNWRITTEN_MARK_FINISH_BUDGET_SECS")
         + const_secs(&spill_rs, "WAL_SPILL_SHUTDOWN_BUDGET_SECS")
         + const_secs(&main_rs, "INSTANCE_LOCK_RELEASE_BUDGET_SECS")
-        + const_secs(&notifier_rs(), "SHUTDOWN_FLUSH_TIMEOUT_SECS");
+        + const_secs(&order_rt_rs, "ORDER_RUNTIME_SHUTDOWN_BUDGET_SECS")
+        + const_secs(&notifier_rs(), "SHUTDOWN_FLUSH_TIMEOUT_SECS")
+        + const_secs(&obs_rs, "LOG_GUARD_FLUSH_BUDGET_SECS");
     let timeout = timeout_stop_secs(&unit);
     let margin = timeout.saturating_sub(worst_case);
 
@@ -204,7 +216,9 @@ fn the_stop_timeout_is_documented_as_derived_not_guessed() {
         "WAL_SPILL_SHUTDOWN_BUDGET_SECS",
         "SEAL_UNWRITTEN_MARK_FINISH_BUDGET_SECS",
         "INSTANCE_LOCK_RELEASE_BUDGET_SECS",
+        "ORDER_RUNTIME_SHUTDOWN_BUDGET_SECS",
         "SHUTDOWN_FLUSH_TIMEOUT_SECS",
+        "LOG_GUARD_FLUSH_BUDGET_SECS",
     ] {
         assert!(
             unit.contains(needle),

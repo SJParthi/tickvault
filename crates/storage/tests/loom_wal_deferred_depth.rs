@@ -1,0 +1,154 @@
+//! Loom model of the REAL `DeferredDepth` lock-free table (`wal_deferred_depth.rs`).
+//!
+//! Under `--features loom`, `DeferredDepth` uses `loom::sync::atomic::*` and a
+//! compact 2-slot table (`DEFERRED_BUCKETS = 2`), so Loom exhaustively explores
+//! concurrent `note_shed`, `clear`, and `clear_overflow_through` interleavings.
+//!
+//! Run with:
+//!   cargo test -p tickvault-storage --features loom --test loom_wal_deferred_depth
+
+#[cfg(feature = "loom")]
+mod loom_tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use loom::sync::Arc;
+    use loom::thread;
+    use tickvault_storage::wal_deferred_depth::{
+        DEFERRED_BUCKET_SHIFT, DeferredDepth, SHED_DEPTH_ALL, ShedDepth,
+    };
+
+    const fn seq_of_bucket(bucket_id: u64) -> u64 {
+        bucket_id << DEFERRED_BUCKET_SHIFT
+    }
+
+    const fn bucket_top(bucket_id: u64) -> u64 {
+        ((bucket_id + 1) << DEFERRED_BUCKET_SHIFT) - 1
+    }
+
+    /// Concurrent `note_shed(Dedicated)` and `clear(Inline)` on the SAME bucket
+    /// must NEVER lose the `Dedicated` mark in any interleaving — either the
+    /// slot still holds `Dedicated` or the table failed closed into overflow
+    /// covering the bucket.
+    #[test]
+    fn loom_note_shed_racing_clear_never_drops_a_mark() {
+        static EXECUTIONS: AtomicUsize = AtomicUsize::new(0);
+        static KEPT_IN_SLOT: AtomicUsize = AtomicUsize::new(0);
+
+        loom::model(|| {
+            EXECUTIONS.fetch_add(1, Ordering::Relaxed);
+            let table = Arc::new(DeferredDepth::new_for_tests());
+            table.note_shed(seq_of_bucket(1), ShedDepth::Inline);
+
+            let t_clear = Arc::clone(&table);
+            let clear_handle = thread::spawn(move || {
+                t_clear.clear(1, ShedDepth::Inline as u8);
+            });
+
+            table.note_shed(seq_of_bucket(1), ShedDepth::Dedicated);
+            clear_handle.join().expect("clear thread");
+
+            let snap = table.snapshot();
+            let kinds = snap.kinds_in_range(seq_of_bucket(1), Some(seq_of_bucket(1)));
+            assert!(
+                kinds & (ShedDepth::Dedicated as u8) != 0,
+                "Dedicated depth mark lost under concurrent clear(Inline): snap={snap:?}"
+            );
+            if !snap.overflowed {
+                KEPT_IN_SLOT.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+
+        assert!(
+            EXECUTIONS.load(Ordering::Relaxed) > 1,
+            "loom must explore multiple interleavings"
+        );
+        assert!(
+            KEPT_IN_SLOT.load(Ordering::Relaxed) > 0,
+            "at least one interleaving should keep the mark directly in the slot"
+        );
+    }
+
+    /// Concurrent `clear_overflow_through(bucket_top(3))` racing a higher
+    /// collision (`note_shed` on bucket 5 colliding with bucket 1 in slot 1)
+    /// must NEVER clear `overflowed` while the higher overflow at bucket 5
+    /// remains uncovered (Dekker SeqCst fence verification).
+    #[test]
+    fn loom_clear_overflow_through_racing_higher_overflow_never_drops_protection() {
+        static EXECUTIONS: AtomicUsize = AtomicUsize::new(0);
+
+        loom::model(|| {
+            EXECUTIONS.fetch_add(1, Ordering::Relaxed);
+            let table = Arc::new(DeferredDepth::new_for_tests());
+            // With DEFERRED_BUCKETS == 2, buckets 1, 3, 5 all hash to slot 1.
+            table.note_shed(seq_of_bucket(1), ShedDepth::Inline);
+            // Collide bucket 3 against slot 1 -> overflow_high_seq = bucket_top(3).
+            table.note_shed(seq_of_bucket(3), ShedDepth::Inline);
+
+            let t_clear = Arc::clone(&table);
+            let clear_handle = thread::spawn(move || {
+                t_clear.clear_overflow_through(bucket_top(3));
+            });
+
+            // Higher collision on slot 1 -> overflow_high_seq = bucket_top(5).
+            table.note_shed(seq_of_bucket(5), ShedDepth::Dedicated);
+            clear_handle.join().expect("clear_overflow thread");
+
+            let snap = table.snapshot();
+            assert!(
+                snap.overflowed,
+                "higher overflow at bucket 5 must stay armed across clear_overflow_through(3): {snap:?}"
+            );
+            assert!(
+                snap.overflow_high_seq >= bucket_top(5),
+                "overflow_high_seq must cover bucket 5: {snap:?}"
+            );
+            assert_eq!(
+                snap.kinds_in_range(seq_of_bucket(5), Some(seq_of_bucket(5))),
+                SHED_DEPTH_ALL
+            );
+        });
+
+        assert!(
+            EXECUTIONS.load(Ordering::Relaxed) > 1,
+            "loom must explore multiple Dekker interleavings"
+        );
+    }
+}
+
+#[cfg(not(feature = "loom"))]
+mod std_concurrency_tests {
+    use std::sync::Arc;
+    use std::thread;
+
+    use tickvault_storage::wal_deferred_depth::{
+        DEFERRED_BUCKET_SHIFT, DEFERRED_BUCKETS, DeferredDepth, ShedDepth,
+    };
+
+    const fn seq_of_bucket(bucket_id: u64) -> u64 {
+        bucket_id << DEFERRED_BUCKET_SHIFT
+    }
+
+    const fn bucket_top(bucket_id: u64) -> u64 {
+        ((bucket_id + 1) << DEFERRED_BUCKET_SHIFT) - 1
+    }
+
+    #[test]
+    fn std_concurrent_shed_clear_and_overflow_never_lose_marks() {
+        let table = Arc::new(DeferredDepth::new_for_tests());
+        let b1 = 1u64;
+        let b2 = 1 + DEFERRED_BUCKETS as u64;
+        let b3 = 1 + 2 * DEFERRED_BUCKETS as u64;
+        table.note_shed(seq_of_bucket(b1), ShedDepth::Inline);
+        table.note_shed(seq_of_bucket(b2), ShedDepth::Inline);
+
+        let t = Arc::clone(&table);
+        let h = thread::spawn(move || {
+            t.clear_overflow_through(bucket_top(b2));
+        });
+        table.note_shed(seq_of_bucket(b3), ShedDepth::Dedicated);
+        h.join().expect("join");
+
+        let snap = table.snapshot();
+        assert!(snap.range_is_deferred(seq_of_bucket(b3), Some(seq_of_bucket(b3))));
+    }
+}

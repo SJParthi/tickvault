@@ -23,7 +23,6 @@ sandbox_only_until = "2099-12-31"
 [risk]
 max_daily_loss_percent = 2.0
 max_position_size_lots = 50
-auto_halt_on_error = true
 
 [dhan]
 # Production uses the same Dhan API — no sandbox
@@ -33,10 +32,11 @@ sandbox_base_url = ""
 # Production: infinite retries (0 = never give up)
 reconnect_max_attempts = 0
 
-[network]
-# Static IP verification mandatory for order APIs (SEBI April 2026)
-ip_verification_enabled = true
-ip_check_interval_secs = 300
+# [network] IP verification keys (`ip_verification_enabled`, `ip_check_interval_secs`)
+# and [risk] `auto_halt_on_error` were removed in Wave-12: the IP verifier was retired
+# on 2026-07-13 and no Rust config struct reads those keys. Real risk halts are driven
+# by typed RiskEngine breaches and fail-closed safety-state checks; re-arming live
+# orders requires re-introducing and wiring a real verifier first.
 
 # [valkey] section removed in #O4 (2026-05-24) — Valkey removed from
 # the runtime. The dual-instance lock moved to AWS SSM Parameter Store

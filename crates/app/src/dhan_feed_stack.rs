@@ -3790,6 +3790,9 @@ impl LiveIngest {
     /// O(slots × TF_COUNT), once per real midnight crossing. Cold.
     pub fn roll_trading_day(&mut self) -> (u64, u64) {
         let sealed = self.seal_open_buckets_at_close();
+        // Wave-12: reclaim yesterday's expired-contract slots while preserving
+        // allocated Vec/HashMap capacity so multi-day runs never hit AGGREGATOR_MAX_SLOTS.
+        self.aggregator.clear_slots_for_new_day();
         self.reset_ranking_daily();
         self.abandon_silence_sweep();
         let now_millis =
@@ -7344,20 +7347,26 @@ async fn run_frame_drain(
     let ring_tail_deadline = tokio::time::sleep(std::time::Duration::ZERO);
     tokio::pin!(ring_tail_deadline);
 
+    const FRAME_DRAIN_BURST_QUOTA: u32 = 256;
+    let mut frame_burst: u32 = 0;
+
     loop {
         tokio::select! {
             // Biased so frames always win a tie: the flush timer firing while
-            // frames are queued must not preempt draining them.
+            // frames are queued must not preempt draining them. Bounded by
+            // FRAME_DRAIN_BURST_QUOTA (Wave-12) so a continuous frame storm
+            // cannot starve shutdown, flush, catchup, or silence timers.
             biased;
             // The ring tail's time limit, ABOVE the frame arm so a socket that
             // keeps delivering cannot hold the shutdown past it. One bool test
             // per poll until the shutdown arm sets it.
             () = &mut ring_tail_deadline, if shutting_down => break,
-            maybe_frame = rx.recv() => {
+            maybe_frame = rx.recv(), if shutting_down || frame_burst < FRAME_DRAIN_BURST_QUOTA => {
                 let Some(frame) = maybe_frame else {
                     ring_closed = true;
                     break;
                 };
+                frame_burst = frame_burst.saturating_add(1);
                 // The lane is UP the moment a frame actually arrives, and not
                 // one instant sooner (plan Item 7). Raised once per drain, from
                 // the only place in the process that has proof a socket both
@@ -8351,6 +8360,9 @@ async fn run_frame_drain(
                         );
                     }
                 }
+            }
+            () = std::future::ready(()), if frame_burst >= FRAME_DRAIN_BURST_QUOTA => {
+                frame_burst = 0;
             }
         }
     }

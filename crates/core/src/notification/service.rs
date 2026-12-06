@@ -118,6 +118,29 @@ pub struct NotificationService {
     /// (message id still unknown) would otherwise open duplicate bubbles.
     /// Cold path — once per milestone / per 10s tick.
     boot_dispatch_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Bounded concurrency semaphore for fire-and-forget SNS SMS spawns so a
+    /// stalled or flooded SNS endpoint cannot grow spawned tasks unboundedly.
+    sns_permits: Arc<tokio::sync::Semaphore>,
+}
+
+/// Hard cap on concurrent fire-and-forget SNS SMS publish tasks (Wave-12).
+const SNS_SMS_MAX_INFLIGHT: usize = 32;
+/// Connect timeout for AWS SNS publish requests.
+const SNS_CONNECT_TIMEOUT_SECS: u64 = 5;
+/// Per-attempt timeout for AWS SNS publish requests.
+const SNS_OPERATION_ATTEMPT_TIMEOUT_SECS: u64 = 5;
+/// Total operation timeout for AWS SNS publish requests.
+const SNS_OPERATION_TIMEOUT_SECS: u64 = 10;
+/// Outer tokio timeout wrapping `send_sns_sms` publish calls.
+const SNS_PUBLISH_TIMEOUT_SECS: u64 = 10;
+
+/// Bounded AWS SDK timeout configuration for SNS SMS publishes.
+fn sns_timeout_config() -> aws_config::timeout::TimeoutConfig {
+    aws_config::timeout::TimeoutConfig::builder()
+        .connect_timeout(Duration::from_secs(SNS_CONNECT_TIMEOUT_SECS))
+        .operation_attempt_timeout(Duration::from_secs(SNS_OPERATION_ATTEMPT_TIMEOUT_SECS))
+        .operation_timeout(Duration::from_secs(SNS_OPERATION_TIMEOUT_SECS))
+        .build()
 }
 
 /// Whether the `TICKVAULT_ALLOW_NOOP_NOTIFIER` value turns the strict-mode
@@ -140,6 +163,7 @@ impl NotificationService {
             episode_store_tx: None,
             boot_bubble: true,
             boot_dispatch_lock: Arc::new(tokio::sync::Mutex::new(())),
+            sns_permits: Arc::new(tokio::sync::Semaphore::new(SNS_SMS_MAX_INFLIGHT)),
         }
     }
 
@@ -237,6 +261,7 @@ impl NotificationService {
                     let phone = phone_secret.expose_secret().to_string();
                     let aws_cfg = aws_config::defaults(aws_config::BehaviorVersion::latest())
                         .region(aws_config::Region::new("ap-south-1"))
+                        .timeout_config(sns_timeout_config())
                         .load()
                         .await;
                     let client = aws_sdk_sns::Client::new(&aws_cfg);
@@ -339,7 +364,17 @@ impl NotificationService {
             return Ok(service);
         }
         let override_value = std::env::var("TICKVAULT_ALLOW_NOOP_NOTIFIER").ok();
-        if noop_override_value_allows(override_value.as_deref()) {
+        Self::enforce_strict_with_override(service, override_value.as_deref())
+    }
+
+    fn enforce_strict_with_override(
+        service: Arc<Self>,
+        override_value: Option<&str>,
+    ) -> Result<Arc<Self>, String> {
+        if service.is_active() {
+            return Ok(service);
+        }
+        if noop_override_value_allows(override_value) {
             warn!(
                 "notification: strict mode overridden by TICKVAULT_ALLOW_NOOP_NOTIFIER — \
                  running in no-op mode (dev/test only)"
@@ -494,19 +529,31 @@ impl NotificationService {
                     }
                 }
 
-                // Critical/High only: SNS SMS
+                // Critical/High only: SNS SMS (bounded by `sns_permits` so a
+                // stalled SNS endpoint cannot accumulate unbounded tasks).
                 if severity >= Severity::High
                     && let (Some(sns), Some(phone)) = (sns_client, sns_phone_number)
                 {
-                    let sms_text = strip_html_tags(&message);
-                    let client = sns.clone();
-                    let phone = phone.clone();
+                    match Arc::clone(&self.sns_permits).try_acquire_owned() {
+                        Ok(permit) => {
+                            let sms_text = strip_html_tags(&message);
+                            let client = sns.clone();
+                            let phone = phone.clone();
 
-                    let inflight = InflightAlertTask::start();
-                    tokio::spawn(async move {
-                        let _inflight = inflight;
-                        send_sns_sms(&client, &phone, &sms_text).await;
-                    });
+                            let inflight = InflightAlertTask::start();
+                            tokio::spawn(async move {
+                                let _permit = permit;
+                                let _inflight = inflight;
+                                send_sns_sms(&client, &phone, &sms_text).await;
+                            });
+                        }
+                        Err(_) => {
+                            record_sns_sms_failure(
+                                SNS_SMS_FAILED_PUBLISH,
+                                "sns inflight concurrency cap reached",
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -2556,22 +2603,34 @@ async fn send_sns_sms(client: &aws_sdk_sns::Client, phone_number: &str, message:
         }
     };
 
-    match client
-        .publish()
-        .phone_number(phone_number)
-        .message(message)
-        .message_attributes("AWS.SNS.SMS.SMSType", sms_type)
-        .send()
-        .await
-    {
+    let publish_result = tokio::time::timeout(
+        Duration::from_secs(SNS_PUBLISH_TIMEOUT_SECS),
+        client
+            .publish()
+            .phone_number(phone_number)
+            .message(message)
+            .message_attributes("AWS.SNS.SMS.SMSType", sms_type)
+            .send(),
+    )
+    .await;
+
+    let outcome = match publish_result {
+        Ok(Ok(output)) => Ok(output),
+        Ok(Err(err)) => Err(err.to_string()),
+        Err(_) => Err(format!(
+            "SNS publish timed out after {SNS_PUBLISH_TIMEOUT_SECS}s"
+        )),
+    };
+
+    match outcome {
         Ok(output) => {
             tracing::debug!(
                 message_id = ?output.message_id(),
                 "notification: SNS SMS sent"
             );
         }
-        Err(err) => {
-            record_sns_sms_failure(SNS_SMS_FAILED_PUBLISH, &err.to_string());
+        Err(err_text) => {
+            record_sns_sms_failure(SNS_SMS_FAILED_PUBLISH, &err_text);
         }
     }
 }
@@ -2945,17 +3004,15 @@ mod tests {
     /// This is the mechanical enforcement for "don't run deaf".
     #[tokio::test]
     async fn test_c1_initialize_strict_refuses_noop_and_respects_override() {
-        // Drive the pure `enforce_strict` policy directly with a guaranteed
-        // NoOp service. This removes dependency on AWS SSM reachability,
-        // which on dev machines with valid SSM creds causes `initialize()`
-        // to return an Active service and masks the strict-mode contract.
+        // Drive the pure `enforce_strict_with_override` policy directly with a
+        // guaranteed NoOp service so tests never mutate process-global env vars
+        // (zero `unsafe` UB / zero cross-test races).
 
         // Phase 1: refuse when env var is NOT set.
-        // SAFETY: removing an env var is safe.
-        unsafe {
-            std::env::remove_var("TICKVAULT_ALLOW_NOOP_NOTIFIER");
-        }
-        let refuse_result = NotificationService::enforce_strict(NotificationService::disabled());
+        let refuse_result = NotificationService::enforce_strict_with_override(
+            NotificationService::disabled(),
+            None,
+        );
         assert!(
             refuse_result.is_err(),
             "Phase 1: enforce_strict must refuse no-op when env var is unset"
@@ -2966,39 +3023,32 @@ mod tests {
             "Phase 1: error message must explain why boot is refused: {err}"
         );
 
-        // Phase 2: allow when env var IS set.
-        // SAFETY: setting an env var is safe.
-        unsafe {
-            std::env::set_var("TICKVAULT_ALLOW_NOOP_NOTIFIER", "1");
-        }
-        let allow_result = NotificationService::enforce_strict(NotificationService::disabled());
-        // SAFETY: clean up so other tests don't inherit the override.
-        unsafe {
-            std::env::remove_var("TICKVAULT_ALLOW_NOOP_NOTIFIER");
-        }
+        // Phase 2: allow when env var IS set to "1".
+        let allow_result = NotificationService::enforce_strict_with_override(
+            NotificationService::disabled(),
+            Some("1"),
+        );
         assert!(
             allow_result.is_ok(),
             "Phase 2: enforce_strict must allow no-op when TICKVAULT_ALLOW_NOOP_NOTIFIER=1"
         );
 
-        // Phase 3: sanity — post-override, refuse path is restored.
-        let refuse_again = NotificationService::enforce_strict(NotificationService::disabled());
+        // Phase 3: sanity — unset still refuses.
+        let refuse_again = NotificationService::enforce_strict_with_override(
+            NotificationService::disabled(),
+            None,
+        );
         assert!(
             refuse_again.is_err(),
-            "Phase 3: cleanup must restore the refuse path"
+            "Phase 3: unset override must refuse no-op"
         );
 
         // Phase 4 (audit INP-16, 2026-10-11): `=0` must NOT turn the
         // override on. Until that date any value did.
-        // SAFETY: setting an env var is safe.
-        unsafe {
-            std::env::set_var("TICKVAULT_ALLOW_NOOP_NOTIFIER", "0");
-        }
-        let zero_result = NotificationService::enforce_strict(NotificationService::disabled());
-        // SAFETY: clean up so other tests don't inherit the value.
-        unsafe {
-            std::env::remove_var("TICKVAULT_ALLOW_NOOP_NOTIFIER");
-        }
+        let zero_result = NotificationService::enforce_strict_with_override(
+            NotificationService::disabled(),
+            Some("0"),
+        );
         assert!(
             zero_result.is_err(),
             "Phase 4: TICKVAULT_ALLOW_NOOP_NOTIFIER=0 must not override strict mode"
@@ -3020,19 +3070,20 @@ mod tests {
 
     #[test]
     fn test_enforce_strict_with_active_service_returns_ok() {
-        // Pure-function contract: active service always returns Ok,
-        // regardless of env var state.
-        // SAFETY: removing an env var is safe.
-        unsafe {
-            std::env::remove_var("TICKVAULT_ALLOW_NOOP_NOTIFIER");
-        }
-        // We can't easily construct a fully Active service without AWS SSM,
-        // but `disabled()` is guaranteed NoOp so we drive the NoOp paths
-        // instead. The Active path is covered implicitly by
-        // `initialize_strict` integration tests on machines with SSM.
-        let result = NotificationService::enforce_strict(NotificationService::disabled());
+        // Pure-function contract: an Active service always returns Ok from
+        // `enforce_strict` without inspecting env vars, while a NoOp service
+        // without override refuses.
+        let active = make_active_service();
         assert!(
-            result.is_err(),
+            NotificationService::enforce_strict(active).is_ok(),
+            "enforce_strict on an Active service must always return Ok"
+        );
+        let noop_result = NotificationService::enforce_strict_with_override(
+            NotificationService::disabled(),
+            None,
+        );
+        assert!(
+            noop_result.is_err(),
             "enforce_strict on a NoOp service with env unset must refuse"
         );
     }

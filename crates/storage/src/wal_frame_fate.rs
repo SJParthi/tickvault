@@ -67,7 +67,8 @@
 //!   Only the pages a shed or a loss touches become resident.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::sync::{AtomicU64, Ordering};
 
 use tickvault_common::error_code::ErrorCode;
 use tracing::error;
@@ -77,7 +78,13 @@ use crate::ws_frame_spill::{
 };
 
 /// Slots in the production table. A power of two, so the slot is a mask.
+#[cfg(not(feature = "loom"))]
 pub const FRAME_FATE_SLOTS: usize = 1 << 22;
+/// Compact table size under the `loom` model-checker feature so exhaustive
+/// interleavings exercise tag wrap/overwrite and CAS races within loom's
+/// object budget. Production builds always use `1 << 22`.
+#[cfg(feature = "loom")]
+pub const FRAME_FATE_SLOTS: usize = 8;
 
 /// The reader shed the whole frame at the ring.
 pub const SHED_RING: u64 = 0b001;
@@ -160,7 +167,7 @@ struct FateCounters {
 
 static COUNTERS: OnceLock<FateCounters> = OnceLock::new();
 /// Losses attributed so far, for the log-line throttle.
-static LOSSES_LOGGED: AtomicU64 = AtomicU64::new(0);
+static LOSSES_LOGGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn counters() -> &'static FateCounters {
     COUNTERS.get_or_init(|| FateCounters {
@@ -207,16 +214,39 @@ pub fn note_lost_untracked(n: u64) {
 }
 
 /// The process-wide table.
+#[cfg(not(feature = "loom"))]
 static FRAME_FATE: FrameFate<FRAME_FATE_SLOTS> = FrameFate::new();
 
 /// The process-wide table. O(1).
+#[cfg(not(feature = "loom"))]
 #[must_use]
 pub fn frame_fate() -> &'static FrameFate<FRAME_FATE_SLOTS> {
     &FRAME_FATE
 }
 
+/// The process-wide table (loom build: loom atomics are non-`const`; loom
+/// model tests construct isolated [`FrameFate`] instances).
+#[cfg(feature = "loom")]
+#[must_use]
+pub fn frame_fate() -> &'static FrameFate<FRAME_FATE_SLOTS> {
+    static FRAME_FATE: OnceLock<FrameFate<FRAME_FATE_SLOTS>> = OnceLock::new();
+    FRAME_FATE.get_or_init(FrameFate::new)
+}
+
 /// The highest frame sequence the WAL writer has flushed to the kernel.
+#[cfg(not(feature = "loom"))]
 static FLUSHED_HIGH_SEQ: AtomicU64 = AtomicU64::new(0);
+/// The highest frame sequence the WAL writer has reported LOST (a record it
+/// could not write, or one written but dropped with a failed segment). Raised
+/// by every [`FrameFate::note_lost`] and by [`note_lost_high`]; never lowered.
+#[cfg(not(feature = "loom"))]
+static LOST_HIGH_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(feature = "loom")]
+loom::lazy_static! {
+    static ref FLUSHED_HIGH_SEQ: AtomicU64 = AtomicU64::new(0);
+    static ref LOST_HIGH_SEQ: AtomicU64 = AtomicU64::new(0);
+}
 
 /// Records that every record up to `seq` written so far reached the kernel.
 /// Called by the WAL writer after each successful flush; one `fetch_max`.
@@ -229,11 +259,6 @@ pub fn note_flushed_through(seq: u64) {
 pub fn flushed_high_seq() -> u64 {
     FLUSHED_HIGH_SEQ.load(Ordering::Acquire)
 }
-
-/// The highest frame sequence the WAL writer has reported LOST (a record it
-/// could not write, or one written but dropped with a failed segment). Raised
-/// by every [`FrameFate::note_lost`] and by [`note_lost_high`]; never lowered.
-static LOST_HIGH_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Raises the lost high-water mark to `seq`. One `fetch_max`. Called for
 /// records whose individual sequences the writer did not keep (written past
@@ -321,10 +346,20 @@ impl<const N: usize> FrameFate<N> {
 
     /// An empty table. `const`, so the production table lives in `.bss` and
     /// is never initialised at runtime.
+    #[cfg(not(feature = "loom"))]
     #[must_use]
     pub const fn new() -> Self {
         Self {
             slots: [const { AtomicU64::new(0) }; N],
+        }
+    }
+
+    /// An empty table (loom build: loom atomics have no `const` constructor).
+    #[cfg(feature = "loom")]
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            slots: std::array::from_fn(|_| AtomicU64::new(0)),
         }
     }
 

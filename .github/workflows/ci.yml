@@ -1178,6 +1178,9 @@ jobs:
           crates/core/tests/loom_activity_watchdog.rs
           crates/core/tests/loom_ghost_register.rs
           crates/core/tests/loom_ws_decoupling.rs
+          crates/storage/tests/loom_wal_applied_watermark.rs
+          crates/storage/tests/loom_wal_deferred_depth.rs
+          crates/storage/tests/loom_wal_frame_fate.rs
           crates/trading/tests/loom_circuit_breaker.rs
           EOF
           )
@@ -1206,49 +1209,22 @@ jobs:
       # the local gate and this lane cannot diverge in behaviour, and so the
       # classic harness "running N tests" line stays parseable for the
       # vacuous-pass guard below.
-      - name: Loom (core, --features loom)
+      - name: Loom (core, storage, trading, --features loom)
         shell: bash
         run: |
           set -euo pipefail
-          cargo test -p tickvault-core --features loom \
-            --test loom_activity_watchdog \
-            --test loom_ghost_register \
-            --test loom_ws_decoupling 2>&1 | tee /tmp/loom-core.log
-          if grep -q "running 0 tests" /tmp/loom-core.log; then
-            echo "::error::A loom target in tickvault-core ran 0 tests — the crate's 'loom' feature is not reaching the cfg gate, so these binaries are EMPTY and this lane would pass vacuously."
-            exit 1
-          fi
-          # NOTE: unanchored + `.*` on purpose. CI sets CARGO_TERM_COLOR=always,
-          # so cargo emits "\e[1m\e[92m     Running\e[0m tests/..." and a `^     Running`
-          # anchor matches NOTHING through the ANSI prefix — it counted 0 while all
-          # targets had actually run (first live run, 2026-08-09). Mirrors the DHAT
-          # lane above, which has always used this form.
-          executed=$(grep -c 'Running.*tests/loom_' /tmp/loom-core.log || true)
-          if [ "$executed" -ne 3 ]; then
-            echo "::error::Expected 3 executed loom targets in tickvault-core, saw $executed — a --test flag was dropped from this step while the file and drift-list entry survived, silently un-gating that target."
-            exit 1
-          fi
-
-      - name: Loom (trading, --features loom)
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo test -p tickvault-trading --features loom \
-            --test loom_circuit_breaker 2>&1 | tee /tmp/loom-trading.log
-          if grep -q "running 0 tests" /tmp/loom-trading.log; then
-            echo "::error::The loom target in tickvault-trading ran 0 tests — the crate's 'loom' feature is not reaching the cfg gate, so the binary is EMPTY and this lane would pass vacuously."
-            exit 1
-          fi
-          # NOTE: unanchored + `.*` on purpose. CI sets CARGO_TERM_COLOR=always,
-          # so cargo emits "\e[1m\e[92m     Running\e[0m tests/..." and a `^     Running`
-          # anchor matches NOTHING through the ANSI prefix — it counted 0 while all
-          # targets had actually run (first live run, 2026-08-09). Mirrors the DHAT
-          # lane above, which has always used this form.
-          executed=$(grep -c 'Running.*tests/loom_' /tmp/loom-trading.log || true)
-          if [ "$executed" -ne 1 ]; then
-            echo "::error::Expected 1 executed loom target in tickvault-trading, saw $executed — the --test flag was dropped from this step while the file and drift-list entry survived."
-            exit 1
-          fi
+          # NOTE: unanchored `Running.*tests/loom_` is deliberate — CI sets
+          # CARGO_TERM_COLOR=always so cargo prefixes ANSI escape codes.
+          run_loom() {
+            local pkg="$1" want="$2" log="/tmp/loom-${1}.log"; shift 2
+            cargo test -p "$pkg" --features loom "$@" 2>&1 | tee "$log"
+            grep -q "running 0 tests" "$log" && { echo "::error::A loom target in $pkg ran 0 tests — cfg gate broken"; exit 1; }
+            local n; n=$(grep -c 'Running.*tests/loom_' "$log" || true)
+            [ "$n" -eq "$want" ] || { echo "::error::Expected $want executed loom targets in $pkg, saw $n"; exit 1; }
+          }
+          run_loom tickvault-core 3 --test loom_activity_watchdog --test loom_ghost_register --test loom_ws_decoupling
+          run_loom tickvault-storage 3 --test loom_wal_applied_watermark --test loom_wal_deferred_depth --test loom_wal_frame_fate
+          run_loom tickvault-trading 1 --test loom_circuit_breaker
 
   # -------------------------------------------------------------------------
   # All Green — the single merge choke point (merge-gate hardening 2026-07-04).

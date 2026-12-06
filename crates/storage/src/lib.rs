@@ -87,6 +87,7 @@ mod global_qcfg_tests {
 // and drops one partition. Cold path, O(1) per call.
 pub mod archive_quiesce;
 pub mod boot_probe;
+pub(crate) mod sync;
 // 2026-09-22 ("no views anywhere"): `console_views` no longer creates any
 // view. It DROPS every retired console view name at boot, before any table
 // DDL, so a leftover `candles_10m` VIEW cannot squat the name of the real

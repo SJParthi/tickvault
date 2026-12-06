@@ -55,6 +55,9 @@ libc = { workspace = true }
 # table. Already a pinned workspace dependency (app, core and trading use it),
 # so `Cargo.lock` gains no new package.
 ahash = { workspace = true }
+# Wave-12: deterministic concurrency verification for WAL lock-free state
+# machines (`wal_deferred_depth`, `wal_applied_watermark`, `wal_frame_fate`).
+loom = { workspace = true, optional = true }
 
 [target.'cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))'.dependencies]
 rustix = { workspace = true }
@@ -66,6 +69,7 @@ rustix = { workspace = true }
 # index_constituency / instrument_fetch_audit + the pure lifecycle
 # reconciler) are KEEP items of the scope-lock §B seam and now compile
 # unconditionally (the Groww shared-master writer is their live producer).
+loom = ["dep:loom"]
 
 [dev-dependencies]
 criterion = { workspace = true }
@@ -101,4 +105,4 @@ name = "depth_row_append"
 harness = false
 
 [package.metadata.cargo-machete]
-ignored = ["metrics", "questdb-rs", "serde", "serde_json", "thiserror"]
+ignored = ["loom", "metrics", "questdb-rs", "serde", "serde_json", "thiserror"]

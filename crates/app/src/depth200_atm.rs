@@ -334,30 +334,35 @@ impl Depth200AtmTracker {
             });
         };
 
-        // The subscribed strike is gone from the chain — expiry roll, or the
-        // vendor dropped it. Holding a subscription to a contract that no
-        // longer exists is strictly worse than switching now, so this bypasses
-        // both the margin and the confirmation count.
-        let current_still_listed = strikes.binary_search(&tracked.current.strike_paise).is_ok();
-        if !current_still_listed {
+        // Look up the tracked strike in today's usable chain.
+        // 1. If the strike vanished (expiry roll or vendor drop), switch
+        //    immediately — bypassing margin and confirmation.
+        // 2. Wave-12: if the strike is still listed under DIFFERENT CE/PE
+        //    security_ids (expiry roll at the same strike while spot drifted
+        //    slightly to another strike within deadband margin), switch
+        //    immediately with `ContractIdChanged` instead of holding a dead
+        //    contract ID inside `WithinMargin`.
+        let listed_current = minute
+            .pairs
+            .iter()
+            .copied()
+            .find(|p| pair_is_usable(p) && p.strike_paise == tracked.current.strike_paise);
+        let Some(listed_current) = listed_current else {
             return Ok(self.commit(
                 idx,
                 tracked,
                 challenger,
                 SwitchReason::SubscribedStrikeVanished,
             ));
+        };
+
+        if listed_current.ce_security_id != tracked.current.ce_security_id
+            || listed_current.pe_security_id != tracked.current.pe_security_id
+        {
+            return Ok(self.commit(idx, tracked, challenger, SwitchReason::ContractIdChanged));
         }
 
-        // Same strike, different contract id. The SUBSCRIPTION KEY is the
-        // security_id, not the strike, and Dhan documents derivative ids as
-        // unstable across days. Comparing strikes alone would leave the socket
-        // on a dead id while every price-level check agreed.
         if challenger.strike_paise == tracked.current.strike_paise {
-            if challenger.ce_security_id != tracked.current.ce_security_id
-                || challenger.pe_security_id != tracked.current.pe_security_id
-            {
-                return Ok(self.commit(idx, tracked, challenger, SwitchReason::ContractIdChanged));
-            }
             // Genuinely unchanged: clear any half-confirmed challenger so a
             // later move starts its count fresh rather than inheriting one.
             self.state.insert(

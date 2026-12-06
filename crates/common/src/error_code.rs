@@ -2637,4 +2637,175 @@ mod tests {
         let b = a.clone();
         assert_eq!(a, b);
     }
+
+    #[test]
+    fn test_all_variants_list_is_exhaustive() {
+        // Inside `tickvault-common`, matching `ErrorCode` without a `_ =>`
+        // wildcard is compile-time exhaustive even though the enum is
+        // `#[non_exhaustive]` for downstream crates. Adding a new variant
+        // without adding it here AND to `ErrorCode::all()` fails the build.
+        let all = ErrorCode::all();
+        let mut seen = std::collections::HashSet::with_capacity(all.len());
+        for &code in all {
+            assert!(
+                seen.insert(code),
+                "duplicate variant in ErrorCode::all(): {code:?}"
+            );
+            let matched = match code {
+                ErrorCode::InstrumentP0ExpiryAtGate4
+                | ErrorCode::InstrumentP1CompoundDedupKey
+                | ErrorCode::InstrumentP1SegmentInTickDedup
+                | ErrorCode::InstrumentP1SingleRowLifecycle
+                | ErrorCode::InstrumentP1CrossSegmentCollision
+                | ErrorCode::InstrumentP2TradingDayGuard
+                | ErrorCode::GapNetIpMonitor
+                | ErrorCode::GapSecApiAuth
+                | ErrorCode::OmsGapStateMachine
+                | ErrorCode::OmsGapReconciliation
+                | ErrorCode::OmsGapCircuitBreaker
+                | ErrorCode::OmsGapRateLimit
+                | ErrorCode::OmsGapIdempotency
+                | ErrorCode::OmsGapDryRunSafety
+                | ErrorCode::WsGapDisconnectClassification
+                | ErrorCode::WsGapSubscriptionBatching
+                | ErrorCode::WsGapConnectionState
+                | ErrorCode::RiskGapPreTrade
+                | ErrorCode::RiskGapPositionPnl
+                | ErrorCode::RiskGapTickGap
+                | ErrorCode::AuthGapTokenExpiry
+                | ErrorCode::AuthGapDisconnectTokenMap
+                | ErrorCode::StorageGapTickDedupSegment
+                | ErrorCode::StorageGapF32F64Precision
+                | ErrorCode::Dh901InvalidAuth
+                | ErrorCode::Dh902NoApiAccess
+                | ErrorCode::Dh903AccountIssue
+                | ErrorCode::Dh904RateLimit
+                | ErrorCode::Dh905InputException
+                | ErrorCode::Dh906OrderError
+                | ErrorCode::Dh907DataError
+                | ErrorCode::Dh908InternalServerError
+                | ErrorCode::Dh909NetworkError
+                | ErrorCode::Dh910Other
+                | ErrorCode::Data800InternalServerError
+                | ErrorCode::Data804InstrumentsExceedLimit
+                | ErrorCode::Data805TooManyConnections
+                | ErrorCode::Data806NotSubscribed
+                | ErrorCode::Data807TokenExpired
+                | ErrorCode::Data808AuthFailed
+                | ErrorCode::Data809TokenInvalid
+                | ErrorCode::Data810ClientIdInvalid
+                | ErrorCode::Data811InvalidExpiry
+                | ErrorCode::Data812InvalidDateFormat
+                | ErrorCode::Data813InvalidSecurityId
+                | ErrorCode::Data814InvalidRequest
+                | ErrorCode::OrderReady01GateRefused
+                | ErrorCode::HotPath01SyncFsFailed
+                | ErrorCode::HotPath02WriterQueueDrop
+                | ErrorCode::HotPath03ReaderPinNotApplied
+                | ErrorCode::HotPath04TelemetryNotStarted
+                | ErrorCode::HotPathStall01
+                | ErrorCode::ClockSkew01OffsetOverOneMs
+                | ErrorCode::NetRtt01HandshakeCheckFailed
+                | ErrorCode::DhanFeedTime01TradeTimesWrong
+                | ErrorCode::DhanLtt01CorrectionChanged
+                | ErrorCode::DhanLtt02RecordUnsettled
+                | ErrorCode::LiveFill01ReportFailed
+                | ErrorCode::LiveFill02FillOutsideWorstCase
+                | ErrorCode::TickSpill01FileQuarantined
+                | ErrorCode::DrainHold01NotWritten
+                | ErrorCode::PrevClose01IlpFailed
+                | ErrorCode::PrevClose02FirstSeenInconsistency
+                | ErrorCode::PrevOi01CacheEmptyAtBoot
+                | ErrorCode::PrevClose04CacheEmptyAtBoot
+                | ErrorCode::WsGap04PostCloseSleep
+                | ErrorCode::WsGap10OrderUpdateOutage
+                | ErrorCode::DiskWatcher01Respawned
+                | ErrorCode::WsSpill01WriterRespawn
+                | ErrorCode::WsSpill02FrameDropped
+                | ErrorCode::TickFlush01WorkerRespawn
+                | ErrorCode::WalSuspend01TableSuspended
+                | ErrorCode::Proc01OomKillDetected
+                | ErrorCode::AuthGap03TokenForceRenewedOnWake
+                | ErrorCode::AuthGap04TotpRotatedExternally
+                | ErrorCode::AuthGap05ForcedRemintTriggered
+                | ErrorCode::Boot01QuestDbSlow
+                | ErrorCode::Boot02DeadlineExceeded
+                | ErrorCode::Boot03ClockSkewExceeded
+                | ErrorCode::Audit02DepthRebalanceWriteFailed
+                | ErrorCode::Audit03WsReconnectWriteFailed
+                | ErrorCode::Audit04BootWriteFailed
+                | ErrorCode::Audit05SelftestWriteFailed
+                | ErrorCode::Audit06OrderWriteFailed
+                | ErrorCode::AuditWs01EventWriteFailed
+                | ErrorCode::StorageGap03AuditWriteFailed
+                | ErrorCode::StorageGap04S3ArchiveFailed
+                | ErrorCode::StorageGap05DiskPressureUnrelievable
+                | ErrorCode::Telegram01Dropped
+                | ErrorCode::Telegram02CoalescerStateInconsistency
+                | ErrorCode::Telegram03EpisodeDegraded
+                | ErrorCode::Selftest01Passed
+                | ErrorCode::Selftest02Failed
+                | ErrorCode::PrevClose03BootRoutingAssertion
+                | ErrorCode::AggregatorDrop01
+                | ErrorCode::AggregatorStall01InlineWait
+                | ErrorCode::AggregatorLate01
+                | ErrorCode::AggregatorLag01TickLagDropped
+                | ErrorCode::AggregatorSeal01IlpFailed
+                | ErrorCode::AggregatorHb01Heartbeat
+                | ErrorCode::Boundary01CatchupSeal
+                | ErrorCode::Resilience01DualInstanceDetected
+                | ErrorCode::Resilience03MintRefusedLockNotHeld
+                | ErrorCode::Resource01FdCountHigh
+                | ErrorCode::Resource02ResidentMemoryHigh
+                | ErrorCode::Resource03SpillFreeLow
+                | ErrorCode::OrphanPosition01Detected
+                | ErrorCode::BarMismatch01CorrectedFromHistorical
+                | ErrorCode::BarMismatch02CrossCheckInconclusive
+                | ErrorCode::BarMismatch03CrossCheckFailed
+                | ErrorCode::IndexOhlc02DailyResetFailed
+                | ErrorCode::FeedStall01SidecarRestarted
+                | ErrorCode::FeedSupervisor01Respawned
+                | ErrorCode::FeedReject01SidecarErrorDetail
+                | ErrorCode::HttpClient01BuildFailed
+                | ErrorCode::Futidx01SelectionDegraded
+                | ErrorCode::Futidx02CrossFeedExpiryMismatch
+                | ErrorCode::Scoreboard01AggregationDegraded
+                | ErrorCode::DhanLiveXverify01RunDegraded
+                | ErrorCode::TickConserve01DailyMismatch
+                | ErrorCode::ExpiryScope01OffExpiry
+                | ErrorCode::Spot1m02PersistFailed
+                | ErrorCode::TfVerify01MismatchFound
+                | ErrorCode::TfVerify02RunDegraded
+                | ErrorCode::FeedGap01EpisodeDegraded
+                | ErrorCode::RestCandleFold01Degraded
+                | ErrorCode::RamStore01Degraded
+                | ErrorCode::OrderEvt01PersistFailed
+                | ErrorCode::OrderEvt02DecodedHollow
+                | ErrorCode::OrderPnl01PersistFailed
+                | ErrorCode::ExitOrder01ExecutionDegraded
+                | ErrorCode::ExitVerify01Degraded
+                | ErrorCode::LambdaStart01BoxNotRunning
+                | ErrorCode::LambdaStart02SelfHealFailed
+                | ErrorCode::LambdaAws01ReadCallFailed
+                | ErrorCode::LambdaAws02WriteCallFailed
+                | ErrorCode::LambdaConfig01RequiredEnvMissing
+                | ErrorCode::LambdaNotify01OperatorUnreachable
+                | ErrorCode::LambdaPortal01ActionFailed
+                | ErrorCode::LambdaProv01ShaUnknown
+                | ErrorCode::LambdaMint01TokenMintFailed
+                | ErrorCode::WsSpill03WalInitFailed
+                | ErrorCode::WsSpill04SegmentUnreadable
+                | ErrorCode::Proc03Panicked
+                | ErrorCode::ApiServer01Exited
+                | ErrorCode::TickGap01TrackerGap
+                | ErrorCode::PipelineLag01TicksSkipped => true,
+            };
+            assert!(matched);
+        }
+        assert_eq!(
+            seen.len(),
+            147,
+            "update count + exhaustive match when adding ErrorCode variants"
+        );
+    }
 }

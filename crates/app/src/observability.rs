@@ -617,6 +617,49 @@ where
     (non_blocking, guard)
 }
 
+/// Bounded wall-clock budget for flushing all registered non-blocking log
+/// `WorkerGuard`s on graceful shutdown (Wave-12). Counted in the sequential
+/// sum verified by `shutdown_budget_fits_systemd_guard.rs`.
+pub const LOG_GUARD_FLUSH_BUDGET_SECS: u64 = 2;
+
+/// [`LOG_GUARD_FLUSH_BUDGET_SECS`] as a `Duration`.
+pub const LOG_GUARD_FLUSH_BUDGET: std::time::Duration =
+    std::time::Duration::from_secs(LOG_GUARD_FLUSH_BUDGET_SECS);
+
+/// Process-wide registry of tracing `WorkerGuard`s so graceful shutdown can
+/// flush buffered log lines to disk instead of leaking guards forever.
+static LOG_WORKER_GUARDS: std::sync::Mutex<Vec<WorkerGuard>> = std::sync::Mutex::new(Vec::new());
+
+/// Keeps `guard` alive for the process lifetime and queues it for bounded
+/// flushing on graceful shutdown via [`flush_log_worker_guards`]. Cold boot path.
+pub fn register_log_worker_guard(guard: WorkerGuard) {
+    LOG_WORKER_GUARDS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(guard);
+}
+
+/// Drops all registered [`WorkerGuard`]s on a blocking thread with an upper
+/// bound of `budget`, flushing buffered log lines before process exit. Returns
+/// `true` if all guards drained within `budget`, `false` if timed out (in
+/// which case the detached blocking thread finishes or exits with the process
+/// without ever stalling past `TimeoutStopSec`).
+pub async fn flush_log_worker_guards(budget: std::time::Duration) -> bool {
+    let guards: Vec<WorkerGuard> = {
+        let mut slot = LOG_WORKER_GUARDS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::mem::take(&mut *slot)
+    };
+    if guards.is_empty() {
+        return true;
+    }
+    let join = tokio::task::spawn_blocking(move || {
+        drop(guards);
+    });
+    tokio::time::timeout(budget, join).await.is_ok()
+}
+
 /// Every registered lossy sink, published by [`publish_log_drop_counters`].
 /// Boot-time registration only (≤ 8 sinks), read on a slow timer.
 /// Each entry keeps the total last published so a NEW drop can be logged.
