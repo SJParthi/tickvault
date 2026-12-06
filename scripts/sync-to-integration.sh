@@ -102,11 +102,11 @@ if [ "$CURRENT_BRANCH" = "$INTEGRATION_BRANCH" ]; then
   exit 0
 fi
 
-# Skip if not a claude/* session branch
-case "$CURRENT_BRANCH" in
-  claude/*) ;;
-  *) exit 0 ;;
-esac
+# Skip if not a safe claude/* session branch (rejects traversal/metachars)
+export GIT_TERMINAL_PROMPT=0
+if [[ ! "$CURRENT_BRANCH" =~ ^claude/[A-Za-z0-9._/-]+$ ]] || [[ "$CURRENT_BRANCH" == *".."* ]]; then
+  exit 0
+fi
 
 # Acquire lock or skip (another sync is already running)
 if ! acquire_lock; then
@@ -184,11 +184,11 @@ else
     while IFS= read -r file; do
       [ -z "$file" ] && continue
       if [ -e "$file" ]; then
-        git checkout --theirs -- "$file" 2>/dev/null && git add "$file" 2>/dev/null
+        git checkout --theirs -- "$file" 2>/dev/null && git add -- "$file" 2>/dev/null
         log "  RESOLVED: $file (took session version)"
       else
         # File deleted in one side — accept whichever state exists
-        git rm -f "$file" 2>/dev/null || git add "$file" 2>/dev/null
+        git rm -f -- "$file" 2>/dev/null || git add -- "$file" 2>/dev/null
         log "  RESOLVED: $file (accepted delete/add)"
       fi
     done <<< "$CONFLICTED"

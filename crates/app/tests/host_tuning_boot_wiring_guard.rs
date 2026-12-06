@@ -510,18 +510,29 @@ fn boot_units_never_run_the_rollback_restored_binary() {
         .find("\"timeout 40 bin/.next/smoke_test --duration 30\"")
         .expect("the deploy no longer runs the staged smoke test from the app directory");
     let promote = deploy
-        .find("(cd bin/.next; chown ec2-user:ec2-user tickvault smoke_test tv-movers; mv tickvault smoke_test tv-movers ..)")
-        .expect("the deploy no longer promotes all three staged binaries");
+        .find("(cd bin/.next; chown root:root tickvault smoke_test tv-movers; mv tickvault smoke_test tv-movers ..)")
+        .expect("the deploy no longer promotes all three staged binaries with root:root ownership");
     let install = deploy
         .find("install -m 0755 -o root -g root bin/tickvault bin/tickvault-host")
         .expect(
             "the deploy no longer installs bin/tickvault-host, so the boot units \
              have nothing to run",
         );
+    let host_tuning_restart = deploy
+        .find("\"systemctl restart tickvault-host-tuning || true\"")
+        .expect("the deploy no longer restarts tickvault-host-tuning");
+    let compose_up = deploy
+        .find("timeout 600 docker compose up -d")
+        .expect("the deploy no longer starts QuestDB via docker compose up -d");
     assert!(
         staging < app_directory && app_directory < smoke && smoke < promote && promote < install,
         "bin/tickvault-host must be installed AFTER staged smoke and promotion, \
          with the shell returned to the app directory before installation"
+    );
+    assert!(
+        install < host_tuning_restart && host_tuning_restart < compose_up,
+        "tickvault-host-tuning must restart AFTER bin/tickvault-host install and \
+         BEFORE docker compose up -d so TV_QDB_CPUSET is written on fresh 2-vCPU boxes"
     );
     let rollback = deploy
         .find("cp -f bin/tickvault.backup bin/tickvault")

@@ -29,6 +29,7 @@ pub mod build_info;
 // consumer of this module).
 pub mod config;
 pub mod constants;
+pub mod dhan_intraday_parse;
 pub mod disconnect_cause;
 pub mod error;
 pub mod error_code;

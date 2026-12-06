@@ -865,6 +865,30 @@ struct JsSpan {
     bytes: usize,
 }
 
+/// Matches an HTML5 script end tag (`</script` followed by `>`, or by ASCII
+/// whitespace / `/` and then the next `>`). Returns `(start, len)` in `s`.
+fn find_script_end_tag(s: &str) -> Option<(usize, usize)> {
+    const PREFIX: &str = "</script";
+    let mut offset = 0_usize;
+    while let Some(rel) = s[offset..].find(PREFIX) {
+        let start = offset + rel;
+        let after = start + PREFIX.len();
+        let rest = &s[after..];
+        if let Some(first) = rest.as_bytes().first().copied() {
+            if first == b'>' {
+                return Some((start, PREFIX.len() + 1));
+            }
+            if (first.is_ascii_whitespace() || first == b'/')
+                && let Some(gt) = rest.find('>')
+            {
+                return Some((start, PREFIX.len() + gt + 1));
+            }
+        }
+        offset = after;
+    }
+    None
+}
+
 /// One pass shared by [`js_line_count`] and [`js_byte_count`], so the two
 /// budgets measure the same span. Tags are matched CASE-INSENSITIVELY
 /// (SCOPE FIX #23, 2026-10-26): `<SCRIPT>` opens a block in every browser,
@@ -890,10 +914,10 @@ fn js_block_span(body: &str) -> JsSpan {
         let mut pos = 0_usize;
         loop {
             if in_block {
-                let Some(at) = lower[pos..].find("</script>") else {
+                let Some((at, len)) = find_script_end_tag(&lower[pos..]) else {
                     break;
                 };
-                pos += at + "</script>".len();
+                pos += at + len;
                 in_block = false;
                 total.lines += current.lines;
                 total.bytes += current.bytes;
@@ -1195,6 +1219,29 @@ fn js_scanners_self_test() {
         js_line_count("</script>\nlet a = 1;\n"),
         0,
         "a stray closer with no opener opens nothing"
+    );
+    // Wave-12 HTML5 script end-tag bypass defense: browsers close <script>
+    // on `</script >`, `</script\t>`, and `</script/>`, so those must NOT
+    // disguise multi-line blocks as unterminated 1-line fixtures.
+    assert_eq!(
+        js_line_count("<script>\na();\nb();\n</script >"),
+        4,
+        "HTML5 end tag with space before > closes and counts all lines"
+    );
+    assert_eq!(
+        js_line_count("<script>\na();\n</script\t>"),
+        3,
+        "HTML5 end tag with tab before > closes and counts all lines"
+    );
+    assert_eq!(
+        js_line_count("<script>\na();\n</script/>"),
+        3,
+        "HTML5 end tag with slash before > closes and counts all lines"
+    );
+    assert_eq!(
+        js_line_count("<script>\na();\n</scriptfoo>\nb();\n</script>"),
+        5,
+        "non-delimiter suffix </scriptfoo> does not close early"
     );
 
     // Handler attributes, with and without space before `=`.

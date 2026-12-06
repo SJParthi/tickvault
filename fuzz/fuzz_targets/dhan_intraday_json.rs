@@ -14,7 +14,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use tickvault_app::dhan_intraday_parse::{IntradayCellFaults, parse_intraday_1m_candles};
+use tickvault_common::dhan_intraday_parse::{IntradayCellFaults, parse_intraday_1m_candles};
 
 const MAX_INPUT: usize = 256 * 1024;
 const COLUMNS: [&str; 6] = ["open", "high", "low", "close", "volume", "timestamp"];

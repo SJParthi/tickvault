@@ -33,29 +33,29 @@ while IFS= read -r file; do
   [ ! -f "$full_path" ] && continue
 
   # Skip binary files and lock files
-  if echo "$file" | grep -qE '\.(lock|png|jpg|gif|ico|woff|woff2|ttf|eot)$'; then
+  if printf '%s\n' "$file" | grep -qE '\.(lock|png|jpg|gif|ico|woff|woff2|ttf|eot)$'; then
     continue
   fi
 
   # Skip CI workflows that contain detection patterns (not real secrets)
-  if echo "$file" | grep -qE '(secret-scan|security-audit)\.yml$'; then
+  if printf '%s\n' "$file" | grep -qE '(secret-scan|security-audit)\.yml$'; then
     continue
   fi
 
   # Skip this scanner itself (contains secret patterns as detection rules)
-  if echo "$file" | grep -qE 'secret-scanner\.sh$'; then
+  if printf '%s\n' "$file" | grep -qE 'secret-scanner\.sh$'; then
     continue
   fi
 
   # Only scan relevant file types for secrets (including .sh and extensionless like Dockerfile)
   basename_file=$(basename "$file")
-  if ! echo "$file" | grep -qE '\.(rs|toml|json|yml|yaml|cfg|conf|ini|properties|sh|env|txt)$' && \
-     ! echo "$basename_file" | grep -qiE '^(Dockerfile|Makefile|Justfile|Procfile)$'; then
+  if ! printf '%s\n' "$file" | grep -qE '\.(rs|toml|json|yml|yaml|cfg|conf|ini|properties|sh|env|txt)$' && \
+     ! printf '%s\n' "$basename_file" | grep -qiE '^(Dockerfile|Makefile|Justfile|Procfile)$'; then
     continue
   fi
 
   # Skip test files entirely (test fixtures may have fake secrets)
-  if echo "$file" | grep -qE '(_test\.rs|/tests/|/test_|_tests\.rs|/benches/|/fixtures/)'; then
+  if printf '%s\n' "$file" | grep -qE '(_test\.rs|/tests/|/test_|_tests\.rs|/benches/|/fixtures/)'; then
     continue
   fi
 
@@ -98,12 +98,12 @@ scan_secret() {
     # comment when preceded by whitespace so URL fragments survive. Both
     # choices fail toward MORE detection, never less.
     local matches
-    matches=$(grep -n -i -E "$pattern" "$full_path" 2>/dev/null \
+    matches=$(grep -n -i -E -- "$pattern" "$full_path" 2>/dev/null \
       | grep -v 'secret-scan-ignore' \
-      | grep -v '// test' \
-      | grep -v '/// ' \
-      | grep -v '#\[doc' \
-      | grep -v '#\[cfg(test)\]' \
+      | grep -v -E '^[0-9]+:[[:space:]]*// test' \
+      | grep -v -E '^[0-9]+:[[:space:]]*/// ' \
+      | grep -v -E '^[0-9]+:[[:space:]]*#\[doc' \
+      | grep -v -E '^[0-9]+:[[:space:]]*#\[cfg\(test\)\]' \
       | grep -v 'ssm_parameter' \
       | grep -v 'Parameter' \
       | grep -v 'secret_manager' \

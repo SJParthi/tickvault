@@ -31,3 +31,5 @@ reqwest = { workspace = true, features = ["blocking"] }
 # regex: grep_codebase (the legacy original uses stdlib `re`). Promoted
 # transitive pin — see the dated Section 11c note in the workspace manifest.
 regex = { workspace = true }
+# Wave-12: O_NOFOLLOW | O_NONBLOCK safe file opens without unsafe blocks.
+rustix = { workspace = true }

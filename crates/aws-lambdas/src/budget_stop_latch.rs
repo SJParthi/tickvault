@@ -46,13 +46,14 @@ use chrono::{DateTime, Utc};
 pub const DEFAULT_BUDGET_STOP_PARAM: &str = "/tickvault-guard/prod/budget-stop-month";
 
 /// How far back the AWS-Budgets kill-switch dates its latch. AWS can deliver
-/// a month's 100% notification a few hours late; one that lands just after
-/// 00:00 UTC on the 1st is about the month that just ended, and a latch
-/// naming the NEW month would keep the box off for a whole month it has not
-/// overspent. No real breach can happen in a month's first six hours (the
-/// spend has just restarted from zero), so dating six hours back is always
-/// safe.
-pub const KILLSWITCH_NOTIFICATION_LAG_HOURS: i64 = 6;
+/// a month's 100% notification up to 48 hours late across the month rollover
+/// (matching [`crate::budget_spend::UNSTAMPED_LAST_DAY_OF_MONTH`] = day 2 UTC);
+/// a notification landing during day 1 or day 2 UTC is about the month that
+/// just ended, and latching the NEW month would keep the box off for a whole
+/// month it has not overspent. Locked to `UNSTAMPED_LAST_DAY_OF_MONTH * 24`
+/// (48 h) so the kill-switch latch and the hourly guard agree identically.
+pub const KILLSWITCH_NOTIFICATION_LAG_HOURS: i64 =
+    (crate::budget_spend::UNSTAMPED_LAST_DAY_OF_MONTH as i64) * 24;
 
 /// The UTC billing month of `now_utc`, as the latch stores it (`YYYY-MM`).
 pub fn billing_month_utc(now_utc: DateTime<Utc>) -> String {
@@ -128,10 +129,15 @@ mod tests {
 
     #[test]
     fn test_killswitch_billing_month_dates_a_late_notification_to_the_old_month() {
-        // A September notification delivered at 02:00 UTC on 1 October
-        // latches September, never October.
+        assert_eq!(KILLSWITCH_NOTIFICATION_LAG_HOURS, 48);
+        // A September notification delivered on 1 Oct or 2 Oct (within 48 h of
+        // rollover) latches September, never October.
         assert_eq!(killswitch_billing_month(utc(2026, 10, 1, 2, 0)), "2026-09");
-        assert_eq!(killswitch_billing_month(utc(2026, 10, 1, 6, 0)), "2026-10");
+        assert_eq!(
+            killswitch_billing_month(utc(2026, 10, 2, 23, 59)),
+            "2026-09"
+        );
+        assert_eq!(killswitch_billing_month(utc(2026, 10, 3, 0, 0)), "2026-10");
         assert_eq!(killswitch_billing_month(utc(2026, 9, 27, 12, 0)), "2026-09");
     }
 

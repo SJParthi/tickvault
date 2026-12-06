@@ -167,26 +167,35 @@ fn every_zipped_bin_is_actually_declared() {
 }
 
 #[test]
-fn both_build_steps_carry_identical_lists() {
-    let lists = workflow_bins_lists(&load(".github/workflows/terraform-apply.yml"));
+fn plan_builds_once_and_hands_lambda_zips_artifact_to_apply() {
+    let workflow = load(".github/workflows/terraform-apply.yml");
+    let lists = workflow_bins_lists(&workflow);
     assert_eq!(
         lists.len(),
-        2,
-        "expected exactly 2 BINS= assignments (the plan job and the apply job); \
-         found {}. If a build step was added or removed, update this guard \
-         deliberately — do not relax it.",
+        1,
+        "expected exactly 1 BINS= assignment (built once in terraform-plan and \
+         handed to terraform-apply via upload-artifact/download-artifact); \
+         found {}.",
         lists.len()
     );
-
-    let mut first = lists[0].clone();
-    let mut second = lists[1].clone();
-    first.sort();
-    second.sort();
-    assert_eq!(
-        first, second,
-        "the plan-job and apply-job BINS lists have diverged. They must be \
-         identical: the plan job produces the zips whose digest terraform \
-         plans against, and the apply job re-produces them."
+    assert!(
+        workflow.contains("name: lambda-zips-${{ github.sha }}"),
+        "terraform-apply.yml must hand off lambda-zips-${{{{ github.sha }}}} between plan and apply"
+    );
+    assert!(
+        workflow.contains("include-hidden-files: true"),
+        "uploading hidden .lambda-zips/ directory requires include-hidden-files: true"
+    );
+    assert!(
+        workflow.contains("if-no-files-found: error"),
+        "uploading .lambda-zips/ must fail closed via if-no-files-found: error"
+    );
+    assert!(
+        workflow
+            .matches("path: ${{ env.TF_DIR }}/.lambda-zips/")
+            .count()
+            >= 2,
+        "both upload-artifact (plan) and download-artifact (apply) must target ${{{{ env.TF_DIR }}}}/.lambda-zips/"
     );
 }
 
@@ -281,10 +290,9 @@ fn every_lambda_source_digest_covers_direct_common_imports() {
     let inputs = workflow_digest_inputs(&workflow);
     assert_eq!(
         inputs.len(),
-        2,
-        "plan and apply must both hash lambda sources"
+        1,
+        "plan hashes lambda sources once and uploads source.digest in lambda-zips artifact"
     );
-    assert_eq!(inputs[0], inputs[1], "plan/apply source digests diverged");
     for (idx, files) in inputs.iter().enumerate() {
         assert!(files.contains(&"Cargo.lock"), "digest lost Cargo.lock");
         for imported in &imports {
@@ -313,7 +321,7 @@ fn source_digest_parser_distinguishes_missing_wire_inputs() {
     for omitted in &imports {
         let mutated = workflow.replace(&format!(" {omitted}"), "");
         let inputs = workflow_digest_inputs(&mutated);
-        assert_eq!(inputs.len(), 2);
+        assert_eq!(inputs.len(), 1);
         assert!(
             inputs
                 .iter()
