@@ -36,7 +36,7 @@ use super::idempotency::CorrelationTracker;
 use super::order_readiness::{OrderReadinessState, ReadinessRefusal, evaluate_order_readiness};
 use super::placement_telemetry::{self, PaperTradeRecord, PlacementLatency};
 use super::rate_limiter::{OrderBudget, OrderRateLimiter};
-use super::reconciliation::reconcile_orders;
+use super::reconciliation::reconcile_orders_with_aliases;
 
 mod order_book;
 mod safety_snapshot;
@@ -265,6 +265,7 @@ pub struct OrderManagementSystem {
     /// 2026-10-30: "Yes, fixed counters"), published once a second by the
     /// order runtime. See `placement_telemetry`.
     placement_latency: PlacementLatency,
+    pending_verify_fills: Vec<FillEvent>,
 }
 
 /// Cluster F: order-path halt record. Set idempotently; cleared only by an
@@ -441,6 +442,7 @@ impl OrderManagementSystem {
             verify_states: HashMap::with_capacity(16),
             paper_placed_total: OnceLock::new(),
             placement_latency: PlacementLatency::new(),
+            pending_verify_fills: Vec::new(),
         };
         oms.prefault_order_book();
         oms
@@ -1711,7 +1713,8 @@ impl OrderManagementSystem {
             .get_all_orders(access_token.expose_secret())
             .await?;
 
-        let (report, updates) = reconcile_orders(self.orders.map(), &dhan_orders);
+        let (report, updates) =
+            reconcile_orders_with_aliases(self.orders.map(), &self.order_no_aliases, &dhan_orders);
 
         // Apply corrections (status + fill data).
         //
@@ -1943,6 +1946,7 @@ impl OrderManagementSystem {
         self.correlations.clear();
         self.super_orders.clear();
         self.verify_states.clear();
+        self.pending_verify_fills.clear();
         self.total_placed = 0;
         self.total_updates = 0;
         self.paper_order_counter = 0;
@@ -3042,13 +3046,15 @@ impl OrderManagementSystem {
 
         let mut order_ids = Vec::with_capacity(responses.len());
         for (idx, resp) in responses.iter().enumerate() {
-            let quantity = if counts_match {
-                slices.get(idx).copied().unwrap_or(0)
-            } else if single_object {
-                request.quantity
-            } else {
-                0
-            };
+            let quantity = validation::resolve_sliced_order_qty(
+                request.quantity,
+                request.lot_size,
+                &slices,
+                idx,
+                counts_match,
+                single_object,
+                responses.len(),
+            );
             let order = ManagedOrder {
                 order_id: resp.order_id.clone(),
                 correlation_id: correlation_id.clone(),
@@ -3152,7 +3158,7 @@ impl OrderManagementSystem {
         // LIVE-EXIT-ARM
         let access_token = self.budget_back_on_token_err(self.token_provider.get_access_token())?;
 
-        let verdict = if is_super {
+        let (verdict, probe_avg_price) = if is_super {
             // ONE batched list GET serves ALL tracked supers (no per-ID
             // super GET exists — Verified V7).
             match self
@@ -3162,14 +3168,6 @@ impl OrderManagementSystem {
             {
                 Ok(list) => {
                     self.refresh_super_registry(&list);
-                    // L7 (2026-07-14 hostile review): on duplicate rows for
-                    // one id, classify from the LAST occurrence — the SAME
-                    // row refresh_super_registry keeps (its forward walk is
-                    // last-write-wins), so verdict and registry never split.
-                    // WITHIN that row the two readers split by field (chosen
-                    // semantics, refuter round 1): THIS classifier reads the
-                    // TOP-LEVEL status + fill quantities; the registry
-                    // refresh reads the legDetails.
                     match list.iter().rev().find(|r| r.order_id == order_id) {
                         Some(resp) => {
                             let quantity = self
@@ -3177,36 +3175,36 @@ impl OrderManagementSystem {
                                 .get(order_id)
                                 .map(|so| so.quantity)
                                 .unwrap_or(0);
-                            exit_rules::classify_mpp_verdict(
-                                parse_order_status(&resp.order_status),
-                                &resp.order_status,
-                                resp.filled_qty,
-                                quantity,
-                                resp.average_traded_price,
-                                elapsed_secs,
-                                deadline_secs,
+                            (
+                                exit_rules::classify_mpp_verdict(
+                                    parse_order_status(&resp.order_status),
+                                    &resp.order_status,
+                                    resp.filled_qty,
+                                    quantity,
+                                    resp.average_traded_price,
+                                    elapsed_secs,
+                                    deadline_secs,
+                                ),
+                                Some(resp.average_traded_price),
                             )
                         }
-                        // The list succeeded but our id is missing —
-                        // fail-closed Unknown (a failed probe ≠ absence;
-                        // /orders/external/{cid} is the documented fallback).
-                        // The ladder retries this sentinel until its FINAL
-                        // attempt (M2 — exit_rules::verify_verdict_decisive).
-                        None => ExecutionVerdict::Unknown {
-                            raw_status: exit_rules::VERIFY_RAW_NOT_IN_SUPER_LIST.to_owned(),
-                        },
+                        None => (
+                            ExecutionVerdict::Unknown {
+                                raw_status: exit_rules::VERIFY_RAW_NOT_IN_SUPER_LIST.to_owned(),
+                            },
+                            None,
+                        ),
                     }
                 }
-                // A 2xx with an unparsable body is a broken response —
-                // fail-closed Unknown (never filled, never absent).
                 Err(OmsError::JsonError(parse_err)) => {
                     warn!(order_id = %order_id, error = %parse_err, "super list probe body unparsable");
-                    ExecutionVerdict::Unknown {
-                        raw_status: "UNPARSABLE_RESPONSE_BODY".to_owned(),
-                    }
+                    (
+                        ExecutionVerdict::Unknown {
+                            raw_status: "UNPARSABLE_RESPONSE_BODY".to_owned(),
+                        },
+                        None,
+                    )
                 }
-                // Transport / HTTP / 429 failures are INCONCLUSIVE — the
-                // caller retries the next rung (DH-904 floor respected).
                 Err(err) => return Err(err),
             }
         } else {
@@ -3216,8 +3214,6 @@ impl OrderManagementSystem {
                 .await
             {
                 Ok(resp) => {
-                    // Classify on STATUS + fill quantities ONLY — never the
-                    // order-type echo (MPP MARKET→LIMIT conversion).
                     let traded_qty = resp.filled_qty.max(resp.traded_quantity);
                     let avg_price = if resp.average_traded_price > 0.0 {
                         resp.average_traded_price
@@ -3230,8 +3226,6 @@ impl OrderManagementSystem {
                         .map(|o| o.quantity)
                         .unwrap_or(resp.quantity);
                     if !resp.oms_error_description.is_empty() {
-                        // M1: broker-controlled text — redacted + truncated
-                        // before it reaches any sink.
                         warn!(
                             order_id = %order_id,
                             oms_error_code = %capture_rest_error_body(&resp.oms_error_code),
@@ -3240,27 +3234,39 @@ impl OrderManagementSystem {
                             "verify probe carried a broker error description"
                         );
                     }
-                    exit_rules::classify_mpp_verdict(
-                        parse_order_status(&resp.order_status),
-                        &resp.order_status,
-                        traded_qty,
-                        quantity,
-                        avg_price,
-                        elapsed_secs,
-                        deadline_secs,
+                    (
+                        exit_rules::classify_mpp_verdict(
+                            parse_order_status(&resp.order_status),
+                            &resp.order_status,
+                            traded_qty,
+                            quantity,
+                            avg_price,
+                            elapsed_secs,
+                            deadline_secs,
+                        ),
+                        Some(avg_price),
                     )
                 }
                 Err(OmsError::JsonError(parse_err)) => {
                     warn!(order_id = %order_id, error = %parse_err, "order probe body unparsable");
-                    ExecutionVerdict::Unknown {
-                        raw_status: "UNPARSABLE_RESPONSE_BODY".to_owned(),
-                    }
+                    (
+                        ExecutionVerdict::Unknown {
+                            raw_status: "UNPARSABLE_RESPONSE_BODY".to_owned(),
+                        },
+                        None,
+                    )
                 }
                 Err(err) => return Err(err),
             }
         };
 
-        self.apply_verify_verdict(order_id, &verdict, elapsed_secs, deadline_secs);
+        self.apply_verify_verdict(
+            order_id,
+            &verdict,
+            probe_avg_price,
+            elapsed_secs,
+            deadline_secs,
+        );
         Ok(verdict)
     }
 
@@ -3614,29 +3620,25 @@ impl OrderManagementSystem {
         &mut self,
         order_id: &str,
         verdict: &ExecutionVerdict,
+        probe_avg_price: Option<f64>,
         elapsed_secs: u64,
         deadline_secs: u64,
     ) {
         let now_us = now_epoch_us();
+        let mut state_changed = false;
         match verdict {
-            ExecutionVerdict::Filled {
-                traded_qty,
-                avg_price,
-            } => {
+            ExecutionVerdict::Filled { .. } => {
                 if let Some(mut order) = self.orders.get_mut(order_id) {
-                    if validation::verify_fill_is_sane(
-                        order.traded_qty,
-                        *traded_qty,
-                        Some(*avg_price),
-                    ) {
-                        order.traded_qty = *traded_qty;
-                        order.avg_traded_price = *avg_price;
-                    } else {
-                        order.needs_reconciliation = true;
-                    }
+                    state_changed |= validation::apply_verify_fill_mutation(
+                        &mut order,
+                        verdict,
+                        probe_avg_price,
+                        &mut self.pending_verify_fills,
+                    );
                     if order.status != OrderStatus::Traded {
                         if is_valid_transition(order.status, OrderStatus::Traded) {
                             order.status = OrderStatus::Traded;
+                            state_changed = true;
                         } else {
                             order.needs_reconciliation = true;
                         }
@@ -3644,22 +3646,23 @@ impl OrderManagementSystem {
                     order.updated_at_us = now_us;
                 }
             }
-            ExecutionVerdict::PartiallyFilled { traded_qty, .. } => {
+            ExecutionVerdict::PartiallyFilled { .. } => {
                 if let Some(mut order) = self.orders.get_mut(order_id) {
-                    if validation::verify_fill_is_sane(order.traded_qty, *traded_qty, None) {
-                        order.traded_qty = *traded_qty;
-                    } else {
-                        order.needs_reconciliation = true;
-                    }
+                    state_changed |= validation::apply_verify_fill_mutation(
+                        &mut order,
+                        verdict,
+                        probe_avg_price,
+                        &mut self.pending_verify_fills,
+                    );
                     if order.status != OrderStatus::PartTraded
                         && is_valid_transition(order.status, OrderStatus::PartTraded)
                     {
                         order.status = OrderStatus::PartTraded;
+                        state_changed = true;
                     }
                     order.updated_at_us = now_us;
                 }
                 if elapsed_secs >= deadline_secs {
-                    // Partial-terminal: flagged + logged for reconciliation (never forgotten).
                     if let Some(mut order) = self.orders.get_mut(order_id) {
                         order.needs_reconciliation = true;
                     }
@@ -3731,6 +3734,9 @@ impl OrderManagementSystem {
                 }
             }
             ExecutionVerdict::Pending { .. } | ExecutionVerdict::SimulatedFilled => {}
+        }
+        if state_changed {
+            self.state_revision = self.state_revision.wrapping_add(1);
         }
         self.record_verify_probe(order_id, verdict_label(verdict));
     }

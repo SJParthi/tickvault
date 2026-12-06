@@ -115,6 +115,26 @@ pub fn resolve_environment() -> Result<String, ApplicationError> {
 // SSM Client Initialization
 // ---------------------------------------------------------------------------
 
+/// Connect timeout for AWS SSM requests (CRIT-07 Wave-12 hardening).
+const SSM_CONNECT_TIMEOUT_SECS: u64 = 5;
+/// Per-attempt timeout for AWS SSM requests.
+const SSM_OPERATION_ATTEMPT_TIMEOUT_SECS: u64 = 5;
+/// Total operation timeout for AWS SSM requests (strictly below the 20s
+/// `INSTANCE_LOCK_RENEW_TIMEOUT_SECS` and 90s `TOKEN_INIT_TIMEOUT_SECS`).
+const SSM_OPERATION_TIMEOUT_SECS: u64 = 10;
+
+/// Bounded AWS SDK timeout configuration for SSM RPCs so no boot or heartbeat
+/// call can hang indefinitely on a blackholed socket.
+fn ssm_timeout_config() -> aws_config::timeout::TimeoutConfig {
+    aws_config::timeout::TimeoutConfig::builder()
+        .connect_timeout(std::time::Duration::from_secs(SSM_CONNECT_TIMEOUT_SECS))
+        .operation_attempt_timeout(std::time::Duration::from_secs(
+            SSM_OPERATION_ATTEMPT_TIMEOUT_SECS,
+        ))
+        .operation_timeout(std::time::Duration::from_secs(SSM_OPERATION_TIMEOUT_SECS))
+        .build()
+}
+
 /// Creates an AWS SSM client targeting real AWS SSM (ap-south-1).
 ///
 /// Uses default AWS SDK configuration — reads credentials from
@@ -123,6 +143,7 @@ pub fn resolve_environment() -> Result<String, ApplicationError> {
 pub(crate) async fn create_ssm_client() -> SsmClient {
     let config = aws_config::defaults(aws_config::BehaviorVersion::latest())
         .region(Region::new("ap-south-1"))
+        .timeout_config(ssm_timeout_config())
         .load()
         .await;
 
@@ -1730,4 +1751,25 @@ mod tests {
     // and retired with `start_dhan_lane`/`DhanLaneRunHandles`. The static-IP
     // boot gate for the surviving Dhan REST surface lives in
     // dhan_rest_stack.rs.
+    #[test]
+    fn test_ssm_timeout_config_is_bounded() {
+        let cfg = ssm_timeout_config();
+        assert_eq!(
+            cfg.connect_timeout(),
+            Some(std::time::Duration::from_secs(SSM_CONNECT_TIMEOUT_SECS))
+        );
+        assert_eq!(
+            cfg.operation_attempt_timeout(),
+            Some(std::time::Duration::from_secs(
+                SSM_OPERATION_ATTEMPT_TIMEOUT_SECS
+            ))
+        );
+        assert_eq!(
+            cfg.operation_timeout(),
+            Some(std::time::Duration::from_secs(SSM_OPERATION_TIMEOUT_SECS))
+        );
+        assert!(
+            SSM_OPERATION_TIMEOUT_SECS < crate::instance_lock::INSTANCE_LOCK_RENEW_TIMEOUT_SECS
+        );
+    }
 }

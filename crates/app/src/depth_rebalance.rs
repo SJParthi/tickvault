@@ -792,20 +792,15 @@ pub fn build_movers_query(today_ist_micros: i64) -> String {
     // identical to what was measured.
     let market_open_micros =
         today_ist_micros.saturating_add(MARKET_OPEN_SECS_OF_DAY_IST.saturating_mul(1_000_000));
-    // 2026-09-23: the mover's name is the TICKER (`underlying_symbol`,
-    // "RELIANCE"), never `symbol_name` (the company name, "RELIANCE
-    // INDUSTRIES LTD"). The name is a join key into the option candidates,
-    // which are keyed on the contract's UNDERLYING_SYMBOL — the company name
-    // matched nothing, and the depth-20 name board resolved zero stocks all
-    // session while its fallback engine ran instead.
+    // Wave-12: `instrument_lifecycle` has had NO live writer since 2026-10-28
+    // (owner Quote 44), so joining it dropped newly listed cash equities.
+    // Query `(security_id, pct_change)` directly from `candles_1m` and resolve
+    // tickers from today's authoritative Dhan symbol map (`read_symbol_map`).
     format!(
-        "SELECT c.security_id, il.underlying_symbol, c.percentage_change AS close_pct_from_prev_day \
-         FROM (SELECT security_id, percentage_change FROM candles_1m \
+        "SELECT security_id, percentage_change AS close_pct_from_prev_day \
+         FROM candles_1m \
          WHERE feed = 'dhan' AND segment = '{segment}' AND ts >= {market_open_micros} \
-         LATEST ON ts PARTITION BY security_id) c \
-         JOIN (SELECT security_id, underlying_symbol FROM instrument_lifecycle \
-         WHERE feed = 'dhan' AND exchange_segment = '{segment}') il \
-         ON c.security_id = il.security_id;"
+         LATEST ON ts PARTITION BY security_id;"
     )
 }
 
@@ -847,26 +842,52 @@ pub fn build_movers_query(today_ist_micros: i64) -> String {
 #[must_use]
 pub fn build_preopen_movers_query(today_ist_micros: i64) -> String {
     let segment = MOVER_UNDERLYING_SEGMENT.as_str();
+    // Wave-12: drop dead `JOIN instrument_lifecycle` (frozen since 2026-10-28);
+    // ticker symbols are resolved in memory from today's `read_symbol_map`.
     format!(
-        "SELECT t.security_id, il.underlying_symbol,          ((t.ltp - t.close) / t.close) * 100.0 AS close_pct_from_prev_day          FROM (SELECT security_id, ltp, close FROM ticks          WHERE feed = 'dhan' AND segment = '{segment}' AND ts >= {today_ist_micros}          AND ltp > 0 AND close > 0          LATEST ON ts PARTITION BY security_id) t          JOIN (SELECT security_id, underlying_symbol FROM instrument_lifecycle          WHERE feed = 'dhan' AND exchange_segment = '{segment}') il          ON t.security_id = il.security_id;"
+        "SELECT t.security_id, ((t.ltp - t.close) / t.close) * 100.0 AS close_pct_from_prev_day \
+         FROM (SELECT security_id, ltp, close FROM ticks \
+         WHERE feed = 'dhan' AND segment = '{segment}' AND ts >= {today_ist_micros} \
+         AND ltp > 0 AND close > 0 \
+         LATEST ON ts PARTITION BY security_id) t;"
     )
 }
 
 /// Which source a minute's ranking came from.
 pub const MOVERS_SOURCE: &str = "tv_depth_movers_source_total";
 
-/// Parse the `/exec` dataset into mover rows.
+/// Build a reverse `(security_id, segment_byte) -> ticker` map from today's
+/// authoritative `dhan_contract_universe::read_symbol_map` (`symbol -> (sid, seg)`).
+#[must_use]
+pub fn invert_symbol_map_for_movers(
+    symbol_map: &std::collections::HashMap<String, (u64, u8)>,
+) -> std::collections::HashMap<(u64, ExchangeSegment), String> {
+    let seg_byte = MOVER_UNDERLYING_SEGMENT as u8;
+    let mut out = std::collections::HashMap::with_capacity(symbol_map.len());
+    for (sym, &(sid, seg)) in symbol_map {
+        if seg == seg_byte && sid != 0 && !sym.is_empty() {
+            out.entry((sid, MOVER_UNDERLYING_SEGMENT))
+                .or_insert_with(|| sym.clone());
+        }
+    }
+    out
+}
+
+/// Parse the `/exec` dataset into mover rows, resolving 2-column
+/// `[security_id, pct_change]` rows against `id_to_symbol` (from today's
+/// live Dhan symbol map) and also accepting legacy 3-column
+/// `[security_id, symbol, pct_change]` rows.
 ///
-/// Fail-LOUD on a malformed body or a missing `dataset` key, fail-soft per row
-/// — the house pattern. The distinction matters: an empty `Vec` returned for
-/// garbage is indistinguishable from a genuinely flat market, and the caller's
-/// response to those two is different. A flat market keeps the sockets where
-/// they are; a broken query needs saying out loud.
+/// Rows whose `security_id` has no symbol in `id_to_symbol` are skipped so an
+/// unnamed stock can never rank.
 ///
 /// # Errors
 ///
 /// Returns `Err` when the body is not JSON or carries no `dataset` array.
-pub fn parse_movers_dataset(body: &str) -> Result<Vec<MoverRow>, String> {
+pub fn parse_movers_dataset_with_symbols(
+    body: &str,
+    id_to_symbol: &std::collections::HashMap<(u64, ExchangeSegment), String>,
+) -> Result<Vec<MoverRow>, String> {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(body) else {
         return Err("malformed /exec response: not valid JSON".to_owned());
     };
@@ -876,7 +897,7 @@ pub fn parse_movers_dataset(body: &str) -> Result<Vec<MoverRow>, String> {
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
         let Some(cols) = row.as_array() else { continue };
-        if cols.len() < 3 {
+        if cols.len() < 2 {
             continue;
         }
         let Some(security_id) = cols[0].as_u64() else {
@@ -885,14 +906,25 @@ pub fn parse_movers_dataset(body: &str) -> Result<Vec<MoverRow>, String> {
         if security_id == 0 {
             continue;
         }
-        let symbol = cols[1].as_str().unwrap_or_default();
-        if symbol.is_empty() {
-            continue;
-        }
-        let Some(pct_change) = cols[2].as_f64() else {
-            continue;
+        let (symbol, pct_change) = if cols.len() >= 3 && cols[1].is_string() {
+            let sym = cols[1].as_str().unwrap_or_default();
+            let Some(pct) = cols[2].as_f64() else {
+                continue;
+            };
+            (sym, pct)
+        } else {
+            let Some(sym) = id_to_symbol
+                .get(&(security_id, MOVER_UNDERLYING_SEGMENT))
+                .map(String::as_str)
+            else {
+                continue;
+            };
+            let Some(pct) = cols[1].as_f64() else {
+                continue;
+            };
+            (sym, pct)
         };
-        if !pct_change.is_finite() {
+        if symbol.is_empty() || !pct_change.is_finite() {
             continue;
         }
         out.push(MoverRow {
@@ -903,6 +935,18 @@ pub fn parse_movers_dataset(body: &str) -> Result<Vec<MoverRow>, String> {
         });
     }
     Ok(out)
+}
+
+/// Parse the `/exec` dataset into mover rows (3-column `[sid, symbol, pct]`
+/// compatibility entry point; production callers with 2-column datasets pass
+/// today's live symbol map via [`parse_movers_dataset_with_symbols`]).
+///
+/// # Errors
+///
+/// Returns `Err` when the body is not JSON or carries no `dataset` array.
+pub fn parse_movers_dataset(body: &str) -> Result<Vec<MoverRow>, String> {
+    let empty = std::collections::HashMap::new();
+    parse_movers_dataset_with_symbols(body, &empty)
 }
 
 /// What one minute's rebalance decided, for all five depth-200 sockets.
@@ -1321,10 +1365,31 @@ pub async fn fetch_movers(
         );
         return Vec::new();
     };
+    let today_ist = chrono::Utc::now()
+        .with_timezone(&tickvault_common::trading_calendar::ist_offset())
+        .format("%Y-%m-%d")
+        .to_string();
+    let id_to_symbol = match crate::dhan_contract_universe::read_symbol_map(&today_ist) {
+        Ok(map) => invert_symbol_map_for_movers(&map),
+        Err(err) => {
+            tracing::warn!(
+                date = %today_ist,
+                %err,
+                "depth rebalance: symbol map unreadable — cannot resolve mover security_ids"
+            );
+            std::collections::HashMap::new()
+        }
+    };
     // Sealed candles first. They are the better source once they exist: a
     // candle's percent change is the same arithmetic but computed over a
     // whole minute rather than one instant.
-    let rows = run_movers_query(&client, &url, &build_movers_query(today_ist_micros)).await;
+    let rows = run_movers_query(
+        &client,
+        &url,
+        &build_movers_query(today_ist_micros),
+        &id_to_symbol,
+    )
+    .await;
     if !rows.is_empty() {
         metrics::counter!(MOVERS_SOURCE, "source" => "candles").increment(1);
         return rows;
@@ -1338,8 +1403,13 @@ pub async fn fetch_movers(
     // Also reached, deliberately, if the candle query fails mid-session: a
     // ranking from ticks is worse than one from candles and far better than
     // none, and "none" leaves five sockets frozen wherever they were.
-    let preopen =
-        run_movers_query(&client, &url, &build_preopen_movers_query(today_ist_micros)).await;
+    let preopen = run_movers_query(
+        &client,
+        &url,
+        &build_preopen_movers_query(today_ist_micros),
+        &id_to_symbol,
+    )
+    .await;
     metrics::counter!(
         MOVERS_SOURCE,
         "source" => if preopen.is_empty() { "none" } else { "ticks" }
@@ -1351,7 +1421,12 @@ pub async fn fetch_movers(
 /// Runs one ranking query and parses it. Every failure is a warn plus an
 /// empty result — the caller decides what an empty ranking means, because at
 /// 09:13 it means "try ticks" and at 14:00 it means "keep what you hold".
-async fn run_movers_query(client: &reqwest::Client, url: &str, sql: &str) -> Vec<MoverRow> {
+async fn run_movers_query(
+    client: &reqwest::Client,
+    url: &str,
+    sql: &str,
+    id_to_symbol: &std::collections::HashMap<(u64, ExchangeSegment), String>,
+) -> Vec<MoverRow> {
     let body = match client.get(url).query(&[("query", sql)]).send().await {
         Ok(resp) if resp.status().is_success() => match resp.text().await {
             Ok(b) => b,
@@ -1369,7 +1444,7 @@ async fn run_movers_query(client: &reqwest::Client, url: &str, sql: &str) -> Vec
             return Vec::new();
         }
     };
-    match parse_movers_dataset(&body) {
+    match parse_movers_dataset_with_symbols(&body, id_to_symbol) {
         Ok(rows) => rows,
         Err(err) => {
             tracing::warn!(err, "depth rebalance: movers response unparseable");
@@ -2396,12 +2471,10 @@ mod tests {
         // `percentage_change` is a substring of `open_percentage_change`.
         let sql = build_movers_query(1_900_000_000_000_000);
         assert!(
-            sql.contains("SELECT security_id, percentage_change FROM candles_1m"),
-            "the inner read must take the previous-day column from candles_1m: {sql}"
-        );
-        assert!(
-            sql.contains("c.percentage_change AS close_pct_from_prev_day"),
-            "the outer select must alias that same column to the parser's name: {sql}"
+            sql.contains(
+                "SELECT security_id, percentage_change AS close_pct_from_prev_day FROM candles_1m"
+            ),
+            "the query must read and alias the previous-day percentage_change column directly from candles_1m: {sql}"
         );
         for forbidden in ["open_percentage_change", "open_pct", "open_gap_pct"] {
             assert!(
@@ -2444,36 +2517,49 @@ mod tests {
     }
 
     #[test]
-    fn the_movers_query_inner_joins_so_an_unnamed_stock_never_ranks() {
-        let sql = build_movers_query(1);
-        assert!(
-            !sql.to_ascii_uppercase().contains("LEFT JOIN"),
-            "a LEFT join returns rows that can rank but never resolve: {sql}"
-        );
-        assert!(sql.contains("instrument_lifecycle"), "{sql}");
-    }
-
-    /// 2026-09-23 incident: the name board resolved ZERO stock names all
-    /// session (`names_unresolved` 378, `names_chosen` 0) because both movers
-    /// queries returned `symbol_name` — the COMPANY name, "RELIANCE
-    /// INDUSTRIES LTD" — while every option candidate is keyed on the
-    /// contract's `UNDERLYING_SYMBOL`, the TICKER "RELIANCE". Verified live:
-    /// `instrument_lifecycle` security_id 2885 carries both, and only the
-    /// ticker matches an OPTSTK row. The mover's name is a JOIN KEY into the
-    /// option chain, so it must be the column the chain is keyed on.
-    #[test]
-    fn both_movers_queries_return_the_ticker_the_option_chain_is_keyed_on() {
+    fn the_movers_query_does_not_join_frozen_instrument_lifecycle() {
         for sql in [build_movers_query(1), build_preopen_movers_query(1)] {
             assert!(
-                sql.contains("il.underlying_symbol"),
-                "the mover name must be the ticker (underlying_symbol): {sql}"
+                !sql.contains("instrument_lifecycle"),
+                "instrument_lifecycle has no live writer (Quote 44); symbols resolve via read_symbol_map: {sql}"
             );
             assert!(
-                !sql.contains("symbol_name"),
-                "symbol_name is the company name and never matches an option's \
-                 underlying — the 2026-09-23 name-board outage: {sql}"
+                !sql.to_ascii_uppercase().contains("LEFT JOIN"),
+                "must never LEFT JOIN: {sql}"
             );
         }
+    }
+
+    #[test]
+    fn test_invert_symbol_map_for_movers_and_parse_movers_dataset_with_symbols() {
+        let mut raw_map = std::collections::HashMap::new();
+        raw_map.insert(
+            "RELIANCE".to_owned(),
+            (2885_u64, MOVER_UNDERLYING_SEGMENT as u8),
+        );
+        raw_map.insert(
+            "INFY".to_owned(),
+            (1594_u64, MOVER_UNDERLYING_SEGMENT as u8),
+        );
+        raw_map.insert("NIFTY".to_owned(), (13_u64, ExchangeSegment::IdxI as u8));
+        let id_to_sym = invert_symbol_map_for_movers(&raw_map);
+        assert_eq!(
+            id_to_sym
+                .get(&(2885, MOVER_UNDERLYING_SEGMENT))
+                .map(String::as_str),
+            Some("RELIANCE")
+        );
+        assert!(
+            !id_to_sym.contains_key(&(13, ExchangeSegment::IdxI)),
+            "index segment must be excluded"
+        );
+
+        // 2-column QuestDB response: [security_id, pct_change]; unknown sid 999999 is dropped.
+        let body = r#"{"dataset":[[2885,8.21],[999999,12.5],[1594,-5.93]]}"#;
+        let got = parse_movers_dataset_with_symbols(body, &id_to_sym).expect("parses 2-col");
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].symbol, "RELIANCE");
+        assert_eq!(got[1].symbol, "INFY");
     }
 
     // ---- parse_movers_dataset ----
@@ -3571,10 +3657,6 @@ mod preopen_readiness_tests {
         for sql in [&a, &b] {
             assert!(sql.contains(&format!("segment = '{seg}'")), "{sql}");
             assert!(sql.contains("feed = 'dhan'"), "{sql}");
-            assert!(
-                sql.contains(&format!("exchange_segment = '{seg}'")),
-                "the join side must match too: {sql}"
-            );
         }
     }
 

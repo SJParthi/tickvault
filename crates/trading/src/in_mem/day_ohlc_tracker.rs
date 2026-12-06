@@ -560,12 +560,18 @@ impl Default for DayOhlcTracker {
 /// Pure helper. Tested by `test_secs_until_next_ist_*`.
 #[must_use]
 pub fn secs_until_next_ist(target_h: u32, target_m: u32, target_s: u32, now_ist_secs: u32) -> u32 {
-    let target_secs = target_h * 3600 + target_m * 60 + target_s;
-    if now_ist_secs < target_secs {
-        target_secs - now_ist_secs
+    const SECS_PER_DAY: u32 = 24 * 3600;
+    let target_secs = target_h
+        .saturating_mul(3600)
+        .saturating_add(target_m.saturating_mul(60))
+        .saturating_add(target_s)
+        % SECS_PER_DAY;
+    let now = now_ist_secs % SECS_PER_DAY;
+    if now < target_secs {
+        target_secs - now
     } else {
         // Already past today's target — wait until tomorrow's same time.
-        (24 * 3600) - (now_ist_secs - target_secs)
+        SECS_PER_DAY - (now - target_secs)
     }
 }
 

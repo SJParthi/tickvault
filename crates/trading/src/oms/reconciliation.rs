@@ -77,10 +77,38 @@ where
     K: std::borrow::Borrow<str> + std::hash::Hash + Eq + std::fmt::Display,
     S: std::hash::BuildHasher,
 {
+    let empty_aliases: HashMap<String, String> = HashMap::new();
+    reconcile_orders_with_aliases(oms_orders, &empty_aliases, dhan_orders)
+}
+
+/// Reconciles OMS orders against Dhan REST orders, resolving reassigned broker
+/// `order_no` aliases in both forward and reverse passes so aliased orders are
+/// neither reported as missing-from-OMS nor flagged as false ghost orders.
+pub fn reconcile_orders_with_aliases<K, S, A>(
+    oms_orders: &HashMap<K, ManagedOrder, S>,
+    order_no_aliases: &HashMap<String, String, A>,
+    dhan_orders: &[DhanOrderResponse],
+) -> (ReconciliationReport, Vec<ReconciliationUpdate>)
+where
+    K: std::borrow::Borrow<str> + std::hash::Hash + Eq + std::fmt::Display,
+    S: std::hash::BuildHasher,
+    A: std::hash::BuildHasher,
+{
     let mut report = ReconciliationReport::default();
     let mut updates: Vec<ReconciliationUpdate> = Vec::new();
+    let mut dhan_canonical_ids: std::collections::HashSet<&str> =
+        std::collections::HashSet::with_capacity(dhan_orders.len());
 
     for dhan_order in dhan_orders {
+        let canonical_id = if oms_orders.contains_key(dhan_order.order_id.as_str()) {
+            dhan_order.order_id.as_str()
+        } else if let Some(mapped) = order_no_aliases.get(dhan_order.order_id.as_str()) {
+            mapped.as_str()
+        } else {
+            dhan_order.order_id.as_str()
+        };
+        dhan_canonical_ids.insert(canonical_id);
+
         let dhan_status = match parse_order_status(&dhan_order.order_status) {
             Some(status) => status,
             None => {
@@ -108,7 +136,7 @@ where
 
         report.total_checked = report.total_checked.saturating_add(1);
 
-        match oms_orders.get(dhan_order.order_id.as_str()) {
+        match oms_orders.get(canonical_id) {
             Some(oms_order) => {
                 let status_mismatch = oms_order.status != dhan_status;
                 // 2026-08-07 (red-team finding #6): this compared prices with
@@ -141,20 +169,18 @@ where
                         severity = tickvault_common::error_code::ErrorCode::OmsGapReconciliation
                             .severity()
                             .as_str(),
-                        order_id = %dhan_order.order_id,
+                        order_id = %canonical_id,
                         oms_status = %oms_order.status.as_str(),
                         dhan_status = %dhan_status.as_str(),
                         "RECONCILIATION MISMATCH — OMS and Dhan disagree on order status"
                     );
                     report.mismatches_found = report.mismatches_found.saturating_add(1);
-                    report
-                        .mismatched_order_ids
-                        .push(dhan_order.order_id.clone());
+                    report.mismatched_order_ids.push(canonical_id.to_owned());
                 }
 
                 if status_mismatch || fill_mismatch {
                     updates.push(ReconciliationUpdate {
-                        order_id: dhan_order.order_id.clone(),
+                        order_id: canonical_id.to_owned(),
                         status: dhan_status,
                         traded_qty: dhan_traded_qty,
                         avg_traded_price: dhan_order.average_traded_price,
@@ -174,13 +200,10 @@ where
         }
     }
 
-    // Reverse check: find non-terminal OMS orders not present in Dhan's response.
-    // These are "ghost orders" — OMS thinks they exist, but Dhan doesn't.
-    let dhan_order_ids: std::collections::HashSet<&str> =
-        dhan_orders.iter().map(|o| o.order_id.as_str()).collect();
-
+    // Reverse check: find non-terminal OMS orders not present in Dhan's response
+    // (after resolving broker order_no aliases).
     for (order_id, oms_order) in oms_orders {
-        if !oms_order.is_terminal() && !dhan_order_ids.contains(order_id.borrow()) {
+        if !oms_order.is_terminal() && !dhan_canonical_ids.contains(order_id.borrow()) {
             warn!(
                 order_id = %order_id,
                 oms_status = %oms_order.status.as_str(),

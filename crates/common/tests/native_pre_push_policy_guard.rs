@@ -40,6 +40,10 @@ impl Fixture {
             "// Owned Loom target.\n",
         );
         fixture.write(
+            "crates/storage/tests/loom_fixture.rs",
+            "// Owned Loom target.\n",
+        );
+        fixture.write(
             "crates/trading/tests/loom_fixture.rs",
             "// Owned Loom target.\n",
         );
@@ -374,6 +378,7 @@ fn successful_native_push_runs_all_checks_and_only_then_writes_its_receipt() {
         "audit --deny yanked",
         "deny check",
         "test --locked -p tickvault-core --features loom --test loom_fixture",
+        "test --locked -p tickvault-storage --features loom --test loom_fixture",
         "test --locked -p tickvault-trading --features loom --test loom_fixture",
     ] {
         assert!(
@@ -419,7 +424,7 @@ fi
             .lines()
             .filter(|l| l.starts_with("test "))
             .count(),
-        3
+        4
     );
 }
 

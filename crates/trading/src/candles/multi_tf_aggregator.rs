@@ -2167,17 +2167,20 @@ impl MultiTfAggregator {
         // corrupting anything.
         let out_of_session = (secs_of_day < CANDLE_SESSION_OPEN_SECS_OF_DAY_IST
             || secs_of_day >= MARKET_CLOSE_SECS_OF_DAY_IST)
-            // MUHURAT (audit L3, 2026-10-26): on a Muhurat day the fold admits
-            // the same [18:00, 19:30) IST evening window the tick and depth
-            // writers widen to (`session_window::nanos_in_muhurat_window`), so
-            // a Muhurat tick folds into candles instead of being refused. The
-            // flag is read only after the regular window refused the tick:
-            // one `OnceLock` load, O(1), no allocation.
+            // MUHURAT (audit L3 + Wave-12): check the tick's OWN IST calendar
+            // date via `session_window::row_day_had_muhurat` (not the boot-time
+            // `OnceLock` `muhurat::current()`) so next-day WAL replay and
+            // processes spanning midnight fold Muhurat candles consistently
+            // with tick/depth writers. O(1), zero-alloc, evaluated only when
+            // the regular window refused the tick and secs_of_day is in
+            // [18:00, 19:30).
             && !(secs_of_day >= MUHURAT_PERSIST_START_SECS_OF_DAY_IST
                 && secs_of_day < MUHURAT_PERSIST_END_SECS_OF_DAY_IST
-                && self
-                    .muhurat_override
-                    .unwrap_or_else(tickvault_common::muhurat::current));
+                && self.muhurat_override.unwrap_or_else(|| {
+                    tickvault_common::session_window::row_day_had_muhurat(
+                        i64::from(fold_secs).saturating_mul(1_000_000_000),
+                    )
+                }));
         if out_of_session {
             // An equity's pre-open trade packet carries the auction volume
             // (2026-10-09). Kept only when the first bar excludes it.
@@ -3223,7 +3226,19 @@ impl MultiTfAggregator {
             // with `last_cumulative: 0`; a schedule change would have made it
             // live, silently, with no counter moving.
         }
+        self.exhausted_logged = false;
         emitted
+    }
+
+    /// Reclaims all instrument slots at an IST midnight rollover while
+    /// retaining the pre-allocated backing capacity (`Vec::clear` and
+    /// `HashMap::clear` do not deallocate, so day 2 pays zero reallocation
+    /// pause). Prevents daily derivative `security_id` rotation from
+    /// exhausting `AGGREGATOR_MAX_SLOTS` on multi-day runs.
+    pub fn clear_slots_for_new_day(&mut self) {
+        self.slots.clear();
+        self.index.clear();
+        self.exhausted_logged = false;
     }
 
     /// Withholds every bucket still open, for a process that exits MID-SESSION

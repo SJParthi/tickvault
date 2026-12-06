@@ -359,6 +359,23 @@ impl TradingCalendar {
                 .ok()?,
         )?;
 
+        // Wave-12: if today has a configured Muhurat session, wake for its open
+        // (or return 0 if we are currently inside it) rather than sleeping past
+        // Diwali Muhurat until the next regular weekday 09:00 open.
+        let muhurat_today = self.muhurat_session_secs(today_ist);
+        if let Some((m_start, m_end)) = muhurat_today {
+            let m_start_i = i64::from(m_start);
+            let m_end_i = i64::from(m_end);
+            if (m_start_i..m_end_i).contains(&ist_secs_of_day) {
+                return Some(0);
+            }
+            if ist_secs_of_day < m_start_i
+                && !(ist_secs_of_day < MARKET_OPEN_SEC_OF_DAY_IST && self.is_trading_day(today_ist))
+            {
+                return u64::try_from(m_start_i - ist_secs_of_day).ok();
+            }
+        }
+
         // If still BEFORE 09:00 IST today AND today is a trading day,
         // sleep until 09:00 IST today.
         if ist_secs_of_day < MARKET_OPEN_SEC_OF_DAY_IST && self.is_trading_day(today_ist) {
@@ -366,15 +383,29 @@ impl TradingCalendar {
             return u64::try_from(secs).ok();
         }
 
-        // Otherwise, find the next trading day strictly after today.
-        let tomorrow = today_ist.succ_opt()?;
-        let next_day = self.next_trading_day(tomorrow);
+        // Otherwise, find the earliest regular trading day OR configured Muhurat
+        // session strictly after today (bounded to 14 calendar days).
+        const MAX_LOOKAHEAD_DAYS: u32 = 14;
+        let mut candidate = today_ist.succ_opt()?;
+        let mut chosen: Option<(NaiveDate, i64)> = None;
+        for _ in 0..MAX_LOOKAHEAD_DAYS {
+            if self.is_trading_day(candidate) {
+                chosen = Some((candidate, MARKET_OPEN_SEC_OF_DAY_IST));
+                break;
+            }
+            if let Some((m_start, _)) = self.muhurat_session_secs(candidate) {
+                chosen = Some((candidate, i64::from(m_start)));
+                break;
+            }
+            candidate = candidate.succ_opt()?;
+        }
+        let (next_day, open_sec_of_day) = chosen.unwrap_or((candidate, MARKET_OPEN_SEC_OF_DAY_IST));
 
-        // Compute UNIX seconds at 00:00 IST on next_day, then add 9h.
+        // Compute UNIX seconds at 00:00 IST on next_day, then add open_sec_of_day.
         let days_from_epoch = i64::from(next_day.num_days_from_ce()).checked_sub(719_163)?;
         let next_open_ist_unix = days_from_epoch
             .checked_mul(SECONDS_PER_DAY)?
-            .checked_add(MARKET_OPEN_SEC_OF_DAY_IST)?;
+            .checked_add(open_sec_of_day)?;
         // Subtract IST offset to get UNIX UTC seconds.
         let next_open_utc = next_open_ist_unix.checked_sub(i64::from(IST_UTC_OFFSET_SECONDS))?;
         let secs = next_open_utc.checked_sub(from_unix_secs)?;
@@ -1630,5 +1661,52 @@ mod tests {
         // And a fresh mid-year date is quiet.
         let mid_year = calendar.coverage_days_remaining(ymd(2026, 6, 1));
         assert!(!is_calendar_coverage_stale(mid_year, 60));
+    }
+
+    #[test]
+    fn test_secs_until_next_market_open_wakes_for_muhurat_session() {
+        let mut config = make_test_config();
+        config.muhurat_trading_dates = vec![MuhuratTradingEntry {
+            date: "2026-11-08".to_string(), // Sunday
+            name: "Diwali 2026".to_string(),
+            session_start_ist: "18:00".to_string(),
+            session_end_ist: "19:15".to_string(),
+        }];
+        let cal = TradingCalendar::from_config(&config).unwrap();
+        let ist_unix = |y, m, d, h, min, s| {
+            NaiveDate::from_ymd_opt(y, m, d)
+                .unwrap()
+                .and_hms_opt(h, min, s)
+                .unwrap()
+                .and_utc()
+                .timestamp()
+                - i64::from(IST_UTC_OFFSET_SECONDS)
+        };
+
+        // Friday 2026-11-06 16:00 IST -> skips Saturday (weekend) and wakes Sunday 18:00 Muhurat (50h).
+        assert_eq!(
+            cal.secs_until_next_market_open(ist_unix(2026, 11, 6, 16, 0, 0)),
+            Some(50 * 3_600)
+        );
+        // Saturday 2026-11-07 18:00 IST -> wakes Sunday 2026-11-08 18:00 IST (24h).
+        assert_eq!(
+            cal.secs_until_next_market_open(ist_unix(2026, 11, 7, 18, 0, 0)),
+            Some(86_400)
+        );
+        // Sunday 2026-11-08 17:00 IST -> wakes at 18:00 IST (1h).
+        assert_eq!(
+            cal.secs_until_next_market_open(ist_unix(2026, 11, 8, 17, 0, 0)),
+            Some(3_600)
+        );
+        // Inside Sunday Muhurat 18:30 IST -> 0s (open right now).
+        assert_eq!(
+            cal.secs_until_next_market_open(ist_unix(2026, 11, 8, 18, 30, 0)),
+            Some(0)
+        );
+        // After Sunday Muhurat 19:15 IST -> wakes Monday 2026-11-09 09:00 IST (13h 45m).
+        assert_eq!(
+            cal.secs_until_next_market_open(ist_unix(2026, 11, 8, 19, 15, 0)),
+            Some(13 * 3_600 + 45 * 60)
+        );
     }
 }

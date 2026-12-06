@@ -800,6 +800,16 @@ pub fn spawn_drain_hold_supervisor(environment: String) -> tokio::task::JoinHand
                 ),
                 _ => crate::evening_drain::EveningStep::Idle,
             };
+            // Wave-12: never trigger a planned evening-drain self-restart during
+            // an upcoming or active Diwali Muhurat session (hold as Wait until
+            // Muhurat close + settle margin).
+            let evening_step = if evening_step == crate::evening_drain::EveningStep::Restart
+                && crate::evening_drain::evening_restart_blocked_by_muhurat(day, secs_ist)
+            {
+                crate::evening_drain::EveningStep::Wait
+            } else {
+                evening_step
+            };
             if let Some(evening) = evening.filter(|e| {
                 evening_step == crate::evening_drain::EveningStep::GaveUp
                     && !(e.day == evening_day && e.gave_up)

@@ -55,23 +55,6 @@ fn repo_root() -> PathBuf {
 /// loud in the same change.
 const KNOWN_INERT: &[(&str, &str)] = &[
     (
-        "ip_verification_enabled",
-        "production.toml [network], comment cites a SEBI mandate. The IP \
-         verifier was retired 2026-07-13 and has no production callers, so \
-         `= true` names a mechanism that does not exist. Documented as needing \
-         re-arming before live orders.",
-    ),
-    (
-        "ip_check_interval_secs",
-        "production.toml [network], same retired verifier.",
-    ),
-    (
-        "auto_halt_on_error",
-        "production.toml [risk]. Reads as 'halt trading automatically on \
-         error'. Nothing reads it. The risk engine's real halt paths are its \
-         own typed breaches, not this key.",
-    ),
-    (
         "morning_run_ist",
         "base.toml [cross_verify], schedule for a comparator that no longer runs.",
     ),
@@ -219,22 +202,30 @@ fn the_known_inert_list_only_shrinks() {
 
 #[test]
 fn the_retired_ip_gate_is_not_advertised_as_a_live_control() {
-    // The narrowest, loudest case: production config asserting a regulatory
-    // control is enabled, for a verifier with no production callers.
-    let src = production_source();
-    assert!(
-        !has_reader(&src, "ip_verification_enabled"),
-        "ip_verification_enabled now has a reader. If the boot IP gate was \
-         re-armed, remove this test and its KNOWN_INERT entry together — do not \
-         leave the workspace claiming the gate is still dead."
-    );
+    // Wave-12: `ip_verification_enabled`, `ip_check_interval_secs`, and
+    // `auto_halt_on_error` were deleted from production.toml so operators are
+    // never misled by dead safety/regulatory switches. Pin that none of them
+    // silently return without a real production reader.
     let prod = std::fs::read_to_string(repo_root().join("config/production.toml"))
         .expect("production.toml must exist");
-    assert!(
-        prod.contains("ip_verification_enabled"),
-        "ip_verification_enabled left production.toml. That is a fine outcome, \
-         but delete its KNOWN_INERT entry and this test in the same change."
-    );
+    let prod_non_comment: String = prod
+        .lines()
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let src = production_source();
+    for key in [
+        "ip_verification_enabled",
+        "ip_check_interval_secs",
+        "auto_halt_on_error",
+    ] {
+        if prod_non_comment.contains(key) {
+            assert!(
+                has_reader(&src, key),
+                "{key} was re-added to production.toml without a real reader in production source"
+            );
+        }
+    }
 }
 
 #[test]
