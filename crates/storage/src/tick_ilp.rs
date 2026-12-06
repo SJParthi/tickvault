@@ -104,8 +104,10 @@ impl fmt::Display for TickIlpError {
 impl std::error::Error for TickIlpError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Library(err) => Some(err),
-            Self::Send(err) => Some(err),
+            // Transparent delegation matching `Display`: exposes any inner
+            // cause without duplicating the formatted message under `{:#}`.
+            Self::Library(err) => err.source(),
+            Self::Send(err) => err.source(),
             Self::Encoder(_) => None,
         }
     }
@@ -895,10 +897,12 @@ pub const RAW_REQUEST_TIMEOUT: Duration = Duration::from_millis(5_000);
 /// for a large body: `len / 102400` seconds.
 pub const RAW_REQUEST_MIN_THROUGHPUT_BYTES_PER_SEC: u64 = 102_400;
 
+const RAW_REQUEST_MAX_TIMEOUT_SECS: u64 = 30;
+
 /// Hard ceiling for any single raw ILP POST so a huge payload on a blackholed
 /// socket cannot stretch past shutdown budgets (CRIT-06). Payloads up to
 /// 2.5 MiB remain governed by the exact library throughput formula.
-pub const RAW_REQUEST_MAX_TIMEOUT: Duration = Duration::from_secs(30);
+pub const RAW_REQUEST_MAX_TIMEOUT: Duration = Duration::from_secs(RAW_REQUEST_MAX_TIMEOUT_SECS);
 
 /// The time one POST of `len` bytes may take: the library's formula capped at
 /// [`RAW_REQUEST_MAX_TIMEOUT`].

@@ -2806,9 +2806,11 @@ async fn run_once(
              missing from our side is judged today"
         );
     }
+    const XVERIFY_HTTP_CONNECT_TIMEOUT_SECS: u64 = 10;
+    const XVERIFY_HTTP_TIMEOUT_SECS: u64 = 30;
     let Ok(client) = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(30))
+        .connect_timeout(Duration::from_secs(XVERIFY_HTTP_CONNECT_TIMEOUT_SECS))
+        .timeout(Duration::from_secs(XVERIFY_HTTP_TIMEOUT_SECS))
         .redirect(reqwest::redirect::Policy::none())
         .build()
     else {
@@ -3729,9 +3731,11 @@ async fn run_option_pass(
         run_budget_secs: XVERIFY_OPTION_PASS_BUDGET_SECS,
         ..deps.config
     };
+    const XVERIFY_HTTP_CONNECT_TIMEOUT_SECS: u64 = 10;
+    const XVERIFY_HTTP_TIMEOUT_SECS: u64 = 30;
     let Ok(client) = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(30))
+        .connect_timeout(Duration::from_secs(XVERIFY_HTTP_CONNECT_TIMEOUT_SECS))
+        .timeout(Duration::from_secs(XVERIFY_HTTP_TIMEOUT_SECS))
         .redirect(reqwest::redirect::Policy::none())
         .build()
     else {

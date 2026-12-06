@@ -337,11 +337,14 @@ pub fn classify_ip_error(reason: &str) -> IpVerificationErrorKind {
 // Source: docs/dhan-ref/02-authentication.md Section 2.4
 // ---------------------------------------------------------------------------
 
+const DHAN_IP_CONNECT_TIMEOUT_SECS: u64 = 10;
+const DHAN_IP_REQUEST_TIMEOUT_SECS: u64 = 30;
+
 /// Builds a bounded-timeout, redirect-disabled HTTP client for Dhan IP APIs.
 fn build_dhan_ip_client(op: &str) -> Result<reqwest::Client, ApplicationError> {
     reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(30))
+        .connect_timeout(Duration::from_secs(DHAN_IP_CONNECT_TIMEOUT_SECS))
+        .timeout(Duration::from_secs(DHAN_IP_REQUEST_TIMEOUT_SECS))
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|err| ApplicationError::IpVerificationFailed {

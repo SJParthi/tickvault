@@ -12,7 +12,6 @@
 //!   buffer bytes.
 //! - ARM64 visibility on `wal_frame_fate` flushed/lost high-water marks.
 
-use std::error::Error as _;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::sync::Arc;
@@ -86,15 +85,22 @@ fn crit06_raw_request_timeout_is_capped_and_error_source_chains() {
     );
     assert_eq!(RAW_REQUEST_MAX_TIMEOUT, Duration::from_secs(30));
 
-    // TickIlpError::Library forwards Error::source() for transport classification.
+    // TickIlpError::Library preserves exact single-layer Display/source semantics
+    // (no duplicate formatting under `{:#}`) and stays downcastable via anyhow.
     let mut lib_buf = questdb::ingress::Buffer::new(questdb::ingress::ProtocolVersion::V1);
     let lib_err = lib_buf
         .at(questdb::ingress::TimestampNanos::new(1))
         .expect_err("row without table must fail");
+    let expected_msg = lib_err.to_string();
     let wrapped = TickIlpError::from(lib_err);
+    let any_err = anyhow::Error::new(wrapped).context("ilp append");
+    assert_eq!(
+        format!("{any_err:#}"),
+        format!("ilp append: {expected_msg}")
+    );
     assert!(
-        wrapped.source().is_some(),
-        "TickIlpError::Library must expose inner questdb::Error via Error::source()"
+        any_err.downcast_ref::<TickIlpError>().is_some(),
+        "TickIlpError must remain downcastable through anyhow::Error"
     );
 }
 
