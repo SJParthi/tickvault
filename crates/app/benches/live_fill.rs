@@ -32,10 +32,13 @@
 //!
 //! Run: `cargo bench -p tickvault-app --bench live_fill`
 
+#[path = "../../core/benches/support/tail_gate.rs"]
+mod tail_gate;
+
 use std::collections::HashMap;
 use std::hint::black_box;
 
-use criterion::{Criterion, criterion_group, criterion_main};
+use criterion::{Criterion, criterion_group};
 
 use tickvault_app::dhan_feed_stack::live_fill_tap::{
     ChainWake, LiveFillTap, TapTick, TapVolume, live_fill_tap_ring,
@@ -226,5 +229,104 @@ fn bench_chain(c: &mut Criterion) {
     });
 }
 
+fn live_fill_tail_gate() -> Result<(), String> {
+    let parsed = ParsedTick {
+        security_id: 7,
+        exchange_segment_code: 2,
+        last_traded_price: 10.0,
+        exchange_timestamp: 1_786_800_000,
+        received_at_nanos: 1,
+        volume: 100,
+        ..ParsedTick::default()
+    };
+    let (tx, mut rx) = live_fill_tap_ring(1_024);
+    let mut tap = LiveFillTap::new(tx);
+    let (armed_tx, mut armed_rx) = live_fill_tap_ring(1_024);
+    let mut armed = LiveFillTap::new(armed_tx).with_wake(std::sync::Arc::new(ChainWake::new()));
+    let (full_tx, _full_rx) = live_fill_tap_ring(1);
+    let mut full = LiveFillTap::new(full_tx);
+    let _ = full.offer(&parsed, None, true, false, TapVolume::default());
+
+    let mut tap_gate = tail_gate::Gate::new("live_fill_tap", "live_fill_tap")?;
+    tap_gate.case("tap_accept", |_| {
+        let accepted =
+            black_box(tap.offer(black_box(&parsed), None, true, false, TapVolume::default()));
+        let drained = black_box(rx.try_recv()).is_some();
+        accepted && drained
+    });
+    tap_gate.case("tap_accept_wake_armed", |_| {
+        let accepted =
+            black_box(armed.offer(black_box(&parsed), None, true, false, TapVolume::default()));
+        let drained = black_box(armed_rx.try_recv()).is_some();
+        accepted && drained
+    });
+    tap_gate.case("tap_full", |_| {
+        !black_box(full.offer(black_box(&parsed), None, true, false, TapVolume::default()))
+    });
+
+    let mut chain_gate = tail_gate::Gate::new("live_fill_chain", "live_fill_chain")?;
+    let mut chain = self::chain();
+    let mut sec = DAY + 33_300;
+    let mut cum: u32 = 0;
+    // `on_pass` runs once per 500 ticks (0.2% of samples), strictly above p99.
+    chain_gate.case("chain_on_tap", |n| {
+        let id = (n % KEYS) + 1;
+        if id == 1 {
+            cum = cum.wrapping_add(10);
+        }
+        let tick = TapTick {
+            security_id: id,
+            receipt_ist_ns: sec * NS + 300_000_000,
+            ltp: 100.0,
+            exchange_secs: u32::try_from(sec).unwrap_or(u32::MAX),
+            cum_volume: cum,
+            best_bid: 99.95,
+            best_ask: 100.05,
+            best_bid_qty: 10,
+            best_ask_qty: 10,
+            drop_seq: 0,
+            segment: 2,
+            new_trade: true,
+            older_trade: false,
+            volume_delta: 10,
+            first_bucket_volume_delta: 10,
+            cumulative_restarted: false,
+            stale_packet: false,
+            fold_seed: false,
+            fold_gap_reseed: false,
+        };
+        chain.on_tap(black_box(&tick));
+        if id == KEYS {
+            let t = sec * NS + 500_000_000;
+            if chain.on_pass(t, t - DAY * NS).is_err() {
+                return false;
+            }
+            sec += 1;
+            if sec >= DAY + 86_000 {
+                sec = DAY + 33_300;
+                chain = self::chain();
+            }
+        }
+        true
+    });
+
+    let mut errors = Vec::new();
+    for res in [tap_gate.finish(), chain_gate.finish()] {
+        if let Err(err) = res {
+            errors.push(err);
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
+    }
+}
+
 criterion_group!(benches, bench_tap, bench_chain);
-criterion_main!(benches);
+
+fn main() {
+    benches();
+    Criterion::default().configure_from_args().final_summary();
+    tail_gate::run_under_bench("live_fill", live_fill_tail_gate);
+}

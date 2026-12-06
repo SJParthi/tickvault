@@ -7,14 +7,15 @@
 //!   its 64 slots (the deepest sift).
 //!
 //! After Criterion, under `cargo bench` only, each function is timed one call
-//! at a time for 1,000,000 calls (one `Instant` pair each, so the figures read
-//! slightly high) and p50 / p99 / p99.9 / max are printed. Not a gate: no
-//! budget key exists in `quality/benchmark-budgets.toml` for these yet.
+//! at a time and p99-gated against `worst_fill`, `order_price`, and
+//! `send_queue` in `quality/benchmark-budgets.toml` via `tail_gate`.
 //!
 //! Run: `cargo bench -p tickvault-trading --bench worst_fill`
 
+#[path = "../../core/benches/support/tail_gate.rs"]
+mod tail_gate;
+
 use std::hint::black_box;
-use std::time::Instant;
 
 use criterion::{Criterion, criterion_group};
 
@@ -76,7 +77,6 @@ const BOOK: BookAtDecision<'static> = BookAtDecision {
     best_qty: 60,
     levels: &LEVELS,
 };
-const MANUAL_CALLS: usize = 1_000_000;
 
 fn fill_once(out: &mut FillSchedule) -> u64 {
     let params = FillParams::new(Side::Buy, 450, 5, DECISION, 5);
@@ -145,44 +145,35 @@ fn bench_all(c: &mut Criterion) {
         });
 }
 
-fn report(name: &str, samples: &mut [u64]) {
-    samples.sort_unstable();
-    let at = |permille: usize| samples[(samples.len() - 1) * permille / 1_000];
-    println!(
-        "{name}: p50 {} ns, p99 {} ns, p99.9 {} ns, max {} ns ({} calls)",
-        at(500),
-        at(990),
-        at(999),
-        samples.last().copied().unwrap_or(0),
-        samples.len()
-    );
-}
-
-fn manual_loops() {
-    let mut samples = vec![0u64; MANUAL_CALLS];
+fn worst_fill_tail_gate() -> Result<(), String> {
     let mut out = FillSchedule::with_capacity(FillSchedule::required_capacity(5, LEVELS.len()));
-    for s in samples.iter_mut() {
-        let t = Instant::now();
-        black_box(fill_once(&mut out));
-        *s = t.elapsed().as_nanos() as u64;
-    }
-    report("worst_fill/buy_5s_depth", &mut samples);
+    let mut wf_gate = tail_gate::Gate::new("worst_fill", "worst_fill")?;
+    wf_gate.case("buy_5s_depth", |_| black_box(fill_once(&mut out)) == 450);
 
-    for (n, s) in samples.iter_mut().enumerate() {
+    let mut op_gate = tail_gate::Gate::new("order_price", "order_price")?;
+    op_gate.case("marketable_limit", |n| {
         let ltp = 10_000 + (n as i64 % 97);
-        let t = Instant::now();
-        black_box(limit_once(black_box(ltp)));
-        *s = t.elapsed().as_nanos() as u64;
-    }
-    report("order_price/marketable_limit", &mut samples);
+        black_box(limit_once(black_box(ltp))) > 0
+    });
 
     let mut q = filled_queue();
-    for (n, s) in samples.iter_mut().enumerate() {
-        let t = Instant::now();
-        black_box(push_pop(&mut q, n as u32));
-        *s = t.elapsed().as_nanos() as u64;
+    let mut sq_gate = tail_gate::Gate::new("send_queue", "send_queue")?;
+    sq_gate.case("push_pop_64", |n| {
+        let _ = black_box(push_pop(&mut q, n as u32));
+        q.len() == 63
+    });
+
+    let mut errors = Vec::new();
+    for res in [wf_gate.finish(), op_gate.finish(), sq_gate.finish()] {
+        if let Err(err) = res {
+            errors.push(err);
+        }
     }
-    report("send_queue/push_pop_64", &mut samples);
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
+    }
 }
 
 criterion_group!(benches, bench_all);
@@ -190,7 +181,5 @@ criterion_group!(benches, bench_all);
 fn main() {
     benches();
     Criterion::default().configure_from_args().final_summary();
-    if std::env::args().any(|a| a == "--bench") {
-        manual_loops();
-    }
+    tail_gate::run_under_bench("worst_fill", worst_fill_tail_gate);
 }

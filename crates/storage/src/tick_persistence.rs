@@ -1971,6 +1971,7 @@ pub(crate) fn spill_failed_ilp_to(
         spec.file_prefix,
         spec.feed.as_str()
     ));
+    let existed = path.exists();
     // `read` too, so the newline guard below can look at the last byte.
     let file = std::fs::OpenOptions::new()
         .create(true)
@@ -2001,6 +2002,9 @@ pub(crate) fn spill_failed_ilp_to(
         writer.flush()?;
         if let Some(sync) = sync {
             sync(&file)?;
+            if !existed {
+                crate::seal_spill::sync_directory(dir)?;
+            }
         }
         Ok(())
     };
