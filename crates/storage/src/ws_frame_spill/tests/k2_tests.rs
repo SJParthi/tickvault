@@ -636,3 +636,14 @@ fn previously_applied_archive_records_the_watermark_decision() {
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn test_segment_name_nanos_parses_only_segment_names() {
+    assert_eq!(
+        segment_name_nanos("ws-frames-01790000000000000000.wal"),
+        Some(1_790_000_000_000_000_000)
+    );
+    assert_eq!(segment_name_nanos("ws-frames-x.wal"), None);
+    assert_eq!(segment_name_nanos("ws-frames-1.wal.gz"), None);
+    assert_eq!(segment_name_nanos("other-1.wal"), None);
+}

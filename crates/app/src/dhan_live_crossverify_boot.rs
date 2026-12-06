@@ -2806,7 +2806,15 @@ async fn run_once(
              missing from our side is judged today"
         );
     }
-    let client = reqwest::Client::new();
+    let Ok(client) = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+    else {
+        warn!(%today, "Dhan 1-minute cross-verification: HTTP client build failed");
+        return Err(AttemptFailure::RunFailed);
+    };
     let result = run_cross_verification(
         &client,
         &deps.questdb_exec_url,
@@ -3721,7 +3729,15 @@ async fn run_option_pass(
         run_budget_secs: XVERIFY_OPTION_PASS_BUDGET_SECS,
         ..deps.config
     };
-    let client = reqwest::Client::new();
+    let Ok(client) = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+    else {
+        warn!(%today, "Dhan option cross-check: HTTP client build failed");
+        return;
+    };
     let result = run_cross_verification(
         &client,
         &deps.questdb_exec_url,

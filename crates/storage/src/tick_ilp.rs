@@ -101,7 +101,15 @@ impl fmt::Display for TickIlpError {
     }
 }
 
-impl std::error::Error for TickIlpError {}
+impl std::error::Error for TickIlpError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Library(err) => Some(err),
+            Self::Send(err) => Some(err),
+            Self::Encoder(_) => None,
+        }
+    }
+}
 
 impl From<questdb::Error> for TickIlpError {
     fn from(err: questdb::Error) -> Self {
@@ -875,6 +883,8 @@ impl fmt::Display for RawSendError {
     }
 }
 
+impl std::error::Error for RawSendError {}
+
 /// The library's maximum buffer size: a larger buffer is refused unsent.
 pub const RAW_MAX_BUF_BYTES: usize = 100 * 1024 * 1024;
 
@@ -885,13 +895,21 @@ pub const RAW_REQUEST_TIMEOUT: Duration = Duration::from_millis(5_000);
 /// for a large body: `len / 102400` seconds.
 pub const RAW_REQUEST_MIN_THROUGHPUT_BYTES_PER_SEC: u64 = 102_400;
 
-/// The time one POST of `len` bytes may take, the library's formula.
+/// Hard ceiling for any single raw ILP POST so a huge payload on a blackholed
+/// socket cannot stretch past shutdown budgets (CRIT-06). Payloads up to
+/// 2.5 MiB remain governed by the exact library throughput formula.
+pub const RAW_REQUEST_MAX_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The time one POST of `len` bytes may take: the library's formula capped at
+/// [`RAW_REQUEST_MAX_TIMEOUT`].
 #[must_use]
 pub fn raw_request_timeout(len: usize) -> Duration {
     #[allow(clippy::cast_precision_loss)]
     // APPROVED: a byte count well below 2^52
     let extra = len as f64 / RAW_REQUEST_MIN_THROUGHPUT_BYTES_PER_SEC as f64;
-    RAW_REQUEST_TIMEOUT + Duration::from_secs_f64(extra)
+    RAW_REQUEST_TIMEOUT
+        .saturating_add(Duration::from_secs_f64(extra))
+        .min(RAW_REQUEST_MAX_TIMEOUT)
 }
 
 /// One POST handed to the sender thread: the bytes, and where to put the
@@ -1117,7 +1135,7 @@ fn json_error_description(json: &serde_json::Value, message: &str) -> String {
 /// read is the transport class, as in the library.
 async fn classify_response(response: reqwest::Response) -> Result<(), RawSendError> {
     let status = response.status();
-    if !(status.is_client_error() || status.is_server_error()) {
+    if status.is_success() {
         // Drain the body so the connection can be reused.
         let _drained = response.bytes().await;
         return Ok(());

@@ -249,8 +249,8 @@ pub fn session_window_nanos(calendar: &TradingCalendar, day: NaiveDate) -> Optio
     }
     calendar.muhurat_session_secs(day).map(|(open, close)| {
         (
-            i64::from(open) * NANOS_PER_SEC,
-            i64::from(close) * NANOS_PER_SEC,
+            i64::from(open).saturating_mul(NANOS_PER_SEC),
+            i64::from(close).saturating_mul(NANOS_PER_SEC),
         )
     })
 }
@@ -268,14 +268,14 @@ pub fn process_down_gap_row(
     let (open, close) = session?;
     let previous = previous_receipt_utc_nanos?;
     let now_ist = now_utc_nanos.saturating_add(IST_UTC_OFFSET_NANOS);
-    let day_start = now_ist - now_ist.rem_euclid(NANOS_PER_DAY);
-    let now_of_day = now_ist - day_start;
+    let day_start = now_ist.saturating_sub(now_ist.rem_euclid(NANOS_PER_DAY));
+    let now_of_day = now_ist.saturating_sub(day_start);
     if !(open..close).contains(&now_of_day) {
         return None;
     }
     let start = previous
         .saturating_add(IST_UTC_OFFSET_NANOS)
-        .max(day_start + open);
+        .max(day_start.saturating_add(open));
     if now_ist.saturating_sub(start) <= PROCESS_DOWN_MIN_GAP_NANOS {
         return None;
     }

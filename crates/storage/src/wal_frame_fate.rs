@@ -221,13 +221,13 @@ static FLUSHED_HIGH_SEQ: AtomicU64 = AtomicU64::new(0);
 /// Records that every record up to `seq` written so far reached the kernel.
 /// Called by the WAL writer after each successful flush; one `fetch_max`.
 pub fn note_flushed_through(seq: u64) {
-    FLUSHED_HIGH_SEQ.fetch_max(seq, Ordering::Relaxed);
+    FLUSHED_HIGH_SEQ.fetch_max(seq, Ordering::AcqRel);
 }
 
 /// The value [`note_flushed_through`] last raised.
 #[must_use]
 pub fn flushed_high_seq() -> u64 {
-    FLUSHED_HIGH_SEQ.load(Ordering::Relaxed)
+    FLUSHED_HIGH_SEQ.load(Ordering::Acquire)
 }
 
 /// The highest frame sequence the WAL writer has reported LOST (a record it
@@ -240,13 +240,13 @@ static LOST_HIGH_SEQ: AtomicU64 = AtomicU64::new(0);
 /// its tally's capacity), with the highest sequence written in that buffer,
 /// so the mark never sits below a lost record.
 pub fn note_lost_high(seq: u64) {
-    LOST_HIGH_SEQ.fetch_max(seq, Ordering::Relaxed);
+    LOST_HIGH_SEQ.fetch_max(seq, Ordering::AcqRel);
 }
 
 /// The value the WAL writer's loss arms last raised.
 #[must_use]
 pub fn lost_high_seq() -> u64 {
-    LOST_HIGH_SEQ.load(Ordering::Relaxed)
+    LOST_HIGH_SEQ.load(Ordering::Acquire)
 }
 
 /// May a failed flush's rows be handed to the WAL instead of a spill file

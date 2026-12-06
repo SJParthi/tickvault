@@ -294,18 +294,17 @@ pub const fn trade_time_ceiling_secs(received_at_nanos: i64) -> Option<u32> {
     Some(narrowed)
 }
 
-/// The IST day number of an exchange trade time (epoch seconds, UTC).
+/// The IST day number of an exchange trade time (IST epoch seconds, matching
+/// `trade_time_ceiling_secs` and `ltt_correction`).
 ///
-/// The same arithmetic the drain's midnight rollover uses
-/// (`ist_day_number_now`): shift into IST, floor-divide by a day. Pure so the
-/// boundary — 23:59:59 IST vs 00:00:00 IST — is a unit test.
+/// Since `exchange_secs` is already shifted into IST epoch seconds (as Dhan
+/// stamps / `ltt_correction` normalizes), floor-divide directly by a day so
+/// 00:00:00–23:59:59 IST all map to the same day number as `ist_day_now()`.
 #[must_use]
 pub const fn ist_day_of(exchange_secs: u32) -> i64 {
     // APPROVED: `From` is not const-stable; a u32 -> i64 widening is lossless
     // by construction, and the test fixtures need this at compile time.
-    (exchange_secs as i64)
-        .saturating_add(IST_UTC_OFFSET_SECONDS_I64)
-        .div_euclid(SECONDS_PER_DAY_I64)
+    (exchange_secs as i64).div_euclid(SECONDS_PER_DAY_I64)
 }
 
 // APPROVED: the same lossless widening, hoisted once so the two day-number
@@ -895,20 +894,29 @@ mod tests {
 
     #[test]
     fn for_trading_day_admits_the_first_second_of_today_and_refuses_the_last_of_yesterday() {
-        // IST midnight of DAY, as UTC epoch seconds.
-        let midnight_ist_utc =
-            u32::try_from(DAY * i64::from(SECONDS_PER_DAY) - IST_UTC_OFFSET_SECONDS_I64)
-                .unwrap_or(0);
+        // IST midnight of DAY, as IST epoch seconds (matching Dhan LTT / ltt_correction).
+        let midnight_ist = u32::try_from(DAY * i64::from(SECONDS_PER_DAY)).unwrap_or(0);
         let s = store();
         assert_eq!(
-            s.record(1, NSE_EQ, 100.0, midnight_ist_utc - 1, 0),
+            s.record(1, NSE_EQ, 100.0, midnight_ist - 1, 0),
             RecordOutcome::StaleTradingDay,
             "23:59:59 IST yesterday"
         );
         assert_eq!(
-            s.record(1, NSE_EQ, 100.0, midnight_ist_utc, 0),
+            s.record(1, NSE_EQ, 100.0, midnight_ist, 0),
             RecordOutcome::Stored,
             "00:00:00 IST today"
+        );
+        let muhurat_ist = midnight_ist + 19 * 3_600 + 15 * 60;
+        assert_eq!(
+            s.record(2, NSE_EQ, 250.0, muhurat_ist, receipt_for(muhurat_ist)),
+            RecordOutcome::Stored,
+            "19:15:00 IST Muhurat trade must be accepted on DAY"
+        );
+        assert_eq!(
+            s.record(3, NSE_EQ, 250.0, muhurat_ist - SECONDS_PER_DAY, 0),
+            RecordOutcome::StaleTradingDay,
+            "19:15:00 IST yesterday must be rejected as stale"
         );
     }
 
@@ -1068,10 +1076,16 @@ mod tests {
 
     #[test]
     fn ist_day_of_matches_the_drains_rollover_arithmetic() {
-        // 2026-08-13 18:30:00 UTC == 2026-08-14 00:00:00 IST: the first second
-        // of a new IST day.
-        assert_eq!(ist_day_of(1_755_109_800), 20_314);
-        assert_eq!(ist_day_of(1_755_109_799), 20_313);
+        // 2025-08-14 00:00:00 IST in IST-epoch seconds = 20_314 * 86_400 = 1_755_129_600
+        // (same instant as 2025-08-13 18:30:00 UTC + 19_800s IST offset).
+        let utc_midnight_ist: i64 = 1_755_109_800;
+        let ist_epoch_midnight =
+            u32::try_from(utc_midnight_ist + IST_UTC_OFFSET_SECONDS_I64).unwrap_or(0);
+        assert_eq!(ist_epoch_midnight, 1_755_129_600);
+        assert_eq!(ist_day_of(ist_epoch_midnight), 20_314);
+        assert_eq!(ist_day_of(ist_epoch_midnight - 1), 20_313);
+        // 23:59:59 IST on day 20_314 stays on day 20_314 (no double +5h30m shift).
+        assert_eq!(ist_day_of(ist_epoch_midnight + SECONDS_PER_DAY - 1), 20_314);
         assert_eq!(ist_day_of(0), 0);
     }
 

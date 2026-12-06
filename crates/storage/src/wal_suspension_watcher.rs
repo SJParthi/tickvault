@@ -1391,21 +1391,28 @@ pub fn spawn_wal_suspension_watcher(questdb: QuestDbConfig) -> tokio::task::Join
                     // W4 (2026-10-30): the verdict also says whether the only
                     // fault is apply lag, so an episode that never saw worse
                     // can have its parked acks confirmed once the lag clears.
-                    crate::wal_applied_watermark::applied_watermark().note_questdb_probe_verdict(
+                    let verdict = if rows.is_empty() {
+                        crate::wal_applied_watermark::ProbeVerdict::Unsafe
+                    } else {
                         probe_verdict(
                             skipped,
                             delta.currently_suspended,
                             lag_tracker.untrusted_count(),
                             lag_tracker.take_forgot_untrusted(),
-                        ),
-                        probe_basis,
-                    );
+                        )
+                    };
+                    crate::wal_applied_watermark::applied_watermark()
+                        .note_questdb_probe_verdict(verdict, probe_basis);
                     // DA-13c: archive acked replay segments once they are past
                     // the durability lag and two clean probes. A few renames at
                     // most, off the runtime worker; a join error only defers.
-                    if let Err(err) =
-                        tokio::task::spawn_blocking(crate::wal_replay_settle::promote_settled_now)
-                            .await
+                    // Never settle on an empty `wal_tables()` poll (QuestDB
+                    // mid-restart): no table was observed healthy.
+                    if !rows.is_empty()
+                        && let Err(err) = tokio::task::spawn_blocking(
+                            crate::wal_replay_settle::promote_settled_now,
+                        )
+                        .await
                     {
                         warn!(error = %err, "WAL replay settle step did not run this probe");
                     }

@@ -506,7 +506,16 @@ pub fn init_errors_jsonl_appender(
         )
     })?;
 
-    let appender = RollingFileAppender::new(Rotation::HOURLY, &dir, ERRORS_JSONL_PREFIX);
+    let appender = RollingFileAppender::builder()
+        .rotation(Rotation::HOURLY)
+        .filename_prefix(ERRORS_JSONL_PREFIX)
+        .build(&dir)
+        .with_context(|| {
+            format!(
+                "failed to initialize errors.jsonl rolling appender at {}",
+                dir.display()
+            )
+        })?;
     let (non_blocking, guard) = tracing_appender::non_blocking(appender);
 
     info!(
@@ -542,7 +551,16 @@ pub fn init_app_log_appender(
     std::fs::create_dir_all(&dir)
         .with_context(|| format!("failed to create app log directory at {}", dir.display()))?;
 
-    let appender = RollingFileAppender::new(Rotation::HOURLY, &dir, APP_LOG_PREFIX);
+    let appender = RollingFileAppender::builder()
+        .rotation(Rotation::HOURLY)
+        .filename_prefix(APP_LOG_PREFIX)
+        .build(&dir)
+        .with_context(|| {
+            format!(
+                "failed to initialize app log rolling appender at {}",
+                dir.display()
+            )
+        })?;
     let (non_blocking, guard) = tracing_appender::non_blocking(appender);
 
     info!(
@@ -804,7 +822,16 @@ pub fn init_category_log_appender(
         )
     })?;
 
-    let appender = RollingFileAppender::new(Rotation::HOURLY, &dir, prefix);
+    let appender = RollingFileAppender::builder()
+        .rotation(Rotation::HOURLY)
+        .filename_prefix(prefix)
+        .build(&dir)
+        .with_context(|| {
+            format!(
+                "failed to initialize category log rolling appender at {}",
+                dir.display()
+            )
+        })?;
     let (non_blocking, guard) = tracing_appender::non_blocking(appender);
 
     info!(

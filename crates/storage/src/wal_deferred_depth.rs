@@ -607,7 +607,8 @@ impl DeferredDepth {
         let slot = slot_of(id);
         let bit = kind as u8;
         if self.ids[slot].load(Ordering::Acquire) == id
-            && self.kinds[slot].load(Ordering::Relaxed) & bit != 0
+            && self.kinds[slot].load(Ordering::Acquire) & bit != 0
+            && self.ids[slot].load(Ordering::Acquire) == id
         {
             return;
         }
@@ -658,8 +659,8 @@ impl DeferredDepth {
     /// deferred until a complete sweep covers it.
     fn note_overflow(&self, id: u64) {
         self.overflow_high_seq
-            .fetch_max(bucket_top(id), Ordering::AcqRel);
-        self.overflowed.store(true, Ordering::Release);
+            .fetch_max(bucket_top(id), Ordering::SeqCst);
+        self.overflowed.store(true, Ordering::SeqCst);
         self.dirty.store(true, Ordering::Release);
     }
 
@@ -680,18 +681,24 @@ impl DeferredDepth {
         let current = self.ids[slot].load(Ordering::Acquire);
         if current == id {
             self.kinds[slot].fetch_or(bits, Ordering::AcqRel);
-            return true;
+            // Re-verify `ids[slot]` after setting `kinds`: if `clear()` freed
+            // or another bucket reclaimed the slot concurrently, fail closed
+            // so the caller records overflow instead of dropping the mark.
+            return self.ids[slot].load(Ordering::Acquire) == id;
         }
         if current == 0 {
             self.kinds[slot].fetch_or(bits, Ordering::AcqRel);
             match self.ids[slot].compare_exchange(0, id, Ordering::AcqRel, Ordering::Acquire) {
                 Ok(_) => return true,
-                Err(now) if now == id => return true,
+                Err(now) if now == id => {
+                    self.kinds[slot].fetch_or(bits, Ordering::AcqRel);
+                    return self.ids[slot].load(Ordering::Acquire) == id;
+                }
                 Err(_) => {}
             }
         } else if self.ids[slot].load(Ordering::Acquire) == id {
             self.kinds[slot].fetch_or(bits, Ordering::AcqRel);
-            return true;
+            return self.ids[slot].load(Ordering::Acquire) == id;
         }
         false
     }
@@ -728,8 +735,14 @@ impl DeferredDepth {
     /// Clears the overflow flag. Only the after-close pass calls this, after
     /// a complete sweep of every segment at or below `overflow_high_seq`.
     pub fn clear_overflow_through(&self, covered_seq: u64) {
-        if covered_seq >= self.overflow_high_seq.load(Ordering::Acquire) {
-            self.overflowed.store(false, Ordering::Release);
+        if covered_seq >= self.overflow_high_seq.load(Ordering::SeqCst) {
+            self.overflowed.store(false, Ordering::SeqCst);
+            // Dekker re-check against `note_overflow`: if a newer overflow
+            // raised `overflow_high_seq` above `covered_seq` concurrently,
+            // re-arm `overflowed` so the sweep never misses it.
+            if self.overflow_high_seq.load(Ordering::SeqCst) > covered_seq {
+                self.overflowed.store(true, Ordering::SeqCst);
+            }
             self.dirty.store(true, Ordering::Release);
         }
     }
