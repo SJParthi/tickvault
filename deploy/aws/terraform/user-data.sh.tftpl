@@ -183,8 +183,8 @@ CWCFG
 # ReadWritePaths=/opt/tickvault/data). The CloudWatch agent tails
 # machine/app.2* + machine/errors.jsonl.2* from there (NOT the old
 # /opt/tickvault/logs, NOT the top-level data/logs).
-mkdir -p /opt/tickvault/{config,data/spill,data/logs/machine,bin}
-chown -R ec2-user:ec2-user /opt/tickvault
+mkdir -p /opt/tickvault/{config,data/spill,data/logs/machine,repo,bin}
+chown root:root /opt/tickvault /opt/tickvault/bin && chmod 755 /opt/tickvault /opt/tickvault/bin && chown -R ec2-user:ec2-user /opt/tickvault/{config,data,repo}
 
 # ---- Step 5: Clone the repo (shallow, main branch) ----
 sudo -u ec2-user git clone --depth 1 \

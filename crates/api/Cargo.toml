@@ -49,4 +49,4 @@ tokio = { workspace = true, features = ["test-util"] }
 proptest = { workspace = true }
 
 [package.metadata.cargo-machete]
-ignored = ["anyhow", "chrono", "tickvault-storage", "thiserror", "tower"]
+ignored = ["anyhow", "chrono", "tickvault-storage", "thiserror"]

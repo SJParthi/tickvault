@@ -266,12 +266,33 @@ pub const LOG_SCAN_MAX_TOTAL_BYTES: u64 = 128 * 1024 * 1024;
 /// it. 4 MiB: the largest file in the four trees is about 540 KB today.
 pub const RUNBOOK_FILE_MAX_BYTES: u64 = 4 * 1024 * 1024;
 
+/// Open a regular file without following symlinks or blocking on FIFOs
+/// (`O_NOFOLLOW | O_NONBLOCK` + `fstat` regular-file verification).
+fn open_regular_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let flags = (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32;
+        opts.custom_flags(flags);
+    }
+    let file = opts.open(path)?;
+    if !file.metadata()?.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing to read non-regular file",
+        ));
+    }
+    Ok(file)
+}
+
 /// Read at most the last `cap` bytes of `path`. `Ok((bytes, true))` when the
 /// file was longer: the cut lands mid-line, so the partial first line is
 /// dropped and only whole lines come back.
 fn read_tail_capped(path: &Path, cap: u64) -> std::io::Result<(Vec<u8>, bool)> {
     use std::io::{Read, Seek, SeekFrom};
-    let mut file = std::fs::File::open(path)?;
+    let mut file = open_regular_nofollow(path)?;
     let len = file.metadata()?.len();
     let mut out = Vec::new();
     if len <= cap {
@@ -349,7 +370,7 @@ fn clamp_tail_limit(limit: i64) -> i64 {
 fn read_whole_capped(path: &Path, cap: u64) -> std::io::Result<Option<String>> {
     use std::io::Read;
     let mut bytes = Vec::new();
-    std::fs::File::open(path)?
+    open_regular_nofollow(path)?
         .take(cap.saturating_add(1))
         .read_to_end(&mut bytes)?;
     if bytes.len() as u64 > cap {
@@ -1488,7 +1509,7 @@ pub fn tool_app_log_tail(ctx: &Ctx, limit: i64, date: Option<&str>) -> Value {
     // `pathlib_lexical` kept from the parity port; with the date shape
     // checked above there is no `.` component left for it to drop.
     let log_file = config::pathlib_lexical(&log_dir.join(format!("app.{date}.log")));
-    if !log_file.exists() {
+    if std::fs::symlink_metadata(&log_file).is_err() {
         return json!({
             "ok": false,
             "error": format!("log file not found: {}", log_file.to_string_lossy()),
@@ -1607,7 +1628,7 @@ fn grep_walk(
         {
             continue;
         }
-        let Ok(file) = std::fs::File::open(&path) else {
+        let Ok(file) = open_regular_nofollow(&path) else {
             continue;
         };
         let Ok(meta) = file.metadata() else {
@@ -1663,9 +1684,9 @@ fn grep_walk(
 
 /// the retired reference implementation `tool_grep_codebase` (max_matches fixed at 200 — the legacy
 /// registry never passes it). `Err` = the legacy runtime `Path.relative_to`
-/// ValueError for a match under an absolute `path` outside the repo root;
-/// the dispatcher maps it to the -32000 `tool grep_codebase failed: ...`
-/// wrap exactly like the legacy `except`.
+/// ValueError for an absolute `path` outside the repo root (enforced BEFORE
+/// walking so outside directories can never be probed as a regex oracle);
+/// the dispatcher maps it to the -32000 `tool grep_codebase failed: ...` wrap.
 pub fn tool_grep_codebase(
     ctx: &Ctx,
     pattern: &str,
@@ -1694,19 +1715,39 @@ pub fn tool_grep_codebase(
         }
         None => root.clone(),
     };
-    // Confine relative paths strictly inside canonical `repo_root` so `../` or
-    // symlinked subdirectories cannot escape the repository (absolute outside
-    // paths continue through the pinned `legacy_relative_to` -32000 contract).
-    if path.is_some_and(|p| !Path::new(p).is_absolute())
-        && let (Ok(canon_root), Ok(canon_search)) =
-            (root.canonicalize(), search_root.canonicalize())
-        && !canon_search.starts_with(&canon_root)
-    {
-        return Ok(json!({
-            "ok": false,
-            "pattern": pattern,
-            "error": "path escapes repository root",
-        }));
+    // Wave-12: confine ALL search paths (relative, absolute, symlinked, or
+    // POSIX `//` root) strictly inside canonical `repo_root` BEFORE walking,
+    // eliminating the outside-root file-content regex presence oracle.
+    if let Some(p) = path {
+        let is_abs = Path::new(p).is_absolute();
+        let outside = if p.starts_with("//") {
+            true
+        } else {
+            match (root.canonicalize(), search_root.canonicalize()) {
+                (Ok(canon_root), Ok(canon_search)) => !canon_search.starts_with(&canon_root),
+                (Err(_), _) => true,
+                (Ok(_), Err(_)) => {
+                    search_root
+                        .components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir))
+                        || legacy_relative_to(&search_root, root).is_none()
+                }
+            }
+        };
+        if outside {
+            if is_abs {
+                return Err(format!(
+                    "'{}' is not in the subpath of '{}' OR one path is relative and the other is absolute.",
+                    search_root.display(),
+                    root.display()
+                ));
+            }
+            return Ok(json!({
+                "ok": false,
+                "pattern": pattern,
+                "error": "path escapes repository root",
+            }));
+        }
     }
     let regex = match regex::Regex::new(pattern) {
         Ok(r) => r,
@@ -2906,33 +2947,27 @@ mod tests {
             repo_root: PathBuf::from("/definitely-not-a-real-root"),
             cfg: config::EndpointsConfig::default(),
         };
-        // the legacy runtime 3.11 `Path.relative_to` text, verified live:
-        //   ValueError: '/x/y' is not in the subpath of '/a' OR one path is
-        //   relative and the other is absolute.
+        // Wave-12: unconditional confinement rejects outside absolute paths
+        // BEFORE walking, regardless of whether the pattern matches.
         let err = tool_grep_codebase(&ctx, "GREP_OUT_NEEDLE", outside.to_str(), None).unwrap_err();
         assert_eq!(
             err,
             format!(
                 "'{}' is not in the subpath of '/definitely-not-a-real-root' OR one path is relative and the other is absolute.",
-                outside.join("needle.txt").display()
+                outside.display()
             )
         );
-        // No match under the outside dir => legacy never reaches
-        // relative_to => ok:true, zero matches on BOTH sides.
-        let ok = tool_grep_codebase(&ctx, "NO_SUCH_NEEDLE_ZZZ", outside.to_str(), None).unwrap();
-        assert_eq!(ok["ok"], json!(true));
-        assert_eq!(ok["match_count"], json!(0));
+        let err_nomatch =
+            tool_grep_codebase(&ctx, "NO_SUCH_NEEDLE_ZZZ", outside.to_str(), None).unwrap_err();
+        assert_eq!(err_nomatch, err);
         let _ = std::fs::remove_dir_all(&outside);
     }
 
     #[test]
     fn grep_double_slash_root_path_errors_like_pathlib() {
-        // Review r4 LOW-1: pathlib treats the POSIX `//` root as a
-        // DIFFERENT root part from `/`, so `path="//<root>/sub"` is NOT
-        // in the subpath of `/<root>` — the legacy runtime raises the -32000
-        // ValueError on the first match. Rust `strip_prefix` collapses
-        // `//` and would fail OPEN (ok:true); the pathlib-parts
-        // `legacy_relative_to` must error with the `//`-quoted text.
+        // Review r4 LOW-1 + Wave-12: pathlib treats the POSIX `//` root as a
+        // DIFFERENT root part from `/`, so `path="//<root>/sub"` is rejected
+        // BEFORE walking whether or not any file matches.
         let base = std::env::temp_dir().join(format!("tv-mcp-grepds-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(base.join("sub")).unwrap();
@@ -2946,17 +2981,49 @@ mod tests {
         assert_eq!(
             err,
             format!(
-                "'{double}/f.txt' is not in the subpath of '{}' OR one path is relative and the other is absolute.",
+                "'{double}' is not in the subpath of '{}' OR one path is relative and the other is absolute.",
                 base.display()
             )
         );
         // Sanity: the error text really carries the preserved `//` root.
         assert!(err.starts_with("'//"), "{err}");
-        // No match under the `//` root => relative_to never runs => ok
-        // empty on BOTH sides.
-        let ok = tool_grep_codebase(&ctx, "NO_SUCH_NEEDLE_DS", Some(&double), None).unwrap();
-        assert_eq!(ok["ok"], json!(true));
-        assert_eq!(ok["match_count"], json!(0));
+        let err_nomatch =
+            tool_grep_codebase(&ctx, "NO_SUCH_NEEDLE_DS", Some(&double), None).unwrap_err();
+        assert_eq!(err_nomatch, err);
+        // Non-existent path inside a valid root still fails open to 0 matches,
+        // while a non-existent relative escape fails closed before walking.
+        let missing_inside =
+            tool_grep_codebase(&ctx, "ANY", Some("sub/does-not-exist"), None).unwrap();
+        assert_eq!(missing_inside["ok"], json!(true));
+        assert_eq!(missing_inside["match_count"], json!(0));
+        let missing_escape =
+            tool_grep_codebase(&ctx, "ANY", Some("../does-not-exist-escape"), None).unwrap();
+        assert_eq!(missing_escape["ok"], json!(false));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_regular_nofollow_rejects_symlinks_and_directories() {
+        let base = std::env::temp_dir().join(format!("tv-mcp-nofollow-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let target = base.join("real.txt");
+        let link = base.join("link.txt");
+        std::fs::write(&target, "hello\n").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        assert!(open_regular_nofollow(&target).is_ok());
+        assert!(
+            open_regular_nofollow(&link).is_err(),
+            "O_NOFOLLOW must refuse symlinks"
+        );
+        assert!(
+            open_regular_nofollow(&base).is_err(),
+            "fstat is_file check must refuse directories"
+        );
+        assert!(read_tail_capped(&link, 1024).is_err());
+        assert!(read_whole_capped(&link, 1024).is_err());
         let _ = std::fs::remove_dir_all(&base);
     }
 

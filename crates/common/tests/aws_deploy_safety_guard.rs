@@ -457,7 +457,8 @@ fn test_regression_deploy_snapshots_before_overwrite_and_pins_source_and_binarie
         assert!(position(needle) < backup);
     }
     for needle in [
-        "chown -R ec2-user:ec2-user /opt/tickvault",
+        "chown root:root /opt/tickvault{,/bin,/bin/.next}",
+        "chown -R ec2-user:ec2-user /opt/tickvault/{config,data,logs,repo}",
         "git -C repo reset --hard",
         "cp -f repo/config/",
         "/etc/systemd/system/tickvault-host-tuning.service",

@@ -42,19 +42,48 @@
 pub mod feed_state;
 pub mod feed_state_persist;
 pub mod handlers;
+pub mod listener;
 pub mod middleware;
 pub mod public_guard;
 pub mod response_cache;
 pub mod state;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Router;
+use axum::http::StatusCode;
 use tower_http::cors::CorsLayer;
 
 use middleware::{ApiAuthConfig, request_tracing, require_bearer_auth};
 use public_guard::{PublicEndpointLimiter, public_rate_limit};
 use state::SharedAppState;
+
+/// Maximum concurrent in-flight HTTP requests accepted by the router before
+/// [`tower::load_shed::LoadShedLayer`] rejects excess load with `503`.
+pub const MAX_INFLIGHT_REQUESTS: usize = 128;
+
+/// End-to-end per-request timeout in seconds enforced by `tower::timeout`.
+pub const REQUEST_TIMEOUT_SECS: u64 = 30;
+
+/// End-to-end per-request timeout enforced by `tower::timeout`.
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(REQUEST_TIMEOUT_SECS);
+
+/// Hard request-body ceiling (64 KiB) enforced on every API route.
+pub const MAX_REQUEST_BODY_BYTES: usize = 64 * 1024;
+
+/// Maps outer `tower` middleware rejections (`Timeout` -> `408`, `LoadShed` ->
+/// `503`, other -> `500`) into clean HTTP responses so the router stays
+/// infallible. O(1).
+pub async fn handle_api_middleware_error(err: tower::BoxError) -> (StatusCode, &'static str) {
+    if err.is::<tower::timeout::error::Elapsed>() {
+        (StatusCode::REQUEST_TIMEOUT, "request timed out")
+    } else if err.is::<tower::load_shed::error::Overloaded>() {
+        (StatusCode::SERVICE_UNAVAILABLE, "server overloaded")
+    } else {
+        (StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
+    }
+}
 
 /// Builds the full axum router with all routes and middleware.
 ///
@@ -344,8 +373,20 @@ pub fn build_router_with_auth(
         .merge(fno_stocks_routes)
         .merge(debug_routes)
         .merge(protected_routes)
+        .layer(axum::extract::DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
         .layer(axum::middleware::from_fn(request_tracing))
         .layer(cors)
+        .layer(
+            tower::ServiceBuilder::new()
+                .layer(axum::error_handling::HandleErrorLayer::new(
+                    handle_api_middleware_error,
+                ))
+                .layer(tower::load_shed::LoadShedLayer::new())
+                .layer(tower::limit::ConcurrencyLimitLayer::new(
+                    MAX_INFLIGHT_REQUESTS,
+                ))
+                .layer(tower::timeout::TimeoutLayer::new(REQUEST_TIMEOUT)),
+        )
         .with_state(state)
 }
 // O(1) EXEMPT: end

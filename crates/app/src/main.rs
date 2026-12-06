@@ -5288,7 +5288,12 @@ async fn build_shared_infra(
         .context("failed to bind API server")?;
     info!(address = %bind_addr, "SHARED-INFRA BOOT: API server listening (/api/feeds reachable regardless of Dhan ON/OFF)");
     let api_handle = tokio::spawn(async move {
-        if let Err(err) = axum::serve(listener, router).await {
+        if let Err(err) = axum::serve(
+            tickvault_api::listener::HardenedTcpListener::new(listener),
+            router,
+        )
+        .await
+        {
             error!(
                 code = tickvault_common::error_code::ErrorCode::ApiServer01Exited.code_str(),
                 ?err,

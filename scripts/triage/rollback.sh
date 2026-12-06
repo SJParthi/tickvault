@@ -27,30 +27,30 @@ fi
 
 FIX_NAME="$1"
 CORR_ID="$2"
-DRY_RUN_ARG=""
+if [[ ! "${FIX_NAME}" =~ ^[A-Za-z0-9_-]+$ ]]; then
+    echo "error: invalid fix_name (allowed: [A-Za-z0-9_-]+)" >&2
+    exit 1
+fi
+ARGS=("${CORR_ID}")
+DRY_RUN_FLAG=0
 if [[ "${3:-}" == "--dry-run" ]]; then
-    DRY_RUN_ARG="--dry-run"
+    ARGS+=("--dry-run")
+    DRY_RUN_FLAG=1
 fi
 
 AUTO_FIX_LOG="data/logs/auto-fix.log"
 mkdir -p "$(dirname "${AUTO_FIX_LOG}")"
 TS=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
-
-log() {
-    echo "${TS} triage-rollback corr_id=${CORR_ID} $*" | tee -a "${AUTO_FIX_LOG}"
-}
+log() { echo "${TS} triage-rollback corr_id=${CORR_ID} $*" | tee -a "${AUTO_FIX_LOG}"; }
 
 ROLLBACK_SCRIPT="scripts/${FIX_NAME}-rollback.sh"
-
 if [[ ! -x "${ROLLBACK_SCRIPT}" ]]; then
     log "error=rollback_script_missing path=${ROLLBACK_SCRIPT}"
     exit 1
 fi
 
-log "invoking=${ROLLBACK_SCRIPT} corr_id=${CORR_ID} dry_run=${DRY_RUN_ARG:-0}"
-
-# shellcheck disable=SC2086
-if "${ROLLBACK_SCRIPT}" "${CORR_ID}" ${DRY_RUN_ARG}; then
+log "invoking=${ROLLBACK_SCRIPT} corr_id=${CORR_ID} dry_run=${DRY_RUN_FLAG}"
+if "${ROLLBACK_SCRIPT}" "${ARGS[@]}"; then
     log "rollback=ok"
     exit 0
 else
