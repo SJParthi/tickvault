@@ -130,9 +130,9 @@ fn stalled_writer_refusals(record_capacity: usize, byte_budget: u64) -> (u64, u6
     let bytes_full = Arc::new(metrics::atomics::AtomicU64::new(0));
     let idx = ws_type_index(WsType::LiveFeed);
     spill.drop_counters.ticks_lost_channel_full[idx] =
-        metrics::Counter::from_arc(Arc::clone(&record_full));
+        metrics::Counter::from_arc(Arc::<metrics::atomics::AtomicU64>::clone(&record_full));
     spill.drop_counters.ticks_lost_bytes_full[idx] =
-        metrics::Counter::from_arc(Arc::clone(&bytes_full));
+        metrics::Counter::from_arc(Arc::<metrics::atomics::AtomicU64>::clone(&bytes_full));
 
     let payload = Bytes::from_static(b"12345678");
     for (cycle, first_id) in [10, 20].into_iter().enumerate() {

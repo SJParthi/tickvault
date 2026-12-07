@@ -144,7 +144,7 @@ mod tests {
         let (mut peer, _) = listener.accept().await.unwrap();
         let control = observation_socket(&client).unwrap();
         let value = Arc::new(AtomicU64::new(0));
-        let gauge = Gauge::from_arc(Arc::clone(&value));
+        let gauge = Gauge::from_arc(Arc::<AtomicU64>::clone(&value));
         let read = || f64::from_bits(value.load(Ordering::Relaxed));
         let initial = control.recv_buffer_size().unwrap();
         let old = Registration::replace(&SLOTS[INDEX], observation_socket(&client), gauge.clone())

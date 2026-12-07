@@ -83,7 +83,7 @@ impl Fixture {
         .await;
         let mut peer = WebSocketStream::from_raw_socket(peer, Role::Server, None).await;
         let active = Arc::new(metrics::atomics::AtomicU64::new(0));
-        let gauge = metrics::Gauge::from_arc(Arc::clone(&active));
+        let gauge = metrics::Gauge::from_arc(Arc::<metrics::atomics::AtomicU64>::clone(&active));
         let (sender, orders) = broadcast::channel(4);
         let watchdog_notify = Arc::new(Notify::new());
         let session_notify = Arc::clone(&watchdog_notify);
