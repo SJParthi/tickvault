@@ -84,10 +84,9 @@ allow = [
 ]
 # GPL/AGPL/copyleft licenses are denied by default (not in allow list).
 
-[[licenses.clarify]]
-crate = "ring"
-expression = "MIT AND ISC AND OpenSSL"
-license-files = [{ path = "LICENSE", hash = 0xbd0eed23 }]
+# 2026-12-07 (Wave-16): removed `[[licenses.clarify]]` for `ring` after
+# `questdb-rs 7.3.0` switched from `ring-crypto` to `aws-lc-crypto`,
+# removing `ring` (and `getrandom 0.2.x`) from both `[graph].targets`.
 
 # --- Bans: Block specific crates (CLAUDE.md banned list) ---
 [bans]
@@ -111,7 +110,7 @@ skip = [
     # 2026-12-07 (Wave-15 audit): removed `http` and `http-body` after the
     # coordinated AWS SDK family bump unified the entire tree onto http 1.4.0
     # and http-body 1.0.1 (removing http 0.2.12 and http-body 0.4.6).
-    { crate = "getrandom", reason = "AWS SDK + ring use 0.2.x/0.3.x, our deps use 0.4.x" },
+    { crate = "getrandom", reason = "rand 0.9 / AWS SDK use 0.3.x, our deps use 0.4.x" },
     # 2026-09-09: the API server pins tower-http 0.7.1 directly (it uses only
     # CorsLayer), while reqwest 0.13.4 still pulls 0.6.x transitively. Both
     # versions therefore compile. Accepted deliberately rather than pinning

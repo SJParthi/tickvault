@@ -2920,7 +2920,7 @@ impl TickWriter {
         crate::tick_ts_placement::register_baseline();
         let sender = match encoder {
             TickIlpEncoder::Library => Sender::from_conf(ticks_ilp_http_conf(config))
-                .map(TickIlpSender::Library)
+                .map(|s| TickIlpSender::Library(Box::new(s)))
                 .map_err(|err| err.to_string()), // APPROVED: once at construction, error path only
             TickIlpEncoder::Own => {
                 crate::tick_ilp::RawIlpSender::new(&config.host, config.http_port)

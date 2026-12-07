@@ -61,7 +61,7 @@ parking_lot = "=0.12.5"
 # lives in AWS SSM (PR #764); token-cache crash recovery is file-based
 # (`crates/core/src/auth/token_cache.rs`). No remaining production
 # caller needs an in-memory KV store.
-questdb-rs = { version = "=6.1.0", features = ["chrono_timestamp"] }
+questdb-rs = { version = "=7.3.0", default-features = false, features = ["sync-sender-http", "sync-sender-tcp", "tls-webpki-certs", "aws-lc-crypto", "chrono-timestamp"] }
 
 # ---- Section 5: Observability — Metrics ----
 metrics = "=0.25.1"
