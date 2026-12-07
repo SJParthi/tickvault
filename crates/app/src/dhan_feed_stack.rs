@@ -31511,9 +31511,16 @@ mod frame_walk_accounting_tests {
     #[test]
     fn the_daily_reset_clears_the_spot_store_too() {
         let mut ingest = LiveIngest::new(TickWriter::for_test(Feed::Dhan), 8);
-        let now = u32::try_from(chrono::Utc::now().timestamp()).unwrap_or(u32::MAX);
+        // Dhan's wire `exchange_timestamp` is IST epoch seconds (UTC + 05:30).
+        // Passing raw UTC fails between 18:30-23:59 UTC (00:00-05:29 IST),
+        // when UTC is still yesterday while IST has crossed into today.
+        let now_ist = u32::try_from(
+            chrono::Utc::now().timestamp()
+                + i64::from(tickvault_common::constants::IST_UTC_OFFSET_SECONDS),
+        )
+        .unwrap_or(u32::MAX);
         assert_eq!(
-            ingest.record_spot_price(13, ExchangeSegment::IdxI, 24_500.0, now, 0),
+            ingest.record_spot_price(13, ExchangeSegment::IdxI, 24_500.0, now_ist, 0),
             crate::spot_price_store::RecordOutcome::Stored
         );
         assert_eq!(ingest.spot_prices().tracked(), 1);
@@ -31521,6 +31528,24 @@ mod frame_walk_accounting_tests {
         assert!(
             ingest.spot_prices().is_empty(),
             "yesterday's spot level must never centre today's ladder"
+        );
+    }
+
+    #[test]
+    fn record_spot_price_rejects_yesterday_ist_and_accepts_today_ist_midnight() {
+        let ingest = LiveIngest::new(TickWriter::for_test(Feed::Dhan), 8);
+        let ist_today_secs = ingest.spot_prices().trading_day().saturating_mul(86_400);
+        let today_midnight = u32::try_from(ist_today_secs).unwrap_or(u32::MAX);
+        let yesterday_last_sec = u32::try_from(ist_today_secs.saturating_sub(1)).unwrap_or(0);
+        assert_eq!(
+            ingest.record_spot_price(13, ExchangeSegment::IdxI, 24_500.0, yesterday_last_sec, 0),
+            crate::spot_price_store::RecordOutcome::StaleTradingDay,
+            "23:59:59 IST yesterday (which equals 18:29:59 UTC) must be rejected as stale"
+        );
+        assert_eq!(
+            ingest.record_spot_price(13, ExchangeSegment::IdxI, 24_500.0, today_midnight, 0),
+            crate::spot_price_store::RecordOutcome::Stored,
+            "00:00:00 IST today (even when UTC is still yesterday) must be stored"
         );
     }
 

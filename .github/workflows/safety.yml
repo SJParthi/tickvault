@@ -700,10 +700,10 @@ jobs:
           # still reported under it. print_suppressions=1 prints how many
           # reports it hid, so the log shows its reach every run.
           tsan_supp="$RUNNER_TEMP/tsan-suppressions.txt"
-          printf '%s\n' \
-            'race:tokio::runtime::io::registration_set::RegistrationSet>::allocate' \
-            > "$tsan_supp"
-          export TSAN_OPTIONS="${TSAN_OPTIONS}:suppressions=${tsan_supp}:print_suppressions=1:external_symbolizer_path=$(command -v llvm-symbolizer || true)"
+          printf '%s\n' 'race:tokio::runtime::io::registration_set::RegistrationSet>::allocate' > "$tsan_supp"
+          SYM=$(command -v llvm-symbolizer || find /usr/bin -maxdepth 1 -name 'llvm-symbolizer-*' 2>/dev/null | head -n1 || true)
+          [ -n "$SYM" ] || { sudo apt-get -qq update && sudo apt-get -qq install -y --no-install-recommends llvm && SYM=$(command -v llvm-symbolizer || find /usr/bin -maxdepth 1 -name 'llvm-symbolizer-*' 2>/dev/null | head -n1); }
+          test -x "$SYM" && export TSAN_OPTIONS="${TSAN_OPTIONS}:suppressions=${tsan_supp}:print_suppressions=1:external_symbolizer_path=${SYM}"
           : > /tmp/tsan-test.log
           declare -A verdict
           failed=()
