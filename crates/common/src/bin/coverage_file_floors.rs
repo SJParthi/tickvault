@@ -301,6 +301,10 @@ mod tests {
         assert!(parse_floors("[files]\n\"a.rs\" = 100.5\n").is_err());
         assert!(parse_floors("[files]\n\"a.rs\" = -1\n").is_err());
         assert!(parse_floors("[files]\n\"a.rs\" = 72.655\n").is_err());
+        // Exact 1e-6 scaled tolerance boundary: 1e-8 * 100.0 == 1e-6 exactly in
+        // IEEE 754 f64, so `>` accepts it while `>=` rejects it (kills `> -> >=`).
+        assert_eq!(floor_from("a.rs", 1e-8), Ok(Floor { centi: 0 }));
+        assert!(floor_from("a.rs", 2e-8).is_err());
         let ok = parse_floors("[files]\n\"a.rs\" = 72.65\n").unwrap();
         assert_eq!(ok["a.rs"], Floor { centi: 7265 });
         assert_eq!(ok["a.rs"].to_string(), "72.65");

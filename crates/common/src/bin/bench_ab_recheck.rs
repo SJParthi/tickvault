@@ -441,6 +441,43 @@ fn resolve(inp: &Inputs) -> Result<Vec<Flagged>, String> {
     Ok(flagged)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum WaitPoll {
+    Continue,
+    Done(Result<(), String>),
+}
+
+/// Classifies one `Child::try_wait()` poll against `stop_at`. Pure helper so
+/// every exit-status, exact-deadline, and `Err` arm is unit-tested cleanly.
+fn classify_try_wait(
+    outcome: std::io::Result<Option<std::process::ExitStatus>>,
+    now: Instant,
+    stop_at: Instant,
+    program: &Path,
+    mode: &str,
+    run_timeout: Duration,
+    total_timeout: Duration,
+) -> WaitPoll {
+    match outcome {
+        Ok(Some(status)) if status.success() => WaitPoll::Done(Ok(())),
+        Ok(Some(status)) => WaitPoll::Done(Err(format!(
+            "{} {mode}: exited {status}",
+            program.display()
+        ))),
+        Ok(None) if now < stop_at => WaitPoll::Continue,
+        Ok(None) => WaitPoll::Done(Err(format!(
+            "{} {mode}: killed after its deadline ({}s per run, {}s overall)",
+            program.display(),
+            run_timeout.as_secs(),
+            total_timeout.as_secs()
+        ))),
+        Err(e) => WaitPoll::Done(Err(format!(
+            "{} {mode}: wait failed: {e}",
+            program.display()
+        ))),
+    }
+}
+
 /// Runs one bench binary on the flagged ids.
 fn run_bench(inp: &Inputs, exe: &Path, mode: &str, filter: &str) -> Result<(), String> {
     let program = checked_bench_exe(exe, &inp.root, &inp.criterion.join(SAVED_BINS))?;
@@ -463,26 +500,23 @@ fn run_bench(inp: &Inputs, exe: &Path, mode: &str, filter: &str) -> Result<(), S
         .spawn()
         .map_err(|e| format!("{}: could not start: {e}", program.display()))?;
     loop {
-        match child.try_wait() {
-            Ok(Some(status)) if status.success() => return Ok(()),
-            Ok(Some(status)) => {
-                return Err(format!("{} {mode}: exited {status}", program.display()));
-            }
-            Ok(None) if Instant::now() < stop_at => std::thread::sleep(WAIT_POLL),
-            outcome => {
-                // Past the deadline (or the wait itself failed): kill it and
-                // refuse, so the gate's exit 2 stands.
+        match classify_try_wait(
+            child.try_wait(),
+            Instant::now(),
+            stop_at,
+            &program,
+            mode,
+            inp.run_timeout,
+            inp.total_timeout,
+        ) {
+            WaitPoll::Continue => std::thread::sleep(WAIT_POLL),
+            WaitPoll::Done(Ok(())) => return Ok(()),
+            WaitPoll::Done(Err(err)) => {
+                // Past the deadline (or wait/exit failed): ensure the child is
+                // killed and reaped, then refuse so the gate's exit 2 stands.
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(match outcome {
-                    Err(e) => format!("{} {mode}: wait failed: {e}", program.display()),
-                    _ => format!(
-                        "{} {mode}: killed after its deadline ({}s per run, {}s overall)",
-                        program.display(),
-                        inp.run_timeout.as_secs(),
-                        inp.total_timeout.as_secs()
-                    ),
-                });
+                return Err(err);
             }
         }
     }
@@ -976,5 +1010,189 @@ mod tests {
                 .unwrap_err()
                 .contains("not in release/deps")
         );
+    }
+
+    #[test]
+    fn total_timeout_is_twenty_minutes() {
+        // Kills `20 * 60` -> `20 + 60` / `20 / 60` arithmetic mutants.
+        assert_eq!(TOTAL_TIMEOUT, Duration::from_secs(1_200));
+        assert!(TOTAL_TIMEOUT > RUN_TIMEOUT);
+    }
+
+    #[test]
+    fn change_roots_matches_only_change_directories() {
+        let s = Scratch::new("change-roots");
+        let crit = s.0.join("target/criterion");
+        for rel in [
+            "only_new/new/estimates.json",
+            "only_base/base/estimates.json",
+            "matched/change/estimates.json",
+            "matched/new/estimates.json",
+        ] {
+            let p = crit.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, "{}").unwrap();
+        }
+        // Kills `n == "change"` -> `n != "change"`.
+        assert_eq!(change_roots(&crit), vec!["matched".to_string()]);
+    }
+
+    #[test]
+    fn resolve_accepts_exact_max_ab_benches_and_rejects_one_more() {
+        let s = Scratch::new("resolve-boundary");
+        let crit = s.0.join("target/criterion");
+        let mut gate_output = String::new();
+        let mut bench_log = format!("Running benches/pipeline.rs (target/release/deps/{BENCH})\n");
+        for i in 0..MAX_AB_BENCHES {
+            let name = format!("grp/b{i:02}");
+            let dir = crit.join("grp").join(format!("b{i:02}"));
+            std::fs::create_dir_all(dir.join("change")).unwrap();
+            std::fs::create_dir_all(dir.join("new")).unwrap();
+            std::fs::write(dir.join("change/estimates.json"), "{}").unwrap();
+            std::fs::write(
+                dir.join("new/benchmark.json"),
+                format!("{{\"full_id\":\"{name}\",\"title\":\"{name}\"}}"),
+            )
+            .unwrap();
+            gate_output.push_str(&format!(
+                "FAIL: grp_b{i:02}: +9.0% regression (lower bound +6.0%)\n"
+            ));
+            bench_log.push_str(&format!("Benchmarking {name}\n"));
+        }
+        let inp = Inputs {
+            root: s.0.clone(),
+            criterion: crit.clone(),
+            bench_log: bench_log.clone(),
+            gate_output: gate_output.clone(),
+            baseline_key: String::new(),
+            head_sha: "0".repeat(40),
+            run_timeout: RUN_TIMEOUT,
+            total_timeout: TOTAL_TIMEOUT,
+            deadline: Instant::now() + TOTAL_TIMEOUT,
+        };
+        // Exact boundary (16) must be accepted (kills `keys.len() > MAX_AB_BENCHES` -> `>=`).
+        let resolved = resolve(&inp).expect("exact MAX_AB_BENCHES must resolve");
+        assert_eq!(resolved.len(), MAX_AB_BENCHES);
+
+        // One over the boundary (17) must be refused.
+        let mut over = inp;
+        over.gate_output
+            .push_str("FAIL: grp_b99: +9.0% regression (lower bound +6.0%)\n");
+        let err = resolve(&over).unwrap_err();
+        assert!(err.contains("more than"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn classify_try_wait_covers_success_failure_deadline_and_io_error() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let prog = Path::new("target/release/deps/pipeline-6d4df94fc326a801");
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_secs(1);
+
+        assert_eq!(
+            classify_try_wait(
+                Ok(Some(std::process::ExitStatus::from_raw(0))),
+                t0,
+                t1,
+                prog,
+                "--baseline",
+                RUN_TIMEOUT,
+                TOTAL_TIMEOUT,
+            ),
+            WaitPoll::Done(Ok(()))
+        );
+
+        let WaitPoll::Done(Err(non_zero_err)) = classify_try_wait(
+            Ok(Some(std::process::ExitStatus::from_raw(7 << 8))),
+            t0,
+            t1,
+            prog,
+            "--baseline",
+            RUN_TIMEOUT,
+            TOTAL_TIMEOUT,
+        ) else {
+            panic!("non-zero exit status must return WaitPoll::Done(Err)");
+        };
+        assert!(non_zero_err.contains("exited"), "{non_zero_err}");
+
+        assert_eq!(
+            classify_try_wait(
+                Ok(None),
+                t0,
+                t1,
+                prog,
+                "--baseline",
+                RUN_TIMEOUT,
+                TOTAL_TIMEOUT,
+            ),
+            WaitPoll::Continue
+        );
+
+        // Exact deadline boundary `now == stop_at` must time out (kills `<` -> `<=`).
+        let WaitPoll::Done(Err(at_deadline_err)) = classify_try_wait(
+            Ok(None),
+            t1,
+            t1,
+            prog,
+            "--baseline",
+            RUN_TIMEOUT,
+            TOTAL_TIMEOUT,
+        ) else {
+            panic!("now == stop_at must trigger deadline failure");
+        };
+        assert!(
+            at_deadline_err.contains("killed after its deadline"),
+            "{at_deadline_err}"
+        );
+
+        let WaitPoll::Done(Err(io_err)) = classify_try_wait(
+            Err(std::io::Error::other("simulated wait error")),
+            t0,
+            t1,
+            prog,
+            "--baseline",
+            RUN_TIMEOUT,
+            TOTAL_TIMEOUT,
+        ) else {
+            panic!("try_wait Err must return WaitPoll::Done(Err)");
+        };
+        assert!(io_err.contains("wait failed:"), "{io_err}");
+        assert!(io_err.contains("simulated wait error"), "{io_err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_bench_distinguishes_zero_and_nonzero_exit_status() {
+        let true_bin = ["/usr/bin/true", "/bin/true"]
+            .into_iter()
+            .find(|p| Path::new(p).is_file())
+            .expect("unix true binary");
+        let false_bin = ["/usr/bin/false", "/bin/false"]
+            .into_iter()
+            .find(|p| Path::new(p).is_file())
+            .expect("unix false binary");
+
+        let s = Scratch::new("run-bench-exit");
+        let exe = s.0.join(format!("target/release/deps/{BENCH}"));
+        let inp = Inputs {
+            root: s.0.clone(),
+            criterion: s.0.join("target/criterion"),
+            bench_log: String::new(),
+            gate_output: String::new(),
+            baseline_key: String::new(),
+            head_sha: "0".repeat(40),
+            run_timeout: Duration::from_secs(5),
+            total_timeout: Duration::from_secs(10),
+            deadline: Instant::now() + Duration::from_secs(10),
+        };
+
+        std::fs::copy(true_bin, &exe).unwrap();
+        assert_eq!(run_bench(&inp, &exe, "--baseline", "^a$"), Ok(()));
+
+        std::fs::copy(false_bin, &exe).unwrap();
+        let err = run_bench(&inp, &exe, "--baseline", "^a$").unwrap_err();
+        assert!(err.contains("exited"), "{err}");
     }
 }
