@@ -22,10 +22,17 @@
 
 use std::hint::black_box;
 
-use criterion::{Criterion, criterion_group, criterion_main};
+use criterion::{Criterion, criterion_group};
 
 use tickvault_common::instrument_registry::{InstrumentRegistry, make_display_index_instrument};
 use tickvault_common::types::{ExchangeSegment, FeedMode};
+
+#[path = "support/batched_tail_gate.rs"]
+mod batched_tail_gate;
+
+const BUDGET_KEY: &str = "registry_get";
+const BATCH_CALLS: usize = 128;
+const BATCH_SAMPLES: usize = 20_000;
 
 /// Build a registry with N instruments for benchmarking.
 fn build_registry(count: usize) -> InstrumentRegistry {
@@ -63,10 +70,30 @@ fn bench_registry_contains(c: &mut Criterion) {
     });
 }
 
+fn instrument_registry_tail_gate() -> Result<(), String> {
+    let registry = build_registry(5000);
+    let mut gate = batched_tail_gate::BatchedGate::new("registry", BUDGET_KEY)?;
+    gate.case("get_hit", BATCH_CALLS, BATCH_SAMPLES, |_| {
+        black_box(registry.get_with_segment(black_box(10050), ExchangeSegment::IdxI)).is_some()
+    });
+    gate.case("get_miss", BATCH_CALLS, BATCH_SAMPLES, |_| {
+        black_box(registry.get_with_segment(black_box(99999), ExchangeSegment::IdxI)).is_none()
+    });
+    gate.case("contains_hit", BATCH_CALLS, BATCH_SAMPLES, |_| {
+        black_box(registry.contains_with_segment(black_box(10050), ExchangeSegment::IdxI))
+    });
+    gate.finish()
+}
+
 criterion_group!(
     benches,
     bench_registry_get_hit,
     bench_registry_get_miss,
     bench_registry_contains,
 );
-criterion_main!(benches);
+
+fn main() {
+    benches();
+    Criterion::default().configure_from_args().final_summary();
+    batched_tail_gate::run_under_bench("registry", instrument_registry_tail_gate);
+}

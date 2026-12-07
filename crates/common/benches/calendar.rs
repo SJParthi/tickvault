@@ -6,10 +6,17 @@
 use std::hint::black_box;
 
 use chrono::NaiveDate;
-use criterion::{Criterion, criterion_group, criterion_main};
+use criterion::{Criterion, criterion_group};
 
 use tickvault_common::config::{MuhuratTradingEntry, NseHolidayEntry, TradingConfig};
 use tickvault_common::trading_calendar::TradingCalendar;
+
+#[path = "../../core/benches/support/batched_tail_gate.rs"]
+mod batched_tail_gate;
+
+const BUDGET_KEY: &str = "is_trading_day";
+const BATCH_CALLS: usize = 128;
+const BATCH_SAMPLES: usize = 20_000;
 
 /// Builds a realistic TradingCalendar with 15 holidays (typical NSE year).
 fn build_calendar() -> TradingCalendar {
@@ -129,6 +136,29 @@ fn bench_is_holiday(c: &mut Criterion) {
     });
 }
 
+fn calendar_tail_gate() -> Result<(), String> {
+    let cal = build_calendar();
+    let weekday = NaiveDate::from_ymd_opt(2026, 3, 9).ok_or("invalid weekday")?;
+    let holiday = NaiveDate::from_ymd_opt(2026, 1, 26).ok_or("invalid holiday")?;
+    let weekend = NaiveDate::from_ymd_opt(2026, 3, 7).ok_or("invalid weekend")?;
+    let dussehra = NaiveDate::from_ymd_opt(2026, 10, 20).ok_or("invalid dussehra")?;
+
+    let mut gate = batched_tail_gate::BatchedGate::new("calendar", BUDGET_KEY)?;
+    gate.case("is_trading_day", BATCH_CALLS, BATCH_SAMPLES, |_| {
+        black_box(cal.is_trading_day(black_box(weekday)))
+    });
+    gate.case("is_trading_day_holiday", BATCH_CALLS, BATCH_SAMPLES, |_| {
+        !black_box(cal.is_trading_day(black_box(holiday)))
+    });
+    gate.case("is_trading_day_weekend", BATCH_CALLS, BATCH_SAMPLES, |_| {
+        !black_box(cal.is_trading_day(black_box(weekend)))
+    });
+    gate.case("is_holiday", BATCH_CALLS, BATCH_SAMPLES, |_| {
+        black_box(cal.is_holiday(black_box(dussehra)))
+    });
+    gate.finish()
+}
+
 criterion_group!(
     benches,
     bench_is_trading_day_weekday,
@@ -136,4 +166,9 @@ criterion_group!(
     bench_is_trading_day_weekend,
     bench_is_holiday,
 );
-criterion_main!(benches);
+
+fn main() {
+    benches();
+    Criterion::default().configure_from_args().final_summary();
+    batched_tail_gate::run_under_bench("calendar", calendar_tail_gate);
+}

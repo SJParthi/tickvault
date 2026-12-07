@@ -76,6 +76,11 @@ const BUDGET_MULTIPLIER_ENV: &str = "BENCH_BUDGET_MULTIPLIER";
 const MAX_BUDGET_MULTIPLIER: f64 = 10.0;
 /// Timed passes the p99 gate may take; it passes on the first within budget.
 const GATE_PASSES: u32 = 3;
+/// Set to `1` by `bench.yml`: a p99 miss prints [`TAIL_GATE_FAILED_MARKER`]
+/// and exits 0 so the median gate and Criterion baseline save still run.
+const TAIL_GATE_DEFER_ENV: &str = "BENCH_TAIL_GATE_DEFER";
+/// Marker line `bench.yml` greps for after saving the Criterion baseline.
+const TAIL_GATE_FAILED_MARKER: &str = "BENCH-TAIL-GATE-FAILED";
 
 fn tick(security_id: u64, price: f32, volume: u32) -> ParsedTick {
     ParsedTick {
@@ -444,7 +449,9 @@ fn main() {
     if std::env::args().any(|a| a == "--bench")
         && let Err(why) = fold_tail_gate()
     {
-        eprintln!("candle fold p99 gate FAILED: {why}");
-        std::process::exit(1);
+        eprintln!("{TAIL_GATE_FAILED_MARKER} candle fold p99 gate: {why}");
+        if std::env::var(TAIL_GATE_DEFER_ENV).as_deref() != Ok("1") {
+            std::process::exit(1);
+        }
     }
 }
