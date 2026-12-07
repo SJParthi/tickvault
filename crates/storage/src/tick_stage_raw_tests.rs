@@ -88,7 +88,9 @@ impl metrics::Recorder for Counters {
         let Ok(mut map) = self.map.lock() else {
             return metrics::Counter::noop();
         };
-        metrics::Counter::from_arc(Arc::clone(map.entry(name).or_default()))
+        metrics::Counter::from_arc(Arc::<std::sync::atomic::AtomicU64>::clone(
+            map.entry(name).or_default(),
+        ))
     }
     fn register_gauge(&self, _: &metrics::Key, _: &metrics::Metadata<'_>) -> metrics::Gauge {
         metrics::Gauge::noop()

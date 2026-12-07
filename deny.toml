@@ -107,11 +107,11 @@ skip = [
     # (`h2`, `hyper`, `hyper-rustls`, `rustls`, `rustls-webpki`,
     # `tokio-rustls`, `socket2`, `rand_chacha`, `aws-lc-sys`, `aws-lc-rs`,
     # `tokio-tungstenite`, `tungstenite`, `typenum`) that unified to a single
-    # version in Cargo.lock. Removing them tightens `multiple-versions = "deny"`
-    # so any reintroduced duplicate fails CI immediately.
+    # version in Cargo.lock.
+    # 2026-12-07 (Wave-15 audit): removed `http` and `http-body` after the
+    # coordinated AWS SDK family bump unified the entire tree onto http 1.4.0
+    # and http-body 1.0.1 (removing http 0.2.12 and http-body 0.4.6).
     { crate = "getrandom", reason = "AWS SDK + ring use 0.2.x/0.3.x, our deps use 0.4.x" },
-    { crate = "http", reason = "AWS SDK uses http 0.2.x, axum uses 1.x" },
-    { crate = "http-body", reason = "follows http version split" },
     # 2026-09-09: the API server pins tower-http 0.7.1 directly (it uses only
     # CorsLayer), while reqwest 0.13.4 still pulls 0.6.x transitively. Both
     # versions therefore compile. Accepted deliberately rather than pinning
@@ -143,9 +143,9 @@ skip = [
     # toml_edit 0.22 (direct) + toml_edit 0.23 (via cargo-deny internal) etc.
     # causes winnow 0.6 + 0.7 duplicate through toml_edit's parser stack.
     { crate = "winnow", reason = "toml_edit + figment parser version split" },
-    # 2026-09-16: reqwest 0.13.5 moved to base64 0.23.x while axum/lambda/tonic
-    # and `tickvault-aws-lambdas` stay on 0.22.x.
-    { crate = "base64", reason = "reqwest 0.13.5 uses 0.23.x, axum/lambda/tonic/our own aws-lambdas use 0.22.x" },
+    # 2026-12-07: reqwest 0.13.5 and tickvault-aws-lambdas use base64 0.23.x
+    # while axum/lambda/tonic still depend transitively on base64 0.22.x.
+    { crate = "base64", reason = "reqwest 0.13.5 + tickvault-aws-lambdas use 0.23.x, axum/lambda/tonic use 0.22.x" },
     # 2026-06-10: the reqwest duplicate-version skip (opentelemetry-http 0.31
     # pulled reqwest 0.12) was removed — the otel 0.32 quartet bump leaves a
     # single reqwest 0.13.x in the tree.
