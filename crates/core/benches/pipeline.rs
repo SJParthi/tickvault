@@ -6,12 +6,17 @@
 
 use std::hint::black_box;
 
-use criterion::{Criterion, criterion_group, criterion_main};
+use criterion::{Criterion, criterion_group};
 
 use tickvault_common::constants::{
     QUOTE_PACKET_SIZE, RESPONSE_CODE_QUOTE, RESPONSE_CODE_TICKER, TICKER_PACKET_SIZE,
 };
 use tickvault_core::parser::dispatcher::dispatch_frame;
+
+#[path = "support/tail_gate.rs"]
+mod tail_gate;
+
+const BUDGET_KEY: &str = "pipeline";
 
 /// Build a minimal valid binary packet.
 fn build_packet(response_code: u8, size: usize, segment: u8, security_id: u32) -> Vec<u8> {
@@ -59,5 +64,36 @@ fn bench_burst_ticker_only(c: &mut Criterion) {
     });
 }
 
+fn pipeline_tail_gate() -> Result<(), String> {
+    let mixed: Vec<Vec<u8>> = (0..100u32)
+        .map(|i| {
+            if i % 2 == 0 {
+                build_packet(RESPONSE_CODE_TICKER, TICKER_PACKET_SIZE, 2, i)
+            } else {
+                build_packet(RESPONSE_CODE_QUOTE, QUOTE_PACKET_SIZE, 3, i)
+            }
+        })
+        .collect();
+    let tickers: Vec<Vec<u8>> = (0..100u32)
+        .map(|i| build_packet(RESPONSE_CODE_TICKER, TICKER_PACKET_SIZE, 2, i))
+        .collect();
+
+    let mut gate = tail_gate::Gate::new("pipeline", BUDGET_KEY)?;
+    gate.case("single_mixed", |n| {
+        let packet = &mixed[(n as usize) % mixed.len()];
+        black_box(dispatch_frame(black_box(packet), black_box(1_000_000i64))).is_ok()
+    });
+    gate.case("single_ticker", |n| {
+        let packet = &tickers[(n as usize) % tickers.len()];
+        black_box(dispatch_frame(black_box(packet), black_box(0))).is_ok()
+    });
+    gate.finish()
+}
+
 criterion_group!(benches, bench_batch_100_mixed, bench_burst_ticker_only);
-criterion_main!(benches);
+
+fn main() {
+    benches();
+    Criterion::default().configure_from_args().final_summary();
+    tail_gate::run_under_bench("pipeline", pipeline_tail_gate);
+}

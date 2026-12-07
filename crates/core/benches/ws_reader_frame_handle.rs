@@ -49,18 +49,23 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
-use criterion::{Criterion, criterion_group, criterion_main};
+use criterion::{Criterion, criterion_group};
 
-use tickvault_core::websocket::connection::classify_frame;
+use tickvault_core::websocket::connection::{FrameClass, classify_frame};
 use tickvault_core::websocket::frame_ring::{FrameRingReceiver, frame_ring};
 use tickvault_core::websocket::pool_budget::{ConnectionSlot, DhanAccount, DhanEndpointType};
 use tickvault_core::websocket::pool_supervisor::{
-    CapturedFrame, FrameSink, RingByteBudget, WalRingSink,
+    CapturedFrame, FrameSink, FrameSinkOutcome, RingByteBudget, WalRingSink,
 };
 use tickvault_core::websocket::silent_swap::note_depth200_frame;
 use tickvault_storage::ws_frame_spill::{
-    WalEndpoint, WsFrameSpill, WsType, next_frame_seq, receipt_nanos_from,
+    AppendOutcome, WalEndpoint, WsFrameSpill, WsType, next_frame_seq, receipt_nanos_from,
 };
+
+#[path = "support/tail_gate.rs"]
+mod tail_gate;
+
+const BUDGET_KEY: &str = "ws_reader_frame_handle";
 
 /// Ring slots, same order as `FRAME_RING_CAPACITY`.
 const RING_SLOTS: usize = 65_536;
@@ -249,6 +254,110 @@ fn bench_full_frame_handle(c: &mut Criterion) {
     });
 }
 
+fn ws_reader_tail_gate() -> Result<(), String> {
+    let mut gate = tail_gate::Gate::new("ws_reader", BUDGET_KEY)?;
+    let frame = quote_frame();
+
+    gate.case("classify_frame", |_| {
+        matches!(
+            black_box(classify_frame(
+                black_box(DhanEndpointType::MainFeed),
+                black_box(&frame),
+            )),
+            FrameClass::Data
+        )
+    });
+
+    gate.case("receipt_stamp", |_| {
+        black_box(receipt_nanos_from(Instant::now())) > 0
+    });
+
+    gate.case("next_frame_seq", |_| black_box(next_frame_seq()) > 0);
+
+    {
+        let tmp = TempDirGuard::new("tail_append");
+        let spill = WsFrameSpill::new(&tmp.path).map_err(|e| format!("WsFrameSpill::new: {e}"))?;
+        let mut seq = 1_u64 << 40;
+        // Drain WAL once every BATCH (512) frames (0.2% of samples, strictly
+        // above p99 rank 198,000 of 200,000) so the bounded channel never fills.
+        gate.case("wal_append", |n| {
+            seq += 1 << 16;
+            let outcome = black_box(spill.append_with_seq_at(
+                WsType::LiveFeed,
+                frame.clone(),
+                seq,
+                1_700_000_000_000_000_000,
+                WalEndpoint::MainFeed,
+            ));
+            if (n + 1) % BATCH == 0 {
+                wait_wal_empty(&spill);
+            }
+            matches!(outcome, AppendOutcome::Spilled)
+        });
+        wait_wal_empty(&spill);
+    }
+
+    {
+        let (tx, mut rx) = frame_ring::<CapturedFrame>(RING_SLOTS);
+        let budget = RingByteBudget::with_slot_cap(1 << 30, RING_SLOTS);
+        let base = Instant::now();
+        gate.case("ring_push", |n| {
+            let pushed = tx.try_send(CapturedFrame {
+                seq: n,
+                endpoint: DhanEndpointType::MainFeed,
+                connection_index: 0,
+                received_at: base,
+                received_at_nanos: 0,
+                wal_backed: true,
+                bytes: frame.clone(),
+            });
+            let ok = black_box(pushed.is_ok());
+            if (n + 1) % BATCH == 0 {
+                drain_ring(&mut rx, &budget);
+            }
+            ok
+        });
+        drain_ring(&mut rx, &budget);
+    }
+
+    {
+        let tmp = TempDirGuard::new("tail_full");
+        let spill =
+            Arc::new(WsFrameSpill::new(&tmp.path).map_err(|e| format!("WsFrameSpill::new: {e}"))?);
+        let (tx, mut rx) = frame_ring::<CapturedFrame>(RING_SLOTS);
+        let budget = Arc::new(RingByteBudget::with_slot_cap(1 << 30, RING_SLOTS));
+        let sink = WalRingSink::new(
+            Arc::clone(&spill),
+            tx,
+            Arc::clone(&budget),
+            WsType::LiveFeed,
+            DhanEndpointType::MainFeed,
+            0,
+        );
+        let slot = ConnectionSlot {
+            account: DhanAccount::Primary,
+            endpoint: DhanEndpointType::MainFeed,
+            pool_index: 0,
+            global_index: 0,
+        };
+        let base = Instant::now();
+        gate.case("frame_handle_ns", |n| {
+            let class = classify_frame(DhanEndpointType::MainFeed, black_box(&frame));
+            note_depth200_frame(slot, &frame, base);
+            let outcome = black_box(sink.accept(frame.clone()));
+            if (n + 1) % BATCH == 0 {
+                drain_ring(&mut rx, &budget);
+                wait_wal_empty(&spill);
+            }
+            matches!(class, FrameClass::Data) && matches!(outcome, FrameSinkOutcome::Captured)
+        });
+        drain_ring(&mut rx, &budget);
+        wait_wal_empty(&spill);
+    }
+
+    gate.finish()
+}
+
 criterion_group!(
     benches,
     bench_classify,
@@ -257,4 +366,9 @@ criterion_group!(
     bench_ring_push,
     bench_full_frame_handle
 );
-criterion_main!(benches);
+
+fn main() {
+    benches();
+    Criterion::default().configure_from_args().final_summary();
+    tail_gate::run_under_bench("ws_reader", ws_reader_tail_gate);
+}
