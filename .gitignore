@@ -64,6 +64,7 @@ criterion/
 fuzz/artifacts/
 fuzz/corpus/
 fuzz/target/
+scripts/dep-freshness/target/
 
 # ---- Quality gate state files (local machine state) ----
 #

@@ -84,6 +84,7 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: write
+      issues: write
       pull-requests: write
     needs: scan
     if: needs.scan.outputs.patch_count != '0' && needs.scan.outputs.patch_count != ''
@@ -112,18 +113,18 @@ jobs:
           set -euo pipefail
           printf '%s' "$PATCH_PLAN" | base64 -d > /tmp/patches.json
           bash .claude/hooks/dep-freshness-scanner.sh --apply-plan /tmp/patches.json
-          cargo update --workspace
+          cargo update --workspace && rm -rf scripts/dep-freshness/target
           printf 'Automated patch updates from the nightly workspace scan.\n\n```\n%s\n```\n' "$(printf '%s' "$REPORT_B64" | base64 -d)" > /tmp/patch-pr.md
 
       - name: Run workspace check
         run: cargo check --workspace --locked
 
       - name: Run scoped test suites
-        run: |
-          cargo test --locked -p tickvault-common --lib
-          cargo test --locked -p tickvault-storage --lib
+        run: cargo test --locked -p tickvault-common --lib && cargo test --locked -p tickvault-storage --lib
 
       - name: Create Pull Request
+        id: cpr
+        continue-on-error: true
         uses: peter-evans/create-pull-request@3ffccacd46053766916f087ce41d627c0b8cf2d1 # v8.1.3
         with:
           commit-message: |
@@ -140,6 +141,20 @@ jobs:
             deps
             auto/patch-bump
           draft: false
+
+      - name: Fallback to PATCH drift issue if Actions PR creation is disabled
+        if: steps.cpr.outcome != 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          COUNT: ${{ needs.scan.outputs.patch_count }}
+        run: |
+          set -euo pipefail
+          git push origin --delete auto/patch-bump >/dev/null 2>&1 || true
+          gh label create deps --force >/dev/null 2>&1 || true; gh label create deps-drift-patch --force >/dev/null 2>&1 || true
+          TITLE="Dep drift: ${COUNT} PATCH upgrades verified (enable Actions PR creation to auto-PR)"
+          num=$(gh issue list --state open --label deps-drift-patch --limit 1 --json number --template '{{range .}}{{.number}}{{end}}')
+          if [ -n "$num" ]; then gh issue edit "$num" --title "$TITLE" --body-file /tmp/patch-pr.md; else gh issue create --title "$TITLE" --body-file /tmp/patch-pr.md --label deps --label deps-drift-patch; fi
 
   open_minor_issue:
     name: Open issue for MINOR drift
