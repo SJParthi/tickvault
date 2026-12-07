@@ -112,7 +112,8 @@ mod tests {
         write: WriteOutcome,
         read: ReadOutcome,
     ) -> Result<(), OrderUpdateConnectionError> {
-        let active = metrics::Gauge::from_arc(Arc::clone(&probe.active));
+        let active =
+            metrics::Gauge::from_arc(Arc::<metrics::atomics::AtomicU64>::clone(&probe.active));
         let authenticated = Arc::clone(&probe.authenticated);
         let stream = WebSocketStream::from_raw_socket(
             SessionIo { probe, write, read },

@@ -120,7 +120,7 @@ fn frame_of(bytes: Vec<u8>, seq: u64) -> CapturedFrame {
 fn counters_with_folded(cell: &Arc<AtomicU64>) -> DrainCounters {
     let noop = metrics::Counter::noop;
     DrainCounters {
-        folded: metrics::Counter::from_arc(Arc::clone(cell)),
+        folded: metrics::Counter::from_arc(Arc::<AtomicU64>::clone(cell)),
         non_tick: noop(),
         main_feed_disconnects: noop(),
         unparseable: noop(),
@@ -238,7 +238,7 @@ struct TallyCells {
 
 impl TallyCells {
     fn counters(&self) -> DrainCounters {
-        let cell = |c: &Arc<AtomicU64>| metrics::Counter::from_arc(Arc::clone(c));
+        let cell = |c: &Arc<AtomicU64>| metrics::Counter::from_arc(Arc::<AtomicU64>::clone(c));
         let mut counters = counters_with_folded(&self.folded);
         counters.ingest_ticks = cell(&self.ingest_ticks);
         counters.lag_excluded_ltt_not_advanced = cell(&self.repeat);
