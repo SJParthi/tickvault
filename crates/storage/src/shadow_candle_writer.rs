@@ -970,7 +970,7 @@ impl ShadowCandleWriter {
         }
         let new_sender = match (self.encoder, &self.own_endpoint) {
             (TickIlpEncoder::Library, _) => Sender::from_conf(conf)
-                .map(TickIlpSender::Library)
+                .map(|s| TickIlpSender::Library(Box::new(s))) // APPROVED: cold reconnect only
                 .context("shadow reconnect: ILP sender rebuild failed")?,
             (TickIlpEncoder::Own, Some((host, port))) => RawIlpSender::new(host, *port)
                 .map(TickIlpSender::Own)
