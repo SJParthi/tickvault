@@ -1207,8 +1207,8 @@ async fn classify_response(response: reqwest::Response) -> Result<(), RawSendErr
 /// The tick writer's sender: the library's, or ours.
 #[derive(Debug)]
 pub enum TickIlpSender {
-    /// The questdb-rs HTTP sender.
-    Library(questdb::ingress::Sender),
+    /// The questdb-rs HTTP sender (boxed: 264 B in questdb-rs 7 vs 40 B `Own`).
+    Library(Box<questdb::ingress::Sender>),
     /// [`RawIlpSender`].
     Own(RawIlpSender),
 }

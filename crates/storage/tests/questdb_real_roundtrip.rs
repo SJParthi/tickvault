@@ -702,13 +702,13 @@ fn refusal_table(encoder: TickIlpEncoder) -> &'static str {
 /// `ticks_ilp_http_conf`).
 fn tick_sender(cfg: &QuestDbConfig, encoder: TickIlpEncoder) -> TickIlpSender {
     match encoder {
-        TickIlpEncoder::Library => TickIlpSender::Library(
+        TickIlpEncoder::Library => TickIlpSender::Library(Box::new(
             questdb::ingress::Sender::from_conf(format!(
                 "http::addr={}:{};protocol_version=1;retry_timeout=0;request_timeout=5000;",
                 cfg.host, cfg.http_port
             ))
             .expect("library sender"), // APPROVED: test-only
-        ),
+        )),
         TickIlpEncoder::Own => TickIlpSender::Own(
             RawIlpSender::new(&cfg.host, cfg.http_port).expect("own sender"), // APPROVED: test-only
         ),

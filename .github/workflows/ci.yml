@@ -1370,7 +1370,7 @@ jobs:
       pull-requests: write
     steps:
       - name: Enable auto-merge (squash)
-        run: gh pr merge --auto --squash "$PR_URL"
+        run: state="$(gh pr view "$PR_URL" --json state --template '{{.state}}')"; [ "$state" = "MERGED" ] && exit 0; gh pr merge --auto --squash "$PR_URL"
         env:
           PR_URL: ${{ github.event.pull_request.html_url }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
