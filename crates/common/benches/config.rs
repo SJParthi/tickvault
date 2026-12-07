@@ -6,9 +6,15 @@
 
 use std::hint::black_box;
 
-use criterion::{Criterion, criterion_group, criterion_main};
+use criterion::{Criterion, criterion_group};
 
 use tickvault_common::config::ApplicationConfig;
+
+#[path = "../../core/benches/support/batched_tail_gate.rs"]
+mod batched_tail_gate;
+
+const BUDGET_KEY: &str = "config_toml_load";
+const CONFIG_SAMPLES: usize = 2_000;
 
 /// Embedded copy of a realistic base.toml for deterministic benchmarking.
 /// Avoids file I/O in the benchmark loop.
@@ -199,5 +205,26 @@ fn bench_toml_parse_and_validate(c: &mut Criterion) {
     });
 }
 
+fn config_tail_gate() -> Result<(), String> {
+    let mut gate = batched_tail_gate::BatchedGate::new("config", BUDGET_KEY)?;
+    gate.case("toml_load", 1, CONFIG_SAMPLES, |_| {
+        let parsed: Result<ApplicationConfig, _> = toml::from_str(black_box(BASE_TOML));
+        black_box(parsed.is_ok())
+    });
+    gate.case("toml_load_and_validate", 1, CONFIG_SAMPLES, |_| {
+        let parsed: Result<ApplicationConfig, _> = toml::from_str(black_box(BASE_TOML));
+        match parsed {
+            Ok(cfg) => black_box(cfg.validate().is_ok()),
+            Err(_) => false,
+        }
+    });
+    gate.finish()
+}
+
 criterion_group!(benches, bench_toml_parse, bench_toml_parse_and_validate);
-criterion_main!(benches);
+
+fn main() {
+    benches();
+    Criterion::default().configure_from_args().final_summary();
+    batched_tail_gate::run_under_bench("config", config_tail_gate);
+}

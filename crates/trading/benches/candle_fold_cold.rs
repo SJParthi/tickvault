@@ -67,6 +67,12 @@ use tickvault_trading::candles::multi_tf_aggregator::{
     AGGREGATOR_MAX_SLOTS, ConsumeStats, MultiTfAggregator,
 };
 
+#[path = "../../core/benches/support/tail_gate.rs"]
+mod tail_gate;
+
+/// Budget key in `quality/benchmark-budgets.toml`.
+const BUDGET_KEY: &str = "candles_cold_consume_tick";
+
 /// An exact multiple of 86_400 (see `candle_fold.rs`).
 const DAY: u32 = 1_779_321_600;
 /// 09:20:00 IST: the hit shape's fixed exchange time.
@@ -327,52 +333,40 @@ fn bench_cold(c: &mut Criterion) {
     group.finish();
 }
 
-/// `sorted[ceil(len × num / den) − 1]`, the nearest-rank quantile.
-fn quantile_of_sorted(sorted: &[u64], num: usize, den: usize) -> u64 {
-    if sorted.is_empty() || den == 0 {
-        return 0;
-    }
-    let rank = sorted
-        .len()
-        .saturating_mul(num)
-        .div_ceil(den)
-        .clamp(1, sorted.len());
-    sorted[rank - 1]
-}
-
-/// Times `REPORT_TICKS` ticks one by one and prints the percentiles.
-fn report(label: &str, table_count: usize, shape: Shape) {
+/// Times `tail_gate::PERCENTILE_SAMPLES` ticks one by one via the shared p99
+/// gate and verifies the fold took the claimed shape (no refusals, no seals
+/// for Hit, seals on >50% of ticks for Roll).
+fn report_case(
+    gate: &mut tail_gate::Gate,
+    label: &str,
+    table_count: usize,
+    shape: Shape,
+) -> Result<(), String> {
     let mut run = ColdRun::new(table_count, shape);
     for _ in 0..REPORT_WARMUP_TICKS {
         black_box(run.fold_one());
     }
-    let mut samples: Vec<u64> = Vec::with_capacity(REPORT_TICKS);
     let mut count = ShapeCount::default();
-    for _ in 0..REPORT_TICKS {
+    gate.case(label, |_| {
         let (table, t) = run.next();
         let agg = &mut run.tables[table];
-        let start = Instant::now();
         let stats = agg.consume_tick(Feed::Dhan, &t, None, |_, _, _, _, bar| {
             black_box(bar);
         });
-        samples.push(u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX));
         count.note(&stats);
-    }
+        !refused(&stats)
+    });
     if let Err(why) = count.check(shape) {
-        panic!("{label}: the timed report pass is the wrong shape: {why}");
+        return Err(format!(
+            "{label}: the timed report pass is the wrong shape: {why}"
+        ));
     }
-    samples.sort_unstable();
-    let (seals, refusals) = (count.seals, count.refusals);
     println!(
-        "{label}: {table_count} table(s) x {INSTRUMENTS} slots, {REPORT_TICKS} ticks, \
-         {seals} seals, {refusals} refused: p50 = {} ns, p90 = {} ns, p99 = {} ns, \
-         p99.9 = {} ns, max = {} ns",
-        quantile_of_sorted(&samples, 1, 2),
-        quantile_of_sorted(&samples, 9, 10),
-        quantile_of_sorted(&samples, 99, 100),
-        quantile_of_sorted(&samples, 999, 1_000),
-        samples.last().copied().unwrap_or(0),
+        "candles_cold/{label}: shape verified ({table_count} table(s) x {INSTRUMENTS} slots, \
+         {} ticks, {} seals, {} refused)",
+        count.ticks, count.seals, count.refusals
     );
+    Ok(())
 }
 
 /// The cost of the `Instant` pair every timed tick carries: an empty pair
@@ -386,9 +380,19 @@ fn report_instant_pair() {
     samples.sort_unstable();
     println!(
         "empty Instant pair ({REPORT_TICKS} samples): p50 = {} ns, p99 = {} ns",
-        quantile_of_sorted(&samples, 1, 2),
-        quantile_of_sorted(&samples, 99, 100),
+        tail_gate::quantile(&samples, 1, 2),
+        tail_gate::quantile(&samples, 99, 100),
     );
+}
+
+fn candle_fold_cold_tail_gate() -> Result<(), String> {
+    report_instant_pair();
+    let mut gate = tail_gate::Gate::new("candles_cold", BUDGET_KEY)?;
+    report_case(&mut gate, "cold_hit", COLD_TABLES, Shape::Hit)?;
+    report_case(&mut gate, "cold_roll", COLD_TABLES, Shape::Roll)?;
+    report_case(&mut gate, "warm_hit", 1, Shape::Hit)?;
+    report_case(&mut gate, "warm_roll", 1, Shape::Roll)?;
+    gate.finish()
 }
 
 criterion_group!(benches, bench_cold);
@@ -401,11 +405,11 @@ fn main() {
         benches();
         Criterion::default().configure_from_args().final_summary();
     }
-    if report_only || std::env::args().any(|a| a == "--bench") {
-        report_instant_pair();
-        report("cold hit", COLD_TABLES, Shape::Hit);
-        report("cold roll", COLD_TABLES, Shape::Roll);
-        report("warm hit", 1, Shape::Hit);
-        report("warm roll", 1, Shape::Roll);
+    if report_only && !std::env::args().any(|a| a == "--bench") {
+        if let Err(why) = candle_fold_cold_tail_gate() {
+            panic!("candles_cold p99 gate: {why}");
+        }
+    } else {
+        tail_gate::run_under_bench("candles_cold", candle_fold_cold_tail_gate);
     }
 }

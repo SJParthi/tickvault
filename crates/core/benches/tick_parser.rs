@@ -5,12 +5,19 @@
 
 use std::hint::black_box;
 
-use criterion::{Criterion, criterion_group, criterion_main};
+use criterion::{Criterion, criterion_group};
 
 use tickvault_common::constants::{
     QUOTE_PACKET_SIZE, RESPONSE_CODE_QUOTE, RESPONSE_CODE_TICKER, TICKER_PACKET_SIZE,
 };
 use tickvault_core::parser::dispatcher::dispatch_frame;
+
+#[path = "support/batched_tail_gate.rs"]
+mod batched_tail_gate;
+
+const BUDGET_KEY: &str = "dispatch_frame";
+const BATCH_CALLS: usize = 128;
+const BATCH_SAMPLES: usize = 20_000;
 
 /// Build a minimal valid binary packet.
 fn build_packet(response_code: u8, size: usize, segment: u8, security_id: u32) -> Vec<u8> {
@@ -57,6 +64,29 @@ fn bench_invalid_empty(c: &mut Criterion) {
     });
 }
 
+fn tick_parser_tail_gate() -> Result<(), String> {
+    let ticker = build_packet(RESPONSE_CODE_TICKER, TICKER_PACKET_SIZE, 2, 42);
+    let quote = build_packet(RESPONSE_CODE_QUOTE, QUOTE_PACKET_SIZE, 2, 42);
+    let receipt: i64 = 1_795_152_600 * 1_000_000_000;
+    let mut armed = build_packet(RESPONSE_CODE_TICKER, TICKER_PACKET_SIZE, 0, 13);
+    armed[12..16].copy_from_slice(&1_795_152_600u32.to_le_bytes());
+
+    let mut gate = batched_tail_gate::BatchedGate::new("dispatch_frame", BUDGET_KEY)?;
+    gate.case("ticker", BATCH_CALLS, BATCH_SAMPLES, |_| {
+        black_box(dispatch_frame(black_box(&ticker), black_box(0))).is_ok()
+    });
+    gate.case("quote", BATCH_CALLS, BATCH_SAMPLES, |_| {
+        black_box(dispatch_frame(black_box(&quote), black_box(0))).is_ok()
+    });
+    gate.case("ticker_ltt_armed", BATCH_CALLS, BATCH_SAMPLES, |_| {
+        black_box(dispatch_frame(black_box(&armed), black_box(receipt))).is_ok()
+    });
+    gate.case("empty_error", BATCH_CALLS, BATCH_SAMPLES, |_| {
+        black_box(dispatch_frame(black_box(&[]), black_box(0))).is_err()
+    });
+    gate.finish()
+}
+
 criterion_group!(
     benches,
     bench_ticker_parse,
@@ -64,4 +94,9 @@ criterion_group!(
     bench_ticker_parse_ltt_armed,
     bench_invalid_empty
 );
-criterion_main!(benches);
+
+fn main() {
+    benches();
+    Criterion::default().configure_from_args().final_summary();
+    batched_tail_gate::run_under_bench("dispatch_frame", tick_parser_tail_gate);
+}
