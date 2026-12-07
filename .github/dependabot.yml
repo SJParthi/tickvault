@@ -41,6 +41,10 @@ updates:
     # Group all patch + minor bumps for the same crate into one PR per week.
     # Major bumps stay as separate PRs because they may be breaking.
     groups:
+      metrics-stack:
+        patterns:
+          - "metrics"
+          - "metrics-exporter-prometheus"
       cargo-patch-and-minor:
         update-types:
           - "patch"
