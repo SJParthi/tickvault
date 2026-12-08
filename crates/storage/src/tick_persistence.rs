@@ -1744,6 +1744,7 @@ pub(crate) const fn held_spill_prefix(table: GatedTable) -> &'static str {
         GatedTable::Ticks => "held-ticks",
         GatedTable::MarketDepth => "held-market_depth",
         GatedTable::MarketDepthBook => "held-market_depth_book",
+        GatedTable::CasSnapshots => "held-cas_snapshots",
     }
 }
 
@@ -3443,6 +3444,36 @@ impl TickWriter {
         Ok(())
     }
 
+    /// Stages one `cas_snapshots` stock row (Code 9) into this writer's
+    /// pre-sized staged batch (Wave-19B).
+    ///
+    /// Shares the offload thread, spill rescue, and WAL watermark range with
+    /// `ticks` without touching `ticks`, `candles_*`, or `feed_aux_packets`.
+    /// O(1), zero heap allocation inside the staged batch's pre-size.
+    ///
+    /// # Errors
+    /// None: staging cannot fail; encoder errors are counted on the writer thread.
+    pub fn append_cas_stock(&mut self, row: &crate::cas_persistence::CasStockRow) -> Result<()> {
+        self.stage_extra(ExtraRow::CasStock(*row));
+        self.pending = self.pending.saturating_add(1);
+        self.note_pending_seq(row.capture_seq);
+        Ok(())
+    }
+
+    /// Stages one `cas_snapshots` indicative index row (Code 10 or Code 11)
+    /// into this writer's pre-sized staged batch (Wave-19B).
+    ///
+    /// O(1), zero heap allocation inside the staged batch's pre-size.
+    ///
+    /// # Errors
+    /// None: staging cannot fail; encoder errors are counted on the writer thread.
+    pub fn append_cas_index(&mut self, row: &crate::cas_persistence::CasIndexRow) -> Result<()> {
+        self.stage_extra(ExtraRow::CasIndex(*row));
+        self.pending = self.pending.saturating_add(1);
+        self.note_pending_seq(row.capture_seq);
+        Ok(())
+    }
+
     /// Stages one row (PF-4, 2026-11-06): pins the contract-name table in
     /// force now (one table load, one pointer compare) and pushes the row
     /// into the pre-sized batch. O(1), no allocation inside the pre-size; a
@@ -3659,6 +3690,7 @@ impl TickWriter {
         if !(self.table_gate)(&[GatedTable::Ticks])
             || held_part(GatedTable::TickQuotes)
             || held_part(GatedTable::FeedAuxPackets)
+            || held_part(GatedTable::CasSnapshots)
         {
             crate::ilp_table_gate::note_live_batch_held("ticks");
             let dropped = self.discard_pending();
@@ -5212,8 +5244,12 @@ impl TickWriterSink {
         let gated = self.sender.is_some();
         let keyed = |gate: fn(&[GatedTable]) -> bool, table: GatedTable| !gated || gate(&[table]);
         let main_keyed = keyed(self.table_gate, GatedTable::Ticks);
-        let held = [GatedTable::TickQuotes, GatedTable::FeedAuxPackets]
-            .map(|t| (t, !keyed(self.table_gate, t)));
+        let held = [
+            GatedTable::TickQuotes,
+            GatedTable::FeedAuxPackets,
+            GatedTable::CasSnapshots,
+        ]
+        .map(|t| (t, !keyed(self.table_gate, t)));
         batch.rows = if main_keyed && held.iter().any(|(_, h)| *h) {
             for (table, is_held) in held {
                 if !is_held {

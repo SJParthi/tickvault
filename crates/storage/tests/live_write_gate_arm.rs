@@ -96,6 +96,13 @@ fn test_arm_live_write_gate_then_live_tables_writable_waits_for_every_keyed_ensu
         rt.block_on(tickvault_storage::feed_aux_persistence::ensure_feed_aux_table(&questdb));
     assert!(!aux_all);
     assert!(
+        !live_tables_writable(&LIVE_TICK_TABLES),
+        "cas_snapshots shares the batch, so it must be keyed too"
+    );
+    let cas_all =
+        rt.block_on(tickvault_storage::cas_persistence::ensure_cas_snapshots_table(&questdb));
+    assert!(!cas_all);
+    assert!(
         live_tables_writable(&LIVE_TICK_TABLES),
         "CREATE and DEDUP ENABLE were accepted, so the tick tables are keyed"
     );

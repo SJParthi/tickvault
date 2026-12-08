@@ -285,6 +285,9 @@ fn test_every_live_table_ensure_fn_keeps_its_boot_call_site() {
         // (ts, security_id, segment, kind, capture_seq, feed) and every replay
         // duplicates. Same retry loop as `ticks`.
         ("ensure_feed_aux_table", "src/candle_ddl_boot.rs"),
+        // cas_snapshots (2026-12-08, Wave-19B) — DhanHQ v2.6 Closing Auction
+        // Session snapshots riding the tick writer's staged batch.
+        ("ensure_cas_snapshots_table", "src/candle_ddl_boot.rs"),
         ("run_live_table_ddl_at_boot", "src/main.rs"),
         // (the `rest_fetch_audit` ensure row retired 2026-09-17 with the four
         // REST-leg rows above — same removal, same reasoning, §12.11.)
@@ -488,7 +491,7 @@ fn the_live_table_loop_creates_no_view_and_requires_every_table() {
         "a view pass is back inside the live-table DDL loop"
     );
     assert!(
-        body.contains("if ticks_ok && depth_ok && feed_aux_ok {"),
+        body.contains("if ticks_ok && depth_ok && feed_aux_ok && cas_ok {"),
         "the boot-complete return must still require every live table"
     );
 }

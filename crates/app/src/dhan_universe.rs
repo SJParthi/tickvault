@@ -1860,6 +1860,9 @@ pub fn spawn_dhan_universe_rider(
     questdb: QuestDbConfig,
     snapshot_bucket: String,
 ) -> tokio::task::JoinHandle<()> {
+    crate::dhan_feed_stack::cas::set_cas_feed_enabled(config.cas_feed_enabled);
+    tickvault_storage::cas_persistence::set_cas_snapshot_enabled(config.cas_feed_enabled);
+    tickvault_storage::cas_persistence::prewarm_cas_counters();
     tokio::spawn(async move {
         if !config.enabled {
             info!("[dhan_universe] disabled — no instrument master download this boot");

@@ -1660,6 +1660,12 @@ fn line_is_positively_out_of_window(line: &[u8], is_arrival_clock: bool) -> bool
     if is_tick_quotes_line(trimmed) {
         return false;
     }
+    // A `cas_snapshots` row (Wave-19B) shares the tick buffer and carries
+    // Closing Auction Session receipt timestamps (15:30-15:40 IST) that must
+    // never be pruned by the tick session-window filter.
+    if is_cas_line(trimmed) {
+        return false;
+    }
     let Some(last) = trimmed.rsplit(|b| *b == b' ').next() else {
         return false;
     };
@@ -1965,10 +1971,14 @@ fn split_unensured_out_of_tick_file(
     for line in chunk.split_inclusive(|b| *b == b'\n') {
         match table_of(line) {
             None => kept.extend_from_slice(line),
-            // Only the two tables the tick writer stages beside its ticks
+            // Only the three tables the tick writer stages beside its ticks
             // are moved; anything else (`ticks` itself, or a depth row that
             // has no business in a tick file) holds the file as before.
-            Some(table @ (GatedTable::TickQuotes | GatedTable::FeedAuxPackets)) => {
+            Some(
+                table @ (GatedTable::TickQuotes
+                | GatedTable::FeedAuxPackets
+                | GatedTable::CasSnapshots),
+            ) => {
                 lines = lines.saturating_add(1);
                 let at = match moved.iter().position(|(t, _)| *t == table) {
                     Some(at) => at,
@@ -2066,6 +2076,13 @@ fn nanos_are_a_plausible_epoch(nanos: i64) -> bool {
     u32::try_from(secs).is_ok_and(|s| {
         (MIN_PLAUSIBLE_EXCHANGE_TS_SECS..=MAX_PLAUSIBLE_EXCHANGE_TS_SECS).contains(&s)
     })
+}
+
+/// True when an ILP line names the `cas_snapshots` table. One prefix compare, O(1).
+fn is_cas_line(line: &[u8]) -> bool {
+    let table = crate::cas_persistence::CAS_SNAPSHOTS_TABLE.as_bytes();
+    line.strip_prefix(table)
+        .is_some_and(|rest| matches!(rest.first(), Some(b',' | b' ')))
 }
 
 /// Suffix of the quarantine file that keeps spill lines older than the

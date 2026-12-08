@@ -431,6 +431,43 @@
           "refId": "A"
         }
       ]
+    },
+    {
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 25 },
+      "id": 18,
+      "title": "Closing Auction Session — CAS Live Feed (QuestDB Read-Only SELECT via PDC)",
+      "type": "row"
+    },
+    {
+      "datasource": { "type": "grafana-postgresql-datasource", "uid": "${DS_QUESTDB}" },
+      "gridPos": { "h": 6, "w": 8, "x": 0, "y": 26 },
+      "id": 19,
+      "title": "CAS Snapshots Stored Today",
+      "type": "stat",
+      "targets": [
+        {
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT count() AS cas_snapshots_today FROM cas_snapshots WHERE ts >= date_trunc('day', dateadd('m', 330, now()));",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "datasource": { "type": "grafana-postgresql-datasource", "uid": "${DS_QUESTDB}" },
+      "gridPos": { "h": 6, "w": 16, "x": 8, "y": 26 },
+      "id": 20,
+      "title": "Latest 50 CAS Snapshots — IEP, Imbalance & Indicative Index (Read-Only)",
+      "type": "table",
+      "targets": [
+        {
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT dateadd('m', -330, ts) AS snapshot_time, kind, segment, security_id, contract, index_name, iep, imbalance_qty, indicative_close, has_market_orders FROM cas_snapshots WHERE ts >= date_trunc('day', dateadd('m', 330, now())) ORDER BY ts DESC LIMIT 50;",
+          "refId": "A"
+        }
+      ]
     }
   ],
   "refresh": "30s",

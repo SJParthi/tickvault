@@ -7,6 +7,7 @@
 // deleted parser::deep_depth + parser::market_depth modules.
 use tickvault_common::tick_types::{MarketDepthLevel, ParsedTick};
 
+use super::cas::{CasIndexPacket, CasStockPacket};
 use crate::websocket::types::DisconnectCode;
 
 // ---------------------------------------------------------------------------
@@ -18,7 +19,7 @@ use crate::websocket::types::DisconnectCode;
 /// 8 bytes: response_code(u8) + msg_length(u16) + exchange_segment(u8) + security_id(u32).
 #[derive(Debug, Clone, Copy)]
 pub struct PacketHeader {
-    /// Response code identifying the packet type (1, 2, 4, 5, 6, 7, 8, 50).
+    /// Response code identifying the packet type (1, 2, 4, 5, 6, 7, 8, 9, 10, 50).
     pub response_code: u8,
     /// Total message length in bytes (as reported by Dhan).
     pub message_length: u16,
@@ -60,6 +61,11 @@ pub enum ParsedFrame {
         security_id: u64,
         exchange_segment_code: u8,
     },
+    /// Closing Auction Session (CAS) stock packet (code 9, 128 bytes).
+    /// Isolated from `Tick`/`TickWithDepth` so indicative IEP never enters candles.
+    CasStock(CasStockPacket),
+    /// Closing Auction Session (CAS) indicative index packet (code 10 12B or code 11 33B).
+    CasIndex(CasIndexPacket),
     // PR #4 (2026-05-19): `DeepDepth` variant retired.
     /// Server-initiated disconnect with reason code.
     Disconnect(DisconnectCode),

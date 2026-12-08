@@ -67,6 +67,7 @@ use tickvault_common::error_code::ErrorCode;
 use tickvault_common::feed::Feed;
 
 use crate::candle_contract_labels::CandleContractLabels;
+use crate::cas_persistence::{CasIndexRow, CasStockRow};
 use crate::feed_aux_persistence::{AuxPacketKind, AuxPacketRow};
 use crate::ilp_table_gate::GatedTable;
 use crate::tick_ilp::{TickIlpEncoder, TickRowBuffer};
@@ -147,6 +148,10 @@ pub(crate) enum ExtraRow {
     },
     /// A `feed_aux_packets` row.
     Aux(AuxPacketRow),
+    /// A `cas_snapshots` stock row (Code 9).
+    CasStock(CasStockRow),
+    /// A `cas_snapshots` indicative index row (Code 10 or Code 11).
+    CasIndex(CasIndexRow),
     /// A side row its encoder refused once (already counted); skipped by
     /// every later encode of the batch.
     Refused {
@@ -165,6 +170,7 @@ impl ExtraRow {
             #[cfg(test)]
             Self::Quote { .. } => Some(GatedTable::TickQuotes),
             Self::Aux(_) => Some(GatedTable::FeedAuxPackets),
+            Self::CasStock(_) | Self::CasIndex(_) => Some(GatedTable::CasSnapshots),
             Self::Refused { .. } => None,
         }
     }
@@ -176,6 +182,8 @@ impl ExtraRow {
             #[cfg(test)]
             Self::Tick(row) | Self::Quote { row, .. } => row.capture_seq,
             Self::Aux(row) => row.capture_seq,
+            Self::CasStock(row) => row.capture_seq,
+            Self::CasIndex(row) => row.capture_seq,
             Self::Refused { capture_seq } => *capture_seq,
         }
     }
@@ -742,6 +750,34 @@ impl StagedBatch {
                     }
                     TickRowBuffer::Own(x) => {
                         crate::feed_aux_persistence::append_aux_row_with_labels(
+                            x, feed, row, labels,
+                        )
+                    }
+                })?;
+            }
+            Some(ExtraRow::CasStock(row)) => {
+                crate::tick_persistence::append_within_marker(out, |b| match b {
+                    TickRowBuffer::Library(x) => {
+                        crate::cas_persistence::append_cas_stock_row_with_labels(
+                            x, feed, row, labels,
+                        )
+                    }
+                    TickRowBuffer::Own(x) => {
+                        crate::cas_persistence::append_cas_stock_row_with_labels(
+                            x, feed, row, labels,
+                        )
+                    }
+                })?;
+            }
+            Some(ExtraRow::CasIndex(row)) => {
+                crate::tick_persistence::append_within_marker(out, |b| match b {
+                    TickRowBuffer::Library(x) => {
+                        crate::cas_persistence::append_cas_index_row_with_labels(
+                            x, feed, row, labels,
+                        )
+                    }
+                    TickRowBuffer::Own(x) => {
+                        crate::cas_persistence::append_cas_index_row_with_labels(
                             x, feed, row, labels,
                         )
                     }

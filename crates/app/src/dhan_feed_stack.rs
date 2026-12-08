@@ -83,6 +83,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
+pub mod cas;
 mod catchup_stop;
 // M2 (2026-10-26): a catch-up round settled segment by segment.
 mod replay_chunks;
@@ -1288,7 +1289,10 @@ pub(crate) fn aux_row_for_non_tick(
     received_at_nanos: i64,
 ) -> Result<Option<AuxPacketRow>, AuxSeqRefused> {
     let (kind, security_id, segment_code) = match parsed {
-        ParsedFrame::Tick(_) | ParsedFrame::TickWithDepth(..) => return Ok(None),
+        ParsedFrame::Tick(_)
+        | ParsedFrame::TickWithDepth(..)
+        | ParsedFrame::CasStock(_)
+        | ParsedFrame::CasIndex(_) => return Ok(None),
         ParsedFrame::OiUpdate {
             security_id,
             exchange_segment_code,
@@ -1359,7 +1363,9 @@ pub(crate) fn aux_row_for_non_tick(
         }
         ParsedFrame::MarketStatus { .. }
         | ParsedFrame::Tick(_)
-        | ParsedFrame::TickWithDepth(..) => {}
+        | ParsedFrame::TickWithDepth(..)
+        | ParsedFrame::CasStock(_)
+        | ParsedFrame::CasIndex(_) => {}
     }
     Ok(Some(row))
 }
@@ -6009,15 +6015,9 @@ pub fn unknown_packet_skip(frame: &[u8], offset: usize) -> Option<usize> {
         return Some(next);
     }
     let rest = frame.get(next..)?;
-    let known = main_feed_packet_len(rest)?;
-    if known > rest.len() {
-        return None;
-    }
-    let next_stamp = usize::from(u16::from_le_bytes([
-        *rest.get(HEADER_OFFSET_MESSAGE_LENGTH)?,
-        *rest.get(HEADER_OFFSET_MESSAGE_LENGTH + 1)?,
-    ]));
-    (next_stamp == known).then_some(next)
+    let meta = tickvault_core::parser::main_feed_packet_meta(rest)?;
+    (meta.packet_len <= rest.len() && meta.stamped_len.map(usize::from) == Some(meta.packet_len))
+        .then_some(next)
 }
 
 /// Peak frame age (ms) at the drain over the last completed 60-second window.
@@ -8731,33 +8731,14 @@ pub fn drain_main_feed_frame(
             out.abandoned_bytes = out.abandoned_bytes.saturating_add(abandoned);
             return out;
         }
-        // The vendor's own length stamp, compared and COUNTED, never acted on
-        // (see `DrainCounters::main_feed_length_mismatch`). Two byte reads and
-        // one compare per packet; `end <= len` above guarantees both bytes
-        // exist, and `get` keeps the walk panic-free regardless.
-        let stamped = u16::from_le_bytes([
-            frame
-                .bytes
-                .get(offset + HEADER_OFFSET_MESSAGE_LENGTH)
-                .copied()
-                .unwrap_or(0),
-            frame
-                .bytes
-                .get(offset + HEADER_OFFSET_MESSAGE_LENGTH + 1)
-                .copied()
-                .unwrap_or(0),
-        ]);
-        if usize::from(stamped) != len {
-            c.main_feed_length_mismatch.increment(1);
-            out.length_mismatch = out.length_mismatch.saturating_add(1);
-        }
-        // Every packet the walk dispatches has a header (each known size is at
-        // least `BINARY_HEADER_SIZE`), so this counts exactly the packets the
-        // counted `dispatch_frame` would.
-        if let Some(&code) = frame.bytes.get(offset) {
-            tally.count_packet(code);
-        }
         let packet = &frame.bytes[offset..end];
+        if let Some(meta) = tickvault_core::parser::main_feed_packet_meta(packet) {
+            if meta.stamped_len.map(usize::from) != Some(meta.packet_len) {
+                c.main_feed_length_mismatch.increment(1);
+                out.length_mismatch = out.length_mismatch.saturating_add(1);
+            }
+            tally.count_packet(meta.response_code);
+        }
         match ltt_feed::dispatch_main_feed_packet(
             packet,
             received_at_nanos,
@@ -9184,6 +9165,14 @@ pub fn drain_main_feed_frame(
                         ingest.record_previous_close(security_id, segment, widened);
                     }
                 }
+            }
+            Ok(ParsedFrame::CasStock(ref cas)) => {
+                c.non_tick.increment(1);
+                let _ = cas::ingest_stock(ingest, cas, frame.seq, packets, received_at_nanos);
+            }
+            Ok(ParsedFrame::CasIndex(ref idx)) => {
+                c.non_tick.increment(1);
+                let _ = cas::ingest_index(ingest, idx, frame.seq, packets, received_at_nanos);
             }
             // Non-tick frames are real protocol traffic, not errors: OI
             // arrives as its own packet, market-status and disconnect are
@@ -17131,6 +17120,16 @@ pub fn refold_wal_frames(
                 Ok(ParsedFrame::Tick(tick)) => {
                     refold_one_tick(ingest, &tick, *frame_seq, packets, recv_millis, &mut out);
                 }
+                Ok(ParsedFrame::CasStock(ref cas)) => {
+                    out.non_tick = out.non_tick.saturating_add(1);
+                    let _ =
+                        cas::ingest_stock(ingest, cas, *frame_seq, packets, *wal_received_at_nanos);
+                }
+                Ok(ParsedFrame::CasIndex(ref idx)) => {
+                    out.non_tick = out.non_tick.saturating_add(1);
+                    let _ =
+                        cas::ingest_index(ingest, idx, *frame_seq, packets, *wal_received_at_nanos);
+                }
                 Ok(non_tick) => {
                     // Open interest, previous close, disconnect, market status.
                     // Legitimate and expected in a replayed segment, and NOT
@@ -19026,10 +19025,7 @@ async fn run_dhan_feed_stack(mut params: DhanFeedStackParams) {
     // `max_by_key` rather than `first` keeps it correct if the spot universe
     // ever spreads, and refuses a connection with zero room rather than
     // handing the attach a channel that can only reject.
-    let spot_topup = main_feed_topups
-        .into_iter()
-        .filter(|(_, spare)| *spare > 0)
-        .max_by_key(|(_, spare)| *spare);
+    let (cas_socket, spot_topup) = cas::split_socket0_for_cas(main_feed_topups);
 
     // Depth late-attach. Depth's instrument set is derived from
     // `option_chain_1m`, which the option-chain leg does not populate until its
@@ -19158,7 +19154,9 @@ async fn run_dhan_feed_stack(mut params: DhanFeedStackParams) {
         Arc::clone(&deferred_depth_cancel),
         depth_book_since,
     );
+    let cas_task = cas::spawn_cas_scheduler(cas_socket, &params.main_feed_instruments);
     let drain_outcome = drain.join().await;
+    cas_task.abort();
     deferred_depth_cancel.store(true, std::sync::atomic::Ordering::Release);
     deferred_depth_task.abort();
 
@@ -20794,8 +20792,10 @@ mod tests {
                         operator-armed probe on a depth-200 socket, never to a top-up"
                 )
             }
-            LiveSubscriptionCommand::Resubscribe { .. } => {
-                panic!("a top-up sent a Resubscribe — it must only ever Extend")
+            LiveSubscriptionCommand::Resubscribe { .. }
+            | LiveSubscriptionCommand::CasSubscribe { .. }
+            | LiveSubscriptionCommand::CasUnsubscribe { .. } => {
+                panic!("a top-up sent a non-Extend command — it must only ever Extend")
             }
         }
     }
@@ -20824,8 +20824,10 @@ mod tests {
                         operator-armed probe on a depth-200 socket, never to a top-up"
                 )
             }
-            LiveSubscriptionCommand::Resubscribe { .. } => {
-                panic!("a top-up sent a Resubscribe — it must only ever Extend")
+            LiveSubscriptionCommand::Resubscribe { .. }
+            | LiveSubscriptionCommand::CasSubscribe { .. }
+            | LiveSubscriptionCommand::CasUnsubscribe { .. } => {
+                panic!("a top-up sent a non-Extend command — it must only ever Extend")
             }
         }
     }
@@ -33153,11 +33155,11 @@ mod item_44_tests {
                 prop_assert!(next <= bytes.len());
                 if next < bytes.len() {
                     let rest = &bytes[next..];
-                    let size = main_feed_packet_len(rest);
-                    prop_assert!(size.is_some());
-                    let size = size.unwrap_or(0);
-                    prop_assert!(size <= rest.len());
-                    prop_assert_eq!(usize::from(u16::from_le_bytes([rest[1], rest[2]])), size);
+                    let meta = tickvault_core::parser::main_feed_packet_meta(rest);
+                    prop_assert!(meta.is_some());
+                    let meta = meta.expect("checked");
+                    prop_assert!(meta.packet_len <= rest.len());
+                    prop_assert_eq!(meta.stamped_len.map(usize::from), Some(meta.packet_len));
                 }
             }
         }

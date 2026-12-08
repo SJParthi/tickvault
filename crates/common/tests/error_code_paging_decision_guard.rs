@@ -44,6 +44,10 @@ const LOG_ONLY_CODES: &[&str] = &[
     "BAR-MISMATCH-01",
     "BAR-MISMATCH-02",
     "BAR-MISMATCH-03",
+    // 2026-12-08 (Wave-19B): DhanHQ v2.6 CAS capture anomaly (804 safety latch,
+    // fail-closed subscribe refusal, Tier-3 DLQ I/O, or conservation mismatch).
+    // Log-only: 0 new CloudWatch metric filters / 0 new pages (noise lock §3).
+    "CAS-CAPTURE-01",
     "DATA-800",
     "DATA-804",
     "DATA-806",

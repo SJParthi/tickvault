@@ -1167,6 +1167,14 @@ pub enum ErrorCode {
     /// Dormant today (the trading pipeline has no production spawn site).
     /// Severity::Medium.
     PipelineLag01TicksSkipped,
+    /// CAS-CAPTURE-01 (Wave-19B, SEBI CAS 2.0 / DhanHQ v2.6 CAS Live Feed):
+    /// Closing Auction Session capture degraded — Socket-0 CAS overlay tripped
+    /// the 804 safety breaker, CAS cohort empty/unreadable, CAS DDL/ILP/DLQ
+    /// error, or non-finite CAS payload dropped (`stage` names the leg).
+    /// Log-sink-only (no CloudWatch filter, no Telegram page). Severity::Medium;
+    /// `is_auto_triage_safe() == false` (operator investigates broker/plan/wire
+    /// cause).
+    CasCapture01Anomaly,
 }
 
 impl ErrorCode {
@@ -1372,6 +1380,7 @@ impl ErrorCode {
             Self::ApiServer01Exited => "API-SERVER-01",
             Self::TickGap01TrackerGap => "TICK-GAP-01",
             Self::PipelineLag01TicksSkipped => "PIPELINE-LAG-01",
+            Self::CasCapture01Anomaly => "CAS-CAPTURE-01",
         }
     }
 
@@ -1648,7 +1657,8 @@ impl ErrorCode {
             | Self::Proc03Panicked
             | Self::ApiServer01Exited
             | Self::TickGap01TrackerGap
-            | Self::PipelineLag01TicksSkipped => Severity::Medium,
+            | Self::PipelineLag01TicksSkipped
+            | Self::CasCapture01Anomaly => Severity::Medium,
             // Low: trading-day / Dhan other
             // PR #6a (2026-05-19): I-P1-01 (DailyScheduler) + I-P1-02 (DeltaFieldCoverage) retired
             Self::InstrumentP2TradingDayGuard
@@ -1897,6 +1907,8 @@ impl ErrorCode {
             Self::ExitOrder01ExecutionDegraded | Self::ExitVerify01Degraded => {
                 ".claude/rules/project/dhan-exit-order-lockout-2026-07-14.md"
             }
+            // Wave-19B (2026-12-08): DhanHQ v2.6 CAS Live Feed capture
+            Self::CasCapture01Anomaly => "docs/error-runbooks/cas-capture-error-codes.md",
             // Cadence scheduler RETIRED 2026-09-16 with `crates/core/src/cadence/`.
         }
     }
@@ -1961,6 +1973,10 @@ impl ErrorCode {
                                                 // divergence is never auto-actioned). The operator judges
                                                 // which book — ours, the broker's, or the co-tenant's
                                                 // activity — explains the residual (§37 doctrine).
+                // CAS-CAPTURE-01 (Wave-19B, 2026-12-08): CAS overlay 804
+                // breaker or broker plan/schema degradation is operator-triaged
+                // so auto-triage never retries CAS on Socket 0.
+                | Self::CasCapture01Anomaly
         ) {
             return false;
         }
@@ -2157,6 +2173,7 @@ impl ErrorCode {
             Self::ApiServer01Exited,
             Self::TickGap01TrackerGap,
             Self::PipelineLag01TicksSkipped,
+            Self::CasCapture01Anomaly,
         ]
     }
 }
@@ -2599,9 +2616,27 @@ mod tests {
                 || s.starts_with("NET-RTT-")
                 // Plan item LF-7 (2026-11-12): the daily live paper fill
                 // calibration report.
-                || s.starts_with("LIVE-FILL-");
+                || s.starts_with("LIVE-FILL-")
+                // Wave-19B (2026-12-08): DhanHQ v2.6 CAS Live Feed capture.
+                || s.starts_with("CAS-CAPTURE-");
             assert!(has_known_prefix, "unexpected code prefix: {s}");
         }
+    }
+
+    #[test]
+    fn test_cas_capture_01_contract() {
+        let code = ErrorCode::CasCapture01Anomaly;
+        assert_eq!(code.code_str(), "CAS-CAPTURE-01");
+        assert_eq!(code.severity(), Severity::Medium);
+        assert!(!code.is_auto_triage_safe());
+        assert_eq!(
+            code.runbook_path(),
+            "docs/error-runbooks/cas-capture-error-codes.md"
+        );
+        assert_eq!(
+            "CAS-CAPTURE-01".parse::<ErrorCode>(),
+            Ok(ErrorCode::CasCapture01Anomaly)
+        );
     }
 
     #[test]
@@ -2798,13 +2833,14 @@ mod tests {
                 | ErrorCode::Proc03Panicked
                 | ErrorCode::ApiServer01Exited
                 | ErrorCode::TickGap01TrackerGap
-                | ErrorCode::PipelineLag01TicksSkipped => true,
+                | ErrorCode::PipelineLag01TicksSkipped
+                | ErrorCode::CasCapture01Anomaly => true,
             };
             assert!(matched);
         }
         assert_eq!(
             seen.len(),
-            147,
+            148,
             "update count + exhaustive match when adding ErrorCode variants"
         );
     }

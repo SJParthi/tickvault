@@ -16,6 +16,7 @@
 
 pub mod board;
 pub mod board_page;
+pub mod cas_debug;
 pub mod dashboard_page;
 pub mod debug;
 pub mod feeds;

@@ -224,8 +224,65 @@ pub const RESPONSE_CODE_MARKET_STATUS: u8 = 7;
 /// Response code for full packet (162 bytes).
 pub const RESPONSE_CODE_FULL: u8 = 8;
 
+/// Response code for Closing Auction Session (CAS) stock packet (128 bytes).
+/// DhanHQ v2.6 `cas_feed.py` (`<BHBIfii` + 5×20B depth + `<if>`).
+pub const RESPONSE_CODE_CAS_STOCK: u8 = 9;
+
+/// Response code for live CAS indicative index value packet (12 bytes).
+/// Header(8) + `f32` indicative value (verified on live Nov 23, 2026 captures).
+pub const RESPONSE_CODE_CAS_INDEX_VALUE: u8 = 10;
+
+/// Response code for CAS indicative index name packet (33 bytes, **SWAPPED HEADER**).
+/// Wire layout: `msg_length: u16 LE (= 33)` at bytes `0..=1`, `response_code: u8 (= 11)`
+/// at byte `2`, `exchange_segment: u8` at byte `3`, `index_name: [u8; 21]` at `4..=24`,
+/// `indicative_close: f64 LE` at `25..=32`.
+pub const RESPONSE_CODE_CAS_INDEX_NAME: u8 = 11;
+
 /// Response code for disconnect (10 bytes).
 pub const RESPONSE_CODE_DISCONNECT: u8 = 50;
+
+/// CAS stock packet size in bytes: Header(8) + IEP(4) + BuyQty(4) + SellQty(4)
+/// + 5×20B Depth(100) + ImbalanceQty(4) + ReferencePrice(4) = 128 bytes.
+pub const CAS_STOCK_PACKET_SIZE: usize = 128;
+
+/// CAS indicative index value packet size in bytes: Header(8) + Value(f32) = 12 bytes.
+pub const CAS_INDEX_VALUE_PACKET_SIZE: usize = 12;
+
+/// CAS indicative index name packet size in bytes: Len(2) + Code(1) + Seg(1)
+/// + IndexName(21) + IndicativeClose(f64) = 33 bytes.
+pub const CAS_INDEX_NAME_PACKET_SIZE: usize = 33;
+
+/// Fixed UTF-8/ASCII index name length in a Code 11 CAS index packet.
+pub const CAS_INDEX_NAME_LEN: usize = 21;
+
+/// NSE wire sentinel price (`-0.01`) denoting At-The-Open / Market orders (ATO)
+/// inside a Code 9 CAS 5-level depth book.
+pub const CAS_ATO_PRICE_SENTINEL: f32 = -0.01;
+
+/// Byte offsets inside a Code 9 (128-byte) CAS stock packet.
+pub const CAS_STOCK_OFFSET_IEP: usize = 8;
+/// Total buy quantity at IEP (`i32` LE) offset in Code 9 CAS packet.
+pub const CAS_STOCK_OFFSET_BUY_QTY: usize = 12;
+/// Total sell quantity at IEP (`i32` LE) offset in Code 9 CAS packet.
+pub const CAS_STOCK_OFFSET_SELL_QTY: usize = 16;
+/// Start of 5×20B depth array offset in Code 9 CAS packet.
+pub const CAS_STOCK_OFFSET_DEPTH: usize = 20;
+/// Indicative imbalance quantity (`i32` LE, signed) offset in Code 9 CAS packet.
+pub const CAS_STOCK_OFFSET_IMBALANCE_QTY: usize = 120;
+/// CAS reference price (`f32` LE, 15:15–15:30 VWAP) offset in Code 9 CAS packet.
+pub const CAS_STOCK_OFFSET_REFERENCE_PRICE: usize = 124;
+
+/// Indicative index value (`f32` LE) offset in Code 10 (12-byte) CAS packet.
+pub const CAS_INDEX_VALUE_OFFSET_VALUE: usize = 8;
+
+/// Swapped-header offsets in Code 11 (33-byte) CAS index-name packet.
+pub const CAS_INDEX_NAME_OFFSET_CODE: usize = 2;
+/// Exchange segment (`u8`) offset in Code 11 CAS index-name packet.
+pub const CAS_INDEX_NAME_OFFSET_SEGMENT: usize = 3;
+/// 21-byte index name slice start offset in Code 11 CAS index-name packet.
+pub const CAS_INDEX_NAME_OFFSET_NAME: usize = 4;
+/// Indicative close (`f64` LE) offset in Code 11 CAS index-name packet.
+pub const CAS_INDEX_NAME_OFFSET_VALUE: usize = 25;
 
 // ---------------------------------------------------------------------------
 // Dhan WebSocket V2 — Market Status Codes
@@ -246,8 +303,8 @@ pub const MARKET_STATUS_POST_CLOSE: u16 = 3;
 // ---------------------------------------------------------------------------
 // Dhan WebSocket V2 — Subscription Request Codes
 // Source: Dhan official API spec; verified in vendor SDK v2 (src/dhanhq/marketfeed.py)
-// Subscribe codes: 15 (Ticker), 17 (Quote), 21 (Full).
-// Unsubscribe = subscribe_code + 1: 16 (Ticker), 18 (Quote), 22 (Full).
+// Subscribe codes: 15 (Ticker), 17 (Quote), 21 (Full), 23 (CAS on MainFeed).
+// Unsubscribe = subscribe_code + 1: 16 (Ticker), 18 (Quote), 22 (Full), 24 (CAS on MainFeed).
 // Disconnect = 12 (closes the WebSocket connection).
 // ---------------------------------------------------------------------------
 
@@ -295,6 +352,14 @@ pub const FEED_REQUEST_FULL: u8 = 21;
 
 /// Unsubscribe Full mode.
 pub const FEED_UNSUBSCRIBE_FULL: u8 = 22;
+
+/// Subscribe Closing Auction Session (CAS) mode on MainFeed (`api-feed.dhan.co`).
+/// Unsubscribe = 24. (Distinct from `FEED_REQUEST_TWENTY_DEPTH = 23` which targets
+/// the separate `depth-api-feed.dhan.co` endpoint whose unsubscribe is 25.)
+pub const FEED_REQUEST_CAS: u8 = 23;
+
+/// Unsubscribe Closing Auction Session (CAS) mode on MainFeed (`api-feed.dhan.co`).
+pub const FEED_UNSUBSCRIBE_CAS: u8 = 24;
 
 // ---------------------------------------------------------------------------
 // Market Depth — Standard (5-Level)
@@ -2147,6 +2212,11 @@ pub const QUESTDB_TABLE_MARKET_DEPTH: &str = "market_depth";
 
 /// QuestDB table: previous close reference data from code 6 packets.
 pub const QUESTDB_TABLE_PREVIOUS_CLOSE: &str = "previous_close";
+
+/// QuestDB table: Closing Auction Session (CAS) stock & index snapshots from
+/// DhanHQ v2.6 codes 9 (128B stock CAS), 10 (12B index value), and 11 (33B
+/// swapped-header index name). Isolated from `ticks` and `market_depth`.
+pub const QUESTDB_TABLE_CAS_SNAPSHOTS: &str = "cas_snapshots";
 
 // PR-E (2026-05-26): QUESTDB_TABLE_HISTORICAL_CANDLES retired alongside
 // the deleted Dhan historical fetch chain. The table no longer exists.
@@ -4108,10 +4178,39 @@ mod tests {
             QUESTDB_TABLE_TICKS,
             QUESTDB_TABLE_MARKET_DEPTH,
             QUESTDB_TABLE_PREVIOUS_CLOSE,
+            QUESTDB_TABLE_CAS_SNAPSHOTS,
         ];
         for table in tables {
             assert!(!table.is_empty(), "QuestDB table name is empty");
         }
+    }
+
+    #[test]
+    fn test_cas_wire_protocol_constants() {
+        assert_eq!(FEED_REQUEST_CAS, 23);
+        assert_eq!(FEED_UNSUBSCRIBE_CAS, 24);
+        assert_eq!(RESPONSE_CODE_CAS_STOCK, 9);
+        assert_eq!(RESPONSE_CODE_CAS_INDEX_VALUE, 10);
+        assert_eq!(RESPONSE_CODE_CAS_INDEX_NAME, 11);
+        assert_eq!(CAS_STOCK_PACKET_SIZE, 128);
+        assert_eq!(CAS_INDEX_VALUE_PACKET_SIZE, 12);
+        assert_eq!(CAS_INDEX_NAME_PACKET_SIZE, 33);
+        assert_eq!(CAS_INDEX_NAME_LEN, 21);
+        assert_eq!(CAS_STOCK_OFFSET_IEP, BINARY_HEADER_SIZE);
+        assert_eq!(
+            CAS_STOCK_OFFSET_DEPTH + MARKET_DEPTH_LEVELS * MARKET_DEPTH_LEVEL_SIZE,
+            CAS_STOCK_OFFSET_IMBALANCE_QTY
+        );
+        assert_eq!(CAS_STOCK_OFFSET_REFERENCE_PRICE + 4, CAS_STOCK_PACKET_SIZE);
+        assert_eq!(
+            CAS_INDEX_VALUE_OFFSET_VALUE + 4,
+            CAS_INDEX_VALUE_PACKET_SIZE
+        );
+        assert_eq!(
+            CAS_INDEX_NAME_OFFSET_NAME + CAS_INDEX_NAME_LEN,
+            CAS_INDEX_NAME_OFFSET_VALUE
+        );
+        assert_eq!(CAS_INDEX_NAME_OFFSET_VALUE + 8, CAS_INDEX_NAME_PACKET_SIZE);
     }
 
     // --- Depth Level Offsets ---

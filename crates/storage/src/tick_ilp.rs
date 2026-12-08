@@ -155,6 +155,11 @@ pub trait IlpLine {
     /// # Errors
     /// Out of order.
     fn column_str(&mut self, name: &'static str, value: &str) -> Result<(), TickIlpError>;
+    /// Writes one boolean column (`t` / `f` in ILP v1).
+    ///
+    /// # Errors
+    /// Out of order.
+    fn column_bool(&mut self, name: &'static str, value: bool) -> Result<(), TickIlpError>;
     /// Ends the row with its designated timestamp in nanoseconds.
     ///
     /// # Errors
@@ -203,6 +208,11 @@ impl IlpLine for Buffer {
     #[inline]
     fn column_str(&mut self, name: &'static str, value: &str) -> Result<(), TickIlpError> {
         Buffer::column_str(self, library_column(name), value)?;
+        Ok(())
+    }
+    #[inline]
+    fn column_bool(&mut self, name: &'static str, value: bool) -> Result<(), TickIlpError> {
+        Buffer::column_bool(self, library_column(name), value)?;
         Ok(())
     }
     #[inline]
@@ -639,6 +649,13 @@ impl IlpLine for OwnIlpBuffer {
     }
 
     #[inline]
+    fn column_bool(&mut self, name: &'static str, value: bool) -> Result<(), TickIlpError> {
+        self.begin_column(name)?;
+        self.bytes.push(if value { b't' } else { b'f' });
+        Ok(())
+    }
+
+    #[inline]
     fn at_nanos(&mut self, nanos: i64) -> Result<(), TickIlpError> {
         if !matches!(self.state, LineState::Symbol | LineState::Column) {
             return Err(TickIlpError::Encoder(
@@ -852,6 +869,13 @@ impl IlpLine for TickRowBuffer {
         match self {
             Self::Library(b) => IlpLine::column_str(b, name, value),
             Self::Own(b) => IlpLine::column_str(b, name, value),
+        }
+    }
+    #[inline]
+    fn column_bool(&mut self, name: &'static str, value: bool) -> Result<(), TickIlpError> {
+        match self {
+            Self::Library(b) => IlpLine::column_bool(b, name, value),
+            Self::Own(b) => IlpLine::column_bool(b, name, value),
         }
     }
     #[inline]

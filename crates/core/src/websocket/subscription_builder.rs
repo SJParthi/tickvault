@@ -276,6 +276,55 @@ pub fn build_disconnect_message() -> String {
 }
 
 // ---------------------------------------------------------------------------
+// Closing Auction Session (CAS) — MainFeed dynamic overlay (RequestCode 23/24)
+// ---------------------------------------------------------------------------
+
+/// Rejects any segment outside NSE cash equities (`NSE_EQ`) and indices (`IDX_I`)
+/// for the MainFeed CAS overlay (DhanHQ v2.6 CAS Live Feed).
+fn validate_cas_segment_str(segment: &str) -> Result<(), String> {
+    match segment {
+        "NSE_EQ" | "IDX_I" => Ok(()),
+        other => Err(format!(
+            "CAS overlay only accepts NSE_EQ and IDX_I segments, got {other:?}"
+        )),
+    }
+}
+
+/// Builds batched MainFeed CAS subscribe messages (RequestCode `23`).
+///
+/// Composite-deduped on `(exchange_segment, security_id)` and chunked to at
+/// most `batch_size.min(SUBSCRIPTION_BATCH_SIZE)` (100) instruments per message.
+/// Refuses the entire batch if any instrument sits outside `NSE_EQ` / `IDX_I`.
+pub fn build_cas_subscription_messages(
+    instruments: &[InstrumentSubscription],
+    batch_size: usize,
+) -> Result<Vec<String>, String> {
+    for instrument in instruments {
+        validate_cas_segment_str(&instrument.exchange_segment)?;
+    }
+    Ok(build_batched(
+        instruments,
+        tickvault_common::constants::FEED_REQUEST_CAS,
+        batch_size,
+    ))
+}
+
+/// Builds batched MainFeed CAS unsubscribe messages (RequestCode `24`).
+///
+/// Mirror of [`build_cas_subscription_messages`]: does not refuse unknown
+/// segments so a cleanup unsubscribe can never strand an instrument on the wire.
+pub fn build_cas_unsubscription_messages(
+    instruments: &[InstrumentSubscription],
+    batch_size: usize,
+) -> Vec<String> {
+    build_batched(
+        instruments,
+        tickvault_common::constants::FEED_UNSUBSCRIBE_CAS,
+        batch_size,
+    )
+}
+
+// ---------------------------------------------------------------------------
 // 20-level depth
 // ---------------------------------------------------------------------------
 

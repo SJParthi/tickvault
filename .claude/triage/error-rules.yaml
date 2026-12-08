@@ -2526,3 +2526,17 @@ rules:
       least the error threshold of ticks, so their signals were not
       evaluated; the ticks themselves are captured elsewhere. Dormant today.
       Look for a stall on the pipeline task.
+
+  - name: cas-capture-01-anomaly-escalate
+    match:
+      code: CAS-CAPTURE-01
+    action: escalate
+    runbook_path: docs/error-runbooks/cas-capture-error-codes.md
+    confidence: 0.85
+    cooldown_secs: 600
+    justification: >-
+      CAS-CAPTURE-01 = DhanHQ v2.6 Closing Auction Session (15:30-15:40 IST)
+      capture anomaly on Socket 0 (804 safety breaker abort, fail-closed
+      subscribe refusal, wire write failure, Tier-3 CAS DLQ write failure, or
+      conservation mismatch). Log-only; continuous F&O and spot feeds remain
+      protected. Inspect /api/debug/cas and cas_snapshots in QuestDB.

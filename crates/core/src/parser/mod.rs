@@ -69,6 +69,8 @@
 // wire format nobody has seen live, which is how a review becomes a rubber
 // stamp. Recorded rather than quietly skipped.
 #[cfg_attr(not(test), deny(clippy::indexing_slicing))]
+pub mod cas;
+#[cfg_attr(not(test), deny(clippy::indexing_slicing))]
 pub mod depth;
 #[cfg_attr(not(test), deny(clippy::indexing_slicing))]
 pub mod disconnect;
@@ -99,15 +101,19 @@ pub mod truedata_router;
 pub mod truedata_session;
 pub mod types;
 
+pub use cas::{
+    CasIndexPacket, CasStockPacket, is_ato_price_sentinel, is_swapped_cas_index_name,
+    parse_cas_index_name_packet, parse_cas_index_value_packet, parse_cas_stock_packet,
+};
 pub use depth::{
     DepthFeedKind, DepthFrameIter, DepthLevelBuffer, DepthPacket, DepthPacketHeader, DepthPayload,
     DepthSide, DepthSplitStop, depth_level_count, depth_packet_len, parse_depth_header,
     parse_depth_packet, split_depth_frame,
 };
 pub use dispatcher::{
-    count_packets_by_response_code, dispatch_depth_packet, dispatch_frame,
-    dispatch_frame_uncounted, dispatch_frame_uncounted_unstamped, prewarm_dispatcher_counters,
-    raw_last_trade_time,
+    MainFeedPacketMeta, count_packets_by_response_code, dispatch_depth_packet, dispatch_frame,
+    dispatch_frame_uncounted, dispatch_frame_uncounted_unstamped, main_feed_packet_meta,
+    prewarm_dispatcher_counters, raw_last_trade_time,
 };
 pub use order_update::{
     OrderUpdateParseError, build_order_update_login, is_hollow_order_update, parse_order_update,

@@ -241,6 +241,11 @@ pub fn build_router_with_auth(
             "/api/debug/speed-health",
             axum::routing::get(handlers::speed_health::speed_health),
         )
+        // Wave-19B: O(1) read-only CAS capture telemetry (0 SQL, 0 locks).
+        .route(
+            "/api/debug/cas",
+            axum::routing::get(handlers::cas_debug::cas_debug),
+        )
         .route_layer(axum::middleware::from_fn_with_state(
             auth_config,
             require_bearer_auth,

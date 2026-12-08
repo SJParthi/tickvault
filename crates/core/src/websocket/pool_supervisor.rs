@@ -5975,6 +5975,12 @@ impl ConnectionSupervisor {
         self.last_disconnect_code
     }
 
+    /// True once this connection's single fatal-disconnect respawn has been spent.
+    #[must_use]
+    pub const fn respawn_used(&self) -> bool {
+        self.respawn_used
+    }
+
     fn enter_backoff(&mut self, reason: ReconnectReason, verdict: FlapVerdict, now: Instant) {
         // 808 refresh-once: a close other than 808 on a socket that delivered
         // frames ends the episode (the fresh token worked). An 808 decides for
@@ -7125,6 +7131,29 @@ pub enum LiveSubscriptionCommand {
         /// Where the connection reports what actually happened. `None` when
         /// the sender does not need the answer; a dropped receiver is ignored.
         ack: Option<tokio::sync::oneshot::Sender<ResubscribeOutcome>>,
+    },
+    /// Wave-19B (2026-12-08): dynamically overlay Closing Auction Session
+    /// (`RequestCode: 23`) subscriptions onto existing MainFeed Socket 0
+    /// (0 extra sockets) with a monotonic `expires_at` deadline and an
+    /// 804 safety circuit-breaker.
+    CasSubscribe {
+        /// NSE_EQ + IDX_I instruments to subscribe in CAS mode (code 23).
+        instruments: Vec<SubscribeInstrument>,
+        /// Monotonic deadline past which mid-CAS reconnect replay stops.
+        expires_at: tokio::time::Instant,
+        /// IST `YYYYMMDD` session day for per-day 804 breaker latching.
+        session_day_ist: u32,
+        /// Optional reply channel reporting what reached the wire.
+        ack: Option<tokio::sync::oneshot::Sender<CasOutcome>>,
+    },
+    /// Wave-19B (2026-12-08): dynamically tear down Socket 0's CAS overlay
+    /// (`RequestCode: 24`) and cycle overlapping `IDX_I` instruments through
+    /// `18 -> 17` so continuous index quotes stay live through 15:45 IST.
+    CasUnsubscribe {
+        /// IST `YYYYMMDD` session day.
+        session_day_ist: u32,
+        /// Optional reply channel reporting removal & restore counts.
+        ack: Option<tokio::sync::oneshot::Sender<CasOutcome>>,
     },
 }
 
@@ -9080,6 +9109,18 @@ pub trait DhanFeedSocket: Send {
         let _ = batch;
         WriteTicket::resolved(self.write_generation(), Err(SocketFailure))
     }
+    /// Send ONE MainFeed CAS subscribe message (RequestCode 23) for `batch`.
+    /// Default refuses fail-closed so non-CAS test transports need no changes.
+    fn send_cas_subscribe(&mut self, batch: &[SubscribeInstrument]) -> WriteTicket {
+        let _ = batch;
+        WriteTicket::resolved(self.write_generation(), Err(SocketFailure))
+    }
+    /// Send ONE MainFeed CAS unsubscribe message (RequestCode 24) for `batch`.
+    /// Default refuses fail-closed so non-CAS test transports need no changes.
+    fn send_cas_unsubscribe(&mut self, batch: &[SubscribeInstrument]) -> WriteTicket {
+        let _ = batch;
+        WriteTicket::resolved(self.write_generation(), Err(SocketFailure))
+    }
     /// Send ONE client-originated keepalive Ping.
     ///
     /// Required, not defaulted, deliberately: a default that quietly returned
@@ -10074,11 +10115,16 @@ where
     // R7 (2026-10-01): one RESILIENCE-01 line per dial-refusal EPISODE, not
     // one per 5 s poll. Re-armed by the first permitted dial.
     let mut dial_refusal_reported = false;
+    let mut cas_overlay = cas::CasOverlayState::default();
 
     loop {
         match action {
             SupervisorAction::Park { reason } => {
                 close_capturing(&mut socket, &*sink).await;
+                cas_overlay.on_disconnect(
+                    supervisor.last_disconnect_code(),
+                    tokio::time::Instant::now(),
+                );
                 // Parked for the session: the wire carries nothing from here.
                 publish_connection_instruments(&supervisor.slot(), 0);
                 note_held_cleared(&mut supervisor);
@@ -10153,6 +10199,10 @@ where
                     action = decided;
                     continue;
                 }
+                cas_overlay.on_disconnect(
+                    supervisor.last_disconnect_code(),
+                    tokio::time::Instant::now(),
+                );
                 guard.mark_lost();
                 // Review 2026-10-10: the socket holds nothing during the
                 // backoff, so the depth-200 cross-feed check must not judge it
@@ -10181,6 +10231,10 @@ where
                     action = decided;
                     continue;
                 }
+                cas_overlay.on_disconnect(
+                    supervisor.last_disconnect_code(),
+                    tokio::time::Instant::now(),
+                );
                 guard.mark_lost();
                 // Review 2026-10-10: the socket holds nothing during the
                 // backoff, so the depth-200 cross-feed check must not judge it
@@ -10357,6 +10411,20 @@ where
                     guard_len_u32(&guard),
                 );
                 action = supervisor.on_event(ConnEvent::SubscribeAcked, Instant::now());
+                if action == SupervisorAction::Continue
+                    && let Some(decided) = cas::replay_cas_overlay(
+                        &mut socket,
+                        &mut supervisor,
+                        sink.as_ref(),
+                        &mut throttle,
+                        &guard,
+                        &mut cas_overlay,
+                    )
+                    .await
+                {
+                    action = decided;
+                    continue;
+                }
                 // Drain until something changes.
                 action = drain(
                     &mut socket,
@@ -10365,6 +10433,7 @@ where
                     &mut throttle,
                     action,
                     &mut guard,
+                    &mut cas_overlay,
                     commands.as_mut(),
                 )
                 .await;
@@ -10719,6 +10788,7 @@ async fn drain<S, K>(
     throttle: &mut DrainThrottle,
     mut action: SupervisorAction,
     guard: &mut SubscribeGuard,
+    cas_overlay: &mut cas::CasOverlayState,
     mut commands: Option<&mut tokio::sync::mpsc::Receiver<LiveSubscriptionCommand>>,
 ) -> SupervisorAction
 where
@@ -10835,7 +10905,19 @@ where
                     // caller's `sent` set frozen on its optimistic guess,
                     // which is the exact defect the ack exists to end.
                     let outcome: ExtendOutcome;
-                    match guard.try_extend(more) {
+                    let extend_result = if cas_overlay.extend_fits(guard, &more) {
+                        guard.try_extend(more)
+                    } else {
+                        Err(SubscribeGuardRefusal::TooManyInstruments {
+                            endpoint: guard.endpoint(),
+                            requested: guard
+                                .len()
+                                .saturating_add(more.len())
+                                .saturating_add(cas_overlay.active_len()),
+                            max: guard.endpoint().max_instruments_per_connection(),
+                        })
+                    };
+                    match extend_result {
                         Ok(start) => {
                             // BOUNDED and PACED. Both were missing, and the
                             // `SWAP_WIRE_BUDGET` doc two hundred lines up
@@ -11753,6 +11835,48 @@ where
                              hold exactly the one instrument the probe named, so nothing was \
                              sent and nothing changed. No verdict may be recorded from this."
                         );
+                    }
+                }
+                Ok(LiveSubscriptionCommand::CasSubscribe {
+                    instruments,
+                    expires_at,
+                    session_day_ist,
+                    ack,
+                }) => {
+                    if let Some(decided) = cas::apply_cas_subscribe(
+                        socket,
+                        supervisor,
+                        sink,
+                        throttle,
+                        guard,
+                        cas_overlay,
+                        instruments,
+                        expires_at,
+                        session_day_ist,
+                        ack,
+                    )
+                    .await
+                    {
+                        action = decided;
+                    }
+                }
+                Ok(LiveSubscriptionCommand::CasUnsubscribe {
+                    session_day_ist,
+                    ack,
+                }) => {
+                    if let Some(decided) = cas::apply_cas_unsubscribe(
+                        socket,
+                        supervisor,
+                        sink,
+                        throttle,
+                        guard,
+                        cas_overlay,
+                        session_day_ist,
+                        ack,
+                    )
+                    .await
+                    {
+                        action = decided;
                     }
                 }
                 Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {}
@@ -25797,252 +25921,16 @@ mod tests {
     mod owed_close_tests;
 }
 
-/// Audit M8 (2026-10-04): the four subscription-change audit rows.
+/// Audit M8 (2026-10-04): the four subscription-change audit rows (extracted
+/// to keep `pool_supervisor.rs` below its source-size ratchet pin).
 #[cfg(test)]
-mod subscription_audit_tests {
-    use super::*;
-    use tickvault_common::ws_event_types::{WsAuditInstrument, WsEventKind};
+#[path = "pool_supervisor/subscription_audit_tests.rs"]
+mod subscription_audit_tests;
 
-    fn slot(endpoint: DhanEndpointType, global_index: u8) -> ConnectionSlot {
-        ConnectionSlot {
-            account: crate::websocket::pool_budget::DhanAccount::Primary,
-            endpoint,
-            pool_index: 0,
-            global_index,
-        }
-    }
-
-    fn inst(security_id: SecurityId, segment: ExchangeSegment) -> SubscribeInstrument {
-        SubscribeInstrument {
-            security_id,
-            segment,
-        }
-    }
-
-    fn production() -> &'static str {
-        let src = include_str!("pool_supervisor.rs");
-        src.split("#[cfg(test)]").next().unwrap_or(src)
-    }
-
-    #[test]
-    fn the_emit_try_sends_and_counts_a_drop_instead_of_blocking() {
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<WsSubscriptionAuditEvent>(1);
-        let event = overflow_park_audit_event(slot(DhanEndpointType::Depth200, 12), Some(805), 1);
-        assert!(try_emit_subscription_audit(&tx, event));
-        // Full: refused at once, never awaited.
-        assert!(!try_emit_subscription_audit(&tx, event));
-        assert_eq!(rx.try_recv().ok(), Some(event));
-        drop(rx);
-        // Closed: also refused, also counted, never a panic.
-        assert!(!try_emit_subscription_audit(&tx, event));
-    }
-
-    #[test]
-    fn a_swap_row_names_both_instruments_by_composite_key_and_its_outcome() {
-        let old = inst(52_175, ExchangeSegment::NseFno);
-        let new = inst(52_176, ExchangeSegment::NseFno);
-        let audit = SwapAudit::new(slot(DhanEndpointType::Depth200, 12), old, new);
-        let held = audit.event(&SwapOutcome::Held, 1);
-        assert_eq!(held.kind, WsEventKind::SubscriptionSwapped);
-        assert_eq!(held.connection_index, 12);
-        assert_eq!(held.endpoint, DhanEndpointType::Depth200);
-        assert_eq!(held.reason, "applied");
-        assert_eq!(
-            held.detail.instrument,
-            Some(WsAuditInstrument {
-                security_id: 52_175,
-                segment: ExchangeSegment::NseFno
-            })
-        );
-        assert_eq!(
-            held.detail.new_instrument,
-            Some(WsAuditInstrument {
-                security_id: 52_176,
-                segment: ExchangeSegment::NseFno
-            })
-        );
-        assert_eq!(
-            (held.detail.added, held.detail.removed, held.detail.held),
-            (Some(1), Some(1), Some(1))
-        );
-        let refused = audit.event(
-            &SwapOutcome::NotHeld {
-                reason: SwapOutcome::REASON_REFUSED,
-            },
-            1,
-        );
-        assert_eq!(refused.reason, "refused");
-        assert_eq!(
-            (refused.detail.added, refused.detail.removed),
-            (Some(0), Some(0))
-        );
-        let emptied = audit.event(
-            &SwapOutcome::NotHeld {
-                reason: SwapOutcome::REASON_EMPTIED,
-            },
-            1,
-        );
-        assert_eq!(emptied.reason, "emptied");
-        assert_eq!(
-            (emptied.detail.added, emptied.detail.removed),
-            (Some(0), Some(1))
-        );
-    }
-
-    #[test]
-    fn a_resubscribe_row_carries_counts_and_names_only_a_single_instrument() {
-        let a = inst(1, ExchangeSegment::NseFno);
-        let b = inst(1, ExchangeSegment::NseEquity);
-        let c = inst(3, ExchangeSegment::NseFno);
-        let s = slot(DhanEndpointType::MainFeed, 2);
-        let multi = ResubscribeAudit::new(s, &[a, b], &[c]).event("applied", 1, 2, 4_000);
-        assert_eq!(multi.kind, WsEventKind::SubscriptionResubscribed);
-        assert_eq!(multi.detail.instrument, None, "two left: counts only");
-        assert_eq!(
-            multi.detail.new_instrument,
-            Some(WsAuditInstrument {
-                security_id: 3,
-                segment: ExchangeSegment::NseFno
-            })
-        );
-        assert_eq!(
-            (multi.detail.added, multi.detail.removed, multi.detail.held),
-            (Some(1), Some(2), Some(4_000))
-        );
-        let single = ResubscribeAudit::new(s, &[b], &[]).event("refused", 0, 0, 10);
-        // Same id, other segment: the row keeps the segment (I-P1-11).
-        assert_eq!(
-            single.detail.instrument,
-            Some(WsAuditInstrument {
-                security_id: 1,
-                segment: ExchangeSegment::NseEquity
-            })
-        );
-        assert_eq!(single.detail.new_instrument, None);
-        let huge = ResubscribeAudit::new(s, &[], &[]).event("applied", usize::MAX, 0, 0);
-        assert_eq!(huge.detail.added, Some(u32::MAX), "saturates, never wraps");
-    }
-
-    #[test]
-    fn a_ghost_row_and_an_overflow_park_row() {
-        let ghost = inst(52_175, ExchangeSegment::NseFno);
-        let s = slot(DhanEndpointType::Depth20, 7);
-        let sent = ghost_resend_audit_event(s, ghost, "sent", 49);
-        assert_eq!(sent.kind, WsEventKind::GhostUnsubscribeResent);
-        assert_eq!(sent.reason, "sent");
-        assert_eq!(sent.detail.removed, Some(1));
-        assert_eq!(sent.detail.held, Some(49));
-        assert_eq!(
-            sent.detail.instrument.map(|i| (i.security_id, i.segment)),
-            Some((52_175, ExchangeSegment::NseFno))
-        );
-        let held_again = ghost_resend_audit_event(s, ghost, "held_again", 50);
-        assert_eq!(held_again.detail.removed, Some(0));
-        let park = overflow_park_audit_event(s, Some(805), 50);
-        assert_eq!(park.kind, WsEventKind::OverflowParked);
-        assert_eq!(park.reason, ParkReason::PoolOverflow.as_str());
-        assert_eq!(park.dhan_code, Some(805));
-        assert_eq!(park.detail.held, Some(50));
-        assert_eq!(park.detail.instrument, None);
-    }
-
-    /// Every swap exit except the no-op passes its audit to `answer_swap`,
-    /// and the 805-breaker exit emits its own row.
-    #[test]
-    fn every_swap_exit_writes_an_audit_row() {
-        let prod = production();
-        let arm = prod
-            .find("Ok(LiveSubscriptionCommand::Swap { old, new, ack }) => {")
-            .expect("the swap arm");
-        let end = prod[arm..]
-            .find("Ok(LiveSubscriptionCommand::ProbeUnsubscribe {")
-            .expect("the next arm");
-        let body = &prod[arm..arm + end];
-        assert!(body.contains("let swap_audit = SwapAudit::new(supervisor.slot(), old, new);"));
-        let calls = body.matches("answer_swap(").count();
-        let audited = body
-            .matches("Some((swap_audit, guard_len_u32(guard))),")
-            .count();
-        let unaudited = body
-            .matches("answer_swap(ack, SwapOutcome::Held, None);")
-            .count()
-            + body.matches("answer_swap(ack, outcome, None);").count();
-        assert_eq!(unaudited, 2, "only the no-op and the 805 exit pass None");
-        assert_eq!(
-            audited + unaudited,
-            calls,
-            "an answer_swap with no audit row"
-        );
-        assert!(body.contains("refused.reason = ResubscribeOutcome::REASON_HALTED_805;"));
-        assert!(body.contains("emit_subscription_audit(refused);"));
-    }
-
-    /// Every resubscribe exit except the no-op writes an audit row.
-    #[test]
-    fn every_resubscribe_exit_writes_an_audit_row() {
-        let prod = production();
-        let start = prod
-            .find("async fn apply_resubscribe")
-            .expect("apply_resubscribe");
-        let end = prod[start..]
-            .find("\n/// Why a supervised connection loop returned.")
-            .expect("end of apply_resubscribe");
-        let body = &prod[start..start + end];
-        assert!(body.contains(
-            "let audit = ResubscribeAudit::new(supervisor.slot(), &unsubscribe, &subscribe);"
-        ));
-        let answers = body.matches("answer_resubscribe(").count();
-        let emits = body.matches("audit.emit(").count();
-        assert_eq!(emits + 1, answers, "every non-no-op answer is audited");
-    }
-
-    #[test]
-    fn the_ghost_resend_and_the_805_park_write_audit_rows() {
-        let prod = production();
-        let call = prod
-            .find(
-                "resend_ghost_unsubscribe(socket, supervisor, sink, throttle, guard, ghost).await;",
-            )
-            .expect("the resend call");
-        assert!(
-            prod[call..call + 600].contains("emit_subscription_audit(ghost_resend_audit_event("),
-            "the ghost resend must write its audit row"
-        );
-        let park = prod
-            .find("SupervisorAction::Park { reason } => {")
-            .expect("the park arm");
-        let arm = &prod[park..park + 3_000];
-        assert!(arm.contains("if reason == ParkReason::PoolOverflow {"));
-        assert!(arm.contains("emit_subscription_audit(overflow_park_audit_event("));
-    }
-
-    /// The process channel installs once; a second install is refused and
-    /// the first channel keeps receiving.
-    #[test]
-    fn install_subscription_audit_is_set_once() {
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<WsSubscriptionAuditEvent>(4_096);
-        let first = install_subscription_audit(tx);
-        let (tx2, _rx2) = tokio::sync::mpsc::channel::<WsSubscriptionAuditEvent>(1);
-        assert!(
-            !install_subscription_audit(tx2),
-            "a second install must be refused"
-        );
-        if first {
-            // Unique marker: other tests in this process may emit too.
-            let marker =
-                overflow_park_audit_event(slot(DhanEndpointType::Depth200, 31), Some(4_242), 7);
-            emit_subscription_audit(marker);
-            let mut found = false;
-            while let Ok(event) = rx.try_recv() {
-                if event == marker {
-                    found = true;
-                    break;
-                }
-            }
-            assert!(found, "the installed channel must receive the emit");
-        }
-    }
-}
+/// Wave-19B (2026-12-08): dynamic Socket-0 CAS overlay state machine.
+#[path = "pool_supervisor/cas.rs"]
+pub mod cas;
+pub use cas::{CasOutcome, cas_aborted_session_day};
 
 // ---------------------------------------------------------------------------
 // Scope lock 2026-10-10 — per-kind frame-silence thresholds (fault redials

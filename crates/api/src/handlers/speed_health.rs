@@ -335,6 +335,7 @@ pub(crate) async fn compute_speed_health(state: &SharedAppState) -> SpeedHealthR
         conservation,
         gaps,
         minute_table,
+        cas: tickvault_storage::cas_persistence::cas_live_snapshot(),
     })
 }
 
@@ -376,6 +377,7 @@ pub(crate) struct Inputs {
     pub conservation: QueryOutcome,
     pub gaps: QueryOutcome,
     pub minute_table: QueryOutcome,
+    pub cas: tickvault_storage::cas_persistence::CasLiveSnapshot,
 }
 
 /// Builds every section, in page order.
@@ -388,6 +390,7 @@ pub(crate) fn build_sections(inputs: &Inputs) -> SpeedHealthResponse {
         connections_section(inputs),
         overflow_section(inputs.exporter.as_ref()),
         minute_table_section(&inputs.minute_table),
+        cas_section(&inputs.cas),
         strict_target_section(&inputs.stages),
     ];
     SpeedHealthResponse {
@@ -395,6 +398,67 @@ pub(crate) fn build_sections(inputs: &Inputs) -> SpeedHealthResponse {
         captured_at_unix_ms: inputs.captured_at_unix_ms,
         market_open: inputs.market_open,
         sections,
+    }
+}
+
+/// Closing auction (CAS) status read purely from in-process atomics (zero SQL,
+/// zero locks, zero banned internal tokens). Grey when idle or disabled so
+/// all-down and outside-window checks never emit false green.
+pub(crate) fn cas_section(cas: &tickvault_storage::cas_persistence::CasLiveSnapshot) -> Section {
+    let total = cas.total_packets();
+    let breaker_tripped =
+        cas.breaker_804_day_ist != 0 && cas.breaker_804_day_ist == cas.session_day_ist;
+    let state_tile = if breaker_tripped {
+        Tile::new(
+            "Closing auction state",
+            "paused by safety limit",
+            Light::Amber,
+        )
+        .with_detail("socket limit protection stepped aside; continuous feed stays active")
+    } else if !cas.enabled {
+        Tile::new("Closing auction state", "off", Light::Grey)
+            .with_detail("closing auction feed is disabled in configuration")
+    } else if cas.window_active {
+        let light = if total > 0 {
+            Light::Green
+        } else {
+            Light::Amber
+        };
+        Tile::new("Closing auction state", "capturing", light).with_detail(format!(
+            "{} instruments subscribed for 15:30 to 15:40",
+            group_digits(cas.overlay_subscribed)
+        ))
+    } else {
+        Tile::new("Closing auction state", "standby", Light::Grey)
+            .with_detail("activates automatically during the 15:30 to 15:40 closing auction")
+    };
+    let packets_tile = if total > 0 {
+        Tile::new(
+            "Closing auction packets",
+            group_digits(total),
+            if cas.rows_dropped_non_finite > 0 || cas.dlq_rescued > 0 {
+                Light::Amber
+            } else {
+                Light::Green
+            },
+        )
+        .with_detail(format!(
+            "stocks {} · index values {} · index names {} · market-order flags {} · saved {}",
+            group_digits(cas.stock_packets),
+            group_digits(cas.index_id_packets),
+            group_digits(cas.index_name_packets),
+            group_digits(cas.ato_market_order_packets),
+            group_digits(cas.rows_encoded),
+        ))
+    } else {
+        Tile::new("Closing auction packets", "0", Light::Grey)
+            .with_detail("no closing auction snapshots captured since start-up")
+    };
+    Section {
+        title: "Closing auction (CAS)",
+        note: "Indicative closing auction snapshots stored in a dedicated table, kept separate from executed trades and candles."
+            .to_string(),
+        tiles: vec![state_tile, packets_tile],
     }
 }
 
@@ -1708,6 +1772,7 @@ mod tests {
             conservation: QueryOutcome::Unreachable,
             gaps: QueryOutcome::Unreachable,
             minute_table: QueryOutcome::Unreachable,
+            cas: tickvault_storage::cas_persistence::CasLiveSnapshot::default(),
         }
     }
 
@@ -2719,7 +2784,7 @@ garbage line without a number x
         // The false-OK guard: with every source down nothing may read green.
         for market_open in [true, false] {
             let resp = build_sections(&all_down_inputs(market_open));
-            assert_eq!(resp.sections.len(), 8);
+            assert_eq!(resp.sections.len(), 9);
             for tile in all_tiles(&resp) {
                 assert_eq!(
                     tile.status,
@@ -2730,6 +2795,36 @@ garbage line without a number x
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_cas_section_states_and_strict_section_order() {
+        use tickvault_storage::cas_persistence::CasLiveSnapshot;
+        let disabled = cas_section(&CasLiveSnapshot::default());
+        assert_eq!(disabled.title, "Closing auction (CAS)");
+        assert!(disabled.tiles.iter().all(|t| t.status == Light::Grey));
+
+        let active = cas_section(&CasLiveSnapshot {
+            enabled: true,
+            window_active: true,
+            overlay_subscribed: 215,
+            session_day_ist: 20_261_208,
+            stock_packets: 500,
+            index_id_packets: 20,
+            index_name_packets: 5,
+            rows_encoded: 525,
+            ..CasLiveSnapshot::default()
+        });
+        assert_eq!(active.tiles[0].status, Light::Green);
+        assert_eq!(active.tiles[1].status, Light::Green);
+
+        let paused = cas_section(&CasLiveSnapshot {
+            enabled: true,
+            session_day_ist: 20_261_208,
+            breaker_804_day_ist: 20_261_208,
+            ..CasLiveSnapshot::default()
+        });
+        assert_eq!(paused.tiles[0].status, Light::Amber);
     }
 
     #[test]
@@ -3086,7 +3181,7 @@ garbage line without a number x
         let state = test_state_with_port(1);
         assert_eq!(state.metrics_scrape_url(), None);
         let resp = compute_speed_health(&state).await;
-        assert_eq!(resp.sections.len(), 8);
+        assert_eq!(resp.sections.len(), 9);
         for tile in all_tiles(&resp) {
             // The in-memory step counters may hold samples recorded by other
             // tests in this process; every database and metrics tile is grey.

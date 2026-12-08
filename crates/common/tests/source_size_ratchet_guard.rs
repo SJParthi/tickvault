@@ -43,7 +43,9 @@ const PINS: &[(&str, usize)] = &[
     // evidence tests moved to `pool_supervisor/frame_silence_evidence_tests.rs`.
     // The ring budget tests moved to their own module. The supervisor is
     // 122 lines shorter than before the receiver-close repair.
-    ("crates/core/src/websocket/pool_supervisor.rs", 25_862),
+    // 2026-12-08 (Wave-19B): lowered 25,862 -> 25,800 after extracting
+    // `pool_supervisor/subscription_audit_tests.rs` and `pool_supervisor/cas.rs`.
+    ("crates/core/src/websocket/pool_supervisor.rs", 25_800),
     ("crates/storage/src/ws_frame_spill.rs", 13_467),
     ("crates/trading/src/candles/multi_tf_aggregator.rs", 12_755),
 ];

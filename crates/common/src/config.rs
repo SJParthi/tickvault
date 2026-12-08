@@ -1531,6 +1531,14 @@ pub struct DhanUniverseConfig {
     /// `would_resubscribe` and nothing is sent. Never a redial.
     #[serde(default)]
     pub subscribe_reconcile_auto_resubscribe: bool,
+
+    /// Whether the dynamic Socket-0 DhanHQ v2.6 Closing Auction Session (CAS)
+    /// overlay (`RequestCode: 23/24`) is enabled during the 15:29:45–15:41:00
+    /// IST window (Wave-19B, SEBI CAS 2.0). Default `false` (fail-safe):
+    /// absent key leaves Socket 0 byte-identical with zero CAS traffic.
+    /// Production opts in via `config/production.toml`.
+    #[serde(default)]
+    pub cas_feed_enabled: bool,
 }
 
 /// Default and starting value of `depth200_silent_swap_resubscribe_secs`.
@@ -1655,6 +1663,7 @@ impl Default for DhanUniverseConfig {
             frame_silence_fast_path: FrameSilenceFastPath::Shadow,
             depth200_silent_swap_resubscribe_secs: default_depth200_silent_swap_resubscribe_secs(),
             subscribe_reconcile_auto_resubscribe: false,
+            cas_feed_enabled: false,
         }
     }
 }

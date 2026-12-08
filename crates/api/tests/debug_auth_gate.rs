@@ -21,12 +21,13 @@ use tickvault_api::middleware::ApiAuthConfig;
 use tickvault_api::state::{SharedAppState, SystemHealthStatus};
 use tickvault_common::config::{DhanConfig, InstrumentConfig, QuestDbConfig};
 
-const DEBUG_PATHS: [&str; 5] = [
+const DEBUG_PATHS: [&str; 6] = [
     "/api/debug/logs/summary",
     "/api/debug/logs/jsonl/latest",
     "/api/debug/spill/status",
     "/api/debug/cross-verify/latest",
     "/api/debug/speed-health",
+    "/api/debug/cas",
 ];
 
 const TEST_TOKEN: &str = "debug-gate-test-token";
