@@ -4515,5 +4515,29 @@ mod tests {
             build_cas_subscribe_payload(DhanEndpointType::MainFeed, &[]),
             Err(SubscribePayloadError::EmptyBatch)
         ));
+        assert!(matches!(
+            build_cas_unsubscribe_payload(DhanEndpointType::MainFeed, &[]),
+            Err(SubscribePayloadError::EmptyBatch)
+        ));
+        let over_100: Vec<SubscribeInstrument> = (1..=101)
+            .map(|id| SubscribeInstrument {
+                segment: tickvault_common::types::ExchangeSegment::NseEquity,
+                security_id: id,
+            })
+            .collect();
+        assert!(matches!(
+            build_cas_subscribe_payload(DhanEndpointType::MainFeed, &over_100),
+            Err(SubscribePayloadError::BatchSplit {
+                instruments: 101,
+                messages: 2
+            })
+        ));
+        assert!(matches!(
+            build_cas_unsubscribe_payload(DhanEndpointType::MainFeed, &over_100),
+            Err(SubscribePayloadError::BatchSplit {
+                instruments: 101,
+                messages: 2
+            })
+        ));
     }
 }

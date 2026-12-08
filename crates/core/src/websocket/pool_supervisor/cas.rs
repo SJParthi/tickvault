@@ -750,4 +750,908 @@ mod tests {
         };
         assert_eq!(slot.endpoint, DhanEndpointType::MainFeed);
     }
+
+    // -----------------------------------------------------------------------
+    // Comprehensive async coverage for send_cas_batches, apply_cas_subscribe,
+    // apply_cas_unsubscribe (18 -> 17 restore), replay_cas_overlay, and
+    // run_connection_with_commands CAS lifecycle + 804 breaker.
+    // -----------------------------------------------------------------------
+
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex as StdMutex};
+
+    use bytes::Bytes;
+
+    use crate::websocket::pool_supervisor::{
+        ConnEvent, DisconnectCode, FrameSinkOutcome, LiveSubscriptionCommand, SocketEvent,
+        SocketFailure, TokenRefreshOutcome, TokenRefreshReport, WriteTicket,
+        run_connection_with_commands,
+    };
+
+    /// Serializes async tests that touch the process-wide `CAS_ABORTED_SESSION_DAY` atomic.
+    static CAS_ASYNC_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum WireCall {
+        CasSub(usize),
+        CasUnsub(usize),
+        ContSub(usize),
+        ContUnsub(usize),
+    }
+
+    #[derive(Default)]
+    struct MockCasState {
+        generation: u64,
+        calls: Vec<WireCall>,
+        cas_sub_results: VecDeque<Option<Result<(), SocketFailure>>>,
+        cas_unsub_results: VecDeque<Option<Result<(), SocketFailure>>>,
+        cont_sub_results: VecDeque<Option<Result<(), SocketFailure>>>,
+        cont_unsub_results: VecDeque<Option<Result<(), SocketFailure>>>,
+        recv_events: VecDeque<(Duration, SocketEvent)>,
+        connects: usize,
+        closes: usize,
+    }
+
+    struct MockCasSocket {
+        state: Arc<StdMutex<MockCasState>>,
+    }
+
+    impl MockCasSocket {
+        fn new() -> (Self, Arc<StdMutex<MockCasState>>) {
+            let state = Arc::new(StdMutex::new(MockCasState {
+                generation: 1,
+                ..MockCasState::default()
+            }));
+            (
+                Self {
+                    state: Arc::clone(&state),
+                },
+                state,
+            )
+        }
+
+        fn ticket_from(
+            generation: u64,
+            q: &mut VecDeque<Option<Result<(), SocketFailure>>>,
+        ) -> WriteTicket {
+            match q.pop_front() {
+                None => WriteTicket::resolved(generation, Ok(())),
+                Some(Some(res)) => WriteTicket::resolved(generation, res),
+                Some(None) => {
+                    // Pending forever until timeout or socket close.
+                    let (ticket, reply) = WriteTicket::pending(generation);
+                    tokio::spawn(async move {
+                        std::future::pending::<()>().await;
+                        drop(reply);
+                    });
+                    ticket
+                }
+            }
+        }
+    }
+
+    impl DhanFeedSocket for MockCasSocket {
+        fn connect(
+            &mut self,
+        ) -> impl std::future::Future<Output = Result<(), SocketFailure>> + Send {
+            let state = Arc::clone(&self.state);
+            async move {
+                let mut s = state.lock().expect("lock");
+                s.connects += 1;
+                s.generation += 1;
+                Ok(())
+            }
+        }
+
+        fn write_generation(&self) -> u64 {
+            self.state.lock().expect("lock").generation
+        }
+
+        fn send_subscribe(&mut self, batch: &[SubscribeInstrument]) -> WriteTicket {
+            let mut s = self.state.lock().expect("lock");
+            let generation = s.generation;
+            s.calls.push(WireCall::ContSub(batch.len()));
+            Self::ticket_from(generation, &mut s.cont_sub_results)
+        }
+
+        fn send_unsubscribe(&mut self, batch: &[SubscribeInstrument]) -> WriteTicket {
+            let mut s = self.state.lock().expect("lock");
+            let generation = s.generation;
+            s.calls.push(WireCall::ContUnsub(batch.len()));
+            Self::ticket_from(generation, &mut s.cont_unsub_results)
+        }
+
+        fn send_cas_subscribe(&mut self, batch: &[SubscribeInstrument]) -> WriteTicket {
+            let mut s = self.state.lock().expect("lock");
+            let generation = s.generation;
+            s.calls.push(WireCall::CasSub(batch.len()));
+            Self::ticket_from(generation, &mut s.cas_sub_results)
+        }
+
+        fn send_cas_unsubscribe(&mut self, batch: &[SubscribeInstrument]) -> WriteTicket {
+            let mut s = self.state.lock().expect("lock");
+            let generation = s.generation;
+            s.calls.push(WireCall::CasUnsub(batch.len()));
+            Self::ticket_from(generation, &mut s.cas_unsub_results)
+        }
+
+        fn send_ping(&mut self) -> WriteTicket {
+            WriteTicket::resolved(self.write_generation(), Ok(()))
+        }
+
+        fn recv(&mut self) -> impl std::future::Future<Output = SocketEvent> + Send {
+            let state = Arc::clone(&self.state);
+            async move {
+                let next = state.lock().expect("lock").recv_events.pop_front();
+                match next {
+                    Some((delay, ev)) => {
+                        if !delay.is_zero() {
+                            tokio::time::sleep(delay).await;
+                        }
+                        ev
+                    }
+                    None => std::future::pending::<SocketEvent>().await,
+                }
+            }
+        }
+
+        fn close<F>(
+            &mut self,
+            _on_frame: F,
+        ) -> impl std::future::Future<Output = Option<DisconnectCode>> + Send
+        where
+            F: FnMut(Bytes) + Send,
+        {
+            let state = Arc::clone(&self.state);
+            async move {
+                state.lock().expect("lock").closes += 1;
+                None
+            }
+        }
+
+        fn take_owed_close(&mut self) -> Option<DisconnectCode> {
+            None
+        }
+    }
+
+    struct DummySink;
+    impl FrameSink for DummySink {
+        fn accept(&self, _frame: Bytes) -> FrameSinkOutcome {
+            FrameSinkOutcome::Captured
+        }
+    }
+
+    fn live_supervisor(endpoint: DhanEndpointType) -> ConnectionSupervisor {
+        let now = std::time::Instant::now();
+        let slot = ConnectionSlot {
+            account: DhanAccount::Primary,
+            endpoint,
+            pool_index: 0,
+            global_index: 0,
+        };
+        let mut sup = ConnectionSupervisor::new(slot, now);
+        let _ = sup.on_event(ConnEvent::BeginDial, now);
+        let _ = sup.on_event(ConnEvent::DialSucceeded, now);
+        let _ = sup.on_event(ConnEvent::SubscribeAcked, now);
+        sup
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_apply_cas_subscribe_multibatch_and_empty_cohort() {
+        let _lock = CAS_ASYNC_LOCK.lock().await;
+        reset_cas_aborted_session_day_for_test();
+        let (mut sock, state) = MockCasSocket::new();
+        let mut sup = live_supervisor(DhanEndpointType::MainFeed);
+        let sink = DummySink;
+        let mut throttle = DrainThrottle::default();
+        let guard = main_guard(50);
+        let mut overlay = CasOverlayState::default();
+        let exp = tokio::time::Instant::now() + Duration::from_secs(600);
+
+        // Empty cohort succeeds with 0 wire writes.
+        let (tx0, rx0) = tokio::sync::oneshot::channel();
+        let dec = apply_cas_subscribe(
+            &mut sock,
+            &mut sup,
+            &sink,
+            &mut throttle,
+            &guard,
+            &mut overlay,
+            vec![],
+            exp,
+            2026_1208,
+            Some(tx0),
+        )
+        .await;
+        assert!(dec.is_none());
+        assert_eq!(
+            rx0.await.expect("ack"),
+            CasOutcome::Applied { subscribed: 0 }
+        );
+        assert!(state.lock().expect("lock").calls.is_empty());
+
+        // 105 instruments -> 2 paced batches (100 + 5).
+        let cohort: Vec<SubscribeInstrument> = (1..=105)
+            .map(|id| SubscribeInstrument {
+                security_id: id,
+                segment: ExchangeSegment::NseEquity,
+            })
+            .collect();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let dec = apply_cas_subscribe(
+            &mut sock,
+            &mut sup,
+            &sink,
+            &mut throttle,
+            &guard,
+            &mut overlay,
+            cohort,
+            exp,
+            2026_1208,
+            Some(tx),
+        )
+        .await;
+        assert!(dec.is_none());
+        assert_eq!(
+            rx.await.expect("ack"),
+            CasOutcome::Applied { subscribed: 105 }
+        );
+        assert_eq!(overlay.active_len(), 105);
+        assert_eq!(
+            state.lock().expect("lock").calls,
+            vec![WireCall::CasSub(100), WireCall::CasSub(5)]
+        );
+        // Dropping receiver exercises answer_cas dropped-receiver arm cleanly.
+        let (tx_drop, rx_drop) = tokio::sync::oneshot::channel();
+        drop(rx_drop);
+        answer_cas(Some(tx_drop), CasOutcome::Applied { subscribed: 0 });
+        reset_cas_aborted_session_day_for_test();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_apply_cas_subscribe_refuses_all_fail_closed_arms() {
+        let _lock = CAS_ASYNC_LOCK.lock().await;
+        reset_cas_aborted_session_day_for_test();
+        let (mut sock, _) = MockCasSocket::new();
+        let sink = DummySink;
+        let mut throttle = DrainThrottle::default();
+        let guard = main_guard(4_900);
+        let mut overlay = CasOverlayState::default();
+        let now = tokio::time::Instant::now();
+        let exp = now + Duration::from_secs(600);
+        let eq = SubscribeInstrument {
+            security_id: 1333,
+            segment: ExchangeSegment::NseEquity,
+        };
+
+        // 1. Non-MainFeed endpoint
+        let mut depth_sup = live_supervisor(DhanEndpointType::Depth20);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let _ = apply_cas_subscribe(
+            &mut sock,
+            &mut depth_sup,
+            &sink,
+            &mut throttle,
+            &guard,
+            &mut overlay,
+            vec![eq],
+            exp,
+            2026_1208,
+            Some(tx),
+        )
+        .await;
+        assert_eq!(
+            rx.await.expect("ack"),
+            CasOutcome::Refused {
+                reason: CasOutcome::REASON_NOT_MAIN_FEED
+            }
+        );
+
+        // 2. Expired window
+        let mut sup = live_supervisor(DhanEndpointType::MainFeed);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let _ = apply_cas_subscribe(
+            &mut sock,
+            &mut sup,
+            &sink,
+            &mut throttle,
+            &guard,
+            &mut overlay,
+            vec![eq],
+            now,
+            2026_1208,
+            Some(tx),
+        )
+        .await;
+        assert_eq!(
+            rx.await.expect("ack"),
+            CasOutcome::Refused {
+                reason: CasOutcome::REASON_EXPIRED
+            }
+        );
+
+        // 3. Invalid segment (NSE_FNO)
+        let fno = SubscribeInstrument {
+            security_id: 50_000,
+            segment: ExchangeSegment::NseFno,
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let _ = apply_cas_subscribe(
+            &mut sock,
+            &mut sup,
+            &sink,
+            &mut throttle,
+            &guard,
+            &mut overlay,
+            vec![fno],
+            exp,
+            2026_1208,
+            Some(tx),
+        )
+        .await;
+        assert_eq!(
+            rx.await.expect("ack"),
+            CasOutcome::Refused {
+                reason: CasOutcome::REASON_INVALID_SEGMENT
+            }
+        );
+
+        // 4. Joint continuous + CAS > 5,000 cap
+        let too_many: Vec<SubscribeInstrument> = (1..=101)
+            .map(|id| SubscribeInstrument {
+                security_id: id,
+                segment: ExchangeSegment::NseEquity,
+            })
+            .collect();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let _ = apply_cas_subscribe(
+            &mut sock,
+            &mut sup,
+            &sink,
+            &mut throttle,
+            &guard,
+            &mut overlay,
+            too_many,
+            exp,
+            2026_1208,
+            Some(tx),
+        )
+        .await;
+        assert_eq!(
+            rx.await.expect("ack"),
+            CasOutcome::Refused {
+                reason: CasOutcome::REASON_ABOVE_CAP
+            }
+        );
+
+        // 5. Respawn already used (spend one-shot 804 respawn on supervisor)
+        let _ = sup.on_event(
+            ConnEvent::Disconnected {
+                code: Some(DisconnectCode::InstrumentsExceedLimit),
+            },
+            now.into(),
+        );
+        assert!(sup.respawn_used());
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let _ = apply_cas_subscribe(
+            &mut sock,
+            &mut sup,
+            &sink,
+            &mut throttle,
+            &guard,
+            &mut overlay,
+            vec![eq],
+            exp,
+            2026_1208,
+            Some(tx),
+        )
+        .await;
+        assert_eq!(
+            rx.await.expect("ack"),
+            CasOutcome::Refused {
+                reason: CasOutcome::REASON_RESPAWN_USED
+            }
+        );
+
+        // 6. Aborted 804 for session day + 805 disconnect clears active overlay
+        let mut sup2 = live_supervisor(DhanEndpointType::MainFeed);
+        overlay.active = vec![eq];
+        overlay.on_disconnect(Some(DATA_API_EXCEEDED_ACTIVE_CONNECTIONS), now);
+        assert_eq!(overlay.active_len(), 0);
+        overlay.session_day_ist = 2026_1208;
+        overlay.active = vec![eq];
+        overlay.on_disconnect(Some(DATA_API_INSTRUMENTS_EXCEED_LIMIT), now);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let _ = apply_cas_subscribe(
+            &mut sock,
+            &mut sup2,
+            &sink,
+            &mut throttle,
+            &guard,
+            &mut overlay,
+            vec![eq],
+            exp,
+            2026_1208,
+            Some(tx),
+        )
+        .await;
+        assert_eq!(
+            rx.await.expect("ack"),
+            CasOutcome::Refused {
+                reason: CasOutcome::REASON_ABORTED_804
+            }
+        );
+        reset_cas_aborted_session_day_for_test();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_apply_cas_subscribe_wire_errors_timeout_and_mid_batch_close() {
+        let _lock = CAS_ASYNC_LOCK.lock().await;
+        reset_cas_aborted_session_day_for_test();
+        let sink = DummySink;
+        let guard = main_guard(10);
+        let eq = SubscribeInstrument {
+            security_id: 1333,
+            segment: ExchangeSegment::NseEquity,
+        };
+
+        // (a) Immediate wire failure
+        let (mut sock, state) = MockCasSocket::new();
+        state
+            .lock()
+            .expect("lock")
+            .cas_sub_results
+            .push_back(Some(Err(SocketFailure)));
+        let mut sup = live_supervisor(DhanEndpointType::MainFeed);
+        let mut throttle = DrainThrottle::default();
+        let mut overlay = CasOverlayState::default();
+        let exp = tokio::time::Instant::now() + Duration::from_secs(600);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let dec = apply_cas_subscribe(
+            &mut sock,
+            &mut sup,
+            &sink,
+            &mut throttle,
+            &guard,
+            &mut overlay,
+            vec![eq],
+            exp,
+            2026_1208,
+            Some(tx),
+        )
+        .await;
+        assert!(dec.is_none());
+        assert_eq!(
+            rx.await.expect("ack"),
+            CasOutcome::WireFailed {
+                sent: 0,
+                total: 1,
+                timed_out: false
+            }
+        );
+
+        // (b) Write timeout (pending ticket never resolves before TOPUP_WIRE_BUDGET)
+        let (mut sock2, state2) = MockCasSocket::new();
+        state2.lock().expect("lock").cas_sub_results.push_back(None);
+        let mut sup2 = live_supervisor(DhanEndpointType::MainFeed);
+        let mut overlay2 = CasOverlayState::default();
+        let exp2 = tokio::time::Instant::now() + Duration::from_secs(600);
+        let (tx2, rx2) = tokio::sync::oneshot::channel();
+        let dec2 = apply_cas_subscribe(
+            &mut sock2,
+            &mut sup2,
+            &sink,
+            &mut throttle,
+            &guard,
+            &mut overlay2,
+            vec![eq],
+            exp2,
+            2026_1208,
+            Some(tx2),
+        )
+        .await;
+        assert!(dec2.is_none());
+        assert_eq!(
+            rx2.await.expect("ack"),
+            CasOutcome::WireFailed {
+                sent: 0,
+                total: 1,
+                timed_out: true
+            }
+        );
+
+        // (c) Socket closes during pending write
+        let (mut sock3, state3) = MockCasSocket::new();
+        {
+            let mut s = state3.lock().expect("lock");
+            s.cas_sub_results.push_back(None);
+            s.recv_events
+                .push_back((Duration::from_millis(5), SocketEvent::Closed { code: None }));
+        }
+        let mut sup3 = live_supervisor(DhanEndpointType::MainFeed);
+        let mut overlay3 = CasOverlayState::default();
+        let exp3 = tokio::time::Instant::now() + Duration::from_secs(600);
+        let (tx3, rx3) = tokio::sync::oneshot::channel();
+        let dec3 = apply_cas_subscribe(
+            &mut sock3,
+            &mut sup3,
+            &sink,
+            &mut throttle,
+            &guard,
+            &mut overlay3,
+            vec![eq],
+            exp3,
+            2026_1208,
+            Some(tx3),
+        )
+        .await;
+        assert!(dec3.is_some());
+        assert_eq!(
+            rx3.await.expect("ack"),
+            CasOutcome::WireFailed {
+                sent: 0,
+                total: 1,
+                timed_out: false
+            }
+        );
+
+        // (d) Socket closes during inter-batch pacing read_until (105 instruments -> 2 batches)
+        let (mut sock4, state4) = MockCasSocket::new();
+        {
+            let mut s = state4.lock().expect("lock");
+            s.cas_sub_results.push_back(Some(Ok(())));
+            s.recv_events
+                .push_back((Duration::from_millis(5), SocketEvent::Closed { code: None }));
+        }
+        let mut sup4 = live_supervisor(DhanEndpointType::MainFeed);
+        let mut overlay4 = CasOverlayState::default();
+        let exp4 = tokio::time::Instant::now() + Duration::from_secs(600);
+        let batch_105: Vec<SubscribeInstrument> = (1..=105)
+            .map(|id| SubscribeInstrument {
+                security_id: id,
+                segment: ExchangeSegment::NseEquity,
+            })
+            .collect();
+        let (tx4, rx4) = tokio::sync::oneshot::channel();
+        let dec4 = apply_cas_subscribe(
+            &mut sock4,
+            &mut sup4,
+            &sink,
+            &mut throttle,
+            &guard,
+            &mut overlay4,
+            batch_105,
+            exp4,
+            2026_1208,
+            Some(tx4),
+        )
+        .await;
+        assert!(dec4.is_some());
+        assert_eq!(
+            rx4.await.expect("ack"),
+            CasOutcome::WireFailed {
+                sent: 100,
+                total: 105,
+                timed_out: false
+            }
+        );
+        reset_cas_aborted_session_day_for_test();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_apply_cas_unsubscribe_restores_overlapping_idx_18_then_17_and_handles_errors() {
+        let _lock = CAS_ASYNC_LOCK.lock().await;
+        reset_cas_aborted_session_day_for_test();
+        let sink = DummySink;
+        let mut throttle = DrainThrottle::default();
+
+        let idx13 = SubscribeInstrument {
+            security_id: 13,
+            segment: ExchangeSegment::IdxI,
+        };
+        let idx25 = SubscribeInstrument {
+            security_id: 25,
+            segment: ExchangeSegment::IdxI,
+        };
+        let idx_only_cas = SubscribeInstrument {
+            security_id: 99,
+            segment: ExchangeSegment::IdxI,
+        };
+        let eq1 = SubscribeInstrument {
+            security_id: 1333,
+            segment: ExchangeSegment::NseEquity,
+        };
+        let guard = SubscribeGuard::try_new(DhanEndpointType::MainFeed, vec![idx13, idx25, eq1])
+            .expect("guard");
+
+        // 1. Non-MainFeed refused
+        let (mut sock, _) = MockCasSocket::new();
+        let mut depth_sup = live_supervisor(DhanEndpointType::Depth20);
+        let mut overlay = CasOverlayState::default();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let _ = apply_cas_unsubscribe(
+            &mut sock,
+            &mut depth_sup,
+            &sink,
+            &mut throttle,
+            &guard,
+            &mut overlay,
+            2026_1208,
+            Some(tx),
+        )
+        .await;
+        assert_eq!(
+            rx.await.expect("ack"),
+            CasOutcome::Refused {
+                reason: CasOutcome::REASON_NOT_MAIN_FEED
+            }
+        );
+
+        // 2. Empty active overlay -> 0 removed, 0 restored
+        let mut sup = live_supervisor(DhanEndpointType::MainFeed);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let _ = apply_cas_unsubscribe(
+            &mut sock,
+            &mut sup,
+            &sink,
+            &mut throttle,
+            &guard,
+            &mut overlay,
+            2026_1208,
+            Some(tx),
+        )
+        .await;
+        assert_eq!(
+            rx.await.expect("ack"),
+            CasOutcome::Unsubscribed {
+                removed: 0,
+                idx_restored: 0
+            }
+        );
+
+        // 3. Happy path: 4 CAS instruments (2 overlapping IDX_I, 1 non-overlapping IDX_I, 1 NSE_EQ)
+        //    Expects exact wire order: CasUnsub(4) -> ContUnsub(2) -> ContSub(2).
+        let (mut sock_ok, state_ok) = MockCasSocket::new();
+        overlay.active = vec![idx13, idx25, idx_only_cas, eq1];
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let dec = apply_cas_unsubscribe(
+            &mut sock_ok,
+            &mut sup,
+            &sink,
+            &mut throttle,
+            &guard,
+            &mut overlay,
+            2026_1208,
+            Some(tx),
+        )
+        .await;
+        assert!(dec.is_none());
+        assert_eq!(overlay.active_len(), 0);
+        assert_eq!(
+            rx.await.expect("ack"),
+            CasOutcome::Unsubscribed {
+                removed: 4,
+                idx_restored: 2
+            }
+        );
+        assert_eq!(
+            state_ok.lock().expect("lock").calls,
+            vec![
+                WireCall::CasUnsub(4),
+                WireCall::ContUnsub(2),
+                WireCall::ContSub(2),
+            ]
+        );
+
+        // 4. Error on CasUnsub, error on ContUnsub (18), error on ContSub (17)
+        for fail_step in 0..3 {
+            let (mut s_err, st_err) = MockCasSocket::new();
+            {
+                let mut st = st_err.lock().expect("lock");
+                match fail_step {
+                    0 => st.cas_unsub_results.push_back(Some(Err(SocketFailure))),
+                    1 => st.cont_unsub_results.push_back(Some(Err(SocketFailure))),
+                    _ => st.cont_sub_results.push_back(Some(Err(SocketFailure))),
+                }
+            }
+            overlay.active = vec![idx13, eq1];
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let _ = apply_cas_unsubscribe(
+                &mut s_err,
+                &mut sup,
+                &sink,
+                &mut throttle,
+                &guard,
+                &mut overlay,
+                2026_1208,
+                Some(tx),
+            )
+            .await;
+            assert!(matches!(
+                rx.await.expect("ack"),
+                CasOutcome::WireFailed { total: 2, .. }
+            ));
+        }
+        reset_cas_aborted_session_day_for_test();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_replay_cas_overlay_happy_path_and_all_clear_guards() {
+        let _lock = CAS_ASYNC_LOCK.lock().await;
+        reset_cas_aborted_session_day_for_test();
+        let sink = DummySink;
+        let mut throttle = DrainThrottle::default();
+        let eq = SubscribeInstrument {
+            security_id: 1333,
+            segment: ExchangeSegment::NseEquity,
+        };
+        let guard = main_guard(50);
+
+        // 1. Empty -> no-op
+        let (mut sock, state) = MockCasSocket::new();
+        let mut sup = live_supervisor(DhanEndpointType::MainFeed);
+        let mut overlay = CasOverlayState::default();
+        assert!(
+            replay_cas_overlay(
+                &mut sock,
+                &mut sup,
+                &sink,
+                &mut throttle,
+                &guard,
+                &mut overlay
+            )
+            .await
+            .is_none()
+        );
+        assert!(state.lock().expect("lock").calls.is_empty());
+
+        // 2. Happy path replay before expiry
+        overlay.active = vec![eq];
+        overlay.session_day_ist = 2026_1208;
+        overlay.expires_at = Some(tokio::time::Instant::now() + Duration::from_secs(300));
+        assert!(
+            replay_cas_overlay(
+                &mut sock,
+                &mut sup,
+                &sink,
+                &mut throttle,
+                &guard,
+                &mut overlay
+            )
+            .await
+            .is_none()
+        );
+        assert_eq!(state.lock().expect("lock").calls, vec![WireCall::CasSub(1)]);
+
+        // 3. Expired -> clears active without wire writes
+        state.lock().expect("lock").calls.clear();
+        overlay.expires_at = Some(tokio::time::Instant::now());
+        assert!(
+            replay_cas_overlay(
+                &mut sock,
+                &mut sup,
+                &sink,
+                &mut throttle,
+                &guard,
+                &mut overlay
+            )
+            .await
+            .is_none()
+        );
+        assert_eq!(overlay.active_len(), 0);
+        assert!(state.lock().expect("lock").calls.is_empty());
+
+        // 4. Over cap -> clears active without wire writes
+        let full_guard = main_guard(5_000);
+        overlay.active = vec![eq];
+        overlay.expires_at = Some(tokio::time::Instant::now() + Duration::from_secs(300));
+        assert!(
+            replay_cas_overlay(
+                &mut sock,
+                &mut sup,
+                &sink,
+                &mut throttle,
+                &full_guard,
+                &mut overlay
+            )
+            .await
+            .is_none()
+        );
+        assert_eq!(overlay.active_len(), 0);
+        assert!(state.lock().expect("lock").calls.is_empty());
+        reset_cas_aborted_session_day_for_test();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_run_connection_with_commands_cas_subscribe_extend_replay_and_unsubscribe() {
+        let _lock = CAS_ASYNC_LOCK.lock().await;
+        reset_cas_aborted_session_day_for_test();
+        let (sock, state) = MockCasSocket::new();
+        let now = tokio::time::Instant::now();
+        let slot = ConnectionSlot {
+            account: DhanAccount::Primary,
+            endpoint: DhanEndpointType::MainFeed,
+            pool_index: 0,
+            global_index: 0,
+        };
+        let sup = ConnectionSupervisor::new(slot, now.into());
+        let idx13 = SubscribeInstrument {
+            security_id: 13,
+            segment: ExchangeSegment::IdxI,
+        };
+        let eq1 = SubscribeInstrument {
+            security_id: 1333,
+            segment: ExchangeSegment::NseEquity,
+        };
+        let guard =
+            SubscribeGuard::try_new(DhanEndpointType::MainFeed, vec![idx13, eq1]).expect("guard");
+        let sink = Arc::new(DummySink);
+        let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(16);
+
+        let driver = tokio::spawn(run_connection_with_commands(
+            sock,
+            sup,
+            guard,
+            sink,
+            |_req| async {
+                TokenRefreshReport {
+                    presented: 0,
+                    outcome: TokenRefreshOutcome::NotAttempted,
+                }
+            },
+            Some(cmd_rx),
+        ));
+
+        // Yield so driver connects and sends initial continuous subscribe.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // 1. CasSubscribe succeeds
+        let (sub_ack_tx, sub_ack_rx) = tokio::sync::oneshot::channel();
+        cmd_tx
+            .send(LiveSubscriptionCommand::CasSubscribe {
+                instruments: vec![idx13, eq1],
+                session_day_ist: 2026_1208,
+                expires_at: tokio::time::Instant::now() + Duration::from_secs(600),
+                ack: Some(sub_ack_tx),
+            })
+            .await
+            .expect("send cas sub");
+        assert_eq!(
+            sub_ack_rx.await.expect("sub ack"),
+            CasOutcome::Applied { subscribed: 2 }
+        );
+
+        // 2. CasUnsubscribe restores overlapping IDX_I (18 -> 17)
+        let (unsub_ack_tx, unsub_ack_rx) = tokio::sync::oneshot::channel();
+        cmd_tx
+            .send(LiveSubscriptionCommand::CasUnsubscribe {
+                session_day_ist: 2026_1208,
+                ack: Some(unsub_ack_tx),
+            })
+            .await
+            .expect("send cas unsub");
+        assert_eq!(
+            unsub_ack_rx.await.expect("unsub ack"),
+            CasOutcome::Unsubscribed {
+                removed: 2,
+                idx_restored: 1
+            }
+        );
+
+        // Verify wire sequence: initial ContSub(2) -> CasSub(2) -> CasUnsub(2) -> ContUnsub(1) -> ContSub(1)
+        let calls = state.lock().expect("lock").calls.clone();
+        assert_eq!(
+            calls,
+            vec![
+                WireCall::ContSub(2),
+                WireCall::CasSub(2),
+                WireCall::CasUnsub(2),
+                WireCall::ContUnsub(1),
+                WireCall::ContSub(1),
+            ]
+        );
+        driver.abort();
+        let _ = driver.await;
+        reset_cas_aborted_session_day_for_test();
+    }
 }

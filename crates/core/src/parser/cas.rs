@@ -537,6 +537,8 @@ mod tests {
             other => panic!("expected ById, got {other:?}"),
         }
         assert_eq!(pkt.index_name_str(), "");
+        assert_eq!(pkt.exchange_segment_code(), EXCHANGE_SEGMENT_IDX_I);
+        assert_eq!(pkt.received_at_nanos(), 42);
     }
 
     #[test]
