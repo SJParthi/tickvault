@@ -995,6 +995,14 @@ depth200_silent_swap_resubscribe_secs = 90
 # (local /metrics only) and nothing is sent. Turning it on is the owner's call.
 subscribe_reconcile_auto_resubscribe = false
 
+# Wave-19B (2026-12-08, SEBI CAS 2.0 / DhanHQ v2.6 CAS Live Feed):
+# Dynamic Socket-0 overlay subscribing NSE_EQ F&O underlyings + IDX_I to
+# RequestCode 23 (CAS Subscribe) at 15:29:45 IST and RequestCode 24 (CAS
+# Unsubscribe) at 15:41:00 IST (0 extra sockets; stays 5/5 MainFeed).
+# Fail-safe default OFF in base.toml; production.toml opts in for the Pro
+# Traders account. Flipping false + restart is the instant rollback switch.
+cas_feed_enabled = false
+
 # ===========================================================================
 # Daily timeframe-consistency verifier (operator directive 2026-07-13 —
 # "how will you guarantee that all our defined timeframes internally are

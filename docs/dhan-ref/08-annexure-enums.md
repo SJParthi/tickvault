@@ -466,3 +466,16 @@ Dhan honoured none of them. `24` — the classic-surface value and the SDK's own
 `unsubscribed_grace > 0`**; the same detector is the verdict instrument. Dated
 record and REJECT list: `.claude/rules/project/websocket-connection-scope-lock.md`
 "2026-09-10 — THE DEPTH UNSUBSCRIBE REQUESTCODE IS SETTLED LIVE".
+
+---
+
+## 2026-12-08 — DhanHQ v2.6 Closing Auction Session (CAS) Feed Codes
+
+SEBI CAS 2.0 went live `2026-12-07` (`15:30–15:40 IST`, equity close extended to `15:45 IST`). On the MainFeed WebSocket (`wss://api-feed.dhan.co?version=2`), DhanHQ v2.6 adds:
+
+- **Request Codes (MainFeed, `NSE_EQ` & `IDX_I` only):** `23` = Subscribe CAS (`FEED_REQUEST_CAS`), `24` = Unsubscribe CAS (`FEED_UNSUBSCRIBE_CAS`).
+- **Response Codes (MainFeed):**
+  - `9` (`128 B`): Stock CAS snapshot (IEP, buy/sell qty at IEP, signed imbalance, reference price, 5-level crossed auction depth with `-0.01` ATO sentinel).
+  - `10` (`12 B`): Live Indicative Index Value (`f32`).
+  - `11` (`33 B`, **swapped header** `[33, 0, 11, seg, name[21], f64]`): Indicative Index Name + `f64` indicative close.
+

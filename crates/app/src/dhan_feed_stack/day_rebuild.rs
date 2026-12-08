@@ -189,7 +189,10 @@ impl LiveIngest {
                 let Some(packet) = bytes.get(offset..end) else {
                     break;
                 };
-                if let (Some(&segment), Some(id)) = (
+                let meta = tickvault_core::parser::main_feed_packet_meta(packet);
+                if meta.is_none_or(|m| {
+                    m.response_code != tickvault_common::constants::RESPONSE_CODE_CAS_INDEX_NAME
+                }) && let (Some(&segment), Some(id)) = (
                     packet.get(3),
                     packet
                         .get(4..8)
@@ -381,6 +384,14 @@ impl LiveIngest {
                 }
                 Ok(ParsedFrame::TickWithDepth(tick, _) | ParsedFrame::Tick(tick)) => {
                     refold_one_tick(self, &tick, frame_seq, packets, recv_millis, out);
+                }
+                Ok(ParsedFrame::CasStock(ref cas)) => {
+                    out.non_tick = out.non_tick.saturating_add(1);
+                    let _kept = super::cas::ingest_stock(self, cas, frame_seq, packets, receipt);
+                }
+                Ok(ParsedFrame::CasIndex(ref idx)) => {
+                    out.non_tick = out.non_tick.saturating_add(1);
+                    let _kept = super::cas::ingest_index(self, idx, frame_seq, packets, receipt);
                 }
                 Ok(non_tick) => {
                     out.non_tick = out.non_tick.saturating_add(1);

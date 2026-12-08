@@ -98,6 +98,48 @@ fn make_full_bytes(security_id: u32) -> Vec<u8> {
     buf
 }
 
+#[allow(clippy::arithmetic_side_effects)]
+fn make_cas_stock_bytes(security_id: u32) -> Vec<u8> {
+    let len = tickvault_common::constants::CAS_STOCK_PACKET_SIZE as u16;
+    let mut buf = vec![0u8; usize::from(len)];
+    buf[0] = tickvault_common::constants::RESPONSE_CODE_CAS_STOCK;
+    buf[1..3].copy_from_slice(&len.to_le_bytes());
+    buf[3] = tickvault_common::constants::EXCHANGE_SEGMENT_NSE_EQ;
+    buf[4..8].copy_from_slice(&security_id.to_le_bytes());
+    buf[8..12].copy_from_slice(&817.80_f32.to_le_bytes());
+    buf[12..16].copy_from_slice(&5_137_854_i32.to_le_bytes());
+    buf[16..20].copy_from_slice(&3_872_091_i32.to_le_bytes());
+    // Level 4 carries the -0.01 ATO sentinel
+    let base = 20 + 4 * 20;
+    buf[base + 12..base + 16].copy_from_slice(&(-0.01_f32).to_le_bytes());
+    buf[base + 16..base + 20].copy_from_slice(&(-0.01_f32).to_le_bytes());
+    buf[120..124].copy_from_slice(&53_857_i32.to_le_bytes());
+    buf[124..128].copy_from_slice(&817.60_f32.to_le_bytes());
+    buf
+}
+
+fn make_cas_index_value_bytes(security_id: u32) -> Vec<u8> {
+    let len = tickvault_common::constants::CAS_INDEX_VALUE_PACKET_SIZE as u16;
+    let mut buf = vec![0u8; usize::from(len)];
+    buf[0] = tickvault_common::constants::RESPONSE_CODE_CAS_INDEX_VALUE;
+    buf[1..3].copy_from_slice(&len.to_le_bytes());
+    buf[3] = tickvault_common::constants::EXCHANGE_SEGMENT_IDX_I;
+    buf[4..8].copy_from_slice(&security_id.to_le_bytes());
+    buf[8..12].copy_from_slice(&25_349.65_f32.to_le_bytes());
+    buf
+}
+
+fn make_cas_index_name_bytes() -> Vec<u8> {
+    let len = tickvault_common::constants::CAS_INDEX_NAME_PACKET_SIZE as u16;
+    let mut buf = vec![0u8; usize::from(len)];
+    buf[0..2].copy_from_slice(&len.to_le_bytes());
+    buf[2] = tickvault_common::constants::RESPONSE_CODE_CAS_INDEX_NAME;
+    buf[3] = tickvault_common::constants::EXCHANGE_SEGMENT_IDX_I;
+    buf[4..12].copy_from_slice(b"NIFTY 50");
+    buf[25..33].copy_from_slice(&25_349.65_f64.to_le_bytes());
+    buf
+}
+
 // ---------------------------------------------------------------------------
 // DHAT Test — single profiler, all checks in one test (DHAT allows one profiler per process)
 // ---------------------------------------------------------------------------
@@ -116,6 +158,9 @@ fn dhat_all_parsers_zero_alloc() {
     let quote_pkt = make_quote_bytes(52432);
     let depth_pkt = make_depth_bytes(52432);
     let full_pkt = make_full_bytes(52432);
+    let cas_stock_pkt = make_cas_stock_bytes(1333);
+    let cas_idx_val_pkt = make_cas_index_value_bytes(13);
+    let cas_idx_name_pkt = make_cas_index_name_bytes();
     let burst_pkts: Vec<Vec<u8>> = (0..100)
         .map(|i| make_ticker_bytes(50000 + i, 100.0 + i as f32, 1_700_000_000 + i))
         .collect();
@@ -125,7 +170,7 @@ fn dhat_all_parsers_zero_alloc() {
     // with labels allocates a Vec<Label> on first call per label set; the
     // dispatcher caches the resolved handle in a OnceLock so subsequent
     // calls are zero-allocation. Without this prewarm, the first call to
-    // each label arm (ticker/quote/depth/full/unknown) would allocate.
+    // each label arm (ticker/quote/depth/full/cas/unknown) would allocate.
     tickvault_core::parser::prewarm_dispatcher_counters();
 
     // ---- Measure: all allocations from here must be zero ----
@@ -151,12 +196,17 @@ fn dhat_all_parsers_zero_alloc() {
             // 4. Full packet parse
             assert!(tickvault_core::parser::dispatch_frame(&full_pkt, 0).is_ok());
 
-            // 5. Burst: 100 ticker parses
+            // 5. CAS stock (Code 9), CAS index value (Code 10), swapped-header CAS index name (Code 11)
+            assert!(tickvault_core::parser::dispatch_frame(&cas_stock_pkt, 0).is_ok());
+            assert!(tickvault_core::parser::dispatch_frame(&cas_idx_val_pkt, 0).is_ok());
+            assert!(tickvault_core::parser::dispatch_frame(&cas_idx_name_pkt, 0).is_ok());
+
+            // 6. Burst: 100 ticker parses
             for pkt in &burst_pkts {
                 assert!(tickvault_core::parser::dispatch_frame(pkt, 0).is_ok());
             }
 
-            // 6. Error path: empty frame
+            // 7. Error path: empty frame
             assert!(tickvault_core::parser::dispatch_frame(empty, 0).is_err());
         },
     );
@@ -164,7 +214,7 @@ fn dhat_all_parsers_zero_alloc() {
     assert_eq!(
         allocs_during, 0,
         "hot-path parsers allocated {} blocks — PRINCIPLE #1 VIOLATED.\n\
-         Breakdown: ticker + quote + depth + full + 100-burst + error path\n\
+         Breakdown: ticker + quote + depth + full + cas(9/10/11) + 100-burst + error path\n\
          All dispatch_frame calls must be zero-allocation.",
         allocs_during
     );

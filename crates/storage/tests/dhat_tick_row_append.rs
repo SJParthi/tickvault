@@ -225,4 +225,98 @@ fn dhat_tick_row_append_is_zero_allocation() {
             "{encoder:?}: the late ticks were not staged as aux rows"
         );
     }
+
+    // Wave-19B: CAS snapshot staging (`append_cas_stock` + `append_cas_index`)
+    // and direct `OwnIlpBuffer` encoding must allocate 0 bytes / 0 blocks.
+    tickvault_storage::cas_persistence::prewarm_cas_counters();
+    let mut cas_depth = [tickvault_common::tick_types::MarketDepthLevel::default(); 5];
+    cas_depth[0].bid_price = 842.10;
+    cas_depth[0].ask_price = 793.10;
+    cas_depth[4].bid_price = -0.01;
+    let cas_stock = tickvault_storage::cas_persistence::CasStockRow::from_wire(
+        1333,
+        1,
+        1_795_447_800_000_000_000,
+        500_001,
+        817.80,
+        5_137_854,
+        3_872_091,
+        53_857,
+        817.60,
+        true,
+        cas_depth,
+    )
+    .expect("valid CAS stock row");
+    let cas_idx = tickvault_storage::cas_persistence::CasIndexRow::from_by_id(
+        13,
+        0,
+        1_795_447_800_000_000_000,
+        500_002,
+        24_852.45,
+    )
+    .expect("valid CAS index row");
+    for encoder in [TickIlpEncoder::Library, TickIlpEncoder::Own] {
+        let mut w = warmed_writer(encoder, &ticks);
+        w.append_cas_stock(&cas_stock).expect("warm cas stock");
+        w.append_cas_index(&cas_idx).expect("warm cas index");
+        let before = w.pending();
+        let (bytes, blocks) = dhat_support::measure_with_phantom_retry(
+            BUDGET_BYTES,
+            BUDGET_BLOCKS,
+            || {},
+            || {
+                for _ in 0..256 {
+                    std::hint::black_box(w.append_cas_stock(&cas_stock).is_ok());
+                    std::hint::black_box(w.append_cas_index(&cas_idx).is_ok());
+                }
+            },
+        );
+        assert!(
+            bytes == BUDGET_BYTES && blocks == BUDGET_BLOCKS,
+            "{encoder:?}: CAS staging allocated {bytes} bytes / {blocks} blocks"
+        );
+        assert!(w.pending() >= before + 512);
+    }
+    let cas_labels = CandleContractLabels::default();
+    let mut cas_buf = tickvault_storage::tick_ilp::OwnIlpBuffer::new();
+    cas_buf.reserve(4_096);
+    tickvault_storage::cas_persistence::append_cas_stock_row_with_labels(
+        &mut cas_buf,
+        "dhan",
+        &cas_stock,
+        &cas_labels,
+    )
+    .expect("warm own cas stock encode");
+    let (bytes, blocks) = dhat_support::measure_with_phantom_retry(
+        BUDGET_BYTES,
+        BUDGET_BLOCKS,
+        || {},
+        || {
+            for _ in 0..256 {
+                cas_buf.clear();
+                std::hint::black_box(
+                    tickvault_storage::cas_persistence::append_cas_stock_row_with_labels(
+                        &mut cas_buf,
+                        "dhan",
+                        &cas_stock,
+                        &cas_labels,
+                    )
+                    .is_ok(),
+                );
+                std::hint::black_box(
+                    tickvault_storage::cas_persistence::append_cas_index_row_with_labels(
+                        &mut cas_buf,
+                        "dhan",
+                        &cas_idx,
+                        &cas_labels,
+                    )
+                    .is_ok(),
+                );
+            }
+        },
+    );
+    assert!(
+        bytes == BUDGET_BYTES && blocks == BUDGET_BLOCKS,
+        "OwnIlpBuffer CAS encoding allocated {bytes} bytes / {blocks} blocks"
+    );
 }

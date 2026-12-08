@@ -46,8 +46,9 @@ use tickvault_core::websocket::pool_budget::DhanEndpointType;
 use tickvault_core::websocket::types::DisconnectCode;
 
 /// Main-feed codes with a fixed size: 1/2 ticker, 4 quote, 5 OI, 6 previous
-/// close, 7 market status, 8 full, 50 disconnect.
-const KNOWN_CODES: [u8; 8] = [1, 2, 4, 5, 6, 7, 8, 50];
+/// close, 7 market status, 8 full, 9 CAS stock, 10 CAS index value, 11 CAS
+/// index name (swapped header), 50 disconnect.
+const KNOWN_CODES: [u8; 11] = [1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 50];
 
 /// Property 4: compose a valid stacked frame from the input stream. Returns
 /// the frame and the end offset of every packet in it.
@@ -58,6 +59,20 @@ fn compose(data: &[u8]) -> (Vec<u8>, Vec<usize>) {
     while i < data.len() && ends.len() < 64 {
         let code = KNOWN_CODES[usize::from(data[i]) % KNOWN_CODES.len()];
         i += 1;
+        if code == 11 {
+            // Swapped-header Code 11: [33, 0, 11, segment, name[21], f64]
+            let mut packet = vec![0u8; 33];
+            packet[0] = 33;
+            packet[1] = 0;
+            packet[2] = 11;
+            for (slot, b) in packet.iter_mut().skip(3).zip(data.iter().skip(i)) {
+                *slot = *b;
+            }
+            i += 30;
+            frame.extend_from_slice(&packet);
+            ends.push(frame.len());
+            continue;
+        }
         let Some(len) = main_feed_packet_len(&[code]) else {
             panic!("known code {code} must have a packet size");
         };

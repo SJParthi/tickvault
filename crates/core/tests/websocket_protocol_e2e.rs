@@ -1200,8 +1200,10 @@ fn test_all_exchange_segments_parse_as_ticker() {
 
 #[test]
 fn test_unknown_response_codes_rejected() {
-    // Test all values not in {1,2,3,4,5,6,7,8,50}
-    let valid_codes = [1u8, 2, 3, 4, 5, 6, 7, 8, 50];
+    // Test all values not in {1,2,3,4,5,6,7,8,9,10,50}.
+    // Note: Code 11 uses a swapped header ([33, 0, 11, ...]), so standard-header
+    // byte-0 == 11 (and byte-0 == 33 with non-swapped bytes 1..3) remain rejected.
+    let valid_codes = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 50];
     for code in 0..=255u8 {
         if valid_codes.contains(&code) {
             continue;

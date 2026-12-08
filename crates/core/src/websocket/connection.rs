@@ -107,6 +107,7 @@ use super::pool_supervisor::{
     DhanFeedSocket, SocketEvent, SocketFailure, SubscribeInstrument, WriteReply, WriteTicket,
 };
 use super::subscription_builder::{
+    build_cas_subscription_messages, build_cas_unsubscription_messages,
     build_subscription_messages, build_twenty_depth_subscription_messages,
     build_twenty_depth_unsubscription_messages, build_two_hundred_depth_subscription_message,
     build_two_hundred_depth_unsubscription_message, build_unsubscription_messages,
@@ -1113,6 +1114,75 @@ pub fn build_unsubscribe_payload(
     messages.pop().ok_or(SubscribePayloadError::EmptyBatch)
 }
 
+/// Builds a MainFeed-only CAS subscribe JSON message (RequestCode `23`).
+///
+/// Refuses non-`MainFeed` endpoints, empty batches, segments outside
+/// `NSE_EQ`/`IDX_I`, or batches exceeding 100 instruments.
+pub fn build_cas_subscribe_payload(
+    endpoint: DhanEndpointType,
+    batch: &[SubscribeInstrument],
+) -> Result<String, SubscribePayloadError> {
+    if endpoint != DhanEndpointType::MainFeed {
+        return Err(SubscribePayloadError::Refused {
+            // APPROVED: cold-path CAS subscription error refusal (once-per-day control plane)
+            reason: format!("CAS subscribe is MainFeed-only, got {}", endpoint.as_str()),
+        });
+    }
+    if batch.is_empty() {
+        return Err(SubscribePayloadError::EmptyBatch);
+    }
+    let mut instruments = Vec::with_capacity(batch.len());
+    for instrument in batch {
+        instruments.push(InstrumentSubscription::new(
+            instrument.segment,
+            instrument.security_id,
+        ));
+    }
+    let mut messages = build_cas_subscription_messages(&instruments, batch.len())
+        .map_err(|reason| SubscribePayloadError::Refused { reason })?;
+    if messages.len() != 1 {
+        return Err(SubscribePayloadError::BatchSplit {
+            instruments: batch.len(),
+            messages: messages.len(),
+        });
+    }
+    messages.pop().ok_or(SubscribePayloadError::EmptyBatch)
+}
+
+/// Builds a MainFeed-only CAS unsubscribe JSON message (RequestCode `24`).
+pub fn build_cas_unsubscribe_payload(
+    endpoint: DhanEndpointType,
+    batch: &[SubscribeInstrument],
+) -> Result<String, SubscribePayloadError> {
+    if endpoint != DhanEndpointType::MainFeed {
+        return Err(SubscribePayloadError::Refused {
+            // APPROVED: cold-path CAS unsubscription error refusal (once-per-day control plane)
+            reason: format!(
+                "CAS unsubscribe is MainFeed-only, got {}",
+                endpoint.as_str()
+            ),
+        });
+    }
+    if batch.is_empty() {
+        return Err(SubscribePayloadError::EmptyBatch);
+    }
+    let mut instruments = Vec::with_capacity(batch.len());
+    for instrument in batch {
+        instruments.push(InstrumentSubscription::new(
+            instrument.segment,
+            instrument.security_id,
+        ));
+    }
+    let mut messages = build_cas_unsubscription_messages(&instruments, batch.len());
+    if messages.len() != 1 {
+        return Err(SubscribePayloadError::BatchSplit {
+            instruments: batch.len(),
+            messages: messages.len(),
+        });
+    }
+    messages.pop().ok_or(SubscribePayloadError::EmptyBatch)
+}
+
 // ---------------------------------------------------------------------------
 // Frame classification — control plane only
 // ---------------------------------------------------------------------------
@@ -1366,6 +1436,8 @@ const WRITER_STOP_WAIT: Duration = Duration::from_secs(1);
 enum WireWriteKind {
     Subscribe,
     Unsubscribe,
+    CasSubscribe,
+    CasUnsubscribe,
     Ping,
 }
 
@@ -1489,7 +1561,10 @@ async fn write_batch(
     instruments: usize,
     endpoint: DhanEndpointType,
 ) -> Result<(), SocketFailure> {
-    let unsubscribe = kind == WireWriteKind::Unsubscribe;
+    let unsubscribe = matches!(
+        kind,
+        WireWriteKind::Unsubscribe | WireWriteKind::CasUnsubscribe
+    );
     let send = stream.send(message);
     match tokio::time::timeout(SUBSCRIBE_SEND_TIMEOUT, send).await {
         Ok(Ok(())) => {
@@ -1619,11 +1694,17 @@ fn count_write_failure(endpoint: DhanEndpointType, kind: WireWriteKind, reason: 
             )
             .increment(1);
         }
-        WireWriteKind::Subscribe | WireWriteKind::Unsubscribe => {
+        WireWriteKind::Subscribe
+        | WireWriteKind::Unsubscribe
+        | WireWriteKind::CasSubscribe
+        | WireWriteKind::CasUnsubscribe => {
             metrics::counter!(
                 SUBSCRIBE_FAILED_METRIC,
                 "endpoint" => endpoint.as_str(),
-                "reason" => if kind == WireWriteKind::Unsubscribe {
+                "reason" => if matches!(
+                    kind,
+                    WireWriteKind::Unsubscribe | WireWriteKind::CasUnsubscribe
+                ) {
                     "unsubscribe_send"
                 } else {
                     "send"
@@ -1858,6 +1939,38 @@ impl<T: FeedTokenSource> DhanFeedSocketImpl<T> {
         self.submit(kind, messages, instruments)
     }
 
+    /// Builds a single MainFeed CAS subscribe (RequestCode 23) or unsubscribe
+    /// (RequestCode 24) message without `partition_index_batch` (both `NSE_EQ`
+    /// and `IDX_I` use the same CAS RequestCode) and queues it on the writer.
+    fn submit_cas_batch(
+        &mut self,
+        kind: WireWriteKind,
+        batch: &[SubscribeInstrument],
+    ) -> WriteTicket {
+        let endpoint = self.params.endpoint;
+        let built = if kind == WireWriteKind::CasUnsubscribe {
+            build_cas_unsubscribe_payload(endpoint, batch)
+        } else {
+            build_cas_subscribe_payload(endpoint, batch)
+        };
+        let message = match built {
+            Ok(payload) => Message::Text(payload.into()),
+            Err(err) => {
+                warn!(
+                    code = ErrorCode::CasCapture01Anomaly.code_str(),
+                    severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
+                    stage = "cas_payload_build_failed",
+                    endpoint = endpoint.as_str(),
+                    instruments = batch.len(),
+                    reason = %err,
+                    "CAS-CAPTURE-01: failed to build CAS subscribe/unsubscribe JSON payload"
+                );
+                return WriteTicket::resolved(self.generation, Err(SocketFailure));
+            }
+        };
+        self.submit(kind, [Some(message), None], [batch.len(), 0])
+    }
+
     /// Queues one job on the writer and returns its ticket — never awaits.
     ///
     /// A socket that is not connected, or a writer whose queue is closed or
@@ -1874,7 +1987,7 @@ impl<T: FeedTokenSource> DhanFeedSocketImpl<T> {
         let Some(writer) = self.writer.as_ref() else {
             match kind {
                 WireWriteKind::Ping => {}
-                WireWriteKind::Subscribe => {
+                WireWriteKind::Subscribe | WireWriteKind::CasSubscribe => {
                     metrics::counter!(
                         SUBSCRIBE_FAILED_METRIC,
                         "endpoint" => endpoint.as_str(),
@@ -1887,7 +2000,7 @@ impl<T: FeedTokenSource> DhanFeedSocketImpl<T> {
                         "subscribe attempted with no live Dhan socket"
                     );
                 }
-                WireWriteKind::Unsubscribe => {
+                WireWriteKind::Unsubscribe | WireWriteKind::CasUnsubscribe => {
                     metrics::counter!(
                         SUBSCRIBE_FAILED_METRIC,
                         "endpoint" => endpoint.as_str(),
@@ -2101,6 +2214,14 @@ impl<T: FeedTokenSource> DhanFeedSocket for DhanFeedSocketImpl<T> {
 
     fn send_unsubscribe(&mut self, batch: &[SubscribeInstrument]) -> WriteTicket {
         self.submit_batch(WireWriteKind::Unsubscribe, batch)
+    }
+
+    fn send_cas_subscribe(&mut self, batch: &[SubscribeInstrument]) -> WriteTicket {
+        self.submit_cas_batch(WireWriteKind::CasSubscribe, batch)
+    }
+
+    fn send_cas_unsubscribe(&mut self, batch: &[SubscribeInstrument]) -> WriteTicket {
+        self.submit_cas_batch(WireWriteKind::CasUnsubscribe, batch)
     }
 
     /// Queues ONE client-originated keepalive Ping.
@@ -4359,5 +4480,64 @@ mod tests {
         assert!(helper.contains("error!("), "the oversize line is an error!");
         assert!(helper.contains("source = \"frame_oversize\""));
         assert!(helper.contains("cap = max_frame_bytes(endpoint)"));
+    }
+
+    #[test]
+    fn test_build_cas_subscribe_payload_and_build_cas_unsubscribe_payload() {
+        let eq = SubscribeInstrument {
+            segment: tickvault_common::types::ExchangeSegment::NseEquity,
+            security_id: 1333,
+        };
+        let idx = SubscribeInstrument {
+            segment: tickvault_common::types::ExchangeSegment::IdxI,
+            security_id: 13,
+        };
+        let sub = build_cas_subscribe_payload(DhanEndpointType::MainFeed, &[eq, idx])
+            .expect("MainFeed CAS subscribe payload");
+        assert!(sub.contains("\"RequestCode\":23"));
+        assert!(sub.contains("NSE_EQ"));
+        assert!(sub.contains("IDX_I"));
+
+        let unsub = build_cas_unsubscribe_payload(DhanEndpointType::MainFeed, &[eq, idx])
+            .expect("MainFeed CAS unsubscribe payload");
+        assert!(unsub.contains("\"RequestCode\":24"));
+
+        // Non-MainFeed endpoints must be refused fail-closed.
+        assert!(matches!(
+            build_cas_subscribe_payload(DhanEndpointType::Depth20, &[eq]),
+            Err(SubscribePayloadError::Refused { .. })
+        ));
+        assert!(matches!(
+            build_cas_unsubscribe_payload(DhanEndpointType::Depth200, &[eq]),
+            Err(SubscribePayloadError::Refused { .. })
+        ));
+        assert!(matches!(
+            build_cas_subscribe_payload(DhanEndpointType::MainFeed, &[]),
+            Err(SubscribePayloadError::EmptyBatch)
+        ));
+        assert!(matches!(
+            build_cas_unsubscribe_payload(DhanEndpointType::MainFeed, &[]),
+            Err(SubscribePayloadError::EmptyBatch)
+        ));
+        let over_100: Vec<SubscribeInstrument> = (1..=101)
+            .map(|id| SubscribeInstrument {
+                segment: tickvault_common::types::ExchangeSegment::NseEquity,
+                security_id: id,
+            })
+            .collect();
+        assert!(matches!(
+            build_cas_subscribe_payload(DhanEndpointType::MainFeed, &over_100),
+            Err(SubscribePayloadError::BatchSplit {
+                instruments: 101,
+                messages: 2
+            })
+        ));
+        assert!(matches!(
+            build_cas_unsubscribe_payload(DhanEndpointType::MainFeed, &over_100),
+            Err(SubscribePayloadError::BatchSplit {
+                instruments: 101,
+                messages: 2
+            })
+        ));
     }
 }

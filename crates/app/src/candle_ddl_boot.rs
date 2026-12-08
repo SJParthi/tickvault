@@ -282,15 +282,18 @@ async fn live_table_ddl_loop(questdb: &QuestDbConfig) -> bool {
         // buffer, so it must carry its 6-key DEDUP before the first frame too.
         let feed_aux_ok =
             tickvault_storage::feed_aux_persistence::ensure_feed_aux_table(questdb).await;
+        // 2026-12-08 (Wave-19B): `cas_snapshots` rides the tick writer's
+        // staged batch too, so ensure its 6-key DEDUP table before live writes.
+        let cas_ok = tickvault_storage::cas_persistence::ensure_cas_snapshots_table(questdb).await;
         // 2026-09-22 (SECOND): no view re-ensure here any more. The app
         // creates NO view; the retired ones are dropped once, before any table
         // DDL, by `run_candle_ddl_at_boot`.
-        if ticks_ok && depth_ok && feed_aux_ok {
+        if ticks_ok && depth_ok && feed_aux_ok && cas_ok {
             info!(
                 attempt,
                 "live-table DDL boot complete — ticks (5-key DEDUP) + market_depth \
                  (depth_kind DEDUP) + \
-                 feed_aux_packets (6-key DEDUP) ensured."
+                 feed_aux_packets (6-key DEDUP) + cas_snapshots (6-key DEDUP) ensured."
             );
             return true;
         }
@@ -301,6 +304,7 @@ async fn live_table_ddl_loop(questdb: &QuestDbConfig) -> bool {
                 ticks_ok,
                 depth_ok,
                 feed_aux_ok,
+                cas_ok,
                 backoff_secs = LIVE_TABLE_DDL_BACKOFF_SECS,
                 "live-table DDL refused — retrying so the session does not run on an \
                  ILP-auto-created table with the DEDUP key missing"
@@ -312,7 +316,7 @@ async fn live_table_ddl_loop(questdb: &QuestDbConfig) -> bool {
         code = tickvault_common::error_code::ErrorCode::HotPath02WriterQueueDrop.code_str(),
         attempts = LIVE_TABLE_DDL_ATTEMPTS,
         backoff_secs = LIVE_TABLE_DDL_BACKOFF_SECS,
-        "live-table DDL boot EXHAUSTED — ticks, market_depth and/or feed_aux_packets could not be \
+        "live-table DDL boot EXHAUSTED — ticks, market_depth, feed_aux_packets and/or cas_snapshots could not be \
          ensured. Consequence: the live writers do NOT post into an un-keyed table (QuestDB \
          would create it in a shape that can never take the DEDUP key); their batches go to \
          the spill files or stay in the frame log until the ensure, which keeps re-running \
@@ -341,7 +345,7 @@ pub const DDL_BACKGROUND_RETRY_MAX_SECS: u64 = 600;
 ///
 /// Every live tick and depth batch goes to the spill (or stays in the frame
 /// log) until the `Live` re-run keys `ticks`, `tick_quotes`,
-/// `feed_aux_packets` and `market_depth`. A boot whose bounded ensure gave up
+/// `feed_aux_packets`, `cas_snapshots` and `market_depth`. A boot whose bounded ensure gave up
 /// against a QuestDB that answered slowly then recovered would otherwise
 /// wait for the doubling delay (up to ten minutes) with the whole feed
 /// spilled. Once the gate is open the re-run returns to the doubling delay,
@@ -381,6 +385,7 @@ fn live_gate_open() -> bool {
             GatedTable::Ticks,
             GatedTable::TickQuotes,
             GatedTable::FeedAuxPackets,
+            GatedTable::CasSnapshots,
             GatedTable::MarketDepth,
         ]
         .map(|t| (live_tables_writable(&[t]), table_unkeyable(t))),
@@ -390,7 +395,7 @@ fn live_gate_open() -> bool {
 /// Pure: `(keyed, unkeyable)` per live table; the re-run has nothing to
 /// hurry for once each table is keyed or known un-keyable. O(tables).
 #[must_use]
-fn live_rerun_settled(tables: [(bool, bool); 4]) -> bool {
+fn live_rerun_settled(tables: [(bool, bool); 5]) -> bool {
     tables.iter().all(|(keyed, unkeyable)| *keyed || *unkeyable)
 }
 
@@ -408,7 +413,7 @@ pub enum DdlTables {
     /// tables are keyed. The one-shot fresh-start reset is NOT re-run here —
     /// it drops live-writer tables and belongs to the boot only.
     CandlesWithSkippedSweep,
-    /// `ticks`, `market_depth` and `feed_aux_packets`
+    /// `ticks`, `market_depth`, `feed_aux_packets` and `cas_snapshots`
     /// ([`run_live_table_ddl_at_boot`]'s ensures).
     Live,
     /// `market_depth_book` (2026-11-07). The Dhan lane runs its ensure once,
@@ -457,7 +462,9 @@ async fn ensure_tables_once(questdb: &QuestDbConfig, tables: DdlTables) -> bool 
                 tickvault_storage::depth_persistence::ensure_market_depth_table(questdb).await;
             let feed_aux_ok =
                 tickvault_storage::feed_aux_persistence::ensure_feed_aux_table(questdb).await;
-            ticks_ok && depth_ok && feed_aux_ok
+            let cas_ok =
+                tickvault_storage::cas_persistence::ensure_cas_snapshots_table(questdb).await;
+            ticks_ok && depth_ok && feed_aux_ok && cas_ok
         }
         DdlTables::MarketDepthBook => {
             tickvault_storage::depth_persistence::ensure_market_depth_book_table(questdb)
@@ -696,10 +703,12 @@ mod tests {
         let keyed = (true, false);
         let pending = (false, false);
         let unkeyable = (false, true);
-        assert!(live_rerun_settled([keyed; 4]));
-        assert!(!live_rerun_settled([keyed, keyed, pending, keyed]));
-        assert!(live_rerun_settled([keyed, keyed, unkeyable, keyed]));
-        assert!(!live_rerun_settled([unkeyable, pending, keyed, keyed]));
+        assert!(live_rerun_settled([keyed; 5]));
+        assert!(!live_rerun_settled([keyed, keyed, pending, keyed, keyed]));
+        assert!(live_rerun_settled([keyed, keyed, unkeyable, keyed, keyed]));
+        assert!(!live_rerun_settled([
+            unkeyable, pending, keyed, keyed, keyed
+        ]));
     }
 
     fn unreachable_questdb() -> QuestDbConfig {

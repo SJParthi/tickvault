@@ -103,20 +103,30 @@ mod fuzz_main_feed_oracle;
 // ===========================================================================
 
 const HEADER_LEN: usize = 8;
-const KNOWN_CODES: [u8; 8] = [1, 2, 4, 5, 6, 7, 8, 50];
+const KNOWN_CODES: [u8; 10] = [1, 2, 4, 5, 6, 7, 8, 9, 10, 50];
+const BITFLIP_STANDARD_CODES: [u8; 9] = [1, 2, 4, 5, 6, 7, 8, 10, 50];
 const NAMED_DISCONNECT_REASONS: [u16; 15] = [
     800, 801, 803, 804, 805, 806, 807, 808, 809, 810, 811, 812, 813, 814, 0,
 ];
 
-/// Packet size by response code, per the protocol tables.
-fn ref_size(code: u8) -> Option<usize> {
-    match code {
+fn is_swapped_code_11(b: &[u8]) -> bool {
+    b.len() >= 3 && b[0] == 33 && b[1] == 0 && b[2] == 11
+}
+
+/// Packet size by response code (or swapped-header Code 11 prefix), per protocol tables.
+fn ref_size_slice(b: &[u8]) -> Option<usize> {
+    if is_swapped_code_11(b) {
+        return Some(33);
+    }
+    match *b.first()? {
         1 | 2 => Some(16),
         4 => Some(50),
         5 => Some(12),
         6 => Some(16),
         7 => Some(8),
         8 => Some(162),
+        9 => Some(128),
+        10 => Some(12),
         50 => Some(10),
         _ => None,
     }
@@ -214,6 +224,19 @@ fn payload_layout(code: u8) -> Vec<FieldSpec> {
             }
             v
         }
+        9 => {
+            let mut v = vec![("iep", 8, 4), ("buy_qty", 12, 4), ("sell_qty", 16, 4)];
+            for (level, names) in DEPTH5_NAMES.iter().enumerate() {
+                let base = 20 + level * 20;
+                for (name, (off, width)) in names.iter().zip(DEPTH5_LEVEL_FIELDS) {
+                    v.push((name, base + off, width));
+                }
+            }
+            v.push(("imbalance", 120, 4));
+            v.push(("ref_price", 124, 4));
+            v
+        }
+        10 => vec![("indicative_value", 8, 4)],
         5 => vec![("oi", 8, 4)],
         6 => vec![("prev_close", 8, 4), ("prev_oi", 12, 4)],
         50 => vec![("disconnect_reason", 8, 2)],
@@ -242,6 +265,21 @@ fn write_le(bytes: &mut [u8], off: usize, width: usize, value: u64) {
     for i in 0..width {
         bytes[off + i] = (value >> (8 * i)) as u8;
     }
+}
+
+fn ref_is_ato(bits: u32) -> bool {
+    let p = f32::from_bits(bits);
+    p.is_finite() && p < 0.0 && (p - (-0.01_f32)).abs() < 1e-4_f32
+}
+
+/// FNV-1a 64-bit hash of the sanitized Code 11 index name for canonical comparison.
+fn hash_bytes(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
 }
 
 /// A decoded frame in canonical, comparable form: kind + every field.
@@ -344,6 +382,59 @@ fn canon_of(frame: &ParsedFrame) -> Canon {
                 ("security_id", *security_id),
             ]),
         ),
+        ParsedFrame::CasStock(cas) => {
+            let mut m = BTreeMap::from([
+                ("segment", u64::from(cas.exchange_segment_code)),
+                ("security_id", cas.security_id),
+                ("received_at", cas.received_at_nanos as u64),
+                ("iep", u64::from(cas.iep.to_bits())),
+                ("buy_qty", cas.buy_qty_at_iep as u64),
+                ("sell_qty", cas.sell_qty_at_iep as u64),
+                ("imbalance", cas.imbalance_qty as u64),
+                ("ref_price", u64::from(cas.reference_price.to_bits())),
+                ("has_market_orders", u64::from(cas.has_market_orders)),
+            ]);
+            for (level, names) in cas.depth.iter().zip(DEPTH5_NAMES) {
+                m.insert(names[0], u64::from(level.bid_quantity));
+                m.insert(names[1], u64::from(level.ask_quantity));
+                m.insert(names[2], u64::from(level.bid_orders));
+                m.insert(names[3], u64::from(level.ask_orders));
+                m.insert(names[4], u64::from(level.bid_price.to_bits()));
+                m.insert(names[5], u64::from(level.ask_price.to_bits()));
+            }
+            ("cas_stock", m)
+        }
+        ParsedFrame::CasIndex(idx) => match idx {
+            tickvault_core::parser::CasIndexPacket::ById {
+                security_id,
+                exchange_segment_code,
+                received_at_nanos,
+                indicative_value,
+            } => (
+                "cas_index_id",
+                BTreeMap::from([
+                    ("segment", u64::from(*exchange_segment_code)),
+                    ("security_id", *security_id),
+                    ("received_at", *received_at_nanos as u64),
+                    ("indicative_value", u64::from(indicative_value.to_bits())),
+                ]),
+            ),
+            tickvault_core::parser::CasIndexPacket::ByName {
+                exchange_segment_code,
+                received_at_nanos,
+                indicative_close,
+                ..
+            } => (
+                "cas_index_name",
+                BTreeMap::from([
+                    ("segment", u64::from(*exchange_segment_code)),
+                    ("received_at", *received_at_nanos as u64),
+                    ("name_len", idx.index_name_str().len() as u64),
+                    ("name_hash", hash_bytes(idx.index_name_str().as_bytes())),
+                    ("indicative_close", indicative_close.to_bits()),
+                ]),
+            ),
+        },
         ParsedFrame::Disconnect(code) => (
             "disconnect",
             BTreeMap::from([("disconnect_reason", u64::from(code.as_u16()))]),
@@ -355,6 +446,8 @@ fn kind_of(code: u8) -> &'static str {
     match code {
         1 | 2 | 4 => "tick",
         8 => "tick_with_depth",
+        9 => "cas_stock",
+        10 => "cas_index_id",
         5 => "oi",
         6 => "prev_close",
         7 => "market_status",
@@ -397,6 +490,36 @@ fn ref_apply_utc_ltt(m: &mut BTreeMap<&'static str, u64>, recv: i64) {
 /// Reference decode of one packet starting at `b[0]` (trailing bytes ignored,
 /// exactly as the per-code parsers only check a minimum length).
 fn ref_decode(b: &[u8], recv: i64) -> Result<Canon, RefErr> {
+    if is_swapped_code_11(b) {
+        if b.len() < 33 {
+            return Err(RefErr::Insufficient {
+                expected: 33,
+                actual: b.len(),
+            });
+        }
+        let mut clean = Vec::new();
+        for &byte in &b[4..25] {
+            if byte == 0 {
+                break;
+            }
+            clean.push(if (0x20..=0x7E).contains(&byte) {
+                byte
+            } else {
+                b'?'
+            });
+        }
+        while clean.last() == Some(&b' ') {
+            clean.pop();
+        }
+        let m = BTreeMap::from([
+            ("segment", u64::from(b[3])),
+            ("received_at", recv as u64),
+            ("name_len", clean.len() as u64),
+            ("name_hash", hash_bytes(&clean)),
+            ("indicative_close", read_le(b, 25, 8)),
+        ]);
+        return Ok(("cas_index_name", m));
+    }
     if b.len() < HEADER_LEN {
         return Err(RefErr::Insufficient {
             expected: HEADER_LEN,
@@ -404,7 +527,7 @@ fn ref_decode(b: &[u8], recv: i64) -> Result<Canon, RefErr> {
         });
     }
     let code = b[0];
-    let size = ref_size(code).ok_or(RefErr::Unknown(code))?;
+    let size = ref_size_slice(&[code]).ok_or(RefErr::Unknown(code))?;
     if b.len() < size {
         return Err(RefErr::Insufficient {
             expected: size,
@@ -416,12 +539,42 @@ fn ref_decode(b: &[u8], recv: i64) -> Result<Canon, RefErr> {
         let mut m = tick_fields(&ParsedTick::default());
         m.insert("received_at", recv as u64);
         m
+    } else if kind == "cas_stock" || kind == "cas_index_id" {
+        BTreeMap::from([("received_at", recv as u64)])
     } else {
         BTreeMap::new()
     };
     if kind != "disconnect" {
         m.insert("segment", read_le(b, 3, 1));
         m.insert("security_id", read_le(b, 4, 4));
+    }
+    if code == 9 {
+        m.insert("iep", read_le(b, 8, 4));
+        m.insert("buy_qty", i64::from(read_le(b, 12, 4) as i32) as u64);
+        m.insert("sell_qty", i64::from(read_le(b, 16, 4) as i32) as u64);
+        let mut has_ato = false;
+        for (level, names) in DEPTH5_NAMES.iter().enumerate() {
+            let base = 20 + level * 20;
+            let bq = u32::try_from(read_le(b, base, 4) as i32).unwrap_or(0);
+            let aq = u32::try_from(read_le(b, base + 4, 4) as i32).unwrap_or(0);
+            let bo = u16::try_from(read_le(b, base + 8, 2) as i16).unwrap_or(0);
+            let ao = u16::try_from(read_le(b, base + 10, 2) as i16).unwrap_or(0);
+            let bp = read_le(b, base + 12, 4) as u32;
+            let ap = read_le(b, base + 16, 4) as u32;
+            if ref_is_ato(bp) || ref_is_ato(ap) {
+                has_ato = true;
+            }
+            m.insert(names[0], u64::from(bq));
+            m.insert(names[1], u64::from(aq));
+            m.insert(names[2], u64::from(bo));
+            m.insert(names[3], u64::from(ao));
+            m.insert(names[4], u64::from(bp));
+            m.insert(names[5], u64::from(ap));
+        }
+        m.insert("imbalance", i64::from(read_le(b, 120, 4) as i32) as u64);
+        m.insert("ref_price", read_le(b, 124, 4));
+        m.insert("has_market_orders", u64::from(has_ato));
+        return Ok((kind, m));
     }
     for (name, off, width) in payload_layout(code) {
         m.insert(name, read_le(b, off, width));
@@ -457,11 +610,12 @@ fn ref_main_stacked(frame: &[u8]) -> Option<u16> {
         if packets == MAX_PACKETS {
             return None;
         }
-        let size = ref_size(frame[offset])?;
+        let rest = &frame[offset..];
+        let size = ref_size_slice(rest)?;
         if offset + size > frame.len() {
             return None;
         }
-        if found.is_none() && frame[offset] == 50 {
+        if found.is_none() && rest[0] == 50 {
             found = Some(read_le(frame, offset + 8, 2) as u16);
         }
         offset += size;
@@ -690,7 +844,7 @@ struct GenPkt {
 
 impl GenPkt {
     fn size(&self) -> usize {
-        ref_size(self.code).expect("known code")
+        ref_size_slice(&[self.code]).expect("known code")
     }
 
     fn encode(&self) -> Vec<u8> {
@@ -708,11 +862,16 @@ impl GenPkt {
 
     /// What the builder put in, in canonical form: the round-trip reference.
     fn expected(&self, recv: i64) -> Canon {
+        if self.code == 9 {
+            return ref_decode(&self.encode(), recv).expect("valid Code 9 packet");
+        }
         let kind = kind_of(self.code);
         let mut m = if kind.starts_with("tick") {
             let mut m = tick_fields(&ParsedTick::default());
             m.insert("received_at", recv as u64);
             m
+        } else if kind == "cas_index_id" {
+            BTreeMap::from([("received_at", recv as u64)])
         } else {
             BTreeMap::new()
         };
@@ -758,12 +917,17 @@ fn gen_pkt() -> impl Strategy<Value = GenPkt> {
     gen_pkt_with(KNOWN_CODES.to_vec())
 }
 
+fn gen_bitflip_pkt() -> impl Strategy<Value = GenPkt> {
+    gen_pkt_with(BITFLIP_STANDARD_CODES.to_vec())
+}
+
 fn gen_data_pkt() -> impl Strategy<Value = GenPkt> {
     gen_pkt_with(KNOWN_CODES.iter().copied().filter(|&c| c != 50).collect())
 }
 
 /// An unknown-code packet: any code outside the main-feed table (3, the
-/// retired v1 depth code, included) followed by 0..40 arbitrary bytes.
+/// retired v1 depth code, included) followed by 0..40 arbitrary bytes,
+/// excluding the exact 3-byte swapped-header Code 11 prefix `[33, 0, 11]`.
 fn gen_unknown_pkt() -> impl Strategy<Value = Vec<u8>> {
     (
         any::<u8>().prop_filter("unknown code", |c| !KNOWN_CODES.contains(c)),
@@ -773,6 +937,7 @@ fn gen_unknown_pkt() -> impl Strategy<Value = Vec<u8>> {
             body.insert(0, code);
             body
         })
+        .prop_filter("not swapped-header Code 11", |b| !is_swapped_code_11(b))
 }
 
 fn stack(pkts: &[GenPkt]) -> (Vec<u8>, Vec<(usize, usize)>) {
@@ -830,7 +995,7 @@ fn walk(frame: &[u8], recv: i64) -> Walk {
             Some(len) => {
                 assert_eq!(
                     Some(len),
-                    ref_size(rest[0]),
+                    ref_size_slice(rest),
                     "length table disagrees with the protocol for code {}",
                     rest[0]
                 );
@@ -1214,7 +1379,7 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(256))]
 
     #[test]
-    fn prop_main_feed_bit_flip_is_localised(pkt in gen_pkt(), recv in any::<i64>()) {
+    fn prop_main_feed_bit_flip_is_localised(pkt in gen_bitflip_pkt(), recv in any::<i64>()) {
         let mut p = pkt;
         p.stamp = None;
         let bytes = p.encode();
@@ -1244,6 +1409,40 @@ proptest! {
                         );
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn prop_cas_code11_swapped_header_matches_reference_at_every_cut_and_flip(
+        seg in any::<u8>(),
+        name in prop::collection::vec(any::<u8>(), 21..=21),
+        val in any::<u64>(),
+        recv in any::<i64>(),
+    ) {
+        let mut pkt = [0u8; 33];
+        pkt[0] = 33;
+        pkt[1] = 0;
+        pkt[2] = 11;
+        pkt[3] = seg;
+        pkt[4..25].copy_from_slice(&name);
+        pkt[25..33].copy_from_slice(&val.to_le_bytes());
+
+        // Every truncation cut matches ref_decode.
+        for cut in 0..=pkt.len() {
+            let sub = &pkt[..cut];
+            let got = dispatch_frame(sub, recv).map(|f| canon_of(&f)).map_err(|e| err_canon(&e));
+            prop_assert_eq!(got, ref_decode(sub, recv), "cut {}", cut);
+            prop_assert_eq!(main_feed_packet_len(sub), ref_size_slice(sub), "len cut {}", cut);
+        }
+
+        // Every single bit flip in the 33-byte packet matches ref_decode.
+        for byte in 0..pkt.len() {
+            for bit in 0..8 {
+                let mut flipped = pkt;
+                flipped[byte] ^= 1 << bit;
+                let got = dispatch_frame(&flipped, recv).map(|f| canon_of(&f)).map_err(|e| err_canon(&e));
+                prop_assert_eq!(got, ref_decode(&flipped, recv), "byte {} bit {}", byte, bit);
             }
         }
     }
@@ -1465,8 +1664,8 @@ proptest! {
             prop_assert_eq!(got, ref_decode(&frame[start..], recv), "suffix at {}", start);
             // The length table and the dispatcher agree on what is known.
             let rest = &frame[start..];
-            if let Some(&code) = rest.first() {
-                prop_assert_eq!(main_feed_packet_len(rest), ref_size(code));
+            if !rest.is_empty() {
+                prop_assert_eq!(main_feed_packet_len(rest), ref_size_slice(rest));
             } else {
                 prop_assert_eq!(main_feed_packet_len(rest), None);
             }

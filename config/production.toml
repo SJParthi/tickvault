@@ -102,3 +102,10 @@ array_rows = true
 # library's 1.8-2.4 us. base.toml keeps the default OFF. Rollback: set false
 # and redeploy; nothing on disk or in QuestDB changes either way.
 own_ilp_encoder = true
+
+[dhan_universe]
+# 2026-12-08 (Wave-19B): DhanHQ Data APIs for Pro Traders (CAS Live Feed API)
+# confirmed active until 08 Jan 2027. Enables dynamic Socket-0 CAS overlay
+# (RequestCode 23 at 15:30:00 IST, RequestCode 24 + IDX_I restore at 15:41:00 IST)
+# writing isolated `cas_snapshots` rows. base.toml keeps default false.
+cas_feed_enabled = true

@@ -7,17 +7,23 @@ use std::sync::OnceLock;
 
 use metrics::Counter;
 use tickvault_common::constants::{
-    DEEP_DEPTH_FEED_CODE_ASK, DEEP_DEPTH_FEED_CODE_BID, DISCONNECT_PACKET_SIZE,
-    FULL_QUOTE_PACKET_SIZE, MARKET_STATUS_PACKET_SIZE, OI_PACKET_SIZE, PREVIOUS_CLOSE_PACKET_SIZE,
-    QUOTE_OFFSET_LTT, QUOTE_PACKET_SIZE, RESPONSE_CODE_DISCONNECT, RESPONSE_CODE_FULL,
-    RESPONSE_CODE_INDEX_TICKER, RESPONSE_CODE_MARKET_DEPTH, RESPONSE_CODE_MARKET_STATUS,
-    RESPONSE_CODE_OI, RESPONSE_CODE_PREVIOUS_CLOSE, RESPONSE_CODE_QUOTE, RESPONSE_CODE_TICKER,
-    TICKER_OFFSET_LTT, TICKER_PACKET_SIZE,
+    BINARY_HEADER_SIZE, CAS_INDEX_NAME_PACKET_SIZE, CAS_INDEX_VALUE_PACKET_SIZE,
+    CAS_STOCK_PACKET_SIZE, DEEP_DEPTH_FEED_CODE_ASK, DEEP_DEPTH_FEED_CODE_BID,
+    DISCONNECT_PACKET_SIZE, FULL_QUOTE_PACKET_SIZE, MARKET_STATUS_PACKET_SIZE, OI_PACKET_SIZE,
+    PREVIOUS_CLOSE_PACKET_SIZE, QUOTE_OFFSET_LTT, QUOTE_PACKET_SIZE, RESPONSE_CODE_CAS_INDEX_NAME,
+    RESPONSE_CODE_CAS_INDEX_VALUE, RESPONSE_CODE_CAS_STOCK, RESPONSE_CODE_DISCONNECT,
+    RESPONSE_CODE_FULL, RESPONSE_CODE_INDEX_TICKER, RESPONSE_CODE_MARKET_DEPTH,
+    RESPONSE_CODE_MARKET_STATUS, RESPONSE_CODE_OI, RESPONSE_CODE_PREVIOUS_CLOSE,
+    RESPONSE_CODE_QUOTE, RESPONSE_CODE_TICKER, TICKER_OFFSET_LTT, TICKER_PACKET_SIZE,
 };
 
 // PR #4 (2026-05-19): DEEP_DEPTH_HEADER_SIZE retired alongside the
 // deleted deep_depth + market_depth parser modules.
 
+use super::cas::{
+    is_swapped_cas_index_name, parse_cas_index_name_packet, parse_cas_index_value_packet,
+    parse_cas_stock_packet,
+};
 use super::depth::{
     DepthFeedKind, DepthLevelBuffer, DepthPacket, DepthPayload, DepthSide, parse_depth_packet,
 };
@@ -43,6 +49,9 @@ static C_OI: OnceLock<Counter> = OnceLock::new();
 static C_PREV_CLOSE: OnceLock<Counter> = OnceLock::new();
 static C_MARKET_STATUS: OnceLock<Counter> = OnceLock::new();
 static C_FULL: OnceLock<Counter> = OnceLock::new();
+static C_CAS_STOCK: OnceLock<Counter> = OnceLock::new();
+static C_CAS_INDEX_VALUE: OnceLock<Counter> = OnceLock::new();
+static C_CAS_INDEX_NAME: OnceLock<Counter> = OnceLock::new();
 static C_DISCONNECT: OnceLock<Counter> = OnceLock::new();
 static C_UNKNOWN: OnceLock<Counter> = OnceLock::new();
 static C_UNKNOWN_RESPONSE_CODES_TOTAL: OnceLock<Counter> = OnceLock::new();
@@ -78,6 +87,15 @@ fn dispatcher_counter(code: u8) -> &'static Counter {
         ),
         RESPONSE_CODE_FULL => C_FULL
             .get_or_init(|| metrics::counter!("tv_packets_by_response_code", "code" => "full")),
+        RESPONSE_CODE_CAS_STOCK => C_CAS_STOCK.get_or_init(
+            || metrics::counter!("tv_packets_by_response_code", "code" => "cas_stock"),
+        ),
+        RESPONSE_CODE_CAS_INDEX_VALUE => C_CAS_INDEX_VALUE.get_or_init(
+            || metrics::counter!("tv_packets_by_response_code", "code" => "cas_index_value"),
+        ),
+        RESPONSE_CODE_CAS_INDEX_NAME => C_CAS_INDEX_NAME.get_or_init(
+            || metrics::counter!("tv_packets_by_response_code", "code" => "cas_index_name"),
+        ),
         RESPONSE_CODE_DISCONNECT => C_DISCONNECT.get_or_init(
             || metrics::counter!("tv_packets_by_response_code", "code" => "disconnect"),
         ),
@@ -129,6 +147,9 @@ pub fn prewarm_dispatcher_counters() {
     dispatcher_counter(RESPONSE_CODE_PREVIOUS_CLOSE);
     dispatcher_counter(RESPONSE_CODE_MARKET_STATUS);
     dispatcher_counter(RESPONSE_CODE_FULL);
+    dispatcher_counter(RESPONSE_CODE_CAS_STOCK);
+    dispatcher_counter(RESPONSE_CODE_CAS_INDEX_VALUE);
+    dispatcher_counter(RESPONSE_CODE_CAS_INDEX_NAME);
     dispatcher_counter(RESPONSE_CODE_DISCONNECT);
     dispatcher_counter(0xFF);
     depth_dispatcher_counter(DEEP_DEPTH_FEED_CODE_BID);
@@ -141,8 +162,9 @@ pub fn prewarm_dispatcher_counters() {
 /// Dispatches a raw WebSocket binary frame to the correct parser.
 ///
 /// This is the single entry point for the binary protocol parser.
-/// It reads the 8-byte header, determines the packet type from the
-/// response code, and delegates to the appropriate parser function.
+/// It checks for the swapped-header Code 11 CAS index-name packet before
+/// parsing the standard 8-byte header, then delegates to the appropriate
+/// packet parser.
 ///
 /// # Arguments
 /// * `raw` — Complete binary frame from the WebSocket connection.
@@ -156,6 +178,12 @@ pub fn prewarm_dispatcher_counters() {
 /// O(1) — header parse + single packet parse. No heap allocation.
 #[inline]
 pub fn dispatch_frame(raw: &[u8], received_at_nanos: i64) -> Result<ParsedFrame, ParseError> {
+    if is_swapped_cas_index_name(raw) {
+        if raw.len() >= BINARY_HEADER_SIZE {
+            dispatcher_counter(RESPONSE_CODE_CAS_INDEX_NAME).increment(1);
+        }
+        return parse_cas_index_name_packet(raw, received_at_nanos).map(ParsedFrame::CasIndex);
+    }
     let header = parse_header(raw)?;
 
     // Observability (§10.3): per-response-code packet counter so operators
@@ -189,6 +217,9 @@ pub fn dispatch_frame_uncounted(
     raw: &[u8],
     received_at_nanos: i64,
 ) -> Result<ParsedFrame, ParseError> {
+    if is_swapped_cas_index_name(raw) {
+        return parse_cas_index_name_packet(raw, received_at_nanos).map(ParsedFrame::CasIndex);
+    }
     let header = parse_header(raw)?;
     dispatch_parsed_header(raw, header, received_at_nanos, true)
 }
@@ -209,6 +240,9 @@ pub fn dispatch_frame_uncounted_unstamped(
     raw: &[u8],
     received_at_nanos: i64,
 ) -> Result<ParsedFrame, ParseError> {
+    if is_swapped_cas_index_name(raw) {
+        return parse_cas_index_name_packet(raw, received_at_nanos).map(ParsedFrame::CasIndex);
+    }
     let header = parse_header(raw)?;
     dispatch_parsed_header(raw, header, received_at_nanos, false)
 }
@@ -332,6 +366,14 @@ fn dispatch_parsed_header(
                 exchange_segment_code: header.exchange_segment_code,
             })
         }
+        RESPONSE_CODE_CAS_STOCK => {
+            let cas = parse_cas_stock_packet(raw, &header, received_at_nanos)?;
+            Ok(ParsedFrame::CasStock(cas))
+        }
+        RESPONSE_CODE_CAS_INDEX_VALUE => {
+            let cas = parse_cas_index_value_packet(raw, &header, received_at_nanos)?;
+            Ok(ParsedFrame::CasIndex(cas))
+        }
         RESPONSE_CODE_DISCONNECT => {
             let code = parse_disconnect_packet(raw, &header)?;
             Ok(ParsedFrame::Disconnect(code))
@@ -406,24 +448,45 @@ pub fn dispatch_depth_packet<'b>(
     Ok(packet)
 }
 
-/// Byte length of the main-feed packet starting at `bytes`, from its response
-/// code. `None` for an unknown code or a header too short to classify.
+/// Framing metadata for the next packet at the front of a MainFeed frame.
 ///
-/// The header carries its own message length at bytes 1..3, but that field is
-/// vendor-supplied: trusting it would let a malformed length walk the parser
-/// off the end of one packet and into the middle of the next. The code -> size
-/// table is ours and is fixed by the protocol.
+/// Shared between the live frame drain, `unknown_packet_skip`, `day_rebuild`,
+/// and `main_feed_packet_len` so standard-header packets (codes 1, 2, 4, 5, 6,
+/// 7, 8, 9, 10, 50) and the swapped-header Code 11 CAS index-name packet
+/// (`[33, 0, 11, ...]`) agree on packet length, logical response code, and
+/// vendor-stamped length by construction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MainFeedPacketMeta {
+    /// Authoritative protocol byte length of this packet.
+    pub packet_len: usize,
+    /// Logical Dhan response code (`1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 50`).
+    pub response_code: u8,
+    /// Vendor-stamped length (`bytes[1..3]` for standard headers; `bytes[0..2]`
+    /// for swapped-header Code 11), or `None` if fewer than 3 bytes are present.
+    pub stamped_len: Option<u16>,
+    /// True iff this packet uses the Code 11 swapped header (`[33, 0, 11, ...]`).
+    pub swapped_header: bool,
+}
+
+/// Classifies the MainFeed packet starting at `bytes`, returning its
+/// authoritative length, logical response code, and stamped length.
 ///
-/// This lives in `core` rather than beside its caller because TWO walks depend
-/// on agreeing byte-for-byte: the frame drain that decodes packets, and
-/// [`crate::websocket::connection::classify_frame`], which walks the same bytes
-/// looking for a stacked disconnect. When those two disagree, the drain decodes
-/// a disconnect the classifier never saw -- which is exactly the defect the
-/// 2026-08-25 audit found. One function makes them agree by construction.
+/// Returns `None` for empty slices, unknown response codes, standard-header
+/// `[11, ...]`, or partial swapped-header prefixes (`[33]`, `[33, 0]`,
+/// `[33, !=0, ...]`, `[33, 0, !=11]`).
 #[must_use]
-pub fn main_feed_packet_len(bytes: &[u8]) -> Option<usize> {
+#[inline]
+pub fn main_feed_packet_meta(bytes: &[u8]) -> Option<MainFeedPacketMeta> {
+    if is_swapped_cas_index_name(bytes) {
+        return Some(MainFeedPacketMeta {
+            packet_len: CAS_INDEX_NAME_PACKET_SIZE,
+            response_code: RESPONSE_CODE_CAS_INDEX_NAME,
+            stamped_len: Some(CAS_INDEX_NAME_PACKET_SIZE as u16),
+            swapped_header: true,
+        });
+    }
     let code = *bytes.first()?;
-    let size = match code {
+    let packet_len = match code {
         // Code 1 and code 2 are the SAME 16-byte ticker packet, and
         // `dispatch_frame` accepts them in ONE arm. Code 1 was missing from
         // this table until 2026-08-26, so a frame whose first packet was an
@@ -442,10 +505,42 @@ pub fn main_feed_packet_len(bytes: &[u8]) -> Option<usize> {
         RESPONSE_CODE_PREVIOUS_CLOSE => PREVIOUS_CLOSE_PACKET_SIZE,
         RESPONSE_CODE_MARKET_STATUS => MARKET_STATUS_PACKET_SIZE,
         RESPONSE_CODE_FULL => FULL_QUOTE_PACKET_SIZE,
+        RESPONSE_CODE_CAS_STOCK => CAS_STOCK_PACKET_SIZE,
+        RESPONSE_CODE_CAS_INDEX_VALUE => CAS_INDEX_VALUE_PACKET_SIZE,
         RESPONSE_CODE_DISCONNECT => DISCONNECT_PACKET_SIZE,
         _ => return None,
     };
-    Some(size)
+    let stamped_len = bytes
+        .get(1..3)
+        .and_then(|s| <[u8; 2]>::try_from(s).ok())
+        .map(u16::from_le_bytes);
+    Some(MainFeedPacketMeta {
+        packet_len,
+        response_code: code,
+        stamped_len,
+        swapped_header: false,
+    })
+}
+
+/// Byte length of the main-feed packet starting at `bytes`, from its response
+/// code. `None` for an unknown code or a header too short to classify.
+///
+/// The header carries its own message length at bytes 1..3 (or 0..2 for
+/// swapped-header Code 11), but that field is vendor-supplied: trusting it
+/// would let a malformed length walk the parser off the end of one packet and
+/// into the middle of the next. The code -> size table is ours and is fixed
+/// by the protocol.
+///
+/// This lives in `core` rather than beside its caller because TWO walks depend
+/// on agreeing byte-for-byte: the frame drain that decodes packets, and
+/// [`crate::websocket::connection::classify_frame`], which walks the same bytes
+/// looking for a stacked disconnect. When those two disagree, the drain decodes
+/// a disconnect the classifier never saw -- which is exactly the defect the
+/// 2026-08-25 audit found. One function makes them agree by construction.
+#[must_use]
+#[inline]
+pub fn main_feed_packet_len(bytes: &[u8]) -> Option<usize> {
+    main_feed_packet_meta(bytes).map(|m| m.packet_len)
 }
 
 /// The reason code of a disconnect packet STACKED anywhere inside a main-feed
@@ -1386,7 +1481,7 @@ mod uncounted_dispatch_tests {
     /// counted `dispatch_frame` only while every size `main_feed_packet_len`
     /// returns holds a full header (`parse_header` counts nothing shorter).
     #[test]
-    fn test_every_main_feed_packet_size_has_a_header() {
+    fn test_main_feed_packet_len_and_main_feed_packet_meta_every_size_has_a_header() {
         let mut known = 0;
         for code in 0..=u8::MAX {
             if let Some(size) = main_feed_packet_len(&[code]) {
@@ -1397,7 +1492,84 @@ mod uncounted_dispatch_tests {
                 );
             }
         }
-        assert_eq!(known, 8, "the eight main-feed codes the walk knows");
+        assert_eq!(
+            known, 10,
+            "the ten 1-byte-classified main-feed codes (1, 2, 4, 5, 6, 7, 8, 9, 10, 50)"
+        );
+        // Swapped-header Code 11 requires exact 3-byte prefix [33, 0, 11].
+        let meta = main_feed_packet_meta(&[33, 0, 11]).expect("swapped Code 11 meta");
+        assert_eq!(meta.packet_len, 33);
+        assert_eq!(meta.response_code, 11);
+        assert_eq!(meta.stamped_len, Some(33));
+        assert!(meta.swapped_header);
+        assert_eq!(main_feed_packet_meta(&[11, 33, 0]), None);
+        assert_eq!(main_feed_packet_meta(&[33]), None);
+        assert_eq!(main_feed_packet_meta(&[33, 0]), None);
+        assert_eq!(main_feed_packet_meta(&[33, 1, 11]), None);
+    }
+
+    #[test]
+    fn test_stacked_cas_codes_9_10_11_and_disconnect_walk() {
+        // [Code 10 (12B)][Code 11 swapped (33B)][Code 9 (128B)][Disconnect 804 (10B)]
+        let mut frame = Vec::new();
+        let mut p10 = [0u8; 12];
+        p10[0] = 10;
+        p10[1..3].copy_from_slice(&12u16.to_le_bytes());
+        p10[3] = 0;
+        p10[4..8].copy_from_slice(&13u32.to_le_bytes());
+        p10[8..12].copy_from_slice(&25_349.65_f32.to_le_bytes());
+        frame.extend_from_slice(&p10);
+
+        let mut p11 = [0u8; 33];
+        p11[0..2].copy_from_slice(&33u16.to_le_bytes());
+        p11[2] = 11;
+        p11[3] = 0;
+        p11[4..12].copy_from_slice(b"NIFTY 50");
+        p11[25..33].copy_from_slice(&25_349.65_f64.to_le_bytes());
+        frame.extend_from_slice(&p11);
+
+        let mut p9 = [0u8; 128];
+        p9[0] = 9;
+        p9[1..3].copy_from_slice(&128u16.to_le_bytes());
+        p9[3] = 1;
+        p9[4..8].copy_from_slice(&1333u32.to_le_bytes());
+        p9[8..12].copy_from_slice(&817.80_f32.to_le_bytes());
+        frame.extend_from_slice(&p9);
+
+        let mut disc = [0u8; 10];
+        disc[0] = 50;
+        disc[1..3].copy_from_slice(&10u16.to_le_bytes());
+        disc[8..10].copy_from_slice(&804u16.to_le_bytes());
+        frame.extend_from_slice(&disc);
+
+        assert_eq!(stacked_disconnect_reason(&frame, 16), Some(804));
+        assert!(matches!(
+            dispatch_frame(&p10, 0),
+            Ok(ParsedFrame::CasIndex(_))
+        ));
+        assert!(matches!(
+            dispatch_frame(&p11, 0),
+            Ok(ParsedFrame::CasIndex(_))
+        ));
+        assert!(matches!(
+            dispatch_frame(&p9, 0),
+            Ok(ParsedFrame::CasStock(_))
+        ));
+        // Truncated swapped-header Code 11 must return InsufficientBytes(33), never UnknownResponseCode(33).
+        assert!(matches!(
+            dispatch_frame(&p11[..10], 0),
+            Err(ParseError::InsufficientBytes {
+                expected: 33,
+                actual: 10
+            })
+        ));
+        assert!(matches!(
+            dispatch_frame(&p11[..2], 0),
+            Err(ParseError::InsufficientBytes {
+                expected: 8,
+                actual: 2
+            })
+        ));
     }
 
     #[test]

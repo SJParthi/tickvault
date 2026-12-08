@@ -276,6 +276,56 @@ pub fn build_disconnect_message() -> String {
 }
 
 // ---------------------------------------------------------------------------
+// Closing Auction Session (CAS) — MainFeed dynamic overlay (RequestCode 23/24)
+// ---------------------------------------------------------------------------
+
+/// Rejects any segment outside NSE cash equities (`NSE_EQ`) and indices (`IDX_I`)
+/// for the MainFeed CAS overlay (DhanHQ v2.6 CAS Live Feed).
+fn validate_cas_segment_str(segment: &str) -> Result<(), String> {
+    match segment {
+        "NSE_EQ" | "IDX_I" => Ok(()),
+        // APPROVED: cold-path CAS segment validation refusal (once-per-day control plane)
+        other => Err(format!(
+            "CAS overlay only accepts NSE_EQ and IDX_I segments, got {other:?}"
+        )),
+    }
+}
+
+/// Builds batched MainFeed CAS subscribe messages (RequestCode `23`).
+///
+/// Composite-deduped on `(exchange_segment, security_id)` and chunked to at
+/// most `batch_size.min(SUBSCRIPTION_BATCH_SIZE)` (100) instruments per message.
+/// Refuses the entire batch if any instrument sits outside `NSE_EQ` / `IDX_I`.
+pub fn build_cas_subscription_messages(
+    instruments: &[InstrumentSubscription],
+    batch_size: usize,
+) -> Result<Vec<String>, String> {
+    for instrument in instruments {
+        validate_cas_segment_str(&instrument.exchange_segment)?;
+    }
+    Ok(build_batched(
+        instruments,
+        tickvault_common::constants::FEED_REQUEST_CAS,
+        batch_size,
+    ))
+}
+
+/// Builds batched MainFeed CAS unsubscribe messages (RequestCode `24`).
+///
+/// Mirror of [`build_cas_subscription_messages`]: does not refuse unknown
+/// segments so a cleanup unsubscribe can never strand an instrument on the wire.
+pub fn build_cas_unsubscription_messages(
+    instruments: &[InstrumentSubscription],
+    batch_size: usize,
+) -> Vec<String> {
+    build_batched(
+        instruments,
+        tickvault_common::constants::FEED_UNSUBSCRIBE_CAS,
+        batch_size,
+    )
+}
+
+// ---------------------------------------------------------------------------
 // 20-level depth
 // ---------------------------------------------------------------------------
 
@@ -947,5 +997,25 @@ mod tests {
                 "refusal for {bad:?} must name what IS accepted"
             );
         }
+    }
+
+    #[test]
+    fn test_build_cas_subscription_messages_and_build_cas_unsubscription_messages() {
+        let eq = InstrumentSubscription::new(ExchangeSegment::NseEquity, 1333);
+        let idx = InstrumentSubscription::new(ExchangeSegment::IdxI, 13);
+        let fno = InstrumentSubscription::new(ExchangeSegment::NseFno, 50_000);
+
+        let msgs = build_cas_subscription_messages(&[eq.clone(), idx.clone()], 100)
+            .expect("NSE_EQ and IDX_I allowed");
+        assert_eq!(msgs.len(), 1);
+        assert!(msgs[0].contains("\"RequestCode\":23"));
+        assert!(msgs[0].contains("\"InstrumentCount\":2"));
+
+        let err = build_cas_subscription_messages(&[eq.clone(), fno], 100).unwrap_err();
+        assert!(err.contains("NSE_EQ and IDX_I"));
+
+        let unsubs = build_cas_unsubscription_messages(&[eq, idx], 100);
+        assert_eq!(unsubs.len(), 1);
+        assert!(unsubs[0].contains("\"RequestCode\":24"));
     }
 }

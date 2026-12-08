@@ -104,5 +104,10 @@ harness = false
 name = "depth_row_append"
 harness = false
 
+# Wave-19B: DhanHQ v2.6 CAS snapshot ILP encoding (<1us p99 gate).
+[[bench]]
+name = "cas_ilp_encode"
+harness = false
+
 [package.metadata.cargo-machete]
 ignored = ["loom", "metrics", "questdb-rs", "serde", "serde_json", "thiserror"]

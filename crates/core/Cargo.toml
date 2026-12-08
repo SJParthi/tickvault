@@ -70,6 +70,10 @@ tracing-subscriber = { workspace = true }
 name = "tick_parser"
 harness = false
 
+[[bench]]
+name = "cas_parser"
+harness = false
+
 # [[bench]] full_tick_processing removed in the stage-2 dead-WS sweep
 # (2026-07-17) with the deleted tick chain (tick_processor/tick_enricher —
 # the composite quote-tick chain it measured no longer exists).

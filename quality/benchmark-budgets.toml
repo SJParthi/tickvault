@@ -188,6 +188,9 @@ order_price              = 200          # <200ns per order — matches order_pri
 send_queue               = 500          # <500ns per push+pop — matches send_queue/push_pop_64 (64-deep rate-limit priority queue, O(log 64), plan item LF-4, 2026-11-12). Measured: median 64 ns, per-call p99 135-201 ns.
 live_fill_tap            = 100          # <100ns per tick — matches live_fill/tap_accept and live_fill/tap_full: the frame drain's tap into the live paper fill chain (plan item LF-6b, 2026-11-12), one try_send into a pre-allocated busy-polled ring (accept, plus the consumer's try_recv) or a counted drop. DHAT 0 blocks (tests/dhat_live_fill.rs).
 live_fill_chain          = 1000         # <1us per tick — matches live_fill/chain_on_tap (500 ticks + one pass per iter; see [elements]): one tick through the tv-live-fill thread's on_tap (stream watch, candle book on_tick, instrument probe, engine on_tick), plan item LF-6b. DHAT 0 blocks.
+# Wave-19B (2026-12-08): DhanHQ v2.6 Closing Auction Session (CAS) binary parser & ILP encoder.
+cas_parser               = 200          # <200ns (0.2us) per packet — matches cas_parser/code9_stock_128b (128B 5-level book, measured p50 52ns / p99 109ns), code10_index_value_12b (p50 6ns / p99 7ns), code11_index_name_33b_swapped (p50 16ns / p99 17ns); DHAT 0 blocks in crates/core/tests/dhat_allocation.rs.
+cas_ilp_encode           = 1000         # <1us per row — matches cas_ilp_encode/stock_row, cas_ilp_encode/index_id_row, cas_ilp_encode/index_name_row (OwnIlpBuffer O(1) encode; DHAT 0 blocks in crates/storage/tests/dhat_tick_row_append.rs).
 
 # =============================================================================
 # Per-element counts for BATCH benchmarks (2026-06-02)

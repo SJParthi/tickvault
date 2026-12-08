@@ -88,16 +88,19 @@ pub enum GatedTable {
     MarketDepth,
     /// `market_depth_book` (array rows, ILP v2).
     MarketDepthBook,
+    /// `cas_snapshots` (DhanHQ v2.6 Closing Auction Session snapshots, same writer and spill as `ticks`).
+    CasSnapshots,
 }
 
 impl GatedTable {
     /// Every gated table.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Ticks,
         Self::TickQuotes,
         Self::FeedAuxPackets,
         Self::MarketDepth,
         Self::MarketDepthBook,
+        Self::CasSnapshots,
     ];
 
     /// The QuestDB table name.
@@ -109,6 +112,7 @@ impl GatedTable {
             Self::FeedAuxPackets => crate::feed_aux_persistence::FEED_AUX_PACKETS_TABLE,
             Self::MarketDepth => crate::depth_persistence::MARKET_DEPTH_TABLE,
             Self::MarketDepthBook => crate::depth_persistence::MARKET_DEPTH_BOOK_TABLE,
+            Self::CasSnapshots => crate::cas_persistence::CAS_SNAPSHOTS_TABLE,
         }
     }
 
@@ -119,10 +123,11 @@ impl GatedTable {
             Self::FeedAuxPackets => 1 << 2,
             Self::MarketDepth => 1 << 3,
             Self::MarketDepthBook => 1 << 4,
+            Self::CasSnapshots => 1 << 5,
         }
     }
 
-    /// The gated table an ILP measurement name names, or `None`. O(5)
+    /// The gated table an ILP measurement name names, or `None`. O(6)
     /// byte-slice compares.
     #[must_use]
     pub fn from_measurement(name: &[u8]) -> Option<Self> {
@@ -169,7 +174,7 @@ pub struct EnsuredTables(u8);
 
 impl EnsuredTables {
     /// Every table ensured (test views, which predate the gate).
-    pub const ALL: Self = Self(0b1_1111);
+    pub const ALL: Self = Self(0b11_1111);
     /// No table ensured (a process before its boot ensures ran).
     pub const NONE: Self = Self(0);
 
@@ -261,10 +266,11 @@ pub fn arm_live_write_gate() {
 }
 
 /// The tables one live `ticks` writer batch can hold rows for.
-pub const LIVE_TICK_TABLES: [GatedTable; 3] = [
+pub const LIVE_TICK_TABLES: [GatedTable; 4] = [
     GatedTable::Ticks,
     GatedTable::TickQuotes,
     GatedTable::FeedAuxPackets,
+    GatedTable::CasSnapshots,
 ];
 
 /// The tables a live tick batch's TICK rows go to (B1 review 2): `ticks` and
@@ -602,9 +608,14 @@ mod tests {
         let ticks_only = none.with(GatedTable::Ticks).with(GatedTable::TickQuotes);
         assert!(
             !live_batch_writable(true, ticks_only, &LIVE_TICK_TABLES),
-            "feed_aux_packets rides the same batch, so it must be keyed too"
+            "feed_aux_packets and cas_snapshots ride the same batch, so they must be keyed too"
         );
-        let all = ticks_only.with(GatedTable::FeedAuxPackets);
+        let with_aux = ticks_only.with(GatedTable::FeedAuxPackets);
+        assert!(
+            !live_batch_writable(true, with_aux, &LIVE_TICK_TABLES),
+            "cas_snapshots rides the same batch, so it must be keyed too"
+        );
+        let all = with_aux.with(GatedTable::CasSnapshots);
         assert!(live_batch_writable(true, all, &LIVE_TICK_TABLES));
         assert!(!live_batch_writable(true, all, &[GatedTable::MarketDepth]));
         assert!(live_batch_writable(false, none, &LIVE_TICK_TABLES));
@@ -650,7 +661,8 @@ mod tests {
                 "tick_quotes",
                 "feed_aux_packets",
                 "market_depth",
-                "market_depth_book"
+                "market_depth_book",
+                "cas_snapshots"
             ]
         );
         for t in GatedTable::ALL {
@@ -831,7 +843,7 @@ mod tests {
     fn test_every_gated_table_is_marked_by_its_ensure_after_the_verdict() {
         // (source, function signature, the verdict's success-block opener,
         //  facts the verdict must rest on, tables the block must mark)
-        let cases: [(&str, &str, &str, &[&str], &[&str]); 4] = [
+        let cases: [(&str, &str, &str, &[&str], &[&str]); 5] = [
             (
                 include_str!("tick_persistence.rs"),
                 "fn ensure_ticks_table(",
@@ -864,6 +876,16 @@ mod tests {
                 "if run_depth_ddl(",
                 &["BookEnsureOutcome::Failed"],
                 &["GatedTable::MarketDepthBook,"],
+            ),
+            (
+                include_str!("cas_persistence.rs"),
+                "fn ensure_cas_snapshots_table(",
+                "if every_statement_accepted {",
+                &[
+                    "let mut every_statement_accepted = true;",
+                    "every_statement_accepted = false;",
+                ],
+                &["GatedTable::CasSnapshots)"],
             ),
         ];
         let ticks_verdict = function_body(

@@ -644,3 +644,27 @@ Do NOT confuse this WebSocket with the **Full Market Depth** WebSocket:
 | Header size           | 8 bytes                              | 12 bytes (different byte order!)       |
 | Depth prices          | f32 (4 bytes)                        | f64 (8 bytes)                          |
 | Use case              | General market data + basic depth    | Deep order book analysis               |
+
+---
+
+## 14. 2026-12-08 Addendum — DhanHQ v2.6 Closing Auction Session (CAS) Live Feed
+
+On NSE's Closing Auction Session (`15:30–15:40 IST`, SEBI CAS 2.0 effective `2026-12-07`), DhanHQ v2.6 delivers CAS snapshots over the **same** Live Market Feed WebSocket (`wss://api-feed.dhan.co?version=2`, zero additional connections required).
+
+### CAS Request Codes (MainFeed only, `NSE_EQ` and `IDX_I`)
+
+| Code | Mode | Scope |
+|------|------|-------|
+| `23` | Subscribe CAS | `NSE_EQ` equities + `IDX_I` indices (batches of 100) |
+| `24` | Unsubscribe CAS | `NSE_EQ` equities + `IDX_I` indices (batches of 100) |
+
+> **Note:** On the separate Full Market Depth endpoint (`depth-api-feed.dhan.co`), `23`/`24` historically referred to Full Market Depth subscribe/unsubscribe; on `api-feed.dhan.co` (MainFeed), `23`/`24` are CAS subscribe/unsubscribe.
+
+### CAS Binary Response Packets (Little Endian)
+
+| Response Code | Size (bytes) | Header Layout | Payload |
+|---------------|--------------|---------------|---------|
+| `9` (`RESPONSE_CODE_CAS_STOCK`) | `128` | Standard 8-byte `[code=9, len=128 (u16), seg, sec_id (u32)]` | `iep: f32` (8..12), `buy_qty_at_iep: i32` (12..16), `sell_qty_at_iep: i32` (16..20), `imbalance_qty: i32` (signed, 20..24), `reference_price: f32` (24..28), 5×20B depth levels (28..128; crossed book allowed; `-0.01` = ATO market-order sentinel). |
+| `10` (`RESPONSE_CODE_CAS_INDEX_VALUE`) | `12` | Standard 8-byte `[code=10, len=12 (u16), seg, sec_id (u32)]` | `indicative_value: f32` (8..12). |
+| `11` (`RESPONSE_CODE_CAS_INDEX_NAME`) | `33` | **Swapped** 4-byte `[len=33 (u16 LE: 0x21, 0x00), code=11 (0x0B), seg]` | `index_name: [u8; 21]` (4..25, NUL-padded ASCII), `indicative_close: f64` (25..33). **Check `[0x21, 0x00, 0x0B]` BEFORE standard header parse!** |
+
