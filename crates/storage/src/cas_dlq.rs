@@ -148,7 +148,7 @@ mod tests {
     use tickvault_common::tick_types::MarketDepthLevel;
 
     #[test]
-    fn cas_dlq_writes_inside_cas_subdir_without_inflating_seal_dlq() {
+    fn test_cas_dlq_path_for_date_rescue_cas_stock_to_dlq_and_rescue_cas_index_to_dlq() {
         let tmp_dir = std::env::temp_dir().join(format!(
             "tv-cas-dlq-test-{}-{}",
             std::process::id(),

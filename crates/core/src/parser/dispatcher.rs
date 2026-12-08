@@ -1481,7 +1481,7 @@ mod uncounted_dispatch_tests {
     /// counted `dispatch_frame` only while every size `main_feed_packet_len`
     /// returns holds a full header (`parse_header` counts nothing shorter).
     #[test]
-    fn test_every_main_feed_packet_size_has_a_header() {
+    fn test_main_feed_packet_len_and_main_feed_packet_meta_every_size_has_a_header() {
         let mut known = 0;
         for code in 0..=u8::MAX {
             if let Some(size) = main_feed_packet_len(&[code]) {

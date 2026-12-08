@@ -42,11 +42,13 @@ use crate::websocket::pool_budget::DhanEndpointType;
 
 /// Inter-batch pacing between 100-instrument CAS subscribe/unsubscribe frames
 /// (matches the 25 ms pacing of initial & in-place subscribe writes).
-const CAS_BATCH_PACE: Duration = Duration::from_millis(25);
+const CAS_BATCH_PACE_MS: u64 = 25;
+const CAS_BATCH_PACE: Duration = Duration::from_millis(CAS_BATCH_PACE_MS);
 
 /// Grace window after a CAS wire write during which an inbound 804 disconnect
 /// is attributed to the CAS overlay and trips the per-day circuit breaker.
-const CAS_804_GRACE: Duration = Duration::from_secs(30);
+const CAS_804_GRACE_SECS: u64 = 30;
+const CAS_804_GRACE: Duration = Duration::from_secs(CAS_804_GRACE_SECS);
 
 /// Process-wide IST `YYYYMMDD` session day on which the CAS 804 safety breaker
 /// tripped (`0` = not tripped). Readable in O(1) by scheduler/dashboard/debug API.
@@ -228,8 +230,8 @@ where
     K: FrameSink + ?Sized,
 {
     let mut sent = 0usize;
-    let chunks: Vec<&[SubscribeInstrument]> = instruments.chunks(SUBSCRIPTION_BATCH_SIZE).collect();
-    for (idx, chunk) in chunks.iter().enumerate() {
+    let total_chunks = instruments.len().div_ceil(SUBSCRIPTION_BATCH_SIZE);
+    for (idx, chunk) in instruments.chunks(SUBSCRIPTION_BATCH_SIZE).enumerate() {
         let ticket = match op {
             CasWireOp::CasSubscribe => socket.send_cas_subscribe(chunk),
             CasWireOp::CasUnsubscribe => socket.send_cas_unsubscribe(chunk),
@@ -266,7 +268,7 @@ where
                 };
             }
         }
-        if idx.saturating_add(1) < chunks.len() {
+        if idx.saturating_add(1) < total_chunks {
             let resume_at = tokio::time::Instant::now() + CAS_BATCH_PACE;
             let cap_resume = resume_at.min(deadline);
             if let Some(decided) = read_until(socket, supervisor, sink, throttle, cap_resume).await
@@ -289,6 +291,7 @@ where
 }
 
 /// Applies `LiveSubscriptionCommand::CasSubscribe` on Socket 0.
+// APPROVED: supervised socket driver context args (matches pool_supervisor sibling fns)
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn apply_cas_subscribe<S, K>(
     socket: &mut S,
@@ -407,14 +410,13 @@ where
     }
 
     let deadline = now + TOPUP_WIRE_BUDGET;
-    let to_send = cas_overlay.active.clone();
     let run = send_cas_batches(
         socket,
         supervisor,
         sink,
         throttle,
         CasWireOp::CasSubscribe,
-        &to_send,
+        &cas_overlay.active,
         deadline,
     )
     .await;
@@ -453,7 +455,6 @@ where
 /// Applies `LiveSubscriptionCommand::CasUnsubscribe` on Socket 0, followed by
 /// dual-model-safe `18 -> 17` restore for every overlapping `IDX_I` instrument
 /// still held in `guard`.
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn apply_cas_unsubscribe<S, K>(
     socket: &mut S,
     supervisor: &mut ConnectionSupervisor,
@@ -523,11 +524,12 @@ where
     // Dual-model-safe IDX_I restore: cycle overlapping IDX_I instruments
     // through RequestCode 18 (Quote Unsubscribe) -> RequestCode 17 (Quote Subscribe)
     // so neither Dhan slot-collision (804) nor post-CAS dark indices occur in 15:41-15:45.
-    let idx_overlap: Vec<SubscribeInstrument> = cleared
-        .iter()
-        .copied()
-        .filter(|inst| inst.segment == ExchangeSegment::IdxI && guard.holds(*inst))
-        .collect();
+    let mut idx_overlap = Vec::with_capacity(cleared.len());
+    for &inst in &cleared {
+        if inst.segment == ExchangeSegment::IdxI && guard.holds(inst) {
+            idx_overlap.push(inst);
+        }
+    }
 
     let mut idx_restored = 0usize;
     if !idx_overlap.is_empty() {
@@ -629,7 +631,6 @@ where
     }
 
     cas_overlay.armed_for_804_until = Some(now + CAS_804_GRACE);
-    let to_send = cas_overlay.active.clone();
     let deadline = now + TOPUP_WIRE_BUDGET;
     let run = send_cas_batches(
         socket,
@@ -637,7 +638,7 @@ where
         sink,
         throttle,
         CasWireOp::CasSubscribe,
-        &to_send,
+        &cas_overlay.active,
         deadline,
     )
     .await;
@@ -718,7 +719,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn breaker_804_clears_active_and_latches_session_day() {
+    async fn test_cas_aborted_session_day_and_reset_cas_aborted_session_day_for_test_breaker_804() {
         reset_cas_aborted_session_day_for_test();
         let now = tokio::time::Instant::now();
         let mut overlay = CasOverlayState {

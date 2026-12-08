@@ -1124,6 +1124,7 @@ pub fn build_cas_subscribe_payload(
 ) -> Result<String, SubscribePayloadError> {
     if endpoint != DhanEndpointType::MainFeed {
         return Err(SubscribePayloadError::Refused {
+            // APPROVED: cold-path CAS subscription error refusal (once-per-day control plane)
             reason: format!("CAS subscribe is MainFeed-only, got {}", endpoint.as_str()),
         });
     }
@@ -1155,6 +1156,7 @@ pub fn build_cas_unsubscribe_payload(
 ) -> Result<String, SubscribePayloadError> {
     if endpoint != DhanEndpointType::MainFeed {
         return Err(SubscribePayloadError::Refused {
+            // APPROVED: cold-path CAS unsubscription error refusal (once-per-day control plane)
             reason: format!(
                 "CAS unsubscribe is MainFeed-only, got {}",
                 endpoint.as_str()
@@ -4478,5 +4480,40 @@ mod tests {
         assert!(helper.contains("error!("), "the oversize line is an error!");
         assert!(helper.contains("source = \"frame_oversize\""));
         assert!(helper.contains("cap = max_frame_bytes(endpoint)"));
+    }
+
+    #[test]
+    fn test_build_cas_subscribe_payload_and_build_cas_unsubscribe_payload() {
+        let eq = SubscribeInstrument {
+            segment: tickvault_common::types::ExchangeSegment::NseEquity,
+            security_id: 1333,
+        };
+        let idx = SubscribeInstrument {
+            segment: tickvault_common::types::ExchangeSegment::IdxI,
+            security_id: 13,
+        };
+        let sub = build_cas_subscribe_payload(DhanEndpointType::MainFeed, &[eq, idx])
+            .expect("MainFeed CAS subscribe payload");
+        assert!(sub.contains("\"RequestCode\":23"));
+        assert!(sub.contains("NSE_EQ"));
+        assert!(sub.contains("IDX_I"));
+
+        let unsub = build_cas_unsubscribe_payload(DhanEndpointType::MainFeed, &[eq, idx])
+            .expect("MainFeed CAS unsubscribe payload");
+        assert!(unsub.contains("\"RequestCode\":24"));
+
+        // Non-MainFeed endpoints must be refused fail-closed.
+        assert!(matches!(
+            build_cas_subscribe_payload(DhanEndpointType::Depth20, &[eq]),
+            Err(SubscribePayloadError::Refused { .. })
+        ));
+        assert!(matches!(
+            build_cas_unsubscribe_payload(DhanEndpointType::Depth200, &[eq]),
+            Err(SubscribePayloadError::Refused { .. })
+        ));
+        assert!(matches!(
+            build_cas_subscribe_payload(DhanEndpointType::MainFeed, &[]),
+            Err(SubscribePayloadError::EmptyBatch)
+        ));
     }
 }

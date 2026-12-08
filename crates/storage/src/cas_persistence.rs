@@ -367,11 +367,48 @@ pub fn cas_f64_price(v: f64) -> Option<f64> {
     Some(if v == 0.0 { 0.0 } else { v })
 }
 
+/// Cold-path drop recorder for malformed CAS rows.
+/// Co-locates `CAS_ROWS_DROPPED_METRIC` with a power-of-two throttled `warn!`
+/// (`CAS-CAPTURE-01`) so every drop reaches operator logs without flooding or
+/// touching the hot path on valid rows.
+#[cold]
+fn record_cas_row_dropped(non_finite: bool, security_id: u64, segment: &'static str) {
+    let (reason, count) = if non_finite {
+        C_DROP_NON_FINITE
+            .get_or_init(|| metrics::counter!(CAS_ROWS_DROPPED_METRIC, "reason" => "non_finite"))
+            .increment(1);
+        let dropped = CAS_ROWS_DROPPED_NON_FINITE
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1);
+        ("non_finite", dropped)
+    } else {
+        C_DROP_SID_WIDTH
+            .get_or_init(
+                || metrics::counter!(CAS_ROWS_DROPPED_METRIC, "reason" => "security_id_width"),
+            )
+            .increment(1);
+        ("security_id_width", 1)
+    };
+    if count.is_power_of_two() {
+        warn!(
+            code = ErrorCode::CasCapture01Anomaly.code_str(),
+            severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
+            stage = "cas_row_dropped",
+            reason,
+            dropped_count = count,
+            security_id,
+            segment,
+            "CAS-CAPTURE-01: dropped malformed CAS snapshot row before ILP staging"
+        );
+    }
+}
+
 impl CasStockRow {
     /// Builds a [`CasStockRow`] from decoded wire fields and records O(1)
     /// telemetry. Returns `None` (and counts) if `security_id` exceeds `i64::MAX`
     /// or `iep` is non-finite.
     #[must_use]
+    // APPROVED: fixed wire field constructor for 128B Code 9 CAS stock packet
     #[allow(clippy::too_many_arguments)]
     pub fn from_wire(
         security_id: u64,
@@ -393,21 +430,13 @@ impl CasStockRow {
         if has_market_orders {
             CAS_ATO_PACKETS.fetch_add(1, Ordering::Relaxed);
         }
+        let segment = segment_code_to_str(exchange_segment_code);
         let Ok(id) = i64::try_from(security_id) else {
-            C_DROP_SID_WIDTH
-                .get_or_init(
-                    || metrics::counter!(CAS_ROWS_DROPPED_METRIC, "reason" => "security_id_width"),
-                )
-                .increment(1);
+            record_cas_row_dropped(false, security_id, segment);
             return None;
         };
         if !iep.is_finite() {
-            C_DROP_NON_FINITE
-                .get_or_init(
-                    || metrics::counter!(CAS_ROWS_DROPPED_METRIC, "reason" => "non_finite"),
-                )
-                .increment(1);
-            CAS_ROWS_DROPPED_NON_FINITE.fetch_add(1, Ordering::Relaxed);
+            record_cas_row_dropped(true, security_id, segment);
             return None;
         }
         let received_at_ist_nanos = (received_at_utc_nanos != 0)
@@ -420,6 +449,7 @@ impl CasStockRow {
         }
         CAS_LAST_SECURITY_ID.store(security_id, Ordering::Relaxed);
         if let Some(iep_f64) = cas_f32_price(iep) {
+            // APPROVED: finite rounded rupee*100 paise value fits safely in i64
             #[allow(clippy::cast_possible_truncation)]
             let paise = (iep_f64 * 100.0).round() as i64;
             CAS_LAST_IEP_PAISE.store(paise, Ordering::Relaxed);
@@ -427,7 +457,7 @@ impl CasStockRow {
         CAS_ROWS_STAGED.fetch_add(1, Ordering::Relaxed);
         Some(Self {
             security_id: id,
-            segment: segment_code_to_str(exchange_segment_code),
+            segment,
             ts_ist_nanos,
             received_at_ist_nanos,
             capture_seq,
@@ -456,21 +486,13 @@ impl CasIndexRow {
             .get_or_init(|| metrics::counter!(CAS_PACKETS_METRIC, "kind" => "index_cas_id"))
             .increment(1);
         CAS_INDEX_ID_PACKETS.fetch_add(1, Ordering::Relaxed);
+        let segment = segment_code_to_str(exchange_segment_code);
         let Ok(id) = i64::try_from(security_id) else {
-            C_DROP_SID_WIDTH
-                .get_or_init(
-                    || metrics::counter!(CAS_ROWS_DROPPED_METRIC, "reason" => "security_id_width"),
-                )
-                .increment(1);
+            record_cas_row_dropped(false, security_id, segment);
             return None;
         };
         let Some(indicative_close) = cas_f32_price(indicative_value) else {
-            C_DROP_NON_FINITE
-                .get_or_init(
-                    || metrics::counter!(CAS_ROWS_DROPPED_METRIC, "reason" => "non_finite"),
-                )
-                .increment(1);
-            CAS_ROWS_DROPPED_NON_FINITE.fetch_add(1, Ordering::Relaxed);
+            record_cas_row_dropped(true, security_id, segment);
             return None;
         };
         let received_at_ist_nanos = (received_at_utc_nanos != 0)
@@ -485,7 +507,7 @@ impl CasIndexRow {
         Some(Self {
             kind: CasRowKind::IndexCasId,
             security_id: id,
-            segment: segment_code_to_str(exchange_segment_code),
+            segment,
             ts_ist_nanos,
             received_at_ist_nanos,
             capture_seq,
@@ -509,13 +531,9 @@ impl CasIndexRow {
             .get_or_init(|| metrics::counter!(CAS_PACKETS_METRIC, "kind" => "index_cas_name"))
             .increment(1);
         CAS_INDEX_NAME_PACKETS.fetch_add(1, Ordering::Relaxed);
+        let segment = segment_code_to_str(exchange_segment_code);
         let Some(indicative_close) = cas_f64_price(indicative_close_raw) else {
-            C_DROP_NON_FINITE
-                .get_or_init(
-                    || metrics::counter!(CAS_ROWS_DROPPED_METRIC, "reason" => "non_finite"),
-                )
-                .increment(1);
-            CAS_ROWS_DROPPED_NON_FINITE.fetch_add(1, Ordering::Relaxed);
+            record_cas_row_dropped(true, 0, segment);
             return None;
         };
         let received_at_ist_nanos = (received_at_utc_nanos != 0)
@@ -934,7 +952,8 @@ mod tests {
     }
 
     #[test]
-    fn own_ilp_buffer_is_byte_identical_to_library_buffer_for_cas_stock_and_index() {
+    fn test_append_cas_stock_row_with_labels_and_append_cas_index_row_with_labels_and_index_name_str()
+     {
         let mut labels = CandleContractLabels::default();
         labels.insert((1333, "NSE_EQ"), Arc::from("HDFCBANK"));
         labels.insert((13, "IDX_I"), Arc::from("NIFTY 50"));
@@ -942,11 +961,13 @@ mod tests {
         let stock = sample_stock_row();
         let idx_id = CasIndexRow::from_by_id(13, 0, 1_795_447_800_000_000_000, 43, 25_349.65)
             .expect("valid index id");
+        assert_eq!(idx_id.index_name_str(), "");
         let mut name_buf = [0u8; CAS_INDEX_NAME_LEN];
         name_buf[..8].copy_from_slice(b"NIFTY 50");
         let idx_name =
             CasIndexRow::from_by_name(0, 1_795_447_800_000_000_000, 44, name_buf, 8, 25_349.65)
                 .expect("valid index name");
+        assert_eq!(idx_name.index_name_str(), "NIFTY 50");
 
         let mut lib_buf = Buffer::new(ProtocolVersion::V1);
         let mut own_buf = OwnIlpBuffer::new();
@@ -1006,7 +1027,7 @@ mod tests {
     }
 
     #[test]
-    fn non_finite_values_are_dropped_and_negative_zero_normalized() {
+    fn test_cas_f32_price_cas_f64_price_from_by_id_and_from_by_name() {
         assert_eq!(cas_f32_price(f32::NAN), None);
         assert_eq!(cas_f32_price(f32::INFINITY), None);
         assert_eq!(
@@ -1024,10 +1045,36 @@ mod tests {
     }
 
     #[test]
-    fn ddl_statements_include_create_all_columns_and_dedup() {
+    fn test_prewarm_cas_counters_cas_live_snapshot_set_cas_snapshot_enabled_set_cas_window_state_record_cas_breaker_804_day_and_note_cas_dlq_rescued()
+     {
+        prewarm_cas_counters();
+        let before = cas_live_snapshot();
+        set_cas_snapshot_enabled(true);
+        set_cas_window_state(true, 215, 20_261_208);
+        record_cas_breaker_804_day(20_261_208);
+        note_cas_dlq_rescued(2);
+        let after = cas_live_snapshot();
+        assert!(after.enabled);
+        assert!(after.window_active);
+        assert_eq!(after.overlay_subscribed, 215);
+        assert_eq!(after.session_day_ist, 20_261_208);
+        assert_eq!(after.breaker_804_day_ist, 20_261_208);
+        assert!(after.dlq_rescued >= before.dlq_rescued + 2);
+        set_cas_window_state(
+            before.window_active,
+            before.overlay_subscribed,
+            before.session_day_ist,
+        );
+        set_cas_snapshot_enabled(before.enabled);
+    }
+
+    #[test]
+    fn test_cas_snapshots_create_ddl_and_cas_snapshots_ensure_statements() {
+        let create = cas_snapshots_create_ddl();
+        assert!(create.contains("CREATE TABLE IF NOT EXISTS cas_snapshots"));
         let stmts = cas_snapshots_ensure_statements();
         assert_eq!(stmts.len(), 1 + CAS_SNAPSHOTS_COLUMNS.len() + 1);
-        assert!(stmts[0].contains("CREATE TABLE IF NOT EXISTS cas_snapshots"));
+        assert_eq!(stmts[0], create);
         assert!(stmts[0].contains("PARTITION BY DAY WAL"));
         assert!(stmts[0].contains(DEDUP_KEY_CAS_SNAPSHOTS));
         assert!(stmts.last().unwrap().contains("DEDUP ENABLE UPSERT KEYS"));

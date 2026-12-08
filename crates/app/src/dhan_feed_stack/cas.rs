@@ -46,13 +46,20 @@ pub const CAS_SUBSCRIBE_SOD_IST: u32 = CAS_WINDOW_OPEN_SECS_OF_DAY_IST - 15;
 pub const CAS_UNSUBSCRIBE_SOD_IST: u32 = CAS_WINDOW_CLOSE_SECS_OF_DAY_IST + 60;
 
 /// Bounded wait when sending a CAS command to Socket 0's mpsc channel.
-const CAS_CMD_SEND_TIMEOUT: Duration = Duration::from_secs(10);
+const CAS_CMD_SEND_TIMEOUT_SECS: u64 = 10;
+const CAS_CMD_SEND_TIMEOUT: Duration = Duration::from_secs(CAS_CMD_SEND_TIMEOUT_SECS);
 
 /// Bounded wait for Socket 0's wire ack on CAS subscribe/unsubscribe.
-const CAS_CMD_ACK_TIMEOUT: Duration = Duration::from_secs(20);
+const CAS_CMD_ACK_TIMEOUT_SECS: u64 = 20;
+const CAS_CMD_ACK_TIMEOUT: Duration = Duration::from_secs(CAS_CMD_ACK_TIMEOUT_SECS);
 
 /// Max wait on mid-CAS boot for Socket 0's initial continuous subscribe to land.
-const CAS_MID_BOOT_WAIT_MAX: Duration = Duration::from_secs(30);
+const CAS_MID_BOOT_WAIT_MAX_SECS: u64 = 30;
+const CAS_MID_BOOT_WAIT_MAX: Duration = Duration::from_secs(CAS_MID_BOOT_WAIT_MAX_SECS);
+
+/// Poll interval while waiting for Socket 0's initial subscribe on mid-CAS boot.
+const CAS_MID_BOOT_POLL_MS: u64 = 250;
+const CAS_MID_BOOT_POLL: Duration = Duration::from_millis(CAS_MID_BOOT_POLL_MS);
 
 /// Process-wide enable flag populated from `[dhan_universe] cas_feed_enabled`.
 static CAS_FEED_ENABLED: AtomicBool = AtomicBool::new(false);
@@ -209,8 +216,7 @@ fn current_ist_date_and_sod() -> (NaiveDate, u32) {
 /// Exits immediately when `[dhan_universe] cas_feed_enabled` is `false`, no
 /// Socket 0 command channel exists, or the CAS cohort is empty.
 #[must_use]
-// TEST-EXEMPT: async wall-clock scheduler driving live Socket-0 mpsc channel;
-// every pure scheduling, cohort, split, and ingest invariant is unit-tested below.
+// TEST-EXEMPT: async wall-clock scheduler; pure schedule/cohort/split/ingest invariants are unit-tested below
 pub fn spawn_cas_scheduler(
     cas_socket: Option<mpsc::Sender<LiveSubscriptionCommand>>,
     main_feed_instruments: &[SubscribeInstrument],
@@ -271,7 +277,7 @@ async fn run_cas_scheduler(
                 set_cas_window_state(false, 0, sched.session_day_ist);
                 return;
             }
-            tokio::time::sleep(Duration::from_millis(250)).await;
+            tokio::time::sleep(CAS_MID_BOOT_POLL).await;
         }
 
         let aborted = cas_aborted_session_day();
@@ -519,7 +525,20 @@ mod tests {
     }
 
     #[test]
-    fn test_split_socket0_for_cas_carves_reserved_slots_only_when_enabled() {
+    fn test_set_cas_feed_enabled_and_cas_feed_enabled_and_yyyymmdd() {
+        let prev = cas_feed_enabled();
+        set_cas_feed_enabled(true);
+        assert!(cas_feed_enabled());
+        set_cas_feed_enabled(false);
+        assert!(!cas_feed_enabled());
+        set_cas_feed_enabled(prev);
+
+        let d = NaiveDate::from_ymd_opt(2026, 12, 8).expect("valid date");
+        assert_eq!(yyyymmdd(d), 20_261_208);
+    }
+
+    #[test]
+    fn test_split_socket0_for_cas_and_split_socket0_for_cas_with_flag_carves_reserved_slots() {
         let (tx0, _rx0) = mpsc::channel(4);
         let (tx1, _rx1) = mpsc::channel(4);
 
@@ -574,7 +593,7 @@ mod tests {
     }
 
     #[test]
-    fn test_cas_schedule_checks_muhurat_before_regular_trading_day() {
+    fn test_cas_schedule_for_info_checks_muhurat_before_regular_trading_day() {
         // Sunday Diwali Muhurat: trading == false, muhurat_secs == Some((18:00, 19:00)).
         let sunday = NaiveDate::from_ymd_opt(2026, 11, 8).expect("valid date");
         let muhurat = cas_schedule_for_info(
@@ -623,7 +642,7 @@ mod tests {
     }
 
     #[test]
-    fn test_cas_ingest_isolates_ticks_candles_and_aux() {
+    fn test_ingest_stock_and_ingest_index_isolate_ticks_candles_and_aux() {
         let mut ingest = LiveIngest::new(
             tickvault_storage::tick_persistence::TickWriter::for_test(
                 tickvault_common::feed::Feed::Dhan,

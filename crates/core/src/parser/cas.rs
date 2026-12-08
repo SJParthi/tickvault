@@ -327,7 +327,7 @@ pub fn parse_cas_index_name_packet(
         }
         // Keep printable ASCII (0x20..=0x7E); replace control/non-ASCII bytes
         // so downstream ILP and UTF-8 views never see newlines, quotes, or invalid UTF-8.
-        let clean = if (0x20..=0x7E).contains(&b) { b } else { b'?' };
+        let clean = if matches!(b, 0x20..=0x7E) { b } else { b'?' };
         index_name[len] = clean;
         len += 1;
     }
@@ -421,8 +421,13 @@ mod tests {
     }
 
     #[test]
-    fn test_live_nov23_hdfcbank_cas_1333_crossed_book_and_ato_sentinel() {
+    fn test_parse_cas_stock_packet_live_nov23_hdfcbank_crossed_book_and_is_ato_price_sentinel() {
         // Modeled on DhanHQ-py live Nov 23, 2026 capture CAS_1333 (HDFC Bank).
+        assert!(is_ato_price_sentinel(-0.01_f32));
+        assert!(!is_ato_price_sentinel(0.0_f32));
+        assert!(!is_ato_price_sentinel(817.80_f32));
+        assert!(!is_ato_price_sentinel(f32::NAN));
+        assert!(!is_ato_price_sentinel(f32::NEG_INFINITY));
         let raw = build_cas_stock_bytes(
             EXCHANGE_SEGMENT_NSE_EQ,
             1333,
@@ -508,7 +513,7 @@ mod tests {
     }
 
     #[test]
-    fn test_live_nov23_index_13_and_25_code_10() {
+    fn test_parse_cas_index_value_packet_live_nov23_index_13_and_25_code_10() {
         let raw13 = build_cas_index_value_bytes(EXCHANGE_SEGMENT_IDX_I, 13, 25_349.65);
         let hdr13 = PacketHeader {
             response_code: RESPONSE_CODE_CAS_INDEX_VALUE,
@@ -535,7 +540,7 @@ mod tests {
     }
 
     #[test]
-    fn test_code_11_swapped_header_predicate_and_sanitization() {
+    fn test_is_swapped_cas_index_name_and_parse_cas_index_name_packet_and_index_name_str() {
         // Exact match: [33, 0, 11]
         assert!(is_swapped_cas_index_name(&[33, 0, 11]));
         assert!(is_swapped_cas_index_name(&[33, 0, 11, 0, 0]));
