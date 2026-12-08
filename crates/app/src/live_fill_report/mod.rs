@@ -104,8 +104,8 @@ use crate::shutdown_class::{
 /// The daily marker task name.
 pub const LIVE_FILL_REPORT_TASK: &str = "live_fill_report";
 
-/// Attempt times, IST seconds of day: 15:47, 15:54, 16:01.
-pub const REPORT_ATTEMPT_SECS: [u32; 3] = [56_820, 57_240, 57_660];
+/// Attempt times, IST seconds of day: 15:52, 15:59, 16:06 (Wave-19A: after 15:49:05 close_seal).
+pub const REPORT_ATTEMPT_SECS: [u32; 3] = [57_120, 57_540, 57_960];
 
 /// One attempt's whole bound (the outer timeout). Every step inside it has
 /// its own bound and the steps are budgeted against it (LF-7 review finding
@@ -1514,13 +1514,13 @@ mod tests {
 
     #[test]
     fn test_attempt_plan_never_in_session_and_ends_before_stop() {
-        assert_eq!(attempt_plan(0, None), Some((0, 56_820)));
-        assert_eq!(attempt_plan(56_820, None), Some((0, 0)));
-        assert_eq!(attempt_plan(56_820, Some(0)), Some((1, 420)));
-        assert_eq!(attempt_plan(57_000, None), Some((1, 240)));
-        assert_eq!(attempt_plan(57_660, Some(1)), Some((2, 0)));
-        assert_eq!(attempt_plan(57_660, Some(2)), None);
-        assert_eq!(attempt_plan(57_661, None), None);
+        assert_eq!(attempt_plan(0, None), Some((0, 57_120)));
+        assert_eq!(attempt_plan(57_120, None), Some((0, 0)));
+        assert_eq!(attempt_plan(57_120, Some(0)), Some((1, 420)));
+        assert_eq!(attempt_plan(57_300, None), Some((1, 240)));
+        assert_eq!(attempt_plan(57_960, Some(1)), Some((2, 0)));
+        assert_eq!(attempt_plan(57_960, Some(2)), None);
+        assert_eq!(attempt_plan(57_961, None), None);
         for a in REPORT_ATTEMPT_SECS {
             assert!(!in_session(a));
             assert!(
@@ -1702,11 +1702,11 @@ mod tests {
     /// at once when it fits; never inside the session or into the stop window.
     #[test]
     fn test_today_step_attempts_first_then_one_late_final_attempt() {
-        assert_eq!(today_step(0, None), Some((0, 56_820, false)));
-        assert_eq!(today_step(57_000, None), Some((1, 240, false)));
-        assert_eq!(today_step(57_660, Some(1)), Some((2, 0, true)));
+        assert_eq!(today_step(0, None), Some((0, 57_120, false)));
+        assert_eq!(today_step(57_300, None), Some((1, 240, false)));
+        assert_eq!(today_step(57_960, Some(1)), Some((2, 0, true)));
         // After the last planned slot with nothing run: one final attempt now.
-        let late = 57_700;
+        let late = 58_000;
         assert_eq!(today_step(late, None), Some((2, 0, true)));
         // ... only once.
         assert_eq!(today_step(late + 400, Some(2)), None);

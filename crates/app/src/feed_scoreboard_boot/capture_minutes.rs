@@ -42,9 +42,13 @@ impl CaptureMinutes {
     ) -> Option<Self> {
         let calendar = calendar?;
         let regular_bounds = calendar.trading.then(|| {
-            // NSE introduced the closing auction on 2026-08-03.
-            let close = if (date.year(), date.month(), date.day()) < (2026, 8, 3) {
+            // NSE introduced CAS 1.0 (15:40) on 2026-08-03 and SEBI CAS 2.0
+            // (15:45) on 2026-12-07.
+            let ymd = (date.year(), date.month(), date.day());
+            let close = if ymd < (2026, 8, 3) {
                 15 * 3600 + 30 * 60
+            } else if ymd < (2026, 12, 7) {
+                15 * 3600 + 40 * 60
             } else {
                 SESSION_END_SECS_OF_DAY_IST
             };

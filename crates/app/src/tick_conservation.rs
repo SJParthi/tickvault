@@ -1151,22 +1151,22 @@ mod tests {
 
     #[test]
     fn test_process_covers_day_only_when_started_before_0900_same_day() {
-        assert!(process_covers_day(at(8 * 3600 + 30 * 60), at(56_700)));
-        assert!(!process_covers_day(at(9 * 3600), at(56_700)));
-        assert!(!process_covers_day(at(11 * 3600), at(56_700)));
+        assert!(process_covers_day(at(8 * 3600 + 30 * 60), at(57_000)));
+        assert!(!process_covers_day(at(9 * 3600), at(57_000)));
+        assert!(!process_covers_day(at(11 * 3600), at(57_000)));
         // Started the day before: does not cover today.
         assert!(!process_covers_day(
             at(8 * 3600) - NANOS_PER_DAY,
-            at(56_700)
+            at(57_000)
         ));
     }
 
     #[test]
     fn test_secs_until_check() {
-        assert_eq!(TICK_CONSERVATION_CHECK_SECS_OF_DAY_IST, 56_700);
-        assert_eq!(secs_until_check(0), Some(56_700));
-        assert_eq!(secs_until_check(56_699), Some(1));
-        assert_eq!(secs_until_check(56_700), None);
+        assert_eq!(TICK_CONSERVATION_CHECK_SECS_OF_DAY_IST, 57_000);
+        assert_eq!(secs_until_check(0), Some(57_000));
+        assert_eq!(secs_until_check(56_999), Some(1));
+        assert_eq!(secs_until_check(57_000), None);
         assert_eq!(secs_until_check(86_399), None);
     }
 
@@ -1213,7 +1213,7 @@ mod tests {
 
     #[test]
     fn test_process_down_gap_row_starts_at_the_open_for_an_older_frame() {
-        let prev = utc(at(15 * 3600 + 40 * 60) - NANOS_PER_DAY); // yesterday's close
+        let prev = utc(at(15 * 3600 + 45 * 60) - NANOS_PER_DAY); // yesterday's close
         let now = utc(at(9 * 3600 + 20 * 60));
         let row = process_down_gap_row(Some(prev), now, REGULAR).expect("row");
         assert_eq!(row.gap_start_ist_nanos, at(9 * 3600 + 15 * 60));
@@ -1223,9 +1223,9 @@ mod tests {
     #[test]
     fn test_process_down_gap_row_none_outside_the_window_or_without_a_frame() {
         let prev = Some(utc(at(10 * 3600)));
-        // Before 09:15, at 15:40 (exclusive close), and after.
+        // Before 09:15, at 15:45 (exclusive close), and after.
         assert!(process_down_gap_row(prev, utc(at(9 * 3600 + 14 * 60)), REGULAR).is_none());
-        assert!(process_down_gap_row(prev, utc(at(56_400)), REGULAR).is_none());
+        assert!(process_down_gap_row(prev, utc(at(56_700)), REGULAR).is_none());
         assert!(process_down_gap_row(prev, utc(at(20 * 3600)), REGULAR).is_none());
         // No previous frame.
         assert!(process_down_gap_row(None, utc(at(11 * 3600)), REGULAR).is_none());

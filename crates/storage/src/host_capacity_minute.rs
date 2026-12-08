@@ -216,8 +216,8 @@ pub const HOST_DATA_DIR: &str = "data";
 pub const SESSION_START_SECS_OF_DAY_IST: u32 = 9 * 3_600 + 15 * 60;
 /// End (exclusive) of the counted session.
 pub const SESSION_END_SECS_OF_DAY_IST: u32 = 15 * 3_600 + 30 * 60;
-/// The verdict is written at the first closed minute at or after this.
-pub const VERDICT_AT_SECS_OF_DAY_IST: u32 = 15 * 3_600 + 40 * 60;
+/// The verdict is written at the first closed minute at or after this (15:45 IST, SEBI CAS 2.0).
+pub const VERDICT_AT_SECS_OF_DAY_IST: u32 = 15 * 3_600 + 45 * 60;
 /// The tick steps judged against the 1 µs target. The runtime-lag probes
 /// (a 100 ms sleep's lateness) and the metrics upkeep are not tick steps.
 pub const TICK_STEP_STAGES: [Stage; 4] = [
@@ -1763,8 +1763,8 @@ mod tests {
             }
             m += 60 * NS;
         }
-        let (l, mut h) = each(at(day, 15, 40));
-        h.minute_ist_nanos = at(day, 15, 40);
+        let (l, mut h) = each(at(day, 15, 45));
+        h.minute_ist_nanos = at(day, 15, 45);
         v.observe(&l, &h).or(out)
     }
 
@@ -2066,7 +2066,7 @@ mod tests {
         let mut v = DayVerdict::with_calendar(calendar());
         let mut out = None;
         let mut m = at(0, 13, 0);
-        while m <= at(0, 15, 40) {
+        while m <= at(0, 15, 45) {
             let (l, h) = good(m);
             out = v.observe(&l, &h).or(out);
             m += 60 * NS;
@@ -2576,7 +2576,7 @@ mod tests {
             SESSION_END_SECS_OF_DAY_IST - SESSION_START_SECS_OF_DAY_IST,
             375 * 60
         );
-        assert_eq!(VERDICT_AT_SECS_OF_DAY_IST, 56_400);
+        assert_eq!(VERDICT_AT_SECS_OF_DAY_IST, 56_700);
         assert_eq!(DISK_THROUGHPUT_CAP_BYTES_PER_S, 131_072_000);
         assert_eq!(DISK_HOT_BYTES_PER_S, 117_964_800);
         assert_eq!(DEDUP_KEY_HOST_CAPACITY_MINUTE, "ts, feed");

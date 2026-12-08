@@ -942,7 +942,7 @@ fn conservation_section(outcome: &QueryOutcome, ist_now: i64) -> Section {
         }
         QueryOutcome::Rows { .. } => vec![
             Tile::new("Daily tick check", "no check in 14 days", Light::Grey)
-                .with_detail("the check runs at 15:45 on trading days"),
+                .with_detail("the check runs at 15:50 on trading days"),
         ],
         other => vec![
             Tile::new("Daily tick check", "could not read", Light::Grey)

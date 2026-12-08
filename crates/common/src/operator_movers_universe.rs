@@ -69,8 +69,8 @@ pub const UNIVERSE_IST_OFFSET_SECS: i64 = 19_800;
 pub const UNIVERSE_SESSION_START_SECS_OF_DAY_IST: i64 = 32_400;
 /// 09:15 IST, the regular cash-market open. Pinned to `MARKET_OPEN_IST_NANOS`.
 pub const UNIVERSE_CASH_OPEN_SECS_OF_DAY_IST: i64 = 33_300;
-/// 15:40 IST, seconds of day. Pinned to `constants::TICK_PERSIST_END_SECS_OF_DAY_IST`.
-pub const UNIVERSE_SESSION_END_SECS_OF_DAY_IST: i64 = 56_400;
+/// 15:45 IST, seconds of day. Pinned to `constants::TICK_PERSIST_END_SECS_OF_DAY_IST`.
+pub const UNIVERSE_SESSION_END_SECS_OF_DAY_IST: i64 = 56_700;
 /// Newest row at most this old reads `live` (the API's `FNO_STOCKS_LIVE_MAX_AGE_SECS`).
 pub const UNIVERSE_LIVE_MAX_AGE_SECS: i64 = 60;
 /// Window reported by an answer with no rows (the API's `FNO_STOCKS_WINDOW_SECS`).
@@ -1533,16 +1533,16 @@ mod tests {
         // Mid-session, a universe that says closed is refused.
         u.market_open = false;
         assert_eq!(u.usable_at(OBSERVED), Err(UniverseRefusal::SessionChanged));
-        // 15:40:00 IST the same Thursday: a closed universe is usable for the
+        // 15:45:00 IST the same Thursday: a closed universe is usable for the
         // same 20 s (the publisher refreshes it every 5 s while viewed).
-        let close = OBSERVED + 15_870;
+        let close = OBSERVED + 16_170;
         u.observed_at_epoch_secs = close;
         assert_eq!(u.usable_at(close + UNIVERSE_MAX_AGE_SECS), Ok(()));
         assert_eq!(
             u.usable_at(close + UNIVERSE_MAX_AGE_SECS + 1),
             Err(UniverseRefusal::Stale)
         );
-        // Built open at 15:39:55, read at 15:40:02: the session changed.
+        // Built open at 15:44:55, read at 15:45:02: the session changed.
         u.market_open = true;
         u.observed_at_epoch_secs = close - 5;
         assert_eq!(u.usable_at(close + 2), Err(UniverseRefusal::SessionChanged));
@@ -1559,7 +1559,7 @@ mod tests {
 
     #[test]
     fn test_weekday_session_open_at_follows_the_ist_clock_and_weekday() {
-        let close = OBSERVED + 15_870; // Thu 15:40:00 IST
+        let close = OBSERVED + 16_170; // Thu 15:45:00 IST
         let nine = OBSERVED - 8_130; // Thu 09:00:00 IST
         assert!(weekday_session_open_at(OBSERVED));
         assert!(weekday_session_open_at(nine));

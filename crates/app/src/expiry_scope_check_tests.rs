@@ -779,8 +779,8 @@ fn test_expiry_scope_counts_saturate_at_the_extremes() {
 
 #[test]
 fn test_secs_until_expiry_scope_check() {
-    assert_eq!(EXPIRY_SCOPE_CHECK_SECS_OF_DAY_IST, 15 * 3600 + 50 * 60);
-    assert_eq!(secs_until_expiry_scope_check(0), 57_000);
+    assert_eq!(EXPIRY_SCOPE_CHECK_SECS_OF_DAY_IST, 15 * 3600 + 55 * 60);
+    assert_eq!(secs_until_expiry_scope_check(0), 57_300);
     assert_eq!(
         secs_until_expiry_scope_check(EXPIRY_SCOPE_CHECK_SECS_OF_DAY_IST - 1),
         1
@@ -1628,7 +1628,7 @@ fn test_expiry_scope_run_worst_secs_ends_before_the_stop_window() {
     // 170 + 300 + 30 + 3x60 + 2x120 + 3x(170+6) + 2x60.
     assert_eq!(expiry_scope_run_worst_secs(), 1_568);
     let end = u64::from(EXPIRY_SCOPE_CHECK_SECS_OF_DAY_IST) + expiry_scope_run_worst_secs();
-    assert_eq!(end, 16 * 3600 + 16 * 60 + 8, "16:16:08 IST");
+    assert_eq!(end, 16 * 3600 + 21 * 60 + 8, "16:21:08 IST");
     assert!(end < u64::from(crate::shutdown_class::SCHEDULED_STOP_WINDOW_START_SECS_OF_DAY_IST));
     // The DDL ensure and the flush are inside the bound (the old bound left
     // both out): removing either would lower it.
@@ -2395,10 +2395,10 @@ fn test_secs_until_after_checked_day_composed_in_the_daily_loop_checks_every_tra
     assert_eq!(thursday.weekday(), Weekday::Thu);
     assert_eq!(saturday.weekday(), Weekday::Sat);
     let check_at = i64::from(EXPIRY_SCOPE_CHECK_SECS_OF_DAY_IST);
-    assert_eq!(check_at, 57_000);
+    assert_eq!(check_at, 57_300);
     let mut skipped_inside_long_runs = 0_usize;
     for start_day in [thursday, saturday] {
-        for start_secs in [0_u32, 57_000 - 1, 57_000, 86_399] {
+        for start_secs in [0_u32, 57_300 - 1, 57_300, 86_399] {
             for run_secs in [0_i64, 1_568, 30_000, 90_000] {
                 let window: Vec<NaiveDate> = (0..21)
                     .filter_map(|k| start_day.checked_add_days(chrono::Days::new(k)))
@@ -2434,9 +2434,9 @@ fn test_secs_until_after_checked_day_composed_in_the_daily_loop_checks_every_tra
                     assert!(inside && run_secs > 86_400, "{label}: {day} was skipped");
                     skipped_inside_long_runs += 1;
                 }
-                // The process started on a trading day after 15:50 checks
+                // The process started on a trading day after 15:55 checks
                 // that day at once.
-                if calendar.is_session_day(start_day) && start_secs >= 57_000 {
+                if calendar.is_session_day(start_day) && start_secs >= 57_300 {
                     assert_eq!(
                         checks.first().map(|c| c.1),
                         Some(ist_at(start_day, start_secs)),

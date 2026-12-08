@@ -704,6 +704,11 @@ fn reconcile_window_ok(secs_of_day: u32) -> bool {
         .contains(&secs_of_day)
 }
 
+/// 15:30:00 IST — continuous equity/expiring-index close where the daily
+/// close-sweep gate opens (Wave-19A: pinned to 15:30:00 rather than
+/// `TICK_PERSIST_END_SECS_OF_DAY_IST`, which moved to 15:45:00 for SEBI CAS 2.0).
+const CLOSE_SWEEP_START_SECS_OF_DAY_IST: u32 = 15 * 3600 + 30 * 60;
+
 /// 15:30 IST close-sweep gate: inside [15:30, 16:00) IST, once per IST day,
 /// TRADING DAYS ONLY — mirrors the reconcile scheduler's trading-day gate
 /// (E5 sibling): a weekend/holiday housekeeping tick must never fire the
@@ -715,7 +720,7 @@ fn close_sweep_due(
     is_trading_day: bool,
 ) -> bool {
     is_trading_day
-        && (TICK_PERSIST_END_SECS_OF_DAY_IST..DAILY_RESET_SECS_OF_DAY_IST).contains(&secs_of_day)
+        && (CLOSE_SWEEP_START_SECS_OF_DAY_IST..DAILY_RESET_SECS_OF_DAY_IST).contains(&secs_of_day)
         && last_sweep_day != today
 }
 
@@ -4191,7 +4196,8 @@ mod tests {
 
     #[test]
     fn test_close_sweep_due_skips_non_trading_day() {
-        let in_window = TICK_PERSIST_END_SECS_OF_DAY_IST; // 15:30:00 IST
+        let in_window = CLOSE_SWEEP_START_SECS_OF_DAY_IST; // 15:30:00 IST (Wave-19A pinned)
+        assert_eq!(in_window, 15 * 3600 + 30 * 60);
         // In-window, un-latched, trading day → the sweep fires.
         assert!(close_sweep_due(in_window, 100, i64::MIN, true));
         // NON-trading day (weekend/holiday) → NEVER fires, even in-window

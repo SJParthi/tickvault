@@ -979,20 +979,20 @@ mod tests {
 
     #[test]
     fn hours_until_session_end_tracks_the_ist_clock() {
-        // 2026-10-12 04:10 UTC = 09:40 IST, six hours before 15:40.
-        let at_0940_ist = 1_791_778_200_u64;
-        assert!((hours_until_session_end(at_0940_ist) - 6.0).abs() < 1e-9);
-        // 15:40 IST and later read 0.
-        assert_eq!(hours_until_session_end(at_0940_ist + 6 * 3_600), 0.0);
-        assert_eq!(hours_until_session_end(at_0940_ist + 8 * 3_600), 0.0);
+        // 2026-10-12 04:15 UTC = 09:45 IST, six hours before 15:45.
+        let at_0945_ist = 1_791_778_500_u64;
+        assert!((hours_until_session_end(at_0945_ist) - 6.0).abs() < 1e-9);
+        // 15:45 IST and later read 0.
+        assert_eq!(hours_until_session_end(at_0945_ist + 6 * 3_600), 0.0);
+        assert_eq!(hours_until_session_end(at_0945_ist + 8 * 3_600), 0.0);
         // The IST day changes at 18:30 UTC, not at UTC midnight.
         assert_eq!(
-            ist_day_number(at_0940_ist),
-            ist_day_number(at_0940_ist + 14 * 3_600 - 1)
+            ist_day_number(at_0945_ist),
+            ist_day_number(at_0945_ist + 14 * 3_600 - 1)
         );
         assert_eq!(
-            ist_day_number(at_0940_ist) + 1,
-            ist_day_number(at_0940_ist + 14 * 3_600 + 1_200)
+            ist_day_number(at_0945_ist) + 1,
+            ist_day_number(at_0945_ist + 14 * 3_600 + 1_200)
         );
     }
 

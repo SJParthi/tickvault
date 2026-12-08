@@ -660,30 +660,26 @@ fn test_deploy_aws_workflow_has_market_hours_guard() {
         content.contains("guard_market_hours"),
         "deploy-aws.yml must have guard_market_hours job"
     );
-    // The 09:00-15:45 IST no-deploy band in UTC is 03:30-10:15 (operator lock
-    // 2026-06-03: "only between 9 am till 3.45 pm it should not happen").
+    // The 09:00-15:52 IST no-deploy band in UTC is 03:30-10:22 (Wave-19A SEBI CAS 2.0).
     assert!(
-        content.contains("330") && content.contains("1015"),
-        "deploy-aws.yml must encode the 09:00-15:45 IST window in UTC (330-1015)"
+        content.contains("330") && content.contains("1022"),
+        "deploy-aws.yml must encode the 09:00-15:52 IST window in UTC (330-1022)"
     );
 }
 
-// Regression: 2026-10-26 (audit PR L4) — aws-control refused its sensitive
-// actions only 09:15-15:30 IST and downsize-instance only 09:00-15:35, while
-// capture runs 09:00-15:40 IST (TICK_PERSIST_START/END). A stop at 09:05 or
-// 15:38 cut the live session.
+// Regression: 2026-10-26 (audit PR L4) — updated Wave-19A for 09:00-15:45 IST capture window.
 #[test]
 fn test_regression_workflow_stop_guards_cover_the_capture_window() {
     let read = |rel: &str| {
         std::fs::read_to_string(workspace_root().join(rel))
             .unwrap_or_else(|e| panic!("{rel} must be readable: {e}")) // APPROVED: test
     };
-    // 09:00 IST = 03:30 UTC = minute 210; 15:40 IST = 10:10 UTC = minute 610.
+    // 09:00 IST = 03:30 UTC = minute 210; 15:45 IST = 10:15 UTC = minute 615.
     let control = read(".github/workflows/aws-control.yml");
     assert!(
-        control.contains(r#"[ "$mins" -ge 210 ] && [ "$mins" -le 610 ]"#),
+        control.contains(r#"[ "$mins" -ge 210 ] && [ "$mins" -le 615 ]"#),
         "aws-control.yml must refuse stop/reboot/restart-app/stop-app/rotate-ip \
-         for UTC minutes 210-610 (09:00-15:40 IST)"
+         for UTC minutes 210-615 (09:00-15:45 IST)"
     );
     assert!(
         !control.contains("-ge 225") && !control.contains("-le 600"),
@@ -691,8 +687,8 @@ fn test_regression_workflow_stop_guards_cover_the_capture_window() {
     );
     let downsize = read(".github/workflows/downsize-instance.yml");
     assert!(
-        downsize.contains(r#"[ "$HHMM" -ge 900 ] && [ "$HHMM" -le 1540 ]"#),
-        "downsize-instance.yml must refuse 09:00-15:40 IST"
+        downsize.contains(r#"[ "$HHMM" -ge 900 ] && [ "$HHMM" -le 1545 ]"#),
+        "downsize-instance.yml must refuse 09:00-15:45 IST"
     );
     assert!(
         !downsize.contains("-le 1535"),
@@ -701,8 +697,8 @@ fn test_regression_workflow_stop_guards_cover_the_capture_window() {
     // The deploy failure auto-stop skips the capture window before it stops.
     let deploy = read(".github/workflows/deploy-aws.yml");
     let check = deploy
-        .find(r#"[ "$HHMM" -ge 900 ] && [ "$HHMM" -le 1540 ]; }; then echo "::warning::Deploy failed inside"#)
-        .expect("deploy-aws.yml auto-stop must skip 09:00-15:40 IST"); // APPROVED: test
+        .find(r#"[ "$HHMM" -ge 900 ] && [ "$HHMM" -le 1545 ]; }; then echo "::warning::Deploy failed inside"#)
+        .expect("deploy-aws.yml auto-stop must skip 09:00-15:45 IST"); // APPROVED: test
     let stop = deploy
         .find("tickvault auto-stop on deploy failure")
         .expect("deploy-aws.yml auto-stop dispatch"); // APPROVED: test
@@ -713,7 +709,7 @@ fn test_regression_workflow_stop_guards_cover_the_capture_window() {
     // terraform-apply re-checks the band in the apply step itself.
     let tf = read(".github/workflows/terraform-apply.yml");
     let recheck = tf
-        .find(r#"[ "$HHMM" -ge 900 ] && [ "$HHMM" -lt 1545 ]; }; } && [ "${CONFIRM_MARKET_HOURS:-no}" != "yes" ]"#)
+        .find(r#"[ "$HHMM" -ge 900 ] && [ "$HHMM" -lt 1552 ]; }; } && [ "${CONFIRM_MARKET_HOURS:-no}" != "yes" ]"#)
         .expect("terraform-apply.yml must re-check IST at apply time"); // APPROVED: test
     let apply = tf
         .find("apply -auto-approve -no-color")
@@ -724,19 +720,17 @@ fn test_regression_workflow_stop_guards_cover_the_capture_window() {
     );
 }
 
-// Regression: 2026-10-26 (audit PR L4) — the market-hours gate disarmed the
-// app-death alarms at 15:35 IST while capture (and, since the 2026-08-03 NSE
-// closing auction, the session) runs to 15:40 IST.
+// Regression: 2026-10-26 (audit PR L4) — updated Wave-19A for 15:45 IST close.
 #[test]
-fn test_regression_liveness_gate_closes_at_1540_ist() {
+fn test_regression_liveness_gate_closes_at_1545_ist() {
     let tf = std::fs::read_to_string(
         workspace_root().join("deploy/aws/terraform/market-hours-liveness-alarm.tf"),
     )
     .expect("market-hours-liveness-alarm.tf must be readable"); // APPROVED: test
-    // 15:40 IST = 10:10 UTC.
+    // 15:45 IST = 10:15 UTC.
     assert!(
-        tf.contains(r#"schedule_expression = "cron(10 10 ? * MON-FRI *)""#),
-        "the liveness close rule must fire at 10:10 UTC (15:40 IST)"
+        tf.contains(r#"schedule_expression = "cron(15 10 ? * MON-FRI *)""#),
+        "the liveness close rule must fire at 10:15 UTC (15:45 IST)"
     );
     assert!(
         !tf.contains("cron(5 10 ? * MON-FRI *)"),
@@ -938,11 +932,11 @@ fn test_deploy_aws_regates_market_hours_at_swap_time() {
         "the swap-time re-gate must set DEPLOY_SKIP_REASON=market_hours_swap_abort \
          so the deferred run does not page the operator + the 15:46 cron redeploys"
     );
-    // The swap-time gate must encode the 09:00-15:45 IST window (900/1545) and
+    // The swap-time gate must encode the 09:00-15:52 IST window (900/1552) and
     // honour the same operator override as the start-time guard.
     assert!(
-        content.contains("900") && content.contains("1545"),
-        "swap-time re-gate must encode the 09:00-15:45 IST market window (900/1545)"
+        content.contains("900") && content.contains("1552"),
+        "swap-time re-gate must encode the 09:00-15:52 IST market window (900/1552)"
     );
     assert!(
         content.contains("confirm_market_hours"),
@@ -952,17 +946,13 @@ fn test_deploy_aws_regates_market_hours_at_swap_time() {
 
 #[test]
 fn test_deploy_aws_after_close_workflow_fires_in_premarket_and_postmarket_only() {
-    // Operator lock 2026-06-03: "always deploy whenever the instance auto-starts
-    // at 8 am ... only between 9 am till 3.45 pm it should not happen." The ONLY
-    // no-deploy band is 09:00-15:45 IST; every other time auto-deploys main.
-    //   - instance-start cron = 03:00 UTC = 08:30 IST (self-starts a stopped box)
-    //   - pre-market cron      = 03:15 UTC = 08:45 IST (backup, before 09:15 open)
-    //   - post-market cron     = 10:16 UTC = 15:46 IST (just after the 15:45 band)
+    // Operator lock 2026-06-03 + Wave-19A SEBI CAS 2.0 (2026-12-08):
+    // no-deploy band is 09:00-15:52 IST; post-market cron = 10:23 UTC = 15:53 IST.
     let path = ".github/workflows/deploy-aws-after-close.yml";
     require_file_exists(
         path,
-        "auto-deploy at 08:30 instance-start + outside the 09:00-15:45 IST band \
-         (operator lock 2026-06-03)",
+        "auto-deploy at 08:30 instance-start + outside the 09:00-15:52 IST band \
+         (operator lock 2026-06-03 + Wave-19A)",
     );
     let content = std::fs::read_to_string(workspace_root().join(path))
         .expect("deploy-aws-after-close.yml must be readable"); // APPROVED: test
@@ -979,9 +969,9 @@ fn test_deploy_aws_after_close_workflow_fires_in_premarket_and_postmarket_only()
          03:15 UTC Mon-Fri (08:45 IST)"
     );
     assert!(
-        content.contains("16 10 * * 1-5"),
+        content.contains("23 10 * * 1-5"),
         "deploy-aws-after-close.yml must include post-market cron \
-         10:16 UTC Mon-Fri (15:46 IST — just after the 15:45 no-deploy band)"
+         10:23 UTC Mon-Fri (15:53 IST — just after the 15:52 no-deploy band)"
     );
     // Must dispatch deploy-aws.yml — that's the whole point.
     assert!(
@@ -1219,14 +1209,14 @@ fn test_deploy_watchdog_lambda_is_wired() {
     .expect("deploy-watchdog-lambda.tf must be readable"); // APPROVED: test
 
     // Two weekday EventBridge schedules, 5 min after each GitHub deploy cron:
-    // 08:50 IST = 03:20 UTC, 15:51 IST = 10:21 UTC.
+    // 08:50 IST = 03:20 UTC, 15:58 IST = 10:28 UTC (Wave-19A SEBI CAS 2.0).
     assert!(
         tf.contains("cron(20 3 ? * MON-FRI *)"),
         "deploy-watchdog must run 08:50 IST (03:20 UTC Mon-Fri) — 5 min after the pre-market cron"
     );
     assert!(
-        tf.contains("cron(21 10 ? * MON-FRI *)"),
-        "deploy-watchdog must run 15:51 IST (10:21 UTC Mon-Fri) — 5 min after the 15:46 post-market cron"
+        tf.contains("cron(28 10 ? * MON-FRI *)"),
+        "deploy-watchdog must run 15:58 IST (10:28 UTC Mon-Fri) — 5 min after the 15:53 post-market cron"
     );
     // It reads the repo-scoped GitHub token (same param as operator-control)
     // and can publish to the alerts topic.

@@ -3729,7 +3729,7 @@ pub(crate) mod tests {
     /// survive a spill replay. The same stamp on a `ticks` line is dropped.
     #[test]
     fn test_regression_spill_replay_keeps_a_late_arriving_tick_quotes_line() {
-        let late = ist_at(15 * 3600 + 40 * 60 + 10);
+        let late = ist_at(15 * 3600 + 45 * 60 + 10);
         let quote = format!("tick_quotes,segment=NSE_FNO,feed=dhan ltp=1.0 {late}\n");
         assert!(!line_is_positively_out_of_window(quote.as_bytes(), false));
         let tick = format!("ticks,segment=NSE_FNO,feed=dhan ltp=1.0 {late}\n");
@@ -4294,8 +4294,8 @@ pub(crate) mod tests {
         assert!(depth_replay_held_at(8 * 3600), "08:00 holds");
         assert!(depth_replay_held_at(8 * 3600 + 30 * 60), "08:30 boot holds");
         assert!(depth_replay_held_at(12 * 3600), "midday holds");
-        assert!(depth_replay_held_at(56_400 - 1), "15:39:59 holds");
-        assert!(!depth_replay_held_at(56_400), "15:40 drains");
+        assert!(depth_replay_held_at(56_700 - 1), "15:44:59 holds");
+        assert!(!depth_replay_held_at(56_700), "15:45 drains");
         assert!(!depth_replay_held_at(17 * 3600), "17:00 drains");
         assert_eq!(
             DEPTH_REPLAY_HOLD_END_SECS_OF_DAY_IST,
@@ -5545,14 +5545,14 @@ ticks,segment=NSE_EQ,feed=dhan security_id=4i 4\n";
     /// applied to exchange-clocked spills, which would admit genuinely late ticks.
     #[test]
     fn a_late_depth_spill_line_survives_replay_but_the_same_tick_line_does_not() {
-        let late = 15 * 3600 + 41 * 60; // 15:41 IST — inside the arrival grace
+        let late = 15 * 3600 + 46 * 60; // 15:46 IST — inside the arrival grace (Wave-19A: 15:45 close)
         let chunk = tick_line(late);
 
         let (kept_depth, dropped_depth) =
             retain_lines_in_open_window(chunk.as_bytes(), /* is_arrival_clock */ true);
         assert_eq!(
             dropped_depth, 0,
-            "a 15:41 ARRIVAL-clocked row is inside the grace the depth writer \
+            "a 15:46 ARRIVAL-clocked row is inside the grace the depth writer \
              accepts; replay must not delete it (the file is truncated either \
              way, so a refusal here is permanent loss)"
         );

@@ -8,7 +8,7 @@ use super::{
 };
 
 pub(super) const SECONDS_PER_MINUTE: u32 = 60;
-const VERDICT_SETTLE_SECS: u32 = VERDICT_AT_SECS_OF_DAY_IST - SESSION_END_SECS_OF_DAY_IST;
+const VERDICT_SETTLE_SECS: u32 = 600;
 
 /// Coverage behind the existing daily results/reasons; not an ILP schema.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

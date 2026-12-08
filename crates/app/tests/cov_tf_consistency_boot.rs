@@ -298,9 +298,9 @@ fn row(sod: i64, price: f64, volume: i64) -> CandleRow {
     }
 }
 
-/// Every minute 09:15..15:40 (385 rows) with a varying price.
+/// Every minute 09:15..15:45 (390 rows) with a varying price.
 fn full_day_1m() -> Vec<CandleRow> {
-    (0..385)
+    (0..390)
         .map(|m| row(33_300 + m * 60, 100.0 + ((m % 7) as f64) * 0.25, 10 + m))
         .collect()
 }

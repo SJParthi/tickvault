@@ -374,9 +374,9 @@ fn daily_cron_ist_minute(expr: &str) -> Option<u32> {
     Some((hour * 60 + minute + 5 * 60 + 30) % (24 * 60))
 }
 
-/// Outside 09:00-15:40 IST.
+/// Outside 09:00-15:45 IST.
 fn outside_market_hours(ist_minute: u32) -> bool {
-    !(9 * 60..=15 * 60 + 40).contains(&ist_minute)
+    !(9 * 60..=15 * 60 + 45).contains(&ist_minute)
 }
 
 #[test]
@@ -389,7 +389,7 @@ fn the_waste_check_runs_once_a_day_outside_market_hours() {
         .unwrap_or_else(|| panic!("not one fixed time every day: {}", expr[0]));
     assert!(
         outside_market_hours(ist),
-        "{} runs at {:02}:{:02} IST, inside 09:00-15:40",
+        "{} runs at {:02}:{:02} IST, inside 09:00-15:45",
         expr[0],
         ist / 60,
         ist % 60

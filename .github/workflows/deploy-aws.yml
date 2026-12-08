@@ -452,15 +452,15 @@ jobs:
 
           echo "UTC time: $UTC_HOUR:$UTC_MINUTE (day $UTC_DOW), numeric $UTC_TIME_NUM"
 
-          # No-deploy window in UTC: 0330 (09:00 IST) to 1015 (15:45 IST)
-          if [ "$MUHURAT" = "yes" ] || { [ "$UTC_DOW" -le 5 ] && [ "$UTC_TIME_NUM" -ge 330 ] && [ "$UTC_TIME_NUM" -lt 1015 ]; }; then
+          # No-deploy window in UTC: 0330 (09:00 IST) to 1022 (15:52 IST, Wave-19A SEBI CAS 2.0)
+          if [ "$MUHURAT" = "yes" ] || { [ "$UTC_DOW" -le 5 ] && [ "$UTC_TIME_NUM" -ge 330 ] && [ "$UTC_TIME_NUM" -lt 1022 ]; }; then
             if [ "${CONFIRM_MARKET_HOURS:-no}" = "yes" ]; then
               echo "WARNING: deploying during market hours with explicit override"
             elif [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
               # An explicit human/dispatcher action asked for an in-window
               # deploy WITHOUT the override — keep the loud red signal so the
               # asker learns immediately that nothing was deployed.
-              echo "BLOCK: deploying during 09:00-15:45 IST on a weekday, or on a calendar Muhurat date (MUHURAT=$MUHURAT), is forbidden without override."
+              echo "BLOCK: deploying during 09:00-15:52 IST on a weekday, or on a calendar Muhurat date (MUHURAT=$MUHURAT), is forbidden without override."
               echo "Re-run with confirm_market_hours=yes if this is an emergency fix."
               exit 1
             elif [ "${{ github.event_name }}" = "push" ] && [ "$GITHUB_REF" = "refs/heads/main" ]; then
@@ -475,20 +475,20 @@ jobs:
               # Deploy-to-EC2 job entirely (NOTHING is deployed — the
               # 2026-06-03 lock's substance is unchanged), which leaves the
               # B9 "Record deployed binary git SHA" step `skipped`, so
-              # deploy-aws-after-close.yml's 15:46 IST cron — which accepts
+              # deploy-aws-after-close.yml's 15:53 IST cron — which accepts
               # as "last deployed" only runs whose B9 step actually executed
               # — sees main != last-deployed and redeploys this commit right
               # after the close. For MAIN-BRANCH PUSH runs: nothing red,
-              # nothing manual, nothing stale past 15:46 IST. Residual RED
+              # nothing manual, nothing stale past 15:53 IST. Residual RED
               # shapes (deliberate, hostile-review 2026-07-17): (i) an
               # in-window catchup DISPATCH after a bot merge still exits 1
-              # red above (coverage still lands via the 15:46 IST cron);
+              # red above (coverage still lands via the 15:53 IST cron);
               # (ii) the swap-time re-gate (market_hours_swap_abort) still
               # reds a run whose build crosses 09:00 IST; (iii) in-window
               # TAG pushes still block red below (the after-close cron
               # delivers main HEAD only).
               echo "deploy_allowed=false" >> "$GITHUB_OUTPUT"
-              echo "::notice::Deploy of ${{ github.sha }} deferred: inside the 09:00-15:45 IST weekday market window, or on a calendar Muhurat date (MUHURAT=$MUHURAT); the next weekday after-close redeploy cron (deploy-aws-after-close.yml: 15:46 IST, or the next weekday morning after a Muhurat date) will deliver it. Immediate delivery remains available via workflow_dispatch with confirm_market_hours=yes."
+              echo "::notice::Deploy of ${{ github.sha }} deferred: inside the 09:00-15:52 IST weekday market window, or on a calendar Muhurat date (MUHURAT=$MUHURAT); the next weekday after-close redeploy cron (deploy-aws-after-close.yml: 15:53 IST, or the next weekday morning after a Muhurat date) will deliver it. Immediate delivery remains available via workflow_dispatch with confirm_market_hours=yes."
               exit 0
             else
               # HOSTILE-REVIEW FIX 2026-07-17: the green defer above is
@@ -497,12 +497,12 @@ jobs:
               # in-window TAG push (v*.*.*, possibly on a non-HEAD commit)
               # would be a SILENT never-deploy. Tags and any other in-window
               # non-override shape keep the original loud red block.
-              echo "BLOCK: deploying during 09:00-15:45 IST on a weekday, or on a calendar Muhurat date (MUHURAT=$MUHURAT), is forbidden without override."
+              echo "BLOCK: deploying during 09:00-15:52 IST on a weekday, or on a calendar Muhurat date (MUHURAT=$MUHURAT), is forbidden without override."
               echo "This event (${{ github.event_name }} on $GITHUB_REF) cannot be green-deferred: the after-close cron redeploys main HEAD only."
               exit 1
             fi
           else
-            echo "OK: outside the 09:00-15:45 IST no-deploy band, deploy can proceed"
+            echo "OK: outside the 09:00-15:52 IST no-deploy band, deploy can proceed"
           fi
           echo "deploy_allowed=true" >> "$GITHUB_OUTPUT"
 
@@ -899,9 +899,9 @@ jobs:
           fi
           DOW=$(TZ='Asia/Kolkata' date +%u); MUHURAT=no; grep -A1 -xF '[[trading.muhurat_trading_dates]]' config/base.toml | grep -qxF "date = \"$(TZ=Asia/Kolkata date +%F)\"" && MUHURAT=yes
           HHMM=$(TZ='Asia/Kolkata' date +%H%M); HHMM=$((10#$HHMM))
-          if [ "$MUHURAT" = "yes" ] || { [ "$DOW" -le 5 ] && [ "$HHMM" -ge 900 ] && [ "$HHMM" -lt 1545 ]; }; then
+          if [ "$MUHURAT" = "yes" ] || { [ "$DOW" -le 5 ] && [ "$HHMM" -ge 900 ] && [ "$HHMM" -lt 1552 ]; }; then
             echo "DEPLOY_SKIP_REASON=market_hours_swap_abort" >> "$GITHUB_ENV"
-            echo "::warning::Market is OPEN ($HHMM IST, MUHURAT=$MUHURAT) at swap time — the build crossed into the 09:00-15:45 IST weekday no-deploy band or a calendar Muhurat date. ABORTING the binary swap to avoid a mid-session restart. The next weekday after-close cron (15:46 IST) will redeploy this commit. (Override: re-run with confirm_market_hours=yes.)"
+            echo "::warning::Market is OPEN ($HHMM IST, MUHURAT=$MUHURAT) at swap time — the build crossed into the 09:00-15:52 IST weekday no-deploy band or a calendar Muhurat date. ABORTING the binary swap to avoid a mid-session restart. The next weekday after-close cron (15:53 IST) will redeploy this commit. (Override: re-run with confirm_market_hours=yes.)"
             exit 1
           fi
           echo "outside market hours ($HHMM IST, dow=$DOW) — safe to swap"
@@ -1670,7 +1670,7 @@ jobs:
           # a bad binary. Net run-line count unchanged (shell budget): the two
           # check lines are paid by joining four send-command flags below.
           DOW=$(TZ='Asia/Kolkata' date +%u); HHMM=$(TZ='Asia/Kolkata' date +%H%M); HHMM=$((10#$HHMM)); MUHURAT=no; grep -A1 -xF '[[trading.muhurat_trading_dates]]' config/base.toml | grep -qxF "date = \"$(TZ=Asia/Kolkata date +%F)\"" && MUHURAT=yes
-          if [ "$MUHURAT" = "yes" ] || { [ "$DOW" -le 5 ] && [ "$HHMM" -ge 900 ] && [ "$HHMM" -le 1540 ]; }; then echo "::warning::Deploy failed inside the 09:00-15:40 IST capture window or on a Muhurat date ($HHMM IST); NOT stopping the app."; exit 0; fi
+          if [ "$MUHURAT" = "yes" ] || { [ "$DOW" -le 5 ] && [ "$HHMM" -ge 900 ] && [ "$HHMM" -le 1545 ]; }; then echo "::warning::Deploy failed inside the 09:00-15:45 IST capture window or on a Muhurat date ($HHMM IST); NOT stopping the app."; exit 0; fi
           # QUOTING FIX (2026-07-02, run #415 rc=127): the on-box echo message
           # previously contained an unquoted `;` — SSM runs each commands[]
           # element as a shell line, so the `;` TERMINATED the echo and the

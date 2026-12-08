@@ -550,8 +550,8 @@ mod tests {
         assert!(!in_feed_watch_ns((DAY + 33_299) * NS));
         assert!(in_feed_watch_ns((DAY + 33_300) * NS));
         assert!(in_feed_watch_ns((DAY + 55_820) * NS));
-        assert!(in_feed_watch_ns((DAY + 56_399) * NS));
-        assert!(!in_feed_watch_ns((DAY + 56_400) * NS));
+        assert!(in_feed_watch_ns((DAY + 56_699) * NS));
+        assert!(!in_feed_watch_ns((DAY + 56_700) * NS));
         let mut w = StreamWatch::new();
         let mut t = TaintRanges::new();
         w.on_tick(0, DAY + 55_810, (DAY + 55_810) * NS, true, &mut t);

@@ -22,7 +22,7 @@ pub const MOVERS_COMMAND: &str = "/opt/tickvault/bin/tv-movers";
 /// `test_on_box_lock_guard_runs_before_the_first_stop`).
 ///
 /// Exit 3, not 1: the reset's SEBI step reserves `exit 1` for `sebi_abort`.
-pub const ON_BOX_LOCK_GUARD: &str = r#"NOW=$(date -u +%s); case "$NOW" in ''|*[!0-9]*) echo 'LOCKED-ON-BOX: the box clock could not be read, so nothing was stopped or deleted.'; exit 3 ;; esac; SOD=$(((NOW + 19800) % 86400)); if [ "$SOD" -ge 32400 ] && [ "$SOD" -lt 56700 ]; then echo 'LOCKED-ON-BOX: this reached the box inside the 09:00-15:45 IST lock, so nothing was stopped or deleted. Run it again after 15:45.'; exit 3; fi"#;
+pub const ON_BOX_LOCK_GUARD: &str = r#"NOW=$(date -u +%s); case "$NOW" in ''|*[!0-9]*) echo 'LOCKED-ON-BOX: the box clock could not be read, so nothing was stopped or deleted.'; exit 3 ;; esac; SOD=$(((NOW + 19800) % 86400)); if [ "$SOD" -ge 32400 ] && [ "$SOD" -lt 57120 ]; then echo 'LOCKED-ON-BOX: this reached the box inside the 09:00-15:52 IST lock, so nothing was stopped or deleted. Run it again after 15:52.'; exit 3; fi"#;
 
 /// Runs the database self-heal on the box (create-or-restart `tv-questdb`).
 ///
@@ -196,10 +196,10 @@ budget_check() { [ "$(left)" -gt 60 ] || sebi_abort 'The save ran out of time (4
 # IST day) right before the first step that deletes anything.
 lock_check() {
   NOW=$(date -u +%s)
-  case "$NOW" in ''|*[!0-9]*) sebi_abort 'The box clock could not be read to re-check the 09:00-15:45 IST lock.' ;; esac
+  case "$NOW" in ''|*[!0-9]*) sebi_abort 'The box clock could not be read to re-check the 09:00-15:52 IST lock.' ;; esac
   SOD=$(((NOW + 19800) % 86400))
-  if [ "$SOD" -ge 32400 ] && [ "$SOD" -lt 56700 ]; then
-    sebi_abort 'The save finished inside the 09:00-15:45 IST lock, so nothing was deleted. Run it again after 15:45.'
+  if [ "$SOD" -ge 32400 ] && [ "$SOD" -lt 57120 ]; then
+    sebi_abort 'The save finished inside the 09:00-15:52 IST lock, so nothing was deleted. Run it again after 15:52.'
   fi
 }
 # Files and bytes under a directory, file contents only. `du -sb` also counts
@@ -501,10 +501,10 @@ budget_check() { [ "$(left)" -gt 60 ] || sebi_abort 'The save ran out of time (4
 # IST day) right before the first step that deletes anything.
 lock_check() {
   NOW=$(date -u +%s)
-  case "$NOW" in ''|*[!0-9]*) sebi_abort 'The box clock could not be read to re-check the 09:00-15:45 IST lock.' ;; esac
+  case "$NOW" in ''|*[!0-9]*) sebi_abort 'The box clock could not be read to re-check the 09:00-15:52 IST lock.' ;; esac
   SOD=$(((NOW + 19800) % 86400))
-  if [ "$SOD" -ge 32400 ] && [ "$SOD" -lt 56700 ]; then
-    sebi_abort 'The save finished inside the 09:00-15:45 IST lock, so nothing was deleted. Run it again after 15:45.'
+  if [ "$SOD" -ge 32400 ] && [ "$SOD" -lt 57120 ]; then
+    sebi_abort 'The save finished inside the 09:00-15:52 IST lock, so nothing was deleted. Run it again after 15:52.'
   fi
 }
 # Files and bytes under a directory, file contents only. `du -sb` also counts

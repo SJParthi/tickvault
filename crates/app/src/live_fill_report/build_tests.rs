@@ -626,7 +626,7 @@ fn test_started_inside_session_only_flags_a_start_inside_the_session() {
     assert!(started_inside_session(DAY, D0 + 10 * 3_600 * NS));
     assert!(!started_inside_session(DAY, D0 + 8 * 3_600 * NS));
     assert!(!started_inside_session(DAY, D0 + 9 * 3_600 * NS));
-    assert!(!started_inside_session(DAY, D0 + 56_400 * NS));
+    assert!(!started_inside_session(DAY, D0 + 56_700 * NS));
     assert!(!started_inside_session(
         DAY,
         D0 + (15 * 3_600 + 52 * 60) * NS

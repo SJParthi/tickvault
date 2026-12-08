@@ -53,9 +53,9 @@ pub const NIC_RX_COALESCE_UNTIL_DEFAULT: &str = "2026-11-16";
 
 /// Inside [`NIC_RX_TRIAL_BLOCK_START_SECS_IST`, `NIC_RX_TRIAL_BLOCK_END_SECS_IST`)
 /// (seconds of the IST day) the trial is never started (see the module
-/// header): 09:00 to 15:45 IST, the same window the deploy block uses.
+/// header): 09:00 to 15:52 IST, the same window the deploy block uses.
 pub const NIC_RX_TRIAL_BLOCK_START_SECS_IST: u32 = 9 * 3_600;
-pub const NIC_RX_TRIAL_BLOCK_END_SECS_IST: u32 = 15 * 3_600 + 45 * 60;
+pub const NIC_RX_TRIAL_BLOCK_END_SECS_IST: u32 = 15 * 3_600 + 52 * 60;
 
 /// The kernel and file side, so the decision can be tested without a NIC.
 pub trait NicIo {
@@ -215,7 +215,7 @@ pub fn nic_rx_coalesce_run(
     if trial && (NIC_RX_TRIAL_BLOCK_START_SECS_IST..NIC_RX_TRIAL_BLOCK_END_SECS_IST).contains(&secs)
     {
         return format!(
-            "host-tuning: NIC {iface} rx coalescing not touched — {} IST is inside 09:00-15:45 IST, \
+            "host-tuning: NIC {iface} rx coalescing not touched — {} IST is inside 09:00-15:52 IST, \
              so the trial is not started mid-session; the next run outside that window applies it",
             now.format("%H:%M")
         );
@@ -534,7 +534,7 @@ mod tests {
     /// `nic_rx_coalesce_run`: the mid-session run writes the card.
     #[test]
     fn test_nic_rx_coalesce_run_never_starts_the_trial_inside_market_hours() {
-        for (hh, mm) in [(9, 0), (11, 0), (15, 44)] {
+        for (hh, mm) in [(9, 0), (11, 0), (15, 51)] {
             let io = Fake::new(Ok(ena(20, true)), None);
             let line =
                 nic_rx_coalesce_run(&io, "ens34", "off", "2026-11-16", at("2026-11-13", hh, mm));
@@ -544,11 +544,11 @@ mod tests {
             );
             assert!(io.file.borrow().is_none(), "{hh}:{mm} saved a file");
             assert!(
-                line.contains("not touched") && line.contains("09:00-15:45"),
+                line.contains("not touched") && line.contains("09:00-15:52"),
                 "{line}"
             );
         }
-        for (hh, mm) in [(8, 30), (8, 59), (15, 45), (16, 0)] {
+        for (hh, mm) in [(8, 30), (8, 59), (15, 52), (16, 0)] {
             let io = Fake::new(Ok(ena(20, true)), None);
             let line =
                 nic_rx_coalesce_run(&io, "ens34", "off", "2026-11-16", at("2026-11-13", hh, mm));

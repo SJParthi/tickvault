@@ -80,12 +80,12 @@ on:
     # safer than a weekday-windowed cron that misses off-hours merges.
     # MEASURED 2026-10-24 → 2026-11-07: GitHub ran this only ~4-5 times a
     # day, at uneven times. So two extra weekday slots aim at the 15:45-16:05
-    # IST deploy-aws window (2026-11-07, see the step): 10:18 UTC = 15:48 IST,
-    # 10:24 UTC = 15:54 IST; the */30 slot adds 10:30 UTC = 16:00 IST. A late
+    # IST deploy-aws window (Wave-19A 15:52-16:12 IST): 10:25 UTC = 15:55 IST,
+    # 10:31 UTC = 16:01 IST; the */30 slot adds 10:30 UTC = 16:00 IST. A late
     # or dropped slot only means the after-close crons deploy instead.
     - cron: '*/30 * * * *'
-    - cron: '18 10 * * 1-5'
-    - cron: '24 10 * * 1-5'
+    - cron: '25 10 * * 1-5'
+    - cron: '31 10 * * 1-5'
   workflow_dispatch:
 
 permissions:
@@ -206,14 +206,14 @@ jobs:
           # ci.yml, bench.yml and terraform-apply.yml start no box and are
           # still backfilled at every firing. Pinned by
           # crates/common/tests/postmerge_catchup_trading_day_guard.rs.
-          read -r ist_day ist_dow ist_hhmm < <(TZ=Asia/Kolkata date '+%F %u %H%M'); deploy_day=yes; in_window=no; if [ "$((10#${ist_hhmm}))" -ge 1545 ] && [ "$((10#${ist_hhmm}))" -le 1605 ]; then in_window=yes; fi
+          read -r ist_day ist_dow ist_hhmm < <(TZ=Asia/Kolkata date '+%F %u %H%M'); deploy_day=yes; in_window=no; if [ "$((10#${ist_hhmm}))" -ge 1552 ] && [ "$((10#${ist_hhmm}))" -le 1612 ]; then in_window=yes; fi
           if [ "${ist_dow}" -ge 6 ] || grep -qxF "date = \"${ist_day}\"" <(grep -A1 -xF -e '[[trading.nse_holidays]]' -e '[[trading.muhurat_trading_dates]]' config/base.toml 2>/dev/null); then deploy_day=no; fi
           echo "IST ${ist_day} ${ist_hhmm} dow=${ist_dow} deploy_day=${deploy_day} deploy_window=${in_window}"; dispatched=0
           # deploy-aws.yml is included so a bot-merged (push-suppressed) commit
           # still gets its ARM build + a real deploy run, as a second chance
           # beside the scheduler-drop-fragile deploy-aws-after-close crons
           # (2026-07-09 outage — see header). Since 2026-11-07 only inside
-          # the trading-day 15:45-16:05 IST window above (it used to be any
+          # the trading-day 15:52-16:12 IST window above (it used to be any
           # time, which started the box overnight and at weekends). deploy-aws's
           # OWN market-hours guard + off-hours box-state skip are unchanged.
           #
@@ -254,7 +254,7 @@ jobs:
               echo "terraform-apply.yml: HEAD commit touched no terraform-filtered paths — skipping (path-filtered lane)"
               continue
             fi
-            if [ "${wf}" = "deploy-aws.yml" ] && { [ "${deploy_day}" = "no" ] || [ "${in_window}" = "no" ]; }; then echo "::notice::deploy-aws.yml: NOT dispatched (IST ${ist_day} ${ist_hhmm}, deploy_day=${deploy_day}). The catch-up dispatches it only on an ordinary NSE trading day (never a weekend, holiday or Muhurat date) between 15:45 and 16:05 IST, when the box is up by schedule, so it never starts the box. The next such firing, or the 15:46 / 16:16 IST after-close crons, deploy it. To deploy now, run deploy-aws.yml from the Actions tab."; continue; fi
+            if [ "${wf}" = "deploy-aws.yml" ] && { [ "${deploy_day}" = "no" ] || [ "${in_window}" = "no" ]; }; then echo "::notice::deploy-aws.yml: NOT dispatched (IST ${ist_day} ${ist_hhmm}, deploy_day=${deploy_day}). The catch-up dispatches it only on an ordinary NSE trading day (never a weekend, holiday or Muhurat date) between 15:52 and 16:12 IST, when the box is up by schedule, so it never starts the box. The next such firing, or the 15:53 / 16:16 IST after-close crons, deploy it. To deploy now, run deploy-aws.yml from the Actions tab."; continue; fi
             # Any run (any event: push, pull_request, workflow_dispatch,
             # schedule; any status — queued/in_progress/success/failed/
             # cancelled) for this exact SHA counts as covered. So a deploy-aws

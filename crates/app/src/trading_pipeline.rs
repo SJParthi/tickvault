@@ -61,7 +61,7 @@ const ORDER_GATE_CLOSE_SECS_OF_DAY_IST: u32 = (MARKET_CLOSE_IST_NANOS / 1_000_00
 
 // Fail the BUILD if these ever drift from the session the rest of the tree uses.
 const _: () = assert!(ORDER_GATE_OPEN_SECS_OF_DAY_IST == 33_300);
-const _: () = assert!(ORDER_GATE_CLOSE_SECS_OF_DAY_IST == 56_400);
+const _: () = assert!(ORDER_GATE_CLOSE_SECS_OF_DAY_IST == 56_700);
 
 /// Pure: IST seconds-of-day for a UTC epoch-seconds instant.
 ///

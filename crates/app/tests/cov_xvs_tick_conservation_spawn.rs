@@ -71,10 +71,10 @@ const TWO_HOURS_NANOS: i64 = 2 * 3_600 * NANOS_PER_SEC;
 const SESSION_OPEN_SECS: i64 = 33_300;
 /// A gap of 5 s or less after the open is a restart, not downtime.
 const RESTART_GAP_SECS: i64 = 5;
-/// 15:40:00 IST, the session close.
-const SESSION_CLOSE_SECS: i64 = 56_400;
-/// 15:45:00 IST, the daily check.
-const CHECK_SECS: i64 = 56_700;
+/// 15:45:00 IST, the session close.
+const SESSION_CLOSE_SECS: i64 = 56_700;
+/// 15:50:00 IST, the daily check.
+const CHECK_SECS: i64 = 57_000;
 
 const DESTINATION_QUERY: &str = "select name, suspended, writerTxn, sequencerTxn";
 const APPLIED_DESTINATIONS: &str = r#"{"columns":[{"name":"name","type":"STRING"},{"name":"suspended","type":"BOOLEAN"},{"name":"writerTxn","type":"LONG"},{"name":"sequencerTxn","type":"LONG"}],"dataset":[["ticks",false,10,10],["tick_quotes",false,20,20]],"count":2}"#;

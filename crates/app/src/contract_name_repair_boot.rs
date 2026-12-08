@@ -847,7 +847,7 @@ mod tests {
 
     #[test]
     fn test_repair_start_is_after_the_last_persisted_tick() {
-        assert_eq!(REPAIR_START_SECS_OF_DAY_IST, 15 * 3600 + 45 * 60);
+        assert_eq!(REPAIR_START_SECS_OF_DAY_IST, 15 * 3600 + 50 * 60);
     }
 
     #[test]

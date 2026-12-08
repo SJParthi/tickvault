@@ -754,7 +754,7 @@ mod tests {
     #[test]
     fn from_buffered_seal_clamps_the_last_bar_to_the_session_close() {
         let bucket = DAY + 15 * 3600; // 15:00
-        let last = (i64::from(DAY) + 15 * 3600 + 39 * 60 + 59) * SEC; // 15:39:59
+        let last = (i64::from(DAY) + 15 * 3600 + 44 * 60 + 59) * SEC; // 15:44:59
         let row = ShadowSealRow::from_buffered_seal(&seal_with_receipts(
             TfIndex::M60,
             bucket,

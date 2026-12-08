@@ -119,8 +119,8 @@ fn test_muhurat_exit_window_ends_where_the_fold_stops_admitting() {
 #[test]
 fn test_a_daytime_muhurat_session_is_not_widened_to_the_evening() {
     install_calendar();
-    assert!(is_mid_session_exit_at(ist(2026, 11, 10, 15, 39, 59)));
-    assert!(!is_mid_session_exit_at(ist(2026, 11, 10, 15, 40, 0)));
+    assert!(is_mid_session_exit_at(ist(2026, 11, 10, 15, 44, 59)));
+    assert!(!is_mid_session_exit_at(ist(2026, 11, 10, 15, 45, 0)));
     assert!(!is_mid_session_exit_at(ist(2026, 11, 10, 18, 45, 0)));
     assert!(!is_mid_session_exit_at(ist(2026, 11, 10, 19, 15, 0)));
 }
@@ -141,10 +141,10 @@ fn test_the_regular_window_is_unchanged_on_every_kind_of_date() {
         assert!(!is_mid_session_exit_at(ist(y, mo, d, 8, 59, 59)));
         assert!(is_mid_session_exit_at(ist(y, mo, d, 9, 0, 0)));
         assert!(is_mid_session_exit_at(ist(y, mo, d, 12, 0, 0)));
-        assert!(is_mid_session_exit_at(ist(y, mo, d, 15, 39, 59)));
+        assert!(is_mid_session_exit_at(ist(y, mo, d, 15, 44, 59)));
         assert!(
-            !is_mid_session_exit_at(ist(y, mo, d, 15, 40, 0)),
-            "15:40 is after the regular session"
+            !is_mid_session_exit_at(ist(y, mo, d, 15, 45, 0)),
+            "15:45 is after the regular session"
         );
         assert!(!is_mid_session_exit_at(ist(y, mo, d, 16, 30, 0)));
     }
@@ -175,13 +175,13 @@ fn test_regression_a_muhurat_session_past_the_fold_is_cut_to_the_fold() {
     );
 }
 
-/// A daytime session running past 15:40 adds nothing after the fold's 15:40
+/// A daytime session running past 15:45 adds nothing after the fold's 15:45
 /// close: an exit at 15:45 force-seals.
 #[test]
 fn test_regression_a_daytime_muhurat_session_past_1540_force_seals_after_1540() {
     install_calendar();
     assert_eq!(muhurat_exit_window(ist(2026, 11, 22, 15, 45, 0)), None);
-    assert!(is_mid_session_exit_at(ist(2026, 11, 22, 15, 39, 59)));
+    assert!(is_mid_session_exit_at(ist(2026, 11, 22, 15, 44, 59)));
     assert!(!is_mid_session_exit_at(ist(2026, 11, 22, 15, 45, 0)));
     assert!(!is_mid_session_exit_at(ist(2026, 11, 22, 15, 59, 59)));
 }
@@ -196,35 +196,35 @@ fn secs(y: i32, mo: u32, d: u32, h: u32, m: u32, s: u32) -> u32 {
     u32::try_from(ist(y, mo, d, h, m, s)).expect("fits u32")
 }
 
-/// Plan item PR23 with the B1 review note: an exit between 15:40 and 15:44
+/// Plan item PR23 with the B1 review note: an exit between 15:45 and 15:49
 /// on a trading day force-seals (it is after the session), and the close
-/// seal has not started yet (it starts at 15:44:05), so the exit seal still
+/// seal has not started yet (it starts at 15:49:05), so the exit seal still
 /// writes the day's last bars.
 #[test]
 fn exit_at_1542_still_force_seals() {
     install_calendar();
     assert!(
-        !is_mid_session_exit_at(ist(2026, 11, 11, 15, 42, 0)),
-        "15:42 is after the regular session: force-seal, never withhold"
+        !is_mid_session_exit_at(ist(2026, 11, 11, 15, 47, 0)),
+        "15:47 is after the regular session: force-seal, never withhold"
     );
     let (plan, missing) = ClosePlan::for_installed_calendar(ist_day(2026, 11, 11));
     assert!(!missing, "the calendar is installed");
     let watermark = secs(2026, 11, 11, 15, 39, 50);
     assert_eq!(
-        plan.cutoff(secs(2026, 11, 11, 15, 42, 0), watermark),
+        plan.cutoff(secs(2026, 11, 11, 15, 47, 0), watermark),
         0,
-        "the close seal waits for 15:44:05"
+        "the close seal waits for 15:49:05"
     );
     assert_eq!(
-        plan.cutoff(secs(2026, 11, 11, 15, 44, 5), watermark),
-        secs(2026, 11, 11, 16, 40, 0)
+        plan.cutoff(secs(2026, 11, 11, 15, 49, 5), watermark),
+        secs(2026, 11, 11, 16, 45, 0)
     );
 }
 
-/// Plan item PR23: on a trading day with a Muhurat evening, the 15:44 close
+/// Plan item PR23: on a trading day with a Muhurat evening, the 15:49 close
 /// seal never reaches an evening bucket; the evening's own term starts at
 /// the fold's evening end (19:30) plus the delay. A weekend Muhurat date keeps
-/// the regular term too (the fold admits 09:00-15:40 by time of day).
+/// the regular term too (the fold admits 09:00-15:45 by time of day).
 #[test]
 fn muhurat_evening_bucket_not_sealed_at_1544() {
     install_calendar();
@@ -232,7 +232,7 @@ fn muhurat_evening_bucket_not_sealed_at_1544() {
     assert!(!missing);
     assert_eq!(plan.sessions().len(), 2, "regular and evening sessions");
     let cutoff = plan.cutoff(
-        secs(2026, 11, 11, 15, 44, 5),
+        secs(2026, 11, 11, 15, 49, 5),
         secs(2026, 11, 11, 15, 39, 50),
     );
     let evening_open = secs(2026, 11, 11, 18, 0, 0);
@@ -254,14 +254,14 @@ fn muhurat_evening_bucket_not_sealed_at_1544() {
         secs(2026, 11, 11, 20, 30, 0)
     );
     // A weekend Muhurat date with an evening session (Sunday 2026-11-08,
-    // synthetic 18:00-19:00): the fold still admits 09:00-15:40 by time of
+    // synthetic 18:00-19:00): the fold still admits 09:00-15:45 by time of
     // day, so the regular term is there too (PR23 review), and it never
     // reaches the evening.
     let (sunday, _) = ClosePlan::for_installed_calendar(ist_day(2026, 11, 8));
     assert_eq!(sunday.sessions().len(), 2);
     assert_eq!(
-        sunday.cutoff(secs(2026, 11, 8, 15, 44, 5), secs(2026, 11, 8, 15, 39, 0)),
-        secs(2026, 11, 8, 16, 40, 0)
+        sunday.cutoff(secs(2026, 11, 8, 15, 49, 5), secs(2026, 11, 8, 15, 39, 0)),
+        secs(2026, 11, 8, 16, 45, 0)
     );
     assert_eq!(
         sunday.cutoff(secs(2026, 11, 8, 19, 34, 5), secs(2026, 11, 8, 18, 30, 0)),
@@ -270,7 +270,7 @@ fn muhurat_evening_bucket_not_sealed_at_1544() {
 }
 
 /// PR23 review (2026-11-22): the shipped 2026 shape, a DAYTIME Muhurat on a
-/// non-trading date (Sunday, 14:05-15:40), gets the close seal at 15:44:05.
+/// non-trading date (Sunday, 14:05-15:40), gets the close seal at 15:49:05.
 /// Before, the plan held the regular session only on a trading day and the
 /// daytime session gives no evening window, so the plan was empty and that
 /// day's last bars waited for the shutdown seal.
@@ -282,16 +282,16 @@ fn test_regression_weekend_daytime_muhurat_gets_the_close_seal() {
         assert!(!missing);
         assert_eq!(plan.sessions().len(), 1, "2026-11-{d}: the regular session");
         let watermark = secs(2026, 11, d, 15, 39, 50);
-        assert_eq!(plan.cutoff(secs(2026, 11, d, 15, 44, 4), watermark), 0);
+        assert_eq!(plan.cutoff(secs(2026, 11, d, 15, 49, 4), watermark), 0);
         assert_eq!(
-            plan.cutoff(secs(2026, 11, d, 15, 44, 5), watermark),
-            secs(2026, 11, d, 16, 40, 0),
+            plan.cutoff(secs(2026, 11, d, 15, 49, 5), watermark),
+            secs(2026, 11, d, 16, 45, 0),
             "2026-11-{d}: the close seal runs on a weekend daytime Muhurat"
         );
         // A trade early in the session is enough.
         assert_eq!(
             plan.cutoff(secs(2026, 11, d, 15, 50, 0), secs(2026, 11, d, h, m, 0)),
-            secs(2026, 11, d, 16, 40, 0)
+            secs(2026, 11, d, 16, 45, 0)
         );
     }
     // A plain Saturday (a mock trading day folds trades the same way): the
@@ -305,6 +305,6 @@ fn test_regression_weekend_daytime_muhurat_gets_the_close_seal() {
     );
     assert_eq!(
         saturday.cutoff(secs(2026, 11, 14, 15, 50, 0), secs(2026, 11, 14, 10, 0, 0)),
-        secs(2026, 11, 14, 16, 40, 0)
+        secs(2026, 11, 14, 16, 45, 0)
     );
 }

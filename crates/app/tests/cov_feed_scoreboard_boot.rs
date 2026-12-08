@@ -787,7 +787,7 @@ fn test_scoreboard_trigger_for_date_uses_the_final_dated_session() {
         ScoreboardStart, decide_scoreboard_start, scoreboard_trigger_for_date,
     };
     setup_env();
-    let regular = 15 * 3600 + 45 * 60;
+    let regular = 15 * 3600 + 50 * 60;
     let at = |date: &str| {
         scoreboard_trigger_for_date(
             chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").unwrap(),
@@ -795,7 +795,7 @@ fn test_scoreboard_trigger_for_date_uses_the_final_dated_session() {
         )
     };
     assert_eq!(at("2026-11-26"), Some(regular));
-    assert_eq!(at("2026-11-08"), Some(regular)); // Official Sunday session
+    assert_eq!(at("2026-11-08"), Some(15 * 3600 + 45 * 60)); // Official Sunday session (14:05-15:40 + 5m)
     let evening = at("2026-11-11").unwrap();
     assert_eq!(evening, 19 * 3600 + 5 * 60);
     assert_eq!(
@@ -1298,7 +1298,7 @@ async fn test_feed_scoreboard_reconcile_post_close_minutes_unreadable_keeps_carv
     let mut r = Responses::all(ok(EMPTY), 204);
     r.ws = ok(&reconcile_ws(hms(15, 55)));
     r.dhan_minutes = ok(&dataset(vec![serde_json::json!([
-        "2024-10-04T15:39:00.000000Z"
+        "2024-10-04T15:44:00.000000Z"
     ])]));
     let server = FakeQuestDb::start(r);
     let rows = reconcile_process_death_episodes(

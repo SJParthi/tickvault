@@ -417,7 +417,7 @@ fn test_drain_hold_param_names_the_environment() {
 
 #[test]
 fn test_drain_hold_in_hold_window_boundaries() {
-    assert_eq!(DRAIN_HOLD_START_SECS_IST, 56_400);
+    assert_eq!(DRAIN_HOLD_START_SECS_IST, 56_700);
     assert_eq!(DRAIN_HOLD_CEILING_SECS_IST, 27_000);
     let cases = [
         (0, true),

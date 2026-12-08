@@ -321,10 +321,9 @@ pub const fn fold_clock_ist_secs(exchange_timestamp: u32) -> u32 {
 /// `MultiTfAggregator::consume_tick` gates the candle window on
 /// `[MARKET_OPEN_SECS_OF_DAY_IST, MARKET_CLOSE_SECS_OF_DAY_IST)`. (It was
 /// `#[cfg(test)]` between the 2026-07-17 stage-3 sweep, which deleted its
-/// only caller, and that rebuild.) NOTE the value is 56_400 = 15:40:00 IST,
-/// not 15:30 — the NSE CAS change of 2026-08-03; the pin test below asserts
-/// it against the common-crate G1 gate so the two can never drift.
-pub(crate) const MARKET_CLOSE_SECS_OF_DAY_IST: u32 = 56_400;
+/// 2026-12-08 (Wave-19A): 56_400 (15:40) -> 56_700 (15:45:00 IST) for SEBI CAS 2.0
+/// effective 2026-12-07; pinned by test against MARKET_CLOSE_IST_NANOS.
+pub(crate) const MARKET_CLOSE_SECS_OF_DAY_IST: u32 = 56_700;
 
 /// Runtime-indexable handle for the 21 candle timeframes.
 ///
@@ -745,8 +744,8 @@ mod tests {
             "no pre-open capture window"
         );
         assert_eq!(
-            MARKET_CLOSE_SECS_OF_DAY_IST, 56_400,
-            "15:40:00 IST (exclusive) — NSE CAS change 2026-08-03"
+            MARKET_CLOSE_SECS_OF_DAY_IST, 56_700,
+            "15:45:00 IST (exclusive) — SEBI CAS 2.0 (effective 2026-12-07)"
         );
         assert_eq!(
             i64::from(MARKET_OPEN_SECS_OF_DAY_IST) * 1_000_000_000,

@@ -2674,3 +2674,71 @@ fn test_safety_switch_is_the_chains_own() {
     assert!(a.safety_switch().blocked_on(a.day()).is_some());
     assert!(b.safety_switch().blocked_on(b.day()).is_none());
 }
+
+/// Wave-19A (SEBI CAS 2.0): post-15:30 `NSE_EQ` 1 s bars must never update
+/// `last_second` or mark paper positions during the closing auction, while
+/// `NSE_FNO` 1 s bars at 15:30:05 still pass so 15:29 held F&O orders fill.
+#[test]
+fn test_wave19a_cas_gate_blocks_post_1530_nse_eq_second_bars_but_keeps_nse_fno() {
+    let eq_key = key();
+    let fno_key = InstrumentKey {
+        security_id: 52_175,
+        exchange_segment: 2,
+    };
+    let mut s = setup(true);
+    s.universe.push(fno_key);
+    s.contracts.insert(
+        fno_key,
+        ContractSpec {
+            tick_paise: 5,
+            lot_size: 25,
+            symbol: "NIFTY-FUT".to_owned(),
+        },
+    );
+    let mut c =
+        LiveFillChain::new(Recorder::default(), s, params(), (OPEN - 600) * NS).expect("chain");
+    c.traded_today[0] = true;
+    c.traded_today[1] = true;
+
+    let sec_bar = |k: InstrumentKey, sec: i64| ClosedBar {
+        key: k,
+        frame_index: 0,
+        frame_secs: 1,
+        bucket_open_secs: sec,
+        bucket_end_secs: sec + 1,
+        open: 100.0,
+        high: 101.0,
+        low: 99.0,
+        close: 100.5,
+        volume: 500,
+        tick_count: 5,
+        last_tick_exchange_secs: sec,
+        last_tick_receipt_ns: sec * NS + 500_000_000,
+        close_by: tickvault_trading::brutex_host::live_candles::CloseBy::Clock,
+        trigger_ns: (sec + 1) * NS + 100_000_000,
+        close_delay_ns: 100_000_000,
+    };
+    // At 15:29:59 (continuous session): BOTH NSE_EQ and NSE_FNO pass.
+    let pre_cas = DAY + 55_799;
+    c.on_second_bar(&sec_bar(eq_key, pre_cas));
+    c.on_second_bar(&sec_bar(fno_key, pre_cas));
+    assert_eq!(c.last_second[0].map(|ls| ls.bar.sec), Some(pre_cas));
+    assert_eq!(c.last_second[1].map(|ls| ls.bar.sec), Some(pre_cas));
+    assert_eq!(c.counters().marks, 2);
+
+    // At 15:30:05 (SEBI CAS 2.0): NSE_EQ is gated out; NSE_FNO still passes.
+    let in_cas = DAY + 55_805;
+    c.on_second_bar(&sec_bar(eq_key, in_cas));
+    c.on_second_bar(&sec_bar(fno_key, in_cas));
+    assert_eq!(
+        c.last_second[0].map(|ls| ls.bar.sec),
+        Some(pre_cas),
+        "post-15:30 NSE_EQ 1s bar must be gated"
+    );
+    assert_eq!(
+        c.last_second[1].map(|ls| ls.bar.sec),
+        Some(in_cas),
+        "post-15:30 NSE_FNO 1s bar must still pass for 15:29 held fills"
+    );
+    assert_eq!(c.counters().marks, 3, "only the NSE_FNO bar emitted a mark");
+}

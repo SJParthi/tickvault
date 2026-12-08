@@ -651,13 +651,17 @@ fn confirmed_window_open_at_boundaries() {
     let gate = FrameSilenceGate::ContinuousSessionIst;
     let open = CONTINUOUS_SESSION_OPEN_SECS_OF_DAY_IST;
     let close = CONFIRMED_SILENCE_CLOSE_SECS_OF_DAY_IST;
-    assert_eq!(close, 15 * 3600 + 15 * 60, "15:15 IST");
+    assert_eq!(
+        close,
+        15 * 3600 + 30 * 60,
+        "15:30 IST (Wave-19A SEBI CAS 2.0)"
+    );
     assert!(!gate.confirmed_window_open_at(open - 1));
     assert!(gate.confirmed_window_open_at(open));
     assert!(gate.confirmed_window_open_at(close - 1));
     assert!(!gate.confirmed_window_open_at(close));
-    // The closing auction is inside the session gate but outside the
-    // confirmed window: the 300 s fallback governs there.
+    // The closing auction (15:30-15:40) + F&O tail (to 15:45) are inside the
+    // session gate but outside the confirmed window: the 300 s fallback governs there.
     assert!(gate.is_open_at(close));
     assert!(FrameSilenceGate::AlwaysOn.confirmed_window_open_at(0));
     assert!(!FrameSilenceGate::Off.confirmed_window_open_at(open));

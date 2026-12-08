@@ -8315,3 +8315,35 @@ Revert the commit. No config, table or format change; the counts, gauges and pag
 ### Per-Item Guarantee Matrix (Item US1-D)
 
 See `per-wave-guarantee-matrix.md`; no new tick-drop path (the scan only reads), no allocation per step (DHAT), O(step) per idle step plus the finish on the last step, O(1) begin (O(n) inline on an overrun), O(n) total per 30 s unchanged.
+
+---
+
+## ITEM WAVE-19 — SEBI CAS 2.0 Timing Lockstep (15:45 F&O / 15:30–15:40 CAS) & DhanHQ v2.6 CAS Live Feed (2026-12-08, APPROVED)
+
+Owner approval (`2026-12-08`, recorded verbatim in `docs/claude-rules-full/project/websocket-connection-scope-lock.md`): confirmed Data APIs for Pro Traders active (with CAS Live Feed API enabled) and approved full implementation across both phases.
+
+- [ ] Wave-19A SEBI Dec 7 CAS 2.0 timing lockstep & latent CAS isolation fixes (`crates/common`, `crates/core`, `crates/trading`, `crates/storage`, `crates/api`, `crates/app`, `crates/aws-lambdas`, `config`, `deploy/aws/terraform`, `.github/workflows`)
+  - Files: `docs/claude-rules-full/project/websocket-connection-scope-lock.md`, `.claude/rules/project/websocket-connection-scope-lock.md`, `crates/common/src/constants.rs`, `crates/common/src/config.rs`, `crates/common/src/market_hours.rs`, `crates/common/src/session_window.rs`, `config/base.toml`, `crates/trading/src/candles/tf_index.rs`, `crates/trading/src/in_mem/spot_bar_store.rs`, `crates/storage/src/partition_archive/daily_export.rs`, `crates/app/src/dhan_feed_stack.rs`, `crates/app/src/dhan_feed_stack/deferred_depth_pass.rs`, `crates/app/src/dhan_live_crossverify.rs`, `crates/app/src/tf_consistency_boot.rs`, `crates/app/src/tf_consistency_readiness.rs`, `crates/app/src/feed_scoreboard_boot.rs`, `crates/app/src/live_fill/chain.rs`, `crates/app/src/order_runtime.rs`, `crates/api/src/handlers/fno_stocks.rs`, `crates/api/src/handlers/stock_movers.rs`, `crates/api/src/handlers/speed_health.rs`, `crates/aws-lambdas/src/operator_control.rs`, `crates/aws-lambdas/src/operator_control_action_commands.rs`, `deploy/aws/terraform/market-hours-liveness-alarm.tf`, `deploy/aws/terraform/deploy-watchdog-lambda.tf`, `.github/workflows/deploy-aws.yml`, `.github/workflows/deploy-aws-after-close.yml`, `.github/workflows/terraform-apply.yml`, `.github/workflows/aws-control.yml`, `.github/workflows/downsize-instance.yml`, `.github/workflows/emergency-fs-recover.yml`, `.github/workflows/wipe-log-streams.yml`, `.github/workflows/postmerge-catchup.yml`
+- [ ] Wave-19B DhanHQ v2.6 CAS Live Feed end-to-end O(1) < 1 us pure-Rust stack (`crates/common`, `crates/core`, `crates/storage`, `crates/api`, `crates/app`, `deploy/grafana-cloud`, `quality`, `CLAUDE.md`)
+  - Files: `crates/common/src/constants.rs`, `crates/common/src/error_code.rs`, `crates/core/src/parser/cas.rs`, `crates/core/src/parser/header.rs`, `crates/core/src/parser/types.rs`, `crates/core/src/parser/dispatcher.rs`, `crates/core/src/websocket/subscription_builder.rs`, `crates/core/src/websocket/connection.rs`, `crates/core/src/websocket/pool_supervisor.rs`, `crates/core/src/websocket/pool_supervisor/cas.rs`, `crates/core/benches/cas_parser.rs`, `crates/storage/src/cas_persistence.rs`, `crates/storage/src/cas_dlq.rs`, `crates/storage/src/tick_ilp.rs`, `crates/storage/src/tick_stage.rs`, `crates/storage/src/tick_persistence.rs`, `crates/storage/src/ilp_table_gate.rs`, `crates/storage/src/tick_spill_replay.rs`, `crates/storage/src/partition_manager.rs`, `crates/storage/benches/cas_ilp_encode.rs`, `crates/app/src/candle_ddl_boot.rs`, `crates/app/src/dhan_feed_stack.rs`, `crates/app/src/dhan_feed_stack/cas.rs`, `crates/api/src/handlers/speed_health.rs`, `crates/api/src/handlers/debug.rs`, `crates/api/src/lib.rs`, `crates/api/src/state.rs`, `deploy/grafana-cloud/tickvault-operator-dashboard.json`, `quality/benchmark-budgets.toml`, `CLAUDE.md`
+
+### Design (Item WAVE-19)
+
+Wave-19A aligns every capture-end constant, config, guard, workflow, and AWS EventBridge/Lambda window from `15:40` to `15:45 IST` (CAS `15:30–15:40 IST`, orphan watchdog `15:40 IST`, deploy/destructive freeze `09:00–15:52 IST`, after-close deploy `15:53`, TF apply `15:56`, postmarket watchdog `15:58`, post-close jobs `15:50`, EC2 stop unchanged at `16:30`), shares `cash_auction_window` with `/api/fno-stocks`, and hardens post-`15:30` `NSE_EQ` isolation in `live_fill/chain.rs`, `order_runtime.rs`, and `dhan_feed_stack.rs` (`PrevCloseStore`). Wave-19B adds zero-alloc O(1) parsing for DhanHQ CAS ResponseCodes `9` (128 B), `10` (12 B live), and swapped-header `11` (33 B), dynamic Socket-0 `RequestCode 23/24` + `IDX_I` Quote restore with mid-CAS reconnect replay, compile-time isolation via `ParsedFrame::CasStock`/`CasIndex`, PF-4 `ExtraRow` + `OwnIlpBuffer` persistence into `cas_snapshots` + `CasConservationLedger` + NDJSON DLQ + spill exemption, and zero-JS `/dashboard`, `/api/debug/cas`, and Grafana `DS_QUESTDB` visibility.
+
+### Edge Cases (Item WAVE-19)
+
+Live undocumented Code 10 (12 B) vs swapped-header Code 11 (33 B) stacked with Code 9 (128 B) and Disconnect 50; negative `-0.01` ATO market-order price sentinel and crossed books; `i32::MIN` signed imbalance stored as QuestDB `LONG`; NUL/newline/control sanitization on 21-byte `index_name`; non-finite float omission; mid-CAS Socket-0 drop & automatic `RequestCode 23` replay; `15:30` continuous cutoff for `NSE_EQ` live-fill while preserving `15:29` `NSE_FNO` held fills; Muhurat/holiday gating; post-close CAS spill replay exemption; QuestDB down / `ilp_table_gate` shut; `15:45 + 245 s` close-seal clearance before `15:52` deploy unlock.
+
+### Failure Modes (Item WAVE-19)
+
+No 6th socket is ever opened (`805` prevented by Socket-0 overlay). Unkeyed `cas_snapshots` rows spill to `held-cas_snapshots-*.ilp` without blocking `ticks`. Non-Pro or silent CAS emits edge-triggered `Severity::Medium` log-only `CAS-CAPTURE-01` (0 CW alarms/filters). Frozen `crates/trading/src/indicator/` and `crates/trading/src/strategy/` remain untouched.
+
+### Test Plan (Item WAVE-19)
+
+Unit, property, boundary, DHAT zero-alloc (`dhat_allocation.rs`, `dhat_tick_row_append.rs`), `batched_tail_gate` / `tail_gate` p99 `< 1 us` benchmarks (median + p99 gated in CI), workspace guards (`aws_infra_wiring`, `config_session_close_drift_guard`, `table_schema_lockstep_guard`, `create_table_dedup_guard`, `dedup_segment_meta_guard`, `partition_retention_coverage_guard`, `ensure_ddl_boot_wiring_guard`, `pf4_drain_never_encodes_guard`, `rust_only_guard`, `browser_surface_and_toolchain_guard`, `cloudwatch_metric_filter_quota_guard`, `grafana_dashboard_wiring`, `dead_const_ratchet`, `benchmark_budget_reaches_a_bench_guard`, `bench_tail_gate_defer_guard`, `tv-guarantees`).
+
+### Rollback (Item WAVE-19)
+
+Revert PR 19B or set `[dhan_universe] cas_feed_enabled = false` to disable CAS subscription cleanly while retaining raw TVW4 WAL frames and `cas_snapshots` table; revert PR 19A to restore `15:40` windows if NSE ever reverts CAS 2.0.
+

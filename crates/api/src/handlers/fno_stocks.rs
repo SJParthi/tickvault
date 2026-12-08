@@ -59,7 +59,7 @@ use axum::extract::State;
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use tickvault_common::constants::{
-    EXCHANGE_SEGMENT_NSE_EQ, IST_UTC_OFFSET_NANOS, MARKET_CLOSE_IST_NANOS, MARKET_OPEN_IST_NANOS,
+    EXCHANGE_SEGMENT_NSE_EQ, IST_UTC_OFFSET_NANOS, MARKET_OPEN_IST_NANOS,
 };
 use tickvault_common::segment::{segment_code_to_str, segment_str_to_code};
 
@@ -385,7 +385,9 @@ pub(super) fn closed_session_window(
 ) -> Option<(chrono::NaiveDateTime, chrono::NaiveDateTime)> {
     let midnight = now_ist.date().and_time(chrono::NaiveTime::MIN);
     let open = midnight + chrono::Duration::nanoseconds(MARKET_OPEN_IST_NANOS);
-    let close = midnight + chrono::Duration::nanoseconds(MARKET_CLOSE_IST_NANOS);
+    // Cash-market base close (15:40 IST); F&O-eligible stocks extend through
+    // MARKET_CLOSE_IST_NANOS (15:45 IST) via `stock_movers::cash_auction_window`.
+    let close = midnight + chrono::Duration::minutes(15 * 60 + 40);
     (now_ist > open).then_some((open, now_ist.min(close)))
 }
 
@@ -678,6 +680,8 @@ pub(super) async fn compute_for_list(
         window_start(inputs.now_ist),
         inputs.now_ist + chrono::Duration::seconds(FNO_STOCKS_FUTURE_SKEW_SECS),
     ));
+    let (start, end) =
+        super::stock_movers::cash_auction_window(at, start, end, !open).unwrap_or((start, end));
     let sql = build_fno_stocks_sql(&list.sorted_ids(), start, end, FNO_STOCKS_QUERY_ROWS);
     let timeout = if open {
         inputs.timeout
@@ -723,9 +727,15 @@ pub(super) async fn compute_for_list(
     // A newest row inside the forward skew reads as age 0, never negative.
     // Freshness on both Stocks routes follows their whole-second wire timestamps.
     let age = (at.and_utc().timestamp() - newest.and_utc().timestamp()).max(0);
-    let window_secs = closed_window.map_or(FNO_STOCKS_WINDOW_SECS, |(s, e)| {
-        (e - s).num_seconds().clamp(1, FNO_STOCKS_MAX_WINDOW_SECS)
-    });
+    let window_secs = if open {
+        (at - start)
+            .num_seconds()
+            .clamp(FNO_STOCKS_WINDOW_SECS, FNO_STOCKS_MAX_WINDOW_SECS)
+    } else {
+        (end - start)
+            .num_seconds()
+            .clamp(1, FNO_STOCKS_MAX_WINDOW_SECS)
+    };
     FnoStocksResponse {
         status: if !open {
             "closed"
@@ -1403,5 +1413,50 @@ pub(super) mod tests {
                 (i >= 18).then_some(symbol.as_str())
             );
         }
+    }
+
+    #[tokio::test]
+    async fn test_sebi_cas_20_window_preserves_cash_prices_and_reads_1545_close() {
+        let dir = list_dir("sebi-cas-20");
+        let list_body =
+            std::fs::read_to_string(fno_underlying_artifact_path(&dir, "2026-10-30")).unwrap();
+        std::fs::write(fno_underlying_artifact_path(&dir, "2026-12-07"), list_body).unwrap();
+        let row_1529 =
+            r#"[2885,"NSE_EQ",1450.5,1400.0,1200000,1430.25,"2026-12-07T15:29:50.000000Z"]"#;
+        let row_1542 =
+            r#"[2885,"NSE_EQ",1455.0,1400.0,1205000,1431.0,"2026-12-07T15:42:10.000000Z"]"#;
+        let client = reqwest::Client::new();
+        // During CAS at 15:34 IST (live): window stretches back before 15:30 so
+        // continuous-session prices are preserved instead of flashing no_data.
+        let url_cas = mock("200 OK", dataset(&[row_1529])).await;
+        let cas = compute_fno_stocks(FnoStocksInputs {
+            client: &client,
+            base_url: &url_cas,
+            artifact_dir: &dir,
+            market_open: true,
+            now_ist: at("2026-12-07 15:34:00"),
+            read_at_ist: None,
+            timeout: Duration::from_millis(300),
+        })
+        .await;
+        assert_eq!(cas.status, "stale");
+        assert_eq!(cas.stocks.len(), 1);
+        assert_eq!(cas.as_of_ist.as_deref(), Some("15:29:50"));
+        // After 15:45 IST close: closed window reaches 15:45:00 so a 15:42 CAS print is kept.
+        let url_closed = mock("200 OK", dataset(&[row_1542])).await;
+        let closed = compute_fno_stocks(FnoStocksInputs {
+            client: &client,
+            base_url: &url_closed,
+            artifact_dir: &dir,
+            market_open: false,
+            now_ist: at("2026-12-07 18:40:00"),
+            read_at_ist: None,
+            timeout: Duration::from_millis(300),
+        })
+        .await;
+        assert_eq!(closed.status, "closed");
+        assert_eq!(closed.stocks.len(), 1);
+        assert_eq!(closed.as_of_ist.as_deref(), Some("15:42:10"));
+        assert_eq!(closed.window_secs, 390 * 60);
     }
 }

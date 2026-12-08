@@ -69,9 +69,9 @@ fn row_is_in_an_open_window_widens_on_a_muhurat_day() {
 fn row_is_in_an_open_window_still_refuses_what_neither_window_holds() {
     muhurat_day();
 
-    // Between the two windows (15:40 -> 18:00) and after the Muhurat close.
+    // Between the two windows (15:45 -> 18:00) and after the Muhurat close.
     for outside in [
-        at(56_400),
+        at(56_700),
         at(60_000),
         at(MUHURAT_PERSIST_END_SECS_OF_DAY_IST),
     ] {
@@ -100,8 +100,8 @@ fn row_is_in_an_open_window_agrees_with_the_pure_form_at_the_installed_flag() {
         32_399,
         32_400,
         40_000,
-        56_399,
-        56_400,
+        56_699,
+        56_700,
         60_000,
         MUHURAT_PERSIST_START_SECS_OF_DAY_IST - 1,
         MUHURAT_PERSIST_START_SECS_OF_DAY_IST,

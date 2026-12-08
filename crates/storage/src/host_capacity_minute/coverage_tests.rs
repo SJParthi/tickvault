@@ -20,7 +20,7 @@ fn test_day_verdict_strict_failure_survives_1024_bound_and_incomplete_session() 
     row.strict_samples_at_or_above_1000ns = Some(100);
     assert_eq!(row.p99_ns, Some(1_024));
     assert!(verdict.observe(&rows, &host).is_none());
-    let (rows, host) = good(at(0, 15, 40));
+    let (rows, host) = good(at(0, 15, 45));
     let daily = verdict
         .observe(&rows, &host)
         .expect("incomplete daily evidence");
@@ -74,7 +74,7 @@ fn test_session_plan_calendar_and_muhurat() {
         SessionPlan::Open {
             start: 9 * 3600 + 15 * 60,
             end: 15 * 3600 + 30 * 60,
-            due: 15 * 3600 + 40 * 60,
+            due: 15 * 3600 + 45 * 60,
         }
     );
     assert_eq!(
@@ -199,7 +199,7 @@ fn test_day_verdict_distinct_minutes_and_malformed_rows() {
             // Duplicates neither inflate coverage nor fill a different minute.
             assert!(verdict.observe(&latency, &host).is_none());
         }
-        let (latency, host) = good(at(0, 15, 40));
+        let (latency, host) = good(at(0, 15, 45));
         let row = verdict.observe(&latency, &host).expect("daily row");
         assert_eq!(row.session_minutes, minutes as u64);
         assert_eq!(row.verdict, Verdict::Unknown);
@@ -280,7 +280,7 @@ fn test_day_verdict_zero_minutes_and_post_close_restart() {
     let mut verdict = DayVerdict::with_calendar(calendar());
     let (latency, host) = good(at(0, 8, 50));
     assert!(verdict.observe(&latency, &host).is_none());
-    let (latency, host) = good(at(0, 15, 40));
+    let (latency, host) = good(at(0, 15, 45));
     let row = verdict
         .observe(&latency, &host)
         .expect("empty session is visible");

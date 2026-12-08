@@ -466,7 +466,7 @@ struct ReadPlan {
 /// NSE CM CAS FAQ v3 (Oct 23, §§72,81), revised FAQ effective Dec 7
 /// (Nov 9, §§12,17). Collection does not produce continuous trades. Preserve
 /// the last rolling window before collection and keep actual match times.
-fn cash_auction_window(
+pub(super) fn cash_auction_window(
     at: chrono::NaiveDateTime,
     start: chrono::NaiveDateTime,
     end: chrono::NaiveDateTime,
@@ -482,23 +482,23 @@ fn cash_auction_window(
     }
     let day = date.and_time(NaiveTime::MIN);
     if closed {
-        // The capture service may still stop at 15:40. Read any real prints
-        // already in storage through the revised cash auction close.
-        let later_end = at.min(day + Duration::minutes(15 * 60 + 45));
+        // Non-F&O cash closes at 15:40; F&O-eligible cash extends through the
+        // revised SEBI CAS 2.0 session close (MARKET_CLOSE_IST_NANOS = 15:45).
+        let later_end = at.min(day + Duration::nanoseconds(MARKET_CLOSE_IST_NANOS));
         return (date >= revision && end < later_end).then_some((start, later_end));
     }
     let end_of_session = if date < revision {
-        Duration::nanoseconds(MARKET_CLOSE_IST_NANOS)
+        Duration::minutes(15 * 60 + 40)
     } else {
-        Duration::minutes(15 * 60 + 45)
+        Duration::nanoseconds(MARKET_CLOSE_IST_NANOS)
     };
     if at >= day + end_of_session {
         return None;
     }
     let collection = if date < revision {
-        Duration::seconds(i64::from(CAS_WINDOW_OPEN_SECS_OF_DAY_IST))
+        Duration::minutes(15 * 60 + 15)
     } else {
-        Duration::minutes(15 * 60 + 30)
+        Duration::seconds(i64::from(CAS_WINDOW_OPEN_SECS_OF_DAY_IST))
     };
     let previous_window = fno_stocks::window_start(day + collection);
     (previous_window < start).then_some((previous_window, end))
@@ -2789,7 +2789,7 @@ mod tests {
         let epoch = |text| at(text).and_utc().timestamp() - IST_UTC_OFFSET_SECONDS_I64;
         for (observed, expiry) in [
             ("2026-10-30 08:59:59", "2026-10-30 09:00:00"),
-            ("2026-10-30 15:39:59", "2026-10-30 15:40:00"),
+            ("2026-10-30 15:44:59", "2026-10-30 15:45:00"),
             ("2026-10-30 23:59:59", "2026-10-31 00:00:00"),
             ("2026-10-30 10:00:00", "2026-10-30 10:01:00"),
         ] {
@@ -2964,13 +2964,13 @@ mod tests {
 
     #[test]
     fn test_live_clock_takes_session_state_and_time_from_one_instant() {
-        // Fri 2026-10-30 15:39:59 and 15:40:00 IST.
-        let before = LiveClock::at(utc_of("2026-10-30 15:39:59"));
-        let after = LiveClock::at(utc_of("2026-10-30 15:40:00"));
-        assert_eq!(before.now_ist, at("2026-10-30 15:39:59"));
-        assert_eq!(after.now_ist, at("2026-10-30 15:40:00"));
-        assert_eq!(after.now_epoch, utc_of("2026-10-30 15:40:00").timestamp());
-        assert!(!after.market_open, "15:40 is closed");
+        // Fri 2026-10-30 15:44:59 and 15:45:00 IST.
+        let before = LiveClock::at(utc_of("2026-10-30 15:44:59"));
+        let after = LiveClock::at(utc_of("2026-10-30 15:45:00"));
+        assert_eq!(before.now_ist, at("2026-10-30 15:44:59"));
+        assert_eq!(after.now_ist, at("2026-10-30 15:45:00"));
+        assert_eq!(after.now_epoch, utc_of("2026-10-30 15:45:00").timestamp());
+        assert!(!after.market_open, "15:45 is closed");
         assert_eq!(
             before.market_open,
             tickvault_common::market_hours::is_trading_session_at(before.now_epoch)

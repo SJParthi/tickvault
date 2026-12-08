@@ -38,8 +38,8 @@ fn fixture(path: &Path, bytes: &[u8], when: SystemTime) {
         "filesystem must preserve the precise timestamp for this boundary test"
     );
 }
-// 1970-01-01 10:10 UTC = 15:40 IST. No production clock is consulted.
-const BOUNDARY: i64 = 36_600;
+// 1970-01-01 10:15 UTC = 15:45 IST. No production clock is consulted.
+const BOUNDARY: i64 = 36_900;
 const NOW: i64 = BOUNDARY + 600;
 const BROKEN: &[u8] = b"v2 torn-and-untrusted";
 
@@ -58,7 +58,7 @@ fn test_load_state_for_evening_recovers_only_before_boundary_and_preserves_evide
         let path = dir.join("evening-drain.state");
         fixture(&path, BROKEN, when);
         let result = load_state_for_evening(&path, NOW);
-        let quarantine = dir.join("evening-drain.state.bad-36600").join("state");
+        let quarantine = dir.join("evening-drain.state.bad-36900").join("state");
         if recover {
             assert_eq!(result, Some(EveningState::default()));
             assert!(!path.exists());
@@ -86,7 +86,7 @@ fn independent_existing_quarantine_blocks_reset_without_overwriting_any_evidence
         BROKEN,
         SystemTime::UNIX_EPOCH + Duration::from_secs(1),
     );
-    let quarantine_dir = dir.0.join("evening-drain.state.bad-36600");
+    let quarantine_dir = dir.0.join("evening-drain.state.bad-36900");
     std::fs::create_dir(&quarantine_dir).expect("existing quarantine");
     let evidence = quarantine_dir.join("state");
     std::fs::write(&evidence, b"previous evidence").expect("evidence");
@@ -119,7 +119,7 @@ fn independent_legacy_migration_uses_mtime_and_never_the_untrusted_day_fields() 
         Some(EveningState::default())
     );
     assert_eq!(
-        std::fs::read(dir.0.join("evening-drain.state.bad-123000/state")).expect("legacy retained"),
+        std::fs::read(dir.0.join("evening-drain.state.bad-123300/state")).expect("legacy retained"),
         legacy
     );
 }
@@ -144,7 +144,7 @@ fn independent_stale_symlink_is_never_quarantined_as_a_regular_state_file() {
             .is_symlink()
     );
     assert_eq!(std::fs::read(&target).expect("target preserved"), BROKEN);
-    assert!(!dir.0.join("evening-drain.state.bad-36600").exists());
+    assert!(!dir.0.join("evening-drain.state.bad-36900").exists());
 }
 
 #[test]
@@ -172,7 +172,7 @@ fn test_regression_midnight_uses_the_same_evening_cutoff() {
         BROKEN,
         SystemTime::UNIX_EPOCH + Duration::from_secs(BOUNDARY as u64),
     );
-    // 1970-01-02 02:00 IST still belongs to the prior 15:40 evening.
+    // 1970-01-02 02:00 IST still belongs to the prior 15:45 evening.
     assert_eq!(load_state_for_evening(&path, 73_800), None);
     assert_eq!(std::fs::read(&path).expect("preserved"), BROKEN);
 }
@@ -195,7 +195,7 @@ fn test_regression_valid_old_v2_keeps_its_cap_and_bytes() {
     );
     assert_eq!(load_state_for_evening(&path, NOW), Some(state));
     assert_eq!(std::fs::read(&path).expect("preserved"), bytes.as_bytes());
-    assert!(!dir.0.join("evening-drain.state.bad-36600").exists());
+    assert!(!dir.0.join("evening-drain.state.bad-36900").exists());
 }
 
 #[test]
@@ -220,7 +220,7 @@ fn test_regression_oversized_state_is_refused_and_old_bytes_are_preserved() {
         Some(EveningState::default())
     );
     assert_eq!(
-        std::fs::read(dir.0.join("evening-drain.state.bad-36600/state")).expect("archived"),
+        std::fs::read(dir.0.join("evening-drain.state.bad-36900/state")).expect("archived"),
         oversized
     );
 }

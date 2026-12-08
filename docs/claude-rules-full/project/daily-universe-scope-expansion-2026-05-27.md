@@ -3941,3 +3941,11 @@ The Security & Audit check on PR #2283 (head `23f3020`) failed `cargo deny` on a
 - Any `Cargo.toml` change other than the `form_urlencoded` pin `"=1.2.2"` → `"=1.2.3"`, or any new dependency.
 - Committing `.claude/settings.json` with the `cargo update` deny rule removed.
 - Adding the advisory to an ignore list instead.
+
+#### Quote 65 (2026-12-08) — SEBI CAS 2.0 15:45 CLOSE: DATA-DESTRUCTIVE LOCK WINDOW 09:00–15:52 IST
+
+Following SEBI CAS 2.0 taking effect on **2026-12-07** (session close `15:40 → 15:45 IST`, final `15:45` candle seal at `15:49:05 IST` after `CLOSE_SEAL_DELAY_SECS = 245 s`), the owner approved the full lockstep timing update verbatim (`"yes it is active dude so what si your sugegtsion here dude is there a change needed ehre dude tell me dude if eys go ahea dwiht all tehse dude okay?"`, recorded in `websocket-connection-scope-lock.md` §2026-12-08).
+
+This supersedes Quote 25's 15:45 IST nuke-lock upper bound while keeping `CONSOLE_DATA_WIPES_AUTHORIZED = false` and every other Quote 25 / Quote 27–28 protection intact:
+- Runs the nuke inside 09:00–15:52 IST.
+

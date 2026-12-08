@@ -455,21 +455,28 @@ fn class_digest(class: Class) -> u64 {
     class_run(class).0
 }
 
-/// Recorded on the code before the speed change (commit `3b26257`).
+/// Recorded on the code before the speed change (commit `3b26257`), updated for
+/// intentional semantic changes:
+/// - 2026-12-03 (Wave-5): `Hostile` updated after hard-refusing corrupt prices
+///   even with ts=0 / out-of-band timestamps.
+/// - 2026-12-08 (Wave-19A): all 8 classes updated after
+///   `MARKET_CLOSE_SECS_OF_DAY_IST` moved `56_400` (15:40) → `56_700` (15:45)
+///   for SEBI CAS 2.0 (effective 2026-12-07). Every class starts ~1/6 of its
+///   streams near the close (`54_600 + rng.below(1_000)`) and generates ticks
+///   inside `[15:40, 15:45)` that now fold instead of returning `out_of_session`.
+///   Prior 15:40 digests: Live=0xc98bba8e8df0ea32, MidSessionBoot=0xfadc15ae92d00143,
+///   ReplayHandover=0x9158e8331c52980a, DayClose=0xbf71563381d74970,
+///   NearWrap=0x9e92e6b4238059c8, Disorder=0x06831715f4b8140b,
+///   Hostile=0x7f142006e2ee52b1, Withhold=0x7b8ae345922c6f78.
 const EXPECTED: [(Class, u64); 8] = [
-    (Class::Live, 0xc98b_ba8e_8df0_ea32),
-    (Class::MidSessionBoot, 0xfadc_15ae_92d0_0143),
-    (Class::ReplayHandover, 0x9158_e833_1c52_980a),
-    (Class::DayClose, 0xbf71_5633_81d7_4970),
-    (Class::NearWrap, 0x9e92_e6b4_2380_59c8),
-    (Class::Disorder, 0x0683_1715_f4b8_140b),
-    // 2026-12-03 (Wave-5): updated from 0xaa08_40fe_708a_1d29 after
-    // multi_tf_aggregator hard-refuses corrupt (NaN/±Inf/negative/>MAX_LTP)
-    // prices even when paired with ts=0 or out-of-band timestamps instead of
-    // keeping them as benign timestamp sentinels. All 7 non-hostile classes
-    // remain bit-for-bit identical.
-    (Class::Hostile, 0x7f14_2006_e2ee_52b1),
-    (Class::Withhold, 0x7b8a_e345_922c_6f78),
+    (Class::Live, 0xb3e4_a516_6f89_69b1),
+    (Class::MidSessionBoot, 0x0c7b_f79e_61b5_df1c),
+    (Class::ReplayHandover, 0x3e55_02bf_08ab_b2b5),
+    (Class::DayClose, 0x0a81_d788_aa64_d53d),
+    (Class::NearWrap, 0x725c_e14d_bf30_7e91),
+    (Class::Disorder, 0xa8c0_fcfb_4e2a_893a),
+    (Class::Hostile, 0xb86b_6301_7aea_97ec),
+    (Class::Withhold, 0xdb51_1be6_4aa8_97a2),
 ];
 
 #[test]

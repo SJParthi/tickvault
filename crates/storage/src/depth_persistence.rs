@@ -657,19 +657,19 @@ impl BookTimestampProblem {
 /// [`ensure_market_depth_book_table`] returns `Ensured`, so a spilled book
 /// record can no longer reach a QuestDB without the table, at any hour. The
 /// window advice in the remedy still matters for one thing: the empty-table
-/// self-heal runs only from 08:00 to 15:40 IST.
+/// self-heal runs only from 08:00 to 15:45 IST.
 const MARKET_DEPTH_BOOK_TS_REMEDY: &str = "outside market hours, with the app stopped \
      (after the 16:30 IST stop): run SELECT count() FROM market_depth_book. If it \
      is 0, DROP TABLE market_depth_book. If it has rows, keep them: RENAME TABLE \
      market_depth_book TO market_depth_book_lh01 (nothing is deleted; that copy \
      is not archived or swept, so decide separately whether to copy it to S3). \
      Then leave the app stopped until the scheduled 08:30 IST start: from 08:00 \
-     to 15:40 IST the depth spill replay is held, so the boot creates the new \
+     to 15:45 IST the depth spill replay is held, so the boot creates the new \
      table with ts before any spilled market_depth_book row reaches QuestDB. A \
      start outside that window replays data/spill/depth first, and a spilled \
      market_depth_book row would auto-create the table with the wrong timestamp \
      again. Until then depth is written to market_depth and nothing is lost. \
-     A boot from 08:00 to 15:40 IST renames this table aside itself \
+     A boot from 08:00 to 15:45 IST renames this table aside itself \
      (market_depth_book_lh01_<yyyymmdd>) only when it holds 0 rows with its WAL \
      fully applied and untouched; it never drops it, and never renames one with rows";
 
@@ -907,7 +907,7 @@ async fn self_heal_empty_market_depth_book(
         warn!(
             table = MARKET_DEPTH_BOOK_TABLE,
             outcome = BookSelfHeal::RefusedReplayLive.as_str(),
-            "market_depth_book self-heal REFUSED: outside 08:00 to 15:40 IST the depth \
+            "market_depth_book self-heal REFUSED: outside 08:00 to 15:45 IST the depth \
              spill replay can post a row at any moment, so the table is kept and depth \
              stays in market_depth (nothing lost); the next boot inside the window \
              renames it aside"
@@ -6711,9 +6711,9 @@ mod tests {
                 - tickvault_common::constants::TICK_PERSIST_START_SECS_OF_DAY_IST,
         );
         assert_eq!(
-            window_secs, 24_000,
+            window_secs, 24_300,
             "the depth storage estimate in this module's docs is derived from a \
-             24,000-second session (09:00–15:40 IST). The window is now \
+             24,300-second session (09:00–15:45 IST, Wave-19A SEBI CAS 2.0). The window is now \
              {window_secs}s, so that figure is stale — recompute it before \
              trusting any capacity or cost decision built on it."
         );
@@ -6743,10 +6743,11 @@ mod tests {
         let depth_window_secs =
             window_secs + u64::from(tickvault_common::constants::ARRIVAL_GRACE_TAIL_SECS);
         assert_eq!(
-            depth_window_secs, 24_240,
+            depth_window_secs, 24_540,
             "the window in which a DEPTH row can still be accepted is \
-             {depth_window_secs}s, not the 24,240s this module's storage \
-             estimate is derived from. Either the session window or the arrival \
+             {depth_window_secs}s, not the 24,540s this module's storage \
+             estimate is derived from (24,300s 09:00-15:45 + 240s arrival grace). \
+             Either the session window or the arrival \
              grace moved -- recompute the GB/day figures before trusting any \
              capacity or cost decision built on them."
         );
@@ -7688,14 +7689,14 @@ mod tests {
         let grace = i64::from(tickvault_common::constants::ARRIVAL_GRACE_TAIL_SECS);
         for (sod, want_pending, label) in [
             (32_400_i64, 1_usize, "09:00:00 accepted"),
-            (56_399, 1, "15:39:59 accepted"),
+            (56_699, 1, "15:44:59 accepted"),
             (
-                56_400,
+                56_700,
                 1,
-                "15:40:00 accepted — arrival-clocked, inside the grace",
+                "15:45:00 accepted — arrival-clocked, inside the grace",
             ),
-            (56_400 + grace - 1, 1, "the last graced instant accepted"),
-            (56_400 + grace, 0, "one second past the grace refused"),
+            (56_700 + grace - 1, 1, "the last graced instant accepted"),
+            (56_700 + grace, 0, "one second past the grace refused"),
             (32_399, 0, "08:59:59 refused — the START is never graced"),
         ] {
             let mut w = DepthWriter::for_test(Feed::Dhan);
@@ -8114,7 +8115,7 @@ mod tests {
         assert!(!crate::tick_spill_replay::depth_replay_held_at(
             crate::tick_spill_replay::DEPTH_REPLAY_HOLD_END_SECS_OF_DAY_IST
         ));
-        assert!(r.contains("08:00") && r.contains("15:40"), "{r}");
+        assert!(r.contains("08:00") && r.contains("15:45"), "{r}");
     }
 
     /// The column list of a `market_depth_book` the boot CREATE would have

@@ -1503,10 +1503,10 @@ mod tests {
 
     #[test]
     fn a_closed_capture_window_holds_rather_than_restoring() {
-        // After 15:40 nothing is burning, so the clock is not evidence about
+        // After 15:45 nothing is burning, so the clock is not evidence about
         // the disk. Restoring belongs to the free-space measurement.
-        assert_eq!(seconds_left_in_capture_window(56_400), Some(0));
-        assert_eq!(seconds_left_in_capture_window(56_401), None);
+        assert_eq!(seconds_left_in_capture_window(56_700), Some(0));
+        assert_eq!(seconds_left_in_capture_window(56_701), None);
         assert_eq!(
             decide_shed_level_by_exhaustion(ShedLevel::AllDepth, u64::MAX, 0),
             ShedLevel::AllDepth,

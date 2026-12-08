@@ -30,7 +30,7 @@ fn workflow() -> String {
 
 fn guard_script(source: &str) -> String {
     let (_, tail) = source
-        .split_once("      - name: Market-hours guard (IST 09:00-15:40 Mon-Fri)")
+        .split_once("      - name: Market-hours guard (IST 09:00-15:45 Mon-Fri)")
         .unwrap();
     let step = tail.split("\n      - name:").next().unwrap();
     assert!(step.contains("ACTION_INPUT: ${{ github.event.inputs.action }}"));
@@ -199,8 +199,8 @@ fn aws_control_capture_guard_covers_all_sensitive_actions_and_inclusive_boundari
         for (hour, minute, blocked) in [
             ("03", "29", false),
             ("03", "30", true),
-            ("10", "10", true),
-            ("10", "11", false),
+            ("10", "15", true),
+            ("10", "16", false),
         ] {
             fixture.expect(action, "no", hour, minute, "1", blocked);
         }
