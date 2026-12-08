@@ -133,13 +133,13 @@ ssm_run() {
     --query 'StandardOutputContent' --output text 2>/dev/null
 }
 
-# --- market-hours (IST) helper: is now within 09:00-15:35 IST Mon-Fri? -------
+# --- market-hours (IST) helper: is now within 09:00-15:45 IST Mon-Fri? -------
 is_market_window() {
   local h m dow t
   h=$(TZ='Asia/Kolkata' date +%H); m=$(TZ='Asia/Kolkata' date +%M)
   dow=$(TZ='Asia/Kolkata' date +%u)   # 1=Mon..7=Sun
   t=$((10#$h * 100 + 10#$m))
-  [ "$dow" -le 5 ] && [ "$t" -ge 900 ] && [ "$t" -le 1535 ]
+  [ "$dow" -le 5 ] && [ "$t" -ge 900 ] && [ "$t" -le 1545 ]
 }
 
 # --- up-window (IST) helper: is now within 08:00-17:00 IST Mon-Fri? ----------

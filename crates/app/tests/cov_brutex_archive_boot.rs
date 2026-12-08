@@ -1335,7 +1335,7 @@ fn test_daily_latch_decision_table() {
 
 #[test]
 fn test_should_measure_session_boundaries() {
-    let end = 56_400_u32;
+    let end = 56_700_u32;
     let cases = [
         (false, end - 1, true, false),
         (false, end, true, true),

@@ -119,25 +119,18 @@ pub fn parse_questdb_count(body: &str) -> Option<i64> {
     value.as_i64().filter(|n| *n >= 0)
 }
 
-/// IST seconds-of-day of the DETERMINISTIC daily-row timestamp (15:45:00).
+/// IST seconds-of-day of the DETERMINISTIC daily-row timestamp (15:50:00; Wave-19A).
 /// This stamps `feed_scoreboard_daily.ts` regardless of when the run
 /// actually fired (catch-up / `TICKVAULT_SCOREBOARD_NOW` backfill), so
 /// re-runs UPSERT the same row (DEDUP idempotency by construction).
-pub const SCOREBOARD_ROW_TS_SECS_OF_DAY_IST: i64 = 15 * 3600 + 45 * 60; // 56_700
+pub const SCOREBOARD_ROW_TS_SECS_OF_DAY_IST: i64 = 15 * 3600 + 50 * 60; // 57_000
 
-/// NSE regular session bounds in IST seconds-of-day ([09:15, 15:40)).
+/// NSE regular session bounds in IST seconds-of-day ([09:15, 15:45)).
 ///
-/// 2026-08-07: the close was 55_800 (15:30) until the NSE Closing Auction
-/// change of 2026-08-03 moved it to 56_400 (15:40). This module hardcoded the
-/// literal with NO drift-pin, so it silently kept 15:30 while the canonical
-/// constant moved — leaving the scoreboard's minute-coverage denominator, the
-/// in-session gate and the process-death classifier all blind over the
-/// closing-auction window. The asserts below pin both bounds to the
-/// common-crate constants so this can never drift silently again (the pattern
-/// is `tf_consistency_boot.rs`, which is precisely why THAT module could not
-/// drift).
+/// 2026-08-07: 55_800 (15:30) -> 56_400 (15:40, NSE CAS 1.0).
+/// 2026-12-08 (Wave-19A): 56_400 (15:40) -> 56_700 (15:45, SEBI CAS 2.0).
 pub const SESSION_START_SECS_OF_DAY_IST: i64 = 9 * 3600 + 15 * 60; // 33_300
-pub const SESSION_END_SECS_OF_DAY_IST: i64 = 15 * 3600 + 40 * 60; // 56_400
+pub const SESSION_END_SECS_OF_DAY_IST: i64 = 15 * 3600 + 45 * 60; // 56_700
 
 const _: () = assert!(
     SESSION_START_SECS_OF_DAY_IST * NANOS_PER_SEC
@@ -151,15 +144,10 @@ const _: () = assert!(
 );
 
 /// Market-hours window used for the "boot occurred in-session" gate of the
-/// process-death reconciler ([09:00, 15:40) IST — the ws_event_audit
-/// `market_hours` convention).
-///
-/// 2026-08-07: end moved 15:30 -> 15:40 with the same NSE CAS change. While it
-/// read 15:30, a genuine process death during the closing auction was
-/// classified `post_close_restart` — the CLEAN scheduled-stop carve-out — so a
-/// real mid-session crash produced no page and no blame row.
+/// process-death reconciler ([09:00, 15:45) IST — the ws_event_audit
+/// `market_hours` convention; Wave-19A SEBI CAS 2.0).
 pub const MARKET_HOURS_START_SECS_OF_DAY_IST: u32 = 9 * 3600;
-pub const MARKET_HOURS_END_SECS_OF_DAY_IST: u32 = 15 * 3600 + 40 * 60;
+pub const MARKET_HOURS_END_SECS_OF_DAY_IST: u32 = 15 * 3600 + 45 * 60;
 
 const _: () = assert!(
     MARKET_HOURS_END_SECS_OF_DAY_IST as i64 * NANOS_PER_SEC
@@ -2334,7 +2322,7 @@ pub async fn reconcile_process_death_episodes(
             "feed_scoreboard: the reconcile poll budget expired with some \
              connection(s) still unpaired (feed disabled mid-day, or the \
              reconnect is still pending) — synthesizing what paired; the \
-             unpaired keys record no episode this boot (the 15:45 aggregation \
+             unpaired keys record no episode this boot (the 15:50 aggregation \
              still counts the coverage hole honestly)"
         );
     }
@@ -4120,12 +4108,11 @@ mod tests {
 
     #[test]
     fn test_scoreboard_trigger_constant_is_1545_ist() {
-        assert_eq!(SCOREBOARD_ROW_TS_SECS_OF_DAY_IST, 56_700);
+        assert_eq!(SCOREBOARD_ROW_TS_SECS_OF_DAY_IST, 57_000);
         assert_eq!(SESSION_START_SECS_OF_DAY_IST, 33_300);
         // 2026-08-07: 55_800 (15:30) -> 56_400 (15:40), NSE CAS 2026-08-03.
-        // This assertion previously PINNED THE STALE VALUE as the contract,
-        // so correcting the constant read as a regression.
-        assert_eq!(SESSION_END_SECS_OF_DAY_IST, 56_400);
+        // 2026-12-08: 56_400 (15:40) -> 56_700 (15:45), SEBI CAS 2.0 2026-12-07.
+        assert_eq!(SESSION_END_SECS_OF_DAY_IST, 56_700);
         assert_eq!(WS_GAP9_OVERLAP_WINDOW_SECS, 120);
         assert_eq!(RESOURCE_OVERLAP_WINDOW_SECS, 300);
     }
@@ -4142,8 +4129,8 @@ mod tests {
 
     #[test]
     fn test_decide_scoreboard_start_boundaries() {
-        let trigger = 56_700_u32; // 15:45:00 IST
-        // 15:44:00 → sleep 60s.
+        let trigger = 57_000_u32; // 15:50:00 IST
+        // 15:49:00 → sleep 60s.
         assert_eq!(
             decide_scoreboard_start(trigger - 60, true, false, trigger),
             ScoreboardStart::SleepThenRun(60)
@@ -4173,11 +4160,10 @@ mod tests {
         assert!(!is_in_market_hours_secs(9 * 3600 - 1));
         assert!(is_in_market_hours_secs(9 * 3600));
         assert!(is_in_market_hours_secs(12 * 3600));
-        // 2026-08-07: 15:30 is now INSIDE market hours (NSE CAS closing
-        // auction runs to 15:40); the exclusive bound moved to 15:40.
+        // 2026-12-08: SEBI CAS 2.0 runs to 15:45; exclusive bound is 15:45.
         assert!(is_in_market_hours_secs(15 * 3600 + 30 * 60));
-        assert!(is_in_market_hours_secs(15 * 3600 + 39 * 60 + 59));
-        assert!(!is_in_market_hours_secs(15 * 3600 + 40 * 60));
+        assert!(is_in_market_hours_secs(15 * 3600 + 44 * 60 + 59));
+        assert!(!is_in_market_hours_secs(15 * 3600 + 45 * 60));
     }
 
     #[test]
@@ -4896,7 +4882,7 @@ mod tests {
                 true,
             ),
             ev(
-                day_ts(56_400), // 15:40 IST connect (post-close)
+                day_ts(56_700), // 15:45 IST connect (post-close)
                 "dhan",
                 "main_feed",
                 "connected",
@@ -4907,7 +4893,7 @@ mod tests {
         ];
         let deaths = synthesize_process_death_episodes(&crash_then_late_restart, day_ts(56_100));
         assert_eq!(deaths.len(), 1, "in-session death must synthesize");
-        // Round-3 revision: the 15:40 reconnect landed POST-close, so the
+        // Round-3 revision: the 15:45 reconnect landed POST-close, so the
         // death is ambiguous with a clean scheduled stop — the row is
         // synthesized (forensic) but stamped off-market + post_close so it
         // never votes in the headline restarts/blame tallies.
@@ -5092,21 +5078,19 @@ mod tests {
         fold_episode_into_tally(&mut t2, EPISODE_KIND_PROCESS_DEATH, "ours", true);
         assert_eq!(t2.restarts, 1);
         assert_eq!(t2.blame_ours, 1);
-        // is_post_close_connect boundary: 15:39:59 pre-close, 15:40:00 post.
-        // 2026-08-07: was 15:29:59/15:30:00 — while stale, a genuine crash in
-        // the closing auction was excused as a clean scheduled stop.
-        assert!(!is_post_close_connect(day_ts(36_000), day_ts(56_399)));
-        assert!(is_post_close_connect(day_ts(36_000), day_ts(56_400)));
+        // is_post_close_connect boundary: 15:44:59 pre-close, 15:45:00 post.
+        assert!(!is_post_close_connect(day_ts(36_000), day_ts(56_699)));
+        assert!(is_post_close_connect(day_ts(36_000), day_ts(56_700)));
         // The window that used to be misclassified is now correctly in-session.
-        assert!(!is_post_close_connect(day_ts(36_000), day_ts(55_800)));
+        assert!(!is_post_close_connect(day_ts(36_000), day_ts(56_400)));
     }
 
     #[test]
     fn test_is_post_close_connect_boundary() {
-        // 15:39:59 reconnect = pre-close; 15:40:00 = post-close; and the
+        // 15:44:59 reconnect = pre-close; 15:45:00 = post-close; and the
         // day-scoping uses the PRIOR row's day.
-        assert!(!is_post_close_connect(day_ts(36_000), day_ts(56_399)));
-        assert!(is_post_close_connect(day_ts(36_000), day_ts(56_400)));
+        assert!(!is_post_close_connect(day_ts(36_000), day_ts(56_699)));
+        assert!(is_post_close_connect(day_ts(36_000), day_ts(56_700)));
         assert!(is_post_close_connect(day_ts(30_840), day_ts(63_000)));
     }
 
@@ -5174,7 +5158,7 @@ mod tests {
         // fabricated-day class the DATE arm already refuses). Pinned here
         // as the decide/validate COMPOSITION the main.rs arm wires.
         assert_eq!(
-            decide_scoreboard_start(60_000, false, true, 56_700),
+            decide_scoreboard_start(60_000, false, true, 57_000),
             ScoreboardStart::RunNow,
             "force_now bypasses the run-day check by design"
         );
@@ -5381,17 +5365,17 @@ mod tests {
     #[test]
     fn test_sanitize_scoreboard_trigger_bounds() {
         // In-range values pass through untouched.
+        assert_eq!(sanitize_scoreboard_trigger(57_000), (57_000, false));
         assert_eq!(sanitize_scoreboard_trigger(56_700), (56_700, false));
-        assert_eq!(sanitize_scoreboard_trigger(56_400), (56_400, false));
-        // 2026-08-07: 55_800 (15:30) is now BELOW session close (56_400), so
+        // 2026-12-08: 56_400 (15:40) is now BELOW session close (56_700), so
         // it is correctly rejected as a pre-close trigger and falls back.
-        assert_eq!(sanitize_scoreboard_trigger(55_800), (56_700, true));
+        assert_eq!(sanitize_scoreboard_trigger(56_400), (57_000, true));
         assert_eq!(sanitize_scoreboard_trigger(86_399), (86_399, false));
         // ≥ 86_400 (the silent never-fires typo) and pre-session-close
-        // values fall back to the 15:45 default, flagged invalid.
-        assert_eq!(sanitize_scoreboard_trigger(90_000), (56_700, true));
-        assert_eq!(sanitize_scoreboard_trigger(0), (56_700, true));
-        assert_eq!(sanitize_scoreboard_trigger(55_799), (56_700, true));
+        // values fall back to the 15:50 default, flagged invalid.
+        assert_eq!(sanitize_scoreboard_trigger(90_000), (57_000, true));
+        assert_eq!(sanitize_scoreboard_trigger(0), (57_000, true));
+        assert_eq!(sanitize_scoreboard_trigger(55_799), (57_000, true));
     }
 
     #[test]
@@ -6051,12 +6035,12 @@ mod tests {
         );
         assert!(is_session_up_row(&up_at(9 * 3600)), "09:00:00 inclusive");
         assert!(
-            is_session_up_row(&up_at(15 * 3600 + 39 * 60 + 59)),
-            "15:39:59"
+            is_session_up_row(&up_at(15 * 3600 + 44 * 60 + 59)),
+            "15:44:59"
         );
         assert!(
-            !is_session_up_row(&up_at(15 * 3600 + 40 * 60)),
-            "15:40 exclusive"
+            !is_session_up_row(&up_at(15 * 3600 + 45 * 60)),
+            "15:45 exclusive"
         );
         // 2026-08-07: 15:30 used to be the exclusive bound; it is now inside.
         assert!(
@@ -6338,7 +6322,7 @@ mod tests {
     fn test_is_pre_session_up_row_bounds() {
         // Pre-session up-row bound sweep: [09:00, 09:15) rows are BOTH
         // session-window and pre-session; 09:15:00 is neither pre-session
-        // nor (for a 15:40 resume) session-scoped.
+        // nor (for a 15:45 resume) session-scoped.
         let up_at = |secs: i64| {
             ev(
                 day_ts(secs),
@@ -6528,11 +6512,11 @@ mod tests {
     fn test_feed_off_marker_outranks_live_flag_reenable_window() {
         // Round-6 LOW: the durable state-at-open marker outranks the
         // run-instant enabled flag — disable 08:40 (no later pre-session
-        // up), re-enable 15:40 for tomorrow, first run 15:45 with
-        // runtime_enabled_now = Some(true): still feed_off (the 15:40
+        // up), re-enable 15:45 for tomorrow, first run 15:50 with
+        // runtime_enabled_now = Some(true): still feed_off (the 15:45
         // resume row is neither a session up row nor pre-session).
         let evening_resume = ev(
-            day_ts(15 * 3600 + 40 * 60),
+            day_ts(15 * 3600 + 45 * 60),
             "groww",
             "groww_bridge",
             "connected",
@@ -6540,14 +6524,14 @@ mod tests {
             -1,
             false,
         );
-        assert!(!is_session_up_row(&evening_resume), "15:40 is post-session");
+        assert!(!is_session_up_row(&evening_resume), "15:45 is post-session");
         assert!(!is_pre_session_up_row(&evening_resume));
         let state_at_open =
             pre_session_disable_is_state_at_open(Some(day_ts(8 * 3600 + 40 * 60)), None);
         assert!(state_at_open);
         assert!(
             is_feed_off_day(false, true, state_at_open, 0, Some(true)),
-            "disable 08:40 + re-enable 15:40 + first run 15:45 => feed_off"
+            "disable 08:40 + re-enable 15:45 + first run 15:50 => feed_off"
         );
         // The Some(true) veto stays load-bearing for the NO-marker
         // enabled-but-broker-dead arm.
@@ -6712,7 +6696,7 @@ mod tests {
     fn test_scoreboard_trigger_after_auto_stop_warn_threshold() {
         // Round-4 LOW: an accepted trigger at/after 16:15 IST sleeps into
         // the prod 16:30 auto-stop every day — warn loudly at spawn.
-        assert!(!scoreboard_trigger_after_auto_stop(56_700), "15:45 default");
+        assert!(!scoreboard_trigger_after_auto_stop(57_000), "15:50 default");
         assert!(!scoreboard_trigger_after_auto_stop(58_499), "16:14:59");
         assert!(scoreboard_trigger_after_auto_stop(58_500), "16:15:00");
         assert!(scoreboard_trigger_after_auto_stop(61_200), "17:00");

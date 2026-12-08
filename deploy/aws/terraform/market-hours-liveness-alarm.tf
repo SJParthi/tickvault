@@ -714,8 +714,8 @@ resource "aws_cloudwatch_event_rule" "tv_market_hours_liveness_open" {
 # (Assumed from the session change; not measured on the box).
 resource "aws_cloudwatch_event_rule" "tv_market_hours_liveness_close" {
   name                = "tv-${var.environment}-market-hours-liveness-close"
-  description         = "Disable market-hours liveness alarm actions at 15:40 IST (Mon-Fri)"
-  schedule_expression = "cron(10 10 ? * MON-FRI *)"
+  description         = "Disable market-hours liveness alarm actions at 15:45 IST (Mon-Fri)"
+  schedule_expression = "cron(15 10 ? * MON-FRI *)"
   state               = "ENABLED"
 }
 
@@ -863,7 +863,7 @@ resource "aws_lambda_permission" "tv_market_hours_liveness_close" {
 }
 
 output "market_hours_liveness_alarm_name" {
-  description = "Market-hours liveness alarm (pages on a wedged/crash-looped/dead app in the 09:20-15:40 IST window). Signal: the tv_dhan_feed_last_tick_age_secs gauge MISSING (treat_missing_data=breaching) — published every 30s by the live lane's silence timer, in the CW-agent EMF selector (deploy/aws/cloudwatch-agent.json). Signal moved off tv_rest_1m_fire_heartbeat on 2026-09-16 (the per-minute REST legs were removed under the operator's sockets-only directive, taking all three of that gauge's producers with them; re-pointed rather than retired because at 60s x 5 this is the only ~5-minute detector in the gated set), off tv_groww_exchange_lag_p99_seconds on 2026-07-15 (Groww live-feed retirement) and off tv_realtime_guarantee_score on 2026-07-13 (PR-C2). Takes over from the boot-heartbeat window at exactly 09:20 IST (2026-07-09 — no seam over the 09:15 open). The same gate Lambda also window-gates the other ALARM_NAMES entries."
+  description = "Market-hours liveness alarm (pages on a wedged/crash-looped/dead app in the 09:20-15:45 IST window). Signal: the tv_dhan_feed_last_tick_age_secs gauge MISSING (treat_missing_data=breaching) — published every 30s by the live lane's silence timer, in the CW-agent EMF selector (deploy/aws/cloudwatch-agent.json). Signal moved off tv_rest_1m_fire_heartbeat on 2026-09-16 (the per-minute REST legs were removed under the operator's sockets-only directive, taking all three of that gauge's producers with them; re-pointed rather than retired because at 60s x 5 this is the only ~5-minute detector in the gated set), off tv_groww_exchange_lag_p99_seconds on 2026-07-15 (Groww live-feed retirement) and off tv_realtime_guarantee_score on 2026-07-13 (PR-C2). Takes over from the boot-heartbeat window at exactly 09:20 IST (2026-07-09 — no seam over the 09:15 open). The same gate Lambda also window-gates the other ALARM_NAMES entries."
   value       = aws_cloudwatch_metric_alarm.market_hours_liveness_missing.alarm_name
 }
 

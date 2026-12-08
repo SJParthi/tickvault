@@ -114,12 +114,12 @@ fn bars_at(ingest: &mut LiveIngest, cutoff: u32) -> BTreeMap<(usize, u32), u32> 
 #[test]
 fn test_close_seal_seals_every_open_bar_without_shutdown() {
     let mut twin = session_book();
-    twin.note_wall_clock(nanos(at(15, 44, 5)));
+    twin.note_wall_clock(nanos(at(15, 49, 5)));
     let cutoff = twin.catch_up_cutoff();
     assert_eq!(
         cutoff,
-        at(16, 40, 0),
-        "the close term: 15:40 + {LONGEST_BUCKET_SECS} s"
+        at(16, 45, 0),
+        "the close term: 15:45 + {LONGEST_BUCKET_SECS} s"
     );
     let bars = bars_at(&mut twin, cutoff);
     for (tf, start) in [
@@ -140,7 +140,7 @@ fn test_close_seal_seals_every_open_bar_without_shutdown() {
     let mut ingest = session_book();
     run_sweep(&mut ingest);
     let before = sealed(&ingest);
-    ingest.note_wall_clock(nanos(at(15, 44, 5)));
+    ingest.note_wall_clock(nanos(at(15, 49, 5)));
     let steps = run_sweep(&mut ingest);
     assert!(
         steps >= 3,
@@ -148,7 +148,7 @@ fn test_close_seal_seals_every_open_bar_without_shutdown() {
     );
     let mut twin2 = session_book();
     run_sweep(&mut twin2);
-    twin2.note_wall_clock(nanos(at(15, 44, 5)));
+    twin2.note_wall_clock(nanos(at(15, 49, 5)));
     let close_cutoff = twin2.catch_up_cutoff();
     let after_close: u32 = bars_at(&mut twin2, close_cutoff).values().sum();
     assert!(
@@ -173,12 +173,12 @@ fn test_crash_after_close_seal_loses_no_bar() {
     let mut ingest = session_book();
     ingest.catch_up_progress = &PROGRESS;
     run_sweep(&mut ingest);
-    ingest.note_wall_clock(nanos(at(15, 44, 5)));
+    ingest.note_wall_clock(nanos(at(15, 49, 5)));
     run_sweep(&mut ingest);
     let crashed = sealed(&ingest);
     let (floor, _) = PROGRESS.load().expect("a completed sweep published");
     assert!(
-        floor >= at(15, 40, 0),
+        floor >= at(15, 45, 0),
         "the published floor reached the close: {floor}"
     );
     // A crash now: no shutdown seal runs.
@@ -210,7 +210,7 @@ fn test_crash_after_close_seal_loses_no_bar() {
 fn test_crash_after_close_before_seal_boot_replay_writes_no_bar_short() {
     // The uninterrupted twin's bars, sealed at the close.
     let mut twin = session_book();
-    twin.note_wall_clock(nanos(at(15, 44, 5)));
+    twin.note_wall_clock(nanos(at(15, 49, 5)));
     let mut truth = BTreeMap::new();
     let cutoff = twin.catch_up_cutoff();
     let _ = twin
@@ -266,7 +266,7 @@ fn test_crash_after_close_before_seal_boot_replay_writes_no_bar_short() {
     let cutoff = boot.catch_up_cutoff();
     assert_eq!(
         cutoff,
-        at(16, 40, 0),
+        at(16, 45, 0),
         "the first live sweep takes the close term"
     );
     let _ = boot
@@ -301,7 +301,7 @@ fn test_crash_after_close_before_seal_boot_replay_writes_no_bar_short() {
 #[test]
 fn test_close_seal_then_shutdown_and_midnight_roll_emit_nothing_more() {
     let mut ingest = session_book();
-    ingest.note_wall_clock(nanos(at(15, 44, 5)));
+    ingest.note_wall_clock(nanos(at(15, 49, 5)));
     run_sweep(&mut ingest);
     assert_eq!(ingest.seal_open_buckets_at_close(), (0, 0));
     assert_eq!(ingest.roll_trading_day(), (0, 0));
@@ -318,19 +318,19 @@ fn test_close_seal_then_shutdown_and_midnight_roll_emit_nothing_more() {
 #[test]
 fn test_late_trade_inside_margin_lands_in_open_bucket() {
     let mut ingest = session_book();
-    // A trade stamped 15:39:30, for an instrument quiet until then, arrives at
-    // 15:43:50: the close term has not started, so its bucket is still open.
-    ingest.note_wall_clock(nanos(at(15, 43, 50)));
+    // A trade stamped 15:44:30, for an instrument quiet until then, arrives at
+    // 15:48:50: the close term has not started, so its bucket is still open.
+    ingest.note_wall_clock(nanos(at(15, 48, 50)));
     run_sweep(&mut ingest);
-    fold(&mut ingest, 9_999, 250.0, at(15, 39, 30), at(15, 43, 50));
-    ingest.note_wall_clock(nanos(at(15, 44, 5)));
+    fold(&mut ingest, 9_999, 250.0, at(15, 44, 30), at(15, 48, 50));
+    ingest.note_wall_clock(nanos(at(15, 49, 5)));
     let cutoff = ingest.catch_up_cutoff();
     let mut found = false;
     let _ = ingest
         .aggregator
         .catch_up_seal_all(cutoff, |_, sid, _, tf, bar| {
             if sid == 9_999 && tf == TfIndex::M1 {
-                assert_eq!(bar.bucket_start_ist_secs, at(15, 39, 0));
+                assert_eq!(bar.bucket_start_ist_secs, at(15, 44, 0));
                 assert!((bar.close - 250.0).abs() < f64::EPSILON);
                 found = true;
             }
@@ -346,7 +346,7 @@ fn test_close_seal_never_starts_during_wal_replay() {
     let mut ingest = session_book();
     ingest.note_wall_clock(nanos(at(15, 50, 0)));
     let live = ingest.catch_up_cutoff();
-    assert_eq!(live, at(16, 40, 0));
+    assert_eq!(live, at(16, 45, 0));
     ingest.replaying_wal = true;
     assert_eq!(
         ingest.catch_up_cutoff(),
@@ -360,7 +360,7 @@ fn test_catch_up_progress_floor_monotone_after_close_seal() {
     static PROGRESS: CatchUpProgress = CatchUpProgress::new();
     let mut ingest = session_book();
     ingest.catch_up_progress = &PROGRESS;
-    ingest.note_wall_clock(nanos(at(15, 43, 0)));
+    ingest.note_wall_clock(nanos(at(15, 48, 0)));
     ingest.begin_catch_up_seal();
     let low = ingest.catch_up.map(|s| s.floor_cutoff).expect("a sweep");
     let _ = ingest.step_idle_work();
@@ -369,7 +369,7 @@ fn test_catch_up_progress_floor_monotone_after_close_seal() {
         "one step does not finish the sweep"
     );
     // The close term arrives while the sweep runs: an overrun.
-    ingest.note_wall_clock(nanos(at(15, 44, 5)));
+    ingest.note_wall_clock(nanos(at(15, 49, 5)));
     ingest.begin_catch_up_seal();
     while ingest.catch_up.is_some() {
         let _ = ingest.step_idle_work();
@@ -379,14 +379,14 @@ fn test_catch_up_progress_floor_monotone_after_close_seal() {
         Some(low),
         "the overrun keeps the low floor"
     );
-    for minute in [44, 46, 50, 59] {
+    for minute in [49, 51, 55, 59] {
         ingest.note_wall_clock(nanos(at(15, minute, 5)));
         run_sweep(&mut ingest);
         let (floor, _) = PROGRESS.load().expect("published");
         assert_eq!(
             floor,
-            at(16, 40, 0),
-            "later sweeps never publish below 16:40"
+            at(16, 45, 0),
+            "later sweeps never publish below 16:45"
         );
     }
 }

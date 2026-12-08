@@ -70,7 +70,7 @@ fn a_stale_trade_time_inside_the_session_window_does_not_fold() {
     let stale = ist_at(TODAY - 1, 15, 39, 41);
     let secs_of_day = stale % 86_400;
     assert!(
-        (33_300..56_400).contains(&secs_of_day),
+        (33_300..56_700).contains(&secs_of_day),
         "precondition: {secs_of_day} must be inside the session window, or this \
          test is not reproducing the bug"
     );

@@ -410,7 +410,7 @@ locals {
       eval        = 1
       dta         = 1
       ok_recovery = false # 2026-11-12: §2.22 forbids a recovery page; the episode ends silently
-      desc        = "CLOCK-SKEW-01 = chrony's clock offset was over 1 ms for 5 consecutive minute samples inside 09:00-15:40 IST. Signal, order and fill times read from this clock are off by about offset_ns (positive = clock ahead). Fields: offset_ns, consecutive_minutes, threshold_ns. Check chronyc tracking and chronyc sources on the box; host_capacity_minute.clock_offset_ns has the minute series. Once per episode. NO recovered/OK page. Runbook: docs/error-runbooks/clock-offset-and-network-rtt-error-codes.md"
+      desc        = "CLOCK-SKEW-01 = chrony's clock offset was over 1 ms for 5 consecutive minute samples inside 09:00-15:45 IST. Signal, order and fill times read from this clock are off by about offset_ns (positive = clock ahead). Fields: offset_ns, consecutive_minutes, threshold_ns. Check chronyc tracking and chronyc sources on the box; host_capacity_minute.clock_offset_ns has the minute series. Once per episode. NO recovered/OK page. Runbook: docs/error-runbooks/clock-offset-and-network-rtt-error-codes.md"
     }
     # DHAN-FEED-TIME-01 (added 2026-11-21, owner cards 2026-11-20 "Yes, page
     # me (Recommended)" / "After correction (Recommended)", noise-lock §2.24):

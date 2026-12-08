@@ -1179,7 +1179,7 @@ pub async fn run_fresh_start_reset_retrying(
                     ist_secs_of_day = ist,
                     "fresh-start reset DEFERRED: this boot is inside the market session window, \
                      and the one-shot wipe never runs on a live session. Nothing was dropped. The \
-                     next boot outside 08:55–15:45 IST runs it, and RENAMES aside (never drops) any \
+                     next boot outside 08:55–15:50 IST runs it, and RENAMES aside (never drops) any \
                      table this boot writes into."
                 );
             }
@@ -2043,7 +2043,7 @@ mod tests {
     #[test]
     fn test_ist_secs_of_day_and_blackout_edges() {
         assert_eq!(RESET_BLACKOUT_START_SECS_OF_DAY_IST, 8 * 3600 + 55 * 60);
-        assert_eq!(RESET_BLACKOUT_END_SECS_OF_DAY_IST, 15 * 3600 + 45 * 60);
+        assert_eq!(RESET_BLACKOUT_END_SECS_OF_DAY_IST, 15 * 3600 + 50 * 60);
         assert!(!in_reset_blackout(RESET_BLACKOUT_START_SECS_OF_DAY_IST - 1));
         assert!(in_reset_blackout(RESET_BLACKOUT_START_SECS_OF_DAY_IST));
         assert!(in_reset_blackout(RESET_BLACKOUT_END_SECS_OF_DAY_IST - 1));

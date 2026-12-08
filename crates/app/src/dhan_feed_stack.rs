@@ -2021,7 +2021,7 @@ impl LiveIngest {
                 code = ErrorCode::WsGapConnectionState.code_str(),
                 ist_day = day,
                 "candle close seal: no trading calendar is installed, so today's last \
-                 bars are sealed after the regular 15:40 session only (a Muhurat \
+                 bars are sealed after the regular 15:45 session only (a Muhurat \
                  session is not known)"
             );
         }
@@ -3738,6 +3738,13 @@ impl LiveIngest {
         {
             self.prev_close_wrong_day = self.prev_close_wrong_day.saturating_add(1);
             self.prev_close_wrong_day_counter.increment(1);
+            return;
+        }
+        // Wave-19A (SEBI CAS 2.0): freeze tick-side prev_close latches/disagreement
+        // tracking during regular CAS/post-close (15:30..18:00 IST) while keeping
+        // evening Muhurat sessions (18:00+) unaffected.
+        let sod = tick.exchange_timestamp % tickvault_common::constants::SECONDS_PER_DAY;
+        if (tickvault_common::constants::CAS_WINDOW_OPEN_SECS_OF_DAY_IST..64_800).contains(&sod) {
             return;
         }
         let close = tick.day_close;
@@ -9166,7 +9173,16 @@ pub fn drain_main_feed_frame(
                 if let Some(segment) =
                     tickvault_common::types::ExchangeSegment::from_byte(exchange_segment_code)
                 {
-                    ingest.record_previous_close(security_id, segment, widened);
+                    let recv_sod = u32::try_from(
+                        ((received_at_nanos / 1_000_000_000) + 19_800).rem_euclid(86_400),
+                    )
+                    .unwrap_or(0);
+                    let frozen = (tickvault_common::constants::CAS_WINDOW_OPEN_SECS_OF_DAY_IST
+                        ..64_800)
+                        .contains(&recv_sod);
+                    if !(frozen && ingest.prev_close().get(security_id, segment).is_some()) {
+                        ingest.record_previous_close(security_id, segment, widened);
+                    }
                 }
             }
             // Non-tick frames are real protocol traffic, not errors: OI
@@ -23800,9 +23816,9 @@ mod tests {
         use tickvault_common::types::ExchangeSegment;
 
         let mut ingest = LiveIngest::new(TickWriter::for_test(Feed::Dhan), 4);
-        // A real session day rather than the epoch, so "wrong day" below is a
-        // day EARLIER than the session and not merely a different number.
-        const SESSION_SECS: u32 = 1_757_000_000;
+        // A real session day at 10:00:00 IST (IST epoch secs: % 86_400 == 36_000) so
+        // continuous-session writes latch and +19_800 (15:30:00 IST) is frozen.
+        const SESSION_SECS: u32 = 1_756_980_000;
         let session_day = crate::spot_price_store::ist_day_of(SESSION_SECS);
         ingest.spot_prices().reset_for_trading_day(session_day);
 
@@ -23875,6 +23891,19 @@ mod tests {
             ingest.prev_close().get(13, ExchangeSegment::IdxI),
             Some(24_100.50),
             "an index IS the underlying of its own option chain"
+        );
+
+        // Post-15:30:00 IST (CAS window): prev_close is frozen so Dhan's
+        // post-close day_close flip to today's close never latches.
+        ingest.record_prev_close_from_tick(&packet(
+            9999,
+            ExchangeSegment::NseEquity,
+            777.0,
+            SESSION_SECS + 19_800,
+        ));
+        assert_eq!(
+            ingest.prev_close().get(9999, ExchangeSegment::NseEquity),
+            None
         );
 
         // A CONTRACT is still refused: its `day_close` is the premium's
@@ -32919,13 +32948,13 @@ mod item_44_tests {
             WAL_CATCHUP_IN_SESSION_BUDGET_SECS
         ); // 09:00:00
         assert_eq!(
-            wal_catchup_budget_secs(56_399),
+            wal_catchup_budget_secs(56_699),
             WAL_CATCHUP_IN_SESSION_BUDGET_SECS
-        ); // 15:39:59
-        assert_eq!(wal_catchup_budget_secs(56_400), WAL_CATCHUP_BUDGET_SECS); // 15:40:00
+        ); // 15:44:59
+        assert_eq!(wal_catchup_budget_secs(56_700), WAL_CATCHUP_BUDGET_SECS); // 15:45:00
         assert_eq!(wal_catchup_budget_secs(u64::MAX), WAL_CATCHUP_BUDGET_SECS);
         assert_eq!(START, 32_400);
-        assert_eq!(END, 56_400);
+        assert_eq!(END, 56_700);
     }
 
     // 45c: a pre-open drain never runs past 08:58 unless the boot itself is

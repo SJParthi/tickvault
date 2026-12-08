@@ -423,19 +423,19 @@ mod tests {
     }
 
     #[test]
-    fn nanos_in_session_window_last_accepted_instant_is_1539_59() {
-        // This is the assertion that stops someone "fixing" 56_400 to 56_340.
+    fn nanos_in_session_window_last_accepted_instant_is_1544_59() {
+        // Wave-19A (SEBI CAS 2.0, effective 2026-12-07): close moved 15:40 -> 15:45.
         assert!(
-            nanos_in_session_window(at(15 * 3600 + 39 * 60)),
-            "15:39:00 must be IN -- the operator asked for data 'till 3.39 pm'"
+            nanos_in_session_window(at(15 * 3600 + 44 * 60)),
+            "15:44:00 must be IN"
         );
         assert!(
-            nanos_in_session_window(at(15 * 3600 + 39 * 60 + 59)),
-            "15:39:59 must be IN -- the end is EXCLUSIVE at 15:40"
+            nanos_in_session_window(at(15 * 3600 + 44 * 60 + 59)),
+            "15:44:59 must be IN -- the end is EXCLUSIVE at 15:45"
         );
         assert!(
-            !nanos_in_session_window(at(15 * 3600 + 40 * 60)),
-            "15:40:00 must be OUT"
+            !nanos_in_session_window(at(15 * 3600 + 45 * 60)),
+            "15:45:00 must be OUT"
         );
     }
 
@@ -570,8 +570,8 @@ mod tests {
     /// See `fold_clock_coupling_guard.rs`.
     #[test]
     fn a_late_delivered_closing_print_is_kept_not_discarded() {
-        let event = at(15 * 3600 + 39 * 60 + 30); // 15:39:30, in window
-        let arrival = at(15 * 3600 + 40 * 60 + 5); // 15:40:05, out of window
+        let event = at(15 * 3600 + 44 * 60 + 30); // 15:44:30, in window
+        let arrival = at(15 * 3600 + 45 * 60 + 5); // 15:45:05, out of window
         let v = verdict(event, Some(arrival));
         assert_eq!(v, WindowVerdict::ReceivedAtOutOfWindow);
         assert!(
@@ -599,7 +599,7 @@ mod tests {
         // Anti-drift: if someone edits either constant, this test says so
         // rather than the window silently moving under every writer.
         assert_eq!(TICK_PERSIST_START_SECS_OF_DAY_IST, 32_400, "09:00");
-        assert_eq!(TICK_PERSIST_END_SECS_OF_DAY_IST, 56_400, "15:40 exclusive");
+        assert_eq!(TICK_PERSIST_END_SECS_OF_DAY_IST, 56_700, "15:45 exclusive");
     }
 
     #[test]
@@ -865,7 +865,7 @@ mod tests {
         // form evaluated with the SAME flag. B1 review 2: that flag is now the
         // row day's (`row_day_had_muhurat`), not the process's.
         for sod in [
-            0_i64, 32_399, 32_400, 56_399, 56_400, 56_639, 56_640, 64_800, 86_399,
+            0_i64, 32_399, 32_400, 56_699, 56_700, 56_939, 56_940, 64_800, 86_399,
         ] {
             assert_eq!(
                 arrival_row_is_in_an_open_window(at(sod)),

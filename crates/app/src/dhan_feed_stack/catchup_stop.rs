@@ -531,10 +531,10 @@ mod tests {
     #[test]
     fn test_replay_gate_wait_secs_is_zero_in_the_capture_window() {
         let hm = |h: u64, m: u64| h * 3600 + m * 60;
-        for t in [hm(9, 0), hm(11, 20), hm(15, 39) + 59] {
+        for t in [hm(9, 0), hm(11, 20), hm(15, 44) + 59] {
             assert_eq!(replay_gate_wait_secs(t), 0, "{t}");
         }
-        for t in [hm(15, 40), hm(20, 0), hm(2, 0), hm(8, 30), hm(8, 50)] {
+        for t in [hm(15, 45), hm(20, 0), hm(2, 0), hm(8, 30), hm(8, 50)] {
             assert_eq!(
                 replay_gate_wait_secs(t),
                 super::super::wal_catchup_budget_secs(t),

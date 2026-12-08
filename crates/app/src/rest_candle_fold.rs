@@ -221,12 +221,11 @@ pub const FOLD_BAR_CHANNEL_CAPACITY: usize = 4096;
 /// and `TfIndex::bucket_start` share one anchor again.
 pub const FOLD_SESSION_OPEN_SECS_OF_DAY_IST: u32 = 33_300;
 
-/// Session close, IST seconds-of-day (15:40:00), exclusive.
+/// Session close, IST seconds-of-day (15:45:00), exclusive.
 ///
-/// 2026-08-07: 55_800 (15:30) -> 56_400 (15:40) with the NSE CAS change of
-/// 2026-08-03 — see `MARKET_CLOSE_IST_NANOS`. The const-assert below is what
-/// forced this file to move with the canonical constant.
-pub const FOLD_SESSION_CLOSE_SECS_OF_DAY_IST: u32 = 56_400;
+/// 2026-08-07: 55_800 (15:30) -> 56_400 (15:40, NSE CAS 1.0).
+/// 2026-12-08 (Wave-19A): 56_400 (15:40) -> 56_700 (15:45, SEBI CAS 2.0 effective 2026-12-07).
+pub const FOLD_SESSION_CLOSE_SECS_OF_DAY_IST: u32 = 56_700;
 
 const _: () = assert!(
     FOLD_SESSION_OPEN_SECS_OF_DAY_IST as i64 * 1_000_000_000 == MARKET_OPEN_IST_NANOS,
@@ -2695,7 +2694,8 @@ mod tests {
         let mut bars = Vec::new();
         // 2026-08-28: 385 -> 400 minutes (fold session open 09:15 -> 09:00).
         // 2026-10-05: back to 385 (fold session open 09:00 -> 09:15).
-        for m in 0..385u32 {
+        // 2026-12-08: 385 -> 390 (SEBI CAS 2.0 session close 15:40 -> 15:45).
+        for m in 0..390u32 {
             let px = 100.0 + f64::from(m) * 0.05;
             bars.push(bar_at(m, px, px + 0.5, px - 0.5, px + 0.1, i64::from(m)));
         }
@@ -2745,7 +2745,8 @@ mod tests {
         // the SAME wall-clock final minute (15:39) is now 399 minutes from
         // the session open rather than 384.
         // 2026-10-05: back to 384 (the session opens at 09:15 again).
-        let last = 384;
+        // 2026-12-08: 384 -> 389 (15:44 final minute, SEBI CAS 2.0 15:45 close).
+        let last = 389;
         let sealed_early = fold_all(&mut e, &[bar_at(0, 100.0, 100.0, 100.0, 100.0, 1)]);
         assert_eq!(sealed_early.len(), 1); // M1 only
         let outcome = e.fold_bar(&bar_at(last, 200.0, 201.0, 199.0, 200.5, 2));
@@ -3014,7 +3015,8 @@ mod tests {
         // frame's final bucket open - which is what `open_bucket_count() == 0`
         // below was reporting as 6.
         // 2026-10-05: back to 385 (the session opens at 09:15 again).
-        for i in 0u32..385 {
+        // 2026-12-08: 385 -> 390 (SEBI CAS 2.0 session close 15:40 -> 15:45).
+        for i in 0u32..390 {
             let base = 100.0 + f64::from(i) * 0.5;
             bars.push(bar_at(
                 i,
@@ -3030,7 +3032,7 @@ mod tests {
         assert_eq!(
             engine.open_bucket_count(),
             0,
-            "the 15:39 bar must seal every bucket"
+            "the 15:44 bar must seal every bucket"
         );
 
         let mut buckets_checked = 0usize;
@@ -3263,9 +3265,10 @@ mod tests {
     fn test_in_session_boundaries() {
         assert!(in_session(OPEN));
         assert!(in_session((DAY0 as u32) + 55_740)); // 15:29 (was the last)
-        assert!(in_session((DAY0 as u32) + 55_800)); // 15:30 — now IN session
-        assert!(in_session((DAY0 as u32) + 56_340)); // 15:39 — the new last
-        assert!(!in_session((DAY0 as u32) + 56_400)); // 15:40 exclusive
+        assert!(in_session((DAY0 as u32) + 55_800)); // 15:30 — IN session
+        assert!(in_session((DAY0 as u32) + 56_400)); // 15:40 — now IN session
+        assert!(in_session((DAY0 as u32) + 56_640)); // 15:44 — the new last
+        assert!(!in_session((DAY0 as u32) + 56_700)); // 15:45 exclusive
         assert!(!in_session(OPEN - 60)); // 09:14
     }
 

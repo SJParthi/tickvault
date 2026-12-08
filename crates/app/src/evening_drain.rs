@@ -77,8 +77,8 @@ pub const EVENING_DRAIN_RESTARTS_MAX: u32 = 3;
 /// replayed segments to settle (hostile review, 2026-10-21: 20 minutes was
 /// shorter than that).
 pub const EVENING_DRAIN_SPACING_SECS: i64 = 2_400;
-/// 15:50 IST: no restart before this (the capture ends at 15:40).
-pub const EVENING_DRAIN_FIRST_SECS_IST: u64 = 15 * 3_600 + 50 * 60;
+/// 15:55 IST: no restart before this (10 min past 15:45 capture close, outside 09:00-15:52 freeze).
+pub const EVENING_DRAIN_FIRST_SECS_IST: u64 = 15 * 3_600 + 55 * 60;
 /// 05:00 IST: no restart after this.
 pub const EVENING_DRAIN_LAST_RESTART_SECS_IST: u64 = 5 * 3_600;
 /// 12:00 IST: from here to [`EVENING_DRAIN_FIRST_SECS_IST`] the evening's

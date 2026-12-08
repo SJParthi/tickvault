@@ -1190,6 +1190,14 @@ impl<E: StrategyEngine> LiveFillChain<E> {
     /// A final 1 s bar: the instrument's newest second, the held orders'
     /// fill seconds, and a mark for a paper position. One hash probe.
     fn on_second_bar(&mut self, bar: &ClosedBar) {
+        // Wave-19A (SEBI CAS 2.0): cash equities enter CAS at 15:30:00 IST;
+        // post-15:30 NSE_EQ 1 s bars must not fill or mark paper orders, while
+        // NSE_FNO 15:29 held orders still receive 15:30..15:31 fill bars.
+        if bar.key.exchange_segment == ExchangeSegment::NseEquity.binary_code()
+            && !bar_in_session(bar.bucket_open_secs, bar.bucket_end_secs)
+        {
+            return;
+        }
         let Some(ki) = self.key_index(&bar.key) else {
             return;
         };

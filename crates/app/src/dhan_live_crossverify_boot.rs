@@ -5128,13 +5128,13 @@ mod tests {
             }
             start = end + XVERIFY_RETRY_INTERVAL_SECS;
         };
-        // §12.15.12: one attempt, 15:41:00 to 15:57:00, 26 minutes before 16:23.
+        // §12.15.12 + 2026-12-08: one attempt, 15:46:00 to 16:02:00, 21 minutes before 16:23.
         assert_eq!(attempts, 1);
-        assert_eq!(starts, vec![56_460]);
-        assert_eq!(end, 57_420, "ends at 15:57:00");
+        assert_eq!(starts, vec![56_760]);
+        assert_eq!(end, 57_720, "ends at 16:02:00");
         assert!(end <= XVERIFY_LAST_END_SECS_OF_DAY_IST);
-        // A second worst-case attempt would end at 16:25:40, past 16:23.
-        assert_eq!(end + XVERIFY_RETRY_INTERVAL_SECS + max, 59_140);
+        // A second worst-case attempt would end at 16:30:40, past 16:23.
+        assert_eq!(end + XVERIFY_RETRY_INTERVAL_SECS + max, 59_440);
         assert!(end + XVERIFY_RETRY_INTERVAL_SECS + max > XVERIFY_LAST_END_SECS_OF_DAY_IST);
     }
 
@@ -5512,7 +5512,7 @@ mod tests {
         }
     }
 
-    /// Every start second from 15:41 to 16:23, every failure count 1..=4,
+    /// Every start second from 15:46 to 16:23, every failure count 1..=4,
     /// with attempts that hang to their timeout, fail at once, or alternate:
     /// no attempt ends after 16:23, `is_last` is decided once and agrees with
     /// what the loop did, and at most four attempts run.
@@ -5547,13 +5547,12 @@ mod tests {
             u64::from(sims),
             (XVERIFY_LAST_END_SECS_OF_DAY_IST - XVERIFY_RUN_AT_SECS_OF_DAY_IST + 1) * 4 * 4
         );
-        assert_eq!(sims, (58_980 - 56_460 + 1) * 4 * 4);
+        assert_eq!(sims, (58_980 - 56_760 + 1) * 4 * 4);
     }
 
-    /// The worst case on the paused clock (§12.15.12): the 15:41:00 attempt
+    /// The worst case on the paused clock (§12.15.12 + 2026-12-08): the 15:46:00 attempt
     /// hangs to its timeout, is decided last before it starts, and the day
-    /// returns its failure at 15:57:00. Before the 16:30 stop, four attempts
-    /// ran (15:41:00, 16:09:40, 16:38:20, 17:07:00) and the day ended at 17:23.
+    /// returns its failure at 16:02:00.
     #[tokio::test(start_paused = true)]
     async fn test_drive_day_worst_case_hangs_end_exactly_at_the_last_end() {
         let sim = simulate(
@@ -5564,11 +5563,11 @@ mod tests {
         )
         .await;
         let starts: Vec<u64> = sim.plans.iter().map(|p| p.start_secs_of_day).collect();
-        assert_eq!(starts, vec![56_460]);
+        assert_eq!(starts, vec![56_760]);
         assert_eq!(sim.result.attempts, 1);
         // A timed-out attempt is incomplete, whatever it would have returned.
         assert_eq!(sim.result.failure, Some(AttemptFailure::Incomplete));
-        assert_eq!(sim.finished, 57_420);
+        assert_eq!(sim.finished, 57_720);
         assert!(sim.finished <= XVERIFY_LAST_END_SECS_OF_DAY_IST);
         assert!(sim.ends.is_empty(), "every attempt was cut by its timeout");
         let lasts: Vec<bool> = sim.plans.iter().map(|p| p.is_last).collect();
@@ -6446,7 +6445,7 @@ mod tests {
 
     #[test]
     fn test_run_at_ist_hhmm_is_after_the_session_close() {
-        assert_eq!(run_at_ist_hhmm(), "15:41");
+        assert_eq!(run_at_ist_hhmm(), "15:46");
     }
 
     #[test]
@@ -6811,9 +6810,9 @@ mod tests {
         );
     }
 
-    /// Plan item PR23 (2026-11-23): on the values the drain really publishes,
-    /// the cross-check reads `Final` at the first completed sweep at or after
-    /// 15:44:05 (the close seal), and never earlier.
+    /// Plan item PR23 (2026-11-23) + 2026-12-08: on the values the drain really
+    /// publishes, the cross-check reads `Final` at the first completed sweep
+    /// at or after 15:49:05 (the close seal), and never earlier.
     #[test]
     fn test_crossverify_reads_final_after_close_seal() {
         use crate::dhan_feed_stack::close_seal_tests::{
@@ -6822,10 +6821,10 @@ mod tests {
         let day = ReadinessDay::new(day_start_ist_nanos());
         let walls = [
             ist_at(15, 39, 51),
-            ist_at(15, 42, 0),
-            ist_at(15, 44, 4),
-            ist_at(15, 44, 5),
-            ist_at(15, 50, 0),
+            ist_at(15, 46, 0),
+            ist_at(15, 49, 4),
+            ist_at(15, 49, 5),
+            ist_at(15, 55, 0),
         ];
         let published = published_after_sweeps(&walls);
         let verdicts: Vec<Option<Completeness>> = published

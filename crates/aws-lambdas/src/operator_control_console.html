@@ -302,7 +302,7 @@ body.stocks-open{padding:0;background:#000;color:#ccc;font-family:Arial,Helvetic
               <th><button class="sort-button" type="button" data-sort="volume"><span class="sort-indicator"></span>Volume</button></th>
             </tr></thead><tbody id="movers-rows"></tbody></table>
           </div>
-          <div class="mover-searchbar"><div class="stock-query"><input id="movers-search" type="search" maxlength="32" placeholder="Search stocks in this universe" aria-label="Search stocks in this universe"><button id="movers-apply" type="button">Search</button></div><div class="stock-query"><input id="movers-date" type="date" min="2026-11-02" aria-label="Date to view (empty: today)" title="Pick a stored trading day to view its movers"><input id="movers-time" type="time" step="60" min="09:15" max="15:40" aria-label="Time to view, IST" title="Requested IST minute (empty: 15:30). Future selections use the snapshot time."></div><button id="movers-refresh" class="movers-refresh" type="button">Refresh</button></div>
+          <div class="mover-searchbar"><div class="stock-query"><input id="movers-search" type="search" maxlength="32" placeholder="Search stocks in this universe" aria-label="Search stocks in this universe"><button id="movers-apply" type="button">Search</button></div><div class="stock-query"><input id="movers-date" type="date" min="2026-11-02" aria-label="Date to view (empty: today)" title="Pick a stored trading day to view its movers"><input id="movers-time" type="time" step="60" min="09:15" max="15:45" aria-label="Time to view, IST" title="Requested IST minute (empty: 15:30). Future selections use the snapshot time."></div><button id="movers-refresh" class="movers-refresh" type="button">Refresh</button></div>
           <p id="movers-status" class="mover-status" role="status" aria-live="polite">Open Stocks to load a snapshot.</p>
           <p id="movers-meta" class="mover-meta"></p>
           <div class="mover-page"><p id="movers-selection"></p><button id="movers-prev" type="button" disabled>Previous 20</button><button id="movers-next" type="button" disabled>Next 20</button></div>
@@ -331,7 +331,7 @@ body.stocks-open{padding:0;background:#000;color:#ccc;font-family:Arial,Helvetic
           <label class="switch" data-operator-only><input type="checkbox" id="force_inst"> force (override market-hours guard)</label>
           <span class="muted" id="updated"></span>
         </div>
-        <div data-operator-only class="muted" style="margin-top:8px">One button, context-aware: ▶ Start when the box is stopped, ■ Stop when it is running. Stop is blocked 9:15 AM–3:40 PM IST Mon–Fri unless force is ticked.</div>
+        <div data-operator-only class="muted" style="margin-top:8px">One button, context-aware: ▶ Start when the box is stopped, ■ Stop when it is running. Stop is blocked 9:15 AM–3:45 PM IST Mon–Fri unless force is ticked.</div>
       </div>
       <div class="card" data-operator-only>
         <details class="fold" id="awsdetails">
@@ -409,13 +409,13 @@ body.stocks-open{padding:0;background:#000;color:#ccc;font-family:Arial,Helvetic
           <button class="b-amb" onclick="act('restart-app')">♻ Restart app</button>
           <button class="b-amb" onclick="act('restart-questdb')">♻ Restart QuestDB</button>
           <button class="b-stop" onclick="act('stop-app')">⏹ Stop app</button></div>
-        <div class="muted" style="margin-top:10px">Stop / restart are blocked 9:15 AM–3:40 PM IST Mon–Fri.</div>
+        <div class="muted" style="margin-top:10px">Stop / restart are blocked 9:15 AM–3:45 PM IST Mon–Fri.</div>
         <label class="switch" style="margin-top:8px"><input type="checkbox" id="force"> force (override market-hours guard)</label>
       </div>
       <div class="card">
         <details class="fold" id="danger">
           <summary><span class="lbl" style="display:inline">⚠️ danger zone — destructive data actions (tap to open)</span> <span class="muted" style="font-size:11px">(contains: Wipe ALL · Docker reset · Bare nuke)</span></summary>
-          <div class="warn" id="dangerlock" hidden style="margin-top:10px">🔒 Locked 9:00 AM–3:45 PM IST, every day — data-destructive actions are refused in that window, even with force. A wipe in or around the session destroys data that can never be re-fetched.</div>
+          <div class="warn" id="dangerlock" hidden style="margin-top:10px">🔒 Locked 9:00 AM–3:52 PM IST, every day — data-destructive actions are refused in that window, even with force. A wipe in or around the session destroys data that can never be re-fetched.</div>
           <div class="muted" style="margin-top:10px">Pick ONE severity, then Execute. Every action still asks you to type its own confirm word — nothing fires from a mis-click.</div>
           <label class="danger-opt"><input type="radio" name="danger" value="wipe">
             <span><b>🗑️ Wipe ALL data → fresh start</b> — <span class="muted">deletes every legacy tick &amp; candle table AND today's official minute candles + the fetch log (spot / option-chain / per-contract tables) for BOTH brokers, plus every capture/replay file so NOTHING resurrects after restart — SEBI audit tables kept. Run when the box is RUNNING; next session = fresh data. Asks you to type WIPE.</span></span></label>
@@ -781,7 +781,7 @@ async function pollNuke(cid,n){
   const s=await call('command-status',{command_id:cid}); const st=(s&&s.status)||'', out=(s&&s.stdout_tail)||'';
   if(st==='DeliveryTimedOut'){ toast('⏳ the box did not pick this up within 2 minutes, so it was NOT run. Nothing was deleted.'); setTimeout(loadOverview,4000); return; }
   if(st==='Success'||st==='Failed'||st==='Cancelled'||st==='TimedOut'){
-    if(out.indexOf('LOCKED-ON-BOX')>=0){ toast('🔒 refused on the box: it is inside the 9:00 AM to 3:45 PM lock. Nothing was stopped or deleted.'); }
+    if(out.indexOf('LOCKED-ON-BOX')>=0){ toast('🔒 refused on the box: it is inside the 9:00 AM to 3:52 PM lock. Nothing was stopped or deleted.'); }
     else if(out.indexOf('SEBI-PRESERVE-ABORT')>=0){ toast('🔴 stopped before deleting anything: the 5-year records could not be saved first. The app was restarted.'); }
     else if(out.indexOf('DOCKER-RESET-FAILED')>=0){ toast('🔴 NUKE FAILED — QuestDB volume still in use, data NOT wiped. Check the box.'); }
     else if(out.indexOf('bare-nuke-complete')>=0){ toast('☢️ BARE NUKE complete — 0 containers, 0 images, 0 volumes. Box is empty + DEAD (redeploy to restart).'); }

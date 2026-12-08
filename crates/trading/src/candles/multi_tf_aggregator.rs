@@ -5424,7 +5424,7 @@ mod tests {
     /// replayed frame's receipt now counts.
     #[test]
     fn test_regression_post_close_frames_show_the_previous_process_was_still_capturing() {
-        let close = OPEN + 23_100; // 15:40:00
+        let close = OPEN + 23_400; // 15:45:00
         let mut agg = MultiTfAggregator::new(FeedStrategy::DEFAULT);
         agg.set_replay_mode(true);
         let mut cum = 1_000_u32;
@@ -9510,7 +9510,7 @@ mod tests {
         );
         assert_eq!(agg.watermark_secs(), OPEN + 100);
         // A post-close tick still advances it (so the last session bar can seal).
-        let post_close = DAY + 56_400 + 5;
+        let post_close = DAY + 56_700 + 5;
         let stats = agg.consume_tick(
             Feed::Dhan,
             &tick(13, SEG_IDX, post_close, 100.0, 3),
@@ -10542,7 +10542,7 @@ mod tests {
         // 2026-10-05: the candle session opens at the market open again, so
         // the pre-open auction (09:00-09:14:59) is gated, and 09:14:59 is the
         // last gated second.
-        for ts in [CANDLE_OPEN, OPEN - 1, DAY, DAY + 56_400, DAY + 86_399] {
+        for ts in [CANDLE_OPEN, OPEN - 1, DAY, DAY + 56_700, DAY + 86_399] {
             let stats = agg.consume_tick(
                 Feed::Dhan,
                 &tick(13, SEG_IDX, ts, 100.0, 1),
@@ -11055,7 +11055,7 @@ mod tests {
             None,
             ignore_seal,
         );
-        let post_close = DAY + 56_500; // past the 15:40 session upper bound
+        let post_close = DAY + 56_800; // past the 15:45 session upper bound
         let stats = agg.consume_tick(
             Feed::Dhan,
             &tick(13, SEG_IDX, post_close, 100.0, 2),
@@ -12492,11 +12492,11 @@ mod exchange_clock_end_to_end_tests {
     fn a_late_delivered_closing_print_is_now_folded_as_well_as_written() {
         let mut agg = MultiTfAggregator::with_capacity(FeedStrategy::REFOLD, 4);
 
-        // 15:39:30 IST traded, 15:40:05 IST received — 35 s of delivery lag,
-        // well inside this feed's measured p99 of 46 s.
+        // 15:44:30 IST traded, 15:45:05 IST received — 35 s of delivery lag,
+        // well inside this feed's measured p99 of 46 s (Wave-19A: 15:45 close).
         let day = (CANDLE_OPEN / 86_400) * 86_400;
-        let traded = day + 15 * 3_600 + 39 * 60 + 30;
-        let received = day + 15 * 3_600 + 40 * 60 + 5;
+        let traded = day + 15 * 3_600 + 44 * 60 + 30;
+        let received = day + 15 * 3_600 + 45 * 60 + 5;
         let mut t = tick(13, SEG_IDX, traded, 100.0, 10);
         t.received_at_nanos = receipt_nanos_for_ist(received);
 

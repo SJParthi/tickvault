@@ -30,7 +30,7 @@ const DEPLOY: &str = ".github/workflows/deploy-aws.yml";
 const CALENDAR: &str = "config/base.toml";
 
 /// IST date, weekday and time from ONE clock read, plus the window test.
-const INPUTS_AND_WINDOW: &str = "read -r ist_day ist_dow ist_hhmm < <(TZ=Asia/Kolkata date '+%F %u %H%M'); deploy_day=yes; in_window=no; if [ \"$((10#${ist_hhmm}))\" -ge 1545 ] && [ \"$((10#${ist_hhmm}))\" -le 1605 ]; then in_window=yes; fi";
+const INPUTS_AND_WINDOW: &str = "read -r ist_day ist_dow ist_hhmm < <(TZ=Asia/Kolkata date '+%F %u %H%M'); deploy_day=yes; in_window=no; if [ \"$((10#${ist_hhmm}))\" -ge 1552 ] && [ \"$((10#${ist_hhmm}))\" -le 1612 ]; then in_window=yes; fi";
 
 /// The deploy-day decision: a weekend, an NSE holiday or a Muhurat date is
 /// not a deploy day.
@@ -42,11 +42,11 @@ const DEPLOY_SKIP: &str = "if [ \"${wf}\" = \"deploy-aws.yml\" ] && { [ \"${depl
 /// The dispatch the skip must come before.
 const DISPATCH: &str = r#"if gh workflow run "${wf}" --ref main "${dispatch_inputs[@]}"; then"#;
 
-/// The window, IST `HHMM`, inclusive. 15:45 = the earliest swap the
-/// market-hours guard allows; 16:05 + ~14.5 min (measured dispatch to done)
+/// The window, IST `HHMM`, inclusive. 15:52 = the earliest swap the
+/// market-hours guard allows (Wave-19A SEBI CAS 2.0); 16:12 + ~14.5 min
 /// ends before the 16:30 stop.
-const WINDOW_START_HHMM: u32 = 1545;
-const WINDOW_END_HHMM: u32 = 1605;
+const WINDOW_START_HHMM: u32 = 1552;
+const WINDOW_END_HHMM: u32 = 1612;
 
 fn read(rel: &str) -> String {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -275,10 +275,10 @@ fn a_muhurat_date_never_dispatches() {
     // The shell decides on any weekday too: a weekday Muhurat date skips.
     let weekday_muhurat =
         "[[trading.muhurat_trading_dates]]\ndate = \"2026-11-11\"\nname = \"weekday\"\n";
-    assert!(!dispatches_deploy(weekday_muhurat, "2026-11-11", 3, 1550));
-    assert!(dispatches_deploy(weekday_muhurat, "2026-11-12", 4, 1550));
+    assert!(!dispatches_deploy(weekday_muhurat, "2026-11-11", 3, 1555));
+    assert!(dispatches_deploy(weekday_muhurat, "2026-11-12", 4, 1555));
     // The real calendar's Sunday Muhurat date.
-    assert!(!dispatches_deploy(&read(CALENDAR), "2026-11-08", 7, 1550));
+    assert!(!dispatches_deploy(&read(CALENDAR), "2026-11-08", 7, 1555));
 }
 
 /// Rust model of `INPUTS_AND_WINDOW` + `DEPLOY_DAY_LINE` + `DEPLOY_SKIP`:
@@ -304,28 +304,28 @@ fn dispatches_deploy(cal: &str, ist_day: &str, ist_dow: u32, ist_hhmm: u32) -> b
 fn decision_model_matches_the_shell_rows() {
     let cal = read(CALENDAR);
     // Non-trading days never dispatch, even inside the window.
-    assert!(!dispatches_deploy(&cal, "2026-11-07", 6, 1550)); // the incident Saturday
+    assert!(!dispatches_deploy(&cal, "2026-11-07", 6, 1555)); // the incident Saturday
     assert!(!dispatches_deploy(&cal, "2026-11-07", 6, 452)); // run 42311495097's time
-    assert!(!dispatches_deploy(&cal, "2026-11-15", 7, 1550)); // an ordinary Sunday
-    assert!(!dispatches_deploy(&cal, "2026-11-10", 2, 1550)); // a weekday NSE holiday
+    assert!(!dispatches_deploy(&cal, "2026-11-15", 7, 1555)); // an ordinary Sunday
+    assert!(!dispatches_deploy(&cal, "2026-11-10", 2, 1555)); // a weekday NSE holiday
     // A trading day never dispatches outside the window.
-    for hhmm in [0, 5, 452, 830, 840, 900, 1200, 1544, 1606, 1630, 2359] {
+    for hhmm in [0, 5, 452, 830, 840, 900, 1200, 1551, 1613, 1630, 2359] {
         assert!(
             !dispatches_deploy(&cal, "2026-11-09", 1, hhmm),
             "Mon 2026-11-09 {hhmm:04} must not dispatch"
         );
     }
     // A trading day inside the window dispatches, at both edges.
-    for hhmm in [1545, 1548, 1554, 1600, 1605] {
+    for hhmm in [1552, 1555, 1600, 1606, 1612] {
         assert!(
             dispatches_deploy(&cal, "2026-11-09", 1, hhmm),
             "Mon 2026-11-09 {hhmm:04} must dispatch"
         );
     }
     // No calendar file: weekends still never dispatch.
-    assert!(!dispatches_deploy("", "2026-11-07", 6, 1550));
-    assert!(dispatches_deploy("", "2026-11-09", 1, 1550));
+    assert!(!dispatches_deploy("", "2026-11-07", 6, 1555));
+    assert!(dispatches_deploy("", "2026-11-09", 1, 1555));
     // A Muhurat date never dispatches (deploy-aws refuses the whole date).
     let muhurat = "[[trading.muhurat_trading_dates]]\ndate = \"2026-11-08\"\nname = \"Diwali\"\n";
-    assert!(!dispatches_deploy(muhurat, "2026-11-08", 7, 1550));
+    assert!(!dispatches_deploy(muhurat, "2026-11-08", 7, 1555));
 }

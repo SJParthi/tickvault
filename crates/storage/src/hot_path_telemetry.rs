@@ -2627,8 +2627,8 @@ mod tests {
     fn test_is_in_session_secs_of_day_bounds() {
         assert!(!is_in_session_secs_of_day(32_399));
         assert!(is_in_session_secs_of_day(32_400));
-        assert!(is_in_session_secs_of_day(56_399));
-        assert!(!is_in_session_secs_of_day(56_400));
+        assert!(is_in_session_secs_of_day(56_699));
+        assert!(!is_in_session_secs_of_day(56_700));
         assert!(!is_in_session_secs_of_day(0));
     }
 

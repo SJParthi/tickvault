@@ -248,9 +248,9 @@ const READ_CHUNK_BYTES: usize = 1024 * 1024;
 const MARKER_VERSION: u32 = 1;
 
 /// Session window (IST seconds of day) in which the scheduled pass does not
-/// run: 09:00 to 15:40.
+/// run: 09:00 to 15:45.
 const SESSION_START_SECS_IST: i64 = 9 * 3_600;
-const SESSION_END_SECS_IST: i64 = 15 * 3_600 + 40 * 60;
+const SESSION_END_SECS_IST: i64 = 15 * 3_600 + 45 * 60;
 
 /// Counter: segments uploaded (or found already uploaded) and marked.
 pub const RAW_UPLOAD_OK_COUNTER: &str = "tv_raw_frame_upload_ok_total";
@@ -1963,8 +1963,8 @@ mod tests {
         assert!(upload_window_open(at(8, 59)));
         assert!(!upload_window_open(at(9, 0)));
         assert!(!upload_window_open(at(12, 0)));
-        assert!(!upload_window_open(at(15, 39)));
-        assert!(upload_window_open(at(15, 40)));
+        assert!(!upload_window_open(at(15, 44)));
+        assert!(upload_window_open(at(15, 45)));
         assert!(upload_window_open(at(23, 0)));
     }
 

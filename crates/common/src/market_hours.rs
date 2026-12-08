@@ -591,9 +591,9 @@ mod tests {
             c.is_trading_day(chrono::NaiveDate::from_ymd_opt(2026, 10, 29).unwrap_or_default())
         });
         assert_eq!(is_trading_session_at(thursday_mid_session), calendar_says);
-        // The same day at 08:00 and at 15:40 IST: outside the session.
+        // The same day at 08:00 and at 15:45 IST: outside the session.
         assert!(!is_trading_session_at(thursday_mid_session - 11_730));
-        assert!(!is_trading_session_at(thursday_mid_session + 15_870));
+        assert!(!is_trading_session_at(thursday_mid_session + 16_170));
         // Sat 2026-10-31 11:15:30 IST: a weekend never reads open.
         assert!(!is_trading_session_at(thursday_mid_session + 2 * 86_400));
         drop(_force_guard);
@@ -857,11 +857,8 @@ mod tests {
     #[test]
     fn window_bounds_come_from_tick_persist_constants() {
         assert_eq!(TICK_PERSIST_START_SECS_OF_DAY_IST, 9 * 3600);
-        // 2026-08-07: NSE moved the F&O close to 15:40 on 2026-08-03 for the
-        // new Closing Auction Session — the "only one line changes" promise
-        // in this guard's doc comment held: the canonical constant moved and
-        // every dependent followed via const-assert.
-        assert_eq!(TICK_PERSIST_END_SECS_OF_DAY_IST, 15 * 3600 + 40 * 60);
+        // 2026-12-08 (Wave-19A): SEBI CAS 2.0 moved F&O close 15:40 -> 15:45 IST (effective 2026-12-07).
+        assert_eq!(TICK_PERSIST_END_SECS_OF_DAY_IST, 15 * 3600 + 45 * 60);
     }
 
     // ----- secs_until_next_market_open_ist ----------------------------------
@@ -1059,10 +1056,10 @@ mod tests {
     fn in_trading_session_at_fixed_instants() {
         // Friday inside the window.
         assert!(in_trading_session_at(ist_instant(2026, 10, 9, 9, 0, 0)));
-        assert!(in_trading_session_at(ist_instant(2026, 10, 9, 15, 39, 59)));
+        assert!(in_trading_session_at(ist_instant(2026, 10, 9, 15, 44, 59)));
         // Friday outside the window.
         assert!(!in_trading_session_at(ist_instant(2026, 10, 9, 8, 59, 59)));
-        assert!(!in_trading_session_at(ist_instant(2026, 10, 9, 15, 40, 0)));
+        assert!(!in_trading_session_at(ist_instant(2026, 10, 9, 15, 45, 0)));
         // Saturday and Sunday inside the clock window stay closed.
         assert!(!in_trading_session_at(ist_instant(2026, 10, 10, 11, 0, 0)));
         assert!(!in_trading_session_at(ist_instant(2026, 10, 11, 11, 0, 0)));
@@ -1098,12 +1095,12 @@ mod tests {
         );
         assert_eq!(secs_until_market_open_from(close - 1), 0);
         // At or after the close: tomorrow's 09:00. The longest wait is from
-        // the close itself: 86,400 - 56,400 + 32,400 = 62,400 s.
+        // the close itself: 86,400 - 56,700 + 32,400 = 62,100 s.
         assert_eq!(
             secs_until_market_open_from(close),
             day - u64::from(close) + open
         );
-        assert_eq!(secs_until_market_open_from(close), 62_400);
+        assert_eq!(secs_until_market_open_from(close), 62_100);
         assert_eq!(secs_until_market_open_from(SECONDS_PER_DAY - 1), open + 1);
     }
 

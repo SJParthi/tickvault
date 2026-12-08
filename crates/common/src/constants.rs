@@ -1376,14 +1376,16 @@ pub const IST_UTC_OFFSET_SECONDS: i32 = 19_800;
 /// Seconds-of-day (IST) at which tick persistence starts: 09:00:00 = 9 × 3600.
 pub const TICK_PERSIST_START_SECS_OF_DAY_IST: u32 = 32_400;
 
-/// Seconds-of-day (IST) at which tick persistence ends: 15:40:00 = 15 × 3600 + 40 × 60.
-/// The end is **exclusive** — a tick at exactly 15:40:00 is NOT persisted.
+/// Seconds-of-day (IST) at which tick persistence ends: 15:45:00 = 15 × 3600 + 45 × 60.
+/// The end is **exclusive** — a tick at exactly 15:45:00 is NOT persisted.
 ///
 /// 2026-08-07: 55_800 (15:30) -> 56_400 (15:40) with the NSE CAS session change
-/// of 2026-08-03. Kept in lockstep with `MARKET_CLOSE_IST_NANOS` by the
+/// of 2026-08-03.
+/// 2026-12-08 (Wave-19A): 56_400 (15:40) -> 56_700 (15:45) with SEBI CAS 2.0
+/// effective 2026-12-07. Kept in lockstep with `MARKET_CLOSE_IST_NANOS` by the
 /// const-assert further down this file — that assertion is what caught this
 /// constant when the close moved, and it must stay.
-pub const TICK_PERSIST_END_SECS_OF_DAY_IST: u32 = 56_400;
+pub const TICK_PERSIST_END_SECS_OF_DAY_IST: u32 = 56_700;
 
 // ---------------------------------------------------------------------------
 // Top-volume snapshot capture window (operator directive 2026-09-06)
@@ -1453,15 +1455,15 @@ pub const TOP_VOLUME_PERSIST_PER_FAMILY: usize = 25_000;
 pub const TOP_VOLUME_CAPTURE_START_SECS_OF_DAY_IST: u32 = 33_300;
 
 /// Seconds-of-day (IST) at which top-volume snapshot capture ends:
-/// 15:40:00. **EXCLUSIVE**, so the last captured snapshot is 15:39:59 —
-/// the operator's "till 3.39 pm" read as "through the 15:39 minute".
+/// 15:45:00. **EXCLUSIVE**, so the last captured snapshot is 15:44:59.
 ///
 /// Deliberately the same instant as `TICK_PERSIST_END_SECS_OF_DAY_IST`: a
 /// ranking of volume can only be as current as the ticks that fed it, so
 /// capturing past the tick window would publish a frozen ranking that looks
 /// live. Pinned to that constant by a const-assert below rather than
 /// re-derived, so the NSE CAS-session class of change (which moved the close
-/// once already, on 2026-08-03) cannot move one and leave the other behind.
+/// once already, on 2026-08-03, and again on 2026-12-07) cannot move one and
+/// leave the other behind.
 pub const TOP_VOLUME_CAPTURE_END_SECS_OF_DAY_IST: u32 = TICK_PERSIST_END_SECS_OF_DAY_IST;
 
 const _: () = assert!(
@@ -1530,15 +1532,16 @@ pub const MUHURAT_PERSIST_START_SECS_OF_DAY_IST: u32 = 64_800;
 pub const MUHURAT_PERSIST_END_SECS_OF_DAY_IST: u32 = 70_200;
 
 /// Operator-locked 2026-05-25: post-market historical fetch + cross-verify
-/// window START. Begins at 15:40:00 IST (= `TICK_PERSIST_END_SECS_OF_DAY_IST`).
+/// window START. Begins at 15:45:00 IST (= `TICK_PERSIST_END_SECS_OF_DAY_IST`).
 /// Operations gated by this constant: 90-day historical fetch, current-day
 /// intraday fetch (1m/5m/15m/60m), cross-verification.
 ///
-/// 2026-08-07: 15:30 -> 15:40 with the NSE CAS change of 2026-08-03. This MUST
-/// track the close: starting the post-market fetch at 15:30 while the market
-/// still traded to 15:40 would cross-verify against a day that had not
-/// finished, reporting phantom divergence for the final ten minutes.
-pub const POST_MARKET_FETCH_WINDOW_START_SECS_OF_DAY_IST: u32 = 56_400;
+/// 2026-08-07: 15:30 -> 15:40 with the NSE CAS change of 2026-08-03.
+/// 2026-12-08 (Wave-19A): 15:40 -> 15:45 with SEBI CAS 2.0 (effective 2026-12-07).
+/// This MUST track the close: starting the post-market fetch before the market
+/// closes would cross-verify against a day that had not finished, reporting
+/// phantom divergence for the final minutes.
+pub const POST_MARKET_FETCH_WINDOW_START_SECS_OF_DAY_IST: u32 = 56_700;
 
 /// Operator-locked 2026-05-25: post-market historical fetch + cross-verify
 /// window END. Stops at 23:00:00 IST = 23 × 3600 = 82_800. After this
@@ -1552,16 +1555,17 @@ pub const POST_MARKET_FETCH_WINDOW_END_SECS_OF_DAY_IST: u32 = 82_800;
 pub const SECONDS_PER_DAY: u32 = 86_400;
 
 /// Phase 0 Item 20 — seconds-of-day (IST) at which the orphan-position
-/// watchdog fires: 15:35:00 = 15 × 3600 + 35 × 60 = 56_100. The 5-minute
-/// headroom before the 15:40 close lets the DETECT → AUDIT → Telegram
+/// watchdog fires: 15:40:00 = 15 × 3600 + 40 × 60 = 56_400. The 5-minute
+/// headroom before the 15:45 close lets the DETECT → AUDIT → Telegram
 /// chain complete (Phase 0 dry-run) AND lets a Phase 1+ live exit
 /// attempt complete before the exchange rejects late orders.
 ///
 /// 2026-08-07: 15:25 -> 15:35 with the NSE CAS change of 2026-08-03, holding
 /// the 5-minute headroom INVARIANT (const-asserted below) rather than the
-/// literal clock time. Keeping it at 15:25 would have left a 15-minute gap in
-/// which a position could be opened and never swept before the real close.
-pub const ORPHAN_POSITION_WATCHDOG_TIME_SECS_IST: u32 = 56_100;
+/// literal clock time.
+/// 2026-12-08 (Wave-19A): 15:35 -> 15:40 with SEBI CAS 2.0 (close 15:45),
+/// holding the exact 300s headroom invariant.
+pub const ORPHAN_POSITION_WATCHDOG_TIME_SECS_IST: u32 = 56_400;
 
 /// Drain buffer (seconds) after market close before aborting WebSocket handles.
 /// Allows in-flight ticks (last 15:29 candle) to reach the tick processor channel
@@ -2777,8 +2781,8 @@ const _: () = assert!(
     "TICK_PERSIST_START must equal 09:00 IST (32400)"
 );
 const _: () = assert!(
-    TICK_PERSIST_END_SECS_OF_DAY_IST == 15 * 3600 + 40 * 60,
-    "TICK_PERSIST_END must equal 15:40 IST (56400) — NSE CAS change 2026-08-03"
+    TICK_PERSIST_END_SECS_OF_DAY_IST == 15 * 3600 + 45 * 60,
+    "TICK_PERSIST_END must equal 15:45 IST (56700) — SEBI CAS 2.0 (effective 2026-12-07)"
 );
 const _: () = assert!(
     TICK_PERSIST_START_SECS_OF_DAY_IST < TICK_PERSIST_END_SECS_OF_DAY_IST,
@@ -2835,13 +2839,13 @@ const _: () = assert!(
 );
 const _: () = assert!(
     TICK_PERSIST_END_SECS_OF_DAY_IST <= MUHURAT_PERSIST_START_SECS_OF_DAY_IST,
-    "MUHURAT window must be disjoint from + after the regular [09:00, 15:40) window"
+    "MUHURAT window must be disjoint from + after the regular [09:00, 15:45) window"
 );
 
 // Post-market fetch window invariants (PR #796, operator-locked 2026-05-25).
 const _: () = assert!(
-    POST_MARKET_FETCH_WINDOW_START_SECS_OF_DAY_IST == 15 * 3600 + 40 * 60,
-    "POST_MARKET_FETCH_WINDOW_START must equal 15:40 IST (56400) — NSE CAS change 2026-08-03"
+    POST_MARKET_FETCH_WINDOW_START_SECS_OF_DAY_IST == 15 * 3600 + 45 * 60,
+    "POST_MARKET_FETCH_WINDOW_START must equal 15:45 IST (56700) — SEBI CAS 2.0 (effective 2026-12-07)"
 );
 const _: () = assert!(
     POST_MARKET_FETCH_WINDOW_END_SECS_OF_DAY_IST == 23 * 3600,
@@ -2857,15 +2861,15 @@ const _: () = assert!(
 );
 const _: () = assert!(
     POST_MARKET_FETCH_WINDOW_START_SECS_OF_DAY_IST == TICK_PERSIST_END_SECS_OF_DAY_IST,
-    "Fetch window must start exactly when market closes (15:40 IST since the \
-     NSE CAS change of 2026-08-03)"
+    "Fetch window must start exactly when market closes (15:45 IST since \
+     SEBI CAS 2.0 effective 2026-12-07)"
 );
 
 // Phase 0 Item 20 — orphan-position watchdog timing invariants.
 const _: () = assert!(
-    ORPHAN_POSITION_WATCHDOG_TIME_SECS_IST == 15 * 3600 + 35 * 60,
-    "ORPHAN_POSITION_WATCHDOG_TIME must equal 15:35 IST (56100) — NSE CAS \
-     change 2026-08-03 moved the close to 15:40; the 5-minute headroom is the \
+    ORPHAN_POSITION_WATCHDOG_TIME_SECS_IST == 15 * 3600 + 40 * 60,
+    "ORPHAN_POSITION_WATCHDOG_TIME must equal 15:40 IST (56400) — SEBI CAS 2.0 \
+     (effective 2026-12-07) moved the close to 15:45; the 5-minute headroom is the \
      invariant, not the clock time"
 );
 const _: () = assert!(
@@ -3265,38 +3269,30 @@ pub const CLOCK_SKEW_POLL_INTERVAL_SECS: u64 = 30;
 pub const MARKET_OPEN_IST_NANOS: i64 = 33_300_000_000_000;
 
 /// G1 Exchange Gate — session close in IST nanoseconds-of-day.
-/// 15:40:00.000 IST = 56_400 * 1e9. **EXCLUSIVE** — a tick at exactly
-/// 15:40:00.000 is REJECTED (preserves the long-standing exclusive contract;
+/// 15:45:00.000 IST = 56_700 * 1e9. **EXCLUSIVE** — a tick at exactly
+/// 15:45:00.000 is REJECTED (preserves the long-standing exclusive contract;
 /// only the boundary VALUE moved).
 ///
 /// 2026-08-07 (operator-approved, plan `active-plan-nse-cas-1540-session.md`):
-/// moved 55_800 (15:30) -> 56_400 (15:40). NSE extended equity-derivatives
-/// continuous trading by 10 minutes effective **2026-08-03**, to align with the
-/// new Closing Auction Session (CAS, 15:15-15:35) introduced in the cash market
-/// — derivatives stay open so positions can be hedged against the auction-
-/// discovered closing prices. Until this change tickvault stopped capturing at
-/// 15:30 every day from 2026-08-03, silently losing exactly the ten minutes
-/// that carry the closing-auction outcome.
-///
-/// Our captured universe (index spot + their option chains + index futures) is
-/// entirely F&O or F&O-constituent-derived, so this single boundary covers it.
-/// A non-F&O CASH equity would still close at 15:30 and would need a
-/// per-segment model — see the plan's Edge Cases. NOT covered: the separate
+/// moved 55_800 (15:30) -> 56_400 (15:40) for NSE CAS 1.0 (2026-08-03).
+/// 2026-12-08 (Wave-19A, `websocket-connection-scope-lock.md` §2026-12-08):
+/// moved 56_400 (15:40) -> 56_700 (15:45) for SEBI CAS 2.0 effective
+/// **2026-12-07** (cash CAS 15:30-15:40, Stock F&O & non-expiring Index F&O
+/// continuous trading extended to 15:45). NOT covered: the separate cash
 /// post-close session (15:50-16:00), deliberately out of scope.
-pub const MARKET_CLOSE_IST_NANOS: i64 = 56_400_000_000_000;
+pub const MARKET_CLOSE_IST_NANOS: i64 = 56_700_000_000_000;
 
-/// Closing Auction Session (CAS) window, IST seconds-of-day, introduced by NSE
-/// on 2026-08-03: continuous trading in F&O-constituent cash stocks ends at
-/// 15:15, the auction runs to 15:35, and closing-price discovery happens in its
-/// final 15:30-15:35 leg.
+/// Closing Auction Session (CAS) window, IST seconds-of-day.
+/// Originally 15:15-15:35 under NSE CAS 1.0 (2026-08-03); moved to
+/// **15:30-15:40 IST** effective **2026-12-07** under SEBI CAS 2.0
+/// (reference VWAP 15:15-15:30, order entry 15:31-15:40 with random closure
+/// 15:38-15:40).
 ///
 /// These bounds are for TAGGING AND TELEMETRY ONLY — they must never gate
-/// capture. A price printed during the auction is not a continuous-trading
-/// price, so consumers need to be able to tell them apart; dropping them would
-/// discard the very prints that determine the official close.
-pub const CAS_WINDOW_OPEN_SECS_OF_DAY_IST: u32 = 15 * 3600 + 15 * 60;
+/// capture.
+pub const CAS_WINDOW_OPEN_SECS_OF_DAY_IST: u32 = 15 * 3600 + 30 * 60;
 /// End of the CAS window (EXCLUSIVE) — see [`CAS_WINDOW_OPEN_SECS_OF_DAY_IST`].
-pub const CAS_WINDOW_CLOSE_SECS_OF_DAY_IST: u32 = 15 * 3600 + 35 * 60;
+pub const CAS_WINDOW_CLOSE_SECS_OF_DAY_IST: u32 = 15 * 3600 + 40 * 60;
 
 /// TRUE when an IST seconds-of-day instant falls inside the Closing Auction
 /// Session (open-inclusive, close-exclusive). Pure, O(1), no allocation.
@@ -3472,9 +3468,9 @@ mod market_hours_tests {
 
     #[test]
     fn test_tick_persist_end_matches_three_thirty() {
-        // 2026-08-07: 15:30 -> 15:40 (NSE CAS change 2026-08-03).
-        assert_eq!(TICK_PERSIST_END_SECS_OF_DAY_IST, 15 * 3600 + 40 * 60);
-        assert_eq!(TICK_PERSIST_END_SECS_OF_DAY_IST, 56_400);
+        // 2026-12-08 (Wave-19A): 15:40 -> 15:45 (SEBI CAS 2.0 effective 2026-12-07).
+        assert_eq!(TICK_PERSIST_END_SECS_OF_DAY_IST, 15 * 3600 + 45 * 60);
+        assert_eq!(TICK_PERSIST_END_SECS_OF_DAY_IST, 56_700);
     }
 
     #[test]
@@ -4232,30 +4228,29 @@ mod tests {
         assert_eq!(MARKET_OPEN_IST_NANOS, 33_300_000_000_000);
     }
 
-    /// Constant pin — MARKET_CLOSE_IST_NANOS = 15:40:00.000 IST (exclusive).
-    /// 2026-08-07: NSE extended F&O to 15:40 on 2026-08-03 for the new
-    /// Closing Auction Session; the old 15:30 pin is dated history.
+    /// Constant pin — MARKET_CLOSE_IST_NANOS = 15:45:00.000 IST (exclusive).
+    /// 2026-12-08 (Wave-19A): SEBI CAS 2.0 extended F&O to 15:45 effective 2026-12-07.
     #[test]
-    fn test_market_close_ist_nanos_pinned_at_1540_exclusive() {
-        // 15h * 3600 + 40m * 60 = 56_400 secs.
-        assert_eq!(MARKET_CLOSE_IST_NANOS, 56_400_000_000_000);
+    fn test_market_close_ist_nanos_pinned_at_1545_exclusive() {
+        // 15h * 3600 + 45m * 60 = 56_700 secs.
+        assert_eq!(MARKET_CLOSE_IST_NANOS, 56_700_000_000_000);
     }
 
-    /// Closing Auction Session window (NSE, from 2026-08-03): 15:15 open
-    /// INCLUSIVE, 15:35 close EXCLUSIVE. Both edges pinned so a future edit
-    /// cannot quietly widen or narrow the auction band.
+    /// Closing Auction Session window (SEBI CAS 2.0, effective 2026-12-07):
+    /// 15:30 open INCLUSIVE, 15:40 close EXCLUSIVE. Both edges pinned so a
+    /// future edit cannot quietly widen or narrow the auction band.
     #[test]
     fn test_cas_window_boundaries() {
-        assert_eq!(CAS_WINDOW_OPEN_SECS_OF_DAY_IST, 54_900); // 15:15:00
-        assert_eq!(CAS_WINDOW_CLOSE_SECS_OF_DAY_IST, 56_100); // 15:35:00
+        assert_eq!(CAS_WINDOW_OPEN_SECS_OF_DAY_IST, 55_800); // 15:30:00
+        assert_eq!(CAS_WINDOW_CLOSE_SECS_OF_DAY_IST, 56_400); // 15:40:00
         // One second before the auction opens — OUT.
-        assert!(!is_in_cas_window(54_899));
+        assert!(!is_in_cas_window(55_799));
         // The open instant itself — IN (inclusive).
-        assert!(is_in_cas_window(54_900));
+        assert!(is_in_cas_window(55_800));
         // Last second inside — IN.
-        assert!(is_in_cas_window(56_099));
+        assert!(is_in_cas_window(56_399));
         // The close instant — OUT (exclusive).
-        assert!(!is_in_cas_window(56_100));
+        assert!(!is_in_cas_window(56_400));
         // The auction must sit strictly inside the trading session, or we
         // would be tagging rows we no longer capture.
         assert!(CAS_WINDOW_OPEN_SECS_OF_DAY_IST > 33_300);
@@ -4404,9 +4399,9 @@ mod tests {
     fn test_final_bar_seals_at_15_31_00_not_15_30_00() {
         let seal_offset_nanos = (BAR_FINAL_SEAL_OFFSET_SECS as i64) * 1_000_000_000;
         let forced_seal_at = MARKET_CLOSE_IST_NANOS + seal_offset_nanos;
-        // 2026-08-07: close moved to 15:40, so the forced seal is 15:41:00.
-        let expected_15_41_00 = 56_460_000_000_000_i64;
-        assert_eq!(forced_seal_at, expected_15_41_00);
+        // 2026-12-08 (Wave-19A): close moved to 15:45, so the forced seal is 15:46:00.
+        let expected_15_46_00 = 56_760_000_000_000_i64;
+        assert_eq!(forced_seal_at, expected_15_46_00);
     }
 
     /// Plan §8: G1 gate function MUST NOT call local-clock helpers.

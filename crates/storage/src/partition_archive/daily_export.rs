@@ -171,8 +171,8 @@ pub const EXPORT_QUIESCE_WAIT_SECS: u64 = 900;
 
 /// IST second of day from which a trading day forbids the export (08:30).
 pub const EXPORT_FORBIDDEN_FROM_SECS_IST: u32 = 8 * 3600 + 30 * 60;
-/// IST second of day a trading day's export window opens (15:45).
-pub const EXPORT_OPEN_SECS_IST: u32 = 15 * 3600 + 45 * 60;
+/// IST second of day a trading day's export window opens (15:50, 5 min past 15:45 close).
+pub const EXPORT_OPEN_SECS_IST: u32 = 15 * 3600 + 50 * 60;
 /// Wait after a Muhurat session's end before its export (6 minutes).
 pub const MUHURAT_END_GRACE_SECS: u32 = 360;
 

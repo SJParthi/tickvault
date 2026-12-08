@@ -64,9 +64,9 @@ pub const DATA_DESTRUCTIVE: [&str; 3] = ["wipe-questdb", "docker-reset", "docker
 /// followed [`is_market_hours`]. The rule the lock enforces is wider —
 /// daily-universe Quote 25 REJECTs a nuke "inside 09:00–15:45 IST" — so the
 /// lock now has its own window, [`is_data_destructive_locked`].
-pub const DATA_DESTRUCTIVE_LOCK_MSG: &str = "Data-destructive actions are locked 09:00-15:45 IST \
+pub const DATA_DESTRUCTIVE_LOCK_MSG: &str = "Data-destructive actions are locked 09:00-15:52 IST \
 every day (market hours plus a margin either side) — a wipe then destroys data \
-that can never be re-fetched. Run after 15:45.";
+that can never be re-fetched. Run after 15:52.";
 
 /// Whether the console may run a [`DATA_DESTRUCTIVE`] action at all.
 ///
@@ -87,13 +87,13 @@ approval naming the data. Nothing was stopped or deleted.";
 /// Start of the data-destructive lock, 09:00 IST (seconds-of-day).
 ///
 /// Wider than [`MKT_OPEN_SECS`] on purpose: the pre-open session and the
-/// boot's capture start at 09:00, and daily-universe Quote 25's REJECT list
-/// names "Runs the nuke inside 09:00–15:45 IST". Pinned against that rule
+/// boot's capture start at 09:00, and daily-universe Quote 65 (amending Quote 25)
+/// names "Runs the nuke inside 09:00–15:52 IST". Pinned against that rule
 /// text by `test_data_destructive_lock_window_matches_the_rule_file`.
 pub const DATA_DESTRUCTIVE_LOCK_OPEN_SECS: u32 = 9 * 3600;
-/// End of the data-destructive lock, 15:45 IST (seconds-of-day, exclusive).
-/// Five minutes past [`MKT_CLOSE_SECS`], for the same rule.
-pub const DATA_DESTRUCTIVE_LOCK_CLOSE_SECS: u32 = 15 * 3600 + 45 * 60;
+/// End of the data-destructive lock, 15:52 IST (seconds-of-day, exclusive).
+/// Seven minutes past [`MKT_CLOSE_SECS`] (past the 15:49:05 final seal), for Quote 65.
+pub const DATA_DESTRUCTIVE_LOCK_CLOSE_SECS: u32 = 15 * 3600 + 52 * 60;
 
 /// How long SSM may hold a command for a box that has not picked it up
 /// before it gives up on it (SSM `TimeoutSeconds`, minimum 30).
@@ -108,14 +108,11 @@ pub const SSM_DELIVERY_TIMEOUT_SECS: i32 = 120;
 
 /// legacy: `_MKT_OPEN_SECS = 9 * 3600 + 15 * 60` (09:15 IST, seconds-of-day).
 pub const MKT_OPEN_SECS: u32 = 9 * 3600 + 15 * 60;
-/// Market close, 15:40 IST (seconds-of-day). Legacy oracle value was
-/// `15 * 3600 + 30 * 60` (15:30).
+/// Market close, 15:45 IST (seconds-of-day).
 ///
-/// 2026-08-07: moved 15:30 -> 15:40 to follow the NSE Closing Auction change
-/// of 2026-08-03 (canonical: `tickvault_common::constants::MARKET_CLOSE_IST_NANOS`).
-/// While it read 15:30, `is_market_hours` reported FALSE during the closing
-/// auction, so operator/infra actions gated on "outside market hours" could
-/// run against a live session.
+/// 2026-08-07: moved 15:30 -> 15:40 (NSE CAS 1.0, 2026-08-03).
+/// 2026-12-08 (Wave-19A): moved 15:40 -> 15:45 (SEBI CAS 2.0, 2026-12-07;
+/// canonical: `tickvault_common::constants::MARKET_CLOSE_IST_NANOS`).
 ///
 /// NOTE: unlike the in-workspace sites fixed alongside this one, there is NO
 /// `const _: () = assert!(…)` drift-pin here — `aws-lambdas` deliberately does
@@ -123,7 +120,7 @@ pub const MKT_OPEN_SECS: u32 = 9 * 3600 + 15 * 60;
 /// the canonical constant is not in scope. This value is therefore pinned by
 /// TEST only (`market_close_matches_canonical_ist_close`), not by the
 /// compiler. Stated plainly rather than implied.
-pub const MKT_CLOSE_SECS: u32 = 15 * 3600 + 40 * 60;
+pub const MKT_CLOSE_SECS: u32 = 15 * 3600 + 45 * 60;
 /// legacy: `_IST_OFFSET_SECS = 19800  # +05:30`.
 pub const IST_OFFSET_SECS: i64 = 19_800;
 
@@ -1952,7 +1949,7 @@ pub async fn route<S: OpsShell>(event: &Value, shell: &S) -> Value {
         return resp(
             409,
             &json!({
-                "error": "blocked during market hours (09:15-15:40 IST). Re-send with {\"force\": true} to override.",
+                "error": "blocked during market hours (09:15-15:45 IST). Re-send with {\"force\": true} to override.",
                 "action": action,
             }),
         );
@@ -2934,10 +2931,9 @@ mod tests {
     /// If the canonical NSE close moves again, this test must move with it.
     #[test]
     fn market_close_matches_canonical_ist_close() {
-        // MARKET_CLOSE_IST_NANOS == 56_400_000_000_000 (15:40 IST) since the
-        // NSE Closing Auction change of 2026-08-03.
+        // MARKET_CLOSE_IST_NANOS == 56_700_000_000_000 (15:45 IST; Wave-19A SEBI CAS 2.0).
         assert_eq!(
-            MKT_CLOSE_SECS, 56_400,
+            MKT_CLOSE_SECS, 56_700,
             "operator-control market close drifted from the canonical NSE close"
         );
         assert_eq!(MKT_OPEN_SECS, 33_300, "market open drifted");
@@ -3877,7 +3873,7 @@ mod tests {
         for boundary in [
             midnight,
             midnight + 9 * 3600,
-            midnight + 15 * 3600 + 40 * 60,
+            midnight + 15 * 3600 + 45 * 60,
         ] {
             let now = boundary + 1;
             let after = boundary - 1;
@@ -4413,11 +4409,12 @@ mod tests {
         // 2026-11-25: timestamped Dhan index quotes and accurate disk-panel wording.
         // 2026-11-26: private Telegram Mini App launch and in-memory viewer session.
         // 2026-11-27: distinguish the requested historical cutoff from the current market.
+        // 2026-12-08: SEBI CAS 2.0 session close 15:45 IST and destructive lock 15:52 IST.
         let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, CONSOLE_HTML.as_bytes());
         let hex: String = digest.as_ref().iter().map(|b| format!("{b:02x}")).collect();
         assert_eq!(
             hex,
-            "9bb9a70e130df0c93aea6743449881b3b4b009f91e4dc40dfe3b48abce1ae97a"
+            "9f309d758baa117894f652f486abd4020d3cb1ca20c4eff53a59da3351fd50c6"
         );
         assert_eq!(CONSOLE_HTML.len(), 107_071);
     }
@@ -7204,9 +7201,9 @@ data-pull phase, so the system is never blinded mid-trade";
             let body = body_of(&resp);
             assert_eq!(body["market_hours_locked"], true, "{action}");
             let err = body["error"].as_str().unwrap();
-            assert!(err.contains("locked 09:00-15:45 IST"));
+            assert!(err.contains("locked 09:00-15:52 IST"));
             assert!(err.contains("never be re-fetched"));
-            assert!(err.contains("Run after 15:45"));
+            assert!(err.contains("Run after 15:52"));
         }
     }
 
@@ -7267,9 +7264,9 @@ data-pull phase, so the system is never blinded mid-trade";
         assert!(shell.captured_joined().contains("WIPE-COMPLETE"));
     }
 
-    /// Audit PR20 (2026-09-27): the data-destructive lock is its own window,
-    /// 09:00 ≤ t < 15:45 IST, on every day — wider than market hours at both
-    /// ends and not skipped at the weekend.
+    /// Audit PR20 (2026-09-27) + Wave-19A (2026-12-08): the data-destructive
+    /// lock is its own window, 09:00 ≤ t < 15:52 IST, on every day — wider
+    /// than market hours at both ends and not skipped at the weekend.
     #[test]
     fn test_is_data_destructive_locked_boundaries() {
         // 2026-06-01 is a Monday, 2026-06-06 a Saturday; IST = UTC + 05:30.
@@ -7277,9 +7274,9 @@ data-pull phase, so the system is never blinded mid-trade";
             ((1, 3, 29, 59), false), // Mon 08:59:59 IST
             ((1, 3, 30, 0), true),   // Mon 09:00:00 IST — locked (market opens 09:15)
             ((1, 3, 44, 59), true),  // Mon 09:14:59 IST — locked, market_hours is not
-            ((1, 10, 10, 0), true),  // Mon 15:40:00 IST — locked, market_hours is not
-            ((1, 10, 14, 59), true), // Mon 15:44:59 IST
-            ((1, 10, 15, 0), false), // Mon 15:45:00 IST — open
+            ((1, 10, 15, 0), true),  // Mon 15:45:00 IST — locked, market_hours is not
+            ((1, 10, 21, 59), true), // Mon 15:51:59 IST
+            ((1, 10, 22, 0), false), // Mon 15:52:00 IST — open
             ((6, 5, 30, 0), true),   // Sat 11:00 IST — weekends are locked too
             ((6, 12, 0, 0), false),  // Sat 17:30 IST
         ];
@@ -7288,7 +7285,7 @@ data-pull phase, so the system is never blinded mid-trade";
             assert_eq!(is_data_destructive_locked(utc), locked, "{utc}");
         }
         assert_eq!(DATA_DESTRUCTIVE_LOCK_OPEN_SECS, 32_400);
-        assert_eq!(DATA_DESTRUCTIVE_LOCK_CLOSE_SECS, 56_700);
+        assert_eq!(DATA_DESTRUCTIVE_LOCK_CLOSE_SECS, 57_120);
     }
 
     /// The two constants are the rule's window, read from the rule file
@@ -7300,16 +7297,16 @@ data-pull phase, so the system is never blinded mid-trade";
         ))
         .expect("the daily-universe rule file is the authority for this window");
         assert!(
-            rule.contains("Runs the nuke inside 09:00–15:45 IST."),
+            rule.contains("Runs the nuke inside 09:00–15:52 IST."),
             "the rule's nuke window moved; move DATA_DESTRUCTIVE_LOCK_*_SECS with it"
         );
         let hhmm = |secs: u32| format!("{:02}:{:02}", secs / 3600, (secs % 3600) / 60);
         assert_eq!(hhmm(DATA_DESTRUCTIVE_LOCK_OPEN_SECS), "09:00");
-        assert_eq!(hhmm(DATA_DESTRUCTIVE_LOCK_CLOSE_SECS), "15:45");
-        assert!(DATA_DESTRUCTIVE_LOCK_MSG.contains("09:00-15:45"));
+        assert_eq!(hhmm(DATA_DESTRUCTIVE_LOCK_CLOSE_SECS), "15:52");
+        assert!(DATA_DESTRUCTIVE_LOCK_MSG.contains("09:00-15:52"));
     }
 
-    /// 09:05 and 15:42: market_hours is false, the lock is on. Every
+    /// 09:05 and 15:47: market_hours is false, the lock is on. Every
     /// data-destructive action is refused even with force, and a lifecycle
     /// action (which follows market hours) is not.
     #[tokio::test]
@@ -7361,18 +7358,20 @@ data-pull phase, so the system is never blinded mid-trade";
 
     #[test]
     fn test_boundary_minutes_pin_exact_semantics() {
-        // Pinned lock window semantics: 09:15:00 ≤ t < 15:40:00 IST Mon-Fri.
+        // Pinned lock window semantics: 09:15:00 ≤ t < 15:45:00 IST Mon-Fri.
         // 2026-08-07: upper bound moved 15:30 -> 15:40 with the NSE Closing
-        // Auction change of 2026-08-03. While it read 15:30, the destructive-
-        // action lock LIFTED ten minutes before the market actually closed.
+        // Auction change of 2026-08-03.
+        // 2026-12-08: upper bound moved 15:40 -> 15:45 with SEBI CAS 2.0
+        // (effective 2026-12-07).
         // 2026-06-01 is a Monday; IST = UTC + 05:30.
         let cases = [
             ((3, 44, 59), false), // 09:14:59 IST — open
             ((3, 45, 0), true),   // 09:15:00 IST — locked
             ((9, 59, 59), true),  // 15:29:59 IST — locked
-            ((10, 0, 0), true),   // 15:30:00 IST — STILL locked (was open)
-            ((10, 9, 59), true),  // 15:39:59 IST — locked
-            ((10, 10, 0), false), // 15:40:00 IST — open
+            ((10, 0, 0), true),   // 15:30:00 IST — STILL locked
+            ((10, 10, 0), true),  // 15:40:00 IST — STILL locked (was open)
+            ((10, 14, 59), true), // 15:44:59 IST — locked
+            ((10, 15, 0), false), // 15:45:00 IST — open
         ];
         for ((h, m, s), locked) in cases {
             let utc = Utc.with_ymd_and_hms(2026, 6, 1, h, m, s).unwrap();
@@ -7384,7 +7383,7 @@ data-pull phase, so the system is never blinded mid-trade";
     fn test_danger_zone_shows_lock_label_when_market_open() {
         // The label exists, starts hidden, and names the lock honestly.
         assert!(CONSOLE_HTML.contains(r#"id="dangerlock""#));
-        assert!(CONSOLE_HTML.contains("Locked 9:00 AM–3:45 PM IST, every day"));
+        assert!(CONSOLE_HTML.contains("Locked 9:00 AM–3:52 PM IST, every day"));
         assert!(CONSOLE_HTML.contains("even with force"));
         // loadOverview un-hides it from the server's own lock flag (the
         // same predicate the 409 gate reads), falling back to market_hours.

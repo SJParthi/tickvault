@@ -506,7 +506,7 @@ mod tests {
         let mut ep = ClockOffsetEpisode::new();
         assert_eq!(pages(&run(&mut ep, 0, 9 * 3_600, &[HIGH; 5])), 1);
         let mut ep = ClockOffsetEpisode::new();
-        assert_eq!(pages(&run(&mut ep, 0, 15 * 3_600 + 40 * 60, &[HIGH; 5])), 0);
+        assert_eq!(pages(&run(&mut ep, 0, 15 * 3_600 + 45 * 60, &[HIGH; 5])), 0);
     }
 
     #[test]

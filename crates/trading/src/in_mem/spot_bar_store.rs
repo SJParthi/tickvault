@@ -104,8 +104,8 @@ pub const SESSION_SECS: u32 =
     ((MARKET_CLOSE_IST_NANOS - CANDLE_SESSION_OPEN_IST_NANOS) / 1_000_000_000) as u32;
 
 const _: () = assert!(
-    SESSION_SECS == 24_000,
-    "session length must be 400 minutes (09:00-15:40 IST): 15 pre-open + 385 regular"
+    SESSION_SECS == 24_300,
+    "session length must be 405 minutes (09:00-15:45 IST): 15 pre-open + 390 regular"
 );
 
 /// One sealed bar resident in RAM — 48 bytes, `Copy`, no heap.
@@ -681,17 +681,18 @@ mod tests {
         // second-scale frame but 1s/3s/5s), so the RESIDENT sum drops
         // 863 -> 662: 400 + 134 + 80 + 27 + 14 + 7. The second-scale frames
         // are excluded from this sum as they always were.
-        assert_eq!(bars_per_day(TfIndex::M1), 400);
-        assert_eq!(bars_per_day(TfIndex::M3), 134);
-        assert_eq!(bars_per_day(TfIndex::M5), 80);
+        // 2026-12-08 (Wave-19A): SEBI CAS 2.0 moved close 15:40 -> 15:45 IST
+        // (400 -> 405 min = 24_300 s): M1 400->405, M3 134->135, M5 80->81,
+        // M10 40->41, M15=27, M30=14, M60=7; total 702 -> 710.
+        assert_eq!(bars_per_day(TfIndex::M1), 405);
+        assert_eq!(bars_per_day(TfIndex::M3), 135);
+        assert_eq!(bars_per_day(TfIndex::M5), 81);
         assert_eq!(bars_per_day(TfIndex::M15), 27);
         assert_eq!(bars_per_day(TfIndex::M30), 14);
         assert_eq!(bars_per_day(TfIndex::M60), 7);
-        // 2026-09-22: M10 became a native frame (NO VIEWS ANYWHERE), so the
-        // resident sum moves 662 -> 702 (+40 = 24_000 / 600).
-        assert_eq!(bars_per_day(TfIndex::M10), 40);
-        assert_eq!(total_bars_per_day_all_tfs(), 702);
-        assert_eq!(SESSION_SECS, 24_000);
+        assert_eq!(bars_per_day(TfIndex::M10), 41);
+        assert_eq!(total_bars_per_day_all_tfs(), 710);
+        assert_eq!(SESSION_SECS, 24_300);
     }
 
     #[test]
@@ -699,14 +700,8 @@ mod tests {
         // The design envelope: 8 slots (2 feeds × 4 spot SIDs) × 35 days.
         assert_eq!(core::mem::size_of::<RamBar>(), 48, "RamBar must stay 48 B");
         let bytes = estimated_capacity_bytes(35, 8);
-        // 702 × 35 × 8 × 48 = 9_434_880 B ≈ 9.0 MiB
-        // (2026-08-07: 601 -> 618 bars/day with the 385-minute session;
-        //  2026-08-10: 618 -> 831 with M2/M30/M60, operator Quote 13;
-        //  2026-08-28: 831 -> 863 with the 09:00 pre-open open;
-        //  2026-09-19: 863 -> 662 with the nine-frame collapse — D1 and M2
-        //  lost their writers, so their rings are no longer allocated;
-        //  2026-09-22: 662 -> 702 as M10 became a native frame.)
-        assert_eq!(bytes, 9_434_880);
+        // 710 × 35 × 8 × 48 = 9_542_400 B ≈ 9.1 MiB (Wave-19A: 702 -> 710)
+        assert_eq!(bytes, 9_542_400);
         assert!(
             bytes < 40 * 1024 * 1024,
             "spot ring envelope must stay under 40 MB (got {bytes})"
@@ -895,7 +890,7 @@ mod tests {
         // M2/M30/M60, then 831 -> 863 with the 09:00 pre-open open, then
         // 863 -> 662 with the 2026-09-19 nine-frame collapse, then 662 -> 702
         // when M10 became a native frame on 2026-09-22).
-        assert_eq!(stats.estimated_bytes, 2 * 702 * 48);
+        assert_eq!(stats.estimated_bytes, 2 * 710 * 48);
     }
 
     #[test]
@@ -905,10 +900,8 @@ mod tests {
         // excluded from the RAM-resident bar total + byte estimate; the
         // session formula stays honest for the future GDF capacity flip.
         //
-        // 2026-09-19 nine-frame collapse: sixteen second-scale frames became
-        // THREE (1s/3s/5s), so the placeholder heap is 3 × 48 B = 144 B/slot
-        // (was 768) and the would-be formula cost falls 80_440 -> 36_800.
-        assert_eq!(bars_per_day(TfIndex::S1), 24_000);
+        // 2026-12-08 (Wave-19A): 24_000 -> 24_300 s (405 min, 09:00-15:45 IST).
+        assert_eq!(bars_per_day(TfIndex::S1), 24_300);
         // 2026-10-22 (plan item 62): 3s and 5s removed, ONE second-scale frame.
         let mut gated_formula_total = 0u32;
         let mut gated_frames = 0usize;
@@ -919,25 +912,13 @@ mod tests {
             }
         }
         assert_eq!(gated_frames, 1, "second-scale frame count drifted");
-        // 2026-08-07: 75_413 -> 77_422 with the 385-minute session;
-        // 2026-08-28: 77_422 -> 80_440 with the 400-minute one;
-        // 2026-09-19: 80_440 -> 36_800 with the nine-frame collapse. These
-        // are the GDF-gated second-scale frames — capacity-1 placeholders
-        // today, so the number is the would-be formula cost, not allocated
-        // memory.
-        // 2026-10-22: 36_800 -> 24_000 with 3s and 5s removed (plan item 62).
-        assert_eq!(gated_formula_total, 24_000, "gated formula sum drifted");
-        // The resident total + byte estimate exclude the gated frames.
-        // 2026-08-10: 618 -> 831 with M2/M30/M60 (operator Quote 13);
-        // 2026-09-19: 863 -> 662 as D1 and M2 lost their writers. M30/M60
-        // are minute-scale, so unlike the GDF-gated second frames they ARE
-        // resident and DO count toward the byte estimate. 2026-09-22: 662 -> 702
-        // with M10 (minute-scale, so resident).
-        assert_eq!(total_bars_per_day_all_tfs(), 702);
+        assert_eq!(gated_formula_total, 24_300, "gated formula sum drifted");
+        // The resident total + byte estimate exclude the gated frames (Wave-19A: 702 -> 710).
+        assert_eq!(total_bars_per_day_all_tfs(), 710);
         let store = SpotBarStore::new(35);
         store.append_sealed(key(), TfIndex::M1, bar(OPEN0, 1.0));
         let stats = store.stats();
-        assert_eq!(stats.estimated_bytes, 702 * 35 * 48);
+        assert_eq!(stats.estimated_bytes, 710 * 35 * 48);
         let slot = store.find_slot(key()).expect("slot exists");
         let rings = slot.rings.read();
         assert_eq!(rings.len(), TF_COUNT, "one ring per TfIndex ordinal");

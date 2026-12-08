@@ -127,8 +127,8 @@ use super::{
     DepthIngest, DrainCounters, append_inline_depth, drain_depth_frame, unknown_packet_skip,
 };
 
-/// 15:45 IST — the pass may start (five minutes after the 15:40 capture end).
-pub const AFTER_CLOSE_DEPTH_START_SECS_IST: u64 = 15 * 3_600 + 45 * 60;
+/// 15:50 IST — the pass may start (five minutes after the 15:45 capture end; Wave-19A).
+pub const AFTER_CLOSE_DEPTH_START_SECS_IST: u64 = 15 * 3_600 + 50 * 60;
 /// 07:15 IST the NEXT morning — the pass stops starting new work. The window
 /// wraps midnight: `[15:45, 24:00) ∪ [00:00, 07:15)`. Operator Quote 31
 /// (2026-10-21): the day's write-back finishes the same day, so the box stays

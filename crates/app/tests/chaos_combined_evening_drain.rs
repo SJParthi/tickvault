@@ -42,8 +42,8 @@ use tickvault_storage::ws_frame_spill::WAL_REPLAY_MAX_FRAMES_PER_BOOT;
 const DAY: i32 = 739_910;
 const IST_OFFSET_SECS: i64 = 19_800;
 const SECS_PER_DAY: i64 = 86_400;
-/// 15:40 IST, when the drain-hold supervisor starts looking.
-const SUPERVISOR_START_SECS_IST: i64 = 15 * 3_600 + 40 * 60;
+/// 15:45 IST, when the drain-hold supervisor starts looking.
+const SUPERVISOR_START_SECS_IST: i64 = 15 * 3_600 + 45 * 60;
 /// 07:30 IST, the drain-hold ceiling (supervisor stops looking).
 const SUPERVISOR_END_SECS_IST: i64 = 7 * 3_600 + 30 * 60;
 const MINUTE: i64 = 60;

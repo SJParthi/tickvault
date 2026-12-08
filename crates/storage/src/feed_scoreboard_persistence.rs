@@ -1110,7 +1110,7 @@ mod tests {
         // fabricated zero (Rule 11).
         assert_eq!(LAG_FLOOR_MS_DHAN, 1000);
         assert_eq!(SCOREBOARD_UNAVAILABLE_SENTINEL, -1);
-        assert_eq!(SCOREBOARD_SESSION_MINUTES, 385);
+        assert_eq!(SCOREBOARD_SESSION_MINUTES, 390);
     }
 
     #[test]

@@ -38,7 +38,7 @@ on:
   workflow_dispatch:
     inputs:
       confirm:
-        description: 'Type DELETE-PROD-LOG-STREAMS to confirm. Deletes every log stream under /tickvault/prod/* and /aws/lambda/tv-prod-*. Groups, filters and alarms are kept. Refused 09:00-15:45 IST on weekdays.'
+        description: 'Type DELETE-PROD-LOG-STREAMS to confirm. Deletes every log stream under /tickvault/prod/* and /aws/lambda/tv-prod-*. Groups, filters and alarms are kept. Refused 09:00-15:52 IST on weekdays.'
         required: true
 
 concurrency:
@@ -81,8 +81,8 @@ jobs:
           # Never wipe them while the market is open.
           DOW=$(TZ=Asia/Kolkata date +%u); MUHURAT=no; grep -A1 -xF '[[trading.muhurat_trading_dates]]' config/base.toml | grep -qxF "date = \"$(TZ=Asia/Kolkata date +%F)\"" && MUHURAT=yes
           HM=$(TZ=Asia/Kolkata date +%H%M)
-          if [ "$MUHURAT" = "yes" ] || { [ "$DOW" -le 5 ] && [ "$HM" -ge 0900 ] && [ "$HM" -lt 1545 ]; }; then
-            echo "::error::refused: it is $(TZ=Asia/Kolkata date '+%a %H:%M') IST, inside the 09:00-15:45 weekday session or on a Muhurat date."
+          if [ "$MUHURAT" = "yes" ] || { [ "$DOW" -le 5 ] && [ "$HM" -ge 0900 ] && [ "$HM" -lt 1552 ]; }; then
+            echo "::error::refused: it is $(TZ=Asia/Kolkata date '+%a %H:%M') IST, inside the 09:00-15:52 weekday session or on a Muhurat date."
             exit 1
           fi
           echo "confirmed; outside the session window"
@@ -141,7 +141,7 @@ jobs:
             local dow hm
             dow=$(TZ=Asia/Kolkata date +%u); grep -A1 -xF '[[trading.muhurat_trading_dates]]' config/base.toml | grep -qxF "date = \"$(TZ=Asia/Kolkata date +%F)\"" && return 0
             hm=$(TZ=Asia/Kolkata date +%H%M)
-            [ "$dow" -le 5 ] && [ "$hm" -ge 0900 ] && [ "$hm" -lt 1545 ]
+            [ "$dow" -le 5 ] && [ "$hm" -ge 0900 ] && [ "$hm" -lt 1552 ]
           }
           # One stream. ResourceNotFound means it is already gone (a
           # Lambda can rotate a stream between list and delete), which is
@@ -187,7 +187,7 @@ jobs:
               *groww*) echo "SKIP $group (bruteX-owned, read-only)"; continue ;;
             esac
             if in_session; then
-              echo "::error::stopped before $group: it is now $(TZ=Asia/Kolkata date '+%a %H:%M') IST, inside the 09:00-15:45 weekday session. Re-run after 15:45."
+              echo "::error::stopped before $group: it is now $(TZ=Asia/Kolkata date '+%a %H:%M') IST, inside the 09:00-15:52 weekday session. Re-run after 15:52."
               exit 1
             fi
             STREAMS=$(mktemp)

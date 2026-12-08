@@ -3036,8 +3036,8 @@ mod tests {
         );
         assert_eq!(
             LIVE_FINAL_SECS_OF_DAY_IST,
-            15 * 3600 + 44 * 60 + 5,
-            "15:44:05 today"
+            15 * 3600 + 49 * 60 + 5,
+            "15:49:05 today"
         );
         assert!(
             LIVE_FINAL_SECS_OF_DAY_IST
@@ -3832,7 +3832,7 @@ mod tests {
         // minutes that were previously dropped from both sides before the join
         // and therefore never verified at all.
         let total = (SESSION_CLOSE_SECS_OF_DAY_IST - SESSION_OPEN_SECS_OF_DAY_IST) / 60;
-        assert_eq!(total, 385, "09:15-15:40 is 385 one-minute buckets");
+        assert_eq!(total, 390, "09:15-15:45 is 390 one-minute buckets");
     }
 
     /// I-P1-11: Dhan reuses numeric security_ids across segments, so the join
@@ -4111,9 +4111,9 @@ mod tests {
         // connected the number to the universe it had to cover, so nobody
         // could see it had stopped being enough.
         assert_eq!(
-            SESSION_MINUTES, 385,
-            "09:15 to 15:40 is 385 minutes — the close tracks the canonical \
-             persistence end, not a literal (merge resolution 2026-08-25)"
+            SESSION_MINUTES, 390,
+            "09:15 to 15:45 is 390 minutes — the close tracks the canonical \
+             persistence end, not a literal (SEBI CAS 2.0 2026-12-08)"
         );
         assert_eq!(
             LIVE_ROW_LIMIT,

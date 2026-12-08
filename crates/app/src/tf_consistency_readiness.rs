@@ -74,10 +74,10 @@ const SESSION_OPEN_SECS_OF_DAY: i64 = 33_300;
 /// `test_sealed_target_is_the_latest_natural_end_below_the_hourly_bar`.
 pub const TF_VERIFY_SEALED_TARGET_SECS_OF_DAY_IST: i64 = 15 * 3600 + 45 * 60;
 
-/// The wait gives up at 15:55:00 IST: the target plus the 240 s catch-up
-/// margin, one 5 s sweep, and about six minutes for the seal writer and the
-/// QuestDB WAL apply. Well before the 16:30 stop.
-pub const TF_VERIFY_READY_DEADLINE_SECS_OF_DAY_IST: i64 = 15 * 3600 + 55 * 60;
+/// The wait gives up at 16:00:00 IST: the 15:45 target plus the 240 s catch-up
+/// margin, one 5 s sweep (15:49:05), and ~11 minutes for the seal writer and
+/// QuestDB WAL apply. Well before the 16:15 hourly end and 16:30 stop.
+pub const TF_VERIFY_READY_DEADLINE_SECS_OF_DAY_IST: i64 = 16 * 3600;
 
 const _: () = assert!(
     TF_VERIFY_READY_DEADLINE_SECS_OF_DAY_IST

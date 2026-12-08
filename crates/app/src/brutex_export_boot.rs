@@ -769,7 +769,7 @@ pub fn spawn_brutex_export_loop(
         return None;
     }
     tickvault_storage::partition_archive::daily_export::register_brutex_export_metrics();
-    info!("brutex daily export ARMED (after 15:45 IST on session days)");
+    info!("brutex daily export ARMED (after 15:50 IST on session days)");
     let carry = std::sync::Arc::new(std::sync::Mutex::new(LoopCarry::default()));
     Some(tokio::spawn(async move {
         loop {
@@ -1287,7 +1287,7 @@ mod tests {
         assert_eq!(session_day_step(open, open, st, 0, &[]), DayStep::Run);
         let soft = reasons(&["deferred_depth_marks", "spill_pending:ticks"]);
         assert_eq!(session_day_step(open, open, st, 0, &soft), DayStep::Wait);
-        let soft_deadline = 18 * 3600;
+        let soft_deadline = 18 * 3600 + 5 * 60;
         assert_eq!(open + EXPORT_SOFT_WAIT_SECS, soft_deadline);
         assert_eq!(
             session_day_step(soft_deadline - 1, open, st, 0, &soft),
@@ -1305,12 +1305,12 @@ mod tests {
                 "{hard}"
             );
         }
-        let give_up = 20 * 3600 + 45 * 60;
+        let give_up = 20 * 3600 + 50 * 60;
         assert_eq!(open + EXPORT_GIVE_UP_AFTER_SECS, give_up);
         assert!(within_session_horizon(give_up - 1, open));
         assert!(
             !within_session_horizon(give_up, open),
-            "past 20:45 it is a catch-up day, never a time give-up"
+            "past 20:50 it is a catch-up day, never a time give-up"
         );
         assert!(!within_session_horizon(SECS_PER_DAY + 3_600, open));
         let spent = DayState {
@@ -2044,7 +2044,7 @@ mod tests {
     #[test]
     fn test_the_archive_leg_opens_after_the_archiver_sort_window() {
         let leg_open =
-            crate::daily_archive_boot::window_open_secs_of_day("15:40:00").expect("open");
+            crate::daily_archive_boot::window_open_secs_of_day("15:45:00").expect("open");
         let sort_end =
             tickvault_storage::partition_archive::daily_export::archiver_sort_end_secs(TRADING)
                 .expect("end");

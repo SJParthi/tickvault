@@ -1729,7 +1729,7 @@ mod tests {
         let evening = ist(2026, 11, 9, 18, 30, 0);
         assert_eq!(
             last_depth_arrival_ist(evening, false, None),
-            ist(2026, 11, 9, 15, 44, 0)
+            ist(2026, 11, 9, 15, 49, 0)
         );
         let cannot = |table: &str, p: &str, now, muhurat, trusted| {
             depth_hour_cannot_clear_tonight(table, p, now, muhurat, None, trusted)
@@ -1778,7 +1778,7 @@ mod tests {
         // yesterday a Muhurat day keeps it counted.
         assert_eq!(
             last_depth_arrival_ist(night, false, Some(false)),
-            ist(2026, 11, 9, 15, 44, 0)
+            ist(2026, 11, 9, 15, 49, 0)
         );
         assert_eq!(
             last_depth_arrival_ist(night, true, Some(true)),
@@ -1799,7 +1799,7 @@ mod tests {
         // The flag about TODAY never decides a before-09:00 reading.
         assert_eq!(
             last_depth_arrival_ist(night, true, Some(false)),
-            ist(2026, 11, 9, 15, 44, 0)
+            ist(2026, 11, 9, 15, 49, 0)
         );
         // At 09:00 the session day moves to today.
         let before_open = ist(2026, 11, 10, 8, 59, 59);
@@ -1808,7 +1808,7 @@ mod tests {
         assert!(!cannot(DEPTH, "2026-11-09T19", at_open, false, true));
         assert_eq!(
             last_depth_arrival_ist(at_open, false, None),
-            ist(2026, 11, 10, 15, 44, 0)
+            ist(2026, 11, 10, 15, 49, 0)
         );
     }
 

@@ -1498,17 +1498,17 @@ mod dp_gate_and_rearm_tests {
         assert!(!limits.skip_depth, "90% and above may export depth");
         assert_eq!(limits.max_partitions, Some(1));
 
-        // 08:45 is the first gated second; 15:40 the first free one.
+        // 08:45 is the first gated second; 15:45 the first free one.
         assert_eq!(
             pressure_pass_limits(ist(8, 45), trading_day(), 80).1,
             Some(PressureGateReason::InSession)
         );
         assert_eq!(
-            pressure_pass_limits(ist(15, 40), trading_day(), 95).1,
+            pressure_pass_limits(ist(15, 45), trading_day(), 95).1,
             Some(PressureGateReason::OffSessionDeadline)
         );
         assert_eq!(
-            pressure_pass_limits(ist(15, 39), trading_day(), 95).1,
+            pressure_pass_limits(ist(15, 44), trading_day(), 95).1,
             Some(PressureGateReason::InSessionEmergency)
         );
         for r in [
@@ -1706,8 +1706,8 @@ mod dp_gate_and_rearm_tests {
             rearm_window_key(ist(13, 59), hot)
         );
         assert_ne!(
-            rearm_window_key(ist(15, 40), hot),
-            rearm_window_key(ist(15, 39), hot),
+            rearm_window_key(ist(15, 45), hot),
+            rearm_window_key(ist(15, 44), hot),
             "the close moves the key"
         );
         assert_ne!(

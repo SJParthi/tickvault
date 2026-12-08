@@ -163,7 +163,7 @@ fn test_set_muhurat_session_gates_the_widening_on_the_flag_and_the_window() {
     let mut muhurat = MultiTfAggregator::new(FeedStrategy::DEFAULT);
     muhurat.set_muhurat_session(true);
     for secs_of_day in [
-        56_400_u32,                                // 15:40, regular close
+        56_700_u32,                                // 15:45, regular close
         MUHURAT_PERSIST_START_SECS_OF_DAY_IST - 1, // 17:59:59
         MUHURAT_PERSIST_END_SECS_OF_DAY_IST,       // 19:30, Muhurat close
     ] {

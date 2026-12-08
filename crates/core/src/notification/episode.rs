@@ -2425,9 +2425,9 @@ mod tests {
         // 15:29 IST (in-session, under the bound): live.
         let outcome = reg.tick(ist_ms(15, 29), &cfg());
         assert!(outcome.expired.is_empty());
-        // 15:40 IST: out of session but the bound (15:34) already passed —
+        // 15:45 IST: out of session and past the stale bound —
         // the session gate lifts the exemption and the bubble closes.
-        let after_close = ist_ms(15, 40);
+        let after_close = ist_ms(15, 45);
         assert!(
             after_close - opened >= EPISODE_DOWN_STALE_EXPIRE_SECS * 1000,
             "test setup: past the stale bound"
@@ -2464,17 +2464,16 @@ mod tests {
 
     #[test]
     fn test_in_ist_session_bounds() {
-        // [09:15, 15:40) IST, inclusive-exclusive; lockstep with the
-        // canonical MARKET_OPEN/CLOSE nanos constants.
-        // 2026-08-07: end 15:30 -> 15:40 (NSE CAS change of 2026-08-03).
+        // [09:15, 15:45) IST, inclusive-exclusive; lockstep with the
+        // canonical MARKET_OPEN/CLOSE nanos constants (Wave-19A SEBI CAS 2.0).
         assert_eq!(SESSION_START_SECS_OF_DAY_IST, 9 * 3600 + 15 * 60);
-        assert_eq!(SESSION_END_SECS_OF_DAY_IST, 15 * 3600 + 40 * 60);
+        assert_eq!(SESSION_END_SECS_OF_DAY_IST, 15 * 3600 + 45 * 60);
         assert!(in_ist_session(ist_ms(9, 15)));
         assert!(in_ist_session(ist_ms(12, 0)));
         assert!(in_ist_session(ist_ms(15, 29)));
-        assert!(in_ist_session(ist_ms(15, 30))); // now IN session
-        assert!(in_ist_session(ist_ms(15, 39))); // the new last minute
-        assert!(!in_ist_session(ist_ms(15, 40)));
+        assert!(in_ist_session(ist_ms(15, 30)));
+        assert!(in_ist_session(ist_ms(15, 44))); // the new last minute
+        assert!(!in_ist_session(ist_ms(15, 45)));
         assert!(!in_ist_session(ist_ms(9, 14)));
         assert!(!in_ist_session(ist_ms(21, 43)));
         assert!(!in_ist_session(0));

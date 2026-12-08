@@ -809,8 +809,8 @@ pub struct ScoreboardConfig {
     #[serde(default = "default_scoreboard_enabled")]
     pub presence_fold_enabled: bool,
     /// IST seconds-of-day for the daily aggregation trigger. Default
-    /// 56_700 = 15:45:00 IST (after the 15:31 cross-verify + the 15:40
-    /// tick-conservation audit).
+    /// 57_000 = 15:50:00 IST (5 min past the 15:45 close, after the 15:46
+    /// cross-verify + the 15:45/15:50 post-close audits; Wave-19A).
     #[serde(default = "default_scoreboard_trigger_secs")]
     pub trigger_secs_of_day_ist: u32,
 }
@@ -819,7 +819,7 @@ fn default_scoreboard_enabled() -> bool {
     true
 }
 fn default_scoreboard_trigger_secs() -> u32 {
-    15 * 3600 + 45 * 60 // 56_700 = 15:45:00 IST
+    15 * 3600 + 50 * 60 // 57_000 = 15:50:00 IST
 }
 
 impl Default for ScoreboardConfig {
@@ -5421,8 +5421,8 @@ mod tests {
         assert!(sb.coverage_detail_rows);
         assert!(sb.presence_fold_enabled);
         assert_eq!(
-            sb.trigger_secs_of_day_ist, 56_700,
-            "trigger must default to 15:45:00 IST"
+            sb.trigger_secs_of_day_ist, 57_000,
+            "trigger must default to 15:50:00 IST (Wave-19A)"
         );
     }
 
@@ -5448,7 +5448,7 @@ mod tests {
         assert!(!off.scoreboard.enabled, "rollback flag must stick");
         // Partial section: unspecified keys fill from serde defaults.
         assert!(off.scoreboard.telegram_enabled);
-        assert_eq!(off.scoreboard.trigger_secs_of_day_ist, 56_700);
+        assert_eq!(off.scoreboard.trigger_secs_of_day_ist, 57_000);
         // Missing section entirely → full defaults, never an error.
         let missing: Wrapper = Figment::new()
             .merge(Toml::string("[feeds]\ndhan_enabled = true\n"))

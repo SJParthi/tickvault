@@ -24,7 +24,8 @@ market_open_time = "09:00:00"
 #      the REASSURING direction, so a genuine feed death at 15:32 arrived after
 #      the all-done card.
 # Pinned by config_close_time_matches_session_end so it cannot drift a third time.
-market_close_time = "15:40:00"
+# 2026-12-08 (Wave-19A): 15:40 -> 15:45, matching TICK_PERSIST_END_SECS_OF_DAY_IST (56_700) for SEBI CAS 2.0 (effective 2026-12-07).
+market_close_time = "15:45:00"
 order_cutoff_time = "15:29:00"
 data_collection_start = "09:00:00"
 # 2026-09-03: NOT moved to 15:40 with the close above, deliberately. Both
@@ -820,7 +821,7 @@ enabled                 = true
 telegram_enabled        = true
 coverage_detail_rows    = true   # per-instrument detail rows (populated by PR-4)
 presence_fold_enabled   = true   # hot-path presence fold (lands in PR-4)
-trigger_secs_of_day_ist = 56700  # 15:45:00 IST
+trigger_secs_of_day_ist = 57000  # 15:50:00 IST (Wave-19A: 5 min past 15:45 close)
 
 # ===========================================================================
 # Shared Dhan Data-API REST pacing (operator directive 2026-07-14: pace

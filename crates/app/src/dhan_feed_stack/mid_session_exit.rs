@@ -160,8 +160,8 @@ mod tests {
         for day in [None, evening] {
             assert!(!is_mid_session_exit_in(hm(8, 59) + 59, day));
             assert!(is_mid_session_exit_in(hm(9, 0), day));
-            assert!(is_mid_session_exit_in(hm(15, 39) + 59, day));
-            assert!(!is_mid_session_exit_in(hm(15, 40), day));
+            assert!(is_mid_session_exit_in(hm(15, 44) + 59, day));
+            assert!(!is_mid_session_exit_in(hm(15, 45), day));
         }
     }
 

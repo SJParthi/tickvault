@@ -363,8 +363,8 @@ fn sweep(agg: &mut MultiTfAggregator, wall_secs: u32, close: bool, out: &mut Wri
 
 /// The session start (09:00 IST), where the fold starts admitting trades.
 const SESSION_START: u32 = DAY + 32_400;
-/// The session end (15:40 IST), where the fold stops admitting trades.
-const SESSION_END: u32 = DAY + 56_400;
+/// The session end (15:45 IST), where the fold stops admitting trades.
+const SESSION_END: u32 = DAY + 56_700;
 /// The close term's delay: the margin plus one 5 s sweep interval (the app's
 /// `close_seal::CLOSE_SEAL_DELAY_SECS`, 245 s).
 const CLOSE_DELAY: u32 = MARGIN + 5;

@@ -114,10 +114,9 @@ use tickvault_storage::tf_consistency_audit_persistence::{
 use tickvault_storage::tick_persistence::TICKS_TABLE;
 use tickvault_trading::candles::TfIndex;
 
-/// IST seconds-of-day of the daily trigger (15:40:00) — after the Dhan
-/// 15:30:05 close-time force-seal (+ ~100ms drain cadence) and the 15:31
-/// cross-verify burst, before the 15:45 scoreboard and the 17:30 auto-stop.
-pub const TF_VERIFY_TRIGGER_SECS_OF_DAY_IST: u32 = 15 * 3600 + 40 * 60; // 56_400
+/// IST seconds-of-day of the daily trigger (15:45:00; Wave-19A SEBI CAS 2.0) —
+/// at session close, before the 15:50 scoreboard and the 16:30 auto-stop.
+pub const TF_VERIFY_TRIGGER_SECS_OF_DAY_IST: u32 = 15 * 3600 + 45 * 60; // 56_700
 
 /// Hard wall-clock budget for the whole run (both passes). Checked between
 /// SIDs; on exceed the remaining SIDs count as read-degraded and the run
@@ -213,10 +212,8 @@ const SECS_PER_DAY: i64 = 86_400;
 /// buckets the fold no longer seals, and would label M30/H1 windows 09:00 /
 /// 09:30 while the stored rows sit at 09:15 / 09:45.
 const SESSION_OPEN_SECS_OF_DAY_IST: u32 = 33_300;
-/// 15:30:00 IST as seconds-of-day (exclusive session close).
-// 2026-08-07: 55_800 (15:30) -> 56_400 (15:40) with the NSE CAS change of
-// 2026-08-03 (see `MARKET_CLOSE_IST_NANOS`); the assert below pins the drift.
-const SESSION_CLOSE_SECS_OF_DAY_IST: u32 = 56_400;
+/// 15:45:00 IST as seconds-of-day (exclusive session close; Wave-19A SEBI CAS 2.0).
+const SESSION_CLOSE_SECS_OF_DAY_IST: u32 = 56_700;
 const _: () = assert!(
     SESSION_OPEN_SECS_OF_DAY_IST as i64 * NANOS_PER_SEC == MARKET_OPEN_IST_NANOS,
     "the candle grid opens at the market open (09:15 IST)"
@@ -2264,18 +2261,18 @@ pub fn spawn_tf_consistency_tasks(
                     }
                     info!(
                         now = %now_ist.time(),
-                        "tf_consistency: late boot (past 15:40 IST) — running the day's \
+                        "tf_consistency: late boot (past 15:45 IST) — running the day's \
                          verification now as a catch-up (DEDUP-idempotent)"
                     );
                 }
                 TfVerifyStart::SleepThenRun(secs_until) => {
-                    info!(secs_until, "tf_consistency: sleeping until 15:40:00 IST");
+                    info!(secs_until, "tf_consistency: sleeping until 15:45:00 IST");
                     tokio::time::sleep(std::time::Duration::from_secs(secs_until)).await;
                 }
             }
             let target = date_override.unwrap_or(today_ist);
             let summary = run_tf_consistency(&qcfg, target).await;
-            info!("PROOF: tf_consistency verifier fired @ 15:40:00 IST");
+            info!("PROOF: tf_consistency verifier fired @ 15:45:00 IST");
             // F4: the forced flag rides along so the notify predicate can
             // keep a forced run's answer LOUD (no_data included).
             Ok(Some((summary, force_now)))
@@ -2471,7 +2468,7 @@ mod tests {
 
     #[test]
     fn test_decide_tf_verify_start_trigger_constant_is_1540_ist() {
-        assert_eq!(TF_VERIFY_TRIGGER_SECS_OF_DAY_IST, 56_400);
+        assert_eq!(TF_VERIFY_TRIGGER_SECS_OF_DAY_IST, 56_700);
     }
 
     // -------------------------------------------------------------------
@@ -2524,8 +2521,8 @@ mod tests {
 
     #[test]
     fn test_decide_tf_verify_start_sleeps_before_trigger() {
-        // 15:39:00 IST → sleep 60s to 15:40:00.
-        let now = 15 * 3600 + 39 * 60;
+        // 15:44:00 IST → sleep 60s to 15:45:00.
+        let now = 15 * 3600 + 44 * 60;
         assert_eq!(
             decide_tf_verify_start(now, true, false),
             TfVerifyStart::SleepThenRun(60)
@@ -2636,7 +2633,7 @@ mod tests {
     fn test_deterministic_run_ts_nanos_is_1540_of_target_day() {
         let day = 20_000_i64 * 86_400 * NANOS_PER_SEC;
         let run_ts = deterministic_run_ts_nanos(day);
-        assert_eq!((run_ts - day) / NANOS_PER_SEC, 56_400, "15:40:00 IST");
+        assert_eq!((run_ts - day) / NANOS_PER_SEC, 56_700, "15:45:00 IST");
     }
 
     // -------------------------------------------------------------------
@@ -2737,27 +2734,26 @@ mod tests {
     }
 
     /// Per-TF daily bucket counts pinned as literals — each equals
-    /// ceil(385 / minutes-per-bucket) for the 385-minute session.
+    /// ceil(390 / minutes-per-bucket) for the 390-minute session.
     ///
     /// 2026-08-07 (NSE CAS change of 2026-08-03, session 375 -> 385 min):
-    /// M3 125 -> 129, M5 75 -> 77, M15 25 -> 26. Note M15 no longer divides
-    /// evenly (385 / 15 = 25.67), so its FINAL window is now a partial
-    /// [15:30, 15:40) bucket where it used to land exactly on the close —
-    /// the `is_final` truncation path, previously exercised only by M3/M5,
-    /// now covers M15 too.
+    /// M3 125 -> 129, M5 75 -> 77, M15 25 -> 26.
+    /// 2026-12-08 (SEBI CAS 2.0 effective 2026-12-07, session 385 -> 390 min):
+    /// M3 129 -> 130, M5 77 -> 78, M15 stays 26 (now divides evenly).
     #[test]
     fn test_bucket_grid_daily_counts_all_3_tfs() {
         // 2026-08-28: 385 -> 400 minute session (09:00 pre-open open).
         // 2026-10-05: back to 385 (candles start at 09:15 again).
+        // 2026-12-08: 385 -> 390 (SEBI CAS 2.0 close 15:40 -> 15:45).
         let expected: [(TfIndex, usize); 3] =
-            [(TfIndex::M3, 129), (TfIndex::M5, 77), (TfIndex::M15, 26)];
+            [(TfIndex::M3, 130), (TfIndex::M5, 78), (TfIndex::M15, 26)];
         for (tf, count) in expected {
             let grid = bucket_grid(tf.seconds_per_bucket());
             assert_eq!(grid.len(), count, "window count for {}", tf.display_name());
-            // ceil(385 / S_minutes) cross-check computed independently.
+            // ceil(390 / S_minutes) cross-check computed independently.
             let s_min = (tf.seconds_per_bucket() / 60) as usize;
-            assert_eq!(count, 385usize.div_ceil(s_min), "{}", tf.display_name());
-            // Exactly the last window is final; every end ≤ 15:30.
+            assert_eq!(count, 390usize.div_ceil(s_min), "{}", tf.display_name());
+            // Exactly the last window is final; every end ≤ 15:45.
             assert!(grid.last().is_some_and(|w| w.is_final));
             assert_eq!(grid.iter().filter(|w| w.is_final).count(), 1);
             for w in &grid {
@@ -2769,11 +2765,11 @@ mod tests {
 
     #[test]
     fn test_bucket_grid_partial_final_windows_truncate_at_close() {
-        // 2026-10-05: from the 09:15 open the 385-minute session is ODD, so
-        // M2's last window is the single-minute partial [15:39, 15:40).
+        // 2026-12-08: from 09:15 the 390-minute session is EVEN, so M2's last
+        // window is [15:43, 15:45).
         let m2 = bucket_grid(120);
         let last = m2.last().expect("windows");
-        assert_eq!(last.start_secs_of_day, 15 * 3600 + 39 * 60);
+        assert_eq!(last.start_secs_of_day, 15 * 3600 + 43 * 60);
         assert_eq!(
             last.end_effective_secs_of_day,
             SESSION_CLOSE_SECS_OF_DAY_IST
@@ -3613,7 +3609,8 @@ mod tests {
         // 2026-10-05: back to 09:15 (candles start at the market open).
         assert_eq!(SESSION_OPEN_SECS_OF_DAY_IST, 33_300);
         // 2026-08-07: 15:30 -> 15:40 (NSE CAS change 2026-08-03).
-        assert_eq!(SESSION_CLOSE_SECS_OF_DAY_IST, 56_400);
+        // 2026-12-08: 15:40 -> 15:45 (SEBI CAS 2.0 effective 2026-12-07).
+        assert_eq!(SESSION_CLOSE_SECS_OF_DAY_IST, 56_700);
         assert_eq!(
             i64::from(SESSION_OPEN_SECS_OF_DAY_IST) * NANOS_PER_SEC,
             MARKET_OPEN_IST_NANOS
@@ -3656,10 +3653,10 @@ mod tests {
         // 03:00 IST — the GIFT-Nifty overnight signature.
         let overnight = vec![row(3 * 3600, 1.0, 1.0, 1.0, 1.0, 0, 1)];
         assert!(has_out_of_session_1m_row(&overnight, DAY_START));
-        // Boundary: exactly 15:40:00 is OUT of session (close is exclusive).
-        let at_close = vec![row(56_400, 1.0, 1.0, 1.0, 1.0, 0, 1)];
+        // Boundary: exactly 15:45:00 is OUT of session (close is exclusive).
+        let at_close = vec![row(56_700, 1.0, 1.0, 1.0, 1.0, 0, 1)];
         assert!(has_out_of_session_1m_row(&at_close, DAY_START));
-        // Boundary: 09:14:59 is OUT; 09:15:00 and 15:39:00 are IN.
+        // Boundary: 09:14:59 is OUT; 09:15:00 and 15:44:00 are IN.
         // 2026-10-05: no pre-open bar exists any more, so a 09:00-09:14 1m
         // row is out of session again.
         let before_open = vec![row(33_299, 1.0, 1.0, 1.0, 1.0, 0, 1)];
@@ -3668,7 +3665,7 @@ mod tests {
         assert!(has_out_of_session_1m_row(&pre_open, DAY_START));
         let in_session = vec![
             row(33_300, 1.0, 1.0, 1.0, 1.0, 0, 1),
-            row(55_740, 1.0, 1.0, 1.0, 1.0, 0, 1),
+            row(56_640, 1.0, 1.0, 1.0, 1.0, 0, 1),
         ];
         assert!(!has_out_of_session_1m_row(&in_session, DAY_START));
         assert!(!has_out_of_session_1m_row(&[], DAY_START));

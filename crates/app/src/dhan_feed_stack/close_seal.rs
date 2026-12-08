@@ -263,9 +263,9 @@ mod close_seal_cutoff_tests {
     #[test]
     fn test_close_seal_cutoff_zero_until_end_plus_margin_plus_interval() {
         let plan = regular();
-        assert_eq!(plan.cutoff(at(15, 44, 4), at(15, 39, 50)), 0);
-        assert_eq!(plan.cutoff(at(15, 44, 5), at(15, 39, 50)), at(16, 40, 0));
-        assert_eq!(plan.cutoff(at(16, 20, 0), at(15, 39, 50)), at(16, 40, 0));
+        assert_eq!(plan.cutoff(at(15, 49, 4), at(15, 39, 50)), 0);
+        assert_eq!(plan.cutoff(at(15, 49, 5), at(15, 39, 50)), at(16, 45, 0));
+        assert_eq!(plan.cutoff(at(16, 20, 0), at(15, 39, 50)), at(16, 45, 0));
     }
 
     #[test]
@@ -275,7 +275,7 @@ mod close_seal_cutoff_tests {
         assert_eq!(plan.cutoff(at(15, 50, 0), 0), 0);
         assert_eq!(plan.cutoff(at(15, 50, 0), DAY_START - 600), 0);
         assert_eq!(plan.cutoff(at(15, 50, 0), at(8, 59, 59)), 0);
-        assert_eq!(plan.cutoff(at(15, 50, 0), at(9, 0, 0)), at(16, 40, 0));
+        assert_eq!(plan.cutoff(at(15, 50, 0), at(9, 0, 0)), at(16, 45, 0));
     }
 
     #[test]
@@ -290,17 +290,17 @@ mod close_seal_cutoff_tests {
         );
         // A session starting at 16:00 would cut the regular term there.
         let early = close_seal_cutoff(
-            at(15, 44, 5),
+            at(15, 49, 5),
             at(15, 39, 0),
-            &[(at(9, 0, 0), at(15, 40, 0)), (at(16, 0, 0), at(17, 0, 0))],
+            &[(at(9, 0, 0), at(15, 45, 0)), (at(16, 0, 0), at(17, 0, 0))],
             DAY_START + 86_400,
         );
         assert_eq!(early, at(16, 0, 0));
-        // The fold's evening window (18:00) is past 16:40: no cap needed.
-        assert_eq!(plan.cutoff(at(15, 44, 5), at(15, 39, 0)), at(16, 40, 0));
+        // The fold's evening window (18:00) is past 16:45: no cap needed.
+        assert_eq!(plan.cutoff(at(15, 49, 5), at(15, 39, 0)), at(16, 45, 0));
         // Before the evening end + delay, an evening trade leaves the regular
         // term in place.
-        assert_eq!(plan.cutoff(at(19, 0, 0), at(18, 30, 0)), at(16, 40, 0));
+        assert_eq!(plan.cutoff(at(19, 0, 0), at(18, 30, 0)), at(16, 45, 0));
     }
 
     #[test]
@@ -325,7 +325,7 @@ mod close_seal_cutoff_tests {
                 MUHURAT_PERSIST_END_SECS_OF_DAY_IST,
             )),
         );
-        assert_eq!(plan.cutoff(at(19, 34, 4), at(19, 29, 0)), at(16, 40, 0));
+        assert_eq!(plan.cutoff(at(19, 34, 4), at(19, 29, 0)), at(16, 45, 0));
         assert_eq!(plan.cutoff(at(19, 34, 5), at(19, 29, 0)), at(20, 30, 0));
     }
 
@@ -340,7 +340,7 @@ mod close_seal_cutoff_tests {
             )),
         );
         assert_eq!(plan.sessions().len(), 1);
-        assert_eq!(plan.cutoff(at(15, 44, 5), at(15, 39, 0)), 0);
+        assert_eq!(plan.cutoff(at(15, 49, 5), at(15, 39, 0)), 0);
         assert_eq!(plan.cutoff(at(19, 34, 5), at(19, 0, 0)), at(20, 30, 0));
     }
 
@@ -349,7 +349,7 @@ mod close_seal_cutoff_tests {
         let plan = ClosePlan::build(DAY, true, Some((7 * 3_600, 8 * 3_600)));
         assert_eq!(
             plan.sessions(),
-            &[(at(7, 0, 0), at(8, 0, 0)), (at(9, 0, 0), at(15, 40, 0))]
+            &[(at(7, 0, 0), at(8, 0, 0)), (at(9, 0, 0), at(15, 45, 0))]
         );
         // A wall on another day reads 0.
         assert_eq!(plan.cutoff(at(15, 50, 0) + 86_400, at(15, 39, 0)), 0);
