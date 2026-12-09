@@ -116,7 +116,7 @@ figment = { version = "=0.10.19", features = ["toml", "env"] }
 chrono = { version = "=0.4.45", features = ["serde"] }
 
 # ---- Section 11: Serialization & Errors ----
-serde = { version = "=1.0.229", features = ["derive"] }
+serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = "=1.0.157"
 rkyv = { version = "=0.8.18", features = ["std", "bytecheck"] }
 csv = "=1.4.0"

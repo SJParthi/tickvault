@@ -664,7 +664,7 @@ On NSE's Closing Auction Session (`15:30–15:40 IST`, SEBI CAS 2.0 effective `2
 
 | Response Code | Size (bytes) | Header Layout | Payload |
 |---------------|--------------|---------------|---------|
-| `9` (`RESPONSE_CODE_CAS_STOCK`) | `128` | Standard 8-byte `[code=9, len=128 (u16), seg, sec_id (u32)]` | `iep: f32` (8..12), `buy_qty_at_iep: i32` (12..16), `sell_qty_at_iep: i32` (16..20), `imbalance_qty: i32` (signed, 20..24), `reference_price: f32` (24..28), 5×20B depth levels (28..128; crossed book allowed; `-0.01` = ATO market-order sentinel). |
+| `9` (`RESPONSE_CODE_CAS_STOCK`) | `128` | Standard 8-byte `[code=9, len=128 (u16), seg, sec_id (u32)]` | `iep: f32` (8..12), `buy_qty_at_iep: i32` (12..16), `sell_qty_at_iep: i32` (16..20), 5×20B depth levels (20..120; crossed book allowed; `-0.01` = ATO market-order sentinel), `imbalance_qty: i32` (signed, 120..124), `reference_price: f32` (124..128). |
 | `10` (`RESPONSE_CODE_CAS_INDEX_VALUE`) | `12` | Standard 8-byte `[code=10, len=12 (u16), seg, sec_id (u32)]` | `indicative_value: f32` (8..12). |
 | `11` (`RESPONSE_CODE_CAS_INDEX_NAME`) | `33` | **Swapped** 4-byte `[len=33 (u16 LE: 0x21, 0x00), code=11 (0x0B), seg]` | `index_name: [u8; 21]` (4..25, NUL-padded ASCII), `indicative_close: f64` (25..33). **Check `[0x21, 0x00, 0x0B]` BEFORE standard header parse!** |
 

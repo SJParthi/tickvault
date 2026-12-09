@@ -11077,19 +11077,36 @@ where
                     subscribe,
                     ack,
                 }) => {
-                    // In place on any socket kind (scope lock 2026-10-02):
-                    // unsubscribe, then subscribe, on this open socket.
-                    action = apply_resubscribe(
-                        socket,
-                        supervisor,
-                        sink,
-                        throttle,
-                        guard,
-                        unsubscribe,
-                        subscribe,
-                        ack,
-                    )
-                    .await;
+                    if !cas_overlay.resubscribe_fits(guard, &unsubscribe, &subscribe) {
+                        error!(
+                            code = ErrorCode::CasCapture01Anomaly.code_str(),
+                            severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
+                            stage = "above_cap",
+                            continuous = guard.len(),
+                            cas = cas_overlay.active_len(),
+                            "CAS-CAPTURE-01: refusing Resubscribe while CAS overlay active — joint continuous+CAS exceeds cap"
+                        );
+                        answer_resubscribe(
+                            ack,
+                            ResubscribeOutcome::Refused {
+                                reason: ResubscribeOutcome::REASON_OVER_CAP,
+                            },
+                        );
+                    } else {
+                        // In place on any socket kind (scope lock 2026-10-02):
+                        // unsubscribe, then subscribe, on this open socket.
+                        action = apply_resubscribe(
+                            socket,
+                            supervisor,
+                            sink,
+                            throttle,
+                            guard,
+                            unsubscribe,
+                            subscribe,
+                            ack,
+                        )
+                        .await;
+                    }
                 }
                 Ok(LiveSubscriptionCommand::Swap { old, new, ack }) => {
                     // Audit M8 (2026-10-04): every exit of this arm except the

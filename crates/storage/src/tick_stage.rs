@@ -260,8 +260,9 @@ const _: () = assert!(
 pub const TICK_STAGED_ROWS_PRESIZE: usize = 16_384;
 
 /// The longest ILP line one staged row can encode to, in either encoder:
-/// `tick_quotes` with every optional column, a 64-character contract name of
-/// up to 4-byte characters, `i64::MIN` integers and the longest `f64` text.
+/// `tick_quotes` or 42-column `cas_snapshots` (`CasStockRow`, whose contract
+/// tag is byte-capped at 64B) with every optional column, `i64::MIN` integers
+/// and the longest `f64` text.
 /// Checked by `test_max_ilp_line_bytes_covers_a_maximal_row` in both encoders.
 pub const MAX_ILP_LINE_BYTES: usize = 1_024;
 
@@ -298,6 +299,10 @@ pub struct StagedBatch {
     /// Rows staged, side rows included (speed fix 6: a run of side rows is
     /// one staged row, so `rows.len()` no longer counts them).
     count: usize,
+    /// O(1) CAS row counts staged in `extras` (Code 9 stock, Code 10 index id, Code 11 index name).
+    cas_stock: u32,
+    cas_index_id: u32,
+    cas_index_name: u32,
 }
 
 impl Default for StagedBatch {
@@ -323,6 +328,9 @@ impl StagedBatch {
             last_pin_generation: None,
             refused: 0,
             count: 0,
+            cas_stock: 0,
+            cas_index_id: 0,
+            cas_index_name: 0,
         }
     }
 
@@ -471,8 +479,23 @@ impl StagedBatch {
         let Some(table) = extra.table() else {
             return false;
         };
+        match &extra {
+            ExtraRow::CasStock(_) => self.cas_stock = self.cas_stock.saturating_add(1),
+            ExtraRow::CasIndex(row) => match row.kind {
+                crate::cas_persistence::CasRowKind::IndexCasId => {
+                    self.cas_index_id = self.cas_index_id.saturating_add(1);
+                }
+                crate::cas_persistence::CasRowKind::IndexCasName => {
+                    self.cas_index_name = self.cas_index_name.saturating_add(1);
+                }
+                crate::cas_persistence::CasRowKind::StockCas => {
+                    self.cas_stock = self.cas_stock.saturating_add(1);
+                }
+            },
+            _ => {}
+        }
         let grew = self.extras.len() == self.extras.capacity();
-        // Unreachable past `u32::MAX` (the producer cut is 32,768 rows); a
+        // Unreachable past `u32::MAX` (the producer cut is 26,214 rows); a
         // missing index is a counted encode failure, never a silent skip.
         let first = u32::try_from(self.extras.len()).unwrap_or(u32::MAX);
         self.extras.push(extra);
@@ -508,6 +531,9 @@ impl StagedBatch {
         self.last_pin_generation = None;
         self.refused = 0;
         self.count = 0;
+        self.cas_stock = 0;
+        self.cas_index_id = 0;
+        self.cas_index_name = 0;
     }
 
     /// Empties the rows but KEEPS the name pins and the capacity (review
@@ -523,6 +549,31 @@ impl StagedBatch {
         self.extras.clear();
         self.refused = 0;
         self.count = 0;
+        self.cas_stock = 0;
+        self.cas_index_id = 0;
+        self.cas_index_name = 0;
+    }
+
+    /// Read-only slice of staged side rows (used by cold-path Tier-3 CAS DLQ). O(1).
+    #[must_use]
+    pub(crate) fn extra_rows(&self) -> &[ExtraRow] {
+        &self.extras
+    }
+
+    /// O(1) counts of staged CAS rows `(stock, index_id, index_name)`.
+    #[must_use]
+    pub(crate) const fn cas_counts(&self) -> (u64, u64, u64) {
+        (
+            self.cas_stock as u64,
+            self.cas_index_id as u64,
+            self.cas_index_name as u64,
+        )
+    }
+
+    /// O(1) fast check whether this batch contains any `cas_snapshots` rows.
+    #[must_use]
+    pub(crate) const fn has_cas_rows(&self) -> bool {
+        (self.cas_stock | self.cas_index_id | self.cas_index_name) != 0
     }
 
     /// Name tables this batch pins (tests).
@@ -758,28 +809,20 @@ impl StagedBatch {
             Some(ExtraRow::CasStock(row)) => {
                 crate::tick_persistence::append_within_marker(out, |b| match b {
                     TickRowBuffer::Library(x) => {
-                        crate::cas_persistence::append_cas_stock_row_with_labels(
-                            x, feed, row, labels,
-                        )
+                        crate::cas_persistence::write_cas_stock_row_ilp(x, feed, row, labels)
                     }
                     TickRowBuffer::Own(x) => {
-                        crate::cas_persistence::append_cas_stock_row_with_labels(
-                            x, feed, row, labels,
-                        )
+                        crate::cas_persistence::write_cas_stock_row_ilp(x, feed, row, labels)
                     }
                 })?;
             }
             Some(ExtraRow::CasIndex(row)) => {
                 crate::tick_persistence::append_within_marker(out, |b| match b {
                     TickRowBuffer::Library(x) => {
-                        crate::cas_persistence::append_cas_index_row_with_labels(
-                            x, feed, row, labels,
-                        )
+                        crate::cas_persistence::write_cas_index_row_ilp(x, feed, row, labels)
                     }
                     TickRowBuffer::Own(x) => {
-                        crate::cas_persistence::append_cas_index_row_with_labels(
-                            x, feed, row, labels,
-                        )
+                        crate::cas_persistence::write_cas_index_row_ilp(x, feed, row, labels)
                     }
                 })?;
             }

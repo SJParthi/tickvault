@@ -2602,6 +2602,8 @@ pub struct TickWriter {
     /// `ticks` rows appended by this writer over its life (2026-11-21, the
     /// day repair's verify gate compares the database with it per table).
     tick_rows_appended: u64,
+    /// `cas_snapshots` rows appended by this writer over its life (Wave-20).
+    cas_rows_appended: u64,
     /// B1 (2026-11-13): whether a batch may be posted now, given the tables
     /// it can hold rows for. Always [`crate::ilp_table_gate::live_tables_writable`]
     /// outside this module's tests, which hold it shut regardless of any other
@@ -2972,6 +2974,7 @@ impl TickWriter {
             aux_rows_appended: 0,
             quote_rows_appended: 0,
             tick_rows_appended: 0,
+            cas_rows_appended: 0,
             table_gate: crate::ilp_table_gate::live_tables_writable,
         }
     }
@@ -3456,6 +3459,7 @@ impl TickWriter {
     pub fn append_cas_stock(&mut self, row: &crate::cas_persistence::CasStockRow) -> Result<()> {
         self.stage_extra(ExtraRow::CasStock(*row));
         self.pending = self.pending.saturating_add(1);
+        self.cas_rows_appended = self.cas_rows_appended.saturating_add(1);
         self.note_pending_seq(row.capture_seq);
         Ok(())
     }
@@ -3470,6 +3474,7 @@ impl TickWriter {
     pub fn append_cas_index(&mut self, row: &crate::cas_persistence::CasIndexRow) -> Result<()> {
         self.stage_extra(ExtraRow::CasIndex(*row));
         self.pending = self.pending.saturating_add(1);
+        self.cas_rows_appended = self.cas_rows_appended.saturating_add(1);
         self.note_pending_seq(row.capture_seq);
         Ok(())
     }
@@ -3598,6 +3603,12 @@ impl TickWriter {
         self.aux_rows_appended
     }
 
+    /// `cas_snapshots` rows this writer has appended over its life (Wave-20).
+    #[must_use]
+    pub const fn cas_rows_appended(&self) -> u64 {
+        self.cas_rows_appended
+    }
+
     /// Widens the pending sequence range to cover one appended row.
     fn note_pending_seq(&mut self, capture_seq: i64) {
         let seq = u64::try_from(capture_seq).unwrap_or(0);
@@ -3720,6 +3731,14 @@ impl TickWriter {
         scratch.clear();
         match flushed {
             Some(Ok(())) => {
+                let (cas_stock, cas_idx_id, cas_idx_name) = self.staged.cas_counts();
+                if (cas_stock | cas_idx_id | cas_idx_name) != 0 {
+                    crate::cas_persistence::record_cas_rows_landed(
+                        cas_stock,
+                        cas_idx_id,
+                        cas_idx_name,
+                    );
+                }
                 self.clear_staged_on_drain();
                 self.pending = 0;
                 // Every pending row landed, so the unbacked mark goes with them
@@ -4087,6 +4106,21 @@ impl TickWriter {
                     SPILL_UNSYNCED_ON_DRAIN,
                     fate,
                 );
+            if rows > 0 && staged.has_cas_rows() {
+                if landed {
+                    let (s, ii, iname) = staged.cas_counts();
+                    crate::cas_persistence::note_cas_rows_spilled(
+                        s.saturating_add(ii).saturating_add(iname),
+                    );
+                } else {
+                    let _ = crate::cas_dlq::rescue_staged_cas_to_dlq(
+                        spill_dir,
+                        feed.as_str(),
+                        staged,
+                        "spill_on_drain_failed",
+                    );
+                }
+            }
             scratch.clear();
             landed
         })
@@ -4779,6 +4813,21 @@ impl TickRescueSink {
                     batch.unbacked,
                 ),
             );
+        if rows > 0 && batch.staged.has_cas_rows() {
+            if landed {
+                let (s, ii, iname) = batch.staged.cas_counts();
+                crate::cas_persistence::note_cas_rows_spilled(
+                    s.saturating_add(ii).saturating_add(iname),
+                );
+            } else {
+                let _ = crate::cas_dlq::rescue_staged_cas_to_dlq(
+                    &self.spill_dir,
+                    self.feed.as_str(),
+                    &batch.staged,
+                    "tick_rescue_sink_failed",
+                );
+            }
+        }
         scratch.clear();
         drop(scratch);
         note_rescue_outcome_ticks(landed, (batch.min_seq, batch.max_seq), false);
@@ -5250,6 +5299,10 @@ impl TickWriterSink {
             GatedTable::CasSnapshots,
         ]
         .map(|t| (t, !keyed(self.table_gate, t)));
+        let cas_held_aside = main_keyed
+            && held
+                .iter()
+                .any(|(t, is_held)| *t == GatedTable::CasSnapshots && *is_held);
         batch.rows = if main_keyed && held.iter().any(|(_, h)| *h) {
             for (table, is_held) in held {
                 if !is_held {
@@ -5282,17 +5335,25 @@ impl TickWriterSink {
             // line bound were wrong): spilled, never POSTed toward the
             // questdb-rs wedge.
             self.counters.encoded_over_ceiling.increment(1);
-            self.rescue(batch, "encoded batch over the 32 MiB text ceiling");
+            self.rescue(
+                batch,
+                "encoded batch over the 32 MiB text ceiling",
+                cas_held_aside,
+            );
             return 0;
         }
         // B1 (2026-11-13): not into a table this process has not keyed.
         if !main_keyed {
             crate::ilp_table_gate::note_live_batch_held("ticks");
-            self.rescue(batch, "table not keyed yet (boot DDL refused)");
+            self.rescue(
+                batch,
+                "table not keyed yet (boot DDL refused)",
+                cas_held_aside,
+            );
             return 0;
         }
         let Some(sender) = self.sender.as_mut() else {
-            self.rescue(batch, "no ILP sender (QuestDB unreachable)");
+            self.rescue(batch, "no ILP sender (QuestDB unreachable)", cas_held_aside);
             return 0;
         };
         // 2026-09-03: a bounded retry, the shape `DepthWriter` has carried on
@@ -5359,6 +5420,14 @@ impl TickWriterSink {
         };
         match outcome {
             Ok(()) => {
+                if !cas_held_aside && batch.staged.has_cas_rows() {
+                    let (cas_stock, cas_idx_id, cas_idx_name) = batch.staged.cas_counts();
+                    crate::cas_persistence::record_cas_rows_landed(
+                        cas_stock,
+                        cas_idx_id,
+                        cas_idx_name,
+                    );
+                }
                 let landed = batch.rows;
                 batch.rows = 0;
                 self.encode_buf.clear();
@@ -5369,7 +5438,7 @@ impl TickWriterSink {
             }
             Err(err) => {
                 let why = format!("{err}"); // APPROVED: rescue arm after a flush already failed, never per row
-                self.rescue(batch, &why);
+                self.rescue(batch, &why, cas_held_aside);
                 0
             }
         }
@@ -5401,11 +5470,18 @@ impl TickWriterSink {
         };
         let spilled =
             spill_failed_ilp_to(&spec, self.encode_buf.as_bytes(), now, SPILL_SYNC_OFF_DRAIN);
-        note_ticks_not_landed(self.feed, aux_rows);
+        // Wave-20: held `cas_snapshots` rows are never part of `ticks`/`tick_quotes`
+        // accepted writes, so they must never inflate `tick_conservation_ledger::not_landed`.
+        if table != GatedTable::CasSnapshots {
+            note_ticks_not_landed(self.feed, aux_rows);
+        }
         self.counters.dropped.increment(aux_rows as u64);
         match spilled {
             Ok(path) => {
                 self.counters.spilled.increment(aux_rows as u64);
+                if table == GatedTable::CasSnapshots {
+                    crate::cas_persistence::note_cas_rows_spilled(aux_rows as u64);
+                }
                 tracing::debug!(
                     feed = self.feed.as_str(),
                     rows = aux_rows,
@@ -5415,6 +5491,14 @@ impl TickWriterSink {
                 );
             }
             Err(err) => {
+                if table == GatedTable::CasSnapshots {
+                    let _ = crate::cas_dlq::rescue_staged_cas_to_dlq(
+                        &self.spill_dir,
+                        self.feed.as_str(),
+                        &batch.staged,
+                        "table_not_keyed_spill_failed",
+                    );
+                }
                 note_rescue_outcome_ticks(false, (batch.min_seq, batch.max_seq), true);
                 error!(
                     code = ErrorCode::HotPath02WriterQueueDrop.code_str(),
@@ -5437,7 +5521,7 @@ impl TickWriterSink {
     }
 
     /// Rescues a batch the network refused, exactly as `discard_pending` does.
-    fn rescue(&mut self, batch: &mut FlushBatch, why: &str) {
+    fn rescue(&mut self, batch: &mut FlushBatch, why: &str, cas_already_set_aside: bool) {
         let rows = batch.rows;
         if rows == 0 {
             return;
@@ -5454,6 +5538,12 @@ impl TickWriterSink {
             SPILL_SYNC_OFF_DRAIN,
         ) {
             Ok(path) => {
+                if !cas_already_set_aside && batch.staged.has_cas_rows() {
+                    let (s, ii, iname) = batch.staged.cas_counts();
+                    crate::cas_persistence::note_cas_rows_spilled(
+                        s.saturating_add(ii).saturating_add(iname),
+                    );
+                }
                 note_rescue_outcome_ticks(true, (batch.min_seq, batch.max_seq), true);
                 note_ticks_not_landed(self.feed, rows);
                 self.counters.dropped.increment(rows as u64);
@@ -5474,6 +5564,14 @@ impl TickWriterSink {
                 );
             }
             Err(err) => {
+                if !cas_already_set_aside && batch.staged.has_cas_rows() {
+                    let _ = crate::cas_dlq::rescue_staged_cas_to_dlq(
+                        &self.spill_dir,
+                        self.feed.as_str(),
+                        &batch.staged,
+                        why,
+                    );
+                }
                 note_rescue_outcome_ticks(false, (batch.min_seq, batch.max_seq), true);
                 note_ticks_not_landed(self.feed, rows);
                 self.counters.dropped.increment(rows as u64);

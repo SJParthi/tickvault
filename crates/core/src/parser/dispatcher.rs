@@ -191,7 +191,15 @@ pub fn dispatch_frame(raw: &[u8], received_at_nanos: i64) -> Result<ParsedFrame,
     // the numeric code; the `unknown` bucket catches protocol drift.
     // Counter handle is cached in a per-label OnceLock to keep the hot
     // path zero-allocation (Principle #1) — see `dispatcher_counter`.
-    dispatcher_counter(header.response_code).increment(1);
+    // Standard-header `[11, ...]` is rejected below (valid Code 11 only arrives
+    // with the `[33, 0, 11]` swapped header handled above), so count it in the
+    // `unknown` bucket rather than polluting `cas_index_name`.
+    let metric_code = if header.response_code == RESPONSE_CODE_CAS_INDEX_NAME {
+        u8::MAX
+    } else {
+        header.response_code
+    };
+    dispatcher_counter(metric_code).increment(1);
 
     dispatch_parsed_header(raw, header, received_at_nanos, true)
 }

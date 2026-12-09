@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use chrono::{Datelike, NaiveDate, Timelike};
 use tokio::sync::mpsc;
-use tracing::{info, warn};
+use tracing::{error, info};
 
 use tickvault_common::constants::{
     CAS_WINDOW_CLOSE_SECS_OF_DAY_IST, CAS_WINDOW_OPEN_SECS_OF_DAY_IST, IST_UTC_OFFSET_SECONDS_I64,
@@ -25,12 +25,15 @@ use tickvault_common::market_hours::{
 };
 use tickvault_common::types::ExchangeSegment;
 use tickvault_core::parser::{CasIndexPacket, CasStockPacket};
-use tickvault_core::websocket::pool_supervisor::cas::{CasOutcome, cas_aborted_session_day};
+use tickvault_core::websocket::pool_supervisor::cas::{
+    CasOutcome, cas_abort_disconnect_code, cas_aborted_session_day,
+};
 use tickvault_core::websocket::pool_supervisor::{
     LiveSubscriptionCommand, SubscribeInstrument, subscribed_wall_ms,
 };
 use tickvault_storage::cas_persistence::{
-    CasIndexRow, CasStockRow, record_cas_breaker_804_day, set_cas_window_state,
+    CasIndexRow, CasLiveSnapshot, CasStockRow, cas_live_snapshot, record_cas_breaker_804_day,
+    set_cas_window_state,
 };
 
 use super::{LiveIngest, capture_seq_from_frame_seq, counters};
@@ -60,6 +63,14 @@ const CAS_MID_BOOT_WAIT_MAX: Duration = Duration::from_secs(CAS_MID_BOOT_WAIT_MA
 /// Poll interval while waiting for Socket 0's initial subscribe on mid-CAS boot.
 const CAS_MID_BOOT_POLL_MS: u64 = 250;
 const CAS_MID_BOOT_POLL: Duration = Duration::from_millis(CAS_MID_BOOT_POLL_MS);
+
+/// Post-unsubscribe flush settle wait before end-of-window O(1) conservation audit.
+const CAS_AUDIT_SETTLE_SECS: u64 = 2;
+const CAS_AUDIT_SETTLE: Duration = Duration::from_secs(CAS_AUDIT_SETTLE_SECS);
+
+/// Retry pause when mid-CAS boot skips subscribe because Socket 0 is not ready yet.
+const CAS_MID_BOOT_RETRY_PAUSE_SECS: u64 = 30;
+const CAS_MID_BOOT_RETRY_PAUSE: Duration = Duration::from_secs(CAS_MID_BOOT_RETRY_PAUSE_SECS);
 
 /// Process-wide enable flag populated from `[dhan_universe] cas_feed_enabled`.
 static CAS_FEED_ENABLED: AtomicBool = AtomicBool::new(false);
@@ -144,6 +155,96 @@ pub struct CasSchedule {
     pub unsubscribe_sod: u32,
 }
 
+/// O(1) per-session CAS delta computed between window subscribe (`15:29:45`)
+/// and unsubscribe (`15:41:00`) so WAL refold / prior-day process totals never
+/// skew today's conservation audit.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CasSessionDelta {
+    pub stock_packets: u64,
+    pub index_id_packets: u64,
+    pub index_name_packets: u64,
+    pub ato_market_order_packets: u64,
+    pub rows_staged: u64,
+    pub rows_encoded: u64,
+    pub rows_spilled: u64,
+    pub rows_dropped: u64,
+    pub dlq_rescued: u64,
+}
+
+impl CasSessionDelta {
+    /// Total CAS packets observed during this window. O(1).
+    #[must_use]
+    pub const fn total_packets(self) -> u64 {
+        self.stock_packets
+            .saturating_add(self.index_id_packets)
+            .saturating_add(self.index_name_packets)
+    }
+
+    /// Total CAS rows accounted for across Tier-1 QuestDB, Tier-2 spill, and Tier-3 DLQ. O(1).
+    #[must_use]
+    pub const fn total_accounted_rows(self) -> u64 {
+        self.rows_encoded
+            .saturating_add(self.rows_spilled)
+            .saturating_add(self.dlq_rescued)
+    }
+
+    /// True when staged rows exceed all 3 persistence tiers (Tier-1 + Tier-2 + Tier-3). O(1).
+    #[must_use]
+    pub const fn has_conservation_mismatch(self) -> bool {
+        self.rows_staged > self.total_accounted_rows()
+    }
+}
+
+/// Pure O(1) saturating diff between end-of-window and start-of-window snapshots.
+#[must_use]
+pub const fn compute_cas_session_delta(
+    start: CasLiveSnapshot,
+    end: CasLiveSnapshot,
+) -> CasSessionDelta {
+    CasSessionDelta {
+        stock_packets: end.stock_packets.saturating_sub(start.stock_packets),
+        index_id_packets: end.index_id_packets.saturating_sub(start.index_id_packets),
+        index_name_packets: end
+            .index_name_packets
+            .saturating_sub(start.index_name_packets),
+        ato_market_order_packets: end
+            .ato_market_order_packets
+            .saturating_sub(start.ato_market_order_packets),
+        rows_staged: end.rows_staged.saturating_sub(start.rows_staged),
+        rows_encoded: end.rows_encoded.saturating_sub(start.rows_encoded),
+        rows_spilled: end.rows_spilled.saturating_sub(start.rows_spilled),
+        rows_dropped: end
+            .rows_dropped_non_finite
+            .saturating_sub(start.rows_dropped_non_finite),
+        dlq_rescued: end.dlq_rescued.saturating_sub(start.dlq_rescued),
+    }
+}
+
+/// Pure end-of-window audit verdict: `(zero_packets_alert, conservation_mismatch_alert)`. O(1).
+#[must_use]
+pub const fn evaluate_cas_session_audit(
+    applied_subscribed: usize,
+    aborted_today: bool,
+    delta: CasSessionDelta,
+) -> (bool, bool) {
+    let zero_packets = applied_subscribed > 0 && !aborted_today && delta.total_packets() == 0;
+    let mismatch = delta.has_conservation_mismatch();
+    (zero_packets, mismatch)
+}
+
+/// Pure O(1) predicate deciding whether the active CAS window wait loop must
+/// exit: either the IST calendar date rolled past `session_date` (e.g. midnight
+/// on a late Muhurat session) or `cur_sod >= unsubscribe_sod`.
+#[must_use]
+pub fn cas_window_wait_expired(
+    session_date: NaiveDate,
+    cur_date: NaiveDate,
+    cur_sod: u32,
+    unsubscribe_sod: u32,
+) -> bool {
+    cur_date != session_date || cur_sod >= unsubscribe_sod
+}
+
 /// Encodes a `NaiveDate` as `YYYYMMDD`. Pure, O(1).
 #[must_use]
 pub fn yyyymmdd(date: NaiveDate) -> u32 {
@@ -211,12 +312,22 @@ fn current_ist_date_and_sod() -> (NaiveDate, u32) {
     (dt.date_naive(), sod)
 }
 
+/// Clears `CAS_WINDOW_ACTIVE` on task abort/cancellation so `/dashboard` and
+/// `GET /api/debug/cas` never stay stuck on `"capturing"` if the drain exits mid-CAS.
+struct CasWindowDropGuard;
+
+impl Drop for CasWindowDropGuard {
+    fn drop(&mut self) {
+        set_cas_window_state(false, 0, 0);
+    }
+}
+
 /// Spawns the background CAS overlay scheduler for MainFeed Socket 0.
 ///
 /// Exits immediately when `[dhan_universe] cas_feed_enabled` is `false`, no
 /// Socket 0 command channel exists, or the CAS cohort is empty.
 #[must_use]
-// TEST-EXEMPT: async wall-clock scheduler; pure schedule/cohort/split/ingest invariants are unit-tested below
+// TEST-EXEMPT: async wall-clock scheduler; pure schedule/cohort/split/delta/audit/ingest invariants are unit-tested below
 pub fn spawn_cas_scheduler(
     cas_socket: Option<mpsc::Sender<LiveSubscriptionCommand>>,
     main_feed_instruments: &[SubscribeInstrument],
@@ -238,6 +349,7 @@ async fn run_cas_scheduler(
     tx: mpsc::Sender<LiveSubscriptionCommand>,
     cohort: Vec<SubscribeInstrument>,
 ) {
+    let _drop_guard = CasWindowDropGuard;
     info!(
         cohort_len = cohort.len(),
         "CAS live-feed scheduler armed on MainFeed Socket 0 (zero extra connections)"
@@ -246,6 +358,10 @@ async fn run_cas_scheduler(
         if tx.is_closed() {
             set_cas_window_state(false, 0, 0);
             return;
+        }
+        let aborted_sync = cas_aborted_session_day();
+        if aborted_sync != 0 {
+            record_cas_breaker_804_day(aborted_sync);
         }
         let (today, now_sod) = current_ist_date_and_sod();
         let Some(sched) = cas_schedule_for_day(today) else {
@@ -280,18 +396,37 @@ async fn run_cas_scheduler(
             tokio::time::sleep(CAS_MID_BOOT_POLL).await;
         }
 
+        let (cur_date_after_wait, sod_now) = current_ist_date_and_sod();
+        if subscribed_wall_ms(0).is_none()
+            || cas_window_wait_expired(today, cur_date_after_wait, sod_now, sched.unsubscribe_sod)
+        {
+            set_cas_window_state(false, 0, sched.session_day_ist);
+            error!(
+                code = ErrorCode::CasCapture01Anomaly.code_str(),
+                severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
+                stage = "cas_mid_boot_skipped",
+                session_day_ist = sched.session_day_ist,
+                socket0_ready = subscribed_wall_ms(0).is_some(),
+                sod_now,
+                unsubscribe_sod = sched.unsubscribe_sod,
+                "CAS-CAPTURE-01: skipping CAS subscribe — Socket 0 not ready or window already closed"
+            );
+            tokio::time::sleep(CAS_MID_BOOT_RETRY_PAUSE).await;
+            continue;
+        }
+
         let aborted = cas_aborted_session_day();
         if aborted != 0 {
             record_cas_breaker_804_day(aborted);
         }
         if aborted == sched.session_day_ist {
             set_cas_window_state(false, 0, sched.session_day_ist);
-            let rem = u64::from(sched.unsubscribe_sod.saturating_sub(now_sod).max(1));
+            let rem = u64::from(sched.unsubscribe_sod.saturating_sub(sod_now).max(1));
             tokio::time::sleep(Duration::from_secs(rem)).await;
             continue;
         }
 
-        let (_, sod_now) = current_ist_date_and_sod();
+        let start_snap = cas_live_snapshot();
         let remaining_secs = u64::from(sched.unsubscribe_sod.saturating_sub(sod_now).max(1));
         let expires_at = tokio::time::Instant::now() + Duration::from_secs(remaining_secs);
         let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
@@ -301,9 +436,11 @@ async fn run_cas_scheduler(
             expires_at,
             ack: Some(ack_tx),
         };
+        let mut applied_subscribed: usize = 0;
         match tokio::time::timeout(CAS_CMD_SEND_TIMEOUT, tx.send(cmd)).await {
             Ok(Ok(())) => match tokio::time::timeout(CAS_CMD_ACK_TIMEOUT, ack_rx).await {
                 Ok(Ok(CasOutcome::Applied { subscribed })) => {
+                    applied_subscribed = subscribed;
                     set_cas_window_state(true, subscribed as u64, sched.session_day_ist);
                     info!(
                         session_day_ist = sched.session_day_ist,
@@ -316,7 +453,7 @@ async fn run_cas_scheduler(
                         record_cas_breaker_804_day(aborted_now);
                     }
                     set_cas_window_state(false, 0, sched.session_day_ist);
-                    warn!(
+                    error!(
                         code = ErrorCode::CasCapture01Anomaly.code_str(),
                         severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
                         stage = "cas_subscribe_outcome",
@@ -326,7 +463,7 @@ async fn run_cas_scheduler(
                 }
                 Ok(Err(_)) | Err(_) => {
                     set_cas_window_state(false, 0, sched.session_day_ist);
-                    warn!(
+                    error!(
                         code = ErrorCode::CasCapture01Anomaly.code_str(),
                         severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
                         stage = "cas_subscribe_ack_timeout",
@@ -340,7 +477,7 @@ async fn run_cas_scheduler(
             }
             Err(_) => {
                 set_cas_window_state(false, 0, sched.session_day_ist);
-                warn!(
+                error!(
                     code = ErrorCode::CasCapture01Anomaly.code_str(),
                     severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
                     stage = "cas_subscribe_send_timeout",
@@ -349,62 +486,161 @@ async fn run_cas_scheduler(
             }
         }
 
-        // Wait until unsubscribe time (re-syncing 804 breaker state if tripped mid-window).
+        // Wait until unsubscribe time (watching midnight rollover, 804/805/806 abort, and channel close).
+        let mut aborted_mid_window = false;
         loop {
-            let (_, cur_sod) = current_ist_date_and_sod();
+            let (cur_date, cur_sod) = current_ist_date_and_sod();
             let aborted_now = cas_aborted_session_day();
             if aborted_now != 0 {
                 record_cas_breaker_804_day(aborted_now);
             }
-            if cur_sod >= sched.unsubscribe_sod || tx.is_closed() {
+            if aborted_now == sched.session_day_ist {
+                aborted_mid_window = true;
+                set_cas_window_state(false, 0, sched.session_day_ist);
                 break;
             }
-            let step = u64::from(sched.unsubscribe_sod - cur_sod).min(15);
+            if tx.is_closed() {
+                set_cas_window_state(false, 0, sched.session_day_ist);
+                if applied_subscribed > 0 {
+                    error!(
+                        code = ErrorCode::CasCapture01Anomaly.code_str(),
+                        severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
+                        stage = "socket0_closed_mid_window",
+                        session_day_ist = sched.session_day_ist,
+                        abort_code = cas_abort_disconnect_code(),
+                        "CAS-CAPTURE-01: Socket 0 command channel closed mid-CAS window"
+                    );
+                }
+                return;
+            }
+            if cas_window_wait_expired(today, cur_date, cur_sod, sched.unsubscribe_sod) {
+                break;
+            }
+            let step = u64::from(sched.unsubscribe_sod.saturating_sub(cur_sod).max(1)).min(15);
             tokio::time::sleep(Duration::from_secs(step)).await;
         }
 
-        if tx.is_closed() {
-            set_cas_window_state(false, 0, sched.session_day_ist);
-            return;
-        }
-
-        let (unsub_tx, unsub_rx) = tokio::sync::oneshot::channel();
-        let unsub_cmd = LiveSubscriptionCommand::CasUnsubscribe {
-            session_day_ist: sched.session_day_ist,
-            ack: Some(unsub_tx),
-        };
-        match tokio::time::timeout(CAS_CMD_SEND_TIMEOUT, tx.send(unsub_cmd)).await {
-            Ok(Ok(())) => match tokio::time::timeout(CAS_CMD_ACK_TIMEOUT, unsub_rx).await {
-                Ok(Ok(outcome)) => {
-                    info!(
-                        session_day_ist = sched.session_day_ist,
-                        ?outcome,
-                        "CAS overlay unsubscribed on Socket 0 (RequestCode 24 + IDX_I 18->17 restore)"
-                    );
+        if !aborted_mid_window && applied_subscribed > 0 {
+            let (unsub_tx, unsub_rx) = tokio::sync::oneshot::channel();
+            let unsub_cmd = LiveSubscriptionCommand::CasUnsubscribe {
+                session_day_ist: sched.session_day_ist,
+                ack: Some(unsub_tx),
+            };
+            match tokio::time::timeout(CAS_CMD_SEND_TIMEOUT, tx.send(unsub_cmd)).await {
+                Ok(Ok(())) => match tokio::time::timeout(CAS_CMD_ACK_TIMEOUT, unsub_rx).await {
+                    Ok(Ok(CasOutcome::Unsubscribed {
+                        removed,
+                        idx_restored,
+                    })) => {
+                        info!(
+                            session_day_ist = sched.session_day_ist,
+                            removed,
+                            idx_restored,
+                            "CAS overlay unsubscribed on Socket 0 (RequestCode 24 + IDX_I 18->17 restore)"
+                        );
+                    }
+                    Ok(Ok(other)) => {
+                        error!(
+                            code = ErrorCode::CasCapture01Anomaly.code_str(),
+                            severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
+                            stage = "cas_unsubscribe_outcome",
+                            session_day_ist = sched.session_day_ist,
+                            outcome = ?other,
+                            "CAS-CAPTURE-01: Socket 0 CAS unsubscribe did not complete cleanly"
+                        );
+                    }
+                    Ok(Err(_)) | Err(_) => {
+                        error!(
+                            code = ErrorCode::CasCapture01Anomaly.code_str(),
+                            severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
+                            stage = "cas_unsubscribe_ack_timeout",
+                            session_day_ist = sched.session_day_ist,
+                            "CAS-CAPTURE-01: timed out waiting for Socket 0 CAS unsubscribe ack"
+                        );
+                    }
+                },
+                Ok(Err(_)) => {
+                    set_cas_window_state(false, 0, sched.session_day_ist);
+                    return;
                 }
-                Ok(Err(_)) | Err(_) => {
-                    warn!(
+                Err(_) => {
+                    error!(
                         code = ErrorCode::CasCapture01Anomaly.code_str(),
                         severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
-                        stage = "cas_unsubscribe_ack_timeout",
-                        "CAS-CAPTURE-01: timed out waiting for Socket 0 CAS unsubscribe ack"
+                        stage = "cas_unsubscribe_send_timeout",
+                        session_day_ist = sched.session_day_ist,
+                        "CAS-CAPTURE-01: timed out sending CAS unsubscribe command to Socket 0"
                     );
                 }
-            },
-            Ok(Err(_)) => {
-                set_cas_window_state(false, 0, sched.session_day_ist);
-                return;
             }
-            Err(_) => {
-                warn!(
+        }
+
+        set_cas_window_state(false, 0, sched.session_day_ist);
+        let aborted_final = cas_aborted_session_day();
+        if aborted_final != 0 {
+            record_cas_breaker_804_day(aborted_final);
+        }
+
+        // End-of-window O(1) structured daily conservation & silent-entitlement audit.
+        if applied_subscribed > 0 {
+            tokio::time::sleep(CAS_AUDIT_SETTLE).await;
+            let end_snap = cas_live_snapshot();
+            let delta = compute_cas_session_delta(start_snap, end_snap);
+            let aborted_today = aborted_mid_window || aborted_final == sched.session_day_ist;
+            info!(
+                stage = "cas_session_summary",
+                session_day_ist = sched.session_day_ist,
+                subscribed = applied_subscribed,
+                aborted_today,
+                abort_code = cas_abort_disconnect_code(),
+                stock_packets = delta.stock_packets,
+                index_id_packets = delta.index_id_packets,
+                index_name_packets = delta.index_name_packets,
+                ato_packets = delta.ato_market_order_packets,
+                rows_staged = delta.rows_staged,
+                rows_encoded = delta.rows_encoded,
+                rows_spilled = delta.rows_spilled,
+                rows_dropped = delta.rows_dropped,
+                dlq_rescued = delta.dlq_rescued,
+                "CAS end-of-window daily conservation summary"
+            );
+            let (zero_packets_alert, mismatch_alert) =
+                evaluate_cas_session_audit(applied_subscribed, aborted_today, delta);
+            if zero_packets_alert {
+                error!(
                     code = ErrorCode::CasCapture01Anomaly.code_str(),
                     severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
-                    stage = "cas_unsubscribe_send_timeout",
-                    "CAS-CAPTURE-01: timed out sending CAS unsubscribe command to Socket 0"
+                    stage = "zero_packets_session",
+                    session_day_ist = sched.session_day_ist,
+                    subscribed = applied_subscribed,
+                    "CAS-CAPTURE-01: zero CAS packets arrived across entire 15:30-15:40 session \
+                     despite active RequestCode 23 overlay (check DhanHQ Data API entitlement)"
+                );
+            }
+            if mismatch_alert {
+                error!(
+                    code = ErrorCode::CasCapture01Anomaly.code_str(),
+                    severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
+                    stage = "conservation_mismatch",
+                    session_day_ist = sched.session_day_ist,
+                    rows_staged = delta.rows_staged,
+                    rows_encoded = delta.rows_encoded,
+                    rows_spilled = delta.rows_spilled,
+                    dlq_rescued = delta.dlq_rescued,
+                    "CAS-CAPTURE-01: end-of-window CAS conservation mismatch \
+                     (staged rows exceed QuestDB + spill + DLQ accounted rows)"
                 );
             }
         }
-        set_cas_window_state(false, 0, sched.session_day_ist);
+
+        // If aborted mid-window, sleep past unsubscribe_sod before looping so we don't re-enter today.
+        if aborted_mid_window {
+            let (cur_date, cur_sod) = current_ist_date_and_sod();
+            if !cas_window_wait_expired(today, cur_date, cur_sod, sched.unsubscribe_sod) {
+                let rem = u64::from(sched.unsubscribe_sod.saturating_sub(cur_sod).max(1));
+                tokio::time::sleep(Duration::from_secs(rem)).await;
+            }
+        }
     }
 }
 
@@ -701,6 +937,87 @@ mod tests {
         assert_eq!(ingest.writer.tick_rows_appended(), 0);
         assert_eq!(ingest.writer.quote_rows_appended(), 0);
         assert_eq!(ingest.writer.aux_rows_appended(), 0);
+        assert_eq!(ingest.writer.cas_rows_appended(), 3);
         assert_eq!(ingest.writer.pending(), 3);
+    }
+
+    #[test]
+    fn test_compute_cas_session_delta_evaluate_cas_session_audit_cas_window_wait_expired_and_drop_guard()
+     {
+        let start = CasLiveSnapshot {
+            stock_packets: 100,
+            index_id_packets: 10,
+            index_name_packets: 5,
+            ato_market_order_packets: 8,
+            rows_staged: 115,
+            rows_encoded: 110,
+            rows_spilled: 3,
+            rows_dropped_non_finite: 1,
+            dlq_rescued: 2,
+            ..CasLiveSnapshot::default()
+        };
+        let end_clean = CasLiveSnapshot {
+            stock_packets: 600,
+            index_id_packets: 30,
+            index_name_packets: 15,
+            ato_market_order_packets: 28,
+            rows_staged: 645,
+            rows_encoded: 635,
+            rows_spilled: 8,
+            rows_dropped_non_finite: 1,
+            dlq_rescued: 2,
+            ..CasLiveSnapshot::default()
+        };
+        let delta = compute_cas_session_delta(start, end_clean);
+        assert_eq!(delta.total_packets(), 530);
+        assert_eq!(delta.rows_staged, 530);
+        assert_eq!(delta.total_accounted_rows(), 530);
+        assert!(!delta.has_conservation_mismatch());
+        assert_eq!(
+            evaluate_cas_session_audit(215, false, delta),
+            (false, false)
+        );
+
+        // Silent entitlement zero-packet session triggers alert iff not aborted.
+        let zero_delta = compute_cas_session_delta(start, start);
+        assert_eq!(
+            evaluate_cas_session_audit(215, false, zero_delta),
+            (true, false)
+        );
+        assert_eq!(
+            evaluate_cas_session_audit(215, true, zero_delta),
+            (false, false)
+        );
+
+        // Unaccounted staged rows trigger conservation_mismatch.
+        let mut end_loss = end_clean;
+        end_loss.rows_encoded -= 5;
+        let loss_delta = compute_cas_session_delta(start, end_loss);
+        assert!(loss_delta.has_conservation_mismatch());
+        assert_eq!(
+            evaluate_cas_session_audit(215, false, loss_delta),
+            (false, true)
+        );
+
+        // Midnight rollover predicate exits immediately when date changes past session_date.
+        let d1 = NaiveDate::from_ymd_opt(2026, 11, 8).expect("date");
+        let d2 = NaiveDate::from_ymd_opt(2026, 11, 9).expect("date");
+        assert!(!cas_window_wait_expired(d1, d1, 86_395, 86_399));
+        assert!(cas_window_wait_expired(d1, d1, 86_399, 86_399));
+        assert!(cas_window_wait_expired(d1, d2, 2, 86_399));
+
+        // Drop guard clears active window state cleanly on abort/exit.
+        let before = cas_live_snapshot();
+        {
+            let _guard = CasWindowDropGuard;
+            set_cas_window_state(true, 100, 20_261_209);
+            assert!(cas_live_snapshot().window_active);
+        }
+        assert!(!cas_live_snapshot().window_active);
+        set_cas_window_state(
+            before.window_active,
+            before.overlay_subscribed,
+            before.session_day_ist,
+        );
     }
 }

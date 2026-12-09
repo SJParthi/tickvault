@@ -269,7 +269,7 @@ fn write_le(bytes: &mut [u8], off: usize, width: usize, value: u64) {
 
 fn ref_is_ato(bits: u32) -> bool {
     let p = f32::from_bits(bits);
-    p.is_finite() && p < 0.0 && (p - (-0.01_f32)).abs() < 1e-4_f32
+    p.is_finite() && p < 0.0 && (p - (-0.01_f32)).abs() < 1e-6_f32
 }
 
 /// FNV-1a 64-bit hash of the sanitized Code 11 index name for canonical comparison.
