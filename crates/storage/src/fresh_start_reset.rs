@@ -227,6 +227,8 @@ pub const SEBI_NEVER_RESET: &[&str] = &[
     "position_update_events",
     "ws_event_audit",
     "feed_gap_audit",
+    // Wave-20 (2026-12-09): DhanHQ v2.6 Closing Auction Session snapshots (SEBI 5y).
+    "cas_snapshots",
 ];
 
 /// Byte-wise `str` equality usable in a `const` context.

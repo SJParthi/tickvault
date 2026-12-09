@@ -1956,7 +1956,7 @@ impl<T: FeedTokenSource> DhanFeedSocketImpl<T> {
         let message = match built {
             Ok(payload) => Message::Text(payload.into()),
             Err(err) => {
-                warn!(
+                error!(
                     code = ErrorCode::CasCapture01Anomaly.code_str(),
                     severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
                     stage = "cas_payload_build_failed",

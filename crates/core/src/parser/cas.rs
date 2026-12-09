@@ -164,7 +164,7 @@ pub fn is_swapped_cas_index_name(raw: &[u8]) -> bool {
 #[must_use]
 #[inline]
 pub fn is_ato_price_sentinel(price: f32) -> bool {
-    price.is_finite() && price < 0.0 && (price - CAS_ATO_PRICE_SENTINEL).abs() < 1e-4_f32
+    price.is_finite() && price < 0.0 && (price - CAS_ATO_PRICE_SENTINEL).abs() < 1e-6_f32
 }
 
 /// Reads a signed `i16` LE at `offset` and clamps negative wire noise to `0`.
@@ -594,5 +594,48 @@ mod tests {
                 } if actual == len
             ));
         }
+    }
+
+    #[test]
+    fn test_ato_epsilon_rejects_near_misses_and_negative_i16_orders_clamp_to_zero() {
+        assert!(is_ato_price_sentinel(-0.01_f32));
+        assert!(!is_ato_price_sentinel(-0.009_99_f32));
+        assert!(!is_ato_price_sentinel(-0.010_01_f32));
+        assert!(!is_ato_price_sentinel(-0.02_f32));
+        assert!(!is_ato_price_sentinel(0.01_f32));
+        assert!(!is_ato_price_sentinel(f32::NAN));
+        assert!(!is_ato_price_sentinel(f32::NEG_INFINITY));
+
+        let mut raw = [0u8; CAS_STOCK_PACKET_SIZE];
+        raw[0] = 9;
+        raw[1..3].copy_from_slice(&(CAS_STOCK_PACKET_SIZE as u16).to_le_bytes());
+        raw[3] = 1; // NSE_EQ
+        raw[4..8].copy_from_slice(&1333_u32.to_le_bytes());
+        raw[CAS_STOCK_OFFSET_IEP..CAS_STOCK_OFFSET_IEP + 4]
+            .copy_from_slice(&817.80_f32.to_le_bytes());
+        // Level 0: negative i16 bid_orders (-1) and ask_orders (i16::MIN), plus -0.00999 (not ATO)
+        let base = CAS_STOCK_OFFSET_DEPTH;
+        raw[base + DEPTH_LEVEL_OFFSET_BID_ORDERS..base + DEPTH_LEVEL_OFFSET_BID_ORDERS + 2]
+            .copy_from_slice(&(-1_i16).to_le_bytes());
+        raw[base + DEPTH_LEVEL_OFFSET_ASK_ORDERS..base + DEPTH_LEVEL_OFFSET_ASK_ORDERS + 2]
+            .copy_from_slice(&i16::MIN.to_le_bytes());
+        raw[base + DEPTH_LEVEL_OFFSET_BID_PRICE..base + DEPTH_LEVEL_OFFSET_BID_PRICE + 4]
+            .copy_from_slice(&(-0.009_99_f32).to_le_bytes());
+        raw[base + DEPTH_LEVEL_OFFSET_ASK_PRICE..base + DEPTH_LEVEL_OFFSET_ASK_PRICE + 4]
+            .copy_from_slice(&(-0.02_f32).to_le_bytes());
+
+        let hdr = PacketHeader {
+            response_code: 9,
+            message_length: CAS_STOCK_PACKET_SIZE as u16,
+            exchange_segment_code: 1,
+            security_id: 1333,
+        };
+        let pkt = parse_cas_stock_packet(&raw, &hdr, 123).expect("valid stock packet");
+        assert_eq!(pkt.depth[0].bid_orders, 0);
+        assert_eq!(pkt.depth[0].ask_orders, 0);
+        assert!(
+            !pkt.has_market_orders,
+            "-0.00999 and -0.02 must not trigger ATO flag"
+        );
     }
 }

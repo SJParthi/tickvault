@@ -84,7 +84,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use anyhow::{Context, Result};
 use metrics::Counter;
 use serde::Serialize;
-use tracing::{error, warn};
+use tracing::error;
 
 use tickvault_common::config::QuestDbConfig;
 use tickvault_common::constants::{
@@ -136,6 +136,7 @@ static C_ROW_INDEX_ID: OnceLock<Counter> = OnceLock::new();
 static C_ROW_INDEX_NAME: OnceLock<Counter> = OnceLock::new();
 static C_DROP_NON_FINITE: OnceLock<Counter> = OnceLock::new();
 static C_DROP_SID_WIDTH: OnceLock<Counter> = OnceLock::new();
+static C_DROP_NON_POSITIVE_TS: OnceLock<Counter> = OnceLock::new();
 
 /// Pre-resolves every CAS counter handle at boot so hot-path increments never allocate.
 pub fn prewarm_cas_counters() {
@@ -163,6 +164,9 @@ pub fn prewarm_cas_counters() {
     C_DROP_SID_WIDTH
         .get_or_init(|| metrics::counter!(CAS_ROWS_DROPPED_METRIC, "reason" => "security_id_width"))
         .increment(0);
+    C_DROP_NON_POSITIVE_TS
+        .get_or_init(|| metrics::counter!(CAS_ROWS_DROPPED_METRIC, "reason" => "non_positive_ts"))
+        .increment(0);
 }
 
 // ---------------------------------------------------------------------------
@@ -180,7 +184,11 @@ static CAS_INDEX_NAME_PACKETS: AtomicU64 = AtomicU64::new(0);
 static CAS_ATO_PACKETS: AtomicU64 = AtomicU64::new(0);
 static CAS_ROWS_STAGED: AtomicU64 = AtomicU64::new(0);
 static CAS_ROWS_ENCODED: AtomicU64 = AtomicU64::new(0);
+static CAS_ROWS_SPILLED: AtomicU64 = AtomicU64::new(0);
 static CAS_ROWS_DROPPED_NON_FINITE: AtomicU64 = AtomicU64::new(0);
+static CAS_ROWS_DROPPED_SID_WIDTH: AtomicU64 = AtomicU64::new(0);
+static CAS_ROWS_DROPPED_NON_POSITIVE_TS: AtomicU64 = AtomicU64::new(0);
+static CAS_NON_FINITE_AUX_FIELDS: AtomicU64 = AtomicU64::new(0);
 static CAS_DLQ_RESCUED: AtomicU64 = AtomicU64::new(0);
 static CAS_LAST_PACKET_UTC_SECS: AtomicI64 = AtomicI64::new(0);
 static CAS_LAST_SECURITY_ID: AtomicU64 = AtomicU64::new(0);
@@ -202,6 +210,7 @@ pub struct CasLiveSnapshot {
     pub ato_market_order_packets: u64,
     pub rows_staged: u64,
     pub rows_encoded: u64,
+    pub rows_spilled: u64,
     pub rows_dropped_non_finite: u64,
     pub dlq_rescued: u64,
     pub last_packet_utc_secs: i64,
@@ -216,6 +225,14 @@ impl CasLiveSnapshot {
         self.stock_packets
             .saturating_add(self.index_id_packets)
             .saturating_add(self.index_name_packets)
+    }
+
+    /// Total CAS rows accounted for across Tier-1 QuestDB, Tier-2 spill, and Tier-3 DLQ.
+    #[must_use]
+    pub const fn total_accounted_rows(self) -> u64 {
+        self.rows_encoded
+            .saturating_add(self.rows_spilled)
+            .saturating_add(self.dlq_rescued)
     }
 }
 
@@ -234,7 +251,11 @@ pub fn cas_live_snapshot() -> CasLiveSnapshot {
         ato_market_order_packets: CAS_ATO_PACKETS.load(Ordering::Relaxed),
         rows_staged: CAS_ROWS_STAGED.load(Ordering::Relaxed),
         rows_encoded: CAS_ROWS_ENCODED.load(Ordering::Relaxed),
-        rows_dropped_non_finite: CAS_ROWS_DROPPED_NON_FINITE.load(Ordering::Relaxed),
+        rows_spilled: CAS_ROWS_SPILLED.load(Ordering::Relaxed),
+        rows_dropped_non_finite: CAS_ROWS_DROPPED_NON_FINITE
+            .load(Ordering::Relaxed)
+            .saturating_add(CAS_ROWS_DROPPED_SID_WIDTH.load(Ordering::Relaxed))
+            .saturating_add(CAS_ROWS_DROPPED_NON_POSITIVE_TS.load(Ordering::Relaxed)),
         dlq_rescued: CAS_DLQ_RESCUED.load(Ordering::Relaxed),
         last_packet_utc_secs: CAS_LAST_PACKET_UTC_SECS.load(Ordering::Relaxed),
         last_security_id: CAS_LAST_SECURITY_ID.load(Ordering::Relaxed),
@@ -260,6 +281,36 @@ pub fn set_cas_window_state(active: bool, overlay_subscribed: u64, session_day_i
 pub fn record_cas_breaker_804_day(session_day_ist: u32) {
     if session_day_ist != 0 {
         CAS_BREAKER_804_DAY_IST.store(session_day_ist, Ordering::Release);
+    }
+}
+
+/// Records CAS rows that landed in QuestDB (Tier-1 ILP ACK). O(1), zero allocation.
+pub fn record_cas_rows_landed(stock: u64, index_id: u64, index_name: u64) {
+    if stock > 0 {
+        C_ROW_STOCK
+            .get_or_init(|| metrics::counter!(CAS_ROWS_APPENDED_METRIC, "kind" => "stock_cas"))
+            .increment(stock);
+    }
+    if index_id > 0 {
+        C_ROW_INDEX_ID
+            .get_or_init(|| metrics::counter!(CAS_ROWS_APPENDED_METRIC, "kind" => "index_cas_id"))
+            .increment(index_id);
+    }
+    if index_name > 0 {
+        C_ROW_INDEX_NAME
+            .get_or_init(|| metrics::counter!(CAS_ROWS_APPENDED_METRIC, "kind" => "index_cas_name"))
+            .increment(index_name);
+    }
+    let total = stock.saturating_add(index_id).saturating_add(index_name);
+    if total > 0 {
+        CAS_ROWS_ENCODED.fetch_add(total, Ordering::Relaxed);
+    }
+}
+
+/// Increments the Tier-2 spill-rescued CAS row counter. O(1).
+pub fn note_cas_rows_spilled(count: u64) {
+    if count > 0 {
+        CAS_ROWS_SPILLED.fetch_add(count, Ordering::Relaxed);
     }
 }
 
@@ -367,30 +418,56 @@ pub fn cas_f64_price(v: f64) -> Option<f64> {
     Some(if v == 0.0 { 0.0 } else { v })
 }
 
+#[derive(Clone, Copy)]
+enum CasDropReason {
+    NonFinite,
+    SecurityIdWidth,
+    NonPositiveTs,
+}
+
 /// Cold-path drop recorder for malformed CAS rows.
-/// Co-locates `CAS_ROWS_DROPPED_METRIC` with a power-of-two throttled `warn!`
-/// (`CAS-CAPTURE-01`) so every drop reaches operator logs without flooding or
-/// touching the hot path on valid rows.
+/// Co-locates `CAS_ROWS_DROPPED_METRIC` with a power-of-two throttled `error!`
+/// (`CAS-CAPTURE-01`) so every drop reaches `errors.jsonl` & MCP `tail_errors`
+/// without flooding or touching the hot path on valid rows.
 #[cold]
-fn record_cas_row_dropped(non_finite: bool, security_id: u64, segment: &'static str) {
-    let (reason, count) = if non_finite {
-        C_DROP_NON_FINITE
-            .get_or_init(|| metrics::counter!(CAS_ROWS_DROPPED_METRIC, "reason" => "non_finite"))
-            .increment(1);
-        let dropped = CAS_ROWS_DROPPED_NON_FINITE
-            .fetch_add(1, Ordering::Relaxed)
-            .saturating_add(1);
-        ("non_finite", dropped)
-    } else {
-        C_DROP_SID_WIDTH
-            .get_or_init(
-                || metrics::counter!(CAS_ROWS_DROPPED_METRIC, "reason" => "security_id_width"),
-            )
-            .increment(1);
-        ("security_id_width", 1)
+fn record_cas_row_dropped(reason_kind: CasDropReason, security_id: u64, segment: &'static str) {
+    let (reason, count) = match reason_kind {
+        CasDropReason::NonFinite => {
+            C_DROP_NON_FINITE
+                .get_or_init(
+                    || metrics::counter!(CAS_ROWS_DROPPED_METRIC, "reason" => "non_finite"),
+                )
+                .increment(1);
+            let dropped = CAS_ROWS_DROPPED_NON_FINITE
+                .fetch_add(1, Ordering::Relaxed)
+                .saturating_add(1);
+            ("non_finite", dropped)
+        }
+        CasDropReason::SecurityIdWidth => {
+            C_DROP_SID_WIDTH
+                .get_or_init(
+                    || metrics::counter!(CAS_ROWS_DROPPED_METRIC, "reason" => "security_id_width"),
+                )
+                .increment(1);
+            let dropped = CAS_ROWS_DROPPED_SID_WIDTH
+                .fetch_add(1, Ordering::Relaxed)
+                .saturating_add(1);
+            ("security_id_width", dropped)
+        }
+        CasDropReason::NonPositiveTs => {
+            C_DROP_NON_POSITIVE_TS
+                .get_or_init(
+                    || metrics::counter!(CAS_ROWS_DROPPED_METRIC, "reason" => "non_positive_ts"),
+                )
+                .increment(1);
+            let dropped = CAS_ROWS_DROPPED_NON_POSITIVE_TS
+                .fetch_add(1, Ordering::Relaxed)
+                .saturating_add(1);
+            ("non_positive_ts", dropped)
+        }
     };
     if count.is_power_of_two() {
-        warn!(
+        error!(
             code = ErrorCode::CasCapture01Anomaly.code_str(),
             severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
             stage = "cas_row_dropped",
@@ -405,8 +482,8 @@ fn record_cas_row_dropped(non_finite: bool, security_id: u64, segment: &'static 
 
 impl CasStockRow {
     /// Builds a [`CasStockRow`] from decoded wire fields and records O(1)
-    /// telemetry. Returns `None` (and counts) if `security_id` exceeds `i64::MAX`
-    /// or `iep` is non-finite.
+    /// telemetry. Returns `None` (and counts) if `security_id` exceeds `i64::MAX`,
+    /// `iep` is non-finite, or `ts_ist_nanos <= 0` (preventing WAL replay poison).
     #[must_use]
     // APPROVED: fixed wire field constructor for 128B Code 9 CAS stock packet
     #[allow(clippy::too_many_arguments)]
@@ -432,17 +509,21 @@ impl CasStockRow {
         }
         let segment = segment_code_to_str(exchange_segment_code);
         let Ok(id) = i64::try_from(security_id) else {
-            record_cas_row_dropped(false, security_id, segment);
+            record_cas_row_dropped(CasDropReason::SecurityIdWidth, security_id, segment);
             return None;
         };
         if !iep.is_finite() {
-            record_cas_row_dropped(true, security_id, segment);
+            record_cas_row_dropped(CasDropReason::NonFinite, security_id, segment);
             return None;
         }
         let received_at_ist_nanos = (received_at_utc_nanos != 0)
             .then(|| received_at_utc_nanos.saturating_add(IST_UTC_OFFSET_NANOS));
         let ts_ist_nanos = received_at_ist_nanos
             .unwrap_or_else(|| capture_seq.saturating_add(IST_UTC_OFFSET_NANOS));
+        if ts_ist_nanos <= 0 {
+            record_cas_row_dropped(CasDropReason::NonPositiveTs, security_id, segment);
+            return None;
+        }
         if received_at_utc_nanos > 0 {
             CAS_LAST_PACKET_UTC_SECS
                 .store(received_at_utc_nanos / 1_000_000_000, Ordering::Relaxed);
@@ -488,17 +569,21 @@ impl CasIndexRow {
         CAS_INDEX_ID_PACKETS.fetch_add(1, Ordering::Relaxed);
         let segment = segment_code_to_str(exchange_segment_code);
         let Ok(id) = i64::try_from(security_id) else {
-            record_cas_row_dropped(false, security_id, segment);
+            record_cas_row_dropped(CasDropReason::SecurityIdWidth, security_id, segment);
             return None;
         };
         let Some(indicative_close) = cas_f32_price(indicative_value) else {
-            record_cas_row_dropped(true, security_id, segment);
+            record_cas_row_dropped(CasDropReason::NonFinite, security_id, segment);
             return None;
         };
         let received_at_ist_nanos = (received_at_utc_nanos != 0)
             .then(|| received_at_utc_nanos.saturating_add(IST_UTC_OFFSET_NANOS));
         let ts_ist_nanos = received_at_ist_nanos
             .unwrap_or_else(|| capture_seq.saturating_add(IST_UTC_OFFSET_NANOS));
+        if ts_ist_nanos <= 0 {
+            record_cas_row_dropped(CasDropReason::NonPositiveTs, security_id, segment);
+            return None;
+        }
         if received_at_utc_nanos > 0 {
             CAS_LAST_PACKET_UTC_SECS
                 .store(received_at_utc_nanos / 1_000_000_000, Ordering::Relaxed);
@@ -533,13 +618,17 @@ impl CasIndexRow {
         CAS_INDEX_NAME_PACKETS.fetch_add(1, Ordering::Relaxed);
         let segment = segment_code_to_str(exchange_segment_code);
         let Some(indicative_close) = cas_f64_price(indicative_close_raw) else {
-            record_cas_row_dropped(true, 0, segment);
+            record_cas_row_dropped(CasDropReason::NonFinite, 0, segment);
             return None;
         };
         let received_at_ist_nanos = (received_at_utc_nanos != 0)
             .then(|| received_at_utc_nanos.saturating_add(IST_UTC_OFFSET_NANOS));
         let ts_ist_nanos = received_at_ist_nanos
             .unwrap_or_else(|| capture_seq.saturating_add(IST_UTC_OFFSET_NANOS));
+        if ts_ist_nanos <= 0 {
+            record_cas_row_dropped(CasDropReason::NonPositiveTs, 0, segment);
+            return None;
+        }
         if received_at_utc_nanos > 0 {
             CAS_LAST_PACKET_UTC_SECS
                 .store(received_at_utc_nanos / 1_000_000_000, Ordering::Relaxed);
@@ -548,7 +637,7 @@ impl CasIndexRow {
         Some(Self {
             kind: CasRowKind::IndexCasName,
             security_id: 0,
-            segment: segment_code_to_str(exchange_segment_code),
+            segment,
             ts_ist_nanos,
             received_at_ist_nanos,
             capture_seq,
@@ -563,19 +652,16 @@ impl CasIndexRow {
 // Generic ILP v1 encoders (byte-identical across Library Buffer & OwnIlpBuffer)
 // ---------------------------------------------------------------------------
 
-/// Appends one Code 9 `CasStockRow` to any [`IlpLine`] buffer.
-///
-/// O(1), zero heap allocations when `buffer` has capacity.
-pub fn append_cas_stock_row_with_labels<B: IlpLine>(
+/// Pure ILP formatter for one Code 9 `CasStockRow` (zero counter side effects;
+/// safe for `StagedBatch::encode_readonly` and retry re-encodes). O(1), 0 B alloc.
+pub(crate) fn write_cas_stock_row_ilp<B: IlpLine>(
     buffer: &mut B,
     feed: &str,
     row: &CasStockRow,
     labels: &CandleContractLabels,
 ) -> Result<()> {
     buffer.table(CAS_SNAPSHOTS_TABLE).context("table")?;
-    buffer
-        .symbol("segment", sanitize_ilp_symbol(row.segment).as_ref())
-        .context("segment")?;
+    buffer.symbol("segment", row.segment).context("segment")?;
     buffer
         .symbol("feed", sanitize_ilp_symbol(feed).as_ref())
         .context("feed")?;
@@ -583,9 +669,17 @@ pub fn append_cas_stock_row_with_labels<B: IlpLine>(
         .symbol("kind", CasRowKind::StockCas.as_str())
         .context("kind")?;
     if let Some(name) = labels.get(&(row.security_id, row.segment)) {
-        buffer
-            .symbol("contract", sanitize_ilp_symbol(name).as_ref())
-            .context("contract")?;
+        // CandleContractLabels are pre-sanitized at publish time; cap UTF-8 byte
+        // width at 64B in O(1) (at most 3 char-boundary steps) so even synthetic
+        // multi-byte labels keep maximal 42-col CAS stock lines <= MAX_ILP_LINE_BYTES.
+        let mut end = name.len().min(64);
+        while end > 0 && !name.is_char_boundary(end) {
+            end -= 1;
+        }
+        let capped = &name[..end];
+        if !capped.is_empty() {
+            buffer.symbol("contract", capped).context("contract")?;
+        }
     }
 
     buffer
@@ -607,13 +701,22 @@ pub fn append_cas_stock_row_with_labels<B: IlpLine>(
         buffer
             .column_f64("reference_price", v)
             .context("reference_price")?;
+    } else {
+        CAS_NON_FINITE_AUX_FIELDS.fetch_add(1, Ordering::Relaxed);
     }
     buffer
         .column_bool("has_market_orders", row.has_market_orders)
         .context("has_market_orders")?;
 
     for (level, &(bp, bq, bo, ap, aq, ao)) in row.depth.iter().zip(&DEPTH_COL_NAMES) {
-        if level.bid_quantity != 0 || level.bid_orders != 0 || level.bid_price != 0.0 {
+        let bid_finite = level.bid_price.is_finite();
+        if !bid_finite {
+            CAS_NON_FINITE_AUX_FIELDS.fetch_add(1, Ordering::Relaxed);
+        }
+        if level.bid_quantity != 0
+            || level.bid_orders != 0
+            || (bid_finite && level.bid_price != 0.0)
+        {
             if let Some(v) = cas_f32_price(level.bid_price) {
                 buffer.column_f64(bp, v).context(bp)?;
             }
@@ -624,7 +727,14 @@ pub fn append_cas_stock_row_with_labels<B: IlpLine>(
                 .column_i64(bo, i64::from(level.bid_orders))
                 .context(bo)?;
         }
-        if level.ask_quantity != 0 || level.ask_orders != 0 || level.ask_price != 0.0 {
+        let ask_finite = level.ask_price.is_finite();
+        if !ask_finite {
+            CAS_NON_FINITE_AUX_FIELDS.fetch_add(1, Ordering::Relaxed);
+        }
+        if level.ask_quantity != 0
+            || level.ask_orders != 0
+            || (ask_finite && level.ask_price != 0.0)
+        {
             if let Some(v) = cas_f32_price(level.ask_price) {
                 buffer.column_f64(ap, v).context(ap)?;
             }
@@ -648,27 +758,33 @@ pub fn append_cas_stock_row_with_labels<B: IlpLine>(
     buffer
         .at_nanos(row.ts_ist_nanos)
         .context("designated timestamp")?;
-
-    C_ROW_STOCK
-        .get_or_init(|| metrics::counter!(CAS_ROWS_APPENDED_METRIC, "kind" => "stock_cas"))
-        .increment(1);
-    CAS_ROWS_ENCODED.fetch_add(1, Ordering::Relaxed);
     Ok(())
 }
 
-/// Appends one Code 10 or Code 11 `CasIndexRow` to any [`IlpLine`] buffer.
+/// Appends one Code 9 `CasStockRow` to any [`IlpLine`] buffer and records landed telemetry.
 ///
 /// O(1), zero heap allocations when `buffer` has capacity.
-pub fn append_cas_index_row_with_labels<B: IlpLine>(
+pub fn append_cas_stock_row_with_labels<B: IlpLine>(
+    buffer: &mut B,
+    feed: &str,
+    row: &CasStockRow,
+    labels: &CandleContractLabels,
+) -> Result<()> {
+    write_cas_stock_row_ilp(buffer, feed, row, labels)?;
+    record_cas_rows_landed(1, 0, 0);
+    Ok(())
+}
+
+/// Pure ILP formatter for one Code 10 or Code 11 `CasIndexRow` (zero counter
+/// side effects; safe for `StagedBatch::encode_readonly` and retry re-encodes).
+pub(crate) fn write_cas_index_row_ilp<B: IlpLine>(
     buffer: &mut B,
     feed: &str,
     row: &CasIndexRow,
     labels: &CandleContractLabels,
 ) -> Result<()> {
     buffer.table(CAS_SNAPSHOTS_TABLE).context("table")?;
-    buffer
-        .symbol("segment", sanitize_ilp_symbol(row.segment).as_ref())
-        .context("segment")?;
+    buffer.symbol("segment", row.segment).context("segment")?;
     buffer
         .symbol("feed", sanitize_ilp_symbol(feed).as_ref())
         .context("feed")?;
@@ -676,15 +792,16 @@ pub fn append_cas_index_row_with_labels<B: IlpLine>(
     if row.security_id != 0
         && let Some(name) = labels.get(&(row.security_id, row.segment))
     {
-        buffer
-            .symbol("contract", sanitize_ilp_symbol(name).as_ref())
-            .context("contract")?;
+        buffer.symbol("contract", name).context("contract")?;
     }
     let idx_name = row.index_name_str();
     if !idx_name.is_empty() {
-        buffer
-            .symbol("index_name", sanitize_ilp_symbol(idx_name).as_ref())
-            .context("index_name")?;
+        let clean = sanitize_ilp_symbol(idx_name);
+        if !clean.is_empty() {
+            buffer
+                .symbol("index_name", clean.as_ref())
+                .context("index_name")?;
+        }
     }
 
     buffer
@@ -706,19 +823,24 @@ pub fn append_cas_index_row_with_labels<B: IlpLine>(
     buffer
         .at_nanos(row.ts_ist_nanos)
         .context("designated timestamp")?;
+    Ok(())
+}
 
+/// Appends one Code 10 or Code 11 `CasIndexRow` to any [`IlpLine`] buffer and records landed telemetry.
+///
+/// O(1), zero heap allocations when `buffer` has capacity.
+pub fn append_cas_index_row_with_labels<B: IlpLine>(
+    buffer: &mut B,
+    feed: &str,
+    row: &CasIndexRow,
+    labels: &CandleContractLabels,
+) -> Result<()> {
+    write_cas_index_row_ilp(buffer, feed, row, labels)?;
     match row.kind {
-        CasRowKind::IndexCasId => C_ROW_INDEX_ID
-            .get_or_init(|| metrics::counter!(CAS_ROWS_APPENDED_METRIC, "kind" => "index_cas_id"))
-            .increment(1),
-        CasRowKind::IndexCasName => C_ROW_INDEX_NAME
-            .get_or_init(|| metrics::counter!(CAS_ROWS_APPENDED_METRIC, "kind" => "index_cas_name"))
-            .increment(1),
-        CasRowKind::StockCas => C_ROW_STOCK
-            .get_or_init(|| metrics::counter!(CAS_ROWS_APPENDED_METRIC, "kind" => "stock_cas"))
-            .increment(1),
+        CasRowKind::IndexCasId => record_cas_rows_landed(0, 1, 0),
+        CasRowKind::IndexCasName => record_cas_rows_landed(0, 0, 1),
+        CasRowKind::StockCas => record_cas_rows_landed(1, 0, 0),
     }
-    CAS_ROWS_ENCODED.fetch_add(1, Ordering::Relaxed);
     Ok(())
 }
 
@@ -841,7 +963,7 @@ pub async fn ensure_cas_snapshots_table(questdb_config: &QuestDbConfig) -> bool 
     {
         Ok(c) => c,
         Err(err) => {
-            warn!(
+            error!(
                 code = ErrorCode::CasCapture01Anomaly.code_str(),
                 severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
                 stage = "cas_ensure_client_build",
@@ -1045,13 +1167,15 @@ mod tests {
     }
 
     #[test]
-    fn test_prewarm_cas_counters_cas_live_snapshot_set_cas_snapshot_enabled_set_cas_window_state_record_cas_breaker_804_day_and_note_cas_dlq_rescued()
+    fn test_prewarm_cas_counters_cas_live_snapshot_set_cas_snapshot_enabled_set_cas_window_state_record_cas_breaker_804_day_record_cas_rows_landed_note_cas_rows_spilled_and_note_cas_dlq_rescued()
      {
         prewarm_cas_counters();
         let before = cas_live_snapshot();
         set_cas_snapshot_enabled(true);
         set_cas_window_state(true, 215, 20_261_208);
         record_cas_breaker_804_day(20_261_208);
+        record_cas_rows_landed(1, 2, 3);
+        note_cas_rows_spilled(4);
         note_cas_dlq_rescued(2);
         let after = cas_live_snapshot();
         assert!(after.enabled);
@@ -1059,13 +1183,94 @@ mod tests {
         assert_eq!(after.overlay_subscribed, 215);
         assert_eq!(after.session_day_ist, 20_261_208);
         assert_eq!(after.breaker_804_day_ist, 20_261_208);
+        assert!(after.rows_encoded >= before.rows_encoded + 6);
+        assert!(after.rows_spilled >= before.rows_spilled + 4);
         assert!(after.dlq_rescued >= before.dlq_rescued + 2);
+        assert!(after.total_accounted_rows() >= before.total_accounted_rows() + 12);
         set_cas_window_state(
             before.window_active,
             before.overlay_subscribed,
             before.session_day_ist,
         );
         set_cas_snapshot_enabled(before.enabled);
+    }
+
+    #[test]
+    fn test_write_cas_stock_row_ilp_and_write_cas_index_row_ilp_wave20_edge_cases() {
+        // Negative clock skew causing ts_ist_nanos <= 0 must drop cleanly before staging.
+        let deep_neg = -(IST_UTC_OFFSET_NANOS + 10);
+        assert!(
+            CasStockRow::from_wire(
+                1333,
+                1,
+                deep_neg,
+                1,
+                817.80,
+                1,
+                1,
+                0,
+                817.60,
+                false,
+                [MarketDepthLevel::default(); 5],
+            )
+            .is_none()
+        );
+        assert!(CasIndexRow::from_by_id(13, 0, deep_neg, 1, 25_000.0).is_none());
+        assert!(CasIndexRow::from_by_name(0, deep_neg, 1, [0; 21], 0, 25_000.0).is_none());
+
+        // Empty depth slot with NaN price must NOT emit spurious bq1=0i / aq1=0i columns.
+        let mut depth = [MarketDepthLevel::default(); 5];
+        depth[0] = MarketDepthLevel {
+            bid_quantity: 0,
+            ask_quantity: 0,
+            bid_orders: 0,
+            ask_orders: 0,
+            bid_price: f32::NAN,
+            ask_price: f32::INFINITY,
+        };
+        let stock = CasStockRow::from_wire(
+            1333,
+            1,
+            1_795_447_800_000_000_000,
+            99,
+            817.80,
+            10,
+            20,
+            -10,
+            f32::NAN,
+            false,
+            depth,
+        )
+        .expect("stock");
+        let labels = CandleContractLabels::default();
+        let mut buf = OwnIlpBuffer::new();
+        write_cas_stock_row_ilp(&mut buf, "dhan", &stock, &labels).expect("encode");
+        let text = std::str::from_utf8(buf.as_bytes()).expect("utf8");
+        assert!(
+            !text.contains("bq1="),
+            "NaN empty bid slot must be skipped: {text}"
+        );
+        assert!(
+            !text.contains("aq1="),
+            "Inf empty ask slot must be skipped: {text}"
+        );
+        assert!(
+            !text.contains("reference_price="),
+            "NaN ref price omitted: {text}"
+        );
+
+        // Punctuation-only Code 11 name (",==") sanitizes to "" and must NOT emit `,index_name=`.
+        let mut punct = [0u8; CAS_INDEX_NAME_LEN];
+        punct[..3].copy_from_slice(b",==");
+        let idx = CasIndexRow::from_by_name(0, 1_795_447_800_000_000_000, 100, punct, 3, 25_000.0)
+            .expect("idx");
+        let mut ibuf = OwnIlpBuffer::new();
+        write_cas_index_row_ilp(&mut ibuf, "dhan", &idx, &labels).expect("encode");
+        let itext = std::str::from_utf8(ibuf.as_bytes()).expect("utf8");
+        assert!(
+            !itext.contains("index_name="),
+            "empty-after-sanitization index_name must be omitted: {itext}"
+        );
     }
 
     #[test]

@@ -271,6 +271,39 @@ fn test_max_ilp_line_bytes_covers_a_maximal_row() {
             )
             .expect("raw");
             labels.insert((i64::MAX, seg), Arc::from(name.as_str()));
+            let max_cas_depth = [tickvault_common::tick_types::MarketDepthLevel {
+                bid_quantity: u32::MAX,
+                ask_quantity: u32::MAX,
+                bid_orders: u16::MAX,
+                ask_orders: u16::MAX,
+                bid_price: -f32::MIN_POSITIVE,
+                ask_price: -f32::MIN_POSITIVE,
+            }; 5];
+            let max_cas_stock = crate::cas_persistence::CasStockRow {
+                security_id: i64::MIN,
+                segment: seg,
+                ts_ist_nanos: i64::MAX,
+                received_at_ist_nanos: Some(i64::MAX),
+                capture_seq: i64::MIN,
+                iep: -f32::MIN_POSITIVE,
+                buy_qty_at_iep: i64::MIN,
+                sell_qty_at_iep: i64::MIN,
+                imbalance_qty: i64::MIN,
+                reference_price: -f32::MIN_POSITIVE,
+                has_market_orders: true,
+                depth: max_cas_depth,
+            };
+            let max_cas_index = crate::cas_persistence::CasIndexRow {
+                kind: crate::cas_persistence::CasRowKind::IndexCasName,
+                security_id: i64::MIN,
+                segment: seg,
+                ts_ist_nanos: i64::MAX,
+                received_at_ist_nanos: Some(i64::MAX),
+                capture_seq: i64::MIN,
+                indicative_close: -2.225_073_858_507_201_4e-308,
+                index_name: [b'W'; tickvault_common::constants::CAS_INDEX_NAME_LEN],
+                index_name_len: tickvault_common::constants::CAS_INDEX_NAME_LEN as u8,
+            };
             for staged in [
                 Err(ExtraRow::Tick(max)),
                 Err(ExtraRow::Quote {
@@ -278,6 +311,8 @@ fn test_max_ilp_line_bytes_covers_a_maximal_row() {
                     exchange_ts: Some(i64::MAX),
                 }),
                 Err(ExtraRow::Aux(aux)),
+                Err(ExtraRow::CasStock(max_cas_stock)),
+                Err(ExtraRow::CasIndex(max_cas_index)),
                 Ok(StagedRow::Tick { raw, pin: 0 }),
                 Ok(StagedRow::Quote { raw, pin: 0 }),
             ] {
@@ -791,4 +826,60 @@ fn test_has_rows_for_ignores_a_run_whose_side_rows_are_all_refused() {
         "every side row refused: the run holds nothing for the table"
     );
     assert!(!b.has_rows_for(GatedTable::Ticks));
+}
+
+#[test]
+fn test_extra_rows_has_cas_rows_and_cas_counts() {
+    let mut b = StagedBatch::presized();
+    assert!(b.extra_rows().is_empty());
+    assert!(!b.has_cas_rows());
+    assert_eq!(b.cas_counts(), (0, 0, 0));
+
+    let stock = crate::cas_persistence::CasStockRow::from_wire(
+        1333,
+        1,
+        1_795_447_800_000_000_000,
+        1,
+        817.80,
+        10,
+        20,
+        -10,
+        817.60,
+        false,
+        [tickvault_common::tick_types::MarketDepthLevel::default(); 5],
+    )
+    .expect("stock");
+    let idx_id = crate::cas_persistence::CasIndexRow::from_by_id(
+        13,
+        0,
+        1_795_447_800_000_000_000,
+        2,
+        25_000.0,
+    )
+    .expect("idx_id");
+    let mut name = [0u8; 21];
+    name[..8].copy_from_slice(b"NIFTY 50");
+    let idx_name = crate::cas_persistence::CasIndexRow::from_by_name(
+        0,
+        1_795_447_800_000_000_000,
+        3,
+        name,
+        8,
+        25_000.0,
+    )
+    .expect("idx_name");
+
+    b.push_extra(ExtraRow::CasStock(stock), 0);
+    b.push_extra(ExtraRow::CasIndex(idx_id), 0);
+    b.push_extra(ExtraRow::CasIndex(idx_name), 0);
+
+    assert_eq!(b.extra_rows().len(), 3);
+    assert!(b.has_cas_rows());
+    assert_eq!(b.cas_counts(), (1, 1, 1));
+    assert!(b.has_rows_for(GatedTable::CasSnapshots));
+
+    b.clear_rows();
+    assert!(b.extra_rows().is_empty());
+    assert!(!b.has_cas_rows());
+    assert_eq!(b.cas_counts(), (0, 0, 0));
 }
