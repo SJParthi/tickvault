@@ -1105,7 +1105,10 @@ mod tests {
         );
         assert!(dlq_file.exists());
 
-        let client = reqwest::Client::new();
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("test http client");
         let url_500 = spawn_mock_write_server("HTTP/1.1 500 Internal Server Error").await;
         let url_204 = spawn_mock_write_server("HTTP/1.1 204 No Content").await;
 
