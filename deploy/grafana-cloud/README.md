@@ -13,6 +13,7 @@ One importable dashboard that shows **everything from your phone or laptop** —
 | **Health at a glance** | Dhan live feed stack, alive WS sockets, last tick age, QuestDB disconnected, suspended WAL tables, token life, spill free bytes, daily P&L, boot completed, critical tick/WAL drops | CloudWatch `Tickvault/Prod` (live EMF metrics) |
 | **Zero-loss & persistence trends** | ticks dropped/spilled, depth drops/spills, WS socket park, tick/depth persist errors, ILP discards, seal-drain drops, spill replay quarantines | CloudWatch `Tickvault/Prod` |
 | **Live ticks** | ticks stored today, latest 50 ticks | QuestDB (read-only `SELECT` via PDC) |
+| **Closing auction (CAS)** | Panels 18–20: CAS snapshots stored today by `kind` (`stock_cas` / `index_cas_id` / `index_cas_name`), latest 50 CAS IEP/imbalance/depth/indicative-close snapshots | QuestDB `cas_snapshots` (read-only `SELECT` via PDC) |
 
 Every CloudWatch panel points at a **real metric the app already publishes** — verified against
 the single source of truth [`deploy/aws/cloudwatch-agent.json`](../aws/cloudwatch-agent.json)

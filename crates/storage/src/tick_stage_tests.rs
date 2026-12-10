@@ -337,6 +337,40 @@ fn test_max_ilp_line_bytes_covers_a_maximal_row() {
                 );
                 longest = longest.max(out.len());
             }
+            // Wave-21 mathematical extremum: -f32::MAX across all 12 CAS price
+            // fields plus a 64-byte space/backslash-heavy contract label that
+            // doubles every byte when ILP-escaped must stay <= MAX_ILP_LINE_BYTES.
+            let mut esc_labels = CandleContractLabels::default();
+            esc_labels.insert((i64::MIN, seg), Arc::from(" \\".repeat(32).as_str()));
+            let extreme_cas_depth = [tickvault_common::tick_types::MarketDepthLevel {
+                bid_quantity: u32::MAX,
+                ask_quantity: u32::MAX,
+                bid_orders: u16::MAX,
+                ask_orders: u16::MAX,
+                bid_price: -f32::MAX,
+                ask_price: -f32::MAX,
+            }; 5];
+            let extreme_cas_stock = crate::cas_persistence::CasStockRow {
+                security_id: i64::MIN,
+                segment: seg,
+                ts_ist_nanos: i64::MAX,
+                received_at_ist_nanos: Some(i64::MAX),
+                capture_seq: i64::MIN,
+                iep: -f32::MAX,
+                buy_qty_at_iep: i64::MIN,
+                sell_qty_at_iep: i64::MIN,
+                imbalance_qty: i64::MIN,
+                reference_price: -f32::MAX,
+                has_market_orders: true,
+                depth: extreme_cas_depth,
+            };
+            let mut eb = StagedBatch::new();
+            eb.pins[0] = Some(Arc::new(esc_labels));
+            eb.pin_count = 1;
+            eb.push_extra(ExtraRow::CasStock(extreme_cas_stock), 0);
+            let mut eout = TickRowBuffer::new(encoder);
+            assert_eq!(eb.encode_into(Feed::Truedata, &mut eout), 1);
+            longest = longest.max(eout.len());
         }
     }
     assert!(
@@ -882,4 +916,50 @@ fn test_extra_rows_has_cas_rows_and_cas_counts() {
     assert!(b.extra_rows().is_empty());
     assert!(!b.has_cas_rows());
     assert_eq!(b.cas_counts(), (0, 0, 0));
+}
+
+#[test]
+fn test_cas_refused_encode_decrements_cas_counts_and_never_pollutes_tick_ledger() {
+    let mut b = StagedBatch::new();
+    let bad_stock = crate::cas_persistence::CasStockRow {
+        security_id: 1333,
+        segment: "NSE_EQ",
+        ts_ist_nanos: -1,
+        received_at_ist_nanos: None,
+        capture_seq: 901,
+        iep: 817.80,
+        buy_qty_at_iep: 10,
+        sell_qty_at_iep: 20,
+        imbalance_qty: -10,
+        reference_price: 817.60,
+        has_market_orders: false,
+        depth: [tickvault_common::tick_types::MarketDepthLevel::default(); 5],
+    };
+    let bad_idx = crate::cas_persistence::CasIndexRow {
+        kind: crate::cas_persistence::CasRowKind::IndexCasId,
+        security_id: 13,
+        segment: "IDX_I",
+        ts_ist_nanos: -1,
+        received_at_ist_nanos: None,
+        capture_seq: 902,
+        indicative_close: 25_000.0,
+        index_name: [0u8; 21],
+        index_name_len: 0,
+    };
+    b.push_extra(ExtraRow::CasStock(bad_stock), 0);
+    b.push_extra(ExtraRow::CasIndex(bad_idx), 0);
+    assert_eq!(b.cas_counts(), (1, 1, 0));
+
+    let tick_failures_before = encode_failures_so_far();
+    let mut out = TickRowBuffer::new(TickIlpEncoder::Own);
+    // encode_counted must also route CAS refusal away from tick encode_failures.
+    assert_eq!(b.encode_counted(Feed::Dhan, &mut out), 0);
+    assert_eq!(encode_failures_so_far(), tick_failures_before);
+
+    // encode_into marks both Refused AND decrements cas_counts to (0, 0, 0).
+    assert_eq!(b.encode_into(Feed::Dhan, &mut out), 0);
+    assert_eq!(encode_failures_so_far(), tick_failures_before);
+    assert_eq!(b.cas_counts(), (0, 0, 0));
+    assert!(!b.has_cas_rows());
+    assert_eq!(b.refused(), 2);
 }

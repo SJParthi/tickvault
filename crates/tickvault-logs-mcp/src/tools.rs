@@ -3261,6 +3261,8 @@ mod tests {
             "/api/stats",
             "/api/quote/13",
             "/api/debug/logs/summary",
+            "/api/debug/cas",
+            "/api/debug/speed-health",
         ] {
             assert!(api_path_is_allowed(ok), "{ok}");
         }

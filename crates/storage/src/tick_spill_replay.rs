@@ -3453,8 +3453,29 @@ async fn run_replay_loop(dir: PathBuf, url: String, require_upload: bool, policy
                         ),
                     ));
                 }
+                // Wave-21: replay Tier-3 CAS NDJSON DLQ (`data/dlq/cas/cas_v1-*.ndjson`)
+                // on the tick spill loop (zero new threads, zero edits to main.rs)
+                // once Tier-2 `.ilp` spill files drained cleanly and `cas_snapshots`
+                // is keyed.
+                if !framed_depth
+                    && outcome.files_failed == 0
+                    && outcome.files_held_archive_quiesce == 0
+                {
+                    let _cas_replayed = runtime.block_on(crate::cas_dlq::replay_cas_dlq_dir(
+                        &round_dir,
+                        &round_url,
+                        &round_client,
+                        view.ensured_tables,
+                    ));
+                }
                 outcome
             };
+            // Refresh on-disk Tier-3 CAS DLQ and Tier-2 held CAS spill gauges
+            // on every round (even when held) so `/dashboard` and `/api/debug/cas`
+            // reflect restart-surviving CAS disk backlogs immediately.
+            if !framed_depth {
+                crate::cas_dlq::refresh_cas_disk_backlogs(&round_dir);
+            }
             // Trim quarantine on every round, not only at boot (2026-08-28,
             // round-2 fix). Quarantine is written BY THIS LOOP during the
             // session — a permanently-refused file is set aside here — so a

@@ -502,11 +502,13 @@ fn ref_decode(b: &[u8], recv: i64) -> Result<Canon, RefErr> {
             if byte == 0 {
                 break;
             }
-            clean.push(if (0x20..=0x7E).contains(&byte) {
-                byte
-            } else {
-                b'?'
-            });
+            clean.push(
+                if (0x20..=0x7E).contains(&byte) && !matches!(byte, b',' | b'=') {
+                    byte
+                } else {
+                    b'?'
+                },
+            );
         }
         while clean.last() == Some(&b' ') {
             clean.pop();
@@ -550,8 +552,14 @@ fn ref_decode(b: &[u8], recv: i64) -> Result<Canon, RefErr> {
     }
     if code == 9 {
         m.insert("iep", read_le(b, 8, 4));
-        m.insert("buy_qty", i64::from(read_le(b, 12, 4) as i32) as u64);
-        m.insert("sell_qty", i64::from(read_le(b, 16, 4) as i32) as u64);
+        m.insert(
+            "buy_qty",
+            i64::from((read_le(b, 12, 4) as i32).max(0)) as u64,
+        );
+        m.insert(
+            "sell_qty",
+            i64::from((read_le(b, 16, 4) as i32).max(0)) as u64,
+        );
         let mut has_ato = false;
         for (level, names) in DEPTH5_NAMES.iter().enumerate() {
             let base = 20 + level * 20;

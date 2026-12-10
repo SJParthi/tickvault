@@ -443,13 +443,13 @@
       "datasource": { "type": "grafana-postgresql-datasource", "uid": "${DS_QUESTDB}" },
       "gridPos": { "h": 6, "w": 8, "x": 0, "y": 26 },
       "id": 19,
-      "title": "CAS Snapshots Stored Today",
-      "type": "stat",
+      "title": "CAS Snapshots Stored Today (by Kind)",
+      "type": "table",
       "targets": [
         {
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT count() AS cas_snapshots_today FROM cas_snapshots WHERE ts >= date_trunc('day', dateadd('m', 330, now()));",
+          "rawSql": "SELECT kind, count() AS snapshots FROM cas_snapshots WHERE ts >= date_trunc('day', dateadd('m', 330, now())) GROUP BY kind ORDER BY kind;",
           "refId": "A"
         }
       ]
@@ -458,13 +458,13 @@
       "datasource": { "type": "grafana-postgresql-datasource", "uid": "${DS_QUESTDB}" },
       "gridPos": { "h": 6, "w": 16, "x": 8, "y": 26 },
       "id": 20,
-      "title": "Latest 50 CAS Snapshots — IEP, Imbalance & Indicative Index (Read-Only)",
+      "title": "Latest 50 CAS Snapshots — IEP, Imbalance, Depth & Indicative Index (Read-Only)",
       "type": "table",
       "targets": [
         {
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT dateadd('m', -330, ts) AS snapshot_time, kind, segment, security_id, contract, index_name, iep, imbalance_qty, indicative_close, has_market_orders FROM cas_snapshots WHERE ts >= date_trunc('day', dateadd('m', 330, now())) ORDER BY ts DESC LIMIT 50;",
+          "rawSql": "SELECT dateadd('m', -330, ts) AS snapshot_time, kind, segment, security_id, contract, index_name, iep, buy_qty_at_iep, sell_qty_at_iep, imbalance_qty, reference_price, bp1, ap1, indicative_close, has_market_orders FROM cas_snapshots WHERE ts >= date_trunc('day', dateadd('m', 330, now())) ORDER BY ts DESC LIMIT 50;",
           "refId": "A"
         }
       ]

@@ -13254,6 +13254,7 @@ fn widen_running_session(
         if let Some(capacity) = ctx.contract_capacity.as_mut() {
             *capacity = capacity.saturating_sub(placed_live.saturating_add(pool_charged));
         }
+        cas::publish_live_cas_universe(&today.instruments);
         if !offered.is_empty() {
             let count = offered.len();
             if let Err(err) = ctx.seed_tx.try_send(offered) {
