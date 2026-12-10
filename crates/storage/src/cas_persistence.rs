@@ -196,6 +196,9 @@ pub fn prewarm_cas_counters() {
 static CAS_FEED_ENABLED: AtomicBool = AtomicBool::new(false);
 static CAS_WINDOW_ACTIVE: AtomicBool = AtomicBool::new(false);
 static CAS_OVERLAY_SUBSCRIBED: AtomicU64 = AtomicU64::new(0);
+static CAS_COHORT_UNIVERSE_LEN: AtomicU64 = AtomicU64::new(0);
+static CAS_COHORT_FNO_COUNT: AtomicU64 = AtomicU64::new(0);
+static CAS_COHORT_TRUNCATED_COUNT: AtomicU64 = AtomicU64::new(0);
 static CAS_SESSION_DAY_IST: AtomicU32 = AtomicU32::new(0);
 static CAS_BREAKER_804_DAY_IST: AtomicU32 = AtomicU32::new(0);
 static CAS_STOCK_PACKETS: AtomicU64 = AtomicU64::new(0);
@@ -210,16 +213,311 @@ static CAS_ROWS_DROPPED_NON_FINITE: AtomicU64 = AtomicU64::new(0);
 static CAS_ROWS_DROPPED_SID_WIDTH: AtomicU64 = AtomicU64::new(0);
 static CAS_ROWS_DROPPED_NON_POSITIVE_TS: AtomicU64 = AtomicU64::new(0);
 static CAS_ROWS_DROPPED_INVALID_WIRE: AtomicU64 = AtomicU64::new(0);
+static CAS_ROWS_ENCODE_FAILED: AtomicU64 = AtomicU64::new(0);
 static CAS_NON_FINITE_AUX_FIELDS: AtomicU64 = AtomicU64::new(0);
 static CAS_DLQ_RESCUED: AtomicU64 = AtomicU64::new(0);
+static CAS_DLQ_REPLAYED: AtomicU64 = AtomicU64::new(0);
 static CAS_DLQ_ON_DISK_FILES: AtomicU64 = AtomicU64::new(0);
 static CAS_DLQ_ON_DISK_BYTES: AtomicU64 = AtomicU64::new(0);
+static CAS_DLQ_CORRUPT_FILES: AtomicU64 = AtomicU64::new(0);
+static CAS_DLQ_CORRUPT_BYTES: AtomicU64 = AtomicU64::new(0);
 static CAS_HELD_SPILL_FILES: AtomicU64 = AtomicU64::new(0);
 static CAS_HELD_SPILL_BYTES: AtomicU64 = AtomicU64::new(0);
 static CAS_WINDOW_START_PACKETS: AtomicU64 = AtomicU64::new(0);
 static CAS_LAST_PACKET_UTC_SECS: AtomicI64 = AtomicI64::new(0);
 static CAS_LAST_SECURITY_ID: AtomicU64 = AtomicU64::new(0);
 static CAS_LAST_IEP_PAISE: AtomicI64 = AtomicI64::new(0);
+
+/// Capacity of the lock-free O(1) recent CAS snapshot ring buffer (power of two).
+pub const CAS_RECENT_RING_LEN: usize = 64;
+/// Capacity of the lock-free O(1) recent CAS drop anomaly ring buffer (power of two).
+pub const CAS_RECENT_DROPS_RING_LEN: usize = 16;
+
+struct CasRecentSlot {
+    seq: AtomicU64,
+    /// `(has_market_orders << 16) | (kind_code << 8) | segment_code`
+    meta: AtomicU32,
+    security_id: AtomicU64,
+    price_paise: AtomicI64,
+    imbalance_qty: AtomicI64,
+    ts_utc_secs: AtomicI64,
+    name_w0: AtomicU64,
+    name_w1: AtomicU64,
+    name_w2: AtomicU64,
+    name_w3: AtomicU64,
+}
+
+impl CasRecentSlot {
+    const fn new() -> Self {
+        Self {
+            seq: AtomicU64::new(0),
+            meta: AtomicU32::new(0),
+            security_id: AtomicU64::new(0),
+            price_paise: AtomicI64::new(0),
+            imbalance_qty: AtomicI64::new(0),
+            ts_utc_secs: AtomicI64::new(0),
+            name_w0: AtomicU64::new(0),
+            name_w1: AtomicU64::new(0),
+            name_w2: AtomicU64::new(0),
+            name_w3: AtomicU64::new(0),
+        }
+    }
+}
+
+struct CasDropSlot {
+    seq: AtomicU64,
+    /// `(reason_code << 8) | segment_code`
+    meta: AtomicU32,
+    security_id: AtomicU64,
+    ts_utc_secs: AtomicI64,
+}
+
+impl CasDropSlot {
+    const fn new() -> Self {
+        Self {
+            seq: AtomicU64::new(0),
+            meta: AtomicU32::new(0),
+            security_id: AtomicU64::new(0),
+            ts_utc_secs: AtomicI64::new(0),
+        }
+    }
+}
+
+static CAS_RECENT_CURSOR: AtomicU64 = AtomicU64::new(0);
+static CAS_RECENT_RING: [CasRecentSlot; CAS_RECENT_RING_LEN] =
+    [const { CasRecentSlot::new() }; CAS_RECENT_RING_LEN];
+
+static CAS_DROPS_CURSOR: AtomicU64 = AtomicU64::new(0);
+static CAS_DROPS_RING: [CasDropSlot; CAS_RECENT_DROPS_RING_LEN] =
+    [const { CasDropSlot::new() }; CAS_RECENT_DROPS_RING_LEN];
+
+/// One recent CAS snapshot decoded from the O(1) lock-free ring (for `GET /api/debug/cas`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CasRecentEntry {
+    pub seq: u64,
+    pub kind: &'static str,
+    pub segment: &'static str,
+    pub security_id: u64,
+    pub price_paise: i64,
+    pub imbalance_qty: i64,
+    pub has_market_orders: bool,
+    pub ts_utc_secs: i64,
+    pub index_name: String,
+}
+
+/// One recent CAS drop anomaly decoded from the O(1) lock-free ring (for `GET /api/debug/cas`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct CasRecentDropEntry {
+    pub seq: u64,
+    pub reason: &'static str,
+    pub segment: &'static str,
+    pub security_id: u64,
+    pub ts_utc_secs: i64,
+}
+
+#[inline]
+const fn pack_index_name_words(name: &[u8; CAS_INDEX_NAME_LEN], len: u8) -> [u64; 4] {
+    let mut raw = [0u8; 32];
+    let mut i = 0usize;
+    let copy_len = if (len as usize) < CAS_INDEX_NAME_LEN {
+        len as usize
+    } else {
+        CAS_INDEX_NAME_LEN
+    };
+    while i < copy_len {
+        raw[i] = name[i];
+        i += 1;
+    }
+    raw[31] = copy_len as u8;
+    [
+        u64::from_le_bytes([
+            raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+        ]),
+        u64::from_le_bytes([
+            raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15],
+        ]),
+        u64::from_le_bytes([
+            raw[16], raw[17], raw[18], raw[19], raw[20], raw[21], raw[22], raw[23],
+        ]),
+        u64::from_le_bytes([
+            raw[24], raw[25], raw[26], raw[27], raw[28], raw[29], raw[30], raw[31],
+        ]),
+    ]
+}
+
+fn unpack_index_name_words(words: [u64; 4]) -> String {
+    let mut raw = [0u8; 32];
+    raw[0..8].copy_from_slice(&words[0].to_le_bytes());
+    raw[8..16].copy_from_slice(&words[1].to_le_bytes());
+    raw[16..24].copy_from_slice(&words[2].to_le_bytes());
+    raw[24..32].copy_from_slice(&words[3].to_le_bytes());
+    let len = usize::from(raw[31]).min(CAS_INDEX_NAME_LEN);
+    String::from_utf8_lossy(&raw[..len]).into_owned()
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)] // APPROVED: fixed POD hot-path ring writer (0 alloc, 0 locks)
+fn push_recent_cas_snapshot(
+    kind_code: u8,
+    segment_code: u8,
+    security_id: u64,
+    price_paise: i64,
+    imbalance_qty: i64,
+    has_market_orders: bool,
+    ts_utc_secs: i64,
+    index_name: &[u8; CAS_INDEX_NAME_LEN],
+    index_name_len: u8,
+) {
+    let ticket = CAS_RECENT_CURSOR.fetch_add(1, Ordering::Relaxed);
+    let idx = (ticket as usize) & (CAS_RECENT_RING_LEN - 1);
+    if let Some(slot) = CAS_RECENT_RING.get(idx) {
+        let odd_seq = ticket.saturating_mul(2).saturating_add(1);
+        slot.seq.store(odd_seq, Ordering::Release);
+        let meta = (u32::from(has_market_orders) << 16)
+            | (u32::from(kind_code) << 8)
+            | u32::from(segment_code);
+        let words = pack_index_name_words(index_name, index_name_len);
+        slot.meta.store(meta, Ordering::Relaxed);
+        slot.security_id.store(security_id, Ordering::Relaxed);
+        slot.price_paise.store(price_paise, Ordering::Relaxed);
+        slot.imbalance_qty.store(imbalance_qty, Ordering::Relaxed);
+        slot.ts_utc_secs.store(ts_utc_secs, Ordering::Relaxed);
+        slot.name_w0.store(words[0], Ordering::Relaxed);
+        slot.name_w1.store(words[1], Ordering::Relaxed);
+        slot.name_w2.store(words[2], Ordering::Relaxed);
+        slot.name_w3.store(words[3], Ordering::Relaxed);
+        slot.seq.store(odd_seq.saturating_add(1), Ordering::Release);
+    }
+}
+
+#[cold]
+fn push_recent_cas_drop(reason_code: u8, segment_code: u8, security_id: u64) {
+    let ticket = CAS_DROPS_CURSOR.fetch_add(1, Ordering::Relaxed);
+    let idx = (ticket as usize) & (CAS_RECENT_DROPS_RING_LEN - 1);
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0_i64, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+    if let Some(slot) = CAS_DROPS_RING.get(idx) {
+        let odd_seq = ticket.saturating_mul(2).saturating_add(1);
+        slot.seq.store(odd_seq, Ordering::Release);
+        let meta = (u32::from(reason_code) << 8) | u32::from(segment_code);
+        slot.meta.store(meta, Ordering::Relaxed);
+        slot.security_id.store(security_id, Ordering::Relaxed);
+        slot.ts_utc_secs.store(now_secs, Ordering::Relaxed);
+        slot.seq.store(odd_seq.saturating_add(1), Ordering::Release);
+    }
+}
+
+/// Cold-path O(1)-bounded (`<= 64` slots) tear-free snapshot inspector & filter
+/// backing `GET /api/debug/cas?security_id=...&kind=...&limit=...`.
+#[must_use]
+pub fn cas_recent_snapshots(
+    filter_security_id: Option<u64>,
+    filter_kind: Option<&str>,
+    limit: usize,
+) -> Vec<CasRecentEntry> {
+    let cap = limit.min(CAS_RECENT_RING_LEN);
+    if cap == 0 {
+        return Vec::new();
+    }
+    let mut entries = Vec::with_capacity(CAS_RECENT_RING_LEN);
+    for slot in &CAS_RECENT_RING {
+        for _ in 0..3 {
+            let s1 = slot.seq.load(Ordering::Acquire);
+            if s1 == 0 || (s1 & 1) == 1 {
+                break;
+            }
+            let meta = slot.meta.load(Ordering::Relaxed);
+            let security_id = slot.security_id.load(Ordering::Relaxed);
+            let price_paise = slot.price_paise.load(Ordering::Relaxed);
+            let imbalance_qty = slot.imbalance_qty.load(Ordering::Relaxed);
+            let ts_utc_secs = slot.ts_utc_secs.load(Ordering::Relaxed);
+            let words = [
+                slot.name_w0.load(Ordering::Relaxed),
+                slot.name_w1.load(Ordering::Relaxed),
+                slot.name_w2.load(Ordering::Relaxed),
+                slot.name_w3.load(Ordering::Relaxed),
+            ];
+            let s2 = slot.seq.load(Ordering::Acquire);
+            if s1 == s2 {
+                let seg_code = (meta & 0xFF) as u8;
+                let kind_code = ((meta >> 8) & 0xFF) as u8;
+                let has_market_orders = ((meta >> 16) & 1) != 0;
+                let kind = match kind_code {
+                    1 => CasRowKind::StockCas.as_str(),
+                    2 => CasRowKind::IndexCasId.as_str(),
+                    3 => CasRowKind::IndexCasName.as_str(),
+                    _ => "unknown",
+                };
+                if filter_security_id.is_some_and(|want| want != security_id) {
+                    break;
+                }
+                if filter_kind.is_some_and(|want| want != kind) {
+                    break;
+                }
+                entries.push(CasRecentEntry {
+                    seq: s1 / 2,
+                    kind,
+                    segment: segment_code_to_str(seg_code),
+                    security_id,
+                    price_paise,
+                    imbalance_qty,
+                    has_market_orders,
+                    ts_utc_secs,
+                    index_name: unpack_index_name_words(words),
+                });
+                break;
+            }
+        }
+    }
+    entries.sort_unstable_by_key(|e| std::cmp::Reverse(e.seq));
+    entries.truncate(cap);
+    entries
+}
+
+/// Cold-path O(1)-bounded (`<= 16` slots) tear-free recent drop inspector for `GET /api/debug/cas`.
+#[must_use]
+pub fn cas_recent_drops(limit: usize) -> Vec<CasRecentDropEntry> {
+    let cap = limit.min(CAS_RECENT_DROPS_RING_LEN);
+    if cap == 0 {
+        return Vec::new();
+    }
+    let mut entries = Vec::with_capacity(CAS_RECENT_DROPS_RING_LEN);
+    for slot in &CAS_DROPS_RING {
+        for _ in 0..3 {
+            let s1 = slot.seq.load(Ordering::Acquire);
+            if s1 == 0 || (s1 & 1) == 1 {
+                break;
+            }
+            let meta = slot.meta.load(Ordering::Relaxed);
+            let security_id = slot.security_id.load(Ordering::Relaxed);
+            let ts_utc_secs = slot.ts_utc_secs.load(Ordering::Relaxed);
+            let s2 = slot.seq.load(Ordering::Acquire);
+            if s1 == s2 {
+                let seg_code = (meta & 0xFF) as u8;
+                let reason_code = ((meta >> 8) & 0xFF) as u8;
+                let reason = match reason_code {
+                    1 => "non_finite",
+                    2 => "security_id_width",
+                    3 => "non_positive_ts",
+                    4 => "invalid_wire",
+                    _ => "unknown",
+                };
+                entries.push(CasRecentDropEntry {
+                    seq: s1 / 2,
+                    reason,
+                    segment: segment_code_to_str(seg_code),
+                    security_id,
+                    ts_utc_secs,
+                });
+                break;
+            }
+        }
+    }
+    entries.sort_unstable_by_key(|e| std::cmp::Reverse(e.seq));
+    entries.truncate(cap);
+    entries
+}
 
 /// Point-in-time O(1) snapshot of the CAS capture lane, read by `/dashboard`
 /// (`speed_health.rs`) and `GET /api/debug/cas` with zero SQL queries and
@@ -229,6 +527,9 @@ pub struct CasLiveSnapshot {
     pub enabled: bool,
     pub window_active: bool,
     pub overlay_subscribed: u64,
+    pub cohort_universe_len: u64,
+    pub cohort_fno_count: u64,
+    pub cohort_truncated_count: u64,
     pub session_day_ist: u32,
     pub breaker_804_day_ist: u32,
     pub stock_packets: u64,
@@ -243,10 +544,14 @@ pub struct CasLiveSnapshot {
     pub rows_dropped_sid_width: u64,
     pub rows_dropped_non_positive_ts: u64,
     pub rows_dropped_invalid_wire: u64,
+    pub rows_encode_failed: u64,
     pub non_finite_aux_fields: u64,
     pub dlq_rescued: u64,
+    pub dlq_replayed: u64,
     pub dlq_on_disk_files: u64,
     pub dlq_on_disk_bytes: u64,
+    pub dlq_corrupt_files: u64,
+    pub dlq_corrupt_bytes: u64,
     pub held_spill_files: u64,
     pub held_spill_bytes: u64,
     pub window_start_packets: u64,
@@ -275,6 +580,9 @@ impl CasLiveSnapshot {
 
     /// Total CAS rows accounted for across Tier-1 QuestDB, Tier-2 spill,
     /// TVW4 WAL deferral, and Tier-3 DLQ.
+    ///
+    /// Note: `dlq_replayed` is intentionally excluded because every replayed
+    /// Tier-3 DLQ row was already counted in `dlq_rescued` when rescued.
     #[must_use]
     pub const fn total_accounted_rows(self) -> u64 {
         self.rows_encoded
@@ -287,10 +595,15 @@ impl CasLiveSnapshot {
 /// Reads the live CAS capture telemetry in O(1) with zero heap allocations.
 #[must_use]
 pub fn cas_live_snapshot() -> CasLiveSnapshot {
+    // Load `window_active` Acquire FIRST so metadata stored Release before it is visible.
+    let window_active = CAS_WINDOW_ACTIVE.load(Ordering::Acquire);
     CasLiveSnapshot {
         enabled: CAS_FEED_ENABLED.load(Ordering::Acquire),
-        window_active: CAS_WINDOW_ACTIVE.load(Ordering::Acquire),
+        window_active,
         overlay_subscribed: CAS_OVERLAY_SUBSCRIBED.load(Ordering::Acquire),
+        cohort_universe_len: CAS_COHORT_UNIVERSE_LEN.load(Ordering::Acquire),
+        cohort_fno_count: CAS_COHORT_FNO_COUNT.load(Ordering::Acquire),
+        cohort_truncated_count: CAS_COHORT_TRUNCATED_COUNT.load(Ordering::Acquire),
         session_day_ist: CAS_SESSION_DAY_IST.load(Ordering::Acquire),
         breaker_804_day_ist: CAS_BREAKER_804_DAY_IST.load(Ordering::Acquire),
         stock_packets: CAS_STOCK_PACKETS.load(Ordering::Relaxed),
@@ -305,10 +618,14 @@ pub fn cas_live_snapshot() -> CasLiveSnapshot {
         rows_dropped_sid_width: CAS_ROWS_DROPPED_SID_WIDTH.load(Ordering::Relaxed),
         rows_dropped_non_positive_ts: CAS_ROWS_DROPPED_NON_POSITIVE_TS.load(Ordering::Relaxed),
         rows_dropped_invalid_wire: CAS_ROWS_DROPPED_INVALID_WIRE.load(Ordering::Relaxed),
+        rows_encode_failed: CAS_ROWS_ENCODE_FAILED.load(Ordering::Relaxed),
         non_finite_aux_fields: CAS_NON_FINITE_AUX_FIELDS.load(Ordering::Relaxed),
         dlq_rescued: CAS_DLQ_RESCUED.load(Ordering::Relaxed),
+        dlq_replayed: CAS_DLQ_REPLAYED.load(Ordering::Relaxed),
         dlq_on_disk_files: CAS_DLQ_ON_DISK_FILES.load(Ordering::Relaxed),
         dlq_on_disk_bytes: CAS_DLQ_ON_DISK_BYTES.load(Ordering::Relaxed),
+        dlq_corrupt_files: CAS_DLQ_CORRUPT_FILES.load(Ordering::Relaxed),
+        dlq_corrupt_bytes: CAS_DLQ_CORRUPT_BYTES.load(Ordering::Relaxed),
         held_spill_files: CAS_HELD_SPILL_FILES.load(Ordering::Relaxed),
         held_spill_bytes: CAS_HELD_SPILL_BYTES.load(Ordering::Relaxed),
         window_start_packets: CAS_WINDOW_START_PACKETS.load(Ordering::Acquire),
@@ -323,24 +640,54 @@ pub fn set_cas_snapshot_enabled(enabled: bool) {
     CAS_FEED_ENABLED.store(enabled, Ordering::Release);
 }
 
-/// Updates the active CAS overlay window state from the scheduler. O(1).
+/// Publishes the latest dynamic CAS cohort readiness counts. O(1).
+pub fn set_cas_cohort_stats(universe_len: u64, fno_count: u64, truncated_count: u64) {
+    CAS_COHORT_UNIVERSE_LEN.store(universe_len, Ordering::Release);
+    CAS_COHORT_FNO_COUNT.store(fno_count, Ordering::Release);
+    CAS_COHORT_TRUNCATED_COUNT.store(truncated_count, Ordering::Release);
+}
+
+/// Updates the active CAS overlay window state from the scheduler with an
+/// explicit pre-subscribe `window_start_packets` baseline so packets arriving
+/// between batch #1 and ack are never swallowed into the baseline.
 ///
-/// On a `false -> true` activation transition, snapshots the current lifetime
-/// packet count into `CAS_WINDOW_START_PACKETS` so `/dashboard` measures only
-/// packets received in the active window (never prior-day or WAL-refold totals).
+/// Publishes all metadata atomics BEFORE setting `CAS_WINDOW_ACTIVE = true`
+/// with Release ordering so concurrent `/dashboard` readers never observe
+/// `window_active == true` paired with stale Day-1 metadata. O(1).
+pub fn set_cas_window_state_with_base(
+    active: bool,
+    overlay_subscribed: u64,
+    session_day_ist: u32,
+    window_start_packets: Option<u64>,
+) {
+    if active {
+        let was_active = CAS_WINDOW_ACTIVE.load(Ordering::Acquire);
+        if let Some(base) = window_start_packets {
+            CAS_WINDOW_START_PACKETS.store(base, Ordering::Release);
+        } else if !was_active {
+            let base = CAS_STOCK_PACKETS
+                .load(Ordering::Relaxed)
+                .saturating_add(CAS_INDEX_ID_PACKETS.load(Ordering::Relaxed))
+                .saturating_add(CAS_INDEX_NAME_PACKETS.load(Ordering::Relaxed));
+            CAS_WINDOW_START_PACKETS.store(base, Ordering::Release);
+        }
+        CAS_OVERLAY_SUBSCRIBED.store(overlay_subscribed, Ordering::Release);
+        if session_day_ist != 0 {
+            CAS_SESSION_DAY_IST.store(session_day_ist, Ordering::Release);
+        }
+        CAS_WINDOW_ACTIVE.store(true, Ordering::Release);
+    } else {
+        CAS_WINDOW_ACTIVE.store(false, Ordering::Release);
+        CAS_OVERLAY_SUBSCRIBED.store(overlay_subscribed, Ordering::Release);
+        if session_day_ist != 0 {
+            CAS_SESSION_DAY_IST.store(session_day_ist, Ordering::Release);
+        }
+    }
+}
+
+/// Updates the active CAS overlay window state from the scheduler. O(1).
 pub fn set_cas_window_state(active: bool, overlay_subscribed: u64, session_day_ist: u32) {
-    let was_active = CAS_WINDOW_ACTIVE.swap(active, Ordering::AcqRel);
-    if active && !was_active {
-        let base = CAS_STOCK_PACKETS
-            .load(Ordering::Relaxed)
-            .saturating_add(CAS_INDEX_ID_PACKETS.load(Ordering::Relaxed))
-            .saturating_add(CAS_INDEX_NAME_PACKETS.load(Ordering::Relaxed));
-        CAS_WINDOW_START_PACKETS.store(base, Ordering::Release);
-    }
-    CAS_OVERLAY_SUBSCRIBED.store(overlay_subscribed, Ordering::Release);
-    if session_day_ist != 0 {
-        CAS_SESSION_DAY_IST.store(session_day_ist, Ordering::Release);
-    }
+    set_cas_window_state_with_base(active, overlay_subscribed, session_day_ist, None);
 }
 
 /// Mirrors the Socket-0 804 safety breaker day into the live snapshot. O(1).
@@ -350,8 +697,7 @@ pub fn record_cas_breaker_804_day(session_day_ist: u32) {
     }
 }
 
-/// Records CAS rows that landed in QuestDB (Tier-1 ILP ACK). O(1), zero allocation.
-pub fn record_cas_rows_landed(stock: u64, index_id: u64, index_name: u64) {
+fn increment_cas_appended_metrics(stock: u64, index_id: u64, index_name: u64) {
     if stock > 0 {
         C_ROW_STOCK
             .get_or_init(|| metrics::counter!(CAS_ROWS_APPENDED_METRIC, "kind" => "stock_cas"))
@@ -367,10 +713,36 @@ pub fn record_cas_rows_landed(stock: u64, index_id: u64, index_name: u64) {
             .get_or_init(|| metrics::counter!(CAS_ROWS_APPENDED_METRIC, "kind" => "index_cas_name"))
             .increment(index_name);
     }
+}
+
+/// Records CAS rows that landed in QuestDB directly (Tier-1 ILP ACK). O(1), zero allocation.
+pub fn record_cas_rows_landed(stock: u64, index_id: u64, index_name: u64) {
+    increment_cas_appended_metrics(stock, index_id, index_name);
     let total = stock.saturating_add(index_id).saturating_add(index_name);
     if total > 0 {
         CAS_ROWS_ENCODED.fetch_add(total, Ordering::Relaxed);
     }
+}
+
+/// Records Tier-3 CAS DLQ rows replayed into QuestDB.
+///
+/// Increments `CAS_DLQ_REPLAYED` (NOT `CAS_ROWS_ENCODED`) so
+/// `CasLiveSnapshot::total_accounted_rows()` never double-counts rescued rows
+/// that were already accounted in `dlq_rescued`. O(1).
+pub fn record_cas_dlq_rows_replayed(stock: u64, index_id: u64, index_name: u64) {
+    increment_cas_appended_metrics(stock, index_id, index_name);
+    let total = stock.saturating_add(index_id).saturating_add(index_name);
+    if total > 0 {
+        CAS_DLQ_REPLAYED.fetch_add(total, Ordering::Relaxed);
+    }
+}
+
+/// Records one CAS row refused by the ILP encoder and returns the new process-wide count. O(1).
+#[must_use]
+pub fn note_cas_encode_failure() -> u64 {
+    CAS_ROWS_ENCODE_FAILED
+        .fetch_add(1, Ordering::Relaxed)
+        .saturating_add(1)
 }
 
 /// Increments the Tier-2 spill-rescued CAS row counter. O(1).
@@ -400,6 +772,12 @@ pub fn note_cas_dlq_rescued(count: u64) {
 pub fn set_cas_dlq_disk_stats(files: u64, bytes: u64) {
     CAS_DLQ_ON_DISK_FILES.store(files, Ordering::Relaxed);
     CAS_DLQ_ON_DISK_BYTES.store(bytes, Ordering::Relaxed);
+}
+
+/// Publishes the latest cold-scan quarantined Tier-3 CAS DLQ `.corrupt` / rejected counts. O(1).
+pub fn set_cas_dlq_corrupt_stats(files: u64, bytes: u64) {
+    CAS_DLQ_CORRUPT_FILES.store(files, Ordering::Relaxed);
+    CAS_DLQ_CORRUPT_BYTES.store(bytes, Ordering::Relaxed);
 }
 
 /// Publishes the latest cold-scan on-disk `held-cas_snapshots-*.ilp` file/byte counts. O(1).
@@ -552,8 +930,13 @@ fn cap_contract_ilp_escaped_bytes(name: &str, max_escaped: usize) -> &str {
 /// (`CAS-CAPTURE-01`) so every drop reaches `errors.jsonl` & MCP `tail_errors`
 /// without flooding or touching the hot path on valid rows.
 #[cold]
-fn record_cas_row_dropped(reason_kind: CasDropReason, security_id: u64, segment: &'static str) {
-    let (reason, count) = match reason_kind {
+fn record_cas_row_dropped(
+    reason_kind: CasDropReason,
+    security_id: u64,
+    exchange_segment_code: u8,
+    segment: &'static str,
+) {
+    let (reason, reason_code, count) = match reason_kind {
         CasDropReason::NonFinite => {
             C_DROP_NON_FINITE
                 .get_or_init(
@@ -563,7 +946,7 @@ fn record_cas_row_dropped(reason_kind: CasDropReason, security_id: u64, segment:
             let dropped = CAS_ROWS_DROPPED_NON_FINITE
                 .fetch_add(1, Ordering::Relaxed)
                 .saturating_add(1);
-            ("non_finite", dropped)
+            ("non_finite", 1_u8, dropped)
         }
         CasDropReason::SecurityIdWidth => {
             C_DROP_SID_WIDTH
@@ -574,7 +957,7 @@ fn record_cas_row_dropped(reason_kind: CasDropReason, security_id: u64, segment:
             let dropped = CAS_ROWS_DROPPED_SID_WIDTH
                 .fetch_add(1, Ordering::Relaxed)
                 .saturating_add(1);
-            ("security_id_width", dropped)
+            ("security_id_width", 2_u8, dropped)
         }
         CasDropReason::NonPositiveTs => {
             C_DROP_NON_POSITIVE_TS
@@ -585,7 +968,7 @@ fn record_cas_row_dropped(reason_kind: CasDropReason, security_id: u64, segment:
             let dropped = CAS_ROWS_DROPPED_NON_POSITIVE_TS
                 .fetch_add(1, Ordering::Relaxed)
                 .saturating_add(1);
-            ("non_positive_ts", dropped)
+            ("non_positive_ts", 3_u8, dropped)
         }
         CasDropReason::InvalidWire => {
             C_DROP_INVALID_WIRE
@@ -596,9 +979,10 @@ fn record_cas_row_dropped(reason_kind: CasDropReason, security_id: u64, segment:
             let dropped = CAS_ROWS_DROPPED_INVALID_WIRE
                 .fetch_add(1, Ordering::Relaxed)
                 .saturating_add(1);
-            ("invalid_wire", dropped)
+            ("invalid_wire", 4_u8, dropped)
         }
     };
+    push_recent_cas_drop(reason_code, exchange_segment_code, security_id);
     if count.is_power_of_two() {
         error!(
             code = ErrorCode::CasCapture01Anomaly.code_str(),
@@ -622,7 +1006,7 @@ fn record_non_finite_aux_fields(count: u64) {
 }
 
 impl CasStockRow {
-    /// Builds a [`CasStockRow`] from decoded wire fields and records O(1)
+    /// Builds a [`CasStockRow`] from decoded live wire fields and records O(1)
     /// telemetry. Returns `None` (and counts) if the segment code is out of
     /// scope, `security_id` is `0` or exceeds `i64::MAX`, `iep` is non-finite
     /// or negative (excluding `-0.01` ATO sentinel), or `ts_ist_nanos <= 0`.
@@ -642,28 +1026,125 @@ impl CasStockRow {
         has_market_orders: bool,
         depth: [MarketDepthLevel; MARKET_DEPTH_LEVELS],
     ) -> Option<Self> {
-        C_PKT_STOCK
-            .get_or_init(|| metrics::counter!(CAS_PACKETS_METRIC, "kind" => "stock_cas"))
-            .increment(1);
-        CAS_STOCK_PACKETS.fetch_add(1, Ordering::Relaxed);
-        if has_market_orders {
-            CAS_ATO_PACKETS.fetch_add(1, Ordering::Relaxed);
+        Self::from_wire_inner(
+            security_id,
+            exchange_segment_code,
+            received_at_utc_nanos,
+            capture_seq,
+            iep,
+            buy_qty_at_iep,
+            sell_qty_at_iep,
+            imbalance_qty,
+            reference_price,
+            has_market_orders,
+            depth,
+            false,
+        )
+    }
+
+    /// Replay-only variant for TVW4 WAL refold: validates and builds the row
+    /// identically to [`Self::from_wire`] without incrementing live CAS packet
+    /// counters or overwriting `CAS_LAST_PACKET_UTC_SECS` / `CAS_RECENT_RING`.
+    #[must_use]
+    // APPROVED: fixed wire field constructor for 128B Code 9 CAS stock packet
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_wire_replay(
+        security_id: u64,
+        exchange_segment_code: u8,
+        received_at_utc_nanos: i64,
+        capture_seq: i64,
+        iep: f32,
+        buy_qty_at_iep: i64,
+        sell_qty_at_iep: i64,
+        imbalance_qty: i64,
+        reference_price: f32,
+        has_market_orders: bool,
+        depth: [MarketDepthLevel; MARKET_DEPTH_LEVELS],
+    ) -> Option<Self> {
+        Self::from_wire_inner(
+            security_id,
+            exchange_segment_code,
+            received_at_utc_nanos,
+            capture_seq,
+            iep,
+            buy_qty_at_iep,
+            sell_qty_at_iep,
+            imbalance_qty,
+            reference_price,
+            has_market_orders,
+            depth,
+            true,
+        )
+    }
+
+    // APPROVED: internal shared wire constructor for 128B Code 9 CAS stock packet
+    #[allow(clippy::too_many_arguments)]
+    fn from_wire_inner(
+        security_id: u64,
+        exchange_segment_code: u8,
+        received_at_utc_nanos: i64,
+        capture_seq: i64,
+        iep: f32,
+        buy_qty_at_iep: i64,
+        sell_qty_at_iep: i64,
+        imbalance_qty: i64,
+        reference_price: f32,
+        has_market_orders: bool,
+        depth: [MarketDepthLevel; MARKET_DEPTH_LEVELS],
+        is_replay: bool,
+    ) -> Option<Self> {
+        if !is_replay {
+            C_PKT_STOCK
+                .get_or_init(|| metrics::counter!(CAS_PACKETS_METRIC, "kind" => "stock_cas"))
+                .increment(1);
+            CAS_STOCK_PACKETS.fetch_add(1, Ordering::Relaxed);
+            if has_market_orders {
+                CAS_ATO_PACKETS.fetch_add(1, Ordering::Relaxed);
+            }
         }
         let segment = segment_code_to_str(exchange_segment_code);
         let Ok(id) = i64::try_from(security_id) else {
-            record_cas_row_dropped(CasDropReason::SecurityIdWidth, security_id, segment);
+            if !is_replay {
+                record_cas_row_dropped(
+                    CasDropReason::SecurityIdWidth,
+                    security_id,
+                    exchange_segment_code,
+                    segment,
+                );
+            }
             return None;
         };
         if !is_valid_cas_segment_code(exchange_segment_code) || id == 0 {
-            record_cas_row_dropped(CasDropReason::InvalidWire, security_id, segment);
+            if !is_replay {
+                record_cas_row_dropped(
+                    CasDropReason::InvalidWire,
+                    security_id,
+                    exchange_segment_code,
+                    segment,
+                );
+            }
             return None;
         }
         if !iep.is_finite() {
-            record_cas_row_dropped(CasDropReason::NonFinite, security_id, segment);
+            if !is_replay {
+                record_cas_row_dropped(
+                    CasDropReason::NonFinite,
+                    security_id,
+                    exchange_segment_code,
+                    segment,
+                );
+            }
             return None;
         }
         if iep < 0.0 && !is_ato_sentinel_price(iep) {
-            record_cas_row_dropped(CasDropReason::InvalidWire, security_id, segment);
+            if !is_replay {
+                record_cas_row_dropped(
+                    CasDropReason::InvalidWire,
+                    security_id,
+                    exchange_segment_code,
+                    segment,
+                );
+            }
             return None;
         }
         let received_at_ist_nanos = (received_at_utc_nanos != 0)
@@ -671,29 +1152,54 @@ impl CasStockRow {
         let ts_ist_nanos = received_at_ist_nanos
             .unwrap_or_else(|| capture_seq.saturating_add(IST_UTC_OFFSET_NANOS));
         if ts_ist_nanos <= 0 {
-            record_cas_row_dropped(CasDropReason::NonPositiveTs, security_id, segment);
+            if !is_replay {
+                record_cas_row_dropped(
+                    CasDropReason::NonPositiveTs,
+                    security_id,
+                    exchange_segment_code,
+                    segment,
+                );
+            }
             return None;
         }
-        let mut non_finite_aux = u64::from(!reference_price.is_finite());
-        for level in &depth {
-            non_finite_aux += u64::from(!level.bid_price.is_finite());
-            non_finite_aux += u64::from(!level.ask_price.is_finite());
+        if !is_replay {
+            let mut non_finite_aux = u64::from(!reference_price.is_finite());
+            for level in &depth {
+                non_finite_aux += u64::from(!level.bid_price.is_finite());
+                non_finite_aux += u64::from(!level.ask_price.is_finite());
+            }
+            if non_finite_aux > 0 {
+                record_non_finite_aux_fields(non_finite_aux);
+            }
+            let ts_utc_secs = if received_at_utc_nanos > 0 {
+                let s = received_at_utc_nanos / 1_000_000_000;
+                CAS_LAST_PACKET_UTC_SECS.fetch_max(s, Ordering::Relaxed);
+                s
+            } else {
+                0
+            };
+            CAS_LAST_SECURITY_ID.store(security_id, Ordering::Relaxed);
+            let mut paise = 0_i64;
+            if let Some(iep_f64) = cas_f32_price(iep) {
+                // APPROVED: finite rounded rupee*100 paise value fits safely in i64
+                #[allow(clippy::cast_possible_truncation)]
+                let p = (iep_f64 * 100.0).round() as i64;
+                paise = p;
+                CAS_LAST_IEP_PAISE.store(p, Ordering::Relaxed);
+            }
+            push_recent_cas_snapshot(
+                1,
+                exchange_segment_code,
+                security_id,
+                paise,
+                imbalance_qty,
+                has_market_orders,
+                ts_utc_secs,
+                &[0u8; CAS_INDEX_NAME_LEN],
+                0,
+            );
+            CAS_ROWS_STAGED.fetch_add(1, Ordering::Relaxed);
         }
-        if non_finite_aux > 0 {
-            record_non_finite_aux_fields(non_finite_aux);
-        }
-        if received_at_utc_nanos > 0 {
-            CAS_LAST_PACKET_UTC_SECS
-                .store(received_at_utc_nanos / 1_000_000_000, Ordering::Relaxed);
-        }
-        CAS_LAST_SECURITY_ID.store(security_id, Ordering::Relaxed);
-        if let Some(iep_f64) = cas_f32_price(iep) {
-            // APPROVED: finite rounded rupee*100 paise value fits safely in i64
-            #[allow(clippy::cast_possible_truncation)]
-            let paise = (iep_f64 * 100.0).round() as i64;
-            CAS_LAST_IEP_PAISE.store(paise, Ordering::Relaxed);
-        }
-        CAS_ROWS_STAGED.fetch_add(1, Ordering::Relaxed);
         Some(Self {
             security_id: id,
             segment,
@@ -712,7 +1218,7 @@ impl CasStockRow {
 }
 
 impl CasIndexRow {
-    /// Builds a Code 10 (`ById`) row from decoded wire fields.
+    /// Builds a Code 10 (`ById`) row from decoded live wire fields.
     #[must_use]
     pub fn from_by_id(
         security_id: u64,
@@ -721,21 +1227,81 @@ impl CasIndexRow {
         capture_seq: i64,
         indicative_value: f32,
     ) -> Option<Self> {
-        C_PKT_INDEX_ID
-            .get_or_init(|| metrics::counter!(CAS_PACKETS_METRIC, "kind" => "index_cas_id"))
-            .increment(1);
-        CAS_INDEX_ID_PACKETS.fetch_add(1, Ordering::Relaxed);
+        Self::from_by_id_inner(
+            security_id,
+            exchange_segment_code,
+            received_at_utc_nanos,
+            capture_seq,
+            indicative_value,
+            false,
+        )
+    }
+
+    /// Replay-only Code 10 (`ById`) constructor for TVW4 WAL refold.
+    #[must_use]
+    pub fn from_by_id_replay(
+        security_id: u64,
+        exchange_segment_code: u8,
+        received_at_utc_nanos: i64,
+        capture_seq: i64,
+        indicative_value: f32,
+    ) -> Option<Self> {
+        Self::from_by_id_inner(
+            security_id,
+            exchange_segment_code,
+            received_at_utc_nanos,
+            capture_seq,
+            indicative_value,
+            true,
+        )
+    }
+
+    fn from_by_id_inner(
+        security_id: u64,
+        exchange_segment_code: u8,
+        received_at_utc_nanos: i64,
+        capture_seq: i64,
+        indicative_value: f32,
+        is_replay: bool,
+    ) -> Option<Self> {
+        if !is_replay {
+            C_PKT_INDEX_ID
+                .get_or_init(|| metrics::counter!(CAS_PACKETS_METRIC, "kind" => "index_cas_id"))
+                .increment(1);
+            CAS_INDEX_ID_PACKETS.fetch_add(1, Ordering::Relaxed);
+        }
         let segment = segment_code_to_str(exchange_segment_code);
         let Ok(id) = i64::try_from(security_id) else {
-            record_cas_row_dropped(CasDropReason::SecurityIdWidth, security_id, segment);
+            if !is_replay {
+                record_cas_row_dropped(
+                    CasDropReason::SecurityIdWidth,
+                    security_id,
+                    exchange_segment_code,
+                    segment,
+                );
+            }
             return None;
         };
         if !is_valid_cas_segment_code(exchange_segment_code) || id == 0 {
-            record_cas_row_dropped(CasDropReason::InvalidWire, security_id, segment);
+            if !is_replay {
+                record_cas_row_dropped(
+                    CasDropReason::InvalidWire,
+                    security_id,
+                    exchange_segment_code,
+                    segment,
+                );
+            }
             return None;
         }
         let Some(indicative_close) = cas_f32_price(indicative_value) else {
-            record_cas_row_dropped(CasDropReason::NonFinite, security_id, segment);
+            if !is_replay {
+                record_cas_row_dropped(
+                    CasDropReason::NonFinite,
+                    security_id,
+                    exchange_segment_code,
+                    segment,
+                );
+            }
             return None;
         };
         let received_at_ist_nanos = (received_at_utc_nanos != 0)
@@ -743,14 +1309,39 @@ impl CasIndexRow {
         let ts_ist_nanos = received_at_ist_nanos
             .unwrap_or_else(|| capture_seq.saturating_add(IST_UTC_OFFSET_NANOS));
         if ts_ist_nanos <= 0 {
-            record_cas_row_dropped(CasDropReason::NonPositiveTs, security_id, segment);
+            if !is_replay {
+                record_cas_row_dropped(
+                    CasDropReason::NonPositiveTs,
+                    security_id,
+                    exchange_segment_code,
+                    segment,
+                );
+            }
             return None;
         }
-        if received_at_utc_nanos > 0 {
-            CAS_LAST_PACKET_UTC_SECS
-                .store(received_at_utc_nanos / 1_000_000_000, Ordering::Relaxed);
+        if !is_replay {
+            let ts_utc_secs = if received_at_utc_nanos > 0 {
+                let s = received_at_utc_nanos / 1_000_000_000;
+                CAS_LAST_PACKET_UTC_SECS.fetch_max(s, Ordering::Relaxed);
+                s
+            } else {
+                0
+            };
+            #[allow(clippy::cast_possible_truncation)] // APPROVED: finite rupee*100 paise
+            let paise = (indicative_close * 100.0).round() as i64;
+            push_recent_cas_snapshot(
+                2,
+                exchange_segment_code,
+                security_id,
+                paise,
+                0,
+                false,
+                ts_utc_secs,
+                &[0u8; CAS_INDEX_NAME_LEN],
+                0,
+            );
+            CAS_ROWS_STAGED.fetch_add(1, Ordering::Relaxed);
         }
-        CAS_ROWS_STAGED.fetch_add(1, Ordering::Relaxed);
         Some(Self {
             kind: CasRowKind::IndexCasId,
             security_id: id,
@@ -764,7 +1355,7 @@ impl CasIndexRow {
         })
     }
 
-    /// Builds a Code 11 (`ByName`, swapped header) row from decoded wire fields.
+    /// Builds a Code 11 (`ByName`, swapped header) row from decoded live wire fields.
     #[must_use]
     pub fn from_by_name(
         exchange_segment_code: u8,
@@ -774,17 +1365,69 @@ impl CasIndexRow {
         index_name_len: u8,
         indicative_close_raw: f64,
     ) -> Option<Self> {
-        C_PKT_INDEX_NAME
-            .get_or_init(|| metrics::counter!(CAS_PACKETS_METRIC, "kind" => "index_cas_name"))
-            .increment(1);
-        CAS_INDEX_NAME_PACKETS.fetch_add(1, Ordering::Relaxed);
+        Self::from_by_name_inner(
+            exchange_segment_code,
+            received_at_utc_nanos,
+            capture_seq,
+            index_name,
+            index_name_len,
+            indicative_close_raw,
+            false,
+        )
+    }
+
+    /// Replay-only Code 11 (`ByName`) constructor for TVW4 WAL refold.
+    #[must_use]
+    pub fn from_by_name_replay(
+        exchange_segment_code: u8,
+        received_at_utc_nanos: i64,
+        capture_seq: i64,
+        index_name: [u8; CAS_INDEX_NAME_LEN],
+        index_name_len: u8,
+        indicative_close_raw: f64,
+    ) -> Option<Self> {
+        Self::from_by_name_inner(
+            exchange_segment_code,
+            received_at_utc_nanos,
+            capture_seq,
+            index_name,
+            index_name_len,
+            indicative_close_raw,
+            true,
+        )
+    }
+
+    fn from_by_name_inner(
+        exchange_segment_code: u8,
+        received_at_utc_nanos: i64,
+        capture_seq: i64,
+        index_name: [u8; CAS_INDEX_NAME_LEN],
+        index_name_len: u8,
+        indicative_close_raw: f64,
+        is_replay: bool,
+    ) -> Option<Self> {
+        if !is_replay {
+            C_PKT_INDEX_NAME
+                .get_or_init(|| metrics::counter!(CAS_PACKETS_METRIC, "kind" => "index_cas_name"))
+                .increment(1);
+            CAS_INDEX_NAME_PACKETS.fetch_add(1, Ordering::Relaxed);
+        }
         let segment = segment_code_to_str(exchange_segment_code);
         if !is_valid_cas_segment_code(exchange_segment_code) {
-            record_cas_row_dropped(CasDropReason::InvalidWire, 0, segment);
+            if !is_replay {
+                record_cas_row_dropped(
+                    CasDropReason::InvalidWire,
+                    0,
+                    exchange_segment_code,
+                    segment,
+                );
+            }
             return None;
         }
         let Some(indicative_close) = cas_f64_price(indicative_close_raw) else {
-            record_cas_row_dropped(CasDropReason::NonFinite, 0, segment);
+            if !is_replay {
+                record_cas_row_dropped(CasDropReason::NonFinite, 0, exchange_segment_code, segment);
+            }
             return None;
         };
         let received_at_ist_nanos = (received_at_utc_nanos != 0)
@@ -792,14 +1435,39 @@ impl CasIndexRow {
         let ts_ist_nanos = received_at_ist_nanos
             .unwrap_or_else(|| capture_seq.saturating_add(IST_UTC_OFFSET_NANOS));
         if ts_ist_nanos <= 0 {
-            record_cas_row_dropped(CasDropReason::NonPositiveTs, 0, segment);
+            if !is_replay {
+                record_cas_row_dropped(
+                    CasDropReason::NonPositiveTs,
+                    0,
+                    exchange_segment_code,
+                    segment,
+                );
+            }
             return None;
         }
-        if received_at_utc_nanos > 0 {
-            CAS_LAST_PACKET_UTC_SECS
-                .store(received_at_utc_nanos / 1_000_000_000, Ordering::Relaxed);
+        if !is_replay {
+            let ts_utc_secs = if received_at_utc_nanos > 0 {
+                let s = received_at_utc_nanos / 1_000_000_000;
+                CAS_LAST_PACKET_UTC_SECS.fetch_max(s, Ordering::Relaxed);
+                s
+            } else {
+                0
+            };
+            #[allow(clippy::cast_possible_truncation)] // APPROVED: finite rupee*100 paise
+            let paise = (indicative_close * 100.0).round() as i64;
+            push_recent_cas_snapshot(
+                3,
+                exchange_segment_code,
+                0,
+                paise,
+                0,
+                false,
+                ts_utc_secs,
+                &index_name,
+                index_name_len,
+            );
+            CAS_ROWS_STAGED.fetch_add(1, Ordering::Relaxed);
         }
-        CAS_ROWS_STAGED.fetch_add(1, Ordering::Relaxed);
         Some(Self {
             kind: CasRowKind::IndexCasName,
             security_id: 0,
@@ -1558,5 +2226,160 @@ mod tests {
             ilp_port: 9009,
         };
         assert!(!ensure_cas_snapshots_table(&cfg).await);
+    }
+
+    #[test]
+    fn test_set_cas_cohort_stats_set_cas_dlq_corrupt_stats_record_cas_dlq_rows_replayed_and_note_cas_encode_failure()
+     {
+        set_cas_cohort_stats(869, 224, 469);
+        set_cas_dlq_corrupt_stats(3, 1_536);
+        let before = cas_live_snapshot();
+        assert_eq!(before.cohort_universe_len, 869);
+        assert_eq!(before.cohort_fno_count, 224);
+        assert_eq!(before.cohort_truncated_count, 469);
+        assert_eq!(before.dlq_corrupt_files, 3);
+        assert_eq!(before.dlq_corrupt_bytes, 1_536);
+
+        record_cas_dlq_rows_replayed(5, 1, 1);
+        let f1 = note_cas_encode_failure();
+        let f2 = note_cas_encode_failure();
+        assert!(f2 > f1);
+        let after = cas_live_snapshot();
+        assert!(after.dlq_replayed >= before.dlq_replayed + 7);
+        assert_eq!(
+            after.rows_encoded, before.rows_encoded,
+            "record_cas_dlq_rows_replayed must not inflate rows_encoded"
+        );
+        assert!(after.rows_encode_failed >= before.rows_encode_failed + 2);
+        let synthetic = CasLiveSnapshot {
+            rows_encoded: 10,
+            rows_spilled: 2,
+            rows_wal_deferred: 1,
+            dlq_rescued: 4,
+            dlq_replayed: 4,
+            ..CasLiveSnapshot::default()
+        };
+        assert_eq!(
+            synthetic.total_accounted_rows(),
+            17,
+            "dlq_replayed is a subset of dlq_rescued and must not double-count"
+        );
+    }
+
+    #[test]
+    fn test_set_cas_window_state_with_base_cas_recent_snapshots_cas_recent_drops_and_replay_constructors()
+     {
+        // Window state with explicit base publishes metadata cleanly.
+        set_cas_window_state_with_base(true, 400, 20_261_210, Some(123));
+        let win = cas_live_snapshot();
+        assert!(win.window_active);
+        assert_eq!(win.overlay_subscribed, 400);
+        assert_eq!(win.session_day_ist, 20_261_210);
+        assert_eq!(win.window_start_packets, 123);
+        set_cas_window_state_with_base(false, 0, 20_261_210, None);
+
+        // Live constructors populate O(1) recent snapshot & drop rings.
+        let live_ts_ns = 1_796_897_400_000_000_000_i64;
+        let _ = CasStockRow::from_wire(
+            2885,
+            1,
+            live_ts_ns,
+            11,
+            2_945.50,
+            500,
+            300,
+            200,
+            2_940.0,
+            true,
+            [MarketDepthLevel::default(); 5],
+        )
+        .expect("live stock");
+        let _ = CasIndexRow::from_by_id(13, 0, live_ts_ns + 1_000_000_000, 12, 24_500.25)
+            .expect("live index id");
+        let mut idx_name = [0u8; CAS_INDEX_NAME_LEN];
+        idx_name[..8].copy_from_slice(b"NIFTY 50");
+        let _ = CasIndexRow::from_by_name(0, live_ts_ns + 2_000_000_000, 13, idx_name, 8, 24_501.0)
+            .expect("live index name");
+        assert!(
+            CasStockRow::from_wire(
+                2885,
+                1,
+                live_ts_ns,
+                14,
+                f32::NAN,
+                0,
+                0,
+                0,
+                0.0,
+                false,
+                [MarketDepthLevel::default(); 5],
+            )
+            .is_none()
+        );
+
+        let snaps = cas_recent_snapshots(None, None, 16);
+        assert!(
+            snaps
+                .iter()
+                .any(|s| s.security_id == 2885 && s.kind == "stock_cas"),
+            "recent snapshots ring must contain live stock row"
+        );
+        let filtered = cas_recent_snapshots(Some(2885), Some("stock_cas"), 8);
+        assert!(!filtered.is_empty());
+        assert!(
+            filtered
+                .iter()
+                .all(|s| s.security_id == 2885 && s.kind == "stock_cas")
+        );
+        let drops = cas_recent_drops(8);
+        assert!(
+            drops
+                .iter()
+                .any(|d| d.security_id == 2885 && d.reason == "non_finite"),
+            "recent drops ring must contain live non_finite drop"
+        );
+    }
+
+    #[test]
+    fn test_from_wire_replay_from_by_id_replay_and_from_by_name_replay_isolate_live_counters() {
+        let mut idx_name = [0u8; CAS_INDEX_NAME_LEN];
+        idx_name[..8].copy_from_slice(b"NIFTY 50");
+        let before_replay = cas_live_snapshot();
+        let old_ts_ns = 1_700_000_000_000_000_000_i64;
+        assert!(
+            CasStockRow::from_wire_replay(
+                1333,
+                1,
+                old_ts_ns,
+                21,
+                1_650.0,
+                10,
+                10,
+                0,
+                1_648.0,
+                false,
+                [MarketDepthLevel::default(); 5],
+            )
+            .is_some()
+        );
+        assert!(CasIndexRow::from_by_id_replay(13, 0, old_ts_ns, 22, 24_000.0).is_some());
+        assert!(
+            CasIndexRow::from_by_name_replay(0, old_ts_ns, 23, idx_name, 8, 24_000.0).is_some()
+        );
+        let after_replay = cas_live_snapshot();
+        assert_eq!(after_replay.stock_packets, before_replay.stock_packets);
+        assert_eq!(
+            after_replay.index_id_packets,
+            before_replay.index_id_packets
+        );
+        assert_eq!(
+            after_replay.index_name_packets,
+            before_replay.index_name_packets
+        );
+        assert_eq!(after_replay.rows_staged, before_replay.rows_staged);
+        assert_eq!(
+            after_replay.last_packet_utc_secs, before_replay.last_packet_utc_secs,
+            "WAL refold must never regress CAS_LAST_PACKET_UTC_SECS"
+        );
     }
 }

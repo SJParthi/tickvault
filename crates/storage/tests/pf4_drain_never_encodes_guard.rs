@@ -141,7 +141,8 @@ fn pf4_a_refused_row_is_counted_before_the_ack_and_the_floor_release() {
     assert!(encode < ack && encode < send, "encode before send and ack");
     let rescue = body_of(&src, "pub fn rescue(&self, batch: &RescueBatch)");
     let encode = rescue
-        .find("encode_counted(")
+        .find("encode_counted_split(")
+        .or_else(|| rescue.find("encode_counted("))
         .expect("the rescue thread encodes");
     let release = rescue
         .find("release_rescue_floor(")

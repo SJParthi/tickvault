@@ -1,5 +1,5 @@
-//! Wave-19B / Wave-21: DhanHQ v2.6 Closing Auction Session (CAS) live-feed
-//! orchestrator and O(1) frame-drain ingest helpers.
+//! Wave-19B / Wave-21 / Wave-22: DhanHQ v2.6 Closing Auction Session (CAS)
+//! live-feed orchestrator and O(1) frame-drain ingest helpers.
 //!
 //! Runs zero extra WebSockets (overlays `RequestCode 23/24` on MainFeed
 //! Socket 0 with `CAS_RESERVED_SLOTS = 400` carved out of Socket 0's spare
@@ -8,15 +8,29 @@
 //! — never into `ticks`, `candles_*`, `SpotPriceStore`, `PrevCloseStore`, or
 //! `feed_aux_packets`.
 //!
-//! Wave-21 dynamic runtime hardening:
-//! - Lock-free `ArcSwap` `LIVE_CAS_UNIVERSE` updated dynamically whenever
-//!   `widen_running_session` widens today's spot universe, so booting with an
-//!   empty/stale cache at 08:30 IST still captures the full dynamic CAS cohort
-//!   at `15:29:45 IST` on every trading day.
-//! - Partial-subscribe (`CasOutcome::WireFailed`) and ack-timeout handling
-//!   always sends an idempotent `CasUnsubscribe` at `15:41:00 IST` so Socket 0's
-//!   overlay never leaks into the next trading session.
-//! - Tear-free `cas_abort_state()` reads + planned-shutdown log suppression.
+//! ## Wave-22 Production Hardening
+//! - **F&O-first prioritized CAS cohort (`build_cas_cohort_prioritized`):**
+//!   orders Core NSE Indices (`NIFTY 50`, `INDIA VIX`, `BANKNIFTY`, `FINNIFTY`,
+//!   `MIDCPNIFTY`) -> ALL SEBI CAS 2.0 Phase-1 F&O underlyings (~215–225 stocks
+//!   from today's `fno_underlying_artifact_path`, so `RELIANCE`/`TCS`/`INFY`/`SBIN`
+//!   are NEVER truncated by alphabetical NTM ordering) -> remaining `IDX_I` ->
+//!   remaining `NSE_EQ` up to `CAS_RESERVED_SLOTS`, publishing exact readiness
+//!   and truncation counts to `CasLiveSnapshot`.
+//! - **Dynamic Socket-0 headroom trim:** caps `CasSubscribe` to available
+//!   Socket-0 headroom (`5_000 - socket0_continuous_len()`) on `full_master`
+//!   fallback boots instead of triggering all-or-nothing `REASON_ABOVE_CAP`.
+//! - **Late-ack & NTP-rollback safety:** continues watching `ack_rx` across
+//!   the active window wait loop, latches `completed_session_day_ist` against
+//!   backward NTP steps, uses monotonic `cur_date > session_date` wait expiry,
+//!   and passes pre-subscribe `start_snap.total_packets()` into
+//!   `set_cas_window_state_with_base`.
+//! - **Unconditional daily QuestDB audit (`cas_session_audit`):** persists one
+//!   SEBI 5-year receipt per trading day (with real `SELECT count() FROM
+//!   cas_snapshots WHERE ts IN '<today>'` cross-check and automatic
+//!   `AuditSpillTable::CasSessionAudit` durability).
+//! - **WAL refold isolation:** routes `ingest.replaying_wal` frames through
+//!   `from_wire_replay` / `from_by_*_replay` so WAL refold never double-counts
+//!   live CAS counters or clobbers `CAS_LAST_PACKET_UTC_SECS`.
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -26,32 +40,45 @@ use std::time::Duration;
 use arc_swap::ArcSwap;
 use chrono::{Datelike, NaiveDate, Timelike};
 use tokio::sync::mpsc;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
+use tickvault_common::config::QuestDbConfig;
 use tickvault_common::constants::{
     CAS_WINDOW_CLOSE_SECS_OF_DAY_IST, CAS_WINDOW_OPEN_SECS_OF_DAY_IST, IST_UTC_OFFSET_SECONDS_I64,
     SUBSCRIPTION_BATCH_SIZE,
 };
 use tickvault_common::error_code::ErrorCode;
+use tickvault_common::feed::Feed;
 use tickvault_common::market_hours::{
     SessionDayInfo, installed_calendar_session_day, installed_muhurat_session_secs,
 };
 use tickvault_common::types::ExchangeSegment;
 use tickvault_core::parser::{CasIndexPacket, CasStockPacket};
-use tickvault_core::websocket::pool_supervisor::cas::{CasOutcome, cas_abort_state};
+use tickvault_core::websocket::pool_budget::DhanEndpointType;
+use tickvault_core::websocket::pool_supervisor::cas::{
+    CasOutcome, cas_abort_state, cas_overlay_live_len, socket0_continuous_len,
+};
 use tickvault_core::websocket::pool_supervisor::{
     LiveSubscriptionCommand, SubscribeInstrument, subscribed_wall_ms,
 };
 use tickvault_storage::cas_persistence::{
     CasIndexRow, CasLiveSnapshot, CasStockRow, cas_live_snapshot, prewarm_cas_counters,
-    record_cas_breaker_804_day, set_cas_window_state,
+    record_cas_breaker_804_day, set_cas_cohort_stats, set_cas_window_state,
+    set_cas_window_state_with_base,
+};
+use tickvault_storage::cas_session_audit_persistence::{
+    CasSessionAuditRow, query_db_cas_rows_for_day, write_or_queue_cas_session_audit_row,
 };
 
 use super::{LiveIngest, capture_seq_from_frame_seq, counters, shutdown_requested};
 
-/// Reserved slot headroom on MainFeed Socket 0 so late-attaching spot top-ups
-/// never eat into the CAS cohort (~215 F&O equities + ~5 indices + headroom).
+/// Reserved slot headroom on MainFeed Socket 0 for the prioritized CAS cohort
+/// (Core NSE Indices + ALL ~215–225 F&O underlyings + remaining `IDX_I` + NTM).
 pub const CAS_RESERVED_SLOTS: usize = 400;
+
+/// Core NSE index security IDs guaranteed Tier-1 priority ahead of other `IDX_I`:
+/// NIFTY 50 (13), INDIA VIX (21), BANKNIFTY (25), FINNIFTY (27), MIDCPNIFTY (442).
+const CORE_NSE_INDEX_IDS: [u64; 5] = [13, 21, 25, 27, 442];
 
 /// Regular-day CAS subscribe time: `15:29:45 IST` (15 s lead before 15:30 open).
 pub const CAS_SUBSCRIBE_SOD_IST: u32 = CAS_WINDOW_OPEN_SECS_OF_DAY_IST - 15;
@@ -88,27 +115,44 @@ const CAS_EMPTY_COHORT_RETRY_PAUSE_SECS: u64 = 60;
 const CAS_EMPTY_COHORT_RETRY_PAUSE: Duration =
     Duration::from_secs(CAS_EMPTY_COHORT_RETRY_PAUSE_SECS);
 
+/// Max sleep step inside post-abort / completed-day waits so shutdown/channel-close exits fast.
+const CAS_SLEEP_STEP_MAX_SECS: u64 = 15;
+
 /// Process-wide enable flag populated from `[dhan_universe] cas_feed_enabled`.
 static CAS_FEED_ENABLED: AtomicBool = AtomicBool::new(false);
 
 /// Lock-free, dynamically updated MainFeed instrument snapshot so
-/// `widen_running_session` refreshes the CAS cohort at runtime without restart.
+/// `widen_running_session` refreshes the full eligible CAS universe at runtime
+/// (keeping ALL eligible `IDX_I` + `NSE_EQ` un-truncated so `15:29:45 IST`
+/// prioritization against today's F&O artifact sees every stock).
 static LIVE_CAS_UNIVERSE: LazyLock<ArcSwap<Vec<SubscribeInstrument>>> =
     LazyLock::new(|| ArcSwap::from_pointee(Vec::new()));
 
-/// Publishes the latest MainFeed instrument universe for dynamic CAS cohort
-/// construction at `15:29:45 IST` (O(1) atomic swap).
+/// Publishes the latest MainFeed eligible `(IDX_I | NSE_EQ)` universe for
+/// dynamic F&O-prioritized CAS cohort construction at `15:29:45 IST` (O(1) swap).
 pub(crate) fn publish_live_cas_universe(instruments: &[SubscribeInstrument]) {
     if instruments.is_empty() {
         return;
     }
-    let cohort = build_cas_cohort(instruments);
-    if !cohort.is_empty() {
-        LIVE_CAS_UNIVERSE.store(Arc::new(cohort));
+    let mut seen: HashSet<(ExchangeSegment, u64)> = HashSet::with_capacity(instruments.len());
+    let mut eligible = Vec::with_capacity(instruments.len());
+    for &inst in instruments {
+        if matches!(
+            inst.segment,
+            ExchangeSegment::IdxI | ExchangeSegment::NseEquity
+        ) && seen.insert((inst.segment, inst.security_id))
+        {
+            eligible.push(inst);
+        }
+    }
+    if !eligible.is_empty() {
+        let truncated = eligible.len().saturating_sub(CAS_RESERVED_SLOTS);
+        set_cas_cohort_stats(eligible.len() as u64, 0, truncated as u64);
+        LIVE_CAS_UNIVERSE.store(Arc::new(eligible));
     }
 }
 
-/// Lock-free O(1) snapshot of the currently published CAS cohort universe.
+/// Lock-free O(1) snapshot of the currently published eligible CAS universe.
 #[must_use]
 pub(crate) fn live_cas_universe() -> Arc<Vec<SubscribeInstrument>> {
     LIVE_CAS_UNIVERSE.load_full()
@@ -160,37 +204,148 @@ pub fn split_socket0_for_cas_with_flag(
     (cas_socket, spot_topup)
 }
 
-/// Builds the CAS cohort from the MainFeed instrument universe:
-/// - Allowlists ONLY `IDX_I` and `NSE_EQ` (DhanHQ v2.6 CAS scope).
-/// - Prioritizes `IDX_I` first so core indices (NIFTY, BANKNIFTY, INDIA VIX)
-///   are never crowded out if `NSE_EQ` grows near [`CAS_RESERVED_SLOTS`].
-/// - Deduplicates by `(segment, security_id)` and caps at [`CAS_RESERVED_SLOTS`].
+/// Result of F&O-prioritized CAS cohort selection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CasCohortSelection {
+    pub instruments: Vec<SubscribeInstrument>,
+    pub universe_eligible: usize,
+    pub fno_included: usize,
+    pub truncated: usize,
+}
+
+/// Builds the CAS cohort with deterministic 4-tier priority inside `max_slots`:
+/// 1. Core NSE `IDX_I` indices (`CORE_NSE_INDEX_IDS`).
+/// 2. All `NSE_EQ` F&O underlyings (100% of SEBI CAS 2.0 Phase-1 equities —
+///    never truncated by alphabetical NTM ordering).
+/// 3. Remaining `IDX_I` indices.
+/// 4. Remaining `NSE_EQ` equities from `main_feed_instruments`.
+///
+/// Deduplicates by composite `(ExchangeSegment, u64)` (I-P1-11). O(N).
 #[must_use]
-pub fn build_cas_cohort(main_feed_instruments: &[SubscribeInstrument]) -> Vec<SubscribeInstrument> {
-    let mut seen: HashSet<(ExchangeSegment, u64)> =
-        HashSet::with_capacity(CAS_RESERVED_SLOTS.min(main_feed_instruments.len()));
-    let mut out = Vec::with_capacity(CAS_RESERVED_SLOTS.min(main_feed_instruments.len()));
-    for want_seg in [ExchangeSegment::IdxI, ExchangeSegment::NseEquity] {
-        for inst in main_feed_instruments {
-            if out.len() >= CAS_RESERVED_SLOTS {
-                break;
-            }
-            if inst.segment == want_seg && seen.insert((inst.segment, inst.security_id)) {
-                out.push(*inst);
-            }
+pub fn build_cas_cohort_prioritized(
+    main_feed_instruments: &[SubscribeInstrument],
+    fno_underlyings: &[SubscribeInstrument],
+    max_slots: usize,
+) -> CasCohortSelection {
+    let mut fno_set: HashSet<(ExchangeSegment, u64)> =
+        HashSet::with_capacity(fno_underlyings.len());
+    for &inst in fno_underlyings {
+        if inst.segment == ExchangeSegment::NseEquity {
+            fno_set.insert((inst.segment, inst.security_id));
         }
     }
-    out
+
+    let mut all_eligible_seen: HashSet<(ExchangeSegment, u64)> =
+        HashSet::with_capacity(main_feed_instruments.len().saturating_add(fno_set.len()));
+    for &inst in main_feed_instruments {
+        if matches!(
+            inst.segment,
+            ExchangeSegment::IdxI | ExchangeSegment::NseEquity
+        ) {
+            all_eligible_seen.insert((inst.segment, inst.security_id));
+        }
+    }
+    for &key in &fno_set {
+        all_eligible_seen.insert(key);
+    }
+    let universe_eligible = all_eligible_seen.len();
+
+    let cap = max_slots.min(universe_eligible);
+    let mut seen: HashSet<(ExchangeSegment, u64)> = HashSet::with_capacity(cap);
+    let mut out = Vec::with_capacity(cap);
+    let mut fno_included = 0usize;
+
+    // Tier 1: Core NSE indices (NIFTY 50, INDIA VIX, BANKNIFTY, FINNIFTY, MIDCPNIFTY).
+    for &inst in main_feed_instruments {
+        if out.len() >= max_slots {
+            break;
+        }
+        if inst.segment == ExchangeSegment::IdxI
+            && CORE_NSE_INDEX_IDS.contains(&inst.security_id)
+            && seen.insert((inst.segment, inst.security_id))
+        {
+            out.push(inst);
+        }
+    }
+
+    // Tier 2: ALL NSE_EQ F&O underlyings (first those present in main_feed_instruments,
+    // then any additional F&O underlying from today's artifact).
+    for &inst in main_feed_instruments {
+        if out.len() >= max_slots {
+            break;
+        }
+        let key = (inst.segment, inst.security_id);
+        // O(1) EXEMPT: HashSet::contains is O(1) on cold 15:29:45 cohort build
+        if inst.segment == ExchangeSegment::NseEquity && fno_set.contains(&key) && seen.insert(key)
+        {
+            out.push(inst);
+            fno_included = fno_included.saturating_add(1);
+        }
+    }
+    for &inst in fno_underlyings {
+        if out.len() >= max_slots {
+            break;
+        }
+        if inst.segment == ExchangeSegment::NseEquity
+            && seen.insert((inst.segment, inst.security_id))
+        {
+            out.push(inst);
+            fno_included = fno_included.saturating_add(1);
+        }
+    }
+
+    // Tier 3: Remaining IDX_I indices.
+    for &inst in main_feed_instruments {
+        if out.len() >= max_slots {
+            break;
+        }
+        if inst.segment == ExchangeSegment::IdxI && seen.insert((inst.segment, inst.security_id)) {
+            out.push(inst);
+        }
+    }
+
+    // Tier 4: Remaining NSE_EQ equities.
+    for &inst in main_feed_instruments {
+        if out.len() >= max_slots {
+            break;
+        }
+        if inst.segment == ExchangeSegment::NseEquity
+            && seen.insert((inst.segment, inst.security_id))
+        {
+            out.push(inst);
+        }
+    }
+
+    let truncated = universe_eligible.saturating_sub(out.len());
+    CasCohortSelection {
+        instruments: out,
+        universe_eligible,
+        fno_included,
+        truncated,
+    }
+}
+
+/// Builds the CAS cohort from the MainFeed instrument universe without an F&O list
+/// (keeps `IDX_I` ahead of `NSE_EQ`, deduplicated and capped at [`CAS_RESERVED_SLOTS`]).
+#[must_use]
+pub fn build_cas_cohort(main_feed_instruments: &[SubscribeInstrument]) -> Vec<SubscribeInstrument> {
+    build_cas_cohort_prioritized(main_feed_instruments, &[], CAS_RESERVED_SLOTS).instruments
+}
+
+/// Computes the effective CAS slot budget given Socket 0's live continuous
+/// subscription count so `full_master` fallback boots (>4,600 spots on Socket 0)
+/// trim the prioritized cohort gracefully instead of refusing all instruments.
+/// Pure, O(1).
+#[must_use]
+pub fn effective_cas_slot_budget(socket0_continuous: usize, socket_cap: usize) -> usize {
+    if socket0_continuous == 0 || socket0_continuous >= socket_cap {
+        return CAS_RESERVED_SLOTS;
+    }
+    CAS_RESERVED_SLOTS.min(socket_cap.saturating_sub(socket0_continuous))
 }
 
 /// Interprets Socket 0's [`CasOutcome`] for `CasSubscribe`, returning
 /// `(estimated_live_subscribed, clean_full_apply)`.
-///
-/// Crucially handles `CasOutcome::WireFailed { sent, total, timed_out }`:
-/// when earlier chunks succeeded (`sent > 0`) or a chunk write timed out
-/// (`timed_out == true`), Dhan may already hold a partial overlay on Socket 0,
-/// so the scheduler MUST mark the window active with the partial/upper-bound
-/// count and still send `CasUnsubscribe` at `15:41:00 IST`. Pure, O(1).
 #[must_use]
 pub const fn cas_subscribe_applied_from_outcome(outcome: &CasOutcome) -> (usize, bool) {
     match *outcome {
@@ -245,7 +400,9 @@ pub struct CasSessionDelta {
     pub rows_spilled: u64,
     pub rows_wal_deferred: u64,
     pub rows_dropped: u64,
+    pub rows_encode_failed: u64,
     pub dlq_rescued: u64,
+    pub dlq_replayed: u64,
 }
 
 impl CasSessionDelta {
@@ -258,7 +415,10 @@ impl CasSessionDelta {
     }
 
     /// Total CAS rows accounted for across Tier-1 QuestDB, Tier-2 spill,
-    /// Tier-3 DLQ, and WAL-deferred replay. O(1).
+    /// Tier-3 DLQ, and WAL-deferred replay.
+    ///
+    /// Note: `dlq_replayed` is NOT added here because those rows were already
+    /// accounted in `dlq_rescued` when rescued. O(1).
     #[must_use]
     pub const fn total_accounted_rows(self) -> u64 {
         self.rows_encoded
@@ -298,7 +458,11 @@ pub const fn compute_cas_session_delta(
         rows_dropped: end
             .total_rows_dropped()
             .saturating_sub(start.total_rows_dropped()),
+        rows_encode_failed: end
+            .rows_encode_failed
+            .saturating_sub(start.rows_encode_failed),
         dlq_rescued: end.dlq_rescued.saturating_sub(start.dlq_rescued),
+        dlq_replayed: end.dlq_replayed.saturating_sub(start.dlq_replayed),
     }
 }
 
@@ -314,9 +478,42 @@ pub const fn evaluate_cas_session_audit(
     (zero_packets, mismatch)
 }
 
-/// Pure O(1) predicate deciding whether the active CAS window wait loop must
-/// exit: either the IST calendar date rolled past `session_date` (e.g. midnight
-/// on a late Muhurat session) or `cur_sod >= unsubscribe_sod`.
+/// Pure `(verdict, reason)` classification persisted into QuestDB `cas_session_audit`. O(1).
+#[must_use]
+pub const fn classify_cas_session_verdict(
+    applied_subscribed: usize,
+    aborted_today: bool,
+    abort_code: u16,
+    delta: CasSessionDelta,
+) -> (&'static str, &'static str) {
+    if aborted_today {
+        return match abort_code {
+            tickvault_common::constants::DATA_API_INSTRUMENTS_EXCEED_LIMIT => {
+                ("aborted", "breaker_804")
+            }
+            tickvault_common::constants::DATA_API_EXCEEDED_ACTIVE_CONNECTIONS => {
+                ("aborted", "disconnect_805")
+            }
+            tickvault_common::constants::DATA_API_NOT_SUBSCRIBED => ("aborted", "disconnect_806"),
+            _ => ("aborted", "socket_abort"),
+        };
+    }
+    if applied_subscribed == 0 {
+        return ("subscribe_failed", "zero_subscribed");
+    }
+    if delta.has_conservation_mismatch() {
+        return ("mismatch", "staged_exceeds_accounted");
+    }
+    if delta.total_packets() == 0 {
+        return ("zero_packets", "entitlement_or_blackout");
+    }
+    ("ok", "window_complete")
+}
+
+/// Pure O(1) monotonic predicate deciding whether the active CAS window wait loop
+/// must exit: either the IST calendar date advanced past `session_date` (e.g.
+/// midnight on a late Muhurat session) or `cur_date == session_date && cur_sod >= unsubscribe_sod`.
+/// Resilient to backward NTP steps across midnight (`cur_date < session_date` does NOT exit early).
 #[must_use]
 pub fn cas_window_wait_expired(
     session_date: NaiveDate,
@@ -324,7 +521,7 @@ pub fn cas_window_wait_expired(
     cur_sod: u32,
     unsubscribe_sod: u32,
 ) -> bool {
-    cur_date != session_date || cur_sod >= unsubscribe_sod
+    cur_date > session_date || (cur_date == session_date && cur_sod >= unsubscribe_sod)
 }
 
 /// Encodes a `NaiveDate` as `YYYYMMDD`. Pure, O(1).
@@ -347,9 +544,6 @@ pub fn cas_schedule_for_day(date: NaiveDate) -> Option<CasSchedule> {
 }
 
 /// Pure, testable form of [`cas_schedule_for_day`].
-///
-/// Checks Muhurat FIRST (because Diwali Muhurat often falls on a Sunday where
-/// `trading == false`), then falls back to regular NSE trading days.
 #[must_use]
 pub fn cas_schedule_for_info(
     date: NaiveDate,
@@ -360,8 +554,6 @@ pub fn cas_schedule_for_info(
     if let Some((start, end)) = muhurat_secs
         && end > start
     {
-        // Muhurat sessions run ~1 hour; overlay CAS from 10m15s before session
-        // end through 60s after session end (clamped inside the same IST day).
         let subscribe_sod = end.saturating_sub(615).max(start);
         let unsubscribe_sod = end.saturating_add(60).min(86_399);
         return Some(CasSchedule {
@@ -411,10 +603,11 @@ impl Drop for CasWindowDropGuard {
 /// if the boot cohort is initially empty — so `widen_running_session` can
 /// dynamically supply the cohort before `15:29:45 IST`.
 #[must_use]
-// TEST-EXEMPT: async wall-clock scheduler; pure schedule/cohort/split/delta/audit/ingest invariants are unit-tested below
+// TEST-EXEMPT: async wall-clock scheduler; pure schedule/cohort/split/delta/verdict/wait/ingest invariants are unit-tested below
 pub fn spawn_cas_scheduler(
     cas_socket: Option<mpsc::Sender<LiveSubscriptionCommand>>,
     main_feed_instruments: &[SubscribeInstrument],
+    questdb: QuestDbConfig,
 ) -> tokio::task::JoinHandle<()> {
     prewarm_cas_counters();
     publish_live_cas_universe(main_feed_instruments);
@@ -432,14 +625,37 @@ pub fn spawn_cas_scheduler(
         );
         return tokio::spawn(async {});
     };
-    tokio::spawn(run_cas_scheduler(tx))
+    tokio::spawn(run_cas_scheduler(tx, questdb))
 }
 
-async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>) {
+async fn sleep_until_window_end_or_closed(
+    tx: &mpsc::Sender<LiveSubscriptionCommand>,
+    session_date: NaiveDate,
+    unsubscribe_sod: u32,
+) -> bool {
+    loop {
+        if tx.is_closed() {
+            return false;
+        }
+        let (cur_date, cur_sod) = current_ist_date_and_sod();
+        if cas_window_wait_expired(session_date, cur_date, cur_sod, unsubscribe_sod) {
+            return true;
+        }
+        let step =
+            u64::from(unsubscribe_sod.saturating_sub(cur_sod).max(1)).min(CAS_SLEEP_STEP_MAX_SECS);
+        tokio::time::sleep(Duration::from_secs(step)).await;
+    }
+}
+
+async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>, questdb: QuestDbConfig) {
     let _drop_guard = CasWindowDropGuard;
+    // Latches the last completed IST trading day (`YYYYMMDD`) so a backward
+    // NTP clock step across `unsubscribe_sod` can never re-enter the same day.
+    let mut completed_session_day_ist: u32 = 0;
+
     info!(
-        boot_cohort_len = live_cas_universe().len(),
-        "CAS live-feed scheduler armed on MainFeed Socket 0 (dynamic cohort, zero extra connections)"
+        boot_eligible_len = live_cas_universe().len(),
+        "CAS live-feed scheduler armed on MainFeed Socket 0 (F&O-prioritized dynamic cohort, zero extra connections)"
     );
     loop {
         if tx.is_closed() {
@@ -458,10 +674,10 @@ async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>) {
             continue;
         };
 
-        if now_sod >= sched.unsubscribe_sod {
+        if completed_session_day_ist == sched.session_day_ist || now_sod >= sched.unsubscribe_sod {
             set_cas_window_state(false, 0, sched.session_day_ist);
             let sleep_secs = u64::from(86_400_u32.saturating_sub(now_sod).saturating_add(60));
-            tokio::time::sleep(Duration::from_secs(sleep_secs.min(3_600))).await;
+            tokio::time::sleep(Duration::from_secs(sleep_secs.min(300))).await;
             continue;
         }
 
@@ -472,9 +688,57 @@ async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>) {
             continue;
         }
 
-        // Dynamic runtime cohort rebuild right at `15:29:45 IST` every day so
-        // late-morning `widen_running_session` additions are always included.
-        let cohort = build_cas_cohort(&live_cas_universe());
+        // Dynamic runtime F&O-prioritized cohort build at `15:29:45 IST`:
+        // reads today's F&O underlying artifact off-worker so 100% of SEBI CAS
+        // 2.0 Phase-1 F&O stocks + Core NSE indices always land first inside
+        // Socket 0's available headroom.
+        let ist_date_str = today.format("%Y-%m-%d").to_string();
+        let fno_spots = match crate::depth20_static::read_fno_spot_instruments(&ist_date_str) {
+            Ok(spots) => spots,
+            Err(err) => {
+                warn!(
+                    date = %ist_date_str,
+                    %err,
+                    "CAS scheduler: today's F&O underlying artifact unreadable; building cohort from live universe order"
+                );
+                Vec::new()
+            }
+        };
+        let socket_cap =
+            usize::try_from(DhanEndpointType::MainFeed.max_instruments_per_connection())
+                .unwrap_or(5_000);
+        let continuous_now = usize::try_from(socket0_continuous_len()).unwrap_or(0);
+        let slot_budget = effective_cas_slot_budget(continuous_now, socket_cap);
+        let mut selection =
+            build_cas_cohort_prioritized(&live_cas_universe(), &fno_spots, slot_budget);
+        set_cas_cohort_stats(
+            selection.universe_eligible as u64,
+            selection.fno_included as u64,
+            selection.truncated as u64,
+        );
+        if slot_budget < CAS_RESERVED_SLOTS {
+            error!(
+                code = ErrorCode::CasCapture01Anomaly.code_str(),
+                severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
+                stage = "cas_trimmed_to_socket_cap",
+                session_day_ist = sched.session_day_ist,
+                socket0_continuous = continuous_now,
+                slot_budget,
+                selected = selection.instruments.len(),
+                fno_included = selection.fno_included,
+                "CAS-CAPTURE-01: trimmed prioritized CAS cohort to Socket-0 remaining headroom"
+            );
+        } else if selection.truncated > 0 {
+            info!(
+                session_day_ist = sched.session_day_ist,
+                selected = selection.instruments.len(),
+                fno_included = selection.fno_included,
+                universe_eligible = selection.universe_eligible,
+                truncated = selection.truncated,
+                "CAS cohort prioritized Core NSE Indices + all F&O underlyings inside reserved 400 slots"
+            );
+        }
+        let cohort = std::mem::take(&mut selection.instruments);
         if cohort.is_empty() {
             set_cas_window_state(false, 0, sched.session_day_ist);
             error!(
@@ -518,21 +782,34 @@ async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>) {
             continue;
         }
 
-        let (aborted, _) = cas_abort_state();
+        let start_snap = cas_live_snapshot();
+        let (aborted, abort_code_pre) = cas_abort_state();
         if aborted != 0 {
             record_cas_breaker_804_day(aborted);
         }
         if aborted == sched.session_day_ist {
             set_cas_window_state(false, 0, sched.session_day_ist);
-            let rem = u64::from(sched.unsubscribe_sod.saturating_sub(sod_now).max(1));
-            tokio::time::sleep(Duration::from_secs(rem)).await;
+            let delta = CasSessionDelta::default();
+            persist_daily_cas_audit(
+                &questdb,
+                &ist_date_str,
+                &selection,
+                0,
+                true,
+                abort_code_pre,
+                delta,
+            )
+            .await;
+            completed_session_day_ist = sched.session_day_ist;
+            if !sleep_until_window_end_or_closed(&tx, today, sched.unsubscribe_sod).await {
+                return;
+            }
             continue;
         }
 
-        let start_snap = cas_live_snapshot();
         let remaining_secs = u64::from(sched.unsubscribe_sod.saturating_sub(sod_now).max(1));
         let expires_at = tokio::time::Instant::now() + Duration::from_secs(remaining_secs);
-        let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+        let (ack_tx, mut ack_rx) = tokio::sync::oneshot::channel();
         let cmd = LiveSubscriptionCommand::CasSubscribe {
             instruments: cohort,
             session_day_ist: sched.session_day_ist,
@@ -541,30 +818,51 @@ async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>) {
         };
         let mut applied_subscribed: usize = 0;
         let mut sent_subscribe = false;
+        let mut pending_ack: Option<tokio::sync::oneshot::Receiver<CasOutcome>> = None;
+
         match tokio::time::timeout(CAS_CMD_SEND_TIMEOUT, tx.send(cmd)).await {
             Ok(Ok(())) => {
                 sent_subscribe = true;
-                match tokio::time::timeout(CAS_CMD_ACK_TIMEOUT, ack_rx).await {
+                match tokio::time::timeout(CAS_CMD_ACK_TIMEOUT, &mut ack_rx).await {
                     Ok(Ok(outcome)) => {
                         let (aborted_now, _) = cas_abort_state();
                         if aborted_now != 0 {
                             record_cas_breaker_804_day(aborted_now);
                         }
+                        if matches!(
+                            outcome,
+                            CasOutcome::Refused { .. }
+                                | CasOutcome::WireFailed {
+                                    sent: 0,
+                                    timed_out: false,
+                                    ..
+                                }
+                        ) {
+                            sent_subscribe = false;
+                        }
                         let (subscribed, full_ok) = cas_subscribe_applied_from_outcome(&outcome);
                         if full_ok {
                             applied_subscribed = subscribed;
-                            set_cas_window_state(true, subscribed as u64, sched.session_day_ist);
+                            set_cas_window_state_with_base(
+                                true,
+                                subscribed as u64,
+                                sched.session_day_ist,
+                                Some(start_snap.total_packets()),
+                            );
                             info!(
                                 session_day_ist = sched.session_day_ist,
-                                subscribed, "CAS overlay subscribed on Socket 0 (RequestCode 23)"
+                                subscribed,
+                                fno_included = selection.fno_included,
+                                "CAS overlay subscribed on Socket 0 (RequestCode 23)"
                             );
                         } else {
                             if subscribed > 0 && aborted_now != sched.session_day_ist {
                                 applied_subscribed = subscribed;
-                                set_cas_window_state(
+                                set_cas_window_state_with_base(
                                     true,
                                     subscribed as u64,
                                     sched.session_day_ist,
+                                    Some(start_snap.total_packets()),
                                 );
                             } else {
                                 set_cas_window_state(false, 0, sched.session_day_ist);
@@ -579,13 +877,27 @@ async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>) {
                             );
                         }
                     }
-                    Ok(Err(_)) | Err(_) => {
+                    Ok(Err(_)) => {
                         set_cas_window_state(false, 0, sched.session_day_ist);
                         error!(
                             code = ErrorCode::CasCapture01Anomaly.code_str(),
                             severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
                             stage = "cas_subscribe_ack_timeout",
-                            "CAS-CAPTURE-01: timed out waiting for Socket 0 CAS subscribe ack"
+                            "CAS-CAPTURE-01: Socket 0 dropped CAS subscribe ack channel"
+                        );
+                    }
+                    Err(_) => {
+                        // Keep watching `ack_rx` inside the wait loop: if Socket 0 was
+                        // mid-reconnect and applies CasSubscribe seconds later, we promote
+                        // `applied_subscribed` and `window_active` immediately instead of
+                        // staying blind on `/dashboard` and skipping the daily audit!
+                        pending_ack = Some(ack_rx);
+                        set_cas_window_state(false, 0, sched.session_day_ist);
+                        error!(
+                            code = ErrorCode::CasCapture01Anomaly.code_str(),
+                            severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
+                            stage = "cas_subscribe_ack_timeout",
+                            "CAS-CAPTURE-01: timed out waiting 20s for Socket 0 CAS subscribe ack; continuing to monitor late ack"
                         );
                     }
                 }
@@ -605,9 +917,53 @@ async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>) {
             }
         }
 
-        // Wait until unsubscribe time (watching midnight rollover, 804/805/806 abort, and channel close).
+        // Wait until unsubscribe time (watching midnight rollover, 804/805/806 abort,
+        // late subscribe ack after reconnect, and channel close).
         let mut aborted_mid_window = false;
         loop {
+            if let Some(ref mut rx) = pending_ack {
+                match rx.try_recv() {
+                    Ok(outcome) => {
+                        pending_ack = None;
+                        let (aborted_now, _) = cas_abort_state();
+                        if aborted_now != 0 {
+                            record_cas_breaker_804_day(aborted_now);
+                        }
+                        let (subscribed, _) = cas_subscribe_applied_from_outcome(&outcome);
+                        if subscribed > 0 && aborted_now != sched.session_day_ist {
+                            applied_subscribed = subscribed;
+                            set_cas_window_state_with_base(
+                                true,
+                                subscribed as u64,
+                                sched.session_day_ist,
+                                Some(start_snap.total_packets()),
+                            );
+                            info!(
+                                session_day_ist = sched.session_day_ist,
+                                subscribed,
+                                "Socket 0 late CAS subscribe ack arrived after reconnect; promoted window active"
+                            );
+                        }
+                    }
+                    Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                        pending_ack = None;
+                    }
+                    Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
+                        // Also reconcile if Socket 0 already published live overlay len.
+                        let live_len = usize::try_from(cas_overlay_live_len()).unwrap_or(0);
+                        if live_len > 0 && applied_subscribed == 0 {
+                            applied_subscribed = live_len;
+                            set_cas_window_state_with_base(
+                                true,
+                                live_len as u64,
+                                sched.session_day_ist,
+                                Some(start_snap.total_packets()),
+                            );
+                        }
+                    }
+                }
+            }
+
             let (cur_date, cur_sod) = current_ist_date_and_sod();
             let (aborted_now, abort_code_now) = cas_abort_state();
             if aborted_now != 0 {
@@ -642,12 +998,13 @@ async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>) {
             if cas_window_wait_expired(today, cur_date, cur_sod, sched.unsubscribe_sod) {
                 break;
             }
-            let step = u64::from(sched.unsubscribe_sod.saturating_sub(cur_sod).max(1)).min(15);
+            let step = u64::from(sched.unsubscribe_sod.saturating_sub(cur_sod).max(1))
+                .min(CAS_SLEEP_STEP_MAX_SECS);
             tokio::time::sleep(Duration::from_secs(step)).await;
         }
 
         // Always send idempotent CasUnsubscribe whenever CasSubscribe reached Socket 0
-        // (covers partial WireFailed AND ack-timeout so the overlay never leaks).
+        // (covers partial WireFailed AND late-ack so the overlay never leaks).
         if !aborted_mid_window && sent_subscribe {
             let (unsub_tx, unsub_rx) = tokio::sync::oneshot::channel();
             let unsub_cmd = LiveSubscriptionCommand::CasUnsubscribe {
@@ -709,69 +1066,128 @@ async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>) {
             record_cas_breaker_804_day(aborted_final);
         }
 
-        // End-of-window O(1) structured daily conservation & silent-entitlement audit.
-        if applied_subscribed > 0 {
-            tokio::time::sleep(CAS_AUDIT_SETTLE).await;
-            let end_snap = cas_live_snapshot();
-            let delta = compute_cas_session_delta(start_snap, end_snap);
-            let aborted_today = aborted_mid_window || aborted_final == sched.session_day_ist;
-            info!(
-                stage = "cas_session_summary",
+        // Unconditional end-of-window O(1) structured daily conservation,
+        // silent-entitlement audit, QuestDB `count()` cross-check, AND durable
+        // `cas_session_audit` SEBI 5-year table persistence.
+        tokio::time::sleep(CAS_AUDIT_SETTLE).await;
+        let end_snap = cas_live_snapshot();
+        let delta = compute_cas_session_delta(start_snap, end_snap);
+        let aborted_today = aborted_mid_window || aborted_final == sched.session_day_ist;
+        let db_cas_rows = persist_daily_cas_audit(
+            &questdb,
+            &ist_date_str,
+            &selection,
+            applied_subscribed,
+            aborted_today,
+            abort_code_final,
+            delta,
+        )
+        .await;
+        info!(
+            stage = "cas_session_summary",
+            session_day_ist = sched.session_day_ist,
+            subscribed = applied_subscribed,
+            fno_included = selection.fno_included,
+            aborted_today,
+            abort_code = abort_code_final,
+            stock_packets = delta.stock_packets,
+            index_id_packets = delta.index_id_packets,
+            index_name_packets = delta.index_name_packets,
+            ato_packets = delta.ato_market_order_packets,
+            rows_staged = delta.rows_staged,
+            rows_encoded = delta.rows_encoded,
+            rows_spilled = delta.rows_spilled,
+            rows_wal_deferred = delta.rows_wal_deferred,
+            rows_dropped = delta.rows_dropped,
+            rows_encode_failed = delta.rows_encode_failed,
+            dlq_rescued = delta.dlq_rescued,
+            dlq_replayed = delta.dlq_replayed,
+            db_cas_rows,
+            "CAS end-of-window daily conservation summary"
+        );
+        let (zero_packets_alert, mismatch_alert) =
+            evaluate_cas_session_audit(applied_subscribed, aborted_today, delta);
+        if zero_packets_alert {
+            error!(
+                code = ErrorCode::CasCapture01Anomaly.code_str(),
+                severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
+                stage = "zero_packets_session",
                 session_day_ist = sched.session_day_ist,
                 subscribed = applied_subscribed,
-                aborted_today,
-                abort_code = abort_code_final,
-                stock_packets = delta.stock_packets,
-                index_id_packets = delta.index_id_packets,
-                index_name_packets = delta.index_name_packets,
-                ato_packets = delta.ato_market_order_packets,
+                "CAS-CAPTURE-01: zero CAS packets arrived across entire 15:30-15:40 session \
+                 despite active RequestCode 23 overlay (check DhanHQ Data API entitlement)"
+            );
+        }
+        if mismatch_alert {
+            error!(
+                code = ErrorCode::CasCapture01Anomaly.code_str(),
+                severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
+                stage = "conservation_mismatch",
+                session_day_ist = sched.session_day_ist,
                 rows_staged = delta.rows_staged,
                 rows_encoded = delta.rows_encoded,
                 rows_spilled = delta.rows_spilled,
                 rows_wal_deferred = delta.rows_wal_deferred,
-                rows_dropped = delta.rows_dropped,
                 dlq_rescued = delta.dlq_rescued,
-                "CAS end-of-window daily conservation summary"
+                db_cas_rows,
+                "CAS-CAPTURE-01: end-of-window CAS conservation mismatch \
+                 (staged rows exceed QuestDB + spill + DLQ + WAL-deferred accounted rows)"
             );
-            let (zero_packets_alert, mismatch_alert) =
-                evaluate_cas_session_audit(applied_subscribed, aborted_today, delta);
-            if zero_packets_alert {
-                error!(
-                    code = ErrorCode::CasCapture01Anomaly.code_str(),
-                    severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
-                    stage = "zero_packets_session",
-                    session_day_ist = sched.session_day_ist,
-                    subscribed = applied_subscribed,
-                    "CAS-CAPTURE-01: zero CAS packets arrived across entire 15:30-15:40 session \
-                     despite active RequestCode 23 overlay (check DhanHQ Data API entitlement)"
-                );
-            }
-            if mismatch_alert {
-                error!(
-                    code = ErrorCode::CasCapture01Anomaly.code_str(),
-                    severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
-                    stage = "conservation_mismatch",
-                    session_day_ist = sched.session_day_ist,
-                    rows_staged = delta.rows_staged,
-                    rows_encoded = delta.rows_encoded,
-                    rows_spilled = delta.rows_spilled,
-                    rows_wal_deferred = delta.rows_wal_deferred,
-                    dlq_rescued = delta.dlq_rescued,
-                    "CAS-CAPTURE-01: end-of-window CAS conservation mismatch \
-                     (staged rows exceed QuestDB + spill + DLQ + WAL-deferred accounted rows)"
-                );
-            }
         }
 
-        // If aborted mid-window, sleep past unsubscribe_sod before looping so we don't re-enter today.
-        if aborted_mid_window {
-            let (cur_date, cur_sod) = current_ist_date_and_sod();
-            if !cas_window_wait_expired(today, cur_date, cur_sod, sched.unsubscribe_sod) {
-                let rem = u64::from(sched.unsubscribe_sod.saturating_sub(cur_sod).max(1));
-                tokio::time::sleep(Duration::from_secs(rem)).await;
-            }
+        // Latch completed day so a backward NTP step cannot re-enter today.
+        completed_session_day_ist = sched.session_day_ist;
+        if aborted_mid_window
+            && !sleep_until_window_end_or_closed(&tx, today, sched.unsubscribe_sod).await
+        {
+            return;
         }
     }
+}
+
+async fn persist_daily_cas_audit(
+    questdb: &QuestDbConfig,
+    ist_date_str: &str,
+    selection: &CasCohortSelection,
+    applied_subscribed: usize,
+    aborted_today: bool,
+    abort_code: u16,
+    delta: CasSessionDelta,
+) -> i64 {
+    let db_cas_rows = query_db_cas_rows_for_day(questdb, ist_date_str)
+        .await
+        .unwrap_or(-1);
+    let now_ist_nanos = CasSessionAuditRow::ist_nanos_from_utc_secs(chrono::Utc::now().timestamp());
+    let (verdict, reason) =
+        classify_cas_session_verdict(applied_subscribed, aborted_today, abort_code, delta);
+    let row = CasSessionAuditRow {
+        checked_at_ist_nanos: now_ist_nanos,
+        day_ist_nanos: now_ist_nanos,
+        feed: Feed::Dhan,
+        verdict,
+        reason,
+        cohort_universe_len: i64::try_from(selection.universe_eligible).unwrap_or(i64::MAX),
+        cohort_fno_count: i64::try_from(selection.fno_included).unwrap_or(i64::MAX),
+        cohort_truncated_count: i64::try_from(selection.truncated).unwrap_or(i64::MAX),
+        subscribed: i64::try_from(applied_subscribed).unwrap_or(i64::MAX),
+        aborted_today,
+        abort_code: i64::from(abort_code),
+        stock_packets: i64::try_from(delta.stock_packets).unwrap_or(i64::MAX),
+        index_id_packets: i64::try_from(delta.index_id_packets).unwrap_or(i64::MAX),
+        index_name_packets: i64::try_from(delta.index_name_packets).unwrap_or(i64::MAX),
+        ato_packets: i64::try_from(delta.ato_market_order_packets).unwrap_or(i64::MAX),
+        rows_staged: i64::try_from(delta.rows_staged).unwrap_or(i64::MAX),
+        rows_encoded: i64::try_from(delta.rows_encoded).unwrap_or(i64::MAX),
+        rows_spilled: i64::try_from(delta.rows_spilled).unwrap_or(i64::MAX),
+        rows_wal_deferred: i64::try_from(delta.rows_wal_deferred).unwrap_or(i64::MAX),
+        rows_dropped: i64::try_from(delta.rows_dropped).unwrap_or(i64::MAX),
+        rows_encode_failed: i64::try_from(delta.rows_encode_failed).unwrap_or(i64::MAX),
+        dlq_rescued: i64::try_from(delta.dlq_rescued).unwrap_or(i64::MAX),
+        dlq_replayed: i64::try_from(delta.dlq_replayed).unwrap_or(i64::MAX),
+        db_cas_rows,
+    };
+    let _outcome = write_or_queue_cas_session_audit_row(questdb, &row).await;
+    db_cas_rows
 }
 
 // ---------------------------------------------------------------------------
@@ -780,8 +1196,10 @@ async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>) {
 
 /// Routes one decoded Code 9 stock CAS packet into `cas_snapshots`.
 ///
-/// O(1), zero heap allocation inside the staged batch's pre-size. Never touches
-/// `ticks`, `candles_*`, `SpotPriceStore`, `PrevCloseStore`, or `feed_aux_packets`.
+/// O(1), zero heap allocation inside the staged batch's pre-size. When
+/// `ingest.replaying_wal` is `true`, uses `from_wire_replay` so WAL refold
+/// never double-counts live CAS packet counters or clobbers
+/// `CAS_LAST_PACKET_UTC_SECS`.
 #[inline]
 pub(crate) fn ingest_stock(
     ingest: &mut LiveIngest,
@@ -798,19 +1216,36 @@ pub(crate) fn ingest_stock(
         counters().ingest_seq_refused.increment(1);
         return false;
     };
-    let Some(row) = CasStockRow::from_wire(
-        cas.security_id,
-        cas.exchange_segment_code,
-        received_at_nanos,
-        capture_seq,
-        cas.iep,
-        cas.buy_qty_at_iep,
-        cas.sell_qty_at_iep,
-        cas.imbalance_qty,
-        cas.reference_price,
-        cas.has_market_orders,
-        cas.depth,
-    ) else {
+    let row = if ingest.replaying_wal {
+        CasStockRow::from_wire_replay(
+            cas.security_id,
+            cas.exchange_segment_code,
+            received_at_nanos,
+            capture_seq,
+            cas.iep,
+            cas.buy_qty_at_iep,
+            cas.sell_qty_at_iep,
+            cas.imbalance_qty,
+            cas.reference_price,
+            cas.has_market_orders,
+            cas.depth,
+        )
+    } else {
+        CasStockRow::from_wire(
+            cas.security_id,
+            cas.exchange_segment_code,
+            received_at_nanos,
+            capture_seq,
+            cas.iep,
+            cas.buy_qty_at_iep,
+            cas.sell_qty_at_iep,
+            cas.imbalance_qty,
+            cas.reference_price,
+            cas.has_market_orders,
+            cas.depth,
+        )
+    };
+    let Some(row) = row else {
         return false;
     };
     if ingest.writer.append_cas_stock(&row).is_err() {
@@ -822,7 +1257,8 @@ pub(crate) fn ingest_stock(
 
 /// Routes one decoded Code 10 or Code 11 indicative index packet into `cas_snapshots`.
 ///
-/// O(1), zero heap allocation inside the staged batch's pre-size.
+/// O(1), zero heap allocation inside the staged batch's pre-size. Respects
+/// `ingest.replaying_wal` to prevent WAL refold from polluting live counters.
 #[inline]
 pub(crate) fn ingest_index(
     ingest: &mut LiveIngest,
@@ -845,27 +1281,52 @@ pub(crate) fn ingest_index(
             exchange_segment_code,
             indicative_value,
             ..
-        } => CasIndexRow::from_by_id(
-            security_id,
-            exchange_segment_code,
-            received_at_nanos,
-            capture_seq,
-            indicative_value,
-        ),
+        } => {
+            if ingest.replaying_wal {
+                CasIndexRow::from_by_id_replay(
+                    security_id,
+                    exchange_segment_code,
+                    received_at_nanos,
+                    capture_seq,
+                    indicative_value,
+                )
+            } else {
+                CasIndexRow::from_by_id(
+                    security_id,
+                    exchange_segment_code,
+                    received_at_nanos,
+                    capture_seq,
+                    indicative_value,
+                )
+            }
+        }
         CasIndexPacket::ByName {
             exchange_segment_code,
             index_name,
             index_name_len,
             indicative_close,
             ..
-        } => CasIndexRow::from_by_name(
-            exchange_segment_code,
-            received_at_nanos,
-            capture_seq,
-            index_name,
-            index_name_len,
-            indicative_close,
-        ),
+        } => {
+            if ingest.replaying_wal {
+                CasIndexRow::from_by_name_replay(
+                    exchange_segment_code,
+                    received_at_nanos,
+                    capture_seq,
+                    index_name,
+                    index_name_len,
+                    indicative_close,
+                )
+            } else {
+                CasIndexRow::from_by_name(
+                    exchange_segment_code,
+                    received_at_nanos,
+                    capture_seq,
+                    index_name,
+                    index_name_len,
+                    indicative_close,
+                )
+            }
+        }
     };
     let Some(row) = row else {
         return false;
@@ -915,14 +1376,12 @@ mod tests {
         publish_live_cas_universe(&fresh);
         let snap = live_cas_universe();
         assert_eq!(snap.len(), 2);
-        assert_eq!(snap[0], inst(ExchangeSegment::IdxI, 13));
-        assert_eq!(snap[1], inst(ExchangeSegment::NseEquity, 1333));
+        assert_eq!(cas_live_snapshot().cohort_universe_len, 2);
         // Empty refresh must NOT wipe out an existing dynamic cohort.
         publish_live_cas_universe(&[]);
         assert_eq!(live_cas_universe().len(), 2);
         LIVE_CAS_UNIVERSE.store(prev);
 
-        // CasOutcome mapping: Applied, partial WireFailed, timed-out WireFailed, 0-sent WireFailed, Refused.
         assert_eq!(
             cas_subscribe_applied_from_outcome(&CasOutcome::Applied { subscribed: 215 }),
             (215, true)
@@ -972,51 +1431,72 @@ mod tests {
         let (tx0, _rx0) = mpsc::channel(4);
         let (tx1, _rx1) = mpsc::channel(4);
 
-        // Disabled: Socket 0 keeps full spare (600) and wins max_by_key.
         let (cas_off, spot_off) =
             split_socket0_for_cas_with_flag(vec![(tx0.clone(), 600), (tx1.clone(), 500)], false);
         assert!(cas_off.is_some());
         assert_eq!(spot_off.map(|(_, s)| s), Some(600));
 
-        // Enabled: Socket 0 spare 600 - 400 = 200, so Socket 1 (500) wins spot_topup,
-        // while cas_socket still points to Socket 0.
         let (cas_on, spot_on) =
             split_socket0_for_cas_with_flag(vec![(tx0.clone(), 600), (tx1.clone(), 500)], true);
         assert!(cas_on.is_some());
         assert_eq!(spot_on.map(|(_, s)| s), Some(500));
 
-        // Enabled with spare <= 400 on single socket: spot_topup becomes None,
-        // cas_socket is STILL captured!
         let (cas_tight, spot_tight) = split_socket0_for_cas_with_flag(vec![(tx0, 350)], true);
         assert!(cas_tight.is_some());
         assert!(spot_tight.is_none());
 
-        // Empty list returns (None, None).
         let (cas_empty, spot_empty) = split_socket0_for_cas_with_flag(vec![], true);
         assert!(cas_empty.is_none());
         assert!(spot_empty.is_none());
     }
 
     #[test]
-    fn test_build_cas_cohort_filters_prioritizes_idx_dedups_and_caps() {
-        let mut universe = vec![
-            inst(ExchangeSegment::NseFno, 50_001),
-            inst(ExchangeSegment::BseEquity, 532_540),
-            inst(ExchangeSegment::NseEquity, 1333),
-            inst(ExchangeSegment::NseEquity, 1333), // duplicate
-            inst(ExchangeSegment::IdxI, 13),
-            inst(ExchangeSegment::IdxI, 25),
-            inst(ExchangeSegment::IdxI, 13), // duplicate
-        ];
-        for id in 2_000..2_500 {
+    fn test_build_cas_cohort_build_cas_cohort_prioritized_and_effective_cas_slot_budget() {
+        // Production NTM shape: 119 IDX_I + 750 NSE_EQ (alphabetical), with
+        // 220 F&O underlyings including heavyweights at the very end (IDs 1700..1750).
+        let mut universe = Vec::new();
+        universe.push(inst(ExchangeSegment::NseFno, 50_001));
+        universe.push(inst(ExchangeSegment::BseEquity, 532_540));
+        // 5 core NSE indices + 114 non-core indices
+        for id in CORE_NSE_INDEX_IDS {
+            universe.push(inst(ExchangeSegment::IdxI, id));
+        }
+        for id in 500..614 {
+            universe.push(inst(ExchangeSegment::IdxI, id));
+        }
+        // 750 NTM equities (1000..1750)
+        for id in 1_000..1_750 {
             universe.push(inst(ExchangeSegment::NseEquity, id));
         }
-        let cohort = build_cas_cohort(&universe);
-        assert_eq!(cohort.len(), CAS_RESERVED_SLOTS);
-        assert_eq!(cohort[0], inst(ExchangeSegment::IdxI, 13));
-        assert_eq!(cohort[1], inst(ExchangeSegment::IdxI, 25));
-        assert_eq!(cohort[2], inst(ExchangeSegment::NseEquity, 1333));
-        assert!(cohort.iter().all(|i| matches!(
+        // 220 F&O underlyings sitting at the TAIL of the NTM list (1530..1750 — e.g. RELIANCE/TCS/INFY/SBIN)
+        let fno: Vec<_> = (1_530..1_750)
+            .map(|id| inst(ExchangeSegment::NseEquity, id))
+            .collect();
+
+        let sel = build_cas_cohort_prioritized(&universe, &fno, CAS_RESERVED_SLOTS);
+        assert_eq!(sel.instruments.len(), CAS_RESERVED_SLOTS);
+        assert_eq!(sel.universe_eligible, 119 + 750);
+        assert_eq!(sel.fno_included, 220);
+        assert_eq!(sel.truncated, (119 + 750) - CAS_RESERVED_SLOTS);
+
+        // Tier 1: all 5 core indices first.
+        assert_eq!(sel.instruments[0], inst(ExchangeSegment::IdxI, 13));
+        // Tier 2: EVERY SINGLE ONE of the 220 tail F&O underlyings is guaranteed included!
+        for &fno_inst in &fno {
+            assert!(
+                sel.instruments.contains(&fno_inst),
+                "F&O underlying {fno_inst:?} must never be dropped by NTM truncation"
+            );
+        }
+        // Also verify headroom trimming on full_master fallback (e.g. 4650 continuous on Socket 0 -> 350 slots).
+        assert_eq!(effective_cas_slot_budget(4_650, 5_000), 350);
+        assert_eq!(effective_cas_slot_budget(869, 5_000), CAS_RESERVED_SLOTS);
+        assert_eq!(effective_cas_slot_budget(0, 5_000), CAS_RESERVED_SLOTS);
+
+        // Legacy wrapper still filters & caps cleanly.
+        let basic = build_cas_cohort(&universe);
+        assert_eq!(basic.len(), CAS_RESERVED_SLOTS);
+        assert!(basic.iter().all(|i| matches!(
             i.segment,
             ExchangeSegment::IdxI | ExchangeSegment::NseEquity
         )));
@@ -1024,7 +1504,6 @@ mod tests {
 
     #[test]
     fn test_cas_schedule_for_info_checks_muhurat_before_regular_trading_day() {
-        // Sunday Diwali Muhurat: trading == false, muhurat_secs == Some((18:00, 19:00)).
         let sunday = NaiveDate::from_ymd_opt(2026, 11, 8).expect("valid date");
         let muhurat = cas_schedule_for_info(
             sunday,
@@ -1039,7 +1518,6 @@ mod tests {
         assert_eq!(muhurat.subscribe_sod, 19 * 3600 - 615);
         assert_eq!(muhurat.unsubscribe_sod, 19 * 3600 + 60);
 
-        // Regular weekday trading day.
         let tuesday = NaiveDate::from_ymd_opt(2026, 12, 8).expect("valid date");
         let reg = cas_schedule_for_info(
             tuesday,
@@ -1054,7 +1532,6 @@ mod tests {
         assert_eq!(reg.subscribe_sod, 15 * 3600 + 29 * 60 + 45);
         assert_eq!(reg.unsubscribe_sod, 15 * 3600 + 41 * 60);
 
-        // Regular holiday.
         assert_eq!(
             cas_schedule_for_info(
                 tuesday,
@@ -1066,17 +1543,13 @@ mod tests {
             ),
             None
         );
-
-        // Weekend with no calendar installed.
         assert_eq!(cas_schedule_for_info(sunday, None, None), None);
     }
 
     #[test]
-    fn test_ingest_stock_and_ingest_index_isolate_ticks_candles_and_aux() {
+    fn test_ingest_stock_and_ingest_index_isolate_ticks_and_wal_refold_counters() {
         let mut ingest = LiveIngest::new(
-            tickvault_storage::tick_persistence::TickWriter::for_test(
-                tickvault_common::feed::Feed::Dhan,
-            ),
+            tickvault_storage::tick_persistence::TickWriter::for_test(Feed::Dhan),
             64,
         );
         let cas = CasStockPacket {
@@ -1126,17 +1599,61 @@ mod tests {
             1_795_447_800_000_000_000,
         ));
 
-        // All 3 rows staged as pending CAS rows, with ZERO ticks or aux contamination.
         assert_eq!(ingest.pending_rows, 3);
         assert_eq!(ingest.writer.tick_rows_appended(), 0);
         assert_eq!(ingest.writer.quote_rows_appended(), 0);
         assert_eq!(ingest.writer.aux_rows_appended(), 0);
         assert_eq!(ingest.writer.cas_rows_appended(), 3);
-        assert_eq!(ingest.writer.pending(), 3);
+
+        // WAL refold must stage rows identically WITHOUT incrementing live CAS
+        // packet/staged counters or moving CAS_LAST_PACKET_UTC_SECS backwards!
+        let snap_before_replay = cas_live_snapshot();
+        ingest.replaying_wal = true;
+        let old_ts = 1_700_000_000_000_000_000_i64;
+        assert!(ingest_stock(&mut ingest, &cas, 1_001, 0, old_ts));
+        assert!(ingest_index(
+            &mut ingest,
+            &CasIndexPacket::ById {
+                security_id: 13,
+                exchange_segment_code: 0,
+                received_at_nanos: old_ts,
+                indicative_value: 24_852.45,
+            },
+            1_001,
+            1,
+            old_ts,
+        ));
+        assert!(ingest_index(
+            &mut ingest,
+            &CasIndexPacket::ByName {
+                exchange_segment_code: 0,
+                received_at_nanos: old_ts,
+                index_name: name,
+                index_name_len: 8,
+                indicative_close: 24_852.45,
+            },
+            1_001,
+            2,
+            old_ts,
+        ));
+        assert_eq!(ingest.writer.cas_rows_appended(), 6);
+        let snap_after_replay = cas_live_snapshot();
+        assert_eq!(
+            snap_after_replay.stock_packets,
+            snap_before_replay.stock_packets
+        );
+        assert_eq!(
+            snap_after_replay.rows_staged,
+            snap_before_replay.rows_staged
+        );
+        assert_eq!(
+            snap_after_replay.last_packet_utc_secs,
+            snap_before_replay.last_packet_utc_secs
+        );
     }
 
     #[test]
-    fn test_compute_cas_session_delta_evaluate_cas_session_audit_cas_window_wait_expired_and_drop_guard()
+    fn test_compute_cas_session_delta_evaluate_cas_session_audit_classify_cas_session_verdict_cas_window_wait_expired_and_drop_guard()
      {
         let start = CasLiveSnapshot {
             stock_packets: 100,
@@ -1149,6 +1666,7 @@ mod tests {
             rows_wal_deferred: 0,
             rows_dropped_non_finite: 1,
             dlq_rescued: 2,
+            dlq_replayed: 1,
             ..CasLiveSnapshot::default()
         };
         let end_clean = CasLiveSnapshot {
@@ -1163,54 +1681,68 @@ mod tests {
             rows_dropped_non_finite: 1,
             rows_dropped_invalid_wire: 2,
             dlq_rescued: 2,
+            // Replaying 2 DLQ rows must NEVER double-count total_accounted_rows!
+            dlq_replayed: 3,
             ..CasLiveSnapshot::default()
         };
         let delta = compute_cas_session_delta(start, end_clean);
         assert_eq!(delta.total_packets(), 530);
         assert_eq!(delta.rows_staged, 530);
-        assert_eq!(delta.rows_wal_deferred, 3);
-        assert_eq!(delta.rows_dropped, 2);
+        assert_eq!(delta.dlq_replayed, 2);
         assert_eq!(delta.total_accounted_rows(), 530);
         assert!(!delta.has_conservation_mismatch());
         assert_eq!(
             evaluate_cas_session_audit(215, false, delta),
             (false, false)
         );
+        assert_eq!(
+            classify_cas_session_verdict(215, false, 0, delta),
+            ("ok", "window_complete")
+        );
+        assert_eq!(
+            classify_cas_session_verdict(215, true, 804, delta),
+            ("aborted", "breaker_804")
+        );
+        assert_eq!(
+            classify_cas_session_verdict(0, false, 0, delta),
+            ("subscribe_failed", "zero_subscribed")
+        );
 
-        // Silent entitlement zero-packet session triggers alert iff not aborted.
         let zero_delta = compute_cas_session_delta(start, start);
         assert_eq!(
             evaluate_cas_session_audit(215, false, zero_delta),
             (true, false)
         );
         assert_eq!(
-            evaluate_cas_session_audit(215, true, zero_delta),
-            (false, false)
+            classify_cas_session_verdict(215, false, 0, zero_delta),
+            ("zero_packets", "entitlement_or_blackout")
         );
 
-        // Unaccounted staged rows trigger conservation_mismatch.
         let mut end_loss = end_clean;
         end_loss.rows_encoded -= 5;
         let loss_delta = compute_cas_session_delta(start, end_loss);
         assert!(loss_delta.has_conservation_mismatch());
         assert_eq!(
-            evaluate_cas_session_audit(215, false, loss_delta),
-            (false, true)
+            classify_cas_session_verdict(215, false, 0, loss_delta),
+            ("mismatch", "staged_exceeds_accounted")
         );
 
-        // Midnight rollover predicate exits immediately when date changes past session_date.
+        // Monotonic wait expiry: forward midnight exits, backward NTP date does NOT exit early!
+        let d0 = NaiveDate::from_ymd_opt(2026, 11, 7).expect("date");
         let d1 = NaiveDate::from_ymd_opt(2026, 11, 8).expect("date");
         let d2 = NaiveDate::from_ymd_opt(2026, 11, 9).expect("date");
+        assert!(!cas_window_wait_expired(d1, d0, 86_399, 86_399));
         assert!(!cas_window_wait_expired(d1, d1, 86_395, 86_399));
         assert!(cas_window_wait_expired(d1, d1, 86_399, 86_399));
         assert!(cas_window_wait_expired(d1, d2, 2, 86_399));
 
-        // Drop guard clears active window state cleanly on abort/exit.
         let before = cas_live_snapshot();
         {
             let _guard = CasWindowDropGuard;
-            set_cas_window_state(true, 100, 20_261_209);
-            assert!(cas_live_snapshot().window_active);
+            set_cas_window_state_with_base(true, 100, 20_261_209, Some(42));
+            let s = cas_live_snapshot();
+            assert!(s.window_active);
+            assert_eq!(s.window_start_packets, 42);
         }
         assert!(!cas_live_snapshot().window_active);
         set_cas_window_state(

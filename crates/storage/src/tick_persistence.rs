@@ -4059,7 +4059,7 @@ impl TickWriter {
             batch.max_seq,
             batch.unbacked,
         );
-        let rows = batch.rows;
+        let tick_rows = batch.non_cas_rows();
         let landed = self.spill_on_drain(&mut batch.staged, fate);
         note_rescue_outcome_ticks(landed, (batch.min_seq, batch.max_seq), false);
         let wm = crate::wal_applied_watermark::applied_watermark();
@@ -4067,13 +4067,13 @@ impl TickWriter {
             wm.release_rescue_floor(floor);
         }
         wm.note_ticks_completed();
-        if !landed && fate == crate::wal_applied_watermark::RESCUE_FATE_LOST {
+        if !landed && tick_rows > 0 && fate == crate::wal_applied_watermark::RESCUE_FATE_LOST {
             metrics::counter!("tv_ticks_lost_total", "source" => SHUTDOWN_RESCUE_ABANDONED_SOURCE)
-                .increment(rows as u64);
+                .increment(tick_rows as u64);
             error!(
                 code = ErrorCode::HotPath02WriterQueueDrop.code_str(),
                 feed = self.feed.as_str(),
-                rows,
+                rows = tick_rows,
                 source = SHUTDOWN_RESCUE_ABANDONED_SOURCE,
                 "shutdown: a parked tick rescue batch could not be handed to the rescue thread \
                  in time AND could not be written to the spill file, and the WAL does not hold \
@@ -4098,11 +4098,9 @@ impl TickWriter {
         let (spill_dir, feed, scratch) = (&self.spill_dir, self.feed, &mut self.cold_encode);
         crate::off_worker::off_worker(|| {
             scratch.clear();
-            let rows = staged.encode_into(feed, scratch);
-            let (cas_s, cas_ii, cas_in) = staged.cas_counts();
-            let cas_total_u64 = cas_s.saturating_add(cas_ii).saturating_add(cas_in);
-            let cas_total = usize::try_from(cas_total_u64).unwrap_or(usize::MAX);
-            let tick_rows = rows.saturating_sub(cas_total);
+            let (tick_rows, cas_rows) = staged.encode_counted_split(feed, scratch);
+            let rows = tick_rows.saturating_add(cas_rows);
+            let cas_total_u64 = cas_rows as u64;
             let landed = rows == 0
                 || perform_tick_rescue(
                     spill_dir,
@@ -4112,17 +4110,29 @@ impl TickWriter {
                     SPILL_UNSYNCED_ON_DRAIN,
                     fate,
                 );
-            if rows > 0 && cas_total_u64 > 0 {
+            if cas_rows > 0 {
                 if landed {
                     crate::cas_persistence::note_cas_rows_spilled(cas_total_u64);
                 } else {
-                    let _ = crate::cas_dlq::rescue_staged_cas_to_dlq(
+                    let dlq_rescued = crate::cas_dlq::rescue_staged_cas_to_dlq(
                         spill_dir,
                         feed.as_str(),
                         staged,
                         "spill_on_drain_failed",
                         false,
                     );
+                    if dlq_rescued < cas_rows {
+                        error!(
+                            code = ErrorCode::CasCapture01Anomaly.code_str(),
+                            severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
+                            stage = "cas_triple_tier_loss",
+                            feed = feed.as_str(),
+                            cas_rows,
+                            dlq_rescued,
+                            dlq_unrescued = cas_rows.saturating_sub(dlq_rescued),
+                            "CAS-CAPTURE-01: drain spill AND Tier-3 CAS DLQ both failed to save all CAS rows"
+                        );
+                    }
                 }
             }
             scratch.clear();
@@ -4768,6 +4778,13 @@ impl RescueBatch {
         self.rows
     }
 
+    /// Non-CAS rows this payload carries (`ticks` + `tick_quotes` + `feed_aux_packets`).
+    #[must_use]
+    // TEST-EXEMPT: accessor exercised by shutdown-residue and CAS isolation tests
+    pub fn non_cas_rows(&self) -> usize {
+        self.staged.non_cas_rows()
+    }
+
     /// Row slots this payload's batch holds (its capacity): the RAM it keeps
     /// while parked, whatever its row count (review round 1, 2026-11-06).
     fn slots(&self) -> usize {
@@ -4811,11 +4828,9 @@ impl TickRescueSink {
     pub fn rescue(&self, batch: &RescueBatch) {
         let mut scratch = self.scratch.borrow_mut();
         scratch.clear();
-        let rows = batch.staged.encode_counted(self.feed, &mut scratch);
-        let (cas_s, cas_ii, cas_in) = batch.staged.cas_counts();
-        let cas_total_u64 = cas_s.saturating_add(cas_ii).saturating_add(cas_in);
-        let cas_total = usize::try_from(cas_total_u64).unwrap_or(usize::MAX);
-        let tick_rows = rows.saturating_sub(cas_total);
+        let (tick_rows, cas_rows) = batch.staged.encode_counted_split(self.feed, &mut scratch);
+        let rows = tick_rows.saturating_add(cas_rows);
+        let cas_total_u64 = cas_rows as u64;
         // Every row refused (each already counted): nothing left to spill.
         let landed = rows == 0
             || perform_tick_rescue(
@@ -4830,17 +4845,29 @@ impl TickRescueSink {
                     batch.unbacked,
                 ),
             );
-        if rows > 0 && cas_total_u64 > 0 {
+        if cas_rows > 0 {
             if landed {
                 crate::cas_persistence::note_cas_rows_spilled(cas_total_u64);
             } else {
-                let _ = crate::cas_dlq::rescue_staged_cas_to_dlq(
+                let dlq_rescued = crate::cas_dlq::rescue_staged_cas_to_dlq(
                     &self.spill_dir,
                     self.feed.as_str(),
                     &batch.staged,
                     "tick_rescue_sink_failed",
                     true,
                 );
+                if dlq_rescued < cas_rows {
+                    error!(
+                        code = ErrorCode::CasCapture01Anomaly.code_str(),
+                        severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
+                        stage = "cas_triple_tier_loss",
+                        feed = self.feed.as_str(),
+                        cas_rows,
+                        dlq_rescued,
+                        dlq_unrescued = cas_rows.saturating_sub(dlq_rescued),
+                        "CAS-CAPTURE-01: rescue-thread spill AND Tier-3 CAS DLQ both failed to save all CAS rows"
+                    );
+                }
             }
         }
         scratch.clear();
@@ -5018,6 +5045,13 @@ impl FlushBatch {
     // TEST-EXEMPT: accessor, exercised by the offload tests below.
     pub const fn rows(&self) -> usize {
         self.rows
+    }
+
+    /// Non-CAS rows this batch covers (`ticks` + `tick_quotes` + `feed_aux_packets`).
+    #[must_use]
+    // TEST-EXEMPT: accessor exercised by shutdown-residue and CAS isolation tests.
+    pub const fn non_cas_rows(&self) -> usize {
+        self.staged.non_cas_rows()
     }
 
     /// `true` when some row has no WAL record behind it, so the batch cannot
@@ -5496,6 +5530,7 @@ impl TickWriterSink {
             Ok(path) => {
                 if table == GatedTable::CasSnapshots {
                     crate::cas_persistence::note_cas_rows_spilled(aux_rows as u64);
+                    crate::cas_dlq::refresh_cas_disk_backlogs(&self.spill_dir);
                 } else {
                     self.counters.spilled.increment(aux_rows as u64);
                 }
@@ -5510,21 +5545,28 @@ impl TickWriterSink {
             Err(err) => {
                 note_rescue_outcome_ticks(false, (batch.min_seq, batch.max_seq), true);
                 if table == GatedTable::CasSnapshots {
-                    let _ = crate::cas_dlq::rescue_staged_cas_to_dlq(
+                    let dlq_rescued = crate::cas_dlq::rescue_staged_cas_to_dlq(
                         &self.spill_dir,
                         self.feed.as_str(),
                         &batch.staged,
                         "table_not_keyed_spill_failed",
                         true,
                     );
+                    let dlq_unrescued = aux_rows.saturating_sub(dlq_rescued);
                     error!(
                         code = ErrorCode::CasCapture01Anomaly.code_str(),
                         severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
-                        stage = "cas_set_aside_spill_failed",
+                        stage = if dlq_unrescued > 0 {
+                            "cas_triple_tier_loss"
+                        } else {
+                            "cas_set_aside_spill_failed"
+                        },
                         feed = self.feed.as_str(),
                         rows = aux_rows,
+                        dlq_rescued,
+                        dlq_unrescued,
                         spill_error = %err,
-                        "CAS-CAPTURE-01: held cas_snapshots spill failed while table not keyed; escalated to Tier-3 CAS DLQ"
+                        "CAS-CAPTURE-01: held cas_snapshots spill failed while table not keyed"
                     );
                 } else {
                     error!(
@@ -5600,13 +5642,26 @@ impl TickWriterSink {
             }
             Err(err) => {
                 if cas_total_u64 > 0 {
-                    let _ = crate::cas_dlq::rescue_staged_cas_to_dlq(
+                    let dlq_rescued = crate::cas_dlq::rescue_staged_cas_to_dlq(
                         &self.spill_dir,
                         self.feed.as_str(),
                         &batch.staged,
                         why,
                         true,
                     );
+                    if dlq_rescued < cas_total {
+                        error!(
+                            code = ErrorCode::CasCapture01Anomaly.code_str(),
+                            severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
+                            stage = "cas_triple_tier_loss",
+                            feed = self.feed.as_str(),
+                            cas_rows = cas_total,
+                            dlq_rescued,
+                            dlq_unrescued = cas_total.saturating_sub(dlq_rescued),
+                            reason = why,
+                            "CAS-CAPTURE-01: offloaded spill AND Tier-3 CAS DLQ both failed to save all CAS rows"
+                        );
+                    }
                 }
                 note_rescue_outcome_ticks(false, (batch.min_seq, batch.max_seq), true);
                 if tick_rows == 0 {

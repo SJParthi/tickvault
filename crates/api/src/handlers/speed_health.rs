@@ -344,6 +344,11 @@ pub(crate) async fn compute_speed_health(state: &SharedAppState) -> SpeedHealthR
         minute_table,
         cas,
         cas_abort_disconnect_code,
+        cas_overlay_live_len: tickvault_core::websocket::pool_supervisor::cas::cas_overlay_live_len(
+        ),
+        cas_live_write_gate_armed: tickvault_storage::ilp_table_gate::live_write_gate_armed(),
+        cas_table_keyed: tickvault_storage::ilp_table_gate::EnsuredTables::current()
+            .contains(tickvault_storage::ilp_table_gate::GatedTable::CasSnapshots),
         cas_table_unkeyable: tickvault_storage::ilp_table_gate::table_unkeyable(
             tickvault_storage::ilp_table_gate::GatedTable::CasSnapshots,
         ),
@@ -390,6 +395,9 @@ pub(crate) struct Inputs {
     pub minute_table: QueryOutcome,
     pub cas: tickvault_storage::cas_persistence::CasLiveSnapshot,
     pub cas_abort_disconnect_code: u16,
+    pub cas_overlay_live_len: u64,
+    pub cas_live_write_gate_armed: bool,
+    pub cas_table_keyed: bool,
     pub cas_table_unkeyable: bool,
 }
 
@@ -407,6 +415,9 @@ pub(crate) fn build_sections(inputs: &Inputs) -> SpeedHealthResponse {
             &inputs.cas,
             inputs.captured_at_unix_ms / 1_000,
             inputs.cas_abort_disconnect_code,
+            inputs.cas_overlay_live_len,
+            inputs.cas_live_write_gate_armed,
+            inputs.cas_table_keyed,
             inputs.cas_table_unkeyable,
         ),
         strict_target_section(&inputs.stages),
@@ -422,10 +433,14 @@ pub(crate) fn build_sections(inputs: &Inputs) -> SpeedHealthResponse {
 /// Closing auction (CAS) status read purely from in-process atomics (zero SQL,
 /// zero locks, zero banned internal tokens). Grey when idle or disabled so
 /// all-down and outside-window checks never emit false green.
+#[allow(clippy::too_many_arguments)] // APPROVED: pure testable view builder for /dashboard CAS tile
 pub(crate) fn cas_section(
     cas: &tickvault_storage::cas_persistence::CasLiveSnapshot,
     now_utc_secs: i64,
     abort_disconnect_code: u16,
+    supervisor_overlay_live_len: u64,
+    live_write_gate_armed: bool,
+    cas_table_keyed: bool,
     cas_table_unkeyable: bool,
 ) -> Section {
     const CAS_STALL_WARN_SECS: i64 = 60;
@@ -436,6 +451,11 @@ pub(crate) fn cas_section(
     let unsaved = cas.rows_staged.saturating_sub(accounted);
     let total_dropped = cas.total_rows_dropped();
     let disk_backlog_files = cas.dlq_on_disk_files.saturating_add(cas.held_spill_files);
+    let disk_backlog_bytes = cas.dlq_on_disk_bytes.saturating_add(cas.held_spill_bytes);
+    let table_setup_pending =
+        cas.enabled && live_write_gate_armed && !cas_table_keyed && !cas_table_unkeyable;
+    let overlay_dropped_mid_window =
+        cas.window_active && cas.overlay_subscribed > 0 && supervisor_overlay_live_len == 0;
     let breaker_tripped = cas.breaker_804_day_ist != 0
         && (cas.session_day_ist == 0 || cas.breaker_804_day_ist == cas.session_day_ist);
     let state_tile = if !cas.enabled {
@@ -464,12 +484,20 @@ pub(crate) fn cas_section(
         Tile::new("Closing auction state", "table not ready", Light::Amber).with_detail(
             "closing auction table could not be prepared; snapshots are held safely on disk",
         )
+    } else if table_setup_pending {
+        Tile::new("Closing auction state", "table setup pending", Light::Amber).with_detail(
+            "closing auction table setup is retrying in background; snapshots are held safely on disk",
+        )
+    } else if overlay_dropped_mid_window {
+        Tile::new("Closing auction state", "overlay dropped", Light::Amber).with_detail(
+            "socket reconnected without re-applying closing auction overlay; continuous feed stays active",
+        )
     } else if cas.window_active {
         if window_packets == 0 {
             Tile::new("Closing auction state", "awaiting packets", Light::Amber).with_detail(
                 format!(
                     "{} instruments subscribed for 15:30 to 15:40 · 0 packets received in this window yet",
-                    group_digits(cas.overlay_subscribed)
+                    group_digits(supervisor_overlay_live_len.max(cas.overlay_subscribed))
                 ),
             )
         } else {
@@ -479,13 +507,15 @@ pub(crate) fn cas_section(
                 } else {
                     None
                 };
+            let live_subs = supervisor_overlay_live_len.max(cas.overlay_subscribed);
             let (value, light, detail) = match age_secs {
                 Some(age) if age > CAS_STALL_WARN_SECS => (
                     "capturing (quiet)",
                     Light::Amber,
                     format!(
-                        "{} instruments subscribed for 15:30 to 15:40 · last packet {}s ago",
-                        group_digits(cas.overlay_subscribed),
+                        "{} instruments subscribed for 15:30 to 15:40 · {} in this window · last packet {}s ago",
+                        group_digits(live_subs),
+                        group_digits(window_packets),
                         age
                     ),
                 ),
@@ -493,8 +523,9 @@ pub(crate) fn cas_section(
                     "capturing",
                     Light::Green,
                     format!(
-                        "{} instruments subscribed for 15:30 to 15:40 · last packet {}s ago",
-                        group_digits(cas.overlay_subscribed),
+                        "{} instruments subscribed for 15:30 to 15:40 · {} in this window · last packet {}s ago",
+                        group_digits(live_subs),
+                        group_digits(window_packets),
                         age
                     ),
                 ),
@@ -502,16 +533,24 @@ pub(crate) fn cas_section(
                     "capturing (age unknown)",
                     Light::Amber,
                     format!(
-                        "{} instruments subscribed for 15:30 to 15:40 · last packet age unavailable",
-                        group_digits(cas.overlay_subscribed)
+                        "{} instruments subscribed for 15:30 to 15:40 · {} in this window · last packet age unavailable",
+                        group_digits(live_subs),
+                        group_digits(window_packets)
                     ),
                 ),
             };
             Tile::new("Closing auction state", value, light).with_detail(detail)
         }
     } else {
-        Tile::new("Closing auction state", "standby", Light::Grey)
-            .with_detail("activates automatically during the 15:30 to 15:40 closing auction")
+        let mut standby_detail =
+            "activates automatically during the 15:30 to 15:40 closing auction".to_string();
+        if cas.cohort_universe_len > 0 {
+            standby_detail.push_str(&format!(
+                " · {} eligible instruments ready",
+                group_digits(cas.cohort_universe_len)
+            ));
+        }
+        Tile::new("Closing auction state", "standby", Light::Grey).with_detail(standby_detail)
     };
     let packets_tile = if total > 0 {
         let persistence_shortfall = if cas.window_active {
@@ -520,14 +559,20 @@ pub(crate) fn cas_section(
             unsaved > 0
         };
         let needs_attention = total_dropped > 0
+            || cas.rows_encode_failed > 0
             || cas.dlq_rescued > 0
+            || cas.dlq_corrupt_files > 0
             || cas.rows_spilled > 0
             || cas.rows_wal_deferred > 0
             || disk_backlog_files > 0
             || cas_table_unkeyable
+            || table_setup_pending
+            || overlay_dropped_mid_window
+            || (cas.window_active && window_packets == 0)
             || persistence_shortfall;
         let mut detail = format!(
-            "stocks {} · index values {} · index names {} · market-order flags {} · saved {}",
+            "this window {} · stocks {} · index values {} · index names {} · market-order flags {} · saved {}",
+            group_digits(window_packets),
             group_digits(cas.stock_packets),
             group_digits(cas.index_id_packets),
             group_digits(cas.index_name_packets),
@@ -548,20 +593,35 @@ pub(crate) fn cas_section(
         }
         if cas.dlq_rescued > 0 {
             detail.push_str(&format!(
-                " · rescued to fallback {}",
-                group_digits(cas.dlq_rescued)
+                " · rescued to fallback {} (replayed {})",
+                group_digits(cas.dlq_rescued),
+                group_digits(cas.dlq_replayed)
             ));
         }
         if disk_backlog_files > 0 {
             detail.push_str(&format!(
-                " · {} file(s) waiting on disk",
-                group_digits(disk_backlog_files)
+                " · {} file(s) waiting on disk ({})",
+                group_digits(disk_backlog_files),
+                human_bytes(disk_backlog_bytes as f64)
+            ));
+        }
+        if cas.dlq_corrupt_files > 0 {
+            detail.push_str(&format!(
+                " · {} quarantined fallback file(s) ({})",
+                group_digits(cas.dlq_corrupt_files),
+                human_bytes(cas.dlq_corrupt_bytes as f64)
             ));
         }
         if total_dropped > 0 {
             detail.push_str(&format!(
                 " · dropped {} invalid",
                 group_digits(total_dropped)
+            ));
+        }
+        if cas.rows_encode_failed > 0 {
+            detail.push_str(&format!(
+                " · {} encode errors",
+                group_digits(cas.rows_encode_failed)
             ));
         }
         if persistence_shortfall {
@@ -577,11 +637,20 @@ pub(crate) fn cas_section(
             },
         )
         .with_detail(detail)
-    } else if disk_backlog_files > 0 {
-        Tile::new("Closing auction packets", "0", Light::Amber).with_detail(format!(
-            "0 live snapshots since start-up · {} file(s) waiting on disk for automatic replay",
-            group_digits(disk_backlog_files)
-        ))
+    } else if disk_backlog_files > 0 || cas.dlq_corrupt_files > 0 {
+        let mut detail = format!(
+            "0 live snapshots since start-up · {} file(s) waiting on disk ({}) for automatic replay",
+            group_digits(disk_backlog_files),
+            human_bytes(disk_backlog_bytes as f64)
+        );
+        if cas.dlq_corrupt_files > 0 {
+            detail.push_str(&format!(
+                " · {} quarantined fallback file(s) ({})",
+                group_digits(cas.dlq_corrupt_files),
+                human_bytes(cas.dlq_corrupt_bytes as f64)
+            ));
+        }
+        Tile::new("Closing auction packets", "0", Light::Amber).with_detail(detail)
     } else if cas.window_active {
         Tile::new("Closing auction packets", "0", Light::Amber)
             .with_detail("0 closing auction packets received during active window")
@@ -1909,6 +1978,9 @@ mod tests {
             minute_table: QueryOutcome::Unreachable,
             cas: tickvault_storage::cas_persistence::CasLiveSnapshot::default(),
             cas_abort_disconnect_code: 0,
+            cas_overlay_live_len: 0,
+            cas_live_write_gate_armed: false,
+            cas_table_keyed: false,
             cas_table_unkeyable: false,
         }
     }
@@ -2938,12 +3010,20 @@ garbage line without a number x
     fn test_cas_section_states_and_strict_section_order() {
         use tickvault_storage::cas_persistence::CasLiveSnapshot;
         let now_utc = 1_796_724_030_i64;
-        let disabled = cas_section(&CasLiveSnapshot::default(), now_utc, 0, false);
+        let disabled = cas_section(
+            &CasLiveSnapshot::default(),
+            now_utc,
+            0,
+            0,
+            false,
+            false,
+            false,
+        );
         assert_eq!(disabled.title, "Closing auction (CAS)");
         assert!(disabled.tiles.iter().all(|t| t.status == Light::Grey));
 
         // Active with 0 packets in this window (even with Day-1 cumulative total > 0!):
-        // must show Amber "awaiting packets", NOT false "capturing (quiet) 86400s ago".
+        // MUST show Amber on BOTH tiles (state="awaiting packets" AND packets tile Amber).
         let awaiting = cas_section(
             &CasLiveSnapshot {
                 enabled: true,
@@ -2959,10 +3039,18 @@ garbage line without a number x
             },
             now_utc,
             0,
+            215,
+            true,
+            true,
             false,
         );
         assert_eq!(awaiting.tiles[0].status, Light::Amber);
         assert_eq!(awaiting.tiles[0].value, "awaiting packets");
+        assert_eq!(
+            awaiting.tiles[1].status,
+            Light::Amber,
+            "Day-2+ active window with 0 window packets must not paint packets tile false-GREEN"
+        );
 
         // Active with 0 total packets: both tiles Amber.
         let awaiting_fresh = cas_section(
@@ -2975,6 +3063,9 @@ garbage line without a number x
             },
             now_utc,
             0,
+            215,
+            true,
+            true,
             false,
         );
         assert_eq!(awaiting_fresh.tiles[0].status, Light::Amber);
@@ -2998,6 +3089,9 @@ garbage line without a number x
             },
             now_utc,
             0,
+            215,
+            true,
+            true,
             false,
         );
         assert_eq!(active.tiles[0].status, Light::Green);
@@ -3018,6 +3112,9 @@ garbage line without a number x
             },
             now_utc,
             0,
+            215,
+            true,
+            true,
             false,
         );
         assert_eq!(unknown_age.tiles[0].status, Light::Amber);
@@ -3038,6 +3135,9 @@ garbage line without a number x
             },
             now_utc,
             0,
+            215,
+            true,
+            true,
             false,
         );
         assert_eq!(stalled.tiles[0].status, Light::Amber);
@@ -3054,12 +3154,63 @@ garbage line without a number x
             },
             now_utc,
             0,
+            215,
+            true,
+            false,
             true,
         );
         assert_eq!(unkeyable.tiles[0].status, Light::Amber);
         assert_eq!(unkeyable.tiles[0].value, "table not ready");
 
-        // Post-restart on-disk backlog (total == 0, dlq_on_disk_files > 0): Amber packets tile.
+        // Wave-22: Armed write gate with table not yet keyed surfaces Amber "table setup pending".
+        let setup_pending = cas_section(
+            &CasLiveSnapshot {
+                enabled: true,
+                window_active: true,
+                overlay_subscribed: 215,
+                session_day_ist: 20_261_209,
+                stock_packets: 10,
+                rows_staged: 10,
+                rows_encoded: 10,
+                last_packet_utc_secs: now_utc - 5,
+                ..CasLiveSnapshot::default()
+            },
+            now_utc,
+            0,
+            215,
+            true,
+            false,
+            false,
+        );
+        assert_eq!(setup_pending.tiles[0].status, Light::Amber);
+        assert_eq!(setup_pending.tiles[0].value, "table setup pending");
+        assert_eq!(setup_pending.tiles[1].status, Light::Amber);
+
+        // Wave-22: Supervisor live overlay dropped to 0 mid-window while window_active=true.
+        let overlay_dropped = cas_section(
+            &CasLiveSnapshot {
+                enabled: true,
+                window_active: true,
+                overlay_subscribed: 215,
+                session_day_ist: 20_261_209,
+                stock_packets: 50,
+                rows_staged: 50,
+                rows_encoded: 50,
+                last_packet_utc_secs: now_utc - 5,
+                ..CasLiveSnapshot::default()
+            },
+            now_utc,
+            0,
+            0,
+            true,
+            true,
+            false,
+        );
+        assert_eq!(overlay_dropped.tiles[0].status, Light::Amber);
+        assert_eq!(overlay_dropped.tiles[0].value, "overlay dropped");
+        assert_eq!(overlay_dropped.tiles[1].status, Light::Amber);
+
+        // Post-restart on-disk backlog (total == 0, dlq_on_disk_files > 0): Amber packets tile with bytes.
         let disk_backlog = cas_section(
             &CasLiveSnapshot {
                 enabled: true,
@@ -3068,20 +3219,34 @@ garbage line without a number x
                 dlq_on_disk_bytes: 4_096,
                 held_spill_files: 1,
                 held_spill_bytes: 1_024,
+                dlq_corrupt_files: 1,
+                dlq_corrupt_bytes: 512,
                 ..CasLiveSnapshot::default()
             },
             now_utc,
             0,
+            0,
+            true,
+            true,
             false,
         );
         assert_eq!(disk_backlog.tiles[1].status, Light::Amber);
         assert!(
             disk_backlog.tiles[1]
                 .detail
-                .contains("3 file(s) waiting on disk")
+                .contains("3 file(s) waiting on disk"),
+            "detail: {}",
+            disk_backlog.tiles[1].detail
+        );
+        assert!(
+            disk_backlog.tiles[1]
+                .detail
+                .contains("1 quarantined fallback file(s)"),
+            "detail: {}",
+            disk_backlog.tiles[1].detail
         );
 
-        // Closed window with unsaved + dropped + spilled + WAL-deferred + DLQ rows: Amber.
+        // Closed window with unsaved + dropped + encode_failed + spilled + WAL-deferred + DLQ rows: Amber.
         let degraded = cas_section(
             &CasLiveSnapshot {
                 enabled: true,
@@ -3093,12 +3258,17 @@ garbage line without a number x
                 rows_spilled: 4,
                 rows_wal_deferred: 2,
                 dlq_rescued: 2,
+                dlq_replayed: 1,
+                rows_encode_failed: 1,
                 rows_dropped_non_finite: 1,
                 rows_dropped_invalid_wire: 2,
                 ..CasLiveSnapshot::default()
             },
             now_utc,
             0,
+            0,
+            true,
+            true,
             false,
         );
         assert_eq!(degraded.tiles[1].status, Light::Amber);
@@ -3108,8 +3278,12 @@ garbage line without a number x
             detail.contains("deferred to replay log 2"),
             "detail: {detail}"
         );
-        assert!(detail.contains("rescued to fallback 2"), "detail: {detail}");
+        assert!(
+            detail.contains("rescued to fallback 2 (replayed 1)"),
+            "detail: {detail}"
+        );
         assert!(detail.contains("dropped 3 invalid"), "detail: {detail}");
+        assert!(detail.contains("1 encode errors"), "detail: {detail}");
         assert!(detail.contains("3 unsaved"), "detail: {detail}");
 
         // 804 breaker day, 806 data plan, and 805 connection cap all surface Amber.
@@ -3122,6 +3296,9 @@ garbage line without a number x
             },
             now_utc,
             0,
+            0,
+            true,
+            true,
             false,
         );
         assert_eq!(paused_804.tiles[0].status, Light::Amber);
@@ -3136,6 +3313,9 @@ garbage line without a number x
             },
             now_utc,
             tickvault_common::constants::DATA_API_NOT_SUBSCRIBED,
+            0,
+            true,
+            true,
             false,
         );
         assert_eq!(paused_806.tiles[0].status, Light::Amber);
@@ -3150,6 +3330,9 @@ garbage line without a number x
             },
             now_utc,
             tickvault_common::constants::DATA_API_EXCEEDED_ACTIVE_CONNECTIONS,
+            0,
+            true,
+            true,
             false,
         );
         assert_eq!(paused_805.tiles[0].status, Light::Amber);
@@ -3161,14 +3344,23 @@ garbage line without a number x
                 enabled: true,
                 session_day_ist: 20_261_210,
                 breaker_804_day_ist: 20_261_209,
+                cohort_universe_len: 869,
                 ..CasLiveSnapshot::default()
             },
             now_utc,
             tickvault_common::constants::DATA_API_NOT_SUBSCRIBED,
+            0,
+            true,
+            true,
             false,
         );
         assert_eq!(next_day.tiles[0].status, Light::Grey);
         assert_eq!(next_day.tiles[0].value, "standby");
+        assert!(
+            next_day.tiles[0]
+                .detail
+                .contains("869 eligible instruments ready")
+        );
 
         // Every CAS section state must stay 100% free of banned internal tokens.
         for section in [
@@ -3179,6 +3371,8 @@ garbage line without a number x
             &unknown_age,
             &stalled,
             &unkeyable,
+            &setup_pending,
+            &overlay_dropped,
             &disk_backlog,
             &degraded,
             &paused_804,

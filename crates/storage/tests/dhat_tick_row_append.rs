@@ -285,16 +285,47 @@ fn dhat_tick_row_append_is_zero_allocation() {
             BUDGET_BLOCKS,
             || {},
             || {
-                for _ in 0..256 {
-                    std::hint::black_box(w.append_cas_stock(&cas_stock).is_ok());
-                    std::hint::black_box(w.append_cas_index(&cas_idx).is_ok());
-                    std::hint::black_box(w.append_cas_index(&cas_idx_name).is_ok());
+                for i in 0..256_i64 {
+                    if let Some(s) = tickvault_storage::cas_persistence::CasStockRow::from_wire(
+                        1333,
+                        1,
+                        1_795_447_800_000_000_000 + i,
+                        600_000 + i,
+                        817.80,
+                        5_137_854,
+                        3_872_091,
+                        53_857,
+                        817.60,
+                        true,
+                        cas_depth,
+                    ) {
+                        std::hint::black_box(w.append_cas_stock(&s).is_ok());
+                    }
+                    if let Some(ix) = tickvault_storage::cas_persistence::CasIndexRow::from_by_id(
+                        13,
+                        0,
+                        1_795_447_800_000_000_000 + i,
+                        700_000 + i,
+                        24_852.45,
+                    ) {
+                        std::hint::black_box(w.append_cas_index(&ix).is_ok());
+                    }
+                    if let Some(ixn) = tickvault_storage::cas_persistence::CasIndexRow::from_by_name(
+                        0,
+                        1_795_447_800_000_000_000 + i,
+                        800_000 + i,
+                        name_arr,
+                        10,
+                        24_852.45,
+                    ) {
+                        std::hint::black_box(w.append_cas_index(&ixn).is_ok());
+                    }
                 }
             },
         );
         assert!(
             bytes == BUDGET_BYTES && blocks == BUDGET_BLOCKS,
-            "{encoder:?}: CAS staging allocated {bytes} bytes / {blocks} blocks"
+            "{encoder:?}: CAS from_wire + recent-ring + staging allocated {bytes} bytes / {blocks} blocks"
         );
         assert!(w.pending() >= before + 768);
     }

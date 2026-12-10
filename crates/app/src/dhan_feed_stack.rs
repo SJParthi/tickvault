@@ -2523,8 +2523,9 @@ impl LiveIngest {
         let (producer, sink, rx) = live.split_for_offload();
         self.writer = producer;
         self.writer_offloaded = true;
-        let queue =
-            shutdown_residue::OffloadQueue::new(rx, |b| (b.rows() as u64, b.has_unbacked_rows()));
+        let queue = shutdown_residue::OffloadQueue::new(rx, |b| {
+            (b.non_cas_rows() as u64, b.has_unbacked_rows())
+        });
         self.writer_queue = Some(queue.clone());
         if sink_tx.send((sink, queue)).is_err() {
             // Unreachable: the thread parks on this receive as its first act
@@ -2555,10 +2556,10 @@ impl LiveIngest {
         // several consecutive flushes, i.e. only when the disk is already
         // wedged. It ran on 2026-08-28 and rescued 308,818 rows.
         let (rescue_sink, rescue_rx) = self.writer.split_rescue_offload();
-        // `RescueBatch::rows` and `has_unbacked_rows` let an abandoned rescue
-        // thread be counted in rows (plan item J2).
+        // `RescueBatch::non_cas_rows` and `has_unbacked_rows` let an abandoned
+        // rescue thread be counted in tick rows only (CAS rows stay isolated).
         let rescue_queue = shutdown_residue::OffloadQueue::new(rescue_rx, |b| {
-            (b.rows() as u64, b.has_unbacked_rows())
+            (b.non_cas_rows() as u64, b.has_unbacked_rows())
         });
         // Stored only after the thread exists (2026-11-07 review): on a spawn
         // failure the closure's copy and this local copy are both dropped, the
@@ -13144,6 +13145,7 @@ fn widen_running_session(
         return false;
     };
     let truncated = today.source == crate::dhan_live_universe::UniverseSource::TruncatedToCapacity;
+    cas::publish_live_cas_universe(&today.instruments);
     let delta = widen_delta(&today.instruments, &widen.on_wire);
     let mut offered: Vec<SubscribeInstrument> = Vec::new();
 
@@ -13254,7 +13256,6 @@ fn widen_running_session(
         if let Some(capacity) = ctx.contract_capacity.as_mut() {
             *capacity = capacity.saturating_sub(placed_live.saturating_add(pool_charged));
         }
-        cas::publish_live_cas_universe(&today.instruments);
         if !offered.is_empty() {
             let count = offered.len();
             if let Err(err) = ctx.seed_tx.try_send(offered) {
@@ -16663,6 +16664,7 @@ pub fn refold_wal_frames(
     // Item 45h: the replay's `feed_aux_packets` rows, reported beside
     // `non_tick` below as the difference across this pass.
     let aux_rows_before = ingest.writer.aux_rows_appended();
+    let cas_rows_before = ingest.writer.cas_rows_appended();
     // Held for the whole backlog; cleared at the single exit below. See the
     // `replaying_wal` field for why a replayed frame must never reach the
     // volume ranking.
@@ -17218,6 +17220,12 @@ pub fn refold_wal_frames(
             .writer
             .aux_rows_appended()
             .saturating_sub(aux_rows_before),
+    );
+    metrics::counter!("tv_dhan_wal_refolded_total", "outcome" => "cas_rows").increment(
+        ingest
+            .writer
+            .cas_rows_appended()
+            .saturating_sub(cas_rows_before),
     );
     metrics::counter!("tv_dhan_wal_refolded_total", "outcome" => "depth_frame")
         .increment(out.depth_frames);
@@ -19155,7 +19163,11 @@ async fn run_dhan_feed_stack(mut params: DhanFeedStackParams) {
         Arc::clone(&deferred_depth_cancel),
         depth_book_since,
     );
-    let cas_task = cas::spawn_cas_scheduler(cas_socket, &params.main_feed_instruments);
+    let cas_task = cas::spawn_cas_scheduler(
+        cas_socket,
+        &params.main_feed_instruments,
+        params.questdb.clone(),
+    );
     let drain_outcome = drain.join().await;
     cas_task.abort();
     deferred_depth_cancel.store(true, std::sync::atomic::Ordering::Release);

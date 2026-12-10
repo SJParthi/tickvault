@@ -4550,6 +4550,18 @@ fn spill_dir_has_pending_data(path: &Path) -> bool {
         };
         let file_type = meta.file_type();
         if file_type.is_file() {
+            // Wave-22: `held-cas_snapshots-*.ilp` belongs exclusively to the
+            // DAY-partitioned SEBI `cas_snapshots` table (never hour-archived).
+            // Letting an unkeyable `cas_snapshots` file mark `data/spill/ticks`
+            // pending would disable emergency hour-path disk reclamation for
+            // `ticks`/`tick_quotes`/`feed_aux_packets`.
+            if entry
+                .file_name()
+                .to_str()
+                .is_some_and(|n| n.starts_with("held-cas_snapshots-"))
+            {
+                continue;
+            }
             // The replay never empties the NEWEST file of a folder (the writer
             // may still append to it); it records how far it drained instead.
             // Bytes past that offset are pending; a file drained to its end is

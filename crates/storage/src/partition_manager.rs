@@ -98,6 +98,8 @@ pub(crate) const DAY_PARTITIONED_TABLES: &[&str] = &[
     // Wave-19B (2026-12-08): DhanHQ v2.6 Closing Auction Session (CAS) stock &
     // index snapshots — DAY-partitioned, SEBI 5-year retention class.
     "cas_snapshots",
+    // Wave-22 (2026-12-10): daily CAS session conservation & entitlement audit receipt.
+    "cas_session_audit",
     // NOTE: `index_constituency` was moved to RETENTION_EXEMPT_TABLES (2026-06-28,
     // ts-pin fix). Its designated `ts` is now pinned to constant epoch 0, so ALL
     // rows land in the `1970-01-01` partition; if it stayed in the DAY sweep list
