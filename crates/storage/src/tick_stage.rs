@@ -570,6 +570,20 @@ impl StagedBatch {
         )
     }
 
+    /// O(1) total staged `cas_snapshots` rows.
+    #[must_use]
+    pub(crate) const fn cas_total(&self) -> usize {
+        (self.cas_stock as usize)
+            .saturating_add(self.cas_index_id as usize)
+            .saturating_add(self.cas_index_name as usize)
+    }
+
+    /// O(1) count of non-CAS staged rows (`ticks` + `tick_quotes` + `feed_aux_packets`).
+    #[must_use]
+    pub(crate) const fn non_cas_rows(&self) -> usize {
+        self.count.saturating_sub(self.cas_total())
+    }
+
     /// O(1) fast check whether this batch contains any `cas_snapshots` rows.
     #[must_use]
     pub(crate) const fn has_cas_rows(&self) -> bool {
@@ -741,28 +755,35 @@ impl StagedBatch {
 
     /// Every row in order, without marking: `on_err` gets each refused row's
     /// capture sequence and whether it belonged to `cas_snapshots`. Returns
-    /// the rows written. O(row bytes) per row.
-    fn encode_each(
+    /// `(encoded_non_cas, encoded_cas)`. O(row bytes) per row.
+    fn encode_each_split(
         &self,
         feed: Feed,
         out: &mut TickRowBuffer,
         mut on_err: impl FnMut(i64, bool, &anyhow::Error),
-    ) -> usize {
-        let mut encoded = 0;
+    ) -> (usize, usize) {
+        let mut encoded_non_cas = 0usize;
+        let mut encoded_cas = 0usize;
         for row in &self.rows {
             if let StagedRow::Extra {
                 first, len, pin, ..
             } = *row
             {
                 for j in run_indices(first, len) {
+                    let is_cas = matches!(
+                        self.extras.get(j),
+                        Some(ExtraRow::CasStock(_) | ExtraRow::CasIndex(_))
+                    );
                     match self.encode_extra(j, pin, feed.as_str(), out) {
-                        Ok(true) => encoded += 1,
+                        Ok(true) => {
+                            if is_cas {
+                                encoded_cas = encoded_cas.saturating_add(1);
+                            } else {
+                                encoded_non_cas = encoded_non_cas.saturating_add(1);
+                            }
+                        }
                         Ok(false) => {}
                         Err(err) => {
-                            let is_cas = matches!(
-                                self.extras.get(j),
-                                Some(ExtraRow::CasStock(_) | ExtraRow::CasIndex(_))
-                            );
                             on_err(self.extra_capture_seq(j), is_cas, &err);
                         }
                     }
@@ -770,26 +791,50 @@ impl StagedBatch {
                 continue;
             }
             match encode_row(row, self, feed.as_str(), out) {
-                Ok(true) => encoded += 1,
+                Ok(true) => encoded_non_cas = encoded_non_cas.saturating_add(1),
                 Ok(false) => {}
                 Err(err) => on_err(row_capture_seq(row), false, &err),
             }
         }
-        encoded
+        (encoded_non_cas, encoded_cas)
+    }
+
+    fn encode_each(
+        &self,
+        feed: Feed,
+        out: &mut TickRowBuffer,
+        on_err: impl FnMut(i64, bool, &anyhow::Error),
+    ) -> usize {
+        let (non_cas, cas) = self.encode_each_split(feed, out, on_err);
+        non_cas.saturating_add(cas)
     }
 
     /// [`Self::encode_into`] for a batch encoded for the LAST time (the rescue
-    /// thread's spill): a refused row is counted exactly as there, but the
-    /// batch is not marked, since it is dropped right after. O(row bytes) per
-    /// row.
-    pub(crate) fn encode_counted(&self, feed: Feed, out: &mut TickRowBuffer) -> usize {
-        self.encode_each(feed, out, |capture_seq, is_cas, err| {
+    /// thread's spill), returning exact `(encoded_non_cas, encoded_cas)` so
+    /// CAS encode failures never distort `tv_ticks_dropped_total` or
+    /// `note_cas_rows_spilled`. O(row bytes) per row.
+    pub(crate) fn encode_counted_split(
+        &self,
+        feed: Feed,
+        out: &mut TickRowBuffer,
+    ) -> (usize, usize) {
+        self.encode_each_split(feed, out, |capture_seq, is_cas, err| {
             if is_cas {
                 note_cas_encode_failure(feed, capture_seq, err);
             } else {
                 note_encode_failure(feed, capture_seq, err);
             }
         })
+    }
+
+    /// [`Self::encode_into`] for a batch encoded for the LAST time (the rescue
+    /// thread's spill): a refused row is counted exactly as there, but the
+    /// batch is not marked, since it is dropped right after. O(row bytes) per
+    /// row.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn encode_counted(&self, feed: Feed, out: &mut TickRowBuffer) -> usize {
+        let (non_cas, cas) = self.encode_counted_split(feed, out);
+        non_cas.saturating_add(cas)
     }
 
     /// The batch's ILP text in `encoder`, without touching the batch or any
@@ -1028,18 +1073,14 @@ fn note_encode_failure(feed: Feed, capture_seq: i64, err: &anyhow::Error) {
     }
 }
 
-/// CAS rows the encoder refused, process-wide (drives power-of-two log throttle).
-static CAS_ENCODE_FAILURES: AtomicU64 = AtomicU64::new(0);
-
 /// Isolated encode-failure backstop for `cas_snapshots` rows: marks the WAL
-/// frame unapplied and emits non-paging `CAS-CAPTURE-01`, without ever
-/// inflating `tv_ticks_dropped_total` or `tick_conservation_ledger::not_landed`.
+/// frame unapplied, updates `CasLiveSnapshot::rows_encode_failed`, and emits
+/// non-paging `CAS-CAPTURE-01` without ever inflating `tv_ticks_dropped_total`
+/// or `tick_conservation_ledger::not_landed`.
 fn note_cas_encode_failure(feed: Feed, capture_seq: i64, err: &anyhow::Error) {
     crate::wal_applied_watermark::applied_watermark()
         .note_unapplied(u64::try_from(capture_seq).unwrap_or(0));
-    let failures = CAS_ENCODE_FAILURES
-        .fetch_add(1, Ordering::Relaxed)
-        .saturating_add(1);
+    let failures = crate::cas_persistence::note_cas_encode_failure();
     if failures.is_power_of_two() {
         error!(
             code = ErrorCode::CasCapture01Anomaly.code_str(),

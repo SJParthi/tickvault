@@ -283,6 +283,8 @@ mod tests {
     fn test_sql_gate_cap_sql_rows_read_only_statements_pass_and_get_a_row_cap() {
         for q in [
             "select count() from ticks",
+            "select kind, count() from cas_snapshots where ts in today() group by kind",
+            "select trading_date_ist, verdict, db_cas_rows from cas_session_audit order by ts desc limit 10",
             "SHOW TABLES",
             "explain select * from ticks",
             "with x as (select 1) select * from x",

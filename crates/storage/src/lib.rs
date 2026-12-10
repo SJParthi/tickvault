@@ -97,6 +97,7 @@ pub(crate) mod sync;
 pub mod candle_contract_labels;
 pub mod cas_dlq;
 pub mod cas_persistence;
+pub mod cas_session_audit_persistence;
 pub mod console_views;
 // 2026-10-10 (item 53): puts the `contract` name back on rows a boot rewrote
 // blank on 9 Oct. Cold path, once a day after the close.

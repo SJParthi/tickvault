@@ -130,16 +130,19 @@ pub enum AuditSpillTable {
     LiveOrderEvents,
     /// Daily market-data conservation receipts.
     TickConservationAudit,
+    /// Wave-22: daily Closing Auction Session (CAS) conservation & entitlement receipts.
+    CasSessionAudit,
 }
 
 impl AuditSpillTable {
     /// Every table, for metric seeding.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::OrderAudit,
         Self::PnlAudit,
         Self::OrderLegPnl,
         Self::LiveOrderEvents,
         Self::TickConservationAudit,
+        Self::CasSessionAudit,
     ];
 
     /// The QuestDB table name, also the spill sub-directory name.
@@ -153,6 +156,7 @@ impl AuditSpillTable {
             Self::TickConservationAudit => {
                 crate::tick_conservation_audit_persistence::TICK_CONSERVATION_AUDIT_TABLE
             }
+            Self::CasSessionAudit => crate::cas_session_audit_persistence::CAS_SESSION_AUDIT_TABLE,
         }
     }
 
@@ -165,6 +169,7 @@ impl AuditSpillTable {
             Self::OrderLegPnl => "order_leg_pnl_spill_lost",
             Self::LiveOrderEvents => "live_order_events_spill_lost",
             Self::TickConservationAudit => "tick_conservation_spill_lost",
+            Self::CasSessionAudit => "cas_session_audit_spill_lost",
         }
     }
 
@@ -182,6 +187,7 @@ impl AuditSpillTable {
             Self::OrderLegPnl => 2,
             Self::LiveOrderEvents => 3,
             Self::TickConservationAudit => 4,
+            Self::CasSessionAudit => 5,
         }
     }
 }
@@ -306,8 +312,9 @@ impl AuditSpillUsageCache {
 
 /// Process-wide shared usage caches per production audit spill table so
 /// multiple writers targeting the same table share O(1) accounting.
-static SHARED_TABLE_CACHES: [std::sync::OnceLock<std::sync::Arc<AuditSpillUsageCache>>; 5] =
-    [const { std::sync::OnceLock::new() }; 5];
+static SHARED_TABLE_CACHES: [std::sync::OnceLock<std::sync::Arc<AuditSpillUsageCache>>;
+    AuditSpillTable::ALL.len()] =
+    [const { std::sync::OnceLock::new() }; AuditSpillTable::ALL.len()];
 
 fn shared_table_cache(table: AuditSpillTable) -> std::sync::Arc<AuditSpillUsageCache> {
     std::sync::Arc::clone(
@@ -992,6 +999,9 @@ async fn ensure_table(table: AuditSpillTable, questdb: &QuestDbConfig) -> bool {
         }
         // This table confirms its schema immediately before every file POST.
         AuditSpillTable::TickConservationAudit => true,
+        AuditSpillTable::CasSessionAudit => {
+            crate::cas_session_audit_persistence::ensure_cas_session_audit_table(questdb).await
+        }
     }
 }
 
@@ -1384,9 +1394,10 @@ mod tests {
             dirs[4],
             Path::new("data/spill/audit/tick_conservation_audit")
         );
+        assert_eq!(dirs[5], Path::new("data/spill/audit/cas_session_audit"));
         assert_eq!(sources.len(), AuditSpillTable::ALL.len());
         let indexes: Vec<usize> = AuditSpillTable::ALL.iter().map(|t| t.index()).collect();
-        assert_eq!(indexes, vec![0, 1, 2, 3, 4]);
+        assert_eq!(indexes, vec![0, 1, 2, 3, 4, 5]);
         assert_eq!(DRAIN_SPAWNED.len(), AuditSpillTable::ALL.len());
     }
 

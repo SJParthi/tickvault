@@ -5605,13 +5605,28 @@ mod tests {
         assert!(joined.contains("SELECT table_name FROM tables()"));
         assert!(joined.contains("$0==\"ticks\""));
         assert!(joined.contains("index($0,\"candles_\")==1"));
-        // (b) every feed's capture/replay source removed (feed-agnostic).
-        for needle in ["/ws_wal", "/groww", "/spill", "/dlq", "live-ticks.ndjson"] {
+        // (b) every feed's capture/replay source removed (feed-agnostic), while
+        // SEBI-retained CAS DLQ, held CAS spills, and audit spills are spared.
+        for needle in [
+            "/ws_wal",
+            "/groww",
+            "/spill",
+            "/dlq",
+            "live-ticks.ndjson",
+            "! -name audit",
+            "! -name cas",
+            "! -name 'held-cas_snapshots-*.ilp'",
+        ] {
             assert!(
                 joined.contains(needle),
-                "wipe must remove the {needle} replay source"
+                "wipe must include {needle} in replay-source cleanup"
             );
         }
+        assert!(
+            !joined.contains("rm -rf /opt/tickvault/data/spill")
+                && !joined.contains("rm -rf /opt/tickvault/data/dlq"),
+            "wipe must never blanket-delete SEBI audit/CAS spill or DLQ directories"
+        );
         // (c) the app is stopped before + started after the wipe.
         assert!(joined.contains("systemctl stop tickvault"));
         assert!(joined.contains("systemctl start tickvault"));
@@ -6299,6 +6314,10 @@ mod tests {
                 // one reset at a time, and inside the SSM timeout
                 "flock -n 9",
                 "BUDGET=2700",
+                // Wave-21/22: un-replayed CAS DLQ/held-spill + SEBI audit spills backed up too
+                "cas-unreplayed/dlq",
+                "cas-unreplayed/spill",
+                "sebi-audit-spill",
             ] {
                 assert!(
                     preserve.contains(needle),

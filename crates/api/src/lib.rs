@@ -11,7 +11,9 @@
 //! - `GET /api/quote/{security_id}` — latest tick for a security (from QuestDB)
 //! - `GET /api/debug/logs/summary` — Claude MCP read-only log summary
 //! - `GET /api/debug/logs/jsonl/latest` — Claude MCP read-only error JSONL
-//! - `GET /api/debug/spill/status` — spill disk-health snapshot
+//! - `GET /api/debug/spill/status` — spill & DLQ disk-health snapshot
+//! - `GET /api/debug/speed-health` — plain-English `/dashboard` evidence JSON
+//! - `GET /api/debug/cas` — O(1) CAS live-capture & ring-search snapshot
 //! - `GET /api/debug/cross-verify/latest` — latest 15:31 IST cross-verify CSV + summary
 //!
 //! # AWS-lifecycle PR #7d (2026-05-19) — frontend retired

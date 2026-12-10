@@ -49,6 +49,7 @@ const AUDIT_SPILL_TABLES: &[&str] = &[
     "order_leg_pnl",
     "live_order_events",
     "tick_conservation_audit",
+    "cas_session_audit",
 ];
 
 fn resolve_logs_dir() -> PathBuf {
@@ -246,27 +247,38 @@ fn spill_status_body() -> String {
     // files into `candles` and legacy `ticks-*.bin` into `legacy_top_level`.
     let ((candle_count, candle_bytes, candle_newest), (legacy_count, legacy_bytes, legacy_newest)) =
         scan_root_and_candles(&dir);
+    // Single-pass scan of `ticks/` splitting `held-cas_snapshots-*.ilp` into its
+    // own category so held CAS DDL backlogs never masquerade as tick outages.
+    let (
+        (ticks_count, ticks_bytes, ticks_newest),
+        (held_cas_count, held_cas_bytes, held_cas_newest),
+    ) = scan_ticks_and_held_cas(&dir.join("ticks"));
 
     let mut categories = String::from("{");
     let mut first = true;
     // `top_volume` added 2026-10-13 (top_volume spill plan item 7).
-    // `audit` (data/spill/audit/<5 tables>) and `dlq` (data/dlq + replaying)
-    // added 2026-12-03; `cas_dlq` (data/dlq/cas/cas_v1-*.ndjson) added Wave-21
-    // so all disk-spill & DLQ tiers are visible in one O(1)-capped call.
+    // `audit` (data/spill/audit/<6 tables>) and `dlq` (data/dlq + replaying)
+    // added 2026-12-03; `cas_dlq` added Wave-21; `held_cas_snapshots` and
+    // `cas_dlq_corrupt` added Wave-22 for 360-degree CAS disk visibility.
     for kind in [
         "ticks",
+        "held_cas_snapshots",
         "candles",
         "depth",
         "top_volume",
         "audit",
         "dlq",
         "cas_dlq",
+        "cas_dlq_corrupt",
     ] {
         let (count, bytes, newest) = match kind {
+            "ticks" => (ticks_count, ticks_bytes, ticks_newest.clone()),
+            "held_cas_snapshots" => (held_cas_count, held_cas_bytes, held_cas_newest.clone()),
             "candles" => (candle_count, candle_bytes, candle_newest.clone()),
             "audit" => scan_audit_spill(&dir.join("audit")),
             "dlq" => scan_dlq_dir(&dlq_dir),
             "cas_dlq" => scan_cas_dlq_dir(&dlq_dir),
+            "cas_dlq_corrupt" => scan_cas_dlq_corrupt_dir(&dlq_dir),
             _ => {
                 let cat_dir = dir.join(kind);
                 scan_spill_category(&cat_dir)
@@ -435,6 +447,33 @@ fn scan_root_and_candles(root: &Path) -> (SpillScanSummary, SpillScanSummary) {
     )
 }
 
+/// Single-pass scan of `ticks/` splitting `held-cas_snapshots-*.ilp` into its
+/// own category so held CAS DDL backlogs never masquerade as tick outages.
+fn scan_ticks_and_held_cas(dir: &Path) -> (SpillScanSummary, SpillScanSummary) {
+    let (mut t_count, mut t_bytes, mut t_newest) = (0u64, 0u64, None);
+    let (mut c_count, mut c_bytes, mut c_newest) = (0u64, 0u64, None);
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.filter_map(|e| e.ok()).take(MAX_SPILL_DIR_ENTRIES) {
+            let Ok(meta) = entry.metadata() else { continue };
+            if !meta.is_file() {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if name.starts_with("held-cas_snapshots-") && name.ends_with(".ilp") {
+                record_file_stat(name, &meta, &mut c_count, &mut c_bytes, &mut c_newest);
+            } else if name.ends_with(".bin") || name.ends_with(".ilp") || name.ends_with(".dspl") {
+                record_file_stat(name, &meta, &mut t_count, &mut t_bytes, &mut t_newest);
+            }
+        }
+    }
+    (
+        (t_count, t_bytes, t_newest.map(|(_, n)| n)),
+        (c_count, c_bytes, c_newest.map(|(_, n)| n)),
+    )
+}
+
 fn scan_spill_category(dir: &Path) -> (u64, u64, Option<String>) {
     let mut count = 0u64;
     let mut bytes = 0u64;
@@ -451,7 +490,7 @@ fn scan_spill_category(dir: &Path) -> (u64, u64, Option<String>) {
     (count, bytes, newest.map(|(_, n)| n))
 }
 
-/// Per-table O(1) entry ceiling for `scan_audit_spill` (5 tables x 1,024 = 5,120 max),
+/// Per-table O(1) entry ceiling for `scan_audit_spill` (6 tables x 1,024 = 6,144 max),
 /// so a backlog in one table (`order_audit`) can never starve sibling tables.
 const MAX_AUDIT_TABLE_ENTRIES: usize = 1_024;
 
@@ -460,7 +499,7 @@ const MAX_AUDIT_TABLE_ENTRIES: usize = 1_024;
 const MAX_DLQ_DIR_ENTRIES: usize = 2_048;
 
 /// Scans `<spill_dir>/audit/<table_name>/` for waiting `.ilp` audit spills
-/// across the 5 fixed audit tables (excluding `.ilp.tmp` and `quarantine/`),
+/// across the 6 fixed audit tables (excluding `.ilp.tmp` and `quarantine/`),
 /// bounded per table to [`MAX_AUDIT_TABLE_ENTRIES`] directory entries.
 fn scan_audit_spill(audit_root: &Path) -> (u64, u64, Option<String>) {
     let mut count = 0u64;
@@ -508,17 +547,60 @@ fn scan_dlq_dir(dlq_root: &Path) -> (u64, u64, Option<String>) {
     (count, bytes, newest.map(|(_, n)| n))
 }
 
-/// Scans `<dlq_dir>/cas` for active Tier-3 CAS NDJSON DLQ files
-/// (`cas_v1-*.ndjson`), bounded to [`MAX_DLQ_DIR_ENTRIES`] entries.
+/// Scans `<dlq_dir>/cas` and `<dlq_dir>/cas/replaying` for active Tier-3 CAS
+/// NDJSON DLQ files (`cas_v1-*.ndjson`), bounded per directory to
+/// [`MAX_DLQ_DIR_ENTRIES`] entries.
 fn scan_cas_dlq_dir(dlq_root: &Path) -> (u64, u64, Option<String>) {
+    let cas_root = dlq_root.join(tickvault_storage::cas_dlq::CAS_DLQ_SUBDIR);
     let mut count = 0u64;
     let mut bytes = 0u64;
     let mut newest: Option<(std::time::SystemTime, String)> = None;
-    let mut budget = MAX_DLQ_DIR_ENTRIES;
+    let is_cas_active = |name: &str| name.starts_with("cas_v1-") && name.ends_with(".ndjson");
+    let mut top_budget = MAX_DLQ_DIR_ENTRIES;
     accumulate_matching_files_budgeted(
-        &dlq_root.join(tickvault_storage::cas_dlq::CAS_DLQ_SUBDIR),
-        |name| name.starts_with("cas_v1-") && name.ends_with(".ndjson"),
-        &mut budget,
+        &cas_root,
+        is_cas_active,
+        &mut top_budget,
+        &mut count,
+        &mut bytes,
+        &mut newest,
+    );
+    let mut replay_budget = MAX_DLQ_DIR_ENTRIES;
+    accumulate_matching_files_budgeted(
+        &cas_root.join(tickvault_storage::cas_dlq::CAS_DLQ_REPLAYING_SUBDIR),
+        is_cas_active,
+        &mut replay_budget,
+        &mut count,
+        &mut bytes,
+        &mut newest,
+    );
+    (count, bytes, newest.map(|(_, n)| n))
+}
+
+/// Scans `<dlq_dir>/cas` (legacy `.corrupt`) and `<dlq_dir>/cas/quarantine`
+/// (`.corrupt*`, `.rejected-lines`, `.ilp`) for quarantined CAS DLQ artifacts,
+/// bounded per directory to [`MAX_DLQ_DIR_ENTRIES`] entries.
+fn scan_cas_dlq_corrupt_dir(dlq_root: &Path) -> (u64, u64, Option<String>) {
+    let cas_root = dlq_root.join(tickvault_storage::cas_dlq::CAS_DLQ_SUBDIR);
+    let mut count = 0u64;
+    let mut bytes = 0u64;
+    let mut newest: Option<(std::time::SystemTime, String)> = None;
+    let mut legacy_budget = MAX_DLQ_DIR_ENTRIES;
+    accumulate_matching_files_budgeted(
+        &cas_root,
+        |name| name.contains(".corrupt"),
+        &mut legacy_budget,
+        &mut count,
+        &mut bytes,
+        &mut newest,
+    );
+    let mut quarantine_budget = MAX_DLQ_DIR_ENTRIES;
+    accumulate_matching_files_budgeted(
+        &cas_root.join(tickvault_storage::cas_dlq::CAS_DLQ_QUARANTINE_SUBDIR),
+        |name| {
+            name.contains(".corrupt") || name.ends_with(".rejected-lines") || name.ends_with(".ilp")
+        },
+        &mut quarantine_budget,
         &mut count,
         &mut bytes,
         &mut newest,
@@ -1427,10 +1509,45 @@ mod tests {
         // Active DLQ + staged replaying files
         fs::write(dlq.join("seals_v4-2026-12-03.ndjson"), b"abcdef").unwrap();
         fs::write(dlq_replaying.join("seals_v4-2026-12-02.ndjson.1"), b"xyz").unwrap();
-        // Tier-3 CAS DLQ file lives under dlq/cas/ and must appear ONLY in `cas_dlq`, never `dlq`
+        // Tier-3 CAS DLQ active + replaying files appear ONLY in `cas_dlq`; corrupt/quarantine ONLY in `cas_dlq_corrupt`
         let dlq_cas = dlq.join("cas");
-        fs::create_dir_all(&dlq_cas).unwrap();
+        let dlq_cas_replaying = dlq_cas.join("replaying");
+        let dlq_cas_quarantine = dlq_cas.join("quarantine");
+        fs::create_dir_all(&dlq_cas_replaying).unwrap();
+        fs::create_dir_all(&dlq_cas_quarantine).unwrap();
         fs::write(dlq_cas.join("cas_v1-2026-12-10.ndjson"), b"{\"v\":1}\n").unwrap();
+        fs::write(
+            dlq_cas_replaying.join("cas_v1-2026-12-09.ndjson"),
+            b"{\"v\":1}\n",
+        )
+        .unwrap();
+        fs::write(
+            dlq_cas_quarantine.join("cas_v1-2026-12-08.ndjson.corrupt.1"),
+            b"bad",
+        )
+        .unwrap();
+        fs::write(
+            dlq_cas_quarantine.join("cas_v1-2026-12-08.rejected-lines"),
+            b"refused",
+        )
+        .unwrap();
+        // Separate held-cas_snapshots-*.ilp from regular ticks spills in `spill/ticks/`
+        let spill_ticks = spill.join("ticks");
+        fs::create_dir_all(&spill_ticks).unwrap();
+        fs::write(spill_ticks.join("ticks-dhan-490000.ilp"), b"tick\n").unwrap();
+        fs::write(
+            spill_ticks.join("held-cas_snapshots-dhan-490000.ilp"),
+            b"cas-held\n",
+        )
+        .unwrap();
+        // Wave-22: 6th audit table `cas_session_audit` is also scanned under `audit`
+        let audit_cas = spill.join("audit").join("cas_session_audit");
+        fs::create_dir_all(&audit_cas).unwrap();
+        fs::write(
+            audit_cas.join("00000000000000000003-10-0000000003-1.ilp"),
+            b"123",
+        )
+        .unwrap();
         // Archived / refused DLQ files must NOT be counted
         fs::write(dlq_archive.join("seals_v4-2026-12-01.ndjson"), b"777777").unwrap();
         fs::write(dlq_refused.join("seals_v4-2026-11-30.ndjson"), b"666666").unwrap();
@@ -1445,12 +1562,30 @@ mod tests {
         }
 
         let v: serde_json::Value = serde_json::from_str(&body).expect("valid json");
-        assert_eq!(v["categories"]["audit"]["file_count"], 2, "{body}");
-        assert_eq!(v["categories"]["audit"]["total_bytes"], 9, "{body}");
+        assert_eq!(v["categories"]["ticks"]["file_count"], 1, "{body}");
+        assert_eq!(v["categories"]["ticks"]["total_bytes"], 5, "{body}");
+        assert_eq!(
+            v["categories"]["held_cas_snapshots"]["file_count"], 1,
+            "{body}"
+        );
+        assert_eq!(
+            v["categories"]["held_cas_snapshots"]["total_bytes"], 9,
+            "{body}"
+        );
+        assert_eq!(v["categories"]["audit"]["file_count"], 3, "{body}");
+        assert_eq!(v["categories"]["audit"]["total_bytes"], 12, "{body}");
         assert_eq!(v["categories"]["dlq"]["file_count"], 2, "{body}");
         assert_eq!(v["categories"]["dlq"]["total_bytes"], 9, "{body}");
-        assert_eq!(v["categories"]["cas_dlq"]["file_count"], 1, "{body}");
-        assert_eq!(v["categories"]["cas_dlq"]["total_bytes"], 8, "{body}");
+        assert_eq!(v["categories"]["cas_dlq"]["file_count"], 2, "{body}");
+        assert_eq!(v["categories"]["cas_dlq"]["total_bytes"], 16, "{body}");
+        assert_eq!(
+            v["categories"]["cas_dlq_corrupt"]["file_count"], 2,
+            "{body}"
+        );
+        assert_eq!(
+            v["categories"]["cas_dlq_corrupt"]["total_bytes"], 10,
+            "{body}"
+        );
 
         // Explicit TV_DLQ_DIR override works independently of TV_SPILL_DIR
         let custom_dlq = root.path().join("custom_dlq");

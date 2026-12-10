@@ -473,7 +473,7 @@ async fn ensure_tables_once(questdb: &QuestDbConfig, tables: DdlTables) -> bool 
         }
         DdlTables::AuditTables => {
             use tickvault_storage::{
-                order_audit_persistence, order_leg_pnl_persistence,
+                cas_session_audit_persistence, order_audit_persistence, order_leg_pnl_persistence,
                 order_update_events_persistence, pnl_audit_persistence,
                 position_update_events_persistence, ws_event_audit_persistence,
             };
@@ -487,6 +487,7 @@ async fn ensure_tables_once(questdb: &QuestDbConfig, tables: DdlTables) -> bool 
                     .await,
                 order_leg_pnl_persistence::ensure_order_leg_pnl_table(questdb).await,
                 ws_event_audit_persistence::ensure_ws_event_audit_table(questdb).await,
+                cas_session_audit_persistence::ensure_cas_session_audit_table(questdb).await,
             ];
             results.iter().all(|keyed| *keyed)
         }

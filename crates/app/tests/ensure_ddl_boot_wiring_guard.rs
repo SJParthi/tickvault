@@ -288,6 +288,8 @@ fn test_every_live_table_ensure_fn_keeps_its_boot_call_site() {
         // cas_snapshots (2026-12-08, Wave-19B) — DhanHQ v2.6 Closing Auction
         // Session snapshots riding the tick writer's staged batch.
         ("ensure_cas_snapshots_table", "src/candle_ddl_boot.rs"),
+        // cas_session_audit (2026-12-10, Wave-22) — daily SEBI 5-year CAS audit receipt.
+        ("ensure_cas_session_audit_table", "src/candle_ddl_boot.rs"),
         ("run_live_table_ddl_at_boot", "src/main.rs"),
         // (the `rest_fetch_audit` ensure row retired 2026-09-17 with the four
         // REST-leg rows above — same removal, same reasoning, §12.11.)

@@ -434,6 +434,14 @@ pub fn measure_day_work(today_ist: chrono::NaiveDate) -> DayWork {
     for table in AuditSpillTable::ALL {
         spill_files += waiting_spill_files(&table.default_dir());
     }
+    if tickvault_storage::ilp_table_gate::EnsuredTables::current()
+        .contains(tickvault_storage::ilp_table_gate::GatedTable::CasSnapshots)
+    {
+        spill_files =
+            spill_files.saturating_add(tickvault_storage::cas_dlq::pending_cas_dlq_files(
+                Path::new(tickvault_storage::tick_persistence::TICK_SPILL_DIR),
+            ));
+    }
     let seal_staged =
         tickvault_storage::seal_spill::staged_production_spill_records_for_day(today_ist)
             .ok()

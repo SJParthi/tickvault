@@ -464,7 +464,7 @@
         {
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT dateadd('m', -330, ts) AS snapshot_time, kind, segment, security_id, contract, index_name, iep, buy_qty_at_iep, sell_qty_at_iep, imbalance_qty, reference_price, bp1, ap1, indicative_close, has_market_orders FROM cas_snapshots WHERE ts >= date_trunc('day', dateadd('m', 330, now())) ORDER BY ts DESC LIMIT 50;",
+          "rawSql": "SELECT dateadd('m', -330, ts) AS snapshot_time, kind, segment, security_id, contract, index_name, iep, buy_qty_at_iep, sell_qty_at_iep, imbalance_qty, reference_price, bp1, bq1, ap1, aq1, indicative_close, has_market_orders FROM cas_snapshots WHERE ts >= date_trunc('day', dateadd('m', 330, now())) ORDER BY ts DESC LIMIT 50;",
           "refId": "A"
         }
       ]

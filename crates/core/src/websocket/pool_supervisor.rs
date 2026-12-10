@@ -1400,6 +1400,9 @@ pub const CONN_INSTRUMENTS_HELD_GAUGE: &str = "tv_dhan_ws_conn_instruments";
 /// park); the labels are compile-time constants, so even here nothing
 /// allocates for them.
 pub(crate) fn publish_connection_instruments(slot: &ConnectionSlot, held: usize) {
+    if slot.endpoint == DhanEndpointType::MainFeed && slot.pool_index == 0 {
+        cas::publish_socket0_continuous_len(held);
+    }
     metrics::gauge!(
         CONN_INSTRUMENTS_HELD_GAUGE,
         "connection" => super::pool_budget::connection_slot_label(slot.global_index),
@@ -10125,6 +10128,7 @@ where
                     supervisor.last_disconnect_code(),
                     tokio::time::Instant::now(),
                 );
+                cas_overlay.on_park();
                 // Parked for the session: the wire carries nothing from here.
                 publish_connection_instruments(&supervisor.slot(), 0);
                 note_held_cleared(&mut supervisor);

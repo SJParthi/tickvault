@@ -963,3 +963,30 @@ fn test_cas_refused_encode_decrements_cas_counts_and_never_pollutes_tick_ledger(
     assert!(!b.has_cas_rows());
     assert_eq!(b.refused(), 2);
 }
+
+#[test]
+fn test_cas_total_non_cas_rows_and_encode_counted_split_isolate_cas_from_tick_counts() {
+    let mut b = StagedBatch::new();
+    let stock = crate::cas_persistence::CasStockRow::from_wire(
+        1333,
+        1,
+        1_795_447_800_000_000_000,
+        501,
+        817.80,
+        10,
+        20,
+        -10,
+        817.60,
+        false,
+        [tickvault_common::tick_types::MarketDepthLevel::default(); 5],
+    )
+    .expect("stock");
+    b.push_extra(ExtraRow::CasStock(stock), 0);
+    assert_eq!(b.cas_total(), 1);
+    assert_eq!(b.non_cas_rows(), 0);
+
+    let mut out = TickRowBuffer::new(TickIlpEncoder::Own);
+    let (non_cas, cas) = b.encode_counted_split(Feed::Dhan, &mut out);
+    assert_eq!(non_cas, 0);
+    assert_eq!(cas, 1);
+}

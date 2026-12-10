@@ -54,10 +54,11 @@ pub const WIPE_QUESTDB_COMMANDS: [&str; 11] = [
     r#"systemctl disable tickvault || true"#,
     // 2026-10-28 (Quote 44 review): `instrument-cache` is NOT removed: its dated
     // snapshot files may not have a verified cold-bucket copy yet (Quote 44
-    // REJECTs deleting one before it has).
-    r#"rm -rf /opt/tickvault/data/ws_wal /opt/tickvault/data/groww /opt/tickvault/data/spill /opt/tickvault/data/dlq 2>/dev/null || true"#,
+    // REJECTs deleting one before it has). Wave-22: `wipe-questdb` also spares
+    // SEBI-retained `data/spill/audit`, `data/dlq/cas`, and `held-cas_snapshots-*.ilp`.
+    r#"rm -rf /opt/tickvault/data/ws_wal /opt/tickvault/data/groww 2>/dev/null || true; find /opt/tickvault/data/spill -mindepth 1 -maxdepth 1 ! -name audit ! -name ticks -exec rm -rf {} + 2>/dev/null || true; find /opt/tickvault/data/spill/ticks -mindepth 1 ! -name 'held-cas_snapshots-*.ilp' -exec rm -rf {} + 2>/dev/null || true; find /opt/tickvault/data/dlq -mindepth 1 -maxdepth 1 ! -name cas -exec rm -rf {} + 2>/dev/null || true"#,
     r#"rm -f /opt/tickvault/data/*/live-ticks.ndjson /opt/tickvault/data/*/*-status.json 2>/dev/null || true"#,
-    r#"echo 'OK: feed capture/replay sources removed (ws_wal, groww, spill, dlq); instrument snapshots kept'"#,
+    r#"echo 'OK: feed capture/replay sources removed (ws_wal, groww, non-SEBI spill/dlq); instrument snapshots and SEBI CAS/audit files kept'"#,
     // 2026-08-01 (operator directive — pure Rust, nowhere the banned runtime):
     // this element WAS a 17-line embedded interpreter program dispatched via
     // SSM RunCommand to the prod box — i.e. the banned runtime EXECUTING in
@@ -148,7 +149,7 @@ done"#,
 const SEBI_PRESERVE_COMMAND: &str = r#"QDB='http://127.0.0.1:9000'
 OUT=/opt/tickvault/data/sebi-preserve/$(date -u +%Y%m%dT%H%M%SZ)
 # SEBI: the never-delete union (see the Rust comment above).
-SEBI='brutex_crossverify_cell_audit brutex_crossverify_daily capacity_verdict_daily cas_snapshots cross_verify_1m_audit day_repair_audit dhan_live_crossverify_cell_audit dhan_live_crossverify_daily dhan_rest_1m_tape expiry_scope_audit feed_coverage_daily feed_episode_audit feed_gap_audit feed_parity_1m_audit feed_scoreboard_daily groww_cross_verify_1m_audit host_capacity_minute hot_path_latency_minute index_constituency instrument_fetch_audit instrument_lifecycle instrument_lifecycle_audit live_fill_report_daily live_order_events network_rtt_session option_chain_1m option_contract_1m_rest order_audit order_leg_pnl order_update_events partition_archive_audit pnl_audit position_update_events prev_day_ohlcv rest_fetch_audit rest_option_chain_1m rest_option_contract_1m rest_spot_1m schema_reset_log spot_1m_rest spot_crossverify_cell_audit spot_crossverify_daily table_storage_daily tf_consistency_audit tick_conservation_audit top_volume_rank ws_connection_daily ws_event_audit'
+SEBI='brutex_crossverify_cell_audit brutex_crossverify_daily capacity_verdict_daily cas_session_audit cas_snapshots cross_verify_1m_audit day_repair_audit dhan_live_crossverify_cell_audit dhan_live_crossverify_daily dhan_rest_1m_tape expiry_scope_audit feed_coverage_daily feed_episode_audit feed_gap_audit feed_parity_1m_audit feed_scoreboard_daily groww_cross_verify_1m_audit host_capacity_minute hot_path_latency_minute index_constituency instrument_fetch_audit instrument_lifecycle instrument_lifecycle_audit live_fill_report_daily live_order_events network_rtt_session option_chain_1m option_contract_1m_rest order_audit order_leg_pnl order_update_events partition_archive_audit pnl_audit position_update_events prev_day_ohlcv rest_fetch_audit rest_option_chain_1m rest_option_contract_1m rest_spot_1m schema_reset_log spot_1m_rest spot_crossverify_cell_audit spot_crossverify_daily table_storage_daily tf_consistency_audit tick_conservation_audit top_volume_rank ws_connection_daily ws_event_audit'
 ALL=$(curl -fsS --max-time 15 --get --data-urlencode 'query=SELECT table_name FROM tables()' "$QDB/exp" 2>/dev/null | tail -n +2 | tr -d '"\r' | sed '/^$/d')
 # 2026-09-27 (audit PR20): the "QuestDB did not answer => proceed" branch is
 # GONE. It deleted the volume with every 5-year table still inside it and
@@ -371,6 +372,9 @@ if [ -d /opt/tickvault/data/dlq/cas ] && [ -n "$(find /opt/tickvault/data/dlq/ca
 fi
 if [ -n "$(find /opt/tickvault/data/spill/ticks -maxdepth 1 -type f -name 'held-cas_snapshots-*.ilp' -print -quit 2>/dev/null)" ]; then
   mkdir -p "$OUT/cas-unreplayed/spill" && cp -a /opt/tickvault/data/spill/ticks/held-cas_snapshots-*.ilp "$OUT/cas-unreplayed/spill/" || sebi_abort 'Could not copy un-replayed held CAS spill files.'
+fi
+if [ -d /opt/tickvault/data/spill/audit ] && [ -n "$(find /opt/tickvault/data/spill/audit -type f -print -quit 2>/dev/null)" ]; then
+  mkdir -p "$OUT/sebi-audit-spill" && cp -a /opt/tickvault/data/spill/audit/. "$OUT/sebi-audit-spill/" || sebi_abort 'Could not copy un-replayed SEBI audit spill files.'
 fi
 if [ -d "$OUT" ] && [ -n "$(find "$OUT" -type f -print -quit 2>/dev/null)" ]; then
   budget_check

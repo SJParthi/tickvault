@@ -1,40 +1,71 @@
-//! Bearer-gated `GET /api/debug/cas` read-only snapshot of the Wave-19B / Wave-21
-//! DhanHQ v2.6 Closing Auction Session (CAS) capture lane.
+//! Bearer-gated `GET /api/debug/cas` read-only snapshot & O(1) ring search of
+//! the Wave-19B / Wave-21 / Wave-22 DhanHQ v2.6 Closing Auction Session (CAS)
+//! capture lane.
 //!
 //! O(1), zero SQL queries, zero locks, zero CloudWatch filters.
+//! Supports optional query parameters `?security_id=<u64>&kind=<stock_cas|index_cas_id|index_cas_name>&limit=<1..=64>`
+//! for instant sub-microsecond live CAS snapshot & anomaly debugging even when
+//! QuestDB is unavailable.
 
 use axum::Json;
-use serde::Serialize;
+use axum::extract::Query;
+use serde::{Deserialize, Serialize};
 
-use tickvault_core::websocket::pool_supervisor::cas::{cas_abort_state, cas_overlay_live_len};
-use tickvault_storage::cas_persistence::{CasLiveSnapshot, cas_live_snapshot};
-use tickvault_storage::ilp_table_gate::{EnsuredTables, GatedTable, table_unkeyable};
+use tickvault_core::websocket::pool_supervisor::cas::{
+    cas_abort_state, cas_overlay_live_len, socket0_continuous_len,
+};
+use tickvault_storage::cas_persistence::{
+    CAS_RECENT_DROPS_RING_LEN, CAS_RECENT_RING_LEN, CasLiveSnapshot, CasRecentDropEntry,
+    CasRecentEntry, cas_live_snapshot, cas_recent_drops, cas_recent_snapshots,
+};
+use tickvault_storage::ilp_table_gate::{
+    EnsuredTables, GatedTable, live_write_gate_armed, table_unkeyable,
+};
+
+/// Optional O(1) ring-filter query parameters for `GET /api/debug/cas`.
+#[derive(Debug, Default, Deserialize)]
+pub struct CasDebugQuery {
+    pub security_id: Option<u64>,
+    pub kind: Option<String>,
+    pub limit: Option<usize>,
+}
 
 /// JSON payload returned by `GET /api/debug/cas`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CasDebugResponse {
     pub snapshot: CasLiveSnapshot,
     pub total_packets: u64,
+    pub window_packets: u64,
     pub total_accounted_rows: u64,
+    pub unsaved_rows: u64,
     pub total_rows_dropped: u64,
     pub last_packet_age_secs: Option<i64>,
     pub supervisor_breaker_804_day_ist: u32,
     pub supervisor_abort_disconnect_code: u16,
     pub supervisor_overlay_live_len: u64,
+    pub socket0_continuous_len: u64,
+    pub live_write_gate_armed: bool,
     pub cas_table_keyed: bool,
     pub cas_table_unkeyable: bool,
+    pub recent_snapshots: Vec<CasRecentEntry>,
+    pub recent_drops: Vec<CasRecentDropEntry>,
 }
 
-/// Builds the O(1) CAS debug payload from process-wide atomics.
+/// Builds the O(1) CAS debug payload from process-wide atomics and lock-free rings.
 #[must_use]
+#[allow(clippy::too_many_arguments)] // APPROVED: pure builder for /api/debug/cas snapshot
 pub fn build_cas_debug_response(
     snapshot: CasLiveSnapshot,
     now_utc_secs: i64,
     supervisor_breaker_804_day_ist: u32,
     supervisor_abort_disconnect_code: u16,
     supervisor_overlay_live_len: u64,
+    socket0_continuous_len: u64,
+    live_write_gate_armed: bool,
     cas_table_keyed: bool,
     cas_table_unkeyable: bool,
+    recent_snapshots: Vec<CasRecentEntry>,
+    recent_drops: Vec<CasRecentDropEntry>,
 ) -> CasDebugResponse {
     let last_packet_age_secs =
         if snapshot.last_packet_utc_secs > 0 && now_utc_secs >= snapshot.last_packet_utc_secs {
@@ -42,33 +73,53 @@ pub fn build_cas_debug_response(
         } else {
             None
         };
+    let total_packets = snapshot.total_packets();
+    let window_packets = total_packets.saturating_sub(snapshot.window_start_packets);
+    let total_accounted_rows = snapshot.total_accounted_rows();
+    let unsaved_rows = snapshot.rows_staged.saturating_sub(total_accounted_rows);
     CasDebugResponse {
-        total_packets: snapshot.total_packets(),
-        total_accounted_rows: snapshot.total_accounted_rows(),
+        total_packets,
+        window_packets,
+        total_accounted_rows,
+        unsaved_rows,
         total_rows_dropped: snapshot.total_rows_dropped(),
         last_packet_age_secs,
         snapshot,
         supervisor_breaker_804_day_ist,
         supervisor_abort_disconnect_code,
         supervisor_overlay_live_len,
+        socket0_continuous_len,
+        live_write_gate_armed,
         cas_table_keyed,
         cas_table_unkeyable,
+        recent_snapshots,
+        recent_drops,
     }
 }
 
-/// `GET /api/debug/cas` — O(1) read-only snapshot of the CAS live capture lane.
-pub async fn cas_debug() -> Json<CasDebugResponse> {
+/// `GET /api/debug/cas` — O(1) read-only snapshot & ring-search inspector of the CAS live capture lane.
+pub async fn cas_debug(Query(params): Query<CasDebugQuery>) -> Json<CasDebugResponse> {
     let (aborted_day, abort_code) = cas_abort_state();
     let keyed = EnsuredTables::current().contains(GatedTable::CasSnapshots);
     let unkeyable = table_unkeyable(GatedTable::CasSnapshots);
+    let limit = params
+        .limit
+        .unwrap_or(CAS_RECENT_RING_LEN)
+        .min(CAS_RECENT_RING_LEN);
+    let recent_snapshots = cas_recent_snapshots(params.security_id, params.kind.as_deref(), limit);
+    let recent_drops = cas_recent_drops(CAS_RECENT_DROPS_RING_LEN);
     Json(build_cas_debug_response(
         cas_live_snapshot(),
         chrono::Utc::now().timestamp(),
         aborted_day,
         abort_code,
         cas_overlay_live_len(),
+        socket0_continuous_len(),
+        live_write_gate_armed(),
         keyed,
         unkeyable,
+        recent_snapshots,
+        recent_drops,
     ))
 }
 
@@ -77,12 +128,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_build_cas_debug_response_sums_packets_and_preserves_breaker_day() {
+    fn test_build_cas_debug_response_sums_packets_derives_window_and_preserves_rings() {
         let snap = CasLiveSnapshot {
             enabled: true,
             window_active: true,
-            overlay_subscribed: 218,
-            session_day_ist: 20_261_208,
+            overlay_subscribed: 400,
+            cohort_universe_len: 869,
+            cohort_fno_count: 224,
+            cohort_truncated_count: 469,
+            session_day_ist: 20_261_210,
             breaker_804_day_ist: 0,
             stock_packets: 1_200,
             index_id_packets: 45,
@@ -96,38 +150,84 @@ mod tests {
             rows_dropped_sid_width: 0,
             rows_dropped_non_positive_ts: 0,
             rows_dropped_invalid_wire: 2,
+            rows_encode_failed: 0,
             non_finite_aux_fields: 3,
             dlq_rescued: 2,
-            dlq_on_disk_files: 1,
-            dlq_on_disk_bytes: 512,
+            dlq_replayed: 2,
+            dlq_on_disk_files: 0,
+            dlq_on_disk_bytes: 0,
+            dlq_corrupt_files: 0,
+            dlq_corrupt_bytes: 0,
             held_spill_files: 0,
             held_spill_bytes: 0,
-            window_start_packets: 0,
+            window_start_packets: 100,
             last_packet_utc_secs: 1_796_724_000,
             last_security_id: 1333,
             last_iep_paise: 81_780,
         };
-        let resp = build_cas_debug_response(snap, 1_796_724_012, 20_261_208, 804, 218, true, false);
+        let recent = vec![CasRecentEntry {
+            seq: 1,
+            kind: "stock_cas",
+            segment: "NSE_EQ",
+            security_id: 1333,
+            price_paise: 81_780,
+            imbalance_qty: -100,
+            has_market_orders: true,
+            ts_utc_secs: 1_796_724_000,
+            index_name: String::new(),
+        }];
+        let drops = vec![CasRecentDropEntry {
+            seq: 1,
+            reason: "non_finite",
+            segment: "NSE_EQ",
+            security_id: 9999,
+            ts_utc_secs: 1_796_724_001,
+        }];
+        let resp = build_cas_debug_response(
+            snap,
+            1_796_724_012,
+            20_261_210,
+            804,
+            400,
+            869,
+            true,
+            true,
+            false,
+            recent.clone(),
+            drops.clone(),
+        );
         assert_eq!(resp.total_packets, 1_257);
+        assert_eq!(resp.window_packets, 1_157);
         assert_eq!(resp.total_accounted_rows, 1_257);
+        assert_eq!(resp.unsaved_rows, 0);
         assert_eq!(resp.total_rows_dropped, 3);
         assert_eq!(resp.last_packet_age_secs, Some(12));
-        assert_eq!(resp.supervisor_breaker_804_day_ist, 20_261_208);
+        assert_eq!(resp.supervisor_breaker_804_day_ist, 20_261_210);
         assert_eq!(resp.supervisor_abort_disconnect_code, 804);
-        assert_eq!(resp.supervisor_overlay_live_len, 218);
+        assert_eq!(resp.supervisor_overlay_live_len, 400);
+        assert_eq!(resp.socket0_continuous_len, 869);
+        assert!(resp.live_write_gate_armed);
         assert!(resp.cas_table_keyed);
         assert!(!resp.cas_table_unkeyable);
+        assert_eq!(resp.recent_snapshots, recent);
+        assert_eq!(resp.recent_drops, drops);
         assert_eq!(resp.snapshot, snap);
     }
 
     #[tokio::test]
-    async fn test_cas_debug_handler_returns_valid_json() {
-        let Json(resp) = cas_debug().await;
+    async fn test_cas_debug_handler_returns_valid_json_with_query_filters() {
+        let Json(resp) = cas_debug(Query(CasDebugQuery {
+            security_id: None,
+            kind: None,
+            limit: Some(10),
+        }))
+        .await;
         assert_eq!(resp.total_packets, resp.snapshot.total_packets());
         assert_eq!(
             resp.total_accounted_rows,
             resp.snapshot.total_accounted_rows()
         );
         assert_eq!(resp.total_rows_dropped, resp.snapshot.total_rows_dropped());
+        assert!(resp.recent_snapshots.len() <= 10);
     }
 }

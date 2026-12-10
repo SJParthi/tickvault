@@ -265,6 +265,12 @@ pub fn arm_live_write_gate() {
     LIVE_WRITE_GATE_ARMED.store(true, Ordering::Release);
 }
 
+/// Whether the live writers' gate has been armed by the boot live-table DDL step. O(1).
+#[must_use]
+pub fn live_write_gate_armed() -> bool {
+    LIVE_WRITE_GATE_ARMED.load(Ordering::Acquire)
+}
+
 /// The tables one live `ticks` writer batch can hold rows for.
 pub const LIVE_TICK_TABLES: [GatedTable; 4] = [
     GatedTable::Ticks,
@@ -640,6 +646,16 @@ mod tests {
     fn test_mark_table_keyed_sets_the_process_bit() {
         mark_table_keyed(GatedTable::MarketDepthBook);
         assert!(EnsuredTables::current().contains(GatedTable::MarketDepthBook));
+    }
+
+    /// `live_write_gate_armed()` reflects the process-wide gate state in O(1).
+    #[test]
+    fn test_live_write_gate_armed_reads_gate_state() {
+        let _ = live_write_gate_armed();
+        assert_eq!(
+            live_write_gate_armed(),
+            LIVE_WRITE_GATE_ARMED.load(Ordering::Acquire)
+        );
     }
 
     /// The hold line is written once per process, however many batches wait.
