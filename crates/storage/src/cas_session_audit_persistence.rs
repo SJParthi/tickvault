@@ -378,17 +378,23 @@ async fn write_or_queue_cas_session_audit_row_with_spool(
                     return CasSessionAuditWriteOutcome::Persisted;
                 }
                 Ok(resp) => {
-                    warn!(
+                    error!(
+                        code = ErrorCode::CasCapture01Anomaly.code_str(),
+                        severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
+                        stage = "cas_audit_write_rejected",
                         status = resp.status().as_u16(),
                         verdict = row.verdict,
-                        "cas_session_audit HTTP /write rejected; spooling to audit_spill"
+                        "CAS-CAPTURE-01: cas_session_audit HTTP /write rejected; spooling to audit_spill"
                     );
                 }
                 Err(err) => {
-                    warn!(
+                    error!(
+                        code = ErrorCode::CasCapture01Anomaly.code_str(),
+                        severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
+                        stage = "cas_audit_write_failed",
                         ?err,
                         verdict = row.verdict,
-                        "cas_session_audit HTTP /write failed; spooling to audit_spill"
+                        "CAS-CAPTURE-01: cas_session_audit HTTP /write failed; spooling to audit_spill"
                     );
                 }
             }
