@@ -100,6 +100,12 @@ fn grafana_operator_dashboard_json_is_valid_and_uses_only_shipped_metrics() {
                         "Grafana ticks query must reference real designated timestamp `ts`: {sql}"
                     );
                 }
+                if sql.to_ascii_lowercase().contains("from cas_snapshots") {
+                    assert!(
+                        sql.contains(" ts ") || sql.contains(" ts)") || sql.contains(" ts,"),
+                        "Grafana cas_snapshots query must reference real designated timestamp `ts`: {sql}"
+                    );
+                }
                 sql_panels_checked += 1;
             }
         }
@@ -110,7 +116,7 @@ fn grafana_operator_dashboard_json_is_valid_and_uses_only_shipped_metrics() {
         "expected >= 10 verified CloudWatch metric targets, got {cw_metrics_checked}"
     );
     assert!(
-        sql_panels_checked >= 1,
-        "expected >= 1 read-only QuestDB SQL target, got {sql_panels_checked}"
+        sql_panels_checked >= 3,
+        "expected >= 3 read-only QuestDB SQL targets (ticks + cas_snapshots), got {sql_panels_checked}"
     );
 }

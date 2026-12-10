@@ -685,10 +685,38 @@ impl StagedBatch {
                         Ok(false) => {}
                         Err(err) => {
                             let capture_seq = self.extra_capture_seq(j);
-                            note_encode_failure(feed, capture_seq, &err);
+                            let mut is_cas = false;
                             if let Some(slot) = self.extras.get_mut(j) {
+                                match slot {
+                                    ExtraRow::CasStock(_) => {
+                                        is_cas = true;
+                                        self.cas_stock = self.cas_stock.saturating_sub(1);
+                                    }
+                                    ExtraRow::CasIndex(row) => {
+                                        is_cas = true;
+                                        match row.kind {
+                                            crate::cas_persistence::CasRowKind::IndexCasId => {
+                                                self.cas_index_id =
+                                                    self.cas_index_id.saturating_sub(1);
+                                            }
+                                            crate::cas_persistence::CasRowKind::IndexCasName => {
+                                                self.cas_index_name =
+                                                    self.cas_index_name.saturating_sub(1);
+                                            }
+                                            crate::cas_persistence::CasRowKind::StockCas => {
+                                                self.cas_stock = self.cas_stock.saturating_sub(1);
+                                            }
+                                        }
+                                    }
+                                    _ => {}
+                                }
                                 *slot = ExtraRow::Refused { capture_seq };
                                 self.refused += 1;
+                            }
+                            if is_cas {
+                                note_cas_encode_failure(feed, capture_seq, &err);
+                            } else {
+                                note_encode_failure(feed, capture_seq, &err);
                             }
                         }
                     }
@@ -712,12 +740,13 @@ impl StagedBatch {
     }
 
     /// Every row in order, without marking: `on_err` gets each refused row's
-    /// capture sequence. Returns the rows written. O(row bytes) per row.
+    /// capture sequence and whether it belonged to `cas_snapshots`. Returns
+    /// the rows written. O(row bytes) per row.
     fn encode_each(
         &self,
         feed: Feed,
         out: &mut TickRowBuffer,
-        mut on_err: impl FnMut(i64, &anyhow::Error),
+        mut on_err: impl FnMut(i64, bool, &anyhow::Error),
     ) -> usize {
         let mut encoded = 0;
         for row in &self.rows {
@@ -729,7 +758,13 @@ impl StagedBatch {
                     match self.encode_extra(j, pin, feed.as_str(), out) {
                         Ok(true) => encoded += 1,
                         Ok(false) => {}
-                        Err(err) => on_err(self.extra_capture_seq(j), &err),
+                        Err(err) => {
+                            let is_cas = matches!(
+                                self.extras.get(j),
+                                Some(ExtraRow::CasStock(_) | ExtraRow::CasIndex(_))
+                            );
+                            on_err(self.extra_capture_seq(j), is_cas, &err);
+                        }
                     }
                 }
                 continue;
@@ -737,7 +772,7 @@ impl StagedBatch {
             match encode_row(row, self, feed.as_str(), out) {
                 Ok(true) => encoded += 1,
                 Ok(false) => {}
-                Err(err) => on_err(row_capture_seq(row), &err),
+                Err(err) => on_err(row_capture_seq(row), false, &err),
             }
         }
         encoded
@@ -748,8 +783,12 @@ impl StagedBatch {
     /// batch is not marked, since it is dropped right after. O(row bytes) per
     /// row.
     pub(crate) fn encode_counted(&self, feed: Feed, out: &mut TickRowBuffer) -> usize {
-        self.encode_each(feed, out, |capture_seq, err| {
-            note_encode_failure(feed, capture_seq, err);
+        self.encode_each(feed, out, |capture_seq, is_cas, err| {
+            if is_cas {
+                note_cas_encode_failure(feed, capture_seq, err);
+            } else {
+                note_encode_failure(feed, capture_seq, err);
+            }
         })
     }
 
@@ -759,7 +798,7 @@ impl StagedBatch {
     #[must_use]
     pub(crate) fn encode_readonly(&self, feed: Feed, encoder: TickIlpEncoder) -> Vec<u8> {
         let mut out = TickRowBuffer::new(encoder);
-        let _written = self.encode_each(feed, &mut out, |_, _| {});
+        let _written = self.encode_each(feed, &mut out, |_, _, _| {});
         out.as_bytes().to_vec()
     }
 
@@ -985,6 +1024,32 @@ fn note_encode_failure(feed: Feed, capture_seq: i64, err: &anyhow::Error) {
             "a staged tick row could not be written as ILP text — LOST from this batch, \
              counted on tv_ticks_dropped_total and the frame marked unapplied so the next \
              replay re-offers it. Logged at powers of two; failures_so_far is the exact count."
+        );
+    }
+}
+
+/// CAS rows the encoder refused, process-wide (drives power-of-two log throttle).
+static CAS_ENCODE_FAILURES: AtomicU64 = AtomicU64::new(0);
+
+/// Isolated encode-failure backstop for `cas_snapshots` rows: marks the WAL
+/// frame unapplied and emits non-paging `CAS-CAPTURE-01`, without ever
+/// inflating `tv_ticks_dropped_total` or `tick_conservation_ledger::not_landed`.
+fn note_cas_encode_failure(feed: Feed, capture_seq: i64, err: &anyhow::Error) {
+    crate::wal_applied_watermark::applied_watermark()
+        .note_unapplied(u64::try_from(capture_seq).unwrap_or(0));
+    let failures = CAS_ENCODE_FAILURES
+        .fetch_add(1, Ordering::Relaxed)
+        .saturating_add(1);
+    if failures.is_power_of_two() {
+        error!(
+            code = ErrorCode::CasCapture01Anomaly.code_str(),
+            severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
+            stage = "cas_stage_encode_failed",
+            feed = feed.as_str(),
+            capture_seq,
+            failures_so_far = failures,
+            error = %err,
+            "CAS-CAPTURE-01: staged CAS row refused by ILP encoder; frame marked unapplied without polluting tick drop alarms"
         );
     }
 }

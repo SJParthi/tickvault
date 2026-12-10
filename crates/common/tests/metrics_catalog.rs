@@ -174,6 +174,31 @@ const REQUIRED_METRICS: &[(&str, &str)] = &[
         "tv_order_update_messages_total",
         "S4-T4: Total order update messages received (any type).",
     ),
+    // --- Wave-19B / Wave-21: DhanHQ v2.6 Closing Auction Session (CAS) ---
+    (
+        "tv_cas_packets_total",
+        "Total DhanHQ v2.6 CAS binary packets decoded by kind (stock_cas, index_cas_id, index_cas_name).",
+    ),
+    (
+        "tv_cas_rows_appended_total",
+        "Total CAS snapshot rows landed into QuestDB cas_snapshots by kind.",
+    ),
+    (
+        "tv_cas_rows_dropped_total",
+        "Total malformed CAS wire rows rejected before ILP staging by reason (non_finite, security_id_width, non_positive_ts, invalid_wire).",
+    ),
+    (
+        "tv_cas_rows_spilled_total",
+        "Total CAS snapshot rows persisted to Tier-2 disk spill (data/spill/ticks) for automatic replay.",
+    ),
+    (
+        "tv_cas_non_finite_aux_fields_total",
+        "Total non-finite auxiliary price fields (reference_price or depth bid/ask) omitted from otherwise valid Code 9 CAS stock rows.",
+    ),
+    (
+        "tv_cas_dlq_rescued_total",
+        "Total CAS snapshot rows rescued to Tier-3 NDJSON DLQ (data/dlq/cas/cas_v1-*.ndjson) when both ILP and Tier-2 spill failed.",
+    ),
     // `tv_valkey_ops_total` + `tv_valkey_errors_total` removed in
     // #O4 (2026-05-24) — Valkey deleted from the runtime.
 ];

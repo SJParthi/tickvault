@@ -3731,13 +3731,15 @@ impl TickWriter {
         scratch.clear();
         match flushed {
             Some(Ok(())) => {
-                let (cas_stock, cas_idx_id, cas_idx_name) = self.staged.cas_counts();
-                if (cas_stock | cas_idx_id | cas_idx_name) != 0 {
-                    crate::cas_persistence::record_cas_rows_landed(
-                        cas_stock,
-                        cas_idx_id,
-                        cas_idx_name,
-                    );
+                if encoded > 0 {
+                    let (cas_stock, cas_idx_id, cas_idx_name) = self.staged.cas_counts();
+                    if (cas_stock | cas_idx_id | cas_idx_name) != 0 {
+                        crate::cas_persistence::record_cas_rows_landed(
+                            cas_stock,
+                            cas_idx_id,
+                            cas_idx_name,
+                        );
+                    }
                 }
                 self.clear_staged_on_drain();
                 self.pending = 0;
@@ -4097,27 +4099,29 @@ impl TickWriter {
         crate::off_worker::off_worker(|| {
             scratch.clear();
             let rows = staged.encode_into(feed, scratch);
+            let (cas_s, cas_ii, cas_in) = staged.cas_counts();
+            let cas_total_u64 = cas_s.saturating_add(cas_ii).saturating_add(cas_in);
+            let cas_total = usize::try_from(cas_total_u64).unwrap_or(usize::MAX);
+            let tick_rows = rows.saturating_sub(cas_total);
             let landed = rows == 0
                 || perform_tick_rescue(
                     spill_dir,
                     scratch.as_bytes(),
                     feed,
-                    rows,
+                    tick_rows,
                     SPILL_UNSYNCED_ON_DRAIN,
                     fate,
                 );
-            if rows > 0 && staged.has_cas_rows() {
+            if rows > 0 && cas_total_u64 > 0 {
                 if landed {
-                    let (s, ii, iname) = staged.cas_counts();
-                    crate::cas_persistence::note_cas_rows_spilled(
-                        s.saturating_add(ii).saturating_add(iname),
-                    );
+                    crate::cas_persistence::note_cas_rows_spilled(cas_total_u64);
                 } else {
                     let _ = crate::cas_dlq::rescue_staged_cas_to_dlq(
                         spill_dir,
                         feed.as_str(),
                         staged,
                         "spill_on_drain_failed",
+                        false,
                     );
                 }
             }
@@ -4405,26 +4409,45 @@ impl TickWriter {
             // synchronous flush) was already counted by the encoder; count the
             // rest. Nothing is encoded here: the deferral writes no text.
             let deferred = dropped.saturating_sub(self.staged.refused());
+            let (cas_s, cas_ii, cas_in) = self.staged.cas_counts();
+            let cas_total_u64 = cas_s.saturating_add(cas_ii).saturating_add(cas_in);
+            let cas_total = usize::try_from(cas_total_u64).unwrap_or(usize::MAX);
+            let tick_deferred = deferred.saturating_sub(cas_total);
             note_rescue_outcome_ticks(false, range, false);
-            note_ticks_not_landed(self.feed, deferred);
-            self.flush_counters
-                .append_dropped
-                .increment(deferred as u64);
-            self.flush_counters
-                .rescue_deferred_to_wal
-                .increment(deferred as u64);
-            error!(
-                code = ErrorCode::HotPath02WriterQueueDrop.code_str(),
-                feed = self.feed.as_str(),
-                deferred = dropped,
-                min_seq = range.0,
-                max_seq = range.1,
-                source = RESCUE_DEFERRED_TO_WAL_SOURCE,
-                "tick flush failed and the rescue thread is busy — the rows were \
-                 handed to the write-ahead log for replay instead of being written \
-                 to disk on the tick task. They are NOT in QuestDB until the WAL \
-                 replays them."
-            );
+            if cas_total_u64 > 0 {
+                crate::cas_persistence::note_cas_rows_wal_deferred(cas_total_u64);
+                error!(
+                    code = ErrorCode::CasCapture01Anomaly.code_str(),
+                    severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
+                    stage = "cas_wal_deferred",
+                    feed = self.feed.as_str(),
+                    cas_deferred = cas_total_u64,
+                    min_seq = range.0,
+                    max_seq = range.1,
+                    "CAS-CAPTURE-01: staged CAS rows deferred to WAL replay while rescue thread was busy"
+                );
+            }
+            if tick_deferred > 0 {
+                note_ticks_not_landed(self.feed, tick_deferred);
+                self.flush_counters
+                    .append_dropped
+                    .increment(tick_deferred as u64);
+                self.flush_counters
+                    .rescue_deferred_to_wal
+                    .increment(tick_deferred as u64);
+                error!(
+                    code = ErrorCode::HotPath02WriterQueueDrop.code_str(),
+                    feed = self.feed.as_str(),
+                    deferred = tick_deferred,
+                    min_seq = range.0,
+                    max_seq = range.1,
+                    source = RESCUE_DEFERRED_TO_WAL_SOURCE,
+                    "tick flush failed and the rescue thread is busy — the rows were \
+                     handed to the write-ahead log for replay instead of being written \
+                     to disk on the tick task. They are NOT in QuestDB until the WAL \
+                     replays them."
+                );
+            }
             self.clear_staged_on_drain();
             self.pending = 0;
             return dropped;
@@ -4496,23 +4519,10 @@ fn perform_tick_rescue(
         .map_or(0_i64, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
     match spill_failed_ilp(spill_dir, payload, feed, now, sync) {
         Ok(path) => {
-            // BOTH counters, and the alarmed one is not optional.
-            //
-            // `tv_ticks_dropped_total` is EMF-selected and carries the
-            // `dhan_ticks_dropped` alarm (`live-lane-alarms.tf`).
-            // `tv_ticks_spilled_total` carries NEITHER. Incrementing only the
-            // new name would have DIVERTED the common flush failure — the exact
-            // 2026-08-21 timeout — off the only pager that watches it, so the
-            // operator would have been told less than before the rescue
-            // existed. That is a false-OK (audit Rule 11), and a rescue that
-            // blinds the alarm is a worse outcome than the loss it prevents.
-            //
-            // The alarmed counter is also the SEMANTICALLY correct one here: it
-            // means "rows left the buffer without reaching QuestDB", which is
-            // TRUE of a rescued row — the file is on disk, the database does
-            // not have it. `spilled` is the strictly narrower fact "and it is
-            // recoverable", which is why it is a second increment rather than a
-            // replacement.
+            if dropped == 0 {
+                return true;
+            }
+            // BOTH counters, and the alarmed one is not optional (for non-CAS tick rows).
             note_ticks_not_landed(feed, dropped);
             metrics::counter!("tv_ticks_dropped_total", "feed" => feed.as_str())
                 .increment(dropped as u64);
@@ -4536,6 +4546,9 @@ fn perform_tick_rescue(
             true
         }
         Err(err) => {
+            if dropped == 0 {
+                return false;
+            }
             // The rescue itself failed (disk full, cap reached, no
             // permission). Fall back to the counted drop — a spill that
             // cannot be written must never mask the loss.
@@ -4799,13 +4812,17 @@ impl TickRescueSink {
         let mut scratch = self.scratch.borrow_mut();
         scratch.clear();
         let rows = batch.staged.encode_counted(self.feed, &mut scratch);
+        let (cas_s, cas_ii, cas_in) = batch.staged.cas_counts();
+        let cas_total_u64 = cas_s.saturating_add(cas_ii).saturating_add(cas_in);
+        let cas_total = usize::try_from(cas_total_u64).unwrap_or(usize::MAX);
+        let tick_rows = rows.saturating_sub(cas_total);
         // Every row refused (each already counted): nothing left to spill.
         let landed = rows == 0
             || perform_tick_rescue(
                 &self.spill_dir,
                 scratch.as_bytes(),
                 self.feed,
-                rows,
+                tick_rows,
                 self.spill_sync,
                 crate::wal_applied_watermark::rescue_failure_fate(
                     batch.min_seq,
@@ -4813,18 +4830,16 @@ impl TickRescueSink {
                     batch.unbacked,
                 ),
             );
-        if rows > 0 && batch.staged.has_cas_rows() {
+        if rows > 0 && cas_total_u64 > 0 {
             if landed {
-                let (s, ii, iname) = batch.staged.cas_counts();
-                crate::cas_persistence::note_cas_rows_spilled(
-                    s.saturating_add(ii).saturating_add(iname),
-                );
+                crate::cas_persistence::note_cas_rows_spilled(cas_total_u64);
             } else {
                 let _ = crate::cas_dlq::rescue_staged_cas_to_dlq(
                     &self.spill_dir,
                     self.feed.as_str(),
                     &batch.staged,
                     "tick_rescue_sink_failed",
+                    true,
                 );
             }
         }
@@ -5470,17 +5485,19 @@ impl TickWriterSink {
         };
         let spilled =
             spill_failed_ilp_to(&spec, self.encode_buf.as_bytes(), now, SPILL_SYNC_OFF_DRAIN);
-        // Wave-20: held `cas_snapshots` rows are never part of `ticks`/`tick_quotes`
-        // accepted writes, so they must never inflate `tick_conservation_ledger::not_landed`.
+        // Wave-21: held `cas_snapshots` rows are never part of `ticks`/`tick_quotes`
+        // accepted writes, so they must never inflate `tick_conservation_ledger::not_landed`,
+        // `tv_ticks_dropped_total` (which pages `dhan_ticks_dropped`), or `tv_ticks_spilled_total`.
         if table != GatedTable::CasSnapshots {
             note_ticks_not_landed(self.feed, aux_rows);
+            self.counters.dropped.increment(aux_rows as u64);
         }
-        self.counters.dropped.increment(aux_rows as u64);
         match spilled {
             Ok(path) => {
-                self.counters.spilled.increment(aux_rows as u64);
                 if table == GatedTable::CasSnapshots {
                     crate::cas_persistence::note_cas_rows_spilled(aux_rows as u64);
+                } else {
+                    self.counters.spilled.increment(aux_rows as u64);
                 }
                 tracing::debug!(
                     feed = self.feed.as_str(),
@@ -5491,31 +5508,42 @@ impl TickWriterSink {
                 );
             }
             Err(err) => {
+                note_rescue_outcome_ticks(false, (batch.min_seq, batch.max_seq), true);
                 if table == GatedTable::CasSnapshots {
                     let _ = crate::cas_dlq::rescue_staged_cas_to_dlq(
                         &self.spill_dir,
                         self.feed.as_str(),
                         &batch.staged,
                         "table_not_keyed_spill_failed",
+                        true,
+                    );
+                    error!(
+                        code = ErrorCode::CasCapture01Anomaly.code_str(),
+                        severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
+                        stage = "cas_set_aside_spill_failed",
+                        feed = self.feed.as_str(),
+                        rows = aux_rows,
+                        spill_error = %err,
+                        "CAS-CAPTURE-01: held cas_snapshots spill failed while table not keyed; escalated to Tier-3 CAS DLQ"
+                    );
+                } else {
+                    error!(
+                        code = ErrorCode::HotPath02WriterQueueDrop.code_str(),
+                        feed = self.feed.as_str(),
+                        dropped = aux_rows,
+                        table = table.name(),
+                        reason = "table not keyed; spill failed",
+                        fate = crate::wal_applied_watermark::rescue_failure_fate(
+                            batch.min_seq,
+                            batch.max_seq,
+                            batch.unbacked,
+                        ),
+                        spill_error = %err,
+                        "rows could not be set aside to the spill while their table is not \
+                         keyed; their frames are marked for the WAL replay \
+                         (fate=lost means no write-ahead-log record backs them)"
                     );
                 }
-                note_rescue_outcome_ticks(false, (batch.min_seq, batch.max_seq), true);
-                error!(
-                    code = ErrorCode::HotPath02WriterQueueDrop.code_str(),
-                    feed = self.feed.as_str(),
-                    dropped = aux_rows,
-                    table = table.name(),
-                    reason = "table not keyed; spill failed",
-                    fate = crate::wal_applied_watermark::rescue_failure_fate(
-                        batch.min_seq,
-                        batch.max_seq,
-                        batch.unbacked,
-                    ),
-                    spill_error = %err,
-                    "rows could not be set aside to the spill while their table is not \
-                     keyed; their frames are marked for the WAL replay \
-                     (fate=lost means no write-ahead-log record backs them)"
-                );
             }
         }
     }
@@ -5526,6 +5554,14 @@ impl TickWriterSink {
         if rows == 0 {
             return;
         }
+        let cas_total_u64 = if !cas_already_set_aside && batch.staged.has_cas_rows() {
+            let (s, ii, iname) = batch.staged.cas_counts();
+            s.saturating_add(ii).saturating_add(iname)
+        } else {
+            0
+        };
+        let cas_total = usize::try_from(cas_total_u64).unwrap_or(usize::MAX);
+        let tick_rows = rows.saturating_sub(cas_total);
         let payload_len = self.encode_buf.as_bytes().len();
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -5538,47 +5574,52 @@ impl TickWriterSink {
             SPILL_SYNC_OFF_DRAIN,
         ) {
             Ok(path) => {
-                if !cas_already_set_aside && batch.staged.has_cas_rows() {
-                    let (s, ii, iname) = batch.staged.cas_counts();
-                    crate::cas_persistence::note_cas_rows_spilled(
-                        s.saturating_add(ii).saturating_add(iname),
-                    );
+                if cas_total_u64 > 0 {
+                    crate::cas_persistence::note_cas_rows_spilled(cas_total_u64);
                 }
                 note_rescue_outcome_ticks(true, (batch.min_seq, batch.max_seq), true);
-                note_ticks_not_landed(self.feed, rows);
-                self.counters.dropped.increment(rows as u64);
-                self.counters.spilled.increment(rows as u64);
-                error!(
-                    code = ErrorCode::HotPath02WriterQueueDrop.code_str(),
-                    feed = self.feed.as_str(),
-                    rescued = rows,
-                    source = RESCUED_TO_SPILL_SOURCE,
-                    bytes = payload_len,
-                    reason = why,
-                    path = %path.display(),
-                    "offloaded tick flush failed — the rows were RESCUED to the tick \
-                     spill file named here, not lost. They are NOT in QuestDB yet. \
-                     Re-ingest is one command and is safe to repeat, because the \
-                     ticks dedup key carries capture_seq: \
-                     curl --data-binary @<path> http://<questdb>:9000/write"
-                );
+                if tick_rows > 0 {
+                    note_ticks_not_landed(self.feed, tick_rows);
+                    self.counters.dropped.increment(tick_rows as u64);
+                    self.counters.spilled.increment(tick_rows as u64);
+                    error!(
+                        code = ErrorCode::HotPath02WriterQueueDrop.code_str(),
+                        feed = self.feed.as_str(),
+                        rescued = tick_rows,
+                        source = RESCUED_TO_SPILL_SOURCE,
+                        bytes = payload_len,
+                        reason = why,
+                        path = %path.display(),
+                        "offloaded tick flush failed — the rows were RESCUED to the tick \
+                         spill file named here, not lost. They are NOT in QuestDB yet. \
+                         Re-ingest is one command and is safe to repeat, because the \
+                         ticks dedup key carries capture_seq: \
+                         curl --data-binary @<path> http://<questdb>:9000/write"
+                    );
+                }
             }
             Err(err) => {
-                if !cas_already_set_aside && batch.staged.has_cas_rows() {
+                if cas_total_u64 > 0 {
                     let _ = crate::cas_dlq::rescue_staged_cas_to_dlq(
                         &self.spill_dir,
                         self.feed.as_str(),
                         &batch.staged,
                         why,
+                        true,
                     );
                 }
                 note_rescue_outcome_ticks(false, (batch.min_seq, batch.max_seq), true);
-                note_ticks_not_landed(self.feed, rows);
-                self.counters.dropped.increment(rows as u64);
+                if tick_rows == 0 {
+                    self.encode_buf.clear();
+                    batch.rows = 0;
+                    return;
+                }
+                note_ticks_not_landed(self.feed, tick_rows);
+                self.counters.dropped.increment(tick_rows as u64);
                 error!(
                     code = ErrorCode::HotPath02WriterQueueDrop.code_str(),
                     feed = self.feed.as_str(),
-                    dropped = rows,
+                    dropped = tick_rows,
                     reason = why,
                     fate = crate::wal_applied_watermark::rescue_failure_fate(
                         batch.min_seq,

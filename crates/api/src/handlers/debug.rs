@@ -251,12 +251,22 @@ fn spill_status_body() -> String {
     let mut first = true;
     // `top_volume` added 2026-10-13 (top_volume spill plan item 7).
     // `audit` (data/spill/audit/<5 tables>) and `dlq` (data/dlq + replaying)
-    // added 2026-12-03 so all disk-spill tiers are visible in one O(1)-capped call.
-    for kind in ["ticks", "candles", "depth", "top_volume", "audit", "dlq"] {
+    // added 2026-12-03; `cas_dlq` (data/dlq/cas/cas_v1-*.ndjson) added Wave-21
+    // so all disk-spill & DLQ tiers are visible in one O(1)-capped call.
+    for kind in [
+        "ticks",
+        "candles",
+        "depth",
+        "top_volume",
+        "audit",
+        "dlq",
+        "cas_dlq",
+    ] {
         let (count, bytes, newest) = match kind {
             "candles" => (candle_count, candle_bytes, candle_newest.clone()),
             "audit" => scan_audit_spill(&dir.join("audit")),
             "dlq" => scan_dlq_dir(&dlq_dir),
+            "cas_dlq" => scan_cas_dlq_dir(&dlq_dir),
             _ => {
                 let cat_dir = dir.join(kind);
                 scan_spill_category(&cat_dir)
@@ -491,6 +501,24 @@ fn scan_dlq_dir(dlq_root: &Path) -> (u64, u64, Option<String>) {
         &dlq_root.join("replaying"),
         is_seal_spill_filename,
         &mut replay_budget,
+        &mut count,
+        &mut bytes,
+        &mut newest,
+    );
+    (count, bytes, newest.map(|(_, n)| n))
+}
+
+/// Scans `<dlq_dir>/cas` for active Tier-3 CAS NDJSON DLQ files
+/// (`cas_v1-*.ndjson`), bounded to [`MAX_DLQ_DIR_ENTRIES`] entries.
+fn scan_cas_dlq_dir(dlq_root: &Path) -> (u64, u64, Option<String>) {
+    let mut count = 0u64;
+    let mut bytes = 0u64;
+    let mut newest: Option<(std::time::SystemTime, String)> = None;
+    let mut budget = MAX_DLQ_DIR_ENTRIES;
+    accumulate_matching_files_budgeted(
+        &dlq_root.join(tickvault_storage::cas_dlq::CAS_DLQ_SUBDIR),
+        |name| name.starts_with("cas_v1-") && name.ends_with(".ndjson"),
+        &mut budget,
         &mut count,
         &mut bytes,
         &mut newest,
@@ -1399,6 +1427,10 @@ mod tests {
         // Active DLQ + staged replaying files
         fs::write(dlq.join("seals_v4-2026-12-03.ndjson"), b"abcdef").unwrap();
         fs::write(dlq_replaying.join("seals_v4-2026-12-02.ndjson.1"), b"xyz").unwrap();
+        // Tier-3 CAS DLQ file lives under dlq/cas/ and must appear ONLY in `cas_dlq`, never `dlq`
+        let dlq_cas = dlq.join("cas");
+        fs::create_dir_all(&dlq_cas).unwrap();
+        fs::write(dlq_cas.join("cas_v1-2026-12-10.ndjson"), b"{\"v\":1}\n").unwrap();
         // Archived / refused DLQ files must NOT be counted
         fs::write(dlq_archive.join("seals_v4-2026-12-01.ndjson"), b"777777").unwrap();
         fs::write(dlq_refused.join("seals_v4-2026-11-30.ndjson"), b"666666").unwrap();
@@ -1417,6 +1449,8 @@ mod tests {
         assert_eq!(v["categories"]["audit"]["total_bytes"], 9, "{body}");
         assert_eq!(v["categories"]["dlq"]["file_count"], 2, "{body}");
         assert_eq!(v["categories"]["dlq"]["total_bytes"], 9, "{body}");
+        assert_eq!(v["categories"]["cas_dlq"]["file_count"], 1, "{body}");
+        assert_eq!(v["categories"]["cas_dlq"]["total_bytes"], 8, "{body}");
 
         // Explicit TV_DLQ_DIR override works independently of TV_SPILL_DIR
         let custom_dlq = root.path().join("custom_dlq");

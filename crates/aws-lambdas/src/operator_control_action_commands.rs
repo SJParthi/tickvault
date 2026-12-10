@@ -370,6 +370,14 @@ fi
 # the object's size in the bucket must equal the bytes tar wrote before
 # anything is deleted. The upload carries the CLI's own part checksums. The
 # box copy is kept too; nothing here deletes a saved folder (Quote 25).
+# Wave-21: preserve any un-replayed SEBI CAS Tier-3 DLQ or held CAS spill files
+# alongside the QuestDB SEBI export before clearing spill and dlq directories.
+if [ -d /opt/tickvault/data/dlq/cas ] && [ -n "$(find /opt/tickvault/data/dlq/cas -type f -print -quit 2>/dev/null)" ]; then
+  mkdir -p "$OUT/cas-unreplayed/dlq" && cp -a /opt/tickvault/data/dlq/cas/. "$OUT/cas-unreplayed/dlq/" || sebi_abort 'Could not copy un-replayed CAS Tier-3 DLQ files.'
+fi
+if [ -n "$(find /opt/tickvault/data/spill/ticks -maxdepth 1 -type f -name 'held-cas_snapshots-*.ilp' -print -quit 2>/dev/null)" ]; then
+  mkdir -p "$OUT/cas-unreplayed/spill" && cp -a /opt/tickvault/data/spill/ticks/held-cas_snapshots-*.ilp "$OUT/cas-unreplayed/spill/" || sebi_abort 'Could not copy un-replayed held CAS spill files.'
+fi
 if [ -d "$OUT" ] && [ -n "$(find "$OUT" -type f -print -quit 2>/dev/null)" ]; then
   budget_check
   KEY="sebi-preserve/$(basename "$OUT").tar"
@@ -675,6 +683,14 @@ fi
 # the object's size in the bucket must equal the bytes tar wrote before
 # anything is deleted. The upload carries the CLI's own part checksums. The
 # box copy is kept too; nothing here deletes a saved folder (Quote 25).
+# Wave-21: preserve any un-replayed SEBI CAS Tier-3 DLQ or held CAS spill files
+# alongside the QuestDB SEBI export before clearing spill and dlq directories.
+if [ -d /opt/tickvault/data/dlq/cas ] && [ -n "$(find /opt/tickvault/data/dlq/cas -type f -print -quit 2>/dev/null)" ]; then
+  mkdir -p "$OUT/cas-unreplayed/dlq" && cp -a /opt/tickvault/data/dlq/cas/. "$OUT/cas-unreplayed/dlq/" || sebi_abort 'Could not copy un-replayed CAS Tier-3 DLQ files.'
+fi
+if [ -n "$(find /opt/tickvault/data/spill/ticks -maxdepth 1 -type f -name 'held-cas_snapshots-*.ilp' -print -quit 2>/dev/null)" ]; then
+  mkdir -p "$OUT/cas-unreplayed/spill" && cp -a /opt/tickvault/data/spill/ticks/held-cas_snapshots-*.ilp "$OUT/cas-unreplayed/spill/" || sebi_abort 'Could not copy un-replayed held CAS spill files.'
+fi
 if [ -d "$OUT" ] && [ -n "$(find "$OUT" -type f -print -quit 2>/dev/null)" ]; then
   budget_check
   KEY="sebi-preserve/$(basename "$OUT").tar"

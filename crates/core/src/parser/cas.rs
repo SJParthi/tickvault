@@ -223,8 +223,8 @@ pub fn parse_cas_stock_packet(
     };
 
     let iep = read_f32_128(pkt, CAS_STOCK_OFFSET_IEP);
-    let buy_qty_at_iep = i64::from(read_i32_128(pkt, CAS_STOCK_OFFSET_BUY_QTY));
-    let sell_qty_at_iep = i64::from(read_i32_128(pkt, CAS_STOCK_OFFSET_SELL_QTY));
+    let buy_qty_at_iep = i64::from(read_i32_128(pkt, CAS_STOCK_OFFSET_BUY_QTY).max(0));
+    let sell_qty_at_iep = i64::from(read_i32_128(pkt, CAS_STOCK_OFFSET_SELL_QTY).max(0));
 
     let mut depth = [MarketDepthLevel::default(); MARKET_DEPTH_LEVELS];
     let mut has_market_orders = false;
@@ -296,8 +296,9 @@ pub fn parse_cas_index_value_packet(
 /// Parses a 33-byte Code 11 swapped-header CAS indicative index name packet.
 ///
 /// Caller has already matched [`is_swapped_cas_index_name`] (`raw[0..3] == [33, 0, 11]`).
-/// Truncates `index_name` at the first `0x00` byte, sanitizes non-printable or
-/// non-ASCII bytes to `'?'` (guaranteeing valid UTF-8 with no ILP control chars),
+/// Truncates `index_name` at the first `0x00` byte, sanitizes non-printable,
+/// non-ASCII, and ILP tag delimiter (`','`, `'='`) bytes to `'?'` (guaranteeing
+/// valid UTF-8 and zero-alloc `Cow::Borrowed` downstream in ILP encoding),
 /// and trims trailing ASCII spaces — all on the stack with zero heap allocations.
 ///
 /// # Performance
@@ -325,9 +326,13 @@ pub fn parse_cas_index_name_packet(
         if b == 0 {
             break;
         }
-        // Keep printable ASCII (0x20..=0x7E); replace control/non-ASCII bytes
-        // so downstream ILP and UTF-8 views never see newlines, quotes, or invalid UTF-8.
-        let clean = if matches!(b, 0x20..=0x7E) { b } else { b'?' };
+        // Keep printable ASCII (0x20..=0x7E) excluding ILP symbol delimiters (',' and '=');
+        // replace others with '?' so downstream ILP encoding stays 100% zero-alloc (Cow::Borrowed).
+        let clean = if matches!(b, 0x20..=0x7E) && !matches!(b, b',' | b'=') {
+            b
+        } else {
+            b'?'
+        };
         index_name[len] = clean;
         len += 1;
     }
@@ -630,12 +635,38 @@ mod tests {
             exchange_segment_code: 1,
             security_id: 1333,
         };
+        raw[CAS_STOCK_OFFSET_BUY_QTY..CAS_STOCK_OFFSET_BUY_QTY + 4]
+            .copy_from_slice(&(-50_i32).to_le_bytes());
+        raw[CAS_STOCK_OFFSET_SELL_QTY..CAS_STOCK_OFFSET_SELL_QTY + 4]
+            .copy_from_slice(&i32::MIN.to_le_bytes());
         let pkt = parse_cas_stock_packet(&raw, &hdr, 123).expect("valid stock packet");
+        assert_eq!(pkt.buy_qty_at_iep, 0, "negative buy_qty_at_iep clamps to 0");
+        assert_eq!(
+            pkt.sell_qty_at_iep, 0,
+            "negative sell_qty_at_iep clamps to 0"
+        );
         assert_eq!(pkt.depth[0].bid_orders, 0);
         assert_eq!(pkt.depth[0].ask_orders, 0);
         assert!(
             !pkt.has_market_orders,
             "-0.00999 and -0.02 must not trigger ATO flag"
         );
+
+        // Code 11: ',' and '=' must be replaced on-stack with '?' for zero-alloc ILP encoding.
+        let mut raw11 = [0u8; CAS_INDEX_NAME_PACKET_SIZE];
+        raw11[0..2].copy_from_slice(&(CAS_INDEX_NAME_PACKET_SIZE as u16).to_le_bytes());
+        raw11[2] = 11;
+        raw11[3] = 0;
+        raw11[4..13].copy_from_slice(b"NIFTY,50=");
+        raw11[25..33].copy_from_slice(&25_100.25_f64.to_le_bytes());
+        let CasIndexPacket::ByName {
+            index_name,
+            index_name_len,
+            ..
+        } = parse_cas_index_name_packet(&raw11, 456).expect("valid code 11")
+        else {
+            panic!("expected ByName"); // APPROVED: test
+        };
+        assert_eq!(&index_name[..usize::from(index_name_len)], b"NIFTY?50?");
     }
 }

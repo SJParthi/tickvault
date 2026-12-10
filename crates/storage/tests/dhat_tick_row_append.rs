@@ -226,13 +226,18 @@ fn dhat_tick_row_append_is_zero_allocation() {
         );
     }
 
-    // Wave-19B: CAS snapshot staging (`append_cas_stock` + `append_cas_index`)
-    // and direct `OwnIlpBuffer` encoding must allocate 0 bytes / 0 blocks.
+    // Wave-21: CAS snapshot staging (`append_cas_stock` with all 5 depth levels,
+    // Code 10 `append_cas_index`, and Code 11 `from_by_name`) plus direct
+    // `OwnIlpBuffer` encoding must allocate 0 bytes / 0 blocks.
     tickvault_storage::cas_persistence::prewarm_cas_counters();
-    let mut cas_depth = [tickvault_common::tick_types::MarketDepthLevel::default(); 5];
-    cas_depth[0].bid_price = 842.10;
-    cas_depth[0].ask_price = 793.10;
-    cas_depth[4].bid_price = -0.01;
+    let cas_depth = [tickvault_common::tick_types::MarketDepthLevel {
+        bid_quantity: 12_500,
+        ask_quantity: 14_250,
+        bid_orders: 45,
+        ask_orders: 52,
+        bid_price: 842.10,
+        ask_price: 793.10,
+    }; 5];
     let cas_stock = tickvault_storage::cas_persistence::CasStockRow::from_wire(
         1333,
         1,
@@ -255,10 +260,25 @@ fn dhat_tick_row_append_is_zero_allocation() {
         24_852.45,
     )
     .expect("valid CAS index row");
+    let mut name_arr = [0u8; tickvault_common::constants::CAS_INDEX_NAME_LEN];
+    name_arr[..10].copy_from_slice(b"NIFTY 50?=");
+    // Parser replaces ',' and '=' with '?' on the stack before staging.
+    name_arr[9] = b'?';
+    let cas_idx_name = tickvault_storage::cas_persistence::CasIndexRow::from_by_name(
+        0,
+        1_795_447_800_000_000_000,
+        500_003,
+        name_arr,
+        10,
+        24_852.45,
+    )
+    .expect("valid CAS index-by-name row");
     for encoder in [TickIlpEncoder::Library, TickIlpEncoder::Own] {
         let mut w = warmed_writer(encoder, &ticks);
         w.append_cas_stock(&cas_stock).expect("warm cas stock");
         w.append_cas_index(&cas_idx).expect("warm cas index");
+        w.append_cas_index(&cas_idx_name)
+            .expect("warm cas index name");
         let before = w.pending();
         let (bytes, blocks) = dhat_support::measure_with_phantom_retry(
             BUDGET_BYTES,
@@ -268,6 +288,7 @@ fn dhat_tick_row_append_is_zero_allocation() {
                 for _ in 0..256 {
                     std::hint::black_box(w.append_cas_stock(&cas_stock).is_ok());
                     std::hint::black_box(w.append_cas_index(&cas_idx).is_ok());
+                    std::hint::black_box(w.append_cas_index(&cas_idx_name).is_ok());
                 }
             },
         );
@@ -275,7 +296,7 @@ fn dhat_tick_row_append_is_zero_allocation() {
             bytes == BUDGET_BYTES && blocks == BUDGET_BLOCKS,
             "{encoder:?}: CAS staging allocated {bytes} bytes / {blocks} blocks"
         );
-        assert!(w.pending() >= before + 512);
+        assert!(w.pending() >= before + 768);
     }
     let cas_labels = CandleContractLabels::default();
     let mut cas_buf = tickvault_storage::tick_ilp::OwnIlpBuffer::new();
@@ -287,6 +308,13 @@ fn dhat_tick_row_append_is_zero_allocation() {
         &cas_labels,
     )
     .expect("warm own cas stock encode");
+    tickvault_storage::cas_persistence::append_cas_index_row_with_labels(
+        &mut cas_buf,
+        "dhan",
+        &cas_idx_name,
+        &cas_labels,
+    )
+    .expect("warm own cas index name encode");
     let (bytes, blocks) = dhat_support::measure_with_phantom_retry(
         BUDGET_BYTES,
         BUDGET_BLOCKS,
@@ -308,6 +336,15 @@ fn dhat_tick_row_append_is_zero_allocation() {
                         &mut cas_buf,
                         "dhan",
                         &cas_idx,
+                        &cas_labels,
+                    )
+                    .is_ok(),
+                );
+                std::hint::black_box(
+                    tickvault_storage::cas_persistence::append_cas_index_row_with_labels(
+                        &mut cas_buf,
+                        "dhan",
+                        &cas_idx_name,
                         &cas_labels,
                     )
                     .is_ok(),
