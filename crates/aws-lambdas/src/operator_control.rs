@@ -5616,6 +5616,8 @@ mod tests {
             "! -name audit",
             "! -name cas",
             "! -name 'held-cas_snapshots-*.ilp'",
+            "! -name quarantine",
+            "! -name 'held-cas_snapshots-*'",
         ] {
             assert!(
                 joined.contains(needle),
@@ -6314,9 +6316,10 @@ mod tests {
                 // one reset at a time, and inside the SSM timeout
                 "flock -n 9",
                 "BUDGET=2700",
-                // Wave-21/22: un-replayed CAS DLQ/held-spill + SEBI audit spills backed up too
+                // Wave-21/22/23: un-replayed & quarantined CAS DLQ/held-spill + SEBI audit spills backed up too
                 "cas-unreplayed/dlq",
                 "cas-unreplayed/spill",
+                "cas-unreplayed/spill-quarantine",
                 "sebi-audit-spill",
             ] {
                 assert!(

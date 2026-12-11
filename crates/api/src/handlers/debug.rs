@@ -278,7 +278,7 @@ fn spill_status_body() -> String {
             "audit" => scan_audit_spill(&dir.join("audit")),
             "dlq" => scan_dlq_dir(&dlq_dir),
             "cas_dlq" => scan_cas_dlq_dir(&dlq_dir),
-            "cas_dlq_corrupt" => scan_cas_dlq_corrupt_dir(&dlq_dir),
+            "cas_dlq_corrupt" => scan_cas_dlq_corrupt_dir(&dlq_dir, &dir.join("ticks")),
             _ => {
                 let cat_dir = dir.join(kind);
                 scan_spill_category(&cat_dir)
@@ -462,7 +462,9 @@ fn scan_ticks_and_held_cas(dir: &Path) -> (SpillScanSummary, SpillScanSummary) {
                 continue;
             };
             if name.starts_with("held-cas_snapshots-") && name.ends_with(".ilp") {
-                record_file_stat(name, &meta, &mut c_count, &mut c_bytes, &mut c_newest);
+                if meta.len() > 0 {
+                    record_file_stat(name, &meta, &mut c_count, &mut c_bytes, &mut c_newest);
+                }
             } else if name.ends_with(".bin") || name.ends_with(".ilp") || name.ends_with(".dspl") {
                 record_file_stat(name, &meta, &mut t_count, &mut t_bytes, &mut t_newest);
             }
@@ -577,10 +579,11 @@ fn scan_cas_dlq_dir(dlq_root: &Path) -> (u64, u64, Option<String>) {
     (count, bytes, newest.map(|(_, n)| n))
 }
 
-/// Scans `<dlq_dir>/cas` (legacy `.corrupt`) and `<dlq_dir>/cas/quarantine`
-/// (`.corrupt*`, `.rejected-lines`, `.ilp`) for quarantined CAS DLQ artifacts,
-/// bounded per directory to [`MAX_DLQ_DIR_ENTRIES`] entries.
-fn scan_cas_dlq_corrupt_dir(dlq_root: &Path) -> (u64, u64, Option<String>) {
+/// Scans `<dlq_dir>/cas` (legacy `.corrupt`), `<dlq_dir>/cas/quarantine`
+/// (`.corrupt*`, `.refused.*`, `.rejected-lines`, `.ilp`), and
+/// `<ticks_spill_dir>/quarantine` (`held-cas_snapshots-*`) for quarantined CAS
+/// artifacts, bounded per directory to [`MAX_DLQ_DIR_ENTRIES`] entries.
+fn scan_cas_dlq_corrupt_dir(dlq_root: &Path, ticks_spill_dir: &Path) -> (u64, u64, Option<String>) {
     let cas_root = dlq_root.join(tickvault_storage::cas_dlq::CAS_DLQ_SUBDIR);
     let mut count = 0u64;
     let mut bytes = 0u64;
@@ -598,9 +601,21 @@ fn scan_cas_dlq_corrupt_dir(dlq_root: &Path) -> (u64, u64, Option<String>) {
     accumulate_matching_files_budgeted(
         &cas_root.join(tickvault_storage::cas_dlq::CAS_DLQ_QUARANTINE_SUBDIR),
         |name| {
-            name.contains(".corrupt") || name.ends_with(".rejected-lines") || name.ends_with(".ilp")
+            name.contains(".corrupt")
+                || name.contains(".refused.")
+                || name.ends_with(".rejected-lines")
+                || name.ends_with(".ilp")
         },
         &mut quarantine_budget,
+        &mut count,
+        &mut bytes,
+        &mut newest,
+    );
+    let mut ticks_quarantine_budget = MAX_DLQ_DIR_ENTRIES;
+    accumulate_matching_files_budgeted(
+        &ticks_spill_dir.join(tickvault_storage::cas_dlq::CAS_DLQ_QUARANTINE_SUBDIR),
+        |name| name.starts_with("held-cas_snapshots-"),
+        &mut ticks_quarantine_budget,
         &mut count,
         &mut bytes,
         &mut newest,
@@ -1531,13 +1546,27 @@ mod tests {
             b"refused",
         )
         .unwrap();
+        fs::write(
+            dlq_cas_quarantine.join("cas_v1-2026-12-07.ndjson.refused.1.1"),
+            b"400x",
+        )
+        .unwrap();
         // Separate held-cas_snapshots-*.ilp from regular ticks spills in `spill/ticks/`
+        // (0-byte already-drained held-cas file must NOT count as waiting; quarantined
+        // held-cas file in `ticks/quarantine/` must surface in `cas_dlq_corrupt`).
         let spill_ticks = spill.join("ticks");
-        fs::create_dir_all(&spill_ticks).unwrap();
+        let spill_ticks_q = spill_ticks.join("quarantine");
+        fs::create_dir_all(&spill_ticks_q).unwrap();
         fs::write(spill_ticks.join("ticks-dhan-490000.ilp"), b"tick\n").unwrap();
         fs::write(
             spill_ticks.join("held-cas_snapshots-dhan-490000.ilp"),
             b"cas-held\n",
+        )
+        .unwrap();
+        fs::write(spill_ticks.join("held-cas_snapshots-dhan-489999.ilp"), b"").unwrap();
+        fs::write(
+            spill_ticks_q.join("held-cas_snapshots-dhan-489998.ilp"),
+            b"qcas!",
         )
         .unwrap();
         // Wave-22: 6th audit table `cas_session_audit` is also scanned under `audit`
@@ -1579,11 +1608,11 @@ mod tests {
         assert_eq!(v["categories"]["cas_dlq"]["file_count"], 2, "{body}");
         assert_eq!(v["categories"]["cas_dlq"]["total_bytes"], 16, "{body}");
         assert_eq!(
-            v["categories"]["cas_dlq_corrupt"]["file_count"], 2,
+            v["categories"]["cas_dlq_corrupt"]["file_count"], 4,
             "{body}"
         );
         assert_eq!(
-            v["categories"]["cas_dlq_corrupt"]["total_bytes"], 10,
+            v["categories"]["cas_dlq_corrupt"]["total_bytes"], 19,
             "{body}"
         );
 

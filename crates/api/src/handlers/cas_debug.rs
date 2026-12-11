@@ -106,8 +106,13 @@ pub async fn cas_debug(Query(params): Query<CasDebugQuery>) -> Json<CasDebugResp
         .limit
         .unwrap_or(CAS_RECENT_RING_LEN)
         .min(CAS_RECENT_RING_LEN);
-    let recent_snapshots = cas_recent_snapshots(params.security_id, params.kind.as_deref(), limit);
-    let recent_drops = cas_recent_drops(CAS_RECENT_DROPS_RING_LEN);
+    let kind_filter = params.kind.as_deref().filter(|s| !s.is_empty());
+    let recent_snapshots = cas_recent_snapshots(params.security_id, kind_filter, limit);
+    let drops_limit = params
+        .limit
+        .unwrap_or(CAS_RECENT_DROPS_RING_LEN)
+        .min(CAS_RECENT_DROPS_RING_LEN);
+    let recent_drops = cas_recent_drops(params.security_id, drops_limit);
     Json(build_cas_debug_response(
         cas_live_snapshot(),
         chrono::Utc::now().timestamp(),
@@ -170,7 +175,11 @@ mod tests {
             kind: "stock_cas",
             segment: "NSE_EQ",
             security_id: 1333,
+            contract: Some("HDFCBANK".to_string()),
             price_paise: 81_780,
+            reference_price_paise: 81_500,
+            buy_qty_at_iep: 5_000,
+            sell_qty_at_iep: 4_900,
             imbalance_qty: -100,
             has_market_orders: true,
             ts_utc_secs: 1_796_724_000,
@@ -218,7 +227,7 @@ mod tests {
     async fn test_cas_debug_handler_returns_valid_json_with_query_filters() {
         let Json(resp) = cas_debug(Query(CasDebugQuery {
             security_id: None,
-            kind: None,
+            kind: Some(String::new()),
             limit: Some(10),
         }))
         .await;
@@ -229,5 +238,6 @@ mod tests {
         );
         assert_eq!(resp.total_rows_dropped, resp.snapshot.total_rows_dropped());
         assert!(resp.recent_snapshots.len() <= 10);
+        assert!(resp.recent_drops.len() <= 10);
     }
 }

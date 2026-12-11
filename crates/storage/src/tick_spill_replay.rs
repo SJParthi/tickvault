@@ -354,6 +354,38 @@ impl QuarantineStreak {
     }
 }
 
+/// Process-wide consecutive refusal streak for `held-cas_snapshots-*.ilp` so a
+/// persistent CAS schema refusal stops at 3 files total across rounds (reset on
+/// any clean `held-cas_snapshots` replay) without starving sibling spill files.
+static CAS_HELD_QUARANTINE_STREAK: std::sync::Mutex<QuarantineStreak> =
+    std::sync::Mutex::new(QuarantineStreak {
+        status: None,
+        count: 0,
+    });
+
+fn record_cas_held_quarantine_streak(status: u16) -> (bool, u32) {
+    let mut guard = CAS_HELD_QUARANTINE_STREAK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let tripped = guard.record(status);
+    (tripped, guard.count())
+}
+
+fn reset_cas_held_quarantine_streak() {
+    CAS_HELD_QUARANTINE_STREAK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .reset();
+}
+
+fn cas_held_quarantine_streak_tripped() -> bool {
+    CAS_HELD_QUARANTINE_STREAK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .count()
+        >= REPLAY_QUARANTINE_STREAK_STOP
+}
+
 /// Moves a permanently-refused spill file into the quarantine directory.
 ///
 /// Returns the new path on success. QUARANTINE, NEVER DELETE: the file's
@@ -2234,19 +2266,30 @@ pub(crate) async fn replay_spill_dir_quiesced(
     let last_index = files.len().saturating_sub(1);
     // Audit K1: consecutive whole-file quarantines with the same status.
     let mut streak = QuarantineStreak::default();
-    let mut cas_streak = QuarantineStreak::default();
+    let mut cas_streak_stopped = false;
     for (file_index, path) in files.into_iter().enumerate() {
         let is_held_cas_file = path
             .file_name()
             .and_then(|s| s.to_str())
             .is_some_and(|n| n.starts_with("held-cas_snapshots-"));
-        // Wave-22: short-circuit unensured `held-cas_snapshots-*.ilp` BEFORE
-        // `File::open` and 32 MiB streaming read (zero wasted I/O while boot DDL retries).
+        if is_held_cas_file && cas_streak_stopped {
+            continue;
+        }
+        // Wave-22/23: short-circuit unensured `held-cas_snapshots-*.ilp` BEFORE
+        // `File::open` and 32 MiB streaming read (zero wasted I/O while boot DDL
+        // retries), AND register the hold in `ilp_table_gate::HELD_FILES` so
+        // `drain_hold::measure_day_work()` does not stall evening box stop.
         if is_held_cas_file
             && !view
                 .ensured_tables
                 .contains(crate::ilp_table_gate::GatedTable::CasSnapshots)
         {
+            crate::ilp_table_gate::note_replay_held_table_not_ensured(
+                label,
+                crate::ilp_table_gate::GatedTable::CasSnapshots,
+                &path,
+                resume_offset_for(&path),
+            );
             outcome.files_held_table_not_ensured =
                 outcome.files_held_table_not_ensured.saturating_add(1);
             continue;
@@ -2449,32 +2492,45 @@ pub(crate) async fn replay_spill_dir_quiesced(
                             std::slice::from_ref(&(0..filled)),
                         ) {
                             Ok(_) => {
-                                metrics::counter!(
-                                    SPILL_REPLAY_TORN_TAIL_COUNTER,
-                                    "dir" => label
-                                )
-                                .increment(1);
-                                metrics::counter!(
-                                    REPLAY_LINES_REJECTED_COUNTER,
-                                    "dir" => label
-                                )
-                                .increment(1);
-                                outcome.lines_set_aside = outcome.lines_set_aside.saturating_add(1);
-                                error!(
-                                    code = ErrorCode::TickSpill01FileQuarantined.code_str(),
-                                    source = "spill_torn_tail",
-                                    path = %path.display(),
-                                    offset = window_at,
-                                    bytes = len,
-                                    "the last line of a closed spill file is cut short (a crash \
-                                     or a full disk during the append). It is NOT sent, because \
-                                     QuestDB would store a cut row at its own time; it is kept \
-                                     in quarantine as <file>.rejected-lines and is not in the \
-                                     database from this file. If the rescue that wrote it \
-                                     failed, the WAL still holds the rows; if a stalled write \
-                                     completed later, this row is in neither, and its bytes \
-                                     are kept here."
-                                );
+                                if is_held_cas_file {
+                                    error!(
+                                        code = ErrorCode::CasCapture01Anomaly.code_str(),
+                                        severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
+                                        stage = "cas_held_spill_torn_tail",
+                                        path = %path.display(),
+                                        offset = window_at,
+                                        bytes = len,
+                                        "CAS-CAPTURE-01: set aside torn last line of held cas_snapshots spill file into quarantine without paging tick-spill alarms"
+                                    );
+                                } else {
+                                    metrics::counter!(
+                                        SPILL_REPLAY_TORN_TAIL_COUNTER,
+                                        "dir" => label
+                                    )
+                                    .increment(1);
+                                    metrics::counter!(
+                                        REPLAY_LINES_REJECTED_COUNTER,
+                                        "dir" => label
+                                    )
+                                    .increment(1);
+                                    outcome.lines_set_aside =
+                                        outcome.lines_set_aside.saturating_add(1);
+                                    error!(
+                                        code = ErrorCode::TickSpill01FileQuarantined.code_str(),
+                                        source = "spill_torn_tail",
+                                        path = %path.display(),
+                                        offset = window_at,
+                                        bytes = len,
+                                        "the last line of a closed spill file is cut short (a crash \
+                                         or a full disk during the append). It is NOT sent, because \
+                                         QuestDB would store a cut row at its own time; it is kept \
+                                         in quarantine as <file>.rejected-lines and is not in the \
+                                         database from this file. If the rescue that wrote it \
+                                         failed, the WAL still holds the rows; if a stalled write \
+                                         completed later, this row is in neither, and its bytes \
+                                         are kept here."
+                                    );
+                                }
                             }
                             Err(err) => {
                                 warn!(
@@ -2826,34 +2882,65 @@ pub(crate) async fn replay_spill_dir_quiesced(
                             let report =
                                 quarantine_report(&path, view, resume_from, accepted, file_len);
                             let landed_this_round = accepted.saturating_sub(refused_bytes);
+                            // Wave-23: if the persistent CAS held-spill refusal streak is
+                            // already tripped, this file was a single canary probe; leave it
+                            // intact (do not quarantine a 4th file) and skip remaining CAS
+                            // files for this round without starving sibling spill files.
+                            if is_held_cas_file && cas_held_quarantine_streak_tripped() {
+                                cas_streak_stopped = true;
+                                error!(
+                                    code = ErrorCode::CasCapture01Anomaly.code_str(),
+                                    severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
+                                    stage = "cas_held_spill_replay_stopped",
+                                    path = %path.display(),
+                                    status,
+                                    "CAS-CAPTURE-01: held cas_snapshots canary still refused; leaving remaining CAS spill files intact while sibling spills continue"
+                                );
+                                break 'file;
+                            }
                             match quarantine_spill_file(dir, &path) {
                                 Ok(moved) => {
-                                    metrics::counter!(REPLAY_QUARANTINED_COUNTER).increment(1);
-                                    outcome.files_quarantined =
-                                        outcome.files_quarantined.saturating_add(1);
                                     outcome.bytes_replayed =
                                         outcome.bytes_replayed.saturating_add(landed_this_round);
                                     metrics::counter!("tv_tick_spill_replayed_bytes_total")
                                         .increment(landed_this_round);
-                                    error!(
-                                        code = ErrorCode::TickSpill01FileQuarantined.code_str(),
-                                        path = %moved.display(),
-                                        status,
-                                        bytes = report.len_now,
-                                        confirmed_through = report.confirmed_through,
-                                        acked_through = report.acked_through,
-                                        unreplayed_bytes = report.unreplayed_bytes(),
-                                        "tick spill file PERMANENTLY refused by QuestDB and moved to \
-                                         quarantine so the rest of the backlog can drain. Rows before \
-                                         byte confirmed_through are confirmed in the database. Rows \
-                                         from confirmed_through to acked_through were acknowledged \
-                                         but not yet confirmed (a suspended table acknowledges \
-                                         without applying), so treat them as NOT in the database, \
-                                         like the rest of the file. Most of the file is usually \
-                                         salvageable — filter to well-formed lines and re-POST from \
-                                         confirmed_through, which is safe to repeat because the \
-                                         ticks dedup key carries capture_seq."
-                                    );
+                                    if is_held_cas_file {
+                                        error!(
+                                            code = ErrorCode::CasCapture01Anomaly.code_str(),
+                                            severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
+                                            stage = "cas_held_spill_quarantined",
+                                            path = %moved.display(),
+                                            status,
+                                            bytes = report.len_now,
+                                            confirmed_through = report.confirmed_through,
+                                            acked_through = report.acked_through,
+                                            unreplayed_bytes = report.unreplayed_bytes(),
+                                            "CAS-CAPTURE-01: held cas_snapshots spill file permanently refused by QuestDB and moved to quarantine without paging tick-spill alarms"
+                                        );
+                                    } else {
+                                        metrics::counter!(REPLAY_QUARANTINED_COUNTER).increment(1);
+                                        outcome.files_quarantined =
+                                            outcome.files_quarantined.saturating_add(1);
+                                        error!(
+                                            code = ErrorCode::TickSpill01FileQuarantined.code_str(),
+                                            path = %moved.display(),
+                                            status,
+                                            bytes = report.len_now,
+                                            confirmed_through = report.confirmed_through,
+                                            acked_through = report.acked_through,
+                                            unreplayed_bytes = report.unreplayed_bytes(),
+                                            "tick spill file PERMANENTLY refused by QuestDB and moved to \
+                                             quarantine so the rest of the backlog can drain. Rows before \
+                                             byte confirmed_through are confirmed in the database. Rows \
+                                             from confirmed_through to acked_through were acknowledged \
+                                             but not yet confirmed (a suspended table acknowledges \
+                                             without applying), so treat them as NOT in the database, \
+                                             like the rest of the file. Most of the file is usually \
+                                             salvageable — filter to well-formed lines and re-POST from \
+                                             confirmed_through, which is safe to repeat because the \
+                                             ticks dedup key carries capture_seq."
+                                        );
+                                    }
                                     // Deliberately NOT `failed = true`: this file
                                     // is dealt with, and the whole point is that
                                     // the queue keeps moving.
@@ -2937,35 +3024,62 @@ pub(crate) async fn replay_spill_dir_quiesced(
             let landed_this_round = accepted.saturating_sub(refused_bytes);
             match quarantine_spill_file(dir, &path) {
                 Ok(moved) => {
-                    metrics::counter!(REPLAY_QUARANTINED_COUNTER).increment(1);
-                    outcome.files_quarantined = outcome.files_quarantined.saturating_add(1);
                     outcome.bytes_replayed =
                         outcome.bytes_replayed.saturating_add(landed_this_round);
                     metrics::counter!("tv_tick_spill_replayed_bytes_total")
                         .increment(landed_this_round);
-                    error!(
-                        code = ErrorCode::TickSpill01FileQuarantined.code_str(),
-                        path = %moved.display(),
-                        bytes = report.len_now,
-                        confirmed_through = report.confirmed_through,
-                        acked_through = report.acked_through,
-                        unreplayed_bytes = report.unreplayed_bytes(),
-                        window = REPLAY_STREAM_BUFFER_BYTES,
-                        "tick spill file contains a line longer than the entire read window, \
-                         which no writer here produces — the file is corrupt. Moved to \
-                         quarantine with every byte intact rather than POSTing a partial row, \
-                         which QuestDB can accept with its own timestamp. Rows before byte \
-                         confirmed_through are confirmed in the database; rows from \
-                         confirmed_through to acked_through were acknowledged but not yet \
-                         confirmed, so treat them, and the rest of the file, as NOT in the \
-                         database. Salvage by filtering to well-formed lines and re-POSTing \
-                         from confirmed_through, which is safe to repeat because the ticks \
-                         dedup key carries capture_seq."
-                    );
-                    streak.reset();
+                    if is_held_cas_file {
+                        error!(
+                            code = ErrorCode::CasCapture01Anomaly.code_str(),
+                            severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
+                            stage = "cas_held_spill_over_long_line",
+                            path = %moved.display(),
+                            bytes = report.len_now,
+                            confirmed_through = report.confirmed_through,
+                            acked_through = report.acked_through,
+                            unreplayed_bytes = report.unreplayed_bytes(),
+                            window = REPLAY_STREAM_BUFFER_BYTES,
+                            "CAS-CAPTURE-01: held cas_snapshots spill file contains an over-long line; moved to quarantine without paging tick-spill alarms"
+                        );
+                    } else {
+                        metrics::counter!(REPLAY_QUARANTINED_COUNTER).increment(1);
+                        outcome.files_quarantined = outcome.files_quarantined.saturating_add(1);
+                        error!(
+                            code = ErrorCode::TickSpill01FileQuarantined.code_str(),
+                            path = %moved.display(),
+                            bytes = report.len_now,
+                            confirmed_through = report.confirmed_through,
+                            acked_through = report.acked_through,
+                            unreplayed_bytes = report.unreplayed_bytes(),
+                            window = REPLAY_STREAM_BUFFER_BYTES,
+                            "tick spill file contains a line longer than the entire read window, \
+                             which no writer here produces — the file is corrupt. Moved to \
+                             quarantine with every byte intact rather than POSTing a partial row, \
+                             which QuestDB can accept with its own timestamp. Rows before byte \
+                             confirmed_through are confirmed in the database; rows from \
+                             confirmed_through to acked_through were acknowledged but not yet \
+                             confirmed, so treat them, and the rest of the file, as NOT in the \
+                             database. Salvage by filtering to well-formed lines and re-POSTing \
+                             from confirmed_through, which is safe to repeat because the ticks \
+                             dedup key carries capture_seq."
+                        );
+                        streak.reset();
+                    }
                     continue;
                 }
                 Err(err) => {
+                    if is_held_cas_file {
+                        error!(
+                            code = ErrorCode::CasCapture01Anomaly.code_str(),
+                            severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
+                            stage = "cas_held_spill_quarantine_failed",
+                            path = %path.display(),
+                            %err,
+                            "CAS-CAPTURE-01: corrupt held cas_snapshots spill file could not be moved aside; skipping remaining CAS files this round"
+                        );
+                        cas_streak_stopped = true;
+                        continue;
+                    }
                     error!(
                         code = ErrorCode::TickSpill01FileQuarantined.code_str(),
                         path = %path.display(),
@@ -2980,26 +3094,33 @@ pub(crate) async fn replay_spill_dir_quiesced(
             }
         }
 
+        if is_held_cas_file && cas_streak_stopped {
+            continue;
+        }
+
         if quarantined {
             // Audit K1: three files in a row refused with the same status is
             // the server refusing everything, not a poison file. Stop the
             // round so the rest of the backlog stays waiting for a fix
             // instead of being set aside one file at a time.
-            // Wave-22: `held-cas_snapshots-*` uses its own independent streak so
-            // CAS schema refusals never stop regular tick spill replay.
+            // Wave-22/23: `held-cas_snapshots-*` uses its own persistent
+            // cross-round streak AND only skips remaining CAS files (never
+            // `return outcome;`, so sibling `held-feed_aux_packets-*` and
+            // `held-tick_quotes-*` keep draining!).
             if let Some(status) = quarantined_status {
                 if is_held_cas_file {
-                    if cas_streak.record(status) {
+                    let (tripped, count) = record_cas_held_quarantine_streak(status);
+                    if tripped {
                         error!(
                             code = ErrorCode::CasCapture01Anomaly.code_str(),
                             severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
                             stage = "cas_held_spill_replay_stopped",
                             dir = %dir.display(),
                             status,
-                            files_in_a_row = cas_streak.count(),
-                            "CAS-CAPTURE-01: stopped held cas_snapshots spill replay after consecutive refusals without impacting tick spill replay"
+                            files_in_a_row = count,
+                            "CAS-CAPTURE-01: paused held cas_snapshots spill replay after consecutive refusals while allowing sibling spill files to continue"
                         );
-                        return outcome;
+                        cas_streak_stopped = true;
                     }
                     continue;
                 }
@@ -3028,7 +3149,9 @@ pub(crate) async fn replay_spill_dir_quiesced(
             continue;
         }
         if is_held_cas_file {
-            cas_streak.reset();
+            if acked {
+                reset_cas_held_quarantine_streak();
+            }
         } else {
             streak.reset();
         }

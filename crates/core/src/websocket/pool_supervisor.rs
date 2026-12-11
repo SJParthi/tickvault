@@ -10982,6 +10982,7 @@ where
                                 // can offer it again instead of filtering it
                                 // out forever on a stale "already sent" set.
                                 let not_held = guard.take_from(start + sent);
+                                publish_connection_instruments(&supervisor.slot(), guard.len());
                                 error!(
                                     code = ErrorCode::WsGapSubscriptionBatching.code_str(),
                                     endpoint = supervisor.slot().endpoint.as_str(),

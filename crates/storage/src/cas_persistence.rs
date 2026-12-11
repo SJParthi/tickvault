@@ -239,6 +239,9 @@ struct CasRecentSlot {
     meta: AtomicU32,
     security_id: AtomicU64,
     price_paise: AtomicI64,
+    reference_price_paise: AtomicI64,
+    buy_qty_at_iep: AtomicI64,
+    sell_qty_at_iep: AtomicI64,
     imbalance_qty: AtomicI64,
     ts_utc_secs: AtomicI64,
     name_w0: AtomicU64,
@@ -254,6 +257,9 @@ impl CasRecentSlot {
             meta: AtomicU32::new(0),
             security_id: AtomicU64::new(0),
             price_paise: AtomicI64::new(0),
+            reference_price_paise: AtomicI64::new(0),
+            buy_qty_at_iep: AtomicI64::new(0),
+            sell_qty_at_iep: AtomicI64::new(0),
             imbalance_qty: AtomicI64::new(0),
             ts_utc_secs: AtomicI64::new(0),
             name_w0: AtomicU64::new(0),
@@ -298,7 +304,11 @@ pub struct CasRecentEntry {
     pub kind: &'static str,
     pub segment: &'static str,
     pub security_id: u64,
+    pub contract: Option<String>,
     pub price_paise: i64,
+    pub reference_price_paise: i64,
+    pub buy_qty_at_iep: i64,
+    pub sell_qty_at_iep: i64,
     pub imbalance_qty: i64,
     pub has_market_orders: bool,
     pub ts_utc_secs: i64,
@@ -362,6 +372,9 @@ fn push_recent_cas_snapshot(
     segment_code: u8,
     security_id: u64,
     price_paise: i64,
+    reference_price_paise: i64,
+    buy_qty_at_iep: i64,
+    sell_qty_at_iep: i64,
     imbalance_qty: i64,
     has_market_orders: bool,
     ts_utc_secs: i64,
@@ -372,7 +385,11 @@ fn push_recent_cas_snapshot(
     let idx = (ticket as usize) & (CAS_RECENT_RING_LEN - 1);
     if let Some(slot) = CAS_RECENT_RING.get(idx) {
         let odd_seq = ticket.saturating_mul(2).saturating_add(1);
-        slot.seq.store(odd_seq, Ordering::Release);
+        // Boehm seqlock write protocol (ARM64-safe): store odd seq, emit
+        // Release fence so no subsequent Relaxed payload store hoists above
+        // `odd_seq`, write payload, then publish even seq with Release.
+        slot.seq.store(odd_seq, Ordering::Relaxed);
+        std::sync::atomic::fence(Ordering::Release);
         let meta = (u32::from(has_market_orders) << 16)
             | (u32::from(kind_code) << 8)
             | u32::from(segment_code);
@@ -380,6 +397,11 @@ fn push_recent_cas_snapshot(
         slot.meta.store(meta, Ordering::Relaxed);
         slot.security_id.store(security_id, Ordering::Relaxed);
         slot.price_paise.store(price_paise, Ordering::Relaxed);
+        slot.reference_price_paise
+            .store(reference_price_paise, Ordering::Relaxed);
+        slot.buy_qty_at_iep.store(buy_qty_at_iep, Ordering::Relaxed);
+        slot.sell_qty_at_iep
+            .store(sell_qty_at_iep, Ordering::Relaxed);
         slot.imbalance_qty.store(imbalance_qty, Ordering::Relaxed);
         slot.ts_utc_secs.store(ts_utc_secs, Ordering::Relaxed);
         slot.name_w0.store(words[0], Ordering::Relaxed);
@@ -399,7 +421,8 @@ fn push_recent_cas_drop(reason_code: u8, segment_code: u8, security_id: u64) {
         .map_or(0_i64, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
     if let Some(slot) = CAS_DROPS_RING.get(idx) {
         let odd_seq = ticket.saturating_mul(2).saturating_add(1);
-        slot.seq.store(odd_seq, Ordering::Release);
+        slot.seq.store(odd_seq, Ordering::Relaxed);
+        std::sync::atomic::fence(Ordering::Release);
         let meta = (u32::from(reason_code) << 8) | u32::from(segment_code);
         slot.meta.store(meta, Ordering::Relaxed);
         slot.security_id.store(security_id, Ordering::Relaxed);
@@ -420,16 +443,24 @@ pub fn cas_recent_snapshots(
     if cap == 0 {
         return Vec::new();
     }
+    let labels = crate::candle_contract_labels::candle_contract_labels();
     let mut entries = Vec::with_capacity(CAS_RECENT_RING_LEN);
     for slot in &CAS_RECENT_RING {
-        for _ in 0..3 {
+        for _ in 0..4 {
             let s1 = slot.seq.load(Ordering::Acquire);
-            if s1 == 0 || (s1 & 1) == 1 {
+            if s1 == 0 {
                 break;
+            }
+            if (s1 & 1) == 1 {
+                std::hint::spin_loop();
+                continue;
             }
             let meta = slot.meta.load(Ordering::Relaxed);
             let security_id = slot.security_id.load(Ordering::Relaxed);
             let price_paise = slot.price_paise.load(Ordering::Relaxed);
+            let reference_price_paise = slot.reference_price_paise.load(Ordering::Relaxed);
+            let buy_qty_at_iep = slot.buy_qty_at_iep.load(Ordering::Relaxed);
+            let sell_qty_at_iep = slot.sell_qty_at_iep.load(Ordering::Relaxed);
             let imbalance_qty = slot.imbalance_qty.load(Ordering::Relaxed);
             let ts_utc_secs = slot.ts_utc_secs.load(Ordering::Relaxed);
             let words = [
@@ -438,7 +469,10 @@ pub fn cas_recent_snapshots(
                 slot.name_w2.load(Ordering::Relaxed),
                 slot.name_w3.load(Ordering::Relaxed),
             ];
-            let s2 = slot.seq.load(Ordering::Acquire);
+            // Boehm seqlock read protocol (ARM64-safe): Acquire fence prevents
+            // preceding Relaxed payload loads from sinking past `s2`.
+            std::sync::atomic::fence(Ordering::Acquire);
+            let s2 = slot.seq.load(Ordering::Relaxed);
             if s1 == s2 {
                 let seg_code = (meta & 0xFF) as u8;
                 let kind_code = ((meta >> 8) & 0xFF) as u8;
@@ -455,12 +489,21 @@ pub fn cas_recent_snapshots(
                 if filter_kind.is_some_and(|want| want != kind) {
                     break;
                 }
+                let segment = segment_code_to_str(seg_code);
+                let contract = i64::try_from(security_id)
+                    .ok()
+                    .and_then(|sid| labels.get(&(sid, segment)))
+                    .map(|s| s.as_ref().to_owned());
                 entries.push(CasRecentEntry {
                     seq: s1 / 2,
                     kind,
-                    segment: segment_code_to_str(seg_code),
+                    segment,
                     security_id,
+                    contract,
                     price_paise,
+                    reference_price_paise,
+                    buy_qty_at_iep,
+                    sell_qty_at_iep,
                     imbalance_qty,
                     has_market_orders,
                     ts_utc_secs,
@@ -477,23 +520,31 @@ pub fn cas_recent_snapshots(
 
 /// Cold-path O(1)-bounded (`<= 16` slots) tear-free recent drop inspector for `GET /api/debug/cas`.
 #[must_use]
-pub fn cas_recent_drops(limit: usize) -> Vec<CasRecentDropEntry> {
+pub fn cas_recent_drops(filter_security_id: Option<u64>, limit: usize) -> Vec<CasRecentDropEntry> {
     let cap = limit.min(CAS_RECENT_DROPS_RING_LEN);
     if cap == 0 {
         return Vec::new();
     }
     let mut entries = Vec::with_capacity(CAS_RECENT_DROPS_RING_LEN);
     for slot in &CAS_DROPS_RING {
-        for _ in 0..3 {
+        for _ in 0..4 {
             let s1 = slot.seq.load(Ordering::Acquire);
-            if s1 == 0 || (s1 & 1) == 1 {
+            if s1 == 0 {
                 break;
+            }
+            if (s1 & 1) == 1 {
+                std::hint::spin_loop();
+                continue;
             }
             let meta = slot.meta.load(Ordering::Relaxed);
             let security_id = slot.security_id.load(Ordering::Relaxed);
             let ts_utc_secs = slot.ts_utc_secs.load(Ordering::Relaxed);
-            let s2 = slot.seq.load(Ordering::Acquire);
+            std::sync::atomic::fence(Ordering::Acquire);
+            let s2 = slot.seq.load(Ordering::Relaxed);
             if s1 == s2 {
+                if filter_security_id.is_some_and(|want| want != security_id) {
+                    break;
+                }
                 let seg_code = (meta & 0xFF) as u8;
                 let reason_code = ((meta >> 8) & 0xFF) as u8;
                 let reason = match reason_code {
@@ -1187,11 +1238,20 @@ impl CasStockRow {
                 paise = p;
                 CAS_LAST_IEP_PAISE.store(p, Ordering::Relaxed);
             }
+            let ref_paise = cas_f32_price(reference_price).map_or(0_i64, |r| {
+                // APPROVED: finite rounded rupee*100 paise value fits safely in i64
+                #[allow(clippy::cast_possible_truncation)]
+                let p = (r * 100.0).round() as i64;
+                p
+            });
             push_recent_cas_snapshot(
                 1,
                 exchange_segment_code,
                 security_id,
                 paise,
+                ref_paise,
+                buy_qty_at_iep.max(0),
+                sell_qty_at_iep.max(0),
                 imbalance_qty,
                 has_market_orders,
                 ts_utc_secs,
@@ -1335,6 +1395,9 @@ impl CasIndexRow {
                 security_id,
                 paise,
                 0,
+                0,
+                0,
+                0,
                 false,
                 ts_utc_secs,
                 &[0u8; CAS_INDEX_NAME_LEN],
@@ -1460,6 +1523,9 @@ impl CasIndexRow {
                 exchange_segment_code,
                 0,
                 paise,
+                0,
+                0,
+                0,
                 0,
                 false,
                 ts_utc_secs,
@@ -1838,10 +1904,11 @@ pub async fn ensure_cas_snapshots_table(questdb_config: &QuestDbConfig) -> bool 
                     stage = "cas_ensure_ddl",
                     ?err,
                     ddl = ddl.as_str(),
-                    "CAS-CAPTURE-01: cas_snapshots DDL request failed"
+                    "CAS-CAPTURE-01: cas_snapshots DDL request failed; short-circuiting remaining statements"
                 );
                 every_statement_accepted = false;
-                key_statements_accepted &= !crate::ilp_table_gate::ddl_is_key_bearing(ddl);
+                key_statements_accepted = false;
+                break;
             }
         }
     }
@@ -2319,10 +2386,12 @@ mod tests {
 
         let snaps = cas_recent_snapshots(None, None, 16);
         assert!(
-            snaps
-                .iter()
-                .any(|s| s.security_id == 2885 && s.kind == "stock_cas"),
-            "recent snapshots ring must contain live stock row"
+            snaps.iter().any(|s| s.security_id == 2885
+                && s.kind == "stock_cas"
+                && s.reference_price_paise == 294_000
+                && s.buy_qty_at_iep == 500
+                && s.sell_qty_at_iep == 300),
+            "recent snapshots ring must contain live stock row with reference_price & IEP qtys"
         );
         let filtered = cas_recent_snapshots(Some(2885), Some("stock_cas"), 8);
         assert!(!filtered.is_empty());
@@ -2331,13 +2400,16 @@ mod tests {
                 .iter()
                 .all(|s| s.security_id == 2885 && s.kind == "stock_cas")
         );
-        let drops = cas_recent_drops(8);
+        let drops = cas_recent_drops(None, 8);
         assert!(
             drops
                 .iter()
                 .any(|d| d.security_id == 2885 && d.reason == "non_finite"),
             "recent drops ring must contain live non_finite drop"
         );
+        let drops_filtered = cas_recent_drops(Some(2885), 8);
+        assert!(!drops_filtered.is_empty());
+        assert!(drops_filtered.iter().all(|d| d.security_id == 2885));
     }
 
     #[test]
