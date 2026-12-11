@@ -135,7 +135,22 @@
       "datasource": { "type": "cloudwatch", "uid": "${DS_CLOUDWATCH}" },
       "fieldConfig": {
         "defaults": {
-          "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }, { "color": "red", "value": 1 }] }
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "-1": { "text": "BLIND (probe failed)", "color": "orange" }
+              }
+            }
+          ],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "orange", "value": null },
+              { "color": "green", "value": 0 },
+              { "color": "red", "value": 1 }
+            ]
+          }
         }
       },
       "gridPos": { "h": 4, "w": 4, "x": 16, "y": 1 },
@@ -150,7 +165,7 @@
           "period": "60",
           "refId": "A",
           "region": "ap-south-1",
-          "statistic": "Maximum"
+          "statistic": "Minimum"
         }
       ]
     },
@@ -211,7 +226,7 @@
       },
       "gridPos": { "h": 4, "w": 6, "x": 6, "y": 5 },
       "id": 9,
-      "title": "Daily Realized P&L (INR)",
+      "title": "Daily Total P&L (INR)",
       "type": "stat",
       "targets": [
         {
@@ -479,7 +494,7 @@
         {
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT dateadd('m', -330, ts) AS audited_at, trading_date_ist, verdict, reason, cohort_fno_count, subscribed, aborted_today, abort_code, rows_staged, rows_encoded, db_cas_rows, dlq_rescued, dlq_replayed FROM cas_session_audit ORDER BY ts DESC LIMIT 30;",
+          "rawSql": "SELECT dateadd('m', -330, ts) AS audited_at, to_str(trading_date_ist, 'yyyy-MM-dd') AS trading_date_ist, verdict, reason, cohort_fno_count, subscribed, aborted_today, abort_code, rows_staged, rows_encoded, db_cas_rows, dlq_rescued, dlq_replayed FROM cas_session_audit ORDER BY ts DESC LIMIT 30;",
           "refId": "A"
         }
       ]

@@ -50,11 +50,13 @@ on:
   pull_request:
     paths:
       - 'deploy/aws/terraform/**'
+      - 'crates/aws-lambdas/**'
       - '.github/workflows/terraform-apply.yml'
   push:
     branches: [main]
     paths:
       - 'deploy/aws/terraform/**'
+      - 'crates/aws-lambdas/**'
       - '.github/workflows/terraform-apply.yml'
   schedule:
     # 10:26 UTC = 15:56 IST Mon–Fri — post-close retry for market-hours-blocked

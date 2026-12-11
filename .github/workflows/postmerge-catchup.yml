@@ -245,7 +245,7 @@ jobs:
           # (tf_touched=0 → skip), never the other three.
           tf_touched=$(gh api "repos/${GH_REPO}/commits/${head_sha}"             --jq '[ (.files // [])[].filename
                     | select(startswith("deploy/aws/terraform/")
-                             or . == ".github/workflows/terraform-apply.yml") ]
+                             or startswith("crates/aws-lambdas/") or . == ".github/workflows/terraform-apply.yml") ]
                   | length' 2>/dev/null || echo "")
           [[ "${tf_touched}" =~ ^[0-9]+$ ]] || tf_touched=0
 

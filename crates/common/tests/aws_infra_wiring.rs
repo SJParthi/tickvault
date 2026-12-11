@@ -667,38 +667,40 @@ fn test_deploy_aws_workflow_has_market_hours_guard() {
     );
 }
 
-// Regression: 2026-10-26 (audit PR L4) — updated Wave-19A for 09:00-15:45 IST capture window.
+// Regression: 2026-10-26 (audit PR L4) — updated Wave-24 for 09:00-15:52 IST capture+audit window.
 #[test]
 fn test_regression_workflow_stop_guards_cover_the_capture_window() {
     let read = |rel: &str| {
         std::fs::read_to_string(workspace_root().join(rel))
             .unwrap_or_else(|e| panic!("{rel} must be readable: {e}")) // APPROVED: test
     };
-    // 09:00 IST = 03:30 UTC = minute 210; 15:45 IST = 10:15 UTC = minute 615.
+    // 09:00 IST = 03:30 UTC = minute 210; 15:52 IST = 10:22 UTC = minute 622.
     let control = read(".github/workflows/aws-control.yml");
     assert!(
-        control.contains(r#"[ "$mins" -ge 210 ] && [ "$mins" -le 615 ]"#),
+        control.contains(r#"[ "$mins" -ge 210 ] && [ "$mins" -le 622 ]"#),
         "aws-control.yml must refuse stop/reboot/restart-app/stop-app/rotate-ip \
-         for UTC minutes 210-615 (09:00-15:45 IST)"
+         for UTC minutes 210-622 (09:00-15:52 IST)"
     );
     assert!(
-        !control.contains("-ge 225") && !control.contains("-le 600"),
-        "aws-control.yml still carries the old 09:15-15:30 IST window"
+        !control.contains("-ge 225")
+            && !control.contains("-le 600")
+            && !control.contains("-le 615"),
+        "aws-control.yml still carries a stale pre-15:52 IST window"
     );
     let downsize = read(".github/workflows/downsize-instance.yml");
     assert!(
-        downsize.contains(r#"[ "$HHMM" -ge 900 ] && [ "$HHMM" -le 1545 ]"#),
-        "downsize-instance.yml must refuse 09:00-15:45 IST"
+        downsize.contains(r#"[ "$HHMM" -ge 900 ] && [ "$HHMM" -le 1552 ]"#),
+        "downsize-instance.yml must refuse 09:00-15:52 IST"
     );
     assert!(
-        !downsize.contains("-le 1535"),
-        "downsize-instance.yml still ends its window at 15:35 IST"
+        !downsize.contains("-le 1535") && !downsize.contains("-le 1545"),
+        "downsize-instance.yml still ends its window before 15:52 IST"
     );
-    // The deploy failure auto-stop skips the capture window before it stops.
+    // The deploy failure auto-stop skips the capture+audit window before it stops.
     let deploy = read(".github/workflows/deploy-aws.yml");
     let check = deploy
-        .find(r#"[ "$HHMM" -ge 900 ] && [ "$HHMM" -le 1545 ]; }; then echo "::warning::Deploy failed inside"#)
-        .expect("deploy-aws.yml auto-stop must skip 09:00-15:45 IST"); // APPROVED: test
+        .find(r#"[ "$HHMM" -ge 900 ] && [ "$HHMM" -le 1552 ]; }; then echo "::warning::Deploy failed inside"#)
+        .expect("deploy-aws.yml auto-stop must skip 09:00-15:52 IST"); // APPROVED: test
     let stop = deploy
         .find("tickvault auto-stop on deploy failure")
         .expect("deploy-aws.yml auto-stop dispatch"); // APPROVED: test
@@ -706,8 +708,12 @@ fn test_regression_workflow_stop_guards_cover_the_capture_window() {
         check < stop,
         "the IST check must run before the auto-stop dispatch"
     );
-    // terraform-apply re-checks the band in the apply step itself.
+    // terraform-apply triggers on Rust Lambda edits and re-checks the band at apply time.
     let tf = read(".github/workflows/terraform-apply.yml");
+    assert!(
+        tf.contains("'crates/aws-lambdas/**'"),
+        "terraform-apply.yml must trigger on crates/aws-lambdas/** edits"
+    );
     let recheck = tf
         .find(r#"[ "$HHMM" -ge 900 ] && [ "$HHMM" -lt 1552 ]; }; } && [ "${CONFIRM_MARKET_HOURS:-no}" != "yes" ]"#)
         .expect("terraform-apply.yml must re-check IST at apply time"); // APPROVED: test

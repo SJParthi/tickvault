@@ -203,14 +203,13 @@ impl CasOverlayState {
     ///
     /// Guarantees `guard.len() + more.len() + cas.active_len() <= endpoint_cap`
     /// so a mid-CAS continuous top-up can never push Socket 0 above 5,000.
-    /// Expired overlays never lock out continuous slots.
+    ///
+    /// Always counts `self.active.len()` while non-empty because Dhan keeps
+    /// `RequestCode 23` subscriptions live on the wire until `RequestCode 24`
+    /// is actually sent (or the socket disconnects), even after local `expires_at`.
     #[must_use]
     pub(super) fn extend_fits(&self, guard: &SubscribeGuard, more: &[SubscribeInstrument]) -> bool {
-        if self.active.is_empty()
-            || self
-                .expires_at
-                .is_some_and(|exp| tokio::time::Instant::now() >= exp)
-        {
+        if self.active.is_empty() {
             return true;
         }
         let max = usize::try_from(guard.endpoint().max_instruments_per_connection())
@@ -224,7 +223,7 @@ impl CasOverlayState {
 
     /// Conservative joint-cap check before `guard.try_resubscribe(unsubscribe, subscribe)`.
     ///
-    /// Fast-paths in O(1) when no CAS overlay is active or after expiry. While CAS is active,
+    /// Fast-paths in O(1) when no CAS overlay is active on the wire. While CAS is active,
     /// indexes `guard.instruments` once into a `HashSet` so every membership
     /// lookup is O(1) (no quadratic `guard.holds` scan on Socket 0's drain task),
     /// ensuring `post_resubscribe_continuous + cas.active_len() <= endpoint_cap`.
@@ -235,11 +234,7 @@ impl CasOverlayState {
         unsubscribe: &[SubscribeInstrument],
         subscribe: &[SubscribeInstrument],
     ) -> bool {
-        if self.active.is_empty()
-            || self
-                .expires_at
-                .is_some_and(|exp| tokio::time::Instant::now() >= exp)
-        {
+        if self.active.is_empty() {
             return true;
         }
         let max = usize::try_from(guard.endpoint().max_instruments_per_connection())
@@ -549,10 +544,46 @@ where
     }
     if !cas_overlay.active.is_empty() {
         if cas_overlay.expires_at.is_some_and(|exp| now >= exp) {
-            cas_overlay.active.clear();
-            cas_overlay.expires_at = None;
-            cas_overlay.armed_for_804_until = None;
-            publish_overlay_live_len(0);
+            // Wave-24: Dhan keeps `RequestCode 23` subscriptions live on the wire
+            // until `RequestCode 24` is actually sent (or the socket disconnects).
+            // Unsubscribe on the wire first so we never orphan prior slots into `804`.
+            let prior_day = cas_overlay.session_day_ist;
+            if let Some(decided) = apply_cas_unsubscribe(
+                socket,
+                supervisor,
+                sink,
+                throttle,
+                guard,
+                cas_overlay,
+                prior_day,
+                None,
+            )
+            .await
+            {
+                if matches!(decided, SupervisorAction::Park { .. }) {
+                    cas_overlay.on_park();
+                }
+                answer_cas(
+                    ack,
+                    CasOutcome::WireFailed {
+                        sent: 0,
+                        total: instruments.len(),
+                        timed_out: false,
+                    },
+                );
+                return Some(decided);
+            }
+            if !cas_overlay.active.is_empty() {
+                answer_cas(
+                    ack,
+                    CasOutcome::WireFailed {
+                        sent: 0,
+                        total: instruments.len(),
+                        timed_out: true,
+                    },
+                );
+                return None;
+            }
         } else {
             answer_cas(
                 ack,
@@ -675,7 +706,17 @@ where
     .await;
 
     if run.failed {
-        if run.decided.is_some() {
+        let is_permanent_park = matches!(run.decided, Some(SupervisorAction::Park { .. }));
+        let is_reconnect = matches!(
+            run.decided,
+            Some(
+                SupervisorAction::SleepThenDial { .. }
+                    | SupervisorAction::RefreshTokenThenDial { .. }
+            )
+        );
+        if is_permanent_park {
+            cas_overlay.on_park();
+        } else if run.decided.is_some() {
             cas_overlay.on_disconnect(
                 supervisor.last_disconnect_code(),
                 tokio::time::Instant::now(),
@@ -683,7 +724,7 @@ where
         } else {
             reconcile_partial_cas_overlay(cas_overlay, run.sent, total, run.timed_out);
         }
-        let outcome = if run.decided.is_some() && !cas_overlay.active.is_empty() {
+        let outcome = if is_reconnect && !cas_overlay.active.is_empty() {
             CasOutcome::DeferredToReconnect {
                 sent: run.sent,
                 total,
@@ -1758,14 +1799,19 @@ mod tests {
                 segment: ExchangeSegment::NseEquity,
             })
             .collect();
+        // Wave-24: local `expires_at` passing NEVER bypasses the 5,000 wire cap while
+        // `overlay4.active` is still live on Dhan's wire (prevents `804`).
         assert!(
-            overlay4.extend_fits(&guard, &big_more[..4_950]),
-            "expired CAS overlay must never block continuous top-up slots"
+            !overlay4.extend_fits(&guard, &big_more[..4_950]),
+            "active CAS overlay must still enforce 5,000 wire cap until RequestCode 24 clears it"
         );
         assert!(
-            overlay4.resubscribe_fits(&guard, &[], &big_more[..4_950]),
-            "expired CAS overlay must never block continuous resubscribe slots"
+            !overlay4.resubscribe_fits(&guard, &[], &big_more[..4_950]),
+            "active CAS overlay must still enforce 5,000 resubscribe cap until RequestCode 24 clears it"
         );
+        overlay4.active.clear();
+        assert!(overlay4.extend_fits(&guard, &big_more[..4_950]));
+        assert!(overlay4.resubscribe_fits(&guard, &[], &big_more[..4_950]));
         reset_cas_aborted_session_day_for_test();
     }
 

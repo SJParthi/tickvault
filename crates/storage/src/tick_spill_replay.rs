@@ -2275,25 +2275,6 @@ pub(crate) async fn replay_spill_dir_quiesced(
         if is_held_cas_file && cas_streak_stopped {
             continue;
         }
-        // Wave-22/23: short-circuit unensured `held-cas_snapshots-*.ilp` BEFORE
-        // `File::open` and 32 MiB streaming read (zero wasted I/O while boot DDL
-        // retries), AND register the hold in `ilp_table_gate::HELD_FILES` so
-        // `drain_hold::measure_day_work()` does not stall evening box stop.
-        if is_held_cas_file
-            && !view
-                .ensured_tables
-                .contains(crate::ilp_table_gate::GatedTable::CasSnapshots)
-        {
-            crate::ilp_table_gate::note_replay_held_table_not_ensured(
-                label,
-                crate::ilp_table_gate::GatedTable::CasSnapshots,
-                &path,
-                resume_offset_for(&path),
-            );
-            outcome.files_held_table_not_ensured =
-                outcome.files_held_table_not_ensured.saturating_add(1);
-            continue;
-        }
         // Size from METADATA, never from a materialised read. This is the
         // 2026-09-03 fix: `std::fs::read` here held a 21 GB file in RAM.
         let meta = match std::fs::metadata(&path) {
@@ -2310,6 +2291,26 @@ pub(crate) async fn replay_spill_dir_quiesced(
             // Already drained. Leave it alone: truncating it again would
             // refresh its mtime every round and it would never age out.
             outcome.files_skipped_empty = outcome.files_skipped_empty.saturating_add(1);
+            continue;
+        }
+        // Wave-22/23/24: short-circuit NON-EMPTY unensured `held-cas_snapshots-*.ilp`
+        // BEFORE `File::open` and 32 MiB streaming read (zero wasted I/O while boot DDL
+        // retries), AND register the hold in `ilp_table_gate::HELD_FILES` so
+        // `drain_hold::measure_day_work()` does not stall evening box stop.
+        // Placed AFTER `file_len == 0` so 0-byte drained files age out silently.
+        if is_held_cas_file
+            && !view
+                .ensured_tables
+                .contains(crate::ilp_table_gate::GatedTable::CasSnapshots)
+        {
+            crate::ilp_table_gate::note_replay_held_table_not_ensured(
+                label,
+                crate::ilp_table_gate::GatedTable::CasSnapshots,
+                &path,
+                resume_offset_for(&path),
+            );
+            outcome.files_held_table_not_ensured =
+                outcome.files_held_table_not_ensured.saturating_add(1);
             continue;
         }
         // After the empty skip, so a just-emptied (fresh mtime) file is not
@@ -2760,6 +2761,9 @@ pub(crate) async fn replay_spill_dir_quiesced(
                     Ok(resp) if resp.status().is_success() => {
                         accepted = accepted.saturating_add(len);
                         acked = true;
+                        if is_held_cas_file {
+                            reset_cas_held_quarantine_streak();
+                        }
                     }
                     Ok(resp) => {
                         let status = resp.status().as_u16();
@@ -2832,6 +2836,9 @@ pub(crate) async fn replay_spill_dir_quiesced(
                                                 refused_bytes.saturating_add(rejected_bytes);
                                             accepted = accepted.saturating_add(len);
                                             acked = true;
+                                            if is_held_cas_file && len > rejected_bytes {
+                                                reset_cas_held_quarantine_streak();
+                                            }
                                             continue;
                                         }
                                         Err(err) => {
@@ -8009,6 +8016,23 @@ ticks,segment=NSE_EQ,feed=dhan security_id=4i 4\n";
         );
         assert_eq!(std::fs::read(&first).expect("r1"), b"first"); // APPROVED: test
         assert_eq!(std::fs::read(&second).expect("r2"), b"second"); // APPROVED: test
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_wave24_zero_byte_unensured_held_cas_skips_cleanly_without_hold_flag() {
+        let dir = temp_dir("wave24-zero-byte-held-cas");
+        let empty_cas = dir.join("held-cas_snapshots-dhan-1.ilp");
+        std::fs::write(&empty_cas, b"").expect("write empty"); // APPROVED: test
+        let client = crate::http_client::build_probe_client(5).expect("client"); // APPROVED: test
+        let mut view = test_spill_view();
+        view.ensured_tables = crate::ilp_table_gate::EnsuredTables::NONE;
+        let out = replay_spill_dir(&dir, "http://127.0.0.1:1/write", &client, &view).await;
+        assert_eq!(out.files_skipped_empty, 1);
+        assert_eq!(
+            out.files_held_table_not_ensured, 0,
+            "0-byte drained held-cas_snapshots file must never trigger unensured hold warning"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

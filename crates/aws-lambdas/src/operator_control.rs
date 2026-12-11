@@ -1338,13 +1338,20 @@ pub fn feed_toggle_commands(feed: &str, enabled: bool) -> Vec<String> {
     let body = format!("{{\"enabled\": {enabled}}}");
     vec![
         "set +e".to_string(),
+        // Wave-24: POST /api/feeds/{feed} requires API bearer auth (`require_bearer_auth`).
+        // Read `/tickvault/<env>/api/bearer-token` on-box (EC2 IAM role already grants
+        // read-only SSM access) and pass via a `chmod 600` curl config file so the secret
+        // never appears on `ps` argv or SSM stdout.
+        "HDR=$(mktemp /tmp/tv-ft-hdr.XXXXXX); chmod 600 \"$HDR\"".to_string(),
+        "ENV_NAME=\"${TICKVAULT_ENV:-prod}\"; TOK=$(aws ssm get-parameter --region \"${AWS_REGION:-ap-south-1}\" --name \"/tickvault/${ENV_NAME}/api/bearer-token\" --with-decryption --query Parameter.Value --output text 2>/dev/null); [ -n \"$TOK\" ] && printf 'header = \"Authorization: Bearer %s\"\\n' \"$TOK\" > \"$HDR\"".to_string(),
         // -w %{http_code} captures the app's status; the body goes to a temp
         // file so status + body are cleanly separable in the labeled output.
         format!(
-            "echo \"FEED_TOGGLE_STATUS=$(curl -sS --max-time 8 -o /tmp/tv-feed-toggle.json \
+            "echo \"FEED_TOGGLE_STATUS=$(curl -sS --max-time 8 -K \"$HDR\" -o /tmp/tv-feed-toggle.json \
 -w %{{http_code}} -X POST -H 'content-type: application/json' -d '{body}' \
 http://127.0.0.1:3001/api/feeds/{feed} 2>/dev/null)\""
         ),
+        "rm -f \"$HDR\"".to_string(),
         "echo \"FEED_TOGGLE_BODY_BEGIN\"".to_string(),
         "cat /tmp/tv-feed-toggle.json 2>/dev/null; echo".to_string(),
         "echo \"FEED_TOGGLE_BODY_END\"".to_string(),
@@ -5632,9 +5639,10 @@ mod tests {
         // (c) the app is stopped before + started after the wipe.
         assert!(joined.contains("systemctl stop tickvault"));
         assert!(joined.contains("systemctl start tickvault"));
-        // (d) honest completion marker — never a fake OK.
+        // (d) honest completion marker — never a fake OK on unreachable QuestDB.
         assert!(joined.contains("WIPE-COMPLETE"));
         assert!(joined.contains("WIPE-PARTIAL"));
+        assert!(joined.contains(r#"if [ "$UP" = 1 ] && [ "${T:-0}" = 0 ]"#));
     }
 
     /// Every equality-arm table in the wipe TARGET predicate must also be
@@ -6905,6 +6913,10 @@ mod tests {
         assert!(joined.contains("http://127.0.0.1:3001/api/feeds/truedata"));
         assert!(joined.contains(r#"{"enabled": true}"#));
         assert!(joined.contains("-X POST"));
+        assert!(joined.contains("/api/bearer-token"));
+        assert!(joined.contains("chmod 600"));
+        assert!(joined.contains("-K \"$HDR\""));
+        assert!(joined.contains("rm -f \"$HDR\""));
         let cmds_off = feed_toggle_commands("dhan", false).join("\n");
         assert!(cmds_off.contains("http://127.0.0.1:3001/api/feeds/dhan"));
         assert!(cmds_off.contains(r#"{"enabled": false}"#));
