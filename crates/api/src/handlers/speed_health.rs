@@ -568,6 +568,7 @@ pub(crate) fn cas_section(
             || cas_table_unkeyable
             || table_setup_pending
             || overlay_dropped_mid_window
+            || breaker_tripped
             || (cas.window_active && window_packets == 0)
             || persistence_shortfall;
         let mut detail = format!(
@@ -637,17 +638,58 @@ pub(crate) fn cas_section(
             },
         )
         .with_detail(detail)
-    } else if disk_backlog_files > 0 || cas.dlq_corrupt_files > 0 {
-        let mut detail = format!(
-            "0 live snapshots since start-up · {} file(s) waiting on disk ({}) for automatic replay",
-            group_digits(disk_backlog_files),
-            human_bytes(disk_backlog_bytes as f64)
-        );
+    } else if disk_backlog_files > 0
+        || cas.dlq_corrupt_files > 0
+        || cas.rows_encode_failed > 0
+        || total_dropped > 0
+        || cas.rows_spilled > 0
+        || cas.rows_wal_deferred > 0
+        || cas.dlq_rescued > 0
+    {
+        let mut detail = "0 live snapshots since start-up".to_string();
+        if disk_backlog_files > 0 {
+            detail.push_str(&format!(
+                " · {} file(s) waiting on disk ({}) for automatic replay",
+                group_digits(disk_backlog_files),
+                human_bytes(disk_backlog_bytes as f64)
+            ));
+        }
         if cas.dlq_corrupt_files > 0 {
             detail.push_str(&format!(
                 " · {} quarantined fallback file(s) ({})",
                 group_digits(cas.dlq_corrupt_files),
                 human_bytes(cas.dlq_corrupt_bytes as f64)
+            ));
+        }
+        if cas.rows_spilled > 0 {
+            detail.push_str(&format!(
+                " · queued for replay {}",
+                group_digits(cas.rows_spilled)
+            ));
+        }
+        if cas.rows_wal_deferred > 0 {
+            detail.push_str(&format!(
+                " · deferred to replay log {}",
+                group_digits(cas.rows_wal_deferred)
+            ));
+        }
+        if cas.dlq_rescued > 0 {
+            detail.push_str(&format!(
+                " · rescued to fallback {} (replayed {})",
+                group_digits(cas.dlq_rescued),
+                group_digits(cas.dlq_replayed)
+            ));
+        }
+        if total_dropped > 0 {
+            detail.push_str(&format!(
+                " · dropped {} invalid",
+                group_digits(total_dropped)
+            ));
+        }
+        if cas.rows_encode_failed > 0 {
+            detail.push_str(&format!(
+                " · {} encode errors",
+                group_digits(cas.rows_encode_failed)
             ));
         }
         Tile::new("Closing auction packets", "0", Light::Amber).with_detail(detail)
@@ -3245,6 +3287,76 @@ garbage line without a number x
             "detail: {}",
             disk_backlog.tiles[1].detail
         );
+
+        // Wave-23: quarantined-only (0 waiting) omits "0 file(s) waiting on disk";
+        // post-restart WAL refold encode_failed (total == 0) still surfaces Amber;
+        // mid-window breaker_tripped turns packets_tile Amber too.
+        let corrupt_only = cas_section(
+            &CasLiveSnapshot {
+                enabled: true,
+                dlq_corrupt_files: 1,
+                dlq_corrupt_bytes: 256,
+                ..CasLiveSnapshot::default()
+            },
+            now_utc,
+            0,
+            0,
+            true,
+            true,
+            false,
+        );
+        assert_eq!(corrupt_only.tiles[1].status, Light::Amber);
+        assert!(
+            !corrupt_only.tiles[1].detail.contains("waiting on disk"),
+            "detail: {}",
+            corrupt_only.tiles[1].detail
+        );
+        assert!(
+            corrupt_only.tiles[1]
+                .detail
+                .contains("1 quarantined fallback file(s)")
+        );
+
+        let zero_live_encode_err = cas_section(
+            &CasLiveSnapshot {
+                enabled: true,
+                rows_encode_failed: 2,
+                ..CasLiveSnapshot::default()
+            },
+            now_utc,
+            0,
+            0,
+            true,
+            true,
+            false,
+        );
+        assert_eq!(zero_live_encode_err.tiles[1].status, Light::Amber);
+        assert!(
+            zero_live_encode_err.tiles[1]
+                .detail
+                .contains("2 encode errors")
+        );
+
+        let aborted_mid = cas_section(
+            &CasLiveSnapshot {
+                enabled: true,
+                window_active: false,
+                session_day_ist: 20_261_211,
+                breaker_804_day_ist: 20_261_211,
+                stock_packets: 50,
+                rows_staged: 50,
+                rows_encoded: 50,
+                ..CasLiveSnapshot::default()
+            },
+            now_utc,
+            804,
+            0,
+            true,
+            true,
+            false,
+        );
+        assert_eq!(aborted_mid.tiles[0].status, Light::Amber);
+        assert_eq!(aborted_mid.tiles[1].status, Light::Amber);
 
         // Closed window with unsaved + dropped + encode_failed + spilled + WAL-deferred + DLQ rows: Amber.
         let degraded = cas_section(

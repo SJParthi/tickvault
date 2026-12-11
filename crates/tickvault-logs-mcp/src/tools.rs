@@ -3262,6 +3262,8 @@ mod tests {
             "/api/quote/13",
             "/api/debug/logs/summary",
             "/api/debug/cas",
+            "/api/debug/cas?security_id=1333&kind=stock_cas&limit=10",
+            "/api/debug/spill/status",
             "/api/debug/speed-health",
         ] {
             assert!(api_path_is_allowed(ok), "{ok}");

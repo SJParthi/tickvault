@@ -141,12 +141,16 @@ pub enum CasOutcome {
     Unsubscribed { removed: usize, idx_restored: usize },
     /// Refused fail-closed before putting any CAS message on the wire.
     Refused { reason: &'static str },
-    /// Wire send failed or timed out mid-batch.
+    /// Wire send failed or timed out mid-batch (overlay cleared or reconciled locally).
     WireFailed {
         sent: usize,
         total: usize,
         timed_out: bool,
     },
+    /// Transient disconnect interrupted `apply_cas_subscribe`, leaving `cas_overlay.active`
+    /// armed so `replay_cas_overlay` will replay all `total` instruments on reconnect.
+    /// The scheduler MUST keep `sent_subscribe = true` so `15:41` sends `CasUnsubscribe`.
+    DeferredToReconnect { sent: usize, total: usize },
 }
 
 impl CasOutcome {
@@ -199,9 +203,14 @@ impl CasOverlayState {
     ///
     /// Guarantees `guard.len() + more.len() + cas.active_len() <= endpoint_cap`
     /// so a mid-CAS continuous top-up can never push Socket 0 above 5,000.
+    /// Expired overlays never lock out continuous slots.
     #[must_use]
     pub(super) fn extend_fits(&self, guard: &SubscribeGuard, more: &[SubscribeInstrument]) -> bool {
-        if self.active.is_empty() {
+        if self.active.is_empty()
+            || self
+                .expires_at
+                .is_some_and(|exp| tokio::time::Instant::now() >= exp)
+        {
             return true;
         }
         let max = usize::try_from(guard.endpoint().max_instruments_per_connection())
@@ -215,7 +224,7 @@ impl CasOverlayState {
 
     /// Conservative joint-cap check before `guard.try_resubscribe(unsubscribe, subscribe)`.
     ///
-    /// Fast-paths in O(1) when no CAS overlay is active. While CAS is active,
+    /// Fast-paths in O(1) when no CAS overlay is active or after expiry. While CAS is active,
     /// indexes `guard.instruments` once into a `HashSet` so every membership
     /// lookup is O(1) (no quadratic `guard.holds` scan on Socket 0's drain task),
     /// ensuring `post_resubscribe_continuous + cas.active_len() <= endpoint_cap`.
@@ -226,7 +235,11 @@ impl CasOverlayState {
         unsubscribe: &[SubscribeInstrument],
         subscribe: &[SubscribeInstrument],
     ) -> bool {
-        if self.active.is_empty() {
+        if self.active.is_empty()
+            || self
+                .expires_at
+                .is_some_and(|exp| tokio::time::Instant::now() >= exp)
+        {
             return true;
         }
         let max = usize::try_from(guard.endpoint().max_instruments_per_connection())
@@ -263,8 +276,8 @@ impl CasOverlayState {
 
     /// Handles a socket disconnect / park AFTER `late_close_decision` has run.
     ///
-    /// Unconditionally zeroes `CAS_OVERLAY_LIVE_LEN` while the socket is off
-    /// the wire (a successful mid-CAS reconnect replay republishes it).
+    /// Zeroes `CAS_OVERLAY_LIVE_LEN` only when THIS connection actually held an
+    /// active CAS overlay (so non-Socket-0 disconnects can never clobber Socket 0).
     /// If Socket 0 received `804`, `805`, or `806` while CAS was active or within
     /// its 30s grace window, atomically latches `(session_day_ist, code)` and
     /// clears `active` BEFORE one-shot respawn so continuous feed recovers clean.
@@ -305,7 +318,9 @@ impl CasOverlayState {
             self.active.clear();
             self.expires_at = None;
             self.armed_for_804_until = None;
-            publish_overlay_live_len(0);
+            if cleared > 0 {
+                publish_overlay_live_len(0);
+            }
             if armed {
                 let day = self.session_day_ist;
                 self.aborted_session_day = Some(day);
@@ -608,6 +623,10 @@ where
     let cap =
         usize::try_from(guard.endpoint().max_instruments_per_connection()).unwrap_or(usize::MAX);
     if guard.len().saturating_add(deduped.len()) > cap {
+        // Wave-23: publish Socket 0's authoritative `guard.len()` so the CAS
+        // scheduler can immediately re-trim its prioritized cohort to real
+        // headroom and retry once without forfeiting the session day.
+        publish_socket0_continuous_len(guard.len());
         error!(
             code = ErrorCode::CasCapture01Anomaly.code_str(),
             severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
@@ -633,6 +652,8 @@ where
     }
 
     // Arm breaker BEFORE batch #1 leaves the wire (clearing any stale prior-day abort state).
+    // Do NOT publish `CAS_OVERLAY_LIVE_LEN = total` until batches actually reach the wire so
+    // a batch-0 failure or write timeout never prematurely reports live subscriptions.
     if cas_aborted_session_day() != session_day_ist {
         CAS_ABORT_STATE.store(0, Ordering::Release);
     }
@@ -640,7 +661,6 @@ where
     cas_overlay.expires_at = Some(expires_at);
     cas_overlay.armed_for_804_until = Some(now + CAS_804_GRACE);
     cas_overlay.active = deduped;
-    publish_overlay_live_len(total);
 
     let deadline = now + TOPUP_WIRE_BUDGET;
     let run = send_cas_batches(
@@ -663,6 +683,18 @@ where
         } else {
             reconcile_partial_cas_overlay(cas_overlay, run.sent, total, run.timed_out);
         }
+        let outcome = if run.decided.is_some() && !cas_overlay.active.is_empty() {
+            CasOutcome::DeferredToReconnect {
+                sent: run.sent,
+                total,
+            }
+        } else {
+            CasOutcome::WireFailed {
+                sent: run.sent,
+                total,
+                timed_out: run.timed_out,
+            }
+        };
         error!(
             code = ErrorCode::CasCapture01Anomaly.code_str(),
             severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
@@ -670,17 +702,12 @@ where
             sent = run.sent,
             total,
             timed_out = run.timed_out,
+            replay_armed = !cas_overlay.active.is_empty(),
             "CAS-CAPTURE-01: CAS subscribe wire write failed"
         );
-        answer_cas(
-            ack,
-            CasOutcome::WireFailed {
-                sent: run.sent,
-                total,
-                timed_out: run.timed_out,
-            },
-        );
+        answer_cas(ack, outcome);
     } else {
+        publish_overlay_live_len(total);
         info!(
             endpoint = supervisor.slot().endpoint.as_str(),
             pool_index = supervisor.slot().pool_index,
@@ -1661,12 +1688,14 @@ mod tests {
         assert!(dec3.is_some());
         assert_eq!(
             rx3.await.expect("ack"),
-            CasOutcome::WireFailed {
-                sent: 0,
-                total: 1,
-                timed_out: false
-            }
+            CasOutcome::DeferredToReconnect { sent: 0, total: 1 }
         );
+        assert_eq!(
+            overlay3.active_len(),
+            1,
+            "transient batch-0 disconnect keeps overlay armed for reconnect replay"
+        );
+        assert_eq!(cas_overlay_live_len(), 0);
 
         // (d) Socket closes during inter-batch pacing read_until (105 instruments -> 2 batches)
         let (mut sock4, state4) = MockCasSocket::new();
@@ -1702,11 +1731,40 @@ mod tests {
         assert!(dec4.is_some());
         assert_eq!(
             rx4.await.expect("ack"),
-            CasOutcome::WireFailed {
+            CasOutcome::DeferredToReconnect {
                 sent: 100,
                 total: 105,
-                timed_out: false
             }
+        );
+        assert_eq!(overlay4.active_len(), 105);
+
+        // (e) Wave-23: non-Socket-0 (empty overlay) 805 disconnect MUST NOT zero Socket 0's live len,
+        // and an expired overlay MUST NOT lock out continuous extend/resubscribe slots.
+        publish_overlay_live_len(400);
+        let mut other_socket_overlay = CasOverlayState::default();
+        other_socket_overlay.on_disconnect(
+            Some(DATA_API_EXCEEDED_ACTIVE_CONNECTIONS),
+            tokio::time::Instant::now(),
+        );
+        assert_eq!(
+            cas_overlay_live_len(),
+            400,
+            "non-Socket-0 805 disconnect must not clobber Socket 0's CAS_OVERLAY_LIVE_LEN"
+        );
+        overlay4.expires_at = Some(tokio::time::Instant::now());
+        let big_more: Vec<SubscribeInstrument> = (10_000..15_000)
+            .map(|id| SubscribeInstrument {
+                security_id: id,
+                segment: ExchangeSegment::NseEquity,
+            })
+            .collect();
+        assert!(
+            overlay4.extend_fits(&guard, &big_more[..4_950]),
+            "expired CAS overlay must never block continuous top-up slots"
+        );
+        assert!(
+            overlay4.resubscribe_fits(&guard, &[], &big_more[..4_950]),
+            "expired CAS overlay must never block continuous resubscribe slots"
         );
         reset_cas_aborted_session_day_for_test();
     }

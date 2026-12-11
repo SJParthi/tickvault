@@ -80,8 +80,9 @@ pub const CAS_RESERVED_SLOTS: usize = 400;
 /// NIFTY 50 (13), INDIA VIX (21), BANKNIFTY (25), FINNIFTY (27), MIDCPNIFTY (442).
 const CORE_NSE_INDEX_IDS: [u64; 5] = [13, 21, 25, 27, 442];
 
-/// Regular-day CAS subscribe time: `15:29:45 IST` (15 s lead before 15:30 open).
-pub const CAS_SUBSCRIBE_SOD_IST: u32 = CAS_WINDOW_OPEN_SECS_OF_DAY_IST - 15;
+/// Regular-day CAS subscribe time: `15:30:00 IST` (strictly after `15:29:59`
+/// cash continuous trading closes, 60 s before NSE CAS order entry opens at `15:31:00`).
+pub const CAS_SUBSCRIBE_SOD_IST: u32 = CAS_WINDOW_OPEN_SECS_OF_DAY_IST;
 
 /// Regular-day CAS unsubscribe time: `15:41:00 IST` (60 s tail after 15:40 close).
 pub const CAS_UNSUBSCRIBE_SOD_IST: u32 = CAS_WINDOW_CLOSE_SECS_OF_DAY_IST + 60;
@@ -123,13 +124,13 @@ static CAS_FEED_ENABLED: AtomicBool = AtomicBool::new(false);
 
 /// Lock-free, dynamically updated MainFeed instrument snapshot so
 /// `widen_running_session` refreshes the full eligible CAS universe at runtime
-/// (keeping ALL eligible `IDX_I` + `NSE_EQ` un-truncated so `15:29:45 IST`
+/// (keeping ALL eligible `IDX_I` + `NSE_EQ` un-truncated so `15:30:00 IST`
 /// prioritization against today's F&O artifact sees every stock).
 static LIVE_CAS_UNIVERSE: LazyLock<ArcSwap<Vec<SubscribeInstrument>>> =
     LazyLock::new(|| ArcSwap::from_pointee(Vec::new()));
 
 /// Publishes the latest MainFeed eligible `(IDX_I | NSE_EQ)` universe for
-/// dynamic F&O-prioritized CAS cohort construction at `15:29:45 IST` (O(1) swap).
+/// dynamic F&O-prioritized CAS cohort construction at `15:30:00 IST` (O(1) swap).
 pub(crate) fn publish_live_cas_universe(instruments: &[SubscribeInstrument]) {
     if instruments.is_empty() {
         return;
@@ -146,8 +147,10 @@ pub(crate) fn publish_live_cas_universe(instruments: &[SubscribeInstrument]) {
         }
     }
     if !eligible.is_empty() {
-        let truncated = eligible.len().saturating_sub(CAS_RESERVED_SLOTS);
-        set_cas_cohort_stats(eligible.len() as u64, 0, truncated as u64);
+        if !cas_live_snapshot().window_active {
+            let truncated = eligible.len().saturating_sub(CAS_RESERVED_SLOTS);
+            set_cas_cohort_stats(eligible.len() as u64, 0, truncated as u64);
+        }
         LIVE_CAS_UNIVERSE.store(Arc::new(eligible));
     }
 }
@@ -275,7 +278,7 @@ pub fn build_cas_cohort_prioritized(
             break;
         }
         let key = (inst.segment, inst.security_id);
-        // O(1) EXEMPT: HashSet::contains is O(1) on cold 15:29:45 cohort build
+        // O(1) EXEMPT: HashSet::contains is O(1) on cold 15:30:00 cohort build
         if inst.segment == ExchangeSegment::NseEquity && fno_set.contains(&key) && seen.insert(key)
         {
             out.push(inst);
@@ -338,7 +341,7 @@ pub fn build_cas_cohort(main_feed_instruments: &[SubscribeInstrument]) -> Vec<Su
 /// Pure, O(1).
 #[must_use]
 pub fn effective_cas_slot_budget(socket0_continuous: usize, socket_cap: usize) -> usize {
-    if socket0_continuous == 0 || socket0_continuous >= socket_cap {
+    if socket0_continuous == 0 {
         return CAS_RESERVED_SLOTS;
     }
     CAS_RESERVED_SLOTS.min(socket_cap.saturating_sub(socket0_continuous))
@@ -371,7 +374,11 @@ pub const fn cas_subscribe_applied_from_outcome(outcome: &CasOutcome) -> (usize,
                 (0, false)
             }
         }
-        CasOutcome::Refused { .. } | CasOutcome::Unsubscribed { .. } => (0, false),
+        // Transient disconnect left `cas_overlay.active` armed for reconnect replay;
+        // nothing is live on the wire right now until `replay_cas_overlay` runs.
+        CasOutcome::DeferredToReconnect { .. }
+        | CasOutcome::Refused { .. }
+        | CasOutcome::Unsubscribed { .. } => (0, false),
     }
 }
 
@@ -386,7 +393,7 @@ pub struct CasSchedule {
     pub unsubscribe_sod: u32,
 }
 
-/// O(1) per-session CAS delta computed between window subscribe (`15:29:45`)
+/// O(1) per-session CAS delta computed between window subscribe (`15:30:00`)
 /// and unsubscribe (`15:41:00`) so WAL refold / prior-day process totals never
 /// skew today's conservation audit.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -533,6 +540,31 @@ pub fn yyyymmdd(date: NaiveDate) -> u32 {
         .saturating_add(date.day())
 }
 
+/// Loads today's F&O underlying spot artifact, falling back up to 7 prior
+/// calendar days (matching `dhan_live_universe`'s 7-day instrument-cache window)
+/// so a single-day master download outage never drops F&O Tier-2 prioritization.
+/// Pure helper parameterized by loader for O(1) bounded probing (`<= 8` checks).
+pub fn load_fno_spot_instruments_with_fallback<F, E>(
+    today: NaiveDate,
+    mut loader: F,
+) -> (Vec<SubscribeInstrument>, Option<String>)
+where
+    F: FnMut(&str) -> Result<Vec<SubscribeInstrument>, E>,
+{
+    for offset in 0..=7_u64 {
+        let Some(probe_date) = today.checked_sub_days(chrono::Days::new(offset)) else {
+            break;
+        };
+        let date_str = probe_date.format("%Y-%m-%d").to_string();
+        if let Ok(spots) = loader(&date_str)
+            && !spots.is_empty()
+        {
+            return (spots, Some(date_str));
+        }
+    }
+    (Vec::new(), None)
+}
+
 /// Muhurat-first CAS schedule for IST `date`, reading the installed calendar. O(1).
 #[must_use]
 pub fn cas_schedule_for_day(date: NaiveDate) -> Option<CasSchedule> {
@@ -554,7 +586,9 @@ pub fn cas_schedule_for_info(
     if let Some((start, end)) = muhurat_secs
         && end > start
     {
-        let subscribe_sod = end.saturating_sub(615).max(start);
+        // Start CAS subscribe at exact start of Muhurat 10-min closing auction
+        // window (never 15s early during continuous trading).
+        let subscribe_sod = end.saturating_sub(600).max(start);
         let unsubscribe_sod = end.saturating_add(60).min(86_399);
         return Some(CasSchedule {
             session_day_ist,
@@ -601,7 +635,7 @@ impl Drop for CasWindowDropGuard {
 /// Prewarms CAS Prometheus handles idempotently, seeds `LIVE_CAS_UNIVERSE`,
 /// and stays armed whenever `[dhan_universe] cas_feed_enabled` is `true` — even
 /// if the boot cohort is initially empty — so `widen_running_session` can
-/// dynamically supply the cohort before `15:29:45 IST`.
+/// dynamically supply the cohort before `15:30:00 IST`.
 #[must_use]
 // TEST-EXEMPT: async wall-clock scheduler; pure schedule/cohort/split/delta/verdict/wait/ingest invariants are unit-tested below
 pub fn spawn_cas_scheduler(
@@ -610,6 +644,14 @@ pub fn spawn_cas_scheduler(
     questdb: QuestDbConfig,
 ) -> tokio::task::JoinHandle<()> {
     prewarm_cas_counters();
+    // Wave-23: unconditionally arm the `cas_session_audit` spill drain on every
+    // boot (even if `cas_feed_enabled=false` today) so any SEBI receipt spilled
+    // during an earlier QuestDB outage replays immediately and never stalls
+    // evening `drain_hold`. Idempotent (`OnceLock`-guarded).
+    let _ = tickvault_storage::audit_spill::spawn_audit_spill_drain_once(
+        tickvault_storage::audit_spill::AuditSpillTable::CasSessionAudit,
+        &questdb,
+    );
     publish_live_cas_universe(main_feed_instruments);
     if !cas_feed_enabled() {
         set_cas_window_state(false, 0, 0);
@@ -688,29 +730,77 @@ async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>, questdb: Q
             continue;
         }
 
-        // Dynamic runtime F&O-prioritized cohort build at `15:29:45 IST`:
-        // reads today's F&O underlying artifact off-worker so 100% of SEBI CAS
-        // 2.0 Phase-1 F&O stocks + Core NSE indices always land first inside
-        // Socket 0's available headroom.
-        let ist_date_str = today.format("%Y-%m-%d").to_string();
-        let fno_spots = match crate::depth20_static::read_fno_spot_instruments(&ist_date_str) {
-            Ok(spots) => spots,
-            Err(err) => {
-                warn!(
-                    date = %ist_date_str,
-                    %err,
-                    "CAS scheduler: today's F&O underlying artifact unreadable; building cohort from live universe order"
-                );
-                Vec::new()
+        // Mid-CAS boot guard: wait up to 30s for Socket 0's continuous
+        // subscription to land FIRST so `socket0_continuous_len()` is populated
+        // accurately before computing headroom and building the CAS cohort.
+        let wait_deadline = tokio::time::Instant::now() + CAS_MID_BOOT_WAIT_MAX;
+        while subscribed_wall_ms(0).is_none() && tokio::time::Instant::now() < wait_deadline {
+            if tx.is_closed() {
+                set_cas_window_state(false, 0, sched.session_day_ist);
+                return;
             }
-        };
+            tokio::time::sleep(CAS_MID_BOOT_POLL).await;
+        }
+
+        let (cur_date_after_wait, sod_now) = current_ist_date_and_sod();
+        if subscribed_wall_ms(0).is_none()
+            || cas_window_wait_expired(today, cur_date_after_wait, sod_now, sched.unsubscribe_sod)
+        {
+            set_cas_window_state(false, 0, sched.session_day_ist);
+            error!(
+                code = ErrorCode::CasCapture01Anomaly.code_str(),
+                severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
+                stage = "cas_mid_boot_skipped",
+                session_day_ist = sched.session_day_ist,
+                socket0_ready = subscribed_wall_ms(0).is_some(),
+                sod_now,
+                unsubscribe_sod = sched.unsubscribe_sod,
+                "CAS-CAPTURE-01: skipping CAS subscribe — Socket 0 not ready or window already closed"
+            );
+            tokio::time::sleep(CAS_MID_BOOT_RETRY_PAUSE).await;
+            continue;
+        }
+
+        // Dynamic runtime F&O-prioritized cohort build at `15:30:00 IST`:
+        // reads today's (or up to 7d prior cached) F&O underlying artifact
+        // off-worker so 100% of SEBI CAS 2.0 Phase-1 F&O stocks + Core NSE
+        // indices always land first inside Socket 0's available headroom.
+        let ist_date_str = today.format("%Y-%m-%d").to_string();
+        let (fno_spots, fno_date_loaded) = tokio::task::spawn_blocking(move || {
+            load_fno_spot_instruments_with_fallback(
+                today,
+                crate::depth20_static::read_fno_spot_instruments,
+            )
+        })
+        .await
+        .unwrap_or_else(|_| (Vec::new(), None));
+        match fno_date_loaded.as_deref() {
+            Some(loaded) if loaded == ist_date_str => {}
+            Some(loaded) => {
+                warn!(
+                    today = %ist_date_str,
+                    fallback_date = loaded,
+                    fno_count = fno_spots.len(),
+                    "CAS scheduler: today's F&O underlying artifact missing; using prior cached F&O artifact for Tier-2 prioritization"
+                );
+            }
+            None => {
+                error!(
+                    code = ErrorCode::CasCapture01Anomaly.code_str(),
+                    severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
+                    stage = "cas_fno_cache_missing",
+                    date = %ist_date_str,
+                    "CAS-CAPTURE-01: no F&O underlying artifact readable in last 7 days; falling back to live universe order"
+                );
+            }
+        }
         let socket_cap =
             usize::try_from(DhanEndpointType::MainFeed.max_instruments_per_connection())
                 .unwrap_or(5_000);
         let continuous_now = usize::try_from(socket0_continuous_len()).unwrap_or(0);
         let slot_budget = effective_cas_slot_budget(continuous_now, socket_cap);
-        let mut selection =
-            build_cas_cohort_prioritized(&live_cas_universe(), &fno_spots, slot_budget);
+        let universe_snap = live_cas_universe();
+        let mut selection = build_cas_cohort_prioritized(&universe_snap, &fno_spots, slot_budget);
         set_cas_cohort_stats(
             selection.universe_eligible as u64,
             selection.fno_included as u64,
@@ -738,7 +828,7 @@ async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>, questdb: Q
                 "CAS cohort prioritized Core NSE Indices + all F&O underlyings inside reserved 400 slots"
             );
         }
-        let cohort = std::mem::take(&mut selection.instruments);
+        let mut cohort = std::mem::take(&mut selection.instruments);
         if cohort.is_empty() {
             set_cas_window_state(false, 0, sched.session_day_ist);
             error!(
@@ -749,36 +839,6 @@ async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>, questdb: Q
                 "CAS-CAPTURE-01: dynamic CAS cohort is empty at subscribe time; retrying"
             );
             tokio::time::sleep(CAS_EMPTY_COHORT_RETRY_PAUSE).await;
-            continue;
-        }
-
-        // Mid-CAS boot guard: wait up to 30s for Socket 0's continuous
-        // subscription to land so CAS never races initial connect.
-        let wait_deadline = tokio::time::Instant::now() + CAS_MID_BOOT_WAIT_MAX;
-        while subscribed_wall_ms(0).is_none() && tokio::time::Instant::now() < wait_deadline {
-            if tx.is_closed() {
-                set_cas_window_state(false, 0, sched.session_day_ist);
-                return;
-            }
-            tokio::time::sleep(CAS_MID_BOOT_POLL).await;
-        }
-
-        let (cur_date_after_wait, sod_now) = current_ist_date_and_sod();
-        if subscribed_wall_ms(0).is_none()
-            || cas_window_wait_expired(today, cur_date_after_wait, sod_now, sched.unsubscribe_sod)
-        {
-            set_cas_window_state(false, 0, sched.session_day_ist);
-            error!(
-                code = ErrorCode::CasCapture01Anomaly.code_str(),
-                severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
-                stage = "cas_mid_boot_skipped",
-                session_day_ist = sched.session_day_ist,
-                socket0_ready = subscribed_wall_ms(0).is_some(),
-                sod_now,
-                unsubscribe_sod = sched.unsubscribe_sod,
-                "CAS-CAPTURE-01: skipping CAS subscribe — Socket 0 not ready or window already closed"
-            );
-            tokio::time::sleep(CAS_MID_BOOT_RETRY_PAUSE).await;
             continue;
         }
 
@@ -809,54 +869,85 @@ async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>, questdb: Q
 
         let remaining_secs = u64::from(sched.unsubscribe_sod.saturating_sub(sod_now).max(1));
         let expires_at = tokio::time::Instant::now() + Duration::from_secs(remaining_secs);
-        let (ack_tx, mut ack_rx) = tokio::sync::oneshot::channel();
-        let cmd = LiveSubscriptionCommand::CasSubscribe {
-            instruments: cohort,
-            session_day_ist: sched.session_day_ist,
-            expires_at,
-            ack: Some(ack_tx),
-        };
         let mut applied_subscribed: usize = 0;
         let mut sent_subscribe = false;
         let mut pending_ack: Option<tokio::sync::oneshot::Receiver<CasOutcome>> = None;
 
-        match tokio::time::timeout(CAS_CMD_SEND_TIMEOUT, tx.send(cmd)).await {
-            Ok(Ok(())) => {
-                sent_subscribe = true;
-                match tokio::time::timeout(CAS_CMD_ACK_TIMEOUT, &mut ack_rx).await {
-                    Ok(Ok(outcome)) => {
-                        let (aborted_now, _) = cas_abort_state();
-                        if aborted_now != 0 {
-                            record_cas_breaker_804_day(aborted_now);
-                        }
-                        if matches!(
-                            outcome,
-                            CasOutcome::Refused { .. }
-                                | CasOutcome::WireFailed {
-                                    sent: 0,
-                                    timed_out: false,
-                                    ..
+        // Send `CasSubscribe`, with one automatic adaptive re-trim retry if
+        // Socket 0 returned `REASON_ABOVE_CAP` (after publishing authoritative
+        // `guard.len()` into `SOCKET0_CONTINUOUS_LEN`).
+        for attempt in 0..2_u8 {
+            let requested_len = cohort.len();
+            let (ack_tx, mut ack_rx) = tokio::sync::oneshot::channel();
+            let cmd = LiveSubscriptionCommand::CasSubscribe {
+                instruments: cohort,
+                session_day_ist: sched.session_day_ist,
+                expires_at,
+                ack: Some(ack_tx),
+            };
+            cohort = Vec::new();
+
+            match tokio::time::timeout(CAS_CMD_SEND_TIMEOUT, tx.send(cmd)).await {
+                Ok(Ok(())) => {
+                    sent_subscribe = true;
+                    match tokio::time::timeout(CAS_CMD_ACK_TIMEOUT, &mut ack_rx).await {
+                        Ok(Ok(outcome)) => {
+                            let (aborted_now, _) = cas_abort_state();
+                            if aborted_now != 0 {
+                                record_cas_breaker_804_day(aborted_now);
+                            }
+                            if attempt == 0
+                                && matches!(
+                                    outcome,
+                                    CasOutcome::Refused {
+                                        reason: CasOutcome::REASON_ABOVE_CAP
+                                    }
+                                )
+                            {
+                                let refreshed_cont =
+                                    usize::try_from(socket0_continuous_len()).unwrap_or(0);
+                                let refreshed_budget =
+                                    effective_cas_slot_budget(refreshed_cont, socket_cap);
+                                if refreshed_budget > 0 && refreshed_budget < requested_len {
+                                    let mut retrimmed = build_cas_cohort_prioritized(
+                                        &universe_snap,
+                                        &fno_spots,
+                                        refreshed_budget,
+                                    );
+                                    set_cas_cohort_stats(
+                                        retrimmed.universe_eligible as u64,
+                                        retrimmed.fno_included as u64,
+                                        retrimmed.truncated as u64,
+                                    );
+                                    cohort = std::mem::take(&mut retrimmed.instruments);
+                                    selection = retrimmed;
+                                    if !cohort.is_empty() {
+                                        warn!(
+                                            session_day_ist = sched.session_day_ist,
+                                            socket0_continuous = refreshed_cont,
+                                            refreshed_budget,
+                                            selected = cohort.len(),
+                                            "CAS subscribe hit above_cap race; retrying once with trimmed prioritized cohort"
+                                        );
+                                        sent_subscribe = false;
+                                        continue;
+                                    }
                                 }
-                        ) {
-                            sent_subscribe = false;
-                        }
-                        let (subscribed, full_ok) = cas_subscribe_applied_from_outcome(&outcome);
-                        if full_ok {
-                            applied_subscribed = subscribed;
-                            set_cas_window_state_with_base(
-                                true,
-                                subscribed as u64,
-                                sched.session_day_ist,
-                                Some(start_snap.total_packets()),
-                            );
-                            info!(
-                                session_day_ist = sched.session_day_ist,
-                                subscribed,
-                                fno_included = selection.fno_included,
-                                "CAS overlay subscribed on Socket 0 (RequestCode 23)"
-                            );
-                        } else {
-                            if subscribed > 0 && aborted_now != sched.session_day_ist {
+                            }
+                            if matches!(
+                                outcome,
+                                CasOutcome::Refused { .. }
+                                    | CasOutcome::WireFailed {
+                                        sent: 0,
+                                        timed_out: false,
+                                        ..
+                                    }
+                            ) {
+                                sent_subscribe = false;
+                            }
+                            let (subscribed, full_ok) =
+                                cas_subscribe_applied_from_outcome(&outcome);
+                            if full_ok {
                                 applied_subscribed = subscribed;
                                 set_cas_window_state_with_base(
                                     true,
@@ -864,61 +955,89 @@ async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>, questdb: Q
                                     sched.session_day_ist,
                                     Some(start_snap.total_packets()),
                                 );
-                            } else {
+                                info!(
+                                    session_day_ist = sched.session_day_ist,
+                                    subscribed,
+                                    fno_included = selection.fno_included,
+                                    "CAS overlay subscribed on Socket 0 (RequestCode 23)"
+                                );
+                            } else if matches!(outcome, CasOutcome::DeferredToReconnect { .. }) {
+                                // Overlay remains armed in `cas_overlay.active` for
+                                // `replay_cas_overlay`; keep `sent_subscribe = true` so
+                                // 15:41 always sends `CasUnsubscribe`, and promote
+                                // `window_active` as soon as `cas_overlay_live_len() > 0`.
                                 set_cas_window_state(false, 0, sched.session_day_ist);
+                                warn!(
+                                    session_day_ist = sched.session_day_ist,
+                                    outcome = ?outcome,
+                                    "Socket 0 disconnected transiently during CAS subscribe; overlay remains armed for reconnect replay"
+                                );
+                            } else {
+                                if subscribed > 0 && aborted_now != sched.session_day_ist {
+                                    applied_subscribed = subscribed;
+                                    set_cas_window_state_with_base(
+                                        true,
+                                        subscribed as u64,
+                                        sched.session_day_ist,
+                                        Some(start_snap.total_packets()),
+                                    );
+                                } else {
+                                    set_cas_window_state(false, 0, sched.session_day_ist);
+                                }
+                                error!(
+                                    code = ErrorCode::CasCapture01Anomaly.code_str(),
+                                    severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
+                                    stage = "cas_subscribe_outcome",
+                                    outcome = ?outcome,
+                                    partial_subscribed = subscribed,
+                                    "CAS-CAPTURE-01: Socket 0 did not cleanly apply full CAS overlay"
+                                );
                             }
+                        }
+                        Ok(Err(_)) => {
+                            set_cas_window_state(false, 0, sched.session_day_ist);
                             error!(
                                 code = ErrorCode::CasCapture01Anomaly.code_str(),
                                 severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
-                                stage = "cas_subscribe_outcome",
-                                outcome = ?outcome,
-                                partial_subscribed = subscribed,
-                                "CAS-CAPTURE-01: Socket 0 did not cleanly apply full CAS overlay"
+                                stage = "cas_subscribe_ack_timeout",
+                                "CAS-CAPTURE-01: Socket 0 dropped CAS subscribe ack channel"
+                            );
+                        }
+                        Err(_) => {
+                            // Keep watching `ack_rx` inside the wait loop: if Socket 0 was
+                            // mid-reconnect and applies CasSubscribe seconds later, we promote
+                            // `applied_subscribed` and `window_active` immediately instead of
+                            // staying blind on `/dashboard` and skipping the daily audit!
+                            pending_ack = Some(ack_rx);
+                            set_cas_window_state(false, 0, sched.session_day_ist);
+                            error!(
+                                code = ErrorCode::CasCapture01Anomaly.code_str(),
+                                severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
+                                stage = "cas_subscribe_ack_timeout",
+                                "CAS-CAPTURE-01: timed out waiting 20s for Socket 0 CAS subscribe ack; continuing to monitor late ack"
                             );
                         }
                     }
-                    Ok(Err(_)) => {
-                        set_cas_window_state(false, 0, sched.session_day_ist);
-                        error!(
-                            code = ErrorCode::CasCapture01Anomaly.code_str(),
-                            severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
-                            stage = "cas_subscribe_ack_timeout",
-                            "CAS-CAPTURE-01: Socket 0 dropped CAS subscribe ack channel"
-                        );
-                    }
-                    Err(_) => {
-                        // Keep watching `ack_rx` inside the wait loop: if Socket 0 was
-                        // mid-reconnect and applies CasSubscribe seconds later, we promote
-                        // `applied_subscribed` and `window_active` immediately instead of
-                        // staying blind on `/dashboard` and skipping the daily audit!
-                        pending_ack = Some(ack_rx);
-                        set_cas_window_state(false, 0, sched.session_day_ist);
-                        error!(
-                            code = ErrorCode::CasCapture01Anomaly.code_str(),
-                            severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
-                            stage = "cas_subscribe_ack_timeout",
-                            "CAS-CAPTURE-01: timed out waiting 20s for Socket 0 CAS subscribe ack; continuing to monitor late ack"
-                        );
-                    }
+                }
+                Ok(Err(_)) => {
+                    set_cas_window_state(false, 0, sched.session_day_ist);
+                    return;
+                }
+                Err(_) => {
+                    set_cas_window_state(false, 0, sched.session_day_ist);
+                    error!(
+                        code = ErrorCode::CasCapture01Anomaly.code_str(),
+                        severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
+                        stage = "cas_subscribe_send_timeout",
+                        "CAS-CAPTURE-01: timed out sending CAS subscribe command to Socket 0"
+                    );
                 }
             }
-            Ok(Err(_)) => {
-                set_cas_window_state(false, 0, sched.session_day_ist);
-                return;
-            }
-            Err(_) => {
-                set_cas_window_state(false, 0, sched.session_day_ist);
-                error!(
-                    code = ErrorCode::CasCapture01Anomaly.code_str(),
-                    severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
-                    stage = "cas_subscribe_send_timeout",
-                    "CAS-CAPTURE-01: timed out sending CAS subscribe command to Socket 0"
-                );
-            }
+            break;
         }
 
         // Wait until unsubscribe time (watching midnight rollover, 804/805/806 abort,
-        // late subscribe ack after reconnect, and channel close).
+        // late subscribe ack after reconnect, reconnect replay promotion, and channel close).
         let mut aborted_mid_window = false;
         loop {
             if let Some(ref mut rx) = pending_ack {
@@ -943,24 +1062,31 @@ async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>, questdb: Q
                                 subscribed,
                                 "Socket 0 late CAS subscribe ack arrived after reconnect; promoted window active"
                             );
+                        } else if matches!(outcome, CasOutcome::DeferredToReconnect { .. }) {
+                            // Keep `sent_subscribe = true`; reconnect replay below will promote.
+                            set_cas_window_state(false, 0, sched.session_day_ist);
+                        } else {
+                            // Explicit rollback if an earlier poll had promoted prematurely
+                            // before a late Refused / WireFailed(0) ack arrived.
+                            applied_subscribed = 0;
+                            if matches!(
+                                outcome,
+                                CasOutcome::Refused { .. }
+                                    | CasOutcome::WireFailed {
+                                        sent: 0,
+                                        timed_out: false,
+                                        ..
+                                    }
+                            ) {
+                                sent_subscribe = false;
+                            }
+                            set_cas_window_state(false, 0, sched.session_day_ist);
                         }
                     }
                     Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
                         pending_ack = None;
                     }
-                    Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
-                        // Also reconcile if Socket 0 already published live overlay len.
-                        let live_len = usize::try_from(cas_overlay_live_len()).unwrap_or(0);
-                        if live_len > 0 && applied_subscribed == 0 {
-                            applied_subscribed = live_len;
-                            set_cas_window_state_with_base(
-                                true,
-                                live_len as u64,
-                                sched.session_day_ist,
-                                Some(start_snap.total_packets()),
-                            );
-                        }
-                    }
+                    Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
                 }
             }
 
@@ -973,6 +1099,20 @@ async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>, questdb: Q
                 aborted_mid_window = true;
                 set_cas_window_state(false, 0, sched.session_day_ist);
                 break;
+            }
+            // Unconditionally reconcile `cas_overlay_live_len()` so reconnect replay
+            // after `DeferredToReconnect`, partial send, or late ack promotes
+            // `applied_subscribed` and `window_active` without staying blind.
+            let live_len = usize::try_from(cas_overlay_live_len()).unwrap_or(0);
+            if live_len > applied_subscribed {
+                sent_subscribe = true;
+                applied_subscribed = live_len;
+                set_cas_window_state_with_base(
+                    true,
+                    live_len as u64,
+                    sched.session_day_ist,
+                    Some(start_snap.total_packets()),
+                );
             }
             if tx.is_closed() {
                 set_cas_window_state(false, 0, sched.session_day_ist);
@@ -1004,8 +1144,9 @@ async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>, questdb: Q
         }
 
         // Always send idempotent CasUnsubscribe whenever CasSubscribe reached Socket 0
-        // (covers partial WireFailed AND late-ack so the overlay never leaks).
-        if !aborted_mid_window && sent_subscribe {
+        // OR any CAS overlay is live on the wire (covers DeferredToReconnect, partial
+        // WireFailed, and late-ack so the overlay never leaks past 15:41).
+        if !aborted_mid_window && (sent_subscribe || cas_overlay_live_len() > 0) {
             let (unsub_tx, unsub_rx) = tokio::sync::oneshot::channel();
             let unsub_cmd = LiveSubscriptionCommand::CasUnsubscribe {
                 session_day_ist: sched.session_day_ist,
@@ -1488,10 +1629,21 @@ mod tests {
                 "F&O underlying {fno_inst:?} must never be dropped by NTM truncation"
             );
         }
-        // Also verify headroom trimming on full_master fallback (e.g. 4650 continuous on Socket 0 -> 350 slots).
+        // Also verify headroom trimming on full_master fallback (e.g. 4650 continuous on Socket 0 -> 350 slots,
+        // and full 5,000 continuous -> 0 slots instead of sending a guaranteed-refused 400-instrument batch).
         assert_eq!(effective_cas_slot_budget(4_650, 5_000), 350);
+        assert_eq!(effective_cas_slot_budget(5_000, 5_000), 0);
         assert_eq!(effective_cas_slot_budget(869, 5_000), CAS_RESERVED_SLOTS);
         assert_eq!(effective_cas_slot_budget(0, 5_000), CAS_RESERVED_SLOTS);
+
+        // DeferredToReconnect reports 0 live on wire right now (reconnect replay will promote).
+        assert_eq!(
+            cas_subscribe_applied_from_outcome(&CasOutcome::DeferredToReconnect {
+                sent: 0,
+                total: 400,
+            }),
+            (0, false)
+        );
 
         // Legacy wrapper still filters & caps cleanly.
         let basic = build_cas_cohort(&universe);
@@ -1500,6 +1652,28 @@ mod tests {
             i.segment,
             ExchangeSegment::IdxI | ExchangeSegment::NseEquity
         )));
+    }
+
+    #[test]
+    fn test_load_fno_spot_instruments_with_fallback_recovers_prior_trading_day_cache() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 11).expect("valid date");
+        let reliance = inst(ExchangeSegment::NseEquity, 2885);
+        // Today (Dec 11) missing, yesterday (Dec 10) present -> loads Dec 10!
+        let (spots, loaded_date) = load_fno_spot_instruments_with_fallback(today, |d| {
+            if d == "2026-12-10" {
+                Ok(vec![reliance])
+            } else {
+                anyhow::bail!("missing {d}")
+            }
+        });
+        assert_eq!(spots, vec![reliance]);
+        assert_eq!(loaded_date.as_deref(), Some("2026-12-10"));
+
+        // All 8 days missing -> returns empty cleanly without panic.
+        let (none_spots, none_date) =
+            load_fno_spot_instruments_with_fallback(today, |_| anyhow::bail!("all missing"));
+        assert!(none_spots.is_empty());
+        assert_eq!(none_date, None);
     }
 
     #[test]
@@ -1515,7 +1689,7 @@ mod tests {
         )
         .expect("Muhurat session must schedule CAS even when trading == false");
         assert_eq!(muhurat.session_day_ist, 20_261_108);
-        assert_eq!(muhurat.subscribe_sod, 19 * 3600 - 615);
+        assert_eq!(muhurat.subscribe_sod, 19 * 3600 - 600);
         assert_eq!(muhurat.unsubscribe_sod, 19 * 3600 + 60);
 
         let tuesday = NaiveDate::from_ymd_opt(2026, 12, 8).expect("valid date");
@@ -1529,7 +1703,7 @@ mod tests {
         )
         .expect("regular trading day");
         assert_eq!(reg.session_day_ist, 20_261_208);
-        assert_eq!(reg.subscribe_sod, 15 * 3600 + 29 * 60 + 45);
+        assert_eq!(reg.subscribe_sod, 15 * 3600 + 30 * 60);
         assert_eq!(reg.unsubscribe_sod, 15 * 3600 + 41 * 60);
 
         assert_eq!(

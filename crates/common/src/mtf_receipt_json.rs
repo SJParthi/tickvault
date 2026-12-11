@@ -271,4 +271,107 @@ mod tests {
                 .is_null()
         );
     }
+
+    #[test]
+    fn mtf_visitors_handle_primitives_non_numeric_keys_disputed_values_and_extension_fields() {
+        // Scalar accepts i64, u64, f64; non-scalar shapes collapse numeric/primitive inputs to null.
+        assert_eq!(
+            serde_json::from_str::<MtfScalar>("-42").unwrap().0,
+            Value::from(-42_i64)
+        );
+        assert!(
+            serde_json::from_str::<MtfLeverage>("-42")
+                .unwrap()
+                .0
+                .is_null()
+        );
+        assert!(
+            serde_json::from_str::<MtfLeverage>("42")
+                .unwrap()
+                .0
+                .is_null()
+        );
+        assert!(
+            serde_json::from_str::<MtfLeverage>("1.5")
+                .unwrap()
+                .0
+                .is_null()
+        );
+        assert!(
+            serde_json::from_str::<MtfHistory>("-7")
+                .unwrap()
+                .0
+                .is_null()
+        );
+        assert!(serde_json::from_str::<MtfHistory>("7").unwrap().0.is_null());
+        assert!(
+            serde_json::from_str::<MtfHistory>("2.5")
+                .unwrap()
+                .0
+                .is_null()
+        );
+        assert!(
+            serde_json::from_str::<MtfHistory>("true")
+                .unwrap()
+                .0
+                .is_null()
+        );
+        assert!(
+            serde_json::from_str::<MtfHistory>("null")
+                .unwrap()
+                .0
+                .is_null()
+        );
+        assert!(
+            serde_json::from_str::<MtfHistory>("\"x\"")
+                .unwrap()
+                .0
+                .is_null()
+        );
+        assert!(
+            serde_json::from_str::<MtfLeverage>("[1,2]")
+                .unwrap()
+                .0
+                .is_null()
+        );
+        assert!(
+            serde_json::from_str::<MtfHistory>("{}")
+                .unwrap()
+                .0
+                .is_null()
+        );
+
+        // Non-u64 keys are skipped; non-numeric scalar in WireMap marks the ID disputed.
+        let disk = r#"{"observed_at_epoch_secs":1,"leverage_by_security_id":{"not_a_num":4,"1333":"bad","1333":5,"2885":4.5}}"#;
+        let terms: crate::operator_movers_universe::MtfTerms = serde_json::from_str(disk).unwrap();
+        assert!(!terms.leverage_by_security_id.contains_key(&1333));
+        assert_eq!(terms.leverage_by_security_id.get(&2885), Some(&4.5));
+
+        // Unknown extension fields inside an interval are ignored without dropping valid fields.
+        let hist = r#"[{"mtf_observed_at_epoch_secs":100,"unknown_ext":{"nested":[1,2]},"mtf_leverage_by_security_id":{"bad":1,"1333":3}}]"#;
+        let parsed = serde_json::from_str::<MtfHistory>(hist).unwrap().0;
+        let arr = parsed.as_array().unwrap();
+        assert_eq!(arr.len(), 1);
+        assert_eq!(arr[0]["mtf_observed_at_epoch_secs"], Value::from(100));
+        assert!(arr[0].get("unknown_ext").is_none());
+
+        // Exercise `Visitor::expecting` on both `Shape` and `WireMap`.
+        let err_wire = serde_json::from_str::<crate::operator_movers_universe::MtfTerms>(
+            r#"{"observed_at_epoch_secs":1,"leverage_by_security_id":[]}"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err_wire.contains("an NSE equity leverage map"),
+            "{err_wire}"
+        );
+
+        struct ExpectShape(Shape);
+        impl fmt::Display for ExpectShape {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                serde::de::Visitor::expecting(&self.0, f)
+            }
+        }
+        assert_eq!(ExpectShape(Shape::Scalar).to_string(), "an MTF proof");
+    }
 }

@@ -892,7 +892,7 @@ fn publish_depth200_held_is_called_at_every_held_set_change() {
             assert!(next.starts_with("note_held_cleared("), "line {i}: {next}");
         }
     }
-    assert_eq!((sized, zeroed), (5, 2));
+    assert_eq!((sized, zeroed), (6, 2));
     // The swap arm (which can change the depth-200 contract) and its
     // emptied path are covered too.
     assert!(prod.contains("                    note_held_set(supervisor, guard);\n                }\n                Ok(LiveSubscriptionCommand::ProbeUnsubscribe {"));

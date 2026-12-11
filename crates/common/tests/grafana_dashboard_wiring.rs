@@ -49,14 +49,21 @@ fn shipped_cw_metrics(root: &Path) -> HashSet<String> {
     metrics
 }
 
-fn cas_snapshots_schema_columns(root: &Path) -> HashSet<String> {
-    let src = std::fs::read_to_string(root.join("crates/storage/src/cas_persistence.rs"))
-        .expect("crates/storage/src/cas_persistence.rs must exist"); // APPROVED: test
+fn parse_schema_columns(
+    root: &Path,
+    rel_path: &str,
+    const_name: &str,
+    min_cols: usize,
+) -> HashSet<String> {
+    let src = std::fs::read_to_string(root.join(rel_path))
+        .unwrap_or_else(|e| panic!("{rel_path} must exist: {e}")); // APPROVED: test
     let start = src
-        .find("const CAS_SNAPSHOTS_COLUMNS")
-        .expect("CAS_SNAPSHOTS_COLUMNS must exist");
+        .find(const_name)
+        .unwrap_or_else(|| panic!("{const_name} must exist in {rel_path}"));
     let slice = &src[start..];
-    let end = slice.find("];").expect("CAS_SNAPSHOTS_COLUMNS closing ];");
+    let end = slice
+        .find("];")
+        .unwrap_or_else(|| panic!("{const_name} closing ]; in {rel_path}"));
     let body = &slice[..end];
     let mut cols = HashSet::new();
     for line in body.lines() {
@@ -68,19 +75,25 @@ fn cas_snapshots_schema_columns(root: &Path) -> HashSet<String> {
         }
     }
     assert!(
-        cols.len() >= 40,
-        "expected >= 40 columns in CAS_SNAPSHOTS_COLUMNS, parsed {}",
+        cols.len() >= min_cols,
+        "expected >= {min_cols} columns in {const_name}, parsed {}",
         cols.len()
     );
     cols
 }
 
-fn verify_cas_snapshots_sql_columns(sql: &str, schema_cols: &HashSet<String>) {
+fn verify_table_sql_columns(
+    sql: &str,
+    table_name: &str,
+    const_name: &str,
+    schema_cols: &HashSet<String>,
+) {
     let lower = sql.to_ascii_lowercase();
     let Some(sel_pos) = lower.find("select ") else {
         return;
     };
-    let Some(from_pos) = lower.find(" from cas_snapshots") else {
+    let needle = format!(" from {table_name}");
+    let Some(from_pos) = lower.find(&needle) else {
         return;
     };
     let projection = &sql[sel_pos + 7..from_pos];
@@ -113,13 +126,13 @@ fn verify_cas_snapshots_sql_columns(sql: &str, schema_cols: &HashSet<String>) {
         }
         assert!(
             schema_cols.contains(expr),
-            "Grafana cas_snapshots panel selects unknown column `{expr}` (not in CAS_SNAPSHOTS_COLUMNS): {sql}"
+            "Grafana {table_name} panel selects unknown column `{expr}` (not in {const_name}): {sql}"
         );
         verified_cols += 1;
     }
     assert!(
         verified_cols >= 1,
-        "Grafana cas_snapshots projection should validate at least one bare column: {sql}"
+        "Grafana {table_name} projection should validate at least one bare column: {sql}"
     );
 }
 
@@ -133,7 +146,18 @@ fn grafana_operator_dashboard_json_is_valid_and_uses_only_shipped_metrics() {
         serde_json::from_str(&raw).expect("tickvault-operator-dashboard.json must be valid JSON");
 
     let shipped = shipped_cw_metrics(&root);
-    let cas_cols = cas_snapshots_schema_columns(&root);
+    let cas_cols = parse_schema_columns(
+        &root,
+        "crates/storage/src/cas_persistence.rs",
+        "const CAS_SNAPSHOTS_COLUMNS",
+        40,
+    );
+    let cas_audit_cols = parse_schema_columns(
+        &root,
+        "crates/storage/src/cas_session_audit_persistence.rs",
+        "const CAS_SESSION_AUDIT_COLUMNS",
+        20,
+    );
     let panels = dash["panels"]
         .as_array()
         .expect("dashboard must contain panels array");
@@ -144,6 +168,7 @@ fn grafana_operator_dashboard_json_is_valid_and_uses_only_shipped_metrics() {
 
     let mut cw_metrics_checked = 0usize;
     let mut sql_panels_checked = 0usize;
+    let mut cas_audit_panels_checked = 0usize;
 
     for panel in panels {
         let Some(targets) = panel.get("targets").and_then(serde_json::Value::as_array) else {
@@ -180,7 +205,25 @@ fn grafana_operator_dashboard_json_is_valid_and_uses_only_shipped_metrics() {
                         sql.contains(" ts ") || sql.contains(" ts)") || sql.contains(" ts,"),
                         "Grafana cas_snapshots query must reference real designated timestamp `ts`: {sql}"
                     );
-                    verify_cas_snapshots_sql_columns(sql, &cas_cols);
+                    verify_table_sql_columns(
+                        sql,
+                        "cas_snapshots",
+                        "CAS_SNAPSHOTS_COLUMNS",
+                        &cas_cols,
+                    );
+                }
+                if sql.to_ascii_lowercase().contains("from cas_session_audit") {
+                    assert!(
+                        sql.contains(" ts ") || sql.contains(" ts)") || sql.contains(" ts,"),
+                        "Grafana cas_session_audit query must reference real designated timestamp `ts`: {sql}"
+                    );
+                    verify_table_sql_columns(
+                        sql,
+                        "cas_session_audit",
+                        "CAS_SESSION_AUDIT_COLUMNS",
+                        &cas_audit_cols,
+                    );
+                    cas_audit_panels_checked += 1;
                 }
                 sql_panels_checked += 1;
             }
@@ -192,7 +235,11 @@ fn grafana_operator_dashboard_json_is_valid_and_uses_only_shipped_metrics() {
         "expected >= 10 verified CloudWatch metric targets, got {cw_metrics_checked}"
     );
     assert!(
-        sql_panels_checked >= 3,
-        "expected >= 3 read-only QuestDB SQL targets (ticks + cas_snapshots), got {sql_panels_checked}"
+        sql_panels_checked >= 4,
+        "expected >= 4 read-only QuestDB SQL targets (ticks + cas_snapshots + cas_session_audit), got {sql_panels_checked}"
+    );
+    assert!(
+        cas_audit_panels_checked >= 1,
+        "expected >= 1 Grafana panel querying cas_session_audit"
     );
 }

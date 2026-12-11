@@ -10982,6 +10982,8 @@ where
                                 // can offer it again instead of filtering it
                                 // out forever on a stale "already sent" set.
                                 let not_held = guard.take_from(start + sent);
+                                publish_connection_instruments(&supervisor.slot(), guard.len());
+                                note_held_set(supervisor, guard);
                                 error!(
                                     code = ErrorCode::WsGapSubscriptionBatching.code_str(),
                                     endpoint = supervisor.slot().endpoint.as_str(),
@@ -12344,10 +12346,10 @@ mod tests {
             })
             .count();
         assert_eq!(
-            sized, 5,
-            "the confirmed subscribe, the top-up arm and the in-place resubscribe (applied, \
-             stopped in its unsubscribe leg, stopped in its subscribe leg) must publish the \
-             live held count"
+            sized, 6,
+            "the confirmed subscribe, the top-up applied and truncated arms, and the in-place \
+             resubscribe (applied, stopped in its unsubscribe leg, stopped in its subscribe leg) \
+             must publish the live held count"
         );
         assert!(
             src.contains("CONN_INSTRUMENTS_HELD_GAUGE: &str = \"tv_dhan_ws_conn_instruments\""),

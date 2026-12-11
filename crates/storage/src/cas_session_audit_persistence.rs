@@ -275,9 +275,9 @@ pub async fn ensure_cas_session_audit_table(questdb_config: &QuestDbConfig) -> b
                 warn!(
                     ?err,
                     stmt = %stmt,
-                    "cas_session_audit DDL request failed"
+                    "cas_session_audit DDL request failed; short-circuiting remaining statements"
                 );
-                all_ok = false;
+                return false;
             }
         }
     }
@@ -401,31 +401,32 @@ async fn write_or_queue_cas_session_audit_row_with_spool(
         }
     }
 
+    // Spill FIRST via `audit_spill::spill_failed_batch` (updates
+    // `tv_audit_spill_rows_total` / `tv_audit_spill_refused_rows_total`), then
+    // ensure the drain task is armed AFTER the file exists on disk.
+    let spilled = crate::audit_spill::spill_failed_batch(Some(spool), &payload, 1);
     if spawn_drain {
         let _ = crate::audit_spill::spawn_audit_spill_drain_once(
             AuditSpillTable::CasSessionAudit,
             questdb_config,
         );
     }
-    match spool.spill(&payload, 1) {
-        Ok(_) => {
-            warn!(
-                verdict = row.verdict,
-                reason = row.reason,
-                "spooled daily cas_session_audit receipt to data/spill/audit/cas_session_audit/"
-            );
-            CasSessionAuditWriteOutcome::Spilled
-        }
-        Err(err) => {
-            error!(
-                code = ErrorCode::CasCapture01Anomaly.code_str(),
-                severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
-                stage = "cas_audit_spill_failed",
-                ?err,
-                "CAS-CAPTURE-01: failed spooling daily cas_session_audit receipt"
-            );
-            CasSessionAuditWriteOutcome::Failed
-        }
+    if spilled {
+        warn!(
+            verdict = row.verdict,
+            reason = row.reason,
+            "spooled daily cas_session_audit receipt to data/spill/audit/cas_session_audit/"
+        );
+        CasSessionAuditWriteOutcome::Spilled
+    } else {
+        error!(
+            code = ErrorCode::CasCapture01Anomaly.code_str(),
+            severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
+            stage = "cas_audit_spill_failed",
+            verdict = row.verdict,
+            "CAS-CAPTURE-01: failed spooling daily cas_session_audit receipt"
+        );
+        CasSessionAuditWriteOutcome::Failed
     }
 }
 

@@ -1533,8 +1533,8 @@ pub struct DhanUniverseConfig {
     pub subscribe_reconcile_auto_resubscribe: bool,
 
     /// Whether the dynamic Socket-0 DhanHQ v2.6 Closing Auction Session (CAS)
-    /// overlay (`RequestCode: 23/24`) is enabled during the 15:29:45–15:41:00
-    /// IST window (Wave-19B, SEBI CAS 2.0). Default `false` (fail-safe):
+    /// overlay (`RequestCode: 23/24`) is enabled during the 15:30:00–15:41:00
+    /// IST window (Wave-19B/23, SEBI CAS 2.0). Default `false` (fail-safe):
     /// absent key leaves Socket 0 byte-identical with zero CAS traffic.
     /// Production opts in via `config/production.toml`.
     #[serde(default)]

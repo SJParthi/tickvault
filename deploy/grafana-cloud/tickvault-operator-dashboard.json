@@ -468,6 +468,21 @@
           "refId": "A"
         }
       ]
+    },
+    {
+      "datasource": { "type": "grafana-postgresql-datasource", "uid": "${DS_QUESTDB}" },
+      "gridPos": { "h": 6, "w": 24, "x": 0, "y": 32 },
+      "id": 21,
+      "title": "CAS Daily Session Audits — SEBI 5-Year Verdict & DB Cross-Check (Read-Only)",
+      "type": "table",
+      "targets": [
+        {
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT dateadd('m', -330, ts) AS audited_at, trading_date_ist, verdict, reason, cohort_fno_count, subscribed, aborted_today, abort_code, rows_staged, rows_encoded, db_cas_rows, dlq_rescued, dlq_replayed FROM cas_session_audit ORDER BY ts DESC LIMIT 30;",
+          "refId": "A"
+        }
+      ]
     }
   ],
   "refresh": "30s",

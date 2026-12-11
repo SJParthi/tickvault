@@ -54,9 +54,10 @@ pub const WIPE_QUESTDB_COMMANDS: [&str; 11] = [
     r#"systemctl disable tickvault || true"#,
     // 2026-10-28 (Quote 44 review): `instrument-cache` is NOT removed: its dated
     // snapshot files may not have a verified cold-bucket copy yet (Quote 44
-    // REJECTs deleting one before it has). Wave-22: `wipe-questdb` also spares
-    // SEBI-retained `data/spill/audit`, `data/dlq/cas`, and `held-cas_snapshots-*.ilp`.
-    r#"rm -rf /opt/tickvault/data/ws_wal /opt/tickvault/data/groww 2>/dev/null || true; find /opt/tickvault/data/spill -mindepth 1 -maxdepth 1 ! -name audit ! -name ticks -exec rm -rf {} + 2>/dev/null || true; find /opt/tickvault/data/spill/ticks -mindepth 1 ! -name 'held-cas_snapshots-*.ilp' -exec rm -rf {} + 2>/dev/null || true; find /opt/tickvault/data/dlq -mindepth 1 -maxdepth 1 ! -name cas -exec rm -rf {} + 2>/dev/null || true"#,
+    // REJECTs deleting one before it has). Wave-22/23: `wipe-questdb` also spares
+    // SEBI-retained `data/spill/audit`, `data/dlq/cas`, `held-cas_snapshots-*.ilp`,
+    // and quarantined `data/spill/ticks/quarantine/held-cas_snapshots-*`.
+    r#"rm -rf /opt/tickvault/data/ws_wal /opt/tickvault/data/groww 2>/dev/null || true; find /opt/tickvault/data/spill -mindepth 1 -maxdepth 1 ! -name audit ! -name ticks -exec rm -rf {} + 2>/dev/null || true; find /opt/tickvault/data/spill/ticks -mindepth 1 -maxdepth 1 ! -name 'held-cas_snapshots-*.ilp' ! -name quarantine -exec rm -rf {} + 2>/dev/null || true; find /opt/tickvault/data/spill/ticks/quarantine -mindepth 1 ! -name 'held-cas_snapshots-*' -exec rm -rf {} + 2>/dev/null || true; find /opt/tickvault/data/dlq -mindepth 1 -maxdepth 1 ! -name cas -exec rm -rf {} + 2>/dev/null || true"#,
     r#"rm -f /opt/tickvault/data/*/live-ticks.ndjson /opt/tickvault/data/*/*-status.json 2>/dev/null || true"#,
     r#"echo 'OK: feed capture/replay sources removed (ws_wal, groww, non-SEBI spill/dlq); instrument snapshots and SEBI CAS/audit files kept'"#,
     // 2026-08-01 (operator directive — pure Rust, nowhere the banned runtime):
@@ -372,6 +373,9 @@ if [ -d /opt/tickvault/data/dlq/cas ] && [ -n "$(find /opt/tickvault/data/dlq/ca
 fi
 if [ -n "$(find /opt/tickvault/data/spill/ticks -maxdepth 1 -type f -name 'held-cas_snapshots-*.ilp' -print -quit 2>/dev/null)" ]; then
   mkdir -p "$OUT/cas-unreplayed/spill" && cp -a /opt/tickvault/data/spill/ticks/held-cas_snapshots-*.ilp "$OUT/cas-unreplayed/spill/" || sebi_abort 'Could not copy un-replayed held CAS spill files.'
+fi
+if [ -d /opt/tickvault/data/spill/ticks/quarantine ] && [ -n "$(find /opt/tickvault/data/spill/ticks/quarantine -maxdepth 1 -type f -name 'held-cas_snapshots-*' -print -quit 2>/dev/null)" ]; then
+  mkdir -p "$OUT/cas-unreplayed/spill-quarantine" && cp -a /opt/tickvault/data/spill/ticks/quarantine/held-cas_snapshots-* "$OUT/cas-unreplayed/spill-quarantine/" || sebi_abort 'Could not copy quarantined held CAS spill files.'
 fi
 if [ -d /opt/tickvault/data/spill/audit ] && [ -n "$(find /opt/tickvault/data/spill/audit -type f -print -quit 2>/dev/null)" ]; then
   mkdir -p "$OUT/sebi-audit-spill" && cp -a /opt/tickvault/data/spill/audit/. "$OUT/sebi-audit-spill/" || sebi_abort 'Could not copy un-replayed SEBI audit spill files.'
