@@ -1670,7 +1670,7 @@ jobs:
           # a bad binary. Net run-line count unchanged (shell budget): the two
           # check lines are paid by joining four send-command flags below.
           DOW=$(TZ='Asia/Kolkata' date +%u); HHMM=$(TZ='Asia/Kolkata' date +%H%M); HHMM=$((10#$HHMM)); MUHURAT=no; grep -A1 -xF '[[trading.muhurat_trading_dates]]' config/base.toml | grep -qxF "date = \"$(TZ=Asia/Kolkata date +%F)\"" && MUHURAT=yes
-          if [ "$MUHURAT" = "yes" ] || { [ "$DOW" -le 5 ] && [ "$HHMM" -ge 900 ] && [ "$HHMM" -le 1545 ]; }; then echo "::warning::Deploy failed inside the 09:00-15:45 IST capture window or on a Muhurat date ($HHMM IST); NOT stopping the app."; exit 0; fi
+          if [ "$MUHURAT" = "yes" ] || { [ "$DOW" -le 5 ] && [ "$HHMM" -ge 900 ] && [ "$HHMM" -le 1552 ]; }; then echo "::warning::Deploy failed inside the 09:00-15:52 IST capture window or on a Muhurat date ($HHMM IST); NOT stopping the app."; exit 0; fi
           # QUOTING FIX (2026-07-02, run #415 rc=127): the on-box echo message
           # previously contained an unquoted `;` — SSM runs each commands[]
           # element as a shell line, so the `;` TERMINATED the echo and the

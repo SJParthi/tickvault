@@ -1492,12 +1492,29 @@ pub fn tool_docker_status(ctx: &Ctx) -> Value {
     json!({"ok": true, "count": containers.len(), "containers": containers})
 }
 
+/// O(1) bounded lookup (`<= 24` direct `lstat` probes) for the latest hourly
+/// structured app log under `<logs_dir>/machine/app.<YYYY-MM-DD>-HH` written by
+/// `crates/app/src/observability.rs` on AWS production hosts.
+fn latest_machine_app_log(log_dir: &Path, date: &str) -> Option<PathBuf> {
+    let machine_dir = log_dir.join("machine");
+    for hour in (0..24u8).rev() {
+        let candidate = config::pathlib_lexical(&machine_dir.join(format!("app.{date}-{hour:02}")));
+        if std::fs::symlink_metadata(&candidate).is_ok_and(|m| m.is_file()) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
 /// the retired reference implementation `tool_app_log_tail`.
 pub fn tool_app_log_tail(ctx: &Ctx, limit: i64, date: Option<&str>) -> Value {
     let log_dir = ctx.logs_dir();
     let date = match date {
         Some(d) => d.to_string(),
-        None => chrono::Utc::now().format("%Y-%m-%d").to_string(),
+        // Wave-24: default to IST (UTC+05:30) so 00:00-05:30 IST reads today's log.
+        None => (chrono::Utc::now() + chrono::Duration::seconds(19_800))
+            .format("%Y-%m-%d")
+            .to_string(),
     };
     if !is_log_date(&date) {
         return json!({
@@ -1508,14 +1525,18 @@ pub fn tool_app_log_tail(ctx: &Ctx, limit: i64, date: Option<&str>) -> Value {
     }
     // `pathlib_lexical` kept from the parity port; with the date shape
     // checked above there is no `.` component left for it to drop.
-    let log_file = config::pathlib_lexical(&log_dir.join(format!("app.{date}.log")));
-    if std::fs::symlink_metadata(&log_file).is_err() {
+    let direct_file = config::pathlib_lexical(&log_dir.join(format!("app.{date}.log")));
+    let log_file = if std::fs::symlink_metadata(&direct_file).is_ok() {
+        direct_file
+    } else if let Some(hourly) = latest_machine_app_log(&log_dir, &date) {
+        hourly
+    } else {
         return json!({
             "ok": false,
-            "error": format!("log file not found: {}", log_file.to_string_lossy()),
+            "error": format!("log file not found: {}", direct_file.to_string_lossy()),
             "log_dir": log_dir.to_string_lossy(),
         });
-    }
+    };
     let (bytes, truncated) = match read_tail_capped(&log_file, LOG_READ_MAX_BYTES) {
         Ok(read) => read,
         Err(err) => {
@@ -3080,6 +3101,21 @@ mod tests {
         assert_eq!(out["ok"], json!(true), "{out}");
         assert_eq!(out["lines"], json!(["a", "b"]));
         assert_eq!(out["truncated"], json!(false));
+        // Wave-24: when `app.<date>.log` is absent (AWS prod layout), falls back
+        // to the latest hourly `machine/app.<date>-HH` file in O(1).
+        let machine = logs.join("machine");
+        std::fs::create_dir_all(&machine).unwrap();
+        std::fs::write(machine.join("app.2026-12-11-09"), "old\n").unwrap();
+        std::fs::write(machine.join("app.2026-12-11-13"), "fresh1\nfresh2\n").unwrap();
+        let out_m = tool_app_log_tail(&ctx, 5, Some("2026-12-11"));
+        assert_eq!(out_m["ok"], json!(true), "{out_m}");
+        assert_eq!(out_m["lines"], json!(["fresh1", "fresh2"]));
+        assert!(
+            out_m["path"]
+                .as_str()
+                .unwrap_or("")
+                .ends_with("app.2026-12-11-13")
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 

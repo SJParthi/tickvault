@@ -652,6 +652,19 @@ pub fn spawn_cas_scheduler(
         tickvault_storage::audit_spill::AuditSpillTable::CasSessionAudit,
         &questdb,
     );
+    // Wave-24: eagerly ensure `cas_session_audit` with its 3-column DEDUP key at
+    // boot (not lazily at 15:41 IST) so Grafana Panel 21 and `aws-control.yml`
+    // immediately observe a healthy 0-row table instead of `NA` before close.
+    let boot_qdb = questdb.clone();
+    drop(tokio::spawn(async move {
+        if !tickvault_storage::cas_session_audit_persistence::ensure_cas_session_audit_table(
+            &boot_qdb,
+        )
+        .await
+        {
+            let _ = crate::candle_ddl_boot::spawn_audit_ensure_until_keyed_once(&boot_qdb);
+        }
+    }));
     publish_live_cas_universe(main_feed_instruments);
     if !cas_feed_enabled() {
         set_cas_window_state(false, 0, 0);
@@ -694,6 +707,9 @@ async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>, questdb: Q
     // Latches the last completed IST trading day (`YYYYMMDD`) so a backward
     // NTP clock step across `unsubscribe_sod` can never re-enter the same day.
     let mut completed_session_day_ist: u32 = 0;
+    // Wave-24: remembers an empty-cohort attempt during today's CAS window so
+    // `cas_session_audit` still receives a durable `cohort_empty` receipt at 15:41.
+    let mut empty_cohort_day: Option<(u32, String, CasCohortSelection, &'static str)> = None;
 
     info!(
         boot_eligible_len = live_cas_universe().len(),
@@ -717,6 +733,22 @@ async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>, questdb: Q
         };
 
         if completed_session_day_ist == sched.session_day_ist || now_sod >= sched.unsubscribe_sod {
+            if completed_session_day_ist != sched.session_day_ist
+                && let Some((day, date_str, sel, reason)) = empty_cohort_day.take()
+                && day == sched.session_day_ist
+            {
+                let _ = persist_daily_cas_audit_with_verdict(
+                    &questdb,
+                    &date_str,
+                    &sel,
+                    0,
+                    (false, 0),
+                    CasSessionDelta::default(),
+                    Some(("cohort_empty", reason)),
+                )
+                .await;
+                completed_session_day_ist = sched.session_day_ist;
+            }
             set_cas_window_state(false, 0, sched.session_day_ist);
             let sleep_secs = u64::from(86_400_u32.saturating_sub(now_sod).saturating_add(60));
             tokio::time::sleep(Duration::from_secs(sleep_secs.min(300))).await;
@@ -830,17 +862,30 @@ async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>, questdb: Q
         }
         let mut cohort = std::mem::take(&mut selection.instruments);
         if cohort.is_empty() {
+            let empty_reason = if slot_budget == 0 {
+                "zero_headroom"
+            } else {
+                "empty_universe"
+            };
+            empty_cohort_day = Some((
+                sched.session_day_ist,
+                ist_date_str.clone(),
+                selection,
+                empty_reason,
+            ));
             set_cas_window_state(false, 0, sched.session_day_ist);
             error!(
                 code = ErrorCode::CasCapture01Anomaly.code_str(),
                 severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
                 stage = "cas_cohort_empty",
+                reason = empty_reason,
                 session_day_ist = sched.session_day_ist,
                 "CAS-CAPTURE-01: dynamic CAS cohort is empty at subscribe time; retrying"
             );
             tokio::time::sleep(CAS_EMPTY_COHORT_RETRY_PAUSE).await;
             continue;
         }
+        empty_cohort_day = None;
 
         let start_snap = cas_live_snapshot();
         let (aborted, abort_code_pre) = cas_abort_state();
@@ -1295,12 +1340,34 @@ async fn persist_daily_cas_audit(
     abort_code: u16,
     delta: CasSessionDelta,
 ) -> i64 {
+    persist_daily_cas_audit_with_verdict(
+        questdb,
+        ist_date_str,
+        selection,
+        applied_subscribed,
+        (aborted_today, abort_code),
+        delta,
+        None,
+    )
+    .await
+}
+
+async fn persist_daily_cas_audit_with_verdict(
+    questdb: &QuestDbConfig,
+    ist_date_str: &str,
+    selection: &CasCohortSelection,
+    applied_subscribed: usize,
+    (aborted_today, abort_code): (bool, u16),
+    delta: CasSessionDelta,
+    override_verdict: Option<(&'static str, &'static str)>,
+) -> i64 {
     let db_cas_rows = query_db_cas_rows_for_day(questdb, ist_date_str)
         .await
         .unwrap_or(-1);
     let now_ist_nanos = CasSessionAuditRow::ist_nanos_from_utc_secs(chrono::Utc::now().timestamp());
-    let (verdict, reason) =
-        classify_cas_session_verdict(applied_subscribed, aborted_today, abort_code, delta);
+    let (verdict, reason) = override_verdict.unwrap_or_else(|| {
+        classify_cas_session_verdict(applied_subscribed, aborted_today, abort_code, delta)
+    });
     let row = CasSessionAuditRow {
         checked_at_ist_nanos: now_ist_nanos,
         day_ist_nanos: now_ist_nanos,

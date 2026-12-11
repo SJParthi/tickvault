@@ -149,6 +149,31 @@ impl CasDlqResumeState {
     }
 }
 
+/// Reads the current `(unix_secs, clean_probes, suspect_episodes, suspect)` from
+/// the live watermark when `view.live` is true (so probes during a long replay
+/// round never count as post-ack confirmation), or from the deterministic test view.
+fn current_ack_watermark(view: &SpillSinkView) -> (u64, u64, u64, bool) {
+    if view.live {
+        let wm = crate::wal_applied_watermark::applied_watermark();
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(view.now_unix_secs, |d| d.as_secs());
+        (
+            now_secs,
+            wm.clean_probe_count(),
+            wm.suspect_episode_count(),
+            wm.is_sink_suspect(),
+        )
+    } else {
+        (
+            view.now_unix_secs,
+            view.clean_probes,
+            view.suspect_episodes,
+            view.suspect,
+        )
+    }
+}
+
 /// Bounded in-process replay state per `replaying/` file so transient HTTP 500s
 /// never re-POST chunk #1, never lose `had_malformed` across rounds, and wait
 /// for DA-13b confirmation before unlinking.
@@ -1223,6 +1248,26 @@ pub(crate) async fn replay_cas_dlq_dir(
                     set_cas_dlq_resume_state(&path, prev_state);
                 }
             }
+        } else if prev_state.offset > 0 {
+            // Wave-24 (DA-13b): a multi-chunk file with unconfirmed partial-chunk progress
+            // MUST ALSO rewind to byte 0 if a suspicion episode began before its earlier
+            // chunk(s) settled durably in QuestDB!
+            match prev_state.confirm_status(view) {
+                Err(()) => {
+                    warn!(
+                        path = %path.display(),
+                        offset = prev_state.offset,
+                        "QuestDB suspicion episode began before partial Tier-3 CAS DLQ chunk was confirmed; rewinding file to byte 0"
+                    );
+                    prev_state = CasDlqResumeState::default();
+                    set_cas_dlq_resume_state(&path, prev_state);
+                }
+                Ok(true) => {
+                    // Earlier chunk(s) already settled durably; remaining chunks start a fresh episode.
+                    prev_state.first_episode = view.suspect_episodes;
+                }
+                Ok(false) => {}
+            }
         }
 
         let Ok(mut file) = fs::File::open(&path) else {
@@ -1231,6 +1276,11 @@ pub(crate) async fn replay_cas_dlq_dir(
         };
         let file_len = file.metadata().map_or(0, |m| m.len());
         let start_offset = prev_state.offset.min(file_len);
+        let earliest_episode = if start_offset > 0 {
+            prev_state.first_episode
+        } else {
+            view.suspect_episodes
+        };
         if start_offset > 0 && file.seek(SeekFrom::Start(start_offset)).is_err() {
             forget_cas_dlq_resume_offset(&path);
             continue;
@@ -1373,12 +1423,16 @@ pub(crate) async fn replay_cas_dlq_dir(
                         if rows_landed > 0 {
                             cas_dlq_reset_quarantine_streak();
                         }
+                        let (ack_secs, ack_probes, _, _) = current_ack_watermark(view);
                         set_cas_dlq_resume_state(
                             &path,
                             CasDlqResumeState {
                                 offset: cursor_offset,
                                 had_malformed,
-                                ..CasDlqResumeState::default()
+                                acked_eof: false,
+                                first_episode: earliest_episode,
+                                last_ack_secs: ack_secs,
+                                last_ack_probes: ack_probes,
                             },
                         );
                         chunk.clear();
@@ -1399,6 +1453,27 @@ pub(crate) async fn replay_cas_dlq_dir(
         }
 
         if transient_failed {
+            if file_replayed > 0 || start_offset > 0 {
+                let (ack_secs, ack_probes, ack_episode, suspect_now) = current_ack_watermark(view);
+                if suspect_now || ack_episode != earliest_episode {
+                    warn!(
+                        path = %path.display(),
+                        rows = file_replayed,
+                        "QuestDB became suspect during partial Tier-3 CAS DLQ replay; rewinding file to byte 0"
+                    );
+                    set_cas_dlq_resume_state(
+                        &path,
+                        CasDlqResumeState {
+                            offset: 0,
+                            had_malformed,
+                            acked_eof: false,
+                            first_episode: ack_episode,
+                            last_ack_secs: ack_secs,
+                            last_ack_probes: ack_probes,
+                        },
+                    );
+                }
+            }
             total_replayed = total_replayed.saturating_add(file_replayed);
             break;
         }
@@ -1422,12 +1497,16 @@ pub(crate) async fn replay_cas_dlq_dir(
                     if rows_landed > 0 {
                         cas_dlq_reset_quarantine_streak();
                     }
+                    let (ack_secs, ack_probes, _, _) = current_ack_watermark(view);
                     set_cas_dlq_resume_state(
                         &path,
                         CasDlqResumeState {
                             offset: cursor_offset,
                             had_malformed,
-                            ..CasDlqResumeState::default()
+                            acked_eof: false,
+                            first_episode: earliest_episode,
+                            last_ack_secs: ack_secs,
+                            last_ack_probes: ack_probes,
                         },
                     );
                     chunk.clear();
@@ -1436,6 +1515,28 @@ pub(crate) async fn replay_cas_dlq_dir(
                     whole_file_refused = Some(status);
                 }
                 ChunkFlushStatus::TransientFailure => {
+                    if file_replayed > 0 || start_offset > 0 {
+                        let (ack_secs, ack_probes, ack_episode, suspect_now) =
+                            current_ack_watermark(view);
+                        if suspect_now || ack_episode != earliest_episode {
+                            warn!(
+                                path = %path.display(),
+                                rows = file_replayed,
+                                "QuestDB became suspect during final-chunk Tier-3 CAS DLQ failure; rewinding file to byte 0"
+                            );
+                            set_cas_dlq_resume_state(
+                                &path,
+                                CasDlqResumeState {
+                                    offset: 0,
+                                    had_malformed,
+                                    acked_eof: false,
+                                    first_episode: ack_episode,
+                                    last_ack_secs: ack_secs,
+                                    last_ack_probes: ack_probes,
+                                },
+                            );
+                        }
+                    }
                     total_replayed = total_replayed.saturating_add(file_replayed);
                     break;
                 }
@@ -1449,6 +1550,23 @@ pub(crate) async fn replay_cas_dlq_dir(
             // this file was a single self-healing canary probe; leave it intact
             // (do not quarantine a 4th file) and pause until the next round.
             if cas_dlq_quarantine_streak_tripped() {
+                if file_replayed > 0 || start_offset > 0 {
+                    let (ack_secs, ack_probes, ack_episode, suspect_now) =
+                        current_ack_watermark(view);
+                    if suspect_now || ack_episode != earliest_episode {
+                        set_cas_dlq_resume_state(
+                            &path,
+                            CasDlqResumeState {
+                                offset: 0,
+                                had_malformed,
+                                acked_eof: false,
+                                first_episode: ack_episode,
+                                last_ack_secs: ack_secs,
+                                last_ack_probes: ack_probes,
+                            },
+                        );
+                    }
+                }
                 error!(
                     code = ErrorCode::CasCapture01Anomaly.code_str(),
                     severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
@@ -1503,27 +1621,9 @@ pub(crate) async fn replay_cas_dlq_dir(
         // before unlinking or quarantining. Using live watermark values when
         // `view.live == true` prevents a long replay round's own probes from
         // counting as post-ack confirmation.
-        let (ack_secs, ack_probes, ack_episode, suspect_now) = if view.live {
-            let wm = crate::wal_applied_watermark::applied_watermark();
-            let now_secs = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(view.now_unix_secs, |d| d.as_secs());
-            (
-                now_secs,
-                wm.clean_probe_count(),
-                wm.suspect_episode_count(),
-                wm.is_sink_suspect(),
-            )
-        } else {
-            (
-                view.now_unix_secs,
-                view.clean_probes,
-                view.suspect_episodes,
-                view.suspect,
-            )
-        };
+        let (ack_secs, ack_probes, ack_episode, suspect_now) = current_ack_watermark(view);
 
-        if suspect_now || ack_episode != view.suspect_episodes {
+        if suspect_now || ack_episode != earliest_episode {
             warn!(
                 path = %path.display(),
                 rows = file_replayed,
@@ -1549,7 +1649,7 @@ pub(crate) async fn replay_cas_dlq_dir(
                 offset: cursor_offset,
                 had_malformed,
                 acked_eof: true,
-                first_episode: view.suspect_episodes,
+                first_episode: earliest_episode,
                 last_ack_secs: ack_secs,
                 last_ack_probes: ack_probes,
             },
@@ -1933,6 +2033,93 @@ mod tests {
         assert_eq!(pending_cas_dlq_files(&spill_ticks), 0);
         assert!(crate::cas_persistence::cas_live_snapshot().dlq_corrupt_files >= 2);
         cas_dlq_reset_quarantine_streak();
+
+        // 6) Wave-24 DA-13b multi-chunk (>256 KiB) suspicion rewind proof:
+        //    Chunk #1 returns HTTP 204, Chunk #2 returns HTTP 500, then a QuestDB
+        //    suspicion episode occurs (`suspect_episodes: 0 -> 1`). Round 2 MUST
+        //    rewind to byte 0 and replay ALL rows (zero silent loss of Chunk #1).
+        let multi_file = cas_dlq_path_for_date(&tmp_dir.join("dlq"), "2026-12-07");
+        let total_rows: u64 = 1_400; // > 256 KiB encoded ILP (>= 2 chunks)
+        let mut multi_body = String::with_capacity(600_000);
+        for seq in 0..total_rows {
+            let mut s = stock;
+            s.capture_seq = 10_000 + i64::try_from(seq).unwrap_or(0);
+            let line = serde_json::to_string(&stock_record("dhan", &s, "multi_chunk")).unwrap();
+            multi_body.push_str(&line);
+            multi_body.push('\n');
+        }
+        fs::write(&multi_file, multi_body).expect("write multi-chunk dlq");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let seq_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            for idx in 0..8usize {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 4_096];
+                let mut read_total = 0usize;
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let n = tokio::io::AsyncReadExt::read(&mut stream, &mut buf)
+                        .await
+                        .unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    if header_end.is_none() {
+                        let s = String::from_utf8_lossy(&buf[..n]);
+                        if let Some(pos) = s.find("\r\n\r\n") {
+                            header_end = Some(pos + 4);
+                            for line in s[..pos].lines() {
+                                if let Some(v) =
+                                    line.to_ascii_lowercase().strip_prefix("content-length:")
+                                {
+                                    content_len = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                            read_total = n.saturating_sub(pos + 4);
+                        }
+                    } else {
+                        read_total = read_total.saturating_add(n);
+                    }
+                    if header_end.is_some() && read_total >= content_len {
+                        break;
+                    }
+                }
+                // First POST succeeds (204), second POST fails transiently (500),
+                // subsequent recovery POSTs succeed (204).
+                let resp = if idx == 1 {
+                    "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                } else {
+                    "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                };
+                let _ = tokio::io::AsyncWriteExt::write_all(&mut stream, resp.as_bytes()).await;
+            }
+        });
+        let seq_url = format!("http://{seq_addr}/write?precision=n");
+        // Round 1: Chunk #1 lands (< total_rows), Chunk #2 fails 500 -> file stays in replaying/!
+        let partial = replay_cas_dlq_dir(&spill_ticks, &seq_url, &client, &base_view).await;
+        assert!(
+            partial > 0 && partial < total_rows,
+            "expected multi-chunk partial replay, got {partial} of {total_rows}"
+        );
+        assert_eq!(pending_cas_dlq_files(&spill_ticks), 1);
+        // Suspicion episode increments 0 -> 1 before Chunk #1 settled -> Round 2 MUST rewind
+        // to byte 0 and replay ALL `total_rows`!
+        let ep1_view = SpillSinkView {
+            suspect_episodes: 1,
+            ..base_view
+        };
+        let recovered = replay_cas_dlq_dir(&spill_ticks, &seq_url, &client, &ep1_view).await;
+        assert_eq!(
+            recovered, total_rows,
+            "DA-13b: partial-chunk suspicion episode MUST rewind to byte 0 and replay all rows"
+        );
+        // Confirm and unlink cleanly after DA-13b durability lag.
+        let _ =
+            replay_cas_dlq_dir(&spill_ticks, &seq_url, &client, &confirmed_view(ep1_view)).await;
+        assert_eq!(pending_cas_dlq_files(&spill_ticks), 0);
 
         let _ = fs::remove_dir_all(&tmp_dir);
     }

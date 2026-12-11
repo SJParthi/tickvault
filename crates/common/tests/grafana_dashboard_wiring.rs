@@ -169,8 +169,30 @@ fn grafana_operator_dashboard_json_is_valid_and_uses_only_shipped_metrics() {
     let mut cw_metrics_checked = 0usize;
     let mut sql_panels_checked = 0usize;
     let mut cas_audit_panels_checked = 0usize;
+    let mut wal_panel_checked = false;
 
     for panel in panels {
+        if panel.get("id").and_then(serde_json::Value::as_i64) == Some(6) {
+            let steps = panel
+                .pointer("/fieldConfig/defaults/thresholds/steps")
+                .and_then(serde_json::Value::as_array)
+                .expect("Panel 6 must declare threshold steps");
+            assert!(
+                steps.len() >= 3
+                    && steps[0].get("color").and_then(serde_json::Value::as_str) != Some("green")
+                    && steps[1].get("value").and_then(serde_json::Value::as_i64) == Some(0)
+                    && steps[1].get("color").and_then(serde_json::Value::as_str) == Some("green"),
+                "Panel 6 must NOT render -1 (blind WAL probe) as green: {steps:?}"
+            );
+            assert_eq!(
+                panel
+                    .pointer("/targets/0/statistic")
+                    .and_then(serde_json::Value::as_str),
+                Some("Minimum"),
+                "Panel 6 must use Minimum statistic so -1 blind probes are never masked by 0"
+            );
+            wal_panel_checked = true;
+        }
         let Some(targets) = panel.get("targets").and_then(serde_json::Value::as_array) else {
             continue;
         };
@@ -180,6 +202,23 @@ fn grafana_operator_dashboard_json_is_valid_and_uses_only_shipped_metrics() {
                     shipped.contains(metric),
                     "Grafana dashboard references CloudWatch metric `{metric}` which is NOT \
                      shipped by deploy/aws/cloudwatch-agent.json"
+                );
+                assert_eq!(
+                    target.get("namespace").and_then(serde_json::Value::as_str),
+                    Some("Tickvault/Prod"),
+                    "CloudWatch target `{metric}` must query namespace Tickvault/Prod"
+                );
+                assert_eq!(
+                    target.get("region").and_then(serde_json::Value::as_str),
+                    Some("ap-south-1"),
+                    "CloudWatch target `{metric}` must query region ap-south-1"
+                );
+                assert_eq!(
+                    target
+                        .pointer("/dimensions/host")
+                        .and_then(serde_json::Value::as_str),
+                    Some("tickvault-prod"),
+                    "CloudWatch target `{metric}` must pin dimension host=tickvault-prod"
                 );
                 cw_metrics_checked += 1;
             }
@@ -217,6 +256,11 @@ fn grafana_operator_dashboard_json_is_valid_and_uses_only_shipped_metrics() {
                         sql.contains(" ts ") || sql.contains(" ts)") || sql.contains(" ts,"),
                         "Grafana cas_session_audit query must reference real designated timestamp `ts`: {sql}"
                     );
+                    assert!(
+                        sql.contains("to_str(trading_date_ist, 'yyyy-MM-dd')"),
+                        "Grafana cas_session_audit Panel 21 must format IST-epoch `trading_date_ist` \
+                         via to_str(..., 'yyyy-MM-dd') so dashboard IST timezone never adds +05:30: {sql}"
+                    );
                     verify_table_sql_columns(
                         sql,
                         "cas_session_audit",
@@ -230,6 +274,10 @@ fn grafana_operator_dashboard_json_is_valid_and_uses_only_shipped_metrics() {
         }
     }
 
+    assert!(
+        wal_panel_checked,
+        "Panel 6 WAL suspension check did not run"
+    );
     assert!(
         cw_metrics_checked >= 10,
         "expected >= 10 verified CloudWatch metric targets, got {cw_metrics_checked}"

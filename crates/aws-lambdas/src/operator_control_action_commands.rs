@@ -107,7 +107,7 @@ for t in $TARGETS; do
 done"#,
     r#"systemctl enable tickvault || true"#,
     r#"systemctl start tickvault || true"#,
-    r#"sleep 3; qc() { curl -fsS "http://127.0.0.1:9000/exec?query=SELECT%20count()%20FROM%20$1" 2>/dev/null | grep -o '\[\[[0-9]*' | grep -o '[0-9]*'; }; T=$(qc ticks); D=$(qc market_depth); C=$(qc candles_1m); echo "WIPE-RESULT ticks=${T:-?} market_depth=${D:-?} candles_1m=${C:-?}"; if [ "${T:-0}" = 0 ] && [ "${D:-0}" = 0 ] && [ "${C:-0}" = 0 ]; then echo WIPE-COMPLETE; else echo 'WIPE-PARTIAL: rows remain — inspect the counts + TRUNCATE-FAILED lines above'; fi"#,
+    r#"sleep 3; Q='http://127.0.0.1:9000/exec'; qc() { curl -fsS "$Q?query=SELECT%20count()%20FROM%20$1" 2>/dev/null | grep -o '\[\[[0-9]*' | grep -o '[0-9]*'; }; UP=$(curl -fsS "$Q?query=SELECT%201" >/dev/null 2>&1 && echo 1); T=$(qc ticks); D=$(qc market_depth); C=$(qc candles_1m); echo "WIPE-RESULT ticks=${T:-?} market_depth=${D:-?} candles_1m=${C:-?}"; if [ "$UP" = 1 ] && [ "${T:-0}" = 0 ] && [ "${D:-0}" = 0 ] && [ "${C:-0}" = 0 ]; then echo WIPE-COMPLETE; else echo 'WIPE-PARTIAL: rows remain or QuestDB unreachable — inspect above'; fi"#,
 ];
 
 /// Shared SEBI 5-year regulatory table + un-replayed CAS DLQ/spill preservation
