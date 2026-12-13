@@ -352,7 +352,8 @@ async fn test_regression_tg1_spill_drain_writes_nothing_while_the_dedup_key_is_r
 }
 
 /// QuestDB accepts: the `pnl_audit` spill drain keys the table first and only
-/// then replays the spilled row, which is then removed from disk.
+/// then replays the spilled row (Wave-25 DA-13b: the ACKed file remains on disk
+/// until 2 clean WAL-suspension probes + `WATERMARK_DURABILITY_LAG_SECS` pass).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_regression_tg1_spill_drain_keys_the_table_before_the_first_write() {
     let _cwd = enter_temp_cwd();
@@ -371,10 +372,17 @@ async fn test_regression_tg1_spill_drain_keys_the_table_before_the_first_write()
         .expect("spill one row");
     assert!(spawn_audit_spill_drain_once(table, &questdb));
 
+    let write_log = Arc::clone(&log);
     wait_until(
         "the spilled row to be replayed",
         Duration::from_secs(20),
-        || spill_files(table) == 0,
+        || {
+            write_log
+                .lock()
+                .expect("log")
+                .iter()
+                .any(|s| s.method == "POST" && s.target.starts_with("/write") && s.status == 204)
+        },
     )
     .await;
 
@@ -392,5 +400,10 @@ async fn test_regression_tg1_spill_drain_keys_the_table_before_the_first_write()
         keyed_at < first_write,
         "DEDUP ENABLE (request {keyed_at}) must be answered before the first /write \
          (request {first_write})"
+    );
+    assert_eq!(
+        spill_files(table),
+        1,
+        "Wave-25 DA-13b must hold the ACKed audit spill file on disk until 2 clean WAL probes + 60s confirm"
     );
 }

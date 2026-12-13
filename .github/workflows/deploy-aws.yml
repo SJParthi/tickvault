@@ -445,9 +445,7 @@ jobs:
           # No-deploy band 09:00-15:45 IST = 03:30-10:15 UTC (operator lock
           # 2026-06-03: "only between 9 am till 3.45 pm it should not happen").
           # Monday-Friday only (NSE trading days, ignoring holidays for now).
-          UTC_HOUR=$(date -u +%H)
-          UTC_MINUTE=$(date -u +%M)
-          UTC_DOW=$(date -u +%u); MUHURAT=no; grep -A1 -xF '[[trading.muhurat_trading_dates]]' config/base.toml | grep -qxF "date = \"$(TZ=Asia/Kolkata date +%F)\"" && MUHURAT=yes  # 1=Mon, 7=Sun; MUHURAT = a calendar Muhurat date (IST), a whole no-deploy day
+          read -r UTC_HOUR UTC_MINUTE UTC_DOW <<< "$(date -u '+%H %M %u')"; MUHURAT=no; grep -A1 -xF '[[trading.muhurat_trading_dates]]' config/base.toml | grep -qxF "date = \"$(TZ=Asia/Kolkata date +%F)\"" && MUHURAT=yes  # 1=Mon, 7=Sun; MUHURAT = a calendar Muhurat date (IST), a whole no-deploy day
           UTC_TIME_NUM=$((10#$UTC_HOUR * 100 + 10#$UTC_MINUTE))
 
           echo "UTC time: $UTC_HOUR:$UTC_MINUTE (day $UTC_DOW), numeric $UTC_TIME_NUM"

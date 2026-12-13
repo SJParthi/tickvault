@@ -9,6 +9,7 @@
 
 use axum::Json;
 use axum::extract::Query;
+use axum::http::header;
 use serde::{Deserialize, Serialize};
 
 use tickvault_core::websocket::pool_supervisor::cas::{
@@ -21,6 +22,9 @@ use tickvault_storage::cas_persistence::{
 use tickvault_storage::ilp_table_gate::{
     EnsuredTables, GatedTable, live_write_gate_armed, table_unkeyable,
 };
+
+/// Canonical `?kind=` values accepted by `GET /api/debug/cas`.
+const VALID_CAS_KINDS: [&str; 3] = ["stock_cas", "index_cas_id", "index_cas_name"];
 
 /// Optional O(1) ring-filter query parameters for `GET /api/debug/cas`.
 #[derive(Debug, Default, Deserialize)]
@@ -47,8 +51,24 @@ pub struct CasDebugResponse {
     pub live_write_gate_armed: bool,
     pub cas_table_keyed: bool,
     pub cas_table_unkeyable: bool,
+    pub kind_filter_valid: bool,
     pub recent_snapshots: Vec<CasRecentEntry>,
     pub recent_drops: Vec<CasRecentDropEntry>,
+}
+
+/// Normalizes an optional `?kind=` filter into `(canonical_filter, is_valid)`.
+/// Empty/whitespace-only filters are treated as unfiltered (`(None, true)`).
+#[must_use]
+fn normalize_kind_filter(raw: Option<&str>) -> (Option<&'static str>, bool) {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return (None, true);
+    };
+    for &valid in &VALID_CAS_KINDS {
+        if trimmed.eq_ignore_ascii_case(valid) {
+            return (Some(valid), true);
+        }
+    }
+    (None, false)
 }
 
 /// Builds the O(1) CAS debug payload from process-wide atomics and lock-free rings.
@@ -64,6 +84,7 @@ pub fn build_cas_debug_response(
     live_write_gate_armed: bool,
     cas_table_keyed: bool,
     cas_table_unkeyable: bool,
+    kind_filter_valid: bool,
     recent_snapshots: Vec<CasRecentEntry>,
     recent_drops: Vec<CasRecentDropEntry>,
 ) -> CasDebugResponse {
@@ -92,13 +113,19 @@ pub fn build_cas_debug_response(
         live_write_gate_armed,
         cas_table_keyed,
         cas_table_unkeyable,
+        kind_filter_valid,
         recent_snapshots,
         recent_drops,
     }
 }
 
 /// `GET /api/debug/cas` — O(1) read-only snapshot & ring-search inspector of the CAS live capture lane.
-pub async fn cas_debug(Query(params): Query<CasDebugQuery>) -> Json<CasDebugResponse> {
+pub async fn cas_debug(
+    Query(params): Query<CasDebugQuery>,
+) -> (
+    [(header::HeaderName, &'static str); 1],
+    Json<CasDebugResponse>,
+) {
     let (aborted_day, abort_code) = cas_abort_state();
     let keyed = EnsuredTables::current().contains(GatedTable::CasSnapshots);
     let unkeyable = table_unkeyable(GatedTable::CasSnapshots);
@@ -106,26 +133,34 @@ pub async fn cas_debug(Query(params): Query<CasDebugQuery>) -> Json<CasDebugResp
         .limit
         .unwrap_or(CAS_RECENT_RING_LEN)
         .min(CAS_RECENT_RING_LEN);
-    let kind_filter = params.kind.as_deref().filter(|s| !s.is_empty());
-    let recent_snapshots = cas_recent_snapshots(params.security_id, kind_filter, limit);
+    let (kind_filter, kind_filter_valid) = normalize_kind_filter(params.kind.as_deref());
+    let recent_snapshots = if kind_filter_valid {
+        cas_recent_snapshots(params.security_id, kind_filter, limit)
+    } else {
+        Vec::new()
+    };
     let drops_limit = params
         .limit
         .unwrap_or(CAS_RECENT_DROPS_RING_LEN)
         .min(CAS_RECENT_DROPS_RING_LEN);
     let recent_drops = cas_recent_drops(params.security_id, drops_limit);
-    Json(build_cas_debug_response(
-        cas_live_snapshot(),
-        chrono::Utc::now().timestamp(),
-        aborted_day,
-        abort_code,
-        cas_overlay_live_len(),
-        socket0_continuous_len(),
-        live_write_gate_armed(),
-        keyed,
-        unkeyable,
-        recent_snapshots,
-        recent_drops,
-    ))
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(build_cas_debug_response(
+            cas_live_snapshot(),
+            chrono::Utc::now().timestamp(),
+            aborted_day,
+            abort_code,
+            cas_overlay_live_len(),
+            socket0_continuous_len(),
+            live_write_gate_armed(),
+            keyed,
+            unkeyable,
+            kind_filter_valid,
+            recent_snapshots,
+            recent_drops,
+        )),
+    )
 }
 
 #[cfg(test)]
@@ -202,6 +237,7 @@ mod tests {
             true,
             true,
             false,
+            true,
             recent.clone(),
             drops.clone(),
         );
@@ -218,19 +254,39 @@ mod tests {
         assert!(resp.live_write_gate_armed);
         assert!(resp.cas_table_keyed);
         assert!(!resp.cas_table_unkeyable);
+        assert!(resp.kind_filter_valid);
         assert_eq!(resp.recent_snapshots, recent);
         assert_eq!(resp.recent_drops, drops);
         assert_eq!(resp.snapshot, snap);
+
+        // Backward NTP clock skew returns None instead of negative age.
+        let skewed = build_cas_debug_response(
+            snap,
+            1_796_723_900,
+            0,
+            0,
+            0,
+            0,
+            false,
+            true,
+            false,
+            true,
+            Vec::new(),
+            Vec::new(),
+        );
+        assert_eq!(skewed.last_packet_age_secs, None);
     }
 
     #[tokio::test]
     async fn test_cas_debug_handler_returns_valid_json_with_query_filters() {
-        let Json(resp) = cas_debug(Query(CasDebugQuery {
+        let (headers, Json(resp)) = cas_debug(Query(CasDebugQuery {
             security_id: None,
             kind: Some(String::new()),
             limit: Some(10),
         }))
         .await;
+        assert_eq!(headers, [(header::CACHE_CONTROL, "no-store")]);
+        assert!(resp.kind_filter_valid);
         assert_eq!(resp.total_packets, resp.snapshot.total_packets());
         assert_eq!(
             resp.total_accounted_rows,
@@ -239,5 +295,35 @@ mod tests {
         assert_eq!(resp.total_rows_dropped, resp.snapshot.total_rows_dropped());
         assert!(resp.recent_snapshots.len() <= 10);
         assert!(resp.recent_drops.len() <= 10);
+
+        // Wave-25 edge cases: limit=0, limit=usize::MAX, uppercase trimmed kind, invalid kind.
+        let (_, Json(zero)) = cas_debug(Query(CasDebugQuery {
+            security_id: None,
+            kind: Some("  STOCK_CAS ".to_string()),
+            limit: Some(0),
+        }))
+        .await;
+        assert!(zero.kind_filter_valid);
+        assert!(zero.recent_snapshots.is_empty());
+        assert!(zero.recent_drops.is_empty());
+
+        let (_, Json(maxed)) = cas_debug(Query(CasDebugQuery {
+            security_id: None,
+            kind: Some("Index_Cas_Name".to_string()),
+            limit: Some(usize::MAX),
+        }))
+        .await;
+        assert!(maxed.kind_filter_valid);
+        assert!(maxed.recent_snapshots.len() <= CAS_RECENT_RING_LEN);
+        assert!(maxed.recent_drops.len() <= CAS_RECENT_DROPS_RING_LEN);
+
+        let (_, Json(invalid)) = cas_debug(Query(CasDebugQuery {
+            security_id: None,
+            kind: Some("typo_kind".to_string()),
+            limit: Some(10),
+        }))
+        .await;
+        assert!(!invalid.kind_filter_valid);
+        assert!(invalid.recent_snapshots.is_empty());
     }
 }

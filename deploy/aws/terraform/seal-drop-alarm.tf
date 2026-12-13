@@ -81,27 +81,16 @@
 # keeps the identities separate (no double-count) — but re-point this alarm
 # at the EMF-published metric and remove the filter in the same PR to avoid
 # paying for both series.
+#
+# Wave-25 (2026-12-13): `tv_seal_writer_drain_dropped_total` has been emitted
+# directly by `crates/storage/src/seal_writer_loop.rs`, pre-registered at 0 in
+# `crates/app/src/main.rs`, and shipped via EMF (`deploy/aws/cloudwatch-agent.json`
+# -> `Tickvault/Prod` `{ host = "tickvault-prod" }`) since 2026-08-28. The
+# retired `aws_cloudwatch_log_metric_filter.seal_writer_dropped_fallback`
+# resource wrote a SECOND datapoint into the exact same namespace/metric/host
+# tuple on every scrape, double-counting `Sum` and consuming a filter slot; it
+# is removed here per the "Future EMF-allowlisting" clause above.
 # =============================================================================
-
-resource "aws_cloudwatch_log_metric_filter" "seal_writer_dropped_fallback" {
-  name = "tv-${var.environment}-seal-writer-dropped-fallback"
-  # Agent-created group, referenced by name (house precedent:
-  # metrics-log-metric-filters.tf; adopted into terraform by log-retention.tf).
-  log_group_name = "/tickvault/${var.environment}/metrics"
-  pattern        = "{ $.tv_seal_writer_drain_total = * && $.kind = \"dropped\" }"
-  metric_transformation {
-    name      = "tv_seal_writer_drain_dropped_total" # DERIVED kind-slice name — see header
-    namespace = "Tickvault/Prod"
-    value     = "$.tv_seal_writer_drain_total"
-    dimensions = {
-      host = "$.host" # /metrics events DO carry host (prometheus scrape label)
-    }
-    # Deliberately no default_value (that knob emits datapoints for
-    # NON-matching events — never wanted). The series is DENSE while the
-    # app runs (0-delta per 60s scrape) thanks to the main.rs boot-time
-    # pre-registration — see FIRST-SAMPLE BASELINE header.
-  }
-}
 
 resource "aws_cloudwatch_metric_alarm" "seal_writer_dropped" {
   alarm_name          = "tv-${var.environment}-seal-writer-dropped"

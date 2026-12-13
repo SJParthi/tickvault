@@ -57,6 +57,7 @@
 //! can never overwrite a newer one. That is what makes a crash between a
 //! successful POST and the file delete harmless.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
@@ -64,12 +65,12 @@ use std::time::Duration;
 use reqwest::Client;
 use tickvault_common::config::QuestDbConfig;
 use tickvault_common::error_code::ErrorCode;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 use crate::tick_spill_replay::{
     LineIsolation, QUARANTINE_DIR, QuarantineStreak, REPLAY_MAX_CHUNK_BYTES, SPILL_FILE_EXTENSION,
-    describe_send_error, ilp_chunk_ranges, is_permanent_refusal, is_row_end, isolate_refused_lines,
-    list_spill_files, set_aside_rejected_lines, write_url,
+    SpillSinkView, describe_send_error, ilp_chunk_ranges, is_permanent_refusal, is_row_end,
+    isolate_refused_lines, list_spill_files, set_aside_rejected_lines, write_url,
 };
 
 /// Base directory of the audit disk tier. Relative, like the tick and depth
@@ -173,6 +174,29 @@ impl AuditSpillTable {
         }
     }
 
+    /// Error code emitted on spill / drain / quarantine failures for this table.
+    ///
+    /// `CasSessionAudit` stays strictly isolated on `CAS-CAPTURE-01` (log-only)
+    /// so a CAS audit hiccup never pages the order/P&L SEBI chain-loss alarm.
+    #[must_use]
+    pub const fn error_code(self) -> ErrorCode {
+        match self {
+            Self::CasSessionAudit => ErrorCode::CasCapture01Anomaly,
+            Self::OrderAudit
+            | Self::PnlAudit
+            | Self::OrderLegPnl
+            | Self::LiveOrderEvents
+            | Self::TickConservationAudit => ErrorCode::Audit06OrderWriteFailed,
+        }
+    }
+
+    /// Whether permanent loss / stale backlog on this table should increment
+    /// the order-side SEBI chain-loss alarm counters.
+    #[must_use]
+    pub const fn counts_as_order_chain_loss(self) -> bool {
+        !matches!(self, Self::CasSessionAudit)
+    }
+
     /// The production spill directory for this table.
     #[must_use]
     // TEST-EXEMPT: exercised by the drain tests in this file, which spill and drain each table's default directory
@@ -203,7 +227,9 @@ pub fn register_audit_spill_baseline() {
         metrics::counter!("tv_audit_spill_refused_rows_total", "table" => name).increment(0);
         metrics::counter!("tv_audit_spill_quarantined_rows_total", "table" => name).increment(0);
         metrics::counter!("tv_audit_spill_replay_failed_total", "table" => name).increment(0);
-        metrics::counter!(CHAIN_LOST_COUNTER, "source" => table.lost_source()).increment(0);
+        if table.counts_as_order_chain_loss() {
+            metrics::counter!(CHAIN_LOST_COUNTER, "source" => table.lost_source()).increment(0);
+        }
     }
     metrics::counter!(BACKLOG_PAGE_COUNTER, "stage" => BACKLOG_PAGE_STAGE).increment(0);
 }
@@ -221,6 +247,14 @@ const BACKLOG_PAGE_STAGE: &str = "spill_backlog";
 /// to 50,000 files on every single spill (`O(N^2)` `stat(2)` syscalls).
 const AUDIT_SPILL_USAGE_CACHE_TTL_SECS: u64 = 5;
 const AUDIT_SPILL_USAGE_CACHE_TTL: Duration = Duration::from_secs(AUDIT_SPILL_USAGE_CACHE_TTL_SECS);
+/// Shorter O(1) cache TTL when the cached count is already AT/OVER the byte or
+/// file ceiling and the directory `(mtime, len)` fingerprint has NOT changed.
+/// Prevents a saturated spill directory (50,000 files) from falling back to an
+/// O(50,000) `stat(2)` scan on every refused spill while still re-checking
+/// within 1 second if a coarse filesystem tick hides an external drain delete.
+const AUDIT_SPILL_CEILING_CACHE_TTL_SECS: u64 = 1;
+const AUDIT_SPILL_CEILING_CACHE_TTL: Duration =
+    Duration::from_secs(AUDIT_SPILL_CEILING_CACHE_TTL_SECS);
 /// Below this file count, `dir_usage` is bounded O(<=64) (~20 µs) and runs
 /// directly so external single-file sparse fillers or deletes inside the same
 /// coarse filesystem clock tick are observed with 1-byte exactness. Above it,
@@ -250,10 +284,9 @@ struct AuditSpillUsageCache {
 
 impl AuditSpillUsageCache {
     /// Returns cached `(bytes, files)`, refreshing via `dir_usage` when:
-    /// - uninitialized or stale (> 5s),
+    /// - uninitialized or stale (> 5s under ceiling, > 1s at/over ceiling),
     /// - file count is below [`AUDIT_SPILL_CACHE_MIN_FILES`] (bounded O(1) scan),
-    /// - directory `(mtime, len)` changed externally (e.g. drain or sibling writer),
-    /// - or the cached value would refuse the incoming spill.
+    /// - or directory `(mtime, len)` changed externally (e.g. drain or sibling writer).
     fn check_usage(&self, dir: &Path, new_bytes: u64) -> (u64, usize) {
         let now = std::time::Instant::now();
         let current_fp = dir_fingerprint(dir);
@@ -265,14 +298,17 @@ impl AuditSpillUsageCache {
             match guard.refreshed_at {
                 Some(ts)
                     if guard.files >= AUDIT_SPILL_CACHE_MIN_FILES
-                        && guard.files < AUDIT_SPILL_MAX_FILES_PER_TABLE
-                        && guard.bytes.saturating_add(new_bytes)
-                            <= AUDIT_SPILL_MAX_BYTES_PER_TABLE
                         && current_fp.is_some()
-                        && guard.dir_fp == current_fp
-                        && now.saturating_duration_since(ts) < AUDIT_SPILL_USAGE_CACHE_TTL =>
+                        && guard.dir_fp == current_fp =>
                 {
-                    Some((guard.bytes, guard.files))
+                    let under_ceiling = guard.files < AUDIT_SPILL_MAX_FILES_PER_TABLE
+                        && guard.bytes.saturating_add(new_bytes) <= AUDIT_SPILL_MAX_BYTES_PER_TABLE;
+                    let ttl = if under_ceiling {
+                        AUDIT_SPILL_USAGE_CACHE_TTL
+                    } else {
+                        AUDIT_SPILL_CEILING_CACHE_TTL
+                    };
+                    (now.saturating_duration_since(ts) < ttl).then_some((guard.bytes, guard.files))
                 }
                 _ => None,
             }
@@ -415,12 +451,13 @@ impl AuditSpill {
         // reporting the batch as refused would count rows as lost that are
         // in fact replayed.
         if let Err(err) = sync_dir(&self.dir) {
+            let code = self.table.error_code().code_str();
             error!(
-                code = ErrorCode::Audit06OrderWriteFailed.code_str(),
+                code = code,
                 table = self.table.table_name(),
                 path = %final_path.display(),
                 %err,
-                "AUDIT-06: an audit spill file is written but its directory could not be \
+                "{code}: an audit spill file is written but its directory could not be \
                  synced — the rows are kept and replayed, though a power cut now could \
                  lose the file"
             );
@@ -434,21 +471,22 @@ impl AuditSpill {
 /// Returns `true` when the rows are safe on disk; the caller then clears its
 /// buffer WITHOUT counting a discard. Returns `false` when there is no spill
 /// target or the spill failed; the caller then discards and counts as before.
-/// A refused spill is counted here and logged once with AUDIT-06.
+/// A refused spill is counted here and logged once with the table's error code.
 pub fn spill_failed_batch(spill: Option<&AuditSpill>, payload: &[u8], rows: usize) -> bool {
     let Some(spill) = spill else {
         return false;
     };
     let name = spill.table.table_name();
+    let code = spill.table.error_code().code_str();
     match spill.spill(payload, rows) {
         Ok(path) => {
             metrics::counter!("tv_audit_spill_rows_total", "table" => name).increment(rows as u64);
             error!(
-                code = ErrorCode::Audit06OrderWriteFailed.code_str(),
+                code = code,
                 table = name,
                 rows,
                 path = %path.display(),
-                "AUDIT-06: {name} flush failed — {rows} row(s) written to the disk tier, \
+                "{code}: {name} flush failed — {rows} row(s) written to the disk tier, \
                  not lost; they are replayed into QuestDB once it answers"
             );
             true
@@ -457,11 +495,11 @@ pub fn spill_failed_batch(spill: Option<&AuditSpill>, payload: &[u8], rows: usiz
             metrics::counter!("tv_audit_spill_refused_rows_total", "table" => name)
                 .increment(rows as u64);
             error!(
-                code = ErrorCode::Audit06OrderWriteFailed.code_str(),
+                code = code,
                 table = name,
                 rows,
                 %err,
-                "AUDIT-06: {name} flush failed and the disk tier refused the batch — \
+                "{code}: {name} flush failed and the disk tier refused the batch — \
                  {rows} row(s) will be discarded"
             );
             false
@@ -563,24 +601,133 @@ pub struct AuditDrainOutcome {
     /// Rows QuestDB refused one by one (line isolation) and set aside in
     /// `quarantine/<file>.rejected-lines`; the rest of their file landed.
     pub rows_isolated: u64,
+    /// Files whose `/write` POST returned 2xx and that are held intact on disk
+    /// awaiting DA-13b confirmation (2 clean WAL-suspension probes +
+    /// `WATERMARK_DURABILITY_LAG_SECS` with zero intervening suspicion episodes).
+    pub files_awaiting_confirm: u64,
     /// The round stopped after [`crate::tick_spill_replay::REPLAY_QUARANTINE_STREAK_STOP`]
     /// files in a row were quarantined with the same status: the server is
     /// refusing the table, not a file, so the rest wait for a fix (B1).
     pub stopped_on_refusal_streak: bool,
-    /// The round ended early (a transient failure, or the refusal streak
-    /// above); the remaining files stay for the next round.
+    /// The round ended early (a transient failure, suspect sink, or the refusal
+    /// streak above); the remaining files stay for the next round.
     pub failed: bool,
+}
+
+/// Clean `wal_suspension_watcher` probes required after HTTP 2xx before an
+/// audit spill file may be unlinked (matches `SPILL_EMPTY_CONFIRM_PROBES`).
+const AUDIT_SPILL_CONFIRM_PROBES: u64 = 2;
+
+/// Hard O(1) memory bound on in-flight DA-13b ack confirmation entries per table.
+const MAX_AUDIT_SPILL_CONFIRM_ENTRIES: usize = 512;
+
+/// Per-file DA-13b acknowledgement watermark held across drain rounds so an
+/// audit spill file is NEVER deleted before QuestDB WAL apply has confirmed
+/// durability across two clean probes + `WATERMARK_DURABILITY_LAG_SECS`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct AuditSpillAckState {
+    first_episode: u64,
+    last_ack_secs: u64,
+    last_ack_probes: u64,
+    rejected_rows: u64,
+    rows_in_file: u64,
+}
+
+impl AuditSpillAckState {
+    /// DA-13b confirmation verdict: `Ok(true)` when durable, `Ok(false)` when
+    /// still waiting for probes/lag, `Err(())` when a suspicion episode began
+    /// before confirmation (caller MUST re-POST; DEDUP UPSERT makes replay safe).
+    fn confirm_status(&self, view: &SpillSinkView) -> Result<bool, ()> {
+        if view.suspect {
+            return Err(());
+        }
+        let lag = crate::wal_applied_watermark::WATERMARK_DURABILITY_LAG_SECS;
+        let needed_probes = self
+            .last_ack_probes
+            .saturating_add(AUDIT_SPILL_CONFIRM_PROBES);
+        let needed_secs = self.last_ack_secs.saturating_add(lag);
+        if view.suspect_episodes != self.first_episode {
+            let settled_before_episode = view.suspect_episodes
+                == self.first_episode.saturating_add(1)
+                && view.episode_start.is_some_and(|start| {
+                    start.episode == view.suspect_episodes
+                        && start.clean_probes >= needed_probes
+                        && start.unix_secs >= needed_secs
+                });
+            return if settled_before_episode {
+                Ok(true)
+            } else {
+                Err(())
+            };
+        }
+        Ok(view.clean_probes >= needed_probes && view.now_unix_secs >= needed_secs)
+    }
+}
+
+/// Bounded map of ACKed audit spill files awaiting DA-13b durability confirmation.
+#[derive(Debug, Default)]
+struct AuditSpillConfirmMap {
+    entries: BTreeMap<PathBuf, AuditSpillAckState>,
+}
+
+impl AuditSpillConfirmMap {
+    fn prune_absent(&mut self, live_files: &[PathBuf]) {
+        self.entries.retain(|path, _| live_files.contains(path));
+    }
+
+    fn get(&self, path: &Path) -> Option<AuditSpillAckState> {
+        self.entries.get(path).copied()
+    }
+
+    fn remove(&mut self, path: &Path) {
+        self.entries.remove(path);
+    }
+
+    fn insert_bounded(&mut self, path: PathBuf, state: AuditSpillAckState) -> bool {
+        if self.entries.contains_key(&path) || self.entries.len() < MAX_AUDIT_SPILL_CONFIRM_ENTRIES
+        {
+            self.entries.insert(path, state);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Reads `(unix_secs, clean_probes, suspect_episodes, suspect)` from the live
+/// watermark when `view.live` is true, or from the deterministic test `view`.
+fn current_ack_watermark(view: &SpillSinkView) -> (u64, u64, u64, bool) {
+    if view.live {
+        let wm = crate::wal_applied_watermark::applied_watermark();
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(view.now_unix_secs, |d| d.as_secs());
+        (
+            now_secs,
+            wm.clean_probe_count(),
+            wm.suspect_episode_count(),
+            wm.is_sink_suspect(),
+        )
+    } else {
+        (
+            view.now_unix_secs,
+            view.clean_probes,
+            view.suspect_episodes,
+            view.suspect,
+        )
+    }
 }
 
 /// Replays every spill file in `dir` into QuestDB, oldest first.
 ///
-/// O(files) per round. A 2xx deletes the file. A permanent refusal (400, 413
-/// or 422) first isolates the refused rows by bisection, as the tick replay
-/// does (B1, 2026-11-13): every row QuestDB takes lands, only the rows it
+/// O(files) per round. A 2xx deletes the file (immediately in direct test calls;
+/// after DA-13b WAL-apply confirmation in `run_drain_loop`). A permanent refusal
+/// (400, 413 or 422) first isolates the refused rows by bisection, as the tick
+/// replay does (B1, 2026-11-13): every row QuestDB takes lands, only the rows it
 /// refuses one by one are set aside in `quarantine/<file>.rejected-lines`,
 /// and the file is then deleted. A refusal no row of the file survives (or
 /// past the isolation caps) moves the whole file to `quarantine/` and counts
-/// the rows that did not land as lost (AUDIT-06); after
+/// the rows that did not land as lost; after
 /// [`crate::tick_spill_replay::REPLAY_QUARANTINE_STREAK_STOP`] such files in
 /// a row with the same status the round stops, so a refusal of the whole
 /// table does not set the backlog aside. The drain loop carries that streak
@@ -597,7 +744,16 @@ pub async fn drain_audit_spill_dir(
     url: &str,
     client: &Client,
 ) -> AuditDrainOutcome {
-    drain_with_streak(dir, table, url, client, &mut QuarantineStreak::default()).await
+    drain_with_streak_and_view(
+        dir,
+        table,
+        url,
+        client,
+        &mut QuarantineStreak::default(),
+        None,
+        None,
+    )
+    .await
 }
 
 /// Whether a whole-file refusal with `status` continues a refusal streak that
@@ -613,8 +769,62 @@ fn streak_already_stopped_for(streak: QuarantineStreak, status: u16) -> bool {
         && next.count() > streak.count()
 }
 
+/// Records row accounting and unlinks a fully accepted audit spill file.
+/// Returns `Ok(())` on successful unlink (metrics credited once) or `Err(())`
+/// when removal failed (metrics deferred to the round that removes it).
+async fn finalize_accepted_file(
+    path: &Path,
+    table: AuditSpillTable,
+    rows_in_file: u64,
+    rejected_rows: u64,
+    outcome: &mut AuditDrainOutcome,
+) -> Result<(), ()> {
+    let name = table.table_name();
+    let code = table.error_code().code_str();
+    let landed_rows = rows_in_file.saturating_sub(rejected_rows);
+    if let Err(err) = remove_replayed_file(path).await {
+        // Re-POSTed next round; the DEDUP key makes that harmless.
+        // B1 review: the isolated rows are NOT counted here; the
+        // round that removes the file counts them, once. (The
+        // `.rejected-lines` file can gain a second copy of them.)
+        error!(
+            code = code,
+            table = name,
+            path = %path.display(),
+            %err,
+            "{code}: replayed an audit spill file but could not delete it — \
+             it will be re-sent (idempotent)"
+        );
+        outcome.failed = true;
+        return Err(());
+    }
+    if rejected_rows > 0 {
+        outcome.rows_isolated = outcome.rows_isolated.saturating_add(rejected_rows);
+        metrics::counter!("tv_audit_spill_quarantined_rows_total", "table" => name)
+            .increment(rejected_rows);
+        if table.counts_as_order_chain_loss() {
+            metrics::counter!(CHAIN_LOST_COUNTER, "source" => table.lost_source())
+                .increment(rejected_rows);
+        }
+        error!(
+            code = code,
+            table = name,
+            rows = rejected_rows,
+            path = %path.display(),
+            "{code}: QuestDB refused {rejected_rows} row(s) of an audit spill \
+             file one by one; they are kept in quarantine (.rejected-lines), the \
+             rest of the file was replayed"
+        );
+    }
+    outcome.files_replayed = outcome.files_replayed.saturating_add(1);
+    outcome.rows_replayed = outcome.rows_replayed.saturating_add(landed_rows);
+    metrics::counter!("tv_audit_spill_replayed_rows_total", "table" => name).increment(landed_rows);
+    Ok(())
+}
+
 /// [`drain_audit_spill_dir`] with the refusal streak carried in from earlier
-/// rounds (the drain loop keeps one per table). A file that lands resets it.
+/// rounds (kept for synchronous tests that bypass DA-13b probe waiting).
+#[cfg(test)]
 async fn drain_with_streak(
     dir: &Path,
     table: AuditSpillTable,
@@ -622,14 +832,43 @@ async fn drain_with_streak(
     client: &Client,
     streak: &mut QuarantineStreak,
 ) -> AuditDrainOutcome {
+    drain_with_streak_and_view(dir, table, url, client, streak, None, None).await
+}
+
+/// [`drain_audit_spill_dir`] with cross-round refusal streak and optional
+/// DA-13b `SpillSinkView` durability confirmation.
+#[allow(clippy::too_many_arguments)] // APPROVED: cold drain helper threading streak + optional DA-13b confirmation state
+async fn drain_with_streak_and_view(
+    dir: &Path,
+    table: AuditSpillTable,
+    url: &str,
+    client: &Client,
+    streak: &mut QuarantineStreak,
+    view: Option<&SpillSinkView>,
+    mut confirm: Option<&mut AuditSpillConfirmMap>,
+) -> AuditDrainOutcome {
     let name = table.table_name();
+    let code = table.error_code().code_str();
     let mut outcome = AuditDrainOutcome::default();
+    let dir_tmp = dir.to_path_buf();
+    crate::off_worker::off_worker(move || quarantine_stale_tmp_files(&dir_tmp, table));
+    let files = crate::off_worker::off_worker(|| list_spill_files(dir));
+    if let Some(map) = confirm.as_deref_mut() {
+        map.prune_absent(&files);
+    }
+    // Wave-25 (DA-13b): never POST or delete audit spill files while QuestDB's
+    // WAL sink is suspect — wait until the table recovers so 2xx ACKs cannot
+    // delete SEBI rows from disk while WAL apply is suspended.
+    if view.is_some_and(|v| v.suspect) {
+        if !files.is_empty() {
+            outcome.failed = true;
+        }
+        return outcome;
+    }
     // B1 review 2: whether this round already kept a refused head file in
     // place and went on to probe the next file once.
     let mut probed_past_head = false;
-    let dir_tmp = dir.to_path_buf();
-    crate::off_worker::off_worker(move || quarantine_stale_tmp_files(&dir_tmp, table));
-    for path in crate::off_worker::off_worker(|| list_spill_files(dir)) {
+    for path in files {
         let _receipt_owner = if table == AuditSpillTable::TickConservationAudit {
             Some(
                 crate::tick_conservation_audit_persistence::RECEIPT_DELIVERY
@@ -639,28 +878,63 @@ async fn drain_with_streak(
         } else {
             None
         };
+        if let (Some(v), Some(map)) = (view, confirm.as_deref_mut())
+            && let Some(ack) = map.get(&path)
+        {
+            match ack.confirm_status(v) {
+                Ok(true) => {
+                    if finalize_accepted_file(
+                        &path,
+                        table,
+                        ack.rows_in_file,
+                        ack.rejected_rows,
+                        &mut outcome,
+                    )
+                    .await
+                    .is_err()
+                    {
+                        break;
+                    }
+                    map.remove(&path);
+                    continue;
+                }
+                Ok(false) => {
+                    outcome.files_awaiting_confirm =
+                        outcome.files_awaiting_confirm.saturating_add(1);
+                    continue;
+                }
+                Err(()) => {
+                    warn!(
+                        table = name,
+                        path = %path.display(),
+                        "QuestDB suspicion episode began before audit spill ACK was confirmed; re-POSTing file (DEDUP UPSERT idempotent)"
+                    );
+                    map.remove(&path);
+                }
+            }
+        }
         let payload = match tokio::fs::read(&path).await {
             Ok(payload) => payload,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
             Err(err) => {
                 error!(
-                    code = ErrorCode::Audit06OrderWriteFailed.code_str(),
+                    code = code,
                     table = name,
                     path = %path.display(),
                     %err,
-                    "AUDIT-06: could not read an audit spill file — kept for the next round"
+                    "{code}: could not read an audit spill file — kept for the next round"
                 );
                 outcome.failed = true;
                 break;
             }
         };
-        let rows = rows_in_spill_file_name(&path).unwrap_or(0);
         if payload.is_empty() {
             if let Err(err) = tokio::fs::remove_file(&path).await {
                 tracing::debug!(%err, "could not remove an empty audit spill file");
             }
             continue;
         }
+        let rows = rows_in_spill_file_name(&path).unwrap_or_else(|| count_rows(&payload));
         // A database restore can replace the schema during a long-lived backlog.
         // Each conservation file contains exactly one daily receipt.
         if table == AuditSpillTable::TickConservationAudit
@@ -678,43 +952,36 @@ async fn drain_with_streak(
                     outcome.stopped_on_refusal_streak = false;
                     outcome.failed = false;
                 }
-                let rows = rows.saturating_sub(rejected_rows);
-                if let Err(err) = remove_replayed_file(&path).await {
-                    // Re-POSTed next round; the DEDUP key makes that harmless.
-                    // B1 review: the isolated rows are NOT counted here; the
-                    // round that removes the file counts them, once. (The
-                    // `.rejected-lines` file can gain a second copy of them.)
-                    error!(
-                        code = ErrorCode::Audit06OrderWriteFailed.code_str(),
-                        table = name,
-                        path = %path.display(),
-                        %err,
-                        "AUDIT-06: replayed an audit spill file but could not delete it — \
-                         it will be re-sent (idempotent)"
-                    );
-                    outcome.failed = true;
+                if let (Some(v), Some(map)) = (view, confirm.as_deref_mut()) {
+                    let (now_secs, clean_probes, suspect_episodes, suspect) =
+                        current_ack_watermark(v);
+                    if suspect {
+                        outcome.failed = true;
+                        break;
+                    }
+                    let ack = AuditSpillAckState {
+                        first_episode: suspect_episodes,
+                        last_ack_secs: now_secs,
+                        last_ack_probes: clean_probes,
+                        rejected_rows,
+                        rows_in_file: rows,
+                    };
+                    if map.insert_bounded(path.clone(), ack) {
+                        outcome.files_awaiting_confirm =
+                            outcome.files_awaiting_confirm.saturating_add(1);
+                    } else {
+                        // Confirmation map at cap: keep file on disk and stop adding more
+                        // in-flight acks until earlier files confirm and free slots.
+                        outcome.files_awaiting_confirm =
+                            outcome.files_awaiting_confirm.saturating_add(1);
+                        break;
+                    }
+                } else if finalize_accepted_file(&path, table, rows, rejected_rows, &mut outcome)
+                    .await
+                    .is_err()
+                {
                     break;
                 }
-                if rejected_rows > 0 {
-                    outcome.rows_isolated = outcome.rows_isolated.saturating_add(rejected_rows);
-                    metrics::counter!("tv_audit_spill_quarantined_rows_total", "table" => name)
-                        .increment(rejected_rows);
-                    metrics::counter!(CHAIN_LOST_COUNTER, "source" => table.lost_source())
-                        .increment(rejected_rows);
-                    error!(
-                        code = ErrorCode::Audit06OrderWriteFailed.code_str(),
-                        table = name,
-                        rows = rejected_rows,
-                        path = %path.display(),
-                        "AUDIT-06: QuestDB refused {rejected_rows} row(s) of an audit spill \
-                         file one by one; they are kept in quarantine (.rejected-lines), the \
-                         rest of the file was replayed"
-                    );
-                }
-                outcome.files_replayed = outcome.files_replayed.saturating_add(1);
-                outcome.rows_replayed = outcome.rows_replayed.saturating_add(rows);
-                metrics::counter!("tv_audit_spill_replayed_rows_total", "table" => name)
-                    .increment(rows);
             }
             PostVerdict::Refused { status, .. } if streak_already_stopped_for(*streak, status) => {
                 // B1 review: the table is still refused the same way as when
@@ -739,31 +1006,39 @@ async fn drain_with_streak(
             } => match crate::off_worker::off_worker(|| quarantine(dir, &path)) {
                 Ok(target) => {
                     // Rows of earlier chunks of the same file already landed;
-                    // only the rest are out of the database (B1).
-                    let rows = rows.saturating_sub(accepted_rows);
+                    // credit them as replayed and count only the rest as lost.
+                    let landed = accepted_rows.min(rows);
+                    if landed > 0 {
+                        outcome.rows_replayed = outcome.rows_replayed.saturating_add(landed);
+                        metrics::counter!("tv_audit_spill_replayed_rows_total", "table" => name)
+                            .increment(landed);
+                    }
+                    let lost_rows = rows.saturating_sub(landed);
                     outcome.files_quarantined = outcome.files_quarantined.saturating_add(1);
                     metrics::counter!("tv_audit_spill_quarantined_rows_total", "table" => name)
-                        .increment(rows);
-                    metrics::counter!(CHAIN_LOST_COUNTER, "source" => table.lost_source())
-                        .increment(rows);
+                        .increment(lost_rows);
+                    if table.counts_as_order_chain_loss() {
+                        metrics::counter!(CHAIN_LOST_COUNTER, "source" => table.lost_source())
+                            .increment(lost_rows);
+                    }
                     error!(
-                        code = ErrorCode::Audit06OrderWriteFailed.code_str(),
+                        code = code,
                         table = name,
                         status,
-                        rows,
-                        accepted_rows,
+                        rows = lost_rows,
+                        accepted_rows = landed,
                         path = %target.display(),
-                        "AUDIT-06: QuestDB permanently refused an audit spill file — \
-                         {rows} row(s) set aside in quarantine (kept, not deleted)"
+                        "{code}: QuestDB permanently refused an audit spill file — \
+                         {lost_rows} row(s) set aside in quarantine (kept, not deleted)"
                     );
                     if streak.record(status) {
                         outcome.stopped_on_refusal_streak = true;
                         outcome.failed = true;
                         error!(
-                            code = ErrorCode::Audit06OrderWriteFailed.code_str(),
+                            code = code,
                             table = name,
                             status,
-                            "AUDIT-06: QuestDB refused several {name} spill files in a row the \
+                            "{code}: QuestDB refused several {name} spill files in a row the \
                              same way; the round stops and the rest of the backlog waits on \
                              disk for a fix instead of being set aside"
                         );
@@ -772,12 +1047,12 @@ async fn drain_with_streak(
                 }
                 Err(err) => {
                     error!(
-                        code = ErrorCode::Audit06OrderWriteFailed.code_str(),
+                        code = code,
                         table = name,
                         status,
                         path = %path.display(),
                         %err,
-                        "AUDIT-06: QuestDB refused an audit spill file and it could not be \
+                        "{code}: QuestDB refused an audit spill file and it could not be \
                          set aside — the round stops so it is not skipped silently"
                     );
                     outcome.failed = true;
@@ -790,11 +1065,11 @@ async fn drain_with_streak(
             }
             PostVerdict::SetAsideFailed(err) => {
                 error!(
-                    code = ErrorCode::Audit06OrderWriteFailed.code_str(),
+                    code = code,
                     table = name,
                     path = %path.display(),
                     %err,
-                    "AUDIT-06: QuestDB refused some rows of an audit spill file and they \
+                    "{code}: QuestDB refused some rows of an audit spill file and they \
                      could not be set aside; the file is kept and the round stops"
                 );
                 outcome.failed = true;
@@ -820,13 +1095,14 @@ enum PostVerdict {
     SetAsideFailed(std::io::Error),
 }
 
-/// Rows in `bytes`: row-ending newlines, plus a final row with none. An
+/// Rows in `bytes`: row-ending newlines, plus a final row with none (including
+/// a payload terminating on an escaped `\\\n` inside a quoted string). An
 /// escaped newline inside a string field does not count. O(bytes), cold.
 fn count_rows(bytes: &[u8]) -> u64 {
     // O(1) EXEMPT: begin: cold replay path, one pass over a chunk.
     let ends = (0..bytes.len()).filter(|&i| is_row_end(bytes, i)).count();
     // O(1) EXEMPT: end
-    let torn_tail = bytes.last().is_some_and(|b| *b != b'\n');
+    let torn_tail = !bytes.is_empty() && !is_row_end(bytes, bytes.len() - 1);
     u64::try_from(ends)
         .unwrap_or(u64::MAX)
         .saturating_add(u64::from(torn_tail))
@@ -910,6 +1186,7 @@ fn quarantine_stale_tmp_files(dir: &Path, table: AuditSpillTable) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
+    let code = table.error_code().code_str();
     let stale = Duration::from_secs(AUDIT_SPILL_STALE_TMP_SECS);
     for path in entries
         .filter_map(std::result::Result::ok)
@@ -931,17 +1208,17 @@ fn quarantine_stale_tmp_files(dir: &Path, table: AuditSpillTable) {
             // The process crashed before `spill` returned, so these rows were
             // never counted anywhere; they are not replayed, so they are lost.
             let rows = rows_in_spill_file_name(&path).unwrap_or(0);
-            if moved.is_ok() {
+            if moved.is_ok() && table.counts_as_order_chain_loss() {
                 metrics::counter!(CHAIN_LOST_COUNTER, "source" => table.lost_source())
                     .increment(rows);
             }
             error!(
-                code = ErrorCode::Audit06OrderWriteFailed.code_str(),
+                code = code,
                 table = table.table_name(),
                 path = %path.display(),
                 rows,
                 moved = moved.is_ok(),
-                "AUDIT-06: an audit spill file was never finished (crash between write and \
+                "{code}: an audit spill file was never finished (crash between write and \
                  rename) — {rows} row(s) set aside in quarantine for a manual look, not \
                  replayed, and counted as lost"
             );
@@ -1035,16 +1312,17 @@ impl BacklogPager {
 /// one `info!`.
 async fn run_drain_loop(dir: PathBuf, table: AuditSpillTable, url: String, questdb: QuestDbConfig) {
     let name = table.table_name();
+    let code = table.error_code().code_str();
     let interval = Duration::from_secs(AUDIT_SPILL_DRAIN_INTERVAL_SECS);
     let client = loop {
         match crate::http_client::build_probe_client(AUDIT_SPILL_REQUEST_TIMEOUT_SECS) {
             Ok(client) => break client,
             Err(err) => {
                 error!(
-                    code = ErrorCode::Audit06OrderWriteFailed.code_str(),
+                    code = code,
                     table = name,
                     %err,
-                    "AUDIT-06: the audit spill drain could not build an HTTP client — \
+                    "{code}: the audit spill drain could not build an HTTP client — \
                      spilled rows stay on disk; retrying"
                 );
                 tokio::time::sleep(interval).await;
@@ -1060,11 +1338,16 @@ async fn run_drain_loop(dir: PathBuf, table: AuditSpillTable, url: String, quest
     // keeps refusing sets aside at most REPLAY_QUARANTINE_STREAK_STOP files
     // in all, not that many every round.
     let mut streak = QuarantineStreak::default();
+    // Wave-25 (DA-13b): ACKed audit spill files stay on disk until two clean
+    // WAL-suspension probes + WATERMARK_DURABILITY_LAG_SECS pass without a
+    // suspicion episode, matching tick/depth/CAS DLQ durability guarantees.
+    let mut confirm = AuditSpillConfirmMap::default();
     loop {
         // Directory scans run off the shared worker (sweep S5): a slow disk
         // must not hold the worker the frame drain and the readers use.
         if crate::off_worker::off_worker(|| list_spill_files(&dir)).is_empty() {
             ensured = false;
+            confirm.entries.clear();
             // A crash between write and rename leaves only a `.tmp`; it is
             // still set aside and counted when nothing else waits.
             crate::off_worker::off_worker(|| quarantine_stale_tmp_files(&dir, table));
@@ -1077,8 +1360,18 @@ async fn run_drain_loop(dir: PathBuf, table: AuditSpillTable, url: String, quest
             // table would land with no DEDUP key. The rows stay on disk and the
             // round counts as failed, so the ensure runs again next round and
             // the backlog page still fires if it never clears.
+            let view = SpillSinkView::current();
             let outcome = if ensured {
-                drain_with_streak(&dir, table, &url, &client, &mut streak).await
+                drain_with_streak_and_view(
+                    &dir,
+                    table,
+                    &url,
+                    &client,
+                    &mut streak,
+                    Some(&view),
+                    Some(&mut confirm),
+                )
+                .await
             } else {
                 AuditDrainOutcome {
                     failed: true,
@@ -1092,9 +1385,9 @@ async fn run_drain_loop(dir: PathBuf, table: AuditSpillTable, url: String, quest
                 ensured = false;
                 if !failing {
                     error!(
-                        code = ErrorCode::Audit06OrderWriteFailed.code_str(),
+                        code = code,
                         table = name,
-                        "AUDIT-06: QuestDB is not accepting the {name} spill backlog — the \
+                        "{code}: QuestDB is not accepting the {name} spill backlog — the \
                          rows stay on disk and are retried every \
                          {AUDIT_SPILL_DRAIN_INTERVAL_SECS}s"
                     );
@@ -1116,12 +1409,14 @@ async fn run_drain_loop(dir: PathBuf, table: AuditSpillTable, url: String, quest
         let now_nanos = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
         let oldest = crate::off_worker::off_worker(|| oldest_spill_age_secs(&dir, now_nanos));
         if pager.observe(oldest) {
-            metrics::counter!(BACKLOG_PAGE_COUNTER, "stage" => BACKLOG_PAGE_STAGE).increment(1);
+            if table.counts_as_order_chain_loss() {
+                metrics::counter!(BACKLOG_PAGE_COUNTER, "stage" => BACKLOG_PAGE_STAGE).increment(1);
+            }
             error!(
-                code = ErrorCode::Audit06OrderWriteFailed.code_str(),
+                code = code,
                 table = name,
                 oldest_age_secs = oldest.unwrap_or(0),
-                "AUDIT-06: {name} rows have waited on local disk for at least \
+                "{code}: {name} rows have waited on local disk for at least \
                  {AUDIT_SPILL_BACKLOG_PAGE_SECS}s — QuestDB is not taking the backlog; \
                  the rows are kept, not lost, but are not yet in the database"
             );
@@ -1780,6 +2075,174 @@ mod tests {
             AuditSpillTable::OrderLegPnl,
             &cfg
         ));
+    }
+
+    #[tokio::test]
+    async fn test_wave25_audit_spill_da13b_holds_until_confirmed_and_rewinds_on_episode() {
+        let tmp = TestDir::new();
+        let spill = AuditSpill::in_dir(AuditSpillTable::OrderAudit, tmp.path().to_path_buf());
+        spill.spill(ROWS, 2).expect("spill");
+
+        let (url, server) = status_server(OK_204, 2);
+        let c = client();
+        let mut streak = QuarantineStreak::default();
+        let mut confirm = AuditSpillConfirmMap::default();
+
+        // 1) Suspect sink holds without POSTing or deleting.
+        let suspect_view = SpillSinkView {
+            suspect: true,
+            clean_probes: 10,
+            suspect_episodes: 0,
+            episode_start: None,
+            now_unix_secs: 1_000,
+            live: false,
+            market_data_floor_unix_nanos: None,
+            ensured_tables: crate::ilp_table_gate::EnsuredTables::ALL,
+        };
+        let out_suspect = drain_with_streak_and_view(
+            tmp.path(),
+            AuditSpillTable::OrderAudit,
+            &url,
+            &c,
+            &mut streak,
+            Some(&suspect_view),
+            Some(&mut confirm),
+        )
+        .await;
+        assert!(out_suspect.failed);
+        assert_eq!(out_suspect.files_replayed, 0);
+        assert_eq!(list_spill_files(tmp.path()).len(), 1);
+
+        // 2) Clean POST (request #1): file ACKed but kept on disk awaiting DA-13b probes + lag.
+        let base_view = SpillSinkView {
+            suspect: false,
+            ..suspect_view
+        };
+        let out_ack = drain_with_streak_and_view(
+            tmp.path(),
+            AuditSpillTable::OrderAudit,
+            &url,
+            &c,
+            &mut streak,
+            Some(&base_view),
+            Some(&mut confirm),
+        )
+        .await;
+        assert!(!out_ack.failed);
+        assert_eq!(out_ack.files_replayed, 0);
+        assert_eq!(out_ack.files_awaiting_confirm, 1);
+        assert_eq!(list_spill_files(tmp.path()).len(), 1);
+
+        // 3) Only 1 probe elapsed -> still awaiting confirm, ZERO extra HTTP POSTs.
+        let wait_view = SpillSinkView {
+            clean_probes: 11,
+            now_unix_secs: 1_030,
+            ..base_view
+        };
+        let out_wait = drain_with_streak_and_view(
+            tmp.path(),
+            AuditSpillTable::OrderAudit,
+            &url,
+            &c,
+            &mut streak,
+            Some(&wait_view),
+            Some(&mut confirm),
+        )
+        .await;
+        assert_eq!(out_wait.files_awaiting_confirm, 1);
+        assert_eq!(out_wait.files_replayed, 0);
+        assert_eq!(list_spill_files(tmp.path()).len(), 1);
+
+        // 4) Suspicion episode began before confirmation -> rewinds and re-POSTs (request #2).
+        let ep1_view = SpillSinkView {
+            suspect_episodes: 1,
+            clean_probes: 11,
+            now_unix_secs: 1_040,
+            ..base_view
+        };
+        let out_rewind = drain_with_streak_and_view(
+            tmp.path(),
+            AuditSpillTable::OrderAudit,
+            &url,
+            &c,
+            &mut streak,
+            Some(&ep1_view),
+            Some(&mut confirm),
+        )
+        .await;
+        assert!(!out_rewind.failed);
+        assert_eq!(out_rewind.files_awaiting_confirm, 1);
+        assert_eq!(out_rewind.files_replayed, 0);
+        assert_eq!(list_spill_files(tmp.path()).len(), 1);
+
+        // 5) Two clean probes + durability lag at episode 1 -> confirms and unlinks cleanly.
+        let confirmed_view = SpillSinkView {
+            suspect_episodes: 1,
+            clean_probes: 13,
+            now_unix_secs: 1_040 + crate::wal_applied_watermark::WATERMARK_DURABILITY_LAG_SECS,
+            ..base_view
+        };
+        let out_done = drain_with_streak_and_view(
+            tmp.path(),
+            AuditSpillTable::OrderAudit,
+            &url,
+            &c,
+            &mut streak,
+            Some(&confirmed_view),
+            Some(&mut confirm),
+        )
+        .await;
+        assert!(!out_done.failed);
+        assert_eq!(out_done.files_replayed, 1);
+        assert_eq!(out_done.rows_replayed, 2);
+        assert_eq!(out_done.files_awaiting_confirm, 0);
+        assert!(list_spill_files(tmp.path()).is_empty());
+        assert_eq!(server.join().expect("join"), 2, "exactly 2 POSTs total");
+    }
+
+    #[test]
+    fn test_wave25_count_rows_cas_isolation_and_ceiling_cache_hit() {
+        assert_eq!(count_rows(b""), 0);
+        assert_eq!(count_rows(b"order_audit detail=\"a\\\n"), 1);
+        assert_eq!(count_rows(b"order_audit detail=\"a\\\nb\" 1\n"), 1);
+        assert_eq!(count_rows(ROWS), 2);
+
+        // CasSessionAudit stays isolated from order-side chain-loss alarms.
+        assert_eq!(
+            AuditSpillTable::CasSessionAudit.error_code(),
+            ErrorCode::CasCapture01Anomaly
+        );
+        assert!(!AuditSpillTable::CasSessionAudit.counts_as_order_chain_loss());
+        for other in [
+            AuditSpillTable::OrderAudit,
+            AuditSpillTable::PnlAudit,
+            AuditSpillTable::OrderLegPnl,
+            AuditSpillTable::LiveOrderEvents,
+            AuditSpillTable::TickConservationAudit,
+        ] {
+            assert_eq!(other.error_code(), ErrorCode::Audit06OrderWriteFailed);
+            assert!(other.counts_as_order_chain_loss());
+        }
+
+        // O(1) cache hit at ceiling within 1s TTL when directory fingerprint is unchanged.
+        let tmp = TestDir::new();
+        let cache = AuditSpillUsageCache::default();
+        let fp = dir_fingerprint(tmp.path());
+        {
+            let mut guard = cache
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.files = AUDIT_SPILL_MAX_FILES_PER_TABLE;
+            guard.bytes = AUDIT_SPILL_MAX_BYTES_PER_TABLE;
+            guard.refreshed_at = Some(std::time::Instant::now());
+            guard.dir_fp = fp;
+        }
+        // Directory is actually empty on disk; receiving the cached ceiling proves
+        // `check_usage` served the O(1) hit without invoking an O(N) `dir_usage` scan.
+        let (bytes, files) = cache.check_usage(tmp.path(), 128);
+        assert_eq!(bytes, AUDIT_SPILL_MAX_BYTES_PER_TABLE);
+        assert_eq!(files, AUDIT_SPILL_MAX_FILES_PER_TABLE);
     }
 }
 

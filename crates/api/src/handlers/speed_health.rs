@@ -1679,7 +1679,7 @@ pub(crate) fn classify_exec_body(body: &Value) -> QueryOutcome {
 
 /// Runs one read-only query with its own timeout.
 async fn query_rows(client: &reqwest::Client, base_url: &str, sql: &str) -> QueryOutcome {
-    let Ok(resp) = client
+    let resp = match client
         .get(format!("{base_url}/exec"))
         .query(&[("query", sql)])
         .timeout(std::time::Duration::from_secs(
@@ -1687,12 +1687,27 @@ async fn query_rows(client: &reqwest::Client, base_url: &str, sql: &str) -> Quer
         ))
         .send()
         .await
-    else {
-        return QueryOutcome::Unreachable;
+    {
+        Ok(r) => r,
+        Err(err) => {
+            tracing::warn!(
+                base_url,
+                ?err,
+                "speed_health QuestDB /exec query failed; degrading tile to grey"
+            );
+            return QueryOutcome::Unreachable;
+        }
     };
     match resp.json::<Value>().await {
         Ok(body) => classify_exec_body(&body),
-        Err(_) => QueryOutcome::Unreachable,
+        Err(err) => {
+            tracing::warn!(
+                base_url,
+                ?err,
+                "speed_health QuestDB /exec response JSON decode failed; degrading tile to grey"
+            );
+            QueryOutcome::Unreachable
+        }
     }
 }
 
@@ -1748,23 +1763,66 @@ pub fn metrics_scrape_url_for(bind: IpAddr, port: u16) -> String {
 /// answer, or it is larger than [`METRICS_SCRAPE_MAX_BYTES`].
 async fn fetch_metrics_text(client: &reqwest::Client, url: Option<&str>) -> Option<String> {
     let url = url?;
-    let mut resp = client
+    let mut resp = match client
         .get(url)
         .timeout(std::time::Duration::from_secs(METRICS_SCRAPE_TIMEOUT_SECS))
         .send()
         .await
-        .ok()?;
+    {
+        Ok(r) => r,
+        Err(err) => {
+            tracing::warn!(
+                url,
+                ?err,
+                "speed_health metrics scrape HTTP request failed; degrading exporter tiles to grey"
+            );
+            return None;
+        }
+    };
     if !resp.status().is_success() {
+        tracing::warn!(
+            url,
+            status = %resp.status(),
+            "speed_health metrics scrape returned non-2xx; degrading exporter tiles to grey"
+        );
         return None;
     }
     let mut body: Vec<u8> = Vec::new();
-    while let Some(chunk) = resp.chunk().await.ok()? {
-        if body.len().saturating_add(chunk.len()) > METRICS_SCRAPE_MAX_BYTES {
-            return None;
+    loop {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                if body.len().saturating_add(chunk.len()) > METRICS_SCRAPE_MAX_BYTES {
+                    tracing::warn!(
+                        url,
+                        max_bytes = METRICS_SCRAPE_MAX_BYTES,
+                        "speed_health metrics scrape exceeded byte cap; degrading exporter tiles to grey"
+                    );
+                    return None;
+                }
+                body.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(err) => {
+                tracing::warn!(
+                    url,
+                    ?err,
+                    "speed_health metrics scrape body read failed; degrading exporter tiles to grey"
+                );
+                return None;
+            }
         }
-        body.extend_from_slice(&chunk);
     }
-    String::from_utf8(body).ok()
+    match String::from_utf8(body) {
+        Ok(text) => Some(text),
+        Err(err) => {
+            tracing::warn!(
+                url,
+                ?err,
+                "speed_health metrics scrape body was not valid UTF-8; degrading exporter tiles to grey"
+            );
+            None
+        }
+    }
 }
 
 /// The figures read from the metrics page. `None` = the series is not on the
@@ -3288,6 +3346,79 @@ garbage line without a number x
             disk_backlog.tiles[1].detail
         );
 
+        // Wave-25: cover remaining detail branches in `cas_section`:
+        // (1) live packets > 0 alongside waiting disk files & quarantined fallback files;
+        // (2) total == 0 with spilled, WAL-deferred, DLQ-rescued/replayed, and dropped rows.
+        let live_with_disk = cas_section(
+            &CasLiveSnapshot {
+                enabled: true,
+                window_active: true,
+                overlay_subscribed: 215,
+                session_day_ist: 20_261_209,
+                stock_packets: 120,
+                rows_staged: 120,
+                rows_encoded: 120,
+                last_packet_utc_secs: now_utc - 5,
+                dlq_on_disk_files: 1,
+                dlq_on_disk_bytes: 2_048,
+                dlq_corrupt_files: 1,
+                dlq_corrupt_bytes: 512,
+                ..CasLiveSnapshot::default()
+            },
+            now_utc,
+            0,
+            215,
+            true,
+            true,
+            false,
+        );
+        assert_eq!(live_with_disk.tiles[1].status, Light::Amber);
+        assert!(
+            live_with_disk.tiles[1]
+                .detail
+                .contains("1 file(s) waiting on disk"),
+            "detail: {}",
+            live_with_disk.tiles[1].detail
+        );
+        assert!(
+            live_with_disk.tiles[1]
+                .detail
+                .contains("1 quarantined fallback file(s)"),
+            "detail: {}",
+            live_with_disk.tiles[1].detail
+        );
+
+        let zero_live_all_counters = cas_section(
+            &CasLiveSnapshot {
+                enabled: true,
+                rows_spilled: 4,
+                rows_wal_deferred: 3,
+                dlq_rescued: 2,
+                dlq_replayed: 1,
+                rows_dropped_invalid_wire: 5,
+                ..CasLiveSnapshot::default()
+            },
+            now_utc,
+            0,
+            0,
+            true,
+            true,
+            false,
+        );
+        assert_eq!(zero_live_all_counters.tiles[1].status, Light::Amber);
+        for needle in [
+            "queued for replay 4",
+            "deferred to replay log 3",
+            "rescued to fallback 2 (replayed 1)",
+            "dropped 5 invalid",
+        ] {
+            assert!(
+                zero_live_all_counters.tiles[1].detail.contains(needle),
+                "expected '{needle}' in detail: {}",
+                zero_live_all_counters.tiles[1].detail
+            );
+        }
+
         // Wave-23: quarantined-only (0 waiting) omits "0 file(s) waiting on disk";
         // post-restart WAL refold encode_failed (total == 0) still surfaces Amber;
         // mid-window breaker_tripped turns packets_tile Amber too.
@@ -4166,6 +4297,55 @@ garbage line without a number x
                 "SELECT \"column\", designated FROM table_columns('hot_path_latency_minute')",
                 "SELECT * FROM hot_path_latency_minute WHERE observed_at >= '2026-10-29T09:30:25.000000Z' ORDER BY observed_at DESC LIMIT 20",
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_wave25_speed_health_degradation_paths_return_unreachable_and_none() {
+        let client = fixture_client();
+        // 1) Invalid JSON body from QuestDB /exec degrades to QueryOutcome::Unreachable.
+        let mut bad_json = HttpFixture::start(vec![HttpFixtureReply {
+            status: 200,
+            body: b"{not valid json".to_vec(),
+            chunked: false,
+        }])
+        .await;
+        assert_eq!(
+            query_rows(&client, &bad_json.base_url, "SELECT 1").await,
+            QueryOutcome::Unreachable
+        );
+        bad_json.assert_replies_written(1).await;
+
+        // 2) Invalid UTF-8 bytes from metrics exporter degrades to None.
+        let mut bad_utf8 = HttpFixture::start(vec![HttpFixtureReply {
+            status: 200,
+            body: vec![0xff, 0xfe, 0xfd],
+            chunked: false,
+        }])
+        .await;
+        assert!(fetch_fixture_metrics(&bad_utf8).await.is_none());
+        bad_utf8.assert_replies_written(1).await;
+
+        // 3) Unreachable loopback port degrades cleanly on both helpers.
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_port = closed.local_addr().unwrap().port();
+        drop(closed);
+        assert_eq!(
+            query_rows(
+                &client,
+                &format!("http://127.0.0.1:{closed_port}"),
+                "SELECT 1"
+            )
+            .await,
+            QueryOutcome::Unreachable
+        );
+        assert!(
+            fetch_metrics_text(
+                &client,
+                Some(&format!("http://127.0.0.1:{closed_port}/metrics"))
+            )
+            .await
+            .is_none()
         );
     }
 }

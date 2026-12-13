@@ -2,7 +2,7 @@
 
 Log-only operational error codes for DhanHQ v2.6 Closing Auction Session (CAS) live capture on MainFeed Socket 0 (`15:30–15:40 IST` on regular sessions; dynamic calendar window on Muhurat days).
 
-> **Paging policy:** `CAS-CAPTURE-01` is `Severity::Medium` and **log-only** (no CloudWatch metric filter, no SNS/Telegram page — respects the CloudWatch filter budget and Dhan noise lock). Operators monitor CAS capture via `GET /api/debug/speed-health`, `GET /api/debug/cas` (supports O(1) ring search `?security_id=...&kind=...&limit=...`), `GET /api/debug/spill/status` (`held_cas_snapshots`, `cas_dlq`, `cas_dlq_corrupt`), local Prometheus metrics (`tv_cas_*`), QuestDB `cas_session_audit`, and Grafana Cloud QuestDB panels 18–20 over `cas_snapshots`.
+> **Paging policy:** `CAS-CAPTURE-01` is `Severity::Medium` and **log-only** (no CloudWatch metric filter, no SNS/Telegram page — respects the CloudWatch filter budget and Dhan noise lock). Operators monitor CAS capture via `GET /api/debug/speed-health`, `GET /api/debug/cas` (supports O(1) ring search `?security_id=...&kind=...&limit=...`), `GET /api/debug/spill/status` (`held_cas_snapshots`, `cas_dlq`, `cas_dlq_corrupt`), local Prometheus metrics (`tv_cas_*`), QuestDB `cas_session_audit`, and Grafana Cloud QuestDB panels 19–21 over `cas_snapshots` and `cas_session_audit`.
 
 ---
 

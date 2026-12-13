@@ -75,6 +75,7 @@ impl Fixture {
         fixture.script(
             "date",
             r#"case "$*" in
+  '-u +%H %M %u') printf '%s %s %s\n' "$GUARD_TEST_HOUR" "$GUARD_TEST_MINUTE" "$GUARD_TEST_DAY";;
   '-u +%H') printf '%s\n' "$GUARD_TEST_HOUR";;
   '-u +%M') printf '%s\n' "$GUARD_TEST_MINUTE";;
   '-u +%u') printf '%s\n' "$GUARD_TEST_DAY";;

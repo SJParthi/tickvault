@@ -337,16 +337,32 @@ fn tv_names_in(line: &str) -> Vec<String> {
     out
 }
 
-/// True when the file body is inside a `#[cfg(test)]` module at `line_idx`.
+/// Line index where the trailing `#[cfg(test)] mod ...` block starts.
 ///
-/// Cheap approximation, deliberately: the first `#[cfg(test)]` at column 0 in
-/// these files begins the trailing test module and nothing production follows
-/// it. Used only to avoid counting test-only counters.
+/// Matches `#[cfg(test)]` at column 0 ONLY when the next non-blank,
+/// non-attribute, non-comment line starts a `mod ` block (or `pub(crate) mod `),
+/// so a mid-file `#[cfg(test)] fn helper()` never blinds the scanner to
+/// thousands of subsequent production lines.
 fn test_module_start(lines: &[&str]) -> usize {
-    lines
-        .iter()
-        .position(|l| l.trim_start() == "#[cfg(test)]" && l.starts_with("#[cfg(test)]"))
-        .unwrap_or(lines.len())
+    for (idx, line) in lines.iter().enumerate() {
+        if line.trim_end() != "#[cfg(test)]" {
+            continue;
+        }
+        for next in lines.iter().skip(idx + 1) {
+            let trimmed = next.trim();
+            if trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with("#[") {
+                continue;
+            }
+            if trimmed.starts_with("mod ")
+                || trimmed.starts_with("pub mod ")
+                || trimmed.starts_with("pub(crate) mod ")
+            {
+                return idx;
+            }
+            break;
+        }
+    }
+    lines.len()
 }
 
 /// One loss counter and how it reaches (or fails to reach) an operator.

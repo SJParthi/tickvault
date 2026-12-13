@@ -3699,6 +3699,11 @@ pub fn lock_wal_dir(wal_dir: &Path) -> anyhow::Result<Option<WalDirGuard>> {
         // O(1) EXEMPT: a match PATTERN on an error variant, not a filesystem call — and the whole function is a one-shot boot-time claim, never on any per-frame path.
         Err(std::fs::TryLockError::WouldBlock) => {
             metrics::counter!(WAL_DIR_LOCK_REFUSED_COUNTER).increment(1);
+            warn!(
+                wal_dir = ?wal_dir,
+                lock_file = ?path,
+                "WAL directory lock is already held by another live process; refusing second writer"
+            );
             Err(anyhow::anyhow!(
                 "WAL directory {wal_dir:?} is already owned by another live process \
                  (lock file {path:?}). REFUSING to start a second writer: two \

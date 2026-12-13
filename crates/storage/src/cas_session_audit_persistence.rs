@@ -290,7 +290,11 @@ pub async fn query_db_cas_rows_for_day(
     questdb_config: &QuestDbConfig,
     ist_date: &str,
 ) -> Option<i64> {
-    if ist_date.len() != 10 || !ist_date.bytes().all(|b| b.is_ascii_digit() || b == b'-') {
+    if ist_date.len() != 10 || chrono::NaiveDate::parse_from_str(ist_date, "%Y-%m-%d").is_err() {
+        warn!(
+            ist_date,
+            "query_db_cas_rows_for_day rejected invalid YYYY-MM-DD date"
+        );
         return None;
     }
     let url = format!(
@@ -298,23 +302,69 @@ pub async fn query_db_cas_rows_for_day(
         questdb_config.host, questdb_config.http_port
     );
     let query = format!("SELECT count() FROM cas_snapshots WHERE ts IN '{ist_date}'");
-    let client = crate::http_client::build_probe_client(QUESTDB_DDL_TIMEOUT_SECS).ok()?;
-    let resp = client
+    let client = match crate::http_client::build_probe_client(QUESTDB_DDL_TIMEOUT_SECS) {
+        Ok(c) => c,
+        Err(err) => {
+            warn!(
+                ist_date,
+                ?err,
+                "query_db_cas_rows_for_day failed to build QuestDB probe HTTP client"
+            );
+            return None;
+        }
+    };
+    let resp = match client
         .get(&url)
         .query(&[("query", query.as_str())])
         .send()
         .await
-        .ok()?;
+    {
+        Ok(r) => r,
+        Err(err) => {
+            warn!(
+                ist_date,
+                ?err,
+                "query_db_cas_rows_for_day HTTP /exec request failed"
+            );
+            return None;
+        }
+    };
     if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        warn!(
+            ist_date,
+            %status,
+            body = %body,
+            "query_db_cas_rows_for_day QuestDB /exec returned non-2xx"
+        );
         return None;
     }
-    let body: serde_json::Value = resp.json().await.ok()?;
-    body.get("dataset")?
-        .as_array()?
-        .first()?
-        .as_array()?
-        .first()?
-        .as_i64()
+    let body: serde_json::Value = match resp.json().await {
+        Ok(v) => v,
+        Err(err) => {
+            warn!(
+                ist_date,
+                ?err,
+                "query_db_cas_rows_for_day failed decoding QuestDB JSON response"
+            );
+            return None;
+        }
+    };
+    let count = body
+        .get("dataset")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|rows| rows.first())
+        .and_then(serde_json::Value::as_array)
+        .and_then(|cols| cols.first())
+        .and_then(serde_json::Value::as_i64);
+    if count.is_none() {
+        warn!(
+            ist_date,
+            "query_db_cas_rows_for_day received unexpected QuestDB /exec dataset shape"
+        );
+    }
+    count
 }
 
 /// Outcome of persisting one daily `cas_session_audit` receipt.
@@ -497,6 +547,18 @@ mod tests {
         };
         assert_eq!(
             query_db_cas_rows_for_day(&unreachable_cfg, "bad-date").await,
+            None
+        );
+        assert_eq!(
+            query_db_cas_rows_for_day(&unreachable_cfg, "2026-99-99").await,
+            None
+        );
+        assert_eq!(
+            query_db_cas_rows_for_day(&unreachable_cfg, "2026-02-30").await,
+            None
+        );
+        assert_eq!(
+            query_db_cas_rows_for_day(&unreachable_cfg, "2026-1-05").await,
             None
         );
 
