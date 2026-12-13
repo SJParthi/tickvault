@@ -943,10 +943,11 @@ pub fn notify_systemd_to(socket_path: &std::path::Path, payload: &[u8]) -> bool 
         };
 
         if let Err(err) = sock.send_to(payload, socket_path) {
+            let label = std::str::from_utf8(payload).unwrap_or("datagram");
             tracing::warn!(
                 ?err,
                 path = %socket_path.display(),
-                "sd_notify: failed to send datagram"
+                "sd_notify: failed to send {label}"
             );
             false
         } else {

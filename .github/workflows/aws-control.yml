@@ -365,7 +365,7 @@ jobs:
           IID=${{ steps.iid.outputs.id }}
           CMD=$(aws ssm send-command --region "$AWS_REGION" --instance-ids "$IID" \
             --document-name AWS-RunShellScript \
-            --parameters 'commands=["s=tickvault;m=/opt/$s/data/planned-restart.marker;date +%s>$m;chown ec2-user $m;systemctl reset-failed $s;systemctl restart --no-block $s;sleep 5;systemctl is-active -q $s&&echo OK||exit 1"]' \
+            --parameters 'commands=["m=/opt/tickvault/data/planned-restart.marker;date +%s>$m;chown ec2-user $m;systemctl reset-failed tickvault;systemctl restart tickvault --no-block;sleep 5;systemctl is-active -q tickvault"]' \
             --query Command.CommandId --output text)
           aws ssm wait command-executed --region "$AWS_REGION" --command-id "$CMD" --instance-id "$IID" || FAIL=1
           aws ssm get-command-invocation --region "$AWS_REGION" --command-id "$CMD" --instance-id "$IID" --query '[Status,StandardOutputContent,StandardErrorContent]' --output text
@@ -450,7 +450,7 @@ jobs:
           # Restart the app so it dials the feed out from the new IP.
           CMD=$(aws ssm send-command --region "$AWS_REGION" --instance-ids "$IID" \
             --document-name AWS-RunShellScript \
-            --parameters 'commands=["s=tickvault;m=/opt/$s/data/planned-restart.marker;date +%s>$m;chown ec2-user $m;systemctl reset-failed $s;systemctl restart --no-block $s;sleep 5;systemctl is-active -q $s&&echo OK||exit 1"]' \
+            --parameters 'commands=["m=/opt/tickvault/data/planned-restart.marker;date +%s>$m;chown ec2-user $m;systemctl reset-failed tickvault;systemctl restart tickvault --no-block;sleep 5;systemctl is-active -q tickvault"]' \
             --query Command.CommandId --output text)
           ST=Pending; for i in $(seq 1 20); do ST=$(aws ssm get-command-invocation --region "$AWS_REGION" --command-id "$CMD" --instance-id "$IID" --query Status --output text 2>/dev/null || echo Pending); case "$ST" in Success|Failed|Cancelled|TimedOut) break;; esac; sleep 2; done
           aws ssm get-command-invocation --region "$AWS_REGION" --command-id "$CMD" --instance-id "$IID" --query '[Status,StandardOutputContent,StandardErrorContent]' --output text || true

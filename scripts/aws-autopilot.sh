@@ -349,7 +349,7 @@ if [ "$STATE" = "running" ]; then
         # misread as a crash by the deploy monitor). The heal message states
         # the observation + what was done, never an assumed cause.
         echo "  app inactive ($APP), unit enabled — reset-failed + start via SSM"
-        ssm_run "systemctl reset-failed tickvault 2>/dev/null; systemctl start --no-block tickvault 2>/dev/null; sleep 5" >/dev/null
+        ssm_run "systemctl reset-failed tickvault 2>/dev/null; systemctl start tickvault --no-block 2>/dev/null; sleep 5" >/dev/null
         APP2=$(ssm_run "systemctl is-active tickvault 2>/dev/null || echo inactive" | tr -d '[:space:]')
         if [ "$APP2" = "active" ] || [ "$APP2" = "activating" ]; then
           note_heal "restarted app (tickvault) — unit was $APP (now $APP2; cause unknown to autopilot); cleared any reset-failed state and started it"

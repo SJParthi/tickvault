@@ -6228,7 +6228,13 @@ mod pr41c_tests {
 
     #[test]
     fn test_production_candle_spill_or_dlq_has_pending_files_callable() {
-        // Exercises the combined production spill + DLQ pending check cleanly.
-        let _pending = production_candle_spill_or_dlq_has_pending_files();
+        // Exercises the combined production spill + DLQ pending check cleanly:
+        // whenever any replay file is parked, the gate must report pending=true.
+        let parked = crate::seal_writer_task::parked_replay_files();
+        let pending = production_candle_spill_or_dlq_has_pending_files();
+        assert!(
+            pending || parked == 0,
+            "parked={parked} must force pending=true"
+        );
     }
 }
