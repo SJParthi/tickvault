@@ -408,7 +408,11 @@ async fn write_or_queue_cas_session_audit_row_with_spool(
         }
     };
 
-    let ensured = ensure_cas_session_audit_table(questdb_config).await;
+    // Wave-26 (DA-13b): never rely on a raw HTTP 204 direct POST while QuestDB's
+    // WAL sink is suspect — QuestDB can return 204 for rows targeting a suspended
+    // table. Spool to the DA-13b confirmed AuditSpill disk tier instead.
+    let sink_suspect = crate::wal_applied_watermark::applied_watermark().is_sink_suspect();
+    let ensured = !sink_suspect && ensure_cas_session_audit_table(questdb_config).await;
     if ensured {
         let write_url = format!(
             "http://{}:{}/write?precision=n",
@@ -451,10 +455,13 @@ async fn write_or_queue_cas_session_audit_row_with_spool(
         }
     }
 
-    // Spill FIRST via `audit_spill::spill_failed_batch` (updates
-    // `tv_audit_spill_rows_total` / `tv_audit_spill_refused_rows_total`), then
-    // ensure the drain task is armed AFTER the file exists on disk.
-    let spilled = crate::audit_spill::spill_failed_batch(Some(spool), &payload, 1);
+    // Spill FIRST via `audit_spill::spill_failed_batch` off the shared Tokio
+    // worker thread (updates `tv_audit_spill_rows_total` /
+    // `tv_audit_spill_refused_rows_total`), then ensure the drain task is armed
+    // AFTER the file exists on disk.
+    let spilled = crate::off_worker::off_worker(|| {
+        crate::audit_spill::spill_failed_batch(Some(spool), &payload, 1)
+    });
     if spawn_drain {
         let _ = crate::audit_spill::spawn_audit_spill_drain_once(
             AuditSpillTable::CasSessionAudit,

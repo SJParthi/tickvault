@@ -36,6 +36,10 @@ pub(crate) fn cached_json_response(body: String, cache_marker: &'static str) -> 
                 axum::http::HeaderValue::from_static("application/json"),
             ),
             (
+                axum::http::header::CACHE_CONTROL,
+                axum::http::HeaderValue::from_static("no-store"),
+            ),
+            (
                 axum::http::HeaderName::from_static(CACHE_MARKER_HEADER),
                 axum::http::HeaderValue::from_static(cache_marker),
             ),
@@ -43,6 +47,32 @@ pub(crate) fn cached_json_response(body: String, cache_marker: &'static str) -> 
         body,
     )
         .into_response()
+}
+
+/// Hard byte cap (4 MiB) for QuestDB `/exec` JSON responses read by HTTP API
+/// handlers so a huge unexpected payload can never OOM the API process.
+pub(crate) const MAX_QUESTDB_EXEC_JSON_BYTES: usize = 4 * 1024 * 1024;
+
+/// Streams a `reqwest::Response` into memory with a hard `max_bytes` ceiling
+/// and parses it as JSON. Returns `None` on oversized, transport, or parse errors.
+pub(crate) async fn read_json_capped(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Option<serde_json::Value> {
+    if resp
+        .content_length()
+        .is_some_and(|len| len > max_bytes as u64)
+    {
+        return None;
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await.ok()? {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return None;
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&buf).ok()
 }
 
 /// Recovers the guard from a poisoned lock. Worst case one stale/partial
@@ -554,9 +584,57 @@ mod tests {
         assert_eq!(
             response
                 .headers()
+                .get(axum::http::header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store"),
+        );
+        assert_eq!(
+            response
+                .headers()
                 .get(CACHE_MARKER_HEADER)
                 .and_then(|v| v.to_str().ok()),
             Some("hit"),
+        );
+    }
+
+    #[tokio::test]
+    async fn test_read_json_capped_accepts_valid_and_rejects_oversized_bodies() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let responses = [
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 10\r\nConnection: close\r\n\r\n{\"ok\":123}",
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{\"ok\":123}",
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n14\r\n{\"a\":\"012345678901\"}\r\n0\r\n\r\n",
+            ];
+            for resp in responses {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut req = [0u8; 512];
+                let _ = s.read(&mut req).await;
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let url = format!("http://{addr}/exec");
+        let r1 = client.get(&url).send().await.unwrap();
+        assert_eq!(
+            read_json_capped(r1, 32).await,
+            Some(serde_json::json!({"ok": 123}))
+        );
+        let r2 = client.get(&url).send().await.unwrap();
+        assert_eq!(
+            read_json_capped(r2, 32).await,
+            None,
+            "Content-Length > cap must fail"
+        );
+        let r3 = client.get(&url).send().await.unwrap();
+        assert_eq!(
+            read_json_capped(r3, 12).await,
+            None,
+            "chunked payload > cap must fail"
         );
     }
 

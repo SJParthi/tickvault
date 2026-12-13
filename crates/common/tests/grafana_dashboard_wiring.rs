@@ -190,7 +190,28 @@ fn grafana_operator_dashboard_json_is_valid_and_uses_only_shipped_metrics() {
                     .pointer("/targets/0/statistic")
                     .and_then(serde_json::Value::as_str),
                 Some("Minimum"),
-                "Panel 6 must use Minimum statistic so -1 blind probes are never masked by 0"
+                "Panel 6 target 0 must query Minimum so -1 blind probes are never masked by 0"
+            );
+            assert_eq!(
+                panel
+                    .pointer("/targets/1/statistic")
+                    .and_then(serde_json::Value::as_str),
+                Some("Maximum"),
+                "Panel 6 target 1 must query Maximum so >=1 suspended tables are never masked by 0"
+            );
+            assert_eq!(
+                panel
+                    .pointer("/targets/2/expression")
+                    .and_then(serde_json::Value::as_str),
+                Some("IF(m_min < 0, -1, m_max)"),
+                "Panel 6 must combine m_min and m_max via IF(m_min < 0, -1, m_max)"
+            );
+            assert!(
+                panel
+                    .pointer("/options/reduceOptions/calcs")
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|c| c.iter().any(|v| v.as_str() == Some("lastNotNull"))),
+                "Panel 6 must reduce with lastNotNull"
             );
             wal_panel_checked = true;
         }

@@ -3673,25 +3673,29 @@ async fn run_replay_loop(dir: PathBuf, url: String, require_upload: bool, policy
                     && outcome.files_failed == 0
                     && outcome.files_held_archive_quiesce == 0
                 {
-                    outcome.absorb(runtime.block_on(
-                        crate::depth_spill_frame::replay_framed_spill_dir(
-                            &round_dir,
-                            &round_url,
-                            &round_client,
-                            &view,
-                        ),
-                    ));
+                    let framed_view = SpillSinkView::current();
+                    if !framed_view.suspect {
+                        outcome.absorb(runtime.block_on(
+                            crate::depth_spill_frame::replay_framed_spill_dir(
+                                &round_dir,
+                                &round_url,
+                                &round_client,
+                                &framed_view,
+                            ),
+                        ));
+                    }
                 }
-                // Wave-21 / Wave-22: replay Tier-3 CAS NDJSON DLQ (`data/dlq/cas/`)
+                // Wave-21 / Wave-22 / Wave-26: replay Tier-3 CAS NDJSON DLQ (`data/dlq/cas/`)
                 // on the tick spill loop (zero new threads, zero edits to main.rs)
-                // independently of unrelated tick spill errors, gated on `!held_suspect`
-                // and `view.ensured_tables.contains(CasSnapshots)`.
+                // with a fresh `SpillSinkView::current()` so a long `replay_spill_dir`
+                // pass never feeds a stale suspicion view or episode count into CAS DLQ.
                 if !framed_depth {
+                    let cas_view = SpillSinkView::current();
                     let cas_replayed = runtime.block_on(crate::cas_dlq::replay_cas_dlq_dir(
                         &round_dir,
                         &round_url,
                         &round_client,
-                        &view,
+                        &cas_view,
                     ));
                     if cas_replayed > 0 {
                         info!(

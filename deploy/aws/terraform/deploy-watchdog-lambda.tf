@@ -82,6 +82,13 @@ resource "aws_iam_role_policy" "deploy_watchdog" {
         Resource = "arn:aws:ssm:${var.aws_region}:*:parameter/tickvault/${var.environment}/holiday-stop-date"
       },
       {
+        # Wave-26: read the monthly budget-stop latch so a budget-stopped month
+        # holds redeploy dispatches instead of nudging a stopped box.
+        Effect   = "Allow"
+        Action   = ["ssm:GetParameter"]
+        Resource = "arn:aws:ssm:${var.aws_region}:${data.aws_caller_identity.current.account_id}:parameter/tickvault-guard/${var.environment}/budget-stop-month"
+      },
+      {
         # B9 deploy provenance: publish the mismatch metric. PutMetricData
         # supports no resource-level scoping — constrain by namespace so
         # this Lambda can only ever write Tickvault/Prod metrics.
@@ -127,7 +134,9 @@ resource "aws_lambda_function" "deploy_watchdog" {
   handler          = "bootstrap"
   runtime          = "provided.al2023"
   architectures    = ["arm64"]
-  timeout          = 30
+  # Wave-26: raised from 30s -> 60s so up to 4 sequential 10s GitHub REST
+  # calls + SSM reads cannot overrun the Lambda execution timeout.
+  timeout          = 60
   memory_size      = 128
   filename         = "${path.module}/.lambda-zips/deploy-watchdog.zip"
   source_code_hash = chomp(file("${path.module}/.lambda-zips/source.digest"))
@@ -152,6 +161,9 @@ resource "aws_lambda_function" "deploy_watchdog" {
       # 2026-10-20: no redeploy dispatch while this marker is today's IST date
       # (the holiday gate stopped the box on purpose).
       HOLIDAY_STOP_PARAM = "/tickvault/${var.environment}/holiday-stop-date"
+      # Wave-26: no redeploy dispatch while the monthly budget-stop latch names
+      # the current UTC billing month.
+      BUDGET_STOP_PARAM = "/tickvault-guard/${var.environment}/budget-stop-month"
     }
   }
 

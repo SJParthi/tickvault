@@ -1526,43 +1526,24 @@ fn test_boundary_catchup_emf_declaration_stays_retired() {
 
 #[test]
 fn test_log_metric_filter_fallback_covers_both_liveness_alarm_metrics() {
-    // Belt-and-suspenders pin: even if the EMF fix is imperfect on the live
-    // box, the two `aws_cloudwatch_log_metric_filter` resources extract
-    // tv_boot_completed + tv_realtime_guarantee_score from the plain-JSON
-    // events already flowing into /tickvault/<env>/metrics, publishing into
-    // the EXACT namespace + host dimension the alarms watch. Deleting either
-    // filter (or dropping the host dimension extraction) re-blinds the alarm.
-    // PR-C2 (2026-07-13): tv_realtime_guarantee_score left this list — its
-    // fallback filter retired with the PARKed SLO publisher.
+    // Wave-26: `tv_boot_completed` is shipped natively via CloudWatch Agent EMF
+    // (`deploy/aws/cloudwatch-agent.json`), and `tv_realtime_guarantee_score`
+    // was retired in PR-C2 (2026-07-13). Pin that EMF ships `tv_boot_completed`
+    // AND that the duplicate `tv_boot_completed_fallback` log metric filter
+    // stays retired (saving a CloudWatch filter slot under the 100/log-group ceiling).
     let tf = read("deploy/aws/terraform/metrics-log-metric-filters.tf");
-    {
-        let metric = "tv_boot_completed";
-        assert!(
-            tf.contains(&format!("{{ $.{metric} = * }}")),
-            "fallback filter pattern for {metric} missing from \
-             metrics-log-metric-filters.tf"
-        );
-        assert!(
-            tf.contains(&format!("name      = \"{metric}\"")),
-            "fallback metric_transformation name for {metric} must EXACTLY match \
-             the alarm's metric_name"
-        );
-    }
     assert!(
-        tf.contains("namespace = \"Tickvault/Prod\""),
-        "fallback filters must publish into Tickvault/Prod — the namespace every \
-         app alarm reads"
+        !tf.contains(
+            "resource \"aws_cloudwatch_log_metric_filter\" \"tv_boot_completed_fallback\""
+        ),
+        "duplicate tv_boot_completed_fallback filter was retired in Wave-26 — \
+         tv_boot_completed is already shipped via CloudWatch Agent EMF"
     );
+    let cw = read(DEPLOYED_CW_AGENT_CONFIG);
+    let declared = emf_all_declared_names(&cw);
     assert!(
-        tf.contains("host = \"$.host\""),
-        "fallback filters must extract the host dimension from the JSON event — \
-         the alarms key on dimensions {{host=tickvault-prod}}; a dimensionless \
-         metric is invisible to them"
-    );
-    assert!(
-        !tf.contains("default_value"),
-        "fallback filters must NOT set default_value — missing data must stay \
-         missing (treat_missing_data=breaching is the alarms' detection model)"
+        declared.iter().any(|s| s == "tv_boot_completed"),
+        "tv_boot_completed MUST remain declared in CloudWatch Agent EMF config"
     );
 }
 

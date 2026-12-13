@@ -86,6 +86,7 @@ pub const DEFAULT_BOOT_LOOKBACK_MINUTES: i64 = 10;
 // Verdicts (pure-string constants so tests assert on them)
 pub const READY_SILENT: &str = "ready-silent";
 pub const HOLIDAY_SILENT: &str = "holiday-silent";
+pub const BUDGET_STOP_SILENT: &str = "budget-stop-silent";
 pub const NOT_RUNNING_PAGE: &str = "not-running-page";
 pub const NOT_BOOTED_PAGE: &str = "not-booted-page";
 pub const VERIFY_FAILED_PAGE: &str = "verify-failed-page";
@@ -212,9 +213,42 @@ pub async fn run<SF, SFut, BF, BFut, PF, PFut>(
     now_utc: DateTime<Utc>,
     instance_state: SF,
     boot_metric_seen: BF,
+    publish: PF,
+) -> Result<Value, String>
+where
+    SF: FnOnce() -> SFut,
+    SFut: Future<Output = (String, Option<DateTime<Utc>>, bool)>,
+    BF: FnOnce() -> BFut,
+    BFut: Future<Output = (bool, bool)>,
+    PF: FnMut(&'static str, &'static str) -> PFut,
+    PFut: Future<Output = Result<(), String>>,
+{
+    run_with_budget_stop(
+        event,
+        now_utc,
+        || async { false },
+        instance_state,
+        boot_metric_seen,
+        publish,
+    )
+    .await
+}
+
+/// Wave-26: injectable readiness core that also checks the monthly budget-stop
+/// latch (fail-open on SSM error). Manual `{"mode": "drill"}` still exercises
+/// the SNS leg even during a budget-stopped month; scheduled readiness runs
+/// stay silent (`BUDGET_STOP_SILENT`) without calling EC2/CW or paging.
+pub async fn run_with_budget_stop<LF, LFut, SF, SFut, BF, BFut, PF, PFut>(
+    event: &Value,
+    now_utc: DateTime<Utc>,
+    budget_stop_latched: LF,
+    instance_state: SF,
+    boot_metric_seen: BF,
     mut publish: PF,
 ) -> Result<Value, String>
 where
+    LF: FnOnce() -> LFut,
+    LFut: Future<Output = bool>,
     SF: FnOnce() -> SFut,
     SFut: Future<Output = (String, Option<DateTime<Utc>>, bool)>,
     BF: FnOnce() -> BFut,
@@ -236,6 +270,16 @@ where
         }
         info!(verdict = DRILL_PAGE, "readiness verdict (manual SNS drill)");
         return Ok(json!({"verdict": DRILL_PAGE}));
+    }
+    if budget_stop_latched().await {
+        info!(
+            verdict = BUDGET_STOP_SILENT,
+            "readiness verdict (budget-stop latch active for current UTC month)"
+        );
+        return Ok(json!({
+            "verdict": BUDGET_STOP_SILENT,
+            "skipped": "budget_stop",
+        }));
     }
     let (state, launch_time, ec2_err) = instance_state().await;
     let (boot_seen, cw_err) = if state == "running" && !ec2_err {
@@ -371,16 +415,25 @@ pub async fn handle(event: Value) -> Result<Value, Error> {
         .ok()
         .and_then(|v| v.parse::<i64>().ok())
         .unwrap_or(DEFAULT_BOOT_LOOKBACK_MINUTES);
+    let budget_stop_param = std::env::var("BUDGET_STOP_PARAM")
+        .unwrap_or_else(|_| crate::budget_stop_latch::DEFAULT_BUDGET_STOP_PARAM.to_string());
 
     let config = crate::clients::sdk_config().await;
     let ec2 = crate::clients::ec2(&config);
     let cw = crate::clients::cloudwatch(&config);
     let sns = crate::clients::sns(&config);
+    let ssm = crate::start_watchdog::SdkSsm {
+        client: crate::clients::ssm(&config),
+    };
 
     let now_utc = Utc::now();
-    let result = run(
+    let result = run_with_budget_stop(
         &event,
         now_utc,
+        || async {
+            crate::start_watchdog::budget_stop_is_this_month(&ssm, &budget_stop_param, now_utc)
+                .await
+        },
         || async { instance_state(&ec2, &instance_id).await },
         || async {
             boot_metric_seen(&cw, now_utc, &namespace, &metric_name, &host, lookback_minutes).await
@@ -759,5 +812,47 @@ mod tests {
         // proven a holiday self-stop → fail toward paging.
         let verdict = classify_readiness("stopped", None, false, false, now());
         assert_eq!(verdict, NOT_RUNNING_PAGE);
+    }
+
+    #[tokio::test]
+    async fn test_budget_stop_latched_stays_silent_while_drill_still_pages() {
+        let sns = FakeSns::new(false);
+        let out = run_with_budget_stop(
+            &json!({"mode": "readiness"}),
+            now(),
+            || async { true },
+            || async { panic!("EC2 probe must not run when budget-stop latch is active") },
+            || async { panic!("CW probe must not run when budget-stop latch is active") },
+            |subject, message| async {
+                sns.published
+                    .borrow_mut()
+                    .push((subject.to_string(), message.to_string()));
+                Ok(())
+            },
+        )
+        .await
+        .expect("budget-stop silent run succeeds");
+        assert_eq!(out["verdict"], json!(BUDGET_STOP_SILENT));
+        assert_eq!(out["skipped"], json!("budget_stop"));
+        assert!(sns.published.borrow().is_empty());
+
+        // Drill mode still verifies SNS end-to-end even when budget-stopped.
+        let drill = run_with_budget_stop(
+            &json!({"mode": "drill"}),
+            now(),
+            || async { true },
+            || async { ("stopped".to_string(), None, false) },
+            || async { (false, false) },
+            |subject, message| async {
+                sns.published
+                    .borrow_mut()
+                    .push((subject.to_string(), message.to_string()));
+                Ok(())
+            },
+        )
+        .await
+        .expect("drill succeeds even during budget stop");
+        assert_eq!(drill["verdict"], json!(DRILL_PAGE));
+        assert_eq!(sns.published.borrow().len(), 1);
     }
 }

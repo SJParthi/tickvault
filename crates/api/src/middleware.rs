@@ -622,7 +622,12 @@ pub async fn require_bearer_auth(
                 // periodic SSM re-read — hint the reload loop, hard-floored at
                 // OOB_RELOAD_FLOOR_SECS (attacker 401 spam ⇒ ≤1 SSM read/60s).
                 // The missing/malformed-header arms deliberately do NOT hint.
-                if config.request_oob_reload() {
+                // Wave-26: only hint when the candidate meets BEARER_TOKEN_MIN_LEN
+                // graphic-ASCII shape so trivial 1-byte probes cannot consume the 60s slot.
+                if token.len() >= BEARER_TOKEN_MIN_LEN
+                    && token.bytes().all(|b| b.is_ascii_graphic())
+                    && config.request_oob_reload()
+                {
                     debug!("GAP-SEC-01: mismatched bearer — out-of-band token re-read hinted");
                 }
                 warn!(
@@ -778,7 +783,16 @@ pub async fn request_tracing(request: Request, next: Next) -> Response {
     let method = method_label(request.method());
     let path = truncate_log_path(request.uri().path()).into_owned();
 
-    let response = next.run(request).await;
+    let mut response = next.run(request).await;
+    if !response
+        .headers()
+        .contains_key(axum::http::header::CACHE_CONTROL)
+    {
+        response.headers_mut().insert(
+            axum::http::header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static("no-store"),
+        );
+    }
 
     let duration_ms = start.elapsed().as_secs_f64() * 1000.0;
     let status = response.status().as_u16();

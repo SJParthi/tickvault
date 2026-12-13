@@ -298,7 +298,11 @@ async fn query_latest_ticks(
         .send()
         .await
         .ok()?;
-    let body: serde_json::Value = resp.json().await.ok()?;
+    let body = crate::response_cache::read_json_capped(
+        resp,
+        crate::response_cache::MAX_QUESTDB_EXEC_JSON_BYTES,
+    )
+    .await?;
     let dataset = body.get("dataset")?.as_array()?;
     dataset
         .iter()

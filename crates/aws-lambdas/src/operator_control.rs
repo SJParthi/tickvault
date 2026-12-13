@@ -4985,8 +4985,8 @@ mod tests {
                 "the view queried `{dead}`, which has no writer"
             );
         }
-        // Today windows use the house `ts IN today()` convention.
-        assert!(joined.contains("ts%20IN%20today()"));
+        // Today windows use IST-aligned day start (date_trunc('day',dateadd('m',330,now()))).
+        assert!(joined.contains("date_trunc(%27day%27%2Cdateadd(%27m%27%2C330%2Cnow()))"));
     }
 
     #[test]

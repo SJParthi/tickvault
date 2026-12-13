@@ -227,11 +227,40 @@ pub fn register_audit_spill_baseline() {
         metrics::counter!("tv_audit_spill_refused_rows_total", "table" => name).increment(0);
         metrics::counter!("tv_audit_spill_quarantined_rows_total", "table" => name).increment(0);
         metrics::counter!("tv_audit_spill_replay_failed_total", "table" => name).increment(0);
+        metrics::gauge!("tv_audit_spill_awaiting_confirm_files", "table" => name).set(0.0);
         if table.counts_as_order_chain_loss() {
             metrics::counter!(CHAIN_LOST_COUNTER, "source" => table.lost_source()).increment(0);
         }
     }
     metrics::counter!(BACKLOG_PAGE_COUNTER, "stage" => BACKLOG_PAGE_STAGE).increment(0);
+}
+
+static AUDIT_SPILL_AWAITING_CONFIRM: [AtomicU64; 6] = [
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+];
+
+fn record_audit_spill_awaiting_confirm(table: AuditSpillTable, files: u64) {
+    AUDIT_SPILL_AWAITING_CONFIRM[table.index()].store(files, Ordering::Relaxed);
+    metrics::gauge!(
+        "tv_audit_spill_awaiting_confirm_files",
+        "table" => table.table_name()
+    )
+    .set(files as f64);
+}
+
+/// Total ACKed audit spill files currently held on disk awaiting DA-13b
+/// durability confirmation (2 clean WAL probes + `WATERMARK_DURABILITY_LAG_SECS`)
+/// across all 6 audit spill tables. O(1) lock-free atomic reads.
+#[must_use]
+pub fn audit_spill_awaiting_confirm_total() -> u64 {
+    AUDIT_SPILL_AWAITING_CONFIRM.iter().fold(0u64, |acc, slot| {
+        acc.saturating_add(slot.load(Ordering::Relaxed))
+    })
 }
 
 /// The shipped counter a stale backlog pages on: a leg of the order-audit
@@ -672,7 +701,12 @@ struct AuditSpillConfirmMap {
 
 impl AuditSpillConfirmMap {
     fn prune_absent(&mut self, live_files: &[PathBuf]) {
-        self.entries.retain(|path, _| live_files.contains(path));
+        if self.entries.is_empty() {
+            return;
+        }
+        let live: std::collections::HashSet<&Path> =
+            live_files.iter().map(PathBuf::as_path).collect();
+        self.entries.retain(|path, _| live.contains(path.as_path()));
     }
 
     fn get(&self, path: &Path) -> Option<AuditSpillAckState> {
@@ -683,9 +717,12 @@ impl AuditSpillConfirmMap {
         self.entries.remove(path);
     }
 
+    fn is_full(&self) -> bool {
+        self.entries.len() >= MAX_AUDIT_SPILL_CONFIRM_ENTRIES
+    }
+
     fn insert_bounded(&mut self, path: PathBuf, state: AuditSpillAckState) -> bool {
-        if self.entries.contains_key(&path) || self.entries.len() < MAX_AUDIT_SPILL_CONFIRM_ENTRIES
-        {
+        if self.entries.contains_key(&path) || !self.is_full() {
             self.entries.insert(path, state);
             true
         } else {
@@ -694,27 +731,13 @@ impl AuditSpillConfirmMap {
     }
 }
 
-/// Reads `(unix_secs, clean_probes, suspect_episodes, suspect)` from the live
-/// watermark when `view.live` is true, or from the deterministic test `view`.
-fn current_ack_watermark(view: &SpillSinkView) -> (u64, u64, u64, bool) {
+/// Reads a bracketed [`SpillSinkView`] snapshot (live via `SpillSinkView::current()`
+/// when `view.live` is true, or deterministic test `view` otherwise). O(1).
+fn fresh_sink_view(view: &SpillSinkView) -> SpillSinkView {
     if view.live {
-        let wm = crate::wal_applied_watermark::applied_watermark();
-        let now_secs = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(view.now_unix_secs, |d| d.as_secs());
-        (
-            now_secs,
-            wm.clean_probe_count(),
-            wm.suspect_episode_count(),
-            wm.is_sink_suspect(),
-        )
+        SpillSinkView::current()
     } else {
-        (
-            view.now_unix_secs,
-            view.clean_probes,
-            view.suspect_episodes,
-            view.suspect,
-        )
+        *view
     }
 }
 
@@ -913,6 +936,16 @@ async fn drain_with_streak_and_view(
                 }
             }
         }
+        // Wave-26: if the confirmation map is at cap, do not read/POST new files
+        // (avoids repeated POST + duplicate `.rejected-lines` amplification on
+        // file #513), while continuing the loop so already-ACKed files confirm.
+        if confirm
+            .as_deref()
+            .is_some_and(AuditSpillConfirmMap::is_full)
+        {
+            outcome.files_awaiting_confirm = outcome.files_awaiting_confirm.saturating_add(1);
+            continue;
+        }
         let payload = match tokio::fs::read(&path).await {
             Ok(payload) => payload,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
@@ -944,6 +977,14 @@ async fn drain_with_streak_and_view(
             outcome.failed = true;
             break;
         }
+        // Wave-26 (DA-13b): bracket `post_file` with pre/post `SpillSinkView`
+        // snapshots so an episode that starts AND clears during a slow POST
+        // never gets stamped as clean `first_episode` and silently unlinked.
+        let pre_post = view.map(fresh_sink_view);
+        if pre_post.is_some_and(|p| p.suspect) {
+            outcome.failed = true;
+            break;
+        }
         match post_file(&payload, url, client, dir, &path).await {
             PostVerdict::Accepted { rejected_rows } => {
                 streak.reset();
@@ -953,16 +994,16 @@ async fn drain_with_streak_and_view(
                     outcome.failed = false;
                 }
                 if let (Some(v), Some(map)) = (view, confirm.as_deref_mut()) {
-                    let (now_secs, clean_probes, suspect_episodes, suspect) =
-                        current_ack_watermark(v);
-                    if suspect {
+                    let post = fresh_sink_view(v);
+                    let pre_ep = pre_post.map_or(post.suspect_episodes, |p| p.suspect_episodes);
+                    if post.suspect || post.suspect_episodes != pre_ep {
                         outcome.failed = true;
                         break;
                     }
                     let ack = AuditSpillAckState {
-                        first_episode: suspect_episodes,
-                        last_ack_secs: now_secs,
-                        last_ack_probes: clean_probes,
+                        first_episode: pre_ep,
+                        last_ack_secs: post.now_unix_secs,
+                        last_ack_probes: post.clean_probes,
                         rejected_rows,
                         rows_in_file: rows,
                     };
@@ -970,8 +1011,6 @@ async fn drain_with_streak_and_view(
                         outcome.files_awaiting_confirm =
                             outcome.files_awaiting_confirm.saturating_add(1);
                     } else {
-                        // Confirmation map at cap: keep file on disk and stop adding more
-                        // in-flight acks until earlier files confirm and free slots.
                         outcome.files_awaiting_confirm =
                             outcome.files_awaiting_confirm.saturating_add(1);
                         break;
@@ -1348,6 +1387,7 @@ async fn run_drain_loop(dir: PathBuf, table: AuditSpillTable, url: String, quest
         if crate::off_worker::off_worker(|| list_spill_files(&dir)).is_empty() {
             ensured = false;
             confirm.entries.clear();
+            record_audit_spill_awaiting_confirm(table, 0);
             // A crash between write and rename leaves only a `.tmp`; it is
             // still set aside and counted when nothing else waits.
             crate::off_worker::off_worker(|| quarantine_stale_tmp_files(&dir, table));
@@ -1378,6 +1418,7 @@ async fn run_drain_loop(dir: PathBuf, table: AuditSpillTable, url: String, quest
                     ..AuditDrainOutcome::default()
                 }
             };
+            record_audit_spill_awaiting_confirm(table, outcome.files_awaiting_confirm);
             if outcome.failed {
                 // The rows stay on disk; this counts rounds that could not finish.
                 metrics::counter!("tv_audit_spill_replay_failed_total", "table" => name)
@@ -2243,6 +2284,40 @@ mod tests {
         let (bytes, files) = cache.check_usage(tmp.path(), 128);
         assert_eq!(bytes, AUDIT_SPILL_MAX_BYTES_PER_TABLE);
         assert_eq!(files, AUDIT_SPILL_MAX_FILES_PER_TABLE);
+    }
+
+    #[test]
+    fn test_wave26_awaiting_confirm_gauge_and_full_tracker_gate() {
+        let mut tracker = AuditSpillConfirmMap::default();
+        assert!(!tracker.is_full());
+        let ack = AuditSpillAckState {
+            first_episode: 0,
+            last_ack_secs: 1_000,
+            last_ack_probes: 10,
+            rejected_rows: 0,
+            rows_in_file: 2,
+        };
+        let mut paths = Vec::with_capacity(MAX_AUDIT_SPILL_CONFIRM_ENTRIES);
+        for i in 0..MAX_AUDIT_SPILL_CONFIRM_ENTRIES {
+            let p = PathBuf::from(format!("/tmp/audit-spill-{i:04}.ilp"));
+            assert!(tracker.insert_bounded(p.clone(), ack));
+            paths.push(p);
+        }
+        assert!(tracker.is_full());
+        // Updating an already-tracked path succeeds; inserting file #513 is refused.
+        assert!(tracker.insert_bounded(paths[0].clone(), ack));
+        assert!(!tracker.insert_bounded(PathBuf::from("/tmp/audit-spill-overflow.ilp"), ack));
+        assert_eq!(tracker.entries.len(), MAX_AUDIT_SPILL_CONFIRM_ENTRIES);
+
+        // O(M+N) prune_absent retains only present paths and frees slots.
+        tracker.prune_absent(&paths[..3]);
+        assert_eq!(tracker.entries.len(), 3);
+        assert!(!tracker.is_full());
+
+        // Atomic awaiting-confirm gauge helper reflects live per-table counts.
+        record_audit_spill_awaiting_confirm(AuditSpillTable::CasSessionAudit, 5);
+        assert!(audit_spill_awaiting_confirm_total() >= 5);
+        record_audit_spill_awaiting_confirm(AuditSpillTable::CasSessionAudit, 0);
     }
 }
 

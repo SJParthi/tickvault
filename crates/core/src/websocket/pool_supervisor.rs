@@ -1400,7 +1400,7 @@ pub const CONN_INSTRUMENTS_HELD_GAUGE: &str = "tv_dhan_ws_conn_instruments";
 /// park); the labels are compile-time constants, so even here nothing
 /// allocates for them.
 pub(crate) fn publish_connection_instruments(slot: &ConnectionSlot, held: usize) {
-    if slot.endpoint == DhanEndpointType::MainFeed && slot.pool_index == 0 {
+    if slot.endpoint == DhanEndpointType::MainFeed && slot.pool_index == 0 && held > 0 {
         cas::publish_socket0_continuous_len(held);
     }
     metrics::gauge!(
@@ -10119,13 +10119,19 @@ where
     // one per 5 s poll. Re-armed by the first permitted dial.
     let mut dial_refusal_reported = false;
     let mut cas_overlay = cas::CasOverlayState::default();
+    if supervisor.slot().endpoint == DhanEndpointType::MainFeed && supervisor.slot().pool_index == 0
+    {
+        cas::publish_socket0_continuous_len(guard.len());
+    }
 
     loop {
         match action {
             SupervisorAction::Park { reason } => {
-                close_capturing(&mut socket, &*sink).await;
+                let late_code = close_capturing(&mut socket, &*sink).await;
                 cas_overlay.on_disconnect(
-                    supervisor.last_disconnect_code(),
+                    supervisor
+                        .last_disconnect_code()
+                        .or_else(|| late_code.as_ref().map(DisconnectCode::as_u16)),
                     tokio::time::Instant::now(),
                 );
                 cas_overlay.on_park();
@@ -11022,6 +11028,11 @@ where
                                 // The guard still names them and the replay
                                 // will deliver them: from the caller's side
                                 // that is "held", not "re-offer".
+                                if supervisor.slot().endpoint == DhanEndpointType::MainFeed
+                                    && supervisor.slot().pool_index == 0
+                                {
+                                    cas::publish_socket0_continuous_len(guard.len());
+                                }
                                 outcome = ExtendOutcome::Held;
                             } else {
                                 info!(

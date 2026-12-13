@@ -1627,6 +1627,10 @@ async fn persist_daily_cas_audit_with_verdict(
             db_cas_rows,
         )
     });
+    tickvault_storage::cas_persistence::record_cas_last_audit_verdict(
+        yyyymmdd(session_date),
+        verdict,
+    );
     let row = CasSessionAuditRow {
         checked_at_ist_nanos: now_ist_nanos,
         day_ist_nanos,

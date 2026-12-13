@@ -34,6 +34,13 @@ pub const HEADER_READ_TIMEOUT_SECS: u64 = 10;
 /// Wall-clock deadline for initial HTTP request headers (Slowloris defense).
 pub const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(HEADER_READ_TIMEOUT_SECS);
 
+/// Seconds allowed for an idle HTTP/1.1 keep-alive connection between requests
+/// before the socket is closed and its connection permit is reclaimed.
+pub const KEEPALIVE_IDLE_TIMEOUT_SECS: u64 = 60;
+
+/// Wall-clock idle deadline between keep-alive requests (permit-exhaustion defense).
+pub const KEEPALIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(KEEPALIVE_IDLE_TIMEOUT_SECS);
+
 /// Brief backoff after a transient OS `accept(2)` error (e.g. `EMFILE`).
 const ACCEPT_ERROR_BACKOFF_MILLIS: u64 = 50;
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(ACCEPT_ERROR_BACKOFF_MILLIS);
@@ -41,15 +48,18 @@ const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(ACCEPT_ERROR_BACKOF
 /// HTTP header terminator `\r\n\r\n` packed big-endian for O(1) matching.
 const HEADER_TERMINATOR_BE: u32 = u32::from_be_bytes(*b"\r\n\r\n");
 
-/// A [`TcpStream`] guarded by an [`OwnedSemaphorePermit`] and an initial HTTP
-/// header read deadline.
+/// A [`TcpStream`] guarded by an [`OwnedSemaphorePermit`], an initial HTTP
+/// header read deadline, and a bounded keep-alive idle deadline between requests.
 ///
 /// The permit is automatically returned to the listener semaphore on `Drop`.
-/// The deadline clears as soon as `\r\n\r\n` is observed in incoming bytes.
+/// The deadline clears as soon as `\r\n\r\n` is observed in incoming bytes and
+/// re-arms to a bounded idle timeout once the response writes/flushes.
 pub struct HeaderTimeoutStream {
     inner: TcpStream,
     _permit: OwnedSemaphorePermit,
     deadline: Option<Pin<Box<Sleep>>>,
+    idle_timeout: Duration,
+    headers_done: bool,
     header_tail: u32,
 }
 
@@ -61,6 +71,8 @@ impl HeaderTimeoutStream {
             inner,
             _permit: permit,
             deadline: Some(Box::pin(sleep(header_timeout))),
+            idle_timeout: KEEPALIVE_IDLE_TIMEOUT.min(header_timeout.saturating_mul(6)),
+            headers_done: false,
             header_tail: 0,
         }
     }
@@ -68,7 +80,14 @@ impl HeaderTimeoutStream {
     /// Returns `true` once the initial `\r\n\r\n` header terminator has arrived.
     #[must_use]
     pub fn headers_received(&self) -> bool {
-        self.deadline.is_none()
+        self.headers_done
+    }
+
+    fn arm_keepalive_idle(&mut self) {
+        if self.headers_done {
+            self.deadline = Some(Box::pin(sleep(self.idle_timeout)));
+            self.header_tail = 0;
+        }
     }
 }
 
@@ -86,6 +105,7 @@ impl AsyncRead for HeaderTimeoutStream {
                     for &byte in filled {
                         self.header_tail = (self.header_tail << 8) | u32::from(byte);
                         if self.header_tail == HEADER_TERMINATOR_BE {
+                            self.headers_done = true;
                             self.deadline = None;
                             break;
                         }
@@ -100,7 +120,7 @@ impl AsyncRead for HeaderTimeoutStream {
                 {
                     return Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::TimedOut,
-                        "HTTP request header read timed out",
+                        "HTTP request header/idle read timed out",
                     )));
                 }
                 Poll::Pending
@@ -115,11 +135,19 @@ impl AsyncWrite for HeaderTimeoutStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.inner).poll_write(cx, buf)
+        let res = Pin::new(&mut self.inner).poll_write(cx, buf);
+        if matches!(res, Poll::Ready(Ok(n)) if n > 0) && self.deadline.is_none() {
+            self.arm_keepalive_idle();
+        }
+        res
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(cx)
+        let res = Pin::new(&mut self.inner).poll_flush(cx);
+        if matches!(res, Poll::Ready(Ok(()))) {
+            self.arm_keepalive_idle();
+        }
+        res
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {

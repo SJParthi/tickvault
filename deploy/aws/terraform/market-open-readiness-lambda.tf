@@ -65,6 +65,14 @@ resource "aws_iam_role_policy" "market_open_readiness" {
         Resource = aws_sns_topic.tv_alerts.arn
       },
       {
+        # Wave-26: read the budget-stop latch so a budget-stopped month stays
+        # silent instead of paging "trading computer is NOT running" every
+        # weekday morning for the rest of the month.
+        Effect   = "Allow"
+        Action   = ["ssm:GetParameter"]
+        Resource = "arn:aws:ssm:${var.aws_region}:${data.aws_caller_identity.current.account_id}:parameter/tickvault-guard/${var.environment}/budget-stop-month"
+      },
+      {
         Effect = "Allow"
         Action = [
           "logs:CreateLogGroup",
@@ -113,6 +121,7 @@ resource "aws_lambda_function" "market_open_readiness" {
       BOOT_METRIC_NAME      = "tv_boot_completed"
       METRIC_HOST           = "tickvault-prod"
       BOOT_LOOKBACK_MINUTES = "10"
+      BUDGET_STOP_PARAM     = "/tickvault-guard/${var.environment}/budget-stop-month"
       LOG_LEVEL             = "INFO"
     }
   }

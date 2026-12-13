@@ -172,6 +172,13 @@ resource "aws_iam_role_policy" "tv_boot_heartbeat_gate" {
         Resource = "*"
       },
       {
+        # Wave-26: read the budget-stop latch so a budget-stopped month keeps
+        # boot-heartbeat-missing disarmed instead of false-paging every weekday.
+        Effect   = "Allow"
+        Action   = ["ssm:GetParameter"]
+        Resource = "arn:aws:ssm:${var.aws_region}:${data.aws_caller_identity.current.account_id}:parameter/tickvault-guard/${var.environment}/budget-stop-month"
+      },
+      {
         Effect   = "Allow"
         Action   = ["logs:CreateLogGroup", "logs:CreateLogStream", "logs:PutLogEvents"]
         Resource = "arn:aws:logs:${var.aws_region}:*:*"
@@ -192,7 +199,8 @@ resource "aws_lambda_function" "tv_boot_heartbeat_gate" {
   memory_size      = 128
   environment {
     variables = {
-      ALARM_NAME = aws_cloudwatch_metric_alarm.boot_heartbeat_missing.alarm_name
+      ALARM_NAME        = aws_cloudwatch_metric_alarm.boot_heartbeat_missing.alarm_name
+      BUDGET_STOP_PARAM = "/tickvault-guard/${var.environment}/budget-stop-month"
     }
   }
 }
