@@ -2270,7 +2270,7 @@ mod tests {
     }
 
     #[test]
-    fn test_prewarm_cas_counters_cas_live_snapshot_set_cas_snapshot_enabled_set_cas_window_state_record_cas_breaker_804_day_record_cas_rows_landed_note_cas_rows_spilled_note_cas_rows_wal_deferred_note_cas_dlq_rescued_set_cas_dlq_disk_stats_and_set_cas_held_spill_stats()
+    fn test_prewarm_cas_counters_cas_live_snapshot_set_cas_snapshot_enabled_set_cas_window_state_record_cas_breaker_804_day_record_cas_rows_landed_note_cas_rows_spilled_note_cas_rows_wal_deferred_note_cas_dlq_rescued_set_cas_dlq_disk_stats_set_cas_held_spill_stats_note_cas_held_spill_added_and_record_cas_last_audit_verdict()
      {
         prewarm_cas_counters();
         let before = cas_live_snapshot();

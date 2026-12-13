@@ -1650,6 +1650,12 @@ async fn exec_resume(questdb: &QuestDbConfig, sql: &str) -> Result<(), String> {
 pub fn spawn_supervised_wal_suspension_watcher(
     questdb: QuestDbConfig,
 ) -> tokio::task::JoinHandle<()> {
+    // Wave-26: spawn idempotent audit-spill drains for every AuditSpillTable
+    // unconditionally at boot so orphaned `.ilp` files from features disabled
+    // on this host still drain and never hold evening EC2 shutdown for an hour.
+    for table in crate::audit_spill::AuditSpillTable::ALL {
+        let _ignored = crate::audit_spill::spawn_audit_spill_drain_once(table, &questdb);
+    }
     tokio::spawn(async move {
         loop {
             let handle = spawn_wal_suspension_watcher(questdb.clone());

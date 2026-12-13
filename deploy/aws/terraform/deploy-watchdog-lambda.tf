@@ -125,7 +125,8 @@ resource "aws_iam_role_policy" "deploy_watchdog" {
 # build-lambdas job (terraform-apply.yml) into ${path.module}/.lambda-zips/
 # before plan/apply; source_code_hash is a digest of the Rust SOURCE (Rust
 # builds are not bit-reproducible, so hashing the zip would churn every
-# build with zero source change).
+# build with zero source change). Wave-26: timeout raised from 30s -> 60s so
+# up to 4 sequential 10s GitHub REST calls + SSM reads cannot overrun.
 # ---------------------------------------------------------------------------
 
 resource "aws_lambda_function" "deploy_watchdog" {
@@ -134,8 +135,6 @@ resource "aws_lambda_function" "deploy_watchdog" {
   handler          = "bootstrap"
   runtime          = "provided.al2023"
   architectures    = ["arm64"]
-  # Wave-26: raised from 30s -> 60s so up to 4 sequential 10s GitHub REST
-  # calls + SSM reads cannot overrun the Lambda execution timeout.
   timeout          = 60
   memory_size      = 128
   filename         = "${path.module}/.lambda-zips/deploy-watchdog.zip"

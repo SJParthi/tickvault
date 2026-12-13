@@ -3159,13 +3159,6 @@ async fn async_main() -> Result<()> {
         tickvault_storage::wal_suspension_watcher::spawn_supervised_wal_suspension_watcher(
             config.questdb.clone(),
         );
-    // Wave-26: spawn idempotent audit-spill drains for every AuditSpillTable
-    // unconditionally at boot so orphaned `.ilp` files from features disabled
-    // on this host still drain and never hold evening EC2 shutdown for an hour.
-    for table in tickvault_storage::audit_spill::AuditSpillTable::ALL {
-        let _ =
-            tickvault_storage::audit_spill::spawn_audit_spill_drain_once(table, &config.questdb);
-    }
     // Operator Quote 31 (2026-10-21): after the close, hold the scheduled
     // stops off until the day's data is in the database. No environment
     // (a dev run without TV_ENVIRONMENT) means no hold to write.

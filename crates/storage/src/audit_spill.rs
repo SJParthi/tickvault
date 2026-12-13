@@ -2287,7 +2287,7 @@ mod tests {
     }
 
     #[test]
-    fn test_wave26_awaiting_confirm_gauge_and_full_tracker_gate() {
+    fn test_wave26_audit_spill_awaiting_confirm_total_and_full_tracker_gate() {
         let mut tracker = AuditSpillConfirmMap::default();
         assert!(!tracker.is_full());
         let ack = AuditSpillAckState {

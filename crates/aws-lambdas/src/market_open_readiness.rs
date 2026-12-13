@@ -815,7 +815,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_budget_stop_latched_stays_silent_while_drill_still_pages() {
+    async fn test_run_with_budget_stop_latched_stays_silent_while_drill_still_pages() {
         let sns = FakeSns::new(false);
         let out = run_with_budget_stop(
             &json!({"mode": "readiness"}),
