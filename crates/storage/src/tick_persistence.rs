@@ -2141,19 +2141,27 @@ impl SpillHeldBytesCache {
         scan: impl FnOnce(&Path) -> u64,
     ) -> u64 {
         let tag = Self::folder_tag(dir);
+        {
+            let last = self
+                .last
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some((held_tag, bytes, at)) = *last
+                && held_tag == tag
+                && now
+                    .checked_duration_since(at)
+                    .is_some_and(|age| age < SPILL_HELD_BYTES_CACHE_MAX_AGE)
+            {
+                return bytes;
+            }
+        }
+        // Wave-26: run directory walk outside the mutex (matching AuditSpillUsageCache)
+        // so concurrent inline-spill callers never serialize behind read_dir/stat I/O.
+        let bytes = scan(dir);
         let mut last = self
             .last
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some((held_tag, bytes, at)) = *last
-            && held_tag == tag
-            && now
-                .checked_duration_since(at)
-                .is_some_and(|age| age < SPILL_HELD_BYTES_CACHE_MAX_AGE)
-        {
-            return bytes;
-        }
-        let bytes = scan(dir);
         *last = Some((tag, bytes, now));
         bytes
     }
@@ -5530,7 +5538,9 @@ impl TickWriterSink {
             Ok(path) => {
                 if table == GatedTable::CasSnapshots {
                     crate::cas_persistence::note_cas_rows_spilled(aux_rows as u64);
-                    crate::cas_dlq::refresh_cas_disk_backlogs(&self.spill_dir);
+                    crate::cas_persistence::note_cas_held_spill_added(
+                        self.encode_buf.as_bytes().len() as u64,
+                    );
                 } else {
                     self.counters.spilled.increment(aux_rows as u64);
                 }

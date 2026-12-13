@@ -559,11 +559,21 @@ impl TickConservationAuditWriter {
 
         match (result, journal) {
             (Ok(()), Ok(path)) => {
-                if let Err(err) = tokio::fs::remove_file(&path).await {
-                    warn!(code = ErrorCode::StorageGap03AuditWriteFailed.code_str(), ?err,
-                        path = %path.display(), "QuestDB acknowledged the receipt but journal removal failed; a keyed replay is safe");
+                if crate::wal_applied_watermark::applied_watermark().is_sink_suspect() {
+                    metrics::counter!("tv_audit_spill_rows_total", "table" => TICK_CONSERVATION_AUDIT_TABLE).increment(1);
+                    warn!(
+                        code = ErrorCode::StorageGap03AuditWriteFailed.code_str(),
+                        path = %path.display(),
+                        "QuestDB WAL sink is suspect; retaining tick_conservation_audit journal for DA-13b confirmed replay"
+                    );
+                    Ok(AuditReceiptWrite::QueuedForReplay)
+                } else {
+                    if let Err(err) = tokio::fs::remove_file(&path).await {
+                        warn!(code = ErrorCode::StorageGap03AuditWriteFailed.code_str(), ?err,
+                            path = %path.display(), "QuestDB acknowledged the receipt but journal removal failed; a keyed replay is safe");
+                    }
+                    Ok(AuditReceiptWrite::Acknowledged)
                 }
-                Ok(AuditReceiptWrite::Acknowledged)
             }
             (Ok(()), Err(err)) => {
                 warn!(

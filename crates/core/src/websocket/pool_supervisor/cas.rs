@@ -390,29 +390,18 @@ fn answer_cas(ack: Option<tokio::sync::oneshot::Sender<CasOutcome>>, outcome: Ca
     }
 }
 
-/// Reconciles `cas_overlay.active` after a partial wire failure when the socket
-/// stayed open (`run.decided.is_none()`): keeps only batches that landed (plus
-/// the single in-flight batch on timeout so 15:41 unsubscribe cleans it up).
+/// Reconciles `cas_overlay.active` after a partial wire timeout when the socket
+/// stayed open (`run.decided.is_none() && run.timed_out`): keeps batches that
+/// landed plus the single in-flight batch so 15:41 unsubscribe cleans it up,
+/// and drops unsent tail batches.
 ///
 /// Crucially preserves `armed_for_804_until` even when `sent == 0` so a
 /// delayed `804`/`806` disconnect frame read milliseconds later on the receive
 /// buffer still trips the circuit breaker.
-fn reconcile_partial_cas_overlay(
-    cas_overlay: &mut CasOverlayState,
-    sent: usize,
-    total: usize,
-    timed_out: bool,
-) {
-    let keep = if timed_out {
-        sent.saturating_add(SUBSCRIPTION_BATCH_SIZE).min(total)
-    } else {
-        sent.min(total)
-    };
+fn reconcile_partial_cas_overlay(cas_overlay: &mut CasOverlayState, sent: usize, total: usize) {
+    let keep = sent.saturating_add(SUBSCRIPTION_BATCH_SIZE).min(total);
     cas_overlay.active.truncate(keep);
     publish_overlay_live_len(cas_overlay.active.len());
-    if cas_overlay.active.is_empty() && !timed_out {
-        cas_overlay.expires_at = None;
-    }
 }
 
 enum CasWireOp {
@@ -513,6 +502,31 @@ where
     }
 }
 
+/// Finalizes `cas_overlay` when a CAS wire operation produces a supervisor decision.
+///
+/// When `decided` is `Park` and `supervisor.last_disconnect_code()` is `None`,
+/// clears `active`/`expires_at` and zeroes the live gauge while keeping
+/// `armed_for_804_until` intact so `SupervisorAction::Park`'s post-`close_capturing`
+/// `on_disconnect` can still latch a late buffered `804`/`805`/`806` frame before
+/// calling `on_park()`.
+fn finalize_cas_decided(
+    cas_overlay: &mut CasOverlayState,
+    supervisor: &ConnectionSupervisor,
+    decided: &SupervisorAction,
+) {
+    let code = supervisor.last_disconnect_code();
+    cas_overlay.on_disconnect(code, tokio::time::Instant::now());
+    if matches!(decided, SupervisorAction::Park { .. }) {
+        if code.is_some() {
+            cas_overlay.on_park();
+        } else {
+            cas_overlay.active.clear();
+            cas_overlay.expires_at = None;
+            publish_overlay_live_len(0);
+        }
+    }
+}
+
 /// Applies `LiveSubscriptionCommand::CasSubscribe` on Socket 0.
 // APPROVED: supervised socket driver context args (matches pool_supervisor sibling fns)
 #[allow(clippy::too_many_arguments)]
@@ -547,7 +561,8 @@ where
             // Wave-24: Dhan keeps `RequestCode 23` subscriptions live on the wire
             // until `RequestCode 24` is actually sent (or the socket disconnects).
             // Unsubscribe on the wire first so we never orphan prior slots into `804`.
-            let prior_day = cas_overlay.session_day_ist;
+            // Wave-26: pass today's `session_day_ist` (not prior day) so a `804`/`805`/`806`
+            // triggered during Day-2 pre-unsubscribe latches into today's breaker state.
             if let Some(decided) = apply_cas_unsubscribe(
                 socket,
                 supervisor,
@@ -555,18 +570,12 @@ where
                 throttle,
                 guard,
                 cas_overlay,
-                prior_day,
+                session_day_ist,
                 None,
             )
             .await
             {
-                cas_overlay.on_disconnect(
-                    supervisor.last_disconnect_code(),
-                    tokio::time::Instant::now(),
-                );
-                if matches!(decided, SupervisorAction::Park { .. }) {
-                    cas_overlay.on_park();
-                }
+                finalize_cas_decided(cas_overlay, supervisor, &decided);
                 answer_cas(
                     ack,
                     CasOutcome::WireFailed {
@@ -713,25 +722,28 @@ where
     .await;
 
     if run.failed {
-        let is_permanent_park = matches!(run.decided, Some(SupervisorAction::Park { .. }));
+        // Wave-26: only truncate `cas_overlay.active` when the wire budget timed
+        // out on a live socket. On a transient TCP reset (RST/EPIPE) where biased
+        // `await_write` saw the writer error before `recv()` yielded `Closed`,
+        // escalate `SubscribeFailed` and preserve `cas_overlay.active` so Socket-0
+        // reconnect replays the full cohort via `replay_cas_overlay`.
+        let mut out_decided = run.decided;
+        if out_decided.is_none() && run.timed_out {
+            reconcile_partial_cas_overlay(cas_overlay, run.sent, total);
+        } else {
+            let decided = out_decided.unwrap_or_else(|| {
+                supervisor.on_event(ConnEvent::SubscribeFailed, std::time::Instant::now())
+            });
+            finalize_cas_decided(cas_overlay, supervisor, &decided);
+            out_decided = Some(decided);
+        }
         let is_reconnect = matches!(
-            run.decided,
+            out_decided,
             Some(
                 SupervisorAction::SleepThenDial { .. }
                     | SupervisorAction::RefreshTokenThenDial { .. }
             )
         );
-        if run.decided.is_some() {
-            cas_overlay.on_disconnect(
-                supervisor.last_disconnect_code(),
-                tokio::time::Instant::now(),
-            );
-            if is_permanent_park {
-                cas_overlay.on_park();
-            }
-        } else {
-            reconcile_partial_cas_overlay(cas_overlay, run.sent, total, run.timed_out);
-        }
         let outcome = if is_reconnect && !cas_overlay.active.is_empty() {
             CasOutcome::DeferredToReconnect {
                 sent: run.sent,
@@ -755,6 +767,7 @@ where
             "CAS-CAPTURE-01: CAS subscribe wire write failed"
         );
         answer_cas(ack, outcome);
+        return out_decided;
     } else {
         publish_overlay_live_len(total);
         info!(
@@ -766,7 +779,7 @@ where
         );
         answer_cas(ack, CasOutcome::Applied { subscribed: total });
     }
-    run.decided
+    None
 }
 
 /// Applies `LiveSubscriptionCommand::CasUnsubscribe` on Socket 0, followed by
@@ -816,18 +829,6 @@ where
     }
     cas_overlay.armed_for_804_until = Some(now + CAS_804_GRACE);
 
-    let finalize_decided = |cas_overlay: &mut CasOverlayState,
-                            supervisor: &ConnectionSupervisor,
-                            decided: &SupervisorAction| {
-        cas_overlay.on_disconnect(
-            supervisor.last_disconnect_code(),
-            tokio::time::Instant::now(),
-        );
-        if matches!(decided, SupervisorAction::Park { .. }) {
-            cas_overlay.on_park();
-        }
-    };
-
     let deadline = now + TOPUP_WIRE_BUDGET;
     let unsub_run = send_cas_batches(
         socket,
@@ -843,7 +844,7 @@ where
         let decided = unsub_run.decided.unwrap_or_else(|| {
             supervisor.on_event(ConnEvent::SubscribeFailed, std::time::Instant::now())
         });
-        finalize_decided(cas_overlay, supervisor, &decided);
+        finalize_cas_decided(cas_overlay, supervisor, &decided);
         error!(
             code = ErrorCode::CasCapture01Anomaly.code_str(),
             severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
@@ -891,7 +892,7 @@ where
         // Inter-leg pace (24 -> 18) while continuing to poll inbound frames.
         let pace_18 = (tokio::time::Instant::now() + CAS_BATCH_PACE).min(deadline);
         if let Some(decided) = read_until(socket, supervisor, sink, throttle, pace_18).await {
-            finalize_decided(cas_overlay, supervisor, &decided);
+            finalize_cas_decided(cas_overlay, supervisor, &decided);
             answer_cas(
                 ack,
                 CasOutcome::WireFailed {
@@ -916,7 +917,7 @@ where
             let decided = drop_run.decided.unwrap_or_else(|| {
                 supervisor.on_event(ConnEvent::SubscribeFailed, std::time::Instant::now())
             });
-            finalize_decided(cas_overlay, supervisor, &decided);
+            finalize_cas_decided(cas_overlay, supervisor, &decided);
             error!(
                 code = ErrorCode::CasCapture01Anomaly.code_str(),
                 severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
@@ -941,7 +942,7 @@ where
         // Inter-leg pace (18 -> 17) so broker settles 18 before 17 arrives.
         let pace_17 = (tokio::time::Instant::now() + CAS_BATCH_PACE).min(deadline);
         if let Some(decided) = read_until(socket, supervisor, sink, throttle, pace_17).await {
-            finalize_decided(cas_overlay, supervisor, &decided);
+            finalize_cas_decided(cas_overlay, supervisor, &decided);
             answer_cas(
                 ack,
                 CasOutcome::WireFailed {
@@ -966,7 +967,7 @@ where
             let decided = restore_run.decided.unwrap_or_else(|| {
                 supervisor.on_event(ConnEvent::SubscribeFailed, std::time::Instant::now())
             });
-            finalize_decided(cas_overlay, supervisor, &decided);
+            finalize_cas_decided(cas_overlay, supervisor, &decided);
             error!(
                 code = ErrorCode::CasCapture01Anomaly.code_str(),
                 severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
@@ -1113,16 +1114,15 @@ where
     )
     .await;
     if run.failed {
-        if let Some(ref decided) = run.decided {
-            cas_overlay.on_disconnect(
-                supervisor.last_disconnect_code(),
-                tokio::time::Instant::now(),
-            );
-            if matches!(decided, SupervisorAction::Park { .. }) {
-                cas_overlay.on_park();
-            }
+        let mut out_decided = run.decided;
+        if out_decided.is_none() && run.timed_out {
+            reconcile_partial_cas_overlay(cas_overlay, run.sent, total);
         } else {
-            reconcile_partial_cas_overlay(cas_overlay, run.sent, total, run.timed_out);
+            let decided = out_decided.unwrap_or_else(|| {
+                supervisor.on_event(ConnEvent::SubscribeFailed, std::time::Instant::now())
+            });
+            finalize_cas_decided(cas_overlay, supervisor, &decided);
+            out_decided = Some(decided);
         }
         error!(
             code = ErrorCode::CasCapture01Anomaly.code_str(),
@@ -1131,8 +1131,10 @@ where
             sent = run.sent,
             total,
             timed_out = run.timed_out,
+            replay_armed = !cas_overlay.active.is_empty(),
             "CAS-CAPTURE-01: mid-CAS reconnect overlay replay failed on Socket 0"
         );
+        return out_decided;
     } else {
         publish_overlay_live_len(total);
         info!(
@@ -1142,7 +1144,7 @@ where
             "Socket-0 CAS overlay replayed after mid-CAS reconnect"
         );
     }
-    run.decided
+    None
 }
 
 #[cfg(test)]
@@ -1212,6 +1214,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn test_cas_aborted_session_day_and_reset_cas_aborted_session_day_for_test_breaker_804() {
+        let _lock = CAS_ASYNC_LOCK.lock().await;
         reset_cas_aborted_session_day_for_test();
         let now = tokio::time::Instant::now();
         let mut overlay = CasOverlayState {
@@ -1687,7 +1690,9 @@ mod tests {
             segment: ExchangeSegment::NseEquity,
         };
 
-        // (a) Immediate wire failure
+        // (a) Immediate non-timeout wire failure (Wave-26 Finding 3: biased await_write
+        // seeing RST/EPIPE before recv() yields Closed must escalate SubscribeFailed and
+        // preserve cas_overlay.active for reconnect replay instead of silently clearing it).
         let (mut sock, state) = MockCasSocket::new();
         state
             .lock()
@@ -1712,14 +1717,15 @@ mod tests {
             Some(tx),
         )
         .await;
-        assert!(dec.is_none());
+        assert!(dec.is_some());
         assert_eq!(
             rx.await.expect("ack"),
-            CasOutcome::WireFailed {
-                sent: 0,
-                total: 1,
-                timed_out: false
-            }
+            CasOutcome::DeferredToReconnect { sent: 0, total: 1 }
+        );
+        assert_eq!(
+            overlay.active_len(),
+            1,
+            "non-timeout write failure must preserve cas_overlay.active for reconnect replay"
         );
 
         // (b) Write timeout (pending ticket never resolves before TOPUP_WIRE_BUDGET)
@@ -2188,8 +2194,9 @@ mod tests {
         reset_cas_aborted_session_day_for_test();
     }
 
-    #[test]
-    fn test_cas_abort_disconnect_code_and_resubscribe_fits_and_805_806_armed_disconnects() {
+    #[tokio::test]
+    async fn test_cas_abort_disconnect_code_and_resubscribe_fits_and_805_806_armed_disconnects() {
+        let _lock = CAS_ASYNC_LOCK.lock().await;
         reset_cas_aborted_session_day_for_test();
         assert_eq!(cas_abort_disconnect_code(), 0);
 
@@ -2291,7 +2298,9 @@ mod tests {
         assert!(overlay.armed_for_804_until.is_none());
 
         // 2. Partial batch failure (1st chunk ok, 2nd chunk Err) truncates active to 100.
-        let cohort: Vec<SubscribeInstrument> = (1..=150)
+        // 2. Partial wire timeout (batch 1 lands, batch 2 times out) truncates active to 200
+        // (100 landed + 100 in-flight batch kept for 15:41 cleanup; 50 unsent tail dropped).
+        let cohort: Vec<SubscribeInstrument> = (1..=250)
             .map(|id| SubscribeInstrument {
                 security_id: id,
                 segment: ExchangeSegment::NseEquity,
@@ -2300,7 +2309,7 @@ mod tests {
         {
             let mut s = state.lock().expect("lock");
             s.cas_sub_results.push_back(Some(Ok(())));
-            s.cas_sub_results.push_back(Some(Err(SocketFailure)));
+            s.cas_sub_results.push_back(None);
         }
         let (tx1, rx1) = tokio::sync::oneshot::channel();
         let dec = apply_cas_subscribe(
@@ -2321,14 +2330,14 @@ mod tests {
             rx1.await.expect("ack"),
             CasOutcome::WireFailed {
                 sent: 100,
-                total: 150,
-                timed_out: false,
+                total: 250,
+                timed_out: true,
             }
         );
         assert_eq!(
             overlay.active_len(),
-            100,
-            "partial wire failure must truncate active to landed batches"
+            200,
+            "partial wire timeout must keep landed + in-flight batch and drop unsent tail"
         );
 
         // 3. Duplicate CasSubscribe while active is refused fail-closed.
@@ -2353,13 +2362,14 @@ mod tests {
             }
         );
 
-        // 4. replay_cas_overlay wire failure truncates active to 0 when chunk 0 fails.
-        overlay.active = vec![idx13, eq];
-        state
-            .lock()
-            .expect("lock")
-            .cas_sub_results
-            .push_back(Some(Err(SocketFailure)));
+        // 4. replay_cas_overlay wire timeout on chunk 0 keeps in-flight chunk (100) and drops unsent tail.
+        overlay.active = (1..=150)
+            .map(|id| SubscribeInstrument {
+                security_id: id,
+                segment: ExchangeSegment::NseEquity,
+            })
+            .collect();
+        state.lock().expect("lock").cas_sub_results.push_back(None);
         let dec_replay = replay_cas_overlay(
             &mut sock,
             &mut sup,
@@ -2370,7 +2380,7 @@ mod tests {
         )
         .await;
         assert!(dec_replay.is_none());
-        assert_eq!(overlay.active_len(), 0);
+        assert_eq!(overlay.active_len(), 100);
 
         // 5. IDX_I restore (RequestCode 17) failure after 18 drop triggers SubscribeFailed redial!
         overlay.active = vec![idx13, eq];
@@ -2577,14 +2587,14 @@ mod tests {
             "dropping an active CasOverlayState must clear stale CAS_OVERLAY_LIVE_LEN"
         );
 
-        // 3. Batch-0 failure in apply_cas_subscribe must keep `armed_for_804_until` armed so a
+        // 3. Batch-0 timeout in apply_cas_subscribe must keep `armed_for_804_until` armed so a
         // delayed broker 804 disconnect still trips the session breaker.
         let (mut fail_sock, fail_state) = MockCasSocket::new();
         fail_state
             .lock()
             .expect("lock")
             .cas_sub_results
-            .push_back(Some(Err(SocketFailure)));
+            .push_back(None);
         let mut sup2 = live_supervisor(DhanEndpointType::MainFeed);
         let mut overlay2 = CasOverlayState::default();
         let exp2 = tokio::time::Instant::now() + Duration::from_secs(600);
@@ -2607,7 +2617,7 @@ mod tests {
             CasOutcome::WireFailed {
                 sent: 0,
                 total: 1,
-                timed_out: false
+                timed_out: true
             }
         );
         assert!(
@@ -2813,6 +2823,121 @@ mod tests {
             "permanent Park during replay_cas_overlay must clear active overlay via on_park"
         );
         assert_eq!(cas_overlay_live_len(), 0);
+        reset_cas_aborted_session_day_for_test();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_wave26_cas_finding3_finding4_finding5_regressions() {
+        let _lock = CAS_ASYNC_LOCK.lock().await;
+        reset_cas_aborted_session_day_for_test();
+        let eq = SubscribeInstrument {
+            security_id: 1333,
+            segment: ExchangeSegment::NseEquity,
+        };
+        let guard = main_guard(10);
+        let sink = DummySink;
+        let mut throttle = DrainThrottle::default();
+
+        // Finding 3: non-timeout wire error during replay_cas_overlay escalates
+        // SubscribeFailed and preserves overlay.active for reconnect replay.
+        let (mut sock_r, state_r) = MockCasSocket::new();
+        state_r
+            .lock()
+            .expect("lock")
+            .cas_sub_results
+            .push_back(Some(Err(SocketFailure)));
+        let mut sup_r = live_supervisor(DhanEndpointType::MainFeed);
+        let mut ov_r = CasOverlayState::default();
+        ov_r.active = vec![eq];
+        ov_r.session_day_ist = 2026_1213;
+        ov_r.expires_at = Some(tokio::time::Instant::now() + Duration::from_secs(300));
+        let dec_r = replay_cas_overlay(
+            &mut sock_r,
+            &mut sup_r,
+            &sink,
+            &mut throttle,
+            &guard,
+            &mut ov_r,
+        )
+        .await;
+        assert!(dec_r.is_some());
+        assert_eq!(
+            ov_r.active_len(),
+            1,
+            "replay non-timeout write failure must preserve cas_overlay.active"
+        );
+
+        // Finding 4: expired Day-1 overlay pre-unsubscribe during Day-2 apply_cas_subscribe
+        // latches Day-2 session_day_ist (not Day-1!) when Dhan sends 804.
+        let (mut sock_u, state_u) = MockCasSocket::new();
+        {
+            let mut s = state_u.lock().expect("lock");
+            s.cas_unsub_results.push_back(None);
+            s.recv_events.push_back((
+                Duration::from_millis(5),
+                SocketEvent::Closed {
+                    code: Some(DisconnectCode::InstrumentsExceedLimit),
+                },
+            ));
+        }
+        let mut sup_u = live_supervisor(DhanEndpointType::MainFeed);
+        let mut ov_u = CasOverlayState::default();
+        ov_u.active = vec![eq];
+        ov_u.session_day_ist = 2026_1212; // Day 1
+        ov_u.expires_at = Some(tokio::time::Instant::now()); // already expired
+        let (tx_u, rx_u) = tokio::sync::oneshot::channel();
+        let dec_u = apply_cas_subscribe(
+            &mut sock_u,
+            &mut sup_u,
+            &sink,
+            &mut throttle,
+            &guard,
+            &mut ov_u,
+            vec![eq],
+            tokio::time::Instant::now() + Duration::from_secs(300),
+            2026_1213, // Day 2
+            Some(tx_u),
+        )
+        .await;
+        assert!(dec_u.is_some());
+        assert!(matches!(
+            rx_u.await.expect("ack"),
+            CasOutcome::WireFailed { .. }
+        ));
+        assert_eq!(
+            cas_abort_state(),
+            (2026_1213, DATA_API_INSTRUMENTS_EXCEED_LIMIT),
+            "Day-2 pre-unsubscribe 804 must latch Day 2, never stale Day 1"
+        );
+        reset_cas_aborted_session_day_for_test();
+
+        // Finding 5: finalize_cas_decided on Park with code=None clears active
+        // while preserving armed_for_804_until so post-close_capturing 804 still latches!
+        let mut ov_p = CasOverlayState::default();
+        let now = tokio::time::Instant::now();
+        ov_p.active = vec![eq];
+        ov_p.session_day_ist = 2026_1213;
+        ov_p.expires_at = Some(now + Duration::from_secs(300));
+        ov_p.armed_for_804_until = Some(now + CAS_804_GRACE);
+        let sup_no_code = live_supervisor(DhanEndpointType::MainFeed);
+        assert_eq!(sup_no_code.last_disconnect_code(), None);
+        let park = SupervisorAction::Park {
+            reason: crate::websocket::pool_supervisor::ParkReason::Shutdown,
+        };
+        finalize_cas_decided(&mut ov_p, &sup_no_code, &park);
+        assert_eq!(ov_p.active_len(), 0);
+        assert!(
+            ov_p.armed_for_804_until.is_some(),
+            "armed_for_804_until must stay armed until post-close_capturing on_disconnect"
+        );
+        // Simulate late buffered 804 captured by close_capturing before on_park():
+        ov_p.on_disconnect(Some(DATA_API_INSTRUMENTS_EXCEED_LIMIT), now);
+        ov_p.on_park();
+        assert_eq!(
+            cas_abort_state(),
+            (2026_1213, DATA_API_INSTRUMENTS_EXCEED_LIMIT),
+            "late close_capturing 804 must latch breaker before on_park()"
+        );
         reset_cas_aborted_session_day_for_test();
     }
 }

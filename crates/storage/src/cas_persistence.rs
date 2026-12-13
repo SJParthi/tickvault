@@ -79,7 +79,7 @@
 //!   loads (zero SQL queries, zero CloudWatch filters, zero EMF metrics).
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 use anyhow::{Context, Result};
 use metrics::Counter;
@@ -201,6 +201,8 @@ static CAS_COHORT_FNO_COUNT: AtomicU64 = AtomicU64::new(0);
 static CAS_COHORT_TRUNCATED_COUNT: AtomicU64 = AtomicU64::new(0);
 static CAS_SESSION_DAY_IST: AtomicU32 = AtomicU32::new(0);
 static CAS_BREAKER_804_DAY_IST: AtomicU32 = AtomicU32::new(0);
+static CAS_LAST_AUDIT_DAY_IST: AtomicU32 = AtomicU32::new(0);
+static CAS_LAST_AUDIT_VERDICT_CODE: AtomicU8 = AtomicU8::new(0);
 static CAS_STOCK_PACKETS: AtomicU64 = AtomicU64::new(0);
 static CAS_INDEX_ID_PACKETS: AtomicU64 = AtomicU64::new(0);
 static CAS_INDEX_NAME_PACKETS: AtomicU64 = AtomicU64::new(0);
@@ -583,6 +585,8 @@ pub struct CasLiveSnapshot {
     pub cohort_truncated_count: u64,
     pub session_day_ist: u32,
     pub breaker_804_day_ist: u32,
+    pub last_audit_day_ist: u32,
+    pub last_audit_verdict: &'static str,
     pub stock_packets: u64,
     pub index_id_packets: u64,
     pub index_name_packets: u64,
@@ -609,6 +613,42 @@ pub struct CasLiveSnapshot {
     pub last_packet_utc_secs: i64,
     pub last_security_id: u64,
     pub last_iep_paise: i64,
+}
+
+fn cas_audit_verdict_to_code(verdict: &str) -> u8 {
+    match verdict {
+        "" => 0,
+        "ok" => 1,
+        "aborted" => 2,
+        "subscribe_failed" => 3,
+        "zero_packets" => 4,
+        "all_dropped" => 5,
+        "mismatch" => 6,
+        "db_missing" => 7,
+        "db_unverified" => 8,
+        "cohort_empty" => 9,
+        "socket_closed" => 10,
+        "socket_not_ready" => 11,
+        _ => 12,
+    }
+}
+
+const fn cas_audit_verdict_from_code(code: u8) -> &'static str {
+    match code {
+        0 => "",
+        1 => "ok",
+        2 => "aborted",
+        3 => "subscribe_failed",
+        4 => "zero_packets",
+        5 => "all_dropped",
+        6 => "mismatch",
+        7 => "db_missing",
+        8 => "db_unverified",
+        9 => "cohort_empty",
+        10 => "socket_closed",
+        11 => "socket_not_ready",
+        _ => "other",
+    }
 }
 
 impl CasLiveSnapshot {
@@ -648,6 +688,9 @@ impl CasLiveSnapshot {
 pub fn cas_live_snapshot() -> CasLiveSnapshot {
     // Load `window_active` Acquire FIRST so metadata stored Release before it is visible.
     let window_active = CAS_WINDOW_ACTIVE.load(Ordering::Acquire);
+    let last_audit_day_ist = CAS_LAST_AUDIT_DAY_IST.load(Ordering::Acquire);
+    let last_audit_verdict =
+        cas_audit_verdict_from_code(CAS_LAST_AUDIT_VERDICT_CODE.load(Ordering::Acquire));
     CasLiveSnapshot {
         enabled: CAS_FEED_ENABLED.load(Ordering::Acquire),
         window_active,
@@ -657,6 +700,8 @@ pub fn cas_live_snapshot() -> CasLiveSnapshot {
         cohort_truncated_count: CAS_COHORT_TRUNCATED_COUNT.load(Ordering::Acquire),
         session_day_ist: CAS_SESSION_DAY_IST.load(Ordering::Acquire),
         breaker_804_day_ist: CAS_BREAKER_804_DAY_IST.load(Ordering::Acquire),
+        last_audit_day_ist,
+        last_audit_verdict,
         stock_packets: CAS_STOCK_PACKETS.load(Ordering::Relaxed),
         index_id_packets: CAS_INDEX_ID_PACKETS.load(Ordering::Relaxed),
         index_name_packets: CAS_INDEX_NAME_PACKETS.load(Ordering::Relaxed),
@@ -748,6 +793,17 @@ pub fn record_cas_breaker_804_day(session_day_ist: u32) {
     }
 }
 
+/// Publishes the latest persisted daily `cas_session_audit` verdict into the
+/// lock-free snapshot so `/dashboard` and `/api/debug/cas` surface non-`ok`
+/// outcomes (`db_missing`, `zero_packets`, `subscribe_failed`, `cohort_empty`,
+/// `socket_closed`, `socket_not_ready`) as Amber instead of standby Grey. O(1).
+pub fn record_cas_last_audit_verdict(session_day_ist: u32, verdict: &str) {
+    if session_day_ist != 0 {
+        CAS_LAST_AUDIT_VERDICT_CODE.store(cas_audit_verdict_to_code(verdict), Ordering::Release);
+        CAS_LAST_AUDIT_DAY_IST.store(session_day_ist, Ordering::Release);
+    }
+}
+
 fn increment_cas_appended_metrics(stock: u64, index_id: u64, index_name: u64) {
     if stock > 0 {
         C_ROW_STOCK
@@ -835,6 +891,16 @@ pub fn set_cas_dlq_corrupt_stats(files: u64, bytes: u64) {
 pub fn set_cas_held_spill_stats(files: u64, bytes: u64) {
     CAS_HELD_SPILL_FILES.store(files, Ordering::Relaxed);
     CAS_HELD_SPILL_BYTES.store(bytes, Ordering::Relaxed);
+}
+
+/// O(1) incremental bump when `TickWriterSink::set_aside_rows` appends bytes to
+/// `held-cas_snapshots-*.ilp`, avoiding a 6-directory walk on the writer thread.
+/// Reconciled to exact disk counts by the periodic spill replay loop.
+pub fn note_cas_held_spill_added(bytes: u64) {
+    if bytes > 0 {
+        CAS_HELD_SPILL_BYTES.fetch_add(bytes, Ordering::Relaxed);
+        let _ = CAS_HELD_SPILL_FILES.fetch_max(1, Ordering::Relaxed);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1198,8 +1264,21 @@ impl CasStockRow {
             }
             return None;
         }
-        let received_at_ist_nanos = (received_at_utc_nanos != 0)
-            .then(|| received_at_utc_nanos.saturating_add(IST_UTC_OFFSET_NANOS));
+        let valid_receipt_utc =
+            crate::ws_frame_spill::plausible_receipt_nanos(received_at_utc_nanos);
+        if received_at_utc_nanos != 0 && valid_receipt_utc == 0 {
+            if !is_replay {
+                record_cas_row_dropped(
+                    CasDropReason::NonPositiveTs,
+                    security_id,
+                    exchange_segment_code,
+                    segment,
+                );
+            }
+            return None;
+        }
+        let received_at_ist_nanos = (valid_receipt_utc != 0)
+            .then(|| valid_receipt_utc.saturating_add(IST_UTC_OFFSET_NANOS));
         let ts_ist_nanos = received_at_ist_nanos
             .unwrap_or_else(|| capture_seq.saturating_add(IST_UTC_OFFSET_NANOS));
         if ts_ist_nanos <= 0 {
@@ -1364,8 +1443,21 @@ impl CasIndexRow {
             }
             return None;
         };
-        let received_at_ist_nanos = (received_at_utc_nanos != 0)
-            .then(|| received_at_utc_nanos.saturating_add(IST_UTC_OFFSET_NANOS));
+        let valid_receipt_utc =
+            crate::ws_frame_spill::plausible_receipt_nanos(received_at_utc_nanos);
+        if received_at_utc_nanos != 0 && valid_receipt_utc == 0 {
+            if !is_replay {
+                record_cas_row_dropped(
+                    CasDropReason::NonPositiveTs,
+                    security_id,
+                    exchange_segment_code,
+                    segment,
+                );
+            }
+            return None;
+        }
+        let received_at_ist_nanos = (valid_receipt_utc != 0)
+            .then(|| valid_receipt_utc.saturating_add(IST_UTC_OFFSET_NANOS));
         let ts_ist_nanos = received_at_ist_nanos
             .unwrap_or_else(|| capture_seq.saturating_add(IST_UTC_OFFSET_NANOS));
         if ts_ist_nanos <= 0 {
@@ -1493,8 +1585,21 @@ impl CasIndexRow {
             }
             return None;
         };
-        let received_at_ist_nanos = (received_at_utc_nanos != 0)
-            .then(|| received_at_utc_nanos.saturating_add(IST_UTC_OFFSET_NANOS));
+        let valid_receipt_utc =
+            crate::ws_frame_spill::plausible_receipt_nanos(received_at_utc_nanos);
+        if received_at_utc_nanos != 0 && valid_receipt_utc == 0 {
+            if !is_replay {
+                record_cas_row_dropped(
+                    CasDropReason::NonPositiveTs,
+                    0,
+                    exchange_segment_code,
+                    segment,
+                );
+            }
+            return None;
+        }
+        let received_at_ist_nanos = (valid_receipt_utc != 0)
+            .then(|| valid_receipt_utc.saturating_add(IST_UTC_OFFSET_NANOS));
         let ts_ist_nanos = received_at_ist_nanos
             .unwrap_or_else(|| capture_seq.saturating_add(IST_UTC_OFFSET_NANOS));
         if ts_ist_nanos <= 0 {
@@ -2121,7 +2226,7 @@ mod tests {
             CasStockRow::from_wire(
                 1333,
                 1,
-                1_000,
+                1_795_447_800_000_000_000,
                 1,
                 -0.01,
                 1,
@@ -2133,10 +2238,39 @@ mod tests {
             )
             .is_some()
         );
+        // Wave-26: out-of-band non-zero receipts (both negative in (-19_800s, 0) and
+        // far-future year-2262) must be rejected before creating 1970/2262 partitions.
+        for bad_receipt in [-1_000_i64, 1_000_i64, 3_000_000_000_000_000_000_i64] {
+            assert!(
+                CasStockRow::from_wire(
+                    1333,
+                    1,
+                    bad_receipt,
+                    1,
+                    817.80,
+                    1,
+                    1,
+                    0,
+                    817.60,
+                    false,
+                    [MarketDepthLevel::default(); 5]
+                )
+                .is_none(),
+                "stock must reject out-of-band receipt {bad_receipt}"
+            );
+            assert!(
+                CasIndexRow::from_by_id(13, 0, bad_receipt, 1, 25_000.0).is_none(),
+                "index by_id must reject out-of-band receipt {bad_receipt}"
+            );
+            assert!(
+                CasIndexRow::from_by_name(0, bad_receipt, 1, [0; 21], 0, 25_000.0).is_none(),
+                "index by_name must reject out-of-band receipt {bad_receipt}"
+            );
+        }
     }
 
     #[test]
-    fn test_prewarm_cas_counters_cas_live_snapshot_set_cas_snapshot_enabled_set_cas_window_state_record_cas_breaker_804_day_record_cas_rows_landed_note_cas_rows_spilled_note_cas_rows_wal_deferred_note_cas_dlq_rescued_set_cas_dlq_disk_stats_and_set_cas_held_spill_stats()
+    fn test_prewarm_cas_counters_cas_live_snapshot_set_cas_snapshot_enabled_set_cas_window_state_record_cas_breaker_804_day_record_cas_rows_landed_note_cas_rows_spilled_note_cas_rows_wal_deferred_note_cas_dlq_rescued_set_cas_dlq_disk_stats_set_cas_held_spill_stats_note_cas_held_spill_added_and_record_cas_last_audit_verdict()
      {
         prewarm_cas_counters();
         let before = cas_live_snapshot();
@@ -2150,12 +2284,41 @@ mod tests {
         note_cas_dlq_rescued(2);
         set_cas_dlq_disk_stats(3, 4096);
         set_cas_held_spill_stats(2, 2048);
+        note_cas_held_spill_added(512);
+        for verdict in [
+            "",
+            "ok",
+            "aborted",
+            "subscribe_failed",
+            "zero_packets",
+            "all_dropped",
+            "mismatch",
+            "db_missing",
+            "db_unverified",
+            "cohort_empty",
+            "socket_closed",
+            "socket_not_ready",
+            "custom_unknown",
+        ] {
+            record_cas_last_audit_verdict(20_261_208, verdict);
+            let s = cas_live_snapshot();
+            assert_eq!(s.last_audit_day_ist, 20_261_208);
+            let expected = if verdict == "custom_unknown" {
+                "other"
+            } else {
+                verdict
+            };
+            assert_eq!(s.last_audit_verdict, expected);
+        }
+        record_cas_last_audit_verdict(20_261_208, "ok");
         let after = cas_live_snapshot();
         assert!(after.enabled);
         assert!(after.window_active);
         assert_eq!(after.overlay_subscribed, 215);
         assert_eq!(after.session_day_ist, 20_261_208);
         assert_eq!(after.breaker_804_day_ist, 20_261_208);
+        assert_eq!(after.last_audit_day_ist, 20_261_208);
+        assert_eq!(after.last_audit_verdict, "ok");
         assert!(after.rows_encoded >= before.rows_encoded + 6);
         assert!(after.rows_spilled >= before.rows_spilled + 4);
         assert!(after.rows_wal_deferred >= before.rows_wal_deferred + 5);
@@ -2164,7 +2327,7 @@ mod tests {
         assert_eq!(after.dlq_on_disk_files, 3);
         assert_eq!(after.dlq_on_disk_bytes, 4096);
         assert_eq!(after.held_spill_files, 2);
-        assert_eq!(after.held_spill_bytes, 2048);
+        assert_eq!(after.held_spill_bytes, 2560);
         assert_eq!(
             after.total_rows_dropped(),
             after.rows_dropped_non_finite

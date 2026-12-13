@@ -155,17 +155,44 @@
       },
       "gridPos": { "h": 4, "w": 4, "x": 16, "y": 1 },
       "id": 6,
+      "options": {
+        "reduceOptions": {
+          "calcs": ["lastNotNull"],
+          "fields": "",
+          "values": false
+        }
+      },
       "title": "Suspended QuestDB WAL Tables",
       "type": "stat",
       "targets": [
         {
           "dimensions": { "host": "tickvault-prod" },
+          "hide": true,
+          "id": "m_min",
           "metricName": "tv_questdb_wal_suspended_tables",
           "namespace": "Tickvault/Prod",
           "period": "60",
           "refId": "A",
           "region": "ap-south-1",
           "statistic": "Minimum"
+        },
+        {
+          "dimensions": { "host": "tickvault-prod" },
+          "hide": true,
+          "id": "m_max",
+          "metricName": "tv_questdb_wal_suspended_tables",
+          "namespace": "Tickvault/Prod",
+          "period": "60",
+          "refId": "B",
+          "region": "ap-south-1",
+          "statistic": "Maximum"
+        },
+        {
+          "expression": "IF(m_min < 0, -1, m_max)",
+          "id": "e_wal",
+          "label": "WAL Suspended / Blind",
+          "refId": "C",
+          "region": "ap-south-1"
         }
       ]
     },
@@ -299,6 +326,42 @@
           "refId": "B",
           "region": "ap-south-1",
           "statistic": "Sum"
+        },
+        {
+          "dimensions": { "host": "tickvault-prod" },
+          "metricName": "tv_seal_writer_drain_dropped_total",
+          "namespace": "Tickvault/Prod",
+          "period": "60",
+          "refId": "C",
+          "region": "ap-south-1",
+          "statistic": "Sum"
+        },
+        {
+          "dimensions": { "host": "tickvault-prod" },
+          "metricName": "tv_tick_spill_replay_quarantined_total",
+          "namespace": "Tickvault/Prod",
+          "period": "60",
+          "refId": "D",
+          "region": "ap-south-1",
+          "statistic": "Sum"
+        },
+        {
+          "dimensions": { "host": "tickvault-prod" },
+          "metricName": "tv_ilp_rows_discarded_total",
+          "namespace": "Tickvault/Prod",
+          "period": "60",
+          "refId": "E",
+          "region": "ap-south-1",
+          "statistic": "Sum"
+        },
+        {
+          "dimensions": { "host": "tickvault-prod" },
+          "metricName": "tv_tick_rows_refused_total",
+          "namespace": "Tickvault/Prod",
+          "period": "60",
+          "refId": "F",
+          "region": "ap-south-1",
+          "statistic": "Sum"
         }
       ]
     },
@@ -414,6 +477,15 @@
           "refId": "E",
           "region": "ap-south-1",
           "statistic": "Sum"
+        },
+        {
+          "dimensions": { "host": "tickvault-prod" },
+          "metricName": "tv_dhan_live_universe_fallback_total",
+          "namespace": "Tickvault/Prod",
+          "period": "60",
+          "refId": "F",
+          "region": "ap-south-1",
+          "statistic": "Sum"
         }
       ]
     },
@@ -501,7 +573,7 @@
         {
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT dateadd('m', -330, ts) AS audited_at, to_str(trading_date_ist, 'yyyy-MM-dd') AS trading_date_ist, verdict, reason, cohort_fno_count, subscribed, aborted_today, abort_code, rows_staged, rows_encoded, rows_spilled, rows_dropped, db_cas_rows, dlq_rescued, dlq_replayed FROM cas_session_audit ORDER BY ts DESC LIMIT 30;",
+          "rawSql": "SELECT dateadd('m', -330, ts) AS audited_at, to_str(trading_date_ist, 'yyyy-MM-dd') AS trading_date_ist, verdict, reason, cohort_fno_count, cohort_truncated_count, subscribed, aborted_today, abort_code, rows_staged, rows_encoded, rows_spilled, rows_wal_deferred, rows_dropped, rows_encode_failed, db_cas_rows, dlq_rescued, dlq_replayed FROM cas_session_audit ORDER BY ts DESC LIMIT 30;",
           "refId": "A"
         }
       ]

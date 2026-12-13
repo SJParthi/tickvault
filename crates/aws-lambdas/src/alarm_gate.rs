@@ -67,6 +67,19 @@ pub fn effective_mode(mode: GateMode, now_utc: chrono::DateTime<chrono::Utc>) ->
     }
 }
 
+/// Wave-26: when the monthly budget-stop latch names the current UTC billing
+/// month, the box is intentionally kept stopped for the rest of the month;
+/// force `GateMode::Open` -> `GateMode::Close` so `tv-prod-boot-heartbeat-missing`
+/// stays disarmed instead of false-paging every weekday morning.
+#[must_use]
+pub fn apply_budget_stop_latch(mode: GateMode, budget_latched: bool) -> GateMode {
+    if budget_latched && mode == GateMode::Open {
+        GateMode::Close
+    } else {
+        mode
+    }
+}
+
 /// Entry point. UNPROVEN until deploy: the live CloudWatch legs run only
 /// in a real Lambda invoke.
 pub async fn handle(event: Value) -> Result<Value, Error> {
@@ -83,6 +96,28 @@ pub async fn handle(event: Value) -> Result<Value, Error> {
 
     let config = crate::clients::sdk_config().await;
     let cw = crate::clients::cloudwatch(&config);
+    let budget_latched = if mode == GateMode::Open {
+        let budget_stop_param = std::env::var("BUDGET_STOP_PARAM")
+            .unwrap_or_else(|_| crate::budget_stop_latch::DEFAULT_BUDGET_STOP_PARAM.to_string());
+        let ssm = crate::start_watchdog::SdkSsm {
+            client: crate::clients::ssm(&config),
+        };
+        crate::start_watchdog::budget_stop_is_this_month(
+            &ssm,
+            &budget_stop_param,
+            chrono::Utc::now(),
+        )
+        .await
+    } else {
+        false
+    };
+    let mode = apply_budget_stop_latch(mode, budget_latched);
+    if budget_latched && requested == GateMode::Open {
+        info!(
+            alarm = %alarm_name,
+            "boot-heartbeat open skipped: budget-stop latch active for this UTC month — actions kept disabled"
+        );
+    }
 
     match mode {
         GateMode::Open => {
@@ -235,6 +270,31 @@ mod tests {
         let matched = handle.find("match mode {").expect("handle matches on mode");
         assert!(effective < matched);
         assert!(!handle.contains("let mode = GateMode::from_event(&event);"));
+    }
+
+    #[test]
+    fn test_apply_budget_stop_latch_forces_close_on_open_only() {
+        assert_eq!(
+            apply_budget_stop_latch(GateMode::Open, true),
+            GateMode::Close
+        );
+        assert_eq!(
+            apply_budget_stop_latch(GateMode::Open, false),
+            GateMode::Open
+        );
+        assert_eq!(
+            apply_budget_stop_latch(GateMode::Close, true),
+            GateMode::Close
+        );
+        assert_eq!(
+            apply_budget_stop_latch(GateMode::Close, false),
+            GateMode::Close
+        );
+        let src = include_str!("alarm_gate.rs");
+        let handle = &src[src.find("pub async fn handle(").unwrap()..];
+        let handle = &handle[..handle.find("\n}\n").unwrap()];
+        assert!(handle.contains("budget_stop_is_this_month("));
+        assert!(handle.contains("apply_budget_stop_latch(mode, budget_latched)"));
     }
 
     #[test]

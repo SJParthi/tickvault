@@ -638,7 +638,10 @@ async fn auth_rejections_log_path_peer_and_the_reload_hint() {
         &router,
         Request::builder()
             .uri("/protected")
-            .header(header::AUTHORIZATION, "Bearer wrong-token")
+            .header(
+                header::AUTHORIZATION,
+                "Bearer wrong-rotated-token-0123456789abcdef",
+            )
             .header("x-forwarded-for", "10.1.2.3")
             .body(Body::empty())
             .expect("request"),

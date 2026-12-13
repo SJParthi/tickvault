@@ -143,19 +143,24 @@ pub async fn logs_jsonl_latest() -> axum::response::Response {
                 .into_response()
         }
         Some(Err(err)) => {
-            tracing::warn!(%err, file = ?path.file_name(), "logs_jsonl_latest failed reading newest file");
             let file_name = path
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or("unknown");
+            let (status, msg) = if err.kind() == std::io::ErrorKind::NotFound {
+                (StatusCode::NOT_FOUND, "file not found")
+            } else {
+                tracing::warn!(%err, file = file_name, "logs_jsonl_latest failed reading newest file");
+                (StatusCode::SERVICE_UNAVAILABLE, "log read failed")
+            };
             (
-                StatusCode::NOT_FOUND,
+                status,
                 [
                     (header::CONTENT_TYPE, "application/json"),
                     (header::CACHE_CONTROL, "no-store"),
                 ],
                 format!(
-                    "{{\"error\":\"file not found\",\"file\":\"{}\"}}",
+                    "{{\"error\":\"{msg}\",\"file\":\"{}\"}}",
                     json_escape(file_name)
                 ),
             )
@@ -363,10 +368,16 @@ fn spill_status_body() -> String {
         Some(name) => format!("\"{}\"", json_escape(&name)),
         None => "null".to_string(),
     };
+    let display_dir = if dir == Path::new(DEFAULT_SPILL_DIR) {
+        DEFAULT_SPILL_DIR
+    } else {
+        "custom"
+    };
+    let awaiting_confirm = tickvault_storage::audit_spill::audit_spill_awaiting_confirm_total();
 
     format!(
-        "{{\"spill_dir\":\"{}\",\"exists\":{},\"categories\":{},\"legacy_top_level\":{{\"file_count\":{legacy_count},\"total_bytes\":{legacy_bytes},\"newest_file\":{legacy_newest_field},\"truncated\":{legacy_trunc}}}}}",
-        json_escape(&dir.display().to_string()),
+        "{{\"spill_dir\":\"{}\",\"exists\":{},\"awaiting_confirm_files\":{awaiting_confirm},\"categories\":{},\"legacy_top_level\":{{\"file_count\":{legacy_count},\"total_bytes\":{legacy_bytes},\"newest_file\":{legacy_newest_field},\"truncated\":{legacy_trunc}}}}}",
+        json_escape(display_dir),
         exists,
         categories
     )
@@ -527,7 +538,8 @@ fn scan_root_and_candles(root: &Path) -> (SpillScanSummary, SpillScanSummary) {
 }
 
 /// Single-pass scan of `ticks/` splitting `held-cas_snapshots-*.ilp` into its
-/// own category so held CAS DDL backlogs never masquerade as tick outages.
+/// own category so held CAS DDL backlogs never masquerade as tick outages, and
+/// skipping 0-byte already-drained `.ilp` files waiting for age-out.
 fn scan_ticks_and_held_cas(dir: &Path) -> (SpillScanSummary, SpillScanSummary) {
     let (mut t_count, mut t_bytes, mut t_newest, mut trunc) = (0u64, 0u64, None, false);
     let (mut c_count, mut c_bytes, mut c_newest) = (0u64, 0u64, None);
@@ -550,7 +562,10 @@ fn scan_ticks_and_held_cas(dir: &Path) -> (SpillScanSummary, SpillScanSummary) {
                 if meta.len() > 0 {
                     record_file_stat(name, &meta, &mut c_count, &mut c_bytes, &mut c_newest);
                 }
-            } else if name.ends_with(".bin") || name.ends_with(".ilp") || name.ends_with(".dspl") {
+            } else if name.ends_with(".bin")
+                || name.ends_with(".dspl")
+                || (name.ends_with(".ilp") && meta.len() > 0)
+            {
                 record_file_stat(name, &meta, &mut t_count, &mut t_bytes, &mut t_newest);
             }
         }
@@ -566,16 +581,32 @@ fn scan_spill_category(dir: &Path) -> SpillScanSummary {
     let mut bytes = 0u64;
     let mut newest: Option<(std::time::SystemTime, String)> = None;
     let mut truncated = false;
-    // `.ilp` counted since 2026-10-13; `.dspl` added for length-framed depth
-    // spills (`depth-{feed}-{hour}.dspl`) written by `depth_persistence.rs`.
-    accumulate_matching_files(
-        dir,
-        |name| name.ends_with(".bin") || name.ends_with(".ilp") || name.ends_with(".dspl"),
-        &mut truncated,
-        &mut count,
-        &mut bytes,
-        &mut newest,
-    );
+    // `.ilp` counted since 2026-10-13 (non-empty only so 0-byte drained files
+    // waiting to age out never show as backlog); `.dspl` added for length-framed
+    // depth spills (`depth-{feed}-{hour}.dspl`) written by `depth_persistence.rs`.
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        let mut remaining = MAX_SPILL_DIR_ENTRIES;
+        for entry in entries.filter_map(|e| e.ok()) {
+            if remaining == 0 {
+                truncated = true;
+                break;
+            }
+            remaining -= 1;
+            let Ok(meta) = entry.metadata() else { continue };
+            if !meta.is_file() {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if name.ends_with(".bin")
+                || name.ends_with(".dspl")
+                || (name.ends_with(".ilp") && meta.len() > 0)
+            {
+                record_file_stat(name, &meta, &mut count, &mut bytes, &mut newest);
+            }
+        }
+    }
     (count, bytes, newest.map(|(_, n)| n), truncated)
 }
 
@@ -831,11 +862,15 @@ pub async fn cross_verify_latest() -> impl IntoResponse {
         )
     };
     let scan_dir = dir.clone();
-    let Some(csv_path) = on_blocking_pool(move || newest_cross_verify_csv(&scan_dir))
-        .await
-        .flatten()
-    else {
-        return not_found();
+    let csv_path = match on_blocking_pool(move || newest_cross_verify_csv(&scan_dir)).await {
+        Some(Some(p)) => p,
+        Some(None) => return not_found(),
+        None => {
+            return service_unavailable_json(
+                "cross_verify_latest_scan",
+                "{\"error\":\"cross-verify scan unavailable\"}",
+            );
+        }
     };
     // Bounded read (post-impl security review): a pathological mismatch
     // file is not slurped into RAM — `csv` goes null and the caller falls
@@ -847,15 +882,25 @@ pub async fn cross_verify_latest() -> impl IntoResponse {
     let (csv, mismatch_rows) = if csv_bytes > MAX_CROSS_VERIFY_CSV_BYTES {
         (serde_json::Value::Null, serde_json::Value::Null)
     } else {
-        let Ok(csv) = read_to_string_capped(&csv_path, MAX_CROSS_VERIFY_CSV_BYTES).await else {
-            return not_found();
-        };
-        // The CSV is header + one line per mismatched field-cell.
-        let rows = csv.lines().filter(|l| !l.trim().is_empty()).count() as u64;
-        (
-            serde_json::Value::String(csv),
-            serde_json::json!(rows.saturating_sub(1)),
-        )
+        match read_to_string_capped(&csv_path, MAX_CROSS_VERIFY_CSV_BYTES).await {
+            Ok(csv) => {
+                // The CSV is header + one line per mismatched field-cell.
+                let rows = csv.lines().filter(|l| !l.trim().is_empty()).count() as u64;
+                (
+                    serde_json::Value::String(csv),
+                    serde_json::json!(rows.saturating_sub(1)),
+                )
+            }
+            Err(CappedReadError::TooLarge) => (serde_json::Value::Null, serde_json::Value::Null),
+            Err(CappedReadError::NotFound) => return not_found(),
+            Err(CappedReadError::Io(err)) => {
+                tracing::warn!(%err, file = ?csv_path.file_name(), "cross_verify_latest CSV read failed");
+                return service_unavailable_json(
+                    "cross_verify_latest_read",
+                    "{\"error\":\"cross-verify read failed\"}",
+                );
+            }
+        }
     };
     let file_name = csv_path
         .file_name()
@@ -904,13 +949,35 @@ fn json_escape(s: &str) -> String {
     }
 }
 
+#[derive(Debug)]
+enum CappedReadError {
+    NotFound,
+    TooLarge,
+    Io(std::io::Error),
+}
+
 /// Reads at most `max_bytes` from `path` into a UTF-8 `String` (TOCTOU-safe).
-async fn read_to_string_capped(path: &Path, max_bytes: u64) -> std::io::Result<String> {
+/// Checks `max_bytes + 1` bytes BEFORE UTF-8 decoding so oversized files return
+/// [`CappedReadError::TooLarge`] instead of mid-codepoint UTF-8 errors.
+async fn read_to_string_capped(path: &Path, max_bytes: u64) -> Result<String, CappedReadError> {
     use tokio::io::AsyncReadExt as _;
-    let file = tokio::fs::File::open(path).await?;
+    let file = tokio::fs::File::open(path).await.map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            CappedReadError::NotFound
+        } else {
+            CappedReadError::Io(err)
+        }
+    })?;
     let mut buf = Vec::new();
-    file.take(max_bytes).read_to_end(&mut buf).await?;
-    String::from_utf8(buf).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .await
+        .map_err(CappedReadError::Io)?;
+    if buf.len() as u64 > max_bytes {
+        return Err(CappedReadError::TooLarge);
+    }
+    String::from_utf8(buf)
+        .map_err(|e| CappedReadError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e)))
 }
 
 /// True for strict hourly-rotated `errors.jsonl.YYYY-MM-DD-HH` (or bare
@@ -936,8 +1003,25 @@ fn is_valid_errors_jsonl_filename(name: &str) -> bool {
             .all(|idx| b[idx].is_ascii_digit())
 }
 
+/// Hours probed directly via O(1) `symlink_metadata` before falling back to
+/// bounded `read_dir`, so directories with >4,096 old files still find the
+/// current UTC hour immediately in O(48) = O(1).
+const NEWEST_JSONL_RECENT_HOURS_PROBE: i64 = 48;
+
 fn newest_jsonl(dir: &Path) -> Option<PathBuf> {
-    // One pass keeping the greatest regular-file name: bounded O(<=4,096).
+    let now = chrono::Utc::now();
+    for offset in 0..NEWEST_JSONL_RECENT_HOURS_PROBE {
+        let ts = now - chrono::Duration::hours(offset);
+        let candidate = dir.join(format!(
+            "{ERRORS_JSONL_PREFIX}.{}",
+            ts.format("%Y-%m-%d-%H")
+        ));
+        if std::fs::symlink_metadata(&candidate).is_ok_and(|m| m.file_type().is_file()) {
+            return Some(candidate);
+        }
+    }
+    // Fallback for historical logs older than 48h or bare `errors.jsonl`:
+    // one pass keeping the greatest regular-file name, bounded O(<=4,096).
     std::fs::read_dir(dir)
         .ok()?
         .filter_map(|e| e.ok())
@@ -974,17 +1058,34 @@ async fn read_text_file(
             ],
             body,
         ),
-        Err(err) => {
-            if err.kind() != std::io::ErrorKind::NotFound {
-                tracing::warn!(%err, file = ?path.file_name(), "debug read_text_file failed");
-            }
+        Err(CappedReadError::NotFound) => (
+            StatusCode::NOT_FOUND,
+            [
+                (header::CONTENT_TYPE, "application/json"),
+                (header::CACHE_CONTROL, "no-store"),
+            ],
+            "{\"error\":\"file not found\"}".to_string(),
+        ),
+        Err(CappedReadError::TooLarge) => {
+            tracing::warn!(file = ?path.file_name(), "debug read_text_file exceeded size cap");
             (
-                StatusCode::NOT_FOUND,
+                StatusCode::PAYLOAD_TOO_LARGE,
                 [
                     (header::CONTENT_TYPE, "application/json"),
                     (header::CACHE_CONTROL, "no-store"),
                 ],
-                "{\"error\":\"file not found\"}".to_string(),
+                "{\"error\":\"file exceeds max size\"}".to_string(),
+            )
+        }
+        Err(CappedReadError::Io(err)) => {
+            tracing::warn!(%err, file = ?path.file_name(), "debug read_text_file failed");
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                [
+                    (header::CONTENT_TYPE, "application/json"),
+                    (header::CACHE_CONTROL, "no-store"),
+                ],
+                "{\"error\":\"file read failed\"}".to_string(),
             )
         }
     }
@@ -1284,7 +1385,7 @@ mod tests {
 
         // Also cover the `Some(Err(err))` read-failure branch when a valid
         // regular `errors.jsonl.*` file exists but cannot be opened (e.g.
-        // rotated away or mode 000): must return 404 with basename only.
+        // mode 000): must return 503 SERVICE_UNAVAILABLE with basename only.
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -1299,7 +1400,7 @@ mod tests {
                 std::env::remove_var(LOGS_DIR_ENV);
             }
             fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o644)).unwrap();
-            if resp2.status() == StatusCode::NOT_FOUND {
+            if resp2.status() == StatusCode::SERVICE_UNAVAILABLE {
                 let body2 = axum::body::to_bytes(resp2.into_body(), usize::MAX)
                     .await
                     .unwrap();
@@ -1313,6 +1414,23 @@ mod tests {
                     "host filesystem path must never leak on read error: {text2}"
                 );
             }
+            // Cover `read_text_file` 503 on unreadable file + 413 on TooLarge via `read_to_string_capped`.
+            let summary_file = tmp.path().join("unreadable.txt");
+            fs::write(&summary_file, b"hello").unwrap();
+            fs::set_permissions(&summary_file, fs::Permissions::from_mode(0o000)).unwrap();
+            let (st_io, _, _) = read_text_file(&summary_file, "text/plain").await;
+            fs::set_permissions(&summary_file, fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(matches!(
+                st_io,
+                StatusCode::SERVICE_UNAVAILABLE | StatusCode::OK
+            ));
+            let too_big = read_to_string_capped(&summary_file, 2).await;
+            assert!(matches!(too_big, Err(CappedReadError::TooLarge)));
+            // Cover O(48) fast path in `newest_jsonl` with current UTC hour file.
+            let now_hour = chrono::Utc::now().format("%Y-%m-%d-%H");
+            let fresh = tmp.path().join(format!("{ERRORS_JSONL_PREFIX}.{now_hour}"));
+            fs::write(&fresh, b"{}\n").unwrap();
+            assert_eq!(newest_jsonl(tmp.path()).as_deref(), Some(fresh.as_path()));
         }
 
         // Cover `remaining == 0` truncation guard in `accumulate_matching_files_budgeted`.

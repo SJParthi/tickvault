@@ -381,8 +381,6 @@ pub fn build_router_with_auth(
         .merge(debug_routes)
         .merge(protected_routes)
         .layer(axum::extract::DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
-        .layer(axum::middleware::from_fn(request_tracing))
-        .layer(cors)
         .layer(
             tower::ServiceBuilder::new()
                 .layer(axum::error_handling::HandleErrorLayer::new(
@@ -394,6 +392,8 @@ pub fn build_router_with_auth(
                 ))
                 .layer(tower::timeout::TimeoutLayer::new(REQUEST_TIMEOUT)),
         )
+        .layer(cors)
+        .layer(axum::middleware::from_fn(request_tracing))
         .with_state(state)
 }
 // O(1) EXEMPT: end

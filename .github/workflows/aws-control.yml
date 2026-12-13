@@ -367,9 +367,9 @@ jobs:
             --document-name AWS-RunShellScript \
             --parameters 'commands=["systemctl reset-failed tickvault;systemctl restart tickvault;sleep 5;systemctl is-active -q tickvault&&echo RESTARTED-OK||(echo FAIL;exit 1)"]' \
             --query Command.CommandId --output text)
-          aws ssm wait command-executed --region "$AWS_REGION" --command-id "$CMD" --instance-id "$IID" || true
-          aws ssm get-command-invocation --region "$AWS_REGION" --command-id "$CMD" --instance-id "$IID" \
-            --query StandardOutputContent --output text
+          aws ssm wait command-executed --region "$AWS_REGION" --command-id "$CMD" --instance-id "$IID" || FAIL=1
+          aws ssm get-command-invocation --region "$AWS_REGION" --command-id "$CMD" --instance-id "$IID" --query '[Status,StandardOutputContent,StandardErrorContent]' --output text
+          [ -z "${FAIL:-}" ] || exit 1
 
       - name: stop-app
         if: github.event.inputs.action == 'stop-app'
@@ -384,9 +384,9 @@ jobs:
             --document-name AWS-RunShellScript \
             --parameters 'commands=["systemctl stop tickvault || true","systemctl disable tickvault || true","systemctl is-active --quiet tickvault && (echo FAIL: service still active; exit 1) || echo STOPPED-AND-DISABLED"]' \
             --query Command.CommandId --output text)
-          aws ssm wait command-executed --region "$AWS_REGION" --command-id "$CMD" --instance-id "$IID" || true
-          aws ssm get-command-invocation --region "$AWS_REGION" --command-id "$CMD" --instance-id "$IID" \
-            --query StandardOutputContent --output text
+          aws ssm wait command-executed --region "$AWS_REGION" --command-id "$CMD" --instance-id "$IID" || FAIL=1
+          aws ssm get-command-invocation --region "$AWS_REGION" --command-id "$CMD" --instance-id "$IID" --query '[Status,StandardOutputContent,StandardErrorContent]' --output text
+          [ -z "${FAIL:-}" ] || exit 1
 
       - name: restart-questdb
         if: github.event.inputs.action == 'restart-questdb'
@@ -395,11 +395,11 @@ jobs:
           IID=${{ steps.iid.outputs.id }}
           CMD=$(aws ssm send-command --region "$AWS_REGION" --instance-ids "$IID" \
             --document-name AWS-RunShellScript \
-            --parameters 'commands=["cd /opt/tickvault/repo/deploy/docker && docker compose restart tv-questdb && docker ps --format \"{{.Names}} {{.Status}}\" | grep -i quest"]' \
+            --parameters 'commands=["docker rm -f tv-questdb 2>/dev/null||true","/opt/tickvault/bin/tickvault-host ensure-questdb","docker ps --format \"{{.Names}} {{.Status}}\"|grep -i quest"]' \
             --query Command.CommandId --output text)
-          aws ssm wait command-executed --region "$AWS_REGION" --command-id "$CMD" --instance-id "$IID" || true
-          aws ssm get-command-invocation --region "$AWS_REGION" --command-id "$CMD" --instance-id "$IID" \
-            --query StandardOutputContent --output text
+          aws ssm wait command-executed --region "$AWS_REGION" --command-id "$CMD" --instance-id "$IID" || FAIL=1
+          aws ssm get-command-invocation --region "$AWS_REGION" --command-id "$CMD" --instance-id "$IID" --query '[Status,StandardOutputContent,StandardErrorContent]' --output text
+          [ -z "${FAIL:-}" ] || exit 1
 
       - name: rotate-ip
         if: github.event.inputs.action == 'rotate-ip'
@@ -452,13 +452,9 @@ jobs:
             --document-name AWS-RunShellScript \
             --parameters 'commands=["systemctl reset-failed tickvault;systemctl restart tickvault;sleep 5;systemctl is-active -q tickvault&&echo RESTARTED-OK||(echo FAIL;exit 1)"]' \
             --query Command.CommandId --output text)
-          for i in $(seq 1 20); do
-            ST=$(aws ssm get-command-invocation --region "$AWS_REGION" --command-id "$CMD" --instance-id "$IID" --query Status --output text 2>/dev/null || echo Pending)
-            case "$ST" in Success|Failed|Cancelled|TimedOut) break;; esac
-            sleep 2
-          done
-          aws ssm get-command-invocation --region "$AWS_REGION" --command-id "$CMD" --instance-id "$IID" \
-            --query StandardOutputContent --output text || true
+          ST=Pending; for i in $(seq 1 20); do ST=$(aws ssm get-command-invocation --region "$AWS_REGION" --command-id "$CMD" --instance-id "$IID" --query Status --output text 2>/dev/null || echo Pending); case "$ST" in Success|Failed|Cancelled|TimedOut) break;; esac; sleep 2; done
+          aws ssm get-command-invocation --region "$AWS_REGION" --command-id "$CMD" --instance-id "$IID" --query '[Status,StandardOutputContent,StandardErrorContent]' --output text || true
+          [ "$ST" = Success ] || { echo "::error::rotate-ip app restart failed ($ST)"; exit 1; }
 
           echo "# 🔄 IP rotated" >> "$S"
           echo "" >> "$S"

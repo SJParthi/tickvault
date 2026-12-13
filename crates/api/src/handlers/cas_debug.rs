@@ -204,6 +204,8 @@ mod tests {
             last_packet_utc_secs: 1_796_724_000,
             last_security_id: 1333,
             last_iep_paise: 81_780,
+            last_audit_day_ist: 20_261_210,
+            last_audit_verdict: "ok",
         };
         let recent = vec![CasRecentEntry {
             seq: 1,

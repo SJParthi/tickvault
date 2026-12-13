@@ -388,13 +388,13 @@ if [ "$STATE" = "running" ]; then
     if [ -n "$QDB" ]; then
       note_ok "QuestDB container running"
     else
-      echo "  QuestDB not running — docker compose up via SSM"
-      ssm_run "cd /opt/tickvault && docker compose -f deploy/docker/docker-compose.yml up -d tv-questdb 2>/dev/null; sleep 5" >/dev/null
+      echo "  QuestDB not running — invoking tickvault-host ensure-questdb via SSM"
+      ssm_run "/opt/tickvault/bin/tickvault-host ensure-questdb 2>/dev/null; sleep 5" >/dev/null
       QDB2=$(ssm_run "docker ps --filter name=tv-questdb --filter status=running -q 2>/dev/null | head -c1" | tr -d '[:space:]')
       if [ -n "$QDB2" ]; then
-        note_heal "started QuestDB container"
+        note_heal "started QuestDB container via tickvault-host ensure-questdb"
       else
-        note_issue "QuestDB container not running after docker compose up"
+        note_issue "QuestDB container not running after tickvault-host ensure-questdb"
       fi
     fi
   fi

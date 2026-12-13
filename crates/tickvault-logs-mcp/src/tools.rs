@@ -180,6 +180,27 @@ fn env_truthy(env: &dyn Env, key: &str) -> Option<String> {
 // errors.jsonl.* discovery + event parsing (the retired reference implementation:209-237)
 // ---------------------------------------------------------------------------
 
+const MAX_ERROR_LOG_DIR_ENTRIES: usize = 4_096;
+
+/// Strict match for `errors.jsonl` or hourly rotation `errors.jsonl.YYYY-MM-DD-HH`,
+/// rejecting temporary/backup/unrelated files sharing the prefix.
+fn is_errors_jsonl_filename(name: &str) -> bool {
+    if name == ERRORS_JSONL_PREFIX {
+        return true;
+    }
+    let Some(suffix) = name.strip_prefix("errors.jsonl.") else {
+        return false;
+    };
+    let b = suffix.as_bytes();
+    b.len() == 13
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b[10] == b'-'
+        && b.iter()
+            .enumerate()
+            .all(|(i, c)| matches!(i, 4 | 7 | 10) || c.is_ascii_digit())
+}
+
 /// Newest-first list of errors.jsonl.* files, with the 2026-07-05 grace
 /// window merging the legacy top-level dir when `dir_path` is `machine/`.
 /// Duplicate rotation names prefer the machine copy.
@@ -201,13 +222,15 @@ pub fn iter_errors_jsonl_files(dir_path: &Path) -> Vec<(String, PathBuf)> {
         let Ok(rd) = std::fs::read_dir(&candidate) else {
             continue;
         };
-        for entry in rd.flatten() {
+        for entry in rd.flatten().take(MAX_ERROR_LOG_DIR_ENTRIES) {
+            if !entry.file_type().is_ok_and(|t| t.is_file()) {
+                continue;
+            }
             let name = entry.file_name().to_string_lossy().into_owned();
-            let path = entry.path();
-            if path.is_file() && name.starts_with(ERRORS_JSONL_PREFIX) {
+            if is_errors_jsonl_filename(&name) {
                 // Later dir (machine) overwrites the legacy copy — same as
                 // the legacy dict assignment.
-                seen.insert(name, path);
+                seen.insert(name, entry.path());
             }
         }
     }
@@ -389,6 +412,7 @@ pub fn tool_tail_errors(ctx: &Ctx, limit: i64, code: Option<&str>) -> Value {
     let mut events: Vec<Value> = Vec::new();
     let mut truncated_files: Vec<String> = Vec::new();
     let mut skipped_files: Vec<String> = Vec::new();
+    let mut unreadable_files: Vec<String> = Vec::new();
     let mut scanned_bytes: u64 = 0;
     for (name, f) in &files {
         if scanned_bytes >= LOG_SCAN_MAX_TOTAL_BYTES {
@@ -400,9 +424,10 @@ pub fn tool_tail_errors(ctx: &Ctx, limit: i64, code: Option<&str>) -> Value {
         // invalid UTF-8 while still listing it in files_scanned — every
         // valid JSON line keeps parsing; a binary line fails the
         // per-line JSON parse and is skipped by the existing per-line
-        // semantics. A genuinely unreadable file (io error) keeps the
-        // skip-continue.
+        // semantics. Wave-26: genuinely unreadable files are surfaced in
+        // `unreadable_files` rather than vanishing silently.
         let Ok((bytes, cut)) = read_tail_capped(f, LOG_READ_MAX_BYTES) else {
+            unreadable_files.push(name.clone());
             continue;
         };
         scanned_bytes = scanned_bytes.saturating_add(bytes.len() as u64);
@@ -440,6 +465,7 @@ pub fn tool_tail_errors(ctx: &Ctx, limit: i64, code: Option<&str>) -> Value {
         "files_scanned": files.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>(),
         "truncated_files": truncated_files,
         "skipped_files": skipped_files,
+        "unreadable_files": unreadable_files,
         "events": events,
     })
 }
@@ -548,6 +574,8 @@ pub fn tool_list_novel_signatures(ctx: &Ctx, since_minutes: i64) -> Result<Value
     let mut first_seen: HashMap<String, NovelInfo> = HashMap::new();
     let mut truncated_files: Vec<String> = Vec::new();
     let mut skipped_files: Vec<String> = Vec::new();
+    let mut unreadable_files: Vec<String> = Vec::new();
+    let mut signatures_dropped: usize = 0;
     let mut scanned_bytes: u64 = 0;
     for (name, f) in &files {
         if scanned_bytes >= LOG_SCAN_MAX_TOTAL_BYTES {
@@ -559,9 +587,10 @@ pub fn tool_list_novel_signatures(ctx: &Ctx, since_minutes: i64) -> Result<Value
         // invalid UTF-8 while still listing it in files_scanned — every
         // valid JSON line keeps parsing; a binary line fails the
         // per-line JSON parse and is skipped by the existing per-line
-        // semantics. A genuinely unreadable file (io error) keeps the
-        // skip-continue.
+        // semantics. Wave-26: genuinely unreadable files are surfaced in
+        // `unreadable_files` rather than vanishing silently.
         let Ok((bytes, cut)) = read_tail_capped(f, LOG_READ_MAX_BYTES) else {
+            unreadable_files.push(name.clone());
             continue;
         };
         scanned_bytes = scanned_bytes.saturating_add(bytes.len() as u64);
@@ -589,6 +618,7 @@ pub fn tool_list_novel_signatures(ctx: &Ctx, since_minutes: i64) -> Result<Value
             if replace {
                 if !first_seen.contains_key(&sig) {
                     if first_seen.len() >= MAX_NOVEL_SIGNATURES {
+                        signatures_dropped = signatures_dropped.saturating_add(1);
                         continue;
                     }
                     order.push(sig.clone());
@@ -640,15 +670,21 @@ pub fn tool_list_novel_signatures(ctx: &Ctx, since_minutes: i64) -> Result<Value
         "novel_count": novel.len(),
         "novel": novel,
         // Novelty is judged only over what was read: a file cut to its last
-        // LOG_READ_MAX_BYTES, or skipped past the scan budget, loses its
-        // oldest lines, so a signature first seen ONLY there reads as novel.
-        "caveat": if truncated_files.is_empty() && skipped_files.is_empty() {
+        // LOG_READ_MAX_BYTES, skipped past the scan budget, unreadable, or
+        // exceeding MAX_NOVEL_SIGNATURES loses history.
+        "caveat": if truncated_files.is_empty()
+            && skipped_files.is_empty()
+            && unreadable_files.is_empty()
+            && signatures_dropped == 0
+        {
             Value::Null
         } else {
-            json!("some error files were cut or skipped (truncated_files, skipped_files); a signature first seen only in the unread part is reported as novel, with a later first_seen_ts")
+            json!("some error files or signatures were cut, skipped, unreadable, or capped (truncated_files, skipped_files, unreadable_files, signatures_dropped); a signature first seen only in the unread part may be reported inaccurately")
         },
         "truncated_files": truncated_files,
         "skipped_files": skipped_files,
+        "unreadable_files": unreadable_files,
+        "signatures_dropped": signatures_dropped,
     }))
 }
 
@@ -745,6 +781,7 @@ pub fn tool_signature_history(ctx: &Ctx, signature: &Value, limit: i64) -> Value
     let mut matches: Vec<Value> = Vec::new();
     let mut truncated_files: Vec<String> = Vec::new();
     let mut skipped_files: Vec<String> = Vec::new();
+    let mut unreadable_files: Vec<String> = Vec::new();
     let mut scanned_bytes: u64 = 0;
     for (name, f) in &files {
         if scanned_bytes >= LOG_SCAN_MAX_TOTAL_BYTES {
@@ -756,9 +793,10 @@ pub fn tool_signature_history(ctx: &Ctx, signature: &Value, limit: i64) -> Value
         // invalid UTF-8 while still listing it in files_scanned — every
         // valid JSON line keeps parsing; a binary line fails the
         // per-line JSON parse and is skipped by the existing per-line
-        // semantics. A genuinely unreadable file (io error) keeps the
-        // skip-continue.
+        // semantics. Wave-26: genuinely unreadable files are surfaced in
+        // `unreadable_files` rather than vanishing silently.
         let Ok((bytes, cut)) = read_tail_capped(f, LOG_READ_MAX_BYTES) else {
+            unreadable_files.push(name.clone());
             continue;
         };
         scanned_bytes = scanned_bytes.saturating_add(bytes.len() as u64);
@@ -792,34 +830,41 @@ pub fn tool_signature_history(ctx: &Ctx, signature: &Value, limit: i64) -> Value
         "events": matches,
         "truncated_files": truncated_files,
         "skipped_files": skipped_files,
+        "unreadable_files": unreadable_files,
     })
 }
 
 const MAX_RUNBOOK_DEPTH: usize = 8;
 const MAX_RUNBOOK_FILES: usize = 1_024;
+const MAX_RUNBOOK_PREVIEW_CHARS: usize = 2_000;
 
 /// Recursive `*.md` walk (legacy `Path.rglob("*.md")` equivalent for the
 /// runbook/rules trees — no symlinked dirs exist there), bounded in depth and
 /// file count so a pathological tree cannot stall or OOM the MCP server.
-fn rglob_md(dir: &Path, out: &mut Vec<PathBuf>) {
-    rglob_md_bounded(dir, out, 0);
+/// Returns `true` when either bound truncated the walk.
+fn rglob_md(dir: &Path, out: &mut Vec<PathBuf>) -> bool {
+    rglob_md_bounded(dir, out, 0)
 }
 
-fn rglob_md_bounded(dir: &Path, out: &mut Vec<PathBuf>, depth: usize) {
+fn rglob_md_bounded(dir: &Path, out: &mut Vec<PathBuf>, depth: usize) -> bool {
     if depth >= MAX_RUNBOOK_DEPTH || out.len() >= MAX_RUNBOOK_FILES {
-        return;
+        return true;
     }
     let Ok(rd) = std::fs::read_dir(dir) else {
-        return;
+        return false;
     };
+    let mut truncated = false;
     for entry in rd.flatten() {
         if out.len() >= MAX_RUNBOOK_FILES {
+            truncated = true;
             break;
         }
         let path = entry.path();
         let Ok(ft) = entry.file_type() else { continue };
         if ft.is_dir() {
-            rglob_md_bounded(&path, out, depth + 1);
+            if rglob_md_bounded(&path, out, depth + 1) {
+                truncated = true;
+            }
         } else if ft.is_file() {
             let name = entry.file_name().to_string_lossy().into_owned();
             if legacy_fnmatch(&name, "*.md") {
@@ -827,6 +872,7 @@ fn rglob_md_bounded(dir: &Path, out: &mut Vec<PathBuf>, depth: usize) {
             }
         }
     }
+    truncated
 }
 
 /// the retired reference implementation `tool_find_runbook_for_code`.
@@ -849,12 +895,15 @@ pub fn tool_find_runbook_for_code(ctx: &Ctx, code: &str) -> Value {
     let rules_full_dir = root.join("docs").join("claude-rules-full");
 
     let mut matches: Vec<Value> = Vec::new();
+    let mut truncated = false;
     for search_dir in [runbooks_dir, error_runbooks_dir, rules_dir, rules_full_dir] {
         if !search_dir.exists() {
             continue;
         }
         let mut md_files = Vec::new();
-        rglob_md(&search_dir, &mut md_files);
+        if rglob_md(&search_dir, &mut md_files) {
+            truncated = true;
+        }
         for md in md_files {
             // Skipped when over RUNBOOK_FILE_MAX_BYTES or not UTF-8, like an
             // unreadable file before.
@@ -878,7 +927,7 @@ pub fn tool_find_runbook_for_code(ctx: &Ctx, code: &str) -> Value {
                     matches.push(json!({
                         "file": rel,
                         "first_line": idx + 1,
-                        "preview": preview,
+                        "preview": legacy_slice_chars(&preview, MAX_RUNBOOK_PREVIEW_CHARS),
                     }));
                     break;
                 }
@@ -889,6 +938,7 @@ pub fn tool_find_runbook_for_code(ctx: &Ctx, code: &str) -> Value {
     json!({
         "code": code,
         "match_count": matches.len(),
+        "truncated": truncated,
         "matches": matches,
     })
 }
@@ -947,6 +997,27 @@ fn reply_too_large_error() -> String {
     )
 }
 
+/// Strip embedded `user:pass@` authority userinfo from a URL before echoing it
+/// in JSON tool replies or logs (O(len), preserves URLs without userinfo).
+fn redact_url_userinfo(url: &str) -> String {
+    let Some(scheme_end) = url.find("://") else {
+        return url.to_string();
+    };
+    let authority_start = scheme_end + 3;
+    let rest = &url[authority_start..];
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let Some(at) = authority.rfind('@') else {
+        return url.to_string();
+    };
+    let mut out = String::with_capacity(url.len());
+    out.push_str(&url[..authority_start]);
+    out.push_str("***@");
+    out.push_str(&authority[at + 1..]);
+    out.push_str(&rest[authority_end..]);
+    out
+}
+
 /// the retired reference implementation `tool_questdb_sql`, behind the
 /// operator console's read-only gate (2026-09-27): the text is refused
 /// before any connection unless `sql_gate::is_safe_sql` passes it, and
@@ -978,8 +1049,14 @@ pub fn tool_questdb_sql(ctx: &Ctx, query: &str) -> Value {
             // Transport error text differs from urllib's — a documented
             // deviation the parity transcript AVOIDS (the mock HTTP server
             // is always up, so this arm is unreachable in parity); the
-            // harness does NOT mask transport-error text.
-            return json!({"ok": false, "query": query, "sent_query": sent, "error": e.to_string()});
+            // harness does NOT mask transport-error text. Strip the URL so
+            // any userinfo in `TICKVAULT_QUESTDB_URL` is never echoed.
+            return json!({
+                "ok": false,
+                "query": query,
+                "sent_query": sent,
+                "error": e.without_url().to_string(),
+            });
         }
     };
     let status = resp.status();
@@ -1139,6 +1216,7 @@ pub fn tool_tickvault_api(ctx: &Ctx, path: &str, base_url: Option<&str>) -> Valu
         return json!({"ok": false, "error": API_BASE_IS_QUESTDB_REFUSAL});
     }
     let full = format!("{api_url}{path}");
+    let safe_url = redact_url_userinfo(&full);
     let bearer = env
         .get("TICKVAULT_API_BEARER_TOKEN")
         .unwrap_or_default()
@@ -1146,7 +1224,7 @@ pub fn tool_tickvault_api(ctx: &Ctx, path: &str, base_url: Option<&str>) -> Valu
         .to_string();
     let mut req_builder = match http_client(10) {
         Ok(c) => c.get(&full),
-        Err(e) => return json!({"ok": false, "error": e, "url": full}),
+        Err(e) => return json!({"ok": false, "error": e, "url": safe_url}),
     };
     if !bearer.is_empty() {
         // Security parity with the retired reference implementation (adversarial re-review 2026-07-04):
@@ -1159,7 +1237,7 @@ pub fn tool_tickvault_api(ctx: &Ctx, path: &str, base_url: Option<&str>) -> Valu
             return json!({
                 "ok": false,
                 "error": "refusing to send TICKVAULT_API_BEARER_TOKEN over plaintext http to a non-localhost host — use an https:// tickvault_api_url, or unset the token for the tokenless public GETs",
-                "url": full,
+                "url": safe_url,
             });
         }
         req_builder = req_builder.header("Authorization", format!("Bearer {bearer}"));
@@ -1167,9 +1245,8 @@ pub fn tool_tickvault_api(ctx: &Ctx, path: &str, base_url: Option<&str>) -> Valu
     let resp = match req_builder.send() {
         Ok(r) => r,
         Err(e) => {
-            // urllib error text differs — never echoes the Authorization
-            // header (reqwest error Display carries the URL only).
-            return json!({"ok": false, "error": e.to_string(), "url": full});
+            // Strip URL from reqwest Display so embedded userinfo never leaks.
+            return json!({"ok": false, "error": e.without_url().to_string(), "url": safe_url});
         }
     };
     let status = resp.status();
@@ -1178,23 +1255,23 @@ pub fn tool_tickvault_api(ctx: &Ctx, path: &str, base_url: Option<&str>) -> Valu
         return json!({
             "ok": false,
             "error": format!("HTTP Error {}: {}", status.as_u16(), reason),
-            "url": full,
+            "url": safe_url,
         });
     }
     let status_code = status.as_u16();
     let body = match read_body_capped(resp, HTTP_REPLY_MAX_BYTES) {
         Ok((_, true)) => {
-            return json!({"ok": false, "error": reply_too_large_error(), "url": full});
+            return json!({"ok": false, "error": reply_too_large_error(), "url": safe_url});
         }
         Ok((b, false)) => decode_utf8_replace(&b),
-        Err(e) => return json!({"ok": false, "error": e, "url": full}),
+        Err(e) => return json!({"ok": false, "error": e, "url": safe_url}),
     };
     match serde_json::from_str::<Value>(&body) {
-        Ok(parsed) => json!({"ok": true, "status": status_code, "url": full, "json": parsed}),
+        Ok(parsed) => json!({"ok": true, "status": status_code, "url": safe_url, "json": parsed}),
         Err(_) => json!({
             "ok": true,
             "status": status_code,
-            "url": full,
+            "url": safe_url,
             "text": legacy_slice_chars(&body, 4000),
         }),
     }
@@ -1232,10 +1309,14 @@ fn spawn_bounded_pipe_reader<R: std::io::Read + Send + 'static>(
     pipe: Option<R>,
 ) -> (
     std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    std::sync::Arc<std::sync::atomic::AtomicBool>,
     std::sync::mpsc::Receiver<()>,
 ) {
+    use std::sync::atomic::{AtomicBool, Ordering};
     let shared = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let cap_hit = std::sync::Arc::new(AtomicBool::new(false));
     let sink = std::sync::Arc::clone(&shared);
+    let cap_flag = std::sync::Arc::clone(&cap_hit);
     // Bounded by construction: exactly one message is ever sent, so a capacity
     // of 1 means `send` never blocks and the channel can never grow. An
     // unbounded `channel()` would carry the same single message and is banned
@@ -1258,17 +1339,24 @@ fn spawn_bounded_pipe_reader<R: std::io::Read + Send + 'static>(
                 // spin, and let the parent's own unwind be the report.
                 let Ok(mut held) = sink.lock() else { break };
                 let Some(room) = PROC_CAPTURE_MAX_BYTES.checked_sub(held.len()) else {
+                    cap_flag.store(true, Ordering::Relaxed);
                     break;
                 };
                 if room == 0 {
+                    cap_flag.store(true, Ordering::Relaxed);
                     break;
                 }
-                held.extend_from_slice(&chunk[..read.min(room)]);
+                if read > room {
+                    held.extend_from_slice(&chunk[..room]);
+                    cap_flag.store(true, Ordering::Relaxed);
+                    break;
+                }
+                held.extend_from_slice(&chunk[..read]);
             }
         }
         let _ignored = done_tx.send(());
     });
-    (shared, done_rx)
+    (shared, cap_hit, done_rx)
 }
 
 /// Take what a reader has captured, waiting a BOUNDED time for it to finish.
@@ -1302,6 +1390,7 @@ fn run_with_timeout(
     timeout: Duration,
 ) -> Result<ProcResult, ProcError> {
     use std::process::{Command, Stdio};
+    use std::sync::atomic::Ordering;
     let mut child = Command::new(program)
         .args(args)
         .current_dir(cwd)
@@ -1310,8 +1399,8 @@ fn run_with_timeout(
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| ProcError::Spawn(e.to_string()))?;
-    let (out_buffer, out_done) = spawn_bounded_pipe_reader(child.stdout.take());
-    let (err_buffer, err_done) = spawn_bounded_pipe_reader(child.stderr.take());
+    let (out_buffer, out_cap_hit, out_done) = spawn_bounded_pipe_reader(child.stdout.take());
+    let (err_buffer, err_cap_hit, err_done) = spawn_bounded_pipe_reader(child.stderr.take());
     let deadline = std::time::Instant::now() + timeout;
     loop {
         match child.try_wait() {
@@ -1340,7 +1429,11 @@ fn run_with_timeout(
                     }
                 };
                 let mut stderr_text = legacy_textmode(&decode_utf8_replace(&stderr));
-                if !stdout_drained || !stderr_drained {
+                if !stdout_drained
+                    || !stderr_drained
+                    || out_cap_hit.load(Ordering::Relaxed)
+                    || err_cap_hit.load(Ordering::Relaxed)
+                {
                     stderr_text.push_str(PROC_CAPTURE_TRUNCATED_NOTICE);
                 }
                 return Ok(ProcResult {
@@ -1367,6 +1460,7 @@ fn run_with_timeout(
             }
             Err(e) => {
                 let _ignored = child.kill();
+                let _ignored = child.wait();
                 return Err(ProcError::Spawn(e.to_string()));
             }
         }
@@ -1673,15 +1767,97 @@ fn legacy_relative_to(path: &Path, root: &Path) -> Option<String> {
     p.strip_prefix(&format!("{r}/")).map(str::to_string)
 }
 
+const MAX_GREP_DEPTH: usize = 32;
+const MAX_GREP_FILES: usize = 10_000;
+const MAX_GREP_BYTES: u64 = 128 * 1024 * 1024;
+
+#[derive(Default)]
+struct GrepBudget {
+    files_visited: usize,
+    bytes_read: u64,
+    truncated: bool,
+}
+
+fn grep_single_file(
+    path: &Path,
+    name: &str,
+    root: &Path,
+    regex: &regex::Regex,
+    file_glob: Option<&str>,
+    max_matches: usize,
+    budget: &mut GrepBudget,
+    matches: &mut Vec<Value>,
+) -> Result<(), String> {
+    if budget.files_visited >= MAX_GREP_FILES || budget.bytes_read >= MAX_GREP_BYTES {
+        budget.truncated = true;
+        return Ok(());
+    }
+    if let Some(glob) = file_glob
+        && !legacy_fnmatch(name, glob)
+    {
+        return Ok(());
+    }
+    let Ok(file) = open_regular_nofollow(path) else {
+        return Ok(());
+    };
+    let Ok(meta) = file.metadata() else {
+        return Ok(());
+    };
+    if !meta.file_type().is_file() || meta.len() > 2_000_000 {
+        return Ok(());
+    }
+    budget.files_visited = budget.files_visited.saturating_add(1);
+    let mut bytes = Vec::new();
+    if std::io::Read::read_to_end(&mut std::io::Read::take(file, 2_000_001), &mut bytes).is_err()
+        || bytes.len() > 2_000_000
+    {
+        return Ok(());
+    }
+    budget.bytes_read = budget.bytes_read.saturating_add(bytes.len() as u64);
+    let text = legacy_textmode(&decode_utf8_ignore(&bytes));
+    for (idx, line) in legacy_file_lines(&text).iter().enumerate() {
+        if regex.is_match(line) {
+            let rel = match legacy_relative_to(path, root) {
+                Some(p) => p,
+                None => {
+                    return Err(format!(
+                        "'{}' is not in the subpath of '{}' OR one path is relative and the other is absolute.",
+                        path.display(),
+                        root.display()
+                    ));
+                }
+            };
+            matches.push(json!({
+                "file": rel,
+                "line": idx + 1,
+                "text": legacy_slice_chars(line, 500),
+            }));
+            if matches.len() >= max_matches {
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn grep_walk(
     dir: &Path,
     root: &Path,
     regex: &regex::Regex,
     file_glob: Option<&str>,
     max_matches: usize,
+    depth: usize,
+    budget: &mut GrepBudget,
     matches: &mut Vec<Value>,
 ) -> Result<(), String> {
     if matches.len() >= max_matches {
+        return Ok(());
+    }
+    if depth >= MAX_GREP_DEPTH
+        || budget.files_visited >= MAX_GREP_FILES
+        || budget.bytes_read >= MAX_GREP_BYTES
+    {
+        budget.truncated = true;
         return Ok(());
     }
     let Ok(rd) = std::fs::read_dir(dir) else {
@@ -1689,6 +1865,10 @@ fn grep_walk(
     };
     let mut subdirs: Vec<PathBuf> = Vec::new();
     for entry in rd.flatten() {
+        if budget.files_visited >= MAX_GREP_FILES || budget.bytes_read >= MAX_GREP_BYTES {
+            budget.truncated = true;
+            return Ok(());
+        }
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
         let Ok(ft) = entry.file_type() else { continue };
@@ -1702,50 +1882,16 @@ fn grep_walk(
         if !ft.is_file() {
             continue;
         }
-        if let Some(glob) = file_glob
-            && !legacy_fnmatch(&name, glob)
-        {
-            continue;
-        }
-        let Ok(file) = open_regular_nofollow(&path) else {
-            continue;
-        };
-        let Ok(meta) = file.metadata() else {
-            continue;
-        };
-        if !meta.file_type().is_file() || meta.len() > 2_000_000 {
-            continue;
-        }
-        let mut bytes = Vec::new();
-        if std::io::Read::read_to_end(&mut std::io::Read::take(file, 2_000_001), &mut bytes)
-            .is_err()
-            || bytes.len() > 2_000_000
-        {
-            continue;
-        }
-        let text = legacy_textmode(&decode_utf8_ignore(&bytes));
-        for (idx, line) in legacy_file_lines(&text).iter().enumerate() {
-            if regex.is_match(line) {
-                let rel = match legacy_relative_to(&path, root) {
-                    Some(p) => p,
-                    None => {
-                        return Err(format!(
-                            "'{}' is not in the subpath of '{}' OR one path is relative and the other is absolute.",
-                            path.display(),
-                            root.display()
-                        ));
-                    }
-                };
-                matches.push(json!({
-                    "file": rel,
-                    "line": idx + 1,
-                    "text": legacy_slice_chars(line, 500),
-                }));
-                if matches.len() >= max_matches {
-                    break;
-                }
-            }
-        }
+        grep_single_file(
+            &path,
+            &name,
+            root,
+            regex,
+            file_glob,
+            max_matches,
+            budget,
+            matches,
+        )?;
         // the legacy runtime quirk kept faithfully: at/above the cap, remaining FILES
         // in this directory are still visited (each can add one more match
         // — the per-line check runs only AFTER an append); only further
@@ -1753,8 +1899,17 @@ fn grep_walk(
         // outer-loop break).
     }
     for sub in subdirs {
-        grep_walk(&sub, root, regex, file_glob, max_matches, matches)?;
-        if matches.len() >= max_matches {
+        grep_walk(
+            &sub,
+            root,
+            regex,
+            file_glob,
+            max_matches,
+            depth + 1,
+            budget,
+            matches,
+        )?;
+        if matches.len() >= max_matches || budget.truncated {
             return Ok(());
         }
     }
@@ -1842,19 +1997,39 @@ pub fn tool_grep_codebase(
         }
     };
     let mut matches: Vec<Value> = Vec::new();
-    grep_walk(
-        &search_root,
-        root,
-        &regex,
-        file_glob,
-        max_matches,
-        &mut matches,
-    )?;
+    let mut budget = GrepBudget::default();
+    if std::fs::symlink_metadata(&search_root).is_ok_and(|m| m.file_type().is_file()) {
+        let name = search_root
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        grep_single_file(
+            &search_root,
+            &name,
+            root,
+            &regex,
+            file_glob,
+            max_matches,
+            &mut budget,
+            &mut matches,
+        )?;
+    } else {
+        grep_walk(
+            &search_root,
+            root,
+            &regex,
+            file_glob,
+            max_matches,
+            0,
+            &mut budget,
+            &mut matches,
+        )?;
+    }
     Ok(json!({
         "ok": true,
         "pattern": pattern,
         "match_count": matches.len(),
-        "truncated": matches.len() >= max_matches,
+        "truncated": budget.truncated || matches.len() >= max_matches,
         "matches": matches,
     }))
 }
@@ -2030,13 +2205,15 @@ fn decode_capped_reply<E: std::fmt::Display>(
 }
 
 fn cloudwatch_via_portal(env: &dyn Env, filter_pattern: Option<&str>, limit: i64) -> Value {
+    let limit = limit.clamp(1, 10_000);
     let url = portal_url(env);
+    let safe_url = redact_url_userinfo(&url);
     let token = portal_token(env);
     if !url.starts_with("https://") {
         return json!({
             "ok": false,
             "source": "portal",
-            "portal_url": url,
+            "portal_url": safe_url,
             "error": "TICKVAULT_PORTAL_URL must use https:// (refusing to send the bearer token over plaintext).",
         });
     }
@@ -2046,7 +2223,7 @@ fn cloudwatch_via_portal(env: &dyn Env, filter_pattern: Option<&str>, limit: i64
             return json!({
                 "ok": false,
                 "source": "portal",
-                "portal_url": url,
+                "portal_url": safe_url,
                 "error": format!("portal logs call failed: {e}"),
             });
         }
@@ -2062,8 +2239,8 @@ fn cloudwatch_via_portal(env: &dyn Env, filter_pattern: Option<&str>, limit: i64
             return json!({
                 "ok": false,
                 "source": "portal",
-                "portal_url": url,
-                "error": format!("portal logs call failed: reqwest::Error: {e}"),
+                "portal_url": safe_url,
+                "error": format!("portal logs call failed: reqwest::Error: {}", e.without_url()),
             });
         }
         Ok(r) => {
@@ -2073,7 +2250,7 @@ fn cloudwatch_via_portal(env: &dyn Env, filter_pattern: Option<&str>, limit: i64
                 return json!({
                     "ok": false,
                     "source": "portal",
-                    "portal_url": url,
+                    "portal_url": safe_url,
                     "error": format!(
                         "portal logs call failed: HTTPError: HTTP Error {}: {}",
                         status.as_u16(),
@@ -2089,7 +2266,7 @@ fn cloudwatch_via_portal(env: &dyn Env, filter_pattern: Option<&str>, limit: i64
                         return json!({
                             "ok": false,
                             "source": "portal",
-                            "portal_url": url,
+                            "portal_url": safe_url,
                             "error": error,
                         });
                     }
@@ -2104,7 +2281,7 @@ fn cloudwatch_via_portal(env: &dyn Env, filter_pattern: Option<&str>, limit: i64
                         return json!({
                             "ok": false,
                             "source": "portal",
-                            "portal_url": url,
+                            "portal_url": safe_url,
                             "error": format!("portal logs call failed: JSONDecodeError: {e}"),
                         });
                     }
@@ -2117,7 +2294,7 @@ fn cloudwatch_via_portal(env: &dyn Env, filter_pattern: Option<&str>, limit: i64
         return json!({
             "ok": false,
             "source": "portal",
-            "portal_url": url,
+            "portal_url": safe_url,
             "error": "portal returned ok=false (check the bearer token / box state)",
             "portal_response": legacy_slice_chars(&parsed.to_string(), 400),
         });
@@ -2127,7 +2304,7 @@ fn cloudwatch_via_portal(env: &dyn Env, filter_pattern: Option<&str>, limit: i64
     json!({
         "ok": true,
         "source": "portal",
-        "portal_url": url,
+        "portal_url": safe_url,
         "filter_pattern": filter_pattern.unwrap_or(""),
         "returned": events.len(),
         "events": events,
@@ -2677,7 +2854,8 @@ mod tests {
     #[test]
     fn spawn_bounded_pipe_reader_stops_at_the_capture_ceiling() {
         let oversized = vec![b'x'; PROC_CAPTURE_MAX_BYTES + 4096];
-        let (buffer, done) = spawn_bounded_pipe_reader(Some(std::io::Cursor::new(oversized)));
+        let (buffer, cap_hit, done) =
+            spawn_bounded_pipe_reader(Some(std::io::Cursor::new(oversized)));
         let (bytes, finished) = collect_bounded_stream(
             &buffer,
             &done,
@@ -2693,12 +2871,14 @@ mod tests {
             PROC_CAPTURE_MAX_BYTES,
             "the buffer must stop exactly at the ceiling, never grow past it"
         );
+        assert!(cap_hit.load(std::sync::atomic::Ordering::Relaxed));
     }
 
     /// An absent pipe is not an error, and must not leave the parent waiting.
     #[test]
     fn spawn_bounded_pipe_reader_completes_on_a_missing_pipe() {
-        let (buffer, done) = spawn_bounded_pipe_reader(Option::<std::io::Cursor<Vec<u8>>>::None);
+        let (buffer, cap_hit, done) =
+            spawn_bounded_pipe_reader(Option::<std::io::Cursor<Vec<u8>>>::None);
         let (bytes, finished) = collect_bounded_stream(
             &buffer,
             &done,
@@ -2706,6 +2886,7 @@ mod tests {
         );
         assert!(finished, "a `None` pipe must signal completion immediately");
         assert!(bytes.is_empty());
+        assert!(!cap_hit.load(std::sync::atomic::Ordering::Relaxed));
     }
 
     #[test]
@@ -3779,6 +3960,135 @@ mod failure_arm_tests {
             resolve_app_log_file(&log_dir, "2026-12-13", "2026-12-12", true),
             Some(utc_hourly)
         );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_wave26_mcp_hardening_bounds_redaction_and_single_file_grep() {
+        let base = std::env::temp_dir().join(format!("tv-mcp-w26-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        // 1) Strict errors.jsonl filename matching rejects temp/backup noise.
+        assert!(is_errors_jsonl_filename("errors.jsonl"));
+        assert!(is_errors_jsonl_filename("errors.jsonl.2026-12-13-09"));
+        assert!(!is_errors_jsonl_filename("errors.jsonl.tmp"));
+        assert!(!is_errors_jsonl_filename("errors.jsonl.2026-12-13-09.bak"));
+        assert!(!is_errors_jsonl_filename("errors.jsonl.bad"));
+
+        // 2) redact_url_userinfo strips user:pass@ while leaving clean URLs intact.
+        assert_eq!(
+            redact_url_userinfo("https://alice:s3cr3t@portal.example.com/api?k=1"),
+            "https://***@portal.example.com/api?k=1"
+        );
+        assert_eq!(
+            redact_url_userinfo("http://127.0.0.1:3001/health"),
+            "http://127.0.0.1:3001/health"
+        );
+        assert_eq!(redact_url_userinfo("no-scheme"), "no-scheme");
+
+        // 3) cloudwatch_via_portal redacts userinfo and clamps negative/huge limits.
+        let mut env_map = std::collections::BTreeMap::new();
+        env_map.insert(
+            "TICKVAULT_PORTAL_URL".to_string(),
+            "http://user:pw@example.com/portal".to_string(),
+        );
+        let env = config::MapEnv(env_map);
+        let portal_out = cloudwatch_via_portal(&env, None, -50);
+        assert_eq!(portal_out["ok"], json!(false));
+        assert_eq!(
+            portal_out["portal_url"],
+            json!("http://***@example.com/portal")
+        );
+
+        // 4) tool_grep_codebase handles single regular file paths AND enforces MAX_GREP_DEPTH.
+        let single_file = base.join("single.rs");
+        std::fs::write(&single_file, "fn alpha() {}\nfn WAVE26_SINGLE_HIT() {}\n").unwrap();
+        let ctx = Ctx {
+            repo_root: base.clone(),
+            cfg: config::EndpointsConfig::default(),
+        };
+        let single_out = tool_grep_codebase(&ctx, "WAVE26_SINGLE_HIT", Some("single.rs"), None)
+            .expect("single-file grep succeeds");
+        assert_eq!(single_out["ok"], json!(true));
+        assert_eq!(single_out["match_count"], json!(1));
+        assert_eq!(single_out["matches"][0]["file"], json!("single.rs"));
+        assert_eq!(single_out["matches"][0]["line"], json!(2));
+
+        let mut deep = base.join("deep");
+        for i in 0..=MAX_GREP_DEPTH {
+            deep = deep.join(format!("l{i}"));
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("leaf.txt"), "WAVE26_TOO_DEEP\n").unwrap();
+        let deep_out = tool_grep_codebase(&ctx, "WAVE26_TOO_DEEP", Some("deep"), None)
+            .expect("deep grep stays bounded");
+        assert_eq!(deep_out["match_count"], json!(0));
+        assert_eq!(deep_out["truncated"], json!(true));
+
+        // 5) tool_find_runbook_for_code propagates `truncated` and caps preview at 2_000 chars.
+        let runbooks = base.join("docs").join("runbooks");
+        std::fs::create_dir_all(&runbooks).unwrap();
+        let huge_line = format!("CODE-W26 {}", "x".repeat(3_500));
+        std::fs::write(runbooks.join("huge.md"), huge_line).unwrap();
+        let mut deep_rb = runbooks.clone();
+        for i in 0..=MAX_RUNBOOK_DEPTH {
+            deep_rb = deep_rb.join(format!("r{i}"));
+        }
+        std::fs::create_dir_all(&deep_rb).unwrap();
+        let rb_out = tool_find_runbook_for_code(&ctx, "CODE-W26");
+        assert_eq!(rb_out["match_count"], json!(1));
+        assert_eq!(rb_out["truncated"], json!(true));
+        assert!(
+            rb_out["matches"][0]["preview"]
+                .as_str()
+                .unwrap()
+                .chars()
+                .count()
+                <= MAX_RUNBOOK_PREVIEW_CHARS
+        );
+
+        // 6) unreadable_files is surfaced when an errors.jsonl file cannot be read.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let machine = base.join("data").join("logs").join("machine");
+            std::fs::create_dir_all(&machine).unwrap();
+            let locked = machine.join("errors.jsonl.2026-12-13-09");
+            std::fs::write(&locked, "{\"code\":\"E1\"}\n").unwrap();
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let tail = tool_tail_errors(&ctx, 10, None);
+            let novel = tool_list_novel_signatures(&ctx, 60).unwrap();
+            let hist = tool_signature_history(&ctx, &json!("deadbeef"), 10);
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o644)).unwrap();
+            // When running as non-root (`antigravity`), mode 0o000 fails open and is surfaced.
+            assert_eq!(
+                tail["unreadable_files"],
+                json!(["errors.jsonl.2026-12-13-09"])
+            );
+            assert_eq!(
+                novel["unreadable_files"],
+                json!(["errors.jsonl.2026-12-13-09"])
+            );
+            assert!(novel["caveat"].is_string());
+            assert_eq!(
+                hist["unreadable_files"],
+                json!(["errors.jsonl.2026-12-13-09"])
+            );
+        }
+
+        // 7) spawn_bounded_pipe_reader sets cap_hit when a stream exceeds PROC_CAPTURE_MAX_BYTES.
+        let oversized = std::io::Cursor::new(vec![b'a'; PROC_CAPTURE_MAX_BYTES + 64]);
+        let (buf, cap_hit, done) = spawn_bounded_pipe_reader(Some(oversized));
+        let (bytes, finished) = collect_bounded_stream(
+            &buf,
+            &done,
+            std::time::Instant::now() + Duration::from_secs(5),
+        );
+        assert!(finished);
+        assert_eq!(bytes.len(), PROC_CAPTURE_MAX_BYTES);
+        assert!(cap_hit.load(std::sync::atomic::Ordering::Relaxed));
 
         let _ = std::fs::remove_dir_all(&base);
     }

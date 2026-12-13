@@ -675,6 +675,8 @@ pub async fn handle(event: Value) -> Result<Value, lambda_runtime::Error> {
         .unwrap_or_else(|_| DEFAULT_DESIRED_SHA_PARAM.to_string());
     let holiday_stop_param = std::env::var("HOLIDAY_STOP_PARAM")
         .unwrap_or_else(|_| crate::start_watchdog::DEFAULT_HOLIDAY_STOP_PARAM.to_string());
+    let budget_stop_param = std::env::var("BUDGET_STOP_PARAM")
+        .unwrap_or_else(|_| crate::budget_stop_latch::DEFAULT_BUDGET_STOP_PARAM.to_string());
 
     let config = crate::clients::sdk_config().await;
     let ssm = crate::clients::ssm(&config);
@@ -712,14 +714,22 @@ pub async fn handle(event: Value) -> Result<Value, lambda_runtime::Error> {
     // B9 deploy provenance: sample binary-vs-main drift on every fire (the
     // 24h alarm needs samples; a None value is silently skipped).
     publish_binary_mismatch_metric(&cw, binary.as_deref(), desired.as_deref()).await;
-    let deployed = deployed_sha(
-        &http,
-        &token,
-        &gh_repo,
-        &gh_deploy_workflow,
-        &gh_desired_ref,
-    )
-    .await;
+    // Wave-26: deployed_sha is diagnostic-only (ancestry authorizes dispatch).
+    // When GitHub just failed to answer desired_sha, skip this extra 10s
+    // GitHub round-trip so the invocation never burns timeout budget on a dead
+    // upstream.
+    let deployed = if desired_from_github.is_some() {
+        deployed_sha(
+            &http,
+            &token,
+            &gh_repo,
+            &gh_deploy_workflow,
+            &gh_desired_ref,
+        )
+        .await
+    } else {
+        None
+    };
 
     // Workflow history and the mismatch metric remain diagnostics. Neither
     // proves direction: only exact-SHA ancestry can authorize a dispatch.
@@ -802,6 +812,37 @@ pub async fn handle(event: Value) -> Result<Value, lambda_runtime::Error> {
             "desired_source": desired_source,
             "dispatched": false,
             "skipped": reason,
+        }));
+    }
+    // Wave-26: when the monthly budget-stop latch names the current UTC
+    // billing month, hold the redeploy dispatch so we never trigger a workflow
+    // that attempts to start or deploy to a budget-stopped box. Fail-open on
+    // SSM error (matching start_watchdog).
+    if crate::start_watchdog::budget_stop_is_this_month(
+        &holiday_marker,
+        &budget_stop_param,
+        chrono::Utc::now(),
+    )
+    .await
+    {
+        info!(
+            window,
+            github_stale,
+            binary_stale,
+            reason = "budget_stop",
+            "verified build lag: watchdog dispatch held (budget-stop latch active)"
+        );
+        return Ok(json!({
+            "window": window,
+            "stale": true,
+            "github_stale": github_stale,
+            "binary_stale": binary_stale,
+            "relation": comparison.relation.as_str(),
+            "verification_reason": comparison.reason,
+            "comparison_http_status": comparison.http_status,
+            "desired_source": desired_source,
+            "dispatched": false,
+            "skipped": "budget_stop",
         }));
     }
 
@@ -1390,5 +1431,28 @@ mod tests {
         assert_eq!(status, 0);
         assert_eq!(body["error"], "github response read failed");
         server.await.unwrap();
+    }
+
+    #[test]
+    fn test_wave26_budget_stop_latch_and_timeout_hardening() {
+        let src = include_str!("deploy_watchdog.rs");
+        let handle = &src[src.find("pub async fn handle(").unwrap()..];
+        let handle = &handle[..handle.find("\n}\n").unwrap()];
+        let budget = handle
+            .find("crate::start_watchdog::budget_stop_is_this_month(")
+            .expect("handle must check budget_stop_is_this_month");
+        let dispatch = handle
+            .find("let dispatched = dispatch_deploy(")
+            .expect("handle dispatches redeploy");
+        assert!(budget < dispatch, "budget-stop check must precede dispatch");
+        assert!(
+            handle.contains("let deployed = if desired_from_github.is_some()"),
+            "skip diagnostic deployed_sha when GitHub desired_sha failed"
+        );
+        let tf = include_str!("../../../deploy/aws/terraform/deploy-watchdog-lambda.tf");
+        assert!(tf.contains("timeout          = 60"));
+        assert!(tf.contains(
+            "BUDGET_STOP_PARAM = \"/tickvault-guard/${var.environment}/budget-stop-month\""
+        ));
     }
 }

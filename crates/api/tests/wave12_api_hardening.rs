@@ -113,6 +113,32 @@ async fn test_with_limits_active_connections_and_headers_received_on_slowloris_a
     let mut resp = Vec::new();
     client2.read_to_end(&mut resp).await.expect("read resp");
     assert!(String::from_utf8_lossy(&resp).ends_with("ok"));
+    drop(wrapped2);
+
+    // Wave-26: idle keep-alive socket after request #1 must time out and release its permit.
+    let mut ka_client = TcpStream::connect(addr).await.expect("connect ka");
+    let (ka_server, _) = raw_listener.accept().await.expect("accept ka");
+    let ka_permit = Arc::clone(&sem).acquire_owned().await.expect("permit ka");
+    let mut ka_wrapped = HeaderTimeoutStream::new(ka_server, ka_permit, Duration::from_millis(30));
+    ka_client
+        .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await
+        .expect("write req1");
+    let _ = ka_wrapped.read(&mut rbuf).await.expect("read req1");
+    assert!(ka_wrapped.headers_received());
+    ka_wrapped
+        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+        .await
+        .expect("write resp1");
+    ka_wrapped.flush().await.expect("flush resp1");
+    let ka_err = ka_wrapped
+        .read(&mut rbuf)
+        .await
+        .expect_err("idle keep-alive socket must time out and reclaim permit");
+    assert_eq!(ka_err.kind(), std::io::ErrorKind::TimedOut);
+    drop(ka_wrapped);
+    drop(ka_client);
+    assert_eq!(sem.available_permits(), 2);
 
     // 2. Verify HardenedTcpListener::with_limits enforces connection cap and serves axum.
     let tcp_cap = TcpListener::bind("127.0.0.1:0").await.expect("bind cap");

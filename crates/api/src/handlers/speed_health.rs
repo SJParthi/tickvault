@@ -458,6 +458,10 @@ pub(crate) fn cas_section(
         cas.window_active && cas.overlay_subscribed > 0 && supervisor_overlay_live_len == 0;
     let breaker_tripped = cas.breaker_804_day_ist != 0
         && (cas.session_day_ist == 0 || cas.breaker_804_day_ist == cas.session_day_ist);
+    let today_audit_anomaly = cas.last_audit_day_ist != 0
+        && (cas.session_day_ist == 0 || cas.last_audit_day_ist == cas.session_day_ist)
+        && !cas.last_audit_verdict.is_empty()
+        && cas.last_audit_verdict != "ok";
     let state_tile = if !cas.enabled {
         Tile::new("Closing auction state", "off", Light::Grey)
             .with_detail("closing auction feed is disabled in configuration")
@@ -541,6 +545,16 @@ pub(crate) fn cas_section(
             };
             Tile::new("Closing auction state", value, light).with_detail(detail)
         }
+    } else if today_audit_anomaly {
+        Tile::new(
+            "Closing auction state",
+            cas.last_audit_verdict,
+            Light::Amber,
+        )
+        .with_detail(format!(
+            "latest closing auction session audit reported '{}'; inspect /api/debug/cas",
+            cas.last_audit_verdict
+        ))
     } else {
         let mut standby_detail =
             "activates automatically during the 15:30 to 15:40 closing auction".to_string();
@@ -560,6 +574,7 @@ pub(crate) fn cas_section(
         };
         let needs_attention = total_dropped > 0
             || cas.rows_encode_failed > 0
+            || cas.non_finite_aux_fields > 0
             || cas.dlq_rescued > 0
             || cas.dlq_corrupt_files > 0
             || cas.rows_spilled > 0
@@ -569,6 +584,7 @@ pub(crate) fn cas_section(
             || table_setup_pending
             || overlay_dropped_mid_window
             || breaker_tripped
+            || today_audit_anomaly
             || (cas.window_active && window_packets == 0)
             || persistence_shortfall;
         let mut detail = format!(
@@ -625,6 +641,15 @@ pub(crate) fn cas_section(
                 group_digits(cas.rows_encode_failed)
             ));
         }
+        if cas.non_finite_aux_fields > 0 {
+            detail.push_str(&format!(
+                " · {} non-finite book/ref fields",
+                group_digits(cas.non_finite_aux_fields)
+            ));
+        }
+        if today_audit_anomaly {
+            detail.push_str(&format!(" · audit verdict {}", cas.last_audit_verdict));
+        }
         if persistence_shortfall {
             detail.push_str(&format!(" · {} unsaved", group_digits(unsaved)));
         }
@@ -641,6 +666,8 @@ pub(crate) fn cas_section(
     } else if disk_backlog_files > 0
         || cas.dlq_corrupt_files > 0
         || cas.rows_encode_failed > 0
+        || cas.non_finite_aux_fields > 0
+        || today_audit_anomaly
         || total_dropped > 0
         || cas.rows_spilled > 0
         || cas.rows_wal_deferred > 0
@@ -691,6 +718,15 @@ pub(crate) fn cas_section(
                 " · {} encode errors",
                 group_digits(cas.rows_encode_failed)
             ));
+        }
+        if cas.non_finite_aux_fields > 0 {
+            detail.push_str(&format!(
+                " · {} non-finite book/ref fields",
+                group_digits(cas.non_finite_aux_fields)
+            ));
+        }
+        if today_audit_anomaly {
+            detail.push_str(&format!(" · audit verdict {}", cas.last_audit_verdict));
         }
         Tile::new("Closing auction packets", "0", Light::Amber).with_detail(detail)
     } else if cas.window_active {
@@ -1698,13 +1734,17 @@ async fn query_rows(client: &reqwest::Client, base_url: &str, sql: &str) -> Quer
             return QueryOutcome::Unreachable;
         }
     };
-    match resp.json::<Value>().await {
-        Ok(body) => classify_exec_body(&body),
-        Err(err) => {
+    match crate::response_cache::read_json_capped(
+        resp,
+        crate::response_cache::MAX_QUESTDB_EXEC_JSON_BYTES,
+    )
+    .await
+    {
+        Some(body) => classify_exec_body(&body),
+        None => {
             tracing::warn!(
                 base_url,
-                ?err,
-                "speed_health QuestDB /exec response JSON decode failed; degrading tile to grey"
+                "speed_health QuestDB /exec response JSON decode failed or exceeded 4 MiB cap; degrading tile to grey"
             );
             QueryOutcome::Unreachable
         }
@@ -4346,6 +4386,111 @@ garbage line without a number x
             )
             .await
             .is_none()
+        );
+    }
+
+    #[test]
+    fn test_wave26_cas_section_audit_verdict_and_non_finite_aux_fields() {
+        use tickvault_storage::cas_persistence::CasLiveSnapshot;
+        let now_utc = 1_797_135_300_i64;
+        let today = 20_261_213_u32;
+
+        // 1) Today's non-"ok" audit verdict degrades standby state_tile to Amber.
+        let audit_anom = cas_section(
+            &CasLiveSnapshot {
+                enabled: true,
+                session_day_ist: today,
+                last_audit_day_ist: today,
+                last_audit_verdict: "db_missing",
+                cohort_universe_len: 869,
+                ..CasLiveSnapshot::default()
+            },
+            now_utc,
+            0,
+            0,
+            true,
+            true,
+            false,
+        );
+        assert_eq!(audit_anom.tiles[0].status, Light::Amber);
+        assert_eq!(audit_anom.tiles[0].value, "db_missing");
+        assert!(audit_anom.tiles[0].detail.contains("db_missing"));
+        assert_eq!(audit_anom.tiles[1].status, Light::Amber);
+        assert!(
+            audit_anom.tiles[1]
+                .detail
+                .contains("audit verdict db_missing")
+        );
+
+        // 2) Today's "ok" audit verdict does NOT falsely degrade standby.
+        let audit_ok = cas_section(
+            &CasLiveSnapshot {
+                enabled: true,
+                session_day_ist: today,
+                last_audit_day_ist: today,
+                last_audit_verdict: "ok",
+                cohort_universe_len: 869,
+                ..CasLiveSnapshot::default()
+            },
+            now_utc,
+            0,
+            0,
+            true,
+            true,
+            false,
+        );
+        assert_eq!(audit_ok.tiles[0].status, Light::Grey);
+
+        // 3) non_finite_aux_fields > 0 and today_audit_anomaly degrade packets_tile to Amber (total > 0 AND total == 0).
+        let non_finite_live = cas_section(
+            &CasLiveSnapshot {
+                enabled: true,
+                session_day_ist: today,
+                stock_packets: 50,
+                non_finite_aux_fields: 3,
+                last_audit_day_ist: today,
+                last_audit_verdict: "mismatch",
+                last_packet_utc_secs: now_utc - 5,
+                ..CasLiveSnapshot::default()
+            },
+            now_utc,
+            0,
+            100,
+            true,
+            true,
+            false,
+        );
+        assert_eq!(non_finite_live.tiles[1].status, Light::Amber);
+        assert!(
+            non_finite_live.tiles[1]
+                .detail
+                .contains("3 non-finite book/ref fields")
+        );
+        assert!(
+            non_finite_live.tiles[1]
+                .detail
+                .contains("audit verdict mismatch")
+        );
+
+        let non_finite_zero = cas_section(
+            &CasLiveSnapshot {
+                enabled: true,
+                session_day_ist: today,
+                non_finite_aux_fields: 2,
+                ..CasLiveSnapshot::default()
+            },
+            now_utc,
+            0,
+            100,
+            true,
+            true,
+            false,
+        );
+        assert_eq!(non_finite_zero.tiles[1].status, Light::Amber);
+        assert!(
+            non_finite_zero.tiles[1]
+                .detail
+                .contains("2 non-finite book/ref fields")
         );
     }
 }

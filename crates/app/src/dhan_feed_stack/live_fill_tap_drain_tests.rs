@@ -5,24 +5,12 @@
 use super::live_fill_tap::{LiveFillTap, TapTick, live_fill_tap_ring};
 use super::*;
 
-/// An in-session second (IST epoch seconds) at or before now, so the receipt
-/// never lies in the future whatever time the suite runs: now while the
-/// session is open, else 10:00:00 IST of today (after the close) or of the
-/// day before (before the open).
-fn in_session_ltt() -> u32 {
-    let ist_now = chrono::Utc::now().timestamp().saturating_add(i64::from(
-        tickvault_common::constants::IST_UTC_OFFSET_SECONDS,
-    ));
-    let sod = ist_now.rem_euclid(86_400);
-    let midnight = ist_now - sod;
-    let at = if (33_301..55_800).contains(&sod) {
-        ist_now - 1
-    } else if sod >= 55_800 {
-        midnight + 36_000
-    } else {
-        midnight - 86_400 + 36_000
-    };
-    u32::try_from(at).unwrap_or(0)
+/// Deterministic post-cutover in-session IST epoch second (`2026-12-10 10:00:00 IST`)
+/// strictly after `09:15:00` so tests never depend on wall-clock time-of-day
+/// (eliminating the `09:15:01`, `14:40:01–14:44:00`, and `14:44:01–14:45:01 IST`
+/// LTT-cutover failure windows).
+const fn in_session_ltt() -> u32 {
+    1_796_896_800
 }
 
 fn recv_nanos_for(ltt: u32) -> i64 {
@@ -31,13 +19,15 @@ fn recv_nanos_for(ltt: u32) -> i64 {
 }
 
 fn ticker(security_id: u32, ltp: f32, ltt: u32) -> [u8; 16] {
+    let wire_utc_ltt =
+        ltt.saturating_sub(tickvault_common::constants::IST_UTC_OFFSET_SECONDS as u32);
     let mut p = [0u8; 16];
     p[0] = 2; // ticker
     p[1] = 16;
     p[3] = ExchangeSegment::NseEquity.binary_code();
     p[4..8].copy_from_slice(&security_id.to_le_bytes());
     p[8..12].copy_from_slice(&ltp.to_le_bytes());
-    p[12..16].copy_from_slice(&ltt.to_le_bytes());
+    p[12..16].copy_from_slice(&wire_utc_ltt.to_le_bytes());
     p
 }
 
@@ -342,13 +332,15 @@ fn test_write_failed_tick_moves_drop_seq_note_live_fill_loss() {
 }
 
 fn quote(security_id: u32, ltp: f32, ltt: u32, volume: u32) -> [u8; 50] {
+    let wire_utc_ltt =
+        ltt.saturating_sub(tickvault_common::constants::IST_UTC_OFFSET_SECONDS as u32);
     let mut p = [0u8; 50];
     p[0] = 4; // quote
     p[1..3].copy_from_slice(&50u16.to_le_bytes());
     p[3] = ExchangeSegment::NseFno.binary_code();
     p[4..8].copy_from_slice(&security_id.to_le_bytes());
     p[8..12].copy_from_slice(&ltp.to_le_bytes());
-    p[14..18].copy_from_slice(&ltt.to_le_bytes());
+    p[14..18].copy_from_slice(&wire_utc_ltt.to_le_bytes());
     p[22..26].copy_from_slice(&volume.to_le_bytes());
     p
 }
