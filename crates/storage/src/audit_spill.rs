@@ -453,7 +453,7 @@ impl AuditSpill {
         if let Err(err) = sync_dir(&self.dir) {
             let code = self.table.error_code().code_str();
             error!(
-                code,
+                code = code,
                 table = self.table.table_name(),
                 path = %final_path.display(),
                 %err,
@@ -482,7 +482,7 @@ pub fn spill_failed_batch(spill: Option<&AuditSpill>, payload: &[u8], rows: usiz
         Ok(path) => {
             metrics::counter!("tv_audit_spill_rows_total", "table" => name).increment(rows as u64);
             error!(
-                code,
+                code = code,
                 table = name,
                 rows,
                 path = %path.display(),
@@ -495,7 +495,7 @@ pub fn spill_failed_batch(spill: Option<&AuditSpill>, payload: &[u8], rows: usiz
             metrics::counter!("tv_audit_spill_refused_rows_total", "table" => name)
                 .increment(rows as u64);
             error!(
-                code,
+                code = code,
                 table = name,
                 rows,
                 %err,
@@ -788,7 +788,7 @@ async fn finalize_accepted_file(
         // round that removes the file counts them, once. (The
         // `.rejected-lines` file can gain a second copy of them.)
         error!(
-            code,
+            code = code,
             table = name,
             path = %path.display(),
             %err,
@@ -807,7 +807,7 @@ async fn finalize_accepted_file(
                 .increment(rejected_rows);
         }
         error!(
-            code,
+            code = code,
             table = name,
             rows = rejected_rows,
             path = %path.display(),
@@ -918,7 +918,7 @@ async fn drain_with_streak_and_view(
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
             Err(err) => {
                 error!(
-                    code,
+                    code = code,
                     table = name,
                     path = %path.display(),
                     %err,
@@ -1022,7 +1022,7 @@ async fn drain_with_streak_and_view(
                             .increment(lost_rows);
                     }
                     error!(
-                        code,
+                        code = code,
                         table = name,
                         status,
                         rows = lost_rows,
@@ -1035,7 +1035,7 @@ async fn drain_with_streak_and_view(
                         outcome.stopped_on_refusal_streak = true;
                         outcome.failed = true;
                         error!(
-                            code,
+                            code = code,
                             table = name,
                             status,
                             "{code}: QuestDB refused several {name} spill files in a row the \
@@ -1047,7 +1047,7 @@ async fn drain_with_streak_and_view(
                 }
                 Err(err) => {
                     error!(
-                        code,
+                        code = code,
                         table = name,
                         status,
                         path = %path.display(),
@@ -1065,7 +1065,7 @@ async fn drain_with_streak_and_view(
             }
             PostVerdict::SetAsideFailed(err) => {
                 error!(
-                    code,
+                    code = code,
                     table = name,
                     path = %path.display(),
                     %err,
@@ -1213,7 +1213,7 @@ fn quarantine_stale_tmp_files(dir: &Path, table: AuditSpillTable) {
                     .increment(rows);
             }
             error!(
-                code,
+                code = code,
                 table = table.table_name(),
                 path = %path.display(),
                 rows,
@@ -1319,7 +1319,7 @@ async fn run_drain_loop(dir: PathBuf, table: AuditSpillTable, url: String, quest
             Ok(client) => break client,
             Err(err) => {
                 error!(
-                    code,
+                    code = code,
                     table = name,
                     %err,
                     "{code}: the audit spill drain could not build an HTTP client — \
@@ -1385,7 +1385,7 @@ async fn run_drain_loop(dir: PathBuf, table: AuditSpillTable, url: String, quest
                 ensured = false;
                 if !failing {
                     error!(
-                        code,
+                        code = code,
                         table = name,
                         "{code}: QuestDB is not accepting the {name} spill backlog — the \
                          rows stay on disk and are retried every \
@@ -1413,7 +1413,7 @@ async fn run_drain_loop(dir: PathBuf, table: AuditSpillTable, url: String, quest
                 metrics::counter!(BACKLOG_PAGE_COUNTER, "stage" => BACKLOG_PAGE_STAGE).increment(1);
             }
             error!(
-                code,
+                code = code,
                 table = name,
                 oldest_age_secs = oldest.unwrap_or(0),
                 "{code}: {name} rows have waited on local disk for at least \
