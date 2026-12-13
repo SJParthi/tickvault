@@ -932,3 +932,240 @@ async fn a_failed_tick_flush_hands_every_row_to_the_rescue_with_both_encoders() 
         assert_eq!(batch.rows(), 3, "{encoder:?}: every row reaches the rescue");
     }
 }
+
+/// Wave-25: real QuestDB 9.3.5 round-trip for `cas_snapshots` (DDL, Code 9 stock
+/// with `-0.01` ATO sentinel + 5 depth levels, Code 10 index-by-ID, Code 11
+/// index-by-name, DEDUP UPSERT, I-P1-11 `(security_id, segment)` isolation across
+/// both `Library` and `Own` encoders) and `cas_session_audit` (DDL, direct HTTP
+/// write, and `query_db_cas_rows_for_day` SQL cross-check).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cas_snapshots_and_cas_session_audit_roundtrip_both_encoders_with_dedup_and_ip111() {
+    use tickvault_common::tick_types::MarketDepthLevel;
+    use tickvault_storage::cas_persistence::{
+        CAS_SNAPSHOTS_TABLE, CasIndexRow, CasStockRow, ensure_cas_snapshots_table,
+    };
+    use tickvault_storage::cas_session_audit_persistence::{
+        CAS_SESSION_AUDIT_TABLE, CasSessionAuditRow, CasSessionAuditWriteOutcome,
+        ensure_cas_session_audit_table, query_db_cas_rows_for_day,
+        write_or_queue_cas_session_audit_row,
+    };
+
+    let Some(cfg) = qdb() else { return };
+
+    assert!(
+        ensure_cas_snapshots_table(&cfg).await,
+        "cas_snapshots DDL must succeed and enable DEDUP"
+    );
+    assert!(
+        ensure_cas_snapshots_table(&cfg).await,
+        "cas_snapshots DDL must be idempotent on second call"
+    );
+    assert!(
+        ensure_cas_session_audit_table(&cfg).await,
+        "cas_session_audit DDL must succeed and enable DEDUP"
+    );
+
+    let cas_ts_ist_secs: i64 = i64::from(DAY) + 55_860; // 15:31:00 IST on DAY
+    let cas_ts_ist_nanos: i64 = cas_ts_ist_secs * NANOS;
+    let cas_received_utc_nanos: i64 = (cas_ts_ist_secs - IST_OFFSET_SECS) * NANOS;
+    let day_str = chrono::DateTime::from_timestamp(i64::from(DAY), 0)
+        .expect("valid DAY timestamp")
+        .format("%Y-%m-%d")
+        .to_string();
+
+    let mut depth = [MarketDepthLevel {
+        bid_quantity: 1_000,
+        ask_quantity: 1_100,
+        bid_orders: 10,
+        ask_orders: 12,
+        bid_price: 817.50,
+        ask_price: 818.00,
+    }; 5];
+    // Level 4 carries DhanHQ v2.6 `-0.01` ATO (At-The-Open / Market) sentinel.
+    depth[4].bid_price = -0.01;
+    depth[4].ask_price = -0.01;
+
+    for (encoder, offset) in ENCODERS {
+        let sid_base = 960_000 + offset * 10;
+        let mut w = TickWriter::new_with_encoder(&cfg, Feed::Dhan, encoder);
+
+        // 1) Stock CAS (Code 9) + duplicate replay with same capture_seq -> must DEDUP to 1 row.
+        let stock = CasStockRow::from_wire(
+            sid_base,
+            SEG_NSE_EQ,
+            cas_received_utc_nanos,
+            101,
+            817.80,
+            5_137_854,
+            3_872_091,
+            53_857,
+            817.60,
+            true,
+            depth,
+        )
+        .expect("valid stock CAS row");
+        w.append_cas_stock(&stock).expect("stage stock");
+        w.append_cas_stock(&stock).expect("stage duplicate stock");
+
+        // 2) Same security_id in a different cash segment (I-P1-11: BSE_EQ vs NSE_EQ) -> must NOT collide.
+        let stock_bse = CasStockRow::from_wire(
+            sid_base,
+            tickvault_common::constants::EXCHANGE_SEGMENT_BSE_EQ,
+            cas_received_utc_nanos,
+            101,
+            819.25,
+            1_000,
+            900,
+            100,
+            819.00,
+            false,
+            depth,
+        )
+        .expect("valid BSE_EQ stock CAS row");
+        w.append_cas_stock(&stock_bse).expect("stage BSE_EQ stock");
+
+        // 3) Index CAS by ID (Code 10)
+        let idx_id =
+            CasIndexRow::from_by_id(sid_base + 1, 0, cas_received_utc_nanos, 102, 25_349.65)
+                .expect("valid Code 10 index row");
+        w.append_cas_index(&idx_id).expect("stage Code 10");
+
+        // 4) Index CAS by Name (Code 11)
+        let mut name_buf = [0u8; tickvault_common::constants::CAS_INDEX_NAME_LEN];
+        let label = format!("NIFTY_W25_{offset}");
+        name_buf[..label.len()].copy_from_slice(label.as_bytes());
+        let idx_name = CasIndexRow::from_by_name(
+            0,
+            cas_received_utc_nanos,
+            103 + i64::try_from(offset).unwrap_or(0),
+            name_buf,
+            u8::try_from(label.len()).expect("label len fits u8"),
+            25_350.10,
+        )
+        .expect("valid Code 11 index-by-name row");
+        w.append_cas_index(&idx_name).expect("stage Code 11");
+
+        tokio::task::block_in_place(|| w.flush())
+            .unwrap_or_else(|e| panic!("{encoder:?}: cas_snapshots flush failed: {e}"));
+        wait_applied(&cfg, CAS_SNAPSHOTS_TABLE).await;
+
+        // Verify DEDUP collapsed the duplicate NSE_EQ row to 1, while BSE_EQ stayed distinct (I-P1-11).
+        let eq_count = count(
+            &cfg,
+            &format!(
+                "SELECT count() FROM {CAS_SNAPSHOTS_TABLE} WHERE security_id = {sid_base} AND segment = 'NSE_EQ'"
+            ),
+        )
+        .await;
+        assert_eq!(
+            eq_count, 1,
+            "{encoder:?}: duplicate Code 9 row must DEDUP to 1"
+        );
+        let bse_count = count(
+            &cfg,
+            &format!(
+                "SELECT count() FROM {CAS_SNAPSHOTS_TABLE} WHERE security_id = {sid_base} AND segment = 'BSE_EQ'"
+            ),
+        )
+        .await;
+        assert_eq!(
+            bse_count, 1,
+            "{encoder:?}: I-P1-11 distinct segment must persist separately"
+        );
+
+        // Verify `-0.01` ATO sentinel + `has_market_orders` survived QuestDB round-trip.
+        let ato_rows = rows(
+            &cfg,
+            &format!(
+                "SELECT bp5, ap5, has_market_orders FROM {CAS_SNAPSHOTS_TABLE} WHERE security_id = {sid_base} AND segment = 'NSE_EQ'"
+            ),
+        )
+        .await;
+        assert_eq!(ato_rows.len(), 1);
+        let bp5 = ato_rows[0].get(0).and_then(Value::as_f64).expect("bp5 f64");
+        let ap5 = ato_rows[0].get(1).and_then(Value::as_f64).expect("ap5 f64");
+        let has_mo = ato_rows[0]
+            .get(2)
+            .and_then(Value::as_bool)
+            .expect("has_market_orders bool");
+        assert!((bp5 + 0.01).abs() < 1e-4, "{encoder:?}: bp5={bp5}");
+        assert!((ap5 + 0.01).abs() < 1e-4, "{encoder:?}: ap5={ap5}");
+        assert!(has_mo, "{encoder:?}: has_market_orders must be true");
+
+        // Verify Code 10 and Code 11 rows landed.
+        let idx_id_count = count(
+            &cfg,
+            &format!(
+                "SELECT count() FROM {CAS_SNAPSHOTS_TABLE} WHERE security_id = {} AND kind = 'index_cas_id'",
+                sid_base + 1
+            ),
+        )
+        .await;
+        assert_eq!(idx_id_count, 1, "{encoder:?}: Code 10 row must land");
+        let idx_name_count = count(
+            &cfg,
+            &format!(
+                "SELECT count() FROM {CAS_SNAPSHOTS_TABLE} WHERE index_name = '{label}' AND kind = 'index_cas_name'"
+            ),
+        )
+        .await;
+        assert_eq!(idx_name_count, 1, "{encoder:?}: Code 11 row must land");
+    }
+
+    // Verify `query_db_cas_rows_for_day` reads the real persisted CAS rows (>= 8 across both encoders).
+    let db_rows = query_db_cas_rows_for_day(&cfg, &day_str)
+        .await
+        .expect("query_db_cas_rows_for_day must succeed against real QuestDB");
+    assert!(
+        db_rows >= 8,
+        "expected >= 8 cas_snapshots rows on {day_str}, got {db_rows}"
+    );
+
+    // Verify `cas_session_audit` direct write + DEDUP idempotency.
+    let audit_row = CasSessionAuditRow {
+        checked_at_ist_nanos: cas_ts_ist_nanos + 600 * NANOS,
+        day_ist_nanos: cas_ts_ist_nanos,
+        feed: Feed::Dhan,
+        verdict: "ok",
+        reason: "window_complete",
+        cohort_universe_len: 869,
+        cohort_fno_count: 224,
+        cohort_truncated_count: 469,
+        subscribed: 400,
+        aborted_today: false,
+        abort_code: 0,
+        stock_packets: 4,
+        index_id_packets: 2,
+        index_name_packets: 2,
+        ato_packets: 2,
+        rows_staged: 8,
+        rows_encoded: 8,
+        rows_spilled: 0,
+        rows_wal_deferred: 0,
+        rows_dropped: 0,
+        rows_encode_failed: 0,
+        dlq_rescued: 0,
+        dlq_replayed: 0,
+        db_cas_rows: db_rows,
+    };
+    assert_eq!(
+        write_or_queue_cas_session_audit_row(&cfg, &audit_row).await,
+        CasSessionAuditWriteOutcome::Persisted
+    );
+    assert_eq!(
+        write_or_queue_cas_session_audit_row(&cfg, &audit_row).await,
+        CasSessionAuditWriteOutcome::Persisted
+    );
+    wait_applied(&cfg, CAS_SESSION_AUDIT_TABLE).await;
+    let audit_count = count(
+        &cfg,
+        &format!(
+            "SELECT count() FROM {CAS_SESSION_AUDIT_TABLE} WHERE ts IN '{day_str}' AND feed = 'dhan'"
+        ),
+    )
+    .await;
+    assert_eq!(
+        audit_count, 1,
+        "duplicate cas_session_audit write must DEDUP to 1 receipt"
+    );
+}

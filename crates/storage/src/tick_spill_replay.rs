@@ -218,18 +218,24 @@ pub fn ilp_chunk_ranges(payload: &[u8], max_chunk: usize) -> Vec<std::ops::Range
             ranges.push(start..payload.len());
             break;
         }
-        let window = &payload[start..start + max_chunk];
-        // `position` on the reversed window finds the LAST newline in it.
-        let end = match window.iter().rposition(|b| *b == b'\n') {
+        // Wave-25: split only on unescaped row-ending newlines (`is_row_end`),
+        // never on an escaped `\\\n` inside an ILP string field (multiline SEBI
+        // audit rows > 8 MiB would otherwise slice one valid row into two 400s).
+        // O(1) EXEMPT: begin: cold replay chunk boundary scan over one chunk window
+        let end = match (start..start + max_chunk)
+            .rev()
+            .find(|&i| is_row_end(payload, i))
+        {
             // +1 keeps the newline with the line it terminates.
-            Some(nl) => start + nl + 1,
-            // No newline inside the whole window: one line is longer than the
+            Some(nl) => nl + 1,
+            // No row end inside the whole window: one row is longer than the
             // cap. Emit it whole rather than corrupt or drop it.
-            None => match payload[start..].iter().position(|b| *b == b'\n') {
-                Some(nl) => start + nl + 1,
+            None => match (start..payload.len()).find(|&i| is_row_end(payload, i)) {
+                Some(nl) => nl + 1,
                 None => payload.len(),
             },
         };
+        // O(1) EXEMPT: end
         ranges.push(start..end);
         start = end;
     }
@@ -352,6 +358,13 @@ impl QuarantineStreak {
     pub fn count(&self) -> u32 {
         self.count
     }
+
+    /// True iff the streak already reached [`REPLAY_QUARANTINE_STREAK_STOP`]
+    /// on the same HTTP `status` (status-aware parity with `audit_spill`).
+    #[must_use]
+    pub fn stopped_for(&self, status: u16) -> bool {
+        self.count >= REPLAY_QUARANTINE_STREAK_STOP && self.status == Some(status)
+    }
 }
 
 /// Process-wide consecutive refusal streak for `held-cas_snapshots-*.ilp` so a
@@ -378,12 +391,11 @@ fn reset_cas_held_quarantine_streak() {
         .reset();
 }
 
-fn cas_held_quarantine_streak_tripped() -> bool {
+fn cas_held_quarantine_streak_stopped_for(status: u16) -> bool {
     CAS_HELD_QUARANTINE_STREAK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .count()
-        >= REPLAY_QUARANTINE_STREAK_STOP
+        .stopped_for(status)
 }
 
 /// Moves a permanently-refused spill file into the quarantine directory.
@@ -2047,10 +2059,23 @@ fn split_unensured_out_of_tick_file(
         ));
         let written = std::fs::OpenOptions::new()
             .create(true)
+            .read(true)
             .append(true)
             .open(&target)
             .and_then(|mut file| {
-                file.write_all(bytes)?;
+                let pre_len = file.metadata().map_or(0, |m| m.len());
+                #[cfg(unix)]
+                if pre_len > 0 {
+                    use std::os::unix::fs::FileExt;
+                    let mut last = [0u8; 1];
+                    if file.read_exact_at(&mut last, pre_len - 1).is_ok() && last[0] != b'\n' {
+                        let _ = file.write_all(b"\n");
+                    }
+                }
+                if let Err(err) = file.write_all(bytes) {
+                    let _ = file.set_len(pre_len);
+                    return Err(err);
+                }
                 file.sync_data()
             });
         if let Err(err) = written {
@@ -2267,6 +2292,7 @@ pub(crate) async fn replay_spill_dir_quiesced(
     // Audit K1: consecutive whole-file quarantines with the same status.
     let mut streak = QuarantineStreak::default();
     let mut cas_streak_stopped = false;
+    let mut cas_probed_past_head = false;
     for (file_index, path) in files.into_iter().enumerate() {
         let is_held_cas_file = path
             .file_name()
@@ -2714,8 +2740,7 @@ pub(crate) async fn replay_spill_dir_quiesced(
                 // `replay_policy_for_dir`; the top_volume folder gets no filter.
                 let (chunk, refused_lines) =
                     retain_lines_for_window(raw, replay_policy_for_dir(dir).window);
-                refused_bytes =
-                    refused_bytes.saturating_add(len.saturating_sub(chunk.len() as u64));
+                let chunk_refused = len.saturating_sub(chunk.len() as u64);
                 // Counted on a re-send too (2026-10-13 (DA-13b review)): a
                 // re-send must never drop a line without a count, whatever
                 // the first pass did with it. The verdict depends only on the
@@ -2750,6 +2775,7 @@ pub(crate) async fn replay_spill_dir_quiesced(
                     // Every line in this chunk was out of window. Nothing to
                     // POST, but the bytes are consumed: count them accepted so
                     // the resume offset advances past them.
+                    refused_bytes = refused_bytes.saturating_add(chunk_refused);
                     accepted = accepted.saturating_add(len);
                     continue;
                 }
@@ -2759,6 +2785,7 @@ pub(crate) async fn replay_spill_dir_quiesced(
                 let sent = chunk.clone();
                 match client.post(url).body(chunk).send().await {
                     Ok(resp) if resp.status().is_success() => {
+                        refused_bytes = refused_bytes.saturating_add(chunk_refused);
                         accepted = accepted.saturating_add(len);
                         acked = true;
                         if is_held_cas_file {
@@ -2777,7 +2804,7 @@ pub(crate) async fn replay_spill_dir_quiesced(
                                 client,
                                 url,
                                 &sent,
-                                resume_from > 0 || accepted > refused_bytes,
+                                resume_from > 0 || acked,
                             )
                             .await
                             {
@@ -2832,8 +2859,9 @@ pub(crate) async fn replay_spill_dir_quiesced(
                                                      twice."
                                                 );
                                             }
-                                            refused_bytes =
-                                                refused_bytes.saturating_add(rejected_bytes);
+                                            refused_bytes = refused_bytes
+                                                .saturating_add(chunk_refused)
+                                                .saturating_add(rejected_bytes);
                                             accepted = accepted.saturating_add(len);
                                             acked = true;
                                             if is_held_cas_file && len > rejected_bytes {
@@ -2889,11 +2917,19 @@ pub(crate) async fn replay_spill_dir_quiesced(
                             let report =
                                 quarantine_report(&path, view, resume_from, accepted, file_len);
                             let landed_this_round = accepted.saturating_sub(refused_bytes);
-                            // Wave-23: if the persistent CAS held-spill refusal streak is
-                            // already tripped, this file was a single canary probe; leave it
-                            // intact (do not quarantine a 4th file) and skip remaining CAS
-                            // files for this round without starving sibling spill files.
-                            if is_held_cas_file && cas_held_quarantine_streak_tripped() {
+                            // Wave-25: status-aware streak check + one-file lookahead probe
+                            // (matching `audit_spill.rs`) so 4 consecutive poison CAS files
+                            // never permanently wedge valid CAS files behind them.
+                            if is_held_cas_file && cas_held_quarantine_streak_stopped_for(status) {
+                                if !cas_probed_past_head {
+                                    cas_probed_past_head = true;
+                                    warn!(
+                                        path = %path.display(),
+                                        status,
+                                        "held cas_snapshots canary still refused; probing one file past head before pausing CAS replay"
+                                    );
+                                    break 'file;
+                                }
                                 cas_streak_stopped = true;
                                 error!(
                                     code = ErrorCode::CasCapture01Anomaly.code_str(),
@@ -8032,6 +8068,59 @@ ticks,segment=NSE_EQ,feed=dhan security_id=4i 4\n";
         assert_eq!(
             out.files_held_table_not_ensured, 0,
             "0-byte drained held-cas_snapshots file must never trigger unensured hold warning"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_wave25_ilp_chunk_ranges_respects_escaped_newline_and_quarantine_streak_stopped_for() {
+        // An escaped newline (`\\\n`) inside an ILP string field must NEVER be treated
+        // as a chunk split boundary even when it sits right below `max_chunk`.
+        let payload = b"order_audit msg=\"hello\\\nworld\" 1\norder_audit msg=\"ok\" 2\n";
+        let ranges = ilp_chunk_ranges(payload, 24);
+        assert_eq!(
+            ranges.len(),
+            2,
+            "must emit 2 whole rows, never slice mid-string"
+        );
+        assert_eq!(
+            &payload[ranges[0].clone()],
+            b"order_audit msg=\"hello\\\nworld\" 1\n"
+        );
+        assert_eq!(&payload[ranges[1].clone()], b"order_audit msg=\"ok\" 2\n");
+
+        // Status-aware `QuarantineStreak::stopped_for`: stopped for 400 does NOT stop 422.
+        let mut streak = QuarantineStreak::default();
+        for _ in 0..REPLAY_QUARANTINE_STREAK_STOP {
+            let _ = streak.record(400);
+        }
+        assert!(streak.stopped_for(400));
+        assert!(!streak.stopped_for(422));
+        streak.reset();
+        assert!(!streak.stopped_for(400));
+
+        // `split_unensured_out_of_tick_file` repairs a torn trailing line with `\n`
+        // before appending new held rows so two ILP records never fuse onto one line.
+        let dir = temp_dir("wave25-split-torn-tail");
+        let tick_file = dir.join("ticks-dhan-100.ilp");
+        let held_path = dir.join("held-cas_snapshots-replay-dhan-100.ilp");
+        std::fs::write(&held_path, b"cas_snapshots,feed=dhan iep=100.0 1").unwrap();
+        let new_held = b"cas_snapshots,feed=dhan iep=101.0 2\n";
+        let ensured = crate::ilp_table_gate::EnsuredTables::NONE
+            .with(crate::ilp_table_gate::GatedTable::Ticks);
+        let split = split_unensured_out_of_tick_file(&dir, &tick_file, new_held, ensured);
+        match split {
+            HeldSplit::Kept(kept, moved) => {
+                assert!(kept.is_empty(), "only unensured CAS line was in chunk");
+                assert_eq!(moved, 1);
+            }
+            HeldSplit::HoldWholeFile => panic!("expected HeldSplit::Kept, got HoldWholeFile"),
+            HeldSplit::Failed(err) => panic!("expected HeldSplit::Kept, got Failed({err})"),
+        }
+        let combined = std::fs::read(&held_path).unwrap();
+        assert_eq!(
+            combined, b"cas_snapshots,feed=dhan iep=100.0 1\ncas_snapshots,feed=dhan iep=101.0 2\n",
+            "torn tail must receive a separating newline before appending"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

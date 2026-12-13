@@ -69,6 +69,21 @@ pub async fn logs_summary() -> impl IntoResponse {
     read_text_file(&path, "text/markdown; charset=utf-8").await
 }
 
+fn service_unavailable_json(
+    context: &'static str,
+    error_json: &'static str,
+) -> (StatusCode, [(header::HeaderName, &'static str); 2], String) {
+    tracing::warn!(context, "debug blocking-pool task unavailable");
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        [
+            (header::CONTENT_TYPE, "application/json"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        error_json.to_string(),
+    )
+}
+
 /// GET /api/debug/logs/jsonl/latest — returns the newest errors.jsonl.*
 /// file as application/x-ndjson. Lexical sort is sufficient because the
 /// filenames embed ISO-8601 YYYY-MM-DD-HH suffixes.
@@ -81,13 +96,26 @@ pub async fn logs_summary() -> impl IntoResponse {
 /// first NDJSON line `{"truncated":true,"file_bytes":N,"served_bytes":M}`.
 pub async fn logs_jsonl_latest() -> axum::response::Response {
     let dir = resolve_logs_dir();
-    let Some(path) = on_blocking_pool(move || newest_jsonl(&dir)).await.flatten() else {
-        return (
-            StatusCode::NOT_FOUND,
-            [(header::CONTENT_TYPE, "application/json")],
-            "{\"error\":\"no errors.jsonl file present\"}".to_string(),
-        )
+    let path = match on_blocking_pool(move || newest_jsonl(&dir)).await {
+        Some(Some(path)) => path,
+        Some(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                [
+                    (header::CONTENT_TYPE, "application/json"),
+                    (header::CACHE_CONTROL, "no-store"),
+                ],
+                "{\"error\":\"no errors.jsonl file present\"}".to_string(),
+            )
+                .into_response();
+        }
+        None => {
+            return service_unavailable_json(
+                "logs_jsonl_latest_scan",
+                "{\"error\":\"log scan unavailable\"}",
+            )
             .into_response();
+        }
     };
     let read_path = path.clone();
     match on_blocking_pool(move || read_tail(&read_path, MAX_JSONL_RESPONSE_BYTES)).await {
@@ -107,21 +135,37 @@ pub async fn logs_jsonl_latest() -> axum::response::Response {
                 StatusCode::OK,
                 [
                     (header::CONTENT_TYPE, "application/x-ndjson; charset=utf-8"),
+                    (header::CACHE_CONTROL, "no-store"),
                     (header::HeaderName::from_static(TRUNCATED_HEADER), truncated),
                 ],
                 body,
             )
                 .into_response()
         }
-        _ => (
-            StatusCode::NOT_FOUND,
-            [(header::CONTENT_TYPE, "application/json")],
-            format!(
-                "{{\"error\":\"file not found\",\"path\":\"{}\"}}",
-                json_escape(&path.display().to_string())
-            ),
+        Some(Err(err)) => {
+            tracing::warn!(%err, file = ?path.file_name(), "logs_jsonl_latest failed reading newest file");
+            let file_name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("unknown");
+            (
+                StatusCode::NOT_FOUND,
+                [
+                    (header::CONTENT_TYPE, "application/json"),
+                    (header::CACHE_CONTROL, "no-store"),
+                ],
+                format!(
+                    "{{\"error\":\"file not found\",\"file\":\"{}\"}}",
+                    json_escape(file_name)
+                ),
+            )
+                .into_response()
+        }
+        None => service_unavailable_json(
+            "logs_jsonl_latest_read",
+            "{\"error\":\"log read unavailable\"}",
         )
-            .into_response(),
+        .into_response(),
     }
 }
 
@@ -207,9 +251,9 @@ fn resolve_dlq_dir(spill_dir: &Path) -> PathBuf {
 ///   "spill_dir": "data/spill",
 ///   "exists": true,
 ///   "categories": {
-///     "ticks": {"file_count": 0, "total_bytes": 0, "newest_file": null},
-///     "candles": {"file_count": 0, "total_bytes": 0, "newest_file": null},
-///     "depth":   {"file_count": 0, "total_bytes": 0, "newest_file": null}
+///     "ticks": {"file_count": 0, "total_bytes": 0, "newest_file": null, "truncated": false},
+///     "candles": {"file_count": 0, "total_bytes": 0, "newest_file": null, "truncated": false},
+///     "depth":   {"file_count": 0, "total_bytes": 0, "newest_file": null, "truncated": false}
 ///   }
 /// }
 /// ```
@@ -221,14 +265,17 @@ fn resolve_dlq_dir(spill_dir: &Path) -> PathBuf {
 pub async fn spill_status() -> impl IntoResponse {
     // The scan stats every spill file, so it runs on the blocking pool and
     // never on a runtime worker (O(1) sweep S4, 2026-10-03).
-    let body = on_blocking_pool(spill_status_body)
-        .await
-        .unwrap_or_else(|| "{\"error\":\"spill scan failed\"}".to_string());
-    (
-        StatusCode::OK,
-        [(header::CONTENT_TYPE, "application/json")],
-        body,
-    )
+    match on_blocking_pool(spill_status_body).await {
+        Some(body) => (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "application/json"),
+                (header::CACHE_CONTROL, "no-store"),
+            ],
+            body,
+        ),
+        None => service_unavailable_json("spill_status_scan", "{\"error\":\"spill scan failed\"}"),
+    }
 }
 
 /// Upper bound on directory entries inspected per spill directory per
@@ -245,13 +292,15 @@ fn spill_status_body() -> String {
 
     // Scan top-level `dir` ONCE, routing active candle `seals_v4-*` / `seals-*`
     // files into `candles` and legacy `ticks-*.bin` into `legacy_top_level`.
-    let ((candle_count, candle_bytes, candle_newest), (legacy_count, legacy_bytes, legacy_newest)) =
-        scan_root_and_candles(&dir);
+    let (
+        (candle_count, candle_bytes, candle_newest, candle_trunc),
+        (legacy_count, legacy_bytes, legacy_newest, legacy_trunc),
+    ) = scan_root_and_candles(&dir);
     // Single-pass scan of `ticks/` splitting `held-cas_snapshots-*.ilp` into its
     // own category so held CAS DDL backlogs never masquerade as tick outages.
     let (
-        (ticks_count, ticks_bytes, ticks_newest),
-        (held_cas_count, held_cas_bytes, held_cas_newest),
+        (ticks_count, ticks_bytes, ticks_newest, ticks_trunc),
+        (held_cas_count, held_cas_bytes, held_cas_newest, held_cas_trunc),
     ) = scan_ticks_and_held_cas(&dir.join("ticks"));
 
     let mut categories = String::from("{");
@@ -259,7 +308,7 @@ fn spill_status_body() -> String {
     // `top_volume` added 2026-10-13 (top_volume spill plan item 7).
     // `audit` (data/spill/audit/<6 tables>) and `dlq` (data/dlq + replaying)
     // added 2026-12-03; `cas_dlq` added Wave-21; `held_cas_snapshots` and
-    // `cas_dlq_corrupt` added Wave-22 for 360-degree CAS disk visibility.
+    // `cas_dlq_corrupt` added Wave-22; `audit_quarantine` added Wave-25.
     for kind in [
         "ticks",
         "held_cas_snapshots",
@@ -267,15 +316,27 @@ fn spill_status_body() -> String {
         "depth",
         "top_volume",
         "audit",
+        "audit_quarantine",
         "dlq",
         "cas_dlq",
         "cas_dlq_corrupt",
     ] {
-        let (count, bytes, newest) = match kind {
-            "ticks" => (ticks_count, ticks_bytes, ticks_newest.clone()),
-            "held_cas_snapshots" => (held_cas_count, held_cas_bytes, held_cas_newest.clone()),
-            "candles" => (candle_count, candle_bytes, candle_newest.clone()),
+        let (count, bytes, newest, truncated) = match kind {
+            "ticks" => (ticks_count, ticks_bytes, ticks_newest.clone(), ticks_trunc),
+            "held_cas_snapshots" => (
+                held_cas_count,
+                held_cas_bytes,
+                held_cas_newest.clone(),
+                held_cas_trunc,
+            ),
+            "candles" => (
+                candle_count,
+                candle_bytes,
+                candle_newest.clone(),
+                candle_trunc,
+            ),
             "audit" => scan_audit_spill(&dir.join("audit")),
+            "audit_quarantine" => scan_audit_quarantine(&dir.join("audit")),
             "dlq" => scan_dlq_dir(&dlq_dir),
             "cas_dlq" => scan_cas_dlq_dir(&dlq_dir),
             "cas_dlq_corrupt" => scan_cas_dlq_corrupt_dir(&dlq_dir, &dir.join("ticks")),
@@ -293,7 +354,7 @@ fn spill_status_body() -> String {
             None => "null".to_string(),
         };
         categories.push_str(&format!(
-            "\"{kind}\":{{\"file_count\":{count},\"total_bytes\":{bytes},\"newest_file\":{newest_field}}}"
+            "\"{kind}\":{{\"file_count\":{count},\"total_bytes\":{bytes},\"newest_file\":{newest_field},\"truncated\":{truncated}}}"
         ));
     }
     categories.push('}');
@@ -304,7 +365,7 @@ fn spill_status_body() -> String {
     };
 
     format!(
-        "{{\"spill_dir\":\"{}\",\"exists\":{},\"categories\":{},\"legacy_top_level\":{{\"file_count\":{legacy_count},\"total_bytes\":{legacy_bytes},\"newest_file\":{legacy_newest_field}}}}}",
+        "{{\"spill_dir\":\"{}\",\"exists\":{},\"categories\":{},\"legacy_top_level\":{{\"file_count\":{legacy_count},\"total_bytes\":{legacy_bytes},\"newest_file\":{legacy_newest_field},\"truncated\":{legacy_trunc}}}}}",
         json_escape(&dir.display().to_string()),
         exists,
         categories
@@ -356,23 +417,23 @@ fn record_file_stat(
 
 /// Accumulates matching regular files in `dir` into `(count, bytes, newest)`,
 /// decrementing a shared `remaining` entry budget so multi-directory scans stay
-/// strictly bounded to [`MAX_SPILL_DIR_ENTRIES`] total entries.
+/// strictly bounded to [`MAX_SPILL_DIR_ENTRIES`] total entries. Sets
+/// `*truncated = true` if entries remain after the budget hits zero.
 fn accumulate_matching_files_budgeted(
     dir: &Path,
     predicate: impl Fn(&str) -> bool,
     remaining: &mut usize,
+    truncated: &mut bool,
     count: &mut u64,
     bytes: &mut u64,
     newest: &mut Option<(std::time::SystemTime, String)>,
 ) {
-    if *remaining == 0 {
-        return;
-    }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     for entry in entries.filter_map(|e| e.ok()) {
         if *remaining == 0 {
+            *truncated = true;
             break;
         }
         *remaining -= 1;
@@ -395,24 +456,40 @@ fn accumulate_matching_files_budgeted(
 fn accumulate_matching_files(
     dir: &Path,
     predicate: impl Fn(&str) -> bool,
+    truncated: &mut bool,
     count: &mut u64,
     bytes: &mut u64,
     newest: &mut Option<(std::time::SystemTime, String)>,
 ) {
     let mut remaining = MAX_SPILL_DIR_ENTRIES;
-    accumulate_matching_files_budgeted(dir, predicate, &mut remaining, count, bytes, newest);
+    accumulate_matching_files_budgeted(
+        dir,
+        predicate,
+        &mut remaining,
+        truncated,
+        count,
+        bytes,
+        newest,
+    );
 }
 
-type SpillScanSummary = (u64, u64, Option<String>);
+type SpillScanSummary = (u64, u64, Option<String>, bool);
 
 /// Single-pass scan of top-level `root` splitting active candle `seals_v4-*`
 /// spills/DLQs from legacy top-level `*.bin` files, plus `replaying/` and
 /// `candles/` (never `archive/` or `refused/`).
 fn scan_root_and_candles(root: &Path) -> (SpillScanSummary, SpillScanSummary) {
-    let (mut c_count, mut c_bytes, mut c_newest) = (0u64, 0u64, None);
-    let (mut l_count, mut l_bytes, mut l_newest) = (0u64, 0u64, None);
+    let (mut c_count, mut c_bytes, mut c_newest, mut c_trunc) = (0u64, 0u64, None, false);
+    let (mut l_count, mut l_bytes, mut l_newest, mut l_trunc) = (0u64, 0u64, None, false);
     if let Ok(entries) = std::fs::read_dir(root) {
-        for entry in entries.filter_map(|e| e.ok()).take(MAX_SPILL_DIR_ENTRIES) {
+        let mut remaining = MAX_SPILL_DIR_ENTRIES;
+        for entry in entries.filter_map(|e| e.ok()) {
+            if remaining == 0 {
+                c_trunc = true;
+                l_trunc = true;
+                break;
+            }
+            remaining -= 1;
             let Ok(meta) = entry.metadata() else { continue };
             if !meta.is_file() {
                 continue;
@@ -430,6 +507,7 @@ fn scan_root_and_candles(root: &Path) -> (SpillScanSummary, SpillScanSummary) {
     accumulate_matching_files(
         &root.join("replaying"),
         is_seal_spill_filename,
+        &mut c_trunc,
         &mut c_count,
         &mut c_bytes,
         &mut c_newest,
@@ -437,23 +515,30 @@ fn scan_root_and_candles(root: &Path) -> (SpillScanSummary, SpillScanSummary) {
     accumulate_matching_files(
         &root.join("candles"),
         |name| name.ends_with(".bin") || name.ends_with(".ilp") || name.ends_with(".ndjson"),
+        &mut c_trunc,
         &mut c_count,
         &mut c_bytes,
         &mut c_newest,
     );
     (
-        (c_count, c_bytes, c_newest.map(|(_, n)| n)),
-        (l_count, l_bytes, l_newest.map(|(_, n)| n)),
+        (c_count, c_bytes, c_newest.map(|(_, n)| n), c_trunc),
+        (l_count, l_bytes, l_newest.map(|(_, n)| n), l_trunc),
     )
 }
 
 /// Single-pass scan of `ticks/` splitting `held-cas_snapshots-*.ilp` into its
 /// own category so held CAS DDL backlogs never masquerade as tick outages.
 fn scan_ticks_and_held_cas(dir: &Path) -> (SpillScanSummary, SpillScanSummary) {
-    let (mut t_count, mut t_bytes, mut t_newest) = (0u64, 0u64, None);
+    let (mut t_count, mut t_bytes, mut t_newest, mut trunc) = (0u64, 0u64, None, false);
     let (mut c_count, mut c_bytes, mut c_newest) = (0u64, 0u64, None);
     if let Ok(entries) = std::fs::read_dir(dir) {
-        for entry in entries.filter_map(|e| e.ok()).take(MAX_SPILL_DIR_ENTRIES) {
+        let mut remaining = MAX_SPILL_DIR_ENTRIES;
+        for entry in entries.filter_map(|e| e.ok()) {
+            if remaining == 0 {
+                trunc = true;
+                break;
+            }
+            remaining -= 1;
             let Ok(meta) = entry.metadata() else { continue };
             if !meta.is_file() {
                 continue;
@@ -471,25 +556,27 @@ fn scan_ticks_and_held_cas(dir: &Path) -> (SpillScanSummary, SpillScanSummary) {
         }
     }
     (
-        (t_count, t_bytes, t_newest.map(|(_, n)| n)),
-        (c_count, c_bytes, c_newest.map(|(_, n)| n)),
+        (t_count, t_bytes, t_newest.map(|(_, n)| n), trunc),
+        (c_count, c_bytes, c_newest.map(|(_, n)| n), trunc),
     )
 }
 
-fn scan_spill_category(dir: &Path) -> (u64, u64, Option<String>) {
+fn scan_spill_category(dir: &Path) -> SpillScanSummary {
     let mut count = 0u64;
     let mut bytes = 0u64;
     let mut newest: Option<(std::time::SystemTime, String)> = None;
+    let mut truncated = false;
     // `.ilp` counted since 2026-10-13; `.dspl` added for length-framed depth
     // spills (`depth-{feed}-{hour}.dspl`) written by `depth_persistence.rs`.
     accumulate_matching_files(
         dir,
         |name| name.ends_with(".bin") || name.ends_with(".ilp") || name.ends_with(".dspl"),
+        &mut truncated,
         &mut count,
         &mut bytes,
         &mut newest,
     );
-    (count, bytes, newest.map(|(_, n)| n))
+    (count, bytes, newest.map(|(_, n)| n), truncated)
 }
 
 /// Per-table O(1) entry ceiling for `scan_audit_spill` (6 tables x 1,024 = 6,144 max),
@@ -503,36 +590,67 @@ const MAX_DLQ_DIR_ENTRIES: usize = 2_048;
 /// Scans `<spill_dir>/audit/<table_name>/` for waiting `.ilp` audit spills
 /// across the 6 fixed audit tables (excluding `.ilp.tmp` and `quarantine/`),
 /// bounded per table to [`MAX_AUDIT_TABLE_ENTRIES`] directory entries.
-fn scan_audit_spill(audit_root: &Path) -> (u64, u64, Option<String>) {
+fn scan_audit_spill(audit_root: &Path) -> SpillScanSummary {
     let mut count = 0u64;
     let mut bytes = 0u64;
     let mut newest: Option<(std::time::SystemTime, String)> = None;
+    let mut truncated = false;
     for table in AUDIT_SPILL_TABLES {
         let mut per_table_budget = MAX_AUDIT_TABLE_ENTRIES;
         accumulate_matching_files_budgeted(
             &audit_root.join(table),
             |name| name.ends_with(".ilp"),
             &mut per_table_budget,
+            &mut truncated,
             &mut count,
             &mut bytes,
             &mut newest,
         );
     }
-    (count, bytes, newest.map(|(_, n)| n))
+    (count, bytes, newest.map(|(_, n)| n), truncated)
+}
+
+/// Scans `<spill_dir>/audit/<table_name>/quarantine/` for permanently refused
+/// audit spill files and `.rejected-lines` across the 6 fixed audit tables,
+/// bounded per table to [`MAX_AUDIT_TABLE_ENTRIES`] entries.
+fn scan_audit_quarantine(audit_root: &Path) -> SpillScanSummary {
+    let mut count = 0u64;
+    let mut bytes = 0u64;
+    let mut newest: Option<(std::time::SystemTime, String)> = None;
+    let mut truncated = false;
+    for table in AUDIT_SPILL_TABLES {
+        let mut per_table_budget = MAX_AUDIT_TABLE_ENTRIES;
+        accumulate_matching_files_budgeted(
+            &audit_root.join(table).join("quarantine"),
+            |name| {
+                name.ends_with(".ilp")
+                    || name.ends_with(".ilp.tmp")
+                    || name.ends_with(".rejected-lines")
+            },
+            &mut per_table_budget,
+            &mut truncated,
+            &mut count,
+            &mut bytes,
+            &mut newest,
+        );
+    }
+    (count, bytes, newest.map(|(_, n)| n), truncated)
 }
 
 /// Scans `<dlq_dir>` and `<dlq_dir>/replaying` for active candle seal-DLQ
 /// files (excluding `archive/` and `refused/`), bounded per directory to
 /// [`MAX_DLQ_DIR_ENTRIES`] entries.
-fn scan_dlq_dir(dlq_root: &Path) -> (u64, u64, Option<String>) {
+fn scan_dlq_dir(dlq_root: &Path) -> SpillScanSummary {
     let mut count = 0u64;
     let mut bytes = 0u64;
     let mut newest: Option<(std::time::SystemTime, String)> = None;
+    let mut truncated = false;
     let mut top_budget = MAX_DLQ_DIR_ENTRIES;
     accumulate_matching_files_budgeted(
         dlq_root,
         is_seal_spill_filename,
         &mut top_budget,
+        &mut truncated,
         &mut count,
         &mut bytes,
         &mut newest,
@@ -542,27 +660,30 @@ fn scan_dlq_dir(dlq_root: &Path) -> (u64, u64, Option<String>) {
         &dlq_root.join("replaying"),
         is_seal_spill_filename,
         &mut replay_budget,
+        &mut truncated,
         &mut count,
         &mut bytes,
         &mut newest,
     );
-    (count, bytes, newest.map(|(_, n)| n))
+    (count, bytes, newest.map(|(_, n)| n), truncated)
 }
 
 /// Scans `<dlq_dir>/cas` and `<dlq_dir>/cas/replaying` for active Tier-3 CAS
 /// NDJSON DLQ files (`cas_v1-*.ndjson`), bounded per directory to
 /// [`MAX_DLQ_DIR_ENTRIES`] entries.
-fn scan_cas_dlq_dir(dlq_root: &Path) -> (u64, u64, Option<String>) {
+fn scan_cas_dlq_dir(dlq_root: &Path) -> SpillScanSummary {
     let cas_root = dlq_root.join(tickvault_storage::cas_dlq::CAS_DLQ_SUBDIR);
     let mut count = 0u64;
     let mut bytes = 0u64;
     let mut newest: Option<(std::time::SystemTime, String)> = None;
+    let mut truncated = false;
     let is_cas_active = |name: &str| name.starts_with("cas_v1-") && name.ends_with(".ndjson");
     let mut top_budget = MAX_DLQ_DIR_ENTRIES;
     accumulate_matching_files_budgeted(
         &cas_root,
         is_cas_active,
         &mut top_budget,
+        &mut truncated,
         &mut count,
         &mut bytes,
         &mut newest,
@@ -572,27 +693,30 @@ fn scan_cas_dlq_dir(dlq_root: &Path) -> (u64, u64, Option<String>) {
         &cas_root.join(tickvault_storage::cas_dlq::CAS_DLQ_REPLAYING_SUBDIR),
         is_cas_active,
         &mut replay_budget,
+        &mut truncated,
         &mut count,
         &mut bytes,
         &mut newest,
     );
-    (count, bytes, newest.map(|(_, n)| n))
+    (count, bytes, newest.map(|(_, n)| n), truncated)
 }
 
 /// Scans `<dlq_dir>/cas` (legacy `.corrupt`), `<dlq_dir>/cas/quarantine`
-/// (`.corrupt*`, `.refused.*`, `.rejected-lines`, `.ilp`), and
-/// `<ticks_spill_dir>/quarantine` (`held-cas_snapshots-*`) for quarantined CAS
-/// artifacts, bounded per directory to [`MAX_DLQ_DIR_ENTRIES`] entries.
-fn scan_cas_dlq_corrupt_dir(dlq_root: &Path, ticks_spill_dir: &Path) -> (u64, u64, Option<String>) {
+/// (`.corrupt*`, `.refused.*`, `.rejected-lines`, `.below-floor-lines`, `.ilp`),
+/// and `<ticks_spill_dir>/quarantine` (`held-cas_snapshots-*`) for quarantined
+/// CAS artifacts, bounded per directory to [`MAX_DLQ_DIR_ENTRIES`] entries.
+fn scan_cas_dlq_corrupt_dir(dlq_root: &Path, ticks_spill_dir: &Path) -> SpillScanSummary {
     let cas_root = dlq_root.join(tickvault_storage::cas_dlq::CAS_DLQ_SUBDIR);
     let mut count = 0u64;
     let mut bytes = 0u64;
     let mut newest: Option<(std::time::SystemTime, String)> = None;
+    let mut truncated = false;
     let mut legacy_budget = MAX_DLQ_DIR_ENTRIES;
     accumulate_matching_files_budgeted(
         &cas_root,
         |name| name.contains(".corrupt"),
         &mut legacy_budget,
+        &mut truncated,
         &mut count,
         &mut bytes,
         &mut newest,
@@ -604,9 +728,11 @@ fn scan_cas_dlq_corrupt_dir(dlq_root: &Path, ticks_spill_dir: &Path) -> (u64, u6
             name.contains(".corrupt")
                 || name.contains(".refused.")
                 || name.ends_with(".rejected-lines")
+                || name.ends_with(".below-floor-lines")
                 || name.ends_with(".ilp")
         },
         &mut quarantine_budget,
+        &mut truncated,
         &mut count,
         &mut bytes,
         &mut newest,
@@ -616,11 +742,12 @@ fn scan_cas_dlq_corrupt_dir(dlq_root: &Path, ticks_spill_dir: &Path) -> (u64, u6
         &ticks_spill_dir.join(tickvault_storage::cas_dlq::CAS_DLQ_QUARANTINE_SUBDIR),
         |name| name.starts_with("held-cas_snapshots-"),
         &mut ticks_quarantine_budget,
+        &mut truncated,
         &mut count,
         &mut bytes,
         &mut newest,
     );
-    (count, bytes, newest.map(|(_, n)| n))
+    (count, bytes, newest.map(|(_, n)| n), truncated)
 }
 
 /// Default cross-verify artefact directory. The PRODUCER (the 15:31 IST
@@ -654,10 +781,12 @@ fn resolve_cross_verify_dir() -> PathBuf {
 /// `.csv` for the same date) and any foreign/symlinked file are never
 /// selected (2026-06-10 pre-impl security review).
 fn newest_cross_verify_csv(dir: &Path) -> Option<PathBuf> {
-    // One pass keeping the greatest name: O(entries), no list, no sort.
+    // One pass keeping the greatest name: bounded O(<=4,096), no list, no sort.
     std::fs::read_dir(dir)
         .ok()?
         .filter_map(|e| e.ok())
+        .take(MAX_SPILL_DIR_ENTRIES)
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
         .map(|e| e.path())
         .filter(|p| {
             p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
@@ -784,16 +913,41 @@ async fn read_to_string_capped(path: &Path, max_bytes: u64) -> std::io::Result<S
     String::from_utf8(buf).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
+/// True for strict hourly-rotated `errors.jsonl.YYYY-MM-DD-HH` (or bare
+/// `errors.jsonl`), rejecting `.tmp`/`.bak`/stray prefixes that could sort
+/// lexically after real ISO-8601 hourly logs and hide active errors.
+fn is_valid_errors_jsonl_filename(name: &str) -> bool {
+    if name == ERRORS_JSONL_PREFIX {
+        return true;
+    }
+    let Some(suffix) = name
+        .strip_prefix(ERRORS_JSONL_PREFIX)
+        .and_then(|rest| rest.strip_prefix('.'))
+    else {
+        return false;
+    };
+    let b = suffix.as_bytes();
+    b.len() == 13
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b[10] == b'-'
+        && [0, 1, 2, 3, 5, 6, 8, 9, 11, 12]
+            .into_iter()
+            .all(|idx| b[idx].is_ascii_digit())
+}
+
 fn newest_jsonl(dir: &Path) -> Option<PathBuf> {
-    // One pass keeping the greatest name: O(entries), no list, no sort.
+    // One pass keeping the greatest regular-file name: bounded O(<=4,096).
     std::fs::read_dir(dir)
         .ok()?
         .filter_map(|e| e.ok())
+        .take(MAX_SPILL_DIR_ENTRIES)
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
         .map(|e| e.path())
         .filter(|p| {
             p.file_name()
                 .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with(ERRORS_JSONL_PREFIX))
+                .is_some_and(is_valid_errors_jsonl_filename)
         })
         .max()
 }
@@ -810,17 +964,29 @@ async fn on_blocking_pool<T: Send + 'static>(
 async fn read_text_file(
     path: &Path,
     content_type: &'static str,
-) -> (StatusCode, [(header::HeaderName, &'static str); 1], String) {
+) -> (StatusCode, [(header::HeaderName, &'static str); 2], String) {
     match read_to_string_capped(path, MAX_CROSS_VERIFY_CSV_BYTES).await {
-        Ok(body) => (StatusCode::OK, [(header::CONTENT_TYPE, content_type)], body),
-        Err(_) => (
-            StatusCode::NOT_FOUND,
-            [(header::CONTENT_TYPE, "application/json")],
-            format!(
-                "{{\"error\":\"file not found\",\"path\":\"{}\"}}",
-                json_escape(&path.display().to_string())
-            ),
+        Ok(body) => (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, content_type),
+                (header::CACHE_CONTROL, "no-store"),
+            ],
+            body,
         ),
+        Err(err) => {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!(%err, file = ?path.file_name(), "debug read_text_file failed");
+            }
+            (
+                StatusCode::NOT_FOUND,
+                [
+                    (header::CONTENT_TYPE, "application/json"),
+                    (header::CACHE_CONTROL, "no-store"),
+                ],
+                "{\"error\":\"file not found\"}".to_string(),
+            )
+        }
     }
 }
 
@@ -1087,11 +1253,13 @@ mod tests {
     #[tokio::test]
     #[allow(clippy::await_holding_lock)] // APPROVED: ENV_LOCK must cover the await that reads the env var; each tokio::test is its own current-thread runtime, so no other task on this runtime can wait on it.
     async fn logs_jsonl_latest_answers_404_when_the_newest_entry_cannot_be_read() {
-        // A directory carrying the file prefix is found by `newest_jsonl` but
-        // fails to read; the handler answers 404 naming the path, never 500.
+        // Wave-25: a stray directory or `.tmp` file carrying the `errors.jsonl`
+        // prefix is ignored by `newest_jsonl`, never shadowing real logs and
+        // never leaking the host directory path in 404 JSON bodies.
         let _env = env_guard();
         let tmp = mktemp("jsonl-unreadable");
         fs::create_dir(tmp.path().join("errors.jsonl.2026-10-26-09")).unwrap();
+        fs::write(tmp.path().join("errors.jsonl.tmp"), b"noise\n").unwrap();
         unsafe {
             std::env::set_var(LOGS_DIR_ENV, tmp.path().to_str().unwrap());
         }
@@ -1100,12 +1268,19 @@ mod tests {
             std::env::remove_var(LOGS_DIR_ENV);
         }
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            response.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-store"
+        );
         let body = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .unwrap();
         let text = std::str::from_utf8(&body).unwrap();
-        assert!(text.contains("file not found"), "{text}");
-        assert!(text.contains("errors.jsonl.2026-10-26-09"), "{text}");
+        assert!(text.contains("no errors.jsonl file present"), "{text}");
+        assert!(
+            !text.contains(tmp.path().to_str().unwrap()),
+            "host filesystem path must never leak in 404 body: {text}"
+        );
     }
 
     #[test]
@@ -1133,6 +1308,10 @@ mod tests {
         }
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(response.headers().get(TRUNCATED_HEADER).unwrap(), "false");
+        assert_eq!(
+            response.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-store"
+        );
         let body = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .unwrap();
@@ -1198,10 +1377,11 @@ mod tests {
     #[test]
     fn scan_spill_category_returns_zero_when_dir_missing() {
         let path = PathBuf::from("/nonexistent/spill-test-dir");
-        let (count, bytes, newest) = scan_spill_category(&path);
+        let (count, bytes, newest, truncated) = scan_spill_category(&path);
         assert_eq!(count, 0);
         assert_eq!(bytes, 0);
         assert!(newest.is_none());
+        assert!(!truncated);
     }
 
     #[test]
@@ -1211,10 +1391,11 @@ mod tests {
         fs::write(dir.join("ticks-1.bin"), b"abc").unwrap();
         fs::write(dir.join("ticks-2.bin"), b"defgh").unwrap();
         fs::write(dir.join("not-spill.txt"), b"ignored").unwrap();
-        let (count, bytes, newest) = scan_spill_category(dir);
+        let (count, bytes, newest, truncated) = scan_spill_category(dir);
         assert_eq!(count, 2);
         assert_eq!(bytes, 8);
         assert!(newest.is_some());
+        assert!(!truncated);
     }
 
     #[test]
@@ -1233,6 +1414,10 @@ mod tests {
         }
         let response = spill_status().await.into_response();
         assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-store"
+        );
         let body = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .unwrap();
@@ -1241,6 +1426,7 @@ mod tests {
         assert!(body_str.contains("\"ticks\""));
         assert!(body_str.contains("\"candles\""));
         assert!(body_str.contains("\"depth\""));
+        assert!(body_str.contains("\"audit_quarantine\""));
         assert!(body_str.contains("\"file_count\":0"));
         unsafe {
             std::env::remove_var(SPILL_DIR_ENV);
@@ -1421,12 +1607,14 @@ mod tests {
         unsafe {
             std::env::remove_var(SPILL_DIR_ENV);
         }
-        assert!(
-            body.contains(
-                "\"top_volume\":{\"file_count\":1,\"total_bytes\":4,\"newest_file\":\"top_volume-dhan-490000.ilp\"}"
-            ),
-            "{body}"
+        let v: serde_json::Value = serde_json::from_str(&body).expect("valid json");
+        assert_eq!(v["categories"]["top_volume"]["file_count"], 1, "{body}");
+        assert_eq!(v["categories"]["top_volume"]["total_bytes"], 4, "{body}");
+        assert_eq!(
+            v["categories"]["top_volume"]["newest_file"],
+            "top_volume-dhan-490000.ilp"
         );
+        assert_eq!(v["categories"]["top_volume"]["truncated"], false);
     }
 
     #[test]
@@ -1517,7 +1705,8 @@ mod tests {
             b"12345",
         )
         .unwrap();
-        // In-progress .ilp.tmp and quarantined files must NOT be counted
+        // In-progress .ilp.tmp is excluded from active `audit`; quarantined files
+        // are excluded from `audit` and surfaced in `audit_quarantine`.
         fs::write(audit_order.join("partial.ilp.tmp"), b"999999").unwrap();
         fs::write(audit_quarantine.join("bad.ilp"), b"888888").unwrap();
 
@@ -1603,6 +1792,14 @@ mod tests {
         );
         assert_eq!(v["categories"]["audit"]["file_count"], 3, "{body}");
         assert_eq!(v["categories"]["audit"]["total_bytes"], 12, "{body}");
+        assert_eq!(
+            v["categories"]["audit_quarantine"]["file_count"], 1,
+            "{body}"
+        );
+        assert_eq!(
+            v["categories"]["audit_quarantine"]["total_bytes"], 6,
+            "{body}"
+        );
         assert_eq!(v["categories"]["dlq"]["file_count"], 2, "{body}");
         assert_eq!(v["categories"]["dlq"]["total_bytes"], 9, "{body}");
         assert_eq!(v["categories"]["cas_dlq"]["file_count"], 2, "{body}");
@@ -1632,5 +1829,12 @@ mod tests {
         let v2: serde_json::Value = serde_json::from_str(&body2).expect("valid json");
         assert_eq!(v2["categories"]["dlq"]["file_count"], 1, "{body2}");
         assert_eq!(v2["categories"]["dlq"]["total_bytes"], 8, "{body2}");
+
+        let (st, hdrs, err_body) =
+            service_unavailable_json("test_scan", "{\"error\":\"unavailable\"}");
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(hdrs[0], (header::CONTENT_TYPE, "application/json"));
+        assert_eq!(hdrs[1], (header::CACHE_CONTROL, "no-store"));
+        assert_eq!(err_body, "{\"error\":\"unavailable\"}");
     }
 }

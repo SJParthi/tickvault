@@ -531,6 +531,10 @@ fn legacy_datetime_max() -> chrono::DateTime<chrono::Utc> {
         .unwrap_or(chrono::DateTime::<chrono::Utc>::MAX_UTC)
 }
 
+/// Hard O(1) memory bound on distinct error signatures tracked in
+/// `tool_list_novel_signatures` so a cardinality bug cannot OOM the MCP server.
+const MAX_NOVEL_SIGNATURES: usize = 4_096;
+
 /// the retired reference implementation `tool_list_novel_signatures`. `Err` == the legacy
 /// OverflowError bands of `novel_cutoff` (computed FIRST, before any
 /// file I/O — same order as legacy's line-312 cutoff).
@@ -584,6 +588,9 @@ pub fn tool_list_novel_signatures(ctx: &Ctx, since_minutes: i64) -> Result<Value
             };
             if replace {
                 if !first_seen.contains_key(&sig) {
+                    if first_seen.len() >= MAX_NOVEL_SIGNATURES {
+                        continue;
+                    }
                     order.push(sig.clone());
                 }
                 first_seen.insert(
@@ -788,17 +795,31 @@ pub fn tool_signature_history(ctx: &Ctx, signature: &Value, limit: i64) -> Value
     })
 }
 
+const MAX_RUNBOOK_DEPTH: usize = 8;
+const MAX_RUNBOOK_FILES: usize = 1_024;
+
 /// Recursive `*.md` walk (legacy `Path.rglob("*.md")` equivalent for the
-/// runbook/rules trees — no symlinked dirs exist there).
+/// runbook/rules trees — no symlinked dirs exist there), bounded in depth and
+/// file count so a pathological tree cannot stall or OOM the MCP server.
 fn rglob_md(dir: &Path, out: &mut Vec<PathBuf>) {
+    rglob_md_bounded(dir, out, 0);
+}
+
+fn rglob_md_bounded(dir: &Path, out: &mut Vec<PathBuf>, depth: usize) {
+    if depth >= MAX_RUNBOOK_DEPTH || out.len() >= MAX_RUNBOOK_FILES {
+        return;
+    }
     let Ok(rd) = std::fs::read_dir(dir) else {
         return;
     };
     for entry in rd.flatten() {
+        if out.len() >= MAX_RUNBOOK_FILES {
+            break;
+        }
         let path = entry.path();
         let Ok(ft) = entry.file_type() else { continue };
         if ft.is_dir() {
-            rglob_md(&path, out);
+            rglob_md_bounded(&path, out, depth + 1);
         } else if ft.is_file() {
             let name = entry.file_name().to_string_lossy().into_owned();
             if legacy_fnmatch(&name, "*.md") {
@@ -810,6 +831,13 @@ fn rglob_md(dir: &Path, out: &mut Vec<PathBuf>) {
 
 /// the retired reference implementation `tool_find_runbook_for_code`.
 pub fn tool_find_runbook_for_code(ctx: &Ctx, code: &str) -> Value {
+    if code.trim().is_empty() {
+        return json!({
+            "code": code,
+            "matches": [],
+            "error": "code must not be empty",
+        });
+    }
     let root = &ctx.repo_root;
     let runbooks_dir = root.join("docs").join("runbooks");
     let rules_dir = root.join(".claude").join("rules");
@@ -938,6 +966,7 @@ pub fn tool_questdb_sql(ctx: &Ctx, query: &str) -> Value {
         "http://127.0.0.1:9000",
         None,
     );
+    let qdb = qdb.trim_end_matches('/');
     let full = format!("{qdb}/exec?query={}", legacy_urllib_quote(&sent));
     let client = match http_client(15) {
         Ok(c) => c,
@@ -1089,6 +1118,7 @@ pub fn tool_tickvault_api(ctx: &Ctx, path: &str, base_url: Option<&str>) -> Valu
         "http://127.0.0.1:3001",
         None,
     );
+    let api_url = api_url.trim_end_matches('/');
     let path = if path.starts_with('/') {
         path.to_string()
     } else {
@@ -1105,7 +1135,7 @@ pub fn tool_tickvault_api(ctx: &Ctx, path: &str, base_url: Option<&str>) -> Valu
         "http://127.0.0.1:9000",
         None,
     );
-    if same_origin(&api_url, &qdb_url) {
+    if same_origin(api_url, &qdb_url) {
         return json!({"ok": false, "error": API_BASE_IS_QUESTDB_REFUSAL});
     }
     let full = format!("{api_url}{path}");
@@ -1506,13 +1536,47 @@ fn latest_machine_app_log(log_dir: &Path, date: &str) -> Option<PathBuf> {
     None
 }
 
+/// Resolves the live application log file for `date` (`YYYY-MM-DD`).
+///
+/// `tracing_appender::rolling::hourly` stamps `machine/app.<YYYY-MM-DD>-HH`
+/// in UTC, so between `00:00` and `05:30` IST the live file carries `utc_date`
+/// (`ist_date - 1`). When `default_date_used` is true and `utc_date != date`,
+/// falls back to `utc_date` hourly then direct file.
+fn resolve_app_log_file(
+    log_dir: &Path,
+    date: &str,
+    utc_date: &str,
+    default_date_used: bool,
+) -> Option<PathBuf> {
+    let direct_file = config::pathlib_lexical(&log_dir.join(format!("app.{date}.log")));
+    if std::fs::symlink_metadata(&direct_file).is_ok() {
+        return Some(direct_file);
+    }
+    if let Some(hourly) = latest_machine_app_log(log_dir, date) {
+        return Some(hourly);
+    }
+    if default_date_used && utc_date != date {
+        if let Some(hourly_utc) = latest_machine_app_log(log_dir, utc_date) {
+            return Some(hourly_utc);
+        }
+        let utc_direct_file = config::pathlib_lexical(&log_dir.join(format!("app.{utc_date}.log")));
+        if std::fs::symlink_metadata(&utc_direct_file).is_ok() {
+            return Some(utc_direct_file);
+        }
+    }
+    None
+}
+
 /// the retired reference implementation `tool_app_log_tail`.
 pub fn tool_app_log_tail(ctx: &Ctx, limit: i64, date: Option<&str>) -> Value {
     let log_dir = ctx.logs_dir();
+    let now_utc = chrono::Utc::now();
+    let utc_date = now_utc.format("%Y-%m-%d").to_string();
+    let default_date_used = date.is_none();
     let date = match date {
         Some(d) => d.to_string(),
         // Wave-24: default to IST (UTC+05:30) so 00:00-05:30 IST reads today's log.
-        None => (chrono::Utc::now() + chrono::Duration::seconds(19_800))
+        None => (now_utc + chrono::Duration::seconds(19_800))
             .format("%Y-%m-%d")
             .to_string(),
     };
@@ -1523,14 +1587,8 @@ pub fn tool_app_log_tail(ctx: &Ctx, limit: i64, date: Option<&str>) -> Value {
             "log_dir": log_dir.to_string_lossy(),
         });
     }
-    // `pathlib_lexical` kept from the parity port; with the date shape
-    // checked above there is no `.` component left for it to drop.
-    let direct_file = config::pathlib_lexical(&log_dir.join(format!("app.{date}.log")));
-    let log_file = if std::fs::symlink_metadata(&direct_file).is_ok() {
-        direct_file
-    } else if let Some(hourly) = latest_machine_app_log(&log_dir, &date) {
-        hourly
-    } else {
+    let Some(log_file) = resolve_app_log_file(&log_dir, &date, &utc_date, default_date_used) else {
+        let direct_file = config::pathlib_lexical(&log_dir.join(format!("app.{date}.log")));
         return json!({
             "ok": false,
             "error": format!("log file not found: {}", direct_file.to_string_lossy()),
@@ -1832,7 +1890,10 @@ fn portal_url(env: &dyn Env) -> String {
 }
 
 fn portal_token(env: &dyn Env) -> String {
-    env.get("TICKVAULT_PORTAL_TOKEN").unwrap_or_default()
+    env.get("TICKVAULT_PORTAL_TOKEN")
+        .unwrap_or_default()
+        .trim()
+        .to_string()
 }
 
 fn cloudwatch_via_sigv4(
@@ -3657,6 +3718,68 @@ mod failure_arm_tests {
         let ok_out = tool_grep_codebase(&ctx, "OK_REGULAR_NEEDLE", None, None).unwrap();
         assert_eq!(ok_out["ok"], json!(true));
         assert_eq!(ok_out["match_count"], json!(1));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_wave25_mcp_bounds_empty_code_and_portal_token_trim() {
+        let base = std::env::temp_dir().join(format!("tv-mcp-w25-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let ctx = Ctx {
+            repo_root: base.clone(),
+            cfg: config::EndpointsConfig::default(),
+        };
+
+        // 1) Empty / whitespace code in tool_find_runbook_for_code fails closed.
+        let empty_out = tool_find_runbook_for_code(&ctx, "   ");
+        assert_eq!(empty_out["matches"], json!([]));
+        assert!(empty_out["error"].as_str().unwrap_or("").contains("empty"));
+
+        // 2) rglob_md respects MAX_RUNBOOK_DEPTH so deeply nested trees cannot recurse endlessly.
+        let mut deep = base.clone();
+        for i in 0..=MAX_RUNBOOK_DEPTH {
+            deep = deep.join(format!("d{i}"));
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("too_deep.md"), "# deep\n").unwrap();
+        std::fs::write(base.join("d0").join("ok.md"), "# ok\n").unwrap();
+        let mut found = Vec::new();
+        rglob_md(&base, &mut found);
+        assert_eq!(found.len(), 1);
+        assert!(found[0].ends_with("ok.md"));
+
+        // 3) portal_token trims trailing newline / whitespace.
+        let mut env_map = std::collections::BTreeMap::new();
+        env_map.insert(
+            "TICKVAULT_PORTAL_TOKEN".to_string(),
+            "  secret-token\r\n".to_string(),
+        );
+        let env = config::MapEnv(env_map);
+        assert_eq!(portal_token(&env), "secret-token");
+
+        // 4) resolve_app_log_file falls back to UTC-dated hourly & direct logs between 00:00-05:30 IST.
+        let log_dir = base.join("logs");
+        let machine_dir = log_dir.join("machine");
+        std::fs::create_dir_all(&machine_dir).unwrap();
+        let utc_direct = log_dir.join("app.2026-12-12.log");
+        std::fs::write(&utc_direct, "utc direct\n").unwrap();
+        assert_eq!(
+            resolve_app_log_file(&log_dir, "2026-12-13", "2026-12-12", true),
+            Some(utc_direct.clone())
+        );
+        // Explicit caller-pinned date must NOT silently fall back to UTC date.
+        assert_eq!(
+            resolve_app_log_file(&log_dir, "2026-12-13", "2026-12-12", false),
+            None
+        );
+        // UTC hourly file takes precedence over UTC direct file during 00:00-05:30 IST.
+        let utc_hourly = machine_dir.join("app.2026-12-12-22");
+        std::fs::write(&utc_hourly, "utc hourly\n").unwrap();
+        assert_eq!(
+            resolve_app_log_file(&log_dir, "2026-12-13", "2026-12-12", true),
+            Some(utc_hourly)
+        );
+
         let _ = std::fs::remove_dir_all(&base);
     }
 }

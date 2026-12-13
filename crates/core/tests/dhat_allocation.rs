@@ -161,6 +161,12 @@ fn dhat_all_parsers_zero_alloc() {
     let cas_stock_pkt = make_cas_stock_bytes(1333);
     let cas_idx_val_pkt = make_cas_index_value_bytes(13);
     let cas_idx_name_pkt = make_cas_index_name_bytes();
+    let cas_stock_trunc = cas_stock_pkt[..cas_stock_pkt.len() - 1].to_vec();
+    let cas_idx_val_trunc = cas_idx_val_pkt[..cas_idx_val_pkt.len() - 1].to_vec();
+    let cas_idx_name_trunc = cas_idx_name_pkt[..cas_idx_name_pkt.len() - 1].to_vec();
+    let mut cas_idx_name_blank = cas_idx_name_pkt.clone();
+    cas_idx_name_blank[4..25].fill(0);
+    let unknown_opcode = [99u8; 33];
     let burst_pkts: Vec<Vec<u8>> = (0..100)
         .map(|i| make_ticker_bytes(50000 + i, 100.0 + i as f32, 1_700_000_000 + i))
         .collect();
@@ -200,21 +206,26 @@ fn dhat_all_parsers_zero_alloc() {
             assert!(tickvault_core::parser::dispatch_frame(&cas_stock_pkt, 0).is_ok());
             assert!(tickvault_core::parser::dispatch_frame(&cas_idx_val_pkt, 0).is_ok());
             assert!(tickvault_core::parser::dispatch_frame(&cas_idx_name_pkt, 0).is_ok());
+            assert!(tickvault_core::parser::dispatch_frame(&cas_idx_name_blank, 0).is_ok());
 
             // 6. Burst: 100 ticker parses
             for pkt in &burst_pkts {
                 assert!(tickvault_core::parser::dispatch_frame(pkt, 0).is_ok());
             }
 
-            // 7. Error path: empty frame
+            // 7. Error paths: empty frame + unknown opcode + truncated CAS Code 9/10/11 frames
             assert!(tickvault_core::parser::dispatch_frame(empty, 0).is_err());
+            assert!(tickvault_core::parser::dispatch_frame(&unknown_opcode, 0).is_err());
+            assert!(tickvault_core::parser::dispatch_frame(&cas_stock_trunc, 0).is_err());
+            assert!(tickvault_core::parser::dispatch_frame(&cas_idx_val_trunc, 0).is_err());
+            assert!(tickvault_core::parser::dispatch_frame(&cas_idx_name_trunc, 0).is_err());
         },
     );
 
     assert_eq!(
         allocs_during, 0,
         "hot-path parsers allocated {} blocks — PRINCIPLE #1 VIOLATED.\n\
-         Breakdown: ticker + quote + depth + full + cas(9/10/11) + 100-burst + error path\n\
+         Breakdown: ticker + quote + depth + full + cas(9/10/11 valid + malformed) + 100-burst + error path\n\
          All dispatch_frame calls must be zero-allocation.",
         allocs_during
     );

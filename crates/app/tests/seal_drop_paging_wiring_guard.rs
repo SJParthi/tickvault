@@ -231,6 +231,31 @@ fn test_errcode_alarm_map_contains_aggregator_drop_01() {
 
 #[test]
 fn test_seal_drop_fallback_filter_matches_emitted_series_shape() {
+    // Wave-25 (2026-12-13): `tv_seal_writer_drain_dropped_total` is emitted
+    // directly by `seal_writer_loop.rs`, pre-registered at 0 in `main.rs`, and
+    // shipped via EMF in `deploy/aws/cloudwatch-agent.json`. Pin that single-
+    // writer chain and assert the retired duplicate log metric filter stays
+    // gone (two writers to the same metric/host tuple double-counted `Sum`).
+    let cw_agent = read_repo_file("../../deploy/aws/cloudwatch-agent.json");
+    assert!(
+        cw_agent.contains(DERIVED_METRIC),
+        "deploy/aws/cloudwatch-agent.json must EMF-ship {DERIVED_METRIC}"
+    );
+    let main_src = compact(&strip_line_comments(production_region(&read_repo_file(
+        "src/main.rs",
+    ))));
+    assert!(
+        main_src.contains(&format!("counter!(\"{DERIVED_METRIC}\").increment(0)")),
+        "main.rs must pre-register {DERIVED_METRIC} at 0 after recorder install"
+    );
+    let writer_src = compact(&strip_line_comments(production_region(&read_repo_file(
+        "../storage/src/seal_writer_loop.rs",
+    ))));
+    assert!(
+        writer_src.contains(&format!("counter!(\"{DERIVED_METRIC}\")")),
+        "seal_writer_loop.rs must emit {DERIVED_METRIC} directly on truly-dropped seals"
+    );
+
     // HCL comments stripped (2026-07-09 hostile-review MEDIUM fix): the tf
     // header comment itself mentions `ok_actions = []` — without stripping,
     // that comment satisfied the needle below even if the REAL attribute
@@ -238,30 +263,15 @@ fn test_seal_drop_fallback_filter_matches_emitted_series_shape() {
     let tf = strip_hcl_comments(&read_repo_file(
         "../../deploy/aws/terraform/seal-drop-alarm.tf",
     ));
-    // Filter pattern: real metric field + the dropped kind-slice (raw tf
-    // bytes carry \"dropped\" as backslash-quote sequences).
-    let pattern_needle = format!("{{ $.{DRAIN_COUNTER} = * && $.kind = \\\"dropped\\\" }}");
     assert!(
-        tf.contains(&pattern_needle),
-        "seal-drop-alarm.tf filter must match the real /metrics event shape: \
-         the {DRAIN_COUNTER} field AND $.kind = dropped (without the kind clause \
-         the busy submitted/flushed series would inflate the Sum); expected \
-         pattern body: {pattern_needle}"
+        !tf.contains("aws_cloudwatch_log_metric_filter"),
+        "seal-drop-alarm.tf must NOT duplicate EMF-shipped {DERIVED_METRIC} via a \
+         second aws_cloudwatch_log_metric_filter (double-counts Sum and wastes a filter slot)"
     );
     let compact_tf = compact(&tf);
     assert!(
-        compact_tf.contains(&format!("value=\"$.{DRAIN_COUNTER}\"")),
-        "the metric transformation must extract the per-scrape delta value from \
-         the real counter field $.{DRAIN_COUNTER}"
-    );
-    // The DERIVED name must be used by BOTH the transformation and the alarm
-    // (a kind-restricted slice must never reuse the raw counter identity —
-    // a future unfiltered extraction would double-count under Sum).
-    assert!(
-        compact_tf.contains(&format!("name=\"{DERIVED_METRIC}\""))
-            && compact_tf.contains(&format!("metric_name=\"{DERIVED_METRIC}\"")),
-        "both the metric_transformation name and the alarm metric_name must use \
-         the derived {DERIVED_METRIC} identity"
+        compact_tf.contains(&format!("metric_name=\"{DERIVED_METRIC}\"")),
+        "seal-drop-alarm.tf alarm metric_name must target EMF-shipped {DERIVED_METRIC}"
     );
     for needle in [
         "statistic=\"Sum\"",

@@ -170,6 +170,7 @@ fn grafana_operator_dashboard_json_is_valid_and_uses_only_shipped_metrics() {
     let mut sql_panels_checked = 0usize;
     let mut cas_audit_panels_checked = 0usize;
     let mut wal_panel_checked = false;
+    let mut drop_stat_panel_checked = false;
 
     for panel in panels {
         if panel.get("id").and_then(serde_json::Value::as_i64) == Some(6) {
@@ -192,6 +193,17 @@ fn grafana_operator_dashboard_json_is_valid_and_uses_only_shipped_metrics() {
                 "Panel 6 must use Minimum statistic so -1 blind probes are never masked by 0"
             );
             wal_panel_checked = true;
+        }
+        if panel.get("id").and_then(serde_json::Value::as_i64) == Some(11) {
+            let calcs = panel
+                .pointer("/options/reduceOptions/calcs")
+                .and_then(serde_json::Value::as_array)
+                .expect("Panel 11 must explicitly configure options.reduceOptions.calcs");
+            assert!(
+                calcs.iter().any(|c| c.as_str() == Some("sum")),
+                "Panel 11 (Critical Drops) must reduce with `sum` so permanent loss stays RED across the full dashboard window instead of resetting to 0/green 60s later: {calcs:?}"
+            );
+            drop_stat_panel_checked = true;
         }
         let Some(targets) = panel.get("targets").and_then(serde_json::Value::as_array) else {
             continue;
@@ -277,6 +289,10 @@ fn grafana_operator_dashboard_json_is_valid_and_uses_only_shipped_metrics() {
     assert!(
         wal_panel_checked,
         "Panel 6 WAL suspension check did not run"
+    );
+    assert!(
+        drop_stat_panel_checked,
+        "Panel 11 permanent-loss sum-reduction check did not run"
     );
     assert!(
         cw_metrics_checked >= 10,

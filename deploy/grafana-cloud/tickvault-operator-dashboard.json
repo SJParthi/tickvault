@@ -272,6 +272,13 @@
       },
       "gridPos": { "h": 4, "w": 6, "x": 18, "y": 5 },
       "id": 11,
+      "options": {
+        "reduceOptions": {
+          "calcs": ["sum"],
+          "fields": "",
+          "values": false
+        }
+      },
       "title": "Critical Tick / WAL / Spill Drops",
       "type": "stat",
       "targets": [
@@ -494,7 +501,7 @@
         {
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT dateadd('m', -330, ts) AS audited_at, to_str(trading_date_ist, 'yyyy-MM-dd') AS trading_date_ist, verdict, reason, cohort_fno_count, subscribed, aborted_today, abort_code, rows_staged, rows_encoded, db_cas_rows, dlq_rescued, dlq_replayed FROM cas_session_audit ORDER BY ts DESC LIMIT 30;",
+          "rawSql": "SELECT dateadd('m', -330, ts) AS audited_at, to_str(trading_date_ist, 'yyyy-MM-dd') AS trading_date_ist, verdict, reason, cohort_fno_count, subscribed, aborted_today, abort_code, rows_staged, rows_encoded, rows_spilled, rows_dropped, db_cas_rows, dlq_rescued, dlq_replayed FROM cas_session_audit ORDER BY ts DESC LIMIT 30;",
           "refId": "A"
         }
       ]

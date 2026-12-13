@@ -434,13 +434,15 @@ pub fn measure_day_work(today_ist: chrono::NaiveDate) -> DayWork {
     for table in AuditSpillTable::ALL {
         spill_files += waiting_spill_files(&table.default_dir());
     }
+    let cas_dlq_pending = tickvault_storage::cas_dlq::pending_cas_dlq_files(Path::new(
+        tickvault_storage::tick_persistence::TICK_SPILL_DIR,
+    ));
     if tickvault_storage::ilp_table_gate::EnsuredTables::current()
         .contains(tickvault_storage::ilp_table_gate::GatedTable::CasSnapshots)
     {
-        spill_files =
-            spill_files.saturating_add(tickvault_storage::cas_dlq::pending_cas_dlq_files(
-                Path::new(tickvault_storage::tick_persistence::TICK_SPILL_DIR),
-            ));
+        spill_files = spill_files.saturating_add(cas_dlq_pending);
+    } else {
+        spill_files_held_unensured = spill_files_held_unensured.saturating_add(cas_dlq_pending);
     }
     let seal_staged =
         tickvault_storage::seal_spill::staged_production_spill_records_for_day(today_ist)
@@ -841,9 +843,13 @@ pub fn spawn_drain_hold_supervisor(environment: String) -> tokio::task::JoinHand
             #[allow(clippy::cast_precision_loss)] // APPROVED: a bucket count, far below 2^53
             let floor_blocked = work.floor_blocked_buckets() as f64;
             metrics::gauge!(FLOOR_BLOCKED_BUCKETS_GAUGE).set(floor_blocked);
-            // An object the Brutex export placed is progress too (Quote 60).
+            // An object the Brutex export placed or a Tier-3 CAS DLQ row
+            // replayed is progress too (Quote 60 / Wave-25).
             let pass_rows = drain_progress_count(
-                crate::dhan_feed_stack::deferred_depth_pass::pass_rows_written_total(),
+                crate::dhan_feed_stack::deferred_depth_pass::pass_rows_written_total()
+                    .saturating_add(
+                        tickvault_storage::cas_persistence::cas_live_snapshot().dlq_replayed,
+                    ),
                 tickvault_storage::partition_archive::daily_export::objects_placed_total(),
             );
             // A due or running Brutex export is never released by the stall

@@ -67,7 +67,8 @@ use tickvault_storage::cas_persistence::{
     set_cas_window_state_with_base,
 };
 use tickvault_storage::cas_session_audit_persistence::{
-    CasSessionAuditRow, query_db_cas_rows_for_day, write_or_queue_cas_session_audit_row,
+    CasSessionAuditRow, CasSessionAuditWriteOutcome, query_db_cas_rows_for_day,
+    write_or_queue_cas_session_audit_row,
 };
 
 use super::{LiveIngest, capture_seq_from_frame_seq, counters, shutdown_requested};
@@ -147,9 +148,14 @@ pub(crate) fn publish_live_cas_universe(instruments: &[SubscribeInstrument]) {
         }
     }
     if !eligible.is_empty() {
-        if !cas_live_snapshot().window_active {
+        let snap = cas_live_snapshot();
+        if !snap.window_active {
             let truncated = eligible.len().saturating_sub(CAS_RESERVED_SLOTS);
-            set_cas_cohort_stats(eligible.len() as u64, 0, truncated as u64);
+            set_cas_cohort_stats(
+                eligible.len() as u64,
+                snap.cohort_fno_count,
+                truncated as u64,
+            );
         }
         LIVE_CAS_UNIVERSE.store(Arc::new(eligible));
     }
@@ -493,6 +499,19 @@ pub const fn classify_cas_session_verdict(
     abort_code: u16,
     delta: CasSessionDelta,
 ) -> (&'static str, &'static str) {
+    classify_cas_session_verdict_with_db(applied_subscribed, aborted_today, abort_code, delta, 1)
+}
+
+/// Pure `(verdict, reason)` classification including QuestDB `cas_snapshots`
+/// `count()` cross-check and wire-drop-all detection (Wave-25). O(1).
+#[must_use]
+pub const fn classify_cas_session_verdict_with_db(
+    applied_subscribed: usize,
+    aborted_today: bool,
+    abort_code: u16,
+    delta: CasSessionDelta,
+    db_cas_rows: i64,
+) -> (&'static str, &'static str) {
     if aborted_today {
         return match abort_code {
             tickvault_common::constants::DATA_API_INSTRUMENTS_EXCEED_LIMIT => {
@@ -514,7 +533,41 @@ pub const fn classify_cas_session_verdict(
     if delta.total_packets() == 0 {
         return ("zero_packets", "entitlement_or_blackout");
     }
+    if delta.rows_staged == 0 && delta.rows_dropped > 0 {
+        return ("all_dropped", "wire_rows_dropped");
+    }
+    if delta.rows_encoded > 0 && db_cas_rows == 0 {
+        return ("db_missing", "zero_db_rows_after_encode");
+    }
+    if db_cas_rows < 0 {
+        return ("db_unverified", "questdb_count_unavailable");
+    }
     ("ok", "window_complete")
+}
+
+/// Masks a latched abort disconnect code to `0` unless the latched day matches
+/// `session_day_ist` (prevents Day-1 `804` from leaking into Day-2 audit rows). O(1).
+#[must_use]
+pub const fn mask_session_abort_code(
+    aborted_day_ist: u32,
+    abort_code: u16,
+    session_day_ist: u32,
+) -> u16 {
+    if session_day_ist != 0 && aborted_day_ist == session_day_ist {
+        abort_code
+    } else {
+        0
+    }
+}
+
+/// Converts an IST session `NaiveDate` to IST midnight in IST-epoch nanoseconds
+/// so late Muhurat audits running past `00:00:00 IST` still file under their
+/// true `session_date` (Wave-25). O(1).
+#[must_use]
+pub fn ist_midnight_nanos(session_date: NaiveDate) -> i64 {
+    session_date.and_hms_opt(0, 0, 0).map_or(0, |dt| {
+        dt.and_utc().timestamp().saturating_mul(1_000_000_000)
+    })
 }
 
 /// Pure O(1) monotonic predicate deciding whether the active CAS window wait loop
@@ -707,15 +760,55 @@ async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>, questdb: Q
     // Latches the last completed IST trading day (`YYYYMMDD`) so a backward
     // NTP clock step across `unsubscribe_sod` can never re-enter the same day.
     let mut completed_session_day_ist: u32 = 0;
-    // Wave-24: remembers an empty-cohort attempt during today's CAS window so
-    // `cas_session_audit` still receives a durable `cohort_empty` receipt at 15:41.
-    let mut empty_cohort_day: Option<(u32, String, CasCohortSelection, &'static str)> = None;
+    // Wave-25: remembers an empty-cohort or socket-not-ready attempt during
+    // today's CAS window so `cas_session_audit` ALWAYS receives a durable SEBI
+    // receipt at window end, midnight rollover (even into a holiday/weekend),
+    // or unexpected channel close.
+    let mut pending_skip_day: Option<(
+        NaiveDate,
+        u32,
+        String,
+        CasCohortSelection,
+        &'static str,
+        &'static str,
+    )> = None;
 
     info!(
         boot_eligible_len = live_cas_universe().len(),
         "CAS live-feed scheduler armed on MainFeed Socket 0 (F&O-prioritized dynamic cohort, zero extra connections)"
     );
     loop {
+        let (today, now_sod) = current_ist_date_and_sod();
+        let today_yyyymmdd = yyyymmdd(today);
+        let sched_opt = cas_schedule_for_day(today);
+
+        // Flush any pending skip-day receipt before channel-close return,
+        // midnight rollover (including Muhurat -> weekend/holiday), or window end.
+        if let Some((_, p_day, _, _, _, _)) = pending_skip_day.as_ref() {
+            let expired = *p_day != today_yyyymmdd
+                || tx.is_closed()
+                || sched_opt.is_none_or(|s| now_sod >= s.unsubscribe_sod);
+            if expired
+                && completed_session_day_ist != *p_day
+                && let Some((s_date, s_day, date_str, sel, verdict, reason)) =
+                    pending_skip_day.take()
+            {
+                let _ = persist_daily_cas_audit_with_verdict(
+                    &questdb,
+                    (s_date, &date_str),
+                    &sel,
+                    0,
+                    (false, 0),
+                    CasSessionDelta::default(),
+                    Some((verdict, reason)),
+                )
+                .await;
+                completed_session_day_ist = s_day;
+            } else if expired {
+                pending_skip_day = None;
+            }
+        }
+
         if tx.is_closed() {
             set_cas_window_state(false, 0, 0);
             return;
@@ -724,31 +817,14 @@ async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>, questdb: Q
         if aborted_sync != 0 {
             record_cas_breaker_804_day(aborted_sync);
         }
-        let (today, now_sod) = current_ist_date_and_sod();
-        let Some(sched) = cas_schedule_for_day(today) else {
-            set_cas_window_state(false, 0, yyyymmdd(today));
+        let Some(sched) = sched_opt else {
+            set_cas_window_state(false, 0, today_yyyymmdd);
             let sleep_secs = u64::from(86_400_u32.saturating_sub(now_sod).saturating_add(60));
             tokio::time::sleep(Duration::from_secs(sleep_secs.min(3_600))).await;
             continue;
         };
 
         if completed_session_day_ist == sched.session_day_ist || now_sod >= sched.unsubscribe_sod {
-            if completed_session_day_ist != sched.session_day_ist
-                && let Some((day, date_str, sel, reason)) = empty_cohort_day.take()
-                && day == sched.session_day_ist
-            {
-                let _ = persist_daily_cas_audit_with_verdict(
-                    &questdb,
-                    &date_str,
-                    &sel,
-                    0,
-                    (false, 0),
-                    CasSessionDelta::default(),
-                    Some(("cohort_empty", reason)),
-                )
-                .await;
-                completed_session_day_ist = sched.session_day_ist;
-            }
             set_cas_window_state(false, 0, sched.session_day_ist);
             let sleep_secs = u64::from(86_400_u32.saturating_sub(now_sod).saturating_add(60));
             tokio::time::sleep(Duration::from_secs(sleep_secs.min(300))).await;
@@ -762,6 +838,8 @@ async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>, questdb: Q
             continue;
         }
 
+        let ist_date_str = today.format("%Y-%m-%d").to_string();
+
         // Mid-CAS boot guard: wait up to 30s for Socket 0's continuous
         // subscription to land FIRST so `socket0_continuous_len()` is populated
         // accurately before computing headroom and building the CAS cohort.
@@ -769,6 +847,22 @@ async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>, questdb: Q
         while subscribed_wall_ms(0).is_none() && tokio::time::Instant::now() < wait_deadline {
             if tx.is_closed() {
                 set_cas_window_state(false, 0, sched.session_day_ist);
+                let empty_sel = CasCohortSelection {
+                    instruments: Vec::new(),
+                    universe_eligible: live_cas_universe().len(),
+                    fno_included: 0,
+                    truncated: 0,
+                };
+                let _ = persist_daily_cas_audit_with_verdict(
+                    &questdb,
+                    (today, &ist_date_str),
+                    &empty_sel,
+                    0,
+                    (false, 0),
+                    CasSessionDelta::default(),
+                    Some(("socket_closed", "channel_closed_mid_boot")),
+                )
+                .await;
                 return;
             }
             tokio::time::sleep(CAS_MID_BOOT_POLL).await;
@@ -778,6 +872,24 @@ async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>, questdb: Q
         if subscribed_wall_ms(0).is_none()
             || cas_window_wait_expired(today, cur_date_after_wait, sod_now, sched.unsubscribe_sod)
         {
+            let skip_reason = if subscribed_wall_ms(0).is_none() {
+                "socket0_not_ready"
+            } else {
+                "window_expired_during_boot"
+            };
+            pending_skip_day = Some((
+                today,
+                sched.session_day_ist,
+                ist_date_str.clone(),
+                CasCohortSelection {
+                    instruments: Vec::new(),
+                    universe_eligible: live_cas_universe().len(),
+                    fno_included: 0,
+                    truncated: 0,
+                },
+                "socket_not_ready",
+                skip_reason,
+            ));
             set_cas_window_state(false, 0, sched.session_day_ist);
             error!(
                 code = ErrorCode::CasCapture01Anomaly.code_str(),
@@ -797,7 +909,6 @@ async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>, questdb: Q
         // reads today's (or up to 7d prior cached) F&O underlying artifact
         // off-worker so 100% of SEBI CAS 2.0 Phase-1 F&O stocks + Core NSE
         // indices always land first inside Socket 0's available headroom.
-        let ist_date_str = today.format("%Y-%m-%d").to_string();
         let (fno_spots, fno_date_loaded) = tokio::task::spawn_blocking(move || {
             load_fno_spot_instruments_with_fallback(
                 today,
@@ -867,10 +978,12 @@ async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>, questdb: Q
             } else {
                 "empty_universe"
             };
-            empty_cohort_day = Some((
+            pending_skip_day = Some((
+                today,
                 sched.session_day_ist,
                 ist_date_str.clone(),
                 selection,
+                "cohort_empty",
                 empty_reason,
             ));
             set_cas_window_state(false, 0, sched.session_day_ist);
@@ -885,7 +998,7 @@ async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>, questdb: Q
             tokio::time::sleep(CAS_EMPTY_COHORT_RETRY_PAUSE).await;
             continue;
         }
-        empty_cohort_day = None;
+        pending_skip_day = None;
 
         let start_snap = cas_live_snapshot();
         let (aborted, abort_code_pre) = cas_abort_state();
@@ -897,11 +1010,10 @@ async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>, questdb: Q
             let delta = CasSessionDelta::default();
             persist_daily_cas_audit(
                 &questdb,
-                &ist_date_str,
+                (today, &ist_date_str),
                 &selection,
                 0,
-                true,
-                abort_code_pre,
+                (true, abort_code_pre),
                 delta,
             )
             .await;
@@ -1066,6 +1178,33 @@ async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>, questdb: Q
                 }
                 Ok(Err(_)) => {
                     set_cas_window_state(false, 0, sched.session_day_ist);
+                    let delta = compute_cas_session_delta(start_snap, cas_live_snapshot());
+                    let (ab_day, ab_code) = cas_abort_state();
+                    let ab_today = ab_day == sched.session_day_ist;
+                    let ab_code_today =
+                        mask_session_abort_code(ab_day, ab_code, sched.session_day_ist);
+                    let override_v =
+                        (!ab_today).then_some(("socket_closed", "channel_closed_at_subscribe"));
+                    if !shutdown_requested() {
+                        error!(
+                            code = ErrorCode::CasCapture01Anomaly.code_str(),
+                            severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
+                            stage = "socket0_closed_mid_window",
+                            session_day_ist = sched.session_day_ist,
+                            abort_code = ab_code_today,
+                            "CAS-CAPTURE-01: Socket 0 command channel closed while sending CAS subscribe"
+                        );
+                    }
+                    let _ = persist_daily_cas_audit_with_verdict(
+                        &questdb,
+                        (today, &ist_date_str),
+                        &selection,
+                        0,
+                        (ab_today, ab_code_today),
+                        delta,
+                        override_v,
+                    )
+                    .await;
                     return;
                 }
                 Err(_) => {
@@ -1082,8 +1221,10 @@ async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>, questdb: Q
         }
 
         // Wait until unsubscribe time (watching midnight rollover, 804/805/806 abort,
-        // late subscribe ack after reconnect, reconnect replay promotion, and channel close).
+        // late subscribe ack after reconnect, late above_cap retry, reconnect replay
+        // promotion, and channel close).
         let mut aborted_mid_window = false;
+        let mut late_above_cap_retried = false;
         loop {
             if let Some(ref mut rx) = pending_ack {
                 match rx.try_recv() {
@@ -1092,6 +1233,61 @@ async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>, questdb: Q
                         let (aborted_now, _) = cas_abort_state();
                         if aborted_now != 0 {
                             record_cas_breaker_804_day(aborted_now);
+                        }
+                        if !late_above_cap_retried
+                            && matches!(
+                                outcome,
+                                CasOutcome::Refused {
+                                    reason: CasOutcome::REASON_ABOVE_CAP
+                                }
+                            )
+                        {
+                            late_above_cap_retried = true;
+                            let refreshed_cont =
+                                usize::try_from(socket0_continuous_len()).unwrap_or(0);
+                            let refreshed_budget =
+                                effective_cas_slot_budget(refreshed_cont, socket_cap);
+                            if refreshed_budget > 0 {
+                                let mut retrimmed = build_cas_cohort_prioritized(
+                                    &universe_snap,
+                                    &fno_spots,
+                                    refreshed_budget,
+                                );
+                                set_cas_cohort_stats(
+                                    retrimmed.universe_eligible as u64,
+                                    retrimmed.fno_included as u64,
+                                    retrimmed.truncated as u64,
+                                );
+                                let retry_cohort = std::mem::take(&mut retrimmed.instruments);
+                                selection = retrimmed;
+                                if !retry_cohort.is_empty() {
+                                    let (retry_tx, retry_rx) = tokio::sync::oneshot::channel();
+                                    let retry_cmd = LiveSubscriptionCommand::CasSubscribe {
+                                        instruments: retry_cohort,
+                                        session_day_ist: sched.session_day_ist,
+                                        expires_at,
+                                        ack: Some(retry_tx),
+                                    };
+                                    if matches!(
+                                        tokio::time::timeout(
+                                            CAS_CMD_SEND_TIMEOUT,
+                                            tx.send(retry_cmd),
+                                        )
+                                        .await,
+                                        Ok(Ok(()))
+                                    ) {
+                                        sent_subscribe = true;
+                                        pending_ack = Some(retry_rx);
+                                        warn!(
+                                            session_day_ist = sched.session_day_ist,
+                                            socket0_continuous = refreshed_cont,
+                                            refreshed_budget,
+                                            "CAS late above_cap ack arrived after reconnect; sent single trimmed retry"
+                                        );
+                                        continue;
+                                    }
+                                }
+                            }
                         }
                         let (subscribed, _) = cas_subscribe_applied_from_outcome(&outcome);
                         if subscribed > 0 && aborted_now != sched.session_day_ist {
@@ -1161,23 +1357,44 @@ async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>, questdb: Q
             }
             if tx.is_closed() {
                 set_cas_window_state(false, 0, sched.session_day_ist);
-                if applied_subscribed > 0 {
-                    if shutdown_requested() {
-                        info!(
-                            session_day_ist = sched.session_day_ist,
-                            "Socket 0 command channel closed during planned shutdown while CAS overlay active"
-                        );
-                    } else {
-                        error!(
-                            code = ErrorCode::CasCapture01Anomaly.code_str(),
-                            severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
-                            stage = "socket0_closed_mid_window",
-                            session_day_ist = sched.session_day_ist,
-                            abort_code = abort_code_now,
-                            "CAS-CAPTURE-01: Socket 0 command channel closed mid-CAS window"
-                        );
-                    }
+                let abort_code_today =
+                    mask_session_abort_code(aborted_now, abort_code_now, sched.session_day_ist);
+                if shutdown_requested() {
+                    info!(
+                        session_day_ist = sched.session_day_ist,
+                        applied_subscribed,
+                        "Socket 0 command channel closed during planned shutdown while CAS window open"
+                    );
+                } else {
+                    error!(
+                        code = ErrorCode::CasCapture01Anomaly.code_str(),
+                        severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
+                        stage = "socket0_closed_mid_window",
+                        session_day_ist = sched.session_day_ist,
+                        applied_subscribed,
+                        abort_code = abort_code_today,
+                        "CAS-CAPTURE-01: Socket 0 command channel closed mid-CAS window"
+                    );
                 }
+                let delta = compute_cas_session_delta(start_snap, cas_live_snapshot());
+                let override_verdict = (aborted_now != sched.session_day_ist).then_some((
+                    "socket_closed",
+                    if shutdown_requested() {
+                        "planned_shutdown_mid_window"
+                    } else {
+                        "channel_closed_mid_window"
+                    },
+                ));
+                let _ = persist_daily_cas_audit_with_verdict(
+                    &questdb,
+                    (today, &ist_date_str),
+                    &selection,
+                    applied_subscribed,
+                    (aborted_now == sched.session_day_ist, abort_code_today),
+                    delta,
+                    override_verdict,
+                )
+                .await;
                 return;
             }
             if cas_window_wait_expired(today, cur_date, cur_sod, sched.unsubscribe_sod) {
@@ -1191,6 +1408,7 @@ async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>, questdb: Q
         // Always send idempotent CasUnsubscribe whenever CasSubscribe reached Socket 0
         // OR any CAS overlay is live on the wire (covers DeferredToReconnect, partial
         // WireFailed, and late-ack so the overlay never leaks past 15:41).
+        let mut channel_closed_at_unsub = false;
         if !aborted_mid_window && (sent_subscribe || cas_overlay_live_len() > 0) {
             let (unsub_tx, unsub_rx) = tokio::sync::oneshot::channel();
             let unsub_cmd = LiveSubscriptionCommand::CasUnsubscribe {
@@ -1231,8 +1449,16 @@ async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>, questdb: Q
                     }
                 },
                 Ok(Err(_)) => {
-                    set_cas_window_state(false, 0, sched.session_day_ist);
-                    return;
+                    channel_closed_at_unsub = true;
+                    if !shutdown_requested() {
+                        error!(
+                            code = ErrorCode::CasCapture01Anomaly.code_str(),
+                            severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
+                            stage = "cas_unsubscribe_send_timeout",
+                            session_day_ist = sched.session_day_ist,
+                            "CAS-CAPTURE-01: Socket 0 command channel closed before CAS unsubscribe; still persisting daily SEBI audit"
+                        );
+                    }
                 }
                 Err(_) => {
                     error!(
@@ -1247,25 +1473,49 @@ async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>, questdb: Q
         }
 
         set_cas_window_state(false, 0, sched.session_day_ist);
-        let (aborted_final, abort_code_final) = cas_abort_state();
-        if aborted_final != 0 {
-            record_cas_breaker_804_day(aborted_final);
+        let (aborted_pre_settle, abort_code_pre_settle) = cas_abort_state();
+        if aborted_pre_settle != 0 {
+            record_cas_breaker_804_day(aborted_pre_settle);
         }
 
         // Unconditional end-of-window O(1) structured daily conservation,
         // silent-entitlement audit, QuestDB `count()` cross-check, AND durable
         // `cas_session_audit` SEBI 5-year table persistence.
         tokio::time::sleep(CAS_AUDIT_SETTLE).await;
+        // Wave-25: re-read `cas_abort_state()` AFTER settle so any late 15:41
+        // unsubscribe disconnect (`804`/`805`/`806`) is captured, and mask
+        // prior-day codes so Day-1 aborts never leak into Day-2 audit rows.
+        let (aborted_post_settle, abort_code_post_settle) = cas_abort_state();
+        if aborted_post_settle != 0 {
+            record_cas_breaker_804_day(aborted_post_settle);
+        }
+        let abort_code_today = {
+            let post = mask_session_abort_code(
+                aborted_post_settle,
+                abort_code_post_settle,
+                sched.session_day_ist,
+            );
+            if post != 0 {
+                post
+            } else {
+                mask_session_abort_code(
+                    aborted_pre_settle,
+                    abort_code_pre_settle,
+                    sched.session_day_ist,
+                )
+            }
+        };
         let end_snap = cas_live_snapshot();
         let delta = compute_cas_session_delta(start_snap, end_snap);
-        let aborted_today = aborted_mid_window || aborted_final == sched.session_day_ist;
+        let aborted_today = aborted_mid_window
+            || aborted_pre_settle == sched.session_day_ist
+            || aborted_post_settle == sched.session_day_ist;
         let db_cas_rows = persist_daily_cas_audit(
             &questdb,
-            &ist_date_str,
+            (today, &ist_date_str),
             &selection,
             applied_subscribed,
-            aborted_today,
-            abort_code_final,
+            (aborted_today, abort_code_today),
             delta,
         )
         .await;
@@ -1275,7 +1525,7 @@ async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>, questdb: Q
             subscribed = applied_subscribed,
             fno_included = selection.fno_included,
             aborted_today,
-            abort_code = abort_code_final,
+            abort_code = abort_code_today,
             stock_packets = delta.stock_packets,
             index_id_packets = delta.index_id_packets,
             index_name_packets = delta.index_name_packets,
@@ -1323,6 +1573,9 @@ async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>, questdb: Q
 
         // Latch completed day so a backward NTP step cannot re-enter today.
         completed_session_day_ist = sched.session_day_ist;
+        if channel_closed_at_unsub {
+            return;
+        }
         if aborted_mid_window
             && !sleep_until_window_end_or_closed(&tx, today, sched.unsubscribe_sod).await
         {
@@ -1333,19 +1586,18 @@ async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>, questdb: Q
 
 async fn persist_daily_cas_audit(
     questdb: &QuestDbConfig,
-    ist_date_str: &str,
+    session_day: (NaiveDate, &str),
     selection: &CasCohortSelection,
     applied_subscribed: usize,
-    aborted_today: bool,
-    abort_code: u16,
+    abort_info: (bool, u16),
     delta: CasSessionDelta,
 ) -> i64 {
     persist_daily_cas_audit_with_verdict(
         questdb,
-        ist_date_str,
+        session_day,
         selection,
         applied_subscribed,
-        (aborted_today, abort_code),
+        abort_info,
         delta,
         None,
     )
@@ -1354,7 +1606,7 @@ async fn persist_daily_cas_audit(
 
 async fn persist_daily_cas_audit_with_verdict(
     questdb: &QuestDbConfig,
-    ist_date_str: &str,
+    (session_date, ist_date_str): (NaiveDate, &str),
     selection: &CasCohortSelection,
     applied_subscribed: usize,
     (aborted_today, abort_code): (bool, u16),
@@ -1365,12 +1617,19 @@ async fn persist_daily_cas_audit_with_verdict(
         .await
         .unwrap_or(-1);
     let now_ist_nanos = CasSessionAuditRow::ist_nanos_from_utc_secs(chrono::Utc::now().timestamp());
+    let day_ist_nanos = ist_midnight_nanos(session_date);
     let (verdict, reason) = override_verdict.unwrap_or_else(|| {
-        classify_cas_session_verdict(applied_subscribed, aborted_today, abort_code, delta)
+        classify_cas_session_verdict_with_db(
+            applied_subscribed,
+            aborted_today,
+            abort_code,
+            delta,
+            db_cas_rows,
+        )
     });
     let row = CasSessionAuditRow {
         checked_at_ist_nanos: now_ist_nanos,
-        day_ist_nanos: now_ist_nanos,
+        day_ist_nanos,
         feed: Feed::Dhan,
         verdict,
         reason,
@@ -1394,7 +1653,20 @@ async fn persist_daily_cas_audit_with_verdict(
         dlq_replayed: i64::try_from(delta.dlq_replayed).unwrap_or(i64::MAX),
         db_cas_rows,
     };
-    let _outcome = write_or_queue_cas_session_audit_row(questdb, &row).await;
+    if matches!(
+        write_or_queue_cas_session_audit_row(questdb, &row).await,
+        CasSessionAuditWriteOutcome::Failed
+    ) {
+        error!(
+            code = ErrorCode::CasCapture01Anomaly.code_str(),
+            severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
+            stage = "cas_audit_spill_failed",
+            session_date = ist_date_str,
+            verdict,
+            reason,
+            "CAS-CAPTURE-01: failed both QuestDB /write and audit_spill for daily cas_session_audit receipt"
+        );
+    }
     db_cas_rows
 }
 
@@ -1990,6 +2262,99 @@ mod tests {
             before.window_active,
             before.overlay_subscribed,
             before.session_day_ist,
+        );
+    }
+
+    #[test]
+    fn test_wave25_verdict_with_db_abort_masking_muhurat_midnight_and_fno_count_preservation() {
+        let mut snap = CasLiveSnapshot {
+            stock_packets: 10,
+            rows_staged: 10,
+            rows_encoded: 10,
+            ..CasLiveSnapshot::default()
+        };
+        let clean_delta = compute_cas_session_delta(CasLiveSnapshot::default(), snap);
+        // 1) Normal OK when DB has rows.
+        assert_eq!(
+            classify_cas_session_verdict_with_db(100, false, 0, clean_delta, 10),
+            ("ok", "window_complete")
+        );
+        // 2) DB missing when encoded > 0 but QuestDB has 0 rows.
+        assert_eq!(
+            classify_cas_session_verdict_with_db(100, false, 0, clean_delta, 0),
+            ("db_missing", "zero_db_rows_after_encode")
+        );
+        // 3) DB unverified when QuestDB probe returned < 0 (-1 sentinel).
+        assert_eq!(
+            classify_cas_session_verdict_with_db(100, false, 0, clean_delta, -1),
+            ("db_unverified", "questdb_count_unavailable")
+        );
+        // 4) All dropped when packets arrived, rows_staged == 0, and every wire row dropped.
+        snap.rows_staged = 0;
+        snap.rows_encoded = 0;
+        snap.rows_dropped_non_finite = 10;
+        let all_dropped = compute_cas_session_delta(CasLiveSnapshot::default(), snap);
+        assert_eq!(
+            classify_cas_session_verdict_with_db(100, false, 0, all_dropped, 0),
+            ("all_dropped", "wire_rows_dropped")
+        );
+        // 5) Distinct abort reasons for 804 / 805 / 806 / unknown.
+        assert_eq!(
+            classify_cas_session_verdict_with_db(100, true, 804, clean_delta, 0),
+            ("aborted", "breaker_804")
+        );
+        assert_eq!(
+            classify_cas_session_verdict_with_db(100, true, 805, clean_delta, 0),
+            ("aborted", "disconnect_805")
+        );
+        assert_eq!(
+            classify_cas_session_verdict_with_db(100, true, 806, clean_delta, 0),
+            ("aborted", "disconnect_806")
+        );
+        assert_eq!(
+            classify_cas_session_verdict_with_db(100, true, 999, clean_delta, 0),
+            ("aborted", "socket_abort")
+        );
+
+        // 6) Cross-day abort masking prevents Day-1 abort_code leaking into Day-2 receipt.
+        assert_eq!(mask_session_abort_code(20_261_209, 804, 20_261_210), 0);
+        assert_eq!(mask_session_abort_code(20_261_210, 806, 20_261_210), 806);
+
+        // 7) Muhurat midnight rollover: `ist_midnight_nanos` anchors to `session_date`, not `now`.
+        let muhurat_day = NaiveDate::from_ymd_opt(2026, 11, 8).expect("date");
+        let day_nanos = ist_midnight_nanos(muhurat_day);
+        assert_eq!(day_nanos % (86_400 * 1_000_000_000), 0);
+        let next_day = NaiveDate::from_ymd_opt(2026, 11, 9).expect("date");
+        assert_eq!(
+            ist_midnight_nanos(next_day) - day_nanos,
+            86_400 * 1_000_000_000
+        );
+
+        // 8) `publish_live_cas_universe` preserves `cohort_fno_count` instead of zeroing it.
+        let saved = cas_live_snapshot();
+        set_cas_window_state(false, 0, saved.session_day_ist);
+        set_cas_cohort_stats(800, 224, 400);
+        publish_live_cas_universe(&[
+            SubscribeInstrument {
+                security_id: 1333,
+                segment: ExchangeSegment::NseEquity,
+            },
+            SubscribeInstrument {
+                security_id: 2885,
+                segment: ExchangeSegment::NseEquity,
+            },
+        ]);
+        assert_eq!(cas_live_snapshot().cohort_fno_count, 224);
+        assert_eq!(cas_live_snapshot().cohort_universe_len, 2);
+        set_cas_cohort_stats(
+            saved.cohort_universe_len,
+            saved.cohort_fno_count,
+            saved.cohort_truncated_count,
+        );
+        set_cas_window_state(
+            saved.window_active,
+            saved.overlay_subscribed,
+            saved.session_day_ist,
         );
     }
 }

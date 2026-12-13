@@ -1143,3 +1143,115 @@ fn post_cutover_frame_drain_with_reversion_guard_does_not_allocate() {
         stats.total_bytes
     );
 }
+
+#[test]
+fn test_dhat_cas_frame_ingest_stock_and_index_zero_alloc() {
+    use tickvault_app::dhan_feed_stack::{counters, drain_main_feed_frame};
+    use tickvault_common::constants::{
+        CAS_INDEX_NAME_PACKET_SIZE, CAS_INDEX_VALUE_PACKET_SIZE, CAS_STOCK_PACKET_SIZE,
+        EXCHANGE_SEGMENT_IDX_I, EXCHANGE_SEGMENT_NSE_EQ, RESPONSE_CODE_CAS_INDEX_NAME,
+        RESPONSE_CODE_CAS_INDEX_VALUE, RESPONSE_CODE_CAS_STOCK,
+    };
+    use tickvault_core::websocket::pool_budget::DhanEndpointType;
+    use tickvault_core::websocket::pool_supervisor::CapturedFrame;
+
+    let _serial = DHAT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    tickvault_core::parser::prewarm_dispatcher_counters();
+    tickvault_storage::cas_persistence::prewarm_cas_counters();
+
+    fn cas_bundle_bytes(step: u64) -> Vec<u8> {
+        let mut out = Vec::with_capacity(
+            CAS_STOCK_PACKET_SIZE + CAS_INDEX_VALUE_PACKET_SIZE + CAS_INDEX_NAME_PACKET_SIZE,
+        );
+        // 1) Code 9: Stock CAS (128 bytes) with ATO -0.01 sentinel at level 4
+        let mut stock = [0u8; CAS_STOCK_PACKET_SIZE];
+        stock[0] = RESPONSE_CODE_CAS_STOCK;
+        stock[1..3].copy_from_slice(&(CAS_STOCK_PACKET_SIZE as u16).to_le_bytes());
+        stock[3] = EXCHANGE_SEGMENT_NSE_EQ;
+        stock[4..8].copy_from_slice(&1333_u32.to_le_bytes());
+        let iep = 817.80_f32 + (step % 17) as f32 * 0.05;
+        stock[8..12].copy_from_slice(&iep.to_le_bytes());
+        stock[12..16].copy_from_slice(&5_137_854_i32.to_le_bytes());
+        stock[16..20].copy_from_slice(&3_872_091_i32.to_le_bytes());
+        let lvl4 = 20 + 4 * 20;
+        stock[lvl4 + 12..lvl4 + 16].copy_from_slice(&(-0.01_f32).to_le_bytes());
+        stock[lvl4 + 16..lvl4 + 20].copy_from_slice(&(-0.01_f32).to_le_bytes());
+        stock[120..124].copy_from_slice(&53_857_i32.to_le_bytes());
+        stock[124..128].copy_from_slice(&817.60_f32.to_le_bytes());
+        out.extend_from_slice(&stock);
+
+        // 2) Code 10: Index CAS by security_id (12 bytes)
+        let mut idx_id = [0u8; CAS_INDEX_VALUE_PACKET_SIZE];
+        idx_id[0] = RESPONSE_CODE_CAS_INDEX_VALUE;
+        idx_id[1..3].copy_from_slice(&(CAS_INDEX_VALUE_PACKET_SIZE as u16).to_le_bytes());
+        idx_id[3] = EXCHANGE_SEGMENT_IDX_I;
+        idx_id[4..8].copy_from_slice(&13_u32.to_le_bytes());
+        idx_id[8..12].copy_from_slice(&(25_349.65_f32 + (step % 11) as f32 * 0.1).to_le_bytes());
+        out.extend_from_slice(&idx_id);
+
+        // 3) Code 11: Swapped-header Index CAS by name (33 bytes)
+        let mut idx_name = [0u8; CAS_INDEX_NAME_PACKET_SIZE];
+        idx_name[0..2].copy_from_slice(&(CAS_INDEX_NAME_PACKET_SIZE as u16).to_le_bytes());
+        idx_name[2] = RESPONSE_CODE_CAS_INDEX_NAME;
+        idx_name[3] = EXCHANGE_SEGMENT_IDX_I;
+        idx_name[4..12].copy_from_slice(b"NIFTY 50");
+        idx_name[25..33].copy_from_slice(&(25_349.65_f64 + (step % 11) as f64 * 0.1).to_le_bytes());
+        out.extend_from_slice(&idx_name);
+        out
+    }
+
+    const WARMUP: u64 = 16;
+    const MEASURED: u64 = 512;
+    let c = counters();
+    let mut ingest = LiveIngest::new(TickWriter::for_test(Feed::Dhan), 8);
+
+    // Pre-build all frames before enabling DHAT so frame Vec allocations are excluded.
+    let all_frames: Vec<CapturedFrame> = (0..WARMUP + MEASURED)
+        .map(|n| CapturedFrame {
+            seq: 10_000 + n,
+            endpoint: DhanEndpointType::MainFeed,
+            connection_index: 0,
+            received_at: std::time::Instant::now(),
+            received_at_nanos: SESSION_RECEIPT_NANOS + (n as i64) * 1_000_000,
+            wal_backed: true,
+            bytes: cas_bundle_bytes(n).into(),
+        })
+        .collect();
+
+    for f in &all_frames[..WARMUP as usize] {
+        let _ = drain_main_feed_frame(&mut ingest, f, f.received_at_nanos, 1_000, c);
+    }
+    let before_snap = tickvault_storage::cas_persistence::cas_live_snapshot();
+
+    let profiler = dhat::Profiler::builder().testing().build();
+    for f in &all_frames[WARMUP as usize..] {
+        let _ = drain_main_feed_frame(&mut ingest, f, f.received_at_nanos, 1_000, c);
+    }
+    let stats = dhat::HeapStats::get();
+    drop(profiler);
+
+    let after_snap = tickvault_storage::cas_persistence::cas_live_snapshot();
+    assert_eq!(
+        after_snap.stock_packets - before_snap.stock_packets,
+        MEASURED,
+        "every Code 9 CAS stock packet must flow through cas::ingest_stock"
+    );
+    assert_eq!(
+        after_snap.index_id_packets - before_snap.index_id_packets,
+        MEASURED,
+        "every Code 10 CAS index-by-ID packet must flow through cas::ingest_index"
+    );
+    assert_eq!(
+        after_snap.index_name_packets - before_snap.index_name_packets,
+        MEASURED,
+        "every Code 11 CAS index-by-name packet must flow through cas::ingest_index"
+    );
+    assert!(
+        stats.total_blocks <= MAX_BLOCKS,
+        "PER-PACKET ALLOCATION ON THE LIVE CAS INGEST SEAM.\n\n\
+         {MEASURED} CAS frames x 3 packets (Code 9/10/11) allocated {} blocks ({} bytes); \
+         budget is {MAX_BLOCKS} blocks.",
+        stats.total_blocks,
+        stats.total_bytes
+    );
+}

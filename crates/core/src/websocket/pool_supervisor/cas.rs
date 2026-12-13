@@ -532,7 +532,7 @@ where
     S: DhanFeedSocket,
     K: FrameSink + ?Sized,
 {
-    let now = tokio::time::Instant::now();
+    let mut now = tokio::time::Instant::now();
     if supervisor.slot().endpoint != DhanEndpointType::MainFeed {
         answer_cas(
             ack,
@@ -560,6 +560,10 @@ where
             )
             .await
             {
+                cas_overlay.on_disconnect(
+                    supervisor.last_disconnect_code(),
+                    tokio::time::Instant::now(),
+                );
                 if matches!(decided, SupervisorAction::Park { .. }) {
                     cas_overlay.on_park();
                 }
@@ -584,6 +588,9 @@ where
                 );
                 return None;
             }
+            // Wave-25: refresh monotonic `now` after awaiting pre-unsubscribe so
+            // `expires_at`, `armed_for_804_until`, and `TOPUP_WIRE_BUDGET` stay exact.
+            now = tokio::time::Instant::now();
         } else {
             answer_cas(
                 ack,
@@ -714,13 +721,14 @@ where
                     | SupervisorAction::RefreshTokenThenDial { .. }
             )
         );
-        if is_permanent_park {
-            cas_overlay.on_park();
-        } else if run.decided.is_some() {
+        if run.decided.is_some() {
             cas_overlay.on_disconnect(
                 supervisor.last_disconnect_code(),
                 tokio::time::Instant::now(),
             );
+            if is_permanent_park {
+                cas_overlay.on_park();
+            }
         } else {
             reconcile_partial_cas_overlay(cas_overlay, run.sent, total, run.timed_out);
         }
@@ -808,6 +816,18 @@ where
     }
     cas_overlay.armed_for_804_until = Some(now + CAS_804_GRACE);
 
+    let finalize_decided = |cas_overlay: &mut CasOverlayState,
+                            supervisor: &ConnectionSupervisor,
+                            decided: &SupervisorAction| {
+        cas_overlay.on_disconnect(
+            supervisor.last_disconnect_code(),
+            tokio::time::Instant::now(),
+        );
+        if matches!(decided, SupervisorAction::Park { .. }) {
+            cas_overlay.on_park();
+        }
+    };
+
     let deadline = now + TOPUP_WIRE_BUDGET;
     let unsub_run = send_cas_batches(
         socket,
@@ -820,6 +840,10 @@ where
     )
     .await;
     if unsub_run.failed {
+        let decided = unsub_run.decided.unwrap_or_else(|| {
+            supervisor.on_event(ConnEvent::SubscribeFailed, std::time::Instant::now())
+        });
+        finalize_decided(cas_overlay, supervisor, &decided);
         error!(
             code = ErrorCode::CasCapture01Anomaly.code_str(),
             severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
@@ -839,9 +863,7 @@ where
                 timed_out: unsub_run.timed_out,
             },
         );
-        return unsub_run.decided.or_else(|| {
-            Some(supervisor.on_event(ConnEvent::SubscribeFailed, std::time::Instant::now()))
-        });
+        return Some(decided);
     }
 
     // Dual-model-safe IDX_I restore: cycle overlapping IDX_I instruments
@@ -869,6 +891,7 @@ where
         // Inter-leg pace (24 -> 18) while continuing to poll inbound frames.
         let pace_18 = (tokio::time::Instant::now() + CAS_BATCH_PACE).min(deadline);
         if let Some(decided) = read_until(socket, supervisor, sink, throttle, pace_18).await {
+            finalize_decided(cas_overlay, supervisor, &decided);
             answer_cas(
                 ack,
                 CasOutcome::WireFailed {
@@ -890,6 +913,10 @@ where
         )
         .await;
         if drop_run.failed {
+            let decided = drop_run.decided.unwrap_or_else(|| {
+                supervisor.on_event(ConnEvent::SubscribeFailed, std::time::Instant::now())
+            });
+            finalize_decided(cas_overlay, supervisor, &decided);
             error!(
                 code = ErrorCode::CasCapture01Anomaly.code_str(),
                 severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
@@ -909,13 +936,12 @@ where
                     timed_out: drop_run.timed_out,
                 },
             );
-            return drop_run.decided.or_else(|| {
-                Some(supervisor.on_event(ConnEvent::SubscribeFailed, std::time::Instant::now()))
-            });
+            return Some(decided);
         }
         // Inter-leg pace (18 -> 17) so broker settles 18 before 17 arrives.
         let pace_17 = (tokio::time::Instant::now() + CAS_BATCH_PACE).min(deadline);
         if let Some(decided) = read_until(socket, supervisor, sink, throttle, pace_17).await {
+            finalize_decided(cas_overlay, supervisor, &decided);
             answer_cas(
                 ack,
                 CasOutcome::WireFailed {
@@ -937,6 +963,10 @@ where
         )
         .await;
         if restore_run.failed {
+            let decided = restore_run.decided.unwrap_or_else(|| {
+                supervisor.on_event(ConnEvent::SubscribeFailed, std::time::Instant::now())
+            });
+            finalize_decided(cas_overlay, supervisor, &decided);
             error!(
                 code = ErrorCode::CasCapture01Anomaly.code_str(),
                 severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
@@ -956,9 +986,7 @@ where
                     timed_out: restore_run.timed_out,
                 },
             );
-            return restore_run.decided.or_else(|| {
-                Some(supervisor.on_event(ConnEvent::SubscribeFailed, std::time::Instant::now()))
-            });
+            return Some(decided);
         }
         idx_restored = restore_run.sent;
     }
@@ -1032,23 +1060,43 @@ where
     let cap =
         usize::try_from(guard.endpoint().max_instruments_per_connection()).unwrap_or(usize::MAX);
     if guard.len().saturating_add(cas_overlay.active.len()) > cap {
-        let cleared = cas_overlay.active.len();
-        cas_overlay.active.clear();
-        cas_overlay.expires_at = None;
-        cas_overlay.armed_for_804_until = None;
-        publish_overlay_live_len(0);
+        let headroom = cap.saturating_sub(guard.len());
+        if headroom == 0 {
+            let cleared = cas_overlay.active.len();
+            cas_overlay.active.clear();
+            cas_overlay.expires_at = None;
+            cas_overlay.armed_for_804_until = None;
+            publish_overlay_live_len(0);
+            error!(
+                code = ErrorCode::CasCapture01Anomaly.code_str(),
+                severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
+                stage = "cas_replay_skipped",
+                reason = CasOutcome::REASON_ABOVE_CAP,
+                continuous = guard.len(),
+                cleared_cas_instruments = cleared,
+                cap,
+                session_day_ist = cas_overlay.session_day_ist,
+                "CAS-CAPTURE-01: skipped mid-CAS reconnect overlay replay — zero headroom under 5,000 cap"
+            );
+            return None;
+        }
+        // Wave-25: `cas_overlay.active` is already priority-ordered (Core NSE
+        // Indices -> F&O underlyings -> remaining IDX_I -> remaining NSE_EQ),
+        // so truncating to remaining headroom preserves Tier-1/Tier-2 symbols.
+        let before = cas_overlay.active.len();
+        cas_overlay.active.truncate(headroom);
         error!(
             code = ErrorCode::CasCapture01Anomaly.code_str(),
             severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
-            stage = "cas_replay_skipped",
+            stage = "cas_trimmed_to_socket_cap",
             reason = CasOutcome::REASON_ABOVE_CAP,
             continuous = guard.len(),
-            cleared_cas_instruments = cleared,
+            before_cas_instruments = before,
+            trimmed_cas_instruments = headroom,
             cap,
             session_day_ist = cas_overlay.session_day_ist,
-            "CAS-CAPTURE-01: skipped mid-CAS reconnect overlay replay — joint continuous+CAS exceeds cap"
+            "CAS-CAPTURE-01: trimmed mid-CAS reconnect overlay to Socket-0 remaining headroom"
         );
-        return None;
     }
 
     let total = cas_overlay.active.len();
@@ -1065,11 +1113,14 @@ where
     )
     .await;
     if run.failed {
-        if run.decided.is_some() {
+        if let Some(ref decided) = run.decided {
             cas_overlay.on_disconnect(
                 supervisor.last_disconnect_code(),
                 tokio::time::Instant::now(),
             );
+            if matches!(decided, SupervisorAction::Park { .. }) {
+                cas_overlay.on_park();
+            }
         } else {
             reconcile_partial_cas_overlay(cas_overlay, run.sent, total, run.timed_out);
         }
@@ -2571,6 +2622,197 @@ mod tests {
             cas_abort_state(),
             (2026_1210, DATA_API_INSTRUMENTS_EXCEED_LIMIT)
         );
+        reset_cas_aborted_session_day_for_test();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_wave25_apply_cas_subscribe_disconnect_806_park_latches_abort_state() {
+        let _lock = CAS_ASYNC_LOCK.lock().await;
+        reset_cas_aborted_session_day_for_test();
+        let eq = SubscribeInstrument {
+            security_id: 1333,
+            segment: ExchangeSegment::NseEquity,
+        };
+        let guard = main_guard(5);
+        let sink = DummySink;
+        let mut throttle = DrainThrottle::default();
+        let (mut sock, state) = MockCasSocket::new();
+        {
+            let mut s = state.lock().expect("lock");
+            s.cas_sub_results.push_back(None);
+            s.recv_events.push_back((
+                Duration::from_millis(5),
+                SocketEvent::Closed {
+                    code: Some(DisconnectCode::DataApiSubscriptionRequired),
+                },
+            ));
+        }
+        let mut sup = live_supervisor(DhanEndpointType::MainFeed);
+        let mut overlay = CasOverlayState::default();
+        let exp = tokio::time::Instant::now() + Duration::from_secs(600);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let dec = apply_cas_subscribe(
+            &mut sock,
+            &mut sup,
+            &sink,
+            &mut throttle,
+            &guard,
+            &mut overlay,
+            vec![eq],
+            exp,
+            2026_1213,
+            Some(tx),
+        )
+        .await;
+        assert!(
+            matches!(dec, Some(SupervisorAction::Park { .. })),
+            "disconnect 806 must return SupervisorAction::Park: {dec:?}"
+        );
+        assert_eq!(
+            cas_abort_state(),
+            (2026_1213, DATA_API_NOT_SUBSCRIBED),
+            "806 Park during apply_cas_subscribe must latch CAS_ABORT_STATE before on_park clears armed_for_804_until"
+        );
+        assert_eq!(overlay.active_len(), 0);
+        assert_eq!(cas_overlay_live_len(), 0);
+        assert!(matches!(
+            rx.await.expect("ack"),
+            CasOutcome::WireFailed {
+                sent: 0,
+                total: 1,
+                ..
+            }
+        ));
+        reset_cas_aborted_session_day_for_test();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_wave25_apply_cas_unsubscribe_disconnect_804_latches_before_ack() {
+        let _lock = CAS_ASYNC_LOCK.lock().await;
+        reset_cas_aborted_session_day_for_test();
+        let eq = SubscribeInstrument {
+            security_id: 1333,
+            segment: ExchangeSegment::NseEquity,
+        };
+        let guard = main_guard(5);
+        let sink = DummySink;
+        let mut throttle = DrainThrottle::default();
+        let (mut sock, state) = MockCasSocket::new();
+        {
+            let mut s = state.lock().expect("lock");
+            s.cas_unsub_results.push_back(None);
+            s.recv_events.push_back((
+                Duration::from_millis(5),
+                SocketEvent::Closed {
+                    code: Some(DisconnectCode::InstrumentsExceedLimit),
+                },
+            ));
+        }
+        let mut sup = live_supervisor(DhanEndpointType::MainFeed);
+        let mut overlay = CasOverlayState::default();
+        overlay.active = vec![eq];
+        overlay.session_day_ist = 2026_1213;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let dec = apply_cas_unsubscribe(
+            &mut sock,
+            &mut sup,
+            &sink,
+            &mut throttle,
+            &guard,
+            &mut overlay,
+            2026_1213,
+            Some(tx),
+        )
+        .await;
+        assert!(dec.is_some());
+        assert!(matches!(
+            rx.await.expect("ack"),
+            CasOutcome::WireFailed {
+                sent: 0,
+                total: 1,
+                ..
+            }
+        ));
+        assert_eq!(
+            cas_abort_state(),
+            (2026_1213, DATA_API_INSTRUMENTS_EXCEED_LIMIT),
+            "apply_cas_unsubscribe must latch 804 BEFORE answering ack so the scheduler never misses unsubscribe aborts"
+        );
+        reset_cas_aborted_session_day_for_test();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_wave25_replay_cas_overlay_trims_to_headroom_and_clears_on_park() {
+        let _lock = CAS_ASYNC_LOCK.lock().await;
+        reset_cas_aborted_session_day_for_test();
+        let idx_nifty = SubscribeInstrument {
+            security_id: 13,
+            segment: ExchangeSegment::IdxI,
+        };
+        let eq_fno = SubscribeInstrument {
+            security_id: 1333,
+            segment: ExchangeSegment::NseEquity,
+        };
+        let eq_extra = SubscribeInstrument {
+            security_id: 9999,
+            segment: ExchangeSegment::NseEquity,
+        };
+        let sink = DummySink;
+        let mut throttle = DrainThrottle::default();
+
+        // 1. Partial headroom (4,998 continuous + 3 CAS -> trims to top 2 priority instruments)
+        let guard_4998 = main_guard(4_998);
+        let (mut sock, state) = MockCasSocket::new();
+        let mut sup = live_supervisor(DhanEndpointType::MainFeed);
+        let mut overlay = CasOverlayState::default();
+        overlay.active = vec![idx_nifty, eq_fno, eq_extra];
+        overlay.session_day_ist = 2026_1213;
+        overlay.expires_at = Some(tokio::time::Instant::now() + Duration::from_secs(300));
+        assert!(
+            replay_cas_overlay(
+                &mut sock,
+                &mut sup,
+                &sink,
+                &mut throttle,
+                &guard_4998,
+                &mut overlay,
+            )
+            .await
+            .is_none()
+        );
+        assert_eq!(overlay.active, vec![idx_nifty, eq_fno]);
+        assert_eq!(cas_overlay_live_len(), 2);
+        assert_eq!(state.lock().expect("lock").calls.len(), 1);
+
+        // 2. Permanent Park (810 invalid client ID) during replay must clear active overlay via on_park()
+        let (mut park_sock, park_state) = MockCasSocket::new();
+        {
+            let mut s = park_state.lock().expect("lock");
+            s.cas_sub_results.push_back(None);
+            s.recv_events.push_back((
+                Duration::from_millis(5),
+                SocketEvent::Closed {
+                    code: Some(DisconnectCode::ClientIdInvalid),
+                },
+            ));
+        }
+        let mut sup_park = live_supervisor(DhanEndpointType::MainFeed);
+        let dec = replay_cas_overlay(
+            &mut park_sock,
+            &mut sup_park,
+            &sink,
+            &mut throttle,
+            &guard_4998,
+            &mut overlay,
+        )
+        .await;
+        assert!(matches!(dec, Some(SupervisorAction::Park { .. })));
+        assert_eq!(
+            overlay.active_len(),
+            0,
+            "permanent Park during replay_cas_overlay must clear active overlay via on_park"
+        );
+        assert_eq!(cas_overlay_live_len(), 0);
         reset_cas_aborted_session_day_for_test();
     }
 }

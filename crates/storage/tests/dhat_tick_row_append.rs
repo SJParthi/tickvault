@@ -329,9 +329,42 @@ fn dhat_tick_row_append_is_zero_allocation() {
         );
         assert!(w.pending() >= before + 768);
     }
-    let cas_labels = CandleContractLabels::default();
+    // Wave-25: populate `CandleContractLabels` with >32B labels containing
+    // spaces and backslashes so symbol-escaping & contract-lookup paths are
+    // measured under DHAT for BOTH `OwnIlpBuffer` and `Library` buffers, plus
+    // replay constructors, aux-NaN depth, and drop paths (all 0B / 0 blocks).
+    let mut cas_labels = CandleContractLabels::default();
+    cas_labels.insert(
+        (1333, "NSE_EQ"),
+        std::sync::Arc::<str>::from("HDFCBANK EQ SERIES LONG CONTRACT\\LABEL 2026"),
+    );
+    cas_labels.insert(
+        (13, "IDX_I"),
+        std::sync::Arc::<str>::from("NIFTY 50 INDEX LONG CONTRACT\\LABEL 2026"),
+    );
+    let mut nan_depth = cas_depth;
+    nan_depth[2].bid_price = f32::NAN;
+    nan_depth[2].ask_price = f32::INFINITY;
+    let cas_stock_nan = tickvault_storage::cas_persistence::CasStockRow::from_wire(
+        1333,
+        1,
+        1_795_447_800_000_000_000,
+        500_004,
+        817.80,
+        5_137_854,
+        3_872_091,
+        53_857,
+        f32::NAN,
+        false,
+        nan_depth,
+    )
+    .expect("valid CAS stock row with NaN aux fields");
     let mut cas_buf = tickvault_storage::tick_ilp::OwnIlpBuffer::new();
-    cas_buf.reserve(4_096);
+    cas_buf.reserve(8_192);
+    let mut lib_buf = tickvault_storage::tick_ilp::TickRowBuffer::new(
+        tickvault_storage::tick_ilp::TickIlpEncoder::Library,
+    );
+    lib_buf.reserve(8_192);
     tickvault_storage::cas_persistence::append_cas_stock_row_with_labels(
         &mut cas_buf,
         "dhan",
@@ -339,6 +372,20 @@ fn dhat_tick_row_append_is_zero_allocation() {
         &cas_labels,
     )
     .expect("warm own cas stock encode");
+    tickvault_storage::cas_persistence::append_cas_stock_row_with_labels(
+        &mut cas_buf,
+        "dhan",
+        &cas_stock_nan,
+        &cas_labels,
+    )
+    .expect("warm own cas stock nan encode");
+    tickvault_storage::cas_persistence::append_cas_index_row_with_labels(
+        &mut cas_buf,
+        "dhan",
+        &cas_idx,
+        &cas_labels,
+    )
+    .expect("warm own cas index encode");
     tickvault_storage::cas_persistence::append_cas_index_row_with_labels(
         &mut cas_buf,
         "dhan",
@@ -346,18 +393,42 @@ fn dhat_tick_row_append_is_zero_allocation() {
         &cas_labels,
     )
     .expect("warm own cas index name encode");
+    tickvault_storage::cas_persistence::append_cas_stock_row_with_labels(
+        &mut lib_buf,
+        "dhan",
+        &cas_stock,
+        &cas_labels,
+    )
+    .expect("warm lib cas stock encode");
+    tickvault_storage::cas_persistence::append_cas_index_row_with_labels(
+        &mut lib_buf,
+        "dhan",
+        &cas_idx_name,
+        &cas_labels,
+    )
+    .expect("warm lib cas index name encode");
     let (bytes, blocks) = dhat_support::measure_with_phantom_retry(
         BUDGET_BYTES,
         BUDGET_BLOCKS,
         || {},
         || {
-            for _ in 0..256 {
+            for i in 0..256_i64 {
                 cas_buf.clear();
+                lib_buf.clear();
                 std::hint::black_box(
                     tickvault_storage::cas_persistence::append_cas_stock_row_with_labels(
                         &mut cas_buf,
                         "dhan",
                         &cas_stock,
+                        &cas_labels,
+                    )
+                    .is_ok(),
+                );
+                std::hint::black_box(
+                    tickvault_storage::cas_persistence::append_cas_stock_row_with_labels(
+                        &mut cas_buf,
+                        "dhan",
+                        &cas_stock_nan,
                         &cas_labels,
                     )
                     .is_ok(),
@@ -380,11 +451,83 @@ fn dhat_tick_row_append_is_zero_allocation() {
                     )
                     .is_ok(),
                 );
+                std::hint::black_box(
+                    tickvault_storage::cas_persistence::append_cas_stock_row_with_labels(
+                        &mut lib_buf,
+                        "dhan",
+                        &cas_stock,
+                        &cas_labels,
+                    )
+                    .is_ok(),
+                );
+                std::hint::black_box(
+                    tickvault_storage::cas_persistence::append_cas_index_row_with_labels(
+                        &mut lib_buf,
+                        "dhan",
+                        &cas_idx_name,
+                        &cas_labels,
+                    )
+                    .is_ok(),
+                );
+                // Replay constructors + drop paths (non-finite IEP, non-positive ts)
+                std::hint::black_box(
+                    tickvault_storage::cas_persistence::CasStockRow::from_wire_replay(
+                        1333,
+                        1,
+                        1_795_447_800_000_000_000 + i,
+                        900_000 + i,
+                        817.80,
+                        10,
+                        10,
+                        0,
+                        817.60,
+                        false,
+                        cas_depth,
+                    )
+                    .is_some(),
+                );
+                std::hint::black_box(
+                    tickvault_storage::cas_persistence::CasStockRow::from_wire(
+                        1333,
+                        1,
+                        1_795_447_800_000_000_000 + i,
+                        900_000 + i,
+                        f32::NAN,
+                        10,
+                        10,
+                        0,
+                        817.60,
+                        false,
+                        cas_depth,
+                    )
+                    .is_none(),
+                );
+                std::hint::black_box(
+                    tickvault_storage::cas_persistence::CasIndexRow::from_by_id_replay(
+                        13,
+                        0,
+                        1_795_447_800_000_000_000 + i,
+                        950_000 + i,
+                        25_000.0,
+                    )
+                    .is_some(),
+                );
+                std::hint::black_box(
+                    tickvault_storage::cas_persistence::CasIndexRow::from_by_name_replay(
+                        0,
+                        1_795_447_800_000_000_000 + i,
+                        960_000 + i,
+                        name_arr,
+                        10,
+                        25_000.0,
+                    )
+                    .is_some(),
+                );
             }
         },
     );
     assert!(
         bytes == BUDGET_BYTES && blocks == BUDGET_BLOCKS,
-        "OwnIlpBuffer CAS encoding allocated {bytes} bytes / {blocks} blocks"
+        "OwnIlpBuffer + Library CAS encoding (populated labels + aux-NaN + replay + drop paths) allocated {bytes} bytes / {blocks} blocks"
     );
 }

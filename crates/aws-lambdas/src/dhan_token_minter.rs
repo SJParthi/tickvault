@@ -169,18 +169,33 @@ pub fn build_mint_url(auth_base_url: &str) -> String {
 
 /// Is this plausibly a Dhan JWT?
 ///
-/// Dhan access tokens are JWTs — three base64url segments separated by dots,
-/// conventionally starting `eyJ`. This is a SHAPE check, not a validity check:
-/// its job is to stop an error string or an empty value from being written over
-/// a working token, not to prove the token authenticates.
+/// Dhan access tokens are JWTs — three non-empty base64url segments separated
+/// by exactly two dots (no whitespace, spaces, quotes, or punctuation).
+/// O(n) single-pass byte check with zero heap allocation: its job is to stop
+/// an error string (even a 3-sentence error with two periods) or an empty
+/// value from being written over a working token.
 #[must_use]
 pub fn looks_like_jwt(token: &str) -> bool {
     let token = token.trim();
     if token.len() < 40 {
         return false;
     }
-    let segments: Vec<&str> = token.split('.').collect();
-    segments.len() == 3 && segments.iter().all(|segment| !segment.is_empty())
+    let mut dots = 0u8;
+    let mut seg_len = 0usize;
+    for b in token.bytes() {
+        if b == b'.' {
+            if seg_len == 0 || dots == 2 {
+                return false;
+            }
+            dots += 1;
+            seg_len = 0;
+        } else if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' {
+            seg_len += 1;
+        } else {
+            return false;
+        }
+    }
+    dots == 2 && seg_len > 0
 }
 
 /// Truncates an upstream body so a huge or hostile response cannot flood the
@@ -228,7 +243,8 @@ pub fn parse_mint_response(body: &str) -> Result<SecretString, MintError> {
     let token = parsed
         .get("accessToken")
         .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| MintError::NoToken("no `accessToken` field in the response".to_string()))?;
+        .ok_or_else(|| MintError::NoToken("no `accessToken` field in the response".to_string()))?
+        .trim();
 
     if !looks_like_jwt(token) {
         return Err(MintError::MalformedToken(format!(
@@ -424,11 +440,12 @@ impl SecretStore for SsmSecretStore<'_> {
             .and_then(aws_sdk_ssm::types::Parameter::value)
             .ok_or_else(|| MintError::CredentialRead(format!("{path}: parameter has no value")))?;
 
-        if value.trim().is_empty() {
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
             return Err(MintError::CredentialRead(format!("{path}: value is empty")));
         }
 
-        Ok(SecretString::from(value.to_string()))
+        Ok(SecretString::from(trimmed.to_string()))
     }
 
     // TEST-EXEMPT: thin live-AWS shell — the refusal that protects it is covered by the fake-driven orchestration tests.
@@ -662,6 +679,10 @@ where
     }
 }
 
+/// Hard byte ceiling on `generateAccessToken` HTTP response bodies (64 KiB).
+/// Prevents an oversized hostile/proxy response from exhausting Lambda RAM.
+const MAX_MINT_RESPONSE_BYTES: usize = 64 * 1024;
+
 /// ONE mint attempt with the CURRENT step's code — no freshness wait, no retry.
 ///
 /// # Errors
@@ -680,7 +701,7 @@ async fn mint_token_once(
     // `url` is logged WITHOUT them — it carries no query string by construction.
     info!(url = %url, "minting a fresh Dhan access token");
 
-    let response = http
+    let mut response = http
         .post(&url)
         .query(&[
             ("dhanClientId", credentials.client_id.expose_secret()),
@@ -696,7 +717,30 @@ async fn mint_token_once(
         })?;
 
     let status = response.status();
-    let body = response.text().await.unwrap_or_default();
+    let mut raw = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|err| MintError::Transport(describe_transport_error(&err)))?
+    {
+        let remaining = MAX_MINT_RESPONSE_BYTES.saturating_sub(raw.len());
+        if remaining == 0 {
+            if status.is_success() {
+                return Err(MintError::Transport(
+                    "response body exceeded 64 KiB cap".to_string(),
+                ));
+            }
+            break;
+        }
+        let take = chunk.len().min(remaining);
+        raw.extend_from_slice(&chunk[..take]);
+        if take < chunk.len() && status.is_success() {
+            return Err(MintError::Transport(
+                "response body exceeded 64 KiB cap".to_string(),
+            ));
+        }
+    }
+    let body = String::from_utf8_lossy(&raw).into_owned();
 
     if !status.is_success() {
         return Err(MintError::HttpStatus {
@@ -762,23 +806,25 @@ pub async fn run_mint_and_publish_with<S: SecretStore, M: TokenMinter>(
     service: &str,
 ) -> Result<String, MintError> {
     let credentials = fetch_credentials_from(store, environment, service).await?;
-    let token = minter.mint(&credentials).await?;
+    let raw_token = minter.mint(&credentials).await?;
+    let trimmed = raw_token.expose_secret().trim();
 
     // THE GATE. A non-JWT value never reaches the write, so an error body or a
     // truncated response can never replace a working token. It sits here rather
     // than only inside the minter so the module's headline safety property is
     // true for ANY `TokenMinter`, not just the one that validates internally.
-    if !looks_like_jwt(token.expose_secret()) {
+    if !looks_like_jwt(trimmed) {
         warn!(
-            token_len = token.expose_secret().len(),
+            token_len = trimmed.len(),
             "refusing to publish — the minted value is not JWT-shaped; the \
              previous token is left in place"
         );
         return Err(MintError::MalformedToken(format!(
             "minted value is not JWT-shaped (len {})",
-            token.expose_secret().len()
+            trimmed.len()
         )));
     }
+    let token = SecretString::from(trimmed.to_string());
 
     // Length only — never the value.
     info!(
@@ -819,12 +865,16 @@ pub async fn run_mint_and_publish(
 
 /// Builds the HTTP client used for the mint.
 ///
+/// Disables HTTP redirects (`Policy::none()`) so credentials carried in the
+/// mint URL query string can never be forwarded to an unexpected host.
+///
 /// # Errors
 ///
 /// Returns [`MintError::Transport`] if the client cannot be constructed.
 pub fn build_http_client() -> Result<reqwest::Client, MintError> {
     reqwest::Client::builder()
         .timeout(Duration::from_secs(MINT_TIMEOUT_SECS))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|err| MintError::Transport(format!("could not build HTTP client: {err}")))
 }
@@ -2894,6 +2944,81 @@ mod tests {
                 .await
                 .expect_err("an unparsable URL must fail");
             assert_eq!(describe_transport_error(&err), "transport error");
+        }
+
+        #[tokio::test]
+        async fn test_wave25_minter_hardening_strict_jwt_no_redirect_body_cap_and_trim() {
+            // 1) Two-period error sentences and non-base64url chars are rejected by looks_like_jwt.
+            assert!(!looks_like_jwt(
+                "Error 500 occurred. Please retry later. Contact support."
+            ));
+            assert!(!looks_like_jwt(
+                "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.sig with spaces"
+            ));
+            assert!(!looks_like_jwt(
+                "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.a.extra_dot"
+            ));
+
+            // 2) Whitespace around a valid JWT is trimmed cleanly before publish.
+            let jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
+            let padded_body = format!(r#"{{"accessToken":"  {jwt}\n"}}"#);
+            let parsed = parse_mint_response(&padded_body).expect("trimmed jwt parses");
+            assert_eq!(parsed.expose_secret(), jwt);
+
+            // 3) HTTP 302 redirect is NOT followed (Policy::none -> HttpStatus 302, never leaks creds).
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                if let Ok((mut stream, _)) = listener.accept().await {
+                    let mut buf = [0u8; 2048];
+                    let _ = stream.read(&mut buf).await;
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                    let _ = stream.shutdown().await;
+                }
+            });
+            let http = build_http_client().expect("client builds");
+            let creds = DhanCredentials {
+                client_id: SecretString::from("1100000001".to_string()),
+                pin: SecretString::from("123456".to_string()),
+                totp_secret: SecretString::from("JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP".to_string()),
+            };
+            let err = mint_token_once(&http, &format!("http://127.0.0.1:{port}"), &creds)
+                .await
+                .expect_err("302 redirect must be refused without following");
+            assert!(
+                matches!(err, MintError::HttpStatus { status: 302, .. }),
+                "expected HttpStatus 302, got {err:?}"
+            );
+
+            // 4) 200 OK body exceeding 64 KiB is rejected with MintError::Transport.
+            let big_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let big_port = big_listener.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                if let Ok((mut stream, _)) = big_listener.accept().await {
+                    let mut buf = [0u8; 2048];
+                    let _ = stream.read(&mut buf).await;
+                    let huge = "a".repeat(MAX_MINT_RESPONSE_BYTES + 1024);
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{huge}",
+                        huge.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                }
+            });
+            let big_err = mint_token_once(&http, &format!("http://127.0.0.1:{big_port}"), &creds)
+                .await
+                .expect_err("oversized 200 body must fail closed");
+            assert!(
+                matches!(big_err, MintError::Transport(ref msg) if msg.contains("64 KiB")),
+                "expected 64 KiB cap error, got {big_err:?}"
+            );
         }
     }
 }

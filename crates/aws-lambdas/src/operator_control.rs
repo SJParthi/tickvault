@@ -1338,24 +1338,24 @@ pub fn feed_toggle_commands(feed: &str, enabled: bool) -> Vec<String> {
     let body = format!("{{\"enabled\": {enabled}}}");
     vec![
         "set +e".to_string(),
-        // Wave-24: POST /api/feeds/{feed} requires API bearer auth (`require_bearer_auth`).
+        // Wave-25: POST /api/feeds/{feed} requires API bearer auth (`require_bearer_auth`).
         // Read `/tickvault/<env>/api/bearer-token` on-box (EC2 IAM role already grants
-        // read-only SSM access) and pass via a `chmod 600` curl config file so the secret
-        // never appears on `ps` argv or SSM stdout.
-        "HDR=$(mktemp /tmp/tv-ft-hdr.XXXXXX); chmod 600 \"$HDR\"".to_string(),
-        "ENV_NAME=\"${TICKVAULT_ENV:-prod}\"; TOK=$(aws ssm get-parameter --region \"${AWS_REGION:-ap-south-1}\" --name \"/tickvault/${ENV_NAME}/api/bearer-token\" --with-decryption --query Parameter.Value --output text 2>/dev/null); [ -n \"$TOK\" ] && printf 'header = \"Authorization: Bearer %s\"\\n' \"$TOK\" > \"$HDR\"".to_string(),
+        // read-only SSM access) with bounded timeout, escape for curl `-K`, use unique
+        // `chmod 600` temp files with EXIT trap so neither secret nor response leaks.
+        "HDR=$(mktemp /tmp/tv-ft-hdr.XXXXXX); BODY=$(mktemp /tmp/tv-ft-body.XXXXXX); chmod 600 \"$HDR\" \"$BODY\"; trap 'rm -f \"$HDR\" \"$BODY\"' EXIT".to_string(),
+        "ENV_NAME=\"${TV_ENVIRONMENT:-${ENVIRONMENT:-${TICKVAULT_ENV:-prod}}}\"; TOK=$(timeout 8 aws ssm get-parameter --region \"${AWS_REGION:-ap-south-1}\" --name \"/tickvault/${ENV_NAME}/api/bearer-token\" --with-decryption --query Parameter.Value --output text 2>/dev/null); TOK=${TOK//\\\\/\\\\\\\\}; TOK=${TOK//\\\"/\\\\\\\"}; [ -n \"$TOK\" ] && printf 'header = \"Authorization: Bearer %s\"\\n' \"$TOK\" > \"$HDR\"".to_string(),
         // -w %{http_code} captures the app's status; the body goes to a temp
         // file so status + body are cleanly separable in the labeled output.
         format!(
-            "echo \"FEED_TOGGLE_STATUS=$(curl -sS --max-time 8 -K \"$HDR\" -o /tmp/tv-feed-toggle.json \
+            "echo \"FEED_TOGGLE_STATUS=$(curl -sS --max-time 8 -K \"$HDR\" -o \"$BODY\" \
 -w %{{http_code}} -X POST -H 'content-type: application/json' -d '{body}' \
 http://127.0.0.1:3001/api/feeds/{feed} 2>/dev/null)\""
         ),
         "rm -f \"$HDR\"".to_string(),
         "echo \"FEED_TOGGLE_BODY_BEGIN\"".to_string(),
-        "cat /tmp/tv-feed-toggle.json 2>/dev/null; echo".to_string(),
+        "cat \"$BODY\" 2>/dev/null; echo".to_string(),
         "echo \"FEED_TOGGLE_BODY_END\"".to_string(),
-        "rm -f /tmp/tv-feed-toggle.json".to_string(),
+        "rm -f \"$BODY\"".to_string(),
     ]
 }
 
@@ -2558,7 +2558,10 @@ impl AwsShell {
             .await
         {
             Ok(out) => out.parameter.and_then(|p| p.value).unwrap_or_default(),
-            Err(_) => String::new(),
+            Err(err) => {
+                tracing::warn!(param, %err, "SSM get_parameter failed; failing closed with empty value");
+                String::new()
+            }
         }
     }
 
