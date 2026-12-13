@@ -3346,6 +3346,79 @@ garbage line without a number x
             disk_backlog.tiles[1].detail
         );
 
+        // Wave-25: cover remaining detail branches in `cas_section`:
+        // (1) live packets > 0 alongside waiting disk files & quarantined fallback files;
+        // (2) total == 0 with spilled, WAL-deferred, DLQ-rescued/replayed, and dropped rows.
+        let live_with_disk = cas_section(
+            &CasLiveSnapshot {
+                enabled: true,
+                window_active: true,
+                overlay_subscribed: 215,
+                session_day_ist: 20_261_209,
+                stock_packets: 120,
+                rows_staged: 120,
+                rows_encoded: 120,
+                last_packet_utc_secs: now_utc - 5,
+                dlq_on_disk_files: 1,
+                dlq_on_disk_bytes: 2_048,
+                dlq_corrupt_files: 1,
+                dlq_corrupt_bytes: 512,
+                ..CasLiveSnapshot::default()
+            },
+            now_utc,
+            0,
+            215,
+            true,
+            true,
+            false,
+        );
+        assert_eq!(live_with_disk.tiles[1].status, Light::Amber);
+        assert!(
+            live_with_disk.tiles[1]
+                .detail
+                .contains("1 file(s) waiting on disk"),
+            "detail: {}",
+            live_with_disk.tiles[1].detail
+        );
+        assert!(
+            live_with_disk.tiles[1]
+                .detail
+                .contains("1 quarantined fallback file(s)"),
+            "detail: {}",
+            live_with_disk.tiles[1].detail
+        );
+
+        let zero_live_all_counters = cas_section(
+            &CasLiveSnapshot {
+                enabled: true,
+                rows_spilled: 4,
+                rows_wal_deferred: 3,
+                dlq_rescued: 2,
+                dlq_replayed: 1,
+                rows_dropped_invalid_wire: 5,
+                ..CasLiveSnapshot::default()
+            },
+            now_utc,
+            0,
+            0,
+            true,
+            true,
+            false,
+        );
+        assert_eq!(zero_live_all_counters.tiles[1].status, Light::Amber);
+        for needle in [
+            "queued for replay 4",
+            "deferred to replay log 3",
+            "rescued to fallback 2 (replayed 1)",
+            "dropped 5 invalid",
+        ] {
+            assert!(
+                zero_live_all_counters.tiles[1].detail.contains(needle),
+                "expected '{needle}' in detail: {}",
+                zero_live_all_counters.tiles[1].detail
+            );
+        }
+
         // Wave-23: quarantined-only (0 waiting) omits "0 file(s) waiting on disk";
         // post-restart WAL refold encode_failed (total == 0) still surfaces Amber;
         // mid-window breaker_tripped turns packets_tile Amber too.

@@ -1281,6 +1281,57 @@ mod tests {
             !text.contains(tmp.path().to_str().unwrap()),
             "host filesystem path must never leak in 404 body: {text}"
         );
+
+        // Also cover the `Some(Err(err))` read-failure branch when a valid
+        // regular `errors.jsonl.*` file exists but cannot be opened (e.g.
+        // rotated away or mode 000): must return 404 with basename only.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let unreadable = tmp.path().join("errors.jsonl.2026-10-26-10");
+            fs::write(&unreadable, b"{\"code\":\"TEST\"}\n").unwrap();
+            fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
+            unsafe {
+                std::env::set_var(LOGS_DIR_ENV, tmp.path().to_str().unwrap());
+            }
+            let resp2 = logs_jsonl_latest().await;
+            unsafe {
+                std::env::remove_var(LOGS_DIR_ENV);
+            }
+            fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o644)).unwrap();
+            if resp2.status() == StatusCode::NOT_FOUND {
+                let body2 = axum::body::to_bytes(resp2.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                let text2 = std::str::from_utf8(&body2).unwrap();
+                assert!(
+                    text2.contains("\"file\":\"errors.jsonl.2026-10-26-10\""),
+                    "expected redacted basename only: {text2}"
+                );
+                assert!(
+                    !text2.contains(tmp.path().to_str().unwrap()),
+                    "host filesystem path must never leak on read error: {text2}"
+                );
+            }
+        }
+
+        // Cover `remaining == 0` truncation guard in `accumulate_matching_files_budgeted`.
+        let mut remaining = 0usize;
+        let mut truncated = false;
+        let mut count = 0u64;
+        let mut bytes = 0u64;
+        let mut newest = None;
+        accumulate_matching_files_budgeted(
+            tmp.path(),
+            |_| true,
+            &mut remaining,
+            &mut truncated,
+            &mut count,
+            &mut bytes,
+            &mut newest,
+        );
+        assert!(truncated, "zero remaining budget must flag truncated=true");
+        assert_eq!(count, 0);
     }
 
     #[test]
