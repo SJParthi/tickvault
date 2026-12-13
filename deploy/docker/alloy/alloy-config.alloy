@@ -104,7 +104,10 @@ loki.process "errors_jsonl" {
 // ---- Full app log (dev mode, cargo run) ----
 
 local.file_match "app_logs" {
-  path_targets = [{"__path__" = "/var/log/tv-app/app.*.log"}]
+  path_targets = [
+    {"__path__" = "/var/log/tv-app/machine/app.2*"},
+    {"__path__" = "/var/log/tv-app/app.*.log"},
+  ]
 }
 
 loki.source.file "app_logs" {

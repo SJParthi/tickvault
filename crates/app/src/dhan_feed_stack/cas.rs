@@ -1828,6 +1828,8 @@ mod tests {
     use tickvault_common::constants::CAS_INDEX_NAME_LEN;
     use tickvault_common::tick_types::MarketDepthLevel;
 
+    static CAS_APP_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     fn inst(seg: ExchangeSegment, id: u64) -> SubscribeInstrument {
         SubscribeInstrument {
             segment: seg,
@@ -1837,6 +1839,7 @@ mod tests {
 
     #[test]
     fn test_set_cas_feed_enabled_and_cas_feed_enabled_and_yyyymmdd() {
+        let _lock = CAS_APP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let prev = cas_feed_enabled();
         set_cas_feed_enabled(true);
         assert!(cas_feed_enabled());
@@ -1851,6 +1854,7 @@ mod tests {
     #[test]
     fn test_publish_live_cas_universe_and_live_cas_universe_and_cas_subscribe_applied_from_outcome()
     {
+        let _lock = CAS_APP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let prev = live_cas_universe();
         let fresh = vec![
             inst(ExchangeSegment::NseFno, 99_999),
@@ -2065,6 +2069,7 @@ mod tests {
 
     #[test]
     fn test_ingest_stock_and_ingest_index_isolate_ticks_and_wal_refold_counters() {
+        let _lock = CAS_APP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut ingest = LiveIngest::new(
             tickvault_storage::tick_persistence::TickWriter::for_test(Feed::Dhan),
             64,
@@ -2172,6 +2177,7 @@ mod tests {
     #[test]
     fn test_compute_cas_session_delta_evaluate_cas_session_audit_classify_cas_session_verdict_cas_window_wait_expired_and_drop_guard()
      {
+        let _lock = CAS_APP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let start = CasLiveSnapshot {
             stock_packets: 100,
             index_id_packets: 10,
@@ -2271,6 +2277,7 @@ mod tests {
 
     #[test]
     fn test_wave25_verdict_with_db_abort_masking_muhurat_midnight_and_fno_count_preservation() {
+        let _lock = CAS_APP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut snap = CasLiveSnapshot {
             stock_packets: 10,
             rows_staged: 10,

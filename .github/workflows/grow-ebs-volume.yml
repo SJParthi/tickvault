@@ -162,7 +162,7 @@ jobs:
           # The instance this volume must belong to. Typing the id of some
           # OTHER account volume should not silently modify it.
           EXPECTED=$(aws ec2 describe-instances \
-            --filters Name=tag:Name,Values=tv-prod-app \
+            --filters Name=tag:Name,Values=tv-prod-app Name=instance-state-name,Values=pending,running,stopping,stopped \
             --query 'Reservations[].Instances[].BlockDeviceMappings[0].Ebs.VolumeId' \
             --output text)
           if [ "$VOL_ID" != "$EXPECTED" ]; then
@@ -293,7 +293,7 @@ jobs:
         run: |
           set -euo pipefail
           IID=$(aws ec2 describe-instances \
-            --filters Name=tag:Name,Values=tv-prod-app \
+            --filters Name=tag:Name,Values=tv-prod-app Name=instance-state-name,Values=pending,running,stopping,stopped \
             --query 'Reservations[].Instances[].InstanceId' --output text)
           STATE=$(aws ec2 describe-instances --instance-ids "$IID" \
             --query 'Reservations[].Instances[].State.Name' --output text)

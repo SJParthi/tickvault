@@ -371,7 +371,11 @@ fn prod_has_error_level_needle(prod_compact: &str, needle: &str) -> bool {
     let mut search_from = 0usize;
     while let Some(rel) = prod_compact[search_from..].find(needle) {
         let idx = search_from + rel;
-        let window = &prod_compact[idx.saturating_sub(800)..idx];
+        let mut start = idx.saturating_sub(800);
+        while start < idx && !prod_compact.is_char_boundary(start) {
+            start += 1;
+        }
+        let window = &prod_compact[start..idx];
         let mut last: Option<(usize, &str)> = None;
         for opener in OPENERS {
             if let Some(pos) = window.rfind(opener)

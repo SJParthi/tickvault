@@ -442,11 +442,20 @@ fn collect_zero_registrations(
         if path.extension().and_then(|e| e.to_str()) != Some("rs") {
             continue;
         }
+        let fname = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        if fname == "tests.rs" || fname.ends_with("_tests.rs") {
+            continue;
+        }
         let Ok(raw) = std::fs::read_to_string(&path) else {
             continue;
         };
-        // Comments FIRST: a commented-out registration must not count.
-        let src = strip_rust_comments(&raw);
+        // Production code & comments stripped: a test fixture or commented-out
+        // registration must never count as boot seeding.
+        let prod = tickvault_common::source_scan::production_code_only(&raw);
+        let src = strip_rust_comments(&prod);
         // A registration may wrap across lines, so join the file and scan for
         // each `counter!(..)` span that ends in `.increment(0)`.
         for span in src.split("metrics::counter!(").skip(1) {

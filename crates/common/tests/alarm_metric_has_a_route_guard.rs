@@ -338,10 +338,47 @@ fn every_alarm_metric_can_actually_arrive() {
         let dir = root.join("crates/aws-lambdas/src");
         let mut set = BTreeSet::new();
         for entry in std::fs::read_dir(&dir).expect("aws-lambdas src").flatten() {
-            if entry.path().extension().is_some_and(|x| x == "rs")
-                && let Ok(body) = std::fs::read_to_string(entry.path())
+            let path = entry.path();
+            let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            if path.extension().is_some_and(|x| x == "rs")
+                && fname != "tests.rs"
+                && !fname.ends_with("_tests.rs")
+                && let Ok(body) = std::fs::read_to_string(&path)
             {
-                set.extend(tv_names(&body));
+                let prod = tickvault_common::source_scan::strip_rust_comments(
+                    &tickvault_common::source_scan::production_code_only(&body),
+                );
+                if !prod.contains(".put_metric_data(") {
+                    continue;
+                }
+                let mut consts: std::collections::BTreeMap<String, String> =
+                    std::collections::BTreeMap::new();
+                for line in prod.lines() {
+                    let t = line.trim();
+                    if let Some(after) = t.split("const ").nth(1)
+                        && let Some((ident, rhs)) = after.split_once(':')
+                        && let Some((_, val_part)) = rhs.split_once('=')
+                    {
+                        let ident = ident.trim();
+                        for name in tv_names(val_part) {
+                            consts.insert(ident.to_string(), name);
+                        }
+                    }
+                }
+                let mut rest = prod.as_str();
+                while let Some(at) = rest.find(".metric_name(") {
+                    rest = &rest[at + ".metric_name(".len()..];
+                    let Some(end) = rest.find(')') else {
+                        break;
+                    };
+                    let arg = rest[..end].trim();
+                    let literals = tv_names(arg);
+                    if !literals.is_empty() {
+                        set.extend(literals);
+                    } else if let Some(resolved) = consts.get(arg) {
+                        set.insert(resolved.clone());
+                    }
+                }
             }
         }
         set

@@ -1112,6 +1112,20 @@ impl OrderManagementSystem {
     /// - `OmsError::OrderNotFound` — order ID not tracked
     /// - `OmsError::OrderTerminal` — order already in terminal state
     /// - Other API/rate/circuit errors
+    /// O(1) canonical order-ID resolution: returns `order_id` directly when it
+    /// is already a canonical key in `self.orders`, otherwise follows
+    /// `self.order_no_aliases` (populated when Dhan's live feed reports a
+    /// broker order number differing from the REST placement ID).
+    fn resolve_canonical_order_id<'a>(&'a self, order_id: &'a str) -> &'a str {
+        if self.orders.contains_key(order_id) {
+            order_id
+        } else {
+            self.order_no_aliases
+                .get(order_id)
+                .map_or(order_id, String::as_str)
+        }
+    }
+
     pub async fn modify_order(
         &mut self,
         order_id: &str,
@@ -1119,6 +1133,8 @@ impl OrderManagementSystem {
     ) -> Result<(), OmsError> {
         validation::refuse_corrupt_state_halt(self.halt.as_ref().map(|h| h.cause))?;
         validation::validate_url_order_id(order_id, "modify")?;
+        let canonical_id = self.resolve_canonical_order_id(order_id).to_owned();
+        let order_id = canonical_id.as_str();
         // Validate order exists and is modifiable
         let order = self
             .orders
@@ -1249,6 +1265,8 @@ impl OrderManagementSystem {
     /// - Other API/rate/circuit errors
     pub async fn cancel_order(&mut self, order_id: &str) -> Result<(), OmsError> {
         validation::validate_url_order_id(order_id, "cancel")?;
+        let canonical_id = self.resolve_canonical_order_id(order_id).to_owned();
+        let order_id = canonical_id.as_str();
         let order = self
             .orders
             .get(order_id)
@@ -2156,6 +2174,7 @@ impl OrderManagementSystem {
         // (sandbox sentinel, then halt latch and readiness), before any token
         // fetch or network call. The dry-run branch above still returns first.
         self.check_live_exit_gates(OrderEndpoint::Place, &correlation_id)?;
+        self.refuse_unsent_inside_stop_all()?;
         let access_token =
             self.probe_back_on_token_err(self.token_provider.get_access_token(), true)?;
 
@@ -2178,7 +2197,10 @@ impl OrderManagementSystem {
 
         let response = match self
             .api_client
-            .place_super_order(access_token.expose_secret(), &dhan_request)
+            .run_order_ladder(OrderEndpoint::Place, "place_super_order", || {
+                self.api_client
+                    .place_super_order(access_token.expose_secret(), &dhan_request)
+            })
             .await
         {
             Ok(resp) => {
@@ -2186,14 +2208,16 @@ impl OrderManagementSystem {
                 resp
             }
             Err(err) => {
-                // 429/DH-904 never trips the breaker (API healthy, throttled).
-                self.record_exit_api_failure(&err);
-                // M1 (refuter round 1, 2026-07-14): the alert reason is a
-                // future sink payload — sanitized like every log rendering.
-                self.fire_alert(OmsAlert::OrderRejected {
-                    correlation_id: correlation_id.clone(),
-                    reason: sanitize_oms_error(&err),
-                });
+                let (halted, suppress_rejected) =
+                    self.apply_exit_error_policy(&err, OrderEndpoint::Place);
+                if !suppress_rejected {
+                    // M1 (refuter round 1, 2026-07-14): the alert reason is a
+                    // future sink payload — sanitized like every log rendering.
+                    self.fire_alert(OmsAlert::OrderRejected {
+                        correlation_id: correlation_id.clone(),
+                        reason: sanitize_oms_error(&err),
+                    });
+                }
                 error!(
                     code = ErrorCode::ExitOrder01ExecutionDegraded.code_str(),
                     correlation_id = %correlation_id,
@@ -2201,6 +2225,9 @@ impl OrderManagementSystem {
                     error = %sanitize_oms_error(&err),
                     "super order placement failed"
                 );
+                if let Some(cause) = halted {
+                    return Err(OmsError::OrderPathHalted { cause });
+                }
                 return Err(err);
             }
         };
@@ -2473,13 +2500,20 @@ impl OrderManagementSystem {
         // takes the same live gates as `modify_order` (sandbox sentinel, then
         // halt latch and readiness) before any token fetch. Cancels stay exempt.
         self.check_live_exit_gates(OrderEndpoint::Modify, order_id)?;
+        self.refuse_unsent_inside_stop_all()?;
         let access_token =
             self.probe_back_on_token_err(self.token_provider.get_access_token(), true)?;
         let dhan_request = build_super_modify_request(&self.client_id, order_id, &modify);
 
         let accepted_unparsed = match self
             .api_client
-            .modify_super_order(access_token.expose_secret(), order_id, &dhan_request)
+            .run_order_ladder(OrderEndpoint::Modify, "modify_super_order", || {
+                self.api_client.modify_super_order(
+                    access_token.expose_secret(),
+                    order_id,
+                    &dhan_request,
+                )
+            })
             .await
         {
             Ok(resp) => {
@@ -2488,7 +2522,7 @@ impl OrderManagementSystem {
                 resp.order_status == SUPER_ORDER_STATUS_ACCEPTED_UNPARSED_BODY
             }
             Err(err) => {
-                self.record_exit_api_failure(&err);
+                let (halted, _suppress) = self.apply_exit_error_policy(&err, OrderEndpoint::Modify);
                 error!(
                     code = ErrorCode::ExitOrder01ExecutionDegraded.code_str(),
                     order_id = %order_id,
@@ -2496,6 +2530,9 @@ impl OrderManagementSystem {
                     error = %sanitize_oms_error(&err),
                     "super order leg modify failed"
                 );
+                if let Some(cause) = halted {
+                    return Err(OmsError::OrderPathHalted { cause });
+                }
                 return Err(err);
             }
         };
@@ -2610,12 +2647,16 @@ impl OrderManagementSystem {
         }
 
         // LIVE-EXIT-ARM
+        self.refuse_unsent_inside_stop_all()?;
         let access_token =
             self.probe_back_on_token_err(self.token_provider.get_access_token(), true)?;
 
         match self
             .api_client
-            .cancel_super_order_leg(access_token.expose_secret(), order_id, leg)
+            .run_order_ladder(OrderEndpoint::Cancel, "cancel_super_order_leg", || {
+                self.api_client
+                    .cancel_super_order_leg(access_token.expose_secret(), order_id, leg)
+            })
             .await
         {
             Ok(_resp) => {
@@ -2623,7 +2664,7 @@ impl OrderManagementSystem {
                 self.record_api_success_and_alert_recovery();
             }
             Err(err) => {
-                self.record_exit_api_failure(&err);
+                let (halted, _suppress) = self.apply_exit_error_policy(&err, OrderEndpoint::Cancel);
                 error!(
                     code = ErrorCode::ExitOrder01ExecutionDegraded.code_str(),
                     order_id = %order_id,
@@ -2631,6 +2672,9 @@ impl OrderManagementSystem {
                     error = %sanitize_oms_error(&err),
                     "super order leg cancel failed"
                 );
+                if let Some(cause) = halted {
+                    return Err(OmsError::OrderPathHalted { cause });
+                }
                 return Err(err);
             }
         }
@@ -2741,13 +2785,17 @@ impl OrderManagementSystem {
         // (sandbox sentinel, then halt latch and readiness), before any token
         // fetch or network call. The dry-run branch above still returns first.
         self.check_live_exit_gates(OrderEndpoint::Place, &correlation_id)?;
+        self.refuse_unsent_inside_stop_all()?;
         let access_token =
             self.probe_back_on_token_err(self.token_provider.get_access_token(), true)?;
         let dhan_request = build_forever_request(&self.client_id, &correlation_id, &request);
 
         let response = match self
             .api_client
-            .create_forever_order(access_token.expose_secret(), &dhan_request)
+            .run_order_ladder(OrderEndpoint::Place, "create_forever_order", || {
+                self.api_client
+                    .create_forever_order(access_token.expose_secret(), &dhan_request)
+            })
             .await
         {
             Ok(resp) => {
@@ -2755,12 +2803,15 @@ impl OrderManagementSystem {
                 resp
             }
             Err(err) => {
-                self.record_exit_api_failure(&err);
-                // M1 (refuter round 1, 2026-07-14): sanitized alert reason.
-                self.fire_alert(OmsAlert::OrderRejected {
-                    correlation_id: correlation_id.clone(),
-                    reason: sanitize_oms_error(&err),
-                });
+                let (halted, suppress_rejected) =
+                    self.apply_exit_error_policy(&err, OrderEndpoint::Place);
+                if !suppress_rejected {
+                    // M1 (refuter round 1, 2026-07-14): sanitized alert reason.
+                    self.fire_alert(OmsAlert::OrderRejected {
+                        correlation_id: correlation_id.clone(),
+                        reason: sanitize_oms_error(&err),
+                    });
+                }
                 error!(
                     code = ErrorCode::ExitOrder01ExecutionDegraded.code_str(),
                     correlation_id = %correlation_id,
@@ -2768,6 +2819,9 @@ impl OrderManagementSystem {
                     error = %sanitize_oms_error(&err),
                     "forever/OCO order placement failed"
                 );
+                if let Some(cause) = halted {
+                    return Err(OmsError::OrderPathHalted { cause });
+                }
                 return Err(err);
             }
         };
@@ -2926,6 +2980,7 @@ impl OrderManagementSystem {
             "order exceeds freeze limit — routing through /orders/slicing (escape hatch)"
         );
 
+        self.refuse_unsent_inside_stop_all()?;
         let access_token =
             self.probe_back_on_token_err(self.token_provider.get_access_token(), true)?;
         let dhan_request = DhanPlaceOrderRequest {
@@ -2946,7 +3001,10 @@ impl OrderManagementSystem {
 
         let response = match self
             .api_client
-            .place_order_slicing(access_token.expose_secret(), &dhan_request)
+            .run_order_ladder(OrderEndpoint::Place, "place_order_slicing", || {
+                self.api_client
+                    .place_order_slicing(access_token.expose_secret(), &dhan_request)
+            })
             .await
         {
             Ok(resp) => {
@@ -2954,12 +3012,15 @@ impl OrderManagementSystem {
                 resp
             }
             Err(err) => {
-                self.record_exit_api_failure(&err);
-                // M1 (refuter round 1, 2026-07-14): sanitized alert reason.
-                self.fire_alert(OmsAlert::OrderRejected {
-                    correlation_id: correlation_id.clone(),
-                    reason: sanitize_oms_error(&err),
-                });
+                let (halted, suppress_rejected) =
+                    self.apply_exit_error_policy(&err, OrderEndpoint::Place);
+                if !suppress_rejected {
+                    // M1 (refuter round 1, 2026-07-14): sanitized alert reason.
+                    self.fire_alert(OmsAlert::OrderRejected {
+                        correlation_id: correlation_id.clone(),
+                        reason: sanitize_oms_error(&err),
+                    });
+                }
                 error!(
                     code = ErrorCode::ExitOrder01ExecutionDegraded.code_str(),
                     correlation_id = %correlation_id,
@@ -2967,6 +3028,9 @@ impl OrderManagementSystem {
                     error = %sanitize_oms_error(&err),
                     "sliced order placement failed"
                 );
+                if let Some(cause) = halted {
+                    return Err(OmsError::OrderPathHalted { cause });
+                }
                 return Err(err);
             }
         };
@@ -3128,6 +3192,9 @@ impl OrderManagementSystem {
                 order_id: "<malformed-order-id>".to_owned(),
             });
         }
+
+        let canonical_id = self.resolve_canonical_order_id(order_id).to_owned();
+        let order_id = canonical_id.as_str();
 
         // Step 0 (L1, 2026-07-14 hostile review): the existence check runs
         // BEFORE the GCRA — a structurally-unknown id must never burn a
@@ -3389,25 +3456,81 @@ impl OrderManagementSystem {
     /// place/modify/cancel/forever/sliced. `verify_order_execution` is
     /// deliberately EXCLUDED: probes never touch the breaker in either
     /// direction, so a recovered-alert there would be a false signal).
-    fn record_api_success_and_alert_recovery(&self) {
+    fn record_api_success_and_alert_recovery(&mut self) {
         let prev_failures = self.circuit_breaker.failure_count();
         self.circuit_breaker.record_success();
+        self.stop_all_alert_latched = false;
         if self.circuit_breaker.was_previously_open(prev_failures) {
             self.fire_alert(OmsAlert::CircuitBreakerClosed);
         }
     }
 
-    /// Records one failed live exit-arm API call on the circuit breaker. A
-    /// throttled answer (HTTP 429 / DH-904) never trips the breaker, because
-    /// the API is healthy; it records nothing, so it gives back the HalfOpen
-    /// probe the call took instead (audit B2 follow-up, 2026-11-13). Before,
-    /// a 429 answering the probe left the probe flag set with no outcome and
-    /// every later order was refused until the 16:00 daily reset. O(1).
-    fn record_exit_api_failure(&self, err: &OmsError) {
-        if matches!(err, OmsError::DhanRateLimited) {
-            self.circuit_breaker.release_probe();
-        } else {
+    /// Applies full `error_taxonomy` policy for a surfaced live exit-arm error
+    /// (parity with `apply_engine_error_policy` on `place_order`/`modify_order`/
+    /// `cancel_order`):
+    /// - Engages OMS halt on `DH-902`/`DH-903`/`DATA-810` (`HaltAndAlert`),
+    ///   returning `Some(cause)` so the caller returns `OrderPathHalted`.
+    /// - Poisons order readiness on `DATA-806`.
+    /// - Fires the per-episode STOP-ALL alert on `DATA-805` and the ladder-
+    ///   exhausted alert on `DH-904`.
+    /// - Requests background token rotation on `DH-901`/`DATA-807/808/809`.
+    /// - Trips the circuit breaker ONLY when `trips_circuit_breaker(class)` is
+    ///   true, releasing the HalfOpen probe otherwise. O(1).
+    ///
+    /// Returns `(halted_cause, suppress_trailing_rejected_alert)`.
+    fn apply_exit_error_policy(
+        &mut self,
+        err: &OmsError,
+        endpoint: OrderEndpoint,
+    ) -> (Option<&'static str>, bool) {
+        let Some(class) = error_taxonomy::classify_oms_error(err) else {
             self.circuit_breaker.record_failure();
+            return (None, false);
+        };
+        if error_taxonomy::trips_circuit_breaker(class) {
+            self.circuit_breaker.record_failure();
+        } else {
+            self.circuit_breaker.release_probe();
+        }
+        if class != DhanErrorClass::Data805 {
+            self.stop_all_alert_latched = false;
+        }
+        match error_taxonomy::policy_for(class, endpoint) {
+            OrderErrorPolicy::HaltAndAlert => {
+                let cause = halt_cause_for(class);
+                self.halt_with_alert(cause, err);
+                (Some(cause), true)
+            }
+            OrderErrorPolicy::AlertOnlyPoisonReadiness => {
+                warn!(
+                    code = ErrorCode::Data806NotSubscribed.code_str(),
+                    "🔷 DHAN — data plan not subscribed; poisoning order readiness"
+                );
+                if let Some(ref state) = self.readiness {
+                    state.poison_profile();
+                }
+                (None, false)
+            }
+            OrderErrorPolicy::BackoffLadder => {
+                self.fire_alert(OmsAlert::Dh904LadderExhausted {
+                    operation: order_endpoint_str(endpoint),
+                    attempts: DH904_MAX_RETRY_ATTEMPTS as u32,
+                });
+                (None, true)
+            }
+            OrderErrorPolicy::StopAllCooldown => {
+                self.note_stop_all_episode();
+                (None, true)
+            }
+            OrderErrorPolicy::RotateRetryOnceThenHalt | OrderErrorPolicy::TokenRefreshRetryOnce => {
+                warn!(
+                    code = error_taxonomy::error_code_for(class).code_str(),
+                    "🔷 DHAN — auth/token error on exit arm; requesting token rotation"
+                );
+                self.token_provider.request_token_rotation();
+                (None, false)
+            }
+            _ => (None, false),
         }
     }
 
@@ -8662,12 +8785,13 @@ mod tests {
         handle.abort();
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_place_super_order_live_429_no_cb_trip() {
         let body = r#"{"errorType":"RATE_LIMIT","errorCode":"DH-904","errorMessage":"throttled"}"#;
-        let (base_url, handle) = start_oms_mock(429, body).await;
+        let responses = vec![(429u16, body.to_owned()); 5];
+        let (base_url, handle) = start_multi_mock(responses).await;
 
-        let mut oms = make_live_oms(&base_url);
+        let mut oms = make_live_oms_no_timeout(&base_url);
         install_ready(&mut oms);
         let result = oms.place_super_order(make_super_request(), 1_800).await;
         assert!(matches!(result.unwrap_err(), OmsError::DhanRateLimited));
@@ -9649,351 +9773,8 @@ mod tests {
         }
     }
 
-    /// L3: a malformed SERVER-supplied id is never tracked (super, sliced,
-    /// forever place paths refuse with a typed error).
-    #[tokio::test]
-    async fn test_place_paths_refuse_malformed_server_ids() {
-        // Super order: path-traversal-shaped entry id.
-        let body = r#"{"orderId":"SO/../1","orderStatus":"PENDING","legDetails":[]}"#;
-        let (base_url, handle) = start_oms_mock(200, body).await;
-        let mut oms = make_live_oms(&base_url);
-        install_ready(&mut oms);
-        let result = oms.place_super_order(make_super_request(), 1_800).await;
-        assert!(matches!(result, Err(OmsError::DhanApiError { .. })));
-        assert_eq!(oms.total_placed(), 0);
-        assert!(oms.all_orders().is_empty());
-        handle.abort();
-
-        // Sliced: ONE malformed id refuses the whole response.
-        let body = r#"[{"orderId":"S-1","orderStatus":"TRANSIT"},{"orderId":"S 2","orderStatus":"TRANSIT"}]"#;
-        let (base_url, handle) = start_oms_mock(200, body).await;
-        let mut oms = make_live_oms(&base_url);
-        install_ready(&mut oms);
-        let mut request = make_place_request();
-        request.quantity = 250;
-        let result = oms.place_order_sliced(request, 100).await;
-        assert!(matches!(result, Err(OmsError::DhanApiError { .. })));
-        assert!(oms.all_orders().is_empty());
-        handle.abort();
-
-        // Forever: malformed id refused.
-        let body = r#"{"orderId":"FO\n1","orderStatus":"CONFIRM"}"#;
-        let (base_url, handle) = start_oms_mock(200, body).await;
-        let mut oms = make_live_oms(&base_url);
-        install_ready(&mut oms);
-        let result = oms.place_forever_oco(make_forever_request()).await;
-        assert!(matches!(result, Err(OmsError::DhanApiError { .. })));
-        assert!(oms.all_orders().is_empty());
-        handle.abort();
-    }
-
-    /// L4: a live TARGET_LEG cancel success updates the registry leg state
-    /// exactly like dry-run (the pre-fix asymmetry left it PENDING).
-    #[tokio::test]
-    async fn test_cancel_target_leg_live_updates_registry_leg_state() {
-        let place_body =
-            r#"{"orderId":"SO-100","orderStatus":"PENDING","legDetails":[]}"#.to_owned();
-        let cancel_body = r#"{"orderId":"SO-100","orderStatus":"PENDING"}"#.to_owned();
-        let (base_url, handle) =
-            start_multi_mock(vec![(200, place_body), (200, cancel_body)]).await;
-
-        let mut oms = make_live_oms(&base_url);
-        install_ready(&mut oms);
-        oms.place_super_order(make_super_request(), 1_800)
-            .await
-            .unwrap();
-
-        oms.cancel_super_order_leg("SO-100", OrderLeg::TargetLeg)
-            .await
-            .unwrap();
-        let so = oms.super_order("SO-100").unwrap();
-        assert_eq!(so.target.status_raw, "CANCELLED");
-        // The entry + stop loss stay untouched.
-        assert_eq!(so.entry_status_raw, "PENDING");
-        assert_ne!(so.stop_loss.status_raw, "CANCELLED");
-        handle.abort();
-    }
-
-    /// L5: a 2xx modify with an UNPARSABLE body applies locally BUT flags
-    /// the tracked entry for reconciliation (the mutation may not have
-    /// applied broker-side).
-    #[tokio::test]
-    async fn test_modify_live_accepted_unparsed_body_flags_reconciliation() {
-        let place_body =
-            r#"{"orderId":"SO-100","orderStatus":"PENDING","legDetails":[]}"#.to_owned();
-        let modify_body = "garbage not json".to_owned();
-        let (base_url, handle) =
-            start_multi_mock(vec![(200, place_body), (200, modify_body)]).await;
-
-        let mut oms = make_live_oms(&base_url);
-        install_ready(&mut oms);
-        oms.place_super_order(make_super_request(), 1_800)
-            .await
-            .unwrap();
-
-        oms.modify_super_order_leg(
-            "SO-100",
-            ModifySuperOrderLeg::Target {
-                target_price: 112.5,
-            },
-        )
-        .await
-        .unwrap();
-
-        let so = oms.super_order("SO-100").unwrap();
-        assert!((so.target.price - 112.5).abs() < f64::EPSILON);
-        assert!(
-            oms.order("SO-100").unwrap().needs_reconciliation,
-            "L5: ACCEPTED_UNPARSED_BODY must flag reconciliation"
-        );
-        handle.abort();
-    }
-
-    /// L6: the shared recovery helper fires CircuitBreakerClosed exactly
-    /// when a success closes a previously-open breaker (all exit live
-    /// arms — place/modify/cancel/forever/sliced — call it).
-    #[test]
-    fn test_record_api_success_fires_cb_closed_recovery_alert() {
-        use std::sync::{Arc, Mutex};
-        struct CapturingSink(Arc<Mutex<Vec<&'static str>>>);
-        impl OmsAlertSink for CapturingSink {
-            fn fire(&self, alert: OmsAlert) {
-                let label = match alert {
-                    OmsAlert::CircuitBreakerClosed => "cb_closed",
-                    _ => "other",
-                };
-                if let Ok(mut alerts) = self.0.lock() {
-                    alerts.push(label);
-                }
-            }
-        }
-
-        let captured = Arc::new(Mutex::new(Vec::new()));
-        let mut oms = make_dry_oms();
-        oms.set_alert_sink(Box::new(CapturingSink(Arc::clone(&captured))));
-
-        // Below threshold: success fires NO recovery alert.
-        oms.circuit_breaker.record_failure();
-        oms.record_api_success_and_alert_recovery();
-        assert!(
-            captured
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .is_empty()
-        );
-
-        // At/above threshold: the closing success fires exactly one alert.
-        for _ in 0..tickvault_common::constants::OMS_CIRCUIT_BREAKER_FAILURE_THRESHOLD {
-            oms.circuit_breaker.record_failure();
-        }
-        oms.record_api_success_and_alert_recovery();
-        assert_eq!(
-            captured
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .as_slice(),
-            &["cb_closed"]
-        );
-        assert_eq!(oms.circuit_breaker.failure_count(), 0);
-    }
-
-    /// L7: duplicate list rows for one id — classification reads the LAST
-    /// occurrence, matching refresh_super_registry's last-write-wins walk.
-    #[tokio::test]
-    async fn test_verify_live_super_duplicate_rows_last_occurrence_wins() {
-        let body = r#"[{"orderId":"SO-9","orderStatus":"PENDING","legDetails":[]},{"orderId":"SO-9","orderStatus":"TRADED","filledQty":75,"averageTradedPrice":101.5,"legDetails":[]}]"#;
-        let (base_url, handle) = start_oms_mock(200, body).await;
-
-        let mut oms = make_live_oms(&base_url);
-        install_ready(&mut oms);
-        insert_tracked_super(&mut oms, "SO-9", "PENDING", 75);
-        insert_tracked_order(&mut oms, "SO-9", OrderStatus::Pending, 75);
-
-        let verdict = oms.verify_order_execution("SO-9", 5, 30).await.unwrap();
-        assert_eq!(
-            verdict,
-            ExecutionVerdict::Filled {
-                traded_qty: 75,
-                avg_price: 101.5
-            }
-        );
-        // The registry read the same (LAST) row.
-        assert_eq!(oms.super_order("SO-9").unwrap().entry_status_raw, "TRADED");
-        handle.abort();
-    }
-
-    /// H3b: a server response beyond MAX_ORDER_SLICES rows is truncated at
-    /// the cap — bounded per-row work, every tracked row flagged (M3).
-    #[tokio::test]
-    async fn test_place_order_sliced_live_beyond_cap_truncated_and_flagged() {
-        let cap = usize::try_from(exit_rules::MAX_ORDER_SLICES).unwrap_or(0);
-        let rows: Vec<String> =
-            (0..=cap) // cap + 1 rows
-                .map(|i| format!(r#"{{"orderId":"S-{i}","orderStatus":"TRANSIT"}}"#))
-                .collect();
-        let body = format!("[{}]", rows.join(","));
-        let (base_url, handle) = start_oms_mock(200, &body).await;
-
-        let mut oms = make_live_oms(&base_url);
-        install_ready(&mut oms);
-        let mut request = make_place_request();
-        request.quantity = 250;
-
-        let ids = oms.place_order_sliced(request, 100).await.unwrap();
-        assert_eq!(ids.len(), cap, "beyond-cap rows must be dropped");
-        assert_eq!(oms.total_placed(), u64::try_from(cap).unwrap_or(0));
-        assert!(oms.order("S-0").unwrap().needs_reconciliation);
-        assert!(oms.order(&format!("S-{cap}")).is_none(), "row past the cap");
-        handle.abort();
-    }
-
-    // --- registry accessor + daily reset ---
-
-    #[tokio::test]
-    async fn test_super_order_accessor_and_reset_daily_clears_exit_registries() {
-        let mut oms = make_dry_oms();
-        oms.place_super_order(make_super_request(), 1_800)
-            .await
-            .unwrap();
-        oms.verify_order_execution("PAPER-SO-1", 1, 30)
-            .await
-            .unwrap();
-
-        assert!(oms.super_order("PAPER-SO-1").is_some());
-        assert!(!oms.verify_states.is_empty());
-
-        oms.reset_daily();
-
-        assert!(oms.super_order("PAPER-SO-1").is_none());
-        assert!(oms.verify_states.is_empty());
-        assert!(oms.all_orders().is_empty());
-    }
-
-    // -- 2026-08-22: the order book is bounded -------------------------------
-
-    fn capacity_test_oms() -> OrderManagementSystem {
-        let api_client = OrderApiClient::new(
-            reqwest::Client::new(),
-            "https://api.dhan.co/v2".to_owned(),
-            "100".to_owned(),
-        );
-        OrderManagementSystem::new(
-            api_client,
-            OrderRateLimiter::new(10),
-            Box::new(TestTokenProvider),
-            "100".to_owned(),
-        )
-    }
-
-    #[test]
-    fn order_book_capacity_refuses_before_any_api_call() {
-        // The daily bound two documents attributed to these maps did not
-        // exist: OrderRateLimiter is per-SECOND, and DailyRequestTracker has
-        // zero occurrences anywhere in this workspace. This is the bound that
-        // actually does, and it refuses BEFORE the placement so no order can
-        // exist that the book has not recorded.
-        let mut oms = capacity_test_oms();
-        for i in 0..OrderManagementSystem::MAX_TRACKED_ORDERS {
-            oms.orders.insert(
-                format!("O{i}"),
-                make_reconcile_order(&format!("O{i}"), OrderStatus::Pending),
-            );
-        }
-        match oms.check_order_book_capacity() {
-            Err(OmsError::OrderBookFull { tracked, max }) => {
-                assert_eq!(tracked, OrderManagementSystem::MAX_TRACKED_ORDERS);
-                assert_eq!(max, OrderManagementSystem::MAX_TRACKED_ORDERS);
-            }
-            other => panic!("expected OrderBookFull, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn one_order_can_produce_many_aliases_so_they_are_bounded_separately() {
-        // The load-bearing fact, pinned because a 2026-08-25 change assumed the
-        // opposite and shipped on it. The alias insert is guarded on
-        // `update.order_no` alone -- there is NO guard on the canonical id --
-        // so one order yields one alias per distinct broker order_no it is
-        // ever reported under. Five updates, one order, five aliases.
-        //
-        // This is why the alias map has its OWN ceiling: it grows on inbound
-        // broker updates (no budget, no rate limiter), not on orders placed.
-        let mut oms = capacity_test_oms();
-        oms.orders.insert(
-            "O1".to_owned(),
-            make_reconcile_order("O1", OrderStatus::Pending),
-        );
-        for n in 0..5 {
-            oms.order_no_aliases
-                .insert(format!("BROKER-NO-{n}"), "O1".to_owned());
-        }
-        assert_eq!(oms.orders.len(), 1);
-        assert_eq!(
-            oms.order_no_aliases.len(),
-            5,
-            "one order can be aliased under many broker order_no values"
-        );
-    }
-
-    #[test]
-    fn a_full_alias_table_never_blocks_placing_modifying_or_cancelling() {
-        // The dangerous half of the reverted change. `check_order_book_capacity`
-        // is NOT placement-only despite its name: it gates place_order,
-        // modify_order, cancel_order, verify_order_execution and
-        // check_order_gates. Summing the alias map into it meant inbound broker
-        // chatter could refuse a CANCEL -- blocking the exit of a position we
-        // already hold, the exact failure MAX_TRACKED_POSITIONS rejects as
-        // strictly worse than memory growth.
-        //
-        // A completely full alias table must leave the order book fully usable.
-        let mut oms = capacity_test_oms();
-        for n in 0..OrderManagementSystem::MAX_TRACKED_ORDER_ALIASES {
-            oms.order_no_aliases
-                .insert(format!("BROKER-NO-{n}"), "O1".to_owned());
-        }
-        oms.orders.insert(
-            "O1".to_owned(),
-            make_reconcile_order("O1", OrderStatus::Pending),
-        );
-        assert!(
-            oms.check_order_book_capacity().is_ok(),
-            "a saturated alias table must never block a cancel or a modify"
-        );
-    }
-
-    #[test]
-    fn a_book_below_the_ceiling_admits_normally() {
-        let mut oms = capacity_test_oms();
-        oms.orders.insert(
-            "O1".to_owned(),
-            make_reconcile_order("O1", OrderStatus::Pending),
-        );
-        assert!(oms.check_order_book_capacity().is_ok());
-    }
-
-    #[test]
-    fn the_daily_reset_reopens_a_full_book() {
-        // The ceiling is per trading day, not per process.
-        let mut oms = capacity_test_oms();
-        for i in 0..OrderManagementSystem::MAX_TRACKED_ORDERS {
-            oms.orders.insert(
-                format!("O{i}"),
-                make_reconcile_order(&format!("O{i}"), OrderStatus::Pending),
-            );
-        }
-        assert!(oms.check_order_book_capacity().is_err());
-        oms.reset_daily();
-        assert!(
-            oms.check_order_book_capacity().is_ok(),
-            "the daily reset must clear the book"
-        );
-    }
-
-    #[test]
-    fn the_order_ceiling_agrees_with_every_other_per_entity_ceiling() {
-        assert_eq!(OrderManagementSystem::MAX_TRACKED_ORDERS, 25_000);
-    }
-
-    // Audit B2 (2026-11-13) tests live in `engine/tests/b2_tests.rs` (size pin).
+    // Audit B2 (2026-11-13) and Wave-27 capacity/exit tests live in sibling
+    // `engine/tests/*.rs` submodules to keep `engine.rs` under its size pin.
     mod b2_tests;
+    mod capacity_and_exit_tests;
 }

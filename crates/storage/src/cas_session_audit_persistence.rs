@@ -408,10 +408,13 @@ async fn write_or_queue_cas_session_audit_row_with_spool(
         }
     };
 
-    // Wave-26 (DA-13b): never rely on a raw HTTP 204 direct POST while QuestDB's
-    // WAL sink is suspect — QuestDB can return 204 for rows targeting a suspended
-    // table. Spool to the DA-13b confirmed AuditSpill disk tier instead.
-    let sink_suspect = crate::wal_applied_watermark::applied_watermark().is_sink_suspect();
+    // Wave-26/27 (DA-13b): never rely on a raw HTTP 204 direct POST while
+    // QuestDB's WAL sink is suspect or transitions through a suspicion episode
+    // mid-ensure/mid-POST. Bracket with suspect_episode_count() and fall
+    // through to the DA-13b confirmed AuditSpill disk tier on any suspicion.
+    let wm = crate::wal_applied_watermark::applied_watermark();
+    let pre_episode = wm.suspect_episode_count();
+    let sink_suspect = wm.is_sink_suspect();
     let ensured = !sink_suspect && ensure_cas_session_audit_table(questdb_config).await;
     if ensured {
         let write_url = format!(
@@ -421,15 +424,25 @@ async fn write_or_queue_cas_session_audit_row_with_spool(
         if let Ok(client) = crate::http_client::build_probe_client(QUESTDB_WRITE_TIMEOUT_SECS) {
             match client.post(&write_url).body(payload.clone()).send().await {
                 Ok(resp) if resp.status().is_success() => {
-                    info!(
-                        verdict = row.verdict,
-                        reason = row.reason,
-                        subscribed = row.subscribed,
-                        rows_staged = row.rows_staged,
-                        db_cas_rows = row.db_cas_rows,
-                        "persisted daily cas_session_audit receipt to QuestDB"
-                    );
-                    return CasSessionAuditWriteOutcome::Persisted;
+                    let post_suspect = wm.is_sink_suspect();
+                    let post_episode = wm.suspect_episode_count();
+                    if post_suspect || post_episode != pre_episode {
+                        warn!(
+                            code = ErrorCode::CasCapture01Anomaly.code_str(),
+                            verdict = row.verdict,
+                            "CAS-CAPTURE-01: QuestDB WAL turned suspect during cas_session_audit POST; spooling to DA-13b audit_spill"
+                        );
+                    } else {
+                        info!(
+                            verdict = row.verdict,
+                            reason = row.reason,
+                            subscribed = row.subscribed,
+                            rows_staged = row.rows_staged,
+                            db_cas_rows = row.db_cas_rows,
+                            "persisted daily cas_session_audit receipt to QuestDB"
+                        );
+                        return CasSessionAuditWriteOutcome::Persisted;
+                    }
                 }
                 Ok(resp) => {
                     error!(

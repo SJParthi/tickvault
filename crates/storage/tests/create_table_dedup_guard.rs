@@ -63,9 +63,9 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Everything above the first column-0 `#[cfg(test)]` (house convention).
-fn production_half(src: &str) -> &str {
-    src.find("\n#[cfg(test)]").map_or(src, |i| &src[..i])
+/// Production code only (blanks inline `#[cfg(test)]` mod blocks without truncating at mid-file helpers).
+fn production_half(src: &str) -> String {
+    tickvault_common::source_scan::production_code_only(src)
 }
 
 /// The string literals of `src`, comments skipped. Handles `"..."` with
@@ -221,11 +221,11 @@ fn every_create_table_carries_a_dedup_key() {
             .replace('\\', "/");
         let src = std::fs::read_to_string(path).expect("readable source");
         let prod = production_half(&src);
-        creates_seen += string_literals(prod)
+        creates_seen += string_literals(&prod)
             .iter()
             .filter(|l| create_table_token(l).is_some())
             .count();
-        for token in unkeyed_creates(prod) {
+        for token in unkeyed_creates(&prod) {
             match NO_DEDUP_ALLOWED
                 .iter()
                 .position(|(f, t, _)| *f == rel && *t == token)
@@ -282,7 +282,7 @@ fn the_scanner_bites() {
     assert_eq!(unkeyed_creates(commented), vec!["x".to_string()]);
     let in_tests =
         "fn p() {}\n#[cfg(test)]\nmod tests { const D: &str = \"CREATE TABLE y (a INT)\"; }";
-    assert!(unkeyed_creates(production_half(in_tests)).is_empty());
+    assert!(unkeyed_creates(&production_half(in_tests)).is_empty());
 }
 
 /// Char literals and lifetimes do not derail the literal scanner.

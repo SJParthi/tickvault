@@ -2269,9 +2269,12 @@ mod tests {
         }
     }
 
+    static CAS_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn test_prewarm_cas_counters_cas_live_snapshot_set_cas_snapshot_enabled_set_cas_window_state_record_cas_breaker_804_day_record_cas_rows_landed_note_cas_rows_spilled_note_cas_rows_wal_deferred_note_cas_dlq_rescued_set_cas_dlq_disk_stats_set_cas_held_spill_stats_note_cas_held_spill_added_and_record_cas_last_audit_verdict()
      {
+        let _guard = CAS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         prewarm_cas_counters();
         let before = cas_live_snapshot();
         set_cas_snapshot_enabled(true);
@@ -2347,6 +2350,7 @@ mod tests {
 
     #[test]
     fn test_write_cas_stock_row_ilp_and_write_cas_index_row_ilp_wave20_edge_cases() {
+        let _guard = CAS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // Negative clock skew causing ts_ist_nanos <= 0 must drop cleanly before staging.
         let deep_neg = -(IST_UTC_OFFSET_NANOS + 10);
         assert!(
@@ -2461,6 +2465,7 @@ mod tests {
     #[test]
     fn test_set_cas_cohort_stats_set_cas_dlq_corrupt_stats_record_cas_dlq_rows_replayed_and_note_cas_encode_failure()
      {
+        let _guard = CAS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         set_cas_cohort_stats(869, 224, 469);
         set_cas_dlq_corrupt_stats(3, 1_536);
         let before = cas_live_snapshot();
@@ -2499,6 +2504,7 @@ mod tests {
     #[test]
     fn test_set_cas_window_state_with_base_cas_recent_snapshots_cas_recent_drops_and_replay_constructors()
      {
+        let _guard = CAS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // Window state with explicit base publishes metadata cleanly.
         set_cas_window_state_with_base(true, 400, 20_261_210, Some(123));
         let win = cas_live_snapshot();
@@ -2577,6 +2583,7 @@ mod tests {
 
     #[test]
     fn test_from_wire_replay_from_by_id_replay_and_from_by_name_replay_isolate_live_counters() {
+        let _guard = CAS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut idx_name = [0u8; CAS_INDEX_NAME_LEN];
         idx_name[..8].copy_from_slice(b"NIFTY 50");
         let before_replay = cas_live_snapshot();

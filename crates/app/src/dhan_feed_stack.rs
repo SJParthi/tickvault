@@ -8282,19 +8282,8 @@ async fn run_frame_drain(
                 // CloudWatch dimension each, so the pair that answers "is the
                 // ring filling?" ships and the pair that answers "which one?"
                 // stays local, where whoever is triaging is already looking.
-                // CORRECTED 2026-08-29. This read the BYTE dimension only —
-                // the dimension measured at `ring_bytes_full = 0`, i.e. the
-                // one that has never bound. The dimension that DID bind, and
-                // shed 508,598 frames, was slots, and it was published
-                // nowhere. So the fill gauge reported healthy through a total
-                // class shed: exactly the blind spot the slot split was added
-                // to close, left open in the instrument that reports it.
-                //
-                // Each class now reports whichever of its two ceilings it is
-                // closest to, which is the question an operator is actually
-                // asking — "how close is this pool to shedding?" — and it
-                // needs no new metric name, so it costs nothing against a
-                // budget already past its automatic stop line.
+                // Each class reports whichever ceiling (bytes or slots) it is closest to;
+                // worst-of-three ships on RING_RESIDENT_PCT_GAUGE (zero extra CW dimensions).
                 let main_pct = budget_fill_pct(main_feed_budget.resident(), main_feed_budget.cap())
                     .max(budget_fill_pct(
                         main_feed_budget.slots_resident(),
@@ -8303,11 +8292,18 @@ async fn run_frame_drain(
                 let depth_pct = budget_fill_pct(depth_budget.resident(), depth_budget.cap()).max(
                     budget_fill_pct(depth_budget.slots_resident(), depth_budget.slot_cap()),
                 );
-                metrics::gauge!(RING_RESIDENT_PCT_GAUGE).set(main_pct.max(depth_pct));
+                let d200_pct =
+                    budget_fill_pct(depth200_budget.resident(), depth200_budget.cap()).max(
+                        budget_fill_pct(depth200_budget.slots_resident(), depth200_budget.slot_cap()),
+                    );
+                metrics::gauge!(RING_RESIDENT_PCT_GAUGE)
+                    .set(main_pct.max(depth_pct).max(d200_pct));
                 metrics::gauge!("tv_dhan_feed_ring_resident_pct_by_pool", "pool" => "main_feed")
                     .set(main_pct);
                 metrics::gauge!("tv_dhan_feed_ring_resident_pct_by_pool", "pool" => "depth")
                     .set(depth_pct);
+                metrics::gauge!("tv_dhan_feed_ring_resident_pct_by_pool", "pool" => "depth200")
+                    .set(d200_pct);
                 // US1-D (2026-11-24): the O(n) scan no longer runs here. This
                 // starts a sweep (O(1)) that the idle arm below steps through
                 // SILENCE_SWEEP_STEP_SLOTS slots at a time; the page logic that
@@ -19301,9 +19297,15 @@ pub(crate) const fn muhurat_silence_check_due(secs_of_day: u64, muhurat_day: boo
         && secs_of_day < tickvault_common::constants::MUHURAT_PERSIST_END_SECS_OF_DAY_IST as u64
 }
 
-/// [`muhurat_silence_check_due`] with today's boot-installed Muhurat flag
-/// (one `OnceLock` load, the flag the tick and depth writers read).
 fn muhurat_silence_check_due_now(secs_of_day: u64) -> bool {
+    let ist_s = chrono::Utc::now().timestamp().saturating_add(i64::from(
+        tickvault_common::constants::IST_UTC_OFFSET_SECONDS,
+    ));
+    if let Some((s, e)) = chrono::DateTime::from_timestamp(ist_s, 0).and_then(|dt| {
+        tickvault_common::market_hours::installed_muhurat_session_secs(dt.date_naive())
+    }) {
+        return secs_of_day >= u64::from(s).saturating_add(900) && secs_of_day < u64::from(e);
+    }
     muhurat_silence_check_due(secs_of_day, tickvault_common::muhurat::current())
 }
 

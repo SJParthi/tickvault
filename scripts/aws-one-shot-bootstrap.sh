@@ -226,47 +226,30 @@ do_upgrade_to_oidc() {
 
   log "  role ARN: ${OIDC_ROLE_ARN}"
 
-  log ""
-  log "Setting GitHub secret AWS_TERRAFORM_ROLE_ARN..."
-  printf '%s' "${OIDC_ROLE_ARN}" | gh secret set AWS_TERRAFORM_ROLE_ARN --repo "${REPO}"
-  log "  ✓ AWS_TERRAFORM_ROLE_ARN set"
+  log "Setting GitHub secret AWS_ROLE_ARN (app-deploy OIDC role)..."
+  printf '%s' "${OIDC_ROLE_ARN}" | gh secret set AWS_ROLE_ARN --repo "${REPO}"
+  log "  ✓ AWS_ROLE_ARN set"
 
-  log ""
-  log "Looking up the bootstrap IAM user's access keys..."
-  # The bootstrap user is named per the BOOTSTRAP-ONE-TIME.md runbook.
-  # If the operator named theirs differently, this can be overridden via
-  # TV_BOOTSTRAP_IAM_USER env var.
+  if [ -z "${TV_TERRAFORM_ROLE_ARN:-}" ]; then
+    log "  Keeping bootstrap IAM keys: set TV_TERRAFORM_ROLE_ARN to a verified Terraform OIDC role before deleting long-lived Terraform keys."
+    return 0
+  fi
+  printf '%s' "${TV_TERRAFORM_ROLE_ARN}" | gh secret set AWS_TERRAFORM_ROLE_ARN --repo "${REPO}"
+  log "  ✓ AWS_TERRAFORM_ROLE_ARN set; cleaning up bootstrap IAM keys..."
   BOOTSTRAP_USER="${TV_BOOTSTRAP_IAM_USER:-tv-terraform-bootstrap}"
 
   if ! aws iam get-user --user-name "${BOOTSTRAP_USER}" >/dev/null 2>&1; then
     log "  (no IAM user '${BOOTSTRAP_USER}' found — skipping key deletion)"
-    log "  If you used a different IAM user, override:"
-    log "    TV_BOOTSTRAP_IAM_USER=<user> ./scripts/aws-one-shot-bootstrap.sh --upgrade-to-oidc"
   else
     KEYS="$(aws iam list-access-keys --user-name "${BOOTSTRAP_USER}" --query 'AccessKeyMetadata[].AccessKeyId' --output text)"
-    if [ -z "${KEYS}" ]; then
-      log "  (no access keys on user '${BOOTSTRAP_USER}' — already cleaned up)"
-    else
-      for KEY_ID in ${KEYS}; do
-        log "  Deleting access key ${KEY_ID}..."
-        aws iam delete-access-key --user-name "${BOOTSTRAP_USER}" --access-key-id "${KEY_ID}"
-        log "    ✓ deleted"
-      done
-    fi
+    for KEY_ID in ${KEYS}; do
+      log "  Deleting access key ${KEY_ID}..."
+      aws iam delete-access-key --user-name "${BOOTSTRAP_USER}" --access-key-id "${KEY_ID}"
+    done
   fi
 
-  log ""
-  log "Removing GitHub secrets AWS_ACCESS_KEY_ID + AWS_SECRET_ACCESS_KEY..."
-  if gh secret delete AWS_ACCESS_KEY_ID --repo "${REPO}" 2>/dev/null; then
-    log "  ✓ AWS_ACCESS_KEY_ID removed"
-  else
-    log "  (AWS_ACCESS_KEY_ID was already absent)"
-  fi
-  if gh secret delete AWS_SECRET_ACCESS_KEY --repo "${REPO}" 2>/dev/null; then
-    log "  ✓ AWS_SECRET_ACCESS_KEY removed"
-  else
-    log "  (AWS_SECRET_ACCESS_KEY was already absent)"
-  fi
+  gh secret delete AWS_ACCESS_KEY_ID --repo "${REPO}" 2>/dev/null || true
+  gh secret delete AWS_SECRET_ACCESS_KEY --repo "${REPO}" 2>/dev/null || true
 
   log ""
   log "════════════════════════════════════════════════════════════"

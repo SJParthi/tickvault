@@ -224,8 +224,8 @@ utc_h=$(date -u +%H); utc_m=$(date -u +%M)
 ist_total=$(( (10#$utc_h * 60 + 10#$utc_m + 330) % 1440 ))
 dow=$(date -u +%u)   # 1=Mon .. 7=Sun (UTC dow ~ IST dow at these hours)
 IN_MARKET=0
-# Market window 09:00–15:30 IST = 540–930 minutes, Mon–Fri.
-if [ "$dow" -le 5 ] && [ "$ist_total" -ge 540 ] && [ "$ist_total" -le 930 ]; then
+# Market window 09:00–15:52 IST = 540–952 minutes (incl. CAS 2.0 + drain), Mon–Fri.
+if [ "$dow" -le 5 ] && [ "$ist_total" -ge 540 ] && [ "$ist_total" -le 952 ]; then
   IN_MARKET=1
 fi
 
@@ -363,11 +363,11 @@ if [ "$WANT_EBS" -eq 1 ]; then
   ok "EBS resize requested. The in-guest grow commands are printed at the end."
 fi
 
-# ---------------------------------------------------------------------------
-# Step 6 — instance-type flip with rollback (the only step that stops the box)
-# ---------------------------------------------------------------------------
+# Step 6 — instance-type flip with rollback (stop before attribute revert)
 rollback_type() {
-  warn "Start FAILED on ${TO_TYPE}. Rolling back to ${FROM_TYPE}…"
+  warn "Start FAILED on ${TO_TYPE}. Stopping and rolling back to ${FROM_TYPE}…"
+  run "aws ec2 stop-instances --region '$REGION' --instance-ids '$IID' >/dev/null" || true
+  run "aws ec2 wait instance-stopped --region '$REGION' --instance-ids '$IID'" || true
   run "aws ec2 modify-instance-attribute --region '$REGION' --instance-id '$IID' --instance-type '{\"Value\":\"${FROM_TYPE}\"}'" || true
   run "aws ec2 start-instances --region '$REGION' --instance-ids '$IID' >/dev/null" || true
   if [ "$DRY_RUN" -eq 0 ]; then

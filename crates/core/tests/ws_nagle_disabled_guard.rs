@@ -53,16 +53,10 @@ fn crate_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
-/// Strip `//` line comments so a commented-out example can never satisfy —
-/// or trip — the scan. Block comments are not used at these call sites.
+/// Strip Rust line & block comments so a commented-out example can never
+/// satisfy — or trip — the scan.
 fn strip_line_comments(src: &str) -> String {
-    src.lines()
-        .map(|line| match line.find("//") {
-            Some(idx) => &line[..idx],
-            None => line,
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+    tickvault_common::source_scan::strip_rust_comments(src)
 }
 
 /// Collapse whitespace so an argument list broken across lines by rustfmt
@@ -82,7 +76,8 @@ fn read_site(rel: &str) -> String {
     let raw = std::fs::read_to_string(&path).unwrap_or_else(|err| {
         panic!("failed to read {rel}: {err}");
     });
-    normalize(&strip_line_comments(&raw))
+    let prod = tickvault_common::source_scan::production_code_only(&raw);
+    normalize(&strip_line_comments(&prod))
 }
 
 #[test]
@@ -133,8 +128,7 @@ fn ws_dial_sets_keepalive_and_honours_disable_nagle() {
     // The helper every site calls: SO_KEEPALIVE on unconditionally, TCP_NODELAY
     // when the caller asked, both before the connect, and no plain
     // `TcpStream::connect` (which sets neither).
-    let src = read_site("src/websocket/ws_dial.rs");
-    let production = src.split("#[cfg(test)]").next().unwrap_or(&src);
+    let production = read_site("src/websocket/ws_dial.rs");
     assert!(production.contains("socket.set_keepalive(true)?;"));
     assert!(production.contains("if disable_nagle { socket.set_nodelay(true)?; }"));
     // The options are set before the connect, and the connect is the last

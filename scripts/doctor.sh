@@ -140,7 +140,7 @@ fi
 print_section "endpoints"
 
 run_check "endpoint" "QuestDB HTTP" \
-    curl -fsS -m 3 http://127.0.0.1:9000/status
+    curl -fsS -m 3 "http://127.0.0.1:9000/exec?query=SELECT%201"
 # Valkey PING check removed in #O4 (2026-05-24).
 # Grafana (#O1), Alertmanager (#O2) and Prometheus (#O3) container probes
 # removed in #O5 (2026-05-30) — those containers no longer exist
@@ -165,7 +165,7 @@ run_check "logs" "data/logs/ directory exists" \
 # the first minute of a cold boot can legitimately FAIL here. That is the
 # correct direction of error: loud and self-resolving, never silent.
 app_has_run() {
-    glob_exists data/logs/app.*.log data/logs/machine/app.*.log
+    glob_exists data/logs/app.*.log data/logs/machine/app.*.log data/logs/machine/app.2*
 }
 
 run_check_when "logs" "errors.jsonl appender wrote at least once" \
@@ -272,15 +272,13 @@ fi
 
 if [ "${GATE_MODE}" -eq 1 ]; then
     # --gate: app is expected to be live. Any unreachable endpoint should
-    # surface as a real failure, not a silent SKIP. Re-probe the five
-    # runtime endpoints and exit 1 if any fail.
+    # surface as a real failure, not a silent SKIP. Re-probe the runtime
+    # endpoints and exit 1 if any fail.
     GATE_FAIL=0
     for probe in \
-        "questdb    http://127.0.0.1:9000/status" \
-        "api        http://127.0.0.1:3001/health"; do
-        name="${probe%% *}"
-        url="${probe#* }"
-        url="${url## }"
+        "questdb http://127.0.0.1:9000/exec?query=SELECT%201" \
+        "api http://127.0.0.1:3001/health"; do
+        read -r name url <<< "$probe"
         if ! curl -fsS -m 3 "$url" >/dev/null 2>&1; then
             echo "[GATE-FAIL] $name unreachable ($url)"
             GATE_FAIL=1

@@ -23,8 +23,8 @@ set -euo pipefail
 # ---------------------------------------------------------------------------
 REGION="ap-south-1"
 ENV="${ENVIRONMENT:-dev}"
-SSM_BOT_TOKEN_PATH="/dlt/${ENV}/telegram/bot-token"
-SSM_CHAT_ID_PATH="/dlt/${ENV}/telegram/chat-id"
+SSM_BOT_TOKEN_PATH="/tickvault/${ENV}/telegram/bot-token"
+SSM_CHAT_ID_PATH="/tickvault/${ENV}/telegram/chat-id"
 TELEGRAM_API="https://api.telegram.org"
 
 # ---------------------------------------------------------------------------
@@ -68,9 +68,9 @@ fi
 # ---------------------------------------------------------------------------
 # Send Telegram message
 # ---------------------------------------------------------------------------
-RESPONSE=$(curl -s -X POST "${TELEGRAM_API}/bot${BOT_TOKEN}/sendMessage" \
-    -H "Content-Type: application/json" \
-    -d "{\"chat_id\": \"${CHAT_ID}\", \"text\": \"${MESSAGE}\", \"parse_mode\": \"HTML\"}")
+PAYLOAD=$(jq -n --arg chat_id "${CHAT_ID}" --arg text "${MESSAGE}" '{chat_id: $chat_id, text: $text, parse_mode: "HTML"}')
+RESPONSE=$(curl -sS --max-time 15 -X POST "${TELEGRAM_API}/bot${BOT_TOKEN}/sendMessage" \
+    -H "Content-Type: application/json" -d "${PAYLOAD}")
 
 # Check response
 OK=$(echo "${RESPONSE}" | jq -r '.ok // false' 2>/dev/null || echo "false")
@@ -78,7 +78,6 @@ OK=$(echo "${RESPONSE}" | jq -r '.ok // false' 2>/dev/null || echo "false")
 if [ "${OK}" = "true" ]; then
     echo "Telegram notification sent successfully"
 else
-    echo "ERROR: Telegram send failed"
-    echo "${RESPONSE}" | jq . 2>/dev/null || echo "${RESPONSE}"
+    echo "ERROR: Telegram send failed: ${RESPONSE}"
     exit 1
 fi

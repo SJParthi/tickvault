@@ -227,37 +227,22 @@ fi
 # ---- Step 5d: all other tuning = tickvault-host-tuning.service (Step 7) ----
 # Moved there so it re-runs EVERY boot, not once per instance. Why: unit header.
 
-# ---- Step 6: Start the Docker Compose stack ----
-# Post-CloudWatch-only migration (#O1/#O2/#O3/#O4): the stack is QuestDB
-# only. `restart: unless-stopped` ensures containers auto-come-up on every
-# EC2 start triggered by the 08:00/17:00 IST EventBridge schedule.
-cd /opt/tickvault/repo/deploy/docker
-sudo -u ec2-user docker compose up -d
-
-# ---- Step 7: Install + ENABLE the systemd unit ----
-# `enable` only — do NOT start the unit here. The binary doesn't exist yet
-# on first boot; the deploy-aws GitHub Actions workflow will scp it, and
-# subsequent EC2 starts will auto-start the service.
+# ---- Step 6: Install + ENABLE the systemd units BEFORE compose-up ----
+# Installing units first guarantees tickvault, holiday-gate, and host-tuning
+# are always enabled even if first-boot Docker image pull fails transiently.
 cp /opt/tickvault/repo/deploy/systemd/tickvault.service /etc/systemd/system/
-
-# ---- Step 7b: Install + ENABLE the NSE-holiday boot gate ----
-# The EventBridge cron starts the box every weekday (Mon-Fri), but NSE has
-# weekday holidays on which a boot is a pure no-op that still bills ~8h. This
-# oneshot gate runs BEFORE tickvault.service, asks the app's own calendar
-# (config/base.toml NSE holiday list — single source of truth), and self-stops
-# the instance on a non-trading day. FAIL-OPEN: only a definitive holiday
-# verdict stops the box. Override: `touch /opt/tickvault/ALLOW_HOLIDAY_RUN`.
 cp /opt/tickvault/repo/deploy/systemd/tickvault-holiday-gate.service /etc/systemd/system/
-
-# Host tuning as a BOOT unit, not a launch-time script (2026-08-15) — see the
-# unit header for why per-instance wiring silently under-tuned every restart.
 cp /opt/tickvault/repo/deploy/systemd/tickvault-host-tuning.service /etc/systemd/system/
-
 systemctl daemon-reload
 systemctl enable tickvault.service
 systemctl enable tickvault-holiday-gate.service
 systemctl enable tickvault-host-tuning.service
 systemctl start tickvault-host-tuning.service || true
+
+# ---- Step 7: Start the Docker Compose stack (QuestDB only) ----
+# `restart: unless-stopped` auto-starts containers on each 08:30 IST boot.
+cd /opt/tickvault/repo/deploy/docker
+sudo -u ec2-user docker compose up -d || echo "user-data: WARNING compose up deferred (tickvault-host ensure-questdb will retry)"
 
 echo "=== tickvault user-data complete at $(date -u) ==="
 echo "Next step: GitHub Actions deploy-aws workflow will scp the first binary."

@@ -95,12 +95,10 @@ fn repo_root() -> PathBuf {
 /// form is recognised; comments, strings and item-level attributes do not
 /// establish a file boundary.
 fn production_panic_sites(text: &str) -> usize {
-    if text.trim_start().starts_with("#![cfg(test)]") {
-        return 0;
-    }
-    text.lines()
-        .take_while(|l| !l.trim_start().starts_with("mod tests"))
-        .filter(|l| !l.trim_start().starts_with("//"))
+    let prod = tickvault_common::source_scan::strip_rust_comments(
+        &tickvault_common::source_scan::production_code_only(text),
+    );
+    prod.lines()
         .filter(|l| NEEDLES.iter().any(|n| l.contains(n)))
         .count()
 }

@@ -2385,8 +2385,8 @@ impl MultiTfAggregator {
             && capture_is_mid_session(live_from, fold_secs)
             && let Some(receipt) = receipt_ist_secs(tick.received_at_nanos)
         {
-            let session_open =
-                fold_secs - fold_secs % SECS_PER_DAY + CANDLE_SESSION_OPEN_SECS_OF_DAY_IST;
+            let open_sod = effective_candle_session_open_secs_of_day(fold_secs);
+            let session_open = fold_secs - fold_secs % SECS_PER_DAY + open_sod;
             let captured = receipt.max(fold_secs).max(session_open.saturating_add(1));
             slot.handover_listen_secs = slot.handover_listen_secs.max(captured);
             // The seeding packet may be a stale copy too: the next trade's
@@ -3964,28 +3964,62 @@ where
 /// pre-open packets carrying prices but no volume do reach the fold from
 /// 09:00, and a boot at 09:05 would then write a first bar without them.
 /// O(1).
+/// Effective candle session open (seconds of IST day) for `ist_secs` (Wave-27):
+/// on a configured Muhurat trading date (e.g. afternoon Diwali Muhurat at
+/// 14:05 IST or evening Muhurat at 18:00 IST), returns that session's start
+/// instead of `CANDLE_SESSION_OPEN_SECS_OF_DAY_IST` (09:15 IST), so a clean
+/// scheduled Muhurat boot before `muhurat_start - PRE_OPEN_DIAL_WINDOW_SECS` is
+/// never mistaken for a mid-session restart that suppresses opening candles.
+/// Zero-alloc, O(1).
 #[inline]
-fn started_before_capture(bucket_start: u32, captured_from: u32) -> bool {
-    captured_from != 0
-        && captured_from % SECS_PER_DAY > CANDLE_SESSION_OPEN_SECS_OF_DAY_IST
-        && bucket_start <= captured_from
+fn effective_candle_session_open_secs_with(
+    ist_secs: u32,
+    installed_muhurat: Option<(u32, u32)>,
+    muhurat_flag: bool,
+) -> u32 {
+    if let Some((start_secs, _end_secs)) = installed_muhurat {
+        return start_secs;
+    }
+    if muhurat_flag
+        && ist_secs % SECS_PER_DAY
+            >= tickvault_common::constants::MUHURAT_PERSIST_START_SECS_OF_DAY_IST
+                .saturating_sub(PRE_OPEN_DIAL_WINDOW_SECS)
+    {
+        return tickvault_common::constants::MUHURAT_PERSIST_START_SECS_OF_DAY_IST;
+    }
+    CANDLE_SESSION_OPEN_SECS_OF_DAY_IST
 }
 
-/// `true` when this process may have begun LISTENING after the 09:00 candle
-/// session open on the same IST day as `fold_secs`: a restart when packets
-/// may have arrived while nobody listened. `live_from` (0 = not set) is read
-/// before the sockets are dialled, so a boot less than
-/// [`PRE_OPEN_DIAL_WINDOW_SECS`] before 09:00 counts too: its sockets may
-/// still be dialling at the open (review round 24: a boot at 08:59:58 whose
-/// first packet came at 09:00:40 wrote the 09:00 minute with one price
-/// against a true 1000/1010/995 range). `false` for an earlier boot, such as
-/// the scheduled 08:30 start, and for a later day. O(1).
+#[inline]
+fn effective_candle_session_open_secs_of_day(ist_secs: u32) -> u32 {
+    let day_start_secs = i64::from(ist_secs / SECS_PER_DAY) * i64::from(SECS_PER_DAY);
+    let installed_muhurat = chrono::DateTime::from_timestamp(day_start_secs, 0).and_then(|dt| {
+        tickvault_common::market_hours::installed_muhurat_session_secs(dt.date_naive())
+    });
+    effective_candle_session_open_secs_with(
+        ist_secs,
+        installed_muhurat,
+        tickvault_common::muhurat::current(),
+    )
+}
+
+#[inline]
+fn started_before_capture(bucket_start: u32, captured_from: u32) -> bool {
+    let open_sod = effective_candle_session_open_secs_of_day(captured_from);
+    captured_from != 0 && captured_from % SECS_PER_DAY > open_sod && bucket_start <= captured_from
+}
+
+/// `true` when this process may have begun LISTENING after the session open
+/// on the same IST day as `fold_secs` (09:00 on regular days, or the Muhurat
+/// session open on a Muhurat date): a restart when packets may have arrived
+/// while nobody listened. `false` for an earlier boot, such as the scheduled
+/// pre-open start, and for a later day. O(1).
 #[inline]
 fn capture_is_mid_session(live_from: u32, fold_secs: u32) -> bool {
+    let open_sod = effective_candle_session_open_secs_of_day(fold_secs);
     live_from != 0
         && live_from / SECS_PER_DAY == fold_secs / SECS_PER_DAY
-        && live_from % SECS_PER_DAY
-            > CANDLE_SESSION_OPEN_SECS_OF_DAY_IST.saturating_sub(PRE_OPEN_DIAL_WINDOW_SECS)
+        && live_from % SECS_PER_DAY > open_sod.saturating_sub(PRE_OPEN_DIAL_WINDOW_SECS)
 }
 
 /// How long before the 09:00 candle session open a boot may still be
@@ -12674,6 +12708,37 @@ mod out_of_band_timestamp_tests {
         assert!(
             s_neg.refused_price && !s_neg.untraded_timestamp,
             "negative price on ts=0 tick must be refused"
+        );
+    }
+
+    #[test]
+    fn test_wave27_muhurat_effective_candle_session_open_override() {
+        // Regular trading day: returns CANDLE_SESSION_OPEN_SECS_OF_DAY_IST (09:15 IST).
+        assert_eq!(
+            effective_candle_session_open_secs_with(CANDLE_OPEN + 60, None, false),
+            CANDLE_SESSION_OPEN_SECS_OF_DAY_IST
+        );
+        // Installed afternoon Muhurat window (13:45-14:45 IST) takes precedence over 09:15.
+        let afternoon_start = 13 * 3600 + 45 * 60;
+        let afternoon_end = 14 * 3600 + 45 * 60;
+        assert_eq!(
+            effective_candle_session_open_secs_with(
+                CANDLE_OPEN + 60,
+                Some((afternoon_start, afternoon_end)),
+                false,
+            ),
+            afternoon_start
+        );
+        // Legacy evening Muhurat flag overrides evening timestamps without altering morning boots.
+        let evening_ts = (CANDLE_OPEN / SECS_PER_DAY) * SECS_PER_DAY
+            + tickvault_common::constants::MUHURAT_PERSIST_START_SECS_OF_DAY_IST;
+        assert_eq!(
+            effective_candle_session_open_secs_with(evening_ts, None, true),
+            tickvault_common::constants::MUHURAT_PERSIST_START_SECS_OF_DAY_IST
+        );
+        assert_eq!(
+            effective_candle_session_open_secs_with(CANDLE_OPEN + 60, None, true),
+            CANDLE_SESSION_OPEN_SECS_OF_DAY_IST
         );
     }
 }

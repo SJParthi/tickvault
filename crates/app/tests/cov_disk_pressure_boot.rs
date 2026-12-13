@@ -11,7 +11,7 @@
 
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, Once, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
@@ -33,19 +33,6 @@ fn recorder() -> &'static PrometheusHandle {
             .install_recorder()
             .expect("install the test Prometheus recorder")
     })
-}
-
-/// Makes the archive bucket unresolvable for the whole test process: an
-/// environment name with invalid characters resolves to `None` (fail-closed),
-/// so no pressure pass can build an archiver or contact S3.
-fn no_archive_bucket() {
-    static ONCE: Once = Once::new();
-    ONCE.call_once(|| {
-        // SAFETY: set once, before any loop in this binary reads it.
-        unsafe {
-            std::env::set_var("TV_ENVIRONMENT", "not a valid env!");
-        }
-    });
 }
 
 /// A shared byte buffer the test's tracing subscriber writes into.
@@ -137,7 +124,9 @@ fn cfg(high: u8, low: u8) -> PartitionRetentionConfig {
         pressure_archive_enabled: true,
         pressure_high_water_pct: high,
         pressure_low_water_pct: low,
-        archive_bucket: String::new(),
+        // Explicitly invalid S3 bucket name so resolve_archive_bucket fails
+        // closed to `None` without mutating process-global `TV_ENVIRONMENT`.
+        archive_bucket: "not a valid bucket!".to_string(),
         ..PartitionRetentionConfig::default()
     }
 }
@@ -245,7 +234,6 @@ fn test_disk_pressure_boot_spawn_insane_thresholds_returns_none() {
 async fn test_disk_pressure_boot_loop_idle_volume_publishes_used_gauge_and_keeps_running() {
     let _serial = LOOP_LOCK.lock().await;
     let handle_metrics = recorder();
-    no_archive_bucket();
     let dir = unique_dir("idle");
     std::fs::create_dir(&dir).expect("claim a fresh temp dir");
     let (logs, _guard) = capture_logs();
@@ -307,7 +295,6 @@ async fn test_disk_pressure_boot_loop_idle_volume_publishes_used_gauge_and_keeps
 async fn test_disk_pressure_boot_loop_over_high_water_starts_episode_then_escalates() {
     let _serial = LOOP_LOCK.lock().await;
     let _ = recorder();
-    no_archive_bucket();
     let dir = unique_dir("episode");
     std::fs::create_dir(&dir).expect("claim a fresh temp dir");
     let (logs, _guard) = capture_logs();
@@ -408,7 +395,6 @@ async fn test_disk_pressure_boot_loop_over_high_water_starts_episode_then_escala
 async fn test_disk_pressure_boot_loop_blind_probe_reports_sustained_failure_then_recovery() {
     let _serial = LOOP_LOCK.lock().await;
     let handle_metrics = recorder();
-    no_archive_bucket();
     let dir = unique_dir("blind");
     assert!(!dir.exists());
     let (logs, _guard) = capture_logs();

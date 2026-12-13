@@ -17,7 +17,7 @@ use axum::response::IntoResponse;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use tickvault_api::handlers::debug::{logs_jsonl_latest, spill_status};
+use tickvault_api::handlers::debug::{logs_jsonl_latest_in, spill_status_in};
 use tickvault_api::handlers::health::health_check;
 use tickvault_api::state::{SharedAppState, SystemHealthStatus};
 use tickvault_common::config::{DhanConfig, InstrumentConfig, QuestDbConfig};
@@ -87,7 +87,7 @@ fn test_state() -> SharedAppState {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn spill_status_reports_categories_legacy_and_newest_file() {
+async fn spill_status_in_reports_categories_legacy_and_newest_file() {
     let dir = unique_temp_dir("spill");
 
     // Category subdir with TWO .bin files (the second written later must win
@@ -105,12 +105,7 @@ async fn spill_status_reports_categories_legacy_and_newest_file() {
     write_file(&dir, "ticks-20260701.bin", b"abc"); // 3 bytes
     write_file(&dir, "README.md", b"ignored");
 
-    // SAFETY: unsafe block required by Rust 2024 edition for std::env::set_var.
-    // Only this test touches TV_SPILL_DIR in this test binary.
-    unsafe {
-        std::env::set_var("TV_SPILL_DIR", &dir);
-    }
-    let (status, body) = body_string(spill_status().await.into_response()).await;
+    let (status, body) = body_string(spill_status_in(dir.clone()).await.into_response()).await;
 
     assert_eq!(status, axum::http::StatusCode::OK);
     let json: serde_json::Value = serde_json::from_str(&body).expect("valid JSON body");
@@ -146,16 +141,11 @@ async fn spill_status_reports_categories_legacy_and_newest_file() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn logs_jsonl_latest_404_then_serves_lexically_newest_file() {
+async fn logs_jsonl_latest_in_404_then_serves_lexically_newest_file() {
     let dir = unique_temp_dir("logs");
-    // SAFETY: unsafe block required by Rust 2024 edition for std::env::set_var.
-    // Only this test touches TV_LOGS_DIR in this test binary.
-    unsafe {
-        std::env::set_var("TV_LOGS_DIR", &dir);
-    }
 
     // Empty dir → 404 with the documented JSON error body.
-    let (status, body) = body_string(logs_jsonl_latest().await.into_response()).await;
+    let (status, body) = body_string(logs_jsonl_latest_in(dir.clone()).await.into_response()).await;
     assert_eq!(status, axum::http::StatusCode::NOT_FOUND);
     assert!(
         body.contains("no errors.jsonl file present"),
@@ -165,7 +155,7 @@ async fn logs_jsonl_latest_404_then_serves_lexically_newest_file() {
     // Two hourly-rotated files → the LEXICALLY newest (ISO-8601 suffix) wins.
     write_file(&dir, "errors.jsonl.2026-07-01-09", b"{\"old\":true}\n");
     write_file(&dir, "errors.jsonl.2026-07-02-10", b"{\"new\":true}\n");
-    let (status, body) = body_string(logs_jsonl_latest().await.into_response()).await;
+    let (status, body) = body_string(logs_jsonl_latest_in(dir.clone()).await.into_response()).await;
     assert_eq!(status, axum::http::StatusCode::OK);
     assert!(
         body.contains("\"new\":true"),
@@ -214,4 +204,11 @@ async fn health_reports_token_expiry_detail_and_buffering_state() {
         Some("buffer: 5, spilled: 7"),
         "buffering detail must carry the live buffer + spilled counts"
     );
+}
+
+#[test]
+fn test_default_system_health_status_starts_clean() {
+    let state = test_state();
+    let health = state.health_status();
+    assert!(!health.token_valid());
 }

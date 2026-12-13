@@ -228,13 +228,15 @@ pub async fn dispatch_exit_command(
             })
         }
         ExitCommand::VerifyExecution { order_id } => {
-            run_verify_ladder(oms, &order_id, cfg).await.map(|verdict| {
+            let res = run_verify_ladder(oms, &order_id, cfg).await.map(|verdict| {
                 info!(
                     order_id = %order_id,
                     verdict = ?verdict,
                     "exit dispatcher → verify ladder finished"
                 );
-            })
+            });
+            drain_verify_fills_into_risk(oms, risk_engine);
+            res
         }
     };
 
@@ -407,6 +409,31 @@ pub async fn execute_exit_for_security(
     }
 }
 
+/// Drains any fill deltas surfaced by `oms.verify_order_execution` into
+/// [`RiskEngine`] so live MPP verify-probe fills update net position and
+/// daily P&L immediately rather than staying orphaned in `pending_verify_fills`.
+fn drain_verify_fills_into_risk(oms: &mut OrderManagementSystem, risk_engine: &mut RiskEngine) {
+    for fill in oms.drain_verify_fills() {
+        let Some(seg) = ExchangeSegment::from_byte(fill.segment_code) else {
+            error!(
+                code = ErrorCode::RiskGapPositionPnl.code_str(),
+                order_id = %fill.order_id,
+                security_id = fill.security_id,
+                segment_code = fill.segment_code,
+                "RISK-GAP-02: verify fill dropped — unknown exchange segment code"
+            );
+            continue;
+        };
+        risk_engine.record_fill_in_segment(
+            fill.security_id,
+            seg,
+            fill.fill_lots,
+            fill.avg_price,
+            fill.lot_size,
+        );
+    }
+}
+
 /// `CloseAll` execution (enabled path): cancel actives SUPER-ORDER-AWARE
 /// (a tracked bracket cancels via its ENTRY_LEG — post-fill refusal
 /// intact), then close the net position through `place_order_sliced`
@@ -418,7 +445,7 @@ pub async fn execute_exit_for_security(
 /// the protective op. A close-order PLACEMENT failure IS the error.
 async fn close_all_for_security(
     oms: &mut OrderManagementSystem,
-    risk_engine: &RiskEngine,
+    risk_engine: &mut RiskEngine,
     security_id: u64,
     exchange_segment: ExchangeSegment,
     freeze_limit: i64,
@@ -534,6 +561,7 @@ async fn close_all_for_security(
             .await
             .map(|_| ())
         };
+        drain_verify_fills_into_risk(oms, risk_engine);
         if let Err(err) = result {
             error!(
                 code = ErrorCode::ExitOrder01ExecutionDegraded.code_str(),
@@ -860,6 +888,41 @@ mod tests {
         assert!(
             !oms.active_orders().iter().any(|o| o.order_id == pending_id),
             "CloseAll must cancel the pre-existing active order"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_wave27_drain_verify_fills_books_into_risk_engine() {
+        let mut oms = make_dry_run_oms();
+        let mut risk = RiskEngine::new(2.0, 100, 1_000_000.0);
+        // Simulate a dry-run order placed via OMS and then verify-drained into RiskEngine.
+        let req = PlaceOrderRequest {
+            security_id: 49081,
+            exchange_segment: ExchangeSegment::NseFno,
+            transaction_type: TransactionType::Buy,
+            order_type: OrderType::Limit,
+            product_type: ProductType::Intraday,
+            validity: OrderValidity::Day,
+            quantity: 75,
+            price: 120.0,
+            trigger_price: 0.0,
+            lot_size: 75,
+            expiry_date: None,
+        };
+        let order_id = oms.place_order(req).await.expect("paper place");
+        let cfg = enabled_cfg(1800);
+        // VerifyExecution runs the ladder and calls drain_verify_fills_into_risk without error.
+        dispatch_exit_command(
+            &mut oms,
+            &mut risk,
+            ExitCommand::VerifyExecution { order_id },
+            &cfg,
+        )
+        .await
+        .expect("verify dispatch succeeds");
+        assert!(
+            oms.drain_verify_fills().is_empty(),
+            "VerifyExecution must leave zero unbooked verify fills queued in OMS"
         );
     }
 

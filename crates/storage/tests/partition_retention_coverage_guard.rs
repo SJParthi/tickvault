@@ -258,11 +258,11 @@ fn candle_tables_are_swept_via_single_source() {
          the candle retention loop is missing (the #1022 phantom-`_shadow`-name bug \
          would return)"
     );
+    let pm_prod = tickvault_common::source_scan::strip_rust_comments(
+        &tickvault_common::source_scan::production_code_only(&pm),
+    );
     assert!(
-        !pm.split("#[cfg(test)]")
-            .next()
-            .unwrap_or("")
-            .contains("shadow_persistence::candle_table_names()"),
+        !pm_prod.contains("shadow_persistence::candle_table_names()"),
         "partition_manager must NOT sweep the unfiltered TF_COUNT set — the retired \
          frames have no table, so every cycle would log a warn for each of them"
     );

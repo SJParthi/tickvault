@@ -103,10 +103,17 @@ fn production_metric_literals() -> Vec<String> {
             if p.extension().and_then(|s| s.to_str()) != Some("rs") {
                 continue;
             }
+            let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            if fname == "tests.rs" || fname.ends_with("_tests.rs") {
+                continue;
+            }
             let Ok(body) = std::fs::read_to_string(&p) else {
                 continue;
             };
-            let mut rest = body.as_str();
+            let prod = tickvault_common::source_scan::strip_rust_comments(
+                &tickvault_common::source_scan::production_code_only(&body),
+            );
+            let mut rest = prod.as_str();
             while let Some(i) = rest.find("\"tv_") {
                 let after = &rest[i + 1..];
                 if let Some(j) = after.find('"') {

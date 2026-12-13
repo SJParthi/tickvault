@@ -269,8 +269,28 @@ pub fn drain_once_reusing(
     // their empty flush also returns Ok without making an HTTP request.
     // Only a nonempty successful send can rearm the failure episodes.
     let had_pending_rows = writer.pending_count() > 0;
+    let wm = crate::wal_applied_watermark::applied_watermark();
+    let pre_episode = wm.suspect_episode_count();
+    let pre_suspect = wm.is_sink_suspect();
+    if pre_suspect {
+        writer.discard_pending();
+        let batch = pipeline.rescue_in_flight_batch(popped, now_unix_secs);
+        add_batch(&mut outcome, &batch);
+        return outcome;
+    }
     match writer.flush() {
         Ok(()) => {
+            let post_suspect = wm.is_sink_suspect();
+            let post_episode = wm.suspect_episode_count();
+            if post_suspect || post_episode != pre_episode {
+                // Wave-27 (DA-13b): QuestDB turned suspect mid-flush — HTTP 204
+                // is not proof of WAL application. Rescue popped seals to
+                // SealSpillWriter (DEDUP UPSERT makes replay idempotent) and
+                // skip note_clean_flush / note_live_commits.
+                let batch = pipeline.rescue_in_flight_batch(popped, now_unix_secs);
+                add_batch(&mut outcome, &batch);
+                return outcome;
+            }
             outcome.flushed_ok = true;
             // This is HTTP acceptance, not proof of WAL application or of
             // recovery of the failed spill/DLQ disk tier.
@@ -856,40 +876,72 @@ fn note_checksum_refused(path: &Path, checksum_refused: usize) {
     }
 }
 
-/// Decodes every NDJSON line in a staged DLQ file.
+/// Decodes every NDJSON line in a staged DLQ file with a 64 KiB per-line cap.
 /// Returns `(records, undecodable_count)`.
 fn read_staged_dlq(path: &Path) -> Option<(Vec<SerializedSeal>, usize)> {
+    const MAX_STAGED_DLQ_LINE_BYTES: usize = 64 * 1024;
     let Ok(file) = std::fs::File::open(path) else {
         warn!(?path, "cannot open staged dlq file");
         return None;
     };
+    let mut reader = BufReader::new(file);
     let mut out = Vec::new();
     let mut undecodable = 0usize;
-    for line in BufReader::new(file).lines() {
-        // Bad UTF-8 (`InvalidData`) consumes the line's bytes, so counting it
-        // undecodable and moving on is right. Any other error does not
-        // advance the reader: `lines()` returns it again forever, which spun
-        // the boot drain before its first cycle (audit DA-13a). The file is
-        // left staged instead.
-        let line = match line {
-            Ok(line) => line,
-            Err(err) if err.kind() == std::io::ErrorKind::InvalidData => {
-                undecodable += 1;
-                continue;
+    let mut raw = Vec::new();
+    loop {
+        raw.clear();
+        let mut overflowed = false;
+        loop {
+            let buf = match reader.fill_buf() {
+                Ok([]) => break,
+                Ok(b) => b,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) => {
+                    warn!(
+                        ?path,
+                        ?err,
+                        "seal recovery: read error in a staged dlq file"
+                    );
+                    return None;
+                }
+            };
+            if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+                let take = pos + 1;
+                if !overflowed {
+                    if raw.len().saturating_add(take) <= MAX_STAGED_DLQ_LINE_BYTES {
+                        raw.extend_from_slice(&buf[..take]);
+                    } else {
+                        overflowed = true;
+                    }
+                }
+                reader.consume(take);
+                break;
             }
-            Err(err) => {
-                warn!(
-                    ?path,
-                    ?err,
-                    "seal recovery: read error in a staged dlq file"
-                );
-                return None;
+            let len = buf.len();
+            if !overflowed {
+                if raw.len().saturating_add(len) <= MAX_STAGED_DLQ_LINE_BYTES {
+                    raw.extend_from_slice(buf);
+                } else {
+                    overflowed = true;
+                }
             }
+            reader.consume(len);
+        }
+        if raw.is_empty() && !overflowed {
+            break;
+        }
+        if overflowed {
+            undecodable += 1;
+            continue;
+        }
+        let Ok(line) = std::str::from_utf8(&raw) else {
+            undecodable += 1;
+            continue;
         };
         if line.trim().is_empty() {
             continue;
         }
-        match serde_json::from_str::<SealDlqRecord>(&line) {
+        match serde_json::from_str::<SealDlqRecord>(line) {
             // The DLQ carried no format version until 2026-09-22, so a line
             // from the 24-frame era decoded into the nine-frame ordinal space
             // with no warning. `format_version` defaults to 0 on those lines,
@@ -1505,7 +1557,13 @@ fn drain_recovered_seals_once<S: SealSink>(
                 );
             }
             let unrecovered = file_undecodable.saturating_add(append_failed);
-            if replay.adopt_boot_flushed(path.clone(), unrecovered, after.clean_probes) {
+            if replay.adopt_boot_flushed(
+                path.clone(),
+                unrecovered,
+                after.clean_probes,
+                after.suspect_episodes,
+                now_unix_secs,
+            ) {
                 outcome.files_awaiting_confirm += 1;
                 outcome.seals_awaiting_confirm += committed;
             } else {
@@ -1785,7 +1843,7 @@ const SEAL_REPLAY_HELD_LIMIT: usize = SEAL_REPLAY_SKIP_LIMIT;
 const SEAL_REPLAY_ARCHIVE_CONFIRM_PROBES: u64 = 2;
 
 /// What the QuestDB WAL-suspension watcher last reported, as the replay reads
-/// it (audit PR41b).
+/// it (audit PR41b, Wave-27 DA-13b).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ReplayProbe {
     /// Clean probes reported so far this process. `0` with `suspect == false`
@@ -1800,17 +1858,28 @@ pub struct ReplayProbe {
     /// `clean_probes == 0 && !suspect` reads exactly like "no watcher", and the
     /// replay used to archive on a bare 2xx in that window.
     pub expected: bool,
+    /// Wave-27 (DA-13b): monotonic count of WAL-suspicion episodes observed.
+    /// Any change between two reads proves a suspicion episode opened (even if
+    /// it closed before the second read) and forces rewind + distrust.
+    pub suspect_episodes: u64,
 }
 
 impl ReplayProbe {
-    /// The process-global watcher's current view. Three atomic loads.
+    /// The process-global watcher's current view, bracketed on
+    /// `suspect_episode_count()` so a mid-read transition reports suspect.
     #[must_use]
     pub fn current() -> Self {
         let wm = crate::wal_applied_watermark::applied_watermark();
+        let episodes_before = wm.suspect_episode_count();
+        let clean_probes = wm.clean_probe_count();
+        let suspect = wm.is_sink_suspect();
+        let expected = wm.is_probe_expected();
+        let episodes_after = wm.suspect_episode_count();
         Self {
-            clean_probes: wm.clean_probe_count(),
-            suspect: wm.is_sink_suspect(),
-            expected: wm.is_probe_expected(),
+            clean_probes,
+            suspect: suspect || episodes_after != episodes_before,
+            expected,
+            suspect_episodes: episodes_after,
         }
     }
 
@@ -1974,6 +2043,12 @@ struct AwaitingArchive {
     unrecovered: usize,
     /// Clean probes reported when its last record was flushed.
     clean_probes_at_finish: u64,
+    /// Wave-27 (DA-13b): suspicion episode count at finish; any increment
+    /// invalidates confirmation even if suspicion cleared before the next check.
+    first_episode: u64,
+    /// Wave-27 (DA-13b): wall-clock second at finish; file waits at least
+    /// `WATERMARK_DURABILITY_LAG_SECS` before archival.
+    finished_unix_secs: i64,
 }
 
 /// Mid-session replay of the seal spill. Owned by the seal writer runner and
@@ -2090,16 +2165,16 @@ impl MidSessionReplay {
     /// otherwise.
     pub fn observe_probe(&mut self, probe: ReplayProbe, now_unix_secs: i64) -> usize {
         let entering = probe.suspect && !self.probe.suspect;
-        if probe.suspect != self.probe.suspect {
+        let episode_changed = probe.suspect_episodes != self.probe.suspect_episodes;
+        if probe.suspect != self.probe.suspect || episode_changed {
             self.distrust_pending = true;
         }
         self.probe = probe;
-        if !probe.suspect {
-            return 0;
+        if probe.suspect {
+            // Suspect: nothing replays, and the gate must be earned again.
+            self.note_failure(now_unix_secs);
         }
-        // Suspect: nothing replays, and the gate must be earned again.
-        self.note_failure(now_unix_secs);
-        if !entering {
+        if !entering && !episode_changed {
             return 0;
         }
         // Every ack since the last clean probe may have been a lie, so what
@@ -2134,20 +2209,17 @@ impl MidSessionReplay {
         rewound
     }
 
-    /// DA-13a review: take a file the boot drain flushed while a QuestDB
-    /// watcher is expected or running. It waits in the awaiting list exactly
-    /// like a file this replay finished: archived (to `refused/` when
-    /// `unrecovered > 0`, reporting those seals then) once
-    /// [`SEAL_REPLAY_ARCHIVE_CONFIRM_PROBES`] clean probes have reported past
-    /// `clean_probes_at_finish` with no suspicion, and dropped from the list
-    /// (left staged) if the database turns suspect first. Returns `false`,
-    /// taking nothing, when the list already holds [`SEAL_REPLAY_HELD_LIMIT`]
-    /// files. O(1).
+    /// DA-13a/DA-13b: take a file the boot drain flushed while a QuestDB
+    /// watcher is expected or running. It waits in the awaiting list until
+    /// [`SEAL_REPLAY_ARCHIVE_CONFIRM_PROBES`] clean probes AND
+    /// `WATERMARK_DURABILITY_LAG_SECS` have passed with no suspicion episode.
     fn adopt_boot_flushed(
         &mut self,
         path: PathBuf,
         unrecovered: usize,
         clean_probes_at_finish: u64,
+        first_episode: u64,
+        finished_unix_secs: i64,
     ) -> bool {
         if self.awaiting_archive.len() >= SEAL_REPLAY_HELD_LIMIT {
             return false;
@@ -2157,6 +2229,8 @@ impl MidSessionReplay {
             refused: unrecovered > 0,
             unrecovered,
             clean_probes_at_finish,
+            first_episode,
+            finished_unix_secs,
         });
         true
     }
@@ -2210,7 +2284,7 @@ impl MidSessionReplay {
             spill.distrust_commits();
         }
         let mut outcome = ReplayOutcome::default();
-        self.archive_confirmed(&mut outcome);
+        self.archive_confirmed(now_unix_secs, &mut outcome);
         if !ring_is_empty || !self.is_healthy(now_unix_secs) {
             return outcome;
         }
@@ -2272,22 +2346,29 @@ impl MidSessionReplay {
         outcome
     }
 
-    /// Archive every file the database has confirmed: two clean probes have
-    /// reported since its last record was flushed, and none is suspect now.
-    fn archive_confirmed(&mut self, outcome: &mut ReplayOutcome) {
+    /// Archive every file the database has confirmed: two clean probes AND
+    /// `WATERMARK_DURABILITY_LAG_SECS` have passed since its last record was
+    /// flushed, with no suspicion episode intervening.
+    fn archive_confirmed(&mut self, now_unix_secs: i64, outcome: &mut ReplayOutcome) {
         if self.probe.suspect || self.awaiting_archive.is_empty() {
             return;
         }
         let clean_probes = self.probe.clean_probes;
+        let current_episode = self.probe.suspect_episodes;
         let mut i = 0usize;
         // O(1) EXEMPT: at most SEAL_REPLAY_HELD_LIMIT entries, cold writer cycle
         while i < self.awaiting_archive.len() {
             let entry = &self.awaiting_archive[i];
-            let confirmed = clean_probes
+            let probes_ok = clean_probes
                 >= entry
                     .clean_probes_at_finish
                     .saturating_add(SEAL_REPLAY_ARCHIVE_CONFIRM_PROBES);
-            if !confirmed {
+            let lag_ok = now_unix_secs >= entry.finished_unix_secs
+                && now_unix_secs.saturating_sub(entry.finished_unix_secs)
+                    >= i64::try_from(crate::wal_applied_watermark::WATERMARK_DURABILITY_LAG_SECS)
+                        .unwrap_or(i64::MAX);
+            let episode_ok = current_episode == entry.first_episode;
+            if !(probes_ok && lag_ok && episode_ok) {
                 i += 1;
                 continue;
             }
@@ -2422,11 +2503,22 @@ impl MidSessionReplay {
         });
         let appended = self.batch.len();
         if appended > 0 {
+            let wm = crate::wal_applied_watermark::applied_watermark();
+            let pre_ep = wm.suspect_episode_count();
+            if wm.is_sink_suspect() {
+                writer.discard_pending();
+                outcome.files_rewound += self.observe_probe(ReplayProbe::current(), now_unix_secs);
+                return;
+            }
             if let Err(flush_err) = writer.flush() {
                 writer.discard_pending();
                 outcome.flush_failed = true;
                 self.on_replay_flush_failed(&path, offset, &flush_err, now_unix_secs, outcome);
                 self.note_failure(now_unix_secs);
+                return;
+            }
+            if wm.is_sink_suspect() || wm.suspect_episode_count() != pre_ep {
+                outcome.files_rewound += self.observe_probe(ReplayProbe::current(), now_unix_secs);
                 return;
             }
             outcome.seals_reingested += appended;
@@ -2452,13 +2544,14 @@ impl MidSessionReplay {
                 .min(SEAL_REPLAY_SEALS_PER_CYCLE);
         }
         if at_eof {
-            self.finish_file(path, outcome);
+            self.finish_file(path, now_unix_secs, outcome);
         }
     }
 
     /// The file has been read to its end. With a QuestDB watcher running it
-    /// waits for two clean probes behind it; without one it is archived now.
-    fn finish_file(&mut self, path: PathBuf, outcome: &mut ReplayOutcome) {
+    /// waits for two clean probes + `WATERMARK_DURABILITY_LAG_SECS` behind it;
+    /// without one it is archived now.
+    fn finish_file(&mut self, path: PathBuf, now_unix_secs: i64, outcome: &mut ReplayOutcome) {
         let refused = self.cursor.as_ref().is_some_and(|cursor| cursor.refused);
         if self.probe.is_running() {
             if self.awaiting_archive.len() >= SEAL_REPLAY_HELD_LIMIT {
@@ -2471,6 +2564,8 @@ impl MidSessionReplay {
                 refused,
                 unrecovered: 0,
                 clean_probes_at_finish: self.probe.clean_probes,
+                first_episode: self.probe.suspect_episodes,
+                finished_unix_secs: now_unix_secs,
             });
             self.cursor = None;
             self.last_scan = None;
@@ -4315,10 +4410,13 @@ mod tests {
             10,
             |_, sink| sink.committed.len() == 10,
         );
-        // One more step discovers the end of the file.
-        now += SEAL_REPLAY_HEALTHY_SECS;
-        let end = replay.step(&mut sink, &writer, &spill, true, now);
-        assert_eq!(read.files_archived + end.files_archived, 0);
+        // Advance 1s to discover EOF only if the final batch did not already hit it.
+        if replay.awaiting_archive.is_empty() {
+            now += 1;
+            let end = replay.step(&mut sink, &writer, &spill, true, now);
+            assert_eq!(end.files_archived, 0);
+        }
+        assert_eq!(read.files_archived, 0);
         assert_eq!(replay.awaiting_archive.len(), 1, "read, not yet confirmed");
 
         probe.clean_probes = 2;
@@ -4328,8 +4426,23 @@ mod tests {
 
         probe.clean_probes = 3;
         replay.observe_probe(probe, now);
-        let two = replay.step(&mut sink, &writer, &spill, true, now + 2);
-        assert_eq!(two.files_archived, 1, "two clean probes confirm the file");
+        let early = replay.step(&mut sink, &writer, &spill, true, now + 2);
+        assert_eq!(
+            early.files_archived, 0,
+            "two probes inside 60s durability lag must still hold the file"
+        );
+        let two = replay.step(
+            &mut sink,
+            &writer,
+            &spill,
+            true,
+            now + i64::try_from(crate::wal_applied_watermark::WATERMARK_DURABILITY_LAG_SECS)
+                .unwrap_or(60),
+        );
+        assert_eq!(
+            two.files_archived, 1,
+            "two clean probes + 60s lag confirm the file"
+        );
         assert_eq!(count_bin(&spill.join(SEAL_ARCHIVE_SUBDIR)), 1);
         assert_eq!(sink.committed.len(), 10, "nothing written twice");
         cleanup(&spill, &dlq);
@@ -5792,7 +5905,7 @@ mod tests {
             files_rewound: replay.observe_probe(probe, now),
             ..ReplayOutcome::default()
         };
-        replay.archive_confirmed(&mut outcome);
+        replay.archive_confirmed(now, &mut outcome);
         outcome
     }
 
@@ -5882,6 +5995,7 @@ mod tests {
             clean_probes: 1,
             suspect: true,
             expected: true,
+            ..ReplayProbe::default()
         };
         let o = archive_now(&mut replay, suspect, t0 + 120);
         assert_eq!((o.files_archived, o.files_rewound), (0, 3));
@@ -5950,9 +6064,9 @@ mod tests {
         spill_range(&writer, 0, 4, t0);
         let mut replay = MidSessionReplay::default();
         for i in 0..SEAL_REPLAY_HELD_LIMIT {
-            assert!(replay.adopt_boot_flushed(PathBuf::from(format!("x{i}.bin")), 0, 0));
+            assert!(replay.adopt_boot_flushed(PathBuf::from(format!("x{i}.bin")), 0, 0, 0, t0));
         }
-        assert!(!replay.adopt_boot_flushed(PathBuf::from("full.bin"), 0, 0));
+        assert!(!replay.adopt_boot_flushed(PathBuf::from("full.bin"), 0, 0, 0, t0));
         let mut sink = ReplaySink::default();
         let out = drain_recovered_seals_once(
             &mut sink,
@@ -6048,8 +6162,8 @@ mod tests {
         std::fs::create_dir_all(&replaying).expect("mkdir");
         let path = replaying.join(format!("{SEAL_FILE_PREFIX}2026-01-01.bin"));
         std::fs::write(&path, b"").expect("write");
-        assert!(replay.adopt_boot_flushed(path, 2, 0));
         let t0 = jan1_noon_utc();
+        assert!(replay.adopt_boot_flushed(path, 2, 0, 0, t0));
         assert_eq!(archive_now(&mut replay, clean(1), t0).records_skipped, 0);
         let moved = archive_now(&mut replay, clean(2), t0 + 60);
         assert_eq!((moved.files_archived, moved.records_skipped), (1, 2));

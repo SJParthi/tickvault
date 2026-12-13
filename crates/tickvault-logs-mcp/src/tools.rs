@@ -219,18 +219,33 @@ pub fn iter_errors_jsonl_files(dir_path: &Path) -> Vec<(String, PathBuf)> {
         if !candidate.is_dir() {
             continue;
         }
-        let Ok(rd) = std::fs::read_dir(&candidate) else {
-            continue;
-        };
-        for entry in rd.flatten().take(MAX_ERROR_LOG_DIR_ENTRIES) {
-            if !entry.file_type().is_ok_and(|t| t.is_file()) {
-                continue;
+        if let Ok(rd) = std::fs::read_dir(&candidate) {
+            for entry in rd.flatten().take(MAX_ERROR_LOG_DIR_ENTRIES) {
+                if !entry.file_type().is_ok_and(|t| t.is_file()) {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if is_errors_jsonl_filename(&name) {
+                    // Later dir (machine) overwrites the legacy copy — same as
+                    // the legacy dict assignment.
+                    seen.insert(name, entry.path());
+                }
             }
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if is_errors_jsonl_filename(&name) {
-                // Later dir (machine) overwrites the legacy copy — same as
-                // the legacy dict assignment.
-                seen.insert(name, entry.path());
+        }
+        // Wave-27: directly probe the last 48 UTC hours + bare `errors.jsonl`
+        // (O(48) lstats) so active current-hour error logs are never missed
+        // when `read_dir` reaches MAX_ERROR_LOG_DIR_ENTRIES in arbitrary order.
+        let bare = candidate.join("errors.jsonl");
+        if std::fs::symlink_metadata(&bare).is_ok_and(|m| m.file_type().is_file()) {
+            seen.insert("errors.jsonl".to_string(), bare);
+        }
+        let now_utc = chrono::Utc::now();
+        for hours_ago in 0..48i64 {
+            let ts = now_utc - chrono::Duration::hours(hours_ago);
+            let name = format!("errors.jsonl.{}", ts.format("%Y-%m-%d-%H"));
+            let path = candidate.join(&name);
+            if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file()) {
+                seen.insert(name, path);
             }
         }
     }
@@ -998,14 +1013,23 @@ fn reply_too_large_error() -> String {
 }
 
 /// Strip embedded `user:pass@` authority userinfo from a URL before echoing it
-/// in JSON tool replies or logs (O(len), preserves URLs without userinfo).
+/// in JSON tool replies or logs (WHATWG-consistent via `reqwest::Url::parse`).
 fn redact_url_userinfo(url: &str) -> String {
+    if let Ok(mut parsed) = reqwest::Url::parse(url) {
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            if parsed.set_username("***").is_ok() && parsed.set_password(None).is_ok() {
+                return parsed.into();
+            }
+        } else {
+            return url.to_string();
+        }
+    }
     let Some(scheme_end) = url.find("://") else {
         return url.to_string();
     };
     let authority_start = scheme_end + 3;
     let rest = &url[authority_start..];
-    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority_end = rest.find(['/', '\\', '?', '#']).unwrap_or(rest.len());
     let authority = &rest[..authority_end];
     let Some(at) = authority.rfind('@') else {
         return url.to_string();
@@ -1060,7 +1084,7 @@ pub fn tool_questdb_sql(ctx: &Ctx, query: &str) -> Value {
         }
     };
     let status = resp.status();
-    if status.as_u16() >= 400 {
+    if !status.is_success() {
         // legacy urlopen raises HTTPError; str(err) == "HTTP Error {code}: {reason}".
         let reason = status.canonical_reason().unwrap_or("");
         return json!({
@@ -1085,33 +1109,30 @@ pub fn tool_questdb_sql(ctx: &Ctx, query: &str) -> Value {
     }
 }
 
-/// Minimal `urllib.parse.urlsplit`-alike: (lowercased scheme, lowercased
-/// hostname). Only what the bearer plaintext-refusal check needs.
+/// Normalize parsed `reqwest::Url` host via WHATWG URL parsing + `IpAddr`
+/// canonicalization (rejecting `\`-in-authority tricks and non-canonical IPs).
+fn normalized_url_host(parsed: &reqwest::Url) -> Option<String> {
+    let raw = parsed.host_str()?;
+    let lower = raw.trim_matches(['[', ']']).to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    if let Ok(ip) = lower.parse::<std::net::IpAddr>() {
+        return Some(ip.to_string());
+    }
+    Some(lower)
+}
+
+/// WHATWG-consistent (lowercased scheme, normalized host) via `reqwest::Url::parse`.
+/// Uses the same parser as `reqwest` so `\`-in-authority tricks cannot diverge
+/// between the plaintext-bearer guard and the actual HTTP connection.
 fn split_scheme_host(url: &str) -> (String, Option<String>) {
-    let Some(idx) = url.find("://") else {
+    let Ok(parsed) = reqwest::Url::parse(url) else {
         return (String::new(), None);
     };
-    let scheme = url[..idx].to_ascii_lowercase();
-    let rest = &url[idx + 3..];
-    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let mut netloc = &rest[..end];
-    if let Some(at) = netloc.rfind('@') {
-        netloc = &netloc[at + 1..];
-    }
-    let host = if let Some(stripped) = netloc.strip_prefix('[') {
-        stripped
-            .split(']')
-            .next()
-            .unwrap_or("")
-            .to_ascii_lowercase()
-    } else {
-        netloc.split(':').next().unwrap_or("").to_ascii_lowercase()
-    };
-    if host.is_empty() {
-        (scheme, None)
-    } else {
-        (scheme, Some(host))
-    }
+    let scheme = parsed.scheme().to_ascii_lowercase();
+    let host = normalized_url_host(&parsed);
+    (scheme, host)
 }
 
 /// Refusal for a caller-supplied `base_url` (audit PR29b, 2026-09-27).
@@ -1140,30 +1161,29 @@ pub fn api_path_is_allowed(path: &str) -> bool {
     route_ok && chars_ok && !path.contains("..") && !path.contains("://")
 }
 
-/// (scheme, host, port) of a URL with loopback names folded together and
-/// the scheme's default port filled in, so two spellings of one address
-/// compare equal. `None` when the URL has no host.
+/// True when `host` is a loopback or unspecified local address (used solely for
+/// same-origin and plaintext-bearer refusal guards, never as a dial target).
+fn is_loopback_host(host: &str) -> bool {
+    // APPROVED: loopback allowlist for same-origin and plaintext-bearer refusal guards, never a connection target.
+    host == "localhost"
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback() || ip.is_unspecified())
+}
+
+/// (scheme, host, port) of a URL with loopback/unspecified names folded
+/// together and the scheme's default port filled in via `reqwest::Url::parse`.
+/// Returns `None` when unparseable or missing a host/port (fail-closed).
 fn url_origin(url: &str) -> Option<(String, String, u16)> {
-    let (scheme, host) = split_scheme_host(url);
-    let host = host?;
-    let rest = url.split_once("://").map_or("", |(_, r)| r);
-    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let netloc = rest[..end].rsplit('@').next().unwrap_or("");
-    let port_text = if let Some(after) = netloc.strip_prefix('[') {
-        after.split_once("]:").map(|(_, p)| p)
+    let parsed = reqwest::Url::parse(url).ok()?;
+    let scheme = parsed.scheme().to_ascii_lowercase();
+    let raw_host = normalized_url_host(&parsed)?;
+    let host = if is_loopback_host(&raw_host) {
+        std::net::Ipv4Addr::LOCALHOST.to_string()
     } else {
-        netloc.rsplit_once(':').map(|(_, p)| p)
+        raw_host
     };
-    let default_port = if scheme == "https" { 443 } else { 80 };
-    let port = match port_text {
-        Some(p) if !p.is_empty() => p.parse::<u16>().ok()?,
-        _ => default_port,
-    };
-    let host = match host.as_str() {
-        // APPROVED: loopback spellings folded for an address comparison, never a connection target.
-        "localhost" | "::1" | "0.0.0.0" => "127.0.0.1".to_string(),
-        _ => host,
-    };
+    let port = parsed.port_or_known_default()?;
     Some((scheme, host, port))
 }
 
@@ -1231,8 +1251,7 @@ pub fn tool_tickvault_api(ctx: &Ctx, path: &str, base_url: Option<&str>) -> Valu
         // never send the bearer over plaintext http to a non-local host.
         let (scheme, host) = split_scheme_host(&full);
         let host = host.unwrap_or_default();
-        // APPROVED: loopback allowlist for the plaintext-bearer refusal guard, never a connection target (security parity with the retired reference implementation).
-        let is_local = matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1");
+        let is_local = is_loopback_host(&host);
         if scheme != "https" && !is_local {
             return json!({
                 "ok": false,
@@ -1250,10 +1269,11 @@ pub fn tool_tickvault_api(ctx: &Ctx, path: &str, base_url: Option<&str>) -> Valu
         }
     };
     let status = resp.status();
-    if status.as_u16() >= 400 {
+    if !status.is_success() {
         let reason = status.canonical_reason().unwrap_or("");
         return json!({
             "ok": false,
+            "status": status.as_u16(),
             "error": format!("HTTP Error {}: {}", status.as_u16(), reason),
             "url": safe_url,
         });
@@ -1285,6 +1305,7 @@ pub struct ProcResult {
     pub code: i64,
     pub stdout: String,
     pub stderr: String,
+    pub truncated: bool,
 }
 
 pub enum ProcError {
@@ -1429,17 +1450,18 @@ fn run_with_timeout(
                     }
                 };
                 let mut stderr_text = legacy_textmode(&decode_utf8_replace(&stderr));
-                if !stdout_drained
+                let truncated = !stdout_drained
                     || !stderr_drained
                     || out_cap_hit.load(Ordering::Relaxed)
-                    || err_cap_hit.load(Ordering::Relaxed)
-                {
+                    || err_cap_hit.load(Ordering::Relaxed);
+                if truncated {
                     stderr_text.push_str(PROC_CAPTURE_TRUNCATED_NOTICE);
                 }
                 return Ok(ProcResult {
                     code,
                     stdout: legacy_textmode(&decode_utf8_replace(&stdout)),
                     stderr: stderr_text,
+                    truncated,
                 });
             }
             Ok(None) => {
@@ -1508,14 +1530,24 @@ pub fn tool_run_doctor(ctx: &Ctx) -> Value {
         }
     };
     let (rows, pass_count, fail_count) = parse_doctor_stdout(&out.stdout);
-    json!({
-        "ok": out.code == 0,
+    let mut reply = json!({
+        "ok": out.code == 0 && !out.truncated,
         "exit_code": out.code,
+        "truncated": out.truncated,
         "pass_count": pass_count,
         "fail_count": fail_count,
         "rows": rows,
         "raw_stdout_tail": if out.stdout.is_empty() { "" } else { legacy_tail_chars(&out.stdout, 2000) },
-    })
+    });
+    if (out.truncated || !out.stderr.trim().is_empty())
+        && let Some(obj) = reply.as_object_mut()
+    {
+        obj.insert(
+            "stderr".to_string(),
+            json!(legacy_slice_chars(out.stderr.trim(), 1000)),
+        );
+    }
+    reply
 }
 
 /// Pure parser for the `git log --pretty=format:%H%x1f%an%x1f%aI%x1f%s`
@@ -1556,10 +1588,24 @@ pub fn tool_git_recent_log(ctx: &Ctx, limit: i64) -> Value {
         Err(ProcError::Spawn(_)) => return json!({"ok": false, "error": "git not available"}),
     };
     if out.code != 0 {
-        return json!({"ok": false, "error": out.stderr.trim()});
+        return json!({"ok": false, "truncated": out.truncated, "error": out.stderr.trim()});
     }
     let commits = parse_git_log_stdout(&out.stdout);
-    json!({"ok": true, "count": commits.len(), "commits": commits})
+    let mut reply = json!({
+        "ok": !out.truncated,
+        "truncated": out.truncated,
+        "count": commits.len(),
+        "commits": commits,
+    });
+    if out.truncated
+        && let Some(obj) = reply.as_object_mut()
+    {
+        obj.insert(
+            "stderr".to_string(),
+            json!(legacy_slice_chars(out.stderr.trim(), 1000)),
+        );
+    }
+    reply
 }
 
 /// the retired reference implementation `tool_docker_status`.
@@ -1600,6 +1646,7 @@ pub fn tool_docker_status(ctx: &Ctx) -> Value {
         return json!({
             "ok": false,
             "exit_code": out.code,
+            "truncated": out.truncated,
             "stderr": legacy_slice_chars(out.stderr.trim(), 1000),
         });
     }
@@ -1613,7 +1660,21 @@ pub fn tool_docker_status(ctx: &Ctx) -> Value {
             containers.push(v);
         }
     }
-    json!({"ok": true, "count": containers.len(), "containers": containers})
+    let mut reply = json!({
+        "ok": !out.truncated,
+        "truncated": out.truncated,
+        "count": containers.len(),
+        "containers": containers,
+    });
+    if out.truncated
+        && let Some(obj) = reply.as_object_mut()
+    {
+        obj.insert(
+            "stderr".to_string(),
+            json!(legacy_slice_chars(out.stderr.trim(), 1000)),
+        );
+    }
+    reply
 }
 
 /// O(1) bounded lookup (`<= 24` direct `lstat` probes) for the latest hourly
@@ -2147,7 +2208,7 @@ fn cloudwatch_via_sigv4(
         }
     };
     let status = resp.status();
-    if status.as_u16() >= 400 {
+    if !status.is_success() {
         let reason = status.canonical_reason().unwrap_or("").to_string();
         let err_body = read_body_capped(resp, HTTP_REPLY_MAX_BYTES)
             .map(|(b, _)| legacy_slice_chars(&decode_utf8_replace(&b), 400).to_string())
@@ -2178,6 +2239,29 @@ fn cloudwatch_via_sigv4(
                 });
             }
         };
+    // Wave-27: validate JSON object shape before parse_cloudwatch_events so
+    // HTML proxy pages or corrupt bodies never report ok: true with 0 events.
+    match serde_json::from_str::<Value>(&payload) {
+        Ok(Value::Object(ref map)) if map.get("events").is_none_or(Value::is_array) => {}
+        Ok(_) => {
+            return json!({
+                "ok": false,
+                "source": "cloudwatch_sigv4",
+                "log_group": group,
+                "region": region,
+                "error": "CloudWatch FilterLogEvents returned unexpected JSON shape (expected object with events array)",
+            });
+        }
+        Err(err) => {
+            return json!({
+                "ok": false,
+                "source": "cloudwatch_sigv4",
+                "log_group": group,
+                "region": region,
+                "error": format!("CloudWatch FilterLogEvents returned invalid JSON: {err}"),
+            });
+        }
+    }
     let events = parse_cloudwatch_events(&payload, limit);
     json!({
         "ok": true,
@@ -2245,7 +2329,7 @@ fn cloudwatch_via_portal(env: &dyn Env, filter_pattern: Option<&str>, limit: i64
         }
         Ok(r) => {
             let status = r.status();
-            if status.as_u16() >= 400 {
+            if !status.is_success() {
                 let reason = status.canonical_reason().unwrap_or("");
                 return json!({
                     "ok": false,
@@ -4089,6 +4173,85 @@ mod failure_arm_tests {
         assert!(finished);
         assert_eq!(bytes.len(), PROC_CAPTURE_MAX_BYTES);
         assert!(cap_hit.load(std::sync::atomic::Ordering::Relaxed));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_wave27_url_host_normalization_non2xx_and_hourly_probe() {
+        // 1) Userinfo authority trick (`127.0.0.1@evil.example`) must extract the real host
+        // (`evil.example`), and loopback spellings fold together in `same_origin`.
+        let evil = reqwest::Url::parse("http://127.0.0.1@evil.example/api").expect("url");
+        assert_eq!(
+            normalized_url_host(&evil).as_deref(),
+            Some("evil.example"),
+            "userinfo authority trick must extract real target host"
+        );
+        assert!(same_origin(
+            "http://127.0.0.1:9000",
+            "http://localhost:9000"
+        ));
+        assert!(same_origin("http://[::1]:9000", "http://localhost:9000"));
+        for (ok_url, expected) in [
+            ("http://localhost:3001/health", "localhost"),
+            ("http://127.0.0.1:9000/exec", "127.0.0.1"),
+            ("http://[::1]:3001/health", "::1"),
+        ] {
+            let parsed = reqwest::Url::parse(ok_url).expect("loopback url");
+            assert_eq!(normalized_url_host(&parsed).as_deref(), Some(expected));
+        }
+
+        // 2) HTTP 302 redirect on profile-configured local mock server must return ok=false.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind mock");
+        let addr = listener.local_addr().expect("addr");
+        let server = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut req_buf = [0u8; 512];
+                let _ = stream.read(&mut req_buf);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/\r\nContent-Length: 0\r\n\r\n",
+                );
+            }
+        });
+        let base = std::env::temp_dir().join(format!("tv_mcp_w27_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let machine = base.join("data").join("logs").join("machine");
+        std::fs::create_dir_all(&machine).unwrap();
+        let mut local_profile = std::collections::BTreeMap::new();
+        local_profile.insert(
+            "tickvault_api_url".to_owned(),
+            toml::Value::String(format!("http://{addr}")),
+        );
+        let mut profiles = std::collections::BTreeMap::new();
+        profiles.insert("local".to_owned(), local_profile);
+        let ctx = Ctx {
+            repo_root: base.clone(),
+            cfg: config::EndpointsConfig {
+                active: "local".to_owned(),
+                profiles,
+            },
+        };
+        let api_res = tool_tickvault_api(&ctx, "/health", None);
+        assert_eq!(api_res["ok"], json!(false), "302 must not be ok=true");
+        assert!(
+            api_res["error"]
+                .as_str()
+                .is_some_and(|s| s.contains("HTTP Error 302")),
+            "expected HTTP Error 302, got {api_res}"
+        );
+        let _ = server.join();
+
+        // 3) O(48) direct UTC hourly error-log probe finds current UTC hour file.
+        let now_suffix = chrono::Utc::now().format("%Y-%m-%d-%H").to_string();
+        let hourly = machine.join(format!("errors.jsonl.{now_suffix}"));
+        std::fs::write(
+            &hourly,
+            "{\"timestamp\":\"2026-12-13T10:00:00Z\",\"level\":\"ERROR\",\"code\":\"W27-PROBE\",\"message\":\"hit\"}\n",
+        )
+        .unwrap();
+        let tail = tool_tail_errors(&ctx, 5, Some("W27-PROBE"));
+        assert_eq!(tail["count"], json!(1));
 
         let _ = std::fs::remove_dir_all(&base);
     }

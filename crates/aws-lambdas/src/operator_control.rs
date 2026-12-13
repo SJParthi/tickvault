@@ -2508,6 +2508,7 @@ impl AwsShell {
     pub async fn new() -> Self {
         let config = crate::clients::sdk_config().await;
         let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(std::time::Duration::from_secs(3)) // APPROVED: legacy parity — urllib timeout=3 on the provenance GitHub read.
             .build()
             .map_err(|err| {
@@ -2587,6 +2588,7 @@ impl AwsShell {
 
     /// One bounded GitHub main-HEAD read (legacy `_main_sha` fetch leg).
     async fn fetch_main_sha(&self) -> Option<String> {
+        const MAX_GITHUB_COMMIT_BODY_BYTES: usize = 256 * 1024;
         let http = self.http.as_ref()?;
         let url = format!(
             "https://api.github.com/repos/{}/commits/main", // APPROVED: fixed infrastructure host — legacy parity (handler.py:911), token-free URL.
@@ -2600,7 +2602,18 @@ impl AwsShell {
         if !token.is_empty() {
             req = req.header("authorization", format!("Bearer {token}"));
         }
-        let body: Value = req.send().await.ok()?.json().await.ok()?;
+        let mut resp = req.send().await.ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let mut raw = Vec::new();
+        while let Some(chunk) = resp.chunk().await.ok()? {
+            if raw.len().saturating_add(chunk.len()) > MAX_GITHUB_COMMIT_BODY_BYTES {
+                return None;
+            }
+            raw.extend_from_slice(&chunk);
+        }
+        let body: Value = serde_json::from_slice(&raw).ok()?;
         let sha = body.get("sha").and_then(Value::as_str).unwrap_or("").trim();
         if sha.is_empty() {
             None

@@ -312,71 +312,85 @@ impl OrderLegPnlWriter {
             }
         };
         self.buffer
-            .table(ORDER_LEG_PNL_TABLE)
-            .context("order_leg_pnl: table")?;
-        self.buffer
-            .symbol("feed", record.feed)
-            .context("order_leg_pnl: feed")?;
-        self.buffer
-            .symbol("segment", record.segment)
-            .context("order_leg_pnl: segment")?;
-        self.buffer
-            .symbol("event_kind", record.event_kind)
-            .context("order_leg_pnl: event_kind")?;
-        self.buffer
-            .symbol("underlying", record.underlying)
-            .context("order_leg_pnl: underlying")?;
-        self.buffer
-            .symbol("expiry", symbol_or_na(&record.expiry))
-            .context("order_leg_pnl: expiry")?;
-        self.buffer
-            .symbol("option_type", record.option_type)
-            .context("order_leg_pnl: option_type")?;
-        self.buffer
-            .symbol("mode", "paper")
-            .context("order_leg_pnl: mode")?;
-        self.buffer
-            .column_ts(
-                "trading_date_ist",
-                TimestampNanos::new(ist_midnight_nanos(record.ts_ist_nanos)),
-            )
-            .context("order_leg_pnl: trading_date_ist")?;
-        self.buffer
-            .column_i64("security_id", record.security_id)
-            .context("order_leg_pnl: security_id")?;
-        self.buffer
-            .column_i64("event_seq", record.event_seq)
-            .context("order_leg_pnl: event_seq")?;
-        self.buffer
-            .column_i64("strike_paise", record.strike_paise)
-            .context("order_leg_pnl: strike_paise")?;
-        self.buffer
-            .column_i64("net_lots", i64::from(record.net_lots))
-            .context("order_leg_pnl: net_lots")?;
-        self.buffer
-            .column_i64("lot_size", i64::from(record.lot_size))
-            .context("order_leg_pnl: lot_size")?;
-        self.buffer
-            .column_f64(
-                "avg_entry_price",
-                clamp(record.avg_entry_price, "avg_entry_price"),
-            )
-            .context("order_leg_pnl: avg_entry_price")?;
-        self.buffer
-            .column_f64("mark_price", clamp(record.mark_price, "mark_price"))
-            .context("order_leg_pnl: mark_price")?;
-        self.buffer
-            .column_f64("realized_pnl", clamp(record.realized_pnl, "realized_pnl"))
-            .context("order_leg_pnl: realized_pnl")?;
-        self.buffer
-            .column_f64(
-                "unrealized_pnl",
-                clamp(record.unrealized_pnl, "unrealized_pnl"),
-            )
-            .context("order_leg_pnl: unrealized_pnl")?;
-        self.buffer
-            .at(TimestampNanos::new(record.ts_ist_nanos))
-            .context("order_leg_pnl: designated timestamp")?;
+            .set_marker()
+            .context("order_leg_pnl: set_marker")?;
+        let append_res: Result<()> = (|| {
+            self.buffer
+                .table(ORDER_LEG_PNL_TABLE)
+                .context("order_leg_pnl: table")?;
+            self.buffer
+                .symbol("feed", record.feed)
+                .context("order_leg_pnl: feed")?;
+            self.buffer
+                .symbol("segment", record.segment)
+                .context("order_leg_pnl: segment")?;
+            self.buffer
+                .symbol("event_kind", record.event_kind)
+                .context("order_leg_pnl: event_kind")?;
+            self.buffer
+                .symbol("underlying", record.underlying)
+                .context("order_leg_pnl: underlying")?;
+            self.buffer
+                .symbol("expiry", symbol_or_na(&record.expiry))
+                .context("order_leg_pnl: expiry")?;
+            self.buffer
+                .symbol("option_type", record.option_type)
+                .context("order_leg_pnl: option_type")?;
+            self.buffer
+                .symbol("mode", "paper")
+                .context("order_leg_pnl: mode")?;
+            self.buffer
+                .column_ts(
+                    "trading_date_ist",
+                    TimestampNanos::new(ist_midnight_nanos(record.ts_ist_nanos)),
+                )
+                .context("order_leg_pnl: trading_date_ist")?;
+            self.buffer
+                .column_i64("security_id", record.security_id)
+                .context("order_leg_pnl: security_id")?;
+            self.buffer
+                .column_i64("event_seq", record.event_seq)
+                .context("order_leg_pnl: event_seq")?;
+            self.buffer
+                .column_i64("strike_paise", record.strike_paise)
+                .context("order_leg_pnl: strike_paise")?;
+            self.buffer
+                .column_i64("net_lots", i64::from(record.net_lots))
+                .context("order_leg_pnl: net_lots")?;
+            self.buffer
+                .column_i64("lot_size", i64::from(record.lot_size))
+                .context("order_leg_pnl: lot_size")?;
+            self.buffer
+                .column_f64(
+                    "avg_entry_price",
+                    clamp(record.avg_entry_price, "avg_entry_price"),
+                )
+                .context("order_leg_pnl: avg_entry_price")?;
+            self.buffer
+                .column_f64("mark_price", clamp(record.mark_price, "mark_price"))
+                .context("order_leg_pnl: mark_price")?;
+            self.buffer
+                .column_f64("realized_pnl", clamp(record.realized_pnl, "realized_pnl"))
+                .context("order_leg_pnl: realized_pnl")?;
+            self.buffer
+                .column_f64(
+                    "unrealized_pnl",
+                    clamp(record.unrealized_pnl, "unrealized_pnl"),
+                )
+                .context("order_leg_pnl: unrealized_pnl")?;
+            self.buffer
+                .at(TimestampNanos::new(record.ts_ist_nanos))
+                .context("order_leg_pnl: designated timestamp")?;
+            Ok(())
+        })();
+        if let Err(err) = append_res {
+            if self.buffer.rewind_to_marker().is_err() {
+                self.buffer.clear();
+                self.pending = 0;
+                self.committed_len = 0;
+            }
+            return Err(err);
+        }
         self.pending = self.pending.saturating_add(1);
         self.committed_len = self.buffer.len();
         // COUNTED AT APPEND, NOT AT ACK -- and the name does not say so.
@@ -411,12 +425,41 @@ impl OrderLegPnlWriter {
         if self.pending == 0 {
             return Ok(());
         }
+        let wm = crate::wal_applied_watermark::applied_watermark();
+        let pre_episode = wm.suspect_episode_count();
+        if wm.is_sink_suspect() {
+            return match self.spill_or_discard() {
+                Ok(_spilled) => Ok(()),
+                Err(dropped) => anyhow::bail!(
+                    "order_leg_pnl: QuestDB WAL sink suspect and the disk tier refused the batch — {dropped} row(s) discarded"
+                ),
+            };
+        }
+        let rows = self.pending;
+        let len = self.committed_len.min(self.buffer.len());
+        let saved_bytes = self
+            .buffer
+            .as_bytes()
+            .get(..len)
+            .unwrap_or_default()
+            .to_vec();
         match self
             .sender
             .as_mut()
             .map(|sender| sender.flush(&mut self.buffer))
         {
             Some(Ok(())) => {
+                if wm.is_sink_suspect() || wm.suspect_episode_count() != pre_episode {
+                    if spill_failed_batch(self.spill.as_ref(), &saved_bytes, rows) {
+                        self.pending = 0;
+                        self.committed_len = 0;
+                        return Ok(());
+                    }
+                    let dropped = self.discard_pending();
+                    anyhow::bail!(
+                        "order_leg_pnl: QuestDB WAL turned suspect mid-flush and the disk tier refused the batch — {dropped} row(s) discarded"
+                    );
+                }
                 self.pending = 0;
                 self.committed_len = 0;
                 Ok(())

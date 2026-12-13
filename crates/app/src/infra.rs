@@ -924,6 +924,42 @@ pub fn spawn_clock_skew_poller(interval: Duration) -> tokio::task::JoinHandle<()
 // (`crate::metrics_catalog::tests`) blocks any code path from
 // re-introducing the constant under the old name.
 
+/// Sends one raw `sd_notify` datagram payload (e.g. `b"WATCHDOG=1"` or
+/// `b"READY=1"`) to the given Unix socket path. Returns `true` when sent.
+pub fn notify_systemd_to(socket_path: &std::path::Path, payload: &[u8]) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::net::UnixDatagram;
+
+        if socket_path.as_os_str().is_empty() {
+            return false;
+        }
+        let sock = match UnixDatagram::unbound() {
+            Ok(s) => s,
+            Err(err) => {
+                tracing::warn!(?err, "sd_notify: failed to create datagram socket");
+                return false;
+            }
+        };
+
+        if let Err(err) = sock.send_to(payload, socket_path) {
+            tracing::warn!(
+                ?err,
+                path = %socket_path.display(),
+                "sd_notify: failed to send datagram"
+            );
+            false
+        } else {
+            true
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (socket_path, payload);
+        false
+    }
+}
+
 /// C1: Sends systemd watchdog heartbeat (`WATCHDOG=1`) via `$NOTIFY_SOCKET`.
 ///
 /// Called every watchdog cycle (30s). If `$NOTIFY_SOCKET` is not set (e.g.,
@@ -931,26 +967,10 @@ pub fn spawn_clock_skew_poller(interval: Duration) -> tokio::task::JoinHandle<()
 /// No new crate needed — uses raw Unix datagram socket.
 // TEST-EXEMPT: requires $NOTIFY_SOCKET (systemd only), no-op otherwise — tested by systemd integration
 pub fn notify_systemd_watchdog() {
-    #[cfg(unix)]
+    if let Ok(p) = std::env::var("NOTIFY_SOCKET")
+        && !p.is_empty()
     {
-        use std::os::unix::net::UnixDatagram;
-
-        let socket_path = match std::env::var("NOTIFY_SOCKET") {
-            Ok(p) if !p.is_empty() => p,
-            _ => return, // Not running under systemd — no-op.
-        };
-
-        let sock = match UnixDatagram::unbound() {
-            Ok(s) => s,
-            Err(err) => {
-                tracing::warn!(?err, "sd_notify: failed to create datagram socket");
-                return;
-            }
-        };
-
-        if let Err(err) = sock.send_to(b"WATCHDOG=1", &socket_path) {
-            tracing::warn!(?err, path = %socket_path, "sd_notify: failed to send WATCHDOG=1");
-        }
+        let _ = notify_systemd_to(std::path::Path::new(&p), b"WATCHDOG=1");
     }
 }
 
@@ -1036,31 +1056,11 @@ pub async fn wait_for_ctrl_c_or_lock_loss(
 /// C1: Sends systemd `READY=1` notification (called once after boot).
 // TEST-EXEMPT: requires $NOTIFY_SOCKET (systemd only), no-op otherwise — tested by systemd integration
 pub fn notify_systemd_ready() {
-    #[cfg(unix)]
+    if let Ok(p) = std::env::var("NOTIFY_SOCKET")
+        && !p.is_empty()
+        && notify_systemd_to(std::path::Path::new(&p), b"READY=1")
     {
-        use std::os::unix::net::UnixDatagram;
-
-        let socket_path = match std::env::var("NOTIFY_SOCKET") {
-            Ok(p) if !p.is_empty() => p,
-            _ => return,
-        };
-
-        let sock = match UnixDatagram::unbound() {
-            Ok(s) => s,
-            Err(err) => {
-                tracing::warn!(
-                    ?err,
-                    "sd_notify: failed to create datagram socket for READY"
-                );
-                return;
-            }
-        };
-
-        if let Err(err) = sock.send_to(b"READY=1", &socket_path) {
-            tracing::warn!(?err, "sd_notify: failed to send READY=1");
-        } else {
-            tracing::info!("sd_notify: READY=1 sent to systemd");
-        }
+        tracing::info!("sd_notify: READY=1 sent to systemd");
     }
 }
 

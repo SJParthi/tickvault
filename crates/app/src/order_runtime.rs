@@ -704,6 +704,20 @@ fn reconcile_window_ok(secs_of_day: u32) -> bool {
         .contains(&secs_of_day)
 }
 
+/// Calendar- and Muhurat-aware reconcile-window gate. O(1).
+fn reconcile_window_ok_for_session(
+    calendar: &TradingCalendar,
+    now_utc_secs: i64,
+    secs_of_day: u32,
+) -> bool {
+    let ist_secs = now_utc_secs.saturating_add(i64::from(IST_UTC_OFFSET_SECONDS));
+    let today_date = chrono::DateTime::from_timestamp(ist_secs, 0).map(|dt| dt.date_naive());
+    if let Some((start, end)) = today_date.and_then(|d| calendar.muhurat_session_secs(d)) {
+        return (start..end.saturating_add(300)).contains(&secs_of_day);
+    }
+    reconcile_window_ok(secs_of_day) && calendar.is_trading_day_today()
+}
+
 /// 15:30:00 IST — continuous equity/expiring-index close where the daily
 /// close-sweep gate opens (Wave-19A: pinned to 15:30:00 rather than
 /// `TICK_PERSIST_END_SECS_OF_DAY_IST`, which moved to 15:45:00 for SEBI CAS 2.0).
@@ -722,6 +736,33 @@ fn close_sweep_due(
     is_trading_day
         && (CLOSE_SWEEP_START_SECS_OF_DAY_IST..DAILY_RESET_SECS_OF_DAY_IST).contains(&secs_of_day)
         && last_sweep_day != today
+}
+
+/// Calendar- and Muhurat-aware close-sweep gate: fires once in
+/// `[muhurat_end - 10m, daily_reset)` on Diwali Muhurat dates, and falls back
+/// to [`close_sweep_due`] on ordinary trading days. O(1).
+fn close_sweep_due_for_session(
+    calendar: &TradingCalendar,
+    now_utc_secs: i64,
+    secs_of_day: u32,
+    today: i64,
+    last_sweep_day: i64,
+) -> bool {
+    let ist_secs = now_utc_secs.saturating_add(i64::from(IST_UTC_OFFSET_SECONDS));
+    let today_date = chrono::DateTime::from_timestamp(ist_secs, 0).map(|dt| dt.date_naive());
+    if let Some(date) = today_date
+        && let Some((_start, end)) = calendar.muhurat_session_secs(date)
+    {
+        let sweep_start = end.saturating_sub(600);
+        let reset_secs = daily_reset_secs_for_date(calendar, date);
+        return (sweep_start..reset_secs).contains(&secs_of_day) && last_sweep_day != today;
+    }
+    close_sweep_due(
+        secs_of_day,
+        today,
+        last_sweep_day,
+        calendar.is_trading_day_today(),
+    )
 }
 
 /// Self-test window gate: [09:20, 15:00) IST (F17).
@@ -777,6 +818,9 @@ pub fn reset_epoch_at(calendar: &TradingCalendar, now_utc_secs: i64) -> i64 {
         .map_or(DAILY_RESET_SECS_OF_DAY_IST, |dt| {
             daily_reset_secs_for_date(calendar, dt.date_naive())
         });
+    if reset_secs == DAILY_RESET_SECS_OF_DAY_IST {
+        return reset_epoch(secs_of_day, today);
+    }
     if secs_of_day >= reset_secs {
         today
     } else {
@@ -1571,15 +1615,14 @@ fn apply_safety_boot_outcome(
     risk: &mut RiskEngine,
     oms: &mut OrderManagementSystem,
     book: &mut BookState,
+    calendar: &TradingCalendar,
     now_utc_secs: i64,
 ) -> (bool, i64) {
     use tickvault_trading::risk::types::RiskBreach;
     use tickvault_trading::safety_state::SafetyLoadOutcome;
 
     let now_u64 = u64::try_from(now_utc_secs).unwrap_or(0);
-    let secs_of_day = ist_secs_of_day(now_utc_secs);
-    let today = ist_day_number(now_utc_secs);
-    let current_epoch = reset_epoch(secs_of_day, today);
+    let current_epoch = reset_epoch_at(calendar, now_utc_secs);
 
     let fail_closed = |reason: &str, risk: &mut RiskEngine, oms: &mut OrderManagementSystem| {
         error!(
@@ -1778,8 +1821,14 @@ async fn run_order_runtime(
                 reason: format!("spawn_blocking safety state load join error: {err}"),
             },
         };
-        let (allow_writes, initial_epoch) =
-            apply_safety_boot_outcome(outcome, &mut risk, &mut oms, &mut book, now_boot);
+        let (allow_writes, initial_epoch) = apply_safety_boot_outcome(
+            outcome,
+            &mut risk,
+            &mut oms,
+            &mut book,
+            &ctx.calendar,
+            now_boot,
+        );
         let writer = if allow_writes {
             let alert_sink: Arc<dyn RiskAlertSink> =
                 Arc::new(NotifierAlertSink(Arc::clone(&ctx.notifier)));
@@ -2121,9 +2170,7 @@ async fn run_order_runtime(
                 if std::time::Instant::now() >= next_reconcile {
                     next_reconcile = std::time::Instant::now()
                         + Duration::from_secs(reconcile_interval);
-                    if reconcile_window_ok(secs_of_day)
-                        && ctx.calendar.is_trading_day_today()
-                    {
+                    if reconcile_window_ok_for_session(&ctx.calendar, now_utc, secs_of_day) {
                         run_reconcile_cycle(&mut oms, &risk, &mut book).await;
                         // Rides the SAME market-hours + trading-day gate as
                         // the reconcile (audit Rule 3): a drop outside the
@@ -2157,14 +2204,14 @@ async fn run_order_runtime(
                 // no-op when nothing was placed this second).
                 oms.publish_placement_latency();
 
-                // 15:30 IST close sweep: cancel pending paper orders.
-                // Trading-day gated like the reconcile scheduler above —
-                // no weekend/holiday sweep firings (2026-07-17 audit, LOW).
-                if close_sweep_due(
+                // Close sweep: cancel pending paper orders (15:30 IST regular,
+                // muhurat_end - 10m on configured Diwali Muhurat sessions).
+                if close_sweep_due_for_session(
+                    &ctx.calendar,
+                    now_utc,
                     secs_of_day,
                     today,
                     last_close_sweep_day,
-                    ctx.calendar.is_trading_day_today(),
                 ) {
                     last_close_sweep_day = today;
                     market_close_sweep(&mut oms, &mut book).await;
@@ -5495,13 +5542,16 @@ mod tests {
         let mut book2 = BookState::new();
         let outcome = load_safety_state(&path);
         assert!(matches!(outcome, SafetyLoadOutcome::Loaded(_)));
-        let (allow_writes, boot_epoch) =
-            apply_safety_boot_outcome(outcome, &mut risk2, &mut oms2, &mut book2, now_utc + 30);
-        assert!(allow_writes);
-        assert_eq!(
-            boot_epoch,
-            reset_epoch(ist_secs_of_day(now_utc), ist_day_number(now_utc))
+        let (allow_writes, boot_epoch) = apply_safety_boot_outcome(
+            outcome,
+            &mut risk2,
+            &mut oms2,
+            &mut book2,
+            &cal,
+            now_utc + 30,
         );
+        assert!(allow_writes);
+        assert_eq!(boot_epoch, reset_epoch_at(&cal, now_utc));
         assert!(risk2.is_halted());
         assert_eq!(risk2.halt_reason(), Some(RiskBreach::ManualHalt));
         assert_eq!(
@@ -5526,7 +5576,7 @@ mod tests {
         // Minor backward NTP jump across 16:00 IST (snap.reset_epoch == current_epoch + 1)
         // must preserve restored halt + positions instead of wiping them.
         if let SafetyLoadOutcome::Loaded(mut backward_snap) = load_safety_state(&path) {
-            let cur_ep = reset_epoch(ist_secs_of_day(now_utc), ist_day_number(now_utc));
+            let cur_ep = reset_epoch_at(&cal, now_utc);
             backward_snap.reset_epoch = cur_ep + 1;
             let mut oms_bw = make_oms();
             let mut risk_bw = make_risk();
@@ -5536,6 +5586,7 @@ mod tests {
                 &mut risk_bw,
                 &mut oms_bw,
                 &mut book_bw,
+                &cal,
                 now_utc,
             );
             assert!(bw_ok);
@@ -5556,6 +5607,7 @@ mod tests {
                 &mut risk_f,
                 &mut oms_f,
                 &mut book_f,
+                &cal,
                 now_utc,
             );
             assert!(!f_ok);
@@ -5583,8 +5635,14 @@ mod tests {
         let mut book3 = BookState::new();
         let corrupt = load_safety_state(&path);
         assert!(matches!(corrupt, SafetyLoadOutcome::Corrupt { .. }));
-        let (allow_writes_corrupt, _) =
-            apply_safety_boot_outcome(corrupt, &mut risk3, &mut oms3, &mut book3, now_utc + 60);
+        let (allow_writes_corrupt, _) = apply_safety_boot_outcome(
+            corrupt,
+            &mut risk3,
+            &mut oms3,
+            &mut book3,
+            &cal,
+            now_utc + 60,
+        );
         assert!(!allow_writes_corrupt, "corrupt boot must lock out writer");
         assert!(risk3.is_halted());
         assert_eq!(risk3.halt_reason(), Some(RiskBreach::CorruptSafetyState));
@@ -5599,5 +5657,58 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_wave27_muhurat_reconcile_and_close_sweep_windows() {
+        let cal = TradingCalendar::from_config(&tickvault_common::config::TradingConfig {
+            market_open_time: "09:15:00".to_owned(),
+            market_close_time: "15:30:00".to_owned(),
+            order_cutoff_time: "15:29:00".to_owned(),
+            data_collection_start: "09:00:00".to_owned(),
+            data_collection_end: "16:00:00".to_owned(),
+            timezone: "Asia/Kolkata".to_owned(),
+            max_orders_per_second: 10,
+            nse_holidays: Vec::new(),
+            muhurat_trading_dates: vec![tickvault_common::config::MuhuratTradingEntry {
+                date: "2026-11-08".to_owned(),
+                name: "Diwali Muhurat".to_owned(),
+                session_start_ist: "18:15".to_owned(),
+                session_end_ist: "19:15".to_owned(),
+            }],
+            nse_mock_trading_dates: Vec::new(),
+        })
+        .expect("calendar");
+        // 2026-11-08 is a Sunday Muhurat session 18:15-19:15 IST.
+        let at_ist = |h: u32, m: u32| -> (i64, u32) {
+            let dt = chrono::NaiveDate::from_ymd_opt(2026, 11, 8)
+                .unwrap()
+                .and_hms_opt(h, m, 0)
+                .unwrap();
+            let utc = dt.and_utc().timestamp() - i64::from(IST_UTC_OFFSET_SECONDS);
+            (utc, h * 3600 + m * 60)
+        };
+        let (utc_before, sod_before) = at_ist(18, 0);
+        let (utc_during, sod_during) = at_ist(18, 30);
+        let (utc_sweep, sod_sweep) = at_ist(19, 12);
+        let (utc_after, sod_after) = at_ist(19, 25);
+        let today = ist_day_number(utc_during);
+
+        assert!(!reconcile_window_ok_for_session(
+            &cal, utc_before, sod_before
+        ));
+        assert!(reconcile_window_ok_for_session(
+            &cal, utc_during, sod_during
+        ));
+        assert!(!reconcile_window_ok_for_session(&cal, utc_after, sod_after));
+        assert!(!close_sweep_due_for_session(
+            &cal, utc_during, sod_during, today, -1
+        ));
+        assert!(close_sweep_due_for_session(
+            &cal, utc_sweep, sod_sweep, today, -1
+        ));
+        assert!(!close_sweep_due_for_session(
+            &cal, utc_sweep, sod_sweep, today, today
+        ));
     }
 }

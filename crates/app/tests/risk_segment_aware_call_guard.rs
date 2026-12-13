@@ -49,13 +49,11 @@ const LEGACY_METHODS: &[&str] = &[
 /// can never quietly outlive the thing it bounds.
 const LEGACY_CALL_BASELINE: &[(&str, usize)] = &[];
 
-/// Everything before the first `#[cfg(test)]` line — this workspace puts its
-/// unit tests in a trailing `mod tests`, so that marker is the production edge.
-fn production_source(src: &str) -> &str {
-    match src.find("#[cfg(test)]") {
-        Some(at) => &src[..at],
-        None => src,
-    }
+/// Production code with inline `#[cfg(test)]` modules and comments blanked.
+fn production_source(src: &str) -> String {
+    tickvault_common::source_scan::strip_rust_comments(
+        &tickvault_common::source_scan::production_code_only(src),
+    )
 }
 
 fn count_legacy_calls(src: &str) -> usize {
@@ -83,10 +81,17 @@ fn scan_workspace() -> (usize, BTreeMap<String, usize>) {
             for entry in entries.flatten() {
                 let path = entry.path();
                 if path.is_dir() {
+                    if path.file_name().and_then(|s| s.to_str()) == Some("tests") {
+                        continue;
+                    }
                     stack.push(path);
                     continue;
                 }
                 if path.extension().is_none_or(|e| e != "rs") {
+                    continue;
+                }
+                let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                if fname == "tests.rs" || fname.ends_with("_tests.rs") {
                     continue;
                 }
                 // The overloads are DEFINED here and delegate to their own

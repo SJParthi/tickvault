@@ -41,6 +41,14 @@ pub const KEEPALIVE_IDLE_TIMEOUT_SECS: u64 = 60;
 /// Wall-clock idle deadline between keep-alive requests (permit-exhaustion defense).
 pub const KEEPALIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(KEEPALIVE_IDLE_TIMEOUT_SECS);
 
+/// Seconds allowed for a client socket to accept response bytes during
+/// `poll_write`, `poll_flush`, or `poll_shutdown` before being evicted as a
+/// slow reader (permit-exhaustion defense, Wave-27).
+pub const WRITE_TIMEOUT_SECS: u64 = 30;
+
+/// Wall-clock write stall deadline for slow-reading HTTP clients.
+pub const WRITE_TIMEOUT: Duration = Duration::from_secs(WRITE_TIMEOUT_SECS);
+
 /// Brief backoff after a transient OS `accept(2)` error (e.g. `EMFILE`).
 const ACCEPT_ERROR_BACKOFF_MILLIS: u64 = 50;
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(ACCEPT_ERROR_BACKOFF_MILLIS);
@@ -49,7 +57,8 @@ const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(ACCEPT_ERROR_BACKOF
 const HEADER_TERMINATOR_BE: u32 = u32::from_be_bytes(*b"\r\n\r\n");
 
 /// A [`TcpStream`] guarded by an [`OwnedSemaphorePermit`], an initial HTTP
-/// header read deadline, and a bounded keep-alive idle deadline between requests.
+/// header read deadline, a bounded keep-alive idle deadline between requests,
+/// and a bounded write-stall deadline against slow-reading clients.
 ///
 /// The permit is automatically returned to the listener semaphore on `Drop`.
 /// The deadline clears as soon as `\r\n\r\n` is observed in incoming bytes and
@@ -59,6 +68,8 @@ pub struct HeaderTimeoutStream {
     _permit: OwnedSemaphorePermit,
     deadline: Option<Pin<Box<Sleep>>>,
     idle_timeout: Duration,
+    write_deadline: Option<Pin<Box<Sleep>>>,
+    write_timeout: Duration,
     headers_done: bool,
     header_tail: u32,
 }
@@ -72,6 +83,8 @@ impl HeaderTimeoutStream {
             _permit: permit,
             deadline: Some(Box::pin(sleep(header_timeout))),
             idle_timeout: KEEPALIVE_IDLE_TIMEOUT.min(header_timeout.saturating_mul(6)),
+            write_deadline: None,
+            write_timeout: WRITE_TIMEOUT.min(header_timeout.saturating_mul(3)),
             headers_done: false,
             header_tail: 0,
         }
@@ -88,6 +101,19 @@ impl HeaderTimeoutStream {
             self.deadline = Some(Box::pin(sleep(self.idle_timeout)));
             self.header_tail = 0;
         }
+    }
+
+    fn poll_write_stall(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let dl = self
+            .write_deadline
+            .get_or_insert_with(|| Box::pin(sleep(self.write_timeout)));
+        if dl.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "HTTP response write timed out",
+            )));
+        }
+        Poll::Pending
     }
 }
 
@@ -135,23 +161,50 @@ impl AsyncWrite for HeaderTimeoutStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        let res = Pin::new(&mut self.inner).poll_write(cx, buf);
-        if matches!(res, Poll::Ready(Ok(n)) if n > 0) && self.deadline.is_none() {
-            self.arm_keepalive_idle();
+        match Pin::new(&mut self.inner).poll_write(cx, buf) {
+            Poll::Ready(Ok(n)) => {
+                if n > 0 {
+                    self.write_deadline = None;
+                    if self.deadline.is_none() {
+                        self.arm_keepalive_idle();
+                    }
+                }
+                Poll::Ready(Ok(n))
+            }
+            Poll::Ready(Err(err)) => {
+                self.write_deadline = None;
+                Poll::Ready(Err(err))
+            }
+            Poll::Pending => match self.poll_write_stall(cx) {
+                Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+                _ => Poll::Pending,
+            },
         }
-        res
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let res = Pin::new(&mut self.inner).poll_flush(cx);
-        if matches!(res, Poll::Ready(Ok(()))) {
-            self.arm_keepalive_idle();
+        match Pin::new(&mut self.inner).poll_flush(cx) {
+            Poll::Ready(Ok(())) => {
+                self.write_deadline = None;
+                self.arm_keepalive_idle();
+                Poll::Ready(Ok(()))
+            }
+            Poll::Ready(Err(err)) => {
+                self.write_deadline = None;
+                Poll::Ready(Err(err))
+            }
+            Poll::Pending => self.poll_write_stall(cx),
         }
-        res
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_shutdown(cx)
+        match Pin::new(&mut self.inner).poll_shutdown(cx) {
+            Poll::Ready(res) => {
+                self.write_deadline = None;
+                Poll::Ready(res)
+            }
+            Poll::Pending => self.poll_write_stall(cx),
+        }
     }
 }
 
@@ -230,5 +283,47 @@ impl axum::serve::Listener for HardenedTcpListener {
 
     fn local_addr(&self) -> io::Result<Self::Addr> {
         self.inner.local_addr()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncWriteExt;
+
+    #[tokio::test]
+    async fn header_timeout_stream_evicts_slow_reader_on_write_stall() {
+        let tcp_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = tcp_listener.local_addr().expect("local_addr");
+        // Hold client open without reading so kernel send buffer fills and blocks writes.
+        let _silent_client = TcpStream::connect(addr).await.expect("connect");
+        let (server_stream, _) = tcp_listener.accept().await.expect("accept");
+        let permits = Arc::new(Semaphore::new(1));
+        let permit = Arc::clone(&permits).acquire_owned().await.expect("permit");
+        // header_timeout = 20ms => write_timeout = min(30s, 60ms) = 60ms.
+        let mut wrapped =
+            HeaderTimeoutStream::new(server_stream, permit, Duration::from_millis(20));
+        let chunk = vec![b'X'; 256 * 1024];
+        let mut got_timeout = false;
+        for _ in 0..256 {
+            match wrapped.write_all(&chunk).await {
+                Ok(()) => continue,
+                Err(err) => {
+                    assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+                    got_timeout = true;
+                    break;
+                }
+            }
+        }
+        assert!(
+            got_timeout,
+            "stalled TCP write to a non-reading peer must fail with TimedOut"
+        );
+        drop(wrapped);
+        assert_eq!(
+            permits.available_permits(),
+            1,
+            "dropping evicted stream must release its connection permit"
+        );
     }
 }

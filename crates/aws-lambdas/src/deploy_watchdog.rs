@@ -680,6 +680,30 @@ pub async fn handle(event: Value) -> Result<Value, lambda_runtime::Error> {
 
     let config = crate::clients::sdk_config().await;
     let ssm = crate::clients::ssm(&config);
+    // Wave-27: check the monthly budget-stop latch BEFORE reading GitHub or
+    // publishing `tv_binary_main_sha_mismatch`, so a budget-stopped month never
+    // emits mismatch = 1.0 and false-pages `tv-prod-binary-sha-stale` daily.
+    let holiday_marker = crate::start_watchdog::SdkSsm {
+        client: ssm.clone(),
+    };
+    if crate::start_watchdog::budget_stop_is_this_month(&holiday_marker, &budget_stop_param, now)
+        .await
+    {
+        info!(
+            window,
+            reason = "budget_stop",
+            "deploy-watchdog skipped (budget-stop latch active for this UTC month)"
+        );
+        return Ok(json!({
+            "window": window,
+            "stale": false,
+            "github_stale": false,
+            "binary_stale": false,
+            "dispatched": false,
+            "skipped": "budget_stop",
+        }));
+    }
+
     let cw = crate::clients::cloudwatch(&config);
     let sns = crate::clients::sns(&config);
     let http = reqwest::Client::builder()
@@ -787,9 +811,6 @@ pub async fn handle(event: Value) -> Result<Value, lambda_runtime::Error> {
     // NSE holiday). A redeploy now would self-start it (deploy-aws.yml by
     // workflow_dispatch) or meet the stop mid-swap. Same marker read as the
     // start-watchdog, fail-open: an unreadable marker dispatches as before.
-    let holiday_marker = crate::start_watchdog::SdkSsm {
-        client: ssm.clone(),
-    };
     let holiday_stop = crate::start_watchdog::holiday_stop_is_today(
         &holiday_marker,
         &holiday_stop_param,
@@ -812,37 +833,6 @@ pub async fn handle(event: Value) -> Result<Value, lambda_runtime::Error> {
             "desired_source": desired_source,
             "dispatched": false,
             "skipped": reason,
-        }));
-    }
-    // Wave-26: when the monthly budget-stop latch names the current UTC
-    // billing month, hold the redeploy dispatch so we never trigger a workflow
-    // that attempts to start or deploy to a budget-stopped box. Fail-open on
-    // SSM error (matching start_watchdog).
-    if crate::start_watchdog::budget_stop_is_this_month(
-        &holiday_marker,
-        &budget_stop_param,
-        chrono::Utc::now(),
-    )
-    .await
-    {
-        info!(
-            window,
-            github_stale,
-            binary_stale,
-            reason = "budget_stop",
-            "verified build lag: watchdog dispatch held (budget-stop latch active)"
-        );
-        return Ok(json!({
-            "window": window,
-            "stale": true,
-            "github_stale": github_stale,
-            "binary_stale": binary_stale,
-            "relation": comparison.relation.as_str(),
-            "verification_reason": comparison.reason,
-            "comparison_http_status": comparison.http_status,
-            "desired_source": desired_source,
-            "dispatched": false,
-            "skipped": "budget_stop",
         }));
     }
 

@@ -95,7 +95,13 @@ fn service_unavailable_json(
 /// line boundary, with the header [`TRUNCATED_HEADER`] set to `true` and a
 /// first NDJSON line `{"truncated":true,"file_bytes":N,"served_bytes":M}`.
 pub async fn logs_jsonl_latest() -> axum::response::Response {
-    let dir = resolve_logs_dir();
+    logs_jsonl_latest_in(resolve_logs_dir()).await
+}
+
+/// Core implementation of [`logs_jsonl_latest`] taking an explicit logs
+/// directory so integration tests can verify 404/200/truncation behaviour
+/// without process-global `std::env::set_var` races.
+pub async fn logs_jsonl_latest_in(dir: PathBuf) -> axum::response::Response {
     let path = match on_blocking_pool(move || newest_jsonl(&dir)).await {
         Some(Some(path)) => path,
         Some(None) => {
@@ -268,9 +274,15 @@ fn resolve_dlq_dir(spill_dir: &Path) -> PathBuf {
 /// drains. The `auto-fix-drain-spill.sh` script (M3) consumes this
 /// endpoint as its pre-flight check.
 pub async fn spill_status() -> impl IntoResponse {
+    spill_status_in(resolve_spill_dir()).await
+}
+
+/// Core implementation of [`spill_status`] taking an explicit spill directory
+/// so integration tests avoid process-global `std::env::set_var` races.
+pub async fn spill_status_in(dir: PathBuf) -> impl IntoResponse {
     // The scan stats every spill file, so it runs on the blocking pool and
     // never on a runtime worker (O(1) sweep S4, 2026-10-03).
-    match on_blocking_pool(spill_status_body).await {
+    match on_blocking_pool(move || spill_status_body_in(&dir)).await {
         Some(body) => (
             StatusCode::OK,
             [
@@ -288,11 +300,10 @@ pub async fn spill_status() -> impl IntoResponse {
 /// files cannot saturate Tokio's blocking pool.
 const MAX_SPILL_DIR_ENTRIES: usize = 4_096;
 
-/// Builds the `spill_status` JSON body. Blocking: bounded single-pass
+/// Builds the `spill_status` JSON body for `dir`. Blocking: bounded single-pass
 /// `read_dir` + `stat` per spill directory, run on Tokio's blocking pool.
-fn spill_status_body() -> String {
-    let dir = resolve_spill_dir();
-    let dlq_dir = resolve_dlq_dir(&dir);
+fn spill_status_body_in(dir: &Path) -> String {
+    let dlq_dir = resolve_dlq_dir(dir);
     let exists = dir.is_dir();
 
     // Scan top-level `dir` ONCE, routing active candle `seals_v4-*` / `seals-*`
@@ -300,7 +311,7 @@ fn spill_status_body() -> String {
     let (
         (candle_count, candle_bytes, candle_newest, candle_trunc),
         (legacy_count, legacy_bytes, legacy_newest, legacy_trunc),
-    ) = scan_root_and_candles(&dir);
+    ) = scan_root_and_candles(dir);
     // Single-pass scan of `ticks/` splitting `held-cas_snapshots-*.ilp` into its
     // own category so held CAS DDL backlogs never masquerade as tick outages.
     let (
@@ -1098,21 +1109,33 @@ mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicU64, Ordering};
 
+    fn spill_status_body() -> String {
+        spill_status_body_in(&resolve_spill_dir())
+    }
+
     /// O(1) sweep S4 (2026-10-03): every directory scan behind a handler
     /// runs on the blocking pool. A bare `read_dir` in an async handler
     /// holds a runtime worker for as long as the disk takes.
     #[test]
     fn every_handler_scan_runs_on_the_blocking_pool() {
         let src = include_str!("debug.rs");
-        let production = &src[..src.find("#[cfg(test)]").expect("tests exist")];
+        let production = tickvault_common::source_scan::production_code_only(src);
         for (handler, scan) in [
             (
-                "pub async fn logs_jsonl_latest",
+                "pub async fn logs_jsonl_latest(",
+                "logs_jsonl_latest_in(resolve_logs_dir())",
+            ),
+            (
+                "pub async fn logs_jsonl_latest_in(",
                 "on_blocking_pool(move || newest_jsonl(",
             ),
             (
-                "pub async fn spill_status",
-                "on_blocking_pool(spill_status_body)",
+                "pub async fn spill_status(",
+                "spill_status_in(resolve_spill_dir())",
+            ),
+            (
+                "pub async fn spill_status_in(",
+                "on_blocking_pool(move || spill_status_body_in(",
             ),
             (
                 "pub async fn cross_verify_latest",

@@ -40,17 +40,14 @@ check_http() {
 }
 
 check_tcp() {
-    local name="$1"
-    local host="$2"
-    local port="$3"
-
+    local name="$1" host="$2" port="$3" critical="${4:-true}"
     printf "  %-20s " "$name"
     if timeout 3 bash -c "cat < /dev/null > /dev/tcp/$host/$port" 2>/dev/null; then
-        echo -e "${GREEN}OK${NC}"
-        PASS=$((PASS + 1))
+        echo -e "${GREEN}OK${NC}"; PASS=$((PASS + 1))
+    elif [ "$critical" = "true" ]; then
+        echo -e "${RED}FAIL${NC}"; FAIL=$((FAIL + 1))
     else
-        echo -e "${RED}FAIL${NC}"
-        FAIL=$((FAIL + 1))
+        echo -e "${YELLOW}WARN${NC} (non-critical)"; WARN=$((WARN + 1))
     fi
 }
 
@@ -97,8 +94,8 @@ echo ""
 echo -e "${CYAN}[3/3]${NC} TCP Port Checks"
 check_tcp "QuestDB PG (8812)" "localhost" "8812"
 check_tcp "QuestDB ILP (9009)" "localhost" "9009"
-check_tcp "OTLP gRPC (4317)" "localhost" "4317"
-check_tcp "OTLP HTTP (4318)" "localhost" "4318"
+check_tcp "OTLP gRPC (4317)" "localhost" "4317" "false"
+check_tcp "OTLP HTTP (4318)" "localhost" "4318" "false"
 echo ""
 
 # --- Summary ------------------------------------------------------------------

@@ -48,7 +48,7 @@
 //! = operator-action-required; the host is OOM AND out of disk AND
 //! the `data/dlq/` directory is unwritable.
 
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -656,24 +656,77 @@ impl SealDlqWriter {
     /// Returns an empty `Vec` if the DLQ file does not exist
     /// (the happy path on a fresh boot).
     pub fn read_all(&self, now_unix_secs: i64) -> Result<Vec<SealDlqRecord>> {
+        use std::io::BufRead;
+        const MAX_DLQ_LINE_BYTES: usize = 64 * 1024;
         let path = self.dlq_path(now_unix_secs);
         if !path.exists() {
             return Ok(Vec::new());
         }
         let file = std::fs::File::open(&path)
             .with_context(|| format!("failed to open dlq file {path:?}"))?;
-        let reader = BufReader::new(file);
+        let mut reader = BufReader::new(file);
         let mut all = Vec::new();
         let mut stale_refused = 0usize;
-        for (line_no, line_result) in reader.lines().enumerate() {
-            let line = match line_result {
+        let mut line_no = 0usize;
+        let mut raw = Vec::new();
+        loop {
+            raw.clear();
+            let mut overflowed = false;
+            loop {
+                let buf = match reader.fill_buf() {
+                    Ok([]) => break,
+                    Ok(b) => b,
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(err) => {
+                        return Err(err).with_context(|| {
+                            format!("dlq read error at line {line_no} in {path:?}")
+                        });
+                    }
+                };
+                if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+                    let take = pos + 1;
+                    if !overflowed {
+                        if raw.len().saturating_add(take) <= MAX_DLQ_LINE_BYTES {
+                            raw.extend_from_slice(&buf[..take]);
+                        } else {
+                            overflowed = true;
+                        }
+                    }
+                    reader.consume(take);
+                    break;
+                }
+                let len = buf.len();
+                if !overflowed {
+                    if raw.len().saturating_add(len) <= MAX_DLQ_LINE_BYTES {
+                        raw.extend_from_slice(buf);
+                    } else {
+                        overflowed = true;
+                    }
+                }
+                reader.consume(len);
+            }
+            if raw.is_empty() && !overflowed {
+                break;
+            }
+            let current_line = line_no;
+            line_no += 1;
+            if overflowed {
+                warn!(
+                    ?path,
+                    line_no = current_line,
+                    max_bytes = MAX_DLQ_LINE_BYTES,
+                    "dlq line exceeded 64 KiB cap — dropping oversized line"
+                );
+                continue;
+            }
+            let line = match std::str::from_utf8(&raw) {
                 Ok(l) => l,
                 Err(err) => {
                     warn!(
                         ?path,
-                        line_no,
+                        line_no = current_line,
                         ?err,
-                        "dlq line read failed — dropping and continuing"
+                        "dlq line invalid UTF-8 — dropping and continuing"
                     );
                     continue;
                 }
@@ -684,6 +737,7 @@ impl SealDlqWriter {
                 // last record. Skip silently (no warn).
                 continue;
             }
+            let line_no = current_line;
             match serde_json::from_str::<SealDlqRecord>(trimmed) {
                 // A range, not `<`: a record from a NEWER build is exactly as
                 // unreadable as an older one — the case is a deploy rollback,

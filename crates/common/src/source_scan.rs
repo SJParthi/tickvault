@@ -342,6 +342,142 @@ pub fn production_region(src: &str) -> Option<String> {
     Some(out)
 }
 
+/// Returns the production code of a Rust source file:
+/// - Empty string when the entire file is compiler-gated by inner `#![cfg(test)]`.
+/// - Otherwise blanks every `#[cfg(test)]`-gated inline `mod <ident> { ... }`
+///   block (brace-matched over `ByteClass::Code` only, preserving `\n`), while
+///   keeping out-of-line `#[cfg(test)] mod foo;` declarations, any code after a
+///   test module (e.g. `main.rs` tail), and any mid-file `#[cfg(test)]` helpers
+///   from truncating subsequent production code.
+///
+/// Compose with [`strip_rust_comments`] when comment mentions must also be
+/// excluded. Single O(n) lexing pass, panic-free.
+#[must_use]
+pub fn production_code_only(src: &str) -> String {
+    if src.trim_start().starts_with("#![cfg(test)]") {
+        return String::new();
+    }
+    let classes = classify_bytes(src);
+    let bytes = src.as_bytes();
+    let mut blank = vec![false; bytes.len()];
+    let mut i = 0usize;
+    while i + 4 <= bytes.len() {
+        if classes[i] == ByteClass::Code
+            && bytes[i..].starts_with(b"mod")
+            && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
+            && bytes.get(i + 3).is_some_and(u8::is_ascii_whitespace)
+        {
+            // Scan optional visibility/attributes before `mod` via `has_test_module_attribute`.
+            // Note `pub(crate) mod foo {` or `pub mod foo {` places `#[cfg(test)]` before `pub`.
+            let mut item_start = i;
+            let mut probe = i;
+            while probe > 0
+                && (classes[probe - 1] == ByteClass::Comment
+                    || (classes[probe - 1] == ByteClass::Code
+                        && bytes[probe - 1].is_ascii_whitespace()))
+            {
+                probe -= 1;
+            }
+            // Handle optional `pub` or `pub(...)` directly preceding `mod`.
+            if probe >= 3 && classes[probe - 1] == ByteClass::Code && bytes[probe - 1] == b')' {
+                let mut p = probe - 1;
+                let mut d = 1usize;
+                while p > 0 && d > 0 {
+                    p -= 1;
+                    if classes[p] == ByteClass::Code {
+                        if bytes[p] == b')' {
+                            d += 1;
+                        } else if bytes[p] == b'(' {
+                            d -= 1;
+                        }
+                    }
+                }
+                while p > 0
+                    && classes[p - 1] == ByteClass::Code
+                    && bytes[p - 1].is_ascii_whitespace()
+                {
+                    p -= 1;
+                }
+                if p >= 3
+                    && classes[p - 3] == ByteClass::Code
+                    && &bytes[p - 3..p] == b"pub"
+                    && (p == 3 || !(bytes[p - 4].is_ascii_alphanumeric() || bytes[p - 4] == b'_'))
+                {
+                    item_start = p - 3;
+                }
+            } else if probe >= 3
+                && classes[probe - 3] == ByteClass::Code
+                && &bytes[probe - 3..probe] == b"pub"
+                && (probe == 3
+                    || !(bytes[probe - 4].is_ascii_alphanumeric() || bytes[probe - 4] == b'_'))
+            {
+                item_start = probe - 3;
+            }
+
+            // Advance past `mod` + whitespace + identifier + whitespace to see `{` vs `;`.
+            let mut j = i + 3;
+            while j < bytes.len()
+                && (classes[j] == ByteClass::Comment
+                    || (classes[j] == ByteClass::Code && bytes[j].is_ascii_whitespace()))
+            {
+                j += 1;
+            }
+            let ident_start = j;
+            while j < bytes.len()
+                && classes[j] == ByteClass::Code
+                && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_')
+            {
+                j += 1;
+            }
+            if j > ident_start {
+                while j < bytes.len()
+                    && (classes[j] == ByteClass::Comment
+                        || (classes[j] == ByteClass::Code && bytes[j].is_ascii_whitespace()))
+                {
+                    j += 1;
+                }
+                if j < bytes.len()
+                    && classes[j] == ByteClass::Code
+                    && bytes[j] == b'{'
+                    && has_test_module_attribute(src, &classes, item_start)
+                {
+                    let mut depth = 0i64;
+                    let mut end = bytes.len();
+                    for (idx, &b) in bytes.iter().enumerate().skip(j) {
+                        if classes[idx] != ByteClass::Code {
+                            continue;
+                        }
+                        if b == b'{' {
+                            depth += 1;
+                        } else if b == b'}' {
+                            depth -= 1;
+                            if depth == 0 {
+                                end = idx + 1;
+                                break;
+                            }
+                        }
+                    }
+                    for slot in blank.iter_mut().take(end).skip(item_start) {
+                        *slot = true;
+                    }
+                    i = end;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    let mut out = String::with_capacity(src.len());
+    for (idx, ch) in src.char_indices() {
+        if blank.get(idx).copied().unwrap_or(false) && ch != '\n' {
+            out.push(' ');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -493,5 +629,40 @@ mod tests {
              survive untouched"
         );
         assert!(region.contains("fn a()"));
+    }
+
+    #[test]
+    fn test_production_code_only_excises_every_cfg_test_mod_and_keeps_tail_code() {
+        assert!(
+            production_code_only("#![cfg(test)]\nfn only_test() { panic!(); }").is_empty(),
+            "whole-file inner #![cfg(test)] must yield empty production code"
+        );
+        let src = r#"
+#[cfg(test)]
+mod external_tests;
+
+#[cfg(test)]
+fn helper_before() {}
+
+fn prod_middle() {
+    live_call();
+}
+
+#[cfg(test)]
+pub(crate) mod unit_tests {
+    fn t() { secret_test_only(); }
+}
+
+fn prod_after_tests() {
+    trailing_live_call();
+}
+"#;
+        let prod = production_code_only(src);
+        assert!(prod.contains("live_call();"));
+        assert!(prod.contains("trailing_live_call();"));
+        assert!(
+            !prod.contains("secret_test_only"),
+            "inline cfg(test) mod body must be blanked"
+        );
     }
 }

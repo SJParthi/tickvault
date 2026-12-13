@@ -133,7 +133,10 @@ pub(crate) fn resolve_archive_bucket(
 ) -> Option<String> {
     let trimmed = configured.trim();
     if !trimmed.is_empty() {
-        return Some(trimmed.to_string());
+        return trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.')
+            .then(|| trimmed.to_string());
     }
     environment.map(|env| format!("tv-{env}-cold"))
 }

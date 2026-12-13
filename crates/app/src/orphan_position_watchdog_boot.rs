@@ -48,7 +48,7 @@ use secrecy::zeroize::Zeroizing;
 use tracing::{error, info, warn};
 
 use tickvault_api::feed_state::FeedRuntimeState;
-use tickvault_common::constants::IST_UTC_OFFSET_SECONDS;
+use tickvault_common::constants::{IST_UTC_OFFSET_SECONDS, SECONDS_PER_DAY};
 use tickvault_common::error_code::ErrorCode;
 use tickvault_common::sanitize::capture_rest_error_body;
 use tickvault_common::trading_calendar::TradingCalendar;
@@ -265,6 +265,33 @@ pub fn spawn_supervised_orphan_position_watchdog(
     })
 }
 
+/// Computes sleep duration until the next orphan-position compliance check:
+/// `muhurat_end - 5m` on configured Diwali Muhurat trading days, and 15:25 IST
+/// on regular days. Pure and O(1).
+fn sleep_duration_until_orphan_watchdog_for_calendar(
+    calendar: &TradingCalendar,
+    now_utc_secs: i64,
+) -> Duration {
+    const MUHURAT_PRE_CLOSE_LEAD_SECS: u32 = 300;
+    let ist_secs = now_utc_secs.saturating_add(i64::from(IST_UTC_OFFSET_SECONDS));
+    let secs_of_day = u32::try_from(ist_secs.rem_euclid(i64::from(SECONDS_PER_DAY))).unwrap_or(0);
+    let today_ist = ist_date_from_utc(now_utc_secs);
+    if let Some((_start, end)) = calendar.muhurat_session_secs(today_ist) {
+        let target = end.saturating_sub(MUHURAT_PRE_CLOSE_LEAD_SECS);
+        if secs_of_day < target {
+            return Duration::from_secs(u64::from(target - secs_of_day));
+        }
+    }
+    if let Some(tomorrow) = today_ist.succ_opt()
+        && let Some((_start, next_end)) = calendar.muhurat_session_secs(tomorrow)
+    {
+        let target = next_end.saturating_sub(MUHURAT_PRE_CLOSE_LEAD_SECS);
+        let until_midnight = SECONDS_PER_DAY.saturating_sub(secs_of_day);
+        return Duration::from_secs(u64::from(until_midnight.saturating_add(target)));
+    }
+    sleep_duration_until_orphan_watchdog(now_utc_secs)
+}
+
 /// The perpetual daily loop. Never panics, never `unwrap`s — every fault
 /// path logs + (where operator-actionable) pages, then continues.
 async fn orphan_watchdog_loop(
@@ -286,15 +313,19 @@ async fn orphan_watchdog_loop(
         .unwrap_or_default();
 
     loop {
-        let sleep_dur = sleep_duration_until_orphan_watchdog(chrono::Utc::now().timestamp());
+        let sleep_dur = sleep_duration_until_orphan_watchdog_for_calendar(
+            &calendar,
+            chrono::Utc::now().timestamp(),
+        );
         info!(
             secs_until = sleep_dur.as_secs(),
-            "orphan watchdog: sleeping until next 15:25:00 IST open-position check"
+            "orphan watchdog: sleeping until next pre-close open-position check"
         );
         tokio::time::sleep(sleep_dur).await;
 
         let today_ist = ist_date_from_utc(chrono::Utc::now().timestamp());
-        if calendar.is_trading_day(today_ist) {
+        if calendar.is_trading_day(today_ist) || calendar.muhurat_session_secs(today_ist).is_some()
+        {
             // Resolve the Dhan session at fire time. `Static` behaves
             // exactly as the pre-2026-07-14 signature; `GlobalAtFireTime`
             // prefers the live lane-owned manager and falls back to the
@@ -632,6 +663,40 @@ mod tests {
         assert!(
             msg.contains("check Dhan manually before the 3:30 PM close"),
             "must carry the manual action + deadline: {msg}"
+        );
+    }
+
+    #[test]
+    fn test_wave27_orphan_watchdog_muhurat_sleep_target() {
+        let cal = TradingCalendar::from_config(&tickvault_common::config::TradingConfig {
+            market_open_time: "09:15:00".to_owned(),
+            market_close_time: "15:30:00".to_owned(),
+            order_cutoff_time: "15:29:00".to_owned(),
+            data_collection_start: "09:00:00".to_owned(),
+            data_collection_end: "16:00:00".to_owned(),
+            timezone: "Asia/Kolkata".to_owned(),
+            max_orders_per_second: 10,
+            nse_holidays: Vec::new(),
+            muhurat_trading_dates: vec![tickvault_common::config::MuhuratTradingEntry {
+                date: "2026-11-08".to_owned(),
+                name: "Diwali Muhurat".to_owned(),
+                session_start_ist: "18:15".to_owned(),
+                session_end_ist: "19:15".to_owned(),
+            }],
+            nse_mock_trading_dates: Vec::new(),
+        })
+        .expect("calendar");
+        // At 19:00:00 IST on Muhurat evening (close 19:15 => target 19:10 IST), wait is 600s.
+        let now_utc = chrono::NaiveDate::from_ymd_opt(2026, 11, 8)
+            .unwrap()
+            .and_hms_opt(19, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp()
+            - i64::from(IST_UTC_OFFSET_SECONDS);
+        assert_eq!(
+            sleep_duration_until_orphan_watchdog_for_calendar(&cal, now_utc),
+            Duration::from_secs(600)
         );
     }
 }
