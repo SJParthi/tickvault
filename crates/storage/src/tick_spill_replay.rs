@@ -2069,11 +2069,11 @@ fn split_unensured_out_of_tick_file(
                     use std::os::unix::fs::FileExt;
                     let mut last = [0u8; 1];
                     if file.read_exact_at(&mut last, pre_len - 1).is_ok() && last[0] != b'\n' {
-                        let _ = file.write_all(b"\n");
+                        file.write_all(b"\n")?;
                     }
                 }
                 if let Err(err) = file.write_all(bytes) {
-                    let _ = file.set_len(pre_len);
+                    drop(file.set_len(pre_len));
                     return Err(err);
                 }
                 file.sync_data()
@@ -8109,13 +8109,10 @@ ticks,segment=NSE_EQ,feed=dhan security_id=4i 4\n";
         let ensured = crate::ilp_table_gate::EnsuredTables::NONE
             .with(crate::ilp_table_gate::GatedTable::Ticks);
         let split = split_unensured_out_of_tick_file(&dir, &tick_file, new_held, ensured);
-        match split {
-            HeldSplit::Kept(kept, moved) => {
-                assert!(kept.is_empty(), "only unensured CAS line was in chunk");
-                assert_eq!(moved, 1);
-            }
-            HeldSplit::HoldWholeFile => panic!("expected HeldSplit::Kept, got HoldWholeFile"),
-            HeldSplit::Failed(err) => panic!("expected HeldSplit::Kept, got Failed({err})"),
+        assert!(matches!(split, HeldSplit::Kept(_, 1)));
+        if let HeldSplit::Kept(kept, moved) = split {
+            assert!(kept.is_empty(), "only unensured CAS line was in chunk");
+            assert_eq!(moved, 1);
         }
         let combined = std::fs::read(&held_path).unwrap();
         assert_eq!(

@@ -1451,15 +1451,17 @@ pub(crate) async fn replay_cas_dlq_dir(
             // Wave-25: bracket every row encode with `set_marker` / `rewind_to_marker`
             // so a single unencodable record never leaves `OwnIlpBuffer` in a non-Idle
             // state and poisons every remaining valid row in the file.
-            let _ = chunk.set_marker();
+            if chunk.set_marker().is_err() {
+                chunk.clear();
+            }
             let encoded = match &row {
                 DecodedDlqRow::Stock(s) => {
                     let ok = write_cas_stock_row_ilp(&mut chunk, &feed, s, &labels).is_ok();
                     if ok {
                         chunk.clear_marker();
                         chunk_stock = chunk_stock.saturating_add(1);
-                    } else {
-                        let _ = chunk.rewind_to_marker();
+                    } else if chunk.rewind_to_marker().is_err() {
+                        chunk.clear();
                     }
                     ok
                 }
@@ -1478,8 +1480,8 @@ pub(crate) async fn replay_cas_dlq_dir(
                                 chunk_stock = chunk_stock.saturating_add(1);
                             }
                         }
-                    } else {
-                        let _ = chunk.rewind_to_marker();
+                    } else if chunk.rewind_to_marker().is_err() {
+                        chunk.clear();
                     }
                     ok
                 }
