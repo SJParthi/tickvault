@@ -1801,4 +1801,35 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(dir);
     }
+
+    #[test]
+    fn test_wave27_sync_written_requeues_failed_day_and_dir_sync() {
+        let dir = temp_dlq_dir("wave27-sync-fail");
+        let writer = SealDlqWriter::with_dlq_dir_for_test(dir.clone());
+        let now = da14_now();
+        let valid = SealDlqRecord::from(&mk_serialized_seal(13, 0, 0, 1_716_000_900, 100.0));
+        writer.append_record(&valid, now).expect("append");
+        assert!(writer.has_unsynced_writes());
+
+        // Replace day file with a directory so OpenOptions::append fails with EISDIR (not NotFound).
+        let day_path = writer.dlq_path(now);
+        std::fs::remove_file(&day_path).expect("rm day file");
+        std::fs::create_dir_all(&day_path).expect("dir at day path");
+        assert!(
+            !writer.sync_written(),
+            "sync_written must fail and requeue when day file open errors"
+        );
+        assert!(writer.has_unsynced_writes());
+
+        // Remove the whole DLQ directory so sync_directory(&self.dlq_dir) also fails.
+        std::fs::remove_dir_all(&dir).expect("rm dlq dir");
+        writer.lock_unsynced().dir = true;
+        writer.lock_unsynced().parent = true;
+        assert!(
+            !writer.sync_written(),
+            "sync_written must fail when dlq_dir is missing"
+        );
+        assert!(writer.has_unsynced_writes());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

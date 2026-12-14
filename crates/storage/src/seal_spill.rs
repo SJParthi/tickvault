@@ -6258,4 +6258,55 @@ mod pr41c_tests {
         assert!(dirs_have_pending_seal_files(&spill, &dlq));
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn test_wave27_sync_open_file_requeues_dir_on_sync_error() {
+        let dir = std::env::temp_dir().join(format!(
+            "tv-wave27-sync-dir-err-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let writer = SealSpillWriter::with_spill_dir_for_test(dir.clone());
+        let now = chrono::Utc
+            .with_ymd_and_hms(2026, 12, 13, 10, 0, 0)
+            .single()
+            .expect("ts")
+            .timestamp();
+        let seal = SerializedSeal {
+            security_id: 13,
+            exchange_segment_code: 0,
+            tf_ordinal: 0,
+            feed: Feed::Dhan,
+            bucket_start_ist_secs: 1_716_000_900,
+            tick_count: 5,
+            volume: 1234,
+            bucket_start_cumulative: 1000,
+            oi: 50_000,
+            open: 100.0,
+            high: 105.0,
+            low: 99.0,
+            close: 100.0,
+            close_pct_from_prev_day: 1.5,
+            bucket_open_prev_close: 98.5,
+            total_buy_qty: 89_600,
+            total_sell_qty: 4_800,
+            open_pct: 7.7,
+            change_pct: 1.5,
+            open_gap_pct: 0.8,
+        };
+        writer.append_seal(&seal, now).expect("append");
+        // Removing spill_dir makes sync_directory(&self.spill_dir) fail so
+        // sync_open_file hits the Err arm, increments err_sync, and re-sets dir_unsynced.
+        std::fs::remove_dir_all(&dir).expect("rm spill dir");
+        assert!(!writer.sync_open_file(), "missing spill_dir must fail sync");
+        assert!(
+            writer.dir_unsynced.load(Ordering::Relaxed),
+            "dir_unsynced must be re-armed for retry"
+        );
+        assert!(writer.sync_failing.load(Ordering::Relaxed));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

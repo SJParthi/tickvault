@@ -2420,6 +2420,44 @@ mod tests {
             confirm_or_rescue_post_flush_with(None, false, 4, 3, b"row\n", 1),
             Err(())
         );
+        // Exercise the production wrapper against the process watermark too.
+        let wm = crate::wal_applied_watermark::applied_watermark();
+        let pre_ep = wm.suspect_episode_count();
+        let live_res = confirm_or_rescue_post_flush(Some(&spill), pre_ep, b"row\n", 1);
+        assert!(live_res.is_ok());
+        // Exercise AuditSpillAckState::confirm_status settled-before-episode branch.
+        let lag = crate::wal_applied_watermark::WATERMARK_DURABILITY_LAG_SECS;
+        let ack = AuditSpillAckState {
+            first_episode: 5,
+            last_ack_secs: 1_000,
+            last_ack_probes: 10,
+            rejected_rows: 0,
+            rows_in_file: 2,
+        };
+        let settled_view = SpillSinkView {
+            suspect: false,
+            clean_probes: 20,
+            suspect_episodes: 6,
+            episode_start: Some(crate::tick_spill_replay::EpisodeStart {
+                episode: 6,
+                clean_probes: 10 + AUDIT_SPILL_CONFIRM_PROBES,
+                unix_secs: 1_000 + lag,
+            }),
+            now_unix_secs: 1_000 + lag + 10,
+            live: false,
+            market_data_floor_unix_nanos: None,
+            ensured_tables: crate::ilp_table_gate::EnsuredTables::ALL,
+        };
+        assert_eq!(ack.confirm_status(&settled_view), Ok(true));
+        let unsettled_view = SpillSinkView {
+            episode_start: Some(crate::tick_spill_replay::EpisodeStart {
+                episode: 6,
+                clean_probes: 10,
+                unix_secs: 1_000,
+            }),
+            ..settled_view
+        };
+        assert_eq!(ack.confirm_status(&unsettled_view), Err(()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

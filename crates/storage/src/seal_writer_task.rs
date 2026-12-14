@@ -6312,4 +6312,92 @@ mod tests {
         );
         cleanup(&spill, &dlq);
     }
+
+    #[test]
+    fn test_wave27_rescue_one_starts_with_const_and_skip_limit() {
+        // 1) Runtime coverage of starts_with_const across match, prefix-too-long, and mismatch.
+        assert!(starts_with_const("seals_v4-2026-12-13.bin", "seals_v4-"));
+        assert!(!starts_with_const("abc", "abcd"));
+        assert!(!starts_with_const("seals_v4-2026-12-13.bin", "seals-"));
+
+        // 2) Exercise rescue_one across Spilled, DlqWritten, DroppedBelowFloor, and Dropped.
+        let (spill, dlq) = temp_pair("wave27-rescue-one");
+        let now = jan1_noon_utc();
+        let mut outcome = DrainOutcome::default();
+
+        let mut p_spill =
+            SealAbsorptionPipeline::with_capacity_and_dirs_for_test(4, spill.clone(), dlq.clone());
+        p_spill.set_free_probe_for_test(|_| Some(64 * 1024 * 1024 * 1024));
+        rescue_one(
+            &p_spill,
+            &mut outcome,
+            mk_seal(1, 0, TfIndex::M1, 1_716_023_700, 100.0),
+            now,
+        );
+        assert_eq!(outcome.rescued_to_spill, 1);
+
+        // Below free-space floor drops into rescued_dropped_below_floor (fresh pipeline avoids probe cache).
+        let mut p_floor =
+            SealAbsorptionPipeline::with_capacity_and_dirs_for_test(4, spill.clone(), dlq.clone());
+        p_floor.set_free_probe_for_test(|_| Some(0));
+        rescue_one(
+            &p_floor,
+            &mut outcome,
+            mk_seal(2, 0, TfIndex::M1, 1_716_023_700, 100.0),
+            now,
+        );
+        assert_eq!(outcome.rescued_dropped_below_floor, 1);
+        assert_eq!(outcome.rescued_dropped, 1);
+
+        // Blocking spill dir with a regular file escalates rescue_one to DLQ.
+        let blocked_spill = spill.with_extension("blocked");
+        std::fs::write(&blocked_spill, b"not-a-dir").expect("blocker file");
+        let mut p_dlq = SealAbsorptionPipeline::with_capacity_and_dirs_for_test(
+            4,
+            blocked_spill.clone(),
+            dlq.clone(),
+        );
+        p_dlq.set_free_probe_for_test(|_| Some(64 * 1024 * 1024 * 1024));
+        rescue_one(
+            &p_dlq,
+            &mut outcome,
+            mk_seal(3, 0, TfIndex::M1, 1_716_023_700, 100.0),
+            now,
+        );
+        assert_eq!(outcome.rescued_to_dlq, 1);
+
+        // Blocking both spill and DLQ yields SubmitOutcome::Dropped.
+        let blocked_dlq = dlq.with_extension("blocked");
+        std::fs::write(&blocked_dlq, b"not-a-dir").expect("dlq blocker file");
+        let mut p_drop = SealAbsorptionPipeline::with_capacity_and_dirs_for_test(
+            4,
+            blocked_spill.clone(),
+            blocked_dlq.clone(),
+        );
+        p_drop.set_free_probe_for_test(|_| Some(64 * 1024 * 1024 * 1024));
+        rescue_one(
+            &p_drop,
+            &mut outcome,
+            mk_seal(4, 0, TfIndex::M1, 1_716_023_700, 100.0),
+            now,
+        );
+        assert_eq!(outcome.rescued_dropped, 2);
+
+        // 3) Exercise MidSessionReplay::skip_current and SEAL_REPLAY_SKIP_LIMIT boundary.
+        let mut replay = MidSessionReplay::default();
+        for i in 0..SEAL_REPLAY_SKIP_LIMIT {
+            replay.cursor = Some(ReplayCursor::new(PathBuf::from(format!(
+                "seals_v4-skip-{i}.bin"
+            ))));
+            replay.last_scan = Some(now);
+            replay.skip_current();
+            assert!(replay.cursor.is_none());
+            assert!(replay.last_scan.is_none());
+        }
+        assert_eq!(replay.skipped.len(), SEAL_REPLAY_SKIP_LIMIT);
+
+        let _ = std::fs::remove_file(&blocked_spill);
+        let _ = std::fs::remove_file(&blocked_dlq);
+        cleanup(&spill, &dlq);
+    }
 }
