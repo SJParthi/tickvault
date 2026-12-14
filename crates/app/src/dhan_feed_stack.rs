@@ -8336,8 +8336,10 @@ async fn run_frame_drain(
             // Audit PR4b widened it from the top-volume sweep to all sliced
             // idle work — the baseline rolls and the catch-up seal too — one
             // bounded step per call, in the priority `step_idle_work` states.
+            // Wave-28 (HOT-C1): step idle work before resetting frame_burst (both via consume_budget).
             () = tokio::task::coop::consume_budget(), if ingest.idle_work_pending() => {
                 let _arm = StageTimer::start(HotPathStage::DrainArmIdle);
+                frame_burst = 0;
                 let step = ingest.step_idle_work();
                 if let Some((requested, added)) = step.seed_done {
                     log_seed_batch_done(&ingest, requested, added);
@@ -8365,7 +8367,7 @@ async fn run_frame_drain(
                     }
                 }
             }
-            () = std::future::ready(()), if frame_burst >= FRAME_DRAIN_BURST_QUOTA => {
+            () = tokio::task::coop::consume_budget(), if frame_burst >= FRAME_DRAIN_BURST_QUOTA => {
                 frame_burst = 0;
             }
         }
@@ -19165,7 +19167,7 @@ async fn run_dhan_feed_stack(mut params: DhanFeedStackParams) {
         params.questdb.clone(),
     );
     let drain_outcome = drain.join().await;
-    cas_task.abort();
+    cas::shutdown_cas_scheduler(cas_task).await;
     deferred_depth_cancel.store(true, std::sync::atomic::Ordering::Release);
     deferred_depth_task.abort();
 

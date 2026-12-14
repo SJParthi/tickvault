@@ -528,6 +528,19 @@ pub fn init_errors_jsonl_appender(
     Ok((non_blocking, guard))
 }
 
+/// Wave-28 (OBS-H2): emit a coded ERROR once tracing is installed when
+/// `errors.jsonl` appender initialization failed before `.init()`.
+pub fn log_deferred_errors_jsonl_init_err(err: Option<String>) {
+    if let Some(err) = err {
+        tracing::error!(
+            code = tickvault_common::error_code::ErrorCode::Audit04BootWriteFailed.code_str(),
+            source = "errors_jsonl_init",
+            error = %err,
+            "errors.jsonl appender init failed — continuing without structured ERROR stream"
+        );
+    }
+}
+
 /// Initializes the rolling all-levels app log appender (hourly).
 ///
 /// Mirror of [`init_errors_jsonl_appender`] for the full app log. Returns
@@ -2341,5 +2354,52 @@ mod tests {
     #[test]
     fn test_errors_log_cap_is_512_mib() {
         assert_eq!(ERRORS_LOG_MAX_BYTES, 512 * 1024 * 1024);
+    }
+
+    #[test]
+    fn test_log_deferred_errors_jsonl_init_err() {
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Default)]
+        struct BufWriter(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for BufWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().write(buf)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for BufWriter {
+            type Writer = Self;
+            fn make_writer(&'a self) -> Self::Writer {
+                self.clone()
+            }
+        }
+
+        let buf = BufWriter::default();
+        let sub = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(buf.clone())
+            .finish();
+        tracing::subscriber::with_default(sub, || {
+            log_deferred_errors_jsonl_init_err(None);
+            assert!(
+                buf.0.lock().unwrap().is_empty(),
+                "None must not emit any log line"
+            );
+            log_deferred_errors_jsonl_init_err(Some("simulated disk full".to_owned()));
+        });
+        let out = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            out.contains(
+                tickvault_common::error_code::ErrorCode::Audit04BootWriteFailed.code_str()
+            ),
+            "expected Audit04BootWriteFailed code in output, got: {out}"
+        );
+        assert!(
+            out.contains("simulated disk full"),
+            "expected error message in output, got: {out}"
+        );
     }
 }

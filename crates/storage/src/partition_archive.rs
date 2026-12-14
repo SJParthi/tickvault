@@ -2802,6 +2802,19 @@ impl PartitionArchiver {
                  (see WAL-SUSPEND-01 runbook; resume WAL, then the next run archives it)"
             );
         }
+        // Wave-28 (DB-C2): fail closed if the archive audit table itself is
+        // WAL-suspended so we never DROP PARTITION while audit receipts cannot
+        // commit durably.
+        if suspended.iter().any(|s| s == PARTITION_ARCHIVE_AUDIT_TABLE) {
+            summary.tables_wal_suspended = u32::try_from(suspended.len()).unwrap_or(u32::MAX);
+            error!(
+                table = PARTITION_ARCHIVE_AUDIT_TABLE,
+                code = ErrorCode::StorageGap04S3ArchiveFailed.code_str(),
+                "partition archive: audit table partition_archive_audit is WAL-SUSPENDED — \
+                 SKIPPING the whole run (fail-closed: never DROP PARTITION without durable audit)"
+            );
+            return summary;
+        }
 
         // Past every fail-closed gate — the sweep is genuinely happening now.
         // Set HERE and not at the top of the function: everything above this
@@ -3781,8 +3794,8 @@ impl PartitionArchiver {
     ///
     /// `stage` is `"pre_export"` or `"pre_drop"` (bounded metric label).
     async fn wal_applied_gate(&self, table: &str, partition: &str, stage: &'static str) -> bool {
-        let verdict = match self.fetch_wal_tables().await {
-            Ok(rows) => wal_apply_verdict(&rows, table),
+        let rows = match self.fetch_wal_tables().await {
+            Ok(rows) => rows,
             Err(err) => {
                 metrics::counter!(
                     "tv_partition_archive_skipped_total",
@@ -3804,6 +3817,29 @@ impl PartitionArchiver {
                 return false;
             }
         };
+        // Wave-28 (DB-C2 + Reviewer 2): if `partition_archive_audit` turned
+        // WAL-suspended mid-run, refuse DROP PARTITION so Step 4's verified
+        // receipt cannot silently land in a suspended audit WAL.
+        if wal_apply_verdict(&rows, PARTITION_ARCHIVE_AUDIT_TABLE) == WalApplyVerdict::Suspended {
+            metrics::counter!(
+                "tv_partition_archive_skipped_total",
+                "reason" => "wal_not_applied",
+                "cause" => "audit_suspended",
+                "stage" => stage
+            )
+            .increment(1);
+            error!(
+                code = ErrorCode::StorageGap04S3ArchiveFailed.code_str(),
+                table,
+                audit_table = PARTITION_ARCHIVE_AUDIT_TABLE,
+                partition,
+                stage,
+                "partition archive: partition_archive_audit WAL is SUSPENDED mid-run — \
+                 partition KEPT so verified receipt cannot vanish in a suspended WAL"
+            );
+            return false;
+        }
+        let verdict = wal_apply_verdict(&rows, table);
         if verdict == WalApplyVerdict::Applied {
             return true;
         }

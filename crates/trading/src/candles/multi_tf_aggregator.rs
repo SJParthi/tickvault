@@ -2167,20 +2167,36 @@ impl MultiTfAggregator {
         // corrupting anything.
         let out_of_session = (secs_of_day < CANDLE_SESSION_OPEN_SECS_OF_DAY_IST
             || secs_of_day >= MARKET_CLOSE_SECS_OF_DAY_IST)
-            // MUHURAT (audit L3 + Wave-12): check the tick's OWN IST calendar
-            // date via `session_window::row_day_had_muhurat` (not the boot-time
-            // `OnceLock` `muhurat::current()`) so next-day WAL replay and
-            // processes spanning midnight fold Muhurat candles consistently
-            // with tick/depth writers. O(1), zero-alloc, evaluated only when
-            // the regular window refused the tick and secs_of_day is in
-            // [18:00, 19:30).
-            && !(secs_of_day >= MUHURAT_PERSIST_START_SECS_OF_DAY_IST
-                && secs_of_day < MUHURAT_PERSIST_END_SECS_OF_DAY_IST
-                && self.muhurat_override.unwrap_or_else(|| {
-                    tickvault_common::session_window::row_day_had_muhurat(
-                        i64::from(fold_secs).saturating_mul(1_000_000_000),
-                    )
-                }));
+            // MUHURAT (audit L3 + Wave-12 + Wave-28 B-5): check configured
+            // per-date Muhurat window first (handles non-18:00 sessions such
+            // as 14:05-15:40 or 17:00-18:00), then fall back to the historical
+            // [18:00, 19:30) window when `muhurat_override` or `row_day_had_muhurat`
+            // is active. O(1), zero-alloc, evaluated only when regular hours refused.
+            && !({
+                if self.muhurat_override == Some(false) {
+                    false
+                } else {
+                    let day_start_secs =
+                        i64::from(fold_secs / SECS_PER_DAY) * i64::from(SECS_PER_DAY);
+                    let configured_window = chrono::DateTime::from_timestamp(day_start_secs, 0)
+                        .and_then(|dt| {
+                            tickvault_common::market_hours::installed_muhurat_session_secs(
+                                dt.date_naive(),
+                            )
+                        });
+                    if let Some((start, end)) = configured_window {
+                        secs_of_day >= start && secs_of_day < end
+                    } else {
+                        secs_of_day >= MUHURAT_PERSIST_START_SECS_OF_DAY_IST
+                            && secs_of_day < MUHURAT_PERSIST_END_SECS_OF_DAY_IST
+                            && self.muhurat_override.unwrap_or_else(|| {
+                                tickvault_common::session_window::row_day_had_muhurat(
+                                    i64::from(fold_secs).saturating_mul(1_000_000_000),
+                                )
+                            })
+                    }
+                }
+            });
         if out_of_session {
             // An equity's pre-open trade packet carries the auction volume
             // (2026-10-09). Kept only when the first bar excludes it.
@@ -4005,8 +4021,11 @@ fn effective_candle_session_open_secs_of_day(ist_secs: u32) -> u32 {
 
 #[inline]
 fn started_before_capture(bucket_start: u32, captured_from: u32) -> bool {
+    if captured_from == 0 || bucket_start > captured_from {
+        return false;
+    }
     let open_sod = effective_candle_session_open_secs_of_day(captured_from);
-    captured_from != 0 && captured_from % SECS_PER_DAY > open_sod && bucket_start <= captured_from
+    captured_from % SECS_PER_DAY > open_sod
 }
 
 /// `true` when this process may have begun LISTENING after the session open

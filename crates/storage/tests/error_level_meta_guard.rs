@@ -167,11 +167,6 @@ const REVIEWED_WARN_SITES: &[(&str, &str, &str)] = &[
     ),
     (
         "crates/app/src/main.rs",
-        "errors.jsonl appender init failed",
-        "boot continues with the other log sinks; the JSONL sink is the one that failed, so error! has nowhere new to go",
-    ),
-    (
-        "crates/app/src/main.rs",
         "seal writer loop already installed",
         "an idempotent skip, not a failure: the first installer keeps running",
     ),

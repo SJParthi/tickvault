@@ -226,6 +226,21 @@ pub struct S3Cold {
     bucket: String,
 }
 
+/// Cold-bucket S3 client TCP/TLS connect timeout.
+const S3_CONNECT_TIMEOUT_SECS: u64 = 5;
+const S3_CONNECT_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(S3_CONNECT_TIMEOUT_SECS);
+/// Cold-bucket S3 client per-read socket stall timeout.
+const S3_READ_TIMEOUT_SECS: u64 = 30;
+const S3_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(S3_READ_TIMEOUT_SECS);
+/// Cold-bucket S3 client per-attempt timeout (large Parquet partition uploads).
+const S3_OP_ATTEMPT_TIMEOUT_SECS: u64 = 600;
+const S3_OP_ATTEMPT_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(S3_OP_ATTEMPT_TIMEOUT_SECS);
+/// Cold-bucket S3 client total operation timeout across retries.
+const S3_OP_TIMEOUT_SECS: u64 = 900;
+const S3_OP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(S3_OP_TIMEOUT_SECS);
+
 impl S3Cold {
     /// Wraps an existing client (the partition archiver's stub tests inject
     /// one pointed at a local server).
@@ -238,7 +253,14 @@ impl S3Cold {
     /// Builds the client from the default AWS credential chain (the
     /// instance role on the box) for an already-resolved bucket.
     pub(crate) async fn connect(bucket: String) -> Self {
+        let timeout_config = aws_config::timeout::TimeoutConfig::builder()
+            .connect_timeout(S3_CONNECT_TIMEOUT)
+            .read_timeout(S3_READ_TIMEOUT)
+            .operation_attempt_timeout(S3_OP_ATTEMPT_TIMEOUT)
+            .operation_timeout(S3_OP_TIMEOUT)
+            .build();
         let aws_conf = aws_config::defaults(aws_config::BehaviorVersion::latest())
+            .timeout_config(timeout_config)
             .load()
             .await;
         Self::from_client(aws_sdk_s3::Client::new(&aws_conf), bucket)

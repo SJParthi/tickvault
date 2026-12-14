@@ -49,7 +49,7 @@
 //! cheap header checks.
 
 use std::fs::File;
-use std::io::Write as _;
+use std::io::{Seek as _, SeekFrom, Write as _};
 use std::os::unix::fs::FileExt as _;
 use std::path::{Path, PathBuf};
 
@@ -168,24 +168,53 @@ pub fn append_framed_records(
     let guard = FRAMED_APPEND_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut records = 0_usize;
-    if version == ILP_VERSION_1 {
-        for range in ilp_chunk_ranges(payload, REPLAY_MAX_CHUNK_BYTES) {
-            let part = &payload[range];
-            let header = encode_header(version, part)?;
+    let mut last_good_len = file.metadata().map(|m| m.len()).ok();
+    let write_res: std::io::Result<usize> = (|| {
+        let mut records = 0_usize;
+        if version == ILP_VERSION_1 {
+            for range in ilp_chunk_ranges(payload, REPLAY_MAX_CHUNK_BYTES) {
+                let part = &payload[range];
+                let header = encode_header(version, part)?;
+                file.write_all(&header)?;
+                file.write_all(part)?;
+                if let Some(len) = last_good_len.as_mut() {
+                    let rec_bytes = u64::try_from(FRAME_HEADER_BYTES.saturating_add(part.len()))
+                        .unwrap_or(u64::MAX);
+                    *len = len.saturating_add(rec_bytes);
+                }
+                records = records.saturating_add(1);
+            }
+        } else {
+            let header = encode_header(version, payload)?;
             file.write_all(&header)?;
-            file.write_all(part)?;
-            records = records.saturating_add(1);
+            file.write_all(payload)?;
+            if let Some(len) = last_good_len.as_mut() {
+                let rec_bytes = u64::try_from(FRAME_HEADER_BYTES.saturating_add(payload.len()))
+                    .unwrap_or(u64::MAX);
+                *len = len.saturating_add(rec_bytes);
+            }
+            records = 1;
         }
-    } else {
-        let header = encode_header(version, payload)?;
-        file.write_all(&header)?;
-        file.write_all(payload)?;
-        records = 1;
+        file.flush()?;
+        Ok(records)
+    })();
+    if write_res.is_err()
+        && let Some(good_len) = last_good_len
+    {
+        // Wave-28 (DB-H4 + Reviewer 2): truncate ONLY the partial/torn tail
+        // back to `last_good_len` (never rewinding past an already-complete
+        // record that a concurrent replayer could have observed and recorded
+        // in `resume_offset`) and reposition the fd so non-O_APPEND handles
+        // cannot create NUL-filled sparse holes.
+        if let Err(err) = file.set_len(good_len) {
+            tracing::debug!(good_len, error = %err, "framed spill rollback set_len failed");
+        }
+        if let Err(err) = file.seek(SeekFrom::Start(good_len)) {
+            tracing::debug!(good_len, error = %err, "framed spill rollback seek failed");
+        }
     }
-    file.flush()?;
     drop(guard);
-    Ok(records)
+    write_res
     // O(1) EXEMPT: end
 }
 

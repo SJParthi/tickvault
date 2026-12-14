@@ -1530,6 +1530,17 @@ impl OrderManagementSystem {
             }
             // Same status — update fields (e.g., partial fill qty or sync TRADED first fill).
             let fill = Self::extract_fill_delta(&order, update);
+            if update.traded_qty > order.traded_qty
+                && fill.is_none()
+                && (!update.avg_traded_price.is_finite() || update.avg_traded_price <= 0.0)
+            {
+                // Wave-28 (OMS-C1): fill was rejected due to invalid wire price.
+                // Do NOT advance order.traded_qty (would permanently drop this fill
+                // slice and corrupt subsequent VWAP delta pricing). Flag reconcile.
+                order.needs_reconciliation = true;
+                order.updated_at_us = now_epoch_us();
+                return Ok(None);
+            }
             Self::apply_fill_fields(&mut order, update);
             return Ok(fill);
         }
@@ -1556,6 +1567,18 @@ impl OrderManagementSystem {
 
         // Fill delta BEFORE the copy overwrites the previous traded_qty.
         let fill = Self::extract_fill_delta(&order, update);
+        if update.traded_qty > order.traded_qty
+            && fill.is_none()
+            && (!update.avg_traded_price.is_finite() || update.avg_traded_price <= 0.0)
+        {
+            // Wave-28 (OMS-C1): fill was rejected due to invalid wire price.
+            // Refuse advancing traded_qty AND refuse latching terminal Traded
+            // status so a subsequent valid update or REST reconcile recovers the
+            // real fill into RiskEngine without silent position loss or 2x VWAP.
+            order.needs_reconciliation = true;
+            order.updated_at_us = now_epoch_us();
+            return Ok(None);
+        }
 
         // Apply transition
         order.status = new_status;
@@ -3343,6 +3366,30 @@ impl OrderManagementSystem {
         self.super_orders.get(entry_order_id)
     }
 
+    /// Returns all tracked super-order entry IDs matching `(security_id, exchange_segment)`
+    /// in deterministic sorted order (used by `CloseAll` to cancel resting `TARGET_LEG`
+    /// and `STOP_LOSS_LEG` brackets after the entry leg has already filled).
+    pub fn super_orders_for_security(
+        &self,
+        security_id: u64,
+        exchange_segment: ExchangeSegment,
+    ) -> Vec<String> {
+        let mut ids: Vec<String> = self
+            .super_orders
+            .iter()
+            .filter(|(id, so)| {
+                so.security_id == security_id
+                    && self
+                        .orders
+                        .get(id.as_str())
+                        .is_none_or(|o| o.exchange_segment == exchange_segment)
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        ids.sort();
+        ids
+    }
+
     // -- private exit-layer helpers --------------------------------------
 
     /// Steps 1+2 of the pinned skeleton: capacity + budget + rate limiter +
@@ -3522,7 +3569,17 @@ impl OrderManagementSystem {
                 self.note_stop_all_episode();
                 (None, true)
             }
-            OrderErrorPolicy::RotateRetryOnceThenHalt | OrderErrorPolicy::TokenRefreshRetryOnce => {
+            OrderErrorPolicy::RotateRetryOnceThenHalt => {
+                warn!(
+                    code = error_taxonomy::error_code_for(class).code_str(),
+                    "🔷 DHAN — DH-901 auth failure on exit arm; requesting rotation and halting"
+                );
+                self.token_provider.request_token_rotation();
+                let cause = halt_cause_for(class);
+                self.halt_with_alert(cause, err);
+                (Some(cause), true)
+            }
+            OrderErrorPolicy::TokenRefreshRetryOnce => {
                 warn!(
                     code = error_taxonomy::error_code_for(class).code_str(),
                     "🔷 DHAN — auth/token error on exit arm; requesting token rotation"
@@ -4398,10 +4455,11 @@ const fn order_endpoint_str(endpoint: OrderEndpoint) -> &'static str {
 /// The halt cause string for a HaltAndAlert class.
 const fn halt_cause_for(class: DhanErrorClass) -> &'static str {
     match class {
+        DhanErrorClass::Dh901 => "DH-901",
         DhanErrorClass::Dh902 => "DH-902",
         DhanErrorClass::Dh903 => "DH-903",
         DhanErrorClass::Data810 => "DATA-810",
-        // Unreachable: HaltAndAlert only maps 902/903/810; fail safe.
+        // Unreachable: HaltAndAlert / RotateRetryOnceThenHalt only map 901/902/903/810; fail safe.
         _ => "DH-910",
     }
 }
@@ -4843,8 +4901,10 @@ mod tests {
         );
     }
 
-    /// C5 (fix-round 2026-07-14): a zero / NaN wire avg price never reaches
-    /// the risk book — the fill event is rejected (qty copy still advances).
+    /// C5 (fix-round 2026-07-14) + Wave-28 (OMS-C1): a zero / NaN wire avg
+    /// price never reaches the risk book AND never advances `traded_qty` or
+    /// locks `status` — it flags `needs_reconciliation` so the next valid
+    /// update or reconcile recovers the full fill with true VWAP.
     #[test]
     fn test_fill_price_guard_rejects_zero_and_nan_avg_price() {
         for bad in [0.0, f64::NAN, f64::NEG_INFINITY, -5.0] {
@@ -4857,10 +4917,19 @@ mod tests {
                 fill.is_none(),
                 "avg_traded_price {bad} must reject the fill event"
             );
+            let order = oms.order("1").expect("tracked"); // APPROVED: test
             assert_eq!(
-                oms.order("1").map(|o| o.traded_qty),
-                Some(25),
-                "the qty copy still advances (reconcile-class correction)"
+                order.traded_qty, 0,
+                "rejected fill must not advance traded_qty (Wave-28 OMS-C1)"
+            );
+            assert_eq!(
+                order.status,
+                OrderStatus::Pending,
+                "rejected fill must not lock order status to Traded"
+            );
+            assert!(
+                order.needs_reconciliation,
+                "rejected fill must flag needs_reconciliation"
             );
         }
     }

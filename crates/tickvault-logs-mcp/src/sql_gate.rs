@@ -38,7 +38,7 @@ pub const SQL_ALLOWED_PREFIXES: [&str; 4] = ["select", "show", "explain", "with"
 /// anywhere (whole-word). The tail 12 are QuestDB-specific mutators
 /// (DB-console hardening 2026-07-02) kept banned anywhere as belt-and-braces
 /// on top of the single-statement rule.
-pub const SQL_BANNED: [&str; 26] = [
+pub const SQL_BANNED: [&str; 30] = [
     "insert",
     "update",
     "delete",
@@ -65,6 +65,10 @@ pub const SQL_BANNED: [&str; 26] = [
     "squash",
     "resume",
     "suspend",
+    "flush_query_cache",
+    "touch",
+    "long_sequence",
+    "read_parquet",
 ];
 
 /// legacy: `_SQL_MAX_ROWS = 1000` — server-side row cap for the read-only

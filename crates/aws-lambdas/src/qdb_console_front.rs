@@ -761,12 +761,21 @@ async fn relay<D: FrontDeps>(
         Some(Value::Object(o)) => o.clone(),
         _ => Map::new(),
     };
+    let is_html = back_headers
+        .get("content-type")
+        .and_then(Value::as_str)
+        .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/html"));
+    let trimmed_path = path.trim_end();
+    let force_no_store = trimmed_path == "/exec" || trimmed_path == "/exp" || is_html;
     for k in [
         "content-type",
         "content-encoding",
         "cache-control",
         "location",
     ] {
+        if k == "cache-control" && force_no_store {
+            continue;
+        }
         if let Some(v) = back_headers.get(k)
             && truthy(v)
         {
@@ -823,6 +832,11 @@ fn log_req(path: &str, method: &str, outcome: &str, status: i64, sql_head: &str)
 }
 
 // ------------------------------------------------------------------- handler
+
+/// Maximum raw pre-decode body length on unauthenticated `POST /login`
+/// (4 KiB raw / ~5.5 KiB base64) so oversized payloads cannot trigger
+/// multi-megabyte base64 + JSON decode CPU/RAM DoS (Wave-28 AWS-H3).
+const MAX_LOGIN_RAW_BODY_BYTES: usize = 6_144;
 
 /// Legacy `_body_text` — raw body, base64-decoded (UTF-8 with replacement)
 /// when flagged. Documented deviation: the legacy runtime's `b64decode` silently
@@ -953,7 +967,26 @@ pub async fn handle_core<D: FrontDeps>(event: &Value, now_epoch: i128, deps: &mu
     }
 
     if method == "POST" && path == "/login" {
+        if let Some(raw_body) = event.get("body")
+            && !raw_body.is_null()
+            && !raw_body.is_string()
+        {
+            log_req(&path, &method, "denied_invalid_body", 400, "");
+            return login_page(400, "invalid request body");
+        }
+        let raw_len = event
+            .get("body")
+            .and_then(Value::as_str)
+            .map_or(0, str::len);
+        if raw_len > MAX_LOGIN_RAW_BODY_BYTES {
+            log_req(&path, &method, "denied_body_too_large", 413, "");
+            return login_page(413, "request body too large");
+        }
         let body = body_text(event);
+        if body.len() > 4_096 {
+            log_req(&path, &method, "denied_body_too_large", 413, "");
+            return login_page(413, "request body too large");
+        }
         let ctype = headers_of(event)
             .get("content-type")
             .filter(|v| truthy(v))
@@ -979,7 +1012,6 @@ pub async fn handle_core<D: FrontDeps>(event: &Value, now_epoch: i128, deps: &mu
         log_req(&path, &method, "denied_auth", 401, "");
         return login_page(401, "");
     }
-    deps.auth_failures().record_success(&source);
     deps.auth_failures().record_success(&source);
 
     let kind = classify_path(&method, &path);
@@ -1354,7 +1386,7 @@ mod tests {
             back::SQL_ALLOWED_PREFIXES,
             ["select", "show", "explain", "with"]
         );
-        assert_eq!(back::SQL_BANNED.len(), 26);
+        assert_eq!(back::SQL_BANNED.len(), 30);
         for (q, opctl_verdict) in sql_corpus() {
             assert_eq!(
                 is_safe_sql(&q),
@@ -1496,7 +1528,7 @@ mod tests {
         // test keeps the corpus exercised through both call paths and pins
         // the shared verdicts against the oracle (front == back on ALL 89
         // oracle corpus entries, w3-oracle.json).
-        assert_eq!(back::SQL_ALLOWED_FUNCS.len(), 12);
+        assert_eq!(back::SQL_ALLOWED_FUNCS.len(), 11);
         let mut corpus: Vec<(String, bool)> = sql_corpus();
         for fun in back::SQL_ALLOWED_FUNCS {
             corpus.push((format!("{fun}()"), true));
@@ -1505,6 +1537,15 @@ mod tests {
         corpus.push(("tables(); drop table ticks".to_string(), false));
         corpus.push(("evil_func()".to_string(), false));
         corpus.push(("tables() delete".to_string(), false));
+        // Wave-28 (OBS-H8/API-H4): dangerous QuestDB functions banned everywhere.
+        corpus.push(("flush_query_cache()".to_string(), false));
+        corpus.push(("select flush_query_cache()".to_string(), false));
+        corpus.push(("select * from long_sequence(1000000)".to_string(), false));
+        corpus.push((
+            "select * from read_parquet('/etc/passwd')".to_string(),
+            false,
+        ));
+        corpus.push(("select touch(select * from ticks)".to_string(), false));
         for (q, expected) in corpus {
             assert_eq!(is_safe_sql(&q), back::is_safe_sql(&q), "{q}");
             assert_eq!(is_safe_sql(&q), expected, "{q}");
@@ -2433,5 +2474,56 @@ mod tests {
             assert_eq!(r["statusCode"], json!(401));
         }
         assert_eq!(outage_deps.auth_failures.tracked_sources(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_wave28_login_body_cap_and_exec_forces_no_store() {
+        let mut deps = FakeDeps::new();
+        let t0: i128 = 1_780_000_000;
+        let big = "A".repeat(MAX_LOGIN_RAW_BODY_BYTES + 128);
+        let ev = event_full(
+            "POST",
+            "/login",
+            None,
+            Some(&[("content-type", "application/x-www-form-urlencoded")]),
+            None,
+            Some(&big),
+            false,
+        );
+        let resp = handle_core(&ev, t0, &mut deps).await;
+        assert_eq!(
+            resp["statusCode"],
+            json!(413),
+            "oversized unauthenticated /login body must be refused with 413 pre-decode"
+        );
+
+        // Upstream Cache-Control: public on /exec must NEVER overwrite no-store.
+        let mut deps2 = FakeDeps::new();
+        deps2.back = Box::new(|_| {
+            json!({
+                "status": 200,
+                "headers": {
+                    "content-type": "application/json",
+                    "cache-control": "public, max-age=86400"
+                },
+                "body_b64": "e30="
+            })
+        });
+        let exec_ev = event_full(
+            "GET",
+            "/exec",
+            Some(&[("query", "select 1")]),
+            Some(&[("authorization", &format!("Bearer {SECRET}"))]),
+            None,
+            None,
+            false,
+        );
+        let exec_resp = handle_core(&exec_ev, t0, &mut deps2).await;
+        assert_eq!(exec_resp["statusCode"], json!(200));
+        assert_eq!(
+            exec_resp["headers"]["cache-control"],
+            json!("no-store"),
+            "/exec responses must always retain Cache-Control: no-store"
+        );
     }
 }

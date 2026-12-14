@@ -44,6 +44,28 @@ pub fn decide_rt_from_env() -> HotRtDecision {
     decision
 }
 
+/// When the operator requested a specific background core that is disallowed by
+/// the cgroup/affinity mask (e.g. `AllowedCPUs=1-2` on >=3 vCPU hosts while
+/// `TICKVAULT_BACKGROUND_CORE=0`), dynamically fall back to the highest
+/// allowed CPU disjoint from `reader_core` and `drain_core` rather than leaving
+/// background threads unpinned (Wave-28 CONC-H5).
+fn fallback_background_core(
+    plan: BackgroundCorePlan,
+    reader_core: Option<usize>,
+    drain_core: Option<usize>,
+    core_allowed: impl Fn(usize) -> bool,
+) -> BackgroundCorePlan {
+    if let (BackgroundCorePlan::NotAllowed(_), Some(rc)) = (plan, reader_core) {
+        // O(1) EXEMPT: bounded constant scan <= MAX_WS_READER_CORE + 1, once at boot.
+        for core in (0..=reader_runtime::MAX_WS_READER_CORE).rev() {
+            if core != rc && drain_core != Some(core) && core_allowed(core) {
+                return BackgroundCorePlan::Pin(core);
+            }
+        }
+    }
+    plan
+}
+
 /// Records the frame drain's placement and, when
 /// [`hot_thread_placement::BACKGROUND_CORE_ENV`] asks, pins the CALLING
 /// thread (main) to the background core. Call after the reader runtime is
@@ -51,14 +73,20 @@ pub fn decide_rt_from_env() -> HotRtDecision {
 // TEST-EXEMPT: env reads and one syscall on the calling thread; the decisions are resolve_drain_thread / resolve_background_core, tested in their modules
 pub fn place_drain_and_background(rt: HotRtDecision) {
     let drain_raw = std::env::var(drain_thread::DRAIN_THREAD_ENV).ok();
-    drain_thread::set_drain_placement(
-        drain_thread::resolve_drain_thread(drain_raw.as_deref()),
-        rt.drain(),
-    );
+    let drain_plan = drain_thread::resolve_drain_thread(drain_raw.as_deref());
+    drain_thread::set_drain_placement(drain_plan, rt.drain());
     let background_raw = std::env::var(hot_thread_placement::BACKGROUND_CORE_ENV).ok();
-    let plan = hot_thread_placement::resolve_background_core(
-        background_raw.as_deref(),
-        usize::try_from(reader_runtime::reader_pinned_core()).ok(),
+    let reader_raw = reader_runtime::reader_pinned_core();
+    let reader_core = usize::try_from(reader_raw).ok();
+    let drain_core = drain_thread::drain_core(drain_plan, reader_raw);
+    let plan = fallback_background_core(
+        hot_thread_placement::resolve_background_core(
+            background_raw.as_deref(),
+            reader_core,
+            reader_runtime::current_thread_allows_core,
+        ),
+        reader_core,
+        drain_core,
         reader_runtime::current_thread_allows_core,
     );
     let pin = match plan {
@@ -175,5 +203,29 @@ mod tests {
             BACKGROUND_CORE_OUTCOME.get(),
             Some((BackgroundCorePlan::Off, None))
         ));
+    }
+
+    #[test]
+    fn test_wave28_fallback_background_core_picks_highest_allowed_disjoint_core() {
+        // 3+ vCPU host with AllowedCPUs=1-3, reader pinned to core 1, drain pinned to core 3, env asked for core 0.
+        let allowed = |c: usize| (1..=3).contains(&c);
+        let resolved = hot_thread_placement::resolve_background_core(Some("0"), Some(1), allowed);
+        assert_eq!(resolved, BackgroundCorePlan::NotAllowed(0));
+        assert_eq!(
+            fallback_background_core(resolved, Some(1), Some(3), allowed),
+            BackgroundCorePlan::Pin(2),
+            "must dynamically fall back to highest allowed core disjoint from BOTH reader_core and drain_core"
+        );
+        // When only reader_core and drain_core are allowed, stay NotAllowed(0).
+        let only_hot = |c: usize| c == 1 || c == 3;
+        assert_eq!(
+            fallback_background_core(
+                BackgroundCorePlan::NotAllowed(0),
+                Some(1),
+                Some(3),
+                only_hot
+            ),
+            BackgroundCorePlan::NotAllowed(0)
+        );
     }
 }

@@ -151,7 +151,7 @@ cat > /opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.json <<CWCFG
     "metrics_collected": {
       "disk": { "measurement": ["used_percent"], "resources": ["/"] }
     },
-    "append_dimensions": { "InstanceId": "\$${!aws:InstanceId}" }
+    "append_dimensions": { "InstanceId": "\$${aws:InstanceId}" }
   },
   "logs": {
     "logs_collected": {
