@@ -194,7 +194,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Rust toolchain 1.95.0
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # SHA-pinned (was @stable, supply-chain hardening 2026-04-25)
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # SHA-pinned (was @stable, supply-chain hardening 2026-04-25)
         with:
           toolchain: '1.95.0'
           components: rustfmt, clippy
@@ -297,7 +297,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Rust toolchain 1.95.0
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # SHA-pinned (was @stable, supply-chain hardening 2026-04-25)
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # SHA-pinned (was @stable, supply-chain hardening 2026-04-25)
         with:
           toolchain: '1.95.0'
 
@@ -308,7 +308,7 @@ jobs:
           cache-on-failure: true
 
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2
         with:
           tool: cargo-nextest@0.9.148
 
@@ -384,7 +384,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Rust toolchain 1.95.0
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # SHA-pinned (was @stable, supply-chain hardening 2026-04-25)
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # SHA-pinned (was @stable, supply-chain hardening 2026-04-25)
         with:
           toolchain: '1.95.0'
 
@@ -396,7 +396,7 @@ jobs:
       - name: Install cargo-audit + cargo-deny (prebuilt, pinned)
         id: install-audit-tools
         continue-on-error: true
-        uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.82.7 SHA-pinned
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.82.7 SHA-pinned
         with:
           tool: cargo-audit@0.22.2,cargo-deny@0.19.9
 
@@ -490,7 +490,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Rust toolchain 1.95.0 + llvm-tools
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # SHA-pinned (was @stable, supply-chain hardening 2026-04-25)
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # SHA-pinned (was @stable, supply-chain hardening 2026-04-25)
         with:
           toolchain: '1.95.0'
           components: llvm-tools-preview
@@ -889,7 +889,7 @@ jobs:
           echo "DHAT target list matches the filesystem ($(echo "$actual" | wc -l) targets)."
 
       - name: Install Rust toolchain 1.95.0
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # SHA-pinned (was @stable, supply-chain hardening 2026-04-25)
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # SHA-pinned (was @stable, supply-chain hardening 2026-04-25)
         with:
           toolchain: '1.95.0'
 
@@ -1195,7 +1195,7 @@ jobs:
           echo "Loom target list matches the filesystem ($(echo "$actual" | wc -l) targets)."
 
       - name: Install Rust toolchain 1.95.0
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # SHA-pinned (supply-chain hardening 2026-04-25)
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # SHA-pinned (supply-chain hardening 2026-04-25)
         with:
           toolchain: '1.95.0'
 
