@@ -528,6 +528,19 @@ pub fn init_errors_jsonl_appender(
     Ok((non_blocking, guard))
 }
 
+/// Wave-28 (OBS-H2): emit a coded ERROR once tracing is installed when
+/// `errors.jsonl` appender initialization failed before `.init()`.
+pub fn log_deferred_errors_jsonl_init_err(err: Option<String>) {
+    if let Some(err) = err {
+        tracing::error!(
+            code = tickvault_common::error_code::ErrorCode::Audit04BootWriteFailed.code_str(),
+            source = "errors_jsonl_init",
+            error = %err,
+            "errors.jsonl appender init failed — continuing without structured ERROR stream"
+        );
+    }
+}
+
 /// Initializes the rolling all-levels app log appender (hourly).
 ///
 /// Mirror of [`init_errors_jsonl_appender`] for the full app log. Returns

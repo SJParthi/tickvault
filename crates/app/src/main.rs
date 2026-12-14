@@ -2008,6 +2008,7 @@ async fn async_main() -> Result<()> {
     metrics::counter!("tv_telegram_dropped_total", "reason" => "noop_mode").increment(0);
     metrics::counter!("tv_telegram_dropped_total", "reason" => "coalesced_sample_capped")
         .increment(0);
+    metrics::counter!("tv_telegram_dropped_total", "reason" => "inflight_cap").increment(0);
     // PR47 (2026-10-11): a lost SMS copy of a High/Critical page is counted
     // (both `service.rs::send_sns_sms` failure arms). Prometheus only;
     // seeded so the series reads 0 rather than absent before the first
@@ -2182,6 +2183,7 @@ async fn async_main() -> Result<()> {
     // data/logs/machine/errors.jsonl.YYYY-MM-DD-HH for Claude triage daemon,
     // Loki/Alloy scraper, and the upcoming summary_writer. Hourly rotation,
     // 48h retention enforced by the background sweeper below.
+    let mut errors_jsonl_init_err: Option<String> = None;
     let errors_jsonl_layer: Option<Box<dyn tracing_subscriber::Layer<_> + Send + Sync + 'static>> =
         match observability::init_errors_jsonl_appender(observability::ERRORS_JSONL_DIR) {
             Ok((writer, guard)) => {
@@ -2215,11 +2217,8 @@ async fn async_main() -> Result<()> {
                 Some(Box::new(layer))
             }
             Err(err) => {
-                // Never block boot on an ancillary logging target.
-                tracing::warn!(
-                    ?err,
-                    "errors.jsonl appender init failed — continuing without structured ERROR stream"
-                );
+                // Wave-28 (OBS-H2): log coded error after subscriber `.init()` below.
+                errors_jsonl_init_err = Some(err.to_string());
                 None
             }
         };
@@ -2284,6 +2283,7 @@ async fn async_main() -> Result<()> {
         .with(category_layers)
         .with(otel_layer)
         .init();
+    observability::log_deferred_errors_jsonl_init_err(errors_jsonl_init_err);
     // PR W review round 6: the WAL boot fold ran before this subscriber
     // existed; write what it recorded (and any failed fold persist) now.
     let _boot_fold_logged = tickvault_storage::wal_unapplied_ranges::log_boot_fold_summary();

@@ -1690,7 +1690,15 @@ pub fn classify_disconnect(code: Option<DisconnectCode>) -> DisconnectClass {
         // rides the existing backoff ladder, the per-slot stagger and the
         // 6-per-300s flap floor, and it happens at most once per socket per
         // process. That is 1-16 extra dials in a whole session, not a cycle.
-        Some(DisconnectCode::InstrumentsExceedLimit) => DisconnectClass::SubscriptionRejected,
+        // Wave-28 (WS-C1): 811-814 are deterministic subscription rejections —
+        // bound them to one-shot SubscriptionRejected (never infinite Transient ladder).
+        Some(
+            DisconnectCode::InstrumentsExceedLimit
+            | DisconnectCode::InvalidExpiryDate
+            | DisconnectCode::InvalidDateFormat
+            | DisconnectCode::InvalidSecurityId
+            | DisconnectCode::InvalidRequest,
+        ) => DisconnectClass::SubscriptionRejected,
         _ => DisconnectClass::Transient,
     }
 }
@@ -5344,12 +5352,8 @@ impl ConnectionSupervisor {
                             endpoint = self.slot.endpoint.as_str(),
                             pool_index = self.slot.pool_index,
                             disconnect_code = code.map_or(0, |c| c.as_u16()),
-                            "Dhan closed this socket with 804 (instruments exceed limit). Our \
-                             retained set is within the endpoint cap by construction, so the \
-                             count that is over is the vendor's for this connection — an \
-                             ignored unsubscribe leaves them holding more than we do. Taking \
-                             the one-shot respawn: a fresh connection resets that count. A \
-                             second 804 on this slot parks it permanently."
+                            "Dhan closed this socket with subscription rejection (804 or 811-814). \
+                             Taking the one-shot respawn; a second rejection parks this slot permanently."
                         );
                         self.park(ParkReason::SubscriptionRejected, now)
                     }

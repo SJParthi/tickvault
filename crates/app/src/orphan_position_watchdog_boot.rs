@@ -48,7 +48,9 @@ use secrecy::zeroize::Zeroizing;
 use tracing::{error, info, warn};
 
 use tickvault_api::feed_state::FeedRuntimeState;
-use tickvault_common::constants::{IST_UTC_OFFSET_SECONDS, SECONDS_PER_DAY};
+use tickvault_common::constants::{
+    IST_UTC_OFFSET_SECONDS, ORPHAN_POSITION_WATCHDOG_TIME_SECS_IST, SECONDS_PER_DAY,
+};
 use tickvault_common::error_code::ErrorCode;
 use tickvault_common::sanitize::capture_rest_error_body;
 use tickvault_common::trading_calendar::TradingCalendar;
@@ -266,8 +268,9 @@ pub fn spawn_supervised_orphan_position_watchdog(
 }
 
 /// Computes sleep duration until the next orphan-position compliance check:
-/// `muhurat_end - 5m` on configured Diwali Muhurat trading days, and 15:25 IST
-/// on regular days. Pure and O(1).
+/// `muhurat_end - 5m` on configured Diwali Muhurat trading days, and the
+/// regular pre-close target (`ORPHAN_POSITION_WATCHDOG_TIME_SECS_IST`) on
+/// regular days. Pure and O(1).
 fn sleep_duration_until_orphan_watchdog_for_calendar(
     calendar: &TradingCalendar,
     now_utc_secs: i64,
@@ -276,17 +279,40 @@ fn sleep_duration_until_orphan_watchdog_for_calendar(
     let ist_secs = now_utc_secs.saturating_add(i64::from(IST_UTC_OFFSET_SECONDS));
     let secs_of_day = u32::try_from(ist_secs.rem_euclid(i64::from(SECONDS_PER_DAY))).unwrap_or(0);
     let today_ist = ist_date_from_utc(now_utc_secs);
+    let until_midnight = SECONDS_PER_DAY.saturating_sub(secs_of_day);
+
+    // 1. If TODAY is a Muhurat day, today has ONLY the Muhurat target
+    //    (never fall through to today's regular 15:40 target after firing at
+    //    15:35 on an early Muhurat like 2026-11-08 14:05-15:40, Wave-28 W27-1).
     if let Some((_start, end)) = calendar.muhurat_session_secs(today_ist) {
         let target = end.saturating_sub(MUHURAT_PRE_CLOSE_LEAD_SECS);
-        if secs_of_day < target {
+        if secs_of_day <= target {
             return Duration::from_secs(u64::from(target - secs_of_day));
         }
+        // Past today's Muhurat target: advance to tomorrow's target.
+        let tomorrow_target = today_ist
+            .succ_opt()
+            .and_then(|d| calendar.muhurat_session_secs(d))
+            .map_or(ORPHAN_POSITION_WATCHDOG_TIME_SECS_IST, |(_s, next_end)| {
+                next_end.saturating_sub(MUHURAT_PRE_CLOSE_LEAD_SECS)
+            });
+        return Duration::from_secs(u64::from(until_midnight.saturating_add(tomorrow_target)));
     }
+
+    // 2. If TODAY is a regular trading day and today's target is still ahead,
+    //    never skip today's check just because tomorrow is a Muhurat day.
+    if calendar.is_trading_day(today_ist) && secs_of_day <= ORPHAN_POSITION_WATCHDOG_TIME_SECS_IST {
+        return Duration::from_secs(u64::from(
+            ORPHAN_POSITION_WATCHDOG_TIME_SECS_IST - secs_of_day,
+        ));
+    }
+
+    // 3. Past today's regular target (or today is a weekend/holiday): check if
+    //    tomorrow is a Muhurat day before falling back to regular cadence.
     if let Some(tomorrow) = today_ist.succ_opt()
         && let Some((_start, next_end)) = calendar.muhurat_session_secs(tomorrow)
     {
         let target = next_end.saturating_sub(MUHURAT_PRE_CLOSE_LEAD_SECS);
-        let until_midnight = SECONDS_PER_DAY.saturating_sub(secs_of_day);
         return Duration::from_secs(u64::from(until_midnight.saturating_add(target)));
     }
     sleep_duration_until_orphan_watchdog(now_utc_secs)
@@ -698,5 +724,66 @@ mod tests {
             sleep_duration_until_orphan_watchdog_for_calendar(&cal, now_utc),
             Duration::from_secs(600)
         );
+    }
+
+    #[test]
+    fn test_wave28_orphan_watchdog_muhurat_no_double_fire_and_weekday_preceding_muhurat() {
+        let cal = TradingCalendar::from_config(&tickvault_common::config::TradingConfig {
+            market_open_time: "09:15:00".to_owned(),
+            market_close_time: "15:30:00".to_owned(),
+            order_cutoff_time: "15:29:00".to_owned(),
+            data_collection_start: "09:00:00".to_owned(),
+            data_collection_end: "16:00:00".to_owned(),
+            timezone: "Asia/Kolkata".to_owned(),
+            max_orders_per_second: 10,
+            nse_holidays: Vec::new(),
+            muhurat_trading_dates: vec![
+                // Early Muhurat ending 15:40 -> target 15:35 IST (before regular 15:25/15:40)
+                tickvault_common::config::MuhuratTradingEntry {
+                    date: "2026-11-08".to_owned(),
+                    name: "Diwali Muhurat 2026".to_owned(),
+                    session_start_ist: "14:05".to_owned(),
+                    session_end_ist: "15:40".to_owned(),
+                },
+                // Weekday Muhurat on Tuesday 2026-11-10
+                tickvault_common::config::MuhuratTradingEntry {
+                    date: "2026-11-10".to_owned(),
+                    name: "Weekday Muhurat".to_owned(),
+                    session_start_ist: "18:15".to_owned(),
+                    session_end_ist: "19:15".to_owned(),
+                },
+            ],
+            nse_mock_trading_dates: Vec::new(),
+        })
+        .expect("calendar");
+
+        // 1) At 15:36 IST on 2026-11-08 (after Muhurat target 15:35): must sleep
+        //    until tomorrow's regular target (NOT double-fire today!).
+        let after_muhurat_utc = chrono::NaiveDate::from_ymd_opt(2026, 11, 8)
+            .unwrap()
+            .and_hms_opt(15, 36, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp()
+            - i64::from(IST_UTC_OFFSET_SECONDS);
+        let sleep_after =
+            sleep_duration_until_orphan_watchdog_for_calendar(&cal, after_muhurat_utc);
+        let expected_to_tomorrow = u64::from(
+            SECONDS_PER_DAY - (15 * 3600 + 36 * 60) + ORPHAN_POSITION_WATCHDOG_TIME_SECS_IST,
+        );
+        assert_eq!(sleep_after, Duration::from_secs(expected_to_tomorrow));
+
+        // 2) At 10:00 IST on Monday 2026-11-09 (regular trading day right before
+        //    weekday Muhurat 2026-11-10): must target TODAY's regular 15:25 check!
+        let monday_10am_utc = chrono::NaiveDate::from_ymd_opt(2026, 11, 9)
+            .unwrap()
+            .and_hms_opt(10, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp()
+            - i64::from(IST_UTC_OFFSET_SECONDS);
+        let sleep_monday = sleep_duration_until_orphan_watchdog_for_calendar(&cal, monday_10am_utc);
+        let expected_today = u64::from(ORPHAN_POSITION_WATCHDOG_TIME_SECS_IST - (10 * 3600));
+        assert_eq!(sleep_monday, Duration::from_secs(expected_today));
     }
 }

@@ -123,15 +123,16 @@ fn classify_bytes(src: &str) -> Vec<ByteClass> {
             }
             continue;
         }
-        // Char literal vs lifetime: 'x' or '\n' is a char literal; 'a in
-        // `&'a str` is a lifetime (no closing quote within 2 bytes).
+        // Char literal vs lifetime: 'x', '₹', or '\n' is a char literal; 'a in
+        // `&'a str` is a lifetime (no closing quote directly after the single scalar).
         if b == b'\'' {
             let is_char_literal = if i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
                 true // escape ⇒ always a char literal
+            } else if let Some(ch) = src[i + 1..].chars().next() {
+                let close = i + 1 + ch.len_utf8();
+                close < bytes.len() && bytes[close] == b'\''
             } else {
-                // 'X' shape: closing quote exactly 2 bytes ahead (ASCII) —
-                // multibyte chars are rare in needles; treat conservatively.
-                i + 2 < bytes.len() && bytes[i + 2] == b'\''
+                false
             };
             if is_char_literal {
                 let start = i;
@@ -354,11 +355,20 @@ pub fn production_region(src: &str) -> Option<String> {
 /// excluded. Single O(n) lexing pass, panic-free.
 #[must_use]
 pub fn production_code_only(src: &str) -> String {
-    if src.trim_start().starts_with("#![cfg(test)]") {
-        return String::new();
-    }
     let classes = classify_bytes(src);
     let bytes = src.as_bytes();
+    // Wave-28 (W27-5): skip leading comments and whitespace before checking
+    // for a file-level inner `#![cfg(test)]` attribute (e.g., `//! doc\n#![cfg(test)]`).
+    let mut first_code = 0usize;
+    while first_code < bytes.len()
+        && (classes[first_code] == ByteClass::Comment
+            || (classes[first_code] == ByteClass::Code && bytes[first_code].is_ascii_whitespace()))
+    {
+        first_code += 1;
+    }
+    if bytes[first_code..].starts_with(b"#![cfg(test)]") {
+        return String::new();
+    }
     let mut blank = vec![false; bytes.len()];
     let mut i = 0usize;
     while i + 4 <= bytes.len() {
@@ -664,5 +674,22 @@ fn prod_after_tests() {
             !prod.contains("secret_test_only"),
             "inline cfg(test) mod body must be blanked"
         );
+    }
+
+    #[test]
+    fn test_wave28_multibyte_char_and_comment_leading_inner_cfg_test() {
+        assert!(
+            production_code_only(
+                "//! Module doc\n/* block */\n#![cfg(test)]\nfn t() { panic!(); }"
+            )
+            .is_empty(),
+            "leading doc/block comments before inner #![cfg(test)] must yield empty production code"
+        );
+        // Multi-byte UTF-8 char literal must not confuse quote tracking or comment stripping.
+        let src = "fn f() -> char { let _ = '₹'; /* comment */ '—' }\n";
+        let stripped = strip_rust_comments(src);
+        assert!(stripped.contains("'₹'"));
+        assert!(stripped.contains("'—'"));
+        assert!(!stripped.contains("comment"));
     }
 }

@@ -818,14 +818,26 @@ mod cases {
         let (halted805, suppress805) = oms.apply_exit_error_policy(&err805, OrderEndpoint::Place);
         assert!(halted805.is_none() && suppress805);
 
+        let err807 = OmsError::DhanApiError {
+            status_code: 401,
+            message: r#"{"errorType":"DATA_ERROR","errorCode":"807","errorMessage":"expired"}"#
+                .to_owned(),
+        };
+        let (halted807, suppress807) = oms.apply_exit_error_policy(&err807, OrderEndpoint::Place);
+        assert!(halted807.is_none() && !suppress807);
+        assert!(!oms.is_order_halted());
+        assert_eq!(rot.load(std::sync::atomic::Ordering::Relaxed), 1);
+
         let err901 = OmsError::DhanApiError {
             status_code: 401,
             message: r#"{"errorType":"AUTH","errorCode":"DH-901","errorMessage":"invalid"}"#
                 .to_owned(),
         };
         let (halted901, suppress901) = oms.apply_exit_error_policy(&err901, OrderEndpoint::Place);
-        assert!(halted901.is_none() && !suppress901);
-        assert!(rot.load(std::sync::atomic::Ordering::Relaxed) >= 1);
+        assert_eq!(halted901, Some("DH-901"));
+        assert!(suppress901);
+        assert!(oms.is_order_halted());
+        assert!(rot.load(std::sync::atomic::Ordering::Relaxed) >= 2);
 
         // 2) Live modify_super_order_leg and cancel_super_order_leg propagate DH-902 halt.
         let dh902 =
@@ -858,5 +870,121 @@ mod cases {
         assert!(matches!(cancel_err, OmsError::OrderPathHalted { .. }));
         assert!(oms_c.is_order_halted());
         handle_c.abort();
+    }
+
+    #[tokio::test]
+    async fn test_wave28_zero_price_fill_does_not_advance_qty_or_lock_traded_or_corrupt_vwap() {
+        let mut oms = make_dry_oms();
+        let order_id = oms
+            .place_order(PlaceOrderRequest {
+                security_id: 49081,
+                exchange_segment: ExchangeSegment::NseFno,
+                transaction_type: TransactionType::Buy,
+                order_type: OrderType::Limit,
+                product_type: ProductType::Intraday,
+                validity: OrderValidity::Day,
+                quantity: 100,
+                price: 100.0,
+                trigger_price: 0.0,
+                lot_size: 50,
+                expiry_date: None,
+            })
+            .await
+            .expect("paper place");
+
+        // Case 1: PART_TRADED 50 @ 0.0 (invalid wire price) -> rejected, qty stays 0, status stays Pending, needs_reconciliation=true.
+        let mut bad_partial = make_order_update(&order_id, "PART_TRADED");
+        bad_partial.traded_qty = 50;
+        bad_partial.avg_traded_price = 0.0;
+        let fill1 = oms
+            .handle_order_update(&bad_partial)
+            .expect("bad partial handled without err");
+        assert!(fill1.is_none());
+        let snap1 = oms.order(&order_id).expect("tracked");
+        assert_eq!(
+            snap1.traded_qty, 0,
+            "rejected fill must NOT advance traded_qty"
+        );
+        assert_eq!(snap1.status, OrderStatus::Confirmed);
+        assert!(snap1.needs_reconciliation);
+
+        // Case 2: Subsequent valid TRADED 100 @ 100.0 recovers the FULL 2 lots @ 100.0 (no 2x VWAP!).
+        let mut good_full = make_order_update(&order_id, "TRADED");
+        good_full.traded_qty = 100;
+        good_full.avg_traded_price = 100.0;
+        let fill2 = oms
+            .handle_order_update(&good_full)
+            .expect("valid full fill")
+            .expect("must emit FillEvent for full 2 lots");
+        assert_eq!(fill2.fill_lots, 2);
+        assert!((fill2.avg_price - 100.0).abs() < 1e-6);
+
+        // Case 3: Direct TRADED with NaN avg price on a fresh order does NOT lock status to Traded.
+        let order_id2 = oms
+            .place_order(PlaceOrderRequest {
+                security_id: 49081,
+                exchange_segment: ExchangeSegment::NseFno,
+                transaction_type: TransactionType::Buy,
+                order_type: OrderType::Limit,
+                product_type: ProductType::Intraday,
+                validity: OrderValidity::Day,
+                quantity: 50,
+                price: 100.0,
+                trigger_price: 0.0,
+                lot_size: 50,
+                expiry_date: None,
+            })
+            .await
+            .expect("paper place 2");
+        let mut bad_traded = make_order_update(&order_id2, "TRADED");
+        bad_traded.traded_qty = 50;
+        bad_traded.avg_traded_price = f64::NAN;
+        assert!(
+            oms.handle_order_update(&bad_traded)
+                .expect("handled")
+                .is_none()
+        );
+        let snap2 = oms.order(&order_id2).expect("tracked");
+        assert_eq!(
+            snap2.status,
+            OrderStatus::Confirmed,
+            "must NOT lock Traded on NaN price"
+        );
+        assert_eq!(snap2.traded_qty, 0);
+        assert!(snap2.needs_reconciliation);
+    }
+
+    #[tokio::test]
+    async fn test_wave28_super_orders_for_security_zero_empty_boundary() {
+        let mut oms = make_dry_oms();
+        let req = make_super_request();
+        let sec_id = req.security_id;
+        let placement = oms
+            .place_super_order(req, 1_800)
+            .await
+            .expect("paper super order");
+        let ids = oms.super_orders_for_security(sec_id, ExchangeSegment::NseFno);
+        assert_eq!(ids, vec![placement.entry_order_id]);
+        assert!(
+            oms.super_orders_for_security(sec_id, ExchangeSegment::NseEquity)
+                .is_empty()
+        );
+        assert!(
+            oms.super_orders_for_security(0, ExchangeSegment::NseFno)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn test_wave28_super_orders_for_security_empty_zero_boundary_sync() {
+        let oms = make_dry_oms();
+        assert!(
+            oms.super_orders_for_security(0, ExchangeSegment::NseFno)
+                .is_empty()
+        );
+        assert!(
+            oms.super_orders_for_security(49081, ExchangeSegment::NseEquity)
+                .is_empty()
+        );
     }
 }

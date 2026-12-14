@@ -2026,16 +2026,30 @@ fn spill_failed_depth_ilp(
         .create(true)
         .append(true)
         .open(&path)?;
-    // The framing adds bytes, so the drain counts the file growth, not the
-    // payload (two `fstat`s, drain path only).
-    let len_before = if on_drain {
-        file.metadata().map_or(0, |m| m.len())
-    } else {
-        0
-    };
+    let len_before = file.metadata().map_or(0, |m| m.len());
+    let newly_created = len_before == 0;
     crate::depth_spill_frame::append_framed_records(&mut file, payload, version)?;
     if let Some(sync) = sync {
         sync(&file)?;
+        if newly_created && let Err(err) = crate::seal_spill::sync_directory(dir) {
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::Unsupported | std::io::ErrorKind::InvalidInput
+            ) {
+                tracing::debug!(
+                    dir = %dir.display(),
+                    error = %err,
+                    "depth spill parent directory sync unsupported"
+                );
+            } else {
+                tracing::error!(
+                    code = ErrorCode::HotPath02WriterQueueDrop.code_str(),
+                    dir = %dir.display(),
+                    error = %err,
+                    "depth spill parent directory sync failed"
+                );
+            }
+        }
     }
     if on_drain {
         let grown = file

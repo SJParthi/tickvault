@@ -641,7 +641,7 @@ impl DeferredDepth {
         self.overflow_high_seq
             .fetch_max(if high == 0 { u64::MAX } else { high }, Ordering::AcqRel);
         self.overflowed.store(true, Ordering::Release);
-        self.dirty.store(true, Ordering::Release);
+        self.dirty.swap(true, Ordering::SeqCst);
         error!(
             code = tickvault_common::error_code::ErrorCode::WsSpill01WriterRespawn.code_str(),
             source = "deferred_depth_marks_rejected",
@@ -751,7 +751,7 @@ impl DeferredDepth {
         self.overflow_high_seq
             .fetch_max(bucket_top(id), Ordering::SeqCst);
         self.overflowed.swap(true, Ordering::SeqCst);
-        self.dirty.store(true, Ordering::Release);
+        self.dirty.swap(true, Ordering::SeqCst);
     }
 
     /// Sets `bits` on bucket `id`, claiming an empty slot. `false` when the
@@ -759,7 +759,7 @@ impl DeferredDepth {
     fn mark(&self, id: u64, bits: u8) -> bool {
         let marked = self.mark_inner(id, bits);
         if marked {
-            self.dirty.store(true, Ordering::Release);
+            self.dirty.swap(true, Ordering::SeqCst);
         }
         marked
     }
@@ -821,7 +821,7 @@ impl DeferredDepth {
                 Ordering::Acquire,
             ) {
                 Ok(_) => {
-                    self.dirty.store(true, Ordering::Release);
+                    self.dirty.swap(true, Ordering::SeqCst);
                     return;
                 }
                 Err(observed) => cur = observed,
@@ -841,7 +841,7 @@ impl DeferredDepth {
             if self.overflow_high_seq.load(Ordering::SeqCst) > covered_seq {
                 self.overflowed.swap(true, Ordering::SeqCst);
             }
-            self.dirty.store(true, Ordering::Release);
+            self.dirty.swap(true, Ordering::SeqCst);
         }
     }
 
@@ -933,15 +933,17 @@ impl DeferredDepth {
                 Err(std::sync::TryLockError::WouldBlock) => return false,
             }
         };
-        // Cleared BEFORE the snapshot: a change racing the write re-sets it
-        // and is written next time.
-        self.dirty.store(false, Ordering::Release);
+        // Cleared BEFORE the snapshot with SeqCst RMW + SeqCst fence (Wave-28 CONC-H1)
+        // paired with RMW `dirty.swap(true, SeqCst)` on every mutator so no
+        // StoreLoad reordering or broken C++20 release sequence can drop a mark.
+        self.dirty.swap(false, Ordering::SeqCst);
+        std::sync::atomic::fence(Ordering::SeqCst);
         let mut snap = self.snapshot();
         snap.persisted_at_nanos = wall_nanos();
         let bytes = snap.to_bytes();
         let written = write_fresh(tmp, &bytes).and_then(|()| std::fs::rename(tmp, path));
         if let Err(err) = written {
-            self.dirty.store(true, Ordering::Release);
+            self.dirty.swap(true, Ordering::SeqCst);
             metrics::counter!(DEFERRED_PERSIST_FAILED_COUNTER).increment(1);
             if self.persist_failing.swap(true, Ordering::AcqRel) {
                 return false; // already reported this episode

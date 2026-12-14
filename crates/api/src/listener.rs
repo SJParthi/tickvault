@@ -56,13 +56,19 @@ const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(ACCEPT_ERROR_BACKOF
 /// HTTP header terminator `\r\n\r\n` packed big-endian for O(1) matching.
 const HEADER_TERMINATOR_BE: u32 = u32::from_be_bytes(*b"\r\n\r\n");
 
+/// Maximum leading empty CRLF bytes tolerated before the HTTP request-line
+/// (RFC 9112 §2.2 permits at most one empty line; 8 bytes covers two CRLF
+/// pairs while rejecting CRLF-flood probes in O(1)).
+const MAX_LEADING_CRLF_BYTES: u8 = 8;
+
 /// A [`TcpStream`] guarded by an [`OwnedSemaphorePermit`], an initial HTTP
 /// header read deadline, a bounded keep-alive idle deadline between requests,
-/// and a bounded write-stall deadline against slow-reading clients.
+/// and a bounded cumulative write-stall deadline against slow-reading clients.
 ///
 /// The permit is automatically returned to the listener semaphore on `Drop`.
-/// The deadline clears as soon as `\r\n\r\n` is observed in incoming bytes and
-/// re-arms to a bounded idle timeout once the response writes/flushes.
+/// The deadline clears only after at least one non-CRLF request-line byte AND
+/// `\r\n\r\n` have been observed (Wave-28 API-C1), and re-arms to a bounded
+/// idle timeout once the response writes/flushes.
 pub struct HeaderTimeoutStream {
     inner: TcpStream,
     _permit: OwnedSemaphorePermit,
@@ -71,6 +77,9 @@ pub struct HeaderTimeoutStream {
     write_deadline: Option<Pin<Box<Sleep>>>,
     write_timeout: Duration,
     headers_done: bool,
+    wrote_response_bytes: bool,
+    seen_non_crlf: bool,
+    leading_crlf_bytes: u8,
     header_tail: u32,
 }
 
@@ -86,6 +95,9 @@ impl HeaderTimeoutStream {
             write_deadline: None,
             write_timeout: WRITE_TIMEOUT.min(header_timeout.saturating_mul(3)),
             headers_done: false,
+            wrote_response_bytes: false,
+            seen_non_crlf: false,
+            leading_crlf_bytes: 0,
             header_tail: 0,
         }
     }
@@ -96,9 +108,16 @@ impl HeaderTimeoutStream {
         self.headers_done
     }
 
-    fn arm_keepalive_idle(&mut self) {
-        if self.headers_done {
-            self.deadline = Some(Box::pin(sleep(self.idle_timeout)));
+    fn arm_keepalive_idle(&mut self, cx: &mut Context<'_>) {
+        if self.headers_done && self.wrote_response_bytes {
+            self.wrote_response_bytes = false;
+            let mut dl = Box::pin(sleep(self.idle_timeout));
+            // Immediately register the timer waker on the current task so an
+            // already-armed idle keep-alive deadline always wakes the reader.
+            let _registered = dl.as_mut().poll(cx);
+            self.deadline = Some(dl);
+            self.seen_non_crlf = false;
+            self.leading_crlf_bytes = 0;
             self.header_tail = 0;
         }
     }
@@ -123,16 +142,39 @@ impl AsyncRead for HeaderTimeoutStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        if let Some(deadline) = self.deadline.as_mut()
+            && deadline.as_mut().poll(cx).is_ready()
+        {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "HTTP request header/idle read timed out",
+            )));
+        }
         let before = buf.filled().len();
         match Pin::new(&mut self.inner).poll_read(cx, buf) {
             Poll::Ready(Ok(())) => {
                 let filled = &buf.filled()[before..];
                 if self.deadline.is_some() {
                     for &byte in filled {
+                        if !self.seen_non_crlf {
+                            if byte == b'\r' || byte == b'\n' {
+                                self.leading_crlf_bytes = self.leading_crlf_bytes.saturating_add(1);
+                                if self.leading_crlf_bytes > MAX_LEADING_CRLF_BYTES {
+                                    return Poll::Ready(Err(io::Error::new(
+                                        io::ErrorKind::InvalidData,
+                                        "excessive leading CRLF before HTTP request line",
+                                    )));
+                                }
+                                continue;
+                            }
+                            self.seen_non_crlf = true;
+                        }
                         self.header_tail = (self.header_tail << 8) | u32::from(byte);
                         if self.header_tail == HEADER_TERMINATOR_BE {
                             self.headers_done = true;
                             self.deadline = None;
+                            self.write_deadline = None;
+                            self.wrote_response_bytes = false;
                             break;
                         }
                     }
@@ -140,17 +182,7 @@ impl AsyncRead for HeaderTimeoutStream {
                 Poll::Ready(Ok(()))
             }
             Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
-            Poll::Pending => {
-                if let Some(deadline) = self.deadline.as_mut()
-                    && deadline.as_mut().poll(cx).is_ready()
-                {
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "HTTP request header/idle read timed out",
-                    )));
-                }
-                Poll::Pending
-            }
+            Poll::Pending => Poll::Pending,
         }
     }
 }
@@ -161,13 +193,18 @@ impl AsyncWrite for HeaderTimeoutStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
+        // Wave-28 (API-H1): enforce a cumulative per-response write deadline so
+        // a slow reader draining 1 byte every (write_timeout - 1s) cannot reset
+        // the timer indefinitely; cleared only when the next request's headers
+        // arrive, on `poll_shutdown`, or on I/O error.
+        if let Poll::Ready(Err(err)) = self.poll_write_stall(cx) {
+            self.write_deadline = None;
+            return Poll::Ready(Err(err));
+        }
         match Pin::new(&mut self.inner).poll_write(cx, buf) {
             Poll::Ready(Ok(n)) => {
                 if n > 0 {
-                    self.write_deadline = None;
-                    if self.deadline.is_none() {
-                        self.arm_keepalive_idle();
-                    }
+                    self.wrote_response_bytes = true;
                 }
                 Poll::Ready(Ok(n))
             }
@@ -176,17 +213,23 @@ impl AsyncWrite for HeaderTimeoutStream {
                 Poll::Ready(Err(err))
             }
             Poll::Pending => match self.poll_write_stall(cx) {
-                Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+                Poll::Ready(Err(err)) => {
+                    self.write_deadline = None;
+                    Poll::Ready(Err(err))
+                }
                 _ => Poll::Pending,
             },
         }
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if let Poll::Ready(Err(err)) = self.poll_write_stall(cx) {
+            self.write_deadline = None;
+            return Poll::Ready(Err(err));
+        }
         match Pin::new(&mut self.inner).poll_flush(cx) {
             Poll::Ready(Ok(())) => {
-                self.write_deadline = None;
-                self.arm_keepalive_idle();
+                self.arm_keepalive_idle(cx);
                 Poll::Ready(Ok(()))
             }
             Poll::Ready(Err(err)) => {
@@ -367,5 +410,173 @@ mod tests {
         }
         assert!(saw_err, "writing to a closed peer must surface an IO error");
         let _ = wrapped2.flush().await;
+    }
+
+    #[tokio::test]
+    async fn header_timeout_stream_does_not_disarm_on_leading_crlf_and_rejects_crlf_flood() {
+        use tokio::io::AsyncReadExt;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let permits = Arc::new(Semaphore::new(2));
+
+        // 1) Sending 4 bytes `\r\n\r\n` alone must NOT disarm the read deadline (API-C1).
+        let mut client1 = TcpStream::connect(addr).await.expect("connect1");
+        let (server1, _) = listener.accept().await.expect("accept1");
+        let p1 = Arc::clone(&permits).acquire_owned().await.expect("p1");
+        let mut wrapped1 = HeaderTimeoutStream::new(server1, p1, Duration::from_millis(40));
+        client1.write_all(b"\r\n\r\n").await.expect("send crlf");
+        let mut buf = [0u8; 64];
+        let n = wrapped1.read(&mut buf).await.expect("read crlf");
+        assert_eq!(n, 4);
+        assert!(
+            !wrapped1.headers_received(),
+            "leading CRLF alone must not mark headers received"
+        );
+        // Next read must hit TimedOut instead of parking forever.
+        let err = wrapped1
+            .read(&mut buf)
+            .await
+            .expect_err("must time out after leading CRLF without request line");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        drop(wrapped1);
+
+        // 2) > MAX_LEADING_CRLF_BYTES before request-line is rejected immediately with InvalidData.
+        let mut client2 = TcpStream::connect(addr).await.expect("connect2");
+        let (server2, _) = listener.accept().await.expect("accept2");
+        let p2 = Arc::clone(&permits).acquire_owned().await.expect("p2");
+        let mut wrapped2 = HeaderTimeoutStream::new(server2, p2, Duration::from_secs(5));
+        client2
+            .write_all(b"\r\n\r\n\r\n\r\n\r\n")
+            .await
+            .expect("send flood");
+        let err2 = wrapped2
+            .read(&mut buf)
+            .await
+            .expect_err("CRLF flood must fail with InvalidData");
+        assert_eq!(err2.kind(), io::ErrorKind::InvalidData);
+        drop(wrapped2);
+        assert_eq!(permits.available_permits(), 2);
+    }
+
+    #[tokio::test]
+    async fn header_timeout_stream_enforces_cumulative_write_deadline_against_trickle_reader() {
+        use tokio::io::AsyncReadExt;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let mut client = TcpStream::connect(addr).await.expect("connect");
+        let (server, _) = listener.accept().await.expect("accept");
+        let permits = Arc::new(Semaphore::new(1));
+        let permit = Arc::clone(&permits).acquire_owned().await.expect("permit");
+        // header_timeout = 20ms => cumulative write_timeout = 60ms.
+        let mut wrapped = HeaderTimeoutStream::new(server, permit, Duration::from_millis(20));
+
+        // Client trickles 1 byte every 15ms (well under 60ms per-write) — cumulative
+        // deadline must still evict the slow writer once total write span exceeds 60ms.
+        let reader = tokio::spawn(async move {
+            let mut b = [0u8; 1];
+            for _ in 0..12 {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+                if client.read(&mut b).await.unwrap_or(0) == 0 {
+                    break;
+                }
+            }
+        });
+
+        let mut timed_out = false;
+        let payload = vec![b'A'; 4096];
+        for _ in 0..20 {
+            match wrapped.write(&payload).await {
+                Ok(_) => tokio::time::sleep(Duration::from_millis(12)).await,
+                Err(err) => {
+                    assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+                    timed_out = true;
+                    break;
+                }
+            }
+        }
+        reader.abort();
+        assert!(
+            timed_out,
+            "cumulative write deadline must evict slow trickle writes without flushing"
+        );
+    }
+
+    #[tokio::test]
+    async fn header_timeout_stream_rearms_idle_waker_after_response_flush_and_evicts_slow_request2()
+    {
+        use tokio::io::AsyncReadExt;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let mut client = TcpStream::connect(addr).await.expect("connect");
+        let (server, _) = listener.accept().await.expect("accept");
+        let permits = Arc::new(Semaphore::new(1));
+        let permit = Arc::clone(&permits).acquire_owned().await.expect("permit");
+        // header_timeout = 20ms => idle_timeout = 120ms.
+        let mut wrapped = HeaderTimeoutStream::new(server, permit, Duration::from_millis(20));
+
+        // Request 1 arrives completely.
+        client
+            .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .expect("req1");
+        let mut buf = [0u8; 128];
+        let _ = wrapped.read(&mut buf).await.expect("read req1");
+        assert!(wrapped.headers_received());
+
+        // Response 1 writes + flushes, arming keep-alive idle timer with waker registered.
+        wrapped
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+            .await
+            .expect("write resp1");
+        wrapped.flush().await.expect("flush resp1");
+        let mut resp_buf = [0u8; 64];
+        let _ = client.read(&mut resp_buf).await.expect("client read resp1");
+
+        // Request 2 sends only a partial header and stalls (keep-alive Slowloris).
+        client.write_all(b"GET /slow ").await.expect("req2 partial");
+        let n = wrapped.read(&mut buf).await.expect("read partial req2");
+        assert!(n > 0);
+        let err = wrapped
+            .read(&mut buf)
+            .await
+            .expect_err("stalled partial Request 2 must time out");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[tokio::test]
+    async fn header_timeout_stream_allows_crlf_heavy_post_body_after_headers() {
+        use tokio::io::AsyncReadExt;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let mut client = TcpStream::connect(addr).await.expect("connect");
+        let (server, _) = listener.accept().await.expect("accept");
+        let permits = Arc::new(Semaphore::new(1));
+        let permit = Arc::clone(&permits).acquire_owned().await.expect("permit");
+        let mut wrapped = HeaderTimeoutStream::new(server, permit, Duration::from_secs(2));
+
+        // Send headers first, read them, call an empty flush (as hyper can),
+        // then send a multi-packet POST body starting with >8 CRLF bytes.
+        client
+            .write_all(b"POST /data HTTP/1.1\r\nContent-Length: 20\r\n\r\n")
+            .await
+            .expect("post headers");
+        let mut buf = [0u8; 128];
+        let _ = wrapped.read(&mut buf).await.expect("read headers");
+        assert!(wrapped.headers_received());
+        // Empty flush before any response bytes are written must NOT arm keep-alive idle.
+        wrapped.flush().await.expect("pre-response flush");
+
+        let body = b"\r\n\r\n\r\n\r\n\r\n\r\nhello!\r\n";
+        client.write_all(body).await.expect("post body");
+        let mut got = vec![0u8; body.len()];
+        wrapped
+            .read_exact(&mut got)
+            .await
+            .expect("CRLF-heavy POST body must not be rejected as leading CRLF flood");
+        assert_eq!(got, body);
     }
 }

@@ -30,10 +30,9 @@ BASELINE_FILE="$HOOKS_DIR/.financial-test-baseline"
 # Financial crate paths
 FINANCIAL_PATHS="crates/trading crates/storage crates/core/src/pipeline"
 
-# Function name patterns that identify financial functions
-FINANCIAL_NAME_PATTERNS="price\|pnl\|profit\|loss\|margin\|order\|position\|strike\|premium\|lot\|quantity\|fill\|trade\|candle\|ohlc\|tick.*persist\|calculate.*fee\|calculate.*charge\|slippage\|exposure"
-
-VIOLATIONS=0
+# Function name patterns that identify financial functions (ERE for grep -iE)
+FINANCIAL_NAME_PATTERNS="price|pnl|profit|loss|margin|order|position|strike|premium|lot|quantity|fill|trade|candle|ohlc|tick.*persist|calculate.*fee|calculate.*charge|slippage|exposure"
+VIOLATIONS=0; TOTAL_FINANCIAL_FNS=0
 
 for scan_path in $FINANCIAL_PATHS; do
   [ ! -d "$PROJECT_DIR/$scan_path" ] && continue
@@ -64,13 +63,13 @@ for scan_path in $FINANCIAL_PATHS; do
 
       fn_name=$(echo "$fn_line" | sed -n 's/.*fn \([a-z_][a-z0-9_]*\).*/\1/p')
       [ -z "$fn_name" ] && continue
-
       # Skip structural
       case "$fn_name" in
         new|default|from|into|try_from|try_into|fmt|drop|clone)
           continue
           ;;
       esac
+      TOTAL_FINANCIAL_FNS=$((TOTAL_FINANCIAL_FNS + 1))
 
       # Check 1: Has at least one standard test
       has_test=$(grep -r "#\[test\]" "$PROJECT_DIR/$crate_dir" --include='*.rs' -l 2>/dev/null | \
@@ -94,6 +93,7 @@ for scan_path in $FINANCIAL_PATHS; do
     done <<< "$financial_fns"
   done <<< "$rs_files"
 done
+[ "$TOTAL_FINANCIAL_FNS" -eq 0 ] && { echo "FATAL: financial-test-guard matched 0 functions — scanner regex broken" >&2; exit 1; }
 
 # ── RATCHETING ──
 if [ ! -f "$BASELINE_FILE" ]; then

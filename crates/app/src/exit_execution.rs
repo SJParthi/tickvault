@@ -434,11 +434,22 @@ fn drain_verify_fills_into_risk(oms: &mut OrderManagementSystem, risk_engine: &m
     }
 }
 
+/// True when a super-order leg raw status is not already terminal/cancelled.
+fn super_leg_is_open(status_raw: &str) -> bool {
+    !matches!(
+        status_raw.trim().to_ascii_uppercase().as_str(),
+        "CANCELLED" | "CANCELED" | "TRADED" | "REJECTED" | "EXPIRED" | "CLOSED"
+    )
+}
+
 /// `CloseAll` execution (enabled path): cancel actives SUPER-ORDER-AWARE
 /// (a tracked bracket cancels via its ENTRY_LEG — post-fill refusal
-/// intact), then close the net position through `place_order_sliced`
-/// (freeze-limit escape hatch), then run the MPP verify ladder for every
-/// placed close-order id.
+/// intact), then cancel resting TARGET_LEG / STOP_LOSS_LEG on any filled
+/// or partially-filled super-order bracket (Wave-28 OMS-C3) so closing
+/// via market order never leaves live exchange-resident exit legs that
+/// could later open an unintended reverse position, then close the net
+/// position through `place_order_sliced` (freeze-limit escape hatch),
+/// then run the MPP verify ladder for every placed close-order id.
 ///
 /// Cancel failures and verify-ladder failures are coded-logged
 /// (`EXIT-ORDER-01`) but do NOT abort the close — the position flatten is
@@ -466,9 +477,8 @@ async fn close_all_for_security(
             oms.cancel_order(order_id).await
         };
         if let Err(err) = cancel_result {
-            // Non-fatal: keep flattening — the refusal case (post-fill
-            // ENTRY_LEG) means the exchange-resident exits stay live,
-            // which is the SAFE outcome.
+            // Non-fatal: keep flattening — for post-fill ENTRY_LEG refusal,
+            // Step 1b below explicitly cancels the live TARGET_LEG and STOP_LOSS_LEG.
             error!(
                 code = ErrorCode::ExitOrder01ExecutionDegraded.code_str(),
                 order_id = %order_id,
@@ -476,6 +486,76 @@ async fn close_all_for_security(
                 error = %sanitize_oms_error(&err),
                 "EXIT-ORDER-01: CloseAll → cancel failed"
             );
+        }
+    }
+
+    // Step 1b (Wave-28 OMS-C3): cancel resting TARGET_LEG and STOP_LOSS_LEG on
+    // any filled / part-filled super-order bracket BEFORE placing the flattening
+    // market order, preventing an exchange-resident exit leg from later filling
+    // and opening a naked reverse position.
+    let super_ids = oms.super_orders_for_security(security_id, exchange_segment);
+    for so_id in &super_ids {
+        let (entry_filled_or_part, cancel_target, cancel_sl) = {
+            let Some(so) = oms.super_order(so_id) else {
+                continue;
+            };
+            if matches!(
+                so.status,
+                tickvault_common::order_types::OrderStatus::Cancelled
+                    | tickvault_common::order_types::OrderStatus::Closed
+                    | tickvault_common::order_types::OrderStatus::Rejected
+                    | tickvault_common::order_types::OrderStatus::Expired
+            ) {
+                continue;
+            }
+            let tracked = oms.order(so_id);
+            if tracked.as_ref().is_some_and(|o| {
+                matches!(
+                    o.status,
+                    tickvault_common::order_types::OrderStatus::Cancelled
+                        | tickvault_common::order_types::OrderStatus::Closed
+                        | tickvault_common::order_types::OrderStatus::Rejected
+                        | tickvault_common::order_types::OrderStatus::Expired
+                )
+            }) {
+                continue;
+            }
+            let tracked_filled_or_part = tracked.as_ref().is_some_and(|o| {
+                o.traded_qty > 0
+                    || matches!(
+                        o.status,
+                        tickvault_common::order_types::OrderStatus::Traded
+                            | tickvault_common::order_types::OrderStatus::PartTraded
+                    )
+            });
+            let entry_filled_or_part = tracked_filled_or_part
+                || !exit_rules::entry_leg_cancel_allowed(&so.entry_status_raw);
+            (
+                entry_filled_or_part,
+                super_leg_is_open(&so.target.status_raw),
+                super_leg_is_open(&so.stop_loss.status_raw),
+            )
+        };
+        if !entry_filled_or_part {
+            continue;
+        }
+        for (should_cancel, leg) in [
+            (cancel_target, OrderLeg::TargetLeg),
+            (cancel_sl, OrderLeg::StopLossLeg),
+        ] {
+            if !should_cancel {
+                continue;
+            }
+            if let Err(err) = oms.cancel_super_order_leg(so_id, leg).await {
+                error!(
+                    code = ErrorCode::ExitOrder01ExecutionDegraded.code_str(),
+                    order_id = %so_id,
+                    leg = leg.as_str(),
+                    security_id,
+                    error = %sanitize_oms_error(&err),
+                    "EXIT-ORDER-01: CloseAll → post-fill super-order exit leg cancel failed"
+                );
+            }
         }
     }
 
@@ -1539,6 +1619,115 @@ mod tests {
             ExecutionVerdict::Unknown {
                 raw_status: "VERIFY_LADDER_EMPTY".to_owned(),
             }
+        );
+    }
+
+    #[tokio::test]
+    async fn test_wave28_close_all_cancels_post_fill_super_order_exit_legs() {
+        let mut oms = make_dry_run_oms();
+        let mut risk = RiskEngine::new(2.0, 100, 1_000_000.0);
+        let cfg = enabled_cfg(1800);
+
+        // Place a bracket super order on NSE_FNO security 49081.
+        let entry_id = oms
+            .place_super_order(bracket_request(49081), cfg.default_freeze_limit_qty)
+            .await
+            .expect("paper super order place")
+            .entry_order_id;
+
+        // Simulate the entry leg filling via WebSocket order update (status -> TRADED).
+        let fill_update = tickvault_common::order_types::OrderUpdate {
+            order_no: entry_id.clone(),
+            status: "TRADED".to_owned(),
+            correlation_id: String::new(),
+            exchange: String::new(),
+            segment: String::new(),
+            security_id: "49081".to_owned(),
+            client_id: String::new(),
+            exch_order_no: String::new(),
+            product: String::new(),
+            txn_type: String::new(),
+            order_type: String::new(),
+            validity: String::new(),
+            quantity: 75,
+            traded_qty: 75,
+            remaining_quantity: 0,
+            price: 100.0,
+            trigger_price: 0.0,
+            traded_price: 100.0,
+            avg_traded_price: 100.0,
+            symbol: String::new(),
+            display_name: String::new(),
+            remarks: String::new(),
+            reason_description: String::new(),
+            order_date_time: String::new(),
+            exch_order_time: String::new(),
+            last_updated_time: String::new(),
+            instrument: String::new(),
+            lot_size: 75,
+            strike_price: 0.0,
+            expiry_date: String::new(),
+            opt_type: String::new(),
+            isin: String::new(),
+            disc_quantity: 0,
+            disc_qty_rem: 0,
+            leg_no: 0,
+            product_name: String::new(),
+            ref_ltp: 0.0,
+            tick_size: 0.0,
+            source: String::new(),
+            off_mkt_flag: String::new(),
+            algo_ord_no: String::new(),
+            mkt_type: String::new(),
+            series: String::new(),
+            good_till_days_date: String::new(),
+            algo_id: String::new(),
+            multiplier: 0,
+        };
+        let fill = oms
+            .handle_order_update(&fill_update)
+            .expect("fill update")
+            .expect("must emit FillEvent");
+        risk.record_fill_in_segment(
+            49081,
+            ExchangeSegment::NseFno,
+            fill.fill_lots,
+            fill.avg_price,
+            fill.lot_size,
+        );
+
+        // Before CloseAll: both exit legs are still open (not CANCELLED).
+        let before = oms.super_order(&entry_id).expect("tracked bracket");
+        assert_ne!(before.target.status_raw, "CANCELLED");
+        assert_ne!(before.stop_loss.status_raw, "CANCELLED");
+
+        // Run CloseAll: must cancel BOTH TARGET_LEG and STOP_LOSS_LEG AND place closing market order.
+        dispatch_exit_command(
+            &mut oms,
+            &mut risk,
+            ExitCommand::CloseAll {
+                security_id: 49081,
+                exchange_segment: ExchangeSegment::NseFno,
+                freeze_limit: 1800,
+            },
+            &cfg,
+        )
+        .await
+        .expect("CloseAll succeeds");
+
+        let after = oms.super_order(&entry_id).expect("tracked bracket");
+        assert_eq!(
+            after.target.status_raw, "CANCELLED",
+            "CloseAll must cancel resting TARGET_LEG of filled bracket"
+        );
+        assert_eq!(
+            after.stop_loss.status_raw, "CANCELLED",
+            "CloseAll must cancel resting STOP_LOSS_LEG of filled bracket"
+        );
+        assert_eq!(
+            oms.active_orders().len(),
+            1,
+            "closing market order must be placed to flatten position"
         );
     }
 }

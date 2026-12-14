@@ -108,6 +108,11 @@ const CAS_MID_BOOT_POLL: Duration = Duration::from_millis(CAS_MID_BOOT_POLL_MS);
 const CAS_AUDIT_SETTLE_SECS: u64 = 2;
 const CAS_AUDIT_SETTLE: Duration = Duration::from_secs(CAS_AUDIT_SETTLE_SECS);
 
+/// Wave-28 (WS-H2): bounded shutdown join window so CAS scheduler can flush its
+/// durable SEBI audit receipt after observing `tx.closed()`.
+const CAS_SHUTDOWN_JOIN_TIMEOUT_SECS: u64 = 5;
+const CAS_SHUTDOWN_JOIN_TIMEOUT: Duration = Duration::from_secs(CAS_SHUTDOWN_JOIN_TIMEOUT_SECS);
+
 /// Retry pause when mid-CAS boot skips subscribe because Socket 0 is not ready yet.
 const CAS_MID_BOOT_RETRY_PAUSE_SECS: u64 = 30;
 const CAS_MID_BOOT_RETRY_PAUSE: Duration = Duration::from_secs(CAS_MID_BOOT_RETRY_PAUSE_SECS);
@@ -521,6 +526,16 @@ pub const fn classify_cas_session_verdict_with_db(
                 ("aborted", "disconnect_805")
             }
             tickvault_common::constants::DATA_API_NOT_SUBSCRIBED => ("aborted", "disconnect_806"),
+            tickvault_common::constants::DATA_API_INVALID_EXPIRY_DATE => {
+                ("aborted", "disconnect_811")
+            }
+            tickvault_common::constants::DATA_API_INVALID_DATE_FORMAT => {
+                ("aborted", "disconnect_812")
+            }
+            tickvault_common::constants::DATA_API_INVALID_SECURITY_ID => {
+                ("aborted", "disconnect_813")
+            }
+            tickvault_common::constants::DATA_API_INVALID_REQUEST => ("aborted", "disconnect_814"),
             _ => ("aborted", "socket_abort"),
         };
     }
@@ -683,6 +698,18 @@ impl Drop for CasWindowDropGuard {
     }
 }
 
+/// Wave-28 (WS-H2): wait up to [`CAS_SHUTDOWN_JOIN_TIMEOUT`] for the CAS
+/// scheduler to observe `tx.closed()` and flush its SEBI audit receipt before
+/// aborting.
+pub(super) async fn shutdown_cas_scheduler(mut task: tokio::task::JoinHandle<()>) {
+    if tokio::time::timeout(CAS_SHUTDOWN_JOIN_TIMEOUT, &mut task)
+        .await
+        .is_err()
+    {
+        task.abort();
+    }
+}
+
 /// Spawns the background CAS overlay scheduler for MainFeed Socket 0.
 ///
 /// Prewarms CAS Prometheus handles idempotently, seeds `LIVE_CAS_UNIVERSE`,
@@ -751,7 +778,17 @@ async fn sleep_until_window_end_or_closed(
         }
         let step =
             u64::from(unsubscribe_sod.saturating_sub(cur_sod).max(1)).min(CAS_SLEEP_STEP_MAX_SECS);
-        tokio::time::sleep(Duration::from_secs(step)).await;
+        sleep_or_closed(tx, Duration::from_secs(step)).await;
+    }
+}
+
+/// Sleeps for `dur` OR wakes immediately when Socket 0's live subscription
+/// command channel closes, so shutdown never stalls behind a 300s-3600s timer
+/// before flushing any pending SEBI CAS audit receipt (Wave-28 WS-H2).
+async fn sleep_or_closed(tx: &mpsc::Sender<LiveSubscriptionCommand>, dur: Duration) {
+    tokio::select! {
+        () = tx.closed() => {}
+        () = tokio::time::sleep(dur) => {}
     }
 }
 
@@ -820,21 +857,21 @@ async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>, questdb: Q
         let Some(sched) = sched_opt else {
             set_cas_window_state(false, 0, today_yyyymmdd);
             let sleep_secs = u64::from(86_400_u32.saturating_sub(now_sod).saturating_add(60));
-            tokio::time::sleep(Duration::from_secs(sleep_secs.min(3_600))).await;
+            sleep_or_closed(&tx, Duration::from_secs(sleep_secs.min(3_600))).await;
             continue;
         };
 
         if completed_session_day_ist == sched.session_day_ist || now_sod >= sched.unsubscribe_sod {
             set_cas_window_state(false, 0, sched.session_day_ist);
             let sleep_secs = u64::from(86_400_u32.saturating_sub(now_sod).saturating_add(60));
-            tokio::time::sleep(Duration::from_secs(sleep_secs.min(300))).await;
+            sleep_or_closed(&tx, Duration::from_secs(sleep_secs.min(300))).await;
             continue;
         }
 
         if now_sod < sched.subscribe_sod {
             let wait_secs = u64::from(sched.subscribe_sod - now_sod);
             set_cas_window_state(false, 0, sched.session_day_ist);
-            tokio::time::sleep(Duration::from_secs(wait_secs.min(300))).await;
+            sleep_or_closed(&tx, Duration::from_secs(wait_secs.min(300))).await;
             continue;
         }
 
@@ -865,7 +902,7 @@ async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>, questdb: Q
                 .await;
                 return;
             }
-            tokio::time::sleep(CAS_MID_BOOT_POLL).await;
+            sleep_or_closed(&tx, CAS_MID_BOOT_POLL).await;
         }
 
         let (cur_date_after_wait, sod_now) = current_ist_date_and_sod();
@@ -901,7 +938,7 @@ async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>, questdb: Q
                 unsubscribe_sod = sched.unsubscribe_sod,
                 "CAS-CAPTURE-01: skipping CAS subscribe — Socket 0 not ready or window already closed"
             );
-            tokio::time::sleep(CAS_MID_BOOT_RETRY_PAUSE).await;
+            sleep_or_closed(&tx, CAS_MID_BOOT_RETRY_PAUSE).await;
             continue;
         }
 
@@ -995,7 +1032,7 @@ async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>, questdb: Q
                 session_day_ist = sched.session_day_ist,
                 "CAS-CAPTURE-01: dynamic CAS cohort is empty at subscribe time; retrying"
             );
-            tokio::time::sleep(CAS_EMPTY_COHORT_RETRY_PAUSE).await;
+            sleep_or_closed(&tx, CAS_EMPTY_COHORT_RETRY_PAUSE).await;
             continue;
         }
         pending_skip_day = None;
@@ -1402,7 +1439,7 @@ async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>, questdb: Q
             }
             let step = u64::from(sched.unsubscribe_sod.saturating_sub(cur_sod).max(1))
                 .min(CAS_SLEEP_STEP_MAX_SECS);
-            tokio::time::sleep(Duration::from_secs(step)).await;
+            sleep_or_closed(&tx, Duration::from_secs(step)).await;
         }
 
         // Always send idempotent CasUnsubscribe whenever CasSubscribe reached Socket 0

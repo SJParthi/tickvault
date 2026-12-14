@@ -239,16 +239,21 @@ fn function_body<'a>(src: &'a str, signature: &str) -> Option<(usize, &'a str)> 
 
 /// Every unexempted blocking call in `region`, as `(line, needle, what)`.
 fn violations(region: &str, first_line: usize) -> Vec<(usize, &'static str, &'static str)> {
-    let lines: Vec<&str> = region.lines().collect();
+    let raw_lines: Vec<&str> = region.lines().collect();
+    // Wave-28 (RUST-BYPASS): strip comments using the string-aware Rust lexer
+    // instead of `raw.split("//")` so string literals containing `//` (e.g. URLs)
+    // can never truncate and hide a subsequent blocking call on the same line.
+    let stripped = tickvault_common::source_scan::strip_rust_comments(region);
+    let code_lines: Vec<&str> = stripped.lines().collect();
     let mut found = Vec::new();
-    for (idx, raw) in lines.iter().enumerate() {
-        let code = raw.split("//").next().unwrap_or("");
+    for (idx, raw) in raw_lines.iter().enumerate() {
+        let code = code_lines.get(idx).copied().unwrap_or("");
         for (needle, what) in BLOCKING {
             if !code.contains(needle) {
                 continue;
             }
             let same_line = raw.contains(MARKER);
-            let above = lines[..idx]
+            let above = raw_lines[..idx]
                 .iter()
                 .rev()
                 .find(|l| !l.trim().is_empty())

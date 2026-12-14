@@ -727,6 +727,7 @@ struct PreparedSegment {
     raw_sha256_hex: String,
     raw_mtime_secs: u64,
     gzip: Vec<u8>,
+    gzip_len: u64,
     gzip_sha256_b64: String,
     gzip_sha256_hex: String,
 }
@@ -793,6 +794,7 @@ fn prepare_segment(path: &Path) -> Result<PreparedSegment> {
     if len_now != raw_len {
         anyhow::bail!("segment changed length while it was read ({raw_len} -> {len_now})");
     }
+    let gzip_len = gzip.len() as u64;
     Ok(PreparedSegment {
         raw_len,
         raw_sha256_hex: hex_encode(&raw_digest),
@@ -800,6 +802,7 @@ fn prepare_segment(path: &Path) -> Result<PreparedSegment> {
         gzip_sha256_b64: base64_encode(&gzip_digest),
         gzip_sha256_hex: hex_encode(&gzip_digest),
         gzip,
+        gzip_len,
     })
 }
 
@@ -825,22 +828,21 @@ pub enum SegmentOutcome {
 async fn put_and_verify<S: ColdObjectStore>(
     store: &S,
     key: &str,
-    prepared: &PreparedSegment,
+    prepared: &mut PreparedSegment,
     in_flight: &mut S3InFlight,
 ) -> Result<()> {
-    let gzip_len = prepared.gzip.len() as u64;
+    let gzip_len = prepared.gzip_len;
     let metadata = [
         ("raw-sha256", prepared.raw_sha256_hex.clone()),
         ("raw-len", prepared.raw_len.to_string()),
     ];
     in_flight.start("PutObject", key);
+    // Wave-28 (CHAOS-E3): move the gzip Vec instead of cloning it, eliminating
+    // the 64 MiB -> 128 MiB RAM spike during S3 upload (`store_and_verify`
+    // invokes `put_and_verify` at most once per prepared segment).
+    let body = std::mem::take(&mut prepared.gzip);
     store
-        .put_object_if_absent(
-            key,
-            prepared.gzip.clone(), // APPROVED: cold path, one copy per segment upload
-            &prepared.gzip_sha256_b64,
-            &metadata,
-        )
+        .put_object_if_absent(key, body, &prepared.gzip_sha256_b64, &metadata)
         .await?;
     in_flight.start("HeadObject after the upload", key);
     let head = store
@@ -937,7 +939,7 @@ async fn copy_verified<S: ColdObjectStore>(
     key: &str,
 ) -> std::result::Result<(SegmentOutcome, PreparedSegment), SegmentOutcome> {
     let path = segment.to_path_buf();
-    let prepared = match tokio::task::spawn_blocking(move || prepare_segment(&path)).await {
+    let mut prepared = match tokio::task::spawn_blocking(move || prepare_segment(&path)).await {
         Ok(Ok(p)) => p,
         Ok(Err(err)) => {
             return Err(SegmentOutcome::Failed {
@@ -950,7 +952,7 @@ async fn copy_verified<S: ColdObjectStore>(
             });
         }
     };
-    let gzip_len = prepared.gzip.len() as u64;
+    let gzip_len = prepared.gzip_len;
     let canonical = key.to_string();
 
     // Audit SUP-5: every S3 call for this file runs under one budget, so a
@@ -962,7 +964,7 @@ async fn copy_verified<S: ColdObjectStore>(
     // `in_flight`) is dropped before the match reads it.
     let timed = tokio::time::timeout(
         budget,
-        store_and_verify(store, canonical, gzip_len, &prepared, &mut in_flight),
+        store_and_verify(store, canonical, gzip_len, &mut prepared, &mut in_flight),
     )
     .await;
     let outcome = match timed {
@@ -1006,7 +1008,7 @@ async fn upload_file_with<S: ColdObjectStore>(
         Ok(v) => v,
         Err(failed) => return failed,
     };
-    let gzip_len = prepared.gzip.len() as u64;
+    let gzip_len = prepared.gzip_len;
     let key = match &outcome {
         SegmentOutcome::Uploaded { key }
         | SegmentOutcome::UploadedSidecar { key }
@@ -1064,7 +1066,7 @@ async fn store_and_verify<S: ColdObjectStore>(
     store: &S,
     canonical: String,
     gzip_len: u64,
-    prepared: &PreparedSegment,
+    prepared: &mut PreparedSegment,
     in_flight: &mut S3InFlight,
 ) -> SegmentOutcome {
     in_flight.start("HeadObject", &canonical);
