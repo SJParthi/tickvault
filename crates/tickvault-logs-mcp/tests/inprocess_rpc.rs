@@ -750,10 +750,29 @@ fn run_doctor_success_and_missing_script() {
     let ctx = ctx_at(&root);
     let resp = call_tool_via_line(&ctx, 1, "run_doctor", json!({}));
     let out = inner_result(&resp);
-    assert_eq!(out["ok"], true);
+    // Wave-28 (OBS-H1): any [FAIL] row forces ok=false even if script exits 0.
+    assert_eq!(out["ok"], false);
     assert_eq!(out["pass_count"], 1);
     assert_eq!(out["fail_count"], 1);
     assert_eq!(out["rows"].as_array().expect("rows array").len(), 3);
+
+    // Clean doctor run with zero [FAIL] rows reports ok=true.
+    let ok_root = fixture_root("doctor_ok");
+    write_fixture(
+        &ok_root.join("scripts").join("doctor.sh"),
+        concat!(
+            "#!/bin/sh\n",
+            "printf '%s\\n' '[PASS] questdb reachable (fixture)'\n",
+            "printf '%s\\n' '[WARN] token headroom 3h'\n",
+            "exit 0\n",
+        ),
+    );
+    let ok_ctx = ctx_at(&ok_root);
+    let ok_resp = call_tool_via_line(&ok_ctx, 3, "run_doctor", json!({}));
+    let ok_out = inner_result(&ok_resp);
+    assert_eq!(ok_out["ok"], true);
+    assert_eq!(ok_out["pass_count"], 1);
+    assert_eq!(ok_out["fail_count"], 0);
 
     // No scripts/doctor.sh at all: bash itself is still available and
     // exits non-zero — a graceful ok:false, never a panic.

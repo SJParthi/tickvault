@@ -506,6 +506,7 @@
       },
       "fieldConfig": {
         "defaults": {
+          "noValue": "NO DATA (STALE)",
           "thresholds": {
             "mode": "absolute",
             "steps": [
@@ -530,6 +531,7 @@
       "id": 9,
       "title": "Daily Total P&L (INR)",
       "type": "stat",
+      "timeFrom": "10m",
       "targets": [
         {
           "dimensions": {
@@ -607,6 +609,7 @@
       },
       "fieldConfig": {
         "defaults": {
+          "noValue": "NO DATA (STALE)",
           "thresholds": {
             "mode": "absolute",
             "steps": [
@@ -711,6 +714,8 @@
           "dimensions": {
             "host": "tickvault-prod"
           },
+          "hide": true,
+          "id": "m_depth_dropped",
           "metricName": "tv_depth_rows_dropped_total",
           "namespace": "Tickvault/Prod",
           "period": "60",
@@ -745,10 +750,30 @@
           "statistic": "Sum"
         },
         {
-          "expression": "MAX([0, FILL(m_dropped, 0) - FILL(m_spilled, 0)])",
+          "expression": "IF(FILL(m_dropped, 0) - FILL(m_spilled, 0) > 0, FILL(m_dropped, 0) - FILL(m_spilled, 0), 0)",
           "id": "e_perm_drop",
           "label": "Permanent Unspilled Tick Drops",
           "refId": "J",
+          "region": "ap-south-1"
+        },
+        {
+          "dimensions": {
+            "host": "tickvault-prod"
+          },
+          "hide": true,
+          "id": "m_depth_spilled",
+          "metricName": "tv_depth_rows_spilled_total",
+          "namespace": "Tickvault/Prod",
+          "period": "60",
+          "refId": "K",
+          "region": "ap-south-1",
+          "statistic": "Sum"
+        },
+        {
+          "expression": "IF(FILL(m_depth_dropped, 0) - FILL(m_depth_spilled, 0) > 0, FILL(m_depth_dropped, 0) - FILL(m_depth_spilled, 0), 0)",
+          "id": "e_perm_depth_drop",
+          "label": "Permanent Unspilled Depth Drops",
+          "refId": "L",
           "region": "ap-south-1"
         }
       ]

@@ -287,17 +287,6 @@ fn tracked_html_is_one_frontend_surface_plus_vendor_docs() {
 
 // ===================== GUARD 2: BUILD TOOLCHAIN =====================
 
-/// Strip `#` comments so a commented-out example cannot trip the assertion.
-fn strip_toml_comments(body: &str) -> String {
-    body.lines()
-        .map(|line| match line.find('#') {
-            Some(i) => &line[..i],
-            None => line,
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
 #[test]
 fn cargo_config_declares_no_external_runner_or_linker() {
     let root = repo_root();
@@ -336,16 +325,15 @@ fn cargo_config_declares_no_external_runner_or_linker() {
             )
         });
 
-        let code = strip_toml_comments(&body);
-        for (lineno, line) in code.lines().enumerate() {
-            let t = line.trim_start();
-            // Match the KEY, not a substring: `runner = ...` / `linker = ...`,
-            // including the dotted and quoted forms cargo accepts.
-            let is_key =
-                |key: &str| t.starts_with(key) && t[key.len()..].trim_start().starts_with('=');
-            if is_key("runner") || is_key("linker") {
-                found.push(format!("  {rel}:{}: {}", lineno + 1, t.trim()));
-            }
+        let violations = find_banned_cargo_keys_in_toml(&body).unwrap_or_else(|e| {
+            panic!(
+                "CARGO CONFIG UNPARSEABLE: {rel} could not be parsed as valid TOML ({e}).\n\n\
+                 This guard fails CLOSED on malformed `.cargo/config[.toml]` so an attacker \
+                 cannot evade `runner`/`linker` inspection with syntax tricks."
+            )
+        });
+        for key_path in violations {
+            found.push(format!("  {rel}: {key_path}"));
         }
     }
 
@@ -366,38 +354,73 @@ fn cargo_config_declares_no_external_runner_or_linker() {
     );
 }
 
+/// Parses a Cargo config TOML document and recursively walks every table for
+/// any `runner` or `linker` key (bare, quoted, dotted, `cfg(...)`, or inline
+/// table). Fails closed (`Err`) on invalid TOML (Wave-28 + Reviewer 3).
+fn find_banned_cargo_keys_in_toml(body: &str) -> Result<Vec<String>, toml::de::Error> {
+    fn walk(prefix: &str, value: &toml::Value, out: &mut Vec<String>) {
+        match value {
+            toml::Value::Table(map) => {
+                for (k, v) in map {
+                    let path = if prefix.is_empty() {
+                        k.clone()
+                    } else {
+                        format!("{prefix}.{k}")
+                    };
+                    if matches!(k.as_str(), "runner" | "linker") {
+                        out.push(format!("{path} = {v}"));
+                    }
+                    walk(&path, v, out);
+                }
+            }
+            toml::Value::Array(items) => {
+                for (idx, item) in items.iter().enumerate() {
+                    walk(&format!("{prefix}[{idx}]"), item, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let parsed: toml::Value = toml::from_str(body)?;
+    let mut hits = Vec::new();
+    walk("", &parsed, &mut hits);
+    Ok(hits)
+}
+
 #[test]
 fn toolchain_scanner_detects_a_planted_runner() {
-    // Self-test: the comment-stripper must not swallow a real declaration, and
-    // a commented example must not trip it. A guard that has never been shown
-    // to fire is not a guard.
-    let planted = "[target.aarch64-unknown-linux-musl]\nrunner = \"some-emulator\"\n";
-    let code = strip_toml_comments(planted);
-    assert!(
-        code.lines().any(|l| {
-            let t = l.trim_start();
-            t.starts_with("runner") && t["runner".len()..].trim_start().starts_with('=')
-        }),
-        "scanner failed to detect a planted `runner` key"
-    );
+    // Self-test: the TOML AST scanner must catch EVERY valid Cargo `runner` /
+    // `linker` encoding — bare, dotted, quoted, cfg(...) with dots, and inline
+    // tables — while ignoring commented examples and `rustflags`.
+    for planted in [
+        "[target.aarch64-unknown-linux-musl]\nrunner = \"some-emulator\"\n",
+        "target.x86_64-unknown-linux-gnu.runner = \"some-emulator\"\n",
+        "[target.x86_64-unknown-linux-gnu]\n\"linker\" = \"cc\"\n",
+        "target.'cfg(all())'.'runner' = \"sh\"\n",
+        "target.'cfg(target_os = \"linux\")'.runner = \"sh\"\n",
+        "target.x86_64-unknown-linux-gnu = { runner = \"sh\" }\n",
+        "[target.'cfg(all(unix, target_arch = \"x86_64\"))']\nlinker = \"zig\"\n",
+    ] {
+        let hits = find_banned_cargo_keys_in_toml(planted)
+            .unwrap_or_else(|e| panic!("valid planted TOML failed to parse: {e}\n{planted}"));
+        assert!(
+            !hits.is_empty(),
+            "TOML scanner failed to detect planted key in: {planted}"
+        );
+    }
 
     let commented =
-        "# runner = \"some-emulator\"\nrustflags = [\"-C\", \"target-cpu=neoverse-n1\"]\n";
-    let code = strip_toml_comments(commented);
+        "# runner = \"some-emulator\"\n[build]\nrustflags = [\"-C\", \"target-cpu=neoverse-n1\"]\n";
+    let hits = find_banned_cargo_keys_in_toml(commented).expect("valid TOML");
     assert!(
-        !code.lines().any(|l| {
-            let t = l.trim_start();
-            t.starts_with("runner") && t["runner".len()..].trim_start().starts_with('=')
-        }),
-        "scanner false-positived on a COMMENTED runner example"
+        hits.is_empty(),
+        "scanner false-positived on a COMMENTED runner example or rustflags: {hits:?}"
     );
 
-    // And the real file's `rustflags` must not be mistaken for a runner/linker.
-    let real = "rustflags = [\"-C\", \"target-cpu=neoverse-n1\"]";
-    let t = real.trim_start();
+    // Malformed TOML fails closed (`Err`).
     assert!(
-        !(t.starts_with("runner") || t.starts_with("linker")),
-        "rustflags must not be treated as a runner/linker declaration"
+        find_banned_cargo_keys_in_toml("[target\nrunner = ").is_err(),
+        "malformed TOML must fail closed"
     );
 }
 

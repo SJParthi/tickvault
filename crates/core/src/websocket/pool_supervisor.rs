@@ -1690,7 +1690,17 @@ pub fn classify_disconnect(code: Option<DisconnectCode>) -> DisconnectClass {
         // rides the existing backoff ladder, the per-slot stagger and the
         // 6-per-300s flap floor, and it happens at most once per socket per
         // process. That is 1-16 extra dials in a whole session, not a cycle.
-        Some(DisconnectCode::InstrumentsExceedLimit) => DisconnectClass::SubscriptionRejected,
+        // Wave-28 (WS-C1): 811/812/813/814 (invalid expiry/date/security_id/request)
+        // are deterministic subscription rejections — retrying them infinitely on
+        // the Transient ladder causes a perpetual reconnect storm (and kills Socket 0
+        // during CAS). Bound them to the one-shot SubscriptionRejected class.
+        Some(
+            DisconnectCode::InstrumentsExceedLimit
+            | DisconnectCode::InvalidExpiryDate
+            | DisconnectCode::InvalidDateFormat
+            | DisconnectCode::InvalidSecurityId
+            | DisconnectCode::InvalidRequest,
+        ) => DisconnectClass::SubscriptionRejected,
         _ => DisconnectClass::Transient,
     }
 }
@@ -5339,17 +5349,17 @@ impl ConnectionSupervisor {
                         self.park(ParkReason::FatalDisconnect, now)
                     }
                     DisconnectClass::SubscriptionRejected => {
+                        let raw_code = code.map_or(0, |c| c.as_u16());
                         error!(
                             code = ErrorCode::WsGapDisconnectClassification.code_str(),
                             endpoint = self.slot.endpoint.as_str(),
                             pool_index = self.slot.pool_index,
-                            disconnect_code = code.map_or(0, |c| c.as_u16()),
-                            "Dhan closed this socket with 804 (instruments exceed limit). Our \
-                             retained set is within the endpoint cap by construction, so the \
-                             count that is over is the vendor's for this connection — an \
-                             ignored unsubscribe leaves them holding more than we do. Taking \
-                             the one-shot respawn: a fresh connection resets that count. A \
-                             second 804 on this slot parks it permanently."
+                            disconnect_code = raw_code,
+                            "Dhan closed this socket with subscription rejection {raw_code} \
+                             (804 limit exceeded or 811-814 invalid subscription/request). \
+                             Taking the one-shot respawn: a fresh connection resets vendor \
+                             subscription state. A second subscription rejection on this slot \
+                             parks it permanently."
                         );
                         self.park(ParkReason::SubscriptionRejected, now)
                     }
@@ -12973,6 +12983,22 @@ mod tests {
             DisconnectClass::Transient,
             "Transient rides the full ladder — an unbounded connect/reject cycle"
         );
+    }
+
+    #[test]
+    fn test_wave28_classify_disconnect_811_to_814_are_subscription_rejected() {
+        for code in [
+            DisconnectCode::InvalidExpiryDate,
+            DisconnectCode::InvalidDateFormat,
+            DisconnectCode::InvalidSecurityId,
+            DisconnectCode::InvalidRequest,
+        ] {
+            assert_eq!(
+                classify_disconnect(Some(code)),
+                DisconnectClass::SubscriptionRejected,
+                "{code:?} must be bounded to SubscriptionRejected (never infinite Transient ladder)"
+            );
+        }
     }
 
     proptest! {

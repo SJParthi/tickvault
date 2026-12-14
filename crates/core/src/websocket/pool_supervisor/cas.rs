@@ -27,7 +27,8 @@ use std::time::Duration;
 
 use tickvault_common::constants::{
     DATA_API_EXCEEDED_ACTIVE_CONNECTIONS, DATA_API_INSTRUMENTS_EXCEED_LIMIT,
-    DATA_API_NOT_SUBSCRIBED, SUBSCRIPTION_BATCH_SIZE,
+    DATA_API_INVALID_DATE_FORMAT, DATA_API_INVALID_EXPIRY_DATE, DATA_API_INVALID_REQUEST,
+    DATA_API_INVALID_SECURITY_ID, DATA_API_NOT_SUBSCRIBED, SUBSCRIPTION_BATCH_SIZE,
 };
 use tickvault_common::error_code::ErrorCode;
 use tickvault_common::types::ExchangeSegment;
@@ -353,6 +354,42 @@ impl CasOverlayState {
                 cleared_cas_instruments = cleared,
                 "CAS-CAPTURE-01: Socket 0 received disconnect 806 (Data API not subscribed) \
                  while CAS overlay was armed; cleared CAS overlay"
+            );
+        } else if let Some(
+            code @ (DATA_API_INVALID_EXPIRY_DATE
+            | DATA_API_INVALID_DATE_FORMAT
+            | DATA_API_INVALID_SECURITY_ID
+            | DATA_API_INVALID_REQUEST),
+        ) = disconnect_code
+            && armed
+        {
+            // Wave-28 (WS-C1 + Reviewer 1): any malformed/stale CAS subscription
+            // rejected by Dhan with 811-814 while CAS is armed must clear the
+            // overlay and latch the session CAS breaker so continuous respawn
+            // never re-sends the poisoned CAS subscription.
+            let day = self.session_day_ist;
+            self.aborted_session_day = Some(day);
+            let cleared = self.active.len();
+            self.active.clear();
+            self.expires_at = None;
+            self.armed_for_804_until = None;
+            publish_overlay_live_len(0);
+            CAS_ABORT_STATE.store(pack_abort_state(day, code), Ordering::Release);
+            let stage = match code {
+                DATA_API_INVALID_EXPIRY_DATE => "disconnect_811",
+                DATA_API_INVALID_DATE_FORMAT => "disconnect_812",
+                DATA_API_INVALID_SECURITY_ID => "disconnect_813",
+                _ => "disconnect_814",
+            };
+            error!(
+                code = ErrorCode::CasCapture01Anomaly.code_str(),
+                severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
+                stage,
+                disconnect_code = code,
+                session_day_ist = day,
+                cleared_cas_instruments = cleared,
+                "CAS-CAPTURE-01: Socket 0 received disconnect {code} while CAS overlay was \
+                 armed; cleared CAS overlay and latched session CAS breaker"
             );
         }
     }
@@ -2939,5 +2976,31 @@ mod tests {
             "late close_capturing 804 must latch breaker before on_park()"
         );
         reset_cas_aborted_session_day_for_test();
+
+        // Wave-28 (WS-C1 + Reviewer 1): armed CAS disconnect with 811-814 clears
+        // overlay and latches the session CAS breaker so respawn never re-sends
+        // poisoned CAS subscriptions.
+        for code in [
+            DATA_API_INVALID_EXPIRY_DATE,
+            DATA_API_INVALID_DATE_FORMAT,
+            DATA_API_INVALID_SECURITY_ID,
+            DATA_API_INVALID_REQUEST,
+        ] {
+            let mut ov_bad = CasOverlayState::default();
+            let t = tokio::time::Instant::now();
+            ov_bad.active = vec![eq];
+            ov_bad.session_day_ist = 2026_1214;
+            ov_bad.expires_at = Some(t + Duration::from_secs(300));
+            ov_bad.armed_for_804_until = Some(t + CAS_804_GRACE);
+            ov_bad.on_disconnect(Some(code), t);
+            assert_eq!(ov_bad.active_len(), 0);
+            assert!(ov_bad.is_aborted_for_day(2026_1214));
+            assert_eq!(
+                cas_abort_state(),
+                (2026_1214, code),
+                "armed disconnect {code} must latch session CAS breaker"
+            );
+            reset_cas_aborted_session_day_for_test();
+        }
     }
 }

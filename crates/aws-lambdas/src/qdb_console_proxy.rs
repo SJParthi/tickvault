@@ -79,7 +79,7 @@ pub const READ_CHUNK: usize = 262_144;
 pub const SQL_ALLOWED_PREFIXES: [&str; 4] = ["select", "show", "explain", "with"];
 
 /// Banned mutating keywords, whole-word, anywhere (parity: `_SQL_BANNED`).
-pub const SQL_BANNED: [&str; 26] = [
+pub const SQL_BANNED: [&str; 30] = [
     "insert",
     "update",
     "delete",
@@ -106,6 +106,10 @@ pub const SQL_BANNED: [&str; 26] = [
     "squash",
     "resume",
     "suspend",
+    "flush_query_cache",
+    "touch",
+    "long_sequence",
+    "read_parquet",
 ];
 
 pub const MAX_SQL_LEN: usize = 20_000;
@@ -113,7 +117,7 @@ pub const MAX_SQL_LEN: usize = 20_000;
 /// Read-only introspection funcs the QuestDB 9.3.5 console calls bare
 /// against /exec. The exact set is to be LIVE-VERIFIED against the deployed
 /// console.
-pub const SQL_ALLOWED_FUNCS: [&str; 12] = [
+pub const SQL_ALLOWED_FUNCS: [&str; 11] = [
     "tables",
     "columns",
     "table_columns",
@@ -125,7 +129,6 @@ pub const SQL_ALLOWED_FUNCS: [&str; 12] = [
     "memory_metrics",
     "reader_pool",
     "query_activity",
-    "flush_query_cache",
 ];
 
 /// Legacy `\w` word-character test (`re` str patterns are unicode-aware):
@@ -1051,6 +1054,7 @@ mod tests {
         // byte-for-byte (operator-control/handler.py — the Rust port of
         // that lambda re-pins the same literals on its side).
         assert_eq!(SQL_ALLOWED_PREFIXES, ["select", "show", "explain", "with"]);
+        assert_eq!(SQL_BANNED.len(), 30);
         assert_eq!(
             SQL_BANNED,
             [
@@ -1080,6 +1084,10 @@ mod tests {
                 "squash",
                 "resume",
                 "suspend",
+                "flush_query_cache",
+                "touch",
+                "long_sequence",
+                "read_parquet",
             ]
         );
         for (q, want) in [

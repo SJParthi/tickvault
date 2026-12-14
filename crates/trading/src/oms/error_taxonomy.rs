@@ -207,6 +207,10 @@ impl BrokerCooldownLatch {
 struct DhanErrorBody {
     #[serde(rename = "errorCode", default)]
     error_code: Option<serde_json::Value>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    data: Option<serde_json::Value>,
 }
 
 /// Char-boundary-safe prefix of `body` capped at `cap` bytes.
@@ -227,6 +231,37 @@ fn value_to_code_token(value: &serde_json::Value) -> Option<String> {
         serde_json::Value::Number(n) => Some(n.to_string()),
         _ => None,
     }
+}
+
+/// Extracts a catalogue code key from Dhan's documented `{"data": {"805": "msg"}}`
+/// envelope only when the value is a string AND the HTTP status is 429 or the
+/// envelope carries `"status": "failed"`. Prevents scrip/order-ID keyed object
+/// payloads (e.g. `{"data": {"810": {"orderId": "123"}}}`) from false-positiving
+/// into `Data810` permanent OMS halt or `Data805` cooldown (Reviewer 2 HIGH #7).
+fn data_map_error_code_key(
+    parsed: &DhanErrorBody,
+    http_status: Option<u16>,
+) -> Option<(&str, DhanErrorClass)> {
+    let is_failed_envelope = http_status == Some(429)
+        || parsed
+            .status
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("failed"));
+    if !is_failed_envelope {
+        return None;
+    }
+    let map = parsed
+        .data
+        .as_ref()
+        .and_then(serde_json::Value::as_object)?;
+    for (key, val) in map {
+        if val.is_string()
+            && let Some(class) = class_for_code_token(key)
+        {
+            return Some((key.as_str(), class));
+        }
+    }
+    None
 }
 
 /// Map a Dhan error-code token (`"DH-905"`, `"805"`, `"DATA-805"`, any case)
@@ -291,23 +326,25 @@ const fn classify_status(status: u16) -> DhanErrorClass {
 }
 
 /// Shape-gated classifier. Truncates `body` to `DHAN_ERROR_BODY_SCAN_CAP_BYTES`
-/// on a char boundary, then serde-parses the Dhan 3-field shape. A code is
-/// trusted ONLY if the body parsed as that shape AND carried an `errorCode`
-/// (so a WAF/HTML page quoting a code in plain text can never steer policy —
-/// it will not serde-parse and falls through to the status). Never panics;
-/// one bounded serde allocation (cold path).
+/// on a char boundary, then serde-parses the Dhan 3-field shape (plus the
+/// documented `{"data": {"805": "..."}}` HTTP 429 / failed envelope). A code is
+/// trusted ONLY if the body parsed as JSON AND carried an `errorCode` or a
+/// string-valued catalogue key under `data` on a 429/failed response (so a
+/// WAF/HTML page quoting a code in plain text can never steer policy — it will
+/// not serde-parse and falls through to the status). Never panics; one bounded
+/// serde allocation (cold path).
 #[must_use]
 pub fn classify_dhan_error(status: u16, body: &str) -> DhanErrorClass {
     let prefix = safe_prefix(body, DHAN_ERROR_BODY_SCAN_CAP_BYTES);
-    // The shape gate is the serde parse itself: an `errorCode` is trusted only
-    // when the bounded prefix parses as the Dhan 3-field JSON shape AND carries
-    // that field. A WAF/HTML page quoting a code in plain text does not parse,
-    // so it falls through to the status. A genuine envelope with only
-    // type+message (no code) has nothing to classify by → status fallback too.
-    if let Ok(parsed) = serde_json::from_str::<DhanErrorBody>(prefix)
-        && let Some(token) = parsed.error_code.as_ref().and_then(value_to_code_token)
-    {
-        return class_for_code_token(&token).unwrap_or(DhanErrorClass::UnknownCode);
+    if let Ok(parsed) = serde_json::from_str::<DhanErrorBody>(prefix) {
+        if let Some(token) = parsed.error_code.as_ref().and_then(value_to_code_token) {
+            return class_for_code_token(&token).unwrap_or(DhanErrorClass::UnknownCode);
+        }
+        // Wave-28 (OMS-C2): Dhan cloud docs pair HTTP 429 / failed envelopes
+        // with `{"data": {"805": "Too many requests..."}}`.
+        if let Some((_key, class)) = data_map_error_code_key(&parsed, Some(status)) {
+            return class;
+        }
     }
     classify_status(status)
 }
@@ -454,7 +491,13 @@ pub fn extract_dhan_error_code(body: &str) -> Option<&str> {
 pub fn extract_dhan_error_code_token(body: &str) -> Option<String> {
     let prefix = safe_prefix(body, DHAN_ERROR_BODY_SCAN_CAP_BYTES);
     let parsed = serde_json::from_str::<DhanErrorBody>(prefix).ok()?;
-    parsed.error_code.as_ref().and_then(value_to_code_token)
+    if let Some(token) = parsed.error_code.as_ref().and_then(value_to_code_token) {
+        return Some(token);
+    }
+    if let Some((key, _class)) = data_map_error_code_key(&parsed, None) {
+        return Some(key.to_string());
+    }
+    None
 }
 
 #[cfg(test)]
@@ -962,6 +1005,57 @@ mod tests {
         );
         // Post-expiry, engage is a fresh rising edge again.
         assert!(latch.engage(60));
+    }
+
+    #[test]
+    fn test_wave28_classify_429_data_map_805_envelope() {
+        let body = r#"{"data":{"805":"Too many requests. Further requests may result in the user being blocked."},"status":"failed"}"#;
+        assert_eq!(classify_dhan_error(429, body), DhanErrorClass::Data805);
+        assert_eq!(
+            policy_for(classify_dhan_error(429, body), OrderEndpoint::Place),
+            OrderErrorPolicy::StopAllCooldown
+        );
+        assert_eq!(extract_dhan_error_code_token(body).as_deref(), Some("805"));
+        // Unrelated data keys must NOT hijack HTTP 429 classification.
+        let other = r#"{"data":{"note":"rate limited"},"status":"failed"}"#;
+        assert_eq!(
+            classify_dhan_error(429, other),
+            DhanErrorClass::Http429NoCode
+        );
+        assert_eq!(extract_dhan_error_code_token(other), None);
+
+        // Reviewer 2 CRITICAL #1: non-object `data` (array/string) must NOT break
+        // top-level `errorCode` parsing!
+        let array_data = r#"{"errorCode":"DH-902","errorMessage":"No API access","data":[]}"#;
+        assert_eq!(classify_dhan_error(400, array_data), DhanErrorClass::Dh902);
+        assert_eq!(
+            extract_dhan_error_code_token(array_data).as_deref(),
+            Some("DH-902")
+        );
+        let string_data = r#"{"errorCode":"805","data":""}"#;
+        assert_eq!(
+            classify_dhan_error(429, string_data),
+            DhanErrorClass::Data805
+        );
+        assert_eq!(
+            extract_dhan_error_code_token(string_data).as_deref(),
+            Some("805")
+        );
+
+        // Reviewer 2 HIGH #7: non-string map values (e.g. scrip/order ID map)
+        // must NEVER false-positive into Data810 halt or Data805 cooldown!
+        let scrip_map = r#"{"data":{"810":{"orderId":"123","status":"REJECTED"}}}"#;
+        assert_eq!(
+            classify_dhan_error(400, scrip_map),
+            DhanErrorClass::ClientErrorNoCode
+        );
+        assert_eq!(extract_dhan_error_code_token(scrip_map), None);
+        let qty_map = r#"{"data":{"805":{"qty":50}},"status":"failed"}"#;
+        assert_eq!(
+            classify_dhan_error(429, qty_map),
+            DhanErrorClass::Http429NoCode
+        );
+        assert_eq!(extract_dhan_error_code_token(qty_map), None);
     }
 
     // --- proptests ---

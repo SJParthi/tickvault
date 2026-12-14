@@ -1339,13 +1339,15 @@ fn drain_recovered_seals_once<S: SealSink>(
     // staged and is counted as held for that reason.
     let mut held_suspect = false;
     for path in &staged {
-        if !halted
-            && !held_suspect
-            && read_boot_probe(probe, replay, now_unix_secs, &mut outcome).suspect
-        {
-            // The database is suspect, so a flush would be acked without
-            // being applied. Leave this and every later file staged.
-            held_suspect = true;
+        let mut file_start_episode = 0_u64;
+        if !halted && !held_suspect {
+            let start_probe = read_boot_probe(probe, replay, now_unix_secs, &mut outcome);
+            file_start_episode = start_probe.suspect_episodes;
+            if start_probe.suspect {
+                // The database is suspect, so a flush would be acked without
+                // being applied. Leave this and every later file staged.
+                held_suspect = true;
+            }
         }
         if halted || held_suspect {
             // QuestDB is down or suspect — count the untouched remainder
@@ -1477,17 +1479,18 @@ fn drain_recovered_seals_once<S: SealSink>(
             }
             match writer.flush() {
                 Ok(()) => {
-                    committed += appended;
-                    written.commit_pending();
-                    // Read after every flush, so a suspicion episode (at
-                    // least one watcher poll long) cannot start and end
-                    // unseen inside a long file.
+                    // Read after every flush BEFORE committing into the boot
+                    // summary (Reviewer 2 MEDIUM #9), so a suspicion episode
+                    // cannot promote unapplied bars into `written.committed`.
                     let reading = read_boot_probe(probe, replay, now_unix_secs, &mut outcome);
                     last_read = Some(reading);
-                    if reading.suspect {
+                    if reading.suspect || reading.suspect_episodes != file_start_episode {
+                        written.discard_pending();
                         suspect_mid_file = true;
                         break;
                     }
+                    committed += appended;
+                    written.commit_pending();
                 }
                 Err(flush_err) => {
                     error!(
@@ -1509,9 +1512,8 @@ fn drain_recovered_seals_once<S: SealSink>(
 
         // DA-13a: every flush of this file was acked, but an ack from a
         // suspect sink proves nothing. Re-read the flag after the last flush;
-        // if it is set, the file stays staged and its seals count as pending,
-        // not re-ingested. The re-send on the next read is collapsed by the
-        // DEDUP keys.
+        // if it is set (or an episode bumped mid-file), the file stays staged
+        // and its seals count as pending, not re-ingested.
         let after = if file_ok && !suspect_mid_file {
             // Taken after the last flush already, unless the file had none.
             match last_read {
@@ -1521,7 +1523,9 @@ fn drain_recovered_seals_once<S: SealSink>(
         } else {
             ReplayProbe::default()
         };
-        if file_ok && (suspect_mid_file || after.suspect) {
+        if file_ok
+            && (suspect_mid_file || after.suspect || after.suspect_episodes != file_start_episode)
+        {
             outcome.files_left_pending += 1;
             outcome.files_held_sink_suspect += 1;
             outcome.seals_left_pending += records.len();
@@ -1561,7 +1565,7 @@ fn drain_recovered_seals_once<S: SealSink>(
                 path.clone(),
                 unrecovered,
                 after.clean_probes,
-                after.suspect_episodes,
+                file_start_episode,
                 now_unix_secs,
             ) {
                 outcome.files_awaiting_confirm += 1;
@@ -2501,15 +2505,19 @@ impl MidSessionReplay {
             }
             true
         });
+        let mut post_flush_clean_delta: u64 = 0;
+        let mut finish_now_secs = now_unix_secs;
         let appended = self.batch.len();
         if appended > 0 {
             let wm = crate::wal_applied_watermark::applied_watermark();
             let pre_ep = wm.suspect_episode_count();
+            let pre_clean = wm.clean_probe_count();
             if wm.is_sink_suspect() {
                 writer.discard_pending();
                 outcome.files_rewound += self.observe_probe(ReplayProbe::current(), now_unix_secs);
                 return;
             }
+            let flush_started = std::time::Instant::now();
             if let Err(flush_err) = writer.flush() {
                 writer.discard_pending();
                 outcome.flush_failed = true;
@@ -2517,10 +2525,18 @@ impl MidSessionReplay {
                 self.note_failure(now_unix_secs);
                 return;
             }
-            if wm.is_sink_suspect() || wm.suspect_episode_count() != pre_ep {
-                outcome.files_rewound += self.observe_probe(ReplayProbe::current(), now_unix_secs);
+            // Wave-28 (DB-H2 + Reviewer 2): advance the injected timestamp only
+            // by flush wall duration and self.probe.clean_probes only by the
+            // delta observed across this flush — never leaking wall clock or
+            // unrelated process-global clean_probes into injected test clocks.
+            let elapsed_secs = i64::try_from(flush_started.elapsed().as_secs()).unwrap_or(0);
+            finish_now_secs = now_unix_secs.saturating_add(elapsed_secs);
+            let post = ReplayProbe::current();
+            if post.suspect || post.suspect_episodes != pre_ep {
+                outcome.files_rewound += self.observe_probe(post, finish_now_secs);
                 return;
             }
+            post_flush_clean_delta = post.clean_probes.saturating_sub(pre_clean);
             outcome.seals_reingested += appended;
             spill.note_replay_commits(&self.batch);
         }
@@ -2544,7 +2560,13 @@ impl MidSessionReplay {
                 .min(SEAL_REPLAY_SEALS_PER_CYCLE);
         }
         if at_eof {
-            self.finish_file(path, now_unix_secs, outcome);
+            if post_flush_clean_delta > 0 {
+                self.probe.clean_probes = self
+                    .probe
+                    .clean_probes
+                    .saturating_add(post_flush_clean_delta);
+            }
+            self.finish_file(path, finish_now_secs, outcome);
         }
     }
 

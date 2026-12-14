@@ -8336,7 +8336,18 @@ async fn run_frame_drain(
             // Audit PR4b widened it from the top-volume sweep to all sliced
             // idle work — the baseline rolls and the catch-up seal too — one
             // bounded step per call, in the priority `step_idle_work` states.
+            // Wave-28 (HOT-C1 + Reviewer 1): run one sliced idle-work step
+            // ABOVE the `frame_burst` reset arm, and use `consume_budget()` on
+            // BOTH arms so:
+            //   1. idle work (catch-up seals, seed batches, silence sweeps) makes
+            //      guaranteed progress during sustained frame storms once
+            //      `frame_burst` hits `FRAME_DRAIN_BURST_QUOTA`, AND
+            //   2. resetting `frame_burst` immediately hands control back to
+            //      `rx.recv()` on the next loop iteration (never locking out
+            //      frames for 127 consecutive idle chunks) while still yielding
+            //      cooperatively when Tokio's coop budget is spent.
             () = tokio::task::coop::consume_budget(), if ingest.idle_work_pending() => {
+                frame_burst = 0;
                 let _arm = StageTimer::start(HotPathStage::DrainArmIdle);
                 let step = ingest.step_idle_work();
                 if let Some((requested, added)) = step.seed_done {
@@ -8365,7 +8376,7 @@ async fn run_frame_drain(
                     }
                 }
             }
-            () = std::future::ready(()), if frame_burst >= FRAME_DRAIN_BURST_QUOTA => {
+            () = tokio::task::coop::consume_budget(), if frame_burst >= FRAME_DRAIN_BURST_QUOTA => {
                 frame_burst = 0;
             }
         }
@@ -19159,13 +19170,20 @@ async fn run_dhan_feed_stack(mut params: DhanFeedStackParams) {
         Arc::clone(&deferred_depth_cancel),
         depth_book_since,
     );
-    let cas_task = cas::spawn_cas_scheduler(
+    let mut cas_task = cas::spawn_cas_scheduler(
         cas_socket,
         &params.main_feed_instruments,
         params.questdb.clone(),
     );
     let drain_outcome = drain.join().await;
-    cas_task.abort();
+    // Wave-28 (WS-H2): give the CAS scheduler a bounded 5s window to observe
+    // tx.closed() and flush its durable SEBI audit receipt before aborting.
+    if tokio::time::timeout(std::time::Duration::from_secs(5), &mut cas_task)
+        .await
+        .is_err()
+    {
+        cas_task.abort();
+    }
     deferred_depth_cancel.store(true, std::sync::atomic::Ordering::Release);
     deferred_depth_task.abort();
 

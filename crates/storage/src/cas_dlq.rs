@@ -115,6 +115,11 @@ struct CasDlqResumeState {
     offset: u64,
     had_malformed: bool,
     acked_eof: bool,
+    /// When `Some(status)`, earlier chunks of this file were accepted before a
+    /// later chunk returned `WholeFileRefused(status)`. Quarantine waits for
+    /// DA-13b durability confirmation so an intervening WAL suspension rewinds
+    /// to byte 0 instead of permanently losing the accepted chunks (Reviewer 2 HIGH #6).
+    refused_status: Option<u16>,
     first_episode: u64,
     last_ack_secs: u64,
     last_ack_probes: u64,
@@ -1331,7 +1336,28 @@ pub(crate) async fn replay_cas_dlq_dir(
             let check_view = fresh_sink_view(view);
             match prev_state.confirm_status(&check_view) {
                 Ok(true) => {
-                    if prev_state.had_malformed {
+                    if let Some(status) = prev_state.refused_status {
+                        if quarantine_cas_dlq_file(&cas_dlq_dir, &path, "refused").is_err() {
+                            break;
+                        }
+                        record_cas_dlq_rows_replayed(
+                            prev_state.pending_stock,
+                            prev_state.pending_idx_id,
+                            prev_state.pending_idx_name,
+                        );
+                        let (stopped, files_in_a_row) = cas_dlq_record_quarantine_streak(status);
+                        if stopped {
+                            error!(
+                                code = ErrorCode::CasCapture01Anomaly.code_str(),
+                                severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
+                                stage = "cas_dlq_replay_stopped",
+                                status,
+                                files_in_a_row,
+                                "CAS-CAPTURE-01: stopped Tier-3 CAS DLQ replay after consecutive permanent refusals"
+                            );
+                            break;
+                        }
+                    } else if prev_state.had_malformed {
                         if quarantine_cas_dlq_file(&cas_dlq_dir, &path, "corrupt").is_err() {
                             break;
                         }
@@ -1610,6 +1636,7 @@ pub(crate) async fn replay_cas_dlq_dir(
                             offset: 0,
                             had_malformed,
                             acked_eof: false,
+                            refused_status: None,
                             first_episode: pre.suspect_episodes,
                             last_ack_secs: pre.now_unix_secs,
                             last_ack_probes: pre.clean_probes,
@@ -1662,6 +1689,7 @@ pub(crate) async fn replay_cas_dlq_dir(
                                     offset: 0,
                                     had_malformed,
                                     acked_eof: false,
+                                    refused_status: None,
                                     first_episode: post.suspect_episodes,
                                     last_ack_secs: post.now_unix_secs,
                                     last_ack_probes: post.clean_probes,
@@ -1679,6 +1707,7 @@ pub(crate) async fn replay_cas_dlq_dir(
                                 offset: cursor_offset,
                                 had_malformed,
                                 acked_eof: false,
+                                refused_status: None,
                                 first_episode: earliest_episode,
                                 last_ack_secs: post.now_unix_secs,
                                 last_ack_probes: post.clean_probes,
@@ -1724,6 +1753,7 @@ pub(crate) async fn replay_cas_dlq_dir(
                             offset: 0,
                             had_malformed,
                             acked_eof: false,
+                            refused_status: None,
                             first_episode: post.suspect_episodes,
                             last_ack_secs: post.now_unix_secs,
                             last_ack_probes: post.clean_probes,
@@ -1752,6 +1782,7 @@ pub(crate) async fn replay_cas_dlq_dir(
                         offset: 0,
                         had_malformed,
                         acked_eof: false,
+                        refused_status: None,
                         first_episode: pre.suspect_episodes,
                         last_ack_secs: pre.now_unix_secs,
                         last_ack_probes: pre.clean_probes,
@@ -1798,6 +1829,7 @@ pub(crate) async fn replay_cas_dlq_dir(
                             offset: cursor_offset,
                             had_malformed,
                             acked_eof: false,
+                            refused_status: None,
                             first_episode: earliest_episode,
                             last_ack_secs: post.now_unix_secs,
                             last_ack_probes: post.clean_probes,
@@ -1826,6 +1858,7 @@ pub(crate) async fn replay_cas_dlq_dir(
                                     offset: 0,
                                     had_malformed,
                                     acked_eof: false,
+                                    refused_status: None,
                                     first_episode: post.suspect_episodes,
                                     last_ack_secs: post.now_unix_secs,
                                     last_ack_probes: post.clean_probes,
@@ -1858,6 +1891,7 @@ pub(crate) async fn replay_cas_dlq_dir(
                                 offset: 0,
                                 had_malformed,
                                 acked_eof: false,
+                                refused_status: None,
                                 first_episode: post.suspect_episodes,
                                 last_ack_secs: post.now_unix_secs,
                                 last_ack_probes: post.clean_probes,
@@ -1886,6 +1920,61 @@ pub(crate) async fn replay_cas_dlq_dir(
                     "CAS-CAPTURE-01: Tier-3 CAS DLQ canary still refused; leaving remaining files intact"
                 );
                 break;
+            }
+            // Wave-28 (DB-H3 + Reviewer 2 HIGH #6): when earlier chunks of this
+            // file were accepted before a later chunk returned refusal, defer
+            // quarantine until DA-13b confirmation (2 clean probes +
+            // WATERMARK_DURABILITY_LAG_SECS with zero intervening episodes) so
+            // a silent mid-round WAL suspension rewinds to byte 0 instead of
+            // losing the accepted chunks.
+            if file_replayed > 0 || start_offset > 0 {
+                let post = fresh_sink_view(view);
+                if post.suspect || post.suspect_episodes != earliest_episode {
+                    warn!(
+                        status,
+                        path = %path.display(),
+                        rows = file_replayed,
+                        "QuestDB turned suspect before CAS DLQ refusal on partially-accepted file; rewinding to byte 0 instead of quarantining"
+                    );
+                    set_cas_dlq_resume_state(
+                        &path,
+                        CasDlqResumeState {
+                            offset: 0,
+                            had_malformed,
+                            acked_eof: false,
+                            refused_status: None,
+                            first_episode: post.suspect_episodes,
+                            last_ack_secs: post.now_unix_secs,
+                            last_ack_probes: post.clean_probes,
+                            pending_stock: 0,
+                            pending_idx_id: 0,
+                            pending_idx_name: 0,
+                        },
+                    );
+                    break;
+                }
+                set_cas_dlq_resume_state(
+                    &path,
+                    CasDlqResumeState {
+                        offset: cursor_offset,
+                        had_malformed,
+                        acked_eof: true,
+                        refused_status: Some(status),
+                        first_episode: earliest_episode,
+                        last_ack_secs: post.now_unix_secs,
+                        last_ack_probes: post.clean_probes,
+                        pending_stock,
+                        pending_idx_id,
+                        pending_idx_name,
+                    },
+                );
+                info!(
+                    status,
+                    rows = file_replayed,
+                    path = %path.display(),
+                    "Tier-3 CAS DLQ file partially accepted before refusal; deferring quarantine until DA-13b confirmation"
+                );
+                continue;
             }
             if quarantine_cas_dlq_file(&cas_dlq_dir, &path, "refused").is_err() {
                 break;
@@ -1949,6 +2038,7 @@ pub(crate) async fn replay_cas_dlq_dir(
                     offset: 0,
                     had_malformed,
                     acked_eof: false,
+                    refused_status: None,
                     first_episode: post.suspect_episodes,
                     last_ack_secs: post.now_unix_secs,
                     last_ack_probes: post.clean_probes,
@@ -1966,6 +2056,7 @@ pub(crate) async fn replay_cas_dlq_dir(
                 offset: cursor_offset,
                 had_malformed,
                 acked_eof: true,
+                refused_status: None,
                 first_episode: earliest_episode,
                 last_ack_secs: post.now_unix_secs,
                 last_ack_probes: post.clean_probes,

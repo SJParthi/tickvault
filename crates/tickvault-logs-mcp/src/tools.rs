@@ -627,6 +627,7 @@ pub fn tool_list_novel_signatures(ctx: &Ctx, since_minutes: i64) -> Result<Value
                 None => true,
                 Some(existing) => match (&ts, &existing.first_seen_ts) {
                     (Some(new_ts), Some(old_ts)) => new_ts < old_ts,
+                    (Some(_), None) => true,
                     _ => false,
                 },
             };
@@ -1165,20 +1166,30 @@ pub fn api_path_is_allowed(path: &str) -> bool {
 /// same-origin and plaintext-bearer refusal guards, never as a dial target).
 fn is_loopback_host(host: &str) -> bool {
     // APPROVED: loopback allowlist for same-origin and plaintext-bearer refusal guards, never a connection target.
-    host == "localhost"
-        || host
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback() || ip.is_unspecified())
+    let h = host.strip_suffix('.').unwrap_or(host);
+    h == "localhost"
+        || h.parse::<std::net::IpAddr>().is_ok_and(|ip| match ip {
+            std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_unspecified(),
+            std::net::IpAddr::V6(v6) => {
+                v6.is_loopback()
+                    || v6.is_unspecified()
+                    || v6
+                        .to_ipv4_mapped()
+                        .is_some_and(|v4| v4.is_loopback() || v4.is_unspecified())
+            }
+        })
 }
 
-/// (scheme, host, port) of a URL with loopback/unspecified names folded
-/// together and the scheme's default port filled in via `reqwest::Url::parse`.
-/// Returns `None` when unparseable or missing a host/port (fail-closed).
+/// (scheme, host, port) of a URL with loopback/unspecified names (including
+/// RFC 6761 `*.localhost`) folded together and the scheme's default port filled
+/// in via `reqwest::Url::parse`. Returns `None` when unparseable or missing a
+/// host/port (fail-closed).
 fn url_origin(url: &str) -> Option<(String, String, u16)> {
     let parsed = reqwest::Url::parse(url).ok()?;
     let scheme = parsed.scheme().to_ascii_lowercase();
     let raw_host = normalized_url_host(&parsed)?;
-    let host = if is_loopback_host(&raw_host) {
+    let stripped = raw_host.strip_suffix('.').unwrap_or(&raw_host);
+    let host = if is_loopback_host(&raw_host) || stripped.ends_with(".localhost") {
         std::net::Ipv4Addr::LOCALHOST.to_string()
     } else {
         raw_host
@@ -1531,7 +1542,7 @@ pub fn tool_run_doctor(ctx: &Ctx) -> Value {
     };
     let (rows, pass_count, fail_count) = parse_doctor_stdout(&out.stdout);
     let mut reply = json!({
-        "ok": out.code == 0 && !out.truncated,
+        "ok": out.code == 0 && !out.truncated && fail_count == 0,
         "exit_code": out.code,
         "truncated": out.truncated,
         "pass_count": pass_count,
@@ -2060,7 +2071,39 @@ pub fn tool_grep_codebase(
     };
     let mut matches: Vec<Value> = Vec::new();
     let mut budget = GrepBudget::default();
-    if std::fs::symlink_metadata(&search_root).is_ok_and(|m| m.file_type().is_file()) {
+    // Wave-28 + Reviewer 3: refuse symlinked search_root and enforce
+    // GREP_SKIP_DIRS on BOTH lexical and canonical relative paths (closes
+    // symlink-to-`.git`/`data` and `target/..`/lexical bypasses).
+    if path.is_some()
+        && std::fs::symlink_metadata(&search_root).is_ok_and(|m| m.file_type().is_symlink())
+    {
+        return Ok(json!({
+            "ok": false,
+            "pattern": pattern,
+            "error": "path escapes repository root",
+        }));
+    }
+    let has_skipped_component = |rel: &Path| {
+        rel.components().any(|c| {
+            matches!(c, std::path::Component::Normal(os)
+                if os.to_str().is_some_and(|s| GREP_SKIP_DIRS.contains(&s)))
+        })
+    };
+    let lexical_skipped = search_root
+        .strip_prefix(root)
+        .ok()
+        .is_some_and(has_skipped_component);
+    let canonical_skipped = match (root.canonicalize(), search_root.canonicalize()) {
+        (Ok(canon_root), Ok(canon_search)) => canon_search
+            .strip_prefix(&canon_root)
+            .ok()
+            .is_some_and(has_skipped_component),
+        _ => false,
+    };
+    let root_skipped = lexical_skipped || canonical_skipped;
+    if root_skipped {
+        // Skipped directory — return clean empty result without reading files.
+    } else if std::fs::symlink_metadata(&search_root).is_ok_and(|m| m.file_type().is_file()) {
         let name = search_root
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -4344,5 +4387,40 @@ mod failure_arm_tests {
             "bare errors.jsonl must be discovered"
         );
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_wave28_loopback_ipv4_mapped_and_trailing_dot_and_grep_skip_root() {
+        assert!(is_loopback_host("localhost."));
+        assert!(!is_loopback_host("localhost.."));
+        assert!(is_loopback_host("::ffff:127.0.0.1"));
+        assert!(is_loopback_host("::ffff:0.0.0.0"));
+        assert!(!is_loopback_host("example.com."));
+        assert!(!is_loopback_host("::ffff:8.8.8.8"));
+        assert!(same_origin(
+            "http://[::ffff:127.0.0.1]:9000",
+            "http://127.0.0.1:9000"
+        ));
+        assert!(same_origin(
+            "http://localhost.:9000",
+            "http://127.0.0.1:9000"
+        ));
+        assert!(same_origin(
+            "http://foo.localhost:9000",
+            "http://127.0.0.1:9000"
+        ));
+
+        // Direct grep against a GREP_SKIP_DIRS root (e.g., `data`) returns 0 matches.
+        let base = std::env::temp_dir().join(format!("tv_mcp_skip_w28_{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&base));
+        let data_dir = base.join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::write(data_dir.join("secret.txt"), "SENSITIVE_NEEDLE\n").unwrap();
+        let mut ctx = config::Ctx::from_process_env();
+        ctx.repo_root = base.clone();
+        let res = tool_grep_codebase(&ctx, "SENSITIVE_NEEDLE", Some("data"), None).unwrap();
+        assert_eq!(res["ok"], json!(true));
+        assert_eq!(res["match_count"], json!(0));
+        drop(std::fs::remove_dir_all(&base));
     }
 }

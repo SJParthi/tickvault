@@ -238,7 +238,14 @@ impl S3Cold {
     /// Builds the client from the default AWS credential chain (the
     /// instance role on the box) for an already-resolved bucket.
     pub(crate) async fn connect(bucket: String) -> Self {
+        let timeout_config = aws_config::timeout::TimeoutConfig::builder()
+            .connect_timeout(std::time::Duration::from_secs(5))
+            .read_timeout(std::time::Duration::from_secs(30))
+            .operation_attempt_timeout(std::time::Duration::from_secs(600))
+            .operation_timeout(std::time::Duration::from_secs(900))
+            .build();
         let aws_conf = aws_config::defaults(aws_config::BehaviorVersion::latest())
+            .timeout_config(timeout_config)
             .load()
             .await;
         Self::from_client(aws_sdk_s3::Client::new(&aws_conf), bucket)

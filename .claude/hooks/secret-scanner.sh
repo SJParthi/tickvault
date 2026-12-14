@@ -49,7 +49,7 @@ while IFS= read -r file; do
 
   # Only scan relevant file types for secrets (including .sh and extensionless like Dockerfile)
   basename_file=$(basename "$file")
-  if ! printf '%s\n' "$file" | grep -qE '\.(rs|toml|json|yml|yaml|cfg|conf|ini|properties|sh|env|txt)$' && \
+  if ! printf '%s\n' "$file" | grep -qE '\.(rs|toml|json|yml|yaml|cfg|conf|ini|properties|sh|env|txt|tf|tfvars|tftpl|html|sql)$' && \
      ! printf '%s\n' "$basename_file" | grep -qiE '^(Dockerfile|Makefile|Justfile|Procfile)$'; then
     continue
   fi

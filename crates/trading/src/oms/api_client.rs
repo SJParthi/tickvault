@@ -228,13 +228,7 @@ impl OrderApiClient {
             .await
             .map_err(|err| OmsError::HttpError(err.to_string()))?;
 
-        let status = response.status().as_u16();
-        self.check_rate_limit(status, "place")?;
-
-        let body = response
-            .text()
-            .await
-            .map_err(|err| OmsError::HttpError(err.to_string()))?;
+        let (status, body) = self.read_body_checked(response, "place").await?;
 
         if !(200..300).contains(&status) {
             record_dh_error_metric(&body);
@@ -268,22 +262,7 @@ impl OrderApiClient {
             .await
             .map_err(|err| OmsError::HttpError(err.to_string()))?;
 
-        let status = response.status().as_u16();
-        self.check_rate_limit(status, "modify")?;
-
-        if !(200..300).contains(&status) {
-            let body = response
-                .text()
-                .await
-                .map_err(|err| OmsError::HttpError(err.to_string()))?;
-            record_dh_error_metric(&body);
-            return Err(OmsError::DhanApiError {
-                status_code: status,
-                message: body,
-            });
-        }
-
-        Ok(())
+        self.check_empty_success_response(response, "modify").await
     }
 
     /// Cancels an order.
@@ -301,22 +280,7 @@ impl OrderApiClient {
             .await
             .map_err(|err| OmsError::HttpError(err.to_string()))?;
 
-        let status = response.status().as_u16();
-        self.check_rate_limit(status, "cancel")?;
-
-        if !(200..300).contains(&status) {
-            let body = response
-                .text()
-                .await
-                .map_err(|err| OmsError::HttpError(err.to_string()))?;
-            record_dh_error_metric(&body);
-            return Err(OmsError::DhanApiError {
-                status_code: status,
-                message: body,
-            });
-        }
-
-        Ok(())
+        self.check_empty_success_response(response, "cancel").await
     }
 
     /// Gets a single order by ID.
@@ -357,13 +321,7 @@ impl OrderApiClient {
             .await
             .map_err(|err| OmsError::HttpError(err.to_string()))?;
 
-        let status = response.status().as_u16();
-        self.check_rate_limit(status, "get_all_orders")?;
-
-        let body = response
-            .text()
-            .await
-            .map_err(|err| OmsError::HttpError(err.to_string()))?;
+        let (status, body) = self.read_body_checked(response, "get_all_orders").await?;
 
         if !(200..300).contains(&status) {
             record_dh_error_metric(&body);
@@ -394,13 +352,7 @@ impl OrderApiClient {
             .await
             .map_err(|err| OmsError::HttpError(err.to_string()))?;
 
-        let status = response.status().as_u16();
-        self.check_rate_limit(status, "get_positions")?;
-
-        let body = response
-            .text()
-            .await
-            .map_err(|err| OmsError::HttpError(err.to_string()))?;
+        let (status, body) = self.read_body_checked(response, "get_positions").await?;
 
         if !(200..300).contains(&status) {
             record_dh_error_metric(&body);
@@ -437,13 +389,7 @@ impl OrderApiClient {
             .await
             .map_err(|err| OmsError::HttpError(err.to_string()))?;
 
-        let status = response.status().as_u16();
-        self.check_rate_limit(status, "get_holdings")?;
-
-        let body = response
-            .text()
-            .await
-            .map_err(|err| OmsError::HttpError(err.to_string()))?;
+        let (status, body) = self.read_body_checked(response, "get_holdings").await?;
 
         if !(200..300).contains(&status) {
             record_dh_error_metric(&body);
@@ -489,23 +435,9 @@ impl OrderApiClient {
             .await
             .map_err(|err| OmsError::HttpError(err.to_string()))?;
 
-        let status = response.status().as_u16();
-        self.check_rate_limit(status, "convert_position")?;
-
         // 202 Accepted is success for convert
-        if !(200..300).contains(&status) {
-            let body = response
-                .text()
-                .await
-                .map_err(|err| OmsError::HttpError(err.to_string()))?;
-            record_dh_error_metric(&body);
-            return Err(OmsError::DhanApiError {
-                status_code: status,
-                message: body,
-            });
-        }
-
-        Ok(())
+        self.check_empty_success_response(response, "convert_position")
+            .await
     }
 
     /// Exits all open positions AND cancels all pending orders.
@@ -528,13 +460,9 @@ impl OrderApiClient {
             .await
             .map_err(|err| OmsError::HttpError(err.to_string()))?;
 
-        let status = response.status().as_u16();
-        self.check_rate_limit(status, "exit_all_positions")?;
-
-        let body = response
-            .text()
-            .await
-            .map_err(|err| OmsError::HttpError(err.to_string()))?;
+        let (status, body) = self
+            .read_body_checked(response, "exit_all_positions")
+            .await?;
 
         if !(200..300).contains(&status) {
             record_dh_error_metric(&body);
@@ -576,13 +504,7 @@ impl OrderApiClient {
             .await
             .map_err(|err| OmsError::HttpError(err.to_string()))?;
 
-        let status = response.status().as_u16();
-        self.check_rate_limit(status, "calculate_margin")?;
-
-        let body = response
-            .text()
-            .await
-            .map_err(|err| OmsError::HttpError(err.to_string()))?;
+        let (status, body) = self.read_body_checked(response, "calculate_margin").await?;
 
         if !(200..300).contains(&status) {
             record_dh_error_metric(&body);
@@ -625,13 +547,9 @@ impl OrderApiClient {
             .await
             .map_err(|err| OmsError::HttpError(err.to_string()))?;
 
-        let status = response.status().as_u16();
-        self.check_rate_limit(status, "calculate_multi_margin")?;
-
-        let body = response
-            .text()
-            .await
-            .map_err(|err| OmsError::HttpError(err.to_string()))?;
+        let (status, body) = self
+            .read_body_checked(response, "calculate_multi_margin")
+            .await?;
 
         if !(200..300).contains(&status) {
             record_dh_error_metric(&body);
@@ -660,13 +578,7 @@ impl OrderApiClient {
             .await
             .map_err(|err| OmsError::HttpError(err.to_string()))?;
 
-        let status = response.status().as_u16();
-        self.check_rate_limit(status, "get_fund_limit")?;
-
-        let body = response
-            .text()
-            .await
-            .map_err(|err| OmsError::HttpError(err.to_string()))?;
+        let (status, body) = self.read_body_checked(response, "get_fund_limit").await?;
 
         if !(200..300).contains(&status) {
             record_dh_error_metric(&body);
@@ -699,12 +611,9 @@ impl OrderApiClient {
             .send()
             .await
             .map_err(|err| OmsError::HttpError(err.to_string()))?;
-        let status = response.status().as_u16();
-        self.check_rate_limit(status, "create_conditional_trigger")?;
-        let body = response
-            .text()
-            .await
-            .map_err(|err| OmsError::HttpError(err.to_string()))?;
+        let (status, body) = self
+            .read_body_checked(response, "create_conditional_trigger")
+            .await?;
         if !(200..300).contains(&status) {
             record_dh_error_metric(&body);
             return Err(OmsError::DhanApiError {
@@ -731,12 +640,9 @@ impl OrderApiClient {
             .send()
             .await
             .map_err(|err| OmsError::HttpError(err.to_string()))?;
-        let status = response.status().as_u16();
-        self.check_rate_limit(status, "modify_conditional_trigger")?;
-        let body = response
-            .text()
-            .await
-            .map_err(|err| OmsError::HttpError(err.to_string()))?;
+        let (status, body) = self
+            .read_body_checked(response, "modify_conditional_trigger")
+            .await?;
         if !(200..300).contains(&status) {
             record_dh_error_metric(&body);
             return Err(OmsError::DhanApiError {
@@ -761,12 +667,9 @@ impl OrderApiClient {
             .send()
             .await
             .map_err(|err| OmsError::HttpError(err.to_string()))?;
-        let status = response.status().as_u16();
-        self.check_rate_limit(status, "delete_conditional_trigger")?;
-        let body = response
-            .text()
-            .await
-            .map_err(|err| OmsError::HttpError(err.to_string()))?;
+        let (status, body) = self
+            .read_body_checked(response, "delete_conditional_trigger")
+            .await?;
         if !(200..300).contains(&status) {
             record_dh_error_metric(&body);
             return Err(OmsError::DhanApiError {
@@ -791,12 +694,9 @@ impl OrderApiClient {
             .send()
             .await
             .map_err(|err| OmsError::HttpError(err.to_string()))?;
-        let status = response.status().as_u16();
-        self.check_rate_limit(status, "get_conditional_trigger")?;
-        let body = response
-            .text()
-            .await
-            .map_err(|err| OmsError::HttpError(err.to_string()))?;
+        let (status, body) = self
+            .read_body_checked(response, "get_conditional_trigger")
+            .await?;
         if !(200..300).contains(&status) {
             record_dh_error_metric(&body);
             return Err(OmsError::DhanApiError {
@@ -820,12 +720,9 @@ impl OrderApiClient {
             .send()
             .await
             .map_err(|err| OmsError::HttpError(err.to_string()))?;
-        let status = response.status().as_u16();
-        self.check_rate_limit(status, "get_all_conditional_triggers")?;
-        let body = response
-            .text()
-            .await
-            .map_err(|err| OmsError::HttpError(err.to_string()))?;
+        let (status, body) = self
+            .read_body_checked(response, "get_all_conditional_triggers")
+            .await?;
         if !(200..300).contains(&status) {
             record_dh_error_metric(&body);
             return Err(OmsError::DhanApiError {
@@ -874,12 +771,9 @@ impl OrderApiClient {
             .send()
             .await
             .map_err(|err| OmsError::HttpError(err.to_string()))?;
-        let status = response.status().as_u16();
-        self.check_rate_limit(status, "place_multi_order")?;
-        let body = response
-            .text()
-            .await
-            .map_err(|err| OmsError::HttpError(err.to_string()))?;
+        let (status, body) = self
+            .read_body_checked(response, "place_multi_order")
+            .await?;
         if !(200..300).contains(&status) {
             record_dh_error_metric(&body);
             return Err(OmsError::DhanApiError {
@@ -1075,13 +969,9 @@ impl OrderApiClient {
             .await
             .map_err(|err| OmsError::HttpError(err.to_string()))?;
 
-        let status = response.status().as_u16();
-        self.check_rate_limit(status, "place_super_order")?;
-
-        let body = response
-            .text()
-            .await
-            .map_err(|err| OmsError::HttpError(err.to_string()))?;
+        let (status, body) = self
+            .read_body_checked(response, "place_super_order")
+            .await?;
 
         if !(200..300).contains(&status) {
             record_dh_error_metric(&body);
@@ -1123,13 +1013,9 @@ impl OrderApiClient {
             .await
             .map_err(|err| OmsError::HttpError(err.to_string()))?;
 
-        let status = response.status().as_u16();
-        self.check_rate_limit(status, "modify_super_order")?;
-
-        let body = response
-            .text()
-            .await
-            .map_err(|err| OmsError::HttpError(err.to_string()))?;
+        let (status, body) = self
+            .read_body_checked(response, "modify_super_order")
+            .await?;
 
         if !(200..300).contains(&status) {
             record_dh_error_metric(&body);
@@ -1174,13 +1060,9 @@ impl OrderApiClient {
             .await
             .map_err(|err| OmsError::HttpError(err.to_string()))?;
 
-        let status = response.status().as_u16();
-        self.check_rate_limit(status, "cancel_super_order_leg")?;
-
-        let body = response
-            .text()
-            .await
-            .map_err(|err| OmsError::HttpError(err.to_string()))?;
+        let (status, body) = self
+            .read_body_checked(response, "cancel_super_order_leg")
+            .await?;
 
         if !(200..300).contains(&status) {
             record_dh_error_metric(&body);
@@ -1209,13 +1091,7 @@ impl OrderApiClient {
             .await
             .map_err(|err| OmsError::HttpError(err.to_string()))?;
 
-        let status = response.status().as_u16();
-        self.check_rate_limit(status, "get_super_orders")?;
-
-        let body = response
-            .text()
-            .await
-            .map_err(|err| OmsError::HttpError(err.to_string()))?;
+        let (status, body) = self.read_body_checked(response, "get_super_orders").await?;
 
         if !(200..300).contains(&status) {
             record_dh_error_metric(&body);
@@ -1252,13 +1128,9 @@ impl OrderApiClient {
             .await
             .map_err(|err| OmsError::HttpError(err.to_string()))?;
 
-        let status = response.status().as_u16();
-        self.check_rate_limit(status, "create_forever_order")?;
-
-        let body = response
-            .text()
-            .await
-            .map_err(|err| OmsError::HttpError(err.to_string()))?;
+        let (status, body) = self
+            .read_body_checked(response, "create_forever_order")
+            .await?;
 
         if !(200..300).contains(&status) {
             record_dh_error_metric(&body);
@@ -1290,13 +1162,9 @@ impl OrderApiClient {
             .await
             .map_err(|err| OmsError::HttpError(err.to_string()))?;
 
-        let status = response.status().as_u16();
-        self.check_rate_limit(status, "modify_forever_order")?;
-
-        let body = response
-            .text()
-            .await
-            .map_err(|err| OmsError::HttpError(err.to_string()))?;
+        let (status, body) = self
+            .read_body_checked(response, "modify_forever_order")
+            .await?;
 
         if !(200..300).contains(&status) {
             record_dh_error_metric(&body);
@@ -1326,13 +1194,9 @@ impl OrderApiClient {
             .await
             .map_err(|err| OmsError::HttpError(err.to_string()))?;
 
-        let status = response.status().as_u16();
-        self.check_rate_limit(status, "delete_forever_order")?;
-
-        let body = response
-            .text()
-            .await
-            .map_err(|err| OmsError::HttpError(err.to_string()))?;
+        let (status, body) = self
+            .read_body_checked(response, "delete_forever_order")
+            .await?;
 
         if !(200..300).contains(&status) {
             record_dh_error_metric(&body);
@@ -1361,13 +1225,9 @@ impl OrderApiClient {
             .await
             .map_err(|err| OmsError::HttpError(err.to_string()))?;
 
-        let status = response.status().as_u16();
-        self.check_rate_limit(status, "get_all_forever_orders")?;
-
-        let body = response
-            .text()
-            .await
-            .map_err(|err| OmsError::HttpError(err.to_string()))?;
+        let (status, body) = self
+            .read_body_checked(response, "get_all_forever_orders")
+            .await?;
 
         if !(200..300).contains(&status) {
             record_dh_error_metric(&body);
@@ -1414,13 +1274,9 @@ impl OrderApiClient {
             .await
             .map_err(|err| OmsError::HttpError(err.to_string()))?;
 
-        let status = response.status().as_u16();
-        self.check_rate_limit(status, "place_order_slicing")?;
-
-        let body = response
-            .text()
-            .await
-            .map_err(|err| OmsError::HttpError(err.to_string()))?;
+        let (status, body) = self
+            .read_body_checked(response, "place_order_slicing")
+            .await?;
 
         if !(200..300).contains(&status) {
             record_dh_error_metric(&body);
@@ -1450,13 +1306,9 @@ impl OrderApiClient {
             .await
             .map_err(|err| OmsError::HttpError(err.to_string()))?;
 
-        let status = response.status().as_u16();
-        self.check_rate_limit(status, "get_order_by_correlation_id")?;
-
-        let body = response
-            .text()
-            .await
-            .map_err(|err| OmsError::HttpError(err.to_string()))?;
+        let (status, body) = self
+            .read_body_checked(response, "get_order_by_correlation_id")
+            .await?;
 
         if !(200..300).contains(&status) {
             record_dh_error_metric(&body);
@@ -1482,13 +1334,7 @@ impl OrderApiClient {
             .await
             .map_err(|err| OmsError::HttpError(err.to_string()))?;
 
-        let status = response.status().as_u16();
-        self.check_rate_limit(status, "get_trades")?;
-
-        let body = response
-            .text()
-            .await
-            .map_err(|err| OmsError::HttpError(err.to_string()))?;
+        let (status, body) = self.read_body_checked(response, "get_trades").await?;
 
         if !(200..300).contains(&status) {
             record_dh_error_metric(&body);
@@ -1518,13 +1364,9 @@ impl OrderApiClient {
             .await
             .map_err(|err| OmsError::HttpError(err.to_string()))?;
 
-        let status = response.status().as_u16();
-        self.check_rate_limit(status, "get_trades_for_order")?;
-
-        let body = response
-            .text()
-            .await
-            .map_err(|err| OmsError::HttpError(err.to_string()))?;
+        let (status, body) = self
+            .read_body_checked(response, "get_trades_for_order")
+            .await?;
 
         if !(200..300).contains(&status) {
             record_dh_error_metric(&body);
@@ -1565,13 +1407,9 @@ impl OrderApiClient {
             .await
             .map_err(|err| OmsError::HttpError(err.to_string()))?;
 
-        let status = response.status().as_u16();
-        self.check_rate_limit(status, "activate_kill_switch")?;
-
-        let body = response
-            .text()
-            .await
-            .map_err(|err| OmsError::HttpError(err.to_string()))?;
+        let (status, body) = self
+            .read_body_checked(response, "activate_kill_switch")
+            .await?;
 
         if !(200..300).contains(&status) {
             record_dh_error_metric(&body);
@@ -1604,13 +1442,9 @@ impl OrderApiClient {
             .await
             .map_err(|err| OmsError::HttpError(err.to_string()))?;
 
-        let status = response.status().as_u16();
-        self.check_rate_limit(status, "deactivate_kill_switch")?;
-
-        let body = response
-            .text()
-            .await
-            .map_err(|err| OmsError::HttpError(err.to_string()))?;
+        let (status, body) = self
+            .read_body_checked(response, "deactivate_kill_switch")
+            .await?;
 
         if !(200..300).contains(&status) {
             record_dh_error_metric(&body);
@@ -1639,13 +1473,9 @@ impl OrderApiClient {
             .await
             .map_err(|err| OmsError::HttpError(err.to_string()))?;
 
-        let status = response.status().as_u16();
-        self.check_rate_limit(status, "get_kill_switch_status")?;
-
-        let body = response
-            .text()
-            .await
-            .map_err(|err| OmsError::HttpError(err.to_string()))?;
+        let (status, body) = self
+            .read_body_checked(response, "get_kill_switch_status")
+            .await?;
 
         if !(200..300).contains(&status) {
             record_dh_error_metric(&body);
@@ -1681,13 +1511,9 @@ impl OrderApiClient {
             .await
             .map_err(|err| OmsError::HttpError(err.to_string()))?;
 
-        let status = response.status().as_u16();
-        self.check_rate_limit(status, "configure_pnl_exit")?;
-
-        let body = response
-            .text()
-            .await
-            .map_err(|err| OmsError::HttpError(err.to_string()))?;
+        let (status, body) = self
+            .read_body_checked(response, "configure_pnl_exit")
+            .await?;
 
         if !(200..300).contains(&status) {
             record_dh_error_metric(&body);
@@ -1713,13 +1539,7 @@ impl OrderApiClient {
             .await
             .map_err(|err| OmsError::HttpError(err.to_string()))?;
 
-        let status = response.status().as_u16();
-        self.check_rate_limit(status, "stop_pnl_exit")?;
-
-        let body = response
-            .text()
-            .await
-            .map_err(|err| OmsError::HttpError(err.to_string()))?;
+        let (status, body) = self.read_body_checked(response, "stop_pnl_exit").await?;
 
         if !(200..300).contains(&status) {
             record_dh_error_metric(&body);
@@ -1752,13 +1572,9 @@ impl OrderApiClient {
             .await
             .map_err(|err| OmsError::HttpError(err.to_string()))?;
 
-        let status = response.status().as_u16();
-        self.check_rate_limit(status, "get_pnl_exit_status")?;
-
-        let body = response
-            .text()
-            .await
-            .map_err(|err| OmsError::HttpError(err.to_string()))?;
+        let (status, body) = self
+            .read_body_checked(response, "get_pnl_exit_status")
+            .await?;
 
         if !(200..300).contains(&status) {
             record_dh_error_metric(&body);
@@ -1802,19 +1618,98 @@ impl OrderApiClient {
         Ok(())
     }
 
-    /// Handles a JSON response with status check and 429 handling.
+    /// Body-aware HTTP 429 check (Wave-28 OMS-C2): Dhan pairs HTTP 429 with a
+    /// JSON body carrying `DATA-805` (`{"data":{"805":"Too many requests..."}}`)
+    /// or `DH-904`. Preserving `DhanApiError` whenever the body carries a known
+    /// Dhan error code lets `run_order_ladder` immediately trip `StopAllCooldown`
+    /// on 805 instead of retrying 3× on the DH-904 ladder. Bare/untyped 429s
+    /// still return `OmsError::DhanRateLimited`.
+    fn check_rate_limit_with_body(
+        &self,
+        status: u16,
+        operation: &str,
+        body: &str,
+    ) -> Result<(), OmsError> {
+        if status == HTTP_TOO_MANY_REQUESTS {
+            let class = error_taxonomy::classify_dhan_error(status, body);
+            if !matches!(
+                class,
+                error_taxonomy::DhanErrorClass::Http429NoCode
+                    | error_taxonomy::DhanErrorClass::Dh904
+            ) {
+                record_dh_error_metric(body);
+                return Err(OmsError::DhanApiError {
+                    status_code: status,
+                    message: body.to_owned(),
+                });
+            }
+            if class == error_taxonomy::DhanErrorClass::Dh904 {
+                record_dh_error_metric(body);
+            }
+            return self.check_rate_limit(status, operation);
+        }
+        Ok(())
+    }
+
+    /// Reads the response body and runs body-aware HTTP 429 checking
+    /// (Wave-28 OMS-C2 + Reviewer 2): if HTTP 429 headers arrived and the
+    /// peer drops the connection mid-body, falls back to an empty body so
+    /// `check_rate_limit_with_body` returns `DhanRateLimited` rather than
+    /// misclassifying a 429 as an ambiguous `HttpError`.
+    async fn read_body_checked(
+        &self,
+        response: reqwest::Response,
+        operation: &str,
+    ) -> Result<(u16, String), OmsError> {
+        let status = response.status().as_u16();
+        let body = if status == HTTP_TOO_MANY_REQUESTS {
+            response.text().await.unwrap_or_default()
+        } else {
+            response
+                .text()
+                .await
+                .map_err(|err| OmsError::HttpError(err.to_string()))?
+        };
+        self.check_rate_limit_with_body(status, operation, &body)?;
+        Ok((status, body))
+    }
+
+    /// Checks a no-body success response (`modify`, `cancel`, `convert_position`):
+    /// returns `Ok(())` on `2xx`, otherwise reads the error body (falling back
+    /// to empty on truncated HTTP 429) and runs `check_rate_limit_with_body`
+    /// before surfacing `DhanApiError`.
+    async fn check_empty_success_response(
+        &self,
+        response: reqwest::Response,
+        operation: &str,
+    ) -> Result<(), OmsError> {
+        let status = response.status().as_u16();
+        if !(200..300).contains(&status) {
+            let body = if status == HTTP_TOO_MANY_REQUESTS {
+                response.text().await.unwrap_or_default()
+            } else {
+                response
+                    .text()
+                    .await
+                    .map_err(|err| OmsError::HttpError(err.to_string()))?
+            };
+            self.check_rate_limit_with_body(status, operation, &body)?;
+            record_dh_error_metric(&body);
+            return Err(OmsError::DhanApiError {
+                status_code: status,
+                message: body,
+            });
+        }
+        Ok(())
+    }
+
+    /// Handles a JSON response with status check and body-aware 429 handling.
     async fn handle_json_response(
         &self,
         response: reqwest::Response,
         operation: &str,
     ) -> Result<DhanOrderResponse, OmsError> {
-        let status = response.status().as_u16();
-        self.check_rate_limit(status, operation)?;
-
-        let body = response
-            .text()
-            .await
-            .map_err(|err| OmsError::HttpError(err.to_string()))?;
+        let (status, body) = self.read_body_checked(response, operation).await?;
 
         if !(200..300).contains(&status) {
             record_dh_error_metric(&body);
@@ -6214,6 +6109,33 @@ mod tests {
         // record_dh_error_metric must never panic on a hostile / empty body.
         record_dh_error_metric(r#"{"errorCode":"<script>alert(1)</script>"}"#);
         record_dh_error_metric("");
+    }
+
+    #[tokio::test]
+    async fn test_wave28_http_429_data_805_trips_stop_all_cooldown_on_first_attempt() {
+        let body = r#"{"data":{"805":"Too many requests. Further requests may result in user being blocked."},"status":"failed"}"#;
+        let (base_url, handle) = start_mock_server(429, body).await;
+        let client = make_test_client(&base_url);
+        let req = make_test_place_request();
+        let err = client
+            .place_order_with_policy("jwt", &req)
+            .await
+            .expect_err("HTTP 429 + data.805 must fail");
+        assert!(
+            matches!(
+                err,
+                OmsError::DhanApiError {
+                    status_code: 429,
+                    ..
+                }
+            ),
+            "HTTP 429 with DATA-805 body must preserve DhanApiError, got {err:?}"
+        );
+        assert!(
+            client.check_stop_all_latch().is_err(),
+            "HTTP 429 + data.805 must immediately engage STOP-ALL cooldown on attempt 1"
+        );
+        handle.await.unwrap();
     }
 
     proptest::proptest! {

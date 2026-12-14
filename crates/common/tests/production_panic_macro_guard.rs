@@ -68,7 +68,20 @@ const ALLOWLIST: &[(&str, usize, &str)] = &[
 /// happens to live in `src/`.
 const NOT_PRODUCTION: &[&str] = &["tv_guarantees.rs", "tests.rs"];
 
-const NEEDLES: [&str; 4] = ["unreachable!(", "panic!(", "todo!(", "unimplemented!("];
+const NEEDLES: [&str; 12] = [
+    "unreachable!(",
+    "unreachable![",
+    "unreachable!{",
+    "panic!(",
+    "panic![",
+    "panic!{",
+    "todo!(",
+    "todo![",
+    "todo!{",
+    "unimplemented!(",
+    "unimplemented![",
+    "unimplemented!{",
+];
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))

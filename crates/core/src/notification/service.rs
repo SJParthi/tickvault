@@ -917,12 +917,23 @@ impl NotificationService {
                     );
                 }
                 // SNS-SMS leg rides the FIRST page exactly once per episode
-                // open (severity routing contract unchanged).
+                // open (severity routing contract unchanged; Wave-28 CHAOS-E1:
+                // also gated by `sns_permits` so stalled SNS cannot pile up).
                 if severity >= Severity::High
                     && let (Some(sns), Some(phone)) = (sns_client, sns_phone_number)
                 {
-                    let sms_text = strip_html_tags(&message);
-                    send_sns_sms(sns, phone, &sms_text).await;
+                    match self.sns_permits.try_acquire() {
+                        Ok(_permit) => {
+                            let sms_text = strip_html_tags(&message);
+                            send_sns_sms(sns, phone, &sms_text).await;
+                        }
+                        Err(_) => {
+                            record_sns_sms_failure(
+                                SNS_SMS_FAILED_PUBLISH,
+                                "sns inflight concurrency cap reached",
+                            );
+                        }
+                    }
                 }
                 self.persist_episodes();
             }
@@ -2510,11 +2521,14 @@ impl InflightAlertTask {
             .saturating_add(1);
         if !inflight_cap_admits(now, admit_past_cap) {
             ALERT_SEND_TASKS_INFLIGHT.fetch_sub(1, Ordering::Relaxed);
-            note_inflight_cap_refusal();
+            note_inflight_cap_refusal(now > ALERT_SEND_TASKS_HARD_CAP);
             return None;
         }
         if now <= ALERT_SEND_TASKS_SOFT_CAP / 2 {
             INFLIGHT_CAP_LATCHED.store(false, Ordering::Relaxed);
+        }
+        if now <= ALERT_SEND_TASKS_HARD_CAP / 2 {
+            INFLIGHT_HARD_CAP_LATCHED.store(false, Ordering::Relaxed);
         }
         publish_inflight_alert_tasks(now);
         Some(Self)
@@ -2529,14 +2543,27 @@ impl InflightAlertTask {
 /// any measured storm; the cap bounds memory if Telegram stalls for long.
 pub(crate) const ALERT_SEND_TASKS_SOFT_CAP: u64 = 256;
 
-/// One `warn!` per crossing of the cap; cleared once the count falls to
+/// Absolute ceiling on concurrent alert-send tasks even for High/Critical/Resolve
+/// pages (Wave-28 CHAOS-E1): during a total Telegram blackout where every send
+/// blocks on timeouts/retries, an unbounded High/Critical bypass can exhaust
+/// tokio tasks, sockets, and memory. 512 preserves 256 reserved slots strictly
+/// above the soft cap for High/Critical/Resolve while keeping RAM/FDs bounded.
+pub(crate) const ALERT_SEND_TASKS_HARD_CAP: u64 = 512;
+
+/// One `warn!` per crossing of the soft cap; cleared once the count falls to
 /// half of it.
 static INFLIGHT_CAP_LATCHED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// One `error!` per crossing of the hard cap (High/Critical/Resolve dropped);
+/// cleared once the count falls to half of the hard cap.
+static INFLIGHT_HARD_CAP_LATCHED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 /// Whether an alert may start a send task past [`ALERT_SEND_TASKS_SOFT_CAP`]:
-/// High and Critical always, and an episode recovery edge always, so a
-/// bubble that opened is never left without its close. Pure, O(1).
+/// High and Critical always (up to [`ALERT_SEND_TASKS_HARD_CAP`]), and an
+/// episode recovery edge always, so a bubble that opened is never left without
+/// its close. Pure, O(1).
 pub(crate) fn admits_past_inflight_cap(
     severity: Severity,
     episode_role: Option<super::episode::EpisodeRole>,
@@ -2546,12 +2573,25 @@ pub(crate) fn admits_past_inflight_cap(
 
 /// Whether a task that would make `now` running tasks is admitted. Pure, O(1).
 fn inflight_cap_admits(now: u64, admit_past_cap: bool) -> bool {
+    if now > ALERT_SEND_TASKS_HARD_CAP {
+        return false;
+    }
     admit_past_cap || now <= ALERT_SEND_TASKS_SOFT_CAP
 }
 
-fn note_inflight_cap_refusal() {
+fn note_inflight_cap_refusal(hard_cap_hit: bool) {
     metrics::counter!("tv_telegram_dropped_total", "reason" => "inflight_cap").increment(1);
-    if !INFLIGHT_CAP_LATCHED.swap(true, Ordering::Relaxed) {
+    if hard_cap_hit {
+        if !INFLIGHT_HARD_CAP_LATCHED.swap(true, Ordering::Relaxed) {
+            error!(
+                target: "notification",
+                code = tickvault_common::error_code::ErrorCode::Telegram01Dropped.code_str(),
+                source = "inflight_hard_cap",
+                cap = ALERT_SEND_TASKS_HARD_CAP,
+                "notification: inflight alert-send HARD cap hit; even High/Critical/Resolve alerts are being dropped until Telegram backlog clears"
+            );
+        }
+    } else if !INFLIGHT_CAP_LATCHED.swap(true, Ordering::Relaxed) {
         warn!(
             target: "notification",
             code = tickvault_common::error_code::ErrorCode::Telegram01Dropped.code_str(),
@@ -5263,7 +5303,11 @@ mod tests {
         assert!(inflight_cap_admits(ALERT_SEND_TASKS_SOFT_CAP, false));
         assert!(!inflight_cap_admits(ALERT_SEND_TASKS_SOFT_CAP + 1, false));
         assert!(inflight_cap_admits(ALERT_SEND_TASKS_SOFT_CAP + 1, true));
-        assert!(inflight_cap_admits(u64::MAX, true));
+        assert!(inflight_cap_admits(ALERT_SEND_TASKS_HARD_CAP, true));
+        assert!(
+            !inflight_cap_admits(ALERT_SEND_TASKS_HARD_CAP + 1, true),
+            "even High/Critical/Resolve tasks must stop at ALERT_SEND_TASKS_HARD_CAP"
+        );
     }
 
     #[test]

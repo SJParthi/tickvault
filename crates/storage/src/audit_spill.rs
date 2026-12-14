@@ -716,6 +716,12 @@ struct AuditSpillAckState {
     last_ack_probes: u64,
     rejected_rows: u64,
     rows_in_file: u64,
+    /// When `Some(status)`, the file had earlier chunks accepted (HTTP 2xx)
+    /// and a later chunk permanently refused (`status`). Quarantine is deferred
+    /// until DA-13b confirms the accepted prefix so a mid-round WAL suspension
+    /// rewinds and replays the whole file instead of losing Chunk 1 (Reviewer 2 HIGH #6).
+    refused_status: Option<u16>,
+    accepted_rows: u64,
 }
 
 impl AuditSpillAckState {
@@ -962,6 +968,71 @@ async fn drain_with_streak_and_view(
         {
             match ack.confirm_status(v) {
                 Ok(true) => {
+                    if let Some(status) = ack.refused_status {
+                        match crate::off_worker::off_worker(|| quarantine(dir, &path)) {
+                            Ok(target) => {
+                                map.remove(&path);
+                                let landed = ack.accepted_rows.min(ack.rows_in_file);
+                                if landed > 0 {
+                                    outcome.rows_replayed =
+                                        outcome.rows_replayed.saturating_add(landed);
+                                    metrics::counter!(
+                                        "tv_audit_spill_replayed_rows_total",
+                                        "table" => name
+                                    )
+                                    .increment(landed);
+                                }
+                                let lost_rows = ack.rows_in_file.saturating_sub(landed);
+                                outcome.files_quarantined =
+                                    outcome.files_quarantined.saturating_add(1);
+                                metrics::counter!(
+                                    "tv_audit_spill_quarantined_rows_total",
+                                    "table" => name
+                                )
+                                .increment(lost_rows);
+                                if table.counts_as_order_chain_loss() {
+                                    metrics::counter!(
+                                        CHAIN_LOST_COUNTER,
+                                        "source" => table.lost_source()
+                                    )
+                                    .increment(lost_rows);
+                                }
+                                error!(
+                                    code = code,
+                                    table = name,
+                                    status,
+                                    rows = lost_rows,
+                                    accepted_rows = landed,
+                                    path = %target.display(),
+                                    "{code}: DA-13b confirmed earlier chunks; quarantined permanently refused audit spill file ({lost_rows} row(s) set aside, not deleted)"
+                                );
+                                if streak.record(status) {
+                                    outcome.stopped_on_refusal_streak = true;
+                                    outcome.failed = true;
+                                    error!(
+                                        code = code,
+                                        table = name,
+                                        status,
+                                        "{code}: QuestDB refused several {name} spill files in a row the same way; the round stops and the rest of the backlog waits on disk for a fix instead of being set aside"
+                                    );
+                                    break;
+                                }
+                                continue;
+                            }
+                            Err(err) => {
+                                error!(
+                                    code = code,
+                                    table = name,
+                                    status,
+                                    path = %path.display(),
+                                    %err,
+                                    "{code}: confirmed partially-accepted refused audit spill file could not be set aside — stopping round"
+                                );
+                                outcome.failed = true;
+                                break;
+                            }
+                        }
+                    }
                     if finalize_accepted_file(
                         &path,
                         table,
@@ -1062,6 +1133,8 @@ async fn drain_with_streak_and_view(
                         last_ack_probes: post.clean_probes,
                         rejected_rows,
                         rows_in_file: rows,
+                        refused_status: None,
+                        accepted_rows: 0,
                     };
                     if map.insert_bounded(path.clone(), ack) {
                         outcome.files_awaiting_confirm =
@@ -1098,62 +1171,105 @@ async fn drain_with_streak_and_view(
             PostVerdict::Refused {
                 status,
                 accepted_rows,
-            } => match crate::off_worker::off_worker(|| quarantine(dir, &path)) {
-                Ok(target) => {
-                    // Rows of earlier chunks of the same file already landed;
-                    // credit them as replayed and count only the rest as lost.
-                    let landed = accepted_rows.min(rows);
-                    if landed > 0 {
-                        outcome.rows_replayed = outcome.rows_replayed.saturating_add(landed);
-                        metrics::counter!("tv_audit_spill_replayed_rows_total", "table" => name)
-                            .increment(landed);
-                    }
-                    let lost_rows = rows.saturating_sub(landed);
-                    outcome.files_quarantined = outcome.files_quarantined.saturating_add(1);
-                    metrics::counter!("tv_audit_spill_quarantined_rows_total", "table" => name)
-                        .increment(lost_rows);
-                    if table.counts_as_order_chain_loss() {
-                        metrics::counter!(CHAIN_LOST_COUNTER, "source" => table.lost_source())
-                            .increment(lost_rows);
-                    }
-                    error!(
-                        code = code,
-                        table = name,
-                        status,
-                        rows = lost_rows,
-                        accepted_rows = landed,
-                        path = %target.display(),
-                        "{code}: QuestDB permanently refused an audit spill file — \
-                         {lost_rows} row(s) set aside in quarantine (kept, not deleted)"
-                    );
-                    if streak.record(status) {
-                        outcome.stopped_on_refusal_streak = true;
+            } => {
+                // Wave-28 (DB-H3 + Reviewer 2 HIGH #6): when earlier chunks of
+                // this file were acked before a later chunk was refused, defer
+                // quarantine until DA-13b confirmation (2 clean probes +
+                // WATERMARK_DURABILITY_LAG_SECS with zero intervening episodes)
+                // so a silent mid-round WAL suspension rewinds and replays the
+                // whole file instead of losing Chunk 1.
+                if accepted_rows > 0
+                    && let Some(v) = view
+                {
+                    let post = fresh_sink_view(v);
+                    let pre_ep = pre_post.map_or(post.suspect_episodes, |p| p.suspect_episodes);
+                    if post.suspect || post.suspect_episodes != pre_ep {
+                        warn!(
+                            code = code,
+                            table = name,
+                            status,
+                            accepted_rows,
+                            path = %path.display(),
+                            "QuestDB turned suspect before audit spill refusal on partially-accepted file; keeping file staged instead of quarantining"
+                        );
                         outcome.failed = true;
+                        break;
+                    }
+                    if let Some(map) = confirm.as_deref_mut() {
+                        let ack = AuditSpillAckState {
+                            first_episode: pre_ep,
+                            last_ack_secs: post.now_unix_secs,
+                            last_ack_probes: post.clean_probes,
+                            rejected_rows: 0,
+                            rows_in_file: rows,
+                            refused_status: Some(status),
+                            accepted_rows,
+                        };
+                        outcome.files_awaiting_confirm =
+                            outcome.files_awaiting_confirm.saturating_add(1);
+                        if !map.insert_bounded(path.clone(), ack) {
+                            break;
+                        }
+                        continue;
+                    }
+                }
+                match crate::off_worker::off_worker(|| quarantine(dir, &path)) {
+                    Ok(target) => {
+                        // Rows of earlier chunks of the same file already landed;
+                        // credit them as replayed and count only the rest as lost.
+                        let landed = accepted_rows.min(rows);
+                        if landed > 0 {
+                            outcome.rows_replayed = outcome.rows_replayed.saturating_add(landed);
+                            metrics::counter!("tv_audit_spill_replayed_rows_total", "table" => name)
+                            .increment(landed);
+                        }
+                        let lost_rows = rows.saturating_sub(landed);
+                        outcome.files_quarantined = outcome.files_quarantined.saturating_add(1);
+                        metrics::counter!("tv_audit_spill_quarantined_rows_total", "table" => name)
+                            .increment(lost_rows);
+                        if table.counts_as_order_chain_loss() {
+                            metrics::counter!(CHAIN_LOST_COUNTER, "source" => table.lost_source())
+                                .increment(lost_rows);
+                        }
                         error!(
                             code = code,
                             table = name,
                             status,
-                            "{code}: QuestDB refused several {name} spill files in a row the \
+                            rows = lost_rows,
+                            accepted_rows = landed,
+                            path = %target.display(),
+                            "{code}: QuestDB permanently refused an audit spill file — \
+                             {lost_rows} row(s) set aside in quarantine (kept, not deleted)"
+                        );
+                        if streak.record(status) {
+                            outcome.stopped_on_refusal_streak = true;
+                            outcome.failed = true;
+                            error!(
+                                code = code,
+                                table = name,
+                                status,
+                                "{code}: QuestDB refused several {name} spill files in a row the \
                              same way; the round stops and the rest of the backlog waits on \
                              disk for a fix instead of being set aside"
+                            );
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        error!(
+                            code = code,
+                            table = name,
+                            status,
+                            path = %path.display(),
+                            %err,
+                            "{code}: QuestDB refused an audit spill file and it could not be \
+                             set aside — the round stops so it is not skipped silently"
                         );
+                        outcome.failed = true;
                         break;
                     }
                 }
-                Err(err) => {
-                    error!(
-                        code = code,
-                        table = name,
-                        status,
-                        path = %path.display(),
-                        %err,
-                        "{code}: QuestDB refused an audit spill file and it could not be \
-                         set aside — the round stops so it is not skipped silently"
-                    );
-                    outcome.failed = true;
-                    break;
-                }
-            },
+            }
             PostVerdict::Transient => {
                 outcome.failed = true;
                 break;
@@ -2352,6 +2468,7 @@ mod tests {
             last_ack_probes: 10,
             rejected_rows: 0,
             rows_in_file: 2,
+            ..AuditSpillAckState::default()
         };
         let mut paths = Vec::with_capacity(MAX_AUDIT_SPILL_CONFIRM_ENTRIES);
         for i in 0..MAX_AUDIT_SPILL_CONFIRM_ENTRIES {
@@ -2433,6 +2550,7 @@ mod tests {
             last_ack_probes: 10,
             rejected_rows: 0,
             rows_in_file: 2,
+            ..AuditSpillAckState::default()
         };
         let settled_view = SpillSinkView {
             suspect: false,

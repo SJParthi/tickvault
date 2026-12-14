@@ -431,35 +431,42 @@ pub fn send_output(
             }
         }
         ChainOutput::Cmd(cmd) => {
-            let execution = match &cmd {
-                PaperCmd::Execute(x) => Some((x.base.clone(), paper_rows::position_report(x, 0))),
-                PaperCmd::Mark { .. } => None,
-            };
-            if cmd_tx.try_send(cmd).is_err() {
-                drops.cmds = drops.cmds.saturating_add(1);
-                metrics::counter!(CMD_DROPPED_COUNTER).increment(1);
-                if drops.cmds.is_power_of_two() {
-                    error!(
-                        code = ErrorCode::OrderReady01GateRefused.code_str(),
-                        source = "live_fill_cmd_queue_full",
-                        dropped = drops.cmds,
-                        "live paper fill chain: a paper command was dropped — the order \
-                         runtime's channel was full or closed"
-                    );
-                }
-                if let Some((mut row, unsent)) = execution {
-                    row.event = LiveOrderEventKind::Reject;
-                    row.seq = 2;
-                    row.ts_ist_nanos = wall_ist_ns();
-                    row.reason = Some(PAPER_QUEUE_FULL_REASON.to_owned());
-                    if events_tx.try_send(row).is_err() {
-                        drops.events = drops.events.saturating_add(1);
-                        metrics::counter!(EVENTS_DROPPED_COUNTER).increment(1);
+            let is_exec = matches!(cmd, PaperCmd::Execute(_));
+            match cmd_tx.try_send(cmd) {
+                Ok(()) => {
+                    if is_exec {
+                        metrics::counter!(ORDERS_SENT_COUNTER).increment(1);
                     }
-                    return Some(unsent);
                 }
-            } else if execution.is_some() {
-                metrics::counter!(ORDERS_SENT_COUNTER).increment(1);
+                Err(
+                    tickvault_core::websocket::frame_ring::FrameRingTrySendError::Full(rejected)
+                    | tickvault_core::websocket::frame_ring::FrameRingTrySendError::Closed(rejected),
+                ) => {
+                    drops.cmds = drops.cmds.saturating_add(1);
+                    metrics::counter!(CMD_DROPPED_COUNTER).increment(1);
+                    if drops.cmds.is_power_of_two() {
+                        error!(
+                            code = ErrorCode::OrderReady01GateRefused.code_str(),
+                            source = "live_fill_cmd_queue_full",
+                            dropped = drops.cmds,
+                            "live paper fill chain: a paper command was dropped — the order \
+                             runtime's channel was full or closed"
+                        );
+                    }
+                    if let PaperCmd::Execute(x) = rejected {
+                        let unsent = paper_rows::position_report(&x, 0);
+                        let mut row = x.base;
+                        row.event = LiveOrderEventKind::Reject;
+                        row.seq = 2;
+                        row.ts_ist_nanos = wall_ist_ns();
+                        row.reason = Some(PAPER_QUEUE_FULL_REASON.to_owned());
+                        if events_tx.try_send(row).is_err() {
+                            drops.events = drops.events.saturating_add(1);
+                            metrics::counter!(EVENTS_DROPPED_COUNTER).increment(1);
+                        }
+                        return Some(unsent);
+                    }
+                }
             }
         }
     }

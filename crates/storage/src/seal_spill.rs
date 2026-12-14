@@ -2779,15 +2779,33 @@ fn dirs_have_pending_seal_files(spill_dir: &Path, dlq_dir: &Path) -> bool {
         dlq_dir.to_path_buf(),
         dlq_dir.join(crate::seal_writer_task::SEAL_REPLAYING_SUBDIR),
     ] {
-        let Ok(entries) = std::fs::read_dir(&folder) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            if name.to_str().is_some_and(is_seal_file_name)
-                && entry.file_type().is_ok_and(|t| t.is_file())
-            {
+        let entries = match std::fs::read_dir(&folder) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                // Wave-28 (DB-W27-3): fail CLOSED on non-NotFound I/O errors
+                // (e.g. EACCES, EMFILE, EIO) so DailyExporter never seals DONE
+                // when pending spill/DLQ visibility is broken.
+                warn!(
+                    folder = %folder.display(),
+                    error = %err,
+                    "seal_spill: read_dir failed while checking pending spill/DLQ files — failing closed (treating as pending)"
+                );
                 return true;
+            }
+        };
+        for entry_res in entries {
+            let Ok(entry) = entry_res else {
+                return true;
+            };
+            let name = entry.file_name();
+            if name.to_str().is_some_and(is_seal_file_name) {
+                match entry.file_type() {
+                    Ok(t) if t.is_file() => return true,
+                    Ok(_) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(_) => return true,
+                }
             }
         }
     }

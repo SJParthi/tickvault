@@ -3303,7 +3303,7 @@ impl AppliedWatermark {
         {
             return false; // another thread took this interval
         }
-        self.persist_now();
+        self.persist_at_locked(None, false);
         true
     }
 
@@ -3320,7 +3320,7 @@ impl AppliedWatermark {
     /// a stop after the close needs no special case; a stop inside a busy
     /// minute leaves the next boot replaying that minute, which DEDUP absorbs.
     pub fn persist_now(&self) {
-        self.persist_at(mono_nanos());
+        self.persist_at_locked(None, true);
     }
 
     /// [`Self::persist_now`] at an explicit monotonic instant (tests drive the
@@ -3331,25 +3331,42 @@ impl AppliedWatermark {
     /// [`Self::persist_now`].
     #[doc(hidden)]
     pub fn persist_at(&self, mono_now: u64) {
+        self.persist_at_locked(Some(mono_now), true);
+    }
+
+    /// Shared persist implementation (Wave-28 CONC-H2): explicit `persist_now`
+    /// / `persist_at` pass `wait = true` (blocking `.lock()` in fixed order
+    /// `persist_lock -> ranges`) so shutdown / post-mutation persists are never
+    /// silently dropped when a concurrent persist holds the lock; periodic
+    /// `persist_if_due` passes `wait = false` (`try_lock`) to avoid blocking
+    /// writer loops. When `mono_now` is `None`, the monotonic clock is sampled
+    /// AFTER acquiring both locks so a waited thread never feeds a stale
+    /// pre-lock timestamp into [`DurabilityLag`].
+    fn persist_at_locked(&self, mono_now: Option<u64>, wait: bool) {
         let Some((path, tmp)) = self.paths.get() else {
             return;
         };
-        // Serialise concurrent persists from the two sink threads. A held lock
-        // means a snapshot at most one interval old is being written; skip.
-        let mut lag = match self.persist_lock.try_lock() {
-            Ok(guard) => guard,
-            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => return,
+        let mut lag = if wait {
+            self.persist_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        } else {
+            match self.persist_lock.try_lock() {
+                Ok(guard) => guard,
+                Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => return,
+            }
         };
-        // 2026-10-20: the ranges are read under their own lock, held through
-        // the write, so the pad written below names the sidecar that holds
-        // exactly these ranges. A range mutation in progress holds it; skip,
-        // the mutating caller persists right after. RAM ranges not yet
-        // durable (a failed sidecar write) are written first.
-        let mut state = match self.ranges.try_lock() {
-            Ok(guard) => guard,
-            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => return,
+        let mut state = if wait {
+            self.ranges
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        } else {
+            match self.ranges.try_lock() {
+                Ok(guard) => guard,
+                Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => return,
+            }
         };
         let bounded = self.bound_known_overflow_locked(&mut state);
         if bounded || (state.durable_gen == 0 && !state.ranges.is_empty()) {
@@ -3357,7 +3374,8 @@ impl AppliedWatermark {
         }
         // The lock stays held through the write: two persists racing on the
         // same tmp path would refuse each other at `create_new`.
-        let mut snap = self.durable_view(&mut lag, mono_now, &state);
+        let effective_now = mono_now.unwrap_or_else(mono_nanos);
+        let mut snap = self.durable_view(&mut lag, effective_now, &state);
         snap.persisted_at_nanos = wall_nanos();
         let bytes = snap.to_bytes();
         let written = write_fresh(tmp, &bytes).and_then(|()| std::fs::rename(tmp, path));
