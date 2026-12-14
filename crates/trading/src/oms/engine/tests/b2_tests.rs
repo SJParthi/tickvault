@@ -783,4 +783,80 @@ mod cases {
         );
         handle2.abort();
     }
+
+    #[tokio::test]
+    async fn test_wave27_apply_exit_error_policy_all_taxonomy_arms_and_modify_cancel_halt() {
+        // 1) Direct unit coverage of every apply_exit_error_policy arm:
+        //    unclassified -> CB failure, DATA-806 -> poison readiness,
+        //    DATA-805 -> STOP-ALL episode, DH-901 -> token rotation request.
+        let (mut oms, _calls, rot) = make_live_oms_counting("http://127.0.0.1:1");
+        install_ready(&mut oms);
+
+        let (halted, suppress) = oms.apply_exit_error_policy(
+            &OmsError::OrderNotFound {
+                order_id: "X".to_owned(),
+            },
+            OrderEndpoint::Place,
+        );
+        assert!(halted.is_none() && !suppress);
+        assert_eq!(oms.circuit_breaker.failure_count(), 1);
+
+        let err806 = OmsError::DhanApiError {
+            status_code: 400,
+            message:
+                r#"{"errorType":"DATA_ERROR","errorCode":"806","errorMessage":"not subscribed"}"#
+                    .to_owned(),
+        };
+        let (halted806, suppress806) = oms.apply_exit_error_policy(&err806, OrderEndpoint::Place);
+        assert!(halted806.is_none() && !suppress806);
+
+        let err805 = OmsError::DhanApiError {
+            status_code: 400,
+            message: r#"{"errorType":"DATA_ERROR","errorCode":"805","errorMessage":"too many"}"#
+                .to_owned(),
+        };
+        let (halted805, suppress805) = oms.apply_exit_error_policy(&err805, OrderEndpoint::Place);
+        assert!(halted805.is_none() && suppress805);
+
+        let err901 = OmsError::DhanApiError {
+            status_code: 401,
+            message: r#"{"errorType":"AUTH","errorCode":"DH-901","errorMessage":"invalid"}"#
+                .to_owned(),
+        };
+        let (halted901, suppress901) = oms.apply_exit_error_policy(&err901, OrderEndpoint::Place);
+        assert!(halted901.is_none() && !suppress901);
+        assert!(rot.load(std::sync::atomic::Ordering::Relaxed) >= 1);
+
+        // 2) Live modify_super_order_leg and cancel_super_order_leg propagate DH-902 halt.
+        let dh902 =
+            r#"{"errorType":"ORDER_ERROR","errorCode":"DH-902","errorMessage":"segment inactive"}"#;
+        let (base_m, handle_m) = start_oms_mock(400, dh902).await;
+        let mut oms_m = make_live_oms(&base_m);
+        install_ready(&mut oms_m);
+        insert_tracked_super(&mut oms_m, "SO-M1", "PENDING", 75);
+        let mod_err = oms_m
+            .modify_super_order_leg(
+                "SO-M1",
+                ModifySuperOrderLeg::Target {
+                    target_price: 120.0,
+                },
+            )
+            .await
+            .expect_err("DH-902 must halt on modify_super_order_leg");
+        assert!(matches!(mod_err, OmsError::OrderPathHalted { .. }));
+        assert!(oms_m.is_order_halted());
+        handle_m.abort();
+
+        let (base_c, handle_c) = start_oms_mock(400, dh902).await;
+        let mut oms_c = make_live_oms(&base_c);
+        install_ready(&mut oms_c);
+        insert_tracked_super(&mut oms_c, "SO-C1", "PENDING", 75);
+        let cancel_err = oms_c
+            .cancel_super_order_leg("SO-C1", OrderLeg::TargetLeg)
+            .await
+            .expect_err("DH-902 must halt on cancel_super_order_leg");
+        assert!(matches!(cancel_err, OmsError::OrderPathHalted { .. }));
+        assert!(oms_c.is_order_halted());
+        handle_c.abort();
+    }
 }

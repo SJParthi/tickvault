@@ -1597,6 +1597,11 @@ pub fn tool_git_recent_log(ctx: &Ctx, limit: i64) -> Value {
         "count": commits.len(),
         "commits": commits,
     });
+    attach_truncated_stderr(&mut reply, &out);
+    reply
+}
+
+fn attach_truncated_stderr(reply: &mut Value, out: &ProcResult) {
     if out.truncated
         && let Some(obj) = reply.as_object_mut()
     {
@@ -1605,6 +1610,34 @@ pub fn tool_git_recent_log(ctx: &Ctx, limit: i64) -> Value {
             json!(legacy_slice_chars(out.stderr.trim(), 1000)),
         );
     }
+}
+
+fn format_docker_status_reply(out: &ProcResult) -> Value {
+    if out.code != 0 {
+        return json!({
+            "ok": false,
+            "exit_code": out.code,
+            "truncated": out.truncated,
+            "stderr": legacy_slice_chars(out.stderr.trim(), 1000),
+        });
+    }
+    let mut containers: Vec<Value> = Vec::new();
+    for line in legacy_splitlines(&out.stdout) {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Ok(v) = serde_json::from_str::<Value>(line) {
+            containers.push(v);
+        }
+    }
+    let mut reply = json!({
+        "ok": !out.truncated,
+        "truncated": out.truncated,
+        "count": containers.len(),
+        "containers": containers,
+    });
+    attach_truncated_stderr(&mut reply, out);
     reply
 }
 
@@ -1642,39 +1675,7 @@ pub fn tool_docker_status(ctx: &Ctx) -> Value {
             return json!({"ok": false, "error": "docker compose ps timed out after 15s"});
         }
     };
-    if out.code != 0 {
-        return json!({
-            "ok": false,
-            "exit_code": out.code,
-            "truncated": out.truncated,
-            "stderr": legacy_slice_chars(out.stderr.trim(), 1000),
-        });
-    }
-    let mut containers: Vec<Value> = Vec::new();
-    for line in legacy_splitlines(&out.stdout) {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        if let Ok(v) = serde_json::from_str::<Value>(line) {
-            containers.push(v);
-        }
-    }
-    let mut reply = json!({
-        "ok": !out.truncated,
-        "truncated": out.truncated,
-        "count": containers.len(),
-        "containers": containers,
-    });
-    if out.truncated
-        && let Some(obj) = reply.as_object_mut()
-    {
-        obj.insert(
-            "stderr".to_string(),
-            json!(legacy_slice_chars(out.stderr.trim(), 1000)),
-        );
-    }
-    reply
+    format_docker_status_reply(&out)
 }
 
 /// O(1) bounded lookup (`<= 24` direct `lstat` probes) for the latest hourly
@@ -2241,26 +2242,8 @@ fn cloudwatch_via_sigv4(
         };
     // Wave-27: validate JSON object shape before parse_cloudwatch_events so
     // HTML proxy pages or corrupt bodies never report ok: true with 0 events.
-    match serde_json::from_str::<Value>(&payload) {
-        Ok(Value::Object(ref map)) if map.get("events").is_none_or(Value::is_array) => {}
-        Ok(_) => {
-            return json!({
-                "ok": false,
-                "source": "cloudwatch_sigv4",
-                "log_group": group,
-                "region": region,
-                "error": "CloudWatch FilterLogEvents returned unexpected JSON shape (expected object with events array)",
-            });
-        }
-        Err(err) => {
-            return json!({
-                "ok": false,
-                "source": "cloudwatch_sigv4",
-                "log_group": group,
-                "region": region,
-                "error": format!("CloudWatch FilterLogEvents returned invalid JSON: {err}"),
-            });
-        }
+    if let Err(err_reply) = validate_cloudwatch_sigv4_payload(&payload, &group, &region) {
+        return err_reply;
     }
     let events = parse_cloudwatch_events(&payload, limit);
     json!({
@@ -2273,6 +2256,30 @@ fn cloudwatch_via_sigv4(
         "returned": events.len(),
         "events": events,
     })
+}
+
+fn validate_cloudwatch_sigv4_payload(
+    payload: &str,
+    group: &str,
+    region: &str,
+) -> Result<(), Value> {
+    match serde_json::from_str::<Value>(payload) {
+        Ok(Value::Object(ref map)) if map.get("events").is_none_or(Value::is_array) => Ok(()),
+        Ok(_) => Err(json!({
+            "ok": false,
+            "source": "cloudwatch_sigv4",
+            "log_group": group,
+            "region": region,
+            "error": "CloudWatch FilterLogEvents returned unexpected JSON shape (expected object with events array)",
+        })),
+        Err(err) => Err(json!({
+            "ok": false,
+            "source": "cloudwatch_sigv4",
+            "log_group": group,
+            "region": region,
+            "error": format!("CloudWatch FilterLogEvents returned invalid JSON: {err}"),
+        })),
+    }
 }
 
 fn decode_capped_reply<E: std::fmt::Display>(
@@ -4253,6 +4260,89 @@ mod failure_arm_tests {
         let tail = tool_tail_errors(&ctx, 5, Some("W27-PROBE"));
         assert_eq!(tail["count"], json!(1));
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_wave27_sigv4_shape_docker_truncation_bare_errors_and_raw_redaction() {
+        // 1) CloudWatch SigV4 payload shape + invalid JSON validation.
+        assert!(validate_cloudwatch_sigv4_payload(r#"{"events":[]}"#, "/tv", "ap-south-1").is_ok());
+        assert!(validate_cloudwatch_sigv4_payload(r#"{}"#, "/tv", "ap-south-1").is_ok());
+        let bad_shape =
+            validate_cloudwatch_sigv4_payload(r#"{"events":"not-an-array"}"#, "/tv", "ap-south-1")
+                .expect_err("non-array events must fail");
+        assert_eq!(bad_shape["ok"], json!(false));
+        assert!(
+            bad_shape["error"]
+                .as_str()
+                .is_some_and(|s| s.contains("unexpected JSON shape"))
+        );
+        let bad_root = validate_cloudwatch_sigv4_payload(r#"[1,2,3]"#, "/tv", "ap-south-1")
+            .expect_err("non-object root must fail");
+        assert_eq!(bad_root["ok"], json!(false));
+        let bad_json = validate_cloudwatch_sigv4_payload("<html>502</html>", "/tv", "ap-south-1")
+            .expect_err("invalid JSON must fail");
+        assert_eq!(bad_json["ok"], json!(false));
+        assert!(
+            bad_json["error"]
+                .as_str()
+                .is_some_and(|s| s.contains("invalid JSON"))
+        );
+
+        // 2) Docker status formatting + truncation surfacing + stderr attachment.
+        let nonzero = format_docker_status_reply(&ProcResult {
+            code: 2,
+            stdout: String::new(),
+            stderr: "daemon down".to_owned(),
+            truncated: true,
+        });
+        assert_eq!(nonzero["ok"], json!(false));
+        assert_eq!(nonzero["exit_code"], json!(2));
+        assert_eq!(nonzero["truncated"], json!(true));
+
+        let ok_reply = format_docker_status_reply(&ProcResult {
+            code: 0,
+            stdout: "\n{\"Name\":\"questdb\"}\nnot-json\n".to_owned(),
+            stderr: String::new(),
+            truncated: false,
+        });
+        assert_eq!(ok_reply["ok"], json!(true));
+        assert_eq!(ok_reply["count"], json!(1));
+        assert!(ok_reply.get("stderr").is_none());
+
+        let trunc_reply = format_docker_status_reply(&ProcResult {
+            code: 0,
+            stdout: "{\"Name\":\"questdb\"}\n".to_owned(),
+            stderr: "output capped".to_owned(),
+            truncated: true,
+        });
+        assert_eq!(trunc_reply["ok"], json!(false));
+        assert_eq!(trunc_reply["truncated"], json!(true));
+        assert_eq!(trunc_reply["stderr"], json!("output capped"));
+
+        // 3) Malformed URL fallback in redact_url_userinfo strips user:pass@.
+        assert_eq!(
+            redact_url_userinfo("http://u:secret@bad host/path"),
+            "http://***@bad host/path"
+        );
+        assert_eq!(redact_url_userinfo("not-a-url"), "not-a-url");
+        assert_eq!(
+            redact_url_userinfo("http://bad host/no-at"),
+            "http://bad host/no-at"
+        );
+
+        // 4) Bare machine/errors.jsonl fallback discovered by iter_errors_jsonl_files.
+        let base = std::env::temp_dir().join(format!("tv_mcp_bare_w27_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let machine = base.join("machine");
+        std::fs::create_dir_all(&machine).unwrap();
+        let bare = machine.join("errors.jsonl");
+        std::fs::write(&bare, "{}\n").unwrap();
+        let found = iter_errors_jsonl_files(&machine);
+        assert!(
+            found.iter().any(|(_, p)| p == &bare),
+            "bare errors.jsonl must be discovered"
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 }
