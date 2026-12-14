@@ -551,10 +551,11 @@ impl OrderUpdateEventsWriter {
             Ok(())
         })();
         if let Err(err) = append_res {
-            if self.buffer.rewind_to_marker().is_err() {
-                self.buffer.clear();
-                self.pending = 0;
-            }
+            crate::audit_spill::rewind_ilp_buffer_after_error(
+                &mut self.buffer,
+                &mut self.pending,
+                None,
+            );
             return Err(err);
         }
         self.pending = self.pending.saturating_add(1);

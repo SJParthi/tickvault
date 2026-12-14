@@ -6282,4 +6282,34 @@ mod tests {
         assert!(kept.is_empty() && kept.capacity() >= RESCUE_BATCH_MAX_SEALS);
         cleanup(&spill, &dlq);
     }
+
+    #[test]
+    fn test_wave27_read_staged_dlq_caps_oversized_and_invalid_utf8_lines() {
+        let (spill, dlq) = temp_pair("wave27-staged-dlq-cap");
+        std::fs::create_dir_all(&dlq).expect("mkdir");
+        let path = dlq.join("seals_v4-2026-12-13.ndjson");
+        let serialized = crate::seal_spill::SerializedSeal::from(&mk_seal(
+            42,
+            0,
+            TfIndex::M1,
+            1_716_023_700,
+            105.0,
+        ));
+        let valid = crate::seal_dlq::SealDlqRecord::from(&serialized);
+        let mut bytes = vec![b'A'; 70 * 1024];
+        bytes.push(b'\n');
+        bytes.extend_from_slice(&[0xFF, 0xFE, b'\n']);
+        bytes.extend_from_slice(serde_json::to_string(&valid).expect("json").as_bytes());
+        bytes.push(b'\n');
+        bytes.extend(std::iter::repeat_n(b'B', 70 * 1024));
+        std::fs::write(&path, &bytes).expect("write");
+        let (seals, undecodable) = read_staged_dlq(&path).expect("read_staged_dlq succeeds");
+        assert_eq!(seals.len(), 1);
+        assert_eq!(seals[0].security_id, 42);
+        assert_eq!(
+            undecodable, 3,
+            "two oversized lines + one invalid UTF-8 line"
+        );
+        cleanup(&spill, &dlq);
+    }
 }

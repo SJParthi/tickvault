@@ -983,15 +983,6 @@ impl LiveOrderEventsWriter {
         }
         let wm = crate::wal_applied_watermark::applied_watermark();
         let pre_episode = wm.suspect_episode_count();
-        if wm.is_sink_suspect() {
-            return match self.spill_or_discard() {
-                Ok(_spilled) => Ok(()),
-                Err(dropped) => anyhow::bail!(
-                    "live_order_events: QuestDB WAL sink suspect and the disk tier \
-                     refused the batch — {dropped} pending row(s) discarded"
-                ),
-            };
-        }
         let rows = self.pending;
         let len = self.committed_len.min(self.buffer.len());
         let saved_bytes = self
@@ -1000,28 +991,33 @@ impl LiveOrderEventsWriter {
             .get(..len)
             .unwrap_or_default()
             .to_vec();
-        let flushed = self
-            .sender
-            .as_mut()
-            .map(|sender| sender.flush(&mut self.buffer));
+        let flushed = if wm.is_sink_suspect() {
+            None
+        } else {
+            self.sender
+                .as_mut()
+                .map(|sender| sender.flush(&mut self.buffer))
+        };
         match flushed {
-            Some(Ok(())) => {
-                if wm.is_sink_suspect() || wm.suspect_episode_count() != pre_episode {
-                    if spill_failed_batch(self.spill.as_ref(), &saved_bytes, rows) {
-                        self.pending = 0;
-                        self.committed_len = 0;
-                        return Ok(());
-                    }
+            Some(Ok(())) => match crate::audit_spill::confirm_or_rescue_post_flush(
+                self.spill.as_ref(),
+                pre_episode,
+                &saved_bytes,
+                rows,
+            ) {
+                Ok(_) => {
+                    self.pending = 0;
+                    self.committed_len = 0;
+                    Ok(())
+                }
+                Err(()) => {
                     let dropped = self.discard_pending();
                     anyhow::bail!(
                         "live_order_events: QuestDB WAL turned suspect mid-flush and the disk tier \
                          refused the batch — {dropped} pending row(s) discarded"
                     );
                 }
-                self.pending = 0;
-                self.committed_len = 0;
-                Ok(())
-            }
+            },
             Some(Err(err)) => match self.spill_or_discard() {
                 Ok(_spilled) => Ok(()),
                 Err(dropped) => Err(anyhow::Error::new(err).context(format!(

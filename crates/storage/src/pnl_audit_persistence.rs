@@ -443,11 +443,11 @@ impl PnlAuditWriter {
             Ok(())
         })();
         if let Err(err) = append_res {
-            if self.buffer.rewind_to_marker().is_err() {
-                self.buffer.clear();
-                self.pending = 0;
-                self.committed_len = 0;
-            }
+            crate::audit_spill::rewind_ilp_buffer_after_error(
+                &mut self.buffer,
+                &mut self.pending,
+                Some(&mut self.committed_len),
+            );
             return Err(err);
         }
         self.pending = self.pending.saturating_add(1);
@@ -495,21 +495,12 @@ impl PnlAuditWriter {
         }
         let wm = crate::wal_applied_watermark::applied_watermark();
         let pre_episode = wm.suspect_episode_count();
-        if wm.is_sink_suspect() {
+        if wm.is_sink_suspect() || self.sender.is_none() {
             return match self.spill_or_discard() {
                 Ok(_spilled) => Ok(()),
                 Err(dropped) => anyhow::bail!(
-                    "pnl_audit: QuestDB WAL sink suspect and the disk tier \
-                     refused the batch — {dropped} pending forensics row(s) discarded"
-                ),
-            };
-        }
-        if self.sender.is_none() {
-            return match self.spill_or_discard() {
-                Ok(_spilled) => Ok(()),
-                Err(dropped) => anyhow::bail!(
-                    "pnl_audit: no ILP sender (QuestDB unreachable) and the disk tier \
-                     refused the batch — {dropped} pending forensics row(s) discarded"
+                    "pnl_audit: no ILP sender (QuestDB unreachable or WAL suspect) \
+                     and the disk tier refused the batch — {dropped} pending forensics row(s) discarded"
                 ),
             };
         }
@@ -526,23 +517,25 @@ impl PnlAuditWriter {
             .as_mut()
             .map(|sender| sender.flush(&mut self.buffer));
         match flushed {
-            Some(Ok(())) => {
-                if wm.is_sink_suspect() || wm.suspect_episode_count() != pre_episode {
-                    if spill_failed_batch(self.spill.as_ref(), &saved_bytes, rows) {
-                        self.pending = 0;
-                        self.committed_len = 0;
-                        return Ok(());
-                    }
+            Some(Ok(())) => match crate::audit_spill::confirm_or_rescue_post_flush(
+                self.spill.as_ref(),
+                pre_episode,
+                &saved_bytes,
+                rows,
+            ) {
+                Ok(_) => {
+                    self.pending = 0;
+                    self.committed_len = 0;
+                    Ok(())
+                }
+                Err(()) => {
                     let dropped = self.discard_pending();
                     anyhow::bail!(
                         "pnl_audit: QuestDB WAL turned suspect mid-flush and the disk tier \
                          refused the batch — {dropped} pending forensics row(s) discarded"
                     );
                 }
-                self.pending = 0;
-                self.committed_len = 0;
-                Ok(())
-            }
+            },
             Some(Err(err)) => match self.spill_or_discard() {
                 Ok(_spilled) => Ok(()),
                 Err(dropped) => Err(anyhow::Error::new(err).context(format!(

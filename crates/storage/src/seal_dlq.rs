@@ -1772,4 +1772,33 @@ mod tests {
         assert_eq!(writer.read_all(now).expect("read"), vec![r1, r2]);
         let _ = std::fs::remove_dir_all(dir);
     }
+
+    #[test]
+    fn test_wave27_read_all_skips_oversized_64k_line_and_fails_closed_on_dir_read() {
+        let dir = temp_dlq_dir("wave27-dlq-cap");
+        let writer = SealDlqWriter::with_dlq_dir_for_test(dir.clone());
+        let now = da14_now();
+        let valid = SealDlqRecord::from(&mk_serialized_seal(13, 0, 0, 1_716_000_900, 100.0));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let mut content = vec![b'X'; 70 * 1024];
+        content.push(b'\n');
+        content.extend_from_slice(serde_json::to_string(&valid).expect("json").as_bytes());
+        content.push(b'\n');
+        // Second oversized line without trailing newline exercises EOF overflow arm too.
+        content.extend(std::iter::repeat_n(b'Y', 70 * 1024));
+        std::fs::write(writer.dlq_path(now), &content).expect("seed");
+        let got = writer
+            .read_all(now)
+            .expect("oversized lines skipped cleanly");
+        assert_eq!(got, vec![valid]);
+
+        // Reading a directory in place of the DLQ file fails closed with Err.
+        let _ = std::fs::remove_file(writer.dlq_path(now));
+        std::fs::create_dir_all(writer.dlq_path(now)).expect("dir at dlq path");
+        assert!(
+            writer.read_all(now).is_err(),
+            "non-Interrupted IO read error must fail closed"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

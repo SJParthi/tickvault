@@ -2772,21 +2772,11 @@ pub(crate) fn staged_dlq_records_for_day(
     Ok(staged)
 }
 
-/// Returns `true` when ANY staged candle spill (`.bin`) or Tier-3 candle DLQ
-/// (`.ndjson`) file is waiting in the production spill or DLQ folders (or
-/// their `replaying/` subfolders) — used by `DailyExporter::pending_reasons`
-/// so past/catch-up Brutex candle exports never seal `DONE` while candles sit
-/// un-replayed on disk.
-pub(crate) fn production_candle_spill_or_dlq_has_pending_files() -> bool {
-    if crate::seal_writer_task::parked_replay_files() > 0 {
-        return true;
-    }
-    let spill_dir = crate::seal_writer_runner::production_spill_dir();
-    let dlq_dir = crate::seal_writer_runner::production_dlq_dir();
+fn dirs_have_pending_seal_files(spill_dir: &Path, dlq_dir: &Path) -> bool {
     for folder in [
-        spill_dir.clone(),
+        spill_dir.to_path_buf(),
         spill_dir.join(crate::seal_writer_task::SEAL_REPLAYING_SUBDIR),
-        dlq_dir.clone(),
+        dlq_dir.to_path_buf(),
         dlq_dir.join(crate::seal_writer_task::SEAL_REPLAYING_SUBDIR),
     ] {
         let Ok(entries) = std::fs::read_dir(&folder) else {
@@ -2802,6 +2792,21 @@ pub(crate) fn production_candle_spill_or_dlq_has_pending_files() -> bool {
         }
     }
     false
+}
+
+/// Returns `true` when ANY staged candle spill (`.bin`) or Tier-3 candle DLQ
+/// (`.ndjson`) file is waiting in the production spill or DLQ folders (or
+/// their `replaying/` subfolders) — used by `DailyExporter::pending_reasons`
+/// so past/catch-up Brutex candle exports never seal `DONE` while candles sit
+/// un-replayed on disk.
+pub(crate) fn production_candle_spill_or_dlq_has_pending_files() -> bool {
+    if crate::seal_writer_task::parked_replay_files() > 0 {
+        return true;
+    }
+    dirs_have_pending_seal_files(
+        &crate::seal_writer_runner::production_spill_dir(),
+        &crate::seal_writer_runner::production_dlq_dir(),
+    )
 }
 
 /// [`staged_spill_records_for_day`] over the production seal spill AND Tier-3
@@ -6236,5 +6241,21 @@ mod pr41c_tests {
             pending || parked == 0,
             "parked={parked} must force pending=true"
         );
+        let root = std::env::temp_dir().join(format!(
+            "tv-seal-pending-dirs-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let spill = root.join("spill");
+        let dlq = root.join("dlq");
+        assert!(!dirs_have_pending_seal_files(&spill, &dlq));
+        std::fs::create_dir_all(&dlq).expect("mkdir dlq");
+        std::fs::write(dlq.join("unrelated.txt"), b"ignore").expect("write unrelated");
+        assert!(!dirs_have_pending_seal_files(&spill, &dlq));
+        std::fs::write(dlq.join("seals_v4-2026-12-13.ndjson"), b"{}\n").expect("write dlq");
+        assert!(dirs_have_pending_seal_files(&spill, &dlq));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

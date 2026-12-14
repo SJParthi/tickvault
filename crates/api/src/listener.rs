@@ -326,4 +326,46 @@ mod tests {
             "dropping evicted stream must release its connection permit"
         );
     }
+
+    #[tokio::test]
+    async fn header_timeout_stream_handles_peer_reset_and_clean_flush_shutdown() {
+        use tokio::io::AsyncReadExt;
+
+        // 1) Normal write + flush + shutdown clears deadlines cleanly.
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let mut client = TcpStream::connect(addr).await.expect("connect");
+        let (server_stream, _) = listener.accept().await.expect("accept");
+        let permits = Arc::new(Semaphore::new(2));
+        let permit = Arc::clone(&permits).acquire_owned().await.expect("permit");
+        let mut wrapped = HeaderTimeoutStream::new(server_stream, permit, Duration::from_secs(1));
+        wrapped.write_all(b"hello").await.expect("write");
+        wrapped.flush().await.expect("flush");
+        wrapped.shutdown().await.expect("shutdown");
+        let mut got = Vec::new();
+        client.read_to_end(&mut got).await.expect("read");
+        assert_eq!(got, b"hello");
+
+        // 2) Writing after the peer closes hits the Poll::Ready(Err) arm and clears write_deadline.
+        let (server_stream2, _) = {
+            let c2 = TcpStream::connect(addr).await.expect("connect2");
+            let pair = listener.accept().await.expect("accept2");
+            drop(c2);
+            pair
+        };
+        let permit2 = Arc::clone(&permits).acquire_owned().await.expect("permit2");
+        let mut wrapped2 =
+            HeaderTimeoutStream::new(server_stream2, permit2, Duration::from_millis(200));
+        let mut saw_err = false;
+        let payload = vec![b'Z'; 64 * 1024];
+        for _ in 0..32 {
+            if wrapped2.write_all(&payload).await.is_err() {
+                saw_err = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(saw_err, "writing to a closed peer must surface an IO error");
+        let _ = wrapped2.flush().await;
+    }
 }
