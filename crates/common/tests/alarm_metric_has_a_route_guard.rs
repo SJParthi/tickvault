@@ -325,10 +325,11 @@ fn every_alarm_metric_can_actually_arrive() {
 
     let selector = emf_selected(&root);
     // Floor 50 -> 30 on 2026-11-11 (Quote 53); 30 -> 20 on 2026-12-03 (Quote-53
-    // Tier-1+2 consolidation moved 23 counters onto free /metrics log filters,
-    // leaving 23 EMF names).
+    // Tier-1+2 consolidation); 20 -> 9 on 2026-12-14 (Quote 66 moved the 14
+    // remaining event counters onto sparse `> 0` /metrics log filters, leaving
+    // the 9 live EMF gauges).
     assert!(
-        selector.len() >= 20,
+        selector.len() >= 9,
         "EMF selector parsed to only {} names — parser drift, not a real \
          shrink; refusing to judge alarms against a broken read",
         selector.len()
@@ -388,9 +389,9 @@ fn every_alarm_metric_can_actually_arrive() {
     let mut log_filter_metrics = BTreeSet::new();
     for f in &files {
         let content = std::fs::read_to_string(f).unwrap_or_else(|e| panic!("read {f:?}: {e}"));
-        alarm_metrics.extend(metrics_in_resource_blocks(
+        alarm_metrics.extend(expand_for_each(
+            metrics_in_resource_blocks(&content, "aws_cloudwatch_metric_alarm"),
             &content,
-            "aws_cloudwatch_metric_alarm",
         ));
         log_filter_metrics.extend(expand_for_each(
             metrics_in_resource_blocks(&content, "aws_cloudwatch_log_metric_filter"),

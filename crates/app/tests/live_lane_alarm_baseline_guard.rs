@@ -261,35 +261,49 @@ fn ticks_dropped_baseline_is_reachable_from_both_constructors() {
 
 #[test]
 fn the_two_alarms_watch_the_emf_metrics_directly_not_a_derived_copy() {
-    // Both counters are in the EMF allowlist, and the agent's single
-    // metric_declaration folds Prometheus labels to `{host}`. So the alarms
-    // read the published metric directly. A round-2 edit on 2026-08-14 briefly
-    // shipped log metric filters deriving `*_host_total` copies on the false
-    // premise that `{host}` carried no datapoints; that duplicated two paid
-    // series and broke the seal-drop house rule. This pins the correction.
+    // Both counters are watched by their raw names (`tv_dhan_ws_park_total`,
+    // `tv_ticks_dropped_total`) under `{host}` — NEVER a derived `*_host_total`
+    // copy. Under Quote 66 (2026-12-14), both moved from always-on EMF to the
+    // single-writer sparse `> 0` `/metrics` log metric filter
+    // `aws_cloudwatch_log_metric_filter.live_lane_counter_sparse` so idle
+    // zero-drop sessions incur $0 CloudWatch custom-metric charges while any
+    // non-zero delta publishes immediately under the exact same `{host}` tuple.
     //
-    // Compacted, so `terraform fmt` re-aligning the block when a longer
-    // attribute name is added elsewhere cannot turn this red.
+    // Comments stripped + compacted, so commented-out blocks cannot pass and
+    // `terraform fmt` re-alignment cannot turn this red.
     let tf = repo_root().join("deploy/aws/terraform/live-lane-alarms.tf");
-    let text = fs::read_to_string(&tf).expect("read live-lane-alarms.tf");
+    let raw = fs::read_to_string(&tf).expect("read live-lane-alarms.tf");
+    let text: String = raw
+        .lines()
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n");
     let compacted = compact(&text);
 
     for metric in ["tv_dhan_ws_park_total", "tv_ticks_dropped_total"] {
         assert!(
             compacted.contains(&format!("metric_name=\"{metric}\"")),
-            "the alarm on {metric} no longer watches the EMF metric directly"
+            "the alarm on {metric} no longer watches {metric} directly"
         );
     }
     assert!(
         !text.contains("_host_total"),
         "a derived `*_host_total` series is back in live-lane-alarms.tf.\n\
-         Both source metrics are EMF-allowlisted and the agent folds labels to \
-         {{host}}, so a derived copy is a second billed series for data already \
-         published — the case seal-drop-alarm.tf explicitly rules out."
+         The sparse /metrics filter publishes directly under {{host}}, so a \
+         derived copy would waste a second series."
     );
     assert!(
-        !text.contains("aws_cloudwatch_log_metric_filter"),
-        "a log metric filter is back in live-lane-alarms.tf — see above"
+        compacted
+            .contains("resource\"aws_cloudwatch_log_metric_filter\"\"live_lane_counter_sparse\"")
+            && compacted.contains("for_each=local.live_lane_counter_filters")
+            && compacted.contains("log_group_name=\"/tickvault/${var.environment}/metrics\"")
+            && compacted.contains("pattern=\"{$.tv_${each.value.suffix}>0}\"")
+            && compacted.contains("name=\"tv_${each.value.suffix}\"")
+            && compacted.contains("namespace=local.app_namespace")
+            && compacted.contains("value=\"$.tv_${each.value.suffix}\"")
+            && compacted.contains("host=\"$.host\""),
+        "live-lane-alarms.tf must route live-lane counters through the single-writer \
+         sparse `> 0` /metrics log metric filter `live_lane_counter_sparse`"
     );
 }
 
@@ -343,28 +357,41 @@ fn the_emf_declaration_still_folds_labels_to_host() {
 
 #[test]
 fn both_counters_are_in_the_emf_allowlist_or_the_alarms_watch_nothing() {
-    // Baselining a series the agent never ships is pointless: the alarms would
-    // be dead for a completely different reason. The allowlist lives in two
-    // files that must agree — the committed config and the terraform template
-    // that actually lands on the box.
+    // Baselining a series nothing ships is pointless: the alarms would be
+    // dead for a completely different reason. Under Quote 66 (2026-12-14),
+    // both counters are routed by the single-writer sparse `> 0` /metrics
+    // filter in `live-lane-alarms.tf` AND must NOT also appear in
+    // `cloudwatch-agent.json` (two writers to the same metric/host tuple would
+    // double-count `Sum` and reintroduce always-on EMF charges).
     let root = repo_root();
-    // 2026-08-25: ONE file, not two. `user-data.sh.tftpl` used to embed a
-    // byte-identical copy of the agent config, and that ~1.6 KB duplicate
-    // pinned the template at exactly its 15,872-byte EC2 budget with zero
-    // bytes free. It now writes a minimal host-only fallback and copies this
-    // file into place after the Step 5 clone, so this IS the config the box
-    // loads. That the copy still happens is pinned by
-    // `cw_agent_selector_lockstep_guard.rs`.
-    for rel in ["deploy/aws/cloudwatch-agent.json"] {
-        let text = fs::read_to_string(root.join(rel)).unwrap_or_else(|e| panic!("read {rel}: {e}"));
-        for metric in ["tv_dhan_ws_park_total", "tv_ticks_dropped_total"] {
-            assert!(
-                text.contains(metric),
-                "{rel} does not select {metric} for EMF publication.\n\
-                 An un-shipped metric cannot alarm no matter how carefully its \
-                 baseline is registered."
-            );
-        }
+    let live_lane_raw = fs::read_to_string(root.join("deploy/aws/terraform/live-lane-alarms.tf"))
+        .expect("read live-lane-alarms.tf");
+    let live_lane_tf: String = live_lane_raw
+        .lines()
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let compacted_tf = compact(&live_lane_tf);
+    let agent_json = fs::read_to_string(root.join("deploy/aws/cloudwatch-agent.json"))
+        .expect("read cloudwatch-agent.json");
+
+    for (metric, suffix) in [
+        ("tv_dhan_ws_park_total", "dhan_ws_park_total"),
+        ("tv_ticks_dropped_total", "ticks_dropped_total"),
+    ] {
+        assert!(
+            compacted_tf.contains(&format!("suffix=\"{suffix}\"")),
+            "deploy/aws/terraform/live-lane-alarms.tf does not route {metric} \
+             via local.live_lane_counter_filters (missing suffix = \"{suffix}\").\n\
+             An un-shipped metric cannot alarm no matter how carefully its \
+             baseline is registered."
+        );
+        assert!(
+            !agent_json.contains(metric),
+            "deploy/aws/cloudwatch-agent.json must NOT also EMF-ship {metric} \
+             now that live_lane_counter_sparse writes it (two writers double-count Sum \
+             and break Quote 66's <= 5,000 INR budget)."
+        );
     }
 }
 

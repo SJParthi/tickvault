@@ -692,21 +692,10 @@
           "dimensions": {
             "host": "tickvault-prod"
           },
-          "metricName": "tv_ilp_rows_discarded_total",
+          "metricName": "tv_market_data_persistence_loss_total",
           "namespace": "Tickvault/Prod",
           "period": "60",
           "refId": "E",
-          "region": "ap-south-1",
-          "statistic": "Sum"
-        },
-        {
-          "dimensions": {
-            "host": "tickvault-prod"
-          },
-          "metricName": "tv_tick_rows_refused_total",
-          "namespace": "Tickvault/Prod",
-          "period": "60",
-          "refId": "F",
           "region": "ap-south-1",
           "statistic": "Sum"
         },
@@ -881,32 +870,10 @@
           "dimensions": {
             "host": "tickvault-prod"
           },
-          "metricName": "tv_tick_persist_errors_total",
+          "metricName": "tv_market_data_persistence_loss_total",
           "namespace": "Tickvault/Prod",
           "period": "60",
           "refId": "A",
-          "region": "ap-south-1",
-          "statistic": "Sum"
-        },
-        {
-          "dimensions": {
-            "host": "tickvault-prod"
-          },
-          "metricName": "tv_depth_persist_errors_total",
-          "namespace": "Tickvault/Prod",
-          "period": "60",
-          "refId": "B",
-          "region": "ap-south-1",
-          "statistic": "Sum"
-        },
-        {
-          "dimensions": {
-            "host": "tickvault-prod"
-          },
-          "metricName": "tv_ilp_rows_discarded_total",
-          "namespace": "Tickvault/Prod",
-          "period": "60",
-          "refId": "C",
           "region": "ap-south-1",
           "statistic": "Sum"
         },

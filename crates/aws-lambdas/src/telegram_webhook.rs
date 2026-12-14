@@ -154,7 +154,7 @@ pub const GENERIC_SAFE_LINE: &str = "🔔 Alert received — details are in the 
 ///
 /// O(n) scan per lookup — cold path (a handful of alarm renders per SNS
 /// batch), deliberately not a hash map so the table stays a reviewable literal.
-pub const ALARM_PHRASES: [(&str, &str); 77] = [
+pub const ALARM_PHRASES: [(&str, &str); 62] = [
     // ---- capacity + candle building ----
     (
         "seal-writer-dropped",
@@ -324,18 +324,6 @@ pub const ALARM_PHRASES: [(&str, &str); 77] = [
         "The cloud server is failing its health checks",
     ),
     (
-        "errcode-aggregator-stall-01",
-        "The live price feed paused for over a second while a slow disk saved a candle — check the disk",
-    ),
-    (
-        "errcode-boot-03",
-        "The server clock has drifted too far for the app to start",
-    ),
-    (
-        "errcode-oms-gap-06",
-        "The paper order runtime stopped and had to be restarted",
-    ),
-    (
         "api-auth-failed",
         "Someone is repeatedly failing the password check on the operator web pages",
     ),
@@ -392,99 +380,30 @@ pub const ALARM_PHRASES: [(&str, &str); 77] = [
         "dhan-depth-token-minter-not-invoked",
         "🔷 DHAN: the second (depth-only) account's daily access-key helper did not run — its schedule was dropped",
     ),
-    // ---- coded errors (the error!-to-phone route) ----
+    // ---- coded error families (Quote 66, 2026-12-14: all 21 filters kept, grouped into 6 operator-triage alarms) ----
     (
-        "errcode-dh-901",
-        "🔷 DHAN: the broker sign-in check is failing — usually THEIR server, not our key. Read the status first: 401/403 means the key, 5xx means Dhan is down. Do not replace the key on a 5xx",
+        "errcode-recoverable",
+        "🔷 DHAN / HOST: a recoverable error fired (broker sign-in check, rotated login code, or disk high-water mark) — check the server log line to see which; on a broker 5xx error do not replace the key, and if the login code rotated verify the app is running before trusting a recovery",
     ),
     (
-        "errcode-auth-gap-04",
-        "🔷 DHAN: the login code no longer matches — sign-in stays dead until it is fixed by hand",
+        "errcode-data-loss",
+        "A permanent data-loss or out-of-memory crash error fired (dropped candle, failed write to the database, or the server ran out of memory) — check the server log line right away",
     ),
     (
-        "errcode-auth-gap-05-remint-failed",
-        "🔷 DHAN: could not get a fresh access key after repeated tries",
+        "errcode-spill-deferral",
+        "A disk-backup or replay-deferral alert fired (a writer restarted, memory stand-down ran, replay was deferred to disk, or a frame could not be saved). The server log line names which — EITHER real loss or a safe deferral that loses nothing occurred; on its own this does NOT mean anything was lost, check the log before assuming loss",
     ),
     (
-        "errcode-boot-02",
-        "The app could not reach its database at start-up, so it did not start",
-    ),
-    // ---- Four REST-leg phrases RETIRED 2026-09-17 ----
-    //
-    // `errcode-chain-01`, `errcode-chain-02-escalation`,
-    // `errcode-chain-04-warmup` and `errcode-spot1m-01-escalation` translated
-    // the per-minute Dhan spot + option-chain pull alarms. Those legs, their
-    // error codes and their terraform metric filters were all removed by the
-    // operator's SOCKETS-ONLY narrowing
-    // (`no-rest-except-live-feed-2026-06-27.md` §12.10), so each phrase named
-    // an alarm that can never fire again.
-    //
-    // Deleted rather than kept "just in case", because this table's own guard
-    // says why: a stale entry makes the table look better covered than it is,
-    // and other tests can keep asserting against it forever while none of it
-    // is true of the running system.
-    (
-        "errcode-aggregator-drop-01",
-        "Finished candles were dropped, or prices were refused by the candle builder",
+        "errcode-live-feed",
+        "🔷 DHAN / HOST: a live market data stall, clock drift, wrong trade-time format, or silent-instrument error fired — check the server log line for which one; today may be held for repair while raw data is kept",
     ),
     (
-        "errcode-hot-path-stall-01",
-        "🔷 DHAN: the live market data path stalled for 2 seconds or more — some prices may have been skipped; check the server",
+        "errcode-boot-auth-oms",
+        "🔷 DHAN / HOST: start-up blocked (database unreachable or clock drift), forced access-key renewal failed, or the paper order runtime restarted — check the server log line to see which",
     ),
     (
-        "errcode-dhan-feed-time-01",
-        "🔷 DHAN: live prices carry the wrong time even after our fix, Dhan switched its time format back, or no candle formed for 10 minutes — today is held for repair; raw data is kept",
-    ),
-    (
-        "errcode-clock-skew-01",
-        "The server clock has been more than 1 millisecond off for 5 minutes in a row — signal and order times may be wrong; check the time sync",
-    ),
-    (
-        "errcode-hot-path-02",
-        "The database is behind, so prices are being held on disk and replayed — nothing is lost",
-    ),
-    (
-        "errcode-proc-01",
-        "The app was killed by the server for using too much memory",
-    ),
-    (
-        "errcode-risk-gap-03",
-        "🔷 DHAN: some instruments have gone quiet or never sent a price today",
-    ),
-    (
-        "errcode-storage-gap-05",
-        "Disk is above its high-water mark and nothing is left that may be archived away",
-    ),
-    (
-        "errcode-ws-spill-01",
-        "The safety capture for incoming market data hit a limit — a writer restarted, or replay stood down to protect memory. The server log line names which; on its own this does NOT mean anything was lost",
-    ),
-    (
-        "errcode-ws-spill-02",
-        "Incoming market data hit a capture limit — EITHER a frame was genuinely dropped, OR replay deferred segments to the next start, which loses nothing. The server log line names which — check it before assuming loss",
-    ),
-    (
-        "errcode-ws-gap-03-universe-collapse",
-        "🔷 DHAN: fell back to just four indices — almost the whole instrument list is missing",
-    ),
-    // ---- Three cross-verification phrases RESTORED 2026-09-24 ----
-    //
-    // Retired 2026-09-17 with the 15:41 comparator; restored with it on the
-    // operator's instruction (`no-rest-except-live-feed-2026-06-27.md`
-    // §12.15, noise lock §2.5). The check compares our 1-minute candles
-    // against Dhan's own 1-minute record, and the S3 daily archive waits for
-    // it, so the vacuous and failed phrases also say the archive is held.
-    (
-        "errcode-ws-gap-03-xverify-diverged",
-        "🔷 DHAN: our recorded prices disagree badly with the broker's own record",
-    ),
-    (
-        "errcode-ws-gap-03-xverify-failed",
-        "🔷 DHAN: the end-of-day price cross-check could not run — today's backup to S3 is on hold",
-    ),
-    (
-        "errcode-ws-gap-03-xverify-vacuous",
-        "🔷 DHAN: the end-of-day price cross-check compared nothing at all — today's backup to S3 is on hold",
+        "errcode-universe-xverify",
+        "🔷 DHAN: the live feed fell back to four indices, or the end-of-day price cross-check failed, compared nothing, or disagreed badly with the broker's record (today's backup to S3 may be on hold) — check the server log line",
     ),
 ];
 
@@ -1534,8 +1453,11 @@ mod tests {
     #[test]
     fn an_alarm_not_on_the_degrade_list_keeps_the_emergency_emoji() {
         for alarm in [
-            // Removed from the degrade list 2026-09-08: ws-spill-02 is a
-            // Critical PERMANENT loss and hot-path-02 carries a loss arm.
+            // Quote 66 (2026-12-14): consolidated permanent-loss and spill-deferral
+            // family alarms stay loud 🆘 (never silently downgraded).
+            "tv-prod-errcode-data-loss",
+            "tv-prod-errcode-spill-deferral",
+            // Legacy names retained as fail-loud regression controls.
             "tv-prod-errcode-ws-spill-02",
             "tv-prod-errcode-hot-path-02",
             // The ONE that mattered on 2026-09-08, buried eleventh of fourteen.
@@ -2553,24 +2475,25 @@ mod tests {
         // Alarming in the wrong direction is not the safe direction: an
         // operator taught that "dropped" sometimes means "deferred" stops
         // believing the word on the day it is real.
-        for key in ["errcode-ws-spill-01", "errcode-ws-spill-02"] {
-            let phrase = alarm_phrase(key);
-            assert!(
-                phrase.contains("log line names which"),
-                "{key}: the phrase must point at the payload that says which \
-                 emitter fired, since the alarm name alone cannot -- got {phrase:?}"
-            );
-        }
+        // Quote 66 (2026-12-14): WS-SPILL-01 and WS-SPILL-02 route to dedicated
+        // `errcode-spill-deferral` (isolated from `errcode-data-loss` so benign
+        // deferrals never mask OOM/candle-drop alarms), preserving both honesty
+        // guarantees and never asserting an unconditional drop.
+        let phrase = alarm_phrase("errcode-spill-deferral");
         assert!(
-            alarm_phrase("errcode-ws-spill-01").contains("does NOT mean anything was lost"),
-            "ws-spill-01 covers writer respawn and memory stand-down as well as \
-             loss; it must not read as a loss report"
+            phrase.contains("log line names which"),
+            "errcode-spill-deferral: the phrase must point at the payload that says which \
+             emitter fired, since the alarm name alone cannot -- got {phrase:?}"
         );
-        let two = alarm_phrase("errcode-ws-spill-02");
         assert!(
-            two.contains("EITHER") && two.contains("loses nothing"),
-            "ws-spill-02 must name BOTH outcomes -- a real drop and a deferral \
-             -- so it cannot collapse back into an unconditional drop claim"
+            phrase.contains("does NOT mean anything was lost"),
+            "errcode-spill-deferral covers WS-SPILL-01 writer restart and memory stand-down \
+             as well as loss; it must not read as an unconditional loss report"
+        );
+        assert!(
+            phrase.contains("EITHER") && phrase.contains("loses nothing"),
+            "errcode-spill-deferral covers WS-SPILL-02 and must name BOTH outcomes -- a real \
+             drop and a deferral -- so it cannot collapse back into an unconditional drop claim"
         );
     }
 
@@ -2584,17 +2507,13 @@ mod tests {
             alarm_phrase("token-remaining-low"),
             "🔷 DHAN: access token expires soon — the live price feed stops if it is not renewed"
         );
-        // The four keys below are LIVE alarms as of 2026-09-01. The previous
-        // four (ws-pool-all-dead, ws-failed-connections, ws-reconnect-gap-high,
-        // tick-gap-instruments-silent) named alarms that had been deleted from
-        // terraform, so this ratchet was asserting a tag on phrases no running
-        // alarm could ever reach — a passing test proving nothing about the
-        // system. `alarm_phrase_coverage_guard` now stops that recurring.
+        // Live Dhan-scoped alarms (Quote 66 consolidated errcode-risk-gap-03
+        // into errcode-live-feed and xverify/collapse into errcode-universe-xverify).
         for key in [
             "ws-no-alive-connections",
             "dhan-live-lane-down",
             "dhan-no-ticks-flowing",
-            "errcode-risk-gap-03",
+            "errcode-universe-xverify",
         ] {
             let phrase = alarm_phrase(key);
             assert!(
@@ -2602,6 +2521,10 @@ mod tests {
                 "{key} must lead with the DHAN tag: {phrase:?}"
             );
         }
+        assert!(
+            alarm_phrase("errcode-live-feed").starts_with("🔷 DHAN / HOST: "),
+            "errcode-live-feed covers both Dhan feed and host clock/aggregator stalls and must lead with DHAN / HOST"
+        );
     }
 
     #[test]

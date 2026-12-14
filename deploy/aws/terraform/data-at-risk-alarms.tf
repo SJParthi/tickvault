@@ -61,7 +61,8 @@ resource "aws_cloudwatch_log_metric_filter" "cold_backup_failures" {
 
   name           = "tv-${var.environment}-cold-backup-${each.key}"
   log_group_name = "/tickvault/${var.environment}/metrics"
-  pattern        = "{ $.${each.value.counter} = *${each.value.slice} }"
+  # Quote 66 (2026-12-14): sparse `> 0` emits datapoints only on positive deltas ($0/mo idle; Sum >= 1 unchanged).
+  pattern = "{ $.${each.value.counter} > 0${each.value.slice} }"
   metric_transformation {
     name      = "tv_cold_backup_failures_total"
     namespace = local.app_namespace
@@ -138,7 +139,8 @@ resource "aws_cloudwatch_log_metric_filter" "log_lines_dropped_shipped" {
   # Agent-created group, referenced by name (metrics-log-metric-filters.tf
   # precedent; adopted into terraform by log-retention.tf).
   log_group_name = "/tickvault/${var.environment}/metrics"
-  pattern        = "{ $.tv_log_lines_dropped_total = * && ($.sink = \"app_log\" || $.sink = \"errors_jsonl\") }"
+  # Quote 66 (2026-12-14): sparse `> 0` emits datapoints only on positive deltas ($0/mo idle; Sum >= 1 unchanged).
+  pattern = "{ $.tv_log_lines_dropped_total > 0 && ($.sink = \"app_log\" || $.sink = \"errors_jsonl\") }"
   metric_transformation {
     name      = "tv_log_lines_dropped_shipped_total" # DERIVED sink-slice name, never the raw one
     namespace = local.app_namespace

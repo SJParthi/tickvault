@@ -113,7 +113,9 @@
 #   what each dated change added or retired, and it is kept for that. It is NOT
 #   the current shape, and has not been since 2026-09-16. Counted in the file
 #   rather than carried forward: 4 standalone `aws_cloudwatch_log_metric_filter`
-#   resources, 3 standalone `aws_cloudwatch_metric_alarm` resources, and 20 live
+#   resources, 2 standalone `aws_cloudwatch_metric_alarm` resources (hot_path_02
+#   alarm folded into the `errcode-data-loss` family alarm on 2026-12-14 under
+#   Quote 66; its filter stays), and 20 live
 #   `error_code_alerts` map entries (5 filters, 4 alarms and 22 entries until
 #   2026-11-11, when the operator Quote 53 alarm review,
 #   docs/audits/2026-11-alarm-review.md, removed the preopen-ready pair and
@@ -237,6 +239,7 @@ locals {
   # surface within ~3-4 min via their own escalation edges.
   error_code_alerts = {
     "dh-901" = {
+      group       = "recoverable"
       pattern     = "{ $.code = \"DH-901\" && $.level = \"ERROR\" }"
       period      = 300
       threshold   = 1
@@ -257,6 +260,7 @@ locals {
     # "dh-906" REMOVED 2026-11-11 (operator Quote 53, alarm review
     # docs/audits/2026-11-alarm-review.md): its filter and alarm go together.
     "auth-gap-04" = {
+      group       = "recoverable"
       pattern     = "{ $.code = \"AUTH-GAP-04\" && $.level = \"ERROR\" }"
       period      = 300
       threshold   = 1
@@ -286,6 +290,7 @@ locals {
     # WsReinject01Aborted variant retirement is the post-sibling-merge
     # variant sweep.
     "proc-01" = {
+      group       = "data_loss"
       pattern     = "{ $.code = \"PROC-01\" && $.level = \"ERROR\" }"
       period      = 300
       threshold   = 1
@@ -351,6 +356,7 @@ locals {
     # would page on normal pre-open traffic. Recorded in full in
     # loss-and-retention-alarms.tf.
     "aggregator-drop-01" = {
+      group       = "data_loss"
       pattern     = "{ $.code = \"AGGREGATOR-DROP-01\" && $.level = \"ERROR\" }"
       period      = 300
       threshold   = 1
@@ -369,6 +375,7 @@ locals {
     # hours. ok_recovery = false: a wait that has ended is not a repair, and
     # the ticks the exchange skipped during it do not come back.
     "aggregator-stall-01" = {
+      group       = "live_feed"
       pattern     = "{ $.code = \"AGGREGATOR-STALL-01\" && $.level = \"ERROR\" }"
       period      = 300
       threshold   = 1
@@ -387,6 +394,7 @@ locals {
     # stall that ended is not a repair, and ticks skipped meanwhile do not
     # come back.
     "hot-path-stall-01" = {
+      group       = "live_feed"
       pattern     = "{ $.code = \"HOT-PATH-STALL-01\" && $.level = \"ERROR\" }"
       period      = 300
       threshold   = 1
@@ -404,6 +412,7 @@ locals {
     # excluded by the level clause. ok_recovery = false: the rule forbids a
     # recovery page.
     "clock-skew-01" = {
+      group       = "live_feed"
       pattern     = "{ $.code = \"CLOCK-SKEW-01\" && $.level = \"ERROR\" }"
       period      = 300
       threshold   = 1
@@ -426,6 +435,7 @@ locals {
     # and its day is auto-held too (the drain's feed-time scan hands it to the
     # latch thread within 30 s). No terraform change was needed.
     "dhan-feed-time-01" = {
+      group       = "live_feed"
       pattern     = "{ $.code = \"DHAN-FEED-TIME-01\" && $.level = \"ERROR\" }"
       period      = 300
       threshold   = 1
@@ -485,6 +495,7 @@ locals {
     # datapoint ages out; real recovery = tv_token_valid returning to 1 /
     # the next clean watchdog cycle.
     "auth-gap-05-remint-failed" = {
+      group       = "boot_auth_oms"
       pattern     = "{ $.code = \"AUTH-GAP-05\" && $.level = \"ERROR\" && $.cooldown_skip IS FALSE }"
       period      = 300
       threshold   = 1
@@ -570,6 +581,7 @@ locals {
     # emitting (it exited), never "QuestDB came back" (Rule-11
     # false-recovery; the proc-01 precedent).
     "boot-02" = {
+      group       = "boot_auth_oms"
       pattern     = "{ $.code = \"BOOT-02\" && $.level = \"ERROR\" }"
       period      = 300
       threshold   = 1
@@ -584,6 +596,7 @@ locals {
     # a data-integrity event, not a nuisance. ok_recovery = false: same
     # boot-blocking terminal shape as boot-02.
     "boot-03" = {
+      group       = "boot_auth_oms"
       pattern     = "{ $.code = \"BOOT-03\" && $.level = \"ERROR\" }"
       period      = 300
       threshold   = 1
@@ -611,6 +624,7 @@ locals {
     # which none of them is. The page now matches only the respawn arm, which
     # carries source = "runtime_respawn". The other three stay in errors.jsonl.
     "oms-gap-06" = {
+      group       = "boot_auth_oms"
       pattern     = "{ $.code = \"OMS-GAP-06\" && $.level = \"ERROR\" && $.source = \"runtime_respawn\" }"
       period      = 300
       threshold   = 1
@@ -654,6 +668,7 @@ locals {
     # are not written anywhere retroactively. The disk recovering does not
     # bring them back, so an OK page would read as "we got the data back".
     "ws-spill-01" = {
+      group       = "spill_deferral"
       pattern     = "{ $.code = \"WS-SPILL-01\" && $.level = \"ERROR\" }"
       period      = 300
       threshold   = 1
@@ -663,6 +678,7 @@ locals {
       desc        = "WS-SPILL-01: the capture-at-receipt WAL writer hit a disk I/O error and could not persist frames (could not open a segment, or a record write failed). The writer thread deliberately stays alive and retries, so the app looks healthy and append() still reports frames as spilled - but the durable floor is NOT holding while this fires. Triage: df -h on the data volume FIRST (disk full is the usual cause), then ls -la data/spill/ for permissions/mount, then dmesg for device errors. Read the stage field in errors-jsonl to tell open_segment / no_segment / write_record apart. NO recovered/OK page: frames that arrived during the outage were never written and do not come back. Runbook: docs/error-runbooks/ws-frame-spill-error-codes.md"
     }
     "ws-spill-02" = {
+      group       = "spill_deferral"
       pattern     = "{ $.code = \"WS-SPILL-02\" && $.level = \"ERROR\" }"
       period      = 300
       threshold   = 1
@@ -693,6 +709,7 @@ locals {
     # later pass frees space once partitions age past the floor), and "the
     # disk is healthy again" is a real state worth telling.
     "storage-gap-05" = {
+      group       = "recoverable"
       pattern     = "{ $.code = \"STORAGE-GAP-05\" && $.level = \"ERROR\" }"
       period      = 300
       threshold   = 1
@@ -770,6 +787,7 @@ locals {
     # not bring back the 2026-08-14 burst of ~50 messages; ok_recovery stays
     # false (no OK page).
     "risk-gap-03" = {
+      group       = "live_feed"
       pattern     = "{ $.code = \"RISK-GAP-03\" && $.level = \"ERROR\" }"
       period      = 300
       threshold   = 1
@@ -800,6 +818,7 @@ locals {
     # universe is chosen ONCE per boot, so an auto-OK an hour later means the
     # datapoint aged out, never that the next session widened correctly.
     "ws-gap-03-universe-collapse" = {
+      group       = "universe_xverify"
       pattern     = "{ $.code = \"WS-GAP-03\" && $.level = \"ERROR\" && $.source = \"fell_back_to_indices\" }"
       period      = 3600
       threshold   = 1
@@ -833,6 +852,7 @@ locals {
     # chain-04-warmup, ≈ $0.40/mo) whose producers stay deleted, so the bill is
     # $0.10/mo lower than before 2026-09-16. No new EMF metric name.
     "ws-gap-03-xverify-vacuous" = {
+      group       = "universe_xverify"
       pattern     = "{ $.code = \"WS-GAP-03\" && $.level = \"ERROR\" && $.source = \"xverify_vacuous\" }"
       period      = 3600
       threshold   = 1
@@ -843,6 +863,7 @@ locals {
     }
 
     "ws-gap-03-xverify-failed" = {
+      group       = "universe_xverify"
       pattern     = "{ $.code = \"WS-GAP-03\" && $.level = \"ERROR\" && $.source = \"xverify_failed\" }"
       period      = 3600
       threshold   = 1
@@ -853,6 +874,7 @@ locals {
     }
 
     "ws-gap-03-xverify-diverged" = {
+      group       = "universe_xverify"
       pattern     = "{ $.code = \"WS-GAP-03\" && $.level = \"ERROR\" && $.source = \"xverify_diverged\" }"
       period      = 3600
       threshold   = 1
@@ -894,6 +916,70 @@ locals {
     # "scoreboard-01" REMOVED 2026-11-11 (operator Quote 53, alarm review
     # docs/audits/2026-11-alarm-review.md): its filter and alarm go together.
   }
+
+  # Quote 66 (2026-12-14): consolidate the 21 individual error-code alarms (20
+  # `error_code_alerts` + `hot_path_02`) into 6 operator-triage family alarms
+  # while keeping EVERY ONE of the 21 log metric filters intact. Every error
+  # code keeps its exact period, eval/dta, threshold=1, and ok_recovery policy.
+  # Splitting `spill-deferral` (`WS-SPILL-01`/`WS-SPILL-02`) out of `data-loss`
+  # ensures benign disk-queue deferrals can NEVER mask `PROC-01`,
+  # `AGGREGATOR-DROP-01`, or `HOT-PATH-02` inside a 15-min ALARM window.
+  error_code_alarm_groups = {
+    "recoverable" = {
+      group       = "recoverable"
+      period      = 300
+      threshold   = 1
+      eval        = 3
+      dta         = 1
+      ok_recovery = true
+      desc        = "Coded recoverable error fired in /tickvault/<env>/app: DH-901 (Dhan auth/profile check failing; do not rotate key on 5xx), AUTH-GAP-04 (TOTP secret rotated - CAVEAT: verify app is up before trusting OK if systemd StartLimitBurst halted restarts), or STORAGE-GAP-05 (data volume above high water, nothing left allowed to reclaim). Read $.code in errors-jsonl to see which fired. Runbooks: docs/error-runbooks/wave-2-error-codes.md, wave-4-error-codes.md"
+    }
+    "data-loss" = {
+      group       = "data_loss"
+      period      = 300
+      threshold   = 1
+      eval        = 3
+      dta         = 1
+      ok_recovery = false
+      desc        = "Coded permanent data-loss or OOM crash error fired in /tickvault/<env>/app: AGGREGATOR-DROP-01 (sealed candle dropped or tick refused), HOT-PATH-02 (persistence lost/refused rows or ensure_ddl; rescued_to_spill excluded), or PROC-01 (cgroup OOM kill). Read $.code and fields in errors-jsonl immediately. NO recovered/OK page. Runbooks: docs/error-runbooks/wave-1-error-codes.md, wave-4-error-codes.md, wave-6-error-codes.md"
+    }
+    "spill-deferral" = {
+      group       = "spill_deferral"
+      period      = 300
+      threshold   = 1
+      eval        = 3
+      dta         = 1
+      ok_recovery = false
+      desc        = "Coded WAL spill or replay deferral error fired in /tickvault/<env>/app: WS-SPILL-01 (WAL I/O, writer restart or memory stand-down) or WS-SPILL-02 (WAL drop OR replay deferral - read log before assuming loss: deferred frames stay safe on disk and replay automatically). Read $.code and fields in errors-jsonl. NO recovered/OK page. Runbook: docs/error-runbooks/ws-frame-spill-error-codes.md"
+    }
+    "live-feed" = {
+      group       = "live_feed"
+      period      = 300
+      threshold   = 1
+      eval        = 1
+      dta         = 1
+      ok_recovery = false
+      desc        = "Coded live-feed stall, clock or silence error fired in /tickvault/<env>/app: AGGREGATOR-STALL-01 (drain waited >=1s on disk), HOT-PATH-STALL-01 (live path stalled >=2s), CLOCK-SKEW-01 (chrony offset >1ms for 5 min), DHAN-FEED-TIME-01 (wrong trade times, format revert, or 10m no candles; today auto-held), or RISK-GAP-03 (subscribed instruments silent/never ticked). Read $.code in errors-jsonl. NO recovered/OK page. Runbooks: docs/error-runbooks/ & gap-enforcement.md"
+    }
+    "boot-auth-oms" = {
+      group       = "boot_auth_oms"
+      period      = 300
+      threshold   = 1
+      eval        = 3
+      dta         = 1
+      ok_recovery = false
+      desc        = "Coded boot, token-remint or order-runtime error fired in /tickvault/<env>/app: AUTH-GAP-05 (forced token re-mint failed; cooldown skips excluded), BOOT-02 (QuestDB boot probe timed out - boot blocked), BOOT-03 (clock skew blocked boot), or OMS-GAP-06 (paper order runtime respawned, book zeroed). Read $.code in errors-jsonl. NO recovered/OK page. Runbooks: docs/error-runbooks/wave-2/4-error-codes.md & order-runtime-dryrun.md"
+    }
+    "universe-xverify" = {
+      group       = "universe_xverify"
+      period      = 3600
+      threshold   = 1
+      eval        = 1
+      dta         = 1
+      ok_recovery = false
+      desc        = "Coded universe or end-of-day cross-verify error fired in /tickvault/<env>/app (WS-GAP-03): source=fell_back_to_indices (fell back to 4 indices), xverify_vacuous (compared 0 minutes; S3 archive held), xverify_failed (cross-check errored; S3 archive held), or xverify_diverged (>50% prices disagree with Dhan 1m record). Read $.source in errors-jsonl. NO recovered/OK page. Runbook: no-rest-except-live-feed-2026-06-27.md"
+    }
+  }
 }
 
 resource "aws_cloudwatch_log_metric_filter" "error_code" {
@@ -902,7 +988,7 @@ resource "aws_cloudwatch_log_metric_filter" "error_code" {
   log_group_name = aws_cloudwatch_log_group.tv_app.name # terraform-managed group (main.tf)
   pattern        = each.value.pattern
   metric_transformation {
-    name      = "tv_errcode_${replace(each.key, "-", "_")}"
+    name      = "tv_errcode_group_${each.value.group}"
     namespace = "Tickvault/Prod"
     value     = "1"
     unit      = "Count"
@@ -914,13 +1000,13 @@ resource "aws_cloudwatch_log_metric_filter" "error_code" {
 }
 
 resource "aws_cloudwatch_metric_alarm" "error_code" {
-  for_each            = local.error_code_alerts
+  for_each            = local.error_code_alarm_groups
   alarm_name          = "tv-${var.environment}-errcode-${each.key}"
   alarm_description   = "${each.value.desc} (log-derived from /tickvault/${var.environment}/app; added 2026-07-06 after the zero-page incident - the error! -> Telegram route was severed by the CloudWatch-only migration)"
   comparison_operator = "GreaterThanOrEqualToThreshold"
   evaluation_periods  = each.value.eval
   datapoints_to_alarm = each.value.dta
-  metric_name         = "tv_errcode_${replace(each.key, "-", "_")}"
+  metric_name         = "tv_errcode_group_${each.value.group}"
   namespace           = local.app_namespace
   period              = each.value.period
   statistic           = "Sum"
@@ -1058,7 +1144,9 @@ resource "aws_cloudwatch_log_metric_filter" "hot_path_02" {
   # the failed update — noisier, never silent.
   pattern = "{ $.code = \"HOT-PATH-02\" && $.level = \"ERROR\" && ($.source NOT EXISTS || $.source != \"rescued_to_spill\") }"
   metric_transformation {
-    name      = "tv_errcode_hot_path_02"
+    # Quote 66 (2026-12-14): folded into the `errcode-data-loss` family alarm
+    # (exact same 300s, 3/1, ok_recovery=false semantics; filter kept intact).
+    name      = "tv_errcode_group_data_loss"
     namespace = "Tickvault/Prod"
     value     = "1"
     unit      = "Count"
@@ -1069,27 +1157,9 @@ resource "aws_cloudwatch_log_metric_filter" "hot_path_02" {
   }
 }
 
-resource "aws_cloudwatch_metric_alarm" "hot_path_02" {
-  alarm_name          = "tv-${var.environment}-errcode-hot-path-02"
-  alarm_description   = "HOT-PATH-02: the persistence layer lost or could not write rows. Read the fields. A flush whose rows were RESCUED to the spill file (source=rescued_to_spill) does NOT page since 2026-09-23 - it is on disk and re-ingestable. `dropped` with a spill_error = the rescue failed too and those ticks are permanently gone. On the DEPTH path `dropped` is always permanent - depth has no spill tier, so the writer discards its buffer to stop one rejected row wedging the session. stage=ensure_client_build or ensure_ddl is the quiet one: the ticks table may have been auto-created WITHOUT its 5-key DEDUP, which silently collapses intra-second ticks until a later ensure succeeds - verify with SHOW COLUMNS / the table's DEDUP keys. Raw frames remain in the write-ahead log. Runbook: docs/error-runbooks/wave-1-error-codes.md"
-  comparison_operator = "GreaterThanOrEqualToThreshold"
-  evaluation_periods  = 3
-  datapoints_to_alarm = 1
-  metric_name         = "tv_errcode_hot_path_02"
-  namespace           = local.app_namespace
-  period              = 300
-  statistic           = "Sum"
-  threshold           = 1
-  treat_missing_data  = "notBreaching"
-  # Dimensionless, matching its filter (see the filter comment).
-  alarm_actions = local.app_alarm_actions
-  # NO ok_actions. Rows that were discarded do not come back, and rows that
-  # were rescued to a spill file are still not in QuestDB until someone
-  # re-ingests them - so an auto-OK when the datapoint ages out would report a
-  # recovery that nobody performed (Rule 11, the ok_recovery = false precedent
-  # above).
-  ok_actions = []
-}
+# alarm "hot_path_02" CONSOLIDATED 2026-12-14 (Quote 66): filter `hot_path_02`
+# above stays intact and writes `tv_errcode_group_data_loss`, paged by
+# `tv-${var.environment}-errcode-data-loss` (identical 300s, 3/1, ok_recovery=false).
 
 # ---------------------------------------------------------------------------
 # THE WATCHER OF THE WATCHERS (2026-09-02)

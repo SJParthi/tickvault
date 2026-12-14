@@ -199,11 +199,13 @@ fn fallback_kill_line_is_never_below_the_real_ceiling() {
         &read(&root.join("deploy/aws/terraform/budget.tf")),
         "limit_amount",
     );
-    let effective = effective_budget_kill_usd(DEFAULT_BUDGET_KILL_USD, 2026, 11);
-    assert!(
-        effective >= tf_limit,
-        "effective November fallback ({effective}) is below the native ceiling ({tf_limit})"
-    );
+    for (year, month) in [(2026, 11), (2026, 12)] {
+        let effective = effective_budget_kill_usd(DEFAULT_BUDGET_KILL_USD, year, month);
+        assert!(
+            effective >= tf_limit,
+            "effective {year}-{month:02} fallback ({effective}) is below the native ceiling ({tf_limit})"
+        );
+    }
 }
 
 /// The recorded October bill estimate belongs to October's allowance,
@@ -213,7 +215,7 @@ fn october_allowance_brackets_the_recorded_bill_high_estimate() {
     let october_line = effective_budget_kill_usd(DEFAULT_BUDGET_KILL_USD, 2026, 10);
     // 2026-10-13 (Quote 30): the IOPS reduction made the October projection
     // about $165 (Assumed). Retain that historical check without imposing
-    // October's bill on the separately authorized later lines ($140 November, Quote 59; $62 from December).
+    // October's bill on the separately authorized later lines ($140 November, Quote 59; $54 from December, Quote 66).
     const BILL_HIGH_USD: f64 = 165.0;
     assert!(
         october_line > BILL_HIGH_USD,
@@ -285,14 +287,16 @@ fn rule_files_record_the_current_ceiling() {
 /// November 2026, with October 2026 capped at $170; operator Quote 36 (the
 /// same evening) lowered November onward to $85, and operator Quote 37 to $75
 /// (GST included); operator Quote 54 (2026-11-11) lowered December onward to
-/// $62 (GST included, about ₹5,500). Pinned so an allowance can
-/// never quietly become the new normal, and so the clamp can never sit ABOVE
-/// the configured ceiling (which would make it a raise, not a clamp).
+/// $62 (GST included, about ₹5,500); operator Quote 66 (2026-12-14) lowered
+/// the standing ceiling to $54 (GST included, strictly <= ₹5,000/mo at
+/// ₹92.19/USD). Pinned so an allowance can never quietly become the new normal,
+/// and so the clamp can never sit ABOVE the configured ceiling (which would
+/// make it a raise, not a clamp).
 #[test]
-fn standing_cap_is_62_from_december_and_each_allowance_is_one_month() {
+fn standing_cap_is_54_from_december_quote66_and_each_allowance_is_one_month() {
     assert!(
-        (STANDING_BUDGET_KILL_USD - 62.0).abs() < f64::EPSILON,
-        "the standing ceiling moved off $62 without a dated operator quote (Quote 54)"
+        (STANDING_BUDGET_KILL_USD - 54.0).abs() < f64::EPSILON,
+        "the standing ceiling moved off $54 without a dated operator quote (Quote 66)"
     );
     // "The clamp never sits above the configured ceiling" is a compile-time
     // assert in hard_stop_guard.rs, next to the two constants.
@@ -306,7 +310,7 @@ fn standing_cap_is_62_from_december_and_each_allowance_is_one_month() {
     assert!((NOVEMBER_2026_KILL_USD - 140.0).abs() < f64::EPSILON);
 
     // Every month of the next three years EXCEPT 2026-09, 2026-10 and 2026-11
-    // resolves to $62.
+    // resolves to $54.
     for year in 2026..=2028 {
         for month in 1..=12 {
             let effective = effective_budget_kill_usd(DEFAULT_BUDGET_KILL_USD, year, month);
@@ -319,13 +323,13 @@ fn standing_cap_is_62_from_december_and_each_allowance_is_one_month() {
             } else {
                 assert!(
                     (effective - STANDING_BUDGET_KILL_USD).abs() < f64::EPSILON,
-                    "{year}-{month:02} resolved to ${effective}, not the standing $62"
+                    "{year}-{month:02} resolved to ${effective}, not the standing $54"
                 );
             }
         }
     }
 
-    // Both rule files record BOTH numbers.
+    // Both rule files record the full historical ladder + Quote 66 ($54).
     let root = repo_root();
     for rel in [
         "docs/claude-rules-full/project/daily-universe-scope-expansion-2026-05-27.md",
@@ -338,16 +342,18 @@ fn standing_cap_is_62_from_december_and_each_allowance_is_one_month() {
                 && body.contains("$170")
                 && body.contains("$185")
                 && body.contains("$75 from 1 November")
-                && body.contains("$62 from 1 December"),
-            "{rel} must record $150, $225, $170, $185, $75 from 1 November and \
-             $62 from 1 December"
+                && body.contains("$62 from 1 December")
+                && body.contains("$54"),
+            "{rel} must record $150, $225, $170, $185, $75 from 1 November, \
+             $62 from 1 December and $54 (Quote 66)"
         );
     }
 }
 
-// Regression: 2026-11-11 — review 2. From 1 December 2026 a native "140"
-// fails every PR; the refusal must name the one-line fix and say the
-// terraform apply is still needed, so an unrelated hotfix author can act on it.
+// Regression: 2026-11-11 — review 2 (updated Quote 66, 2026-12-14). From
+// 1 December 2026 a stale native limit ("140", "75", "62") fails every PR;
+// the refusal must name the one-line fix and say the terraform apply is still
+// needed, so an unrelated hotfix author can act on it.
 #[test]
 fn native_limit_verdict_names_the_fix_from_december() {
     assert!(native_limit_verdict(STANDING_BUDGET_KILL_USD, (2026, 12)).is_ok());
@@ -355,11 +361,15 @@ fn native_limit_verdict_names_the_fix_from_december() {
     assert!(native_limit_verdict(NOVEMBER_2026_KILL_USD, (2026, 10)).is_ok());
     let refusal = native_limit_verdict(NOVEMBER_2026_KILL_USD, (2026, 12))
         .expect_err("$140 is refused from December 2026");
-    assert!(refusal.contains("limit_amount = \"62\""), "{refusal}");
-    // Quote 54: the old standing $75 is refused from December too.
-    let stale = native_limit_verdict(75.0, (2026, 12)).expect_err("$75 is refused from December");
-    assert!(stale.contains("limit_amount = \"62\""), "{stale}");
-    assert!(native_limit_verdict(62.0, (2027, 1)).is_ok());
+    assert!(refusal.contains("limit_amount = \"54\""), "{refusal}");
+    // Quote 66: the old standing $75 and $62 are both refused from December.
+    let stale_75 =
+        native_limit_verdict(75.0, (2026, 12)).expect_err("$75 is refused from December");
+    assert!(stale_75.contains("limit_amount = \"54\""), "{stale_75}");
+    let stale_62 =
+        native_limit_verdict(62.0, (2026, 12)).expect_err("$62 is refused from December");
+    assert!(stale_62.contains("limit_amount = \"54\""), "{stale_62}");
+    assert!(native_limit_verdict(54.0, (2027, 1)).is_ok());
     assert!(
         refusal.contains("deploy/aws/terraform/budget.tf"),
         "{refusal}"
@@ -369,6 +379,6 @@ fn native_limit_verdict_names_the_fix_from_december() {
     // An early revert in November is refused too: the native stop would sit
     // below the guard's $140 and stop the box early (PR 2221 review).
     let early = native_limit_verdict(STANDING_BUDGET_KILL_USD, (2026, 11))
-        .expect_err("$62 is refused in November 2026");
+        .expect_err("$54 is refused in November 2026");
     assert!(early.contains("limit_amount = \"140\""), "{early}");
 }

@@ -90,11 +90,31 @@
 # resource wrote a SECOND datapoint into the exact same namespace/metric/host
 # tuple on every scrape, double-counting `Sum` and consuming a filter slot; it
 # is removed here per the "Future EMF-allowlisting" clause above.
+# Quote 66 (2026-12-14): moved `tv_seal_writer_drain_dropped_total` off EMF
+# (`deploy/aws/cloudwatch-agent.json`) onto this single-writer sparse `> 0`
+# `/tickvault/<env>/metrics` log filter so healthy hours emit zero paid
+# datapoints ($0/mo) with no double-counting and identical Sum >= 1 paging.
 # =============================================================================
+
+resource "aws_cloudwatch_log_metric_filter" "seal_writer_dropped_sparse" {
+  depends_on = [aws_cloudwatch_log_metric_filter.loss_group]
+
+  name           = "tv-${var.environment}-seal-writer-dropped-sparse"
+  log_group_name = "/tickvault/${var.environment}/metrics"
+  pattern        = "{ $.tv_seal_writer_drain_dropped_total > 0 }"
+  metric_transformation {
+    name      = "tv_seal_writer_drain_dropped_total"
+    namespace = local.app_namespace
+    value     = "$.tv_seal_writer_drain_dropped_total"
+    dimensions = {
+      host = "$.host"
+    }
+  }
+}
 
 resource "aws_cloudwatch_metric_alarm" "seal_writer_dropped" {
   alarm_name          = "tv-${var.environment}-seal-writer-dropped"
-  alarm_description   = "AGGREGATOR-DROP-01 counter pager: one or more SEALED CANDLES were TRULY DROPPED (ring + spill + DLQ all failed - the only silent-data-loss path for sealed candles, Severity Critical; by definition the host is out of memory AND out of disk AND data/dlq/ is unwritable). Sum of the agent's per-scrape deltas of tv_seal_writer_drain_total kind=dropped, pre-registered at 0 at boot right after the metrics recorder installs so the dropped first delta sample is the 0 baseline, not drop #1 - this pager sees the session's FIRST drop. NO recovered/OK page: the loss is permanent. Redundant with the errcode-aggregator-drop-01 log-filter alarm (error-code-alarms.tf) so a drop pages even if one shipping leg is degraded. Triage: docker/host state, df -h /data, ls -la data/spill/ data/dlq/. Runbook: .claude/rules/project/wave-6-error-codes.md"
+  alarm_description   = "AGGREGATOR-DROP-01 counter pager: one or more SEALED CANDLES were TRULY DROPPED (ring + spill + DLQ all failed - the only silent-data-loss path for sealed candles, Severity Critical; by definition the host is out of memory AND out of disk AND data/dlq/ is unwritable). Sum of the agent's per-scrape deltas of tv_seal_writer_drain_total kind=dropped, pre-registered at 0 at boot right after the metrics recorder installs so the dropped first delta sample is the 0 baseline, not drop #1 - this pager sees the session's FIRST drop. NO recovered/OK page: the loss is permanent. Redundant with the errcode-data-loss log-filter alarm (error-code-alarms.tf) so a drop pages even if one shipping leg is degraded. Triage: docker/host state, df -h /data, ls -la data/spill/ data/dlq/. Runbook: .claude/rules/project/wave-6-error-codes.md"
   comparison_operator = "GreaterThanOrEqualToThreshold"
   threshold           = 1
   evaluation_periods  = 1

@@ -147,7 +147,8 @@ resource "aws_cloudwatch_log_metric_filter" "orders_placed_delta" {
   # Agent-created group, referenced by name (house precedent:
   # metrics-log-metric-filters.tf; adopted into terraform by log-retention.tf).
   log_group_name = "/tickvault/${var.environment}/metrics"
-  pattern        = "{ $.tv_orders_placed_total = * }"
+  # Quote 66 (2026-12-14): sparse `> 0` emits datapoints only on positive deltas ($0/mo idle; Sum >= 50 unchanged).
+  pattern = "{ $.tv_orders_placed_total > 0 }"
   metric_transformation {
     name      = "tv_orders_placed_delta_total" # DERIVED name — see header
     namespace = "Tickvault/Prod"
@@ -156,8 +157,9 @@ resource "aws_cloudwatch_log_metric_filter" "orders_placed_delta" {
       host = "$.host" # /metrics events DO carry host (prometheus scrape label)
     }
     # Deliberately no default_value (that knob emits datapoints for
-    # NON-matching events — never wanted). The series is DENSE while the
-    # app runs thanks to the main.rs pre-registrations.
+    # NON-matching events — never wanted). The /metrics log stream is dense
+    # while the app runs thanks to main.rs pre-registrations; the extracted
+    # CloudWatch series is sparse (`> 0`) so quiet hours incur $0 spend.
   }
 }
 
@@ -307,7 +309,8 @@ resource "aws_cloudwatch_log_metric_filter" "order_audit_chain_loss" {
 
   name           = "tv-${var.environment}-order-audit-chain-${each.key}"
   log_group_name = "/tickvault/${var.environment}/metrics"
-  pattern        = "{ $.${each.value.counter} = *${each.value.slice} }"
+  # Quote 66 (2026-12-14): sparse `> 0` emits datapoints only on positive deltas ($0/mo idle; Sum >= 1 unchanged).
+  pattern = "{ $.${each.value.counter} > 0${each.value.slice} }"
   metric_transformation {
     name      = "tv_order_audit_chain_loss_total"
     namespace = local.app_namespace

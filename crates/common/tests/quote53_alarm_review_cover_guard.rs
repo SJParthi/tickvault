@@ -140,9 +140,16 @@ fn live_alarm_slugs(code: &str) -> Vec<String> {
             }
         }
     }
-    // Expand `errcode-${each.key}` with the error_code_alerts map keys.
+    // Expand `errcode-${each.key}` with the `error_code_alarm_groups` map keys
+    // (Quote 66 consolidated the 21 errcode alarms into 5 family alarms while
+    // keeping all 21 filters).
     let codes = code_only(&read(&format!("{TF_DIR}/error-code-alarms.tf")));
-    let keys: Vec<String> = codes
+    let group_block = codes
+        .split_once("error_code_alarm_groups = {")
+        .and_then(|(_, rest)| rest.split_once("\n  }"))
+        .map(|(b, _)| b)
+        .expect("quote53 guard: error_code_alarm_groups block"); // APPROVED: test
+    let keys: Vec<String> = group_block
         .lines()
         .filter_map(|l| {
             let t = l.strip_prefix("    \"")?;
@@ -269,11 +276,17 @@ fn every_universe_fallback_reason_the_collapse_filter_misses_still_pages() {
     }); // APPROVED: test
     assert!(body.contains("metric_name         = \"tv_dhan_live_universe_fallback_total\""));
     assert!(body.contains("alarm_actions = local.app_alarm_actions"));
+    let live_lane_tf = code_only(&read(&format!("{TF_DIR}/live-lane-alarms.tf")));
+    let routed_via_emf = shipped_emf_names()
+        .iter()
+        .any(|n| n == "tv_dhan_live_universe_fallback_total");
+    let routed_via_sparse_filter = live_lane_tf
+        .contains("suffix = \"dhan_live_universe_fallback_total\"")
+        && live_lane_tf.contains("pattern        = \"{ $.tv_${each.value.suffix} > 0 }\"");
     assert!(
-        shipped_emf_names()
-            .iter()
-            .any(|n| n == "tv_dhan_live_universe_fallback_total"),
-        "tv_dhan_live_universe_fallback_total is not shipped, so the fallback page \
+        routed_via_emf || routed_via_sparse_filter,
+        "tv_dhan_live_universe_fallback_total is neither EMF-shipped nor routed via a \
+         sparse > 0 /metrics log filter in live-lane-alarms.tf, so the fallback page \
          reads no data"
     );
     // The counter the alarm reads is the one the app increments.
@@ -292,11 +305,17 @@ fn a_quarantined_tick_spill_file_still_pages() {
     ); // APPROVED: test
     assert!(body.contains("tv_tick_spill_replay_quarantined_total"));
     assert!(body.contains("alarm_actions = local.app_alarm_actions"));
+    let live_lane_tf = code_only(&read(&format!("{TF_DIR}/live-lane-alarms.tf")));
+    let routed_via_emf = shipped_emf_names()
+        .iter()
+        .any(|n| n == "tv_tick_spill_replay_quarantined_total");
+    let routed_via_sparse_filter = live_lane_tf
+        .contains("suffix = \"tick_spill_replay_quarantined_total\"")
+        && live_lane_tf.contains("pattern        = \"{ $.tv_${each.value.suffix} > 0 }\"");
     assert!(
-        shipped_emf_names()
-            .iter()
-            .any(|n| n == "tv_tick_spill_replay_quarantined_total"),
-        "tv_tick_spill_replay_quarantined_total is not shipped"
+        routed_via_emf || routed_via_sparse_filter,
+        "tv_tick_spill_replay_quarantined_total is neither EMF-shipped nor routed via a \
+         sparse > 0 /metrics log filter in live-lane-alarms.tf"
     );
     let src = read("crates/storage/src/tick_spill_replay.rs");
     assert!(src.contains(
@@ -638,15 +657,17 @@ fn the_wal_restore_failure_still_pages_through_ws_spill_02() {
         "errcode-ws-spill-02 must match every WS-SPILL-02 ERROR (no source filter): \
          it is the only page for a WAL segment held after a failed restore\n{entry}"
     );
-    // (c) The review row names the real cover.
+    // (c) The review row names the real cover (Quote 66 routes WS-SPILL-02 to errcode-spill-deferral).
     let review = read(REVIEW);
     let row = review
         .lines()
         .find(|l| l.starts_with("| `tv-<env>-wal-replay-restore-failed`"))
         .expect("the review row"); // APPROVED: test
     assert!(
-        row.contains("errcode-ws-spill-02") && !row.contains("nothing deleted"),
-        "the wal-replay-restore-failed review row must name errcode-ws-spill-02 as \
+        row.contains("errcode-spill-deferral")
+            && row.contains("WS-SPILL-02")
+            && !row.contains("nothing deleted"),
+        "the wal-replay-restore-failed review row must name errcode-spill-deferral (WS-SPILL-02) as \
          its cover and must not claim nothing is lost:\n{row}"
     );
 }

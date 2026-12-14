@@ -79,7 +79,8 @@ resource "aws_cloudwatch_log_metric_filter" "api_auth_failed_fallback" {
   # Agent-created group, referenced by name (house precedent:
   # metrics-log-metric-filters.tf; adopted into terraform by log-retention.tf).
   log_group_name = "/tickvault/${var.environment}/metrics"
-  pattern        = "{ $.tv_api_auth_failed_total = * }"
+  # Quote 66 (2026-12-14): sparse `> 0` emits datapoints only on positive deltas ($0/mo idle; Sum >= 25 unchanged).
+  pattern = "{ $.tv_api_auth_failed_total > 0 }"
   metric_transformation {
     name      = "tv_api_auth_failed_total" # full extraction — raw name reused (see header)
     namespace = "Tickvault/Prod"
@@ -88,9 +89,10 @@ resource "aws_cloudwatch_log_metric_filter" "api_auth_failed_fallback" {
       host = "$.host" # /metrics events DO carry host (prometheus scrape label)
     }
     # Deliberately no default_value (that knob emits datapoints for
-    # NON-matching events — never wanted). The series is DENSE while the
-    # app runs (0-delta per 60s scrape) thanks to the router-build
-    # pre-registration — see FIRST-SAMPLE BASELINE header.
+    # NON-matching events — never wanted). The /metrics log stream is dense
+    # while the app runs thanks to router-build pre-registration; the extracted
+    # CloudWatch series is sparse (`> 0`) so quiet hours incur $0 custom-metric
+    # spend while any positive 401 delta emits immediately.
   }
 }
 

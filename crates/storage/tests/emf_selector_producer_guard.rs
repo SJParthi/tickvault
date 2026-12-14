@@ -70,8 +70,10 @@ fn selector_names(body: &str, what: &str) -> Vec<String> {
     let names: Vec<String> = inner.split('|').map(|s| s.trim().to_string()).collect();
     // 2026-12-03 (Quote-53 Tier-1+2 consolidation): 46 -> 23 EMF names as 23
     // counters moved onto free /metrics log filters (zero paging lost).
+    // 2026-12-14 (Quote 66): 23 -> 9 live EMF gauges; all 14 remaining event
+    // counters moved onto sparse `> 0` /metrics log filters (zero paging lost).
     assert!(
-        names.len() >= 20,
+        names.len() >= 9,
         "{what}: parsed only {} selector names -- the parser is wrong, not the file",
         names.len()
     );

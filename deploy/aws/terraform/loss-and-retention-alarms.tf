@@ -115,6 +115,72 @@
 # flush is exactly when a persist failure is most likely and least excusable.
 # The spill alarms joined the gate because a shutdown SPILL is deferred recovery;
 # a shutdown DISCARD is loss.
+# 2026-12-14 (Quote 66 — Option B zero counters dropped): moved all 6 raw
+# counters off EMF (`deploy/aws/cloudwatch-agent.json`) onto sparse `> 0`
+# `/tickvault/<env>/metrics` log metric filters. The 4 additive counters feed
+# one derived metric `tv_market_data_persistence_loss_total`, while
+# `tv_depth_rows_dropped_total` and `tv_depth_rows_spilled_total` keep their
+# exact sparse subtraction leg (`IF(FILL(m3,0)-FILL(m3b,0)>0, ...)`).
+# Result: 0 EMF custom-metric spend in healthy hours, 3 alarm-metric units
+# instead of 6 (-$0.30/mo), and 100% of all 6 counters preserved.
+locals {
+  market_data_persistence_loss_filters = {
+    "tick-persist-errors"  = { counter = "tv_tick_persist_errors_total", slice = "" }
+    "tick-rows-refused"    = { counter = "tv_tick_rows_refused_total", slice = "" }
+    "depth-persist-errors" = { counter = "tv_depth_persist_errors_total", slice = "" }
+    "ilp-rows-discarded"   = { counter = "tv_ilp_rows_discarded_total", slice = "" }
+  }
+}
+
+resource "aws_cloudwatch_log_metric_filter" "market_data_persistence_loss" {
+  for_each   = local.market_data_persistence_loss_filters
+  depends_on = [aws_cloudwatch_log_metric_filter.loss_group]
+
+  name           = "tv-${var.environment}-persistence-loss-${each.key}"
+  log_group_name = "/tickvault/${var.environment}/metrics"
+  pattern        = "{ $.${each.value.counter} > 0${each.value.slice} }"
+  metric_transformation {
+    name      = "tv_market_data_persistence_loss_total"
+    namespace = local.app_namespace
+    value     = "$.${each.value.counter}"
+    dimensions = {
+      host = "$.host"
+    }
+  }
+}
+
+resource "aws_cloudwatch_log_metric_filter" "depth_rows_dropped_sparse" {
+  depends_on = [aws_cloudwatch_log_metric_filter.loss_group]
+
+  name           = "tv-${var.environment}-depth-rows-dropped-sparse"
+  log_group_name = "/tickvault/${var.environment}/metrics"
+  pattern        = "{ $.tv_depth_rows_dropped_total > 0 }"
+  metric_transformation {
+    name      = "tv_depth_rows_dropped_total"
+    namespace = local.app_namespace
+    value     = "$.tv_depth_rows_dropped_total"
+    dimensions = {
+      host = "$.host"
+    }
+  }
+}
+
+resource "aws_cloudwatch_log_metric_filter" "depth_rows_spilled_sparse" {
+  depends_on = [aws_cloudwatch_log_metric_filter.loss_group]
+
+  name           = "tv-${var.environment}-depth-rows-spilled-sparse"
+  log_group_name = "/tickvault/${var.environment}/metrics"
+  pattern        = "{ $.tv_depth_rows_spilled_total > 0 }"
+  metric_transformation {
+    name      = "tv_depth_rows_spilled_total"
+    namespace = local.app_namespace
+    value     = "$.tv_depth_rows_spilled_total"
+    dimensions = {
+      host = "$.host"
+    }
+  }
+}
+
 resource "aws_cloudwatch_metric_alarm" "market_data_persistence_loss" {
   alarm_name        = "tv-${var.environment}-market-data-persistence-loss"
   alarm_description = "TICK or DEPTH ROWS DID NOT REACH QUESTDB. Sums five counters: tick persist errors, tick rows refused, depth rows dropped, depth persist errors, ILP pending rows discarded. These are the PERSISTENCE result, not the rescue chain - the spill/replay tier has its own alarms and those rows are recoverable; these are not. Depth rows that reached the rescue tier are SUBTRACTED here, so this counts only rows that were dropped and NOT rescued: a rescued row is deferred and replays, it is not lost. DO: (1) check QuestDB first - ILP flush latency, tv_questdb_wal_suspended_tables, df -h /data. (2) grep /tickvault/<env>/app for HOT-PATH-02 lines; they name the feed, the stage and the row count. (3) the raw frames remain in the write-ahead log, so a bounded window may be replayable by hand. Runbook: docs/error-runbooks/wave-1-error-codes.md"
@@ -141,11 +207,13 @@ resource "aws_cloudwatch_metric_alarm" "market_data_persistence_loss" {
 
   # Metric math SUM, with each leg's own metric NOT returned so only the total
   # drives the alarm state. FILL(m,0) on every leg is load-bearing: an
-  # expression over five series evaluates to no-data if ANY leg is missing, and
-  # a counter that legitimately did not increment in the window has no sample -
-  # without FILL, four healthy legs would silence the fifth.
+  # expression over sparse series evaluates to no-data if ANY leg is missing,
+  # and a counter that legitimately did not increment in the window has no
+  # sample - without FILL, healthy legs would silence a failing leg.
   #
-  # m3 is depth rows dropped MINUS depth rows rescued to the spill tier.
+  # m_pers combines the 4 additive persistence-loss counters via sparse > 0
+  # /metrics log filters. m3 is depth rows dropped MINUS depth rows rescued to
+  # the spill tier (m3b).
   #
   # 2026-09-02: this leg read the raw drop counter, and on that day it
   # fired on 126,655,860 rows while the rescue counter read 126,655,860 --
@@ -161,28 +229,16 @@ resource "aws_cloudwatch_metric_alarm" "market_data_persistence_loss" {
   # real loss on another leg. Clamping fails toward paging.
   metric_query {
     id          = "persistence_loss_total"
-    expression  = "FILL(m1,0)+FILL(m2,0)+IF(FILL(m3,0)-FILL(m3b,0)>0,FILL(m3,0)-FILL(m3b,0),0)+FILL(m4,0)+FILL(m5,0)"
+    expression  = "FILL(m_pers,0)+IF(FILL(m3,0)-FILL(m3b,0)>0,FILL(m3,0)-FILL(m3b,0),0)"
     label       = "tick/depth rows lost at persistence (all five mechanisms)"
     return_data = true
   }
 
   metric_query {
-    id          = "m1"
+    id          = "m_pers"
     return_data = false
     metric {
-      metric_name = "tv_tick_persist_errors_total"
-      namespace   = local.app_namespace
-      period      = 300
-      stat        = "Sum"
-      dimensions  = local.app_dimensions
-    }
-  }
-
-  metric_query {
-    id          = "m2"
-    return_data = false
-    metric {
-      metric_name = "tv_tick_rows_refused_total"
+      metric_name = "tv_market_data_persistence_loss_total"
       namespace   = local.app_namespace
       period      = 300
       stat        = "Sum"
@@ -209,30 +265,6 @@ resource "aws_cloudwatch_metric_alarm" "market_data_persistence_loss" {
       # The RESCUE counterpart of m3. Subtracted, never summed: a dropped row
       # that reached the spill tier is deferred, not lost, and replays later.
       metric_name = "tv_depth_rows_spilled_total"
-      namespace   = local.app_namespace
-      period      = 300
-      stat        = "Sum"
-      dimensions  = local.app_dimensions
-    }
-  }
-
-  metric_query {
-    id          = "m4"
-    return_data = false
-    metric {
-      metric_name = "tv_depth_persist_errors_total"
-      namespace   = local.app_namespace
-      period      = 300
-      stat        = "Sum"
-      dimensions  = local.app_dimensions
-    }
-  }
-
-  metric_query {
-    id          = "m5"
-    return_data = false
-    metric {
-      metric_name = "tv_ilp_rows_discarded_total"
       namespace   = local.app_namespace
       period      = 300
       stat        = "Sum"
@@ -284,7 +316,8 @@ resource "aws_cloudwatch_log_metric_filter" "durable_floor_breach" {
 
   name           = "tv-${var.environment}-durable-floor-${each.key}"
   log_group_name = "/tickvault/${var.environment}/metrics"
-  pattern        = "{ $.${each.value.counter} = *${each.value.slice} }"
+  # Quote 66 (2026-12-14): sparse `> 0` emits datapoints only on positive deltas ($0/mo idle; Sum >= 1 unchanged).
+  pattern = "{ $.${each.value.counter} > 0${each.value.slice} }"
   metric_transformation {
     name      = "tv_durable_floor_breach_total"
     namespace = local.app_namespace

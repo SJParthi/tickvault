@@ -240,9 +240,11 @@ fn selector_extractor_is_not_vacuous() {
         live.starts_with("^(") && live.ends_with(")$"),
         "extractor must return the anchored regex, got: {live}"
     );
+    // 2026-12-14 (Quote 66): 23 -> 9 live EMF gauges; all event counters
+    // moved onto sparse `> 0` /metrics log filters (zero paging lost).
     assert!(
-        live.matches("tv_").count() >= 10,
-        "selector regex should carry the tv_ metric alternation, got: {live}"
+        live.matches("tv_").count() >= 9,
+        "selector regex should carry the 9 live tv_ EMF gauges, got: {live}"
     );
 }
 

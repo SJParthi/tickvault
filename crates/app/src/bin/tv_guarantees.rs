@@ -1707,36 +1707,84 @@ fn main() {
     // count LOOKS like a measurement. That is the failure this whole report
     // exists to catch, so finding it here rather than in a document is the
     // point, not an embarrassment.
-    let alert_map_entries = {
-        let n = tf
-            .split("error_code_alerts = {")
+    let tf_live: String = tf
+        .lines()
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let count_map_entries = |header: &str| -> usize {
+        let n = tf_live
+            .split(header)
             .nth(1)
             .map(|rest| {
                 rest.lines()
                     .take_while(|l| *l != "  }")
                     .filter(|l| {
                         let t = l.trim_start();
-                        t.starts_with('"') && t.contains("\" = {")
+                        if let Some(after_open) = t.strip_prefix('"')
+                            && let Some((_, after_close)) = after_open.split_once('"')
+                        {
+                            after_close.trim_start().starts_with("= {")
+                        } else {
+                            false
+                        }
                     })
                     .count()
             })
             .unwrap_or(0);
-        // A map we cannot parse must not silently deflate the count to the
-        // block figure; 1 keeps `blocks - 1 + n` equal to the block count.
         if n == 0 { 1 } else { n }
     };
+    let map_counts: &[(&str, usize)] = &[
+        (
+            "local.error_code_alerts",
+            count_map_entries("error_code_alerts = {"),
+        ),
+        (
+            "local.error_code_alarm_groups",
+            count_map_entries("error_code_alarm_groups = {"),
+        ),
+        (
+            "local.loss_group_packed_filters",
+            count_map_entries("loss_group_packed_filters = {"),
+        ),
+        (
+            "local.live_lane_counter_filters",
+            count_map_entries("live_lane_counter_filters = {"),
+        ),
+        (
+            "local.market_data_persistence_loss_filters",
+            count_map_entries("market_data_persistence_loss_filters = {"),
+        ),
+        (
+            "local.durable_floor_breach_filters",
+            count_map_entries("durable_floor_breach_filters = {"),
+        ),
+        (
+            "local.cold_backup_failure_filters",
+            count_map_entries("cold_backup_failure_filters = {"),
+        ),
+        (
+            "local.order_audit_chain_loss_filters",
+            count_map_entries("order_audit_chain_loss_filters = {"),
+        ),
+    ];
     let expand = |resource: &str| -> usize {
-        let blocks = tf.matches(resource).count();
-        let for_each_blocks = tf
+        tf_live
             .split(resource)
             .skip(1)
-            .filter(|body| {
-                body.lines()
-                    .take(8)
-                    .any(|l| l.contains("for_each") && l.contains("local.error_code_alerts"))
+            .map(|body| {
+                let head: Vec<&str> = body.lines().take(8).collect();
+                for (map_ref, n) in map_counts {
+                    if head
+                        .iter()
+                        .any(|l| l.contains("for_each") && l.contains(map_ref))
+                    {
+                        return *n;
+                    }
+                }
+                1
             })
-            .count();
-        blocks - for_each_blocks + for_each_blocks * alert_map_entries
+            .sum()
     };
     let alarms = expand("resource \"aws_cloudwatch_metric_alarm\"");
     let log_filters = expand("resource \"aws_cloudwatch_log_metric_filter\"");
