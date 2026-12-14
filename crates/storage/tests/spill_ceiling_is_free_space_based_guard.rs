@@ -45,9 +45,9 @@
 /// test is not a guard.
 fn production_half(path: &str) -> String {
     let whole = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{path}: {e}"));
-    let prod = whole
-        .split_once("#[cfg(test)]")
-        .map_or(whole.clone(), |(p, _)| p.to_string());
+    let prod = tickvault_common::source_scan::strip_rust_comments(
+        &tickvault_common::source_scan::production_code_only(&whole),
+    );
     assert!(
         prod.len() > 1_000,
         "{path}: the production half scanned as {} bytes — the split marker \

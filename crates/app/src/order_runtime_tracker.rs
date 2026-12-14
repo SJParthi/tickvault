@@ -65,6 +65,21 @@ pub(super) const MAX_RESENDS: u8 = 2;
 const TRACKED_PRESIZE: usize = 64;
 /// No order is sent at or after 15:30 IST (market-hours rule).
 const NO_ORDERS_FROM_SECS_OF_DAY_IST: u32 = 15 * 3600 + 30 * 60;
+
+/// Session-aware order-resend cutoff (seconds of IST day): returns the
+/// configured Diwali Muhurat close on Muhurat dates so afternoon/evening
+/// Muhurat re-sends are not suppressed at 15:30 IST, else 15:30 IST. O(1).
+fn no_orders_cutoff_secs_ist(
+    calendar: &tickvault_common::trading_calendar::TradingCalendar,
+    now_us: i64,
+) -> u32 {
+    let ist_secs = now_us.div_euclid(MICROS_PER_SEC).saturating_add(i64::from(
+        tickvault_common::constants::IST_UTC_OFFSET_SECONDS,
+    ));
+    chrono::DateTime::from_timestamp(ist_secs, 0)
+        .and_then(|dt| calendar.muhurat_session_secs(dt.date_naive()))
+        .map_or(NO_ORDERS_FROM_SECS_OF_DAY_IST, |(_start, end)| end)
+}
 /// Wait before retrying a cancel or a re-send a passing gate refused (rate,
 /// budget, order book, circuit), in microseconds.
 const RETRY_AFTER_US: i64 = 1_000_000;
@@ -787,10 +802,11 @@ async fn resend(
         );
         return false;
     }
-    if secs_of_day >= NO_ORDERS_FROM_SECS_OF_DAY_IST {
-        // Never sent at or after 15:30; the close sweep cancels it.
+    let cutoff = no_orders_cutoff_secs_ist(&ctx.calendar, now_us);
+    if secs_of_day >= cutoff {
+        // Never sent at or after session close (15:30 regular, Muhurat end on Muhurat days).
         stop_watch(tracker, id);
-        info!(order_id = %id, "order tracker: open order not re-sent after 15:30");
+        info!(order_id = %id, cutoff_secs_ist = cutoff, "order tracker: open order not re-sent after session cutoff");
         return false;
     }
     match oms.cancel_order(id).await {
@@ -890,7 +906,8 @@ async fn place_pending(
         report_not_resent(id, qty, "self_test_ended");
         return false;
     }
-    if secs_of_day >= NO_ORDERS_FROM_SECS_OF_DAY_IST {
+    let cutoff = no_orders_cutoff_secs_ist(&ctx.calendar, now_us);
+    if secs_of_day >= cutoff {
         tracker.remove_watch(id);
         metrics::counter!(NOT_RESENT_COUNTER).increment(1);
         error!(
@@ -898,7 +915,8 @@ async fn place_pending(
             source = "order_resend_too_late",
             order_id = %id,
             qty,
-            "OMS-GAP-01: cancelled remainder not sent again before 15:30"
+            cutoff_secs_ist = cutoff,
+            "OMS-GAP-01: cancelled remainder not sent again before session cutoff"
         );
         return false;
     }
@@ -1115,5 +1133,51 @@ mod tests {
         t.remove_watch("O-LATE");
         assert_eq!(t.next_due_us, i64::MAX);
         assert_eq!(t.tracked(), 1);
+    }
+
+    #[test]
+    fn test_wave27_muhurat_no_orders_cutoff_uses_session_end() {
+        let cal = tickvault_common::trading_calendar::TradingCalendar::from_config(
+            &tickvault_common::config::TradingConfig {
+                market_open_time: "09:15:00".to_owned(),
+                market_close_time: "15:30:00".to_owned(),
+                order_cutoff_time: "15:29:00".to_owned(),
+                data_collection_start: "09:00:00".to_owned(),
+                data_collection_end: "16:00:00".to_owned(),
+                timezone: "Asia/Kolkata".to_owned(),
+                max_orders_per_second: 10,
+                nse_holidays: Vec::new(),
+                muhurat_trading_dates: vec![tickvault_common::config::MuhuratTradingEntry {
+                    date: "2026-11-08".to_owned(),
+                    name: "Diwali Muhurat".to_owned(),
+                    session_start_ist: "18:15".to_owned(),
+                    session_end_ist: "19:15".to_owned(),
+                }],
+                nse_mock_trading_dates: Vec::new(),
+            },
+        )
+        .expect("calendar");
+        let muhurat_utc = chrono::NaiveDate::from_ymd_opt(2026, 11, 8)
+            .unwrap()
+            .and_hms_opt(18, 30, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp()
+            - i64::from(tickvault_common::constants::IST_UTC_OFFSET_SECONDS);
+        assert_eq!(
+            no_orders_cutoff_secs_ist(&cal, muhurat_utc * MICROS_PER_SEC),
+            19 * 3600 + 15 * 60
+        );
+        let regular_utc = chrono::NaiveDate::from_ymd_opt(2026, 11, 9)
+            .unwrap()
+            .and_hms_opt(10, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp()
+            - i64::from(tickvault_common::constants::IST_UTC_OFFSET_SECONDS);
+        assert_eq!(
+            no_orders_cutoff_secs_ist(&cal, regular_utc * MICROS_PER_SEC),
+            NO_ORDERS_FROM_SECS_OF_DAY_IST
+        );
     }
 }

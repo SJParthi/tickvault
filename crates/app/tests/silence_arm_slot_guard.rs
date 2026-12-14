@@ -28,16 +28,12 @@ fn read(rel: &str) -> String {
     std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
 }
 
-/// Drops `//` line comments, so prose about the old call cannot satisfy or
-/// trip the scan.
+/// Drops inline `#[cfg(test)]` modules and Rust comments, so prose or test
+/// fixtures about the old call cannot satisfy or trip the scan.
 fn strip_line_comments(src: &str) -> String {
-    src.lines()
-        .map(|line| match line.find("//") {
-            Some(at) => &line[..at],
-            None => line,
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+    tickvault_common::source_scan::strip_rust_comments(
+        &tickvault_common::source_scan::production_code_only(src),
+    )
 }
 
 /// The body of `fn scan_silence_named_at` up to the next method.

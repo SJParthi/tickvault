@@ -336,9 +336,12 @@ resource "aws_iam_role_policy" "tv_market_hours_liveness_gate" {
         # stamps before its self-stop — marker == today is race-proof
         # (the single instance-state sample can be bracketed by a
         # restart-war up-burst). Read-only, scoped to that one parameter.
-        Effect   = "Allow"
-        Action   = ["ssm:GetParameter"]
-        Resource = "arn:aws:ssm:${var.aws_region}:*:parameter/tickvault/${var.environment}/holiday-stop-date"
+        Effect = "Allow"
+        Action = ["ssm:GetParameter"]
+        Resource = [
+          "arn:aws:ssm:${var.aws_region}:*:parameter/tickvault/${var.environment}/holiday-stop-date",
+          "arn:aws:ssm:${var.aws_region}:*:parameter/tickvault-guard/${var.environment}/budget-stop-month",
+        ]
       },
       {
         Effect   = "Allow"
@@ -598,6 +601,7 @@ resource "aws_lambda_function" "tv_market_hours_liveness_gate" {
       # the holiday gate writes before its self-stop. Checked FIRST on open —
       # cannot be raced by a restart-war up-burst at the 09:20 sample.
       HOLIDAY_STOP_PARAM = "/tickvault/${var.environment}/holiday-stop-date"
+      BUDGET_STOP_PARAM  = "/tickvault-guard/${var.environment}/budget-stop-month"
     }
   }
 }

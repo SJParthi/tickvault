@@ -134,7 +134,12 @@ mod tests {
         let before = NEWEST_TS_NANOS.load(Ordering::Relaxed);
         register_baseline();
         register_baseline();
-        assert_eq!(NEWEST_TS_NANOS.load(Ordering::Relaxed), before);
+        // Other parallel tests in `tickvault-storage --lib` may call `note_row()`
+        // concurrently and monotonically advance `NEWEST_TS_NANOS`, so assert
+        // registration never regresses the high-water mark (monotonicity) and is
+        // idempotent.
+        assert!(NEWEST_TS_NANOS.load(Ordering::Relaxed) >= before);
+        assert_eq!(classify(0, i64::MIN), Placement::InOrder);
     }
 
     #[test]

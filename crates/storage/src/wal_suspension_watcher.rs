@@ -1292,6 +1292,14 @@ pub fn spawn_wal_suspension_watcher(questdb: QuestDbConfig) -> tokio::task::Join
                         // mass recovery — skip so the latch survives
                         // (2026-07-10 hostile-review LOW: clearing here
                         // would fake a recovery info! + re-page later).
+                        // Wave-27: still inform applied_watermark of Unsafe so
+                        // W4 ParkedConfirm cannot treat an empty restart poll
+                        // as a clean LagOnly episode.
+                        crate::wal_applied_watermark::applied_watermark()
+                            .note_questdb_probe_verdict(
+                                crate::wal_applied_watermark::ProbeVerdict::Unsafe,
+                                probe_basis,
+                            );
                         debug!(
                             latched = tracker.currently_suspended(),
                             "wal_tables() returned zero rows while tables \
@@ -1344,6 +1352,13 @@ pub fn spawn_wal_suspension_watcher(questdb: QuestDbConfig) -> tokio::task::Join
                         // keeps the latch AND the published count standing,
                         // so the shed is not handed back on a poll that saw
                         // nothing.
+                        // Wave-27: downgrade episode_lag_only via Unsafe so W4
+                        // ParkedConfirm cannot advance HWM across a restart.
+                        crate::wal_applied_watermark::applied_watermark()
+                            .note_questdb_probe_verdict(
+                                crate::wal_applied_watermark::ProbeVerdict::Unsafe,
+                                probe_basis,
+                            );
                         debug!(
                             latched = lag_tracker.reported_count(),
                             "wal_tables() returned zero rows while tables are latched \

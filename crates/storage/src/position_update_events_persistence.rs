@@ -360,77 +360,89 @@ impl PositionUpdateEventsWriter {
             .chars()
             .take(POSITION_UPDATE_EVENTS_DETAIL_MAX_CHARS)
             .collect();
-        let buf = self
-            .buffer
-            .table(POSITION_UPDATE_EVENTS_TABLE)
-            .context("table")?
-            // Symbols BEFORE columns (ILP tags-before-fields rule).
-            .symbol("feed", r.feed.as_str())
-            .context("feed")?
-            .symbol("symbol_isin", symbol_or_na(&r.symbol_isin))
-            .context("symbol_isin")?
-            .symbol("exchange_segment", symbol_or_na(&r.exchange_segment))
-            .context("exchange_segment")?
-            .symbol("symbol", symbol_or_na(&r.symbol))
-            .context("symbol")?
-            .symbol("exchange", symbol_or_na(&r.exchange))
-            .context("exchange")?
-            .symbol("search_id", symbol_or_na(&r.search_id))
-            .context("search_id")?
-            .symbol("product", symbol_or_na(&r.product))
-            .context("product")?
-            .symbol("contract_id", symbol_or_na(&r.contract_id))
-            .context("contract_id")?
-            .symbol("equity_type", symbol_or_na(&r.equity_type))
-            .context("equity_type")?
-            .symbol("display_name", symbol_or_na(&r.display_name))
-            .context("display_name")?
-            .symbol("underlying_id", symbol_or_na(&r.underlying_id))
-            .context("underlying_id")?
-            .symbol(
-                "underlying_asset_type",
-                symbol_or_na(&r.underlying_asset_type),
-            )
-            .context("underlying_asset_type")?
-            .column_ts(
-                "trading_date_ist",
-                TimestampNanos::new(ist_midnight_nanos(r.ts_ist_nanos)),
-            )
-            .context("trading_date_ist")?
-            .column_i64("event_seq", r.event_seq)
-            .context("event_seq")?
-            .column_i64("security_id", r.security_id)
-            .context("security_id")?
-            .column_i64("tr_time_stamp", r.tr_time_stamp)
-            .context("tr_time_stamp")?
-            .column_i64("nse_market_lot", r.nse_market_lot)
-            .context("nse_market_lot")?
-            .column_i64("bse_market_lot", r.bse_market_lot)
-            .context("bse_market_lot")?
-            .column_i64("freeze_qty", r.freeze_qty)
-            .context("freeze_qty")?;
-        // The 8 Option<f64> legs — column omitted when None (NULL in
-        // QuestDB), so an absent proto3 leg never becomes a fabricated 0.0.
-        let legs: [(&'static str, Option<f64>); 8] = [
-            ("nse_credit_qty", r.nse_credit_qty),
-            ("nse_credit_price", r.nse_credit_price),
-            ("nse_debit_qty", r.nse_debit_qty),
-            ("nse_debit_price", r.nse_debit_price),
-            ("bse_credit_qty", r.bse_credit_qty),
-            ("bse_credit_price", r.bse_credit_price),
-            ("bse_debit_qty", r.bse_debit_qty),
-            ("bse_debit_price", r.bse_debit_price),
-        ];
-        let mut buf = buf;
-        for (name, value) in legs {
-            if let Some(v) = value {
-                buf = buf.column_f64(name, clamp(v, name)).context(name)?;
+        self.buffer.set_marker().context("set_marker")?;
+        let append_res: Result<()> = (|| {
+            let buf = self
+                .buffer
+                .table(POSITION_UPDATE_EVENTS_TABLE)
+                .context("table")?
+                // Symbols BEFORE columns (ILP tags-before-fields rule).
+                .symbol("feed", r.feed.as_str())
+                .context("feed")?
+                .symbol("symbol_isin", symbol_or_na(&r.symbol_isin))
+                .context("symbol_isin")?
+                .symbol("exchange_segment", symbol_or_na(&r.exchange_segment))
+                .context("exchange_segment")?
+                .symbol("symbol", symbol_or_na(&r.symbol))
+                .context("symbol")?
+                .symbol("exchange", symbol_or_na(&r.exchange))
+                .context("exchange")?
+                .symbol("search_id", symbol_or_na(&r.search_id))
+                .context("search_id")?
+                .symbol("product", symbol_or_na(&r.product))
+                .context("product")?
+                .symbol("contract_id", symbol_or_na(&r.contract_id))
+                .context("contract_id")?
+                .symbol("equity_type", symbol_or_na(&r.equity_type))
+                .context("equity_type")?
+                .symbol("display_name", symbol_or_na(&r.display_name))
+                .context("display_name")?
+                .symbol("underlying_id", symbol_or_na(&r.underlying_id))
+                .context("underlying_id")?
+                .symbol(
+                    "underlying_asset_type",
+                    symbol_or_na(&r.underlying_asset_type),
+                )
+                .context("underlying_asset_type")?
+                .column_ts(
+                    "trading_date_ist",
+                    TimestampNanos::new(ist_midnight_nanos(r.ts_ist_nanos)),
+                )
+                .context("trading_date_ist")?
+                .column_i64("event_seq", r.event_seq)
+                .context("event_seq")?
+                .column_i64("security_id", r.security_id)
+                .context("security_id")?
+                .column_i64("tr_time_stamp", r.tr_time_stamp)
+                .context("tr_time_stamp")?
+                .column_i64("nse_market_lot", r.nse_market_lot)
+                .context("nse_market_lot")?
+                .column_i64("bse_market_lot", r.bse_market_lot)
+                .context("bse_market_lot")?
+                .column_i64("freeze_qty", r.freeze_qty)
+                .context("freeze_qty")?;
+            // The 8 Option<f64> legs — column omitted when None (NULL in
+            // QuestDB), so an absent proto3 leg never becomes a fabricated 0.0.
+            let legs: [(&'static str, Option<f64>); 8] = [
+                ("nse_credit_qty", r.nse_credit_qty),
+                ("nse_credit_price", r.nse_credit_price),
+                ("nse_debit_qty", r.nse_debit_qty),
+                ("nse_debit_price", r.nse_debit_price),
+                ("bse_credit_qty", r.bse_credit_qty),
+                ("bse_credit_price", r.bse_credit_price),
+                ("bse_debit_qty", r.bse_debit_qty),
+                ("bse_debit_price", r.bse_debit_price),
+            ];
+            let mut buf = buf;
+            for (name, value) in legs {
+                if let Some(v) = value {
+                    buf = buf.column_f64(name, clamp(v, name)).context(name)?;
+                }
             }
+            buf.column_str("detail_raw", detail_raw.as_str())
+                .context("detail_raw")?
+                .at(TimestampNanos::new(r.ts_ist_nanos))
+                .context("designated timestamp")?;
+            Ok(())
+        })();
+        if let Err(err) = append_res {
+            crate::audit_spill::rewind_ilp_buffer_after_error(
+                &mut self.buffer,
+                &mut self.pending,
+                None,
+            );
+            return Err(err);
         }
-        buf.column_str("detail_raw", detail_raw.as_str())
-            .context("detail_raw")?
-            .at(TimestampNanos::new(r.ts_ist_nanos))
-            .context("designated timestamp")?;
         self.pending = self.pending.saturating_add(1);
         // COUNTED AT APPEND, NOT AT ACK -- and the name does not say so.
         //

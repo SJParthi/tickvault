@@ -271,6 +271,16 @@ where
         info!(verdict = DRILL_PAGE, "readiness verdict (manual SNS drill)");
         return Ok(json!({"verdict": DRILL_PAGE}));
     }
+    if !crate::nse_calendar::is_nse_trading_day_at(now_utc) {
+        info!(
+            verdict = HOLIDAY_SILENT,
+            "readiness verdict (NSE holiday/weekend via compiled calendar)"
+        );
+        return Ok(json!({
+            "verdict": HOLIDAY_SILENT,
+            "skipped": "nse_calendar",
+        }));
+    }
     if budget_stop_latched().await {
         info!(
             verdict = BUDGET_STOP_SILENT,
@@ -854,5 +864,30 @@ mod tests {
         .expect("drill succeeds even during budget stop");
         assert_eq!(drill["verdict"], json!(DRILL_PAGE));
         assert_eq!(sns.published.borrow().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_wave27_non_trading_day_short_circuits_before_probes() {
+        let sns = FakeSns::new(false);
+        // 2026-07-04 is a Saturday (non-trading day): must return HOLIDAY_SILENT without calling probes.
+        let saturday = at_ist(2026, 7, 4, 8, 55);
+        let out = run_with_budget_stop(
+            &json!({"mode": "readiness"}),
+            saturday,
+            || async { panic!("budget latch need not run on compiled non-trading day") },
+            || async { panic!("EC2 probe must not run on non-trading day") },
+            || async { panic!("CW probe must not run on non-trading day") },
+            |subject, message| async {
+                sns.published
+                    .borrow_mut()
+                    .push((subject.to_string(), message.to_string()));
+                Ok(())
+            },
+        )
+        .await
+        .expect("non-trading day run succeeds");
+        assert_eq!(out["verdict"], json!(HOLIDAY_SILENT));
+        assert_eq!(out["skipped"], json!("nse_calendar"));
+        assert!(sns.published.borrow().is_empty());
     }
 }

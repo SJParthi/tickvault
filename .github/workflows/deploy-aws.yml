@@ -1479,7 +1479,7 @@ jobs:
               --region "$REGION" \
               --instance-ids "$IID" \
               --document-name "AWS-RunShellScript" \
-              --parameters 'commands=["set -euo pipefail","if [ ! -d /opt/tickvault ]; then echo SKIP_ROLLBACK_NO_DIR; exit 0; fi","cd /opt/tickvault","if [ ! -f bin/tickvault.backup ]; then echo ROLLBACK_NO_BACKUP_BINARY; exit 1; fi","cp -f bin/tickvault.backup bin/tickvault","systemctl reset-failed tickvault || true","systemctl start tickvault","for i in $(seq 1 30); do if systemctl is-active --quiet tickvault; then echo ROLLBACK_ACTIVE; exit 0; fi; sleep 2; done","echo ROLLBACK_NOT_ACTIVE; systemctl status tickvault --no-pager -l | head -20; exit 1"]' \
+              --parameters 'commands=["set -euo pipefail","[ -d /opt/tickvault ]||{ echo SKIP_ROLLBACK_NO_DIR;exit 0; }","cd /opt/tickvault","[ -f bin/tickvault.backup ]||{ echo ROLLBACK_NO_BACKUP_BINARY;exit 1; }","cp -f bin/tickvault.backup bin/tickvault","systemctl reset-failed tickvault||true;systemctl start tickvault --no-block","for i in $(seq 30);do systemctl is-active -q tickvault&&{ echo ROLLBACK_ACTIVE;exit 0; };sleep 2;done","echo ROLLBACK_NOT_ACTIVE;systemctl status tickvault --no-pager|head -20;exit 1"]' \
               --query 'Command.CommandId' --output text 2>/dev/null || echo "")
             if [ -n "$RB_CMD" ]; then
               for _ in $(seq 1 24); do
@@ -1493,7 +1493,7 @@ jobs:
                 --command-id "$RB_CMD" --instance-id "$IID" \
                 --query 'StandardOutputContent' --output text 2>/dev/null || echo "")
               if printf '%s' "$RB_OUT" | grep -q ROLLBACK_ACTIVE; then
-                echo "::warning::ROLLBACK SUCCEEDED — the previous binary is running. The deploy still FAILS so the bad build is not recorded as shipped."
+                echo "ROLLBACK_SUCCEEDED=yes" >> "$GITHUB_ENV"; echo "::warning::ROLLBACK SUCCEEDED — previous binary is running (auto-stop skipped)."
               else
                 echo "::error::ROLLBACK DID NOT RESTORE SERVICE (state=${RB_STATE:-unknown}). The box has NO APP. Output: ${RB_OUT}"
               fi
@@ -1629,7 +1629,7 @@ jobs:
         # deliberately — auto-stopping again would fight that session and
         # mask its intent. The verify step failed with a DISTINCT
         # "EXTERNAL-STOP-DETECTED (not a crash)" message instead.
-        if: failure() && env.DEPLOY_SKIP_REASON == '' && env.EXTERNAL_STOP_DETECTED != 'yes'
+        if: failure() && env.DEPLOY_SKIP_REASON == '' && env.EXTERNAL_STOP_DETECTED != 'yes' && env.ROLLBACK_SUCCEEDED != 'yes'
         # When the deploy fails AFTER the binary is in place, systemd's
         # Restart=always keeps relaunching it every few seconds. If each
         # boot reaches the auth step (it does after PR #921/#922), each

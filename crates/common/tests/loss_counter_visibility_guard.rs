@@ -284,8 +284,15 @@ fn collect_rs(dir: &Path, out: &mut Vec<PathBuf>) {
     for e in entries.flatten() {
         let p = e.path();
         if p.is_dir() {
+            if p.file_name().and_then(|n| n.to_str()) == Some("tests") {
+                continue;
+            }
             collect_rs(&p, out);
         } else if p.extension().is_some_and(|x| x == "rs") {
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+            if name == "tests.rs" || name.ends_with("_tests.rs") {
+                continue;
+            }
             out.push(p);
         }
     }
@@ -335,34 +342,6 @@ fn tv_names_in(line: &str) -> Vec<String> {
         i = end;
     }
     out
-}
-
-/// Line index where the trailing `#[cfg(test)] mod ...` block starts.
-///
-/// Matches `#[cfg(test)]` at column 0 ONLY when the next non-blank,
-/// non-attribute, non-comment line starts a `mod ` block (or `pub(crate) mod `),
-/// so a mid-file `#[cfg(test)] fn helper()` never blinds the scanner to
-/// thousands of subsequent production lines.
-fn test_module_start(lines: &[&str]) -> usize {
-    for (idx, line) in lines.iter().enumerate() {
-        if line.trim_end() != "#[cfg(test)]" {
-            continue;
-        }
-        for next in lines.iter().skip(idx + 1) {
-            let trimmed = next.trim();
-            if trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with("#[") {
-                continue;
-            }
-            if trimmed.starts_with("mod ")
-                || trimmed.starts_with("pub mod ")
-                || trimmed.starts_with("pub(crate) mod ")
-            {
-                return idx;
-            }
-            break;
-        }
-    }
-    lines.len()
 }
 
 /// One loss counter and how it reaches (or fails to reach) an operator.
@@ -445,8 +424,9 @@ fn scan_emits() -> Vec<Emit> {
         let Ok(src) = fs::read_to_string(&path) else {
             continue;
         };
-        let lines: Vec<&str> = src.lines().collect();
-        let cutoff = test_module_start(&lines);
+        let prod = tickvault_common::source_scan::production_code_only(&src);
+        let lines: Vec<&str> = prod.lines().collect();
+        let cutoff = lines.len();
         let aliases = const_aliases(&lines, cutoff);
 
         // Proximity ALONE is not enough in either direction, and both failure

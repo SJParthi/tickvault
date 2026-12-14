@@ -3112,27 +3112,8 @@ impl DepthWriter {
         // written -- four times per row, on a path this module's own header
         // measures at ~1.53e9 rows per session. The check did not disappear; it
         // moved to the compiler, which is principle 2 in its literal form.
-        self.buffer
-            .table(depth_table(MARKET_DEPTH_TABLE))
-            .context("table")?
-            .symbol(depth_col("segment"), row.segment)
-            .context("segment")?
-            .symbol(depth_col("depth_kind"), row.depth_kind)
-            .context("depth_kind")?
-            .symbol(depth_col("side"), row.side)
-            .context("side")?
-            .symbol(depth_col("feed"), feed)
-            .context("feed")?;
-        // `contract` — the instrument's NAME, from the same published table the
-        // tick and candle writers read (operator 2026-09-22, item 44i). Resolved
-        // once per instrument run, not per level; see `contract_label`. It is
-        // NOT part of the DEDUP key — two rows for one level must never become
-        // distinct because a name was published between them. Written only
-        // when the table knows this exact `(security_id, segment)`, otherwise
-        // OMITTED so the cell reads NULL — never a guessed name. Unlike the four
-        // symbols above this value comes from the day's artifact rather than a
-        // closed set, so it goes through `sanitize_ilp_symbol`, which borrows
-        // (no allocation) unless the name actually needs escaping.
+        // Resolve contract label before opening the ILP row so the marker
+        // wraps only pure Buffer writes (0-alloc O(1)).
         let hit = matches!(
             &self.contract_label,
             Some((id, seg, _)) if *id == row.security_id && *seg == row.segment
@@ -3144,29 +3125,52 @@ impl DepthWriter {
                 .map(std::sync::Arc::clone);
             self.contract_label = Some((row.security_id, row.segment, name));
         }
-        if let Some((_, _, Some(name))) = &self.contract_label {
-            // Made ILP-safe once at publish (J1, 2026-10-26), so the stored
-            // name is written as it is; no per-row scan.
-            debug_assert!(crate::candle_contract_labels::label_is_ilp_clean(name));
+        self.buffer.set_marker().context("set_marker")?;
+        let append_res: Result<()> = (|| {
             self.buffer
-                .symbol(depth_col("contract"), &**name)
-                .context("contract")?;
+                .table(depth_table(MARKET_DEPTH_TABLE))
+                .context("table")?
+                .symbol(depth_col("segment"), row.segment)
+                .context("segment")?
+                .symbol(depth_col("depth_kind"), row.depth_kind)
+                .context("depth_kind")?
+                .symbol(depth_col("side"), row.side)
+                .context("side")?
+                .symbol(depth_col("feed"), feed)
+                .context("feed")?;
+            if let Some((_, _, Some(name))) = &self.contract_label {
+                // Made ILP-safe once at publish (J1, 2026-10-26), so the stored
+                // name is written as it is; no per-row scan.
+                debug_assert!(crate::candle_contract_labels::label_is_ilp_clean(name));
+                self.buffer
+                    .symbol(depth_col("contract"), &**name)
+                    .context("contract")?;
+            }
+            self.buffer
+                .column_i64(depth_col("security_id"), row.security_id)
+                .context("security_id")?
+                .column_i64(depth_col("level"), row.level)
+                .context("level")?
+                .column_f64(depth_col("price"), row.price)
+                .context("price")?
+                .column_i64(depth_col("quantity"), row.quantity)
+                .context("quantity")?
+                .column_i64(depth_col("orders"), row.orders)
+                .context("orders")?
+                .column_i64(depth_col("capture_seq"), row.capture_seq)
+                .context("capture_seq")?
+                .at(TimestampNanos::new(row.ts_nanos))
+                .context("designated timestamp")?;
+            Ok(())
+        })();
+        if let Err(err) = append_res {
+            crate::audit_spill::rewind_ilp_buffer_after_error(
+                &mut self.buffer,
+                &mut self.pending,
+                None,
+            );
+            return Err(err);
         }
-        self.buffer
-            .column_i64(depth_col("security_id"), row.security_id)
-            .context("security_id")?
-            .column_i64(depth_col("level"), row.level)
-            .context("level")?
-            .column_f64(depth_col("price"), row.price)
-            .context("price")?
-            .column_i64(depth_col("quantity"), row.quantity)
-            .context("quantity")?
-            .column_i64(depth_col("orders"), row.orders)
-            .context("orders")?
-            .column_i64(depth_col("capture_seq"), row.capture_seq)
-            .context("capture_seq")?
-            .at(TimestampNanos::new(row.ts_nanos))
-            .context("designated timestamp")?;
 
         self.pending = self.pending.saturating_add(1);
         self.note_pending_seq(row.capture_seq);

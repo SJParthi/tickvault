@@ -2728,14 +2728,101 @@ pub fn staged_spill_records_for_day(
     })
 }
 
-/// [`staged_spill_records_for_day`] over the production seal spill folder.
+/// Counts staged Tier-3 candle DLQ files (`seals_v4-YYYY-MM-DD*.ndjson`) for
+/// `date` across `dlq_dir` and `dlq_dir/replaying`. O(files in the two folders).
+pub(crate) fn staged_dlq_records_for_day(
+    dlq_dir: &Path,
+    date: chrono::NaiveDate,
+) -> std::io::Result<usize> {
+    let want_v4 = format!(
+        "{}{}.ndjson",
+        crate::seal_writer_task::SEAL_FILE_PREFIX,
+        date.format("%Y-%m-%d")
+    );
+    let want_legacy = format!(
+        "{}{}.ndjson",
+        crate::seal_writer_task::LEGACY_SEAL_FILE_PREFIX,
+        date.format("%Y-%m-%d")
+    );
+    let mut staged = 0_usize;
+    for folder in [
+        dlq_dir.to_path_buf(),
+        dlq_dir.join(crate::seal_writer_task::SEAL_REPLAYING_SUBDIR),
+    ] {
+        let entries = match std::fs::read_dir(&folder) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err),
+        };
+        for entry in entries {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            let stripped = strip_copy_suffixes(name);
+            if is_seal_file_name(name)
+                && (stripped == want_v4 || stripped == want_legacy)
+                && entry.file_type().is_ok_and(|t| t.is_file())
+            {
+                staged = staged.saturating_add(1);
+            }
+        }
+    }
+    Ok(staged)
+}
+
+fn dirs_have_pending_seal_files(spill_dir: &Path, dlq_dir: &Path) -> bool {
+    for folder in [
+        spill_dir.to_path_buf(),
+        spill_dir.join(crate::seal_writer_task::SEAL_REPLAYING_SUBDIR),
+        dlq_dir.to_path_buf(),
+        dlq_dir.join(crate::seal_writer_task::SEAL_REPLAYING_SUBDIR),
+    ] {
+        let Ok(entries) = std::fs::read_dir(&folder) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if name.to_str().is_some_and(is_seal_file_name)
+                && entry.file_type().is_ok_and(|t| t.is_file())
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` when ANY staged candle spill (`.bin`) or Tier-3 candle DLQ
+/// (`.ndjson`) file is waiting in the production spill or DLQ folders (or
+/// their `replaying/` subfolders) — used by `DailyExporter::pending_reasons`
+/// so past/catch-up Brutex candle exports never seal `DONE` while candles sit
+/// un-replayed on disk.
+pub(crate) fn production_candle_spill_or_dlq_has_pending_files() -> bool {
+    if crate::seal_writer_task::parked_replay_files() > 0 {
+        return true;
+    }
+    dirs_have_pending_seal_files(
+        &crate::seal_writer_runner::production_spill_dir(),
+        &crate::seal_writer_runner::production_dlq_dir(),
+    )
+}
+
+/// [`staged_spill_records_for_day`] over the production seal spill AND Tier-3
+/// candle DLQ folders (Wave-27: DLQ files also hold drain_hold, readiness, and
+/// Brutex export gates until replayed).
 ///
 /// # Errors
 /// As [`staged_spill_records_for_day`].
 pub fn staged_production_spill_records_for_day(
     date: chrono::NaiveDate,
 ) -> std::io::Result<SpillStaged> {
-    staged_spill_records_for_day(&crate::seal_writer_runner::production_spill_dir(), date)
+    let mut result =
+        staged_spill_records_for_day(&crate::seal_writer_runner::production_spill_dir(), date)?;
+    let dlq = staged_dlq_records_for_day(&crate::seal_writer_runner::production_dlq_dir(), date)?;
+    result.staged = result.staged.saturating_add(dlq);
+    Ok(result)
 }
 
 /// A spill record file, or a staged dead-letter copy (`seals_v4-*.ndjson`,
@@ -6119,5 +6206,107 @@ mod pr41c_tests {
         let never = chrono::NaiveDate::from_ymd_opt(2001, 1, 1).unwrap_or_default();
         let got = staged_production_spill_records_for_day(never).expect("listable");
         assert_eq!(got.staged, 0, "{got:?}");
+    }
+
+    #[test]
+    fn test_staged_dlq_records_for_day_counts_live_and_replaying_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "tv-seal-dlq-day-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let day = chrono::NaiveDate::from_ymd_opt(2026, 12, 13).expect("date");
+        assert_eq!(staged_dlq_records_for_day(&dir, day).expect("absent"), 0);
+        let replaying = dir.join(crate::seal_writer_task::SEAL_REPLAYING_SUBDIR);
+        std::fs::create_dir_all(&replaying).expect("mkdir");
+        std::fs::write(dir.join("seals_v4-2026-12-13.ndjson"), b"{}\n").expect("write live");
+        std::fs::write(replaying.join("seals_v4-2026-12-13.ndjson.1"), b"{}\n")
+            .expect("write replaying");
+        std::fs::write(dir.join("seals-2026-12-13.ndjson"), b"{}\n").expect("write legacy");
+        std::fs::write(dir.join("seals_v4-2026-12-12.ndjson"), b"{}\n").expect("write other day");
+        assert_eq!(staged_dlq_records_for_day(&dir, day).expect("counted"), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_production_candle_spill_or_dlq_has_pending_files_callable() {
+        // Exercises the combined production spill + DLQ pending check cleanly:
+        // whenever any replay file is parked, the gate must report pending=true.
+        let parked = crate::seal_writer_task::parked_replay_files();
+        let pending = production_candle_spill_or_dlq_has_pending_files();
+        assert!(
+            pending || parked == 0,
+            "parked={parked} must force pending=true"
+        );
+        let root = std::env::temp_dir().join(format!(
+            "tv-seal-pending-dirs-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let spill = root.join("spill");
+        let dlq = root.join("dlq");
+        assert!(!dirs_have_pending_seal_files(&spill, &dlq));
+        std::fs::create_dir_all(&dlq).expect("mkdir dlq");
+        std::fs::write(dlq.join("unrelated.txt"), b"ignore").expect("write unrelated");
+        assert!(!dirs_have_pending_seal_files(&spill, &dlq));
+        std::fs::write(dlq.join("seals_v4-2026-12-13.ndjson"), b"{}\n").expect("write dlq");
+        assert!(dirs_have_pending_seal_files(&spill, &dlq));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_wave27_sync_open_file_requeues_dir_on_sync_error() {
+        let dir = std::env::temp_dir().join(format!(
+            "tv-wave27-sync-dir-err-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let writer = SealSpillWriter::with_spill_dir_for_test(dir.clone());
+        let now = chrono::Utc
+            .with_ymd_and_hms(2026, 12, 13, 10, 0, 0)
+            .single()
+            .expect("ts")
+            .timestamp();
+        let seal = SerializedSeal {
+            security_id: 13,
+            exchange_segment_code: 0,
+            tf_ordinal: 0,
+            feed: Feed::Dhan,
+            bucket_start_ist_secs: 1_716_000_900,
+            tick_count: 5,
+            volume: 1234,
+            bucket_start_cumulative: 1000,
+            oi: 50_000,
+            open: 100.0,
+            high: 105.0,
+            low: 99.0,
+            close: 100.0,
+            close_pct_from_prev_day: 1.5,
+            bucket_open_prev_close: 98.5,
+            total_buy_qty: 89_600,
+            total_sell_qty: 4_800,
+            open_pct: 7.7,
+            change_pct: 1.5,
+            open_gap_pct: 0.8,
+        };
+        writer.append_seal(&seal, now).expect("append");
+        // Removing spill_dir makes sync_directory(&self.spill_dir) fail so
+        // sync_open_file hits the Err arm, increments err_sync, and re-sets dir_unsynced.
+        std::fs::remove_dir_all(&dir).expect("rm spill dir");
+        assert!(!writer.sync_open_file(), "missing spill_dir must fail sync");
+        assert!(
+            writer.dir_unsynced.load(Ordering::Relaxed),
+            "dir_unsynced must be re-armed for retry"
+        );
+        assert!(writer.sync_failing.load(Ordering::Relaxed));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

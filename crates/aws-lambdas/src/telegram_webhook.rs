@@ -1280,10 +1280,11 @@ async fn post_telegram_body(
     url: &str,
     body: String,
 ) -> Result<(u16, String), String> {
+    const TELEGRAM_MAX_RESPONSE_BYTES: usize = 64 * 1024;
     // The Bot API URL contains the token. Strip it from send and body errors
     // before either can reach the batch result or Lambda logs.
     let redact_url = |err: reqwest::Error| err.without_url().to_string();
-    let resp = client
+    let mut resp = client
         .post(url)
         .header("Content-Type", "application/x-www-form-urlencoded")
         .body(body)
@@ -1291,10 +1292,21 @@ async fn post_telegram_body(
         .await
         .map_err(redact_url)?;
     let status = resp.status().as_u16();
-    // legacy: resp.read().decode("utf-8", errors="replace") — reqwest
-    // text() is already lossy on invalid UTF-8; a transport error while
-    // reading propagates like the legacy exception path.
-    let body_text = resp.text().await.map_err(redact_url)?;
+    // Wave-27: cap response reads at 64 KiB on this 128 MiB Lambda so a
+    // hostile/corrupt upstream cannot OOM the worker.
+    let mut raw = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(redact_url)? {
+        let remaining = TELEGRAM_MAX_RESPONSE_BYTES.saturating_sub(raw.len());
+        if remaining == 0 {
+            break;
+        }
+        let take = chunk.len().min(remaining);
+        raw.extend_from_slice(&chunk[..take]);
+        if raw.len() >= TELEGRAM_MAX_RESPONSE_BYTES {
+            break;
+        }
+    }
+    let body_text = String::from_utf8_lossy(&raw).into_owned();
     Ok((status, body_text))
 }
 
@@ -1313,7 +1325,7 @@ where
     for text in texts {
         match post(text.clone()).await {
             Ok((status, body)) => {
-                if status >= 400 {
+                if !(200..300).contains(&status) {
                     let head: String = body.chars().take(200).collect();
                     failures.push(format!("http {status}: {head}"));
                     error!(code = "LAMBDA-NOTIFY-01", status, body = %head, "Telegram POST returned an error status");
@@ -1435,6 +1447,7 @@ pub async fn handle(event: Value) -> Result<Value, Error> {
 
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(TELEGRAM_TIMEOUT_SECONDS))
+        .redirect(reqwest::redirect::Policy::none())
         .build()?;
 
     let now = SystemTime::now()

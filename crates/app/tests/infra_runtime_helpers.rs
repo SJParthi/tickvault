@@ -13,16 +13,14 @@
 //!   uses delta/existence assertions so stray files from other test binaries
 //!   can never flake it, and removes exactly the files it created.
 
-use tickvault_app::infra::{
-    container_health_counts, notify_systemd_ready, notify_systemd_watchdog,
-};
+use tickvault_app::infra::{container_health_counts, notify_systemd_to};
 
 // ---------------------------------------------------------------------------
 // sd_notify — the REAL systemd datagram protocol, against a real unix socket
 // ---------------------------------------------------------------------------
 
 #[test]
-fn sd_notify_sends_watchdog_and_ready_payloads_to_notify_socket() {
+fn test_notify_systemd_to_sends_watchdog_and_ready_payloads() {
     use std::os::unix::net::UnixDatagram;
 
     let nanos = std::time::SystemTime::now()
@@ -37,14 +35,8 @@ fn sd_notify_sends_watchdog_and_ready_payloads_to_notify_socket() {
         .set_read_timeout(Some(std::time::Duration::from_secs(5)))
         .expect("set timeout");
 
-    // SAFETY: unsafe block required by Rust 2024 edition for std::env::set_var.
-    // Only this test touches NOTIFY_SOCKET in this test binary.
-    unsafe {
-        std::env::set_var("NOTIFY_SOCKET", &sock_path);
-    }
-
     // WATCHDOG=1 — the C1 heartbeat the watchdog loop sends every 30s.
-    notify_systemd_watchdog();
+    notify_systemd_to(&sock_path, b"WATCHDOG=1");
     let mut buf = [0u8; 64];
     let n = receiver.recv(&mut buf).expect("receive WATCHDOG datagram");
     assert_eq!(
@@ -54,15 +46,10 @@ fn sd_notify_sends_watchdog_and_ready_payloads_to_notify_socket() {
     );
 
     // READY=1 — the one-shot boot-complete notification.
-    notify_systemd_ready();
+    notify_systemd_to(&sock_path, b"READY=1");
     let n = receiver.recv(&mut buf).expect("receive READY datagram");
     assert_eq!(&buf[..n], b"READY=1", "exact sd_notify ready payload");
 
-    // Unset so no later code in this process mistakes itself for systemd-run.
-    // SAFETY: same Rust 2024 edition requirement as above.
-    unsafe {
-        std::env::remove_var("NOTIFY_SOCKET");
-    }
     let _ = std::fs::remove_file(&sock_path);
 }
 

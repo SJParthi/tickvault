@@ -36,24 +36,23 @@ use std::path::PathBuf;
 
 fn main_rs_source() -> String {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/main.rs");
-    fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
+    let full = fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    tickvault_common::source_scan::production_code_only(&full)
 }
 
 fn stack_src() -> String {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/dhan_rest_stack.rs");
     let full = fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
-    // PRODUCTION region only — cut at the module's in-file test module so a
-    // test literal can never satisfy the pins.
-    match full.find("#[cfg(test)]") {
-        Some(cut) => full[..cut].to_string(),
-        None => full,
-    }
+    // PRODUCTION region only — blank inline `#[cfg(test)]` mod blocks so a
+    // test literal can never satisfy the pins without truncating mid-file helpers.
+    tickvault_common::source_scan::production_code_only(&full)
 }
 
 fn watchdog_boot_source() -> String {
     let path =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/orphan_position_watchdog_boot.rs");
-    fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
+    let full = fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    tickvault_common::source_scan::production_code_only(&full)
 }
 
 #[test]

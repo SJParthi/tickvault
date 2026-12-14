@@ -204,16 +204,16 @@ elif [ "$STATE" = "stopped" ]; then
     HOLIDAY_MARKER=$(aws ssm get-parameter --region "$REGION" \
       --name "/tickvault/${ENVIRONMENT}/holiday-stop-date" \
       --query 'Parameter.Value' --output text 2>/dev/null || echo "")
-    # Budget-stop latch (audit PR30): a budget stop this UTC month; fail-open.
-    BUDGET_LATCH=$(aws ssm get-parameter --region "$REGION" \
-      --name "/tickvault-guard/${ENVIRONMENT}/budget-stop-month" \
-      --query 'Parameter.Value' --output text 2>/dev/null || echo "")
-    # 2026-11-07: read the calendar itself (config/base.toml, the app's one
-    # source), so a missing marker never starts the box on a holiday. FAIL
-    # CLOSED: an unreadable calendar means no start after 09:00 IST.
+    # Budget-stop latch (audit PR30): fail closed on non-ParameterNotFound errors.
+    BUDGET_ERR=$(mktemp); BUDGET_LATCH=""; BUDGET_UNREADABLE=0
+    if ! BUDGET_LATCH=$(aws ssm get-parameter --region "$REGION" --name "/tickvault-guard/${ENVIRONMENT}/budget-stop-month" --query 'Parameter.Value' --output text 2>"$BUDGET_ERR"); then
+      grep -q 'ParameterNotFound' "$BUDGET_ERR" || BUDGET_UNREADABLE=1; BUDGET_LATCH=""
+    fi; rm -f "$BUDGET_ERR"
     CAL=config/base.toml; TODAY_IST=$(TZ='Asia/Kolkata' date +%F); NOW_HM=$(TZ='Asia/Kolkata' date +%H%M)
     if [ -n "$HOLIDAY_MARKER" ] && [ "$HOLIDAY_MARKER" = "$TODAY_IST" ]; then
       note_ok "EC2 instance stopped (expected — NSE-holiday self-stop marker for today)"
+    elif [ "$BUDGET_UNREADABLE" -eq 1 ]; then
+      note_issue "EC2 instance stopped and budget-stop latch unreadable (non-ParameterNotFound) — failing closed; not auto-starting"
     elif [ -n "$BUDGET_LATCH" ] && [ "$BUDGET_LATCH" = "$(date -u +%Y-%m)" ]; then
       note_ok "EC2 instance stopped (expected — budget-stop latch holds for ${BUDGET_LATCH}; delete /tickvault-guard/${ENVIRONMENT}/budget-stop-month to allow a restart)"
     elif grep -A1 -xF '[[trading.nse_holidays]]' "$CAL" 2>/dev/null | grep -qxF "date = \"$TODAY_IST\""; then
@@ -221,9 +221,6 @@ elif [ "$STATE" = "stopped" ]; then
     elif ! grep -qxF '[[trading.nse_holidays]]' "$CAL" 2>/dev/null && [ "$((10#$NOW_HM))" -ge 900 ]; then
       note_issue "EC2 instance stopped and the trading calendar ${CAL} is unreadable — not starting it after 09:00 IST (today could be a holiday)"
     else
-      # The box should be RUNNING for the whole 08:30-16:30 IST window. Stopped
-      # here = the 08:30 EventBridge start failed. Diagnose WHICH layer broke,
-      # then self-start (the diagnostic only reports; it never starts the box).
       echo "  instance stopped DURING up-window (08:30-16:30 IST) — diagnosing + starting it"
       diagnose_eventbridge_start
       if aws ec2 start-instances --region "$REGION" --instance-ids "$INSTANCE_ID" >/dev/null 2>&1; then
@@ -235,33 +232,12 @@ elif [ "$STATE" = "stopped" ]; then
   else
     note_ok "EC2 instance stopped (expected — outside the 08:30-16:30 IST up-window)"
   fi
-  # Nothing else to check on a stopped box.
   STATE="stopped"
 elif [ "$STATE" = "None" ] || [ -z "$STATE" ]; then
-  # 2026-08-10: `describe-instances --instance-ids <id>` on an id that does not
-  # exist returns an EMPTY `Reservations[]`, and `--query ...State.Name` renders
-  # that as the literal string "None". The old message ("state=None (not
-  # running/stopped)") described the SYMPTOM and left the operator to guess the
-  # cause, which is almost always one specific thing: the EC2_INSTANCE_ID
-  # GitHub secret still names an instance that has been replaced.
-  #
-  # This is not hypothetical — it is the live state as of 2026-08-10. The box
-  # was recreated as part of escaping the ap-south-1a capacity outage, and
-  # daily-universe-scope-expansion-2026-05-27.md §7 Mechanical Rule 3 warns
-  # explicitly: "the GitHub secret EC2_INSTANCE_ID must be rotated to the new
-  # id at recreate time". It was not.
-  #
-  # Why this matters beyond autopilot: deploy-aws.yml reads the same secret in
-  # 11 places to target SSM, so while it is stale NO DEPLOY CAN REACH THE BOX
-  # and prod silently keeps running whatever binary it launched with. Autopilot
-  # is the only lane that reports it, so it must report it in full.
-  #
-  # Resolve the live instance by its Name tag so the message can hand the
-  # operator the exact value to paste. Best-effort: a lookup failure must not
-  # replace the diagnosis with a shell error.
+  # Resolve the live instance by Name tag if EC2_INSTANCE_ID is stale.
   LIVE_ID=$(aws ec2 describe-instances --region "$REGION" \
     --filters "Name=tag:Name,Values=tv-${ENVIRONMENT}-app" \
-              "Name=instance-state-name,Values=running,stopped,stopping,starting" \
+              "Name=instance-state-name,Values=running,stopped,stopping,pending" \
     --query 'Reservations[0].Instances[0].InstanceId' --output text 2>/dev/null || echo "")
   if [ -n "$LIVE_ID" ] && [ "$LIVE_ID" != "None" ]; then
     # ACTUALLY ADOPT THE LIVE ID (2026-08-11).
@@ -373,10 +349,10 @@ if [ "$STATE" = "running" ]; then
         # misread as a crash by the deploy monitor). The heal message states
         # the observation + what was done, never an assumed cause.
         echo "  app inactive ($APP), unit enabled — reset-failed + start via SSM"
-        ssm_run "systemctl reset-failed tickvault 2>/dev/null; systemctl start tickvault 2>/dev/null; sleep 5" >/dev/null
+        ssm_run "systemctl reset-failed tickvault 2>/dev/null; systemctl start tickvault --no-block 2>/dev/null; sleep 5" >/dev/null
         APP2=$(ssm_run "systemctl is-active tickvault 2>/dev/null || echo inactive" | tr -d '[:space:]')
-        if [ "$APP2" = "active" ]; then
-          note_heal "restarted app (tickvault) — unit was $APP (cause unknown to autopilot: could be a crash, an external stop, or an operator action); cleared any reset-failed state and started it"
+        if [ "$APP2" = "active" ] || [ "$APP2" = "activating" ]; then
+          note_heal "restarted app (tickvault) — unit was $APP (now $APP2; cause unknown to autopilot); cleared any reset-failed state and started it"
         else
           note_issue "app (tickvault) not active after restart ($APP2) — check journalctl"
         fi
@@ -399,19 +375,18 @@ if [ "$STATE" = "running" ]; then
     fi
   fi
 
-  # 6. Required SSM secrets present? (operator populates /tickvault/prod/* manually)
+  # 6. Required SSM secrets present? Distinguish ParameterNotFound vs AccessDenied/other errors.
   NEED=("dhan/client-id" "dhan/totp-secret" "questdb/pg-password" "telegram/bot-token" "api/bearer-token")
-  MISSING=()
+  MISSING=(); DENIED=()
   for k in "${NEED[@]}"; do
-    if ! aws ssm get-parameter --region "$REGION" \
-      --name "/tickvault/${ENVIRONMENT}/${k}" >/dev/null 2>&1; then
-      MISSING+=("$k")
-    fi
+    OUT=$(aws ssm get-parameter --region "$REGION" --name "/tickvault/${ENVIRONMENT}/${k}" 2>&1 >/dev/null) && continue
+    case "$OUT" in *ParameterNotFound*) MISSING+=("$k");; *) DENIED+=("$k");; esac
   done
-  if [ "${#MISSING[@]}" -eq 0 ]; then
+  if [ "${#MISSING[@]}" -eq 0 ] && [ "${#DENIED[@]}" -eq 0 ]; then
     note_ok "all required SSM secrets present (/tickvault/${ENVIRONMENT}/*)"
   else
-    note_issue "missing SSM secrets: ${MISSING[*]} (populate /tickvault/${ENVIRONMENT}/* manually via aws ssm put-parameter)"
+    [ "${#MISSING[@]}" -eq 0 ] || note_issue "missing SSM secrets: ${MISSING[*]} (populate /tickvault/${ENVIRONMENT}/* manually via aws ssm put-parameter)"
+    [ "${#DENIED[@]}" -eq 0 ] || note_issue "unreadable SSM secrets (IAM/AccessDenied or error): ${DENIED[*]}"
   fi
 fi
 

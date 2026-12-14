@@ -536,6 +536,62 @@ pub fn spill_failed_batch(spill: Option<&AuditSpill>, payload: &[u8], rows: usiz
     }
 }
 
+/// Rewinds an ILP `Buffer` back to its pre-row marker after a partial encode
+/// failure. Falls back to clearing the whole buffer + resetting counters only
+/// if no marker was set. O(1).
+pub(crate) fn rewind_ilp_buffer_after_error(
+    buffer: &mut questdb::ingress::Buffer,
+    pending: &mut usize,
+    committed_len: Option<&mut usize>,
+) {
+    if buffer.rewind_to_marker().is_err() {
+        buffer.clear();
+        *pending = 0;
+        if let Some(len) = committed_len {
+            *len = 0;
+        }
+    }
+}
+
+/// Post-flush WAL-suspect check (DA-13b): returns `Ok(true)` when the flush is
+/// clean and confirmed, `Ok(false)` when WAL turned suspect or an episode
+/// intervened mid-flush AND the batch was durably rescued to `spill`, or
+/// `Err(())` when WAL turned suspect AND the disk tier refused the batch.
+pub(crate) fn confirm_or_rescue_post_flush(
+    spill: Option<&AuditSpill>,
+    pre_episode: u64,
+    saved_bytes: &[u8],
+    rows: usize,
+) -> std::result::Result<bool, ()> {
+    let wm = crate::wal_applied_watermark::applied_watermark();
+    confirm_or_rescue_post_flush_with(
+        spill,
+        wm.is_sink_suspect(),
+        wm.suspect_episode_count(),
+        pre_episode,
+        saved_bytes,
+        rows,
+    )
+}
+
+fn confirm_or_rescue_post_flush_with(
+    spill: Option<&AuditSpill>,
+    is_suspect: bool,
+    post_episode: u64,
+    pre_episode: u64,
+    saved_bytes: &[u8],
+    rows: usize,
+) -> std::result::Result<bool, ()> {
+    if !is_suspect && post_episode == pre_episode {
+        return Ok(true);
+    }
+    if spill_failed_batch(spill, saved_bytes, rows) {
+        Ok(false)
+    } else {
+        Err(())
+    }
+}
+
 /// Bytes and file count of the files directly in `dir` (waiting and `.tmp`
 /// files). The quarantine sub-directory is not counted.
 fn dir_usage(dir: &Path) -> (u64, usize) {
@@ -2318,6 +2374,91 @@ mod tests {
         record_audit_spill_awaiting_confirm(AuditSpillTable::CasSessionAudit, 5);
         assert!(audit_spill_awaiting_confirm_total() >= 5);
         record_audit_spill_awaiting_confirm(AuditSpillTable::CasSessionAudit, 0);
+    }
+
+    #[test]
+    fn test_rewind_ilp_buffer_after_error_rewinds_or_clears() {
+        // 1) With marker set: rewinds cleanly without clearing pending.
+        let mut buf = questdb::ingress::Buffer::new(questdb::ingress::ProtocolVersion::V2);
+        buf.table("t")
+            .unwrap()
+            .column_i64("a", 1)
+            .unwrap()
+            .at_now()
+            .unwrap();
+        let kept_len = buf.len();
+        buf.set_marker().unwrap();
+        buf.table("t").unwrap().column_i64("a", 2).unwrap();
+        let mut pending = 1usize;
+        let mut committed = kept_len;
+        rewind_ilp_buffer_after_error(&mut buf, &mut pending, Some(&mut committed));
+        assert_eq!(buf.len(), kept_len);
+        assert_eq!(pending, 1);
+
+        // 2) Without marker: clears buffer and resets counters.
+        buf.clear_marker();
+        rewind_ilp_buffer_after_error(&mut buf, &mut pending, Some(&mut committed));
+        assert_eq!(buf.len(), 0);
+        assert_eq!(pending, 0);
+        assert_eq!(committed, 0);
+    }
+
+    #[test]
+    fn test_confirm_or_rescue_post_flush_handles_clean_suspect_and_refused() {
+        let dir = std::env::temp_dir().join(format!("tv-w27-post-flush-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let spill = AuditSpill::in_dir(AuditSpillTable::OrderAudit, dir.clone());
+        assert_eq!(
+            confirm_or_rescue_post_flush_with(Some(&spill), false, 3, 3, b"row\n", 1),
+            Ok(true)
+        );
+        assert_eq!(
+            confirm_or_rescue_post_flush_with(Some(&spill), true, 3, 3, b"row\n", 1),
+            Ok(false)
+        );
+        assert_eq!(
+            confirm_or_rescue_post_flush_with(None, false, 4, 3, b"row\n", 1),
+            Err(())
+        );
+        // Exercise the production wrapper against the process watermark too.
+        let wm = crate::wal_applied_watermark::applied_watermark();
+        let pre_ep = wm.suspect_episode_count();
+        let live_res = confirm_or_rescue_post_flush(Some(&spill), pre_ep, b"row\n", 1);
+        assert!(live_res.is_ok());
+        // Exercise AuditSpillAckState::confirm_status settled-before-episode branch.
+        let lag = crate::wal_applied_watermark::WATERMARK_DURABILITY_LAG_SECS;
+        let ack = AuditSpillAckState {
+            first_episode: 5,
+            last_ack_secs: 1_000,
+            last_ack_probes: 10,
+            rejected_rows: 0,
+            rows_in_file: 2,
+        };
+        let settled_view = SpillSinkView {
+            suspect: false,
+            clean_probes: 20,
+            suspect_episodes: 6,
+            episode_start: Some(crate::tick_spill_replay::EpisodeStart {
+                episode: 6,
+                clean_probes: 10 + AUDIT_SPILL_CONFIRM_PROBES,
+                unix_secs: 1_000 + lag,
+            }),
+            now_unix_secs: 1_000 + lag + 10,
+            live: false,
+            market_data_floor_unix_nanos: None,
+            ensured_tables: crate::ilp_table_gate::EnsuredTables::ALL,
+        };
+        assert_eq!(ack.confirm_status(&settled_view), Ok(true));
+        let unsettled_view = SpillSinkView {
+            episode_start: Some(crate::tick_spill_replay::EpisodeStart {
+                episode: 6,
+                clean_probes: 10,
+                unix_secs: 1_000,
+            }),
+            ..settled_view
+        };
+        assert_eq!(ack.confirm_status(&unsettled_view), Err(()));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

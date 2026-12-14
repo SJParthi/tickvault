@@ -125,6 +125,23 @@ const TARGETS: &[Target] = &[
         file: "crates/app/src/spot_price_store.rs",
         function: None,
     },
+    // Wave-27: SEBI CAS 2.0 hot parser + O(1) drain ingest helpers + live-fill tap.
+    Target {
+        file: "crates/core/src/parser/cas.rs",
+        function: None,
+    },
+    Target {
+        file: "crates/app/src/dhan_feed_stack/cas.rs",
+        function: Some("pub(crate) fn ingest_stock("),
+    },
+    Target {
+        file: "crates/app/src/dhan_feed_stack/cas.rs",
+        function: Some("pub(crate) fn ingest_index("),
+    },
+    Target {
+        file: "crates/app/src/live_fill/taint.rs",
+        function: Some("pub fn on_tick("),
+    },
 ];
 
 /// Blocking calls, matched against code with `//` comments removed.
@@ -163,10 +180,11 @@ fn repo_root() -> PathBuf {
         .expect("workspace root above crates/common")
 }
 
-/// The production part of a file: everything before the first line that is
-/// exactly `#[cfg(test)]` at column 0.
-fn production(src: &str) -> &str {
-    src.find("\n#[cfg(test)]").map_or(src, |i| &src[..i])
+/// The production part of a file: blanks every `#[cfg(test)]`-gated inline
+/// `mod` block while preserving mid-file `#[cfg(test)]` helpers and trailing
+/// production code.
+fn production(src: &str) -> String {
+    tickvault_common::source_scan::production_code_only(src)
 }
 
 /// The body of the function whose signature starts with `signature`,
@@ -251,8 +269,8 @@ fn scan(root: &Path) -> Vec<String> {
             .unwrap_or_else(|e| panic!("hot-path file {} unreadable: {e}", target.file));
         let prod = production(&src);
         let (first_line, region) = match target.function {
-            None => (1, prod),
-            Some(sig) => function_body(prod, sig).unwrap_or_else(|| {
+            None => (1, prod.as_str()),
+            Some(sig) => function_body(&prod, sig).unwrap_or_else(|| {
                 panic!(
                     "hot-path function `{sig}` not found in {} — a rename must update \
                      this guard, or the scan silently shrinks",

@@ -47,12 +47,22 @@ fn walk_and_concat(dir: &Path, out: &mut String) {
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
+            if path.file_name().and_then(|s| s.to_str()) == Some("tests") {
+                continue;
+            }
             walk_and_concat(&path, out);
-        } else if path.extension().is_some_and(|e| e == "rs")
-            && let Ok(content) = std::fs::read_to_string(&path)
-        {
-            out.push_str(&content);
-            out.push('\n');
+        } else if path.extension().is_some_and(|e| e == "rs") {
+            let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            if fname == "tests.rs" || fname.ends_with("_tests.rs") {
+                continue;
+            }
+            if let Ok(content) = std::fs::read_to_string(&path) {
+                let prod = tickvault_common::source_scan::strip_rust_comments(
+                    &tickvault_common::source_scan::production_code_only(&content),
+                );
+                out.push_str(&prod);
+                out.push('\n');
+            }
         }
     }
 }

@@ -97,7 +97,7 @@ pub(crate) fn production_spill_dir() -> std::path::PathBuf {
 }
 
 /// Production DLQ directory — same derivation as [`production_spill_dir`].
-fn production_dlq_dir() -> std::path::PathBuf {
+pub(crate) fn production_dlq_dir() -> std::path::PathBuf {
     SealDlqWriter::new()
         .dlq_path(0)
         .parent()
@@ -3474,5 +3474,14 @@ mod tests {
             "nothing was written below the floor"
         );
         cleanup(&spill, &dlq);
+    }
+
+    #[test]
+    fn test_production_dlq_dir_resolves_non_empty_path() {
+        let dir = production_dlq_dir();
+        assert!(
+            !dir.as_os_str().is_empty(),
+            "production_dlq_dir must be non-empty"
+        );
     }
 }

@@ -591,6 +591,271 @@ fn full_feed_drain_tail_gates() -> Result<(), String> {
     }
 }
 
+/// Samples for the additional wrong-day / depth / CAS p99 tail gates: enough
+/// frames for stable p99 (>= 4,096 frames, >= 40 tail samples) while keeping
+/// CI bench runtime tight.
+const EXTRA_TAIL_SAMPLES: usize = 4 * FRAME_POOL as usize;
+
+/// Packets in one CAS mixed frame: 1× Code 9 stock (128B) + 1× Code 10 index
+/// by ID (12B) + 1× Code 11 index by name (33B swapped header).
+const PACKETS_PER_CAS_FRAME: u64 = 3;
+
+/// One 128-byte Code 9 CAS stock packet (NSE_EQ) with realistic 5-level book.
+fn cas_stock_packet(security_id: u32, iep: f32) -> [u8; 128] {
+    let mut p = [0u8; 128];
+    p[0] = 9;
+    p[1..3].copy_from_slice(&128u16.to_le_bytes());
+    p[3] = 1; // NSE_EQ
+    p[4..8].copy_from_slice(&security_id.to_le_bytes());
+    p[8..12].copy_from_slice(&iep.to_le_bytes());
+    p[12..16].copy_from_slice(&5_000i32.to_le_bytes());
+    p[16..20].copy_from_slice(&4_500i32.to_le_bytes());
+    for i in 0..5usize {
+        let base = 20 + i * 20;
+        let qty = (100 * (i as i32 + 1)).to_le_bytes();
+        let orders = (2 * (i as i16 + 1)).to_le_bytes();
+        let bid = (iep - i as f32 * 0.05).to_le_bytes();
+        let ask = (iep + i as f32 * 0.05).to_le_bytes();
+        p[base..base + 4].copy_from_slice(&qty);
+        p[base + 4..base + 8].copy_from_slice(&qty);
+        p[base + 8..base + 10].copy_from_slice(&orders);
+        p[base + 10..base + 12].copy_from_slice(&orders);
+        p[base + 12..base + 16].copy_from_slice(&bid);
+        p[base + 16..base + 20].copy_from_slice(&ask);
+    }
+    p[120..124].copy_from_slice(&500i32.to_le_bytes());
+    p[124..128].copy_from_slice(&(iep - 0.10).to_le_bytes());
+    p
+}
+
+/// One 12-byte Code 10 live CAS indicative index value packet (IDX_I).
+fn cas_index_by_id_packet(security_id: u32, value: f32) -> [u8; 12] {
+    let mut p = [0u8; 12];
+    p[0] = 10;
+    p[1..3].copy_from_slice(&12u16.to_le_bytes());
+    p[3] = 0; // IDX_I
+    p[4..8].copy_from_slice(&security_id.to_le_bytes());
+    p[8..12].copy_from_slice(&value.to_le_bytes());
+    p
+}
+
+/// One 33-byte Code 11 swapped-header CAS indicative index name packet (IDX_I).
+fn cas_index_by_name_packet(name: &[u8], value: f64) -> [u8; 33] {
+    let mut p = [0u8; 33];
+    p[0..2].copy_from_slice(&33u16.to_le_bytes());
+    p[2] = 11;
+    p[3] = 0; // IDX_I
+    let len = name.len().min(21);
+    p[4..4 + len].copy_from_slice(&name[..len]);
+    p[25..33].copy_from_slice(&value.to_le_bytes());
+    p
+}
+
+/// One 173-byte MainFeed frame stacking all 3 SEBI CAS 2.0 wire packet types.
+fn cas_3_packet_frame(n: u64) -> CapturedFrame {
+    let mut bytes = Vec::with_capacity(128 + 12 + 33);
+    let step = (n % 97) as f32 * 0.05;
+    bytes.extend_from_slice(&cas_stock_packet(2885 + (n % 4) as u32, 2450.0 + step));
+    bytes.extend_from_slice(&cas_index_by_id_packet(13, 24_500.0 + step));
+    bytes.extend_from_slice(&cas_index_by_name_packet(
+        b"NIFTY 50",
+        24_500.0 + f64::from(step),
+    ));
+    captured(bytes, DhanEndpointType::MainFeed, 50_000 + n)
+}
+
+fn eval_tail_gate(
+    label: &str,
+    mut samples: Vec<u64>,
+    elements_per_frame: u64,
+    budget_key: &str,
+) -> Result<(), String> {
+    let (budget, multiplier) = main_feed_budget(budget_key)?;
+    drain_tail_gate::self_test(budget, elements_per_frame)?;
+    samples.sort_unstable();
+    let verdict = drain_tail_gate::tail_verdict(&samples, elements_per_frame, budget, multiplier)
+        .ok_or_else(|| format!("{label}: no samples"))?;
+    println!(
+        "feed_drain/{label} p99 gate: p99 = {} ns/frame; amortized {:.1} ns/elem, ceiling {:.1} ns/elem \
+         (budget {budget} x {multiplier}): {}",
+        verdict.p99_ns_per_frame,
+        verdict.p99_ns_per_tick,
+        verdict.ceiling_ns_per_tick,
+        if verdict.within { "PASS" } else { "FAIL" },
+    );
+    if verdict.within {
+        Ok(())
+    } else {
+        Err(format!(
+            "{label} amortized p99 {:.1} ns/elem exceeds {:.1} ns/elem",
+            verdict.p99_ns_per_tick, verdict.ceiling_ns_per_tick
+        ))
+    }
+}
+
+fn wrong_day_drain_tail_gates() -> Result<(), String> {
+    let drain_counters = counters();
+    let fill = wrong_day_fill_frames();
+    let skip_frames: Vec<CapturedFrame> = (0..FRAME_POOL).map(wrong_day_skip_frame).collect();
+    let written_frames: Vec<CapturedFrame> = (0..FRAME_POOL).map(wrong_day_written_frame).collect();
+    let mut failures = Vec::new();
+
+    // 1. wrong_day_skip (repeat-filter hit, 4 ticks/frame)
+    let mut skip_ingest = wrong_day_filled_ingest(&fill);
+    let mut skip_samples = Vec::with_capacity(EXTRA_TAIL_SAMPLES);
+    let mut i = 0u64;
+    while skip_samples.len() < EXTRA_TAIL_SAMPLES {
+        for frame in &skip_frames {
+            let start = Instant::now();
+            black_box(drain_main_feed_frame(
+                &mut skip_ingest,
+                black_box(frame),
+                SESSION_RECEIPT_NANOS,
+                1_000 + i,
+                drain_counters,
+            ));
+            skip_samples.push(u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX));
+            i += 1;
+        }
+    }
+    if let Err(e) = eval_tail_gate(
+        "wrong_day_skip",
+        skip_samples,
+        TICKS_PER_MAIN_FRAME,
+        "feed_drain_main_feed_frame_4_wrong_day",
+    ) {
+        failures.push(e);
+    }
+
+    // 2. wrong_day_written (3 updated + 1 untracked past cap, 4 ticks/frame)
+    let mut written_samples = Vec::with_capacity(EXTRA_TAIL_SAMPLES);
+    let mut j = 0u64;
+    while written_samples.len() < EXTRA_TAIL_SAMPLES {
+        let mut ingest = wrong_day_filled_ingest(&fill);
+        for frame in &written_frames {
+            let start = Instant::now();
+            black_box(drain_main_feed_frame(
+                &mut ingest,
+                black_box(frame),
+                SESSION_RECEIPT_NANOS,
+                1_000 + j,
+                drain_counters,
+            ));
+            written_samples.push(u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX));
+            j += 1;
+        }
+    }
+    if let Err(e) = eval_tail_gate(
+        "wrong_day_written",
+        written_samples,
+        TICKS_PER_MAIN_FRAME,
+        "feed_drain_main_feed_frame_4_wrong_day",
+    ) {
+        failures.push(e);
+    }
+
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(failures.join("; "))
+    }
+}
+
+fn depth_drain_tail_gates() -> Result<(), String> {
+    let drain_counters = counters();
+    let mut failures = Vec::new();
+
+    for (label, kind, levels, frames) in [
+        (
+            "depth20_frame_4x20",
+            DepthFeedKind::Twenty,
+            80u64,
+            (0..FRAME_POOL).map(depth20_frame).collect::<Vec<_>>(),
+        ),
+        (
+            "depth200_packet",
+            DepthFeedKind::TwoHundred,
+            200u64,
+            (0..FRAME_POOL).map(depth200_frame).collect::<Vec<_>>(),
+        ),
+    ] {
+        let mut samples = Vec::with_capacity(EXTRA_TAIL_SAMPLES);
+        while samples.len() < EXTRA_TAIL_SAMPLES {
+            let mut depth = DepthIngest::for_test();
+            for frame in &frames {
+                let start = Instant::now();
+                black_box(drain_depth_frame(
+                    &mut depth,
+                    black_box(frame),
+                    DEPTH_RECEIPT_NANOS,
+                    kind,
+                    drain_counters,
+                ));
+                samples.push(u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX));
+            }
+        }
+        if let Err(e) = eval_tail_gate(label, samples, levels, "feed_drain_depth") {
+            failures.push(e);
+        }
+    }
+
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(failures.join("; "))
+    }
+}
+
+fn cas_feed_drain_tail_gate() -> Result<(), String> {
+    let drain_counters = counters();
+    let frames: Vec<CapturedFrame> = (0..FRAME_POOL).map(cas_3_packet_frame).collect();
+    // Non-vacuity proof: all 3 CAS packet types decode, isolate from candles, and stage 3 rows/frame.
+    {
+        let mut ingest = LiveIngest::new(TickWriter::for_test(Feed::Dhan), 8);
+        for (i, frame) in (0u64..).zip(&frames) {
+            let out = drain_main_feed_frame(
+                &mut ingest,
+                frame,
+                SESSION_RECEIPT_NANOS,
+                50_000 + i,
+                drain_counters,
+            );
+            assert_eq!(out.unparseable, 0, "every CAS packet must parse");
+            assert_eq!(out.abandoned_bytes, 0, "every CAS byte must be consumed");
+            assert_eq!(out.folded, 0, "CAS packets must never fold into candles");
+        }
+        assert_eq!(
+            ingest.pending_rows(),
+            PACKETS_PER_CAS_FRAME * FRAME_POOL,
+            "all 3 CAS packet types per frame must stage ILP rows"
+        );
+    }
+
+    let mut samples = Vec::with_capacity(EXTRA_TAIL_SAMPLES);
+    let mut i = 0u64;
+    while samples.len() < EXTRA_TAIL_SAMPLES {
+        let mut ingest = LiveIngest::new(TickWriter::for_test(Feed::Dhan), 8);
+        for frame in &frames {
+            let start = Instant::now();
+            black_box(drain_main_feed_frame(
+                &mut ingest,
+                black_box(frame),
+                SESSION_RECEIPT_NANOS,
+                50_000 + i,
+                drain_counters,
+            ));
+            samples.push(u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX));
+            i += 1;
+        }
+    }
+    eval_tail_gate(
+        "cas_3_packet_frame",
+        samples,
+        PACKETS_PER_CAS_FRAME,
+        "cas_ilp_encode",
+    )
+}
+
 fn bench_feed_drain(c: &mut Criterion) {
     let drain_counters = counters();
 
@@ -783,9 +1048,15 @@ fn main() {
     benches();
     Criterion::default().configure_from_args().final_summary();
     if std::env::args().any(|a| a == "--bench") {
-        // Evaluate both before deciding exit, so a Quote failure cannot hide
-        // either Full encoder's measurement. Existing defer behavior remains.
-        let results = [main_feed_drain_tail_gate(), full_feed_drain_tail_gates()];
+        // Evaluate every drain tail gate before deciding exit, so one failure
+        // cannot hide any sibling path's p99 measurement.
+        let results = [
+            main_feed_drain_tail_gate(),
+            full_feed_drain_tail_gates(),
+            wrong_day_drain_tail_gates(),
+            depth_drain_tail_gates(),
+            cas_feed_drain_tail_gate(),
+        ];
         let mut failed = false;
         for result in results {
             if let Err(why) = result {

@@ -49,17 +49,12 @@ fn read(rel: &str) -> String {
     std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
 }
 
-/// Strips `//` line comments so the doc comments in this very file — and the
-/// explanatory comments beside each call site, which necessarily quote the old
-/// discarding shape — cannot satisfy or trip the scan.
+/// Strips inline `#[cfg(test)]` modules and Rust comments so doc comments and
+/// unit-test fixtures cannot satisfy or trip the scan.
 fn strip_line_comments(src: &str) -> String {
-    src.lines()
-        .map(|line| match line.find("//") {
-            Some(idx) => &line[..idx],
-            None => line,
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+    tickvault_common::source_scan::strip_rust_comments(
+        &tickvault_common::source_scan::production_code_only(src),
+    )
 }
 
 /// The exact discard shape, normalised of whitespace so reformatting cannot

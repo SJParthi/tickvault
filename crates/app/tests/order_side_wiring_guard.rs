@@ -53,10 +53,10 @@ fn strip_line_comments(body: &str) -> String {
     out
 }
 
-/// Everything strictly before the first top-level `#[cfg(test)]` — the
-/// production region (robust to code after `mod tests`).
-fn production_region(body: &str) -> &str {
-    body.split("#[cfg(test)]").next().unwrap_or(body)
+/// Production code only (blanks inline `#[cfg(test)]` mod blocks without
+/// truncating at mid-file `#[cfg(test)]` helper methods).
+fn production_region(body: &str) -> String {
+    tickvault_common::source_scan::production_code_only(body)
 }
 
 /// Whitespace-compacted form so rustfmt re-wrapping can never hide a real
@@ -68,7 +68,7 @@ fn compact(body: &str) -> String {
 #[test]
 fn test_trading_pipeline_sets_both_alert_sinks() {
     let src = read_repo_file("src/trading_pipeline.rs");
-    let prod = compact(&strip_line_comments(production_region(&src)));
+    let prod = compact(&strip_line_comments(&production_region(&src)));
     assert!(
         prod.contains("oms.set_alert_sink("),
         "trading_pipeline.rs must wire the OMS alert sink — without it every \
@@ -103,7 +103,7 @@ fn test_main_wires_order_side_wiring_at_every_pipeline_spawn_site() {
     // honestly today instead of demanding wiring on arms that no longer
     // exist.
     let src = read_repo_file("src/main.rs");
-    let prod = compact(&strip_line_comments(production_region(&src)));
+    let prod = compact(&strip_line_comments(&production_region(&src)));
     let spawn_sites = prod.matches("spawn_trading_pipeline").count();
     let constructions = prod.matches("OrderSideWiring{").count();
     assert_eq!(
@@ -123,7 +123,7 @@ fn test_risk_halt_error_is_coded_risk_gap_01() {
     assert_eq!(ErrorCode::RiskGapPreTrade.code_str(), "RISK-GAP-01");
     let src = read_repo_file("../trading/src/risk/engine.rs");
     let prod_raw = production_region(&src);
-    let prod = compact(&strip_line_comments(prod_raw));
+    let prod = compact(&strip_line_comments(&prod_raw));
     let halt_at = prod
         .find("fntrigger_halt(")
         .expect("risk/engine.rs must still define trigger_halt"); // APPROVED: test
@@ -150,7 +150,7 @@ fn test_risk_halt_error_is_coded_risk_gap_01() {
 #[test]
 fn trading_pipeline_doc_says_dormant_while_spawn_has_no_caller() {
     let main_src = read_repo_file("src/main.rs");
-    let prod = compact(&strip_line_comments(production_region(&main_src)));
+    let prod = compact(&strip_line_comments(&production_region(&main_src)));
     let spawn_sites = prod.matches("spawn_trading_pipeline").count();
     let module = read_repo_file("src/trading_pipeline.rs");
     let doc_says_dormant = module

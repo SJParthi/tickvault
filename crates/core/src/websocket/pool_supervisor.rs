@@ -11007,13 +11007,31 @@ where
                                 metrics::counter!("tv_dhan_ws_topup_budget_exhausted_total")
                                     .increment(1);
                                 outcome = ExtendOutcome::Truncated { not_held };
+                            } else if failed && !interrupted_by_socket {
+                                // Wave-27: the write failed locally (e.g. write queue
+                                // full or message build error) while the socket itself
+                                // stayed alive, so no reconnect replay will occur. Trim
+                                // unsent instruments out of `guard` and return them via
+                                // `Truncated` so callers re-offer them on the next pass.
+                                let not_held = guard.take_from(start + sent);
+                                error!(
+                                    code = ErrorCode::WsGapSubscriptionBatching.code_str(),
+                                    endpoint = supervisor.slot().endpoint.as_str(),
+                                    pool_index = supervisor.slot().pool_index,
+                                    added,
+                                    sent,
+                                    not_held = not_held.len(),
+                                    interrupted_by_socket,
+                                    "live subscription top-up write failed while socket remained \
+                                     alive — returning unsent instruments for re-offer"
+                                );
+                                metrics::counter!("tv_dhan_ws_topup_failed_total").increment(1);
+                                publish_connection_instruments(&supervisor.slot(), guard.len());
+                                note_held_set(supervisor, guard);
+                                outcome = ExtendOutcome::Truncated { not_held };
                             } else if failed {
-                                // Do NOT mark the guard lost here — the
-                                // supervisor owns that transition and will see
-                                // the disconnect itself. The guard now names
-                                // instruments the socket may not hold; the
-                                // reconnect replay sends the WHOLE set, which
-                                // reconciles it.
+                                // Socket interrupted mid-write: reconnect replay sends
+                                // the WHOLE `guard` set and reconciles it.
                                 error!(
                                     code = ErrorCode::WsGapSubscriptionBatching.code_str(),
                                     endpoint = supervisor.slot().endpoint.as_str(),
@@ -11025,9 +11043,6 @@ where
                                      replay sends the whole set and reconciles it"
                                 );
                                 metrics::counter!("tv_dhan_ws_topup_failed_total").increment(1);
-                                // The guard still names them and the replay
-                                // will deliver them: from the caller's side
-                                // that is "held", not "re-offer".
                                 if supervisor.slot().endpoint == DhanEndpointType::MainFeed
                                     && supervisor.slot().pool_index == 0
                                 {
@@ -12357,10 +12372,9 @@ mod tests {
             })
             .count();
         assert_eq!(
-            sized, 6,
-            "the confirmed subscribe, the top-up applied and truncated arms, and the in-place \
-             resubscribe (applied, stopped in its unsubscribe leg, stopped in its subscribe leg) \
-             must publish the live held count"
+            sized, 7,
+            "the confirmed subscribe, the top-up applied/budget-truncated/write-truncated arms, \
+             and the in-place resubscribe (applied, stopped in unsub, stopped in sub) must publish"
         );
         assert!(
             src.contains("CONN_INSTRUMENTS_HELD_GAUGE: &str = \"tv_dhan_ws_conn_instruments\""),

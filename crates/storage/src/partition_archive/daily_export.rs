@@ -1564,10 +1564,18 @@ impl DailyExporter {
             }
             Err(_) => reasons.push("wal_unreadable".to_string()),
         }
+        let candle_spill_pending = crate::off_worker::off_worker(
+            crate::seal_spill::production_candle_spill_or_dlq_has_pending_files,
+        );
         for table in export_tables() {
-            if crate::off_worker::off_worker(|| {
-                PartitionArchiver::spill_dirs_have_pending_data(table)
-            }) {
+            let pending = if table.starts_with("candles_") {
+                candle_spill_pending
+            } else {
+                crate::off_worker::off_worker(|| {
+                    PartitionArchiver::spill_dirs_have_pending_data(table)
+                })
+            };
+            if pending {
                 reasons.push(format!("spill_pending:{table}"));
             }
         }

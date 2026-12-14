@@ -48,7 +48,7 @@
 //! = operator-action-required; the host is OOM AND out of disk AND
 //! the `data/dlq/` directory is unwritable.
 
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -656,24 +656,77 @@ impl SealDlqWriter {
     /// Returns an empty `Vec` if the DLQ file does not exist
     /// (the happy path on a fresh boot).
     pub fn read_all(&self, now_unix_secs: i64) -> Result<Vec<SealDlqRecord>> {
+        use std::io::BufRead;
+        const MAX_DLQ_LINE_BYTES: usize = 64 * 1024;
         let path = self.dlq_path(now_unix_secs);
         if !path.exists() {
             return Ok(Vec::new());
         }
         let file = std::fs::File::open(&path)
             .with_context(|| format!("failed to open dlq file {path:?}"))?;
-        let reader = BufReader::new(file);
+        let mut reader = BufReader::new(file);
         let mut all = Vec::new();
         let mut stale_refused = 0usize;
-        for (line_no, line_result) in reader.lines().enumerate() {
-            let line = match line_result {
+        let mut line_no = 0usize;
+        let mut raw = Vec::new();
+        loop {
+            raw.clear();
+            let mut overflowed = false;
+            loop {
+                let buf = match reader.fill_buf() {
+                    Ok([]) => break,
+                    Ok(b) => b,
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(err) => {
+                        return Err(err).with_context(|| {
+                            format!("dlq read error at line {line_no} in {path:?}")
+                        });
+                    }
+                };
+                if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+                    let take = pos + 1;
+                    if !overflowed {
+                        if raw.len().saturating_add(take) <= MAX_DLQ_LINE_BYTES {
+                            raw.extend_from_slice(&buf[..take]);
+                        } else {
+                            overflowed = true;
+                        }
+                    }
+                    reader.consume(take);
+                    break;
+                }
+                let len = buf.len();
+                if !overflowed {
+                    if raw.len().saturating_add(len) <= MAX_DLQ_LINE_BYTES {
+                        raw.extend_from_slice(buf);
+                    } else {
+                        overflowed = true;
+                    }
+                }
+                reader.consume(len);
+            }
+            if raw.is_empty() && !overflowed {
+                break;
+            }
+            let current_line = line_no;
+            line_no += 1;
+            if overflowed {
+                warn!(
+                    ?path,
+                    line_no = current_line,
+                    max_bytes = MAX_DLQ_LINE_BYTES,
+                    "dlq line exceeded 64 KiB cap — dropping oversized line"
+                );
+                continue;
+            }
+            let line = match std::str::from_utf8(&raw) {
                 Ok(l) => l,
                 Err(err) => {
                     warn!(
                         ?path,
-                        line_no,
+                        line_no = current_line,
                         ?err,
-                        "dlq line read failed — dropping and continuing"
+                        "dlq line invalid UTF-8 — dropping and continuing"
                     );
                     continue;
                 }
@@ -684,6 +737,7 @@ impl SealDlqWriter {
                 // last record. Skip silently (no warn).
                 continue;
             }
+            let line_no = current_line;
             match serde_json::from_str::<SealDlqRecord>(trimmed) {
                 // A range, not `<`: a record from a NEWER build is exactly as
                 // unreadable as an older one — the case is a deploy rollback,
@@ -1717,5 +1771,65 @@ mod tests {
         );
         assert_eq!(writer.read_all(now).expect("read"), vec![r1, r2]);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn test_wave27_read_all_skips_oversized_64k_line_and_fails_closed_on_dir_read() {
+        let dir = temp_dlq_dir("wave27-dlq-cap");
+        let writer = SealDlqWriter::with_dlq_dir_for_test(dir.clone());
+        let now = da14_now();
+        let valid = SealDlqRecord::from(&mk_serialized_seal(13, 0, 0, 1_716_000_900, 100.0));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let mut content = vec![b'X'; 70 * 1024];
+        content.push(b'\n');
+        content.extend_from_slice(serde_json::to_string(&valid).expect("json").as_bytes());
+        content.push(b'\n');
+        // Second oversized line without trailing newline exercises EOF overflow arm too.
+        content.extend(std::iter::repeat_n(b'Y', 70 * 1024));
+        std::fs::write(writer.dlq_path(now), &content).expect("seed");
+        let got = writer
+            .read_all(now)
+            .expect("oversized lines skipped cleanly");
+        assert_eq!(got, vec![valid]);
+
+        // Reading a directory in place of the DLQ file fails closed with Err.
+        let _ = std::fs::remove_file(writer.dlq_path(now));
+        std::fs::create_dir_all(writer.dlq_path(now)).expect("dir at dlq path");
+        assert!(
+            writer.read_all(now).is_err(),
+            "non-Interrupted IO read error must fail closed"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn test_wave27_sync_written_requeues_failed_day_and_dir_sync() {
+        let dir = temp_dlq_dir("wave27-sync-fail");
+        let writer = SealDlqWriter::with_dlq_dir_for_test(dir.clone());
+        let now = da14_now();
+        let valid = SealDlqRecord::from(&mk_serialized_seal(13, 0, 0, 1_716_000_900, 100.0));
+        writer.append_record(&valid, now).expect("append");
+        assert!(writer.has_unsynced_writes());
+
+        // Replace day file with a directory so OpenOptions::append fails with EISDIR (not NotFound).
+        let day_path = writer.dlq_path(now);
+        std::fs::remove_file(&day_path).expect("rm day file");
+        std::fs::create_dir_all(&day_path).expect("dir at day path");
+        assert!(
+            !writer.sync_written(),
+            "sync_written must fail and requeue when day file open errors"
+        );
+        assert!(writer.has_unsynced_writes());
+
+        // Remove the whole DLQ directory so sync_directory(&self.dlq_dir) also fails.
+        std::fs::remove_dir_all(&dir).expect("rm dlq dir");
+        writer.lock_unsynced().dir = true;
+        writer.lock_unsynced().parent = true;
+        assert!(
+            !writer.sync_written(),
+            "sync_written must fail when dlq_dir is missing"
+        );
+        assert!(writer.has_unsynced_writes());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

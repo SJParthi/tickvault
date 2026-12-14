@@ -437,115 +437,127 @@ impl OrderUpdateEventsWriter {
         let remarks = bounded(&r.remarks, ORDER_UPDATE_EVENTS_REMARKS_MAX_CHARS);
         let stage_trail = bounded(&r.stage_trail, ORDER_UPDATE_EVENTS_DETAIL_MAX_CHARS);
         let detail_raw = bounded(&r.detail_raw, ORDER_UPDATE_EVENTS_DETAIL_MAX_CHARS);
-        self.buffer
-            .table(ORDER_UPDATE_EVENTS_TABLE)
-            .context("table")?
-            // Symbols BEFORE columns (ILP tags-before-fields rule).
-            .symbol("feed", r.feed.as_str())
-            .context("feed")?
-            .symbol("order_id", symbol_or_na(&r.order_id))
-            .context("order_id")?
-            .symbol("exch_order_id", symbol_or_na(&r.exch_order_id))
-            .context("exch_order_id")?
-            .symbol("correlation_id", symbol_or_na(&r.correlation_id))
-            .context("correlation_id")?
-            .symbol("status", symbol_or_na(&r.status))
-            .context("status")?
-            .symbol("raw_status", symbol_or_na(&r.raw_status))
-            .context("raw_status")?
-            .symbol("product", symbol_or_na(&r.product))
-            .context("product")?
-            .symbol("order_type", symbol_or_na(&r.order_type))
-            .context("order_type")?
-            .symbol("transaction_type", symbol_or_na(&r.transaction_type))
-            .context("transaction_type")?
-            .symbol("validity", symbol_or_na(&r.validity))
-            .context("validity")?
-            .symbol("exchange", symbol_or_na(&r.exchange))
-            .context("exchange")?
-            .symbol("exchange_segment", symbol_or_na(&r.exchange_segment))
-            .context("exchange_segment")?
-            .symbol("symbol", symbol_or_na(&r.symbol))
-            .context("symbol")?
-            .symbol("source", symbol_or_na(&r.source))
-            .context("source")?
-            .symbol("off_mkt_flag", symbol_or_na(&r.off_mkt_flag))
-            .context("off_mkt_flag")?
-            .symbol("opt_type", symbol_or_na(&r.opt_type))
-            .context("opt_type")?
-            .symbol("algo_ord_no", symbol_or_na(&r.algo_ord_no))
-            .context("algo_ord_no")?
-            .symbol("algo_id", symbol_or_na(&r.algo_id))
-            .context("algo_id")?
-            .symbol("mkt_type", symbol_or_na(&r.mkt_type))
-            .context("mkt_type")?
-            .symbol("series", symbol_or_na(&r.series))
-            .context("series")?
-            .symbol("good_till_days_date", symbol_or_na(&r.good_till_days_date))
-            .context("good_till_days_date")?
-            .symbol("instrument", symbol_or_na(&r.instrument))
-            .context("instrument")?
-            .symbol("contract_id", symbol_or_na(&r.contract_id))
-            .context("contract_id")?
-            .symbol("gui_order_id", symbol_or_na(&r.gui_order_id))
-            .context("gui_order_id")?
-            .column_ts(
-                "trading_date_ist",
-                TimestampNanos::new(ist_midnight_nanos(r.ts_ist_nanos)),
-            )
-            .context("trading_date_ist")?
-            .column_i64("event_seq", r.event_seq)
-            .context("event_seq")?
-            .column_i64("leg_no", i64::from(r.leg_no))
-            .context("leg_no")?
-            .column_i64("security_id", r.security_id)
-            .context("security_id")?
-            .column_i64("quantity", r.quantity)
-            .context("quantity")?
-            .column_i64("disclosed_qty", r.disclosed_qty)
-            .context("disclosed_qty")?
-            .column_i64("remaining_qty", r.remaining_qty)
-            .context("remaining_qty")?
-            .column_i64("traded_qty", r.traded_qty)
-            .context("traded_qty")?
-            .column_f64("price", clamp(r.price, "price"))
-            .context("price")?
-            .column_f64("trigger_price", clamp(r.trigger_price, "trigger_price"))
-            .context("trigger_price")?
-            .column_f64(
-                "avg_traded_price",
-                clamp(r.avg_traded_price, "avg_traded_price"),
-            )
-            .context("avg_traded_price")?
-            .column_f64(
-                "last_traded_price",
-                clamp(r.last_traded_price, "last_traded_price"),
-            )
-            .context("last_traded_price")?
-            .column_str("reject_reason", reject_reason.as_str())
-            .context("reject_reason")?
-            .column_str("remarks", remarks.as_str())
-            .context("remarks")?
-            .column_f64("ref_ltp", clamp(r.ref_ltp, "ref_ltp"))
-            .context("ref_ltp")?
-            .column_f64("tick_size", clamp(r.tick_size, "tick_size"))
-            .context("tick_size")?
-            .column_i64("multiplier", i64::from(r.multiplier))
-            .context("multiplier")?
-            .column_str("broker_create_time", bounded(&r.broker_create_time, 64))
-            .context("broker_create_time")?
-            .column_str("broker_update_time", bounded(&r.broker_update_time, 64))
-            .context("broker_update_time")?
-            .column_str("exchange_time", bounded(&r.exchange_time, 64))
-            .context("exchange_time")?
-            .column_i64("exchange_ts_ms", r.exchange_ts_ms)
-            .context("exchange_ts_ms")?
-            .column_str("stage_trail", stage_trail.as_str())
-            .context("stage_trail")?
-            .column_str("detail_raw", detail_raw.as_str())
-            .context("detail_raw")?
-            .at(TimestampNanos::new(r.ts_ist_nanos))
-            .context("designated timestamp")?;
+        self.buffer.set_marker().context("set_marker")?;
+        let append_res: Result<()> = (|| {
+            self.buffer
+                .table(ORDER_UPDATE_EVENTS_TABLE)
+                .context("table")?
+                // Symbols BEFORE columns (ILP tags-before-fields rule).
+                .symbol("feed", r.feed.as_str())
+                .context("feed")?
+                .symbol("order_id", symbol_or_na(&r.order_id))
+                .context("order_id")?
+                .symbol("exch_order_id", symbol_or_na(&r.exch_order_id))
+                .context("exch_order_id")?
+                .symbol("correlation_id", symbol_or_na(&r.correlation_id))
+                .context("correlation_id")?
+                .symbol("status", symbol_or_na(&r.status))
+                .context("status")?
+                .symbol("raw_status", symbol_or_na(&r.raw_status))
+                .context("raw_status")?
+                .symbol("product", symbol_or_na(&r.product))
+                .context("product")?
+                .symbol("order_type", symbol_or_na(&r.order_type))
+                .context("order_type")?
+                .symbol("transaction_type", symbol_or_na(&r.transaction_type))
+                .context("transaction_type")?
+                .symbol("validity", symbol_or_na(&r.validity))
+                .context("validity")?
+                .symbol("exchange", symbol_or_na(&r.exchange))
+                .context("exchange")?
+                .symbol("exchange_segment", symbol_or_na(&r.exchange_segment))
+                .context("exchange_segment")?
+                .symbol("symbol", symbol_or_na(&r.symbol))
+                .context("symbol")?
+                .symbol("source", symbol_or_na(&r.source))
+                .context("source")?
+                .symbol("off_mkt_flag", symbol_or_na(&r.off_mkt_flag))
+                .context("off_mkt_flag")?
+                .symbol("opt_type", symbol_or_na(&r.opt_type))
+                .context("opt_type")?
+                .symbol("algo_ord_no", symbol_or_na(&r.algo_ord_no))
+                .context("algo_ord_no")?
+                .symbol("algo_id", symbol_or_na(&r.algo_id))
+                .context("algo_id")?
+                .symbol("mkt_type", symbol_or_na(&r.mkt_type))
+                .context("mkt_type")?
+                .symbol("series", symbol_or_na(&r.series))
+                .context("series")?
+                .symbol("good_till_days_date", symbol_or_na(&r.good_till_days_date))
+                .context("good_till_days_date")?
+                .symbol("instrument", symbol_or_na(&r.instrument))
+                .context("instrument")?
+                .symbol("contract_id", symbol_or_na(&r.contract_id))
+                .context("contract_id")?
+                .symbol("gui_order_id", symbol_or_na(&r.gui_order_id))
+                .context("gui_order_id")?
+                .column_ts(
+                    "trading_date_ist",
+                    TimestampNanos::new(ist_midnight_nanos(r.ts_ist_nanos)),
+                )
+                .context("trading_date_ist")?
+                .column_i64("event_seq", r.event_seq)
+                .context("event_seq")?
+                .column_i64("leg_no", i64::from(r.leg_no))
+                .context("leg_no")?
+                .column_i64("security_id", r.security_id)
+                .context("security_id")?
+                .column_i64("quantity", r.quantity)
+                .context("quantity")?
+                .column_i64("disclosed_qty", r.disclosed_qty)
+                .context("disclosed_qty")?
+                .column_i64("remaining_qty", r.remaining_qty)
+                .context("remaining_qty")?
+                .column_i64("traded_qty", r.traded_qty)
+                .context("traded_qty")?
+                .column_f64("price", clamp(r.price, "price"))
+                .context("price")?
+                .column_f64("trigger_price", clamp(r.trigger_price, "trigger_price"))
+                .context("trigger_price")?
+                .column_f64(
+                    "avg_traded_price",
+                    clamp(r.avg_traded_price, "avg_traded_price"),
+                )
+                .context("avg_traded_price")?
+                .column_f64(
+                    "last_traded_price",
+                    clamp(r.last_traded_price, "last_traded_price"),
+                )
+                .context("last_traded_price")?
+                .column_str("reject_reason", reject_reason.as_str())
+                .context("reject_reason")?
+                .column_str("remarks", remarks.as_str())
+                .context("remarks")?
+                .column_f64("ref_ltp", clamp(r.ref_ltp, "ref_ltp"))
+                .context("ref_ltp")?
+                .column_f64("tick_size", clamp(r.tick_size, "tick_size"))
+                .context("tick_size")?
+                .column_i64("multiplier", i64::from(r.multiplier))
+                .context("multiplier")?
+                .column_str("broker_create_time", bounded(&r.broker_create_time, 64))
+                .context("broker_create_time")?
+                .column_str("broker_update_time", bounded(&r.broker_update_time, 64))
+                .context("broker_update_time")?
+                .column_str("exchange_time", bounded(&r.exchange_time, 64))
+                .context("exchange_time")?
+                .column_i64("exchange_ts_ms", r.exchange_ts_ms)
+                .context("exchange_ts_ms")?
+                .column_str("stage_trail", stage_trail.as_str())
+                .context("stage_trail")?
+                .column_str("detail_raw", detail_raw.as_str())
+                .context("detail_raw")?
+                .at(TimestampNanos::new(r.ts_ist_nanos))
+                .context("designated timestamp")?;
+            Ok(())
+        })();
+        if let Err(err) = append_res {
+            crate::audit_spill::rewind_ilp_buffer_after_error(
+                &mut self.buffer,
+                &mut self.pending,
+                None,
+            );
+            return Err(err);
+        }
         self.pending = self.pending.saturating_add(1);
         // COUNTED AT APPEND, NOT AT ACK -- and the name does not say so.
         //

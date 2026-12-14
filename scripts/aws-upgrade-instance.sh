@@ -224,8 +224,8 @@ utc_h=$(date -u +%H); utc_m=$(date -u +%M)
 ist_total=$(( (10#$utc_h * 60 + 10#$utc_m + 330) % 1440 ))
 dow=$(date -u +%u)   # 1=Mon .. 7=Sun (UTC dow ~ IST dow at these hours)
 IN_MARKET=0
-# Market window 09:00–15:30 IST = 540–930 minutes, Mon–Fri.
-if [ "$dow" -le 5 ] && [ "$ist_total" -ge 540 ] && [ "$ist_total" -le 930 ]; then
+# Market window 09:00–15:52 IST = 540–952 minutes (incl. CAS 2.0 + drain), Mon–Fri.
+if [ "$dow" -le 5 ] && [ "$ist_total" -ge 540 ] && [ "$ist_total" -le 952 ]; then
   IN_MARKET=1
 fi
 
@@ -363,29 +363,29 @@ if [ "$WANT_EBS" -eq 1 ]; then
   ok "EBS resize requested. The in-guest grow commands are printed at the end."
 fi
 
-# ---------------------------------------------------------------------------
-# Step 6 — instance-type flip with rollback (the only step that stops the box)
-# ---------------------------------------------------------------------------
-rollback_type() {
-  warn "Start FAILED on ${TO_TYPE}. Rolling back to ${FROM_TYPE}…"
-  run "aws ec2 modify-instance-attribute --region '$REGION' --instance-id '$IID' --instance-type '{\"Value\":\"${FROM_TYPE}\"}'" || true
-  run "aws ec2 start-instances --region '$REGION' --instance-ids '$IID' >/dev/null" || true
-  if [ "$DRY_RUN" -eq 0 ]; then
-    if aws ec2 wait instance-running --region "$REGION" --instance-ids "$IID" 2>/dev/null; then
-      RB_TYPE=$(aws ec2 describe-instances --region "$REGION" --instance-ids "$IID" \
-        --query 'Reservations[0].Instances[0].InstanceType' --output text 2>/dev/null || echo "?")
-      die "Rolled back to ${RB_TYPE} and the box is running again. The ${TO_TYPE} upgrade FAILED — likely an InsufficientInstanceCapacity for ${TO_TYPE} in ${REGION}. Try a different AZ or retry later."
-    fi
-    die "ROLLBACK ALSO FAILED to bring the box up on ${FROM_TYPE}. MANUAL INTERVENTION REQUIRED: aws ec2 describe-instances --instance-ids ${IID}; the EBS volume + data are intact (delete_on_termination=false)."
-  fi
-  die "Rollback path exercised (dry-run)."
-}
-
+# Step 6 — instance-type flip with rollback (stop before attribute revert)
 if [ "$DO_TYPE_FLIP" -eq 1 ]; then
   # Clear stop-protection FIRST (idempotent). The live box may still have
   # disable_api_stop=true; --no-disable-api-stop is a no-op when already cleared.
   log "Clearing stop-protection (disable_api_stop=false) — idempotent"
   run "aws ec2 modify-instance-attribute --region '$REGION' --instance-id '$IID' --no-disable-api-stop"
+
+  rollback_type() {
+    warn "Start FAILED on ${TO_TYPE}. Stopping and rolling back to ${FROM_TYPE}…"
+    run "aws ec2 stop-instances --region '$REGION' --instance-ids '$IID' >/dev/null" || true
+    run "aws ec2 wait instance-stopped --region '$REGION' --instance-ids '$IID'" || true
+    run "aws ec2 modify-instance-attribute --region '$REGION' --instance-id '$IID' --instance-type '{\"Value\":\"${FROM_TYPE}\"}'" || true
+    run "aws ec2 start-instances --region '$REGION' --instance-ids '$IID' >/dev/null" || true
+    if [ "$DRY_RUN" -eq 0 ]; then
+      if aws ec2 wait instance-running --region "$REGION" --instance-ids "$IID" 2>/dev/null; then
+        RB_TYPE=$(aws ec2 describe-instances --region "$REGION" --instance-ids "$IID" \
+          --query 'Reservations[0].Instances[0].InstanceType' --output text 2>/dev/null || echo "?")
+        die "Rolled back to ${RB_TYPE} and the box is running again. The ${TO_TYPE} upgrade FAILED — likely an InsufficientInstanceCapacity for ${TO_TYPE} in ${REGION}. Try a different AZ or retry later."
+      fi
+      die "ROLLBACK ALSO FAILED to bring the box up on ${FROM_TYPE}. MANUAL INTERVENTION REQUIRED: aws ec2 describe-instances --instance-ids ${IID}; the EBS volume + data are intact (delete_on_termination=false)."
+    fi
+    die "Rollback path exercised (dry-run)."
+  }
 
   # Pre-start steps (stop → modify). If any FAIL, the box is still on
   # FROM_TYPE — no rollback needed, but message clearly so the operator knows

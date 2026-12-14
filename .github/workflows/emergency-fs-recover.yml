@@ -156,7 +156,7 @@ jobs:
           CONFIRM: ${{ inputs.confirm_instance_id }}
         run: |
           set -euo pipefail
-          IID=$(aws ec2 describe-instances --filters Name=tag:Name,Values=tv-prod-app \
+          IID=$(aws ec2 describe-instances --filters Name=tag:Name,Values=tv-prod-app Name=instance-state-name,Values=pending,running,stopping,stopped \
                 --query 'Reservations[].Instances[].InstanceId' --output text)
           if [ "$IID" != "$CONFIRM" ]; then
             echo "::error::confirm_instance_id '$CONFIRM' does not match the tv-prod-app instance '$IID' — refusing."
@@ -250,7 +250,7 @@ jobs:
           case "$PART" in ''|*[!0-9]*) echo "FAILED: could not derive a numeric partition number from $ROOT"; exit 1;; esac
           sudo growpart "/dev/$DISK" "$PART" || echo "growpart-nochange"
           FSTYPE=$(findmnt -no FSTYPE /)
-          if [ "$FSTYPE" = xfs ]; then sudo xfs_growfs -d / ; else sudo resize2fs "$ROOT"; fi
+          if [ "$FSTYPE" = xfs ]; then sudo xfs_growfs -d /; else sudo resize2fs "$ROOT"; fi || { echo "FAILED: fs grow failed"; exit 1; }
           echo "AFTER-GROW"; df -B1G / | tail -1
           # After a disk-full boot dockerd could not dial containerd (first live run);
           # restarting containerd and clearing docker's failed state fixed it.

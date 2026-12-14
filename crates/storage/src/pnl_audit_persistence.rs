@@ -401,43 +401,55 @@ impl PnlAuditWriter {
     /// # Errors
     /// Propagates ILP buffer errors (table/column append failure).
     pub fn append_pnl_audit_row(&mut self, r: &PnlAuditRow) -> Result<()> {
-        self.buffer
-            .table(PNL_AUDIT_TABLE)
-            .context("table")?
-            // Symbols BEFORE columns (ILP tags-before-fields rule).
-            .symbol("exchange_segment", r.exchange_segment)
-            .context("exchange_segment")?
-            .symbol("snapshot_kind", r.snapshot_kind.as_str())
-            .context("snapshot_kind")?
-            .symbol("mode", r.mode)
-            .context("mode")?
-            .symbol("feed", r.feed)
-            .context("feed")?
-            .column_ts(
-                "trading_date_ist",
-                TimestampNanos::new(r.trading_date_ist_nanos),
-            )
-            .context("trading_date_ist")?
-            .column_i64("security_id", r.security_id)
-            .context("security_id")?
-            .column_i64("net_position_qty", r.net_position_qty)
-            .context("net_position_qty")?
-            .column_f64(
-                "avg_entry_price",
-                clamp_finite(r.avg_entry_price, "avg_entry_price"),
-            )
-            .context("avg_entry_price")?
-            .column_f64("mark_price", clamp_finite(r.mark_price, "mark_price"))
-            .context("mark_price")?
-            .column_f64("realized_pnl", clamp_finite(r.realized_pnl, "realized_pnl"))
-            .context("realized_pnl")?
-            .column_f64(
-                "unrealized_pnl",
-                clamp_finite(r.unrealized_pnl, "unrealized_pnl"),
-            )
-            .context("unrealized_pnl")?
-            .at(TimestampNanos::new(r.ts_ist_nanos))
-            .context("designated timestamp")?;
+        self.buffer.set_marker().context("set_marker")?;
+        let append_res: Result<()> = (|| {
+            self.buffer
+                .table(PNL_AUDIT_TABLE)
+                .context("table")?
+                // Symbols BEFORE columns (ILP tags-before-fields rule).
+                .symbol("exchange_segment", r.exchange_segment)
+                .context("exchange_segment")?
+                .symbol("snapshot_kind", r.snapshot_kind.as_str())
+                .context("snapshot_kind")?
+                .symbol("mode", r.mode)
+                .context("mode")?
+                .symbol("feed", r.feed)
+                .context("feed")?
+                .column_ts(
+                    "trading_date_ist",
+                    TimestampNanos::new(r.trading_date_ist_nanos),
+                )
+                .context("trading_date_ist")?
+                .column_i64("security_id", r.security_id)
+                .context("security_id")?
+                .column_i64("net_position_qty", r.net_position_qty)
+                .context("net_position_qty")?
+                .column_f64(
+                    "avg_entry_price",
+                    clamp_finite(r.avg_entry_price, "avg_entry_price"),
+                )
+                .context("avg_entry_price")?
+                .column_f64("mark_price", clamp_finite(r.mark_price, "mark_price"))
+                .context("mark_price")?
+                .column_f64("realized_pnl", clamp_finite(r.realized_pnl, "realized_pnl"))
+                .context("realized_pnl")?
+                .column_f64(
+                    "unrealized_pnl",
+                    clamp_finite(r.unrealized_pnl, "unrealized_pnl"),
+                )
+                .context("unrealized_pnl")?
+                .at(TimestampNanos::new(r.ts_ist_nanos))
+                .context("designated timestamp")?;
+            Ok(())
+        })();
+        if let Err(err) = append_res {
+            crate::audit_spill::rewind_ilp_buffer_after_error(
+                &mut self.buffer,
+                &mut self.pending,
+                Some(&mut self.committed_len),
+            );
+            return Err(err);
+        }
         self.pending = self.pending.saturating_add(1);
         self.committed_len = self.buffer.len();
         // COUNTED AT APPEND, NOT AT ACK -- and the name does not say so.
@@ -481,25 +493,49 @@ impl PnlAuditWriter {
         if self.pending == 0 {
             return Ok(());
         }
-        if self.sender.is_none() {
+        let wm = crate::wal_applied_watermark::applied_watermark();
+        let pre_episode = wm.suspect_episode_count();
+        if wm.is_sink_suspect() || self.sender.is_none() {
             return match self.spill_or_discard() {
                 Ok(_spilled) => Ok(()),
                 Err(dropped) => anyhow::bail!(
-                    "pnl_audit: no ILP sender (QuestDB unreachable) and the disk tier \
-                     refused the batch — {dropped} pending forensics row(s) discarded"
+                    "pnl_audit: no ILP sender (QuestDB unreachable or WAL suspect) \
+                     and the disk tier refused the batch — {dropped} pending forensics row(s) discarded"
                 ),
             };
         }
+        let rows = self.pending;
+        let len = self.committed_len.min(self.buffer.len());
+        let saved_bytes = self
+            .buffer
+            .as_bytes()
+            .get(..len)
+            .unwrap_or_default()
+            .to_vec();
         let flushed = self
             .sender
             .as_mut()
             .map(|sender| sender.flush(&mut self.buffer));
         match flushed {
-            Some(Ok(())) => {
-                self.pending = 0;
-                self.committed_len = 0;
-                Ok(())
-            }
+            Some(Ok(())) => match crate::audit_spill::confirm_or_rescue_post_flush(
+                self.spill.as_ref(),
+                pre_episode,
+                &saved_bytes,
+                rows,
+            ) {
+                Ok(_) => {
+                    self.pending = 0;
+                    self.committed_len = 0;
+                    Ok(())
+                }
+                Err(()) => {
+                    let dropped = self.discard_pending();
+                    anyhow::bail!(
+                        "pnl_audit: QuestDB WAL turned suspect mid-flush and the disk tier \
+                         refused the batch — {dropped} pending forensics row(s) discarded"
+                    );
+                }
+            },
             Some(Err(err)) => match self.spill_or_discard() {
                 Ok(_spilled) => Ok(()),
                 Err(dropped) => Err(anyhow::Error::new(err).context(format!(

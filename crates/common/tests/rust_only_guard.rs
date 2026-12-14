@@ -4420,44 +4420,11 @@ fn every_lambda_declares_the_rust_runtime() {
     entries.sort();
     entries.dedup();
 
-    for path in entries {
-        let rel = path;
+    for rel in entries {
         let body = read_scan_text(&root, &rel);
-        // Walk resource blocks by their opening line, then read forward to the
-        // `runtime =` inside that block. A block without one is a violation
-        // too: terraform defaults nothing here, so an absent runtime is a
-        // resource that would fail to apply, and a silent skip would let this
-        // guard pass on a file it could not actually read.
-        let lines: Vec<&str> = body.lines().collect();
-        for (i, line) in lines.iter().enumerate() {
-            if !line.contains("resource \"aws_lambda_function\"") {
-                continue;
-            }
-            resources += 1;
-            let mut runtime: Option<&str> = None;
-            for probe in lines.iter().skip(i + 1).take(60) {
-                if probe.contains("resource \"") {
-                    break;
-                }
-                if let Some(rest) = probe.split_once("runtime")
-                    && rest.1.trim_start().starts_with('=')
-                {
-                    runtime = Some(probe.trim());
-                    break;
-                }
-            }
-            match runtime {
-                Some(decl) if decl.contains(REQUIRED_RUNTIME) => {}
-                Some(decl) => violations.push(format!(
-                    "  {}: aws_lambda_function declares {decl} — not {REQUIRED_RUNTIME}",
-                    rel
-                )),
-                None => violations.push(format!(
-                    "  {}: aws_lambda_function declares NO runtime within its block",
-                    rel
-                )),
-            }
-        }
+        let (found_res, found_viols) = scan_tf_lambda_runtimes(&rel, &body, REQUIRED_RUNTIME);
+        resources += found_res;
+        violations.extend(found_viols);
     }
 
     // Anti-vacuity. The floor is the thirteen production Lambdas that exist
@@ -4480,6 +4447,199 @@ fn every_lambda_declares_the_rust_runtime() {
          `runtime = \"{REQUIRED_RUNTIME}\"` with `handler = \"bootstrap\"`, or add a dated \
          operator quote to the lock file FIRST and then relax this test.",
         violations.join("\n")
+    );
+}
+
+/// Strip `#` and `//` line comments outside double-quoted HCL strings.
+fn strip_hcl_line_comments(line: &str) -> String {
+    let bytes = line.as_bytes();
+    let mut in_str = false;
+    let mut escaped = false;
+    let mut cut = bytes.len();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_str = true;
+            i += 1;
+            continue;
+        }
+        if b == b'#' || (b == b'/' && bytes.get(i + 1) == Some(&b'/')) {
+            cut = i;
+            break;
+        }
+        i += 1;
+    }
+    line[..cut].to_string()
+}
+
+/// Inspects a single `.tf` or `.tf.json` file for `aws_lambda_function`
+/// declarations and validates every `runtime` against `required_runtime`.
+fn scan_tf_lambda_runtimes(rel: &str, body: &str, required_runtime: &str) -> (usize, Vec<String>) {
+    let mut resources = 0usize;
+    let mut violations = Vec::new();
+    if rel.ends_with(".tf.json") {
+        let Ok(doc) = serde_json::from_str::<serde_json::Value>(body) else {
+            violations.push(format!("  {rel}: invalid JSON in .tf.json file"));
+            return (resources, violations);
+        };
+        let mut check_lambda_obj =
+            |name: &str, obj: &serde_json::Map<String, serde_json::Value>| {
+                resources += 1;
+                match obj.get("runtime").and_then(serde_json::Value::as_str) {
+                Some(rt) if rt == required_runtime => {}
+                Some(rt) => violations.push(format!(
+                    "  {rel}: aws_lambda_function.{name} declares runtime = \"{rt}\" — not {required_runtime}"
+                )),
+                None => violations.push(format!(
+                    "  {rel}: aws_lambda_function.{name} declares NO runtime"
+                )),
+            }
+            };
+        let visit_res =
+            |val: &serde_json::Value,
+             check: &mut dyn FnMut(&str, &serde_json::Map<String, serde_json::Value>)| {
+                let Some(lambdas) = val.get("aws_lambda_function") else {
+                    return;
+                };
+                if let Some(map) = lambdas.as_object() {
+                    for (name, cfg) in map {
+                        if let Some(obj) = cfg.as_object() {
+                            check(name, obj);
+                        } else if let Some(arr) = cfg.as_array() {
+                            for item in arr {
+                                if let Some(obj) = item.as_object() {
+                                    check(name, obj);
+                                }
+                            }
+                        }
+                    }
+                } else if let Some(arr) = lambdas.as_array() {
+                    for entry in arr {
+                        if let Some(map) = entry.as_object() {
+                            for (name, cfg) in map {
+                                if let Some(obj) = cfg.as_object() {
+                                    check(name, obj);
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+        if let Some(res) = doc.get("resource") {
+            if let Some(arr) = res.as_array() {
+                for item in arr {
+                    visit_res(item, &mut check_lambda_obj);
+                }
+            } else {
+                visit_res(res, &mut check_lambda_obj);
+            }
+        }
+        return (resources, violations);
+    }
+
+    // Standard `.tf` HCL: strip `#`/`//` comments and brace-match the ENTIRE
+    // `resource "aws_lambda_function"` block (no fixed 60-line cap).
+    let cleaned: Vec<String> = body.lines().map(strip_hcl_line_comments).collect();
+    for (i, line) in cleaned.iter().enumerate() {
+        if !line.contains("resource \"aws_lambda_function\"") {
+            continue;
+        }
+        resources += 1;
+        let mut depth: i32 = 0;
+        let mut entered = false;
+        let mut runtime: Option<String> = None;
+        for probe in cleaned.iter().skip(i) {
+            let mut in_str = false;
+            let mut escaped = false;
+            for b in probe.bytes() {
+                if in_str {
+                    if escaped {
+                        escaped = false;
+                    } else if b == b'\\' {
+                        escaped = true;
+                    } else if b == b'"' {
+                        in_str = false;
+                    }
+                    continue;
+                }
+                match b {
+                    b'"' => in_str = true,
+                    b'{' => {
+                        depth += 1;
+                        entered = true;
+                    }
+                    b'}' => depth -= 1,
+                    _ => {}
+                }
+            }
+            if depth == 1
+                && let Some((lhs, rhs)) = probe.split_once('=')
+                && lhs.trim() == "runtime"
+                && !rhs.trim_start().starts_with('=')
+            {
+                runtime = Some(probe.trim().to_string());
+            }
+            if entered && depth <= 0 {
+                break;
+            }
+        }
+        match runtime {
+            Some(decl) if decl.contains(required_runtime) => {}
+            Some(decl) => violations.push(format!(
+                "  {rel}: aws_lambda_function declares {decl} — not {required_runtime}"
+            )),
+            None => violations.push(format!(
+                "  {rel}: aws_lambda_function declares NO runtime within its block"
+            )),
+        }
+    }
+    (resources, violations)
+}
+
+#[test]
+fn test_tf_json_and_deep_hcl_lambda_runtime_bypasses_are_caught() {
+    let bad_json = r#"{
+        "resource": {
+            "aws_lambda_function": {
+                "sneaky": {
+                    "function_name": "sneaky",
+                    "runtime": "nodejs20.x",
+                    "handler": "index.handler"
+                }
+            }
+        }
+    }"#;
+    let (res, viols) = scan_tf_lambda_runtimes("infra/sneaky.tf.json", bad_json, "provided.al2023");
+    assert_eq!(res, 1);
+    assert_eq!(viols.len(), 1, "must catch nodejs20.x inside .tf.json");
+
+    let mut deep_hcl = String::from("resource \"aws_lambda_function\" \"deep\" {\n");
+    for n in 0..80 {
+        deep_hcl.push_str(&format!("  # padding line {n}\n"));
+    }
+    deep_hcl.push_str("  runtime = \"python3.12\"\n}\n");
+    let (res2, viols2) = scan_tf_lambda_runtimes("infra/deep.tf", &deep_hcl, "provided.al2023");
+    assert_eq!(res2, 1);
+    assert_eq!(viols2.len(), 1, "must catch runtime past line 60 in .tf");
+
+    let commented_fake = "resource \"aws_lambda_function\" \"fake\" {\n  # runtime = \"provided.al2023\"\n  runtime = \"python3.12\"\n}\n";
+    let (_, viols3) = scan_tf_lambda_runtimes("infra/fake.tf", commented_fake, "provided.al2023");
+    assert_eq!(
+        viols3.len(),
+        1,
+        "commented provided.al2023 must not hide python3.12"
     );
 }
 

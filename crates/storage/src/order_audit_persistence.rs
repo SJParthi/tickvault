@@ -439,45 +439,57 @@ impl OrderAuditWriter {
                 sanitized
             }
         };
-        self.buffer
-            .table(ORDER_AUDIT_TABLE)
-            .context("table")?
-            // Symbols BEFORE columns (ILP tags-before-fields rule).
-            .symbol("order_id", symbol_or_na(&r.order_id))
-            .context("order_id")?
-            .symbol("correlation_id", symbol_or_na(&r.correlation_id))
-            .context("correlation_id")?
-            .symbol("leg", r.leg)
-            .context("leg")?
-            .symbol("event", r.event.as_str())
-            .context("event")?
-            .symbol("feed", r.feed)
-            .context("feed")?
-            .symbol("mode", r.mode)
-            .context("mode")?
-            .symbol("exchange_segment", r.exchange_segment)
-            .context("exchange_segment")?
-            .symbol("transaction_type", r.transaction_type)
-            .context("transaction_type")?
-            .symbol("order_status", r.order_status)
-            .context("order_status")?
-            .symbol("outcome", r.outcome)
-            .context("outcome")?
-            .column_ts(
-                "trading_date_ist",
-                TimestampNanos::new(r.trading_date_ist_nanos),
-            )
-            .context("trading_date_ist")?
-            .column_i64("security_id", r.security_id)
-            .context("security_id")?
-            .column_i64("quantity", r.quantity)
-            .context("quantity")?
-            .column_f64("price", safe_price)
-            .context("price")?
-            .column_str("detail", detail.as_str())
-            .context("detail")?
-            .at(TimestampNanos::new(r.ts_ist_nanos))
-            .context("designated timestamp")?;
+        self.buffer.set_marker().context("set_marker")?;
+        let append_res: Result<()> = (|| {
+            self.buffer
+                .table(ORDER_AUDIT_TABLE)
+                .context("table")?
+                // Symbols BEFORE columns (ILP tags-before-fields rule).
+                .symbol("order_id", symbol_or_na(&r.order_id))
+                .context("order_id")?
+                .symbol("correlation_id", symbol_or_na(&r.correlation_id))
+                .context("correlation_id")?
+                .symbol("leg", r.leg)
+                .context("leg")?
+                .symbol("event", r.event.as_str())
+                .context("event")?
+                .symbol("feed", r.feed)
+                .context("feed")?
+                .symbol("mode", r.mode)
+                .context("mode")?
+                .symbol("exchange_segment", r.exchange_segment)
+                .context("exchange_segment")?
+                .symbol("transaction_type", r.transaction_type)
+                .context("transaction_type")?
+                .symbol("order_status", r.order_status)
+                .context("order_status")?
+                .symbol("outcome", r.outcome)
+                .context("outcome")?
+                .column_ts(
+                    "trading_date_ist",
+                    TimestampNanos::new(r.trading_date_ist_nanos),
+                )
+                .context("trading_date_ist")?
+                .column_i64("security_id", r.security_id)
+                .context("security_id")?
+                .column_i64("quantity", r.quantity)
+                .context("quantity")?
+                .column_f64("price", safe_price)
+                .context("price")?
+                .column_str("detail", detail.as_str())
+                .context("detail")?
+                .at(TimestampNanos::new(r.ts_ist_nanos))
+                .context("designated timestamp")?;
+            Ok(())
+        })();
+        if let Err(err) = append_res {
+            crate::audit_spill::rewind_ilp_buffer_after_error(
+                &mut self.buffer,
+                &mut self.pending,
+                Some(&mut self.committed_len),
+            );
+            return Err(err);
+        }
         self.pending = self.pending.saturating_add(1);
         self.committed_len = self.buffer.len();
         // COUNTED AT APPEND, NOT AT ACK -- and the name does not say so.
@@ -518,25 +530,49 @@ impl OrderAuditWriter {
         if self.pending == 0 {
             return Ok(());
         }
-        if self.sender.is_none() {
+        let wm = crate::wal_applied_watermark::applied_watermark();
+        let pre_episode = wm.suspect_episode_count();
+        if wm.is_sink_suspect() || self.sender.is_none() {
             return match self.spill_or_discard() {
                 Ok(_spilled) => Ok(()),
                 Err(dropped) => anyhow::bail!(
-                    "order_audit: no ILP sender (QuestDB unreachable) and the disk tier \
-                     refused the batch — {dropped} pending forensics row(s) discarded"
+                    "order_audit: no ILP sender (QuestDB unreachable or WAL suspect) \
+                     and the disk tier refused the batch — {dropped} pending forensics row(s) discarded"
                 ),
             };
         }
+        let rows = self.pending;
+        let len = self.committed_len.min(self.buffer.len());
+        let saved_bytes = self
+            .buffer
+            .as_bytes()
+            .get(..len)
+            .unwrap_or_default()
+            .to_vec();
         let flushed = self
             .sender
             .as_mut()
             .map(|sender| sender.flush(&mut self.buffer));
         match flushed {
-            Some(Ok(())) => {
-                self.pending = 0;
-                self.committed_len = 0;
-                Ok(())
-            }
+            Some(Ok(())) => match crate::audit_spill::confirm_or_rescue_post_flush(
+                self.spill.as_ref(),
+                pre_episode,
+                &saved_bytes,
+                rows,
+            ) {
+                Ok(_) => {
+                    self.pending = 0;
+                    self.committed_len = 0;
+                    Ok(())
+                }
+                Err(()) => {
+                    let dropped = self.discard_pending();
+                    anyhow::bail!(
+                        "order_audit: QuestDB WAL turned suspect mid-flush and the disk tier \
+                         refused the batch — {dropped} pending forensics row(s) discarded"
+                    );
+                }
+            },
             Some(Err(err)) => match self.spill_or_discard() {
                 Ok(_spilled) => Ok(()),
                 Err(dropped) => Err(anyhow::Error::new(err).context(format!(

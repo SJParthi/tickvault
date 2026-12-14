@@ -549,7 +549,14 @@ impl TickConservationAuditWriter {
     ) -> Result<AuditReceiptWrite> {
         let _delivery = RECEIPT_DELIVERY.lock().await;
         let journal = off_worker(|| spool.spill(self.buffer.as_bytes(), self.pending));
-        let result = if ensure_tick_conservation_audit_table(config).await {
+        let wm = crate::wal_applied_watermark::applied_watermark();
+        let pre_episode = wm.suspect_episode_count();
+        let pre_suspect = wm.is_sink_suspect();
+        let result = if pre_suspect {
+            Err(anyhow::anyhow!(
+                "QuestDB WAL sink is suspect; deferring tick_conservation_audit to DA-13b replay"
+            ))
+        } else if ensure_tick_conservation_audit_table(config).await {
             off_worker(|| self.flush())
         } else {
             Err(anyhow::anyhow!(
@@ -559,12 +566,12 @@ impl TickConservationAuditWriter {
 
         match (result, journal) {
             (Ok(()), Ok(path)) => {
-                if crate::wal_applied_watermark::applied_watermark().is_sink_suspect() {
+                if wm.is_sink_suspect() || wm.suspect_episode_count() != pre_episode {
                     metrics::counter!("tv_audit_spill_rows_total", "table" => TICK_CONSERVATION_AUDIT_TABLE).increment(1);
                     warn!(
                         code = ErrorCode::StorageGap03AuditWriteFailed.code_str(),
                         path = %path.display(),
-                        "QuestDB WAL sink is suspect; retaining tick_conservation_audit journal for DA-13b confirmed replay"
+                        "QuestDB WAL sink turned suspect during tick_conservation_audit flush; retaining journal for DA-13b confirmed replay"
                     );
                     Ok(AuditReceiptWrite::QueuedForReplay)
                 } else {

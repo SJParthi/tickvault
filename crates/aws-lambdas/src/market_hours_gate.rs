@@ -160,8 +160,52 @@ pub async fn handle(event: Value) -> Result<Value, Error> {
     // A dated Muhurat open leaves the weekday did-it-run alarms disarmed
     // (`alarms_to_open`); the weekday rule sends no skip list.
     let alarm_names = alarms_to_open(&alarm_names, &event);
+    let now_utc = Utc::now();
+    let is_muhurat_open = event
+        .get(SKIP_ALARMS_EVENT_KEY)
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty());
     let ssm = crate::clients::ssm(&config);
-    let today_ist = crate::time::today_ist_string(Utc::now());
+    let budget_stop_param = std::env::var("BUDGET_STOP_PARAM")
+        .unwrap_or_else(|_| crate::budget_stop_latch::DEFAULT_BUDGET_STOP_PARAM.to_string());
+    if !budget_stop_param.is_empty() {
+        let raw_budget: Option<String> = match ssm
+            .get_parameter()
+            .name(&budget_stop_param)
+            .send()
+            .await
+        {
+            Ok(r) => r.parameter().and_then(|p| p.value()).map(str::to_string),
+            Err(e) => {
+                warn!(error = %e, param = %budget_stop_param, "budget-stop latch unavailable -- fail-open");
+                None
+            }
+        };
+        if crate::budget_stop_latch::budget_stop_is_latched(raw_budget.as_deref(), now_utc) {
+            info!(
+                alarms = ?alarm_names,
+                "budget-stop latch active for current UTC month; leaving market-hours actions disabled"
+            );
+            return Ok(json!({
+                "mode": mode.as_str(),
+                "enabled": false,
+                "skipped": "budget_stop",
+            }));
+        }
+    }
+    if !is_muhurat_open && !crate::nse_calendar::is_nse_trading_day_at(now_utc) {
+        info!(
+            alarms = ?alarm_names,
+            "NSE holiday/weekend via compiled calendar; leaving market-hours actions disabled"
+        );
+        return Ok(json!({
+            "mode": mode.as_str(),
+            "enabled": false,
+            "holiday_stop": true,
+            "skipped": "nse_calendar",
+        }));
+    }
+    let today_ist = crate::time::today_ist_string(now_utc);
     // FAIL-OPEN: any SSM error / missing param = not a holiday.
     let marker: Option<String> = match ssm.get_parameter().name(&holiday_param).send().await {
         Ok(r) => r.parameter().and_then(|p| p.value()).map(str::to_string),
@@ -587,6 +631,25 @@ mod tests {
         assert_eq!(
             MARKET_OPEN_STATE_REASON,
             "market-hours window opened (09:20 IST)"
+        );
+    }
+
+    #[test]
+    fn test_wave27_open_checks_budget_stop_and_calendar_before_ec2_describe() {
+        let src = include_str!("market_hours_gate.rs");
+        let prod = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let budget_pos = prod
+            .find("budget_stop_is_latched(")
+            .expect("open arm must check budget_stop_is_latched");
+        let cal_pos = prod
+            .find("is_nse_trading_day_at(")
+            .expect("open arm must check is_nse_trading_day_at");
+        let ec2_pos = prod
+            .find("describe_instances()")
+            .expect("open arm must call describe_instances");
+        assert!(
+            budget_pos < ec2_pos && cal_pos < ec2_pos,
+            "budget-stop latch and NSE calendar check must run before describe_instances"
         );
     }
 }

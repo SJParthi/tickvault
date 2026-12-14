@@ -128,33 +128,180 @@ const DELIBERATELY_LOCAL_ONLY: &[(&str, &str)] = &[
      reads, and the name stays out of the selector. The tick slice (wrote \
      blind, nothing refused) is still not alarmed.",
     ),
+    // Wave-27 (2026-12-13): unblinding `loss_writer_metrics_are_shipped_guard`
+    // via `production_code_only` + file-local `const` resolution surfaced these
+    // 30 pre-existing operational metrics in `tick_persistence.rs` and
+    // `depth_persistence.rs` that were previously hidden below mid-file
+    // `#[cfg(test)]` helpers or behind `const` aliases. All 30 stay local
+    // `/metrics` only per operator Quote 53 (CloudWatch EMF ships only metrics
+    // read by an alarm; zero new EMF spend):
+    (
+        "tv_depth_rescue_abandoned_total",
+        "ADDED Wave-27 (unblinded const): emits coded error!(code=HOT-PATH-02) beside the increment (paged by error-code-alarms.tf) and its paired loss is covered by EMF-shipped tv_depth_rows_dropped_total; local /metrics only per Quote 53.",
+    ),
+    (
+        "tv_depth_book_layout_refused_total",
+        "ADDED Wave-27 (unblinded const): NOT a loss counter — depth_persistence.rs:714 confirms zero rows are lost (rows fall back to market_depth); local /metrics only per Quote 53.",
+    ),
+    (
+        "tv_depth_book_self_heal_total",
+        "ADDED Wave-27 (unblinded const): NOT a loss counter — counts successful schema self-heal of market_depth_book; local /metrics only per Quote 53.",
+    ),
+    (
+        "tv_tick_nonfinite_columns_total",
+        "ADDED Wave-27 (unblinded const): NOT a tick-loss counter — counts NaN/Inf optional columns nulled while keeping the tick row intact; local /metrics only per Quote 53.",
+    ),
+    (
+        "tv_tick_spill_quarantine_pruned_total",
+        "ADDED Wave-27 (unblinded const): housekeeping counter for expired corrupt quarantine files pruned after retention; no live data dropped; local /metrics only per Quote 53.",
+    ),
+    (
+        "tv_tick_encoded_over_ceiling_total",
+        "ADDED Wave-27 (unblinded post-helper): staging buffer size-ceiling telemetry — rows still flush normally with zero loss; local /metrics only per Quote 53.",
+    ),
+    (
+        "tv_tick_stage_grow_total",
+        "ADDED Wave-27 (unblinded post-helper): staging arena growth diagnostic — never drops a row; local /metrics only per Quote 53.",
+    ),
+    (
+        "tv_tick_stage_pin_cut_total",
+        "ADDED Wave-27 (unblinded post-helper): staging arena pin-cut diagnostic — never drops a row; local /metrics only per Quote 53.",
+    ),
+    (
+        "tv_tick_stage_presize_fresh_total",
+        "ADDED Wave-27 (unblinded post-helper): staging arena presize diagnostic — never drops a row; local /metrics only per Quote 53.",
+    ),
+    (
+        "tv_depth_stage_grow_total",
+        "ADDED Wave-27 (unblinded post-helper): depth staging arena growth diagnostic — never drops a row; local /metrics only per Quote 53.",
+    ),
+    (
+        "tv_depth_stage_pin_cut_total",
+        "ADDED Wave-27 (unblinded post-helper): depth staging arena pin-cut diagnostic — never drops a row; local /metrics only per Quote 53.",
+    ),
+    (
+        "tv_depth_stage_presize_fresh_total",
+        "ADDED Wave-27 (unblinded post-helper): depth staging arena presize diagnostic — never drops a row; local /metrics only per Quote 53.",
+    ),
+    (
+        "tv_tick_flush_offloaded_total",
+        "ADDED Wave-27 (unblinded post-helper): healthy async flush offload throughput counter; local /metrics only per Quote 53.",
+    ),
+    (
+        "tv_tick_flush_queue_full_total",
+        "ADDED Wave-27 (unblinded post-helper): flush offload queue backpressure diagnostic — rows spill/rescue safely and real loss is paged by tv_ticks_dropped_total/tv_ticks_lost_total; local /metrics only per Quote 53.",
+    ),
+    (
+        "tv_tick_flush_retries_total",
+        "ADDED Wave-27 (unblinded post-helper): transient ILP flush retry diagnostic — exhausted retries spill/page via shipped loss counters; local /metrics only per Quote 53.",
+    ),
+    (
+        "tv_tick_flush_retries_skipped_total",
+        "ADDED Wave-27 (unblinded post-helper): fast-fail retry skip diagnostic during outage — rows route straight to spill/rescue; local /metrics only per Quote 53.",
+    ),
+    (
+        "tv_tick_flush_width_capped_total",
+        "ADDED Wave-27 (unblinded post-helper): flush batch width cap diagnostic — remaining rows flush in next batch with zero loss; local /metrics only per Quote 53.",
+    ),
+    (
+        "tv_depth_flush_offloaded_total",
+        "ADDED Wave-27 (unblinded post-helper): healthy depth async flush offload counter; local /metrics only per Quote 53.",
+    ),
+    (
+        "tv_depth_flush_queue_full_total",
+        "ADDED Wave-27 (unblinded post-helper): depth flush offload backpressure diagnostic — rows spill/rescue and real loss pages via tv_depth_rows_dropped_total; local /metrics only per Quote 53.",
+    ),
+    (
+        "tv_depth_flush_retries_total",
+        "ADDED Wave-27 (unblinded post-helper): transient depth ILP flush retry diagnostic — exhausted retries spill/page via tv_depth_rows_dropped_total; local /metrics only per Quote 53.",
+    ),
+    (
+        "tv_depth_flush_retries_skipped_total",
+        "ADDED Wave-27 (unblinded post-helper): depth fast-fail retry skip diagnostic — rows route straight to spill/rescue; local /metrics only per Quote 53.",
+    ),
+    (
+        "tv_depth_flush_width_capped_total",
+        "ADDED Wave-27 (unblinded post-helper): depth flush batch width cap diagnostic — remaining rows flush in next batch with zero loss; local /metrics only per Quote 53.",
+    ),
+    (
+        "tv_tick_rescue_queued_total",
+        "ADDED Wave-27 (unblinded const): rescue-thread handoff diagnostic — rows are safely queued for spill; local /metrics only per Quote 53.",
+    ),
+    (
+        "tv_tick_rescue_inline_fallback_total",
+        "ADDED Wave-27 (unblinded const): synchronous inline spill fallback diagnostic — rows still land in spill; local /metrics only per Quote 53.",
+    ),
+    (
+        "tv_tick_rescue_parked_total",
+        "ADDED Wave-27 (unblinded const): parked tick rescue batch counter — rows remain held in memory awaiting rescue handoff; local /metrics only per Quote 53.",
+    ),
+    (
+        "tv_tick_rescue_parked_bytes",
+        "ADDED Wave-27 (unblinded const): gauge of bytes held in parked tick rescue queue; local /metrics only per Quote 53.",
+    ),
+    (
+        "tv_depth_rescue_queued_total",
+        "ADDED Wave-27 (unblinded const): depth rescue-thread handoff diagnostic — rows are safely queued for spill; local /metrics only per Quote 53.",
+    ),
+    (
+        "tv_depth_rescue_inline_fallback_total",
+        "ADDED Wave-27 (unblinded const): depth inline spill fallback diagnostic — rows still land in spill; local /metrics only per Quote 53.",
+    ),
+    (
+        "tv_depth_rescue_parked_total",
+        "ADDED Wave-27 (unblinded const): parked depth rescue batch counter — rows remain held awaiting rescue handoff; local /metrics only per Quote 53.",
+    ),
+    (
+        "tv_depth_rescue_parked_bytes",
+        "ADDED Wave-27 (unblinded const): gauge of bytes held in parked depth rescue queue; local /metrics only per Quote 53.",
+    ),
 ];
 
 fn read(rel: &str) -> String {
     std::fs::read_to_string(rel).unwrap_or_else(|e| panic!("{rel}: {e}"))
 }
 
-/// Every `metrics::counter!("tv_...")` / `gauge!` / `histogram!` literal in a
+/// Every `metrics::counter!("tv_...")` / `gauge!` / `histogram!` literal OR
+/// file-local `const NAME: &str = "tv_..."` passed to those macros in a
 /// source file.
-///
-/// Literals only, deliberately. A metric built from a `const` or a variable
-/// cannot be resolved by a source scan, and pretending otherwise would make
-/// this guard confidently wrong rather than honestly partial — the failure
-/// mode this repository has recorded most often.
 fn emitted_metric_names(src: &str) -> Vec<String> {
+    let mut consts = std::collections::BTreeMap::<String, String>::new();
+    for line in src.lines() {
+        let trimmed = line.trim();
+        if let Some(after_const) = trimmed.split("const ").nth(1)
+            && let Some((ident, rhs)) = after_const.split_once(':')
+            && let Some((_, val_part)) = rhs.split_once('=')
+            && let Some(body) = val_part.trim().strip_prefix('"')
+            && let Some(end) = body.find('"')
+        {
+            let name = &body[..end];
+            let ident = ident.trim();
+            if name.starts_with("tv_") && !ident.is_empty() {
+                consts.insert(ident.to_string(), name.to_string());
+            }
+        }
+    }
     let mut out = Vec::new();
     for macro_name in ["counter!(", "gauge!(", "histogram!("] {
         let mut rest = src;
         while let Some(at) = rest.find(macro_name) {
             rest = &rest[at + macro_name.len()..];
             let trimmed = rest.trim_start();
-            let Some(body) = trimmed.strip_prefix('"') else {
-                continue;
-            };
-            if let Some(end) = body.find('"') {
-                let name = &body[..end];
-                if name.starts_with("tv_") {
-                    out.push(name.to_string());
+            if let Some(body) = trimmed.strip_prefix('"') {
+                if let Some(end) = body.find('"') {
+                    let name = &body[..end];
+                    if name.starts_with("tv_") {
+                        out.push(name.to_string());
+                    }
+                }
+            } else {
+                let ident: String = trimmed
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == ':')
+                    .collect();
+                let short = ident.rsplit("::").next().unwrap_or_default();
+                if let Some(resolved) = consts.get(short) {
+                    out.push(resolved.clone());
                 }
             }
         }
@@ -184,12 +331,11 @@ fn every_metric_the_loss_writers_emit_reaches_cloudwatch() {
     let mut unshipped: Vec<(String, &str)> = Vec::new();
     for file in ["src/tick_persistence.rs", "src/depth_persistence.rs"] {
         let whole = read(file);
-        // Production half only. A file's own test module can name a metric
-        // it never emits, and a scan satisfied by a string inside a test is
-        // not a guard.
-        let prod = whole
-            .split_once("#[cfg(test)]")
-            .map_or(whole.clone(), |(p, _)| p.to_string());
+        // Production code only (blanks inline `#[cfg(test)]` mod blocks without
+        // truncating at mid-file `#[cfg(test)]` helper methods), with comments stripped.
+        let prod = tickvault_common::source_scan::strip_rust_comments(
+            &tickvault_common::source_scan::production_code_only(&whole),
+        );
         assert!(
             prod.len() > 1_000,
             "{file}: the production half scanned as {} bytes — the split \
@@ -240,10 +386,12 @@ fn every_metric_the_loss_writers_emit_reaches_cloudwatch() {
 #[test]
 fn guard_self_test() {
     let src = r#"
+        const LOCAL_METRIC: &str = "tv_local_const_total";
         metrics::counter!("tv_real_one_total").increment(1);
         metrics::gauge!("tv_real_gauge").set(1.0);
         metrics::histogram!("tv_real_hist").record(1.0);
-        metrics::counter!(SOME_CONST).increment(1);
+        metrics::counter!(LOCAL_METRIC).increment(1);
+        metrics::counter!(SOME_EXTERNAL_CONST).increment(1);
         let s = "tv_not_a_metric_just_a_string";
         counter!("not_prefixed_total").increment(1);
     "#;
@@ -251,14 +399,14 @@ fn guard_self_test() {
     assert_eq!(
         found,
         vec![
+            "tv_local_const_total".to_string(),
             "tv_real_gauge".to_string(),
             "tv_real_hist".to_string(),
             "tv_real_one_total".to_string()
         ],
-        "the extractor must find exactly the three tv_-prefixed literals: \
-         not the const-built one (unresolvable by a source scan, and claiming \
-         otherwise would make this guard confidently wrong), not the bare \
-         string, and not the unprefixed name"
+        "the extractor must find the three tv_-prefixed literals plus the \
+         file-local const alias, and ignore external/unresolved consts, bare \
+         strings, and unprefixed names"
     );
     assert!(
         emitted_metric_names("no metrics here at all").is_empty(),
