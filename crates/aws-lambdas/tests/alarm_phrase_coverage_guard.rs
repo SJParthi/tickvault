@@ -97,8 +97,7 @@ fn code_only(src: &str) -> String {
 /// time.
 ///
 /// The one templated name, `tv-${var.environment}-errcode-${each.key}`, is
-/// expanded from the `local.error_code_alerts` map keys it iterates, so the
-/// coded-error family is covered per code rather than as one wildcard.
+/// expanded from the `local.error_code_alarm_groups` map keys it iterates.
 fn live_alarm_slugs() -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     let files = alarm_bearing_files();
@@ -144,13 +143,18 @@ fn live_alarm_slugs() -> BTreeSet<String> {
     out
 }
 
-/// The keys of `local.error_code_alerts` — the for_each the errcode alarm
-/// iterates.
+/// The keys of `local.error_code_alarm_groups` — the for_each the errcode
+/// alarm resource iterates (Quote 66 consolidated the 21 individual alarms
+/// into 6 operator-triage family alarms while keeping all 21 filters).
 fn error_code_keys() -> Vec<String> {
     let mut out = Vec::new();
     let src = error_code_alarms_tf();
-    for line in src.lines() {
-        // Map entries are indented exactly four spaces: `    "dh-901" = {`.
+    let Some((_, after_groups)) = src.split_once("error_code_alarm_groups = {") else {
+        panic!("error-code-alarms.tf missing `error_code_alarm_groups = {{` block");
+    };
+    let group_block = after_groups.split("\n  }").next().unwrap_or(after_groups);
+    for line in group_block.lines() {
+        // Map entries are indented exactly four spaces: `    "recoverable" = {`.
         if !line.starts_with("    \"") || !line.trim_end().ends_with("= {") {
             continue;
         }
@@ -244,25 +248,29 @@ fn the_alarm_file_discovery_actually_finds_files() {
 #[test]
 fn the_scan_is_not_vacuous() {
     let live = live_alarm_slugs();
-    // ⚠ FLOOR LOWERED 90 -> 60 on 2026-11-11 (operator Quote 53 alarm review,
-    // docs/audits/2026-11-alarm-review.md): 37 alarms were removed (44 in the first
-    // draft; seven came back after its reviews: errcode-stream-silent,
-    // live-universe-fallback, tick-spill-quarantined, wal-suspension-probe-blind,
-    // deploy-provenance-blind, boot-heartbeat-gate-errors and -not-invoked), 84 slugs
-    // remain (82 deployed in prod plus the two count-gated depth-account minter
-    // alarms). The floor sits 24 under the truth.
+    // ⚠ FLOOR LOWERED 90 -> 60 on 2026-11-11 (Quote 53) and held at 60 on
+    // 2026-12-14 (Quote 66 consolidated 21 errcode alarms -> 6 family alarms
+    // with all 21 filters kept; 62 slugs live: 60 prod + 2 count-gated depth).
     assert!(
         live.len() >= 60,
-        "expected ~84 live alarm slugs, parsed {}. A parser that silently returns few \
+        "expected 62 live alarm slugs, parsed {}. A parser that silently returns few \
          or none makes both directions of this guard pass while proving nothing — which \
          is the exact false-OK shape it exists to stop.",
         live.len()
     );
-    assert!(
-        live.contains("errcode-dh-901"),
-        "the errcode for_each expansion is broken — the coded-error family is the whole \
-         error-to-phone route and must be covered per code, not as one wildcard"
-    );
+    for family in [
+        "errcode-recoverable",
+        "errcode-data-loss",
+        "errcode-spill-deferral",
+        "errcode-live-feed",
+        "errcode-boot-auth-oms",
+        "errcode-universe-xverify",
+    ] {
+        assert!(
+            live.contains(family),
+            "the errcode family for_each expansion is broken — missing `{family}`"
+        );
+    }
     assert!(
         live.contains("questdb-disconnected"),
         "a plainly-named alarm went missing from the parse"
@@ -273,43 +281,32 @@ fn the_scan_is_not_vacuous() {
 fn guard_self_test_parser_bites() {
     // A parser that accepts anything proves nothing, so exercise its edges.
     let keys = error_code_keys();
-    // ⚠ FLOOR LOWERED 20 -> 18 on 2026-09-17, and it now sits AT the truth.
-    //
-    // MEASURED: `error_code_alerts` held 25 keys before and holds 18 after, a
-    // drop of exactly 7 — `chain-01`, `chain-02-escalation`,
-    // `chain-04-warmup`, `spot1m-01-escalation` and the three
-    // `ws-gap-03-xverify-*` verdicts. Every one is a filter the operator's
-    // SOCKETS-ONLY narrowing removed with its emit site
-    // (`no-rest-except-live-feed-2026-06-27.md` §12.10), and the seven matching
-    // ALARM_PHRASES rows are deleted in the same change. The delta matches its
-    // named cause exactly; a floor lowered by a number that did not would be
-    // padding.
-    //
-    // The old 20 sat five under the real 25, which is defensible for a
-    // "does the parser bite" self-test — its job is extraction, not inventory.
-    // At 18 it does both cheaply: a parser regression still fails it, and so
-    // does a coded alarm vanishing from terraform without this floor being
-    // re-derived. Adding an alarm never fails it, so the ratchet only ever
-    // costs a deliberate edit in the direction that deserves one.
-    //
-    // ⚠ FLOOR RAISED 18 -> 21 on 2026-09-24. The three `ws-gap-03-xverify-*`
-    // verdicts came back with the restored 1-minute cross-verification
-    // (`no-rest-except-live-feed-2026-06-27.md` §12.15,
-    // `dhan-rest-only-noise-lock-2026-07-14.md` §2.5), and their three
-    // ALARM_PHRASES rows came back in the same change. The four REST-leg
-    // filters stay deleted. 18 + 3 = 21, measured.
-    //
-    // ⚠ FLOOR LOWERED 21 -> 18 on 2026-11-11 (operator Quote 53 alarm review,
-    // docs/audits/2026-11-alarm-review.md): four keys removed (`dh-906`,
-    // `resource-02`, `wal-suspend-01`, `scoreboard-01`), each with a review
-    // row and its ALARM_PHRASES row deleted in the same change. 22 - 4 = 18,
-    // measured.
-    assert!(
-        keys.len() >= 18,
-        "error_code_alerts key extraction found only {} keys",
+    // 2026-12-14 (Quote 66): 6 operator-triage family alarms in
+    // `error_code_alarm_groups`, backed by all 20 `error_code_alerts` filters +
+    // `hot_path_02` filter (zero error-code filters dropped).
+    assert_eq!(
+        keys.len(),
+        6,
+        "error_code_alarm_groups key extraction expected 6 family alarms, found {}: {keys:?}",
         keys.len()
     );
     assert!(keys.iter().all(|k| !k.contains(' ')), "keys must be slugs");
+
+    // Non-vacuity: verify all 20 underlying `error_code_alerts` filters remain.
+    let src = error_code_alarms_tf();
+    let alerts_block = src
+        .split_once("error_code_alerts = {")
+        .and_then(|(_, rest)| rest.split_once("\n  }"))
+        .map(|(b, _)| b)
+        .expect("error_code_alerts map must still exist");
+    let filter_key_count = alerts_block
+        .lines()
+        .filter(|l| l.starts_with("    \"") && l.trim_end().ends_with("= {"))
+        .count();
+    assert!(
+        filter_key_count >= 20,
+        "error_code_alerts filter count dropped to {filter_key_count} (expected >= 20)"
+    );
 
     let stripped = code_only("# alarm_name = \"tv-${var.environment}-ghost\"\nreal = 1");
     assert!(

@@ -166,23 +166,118 @@ locals {
     "aggregator-slots-exhausted"         = { group = "bound_or_blind", counter = "tv_aggregator_slot_exhausted_total", slice = "" }
     "order-update-broadcast-drops"       = { group = "order_path", counter = "tv_order_update_broadcast_drops_total", slice = "" }
   }
+
+  # Quote 66 (2026-12-14): packed sparse `> 0` filters over `/tickvault/<env>/metrics`.
+  # - The 69 unsliced counters above pack into 7 group-scoped `||` filters (<= 14
+  #   counters each, max ~640 chars << 900-char guard cap << 1,024-char AWS
+  #   PutMetricFilter limit), emitting `value = "1"` on any positive delta (every
+  #   loss-group alarm has threshold = 1, so Sum >= 1 pages identically and healthy
+  #   hours emit zero datapoints = $0/mo custom metric spend).
+  # - Packing into 7 new keys (<= 9 free slots on a 91-filter log group) guarantees
+  #   a single-shot `terraform apply` peaks at 91 + 7 = 98 <= 100 AWS hard cap even
+  #   if every create fires before any delete; the 14 newly added filters in other
+  #   files declare `depends_on = [aws_cloudwatch_log_metric_filter.loss_group]`.
+  # - The 6 label-sliced counters keep their existing keys (in-place update, 0
+  #   extra slots during apply) with `> 0 && <slice>` and exact `value = "$.<counter>"`.
+  # - `local.loss_group_filters` above remains the 75-counter audited source of
+  #   truth; `alarmed_counters_are_seeded_guard.rs` verifies 1:1 coverage between
+  #   all 75 entries and `local.loss_group_packed_filters` (exact group, `> 0`,
+  #   exact `||` syntax, exact slice, and <= 900-char pattern bound).
+  loss_group_packed_filters = {
+    # ---- 1. market_data_refused (11 unsliced packed into 1 + 2 sliced) -----
+    "market-data-refused-pack-1" = {
+      group   = "market_data_refused"
+      pattern = "{ $.tv_dhan_ws_close_drain_discarded_total > 0 || $.tv_feed_aux_rows_refused_total > 0 || $.tv_tick_spill_replay_lines_rejected_total > 0 || $.tv_candle_int_self_heal_refused_total > 0 || $.tv_dhan_ws_ring_full_total > 0 || $.tv_dhan_ws_ring_bytes_full_total > 0 || $.tv_ws_frame_wal_reinjected_dropped_total > 0 || $.tv_wal_replay_unknown_magic_total > 0 || $.tv_offload_writer_shutdown_incomplete_total > 0 || $.tv_tick_rescue_abandoned_total > 0 || $.tv_wal_spill_shutdown_incomplete_total > 0 }"
+      value   = "1"
+    }
+    "depth-probe-blind" = {
+      group   = "market_data_refused"
+      pattern = "{ $.tv_spill_free_probe_blind_total > 0 && $.tier = \"depth\" }"
+      value   = "$.tv_spill_free_probe_blind_total"
+    }
+    "ws-frame-refused-oversize" = {
+      group   = "market_data_refused"
+      pattern = "{ $.tv_dhan_ws_frame_refused_total > 0 && $.reason = \"oversize\" }"
+      value   = "$.tv_dhan_ws_frame_refused_total"
+    }
+
+    # ---- 2. subscription_gap (7 unsliced packed into 1 + 3 sliced) ---------
+    "subscription-gap-pack-1" = {
+      group   = "subscription_gap"
+      pattern = "{ $.tv_dhan_ws_subscribe_dispatch_failed_total > 0 || $.tv_dhan_ws_topup_failed_total > 0 || $.tv_dhan_ws_swap_failed_total > 0 || $.tv_dhan_ws_swap_timeout_total > 0 || $.tv_dhan_pool_budget_refused_total > 0 || $.tv_instance_lock_dial_refused_total > 0 || $.tv_dhan_contract_universe_failed_total > 0 }"
+      value   = "1"
+    }
+    "dial-incomplete" = {
+      group   = "subscription_gap"
+      pattern = "{ $.tv_dhan_dial_incomplete_total > 0 && $.stage = \"spawn_skipped\" }"
+      value   = "$.tv_dhan_dial_incomplete_total"
+    }
+    "rebalance-swaps-refused" = {
+      group   = "subscription_gap"
+      pattern = "{ $.tv_depth_rebalance_swaps_refused_total > 0 && ($.reason = \"no_socket\" || $.reason = \"channel_full\" || $.reason = \"channel_closed\") }"
+      value   = "$.tv_depth_rebalance_swaps_refused_total"
+    }
+    "depth-universe-failed" = {
+      group   = "subscription_gap"
+      pattern = "{ $.tv_dhan_depth_universe_failed_total > 0 && $.reason = \"empty_selection\" }"
+      value   = "$.tv_dhan_depth_universe_failed_total"
+    }
+
+    # ---- 3. audit_rows (13 unsliced packed into 1 + 1 sliced) --------------
+    "audit-rows-pack-1" = {
+      group   = "audit_rows"
+      pattern = "{ $.tv_ws_event_audit_write_errors_total > 0 || $.tv_feed_gap_audit_write_errors_total > 0 || $.tv_order_update_ws_audit_dropped_total > 0 || $.tv_dhan_feed_xverify_persist_errors_total > 0 || $.tv_dhan_live_xverify_audit_rows_discarded_total > 0 || $.tv_tf_verify_audit_rows_discarded_total > 0 || $.tv_audit_spill_refused_rows_total > 0 || $.tv_audit_spill_quarantined_rows_total > 0 || $.tv_audit_spill_replay_failed_total > 0 || $.tv_pnl_audit_persist_errors_total > 0 || $.tv_order_leg_pnl_persist_errors_total > 0 || $.tv_order_leg_pnl_dropped_total > 0 || $.tv_order_alert_dropped_total > 0 }"
+      value   = "1"
+    }
+    "ws-audit-dropped" = {
+      group   = "audit_rows"
+      pattern = "{ $.tv_ws_event_audit_dropped_total > 0 && $.reason != \"live_feed_forward\" }"
+      value   = "$.tv_ws_event_audit_dropped_total"
+    }
+
+    # ---- 4. durability_sync (6 unsliced packed into 1) ---------------------
+    "durability-sync-pack-1" = {
+      group   = "durability_sync"
+      pattern = "{ $.tv_wal_fsync_errors_total > 0 || $.tv_seal_spill_sync_failed_total > 0 || $.tv_seal_unwritten_mark_errors_total > 0 || $.tv_wal_deferred_depth_persist_failed_total > 0 || $.tv_wal_applied_watermark_persist_failed_total > 0 || $.tv_seal_dlq_sync_failed_total > 0 }"
+      value   = "1"
+    }
+
+    # ---- 5. order_path (18 unsliced packed into 2) -------------------------
+    "order-path-pack-1" = {
+      group   = "order_path"
+      pattern = "{ $.tv_order_update_frames_dropped_total > 0 || $.tv_order_update_hollow_decode_total > 0 || $.tv_order_update_receiver_lagged_total > 0 || $.tv_mark_forward_dropped_total > 0 || $.tv_order_runtime_mark_producer_lost_total > 0 || $.tv_oms_unknown_segment_fills_refused_total > 0 || $.tv_risk_fill_rejected_total > 0 || $.tv_oms_fill_price_rejected_total > 0 || $.tv_oms_order_book_full_total > 0 }"
+      value   = "1"
+    }
+    "order-path-pack-2" = {
+      group   = "order_path"
+      pattern = "{ $.tv_order_runtime_sid_refused_total > 0 || $.tv_oms_order_aliases_refused_total > 0 || $.tv_oms_correlations_refused_total > 0 || $.tv_oms_order_budget_refused_total > 0 || $.tv_oms_dh904_exhausted_total > 0 || $.tv_oms_unknown_order_segment_refused_total > 0 || $.tv_oms_stop_all_refusals_total > 0 || $.tv_risk_mark_rejected_total > 0 || $.tv_order_update_broadcast_drops_total > 0 }"
+      value   = "1"
+    }
+
+    # ---- 6. bound_or_blind (14 unsliced packed into 1) ---------------------
+    "bound-or-blind-pack-1" = {
+      group   = "bound_or_blind"
+      pattern = "{ $.tv_spot_price_store_refused_total > 0 || $.tv_prev_close_store_refused_total > 0 || $.tv_depth_view_dropped_refused_total > 0 || $.tv_depth_view_held_today_refused_total > 0 || $.tv_wal_lag_tracker_refused_total > 0 || $.tv_spill_dir_health_check_failed_total > 0 || $.tv_resource_monitor_probe_failed_total > 0 || $.tv_oom_monitor_probe_failed_total > 0 || $.tv_ws_activity_watchdog_panicked_total > 0 || $.tv_day_ohlc_tracker_refused_total > 0 || $.tv_tick_gap_tracker_refused_total > 0 || $.tv_day_ohlc_reset_failures_total > 0 || $.tv_http_client_build_failed_total > 0 || $.tv_aggregator_slot_exhausted_total > 0 }"
+      value   = "1"
+    }
+  }
 }
 
 resource "aws_cloudwatch_log_metric_filter" "loss_group" {
-  for_each = local.loss_group_filters
+  for_each = local.loss_group_packed_filters
 
   name = "tv-${var.environment}-loss-${each.key}"
   # Agent-created group, referenced by name (metrics-log-metric-filters.tf
   # precedent; adopted into terraform by log-retention.tf).
   log_group_name = "/tickvault/${var.environment}/metrics"
-  pattern        = "{ $.${each.value.counter} = *${each.value.slice} }"
+  pattern        = each.value.pattern
   metric_transformation {
     # DERIVED group name tv_loss_<group>_total (see header). The six alarms
     # below name the same six metrics literally; the seeding guard checks the
     # two agree (the_loss_group_alarms_read_the_metrics_the_filters_write).
     name      = "tv_loss_${each.value.group}_total"
     namespace = local.app_namespace
-    value     = "$.${each.value.counter}"
+    value     = each.value.value
     dimensions = {
       host = "$.host"
     }

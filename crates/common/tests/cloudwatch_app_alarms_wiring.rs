@@ -1168,10 +1168,17 @@ fn test_emf_metric_selectors_name_count_is_pinned() {
     // order_audit_chain_loss, durable_floor_breach, log_lines_dropped_shipped)
     // and 10 standalone counters folded into `loss-group-alarms.tf` (65 -> 75
     // filters, total 93 <= 95). Zero paging coverage lost; local /metrics keeps all.
+    // 2026-12-14: 23 -> 9, a REMOVAL (operator Quote 66 — strict under-₹5,000/mo
+    // incl. 18% GST @ ₹92.19/USD): all 14 remaining paid EMF counters moved onto
+    // sparse `> 0` `/tickvault/prod/metrics` log metric filters (6 in
+    // `loss-and-retention-alarms.tf`, 7 in `live-lane-alarms.tf`, 1 in
+    // `seal-drop-alarm.tf`). Only the 9 live gauges remain in EMF. Zero paging
+    // coverage lost; local /metrics keeps 100%.
     assert_eq!(
         names.len(),
-        23,
-        "Z+ L2 VERIFY ratchet: expected exactly 23 names in the MAIN EMF \
+        9,
+        "Z+ L2 VERIFY ratchet: expected exactly 9 names in the MAIN EMF \
+         (2026-12-14: 23 -> 9, Quote 66 sparse > 0 /metrics filter consolidation.) \
          (2026-12-03: 46 -> 23, Quote-53 Tier-1+2 /metrics log-filter consolidation.) \
          (2026-11-11: 109 -> 46, the names no kept alarm reads after the Quote 53 \
          alarm review, docs/audits/2026-11-alarm-review.md, with the two names its \
@@ -1394,8 +1401,11 @@ fn test_emf_metric_selectors_name_count_is_pinned() {
         // daily-loss page reads it). No kept
         // alarm reads them (docs/audits/2026-11-alarm-review.md), and CloudWatch
         // now receives only what an alarm reads; all three stay on the app's
-        // local /metrics. The anchors below are the kept pages' inputs.
-        "tv_ticks_dropped_total",
+        // local /metrics.
+        // 2026-12-14 (Quote 66): tv_ticks_dropped_total moved off always-on EMF
+        // onto live-lane-alarms.tf's sparse `> 0` /metrics log filter (checked
+        // below) so quiet sessions incur $0 custom-metric spend. The anchors
+        // below are the kept live EMF gauges.
         "tv_dhan_feed_stack_up",
         // tv_subsystem_memory_estimated_bytes REMOVED from this required list
         // 2026-08-29. It was required here since the 2K-universe memory
@@ -1494,6 +1504,12 @@ fn test_emf_metric_selectors_name_count_is_pinned() {
              read them as real CloudWatch metrics)."
         );
     }
+    let live_lane_tf = read("deploy/aws/terraform/live-lane-alarms.tf");
+    assert!(
+        live_lane_tf.contains("suffix = \"ticks_dropped_total\""),
+        "live-lane tick drop counter tv_ticks_dropped_total must stay routed by \
+         live-lane-alarms.tf sparse `> 0` log metric filters"
+    );
     let order_side_tf = read("deploy/aws/terraform/order-side-alarms.tf");
     assert!(
         order_side_tf.contains("tv_order_audit_rows_discarded_total"),
@@ -2181,12 +2197,48 @@ fn log_filter_derived_names() -> Vec<String> {
                     && let Some(stop) = rest[start + 1..].find('"')
                 {
                     let name = &rest[start + 1..start + 1 + stop];
-                    // A terraform-interpolated name (`tv_errcode_${...}`) is a
-                    // template; record the literal PREFIX so the concrete
-                    // alarm names it expands to are recognised as derived.
-                    let literal = name.split("${").next().unwrap_or(name);
-                    if literal.starts_with("tv_") {
-                        out.push(literal.to_string());
+                    if let Some(open) = name.find("${each.value.")
+                        && let Some(close) = name[open + "${each.value.".len()..].find('}')
+                    {
+                        let key = &name
+                            [open + "${each.value.".len()..open + "${each.value.".len() + close];
+                        let head = &name[..open];
+                        let tail = &name[open + "${each.value.".len() + close + 1..];
+                        // Expand every concrete `key = "..."` assignment in this file
+                        // (comment-stripped) rather than recording a broad prefix like
+                        // `"tv_"` which would silently match every metric in the repo.
+                        for fline in stripped.lines() {
+                            for (idx, _) in fline.match_indices(key) {
+                                let before_ok = idx == 0
+                                    || !fline[..idx]
+                                        .chars()
+                                        .next_back()
+                                        .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+                                if !before_ok {
+                                    continue;
+                                }
+                                let rhs = fline[idx + key.len()..].trim_start();
+                                if let Some(after_eq) = rhs.strip_prefix('=')
+                                    && let Some(quoted) = after_eq.trim_start().strip_prefix('"')
+                                    && let Some(val) = quoted.split('"').next()
+                                    && !val.is_empty()
+                                {
+                                    let expanded = format!("{head}{val}{tail}");
+                                    if expanded.starts_with("tv_") && !expanded.contains("${") {
+                                        out.push(expanded);
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        // A terraform-interpolated name (`tv_errcode_${...}`) is a
+                        // template; record the literal PREFIX only when it is MORE
+                        // specific than bare `"tv_"` (bare `"tv_"` would match every
+                        // metric in the workspace and make the guard 100% vacuous).
+                        let literal = name.split("${").next().unwrap_or(name);
+                        if literal.starts_with("tv_") && literal.len() > "tv_".len() {
+                            out.push(literal.to_string());
+                        }
                     }
                 }
             }
@@ -2300,6 +2352,11 @@ fn every_alarm_metric_reaches_an_emit_or_a_declared_route() {
     );
 
     let log_derived = log_filter_derived_names();
+    assert!(
+        !log_derived.iter().any(|d| d == "tv_"),
+        "ratchet self-check: log_filter_derived_names() emitted bare `tv_` prefix, \
+         which would excuse EVERY metric in the repo and make this guard vacuous: {log_derived:?}"
+    );
 
     // Metrics published by a Lambda through PutMetricData rather than by the
     // app through a metrics macro. Scoped to the lambda crate so an ordinary

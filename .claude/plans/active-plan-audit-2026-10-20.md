@@ -3357,3 +3357,43 @@ Keep STORAGE-GAP-03 stages for queued receipts and unconfirmed copies. Use the e
 ### November 25 · Daily WebSocket audit evidence
 
 The same-day feed scoreboard reads the five producer drop reasons and both writer error stages seeded by the Rust metrics exporter. A known dropped event or rejected append marks the report degraded. A failed flush, missing series, unreadable scrape or malformed zero leaves the report partial until its delivery evidence can be established. Historical backfills use their existing database evidence. The integration fixture exercises complete, degraded and partial outcomes, partial label sets and unavailable scrapes.
+
+### PR Q66 — 2026-12-14: strict under-₹5,000/mo incl. 18% GST (@ ₹92.19/USD) CloudWatch sparse-filter & alarm consolidation, $54 stop cap & live FX (`aws-lambdas`, `deploy/aws/terraform`, `deploy/aws/cloudwatch-agent.json`, `deploy/grafana-cloud`, `common`, `app`, `storage`)
+
+**Approved by:** operator Quote 66 (2026-12-14), recorded in `docs/claude-rules-full/project/daily-universe-scope-expansion-2026-05-27.md` and `.claude/rules/project/aws-budget.md`.
+
+#### Design
+- Lower `STANDING_BUDGET_KILL_USD` (`crates/aws-lambdas/src/hard_stop_guard.rs`) and `limit_amount` (`deploy/aws/terraform/budget.tf`) from `$62` to `$54` (`₹4,978.26` incl. 18% GST @ `₹92.19/USD`, strictly under ₹5,000/mo), keeping October (`$185`) and November (`$140`) historical allowances untouched.
+- Update `crates/aws-lambdas/src/budget_digest.rs::INR_PER_USD` from `85.0` to `92.19`.
+- Convert all 13 non-sparse (`= *`) `/tickvault/<env>/metrics` failure/loss log-metric filter groups to strictly sparse `> 0` patterns (exact same `Sum >= threshold` alerting, `$0.00/mo` custom metric billing during healthy hours).
+- Pack the 69 unsliced `loss-group-alarms.tf` counters into **7** group-scoped compound `> 0` OR filters (`value = "1"`, each pattern strictly `<= 645` chars `<< 900` guard cap `<< 1,024` AWS cap) alongside the 6 sliced filters (`75 -> 13` filters; `91 + 7 = 98 <= 100` zero-race single-shot `terraform apply` peak, with `depends_on = [aws_cloudwatch_log_metric_filter.loss_group]` on all 14 newly added filters), keeping `local.loss_group_filters` as the audited 75-counter source of truth.
+- Move all 14 paid EMF loss/drop counters off `deploy/aws/cloudwatch-agent.json` onto sparse `> 0` `/tickvault/prod/metrics` log-metric filters (`market_data_persistence_loss` 4 additive filters + 2 depth drop/spill filters, `live-lane-alarms.tf` 7 filters, `seal-drop-alarm.tf` 1 filter — ZERO counters dropped; `43 / 95` `/metrics` filters). `cloudwatch-agent.json` retains the 9 live gauges only (`23 -> 9` EMF; `38 -> 11` always-billed custom metrics).
+- Update `deploy/grafana-cloud/tickvault-operator-dashboard.json` Panels 11 & 14 to query `tv_market_data_persistence_loss_total` instead of the 4 rolled-up persistence sub-counters, and update `crates/app/src/bin/tv_guarantees.rs` HCL map expansion for accurate deployed alarm/filter counts.
+- Keep all 20 `local.error_code_alerts` filters + `hot_path_02` filter in `deploy/aws/terraform/error-code-alarms.tf` 100% intact and consolidate their 21 alarms into **6** operator-triage family alarms (`errcode-recoverable`, `errcode-data-loss`, `errcode-spill-deferral`, `errcode-live-feed`, `errcode-boot-auth-oms`, `errcode-universe-xverify`), isolating `errcode-spill-deferral` from `errcode-data-loss` so benign deferrals never mask `PROC-01`/`AGGREGATOR-DROP-01`/`HOT-PATH-02`, preserving exact `ok_recovery`, `period`, and `eval/dta` semantics and updating `ALARM_PHRASES` in `crates/aws-lambdas/src/telegram_webhook.rs`.
+
+#### Edge Cases
+- Sparse `> 0` filters emit zero datapoints on `0`-delta scrapes: every backed alarm uses `treat_missing_data = "notBreaching"` and `GreaterThanOrEqualToThreshold` with `threshold >= 1`, so `Sum({x > 0}) == Sum({x >= 0})` identically.
+- `ticks_dropped` (`FILL(m_dropped,0)-FILL(m_spilled,0)`) and `market_data_persistence_loss` (`FILL(m_pers,0)+IF(FILL(m3,0)-FILL(m3b,0)>0,FILL(m3,0)-FILL(m3b,0),0)`) evaluate identically when all legs are sparse `> 0` filters.
+- Single-shot `terraform apply` peak on `/tickvault/prod/metrics` is strictly `91 + 7 = 98 <= 100` (all 14 new filters in other files depend on `loss_group` completing first, dropping active count to `29` before creating the remaining `14` -> `43`).
+- `errcode-recoverable` (`ok_recovery = true`) stays isolated from all 5 discrete `ok_recovery = false` error-code families so Rule-11 false-OK pages remain impossible.
+
+#### Failure Modes
+- A missing, duplicated, or `&&`-corrupted counter in a packed loss-group filter: prevented by a strict grammar + 1:1 bijection Rust guard (`every_loss_group_counter_is_covered_by_a_packed_sparse_filter_in_its_group`) with bite-proofs.
+- A rendered filter pattern exceeding 1,024 chars (incl. `for_each` interpolations & heredocs): prevented by an expanded fail-closed pattern-length guard (`<= 900` chars).
+- Drift between `error_code_alerts` and `error_code_alarm_groups` (`period`/`threshold`/`eval`/`dta`/`ok_recovery`): prevented by `every_error_code_filter_matches_its_family_alarm_semantics`.
+- Drift between `budget.tf`, `hard_stop_guard.rs`, `budget_digest.rs`, and rule files: prevented by `budget_ceiling_lockstep_guard.rs`.
+- Stale or missing Telegram alarm phrases or Grafana dashboard metrics: prevented by `alarm_phrase_coverage_guard.rs`, `telegram_webhook` tests, and `grafana_dashboard_wiring.rs`.
+
+#### Test Plan
+- `cargo test -p tickvault-aws-lambdas` (incl. `budget_ceiling_lockstep_guard`, `alarm_phrase_coverage_guard`, `budget_digest`, `hard_stop_guard`, `telegram_webhook`)
+- `cargo test -p tickvault-common` (incl. `cloudwatch_app_alarms_wiring`, `cloudwatch_metric_filter_quota_guard`, `dashboard_live_lane_visibility_guard`, `error_code_paging_filter_drift_guard`, `grafana_dashboard_wiring`, `live_lane_paging_lockstep_guard`, `loss_counter_visibility_guard`, `quote53_alarm_review_cover_guard`, `alarm_metric_has_a_route_guard`, `aws_alarm_semantics_guard`, `breaching_alarms_are_gated_guard`, `weekend_false_page_guard`)
+- `cargo test -p tickvault-storage --test critical_errcode_alarm_coverage_guard --test emf_loss_series_seeding_sweep --test emf_selector_producer_guard --test hot_path_02_rescued_filter_guard --test loss_writer_metrics_are_shipped_guard --test alarm_description_length_guard --test cw_agent_selector_lockstep_guard --test cloudwatch_dormant_alarms_guard --test ilp_overflow_bound_guard`
+- `cargo test -p tickvault-app --test alarmed_counters_are_seeded_guard --test auth_failed_alarm_wiring_guard --test live_lane_alarm_baseline_guard --test log_drop_alarm_shipped_sinks_guard --test order_side_paging_wiring_guard --test seal_drop_paging_wiring_guard --test boot_completed_metric_guard --test no_ticks_alarm_gauge_guard --bin tv_guarantees`
+- Repo guards (`plan-gate.sh`, `banned-pattern-scanner.sh`, `pub-fn-test-guard.sh`, `test-count-guard.sh`), `cargo fmt --all -- --check`, `cargo clippy --tests -- -D warnings`, and CI `Terraform plan` + `All Green`.
+
+#### Rollback
+Revert the single PR (`git revert`): restores `$62` cap, `INR_PER_USD = 85.0`, previous 23 EMF selectors, individual `= *` metric filters, Grafana panel queries, and 21 individual error-code alarms with zero schema, data, EC2, or QuestDB changes.
+
+#### Observability
+All 100% of metrics stay live on local `/metrics`; all 75 loss-group counters, all 6 persistence counters, all 21 `ErrorCode` filters, and all live-lane / persistence / durable-floor / SEBI audit / budget / liveness alarms continue paging SNS -> Telegram Webhook Lambda; Grafana Cloud operator dashboard queries live `Tickvault/Prod` metrics; daily budget digest reports real INR at `₹92.19/USD` against the `$54` (`₹4,978`) stop line.
+

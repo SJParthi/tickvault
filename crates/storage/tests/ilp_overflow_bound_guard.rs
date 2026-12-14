@@ -24,11 +24,11 @@
 
 const OVERFLOW_SRC: &str = include_str!("../src/ilp_overflow.rs");
 const AGENT_JSON: &str = include_str!("../../../deploy/aws/cloudwatch-agent.json");
-/// The deployed CloudWatch agent config (was embedded in
-/// `user-data.sh.tftpl` until 2026-08-25 — that duplicate pinned the template
-/// at zero free bytes and was removed; user-data now copies this file after the
-/// Step 5 clone).
-const USER_DATA: &str = include_str!("../../../deploy/aws/cloudwatch-agent.json");
+/// Quote 66 (2026-12-14): market-data persistence/overflow loss counters moved
+/// from always-on EMF (`cloudwatch-agent.json`) to sparse `> 0` `/metrics` log
+/// metric filters in `loss-and-retention-alarms.tf` ($0 idle cost, zero paging lost).
+const LOSS_RETENTION_TF: &str =
+    include_str!("../../../deploy/aws/terraform/loss-and-retention-alarms.tf");
 
 /// Every writer that propagates a flush error while keeping its buffer.
 ///
@@ -280,22 +280,46 @@ fn the_loss_counters_reach_cloudwatch_via_both_selector_copies() {
     // emitted for months and shipped by nothing, while the rows-WRITTEN
     // counter beside them was shipped — so depth read healthy off-box while
     // its losses were unobservable. That asymmetry is the false-OK shape.
-    for metric in [
-        "tv_ilp_rows_discarded_total",
-        "tv_depth_rows_dropped_total",
-        "tv_depth_persist_errors_total",
+    //
+    // Quote 66 (2026-12-14): all three loss counters moved from always-on EMF
+    // (`cloudwatch-agent.json`) to sparse `> 0` `/metrics` log metric filters
+    // in `loss-and-retention-alarms.tf` so idle zero-loss months incur $0
+    // custom-metric spend while any non-zero delta pages identically.
+    let tf_live: String = LOSS_RETENTION_TF
+        .lines()
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let filter_region = tf_live
+        .split("resource \"aws_cloudwatch_metric_alarm\" \"market_data_persistence_loss\"")
+        .next()
+        .expect("loss-and-retention-alarms.tf must define filter blocks before the alarm");
+    for (metric, expected_fragment) in [
+        (
+            "tv_ilp_rows_discarded_total",
+            "counter = \"tv_ilp_rows_discarded_total\"",
+        ),
+        (
+            "tv_depth_persist_errors_total",
+            "counter = \"tv_depth_persist_errors_total\"",
+        ),
+        (
+            "tv_depth_rows_dropped_total",
+            "pattern        = \"{ $.tv_depth_rows_dropped_total > 0 }\"",
+        ),
     ] {
-        for (label, src) in [
-            ("deploy/aws/cloudwatch-agent.json", AGENT_JSON),
-            ("deploy/aws/cloudwatch-agent.json", USER_DATA),
-        ] {
-            assert!(
-                src.contains(metric),
-                "`{metric}` is missing from {label}. It is emitted by production \
-                 code and would be invisible off-box — a loss nobody can see is \
-                 indistinguishable from no loss at all."
-            );
-        }
+        assert!(
+            filter_region.contains(expected_fragment),
+            "`{metric}` is missing its sparse `> 0` log metric filter (`{expected_fragment}`) in \
+             deploy/aws/terraform/loss-and-retention-alarms.tf. It is emitted by production code \
+             and would be invisible off-box — a loss nobody can see is indistinguishable from no loss at all."
+        );
+        assert!(
+            !AGENT_JSON.contains(metric),
+            "`{metric}` is still in deploy/aws/cloudwatch-agent.json — under Quote 66 it \
+             must be routed ONLY via the sparse `> 0` /metrics log filter to avoid \
+             double-counting Sum and always-on $0.30/mo EMF billing."
+        );
     }
 }
 

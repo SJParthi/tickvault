@@ -28,8 +28,8 @@ use lambda_runtime::Error;
 use serde_json::{Value, json};
 use tracing::info;
 
-/// Assumed exchange rate for rupee estimates in operator messages.
-pub const INR_PER_USD: f64 = 85.0;
+/// Exchange rate for rupee estimates in operator messages (updated 2026-12-14, Quote 66: ₹92.19/USD).
+pub const INR_PER_USD: f64 = 92.19;
 /// India GST 18%.
 pub const GST_MULT: f64 = 1.18;
 /// The REAL ceiling is the AWS Budget that auto-stops the box (budget.tf
@@ -45,8 +45,9 @@ pub const GST_MULT: f64 = 1.18;
 /// `hard_stop_guard::STANDING_BUDGET_KILL_USD` ($170 since operator Quote 30, 2026-10-13; $100 from
 /// November 2026 per operator Quote 33, then $85 per operator Quote 36, then $75 (GST included) from November 2026 per operator Quote 37,
 /// 2026-10-21, with October 2026 capped at $170, then $185 by operator Quote 45, 2026-10-28;
-/// November 2026 is $90 by operator Quote 52 ($140 since Quote 59, 2026-11-14) and every month from December 2026 is $62 by
-/// operator Quote 54, both 2026-11-11).
+/// November 2026 is $90 by operator Quote 52 ($140 since Quote 59, 2026-11-14); December 2026 was $62 by
+/// operator Quote 54 (2026-11-11) and lowered to $54 (GST included, <= ₹5,000/mo at ₹92.19/USD) by
+/// operator Quote 66 (2026-12-14)).
 ///
 /// History: $55 → $25 (2026-07-19) → $35 (2026-07-31) → $100 (2026-08-08)
 /// → $130 (2026-08-19) → $150 (2026-08-25, Quote 19) → $225 September only
@@ -54,7 +55,8 @@ pub const GST_MULT: f64 = 1.18;
 /// changes nothing for any month, and stays as the backstop) → $170
 /// (2026-10-13, operator Quote 30: AWS at or under ₹15,000 a month) → $185
 /// (2026-10-28, operator Quote 45: October 2026 only; November onward $75)
-/// → $90 November 2026 only (Quote 52) → $140 November 2026 only (Quote 59) → $62 from December 2026 (Quote 54).
+/// → $90 November 2026 only (Quote 52) → $140 November 2026 only (Quote 59)
+/// → $62 from December 2026 (Quote 54) → $54 from 2026-12-14 (Quote 66).
 /// KEEP IN SYNC with budget.tf limit_amount + budget-guards.tf
 /// BUDGET_KILL_USD + hard_stop_guard::DEFAULT_BUDGET_KILL_USD —
 /// `budget_ceiling_lockstep_guard.rs` fails the build if they drift.
@@ -250,7 +252,7 @@ mod tests {
 
     #[test]
     fn test_inr_for_pre_tax_prices_applies_rate_and_gst() {
-        assert!((inr(1.0) - 100.3).abs() < 1e-9); // 85 * 1.18
+        assert!((inr(1.0) - (92.19 * 1.18)).abs() < 1e-9); // 92.19 * 1.18
         assert_eq!(inr(0.0), 0.0);
     }
 
@@ -300,7 +302,7 @@ mod tests {
         let ceiling = july_ceiling();
         assert!((pct - (10.0 / ceiling) * 100.0).abs() < 1e-9);
         assert!(msg.starts_with("🟢 *AWS Cost — tickvault*"));
-        assert!(msg.contains("_This month_:  ₹850   ($10.00)"), "{msg}");
+        assert!(msg.contains("_This month_:  ₹922   ($10.00)"), "{msg}");
         // Both halves derived: the ceiling AND the percentage of it, so an
         // authorized budget change never turns into a spurious failure.
         let expected_pct = (10.00_f64 / ceiling * 100.0).round();
@@ -318,10 +320,10 @@ mod tests {
     fn test_digest_converts_tax_inclusive_actual_and_forecast_once() {
         let today = NaiveDate::from_ymd_opt(2026, 12, 25).unwrap();
         let (msg, pct) = render_digest(today, 41.537);
-        assert!(msg.contains("_This month_:  ₹3531   ($41.54)"), "{msg}");
-        assert!(msg.contains("_Forecast EOM_: ₹4378   ($51.51)"), "{msg}");
-        assert!(msg.contains("₹85/USD"), "{msg}");
-        assert!((pct - 41.537 / 62.0 * 100.0).abs() < 1e-9);
+        assert!(msg.contains("_This month_:  ₹3829   ($41.54)"), "{msg}");
+        assert!(msg.contains("_Forecast EOM_: ₹4748   ($51.51)"), "{msg}");
+        assert!(msg.contains("₹92.19/USD"), "{msg}");
+        assert!((pct - 41.537 / 54.0 * 100.0).abs() < 1e-9);
     }
 
     #[test]

@@ -74,7 +74,8 @@ resource "aws_cloudwatch_log_metric_filter" "telegram_drops_fallback" {
   # Agent-created group, referenced by name (house precedent:
   # metrics-log-metric-filters.tf; adopted into terraform by log-retention.tf).
   log_group_name = "/tickvault/${var.environment}/metrics"
-  pattern        = "{ $.tv_telegram_dropped_total = * }"
+  # Quote 66 (2026-12-14): sparse `> 0` emits datapoints only on positive deltas ($0/mo idle; Sum >= 3 unchanged).
+  pattern = "{ $.tv_telegram_dropped_total > 0 }"
   metric_transformation {
     name      = "tv_telegram_dropped_total"
     namespace = "Tickvault/Prod"

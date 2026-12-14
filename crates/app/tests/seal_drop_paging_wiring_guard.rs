@@ -231,15 +231,18 @@ fn test_errcode_alarm_map_contains_aggregator_drop_01() {
 
 #[test]
 fn test_seal_drop_fallback_filter_matches_emitted_series_shape() {
-    // Wave-25 (2026-12-13): `tv_seal_writer_drain_dropped_total` is emitted
+    // Quote 66 (2026-12-14): `tv_seal_writer_drain_dropped_total` is emitted
     // directly by `seal_writer_loop.rs`, pre-registered at 0 in `main.rs`, and
-    // shipped via EMF in `deploy/aws/cloudwatch-agent.json`. Pin that single-
-    // writer chain and assert the retired duplicate log metric filter stays
-    // gone (two writers to the same metric/host tuple double-counted `Sum`).
+    // routed to CloudWatch by the single-writer sparse `> 0` `/metrics` log
+    // metric filter `seal_writer_dropped_sparse` in `seal-drop-alarm.tf` (zero
+    // idle custom-metric charge; zero EMF duplication so `Sum` is never
+    // double-counted).
     let cw_agent = read_repo_file("../../deploy/aws/cloudwatch-agent.json");
     assert!(
-        cw_agent.contains(DERIVED_METRIC),
-        "deploy/aws/cloudwatch-agent.json must EMF-ship {DERIVED_METRIC}"
+        !cw_agent.contains(DERIVED_METRIC),
+        "deploy/aws/cloudwatch-agent.json must NOT also EMF-ship {DERIVED_METRIC} \
+         now that seal_writer_dropped_sparse writes it (two writers double-count Sum \
+         and incur $0.30/mo idle charges)"
     );
     let main_src = compact(&strip_line_comments(production_region(&read_repo_file(
         "src/main.rs",
@@ -263,15 +266,21 @@ fn test_seal_drop_fallback_filter_matches_emitted_series_shape() {
     let tf = strip_hcl_comments(&read_repo_file(
         "../../deploy/aws/terraform/seal-drop-alarm.tf",
     ));
-    assert!(
-        !tf.contains("aws_cloudwatch_log_metric_filter"),
-        "seal-drop-alarm.tf must NOT duplicate EMF-shipped {DERIVED_METRIC} via a \
-         second aws_cloudwatch_log_metric_filter (double-counts Sum and wastes a filter slot)"
-    );
     let compact_tf = compact(&tf);
     assert!(
+        compact_tf
+            .contains("resource\"aws_cloudwatch_log_metric_filter\"\"seal_writer_dropped_sparse\"")
+            && compact_tf.contains("log_group_name=\"/tickvault/${var.environment}/metrics\"")
+            && compact_tf.contains(&format!("pattern=\"{{$.{DERIVED_METRIC}>0}}\""))
+            && compact_tf.contains(&format!("name=\"{DERIVED_METRIC}\""))
+            && compact_tf.contains(&format!("value=\"$.{DERIVED_METRIC}\""))
+            && compact_tf.contains("host=\"$.host\""),
+        "seal-drop-alarm.tf must route {DERIVED_METRIC} via the single-writer \
+         sparse `> 0` /metrics log metric filter `seal_writer_dropped_sparse`"
+    );
+    assert!(
         compact_tf.contains(&format!("metric_name=\"{DERIVED_METRIC}\"")),
-        "seal-drop-alarm.tf alarm metric_name must target EMF-shipped {DERIVED_METRIC}"
+        "seal-drop-alarm.tf alarm metric_name must target {DERIVED_METRIC}"
     );
     for needle in [
         "statistic=\"Sum\"",

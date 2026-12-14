@@ -311,21 +311,110 @@ fn emitted_metric_names(src: &str) -> Vec<String> {
     out
 }
 
+fn strip_hcl_comments(raw: &str) -> String {
+    raw.lines()
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn hcl_map_body<'a>(src: &'a str, header: &str) -> &'a str {
+    let (_, rest) = src
+        .split_once(header)
+        .unwrap_or_else(|| panic!("missing HCL map `{header}`"));
+    let mut depth = 1usize;
+    let mut end = rest.len();
+    let mut in_str = false;
+    let mut esc = false;
+    for (idx, ch) in rest.char_indices() {
+        if in_str {
+            if esc {
+                esc = false;
+            } else if ch == '\\' {
+                esc = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_str = true,
+            '{' => depth += 1,
+            '}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    end = idx;
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    &rest[..end]
+}
+
+fn reaches_cloudwatch(
+    name: &str,
+    selector: &str,
+    live_lane_tf: &str,
+    loss_ret_tf: &str,
+    loss_group_tf: &str,
+) -> bool {
+    if selector.contains(name) {
+        return true;
+    }
+    if let Some(suffix) = name.strip_prefix("tv_")
+        && hcl_map_body(live_lane_tf, "live_lane_counter_filters = {")
+            .contains(&format!("suffix = \"{suffix}\""))
+    {
+        return true;
+    }
+    let pers_map = hcl_map_body(loss_ret_tf, "market_data_persistence_loss_filters = {");
+    if pers_map.contains(&format!("counter = \"{name}\"")) {
+        return true;
+    }
+    if loss_ret_tf.contains(&format!("$.{name} > 0")) {
+        return true;
+    }
+    hcl_map_body(loss_group_tf, "loss_group_packed_filters = {").contains(&format!("$.{name} > 0"))
+}
+
 #[test]
 fn every_metric_the_loss_writers_emit_reaches_cloudwatch() {
     let selector = read("../../deploy/aws/cloudwatch-agent.json");
+    let live_lane_tf = strip_hcl_comments(&read("../../deploy/aws/terraform/live-lane-alarms.tf"));
+    let loss_ret_tf = strip_hcl_comments(&read(
+        "../../deploy/aws/terraform/loss-and-retention-alarms.tf",
+    ));
+    let loss_group_tf =
+        strip_hcl_comments(&read("../../deploy/aws/terraform/loss-group-alarms.tf"));
     assert!(
         selector.contains("metric_selectors"),
         "the EMF selector moved — this guard is reading the wrong file and \
          would pass vacuously"
     );
     // Non-vacuity: a name we KNOW is shipped must be found by the same
-    // substring test the assertions below use. Without this, a selector file
-    // that failed to load would make every check trivially pass.
+    // routing predicate the assertions below use, and a bogus name must fail.
     assert!(
-        selector.contains("tv_ticks_dropped_total"),
-        "the known-shipped control metric is missing from the selector — the \
-         scan is broken, not the code"
+        reaches_cloudwatch(
+            "tv_ticks_dropped_total",
+            &selector,
+            &live_lane_tf,
+            &loss_ret_tf,
+            &loss_group_tf,
+        ),
+        "the known-shipped control metric is missing from both EMF and sparse /metrics filters — \
+         the scan is broken, not the code"
+    );
+    assert!(
+        !reaches_cloudwatch(
+            "tv_definitely_not_a_real_metric_total",
+            &selector,
+            &live_lane_tf,
+            &loss_ret_tf,
+            &loss_group_tf,
+        ),
+        "reaches_cloudwatch matched a nonexistent metric — the predicate is vacuous"
     );
 
     let mut unshipped: Vec<(String, &str)> = Vec::new();
@@ -351,7 +440,15 @@ fn every_metric_the_loss_writers_emit_reaches_cloudwatch() {
         );
         for name in names {
             let exempt = DELIBERATELY_LOCAL_ONLY.iter().any(|(n, _)| *n == name);
-            if !exempt && !selector.contains(&name) {
+            if !exempt
+                && !reaches_cloudwatch(
+                    &name,
+                    &selector,
+                    &live_lane_tf,
+                    &loss_ret_tf,
+                    &loss_group_tf,
+                )
+            {
                 unshipped.push((name, file));
             }
         }
@@ -360,15 +457,14 @@ fn every_metric_the_loss_writers_emit_reaches_cloudwatch() {
     assert!(
         unshipped.is_empty(),
         "these metrics are emitted by a writer that can PERMANENTLY DESTROY \
-         market data, and reach nobody — they are not in the EMF selector, so \
-         they never leave the box:\n{}\n\nAdd each to \
-         deploy/aws/cloudwatch-agent.json (it costs ~$0.30/mo and, since the \
-         selector moved out of user-data.sh.tftpl, ZERO user-data bytes), or \
-         add it to DELIBERATELY_LOCAL_ONLY with a written reason. On \
-         2026-09-01 two soft-rail counters were added to exactly these files \
-         and shipped nowhere; no existing guard could see it, because all \
-         three run selector-outward and this is the only one that runs \
-         producer-outward.",
+         market data, and reach nobody — they are neither in the EMF selector \
+         nor in a sparse `> 0` /metrics log filter, so they never leave the \
+         box:\n{}\n\nRoute each via a sparse `> 0` /metrics log filter (Quote 66 \
+         zero-idle-cost pattern) or add it to DELIBERATELY_LOCAL_ONLY with a \
+         written reason. On 2026-09-01 two soft-rail counters were added to \
+         exactly these files and shipped nowhere; no existing guard could see \
+         it, because all three run selector-outward and this is the only one \
+         that runs producer-outward.",
         unshipped
             .iter()
             .map(|(n, f)| format!("  {n}  ({f})"))

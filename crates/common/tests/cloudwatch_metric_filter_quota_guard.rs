@@ -217,9 +217,12 @@ fn every_cloudwatch_log_group_stays_within_metric_filter_quota() {
         .get("\"/tickvault/${var.environment}/metrics\"")
         .copied()
         .expect("missing /tickvault/${var.environment}/metrics log group in parsed counts");
+    // Quote 66 (2026-12-14): packed 69 unsliced loss-group filters into 11
+    // compound `> 0` OR filters (+ 6 sliced = 17) while adding 14 sparse `> 0`
+    // filters for counters moved off EMF: total `/metrics` filters = 47 <= 95.
     assert!(
-        metrics_count >= 90,
-        "expected >= 90 metric filters on /metrics (anti-vacuity), got {metrics_count}"
+        metrics_count >= 40,
+        "expected >= 40 metric filters on /metrics (anti-vacuity; Quote 66 = 47), got {metrics_count}"
     );
     let app_count = counts
         .get("aws_cloudwatch_log_group.tv_app.name")

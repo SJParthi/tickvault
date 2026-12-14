@@ -548,16 +548,58 @@ fn log_filter_shipped_names() -> BTreeSet<String> {
         "deploy/aws/terraform/data-at-risk-alarms.tf",
         "deploy/aws/terraform/order-side-alarms.tf",
         "deploy/aws/terraform/loss-and-retention-alarms.tf",
+        "deploy/aws/terraform/live-lane-alarms.tf",
+        "deploy/aws/terraform/seal-drop-alarm.tf",
     ] {
         let path = repo_root().join(rel);
         let src =
             fs::read_to_string(&path).unwrap_or_else(|e| panic!("{rel} must be readable: {e}"));
-        out.extend(
-            src.lines()
-                .filter(|l| !l.trim_start().starts_with('#'))
-                .filter(|l| l.contains("counter = \"") && l.contains("slice = \"\""))
-                .flat_map(tv_names_in),
-        );
+        if rel.ends_with("loss-group-alarms.tf") {
+            // Read the DEPLOYED `loss_group_packed_filters` map (unsliced `||`
+            // packs have no `&&`), NOT the audited reference `loss_group_filters`.
+            if let Some((_, rest)) = src.split_once("loss_group_packed_filters = {") {
+                for line in rest.lines() {
+                    let trimmed = line.trim();
+                    if trimmed.starts_with('#') {
+                        continue;
+                    }
+                    if trimmed.starts_with("resource ") {
+                        break;
+                    }
+                    if trimmed.starts_with("pattern")
+                        && !trimmed.contains("&&")
+                        && trimmed.contains("> 0")
+                    {
+                        out.extend(tv_names_in(trimmed));
+                    }
+                }
+            }
+            continue;
+        }
+        for line in src.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with('#') {
+                continue;
+            }
+            if trimmed.contains("counter = \"") && trimmed.contains("slice = \"\"") {
+                out.extend(tv_names_in(trimmed));
+            } else if let Some((_, after)) = trimmed.split_once("suffix = \"")
+                && let Some(suffix) = after.split('"').next()
+                && !suffix.is_empty()
+            {
+                // Quote 66: whole-counter sparse `> 0` filters in live-lane-alarms.tf
+                // declare `{ suffix = "<counter_without_tv_>" }`.
+                out.insert(format!("tv_{suffix}"));
+            } else if trimmed.starts_with("pattern") {
+                let compact: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
+                if compact.contains(">0}\"") && !compact.contains("&&") && !compact.contains("||") {
+                    // Standalone whole-counter sparse `> 0` filters (e.g.
+                    // seal-drop-alarm.tf and depth_rows_dropped/spilled_sparse in
+                    // loss-and-retention-alarms.tf).
+                    out.extend(tv_names_in(trimmed));
+                }
+            }
+        }
     }
     out
 }
@@ -786,7 +828,15 @@ fn log_filter_route_counts_whole_counters_only() {
     );
     assert!(
         names.contains("tv_seal_spill_sync_failed_total"),
-        "a known whole-counter filter is missing from the parse"
+        "a known whole-counter loss-group packed filter is missing from the parse"
+    );
+    assert!(
+        names.contains("tv_ticks_dropped_total"),
+        "Quote 66 live-lane suffix branch failed to parse tv_ticks_dropped_total"
+    );
+    assert!(
+        names.contains("tv_seal_writer_drain_dropped_total"),
+        "Quote 66 standalone sparse filter branch failed to parse tv_seal_writer_drain_dropped_total"
     );
     assert!(
         !names.contains("tv_dhan_dial_incomplete_total"),

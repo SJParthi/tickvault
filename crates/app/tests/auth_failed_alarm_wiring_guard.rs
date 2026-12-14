@@ -246,11 +246,14 @@ fn test_auth_failed_alarm_filter_matches_emitted_series_shape() {
     ));
     // Filter pattern built from the REAL metric literal so a Rust-side
     // rename breaks THIS test instead of silently blinding the filter.
-    let pattern_needle = format!("{{ $.{AUTH_FAILED_COUNTER} = * }}");
+    // Quote 66 (2026-12-14): sparse `> 0` filter emits zero CloudWatch metric
+    // datapoints on quiet months ($0 idle custom-metric charge) while still
+    // firing on the very first failed auth delta.
+    let pattern_needle = format!("{{ $.{AUTH_FAILED_COUNTER} > 0 }}");
     assert!(
         tf.contains(&pattern_needle),
         "auth-failed-alarm.tf filter must match the real /metrics event shape \
-         ({{ $.{AUTH_FAILED_COUNTER} = * }} — the unlabeled full extraction); \
+         ({{ $.{AUTH_FAILED_COUNTER} > 0 }} — sparse unlabeled extraction); \
          expected pattern body: {pattern_needle}"
     );
     let compact_tf = compact(&tf);

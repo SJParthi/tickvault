@@ -83,8 +83,9 @@ pub const DEFAULT_BUDGET_KILL_USD: f64 = 185.0;
 /// from November 2026, GST included,** by operator Quote 37. November 2026 alone is $140
 /// (`NOVEMBER_2026_KILL_USD`: $90 by operator Quote 52, 2026-11-11, raised to $140
 /// by Quote 59, 2026-11-14, owner card "$140 (Recommended)" against a $126 forecast). From December
-/// 2026 the standing line is **$62, GST included** (about ₹5,500), operator
-/// Quote 54 (2026-11-11, owner card "Cap ₹5,500"). October
+/// 2026 the standing line was **$62, GST included** (about ₹5,500, Quote 54, 2026-11-11) and is
+/// lowered to **$54, GST included** (strictly <= ₹5,000/mo at ₹92.19/USD) by operator Quote 66
+/// (2026-12-14). October
 /// 2026 keeps the configured $170 (`OCTOBER_2026_ALLOWANCE`): its spend was
 /// already $119.20 on 1–20 Oct, so a $100 line would have stopped the box at once.
 ///
@@ -92,7 +93,7 @@ pub const DEFAULT_BUDGET_KILL_USD: f64 = 185.0;
 /// $225 as a September-2026-only allowance, and is $150 again since 2026-10-01. `effective_budget_kill_usd` clamps
 /// every other month back to this value IN CODE, so October is protected even
 /// if the scheduled 1-Oct revert of the terraform value is late or never lands.
-pub const STANDING_BUDGET_KILL_USD: f64 = 62.0;
+pub const STANDING_BUDGET_KILL_USD: f64 = 54.0;
 
 // A clamp must never RAISE the line: the standing ceiling may not sit above
 // the configured (September-allowance) fallback.
@@ -1823,7 +1824,7 @@ mod tests {
             instance_id: "i-tvapp".to_string(),
             alerts_topic_arn: "arn:aws:sns:ap-south-1:111:tv-prod-alerts".to_string(),
             start_rule_name: "tv-prod-daily-start".to_string(),
-            budget_kill_usd: 55.0,
+            budget_kill_usd: 54.0,
             ping_state_param: DEFAULT_PING_STATE_PARAM.to_string(),
             keep_alive_param: crate::start_watchdog::DEFAULT_KEEP_ALIVE_PARAM.to_string(),
             budget_stop_param: crate::budget_stop_latch::DEFAULT_BUDGET_STOP_PARAM.to_string(),
@@ -2118,13 +2119,14 @@ mod tests {
         // Fix round F1: the 2-space indent before the enable-rule command
         // must survive — a `\n\` source continuation stripped it.
         // Audit PR30 added the latch line and the delete-parameter step.
+        // Quote 66 (2026-12-14): standing line is $54, so test_env() uses $54.
         assert_eq!(
             msg.as_str(),
             "🛑 *Budget breached — box stopped + morning auto-start DISABLED \
 until operator re-enables*\n\
 _instance_: `i-tvapp`\n\
 _was_state_: running\n\
-_MTD spend_: ~$57.31 >= $55 stop-budget\n\
+_MTD spend_: ~$57.31 >= $54 stop-budget\n\
 Morning auto-start rule `tv-prod-daily-start` DISABLED.\n\
 Budget-stop latch set for 2026-07 (UTC billing month): the 8:45 AM rescue, \
 the autopilot and the terraform apply will not restart the box until the \
@@ -2173,7 +2175,7 @@ aws events enable-rule --name tv-prod-daily-start\n"
             1,
             "state seeded on the first ping"
         );
-        // Hour 2, same bucket -> silent, no extra write.
+        // Hour 2, same bucket (31.20/54 = 57.8%, 32.00/54 = 59.3%, both bucket 5) -> silent, no extra write.
         let seeded = ssm.writes.borrow().last().expect("seeded").clone();
         ssm.put_value(DEFAULT_PING_STATE_PARAM, &seeded);
         let out2 = run_scenario(
@@ -2181,7 +2183,7 @@ aws events enable-rule --name tv-prod-daily-start\n"
             &sns,
             &events,
             &FakeBudgets {
-                amount: Some(32.50),
+                amount: Some(32.00),
             },
             in_window(),
             &ssm,
@@ -3084,9 +3086,9 @@ aws events enable-rule --name tv-prod-daily-start\n"
     #[test]
     fn effective_ceiling_october_2026_keeps_the_configured_line() {
         // Quote 33 (2026-10-21): October had spent $119.20 by the 20th, so the
-        // standing line ($62 since Quote 54) never applies to October.
+        // standing line ($54 since Quote 66; was $62 under Quote 54) never applies to October.
         assert_eq!(effective_budget_kill_usd(170.0, 2026, 10), 170.0);
-        assert_eq!(effective_budget_kill_usd(225.0, 2026, 8), 62.0);
+        assert_eq!(effective_budget_kill_usd(225.0, 2026, 8), 54.0);
     }
 
     #[test]
@@ -3150,29 +3152,30 @@ aws events enable-rule --name tv-prod-daily-start\n"
     fn test_regression_effective_ceiling_november_2026_is_the_140_dollar_line() {
         // Regression: 2026-11-11 — November 2026 only is $90 (Quote 52), $140 since
         // Quote 59 (2026-11-14); the
-        // standing line is $62 from December (Quote 54).
+        // standing line is $54 from December (Quote 66; was $62 under Quote 54).
         assert_eq!(effective_budget_kill_usd(170.0, 2026, 11), 140.0);
         assert_eq!(
             effective_budget_kill_usd(185.0, 2026, 11),
             NOVEMBER_2026_KILL_USD
         );
-        assert_eq!(effective_budget_kill_usd(170.0, 2027, 11), 62.0);
-        assert_eq!(effective_budget_kill_usd(170.0, 2026, 12), 62.0);
-        assert_eq!(effective_budget_kill_usd(170.0, 2027, 10), 62.0);
+        assert_eq!(effective_budget_kill_usd(170.0, 2027, 11), 54.0);
+        assert_eq!(effective_budget_kill_usd(170.0, 2026, 12), 54.0);
+        assert_eq!(effective_budget_kill_usd(170.0, 2027, 10), 54.0);
     }
 
     #[test]
-    fn test_quote54_standing_line_is_62_from_december_2026() {
-        // Operator Quote 54 (2026-11-11, owner card "Cap ₹5,500"): $62 a
-        // month, GST included, from 1 December 2026. November is $140 (Quote 59).
-        assert!((STANDING_BUDGET_KILL_USD - 62.0).abs() < f64::EPSILON);
+    fn test_quote66_standing_line_is_54_from_december_2026() {
+        // Operator Quote 66 (2026-12-14, strict <= ₹5,000/mo at ₹92.19/USD): $54 a
+        // month, GST included, from December 2026 (superseding Quote 54's $62).
+        // November is $140 (Quote 59).
+        assert!((STANDING_BUDGET_KILL_USD - 54.0).abs() < f64::EPSILON);
         assert_eq!(
             effective_budget_kill_usd(DEFAULT_BUDGET_KILL_USD, 2026, 12),
-            62.0
+            54.0
         );
         assert_eq!(
             effective_budget_kill_usd(DEFAULT_BUDGET_KILL_USD, 2027, 1),
-            62.0
+            54.0
         );
         assert_eq!(
             effective_budget_kill_usd(DEFAULT_BUDGET_KILL_USD, 2026, 11),
@@ -3187,8 +3190,8 @@ aws events enable-rule --name tv-prod-daily-start\n"
     #[test]
     fn effective_ceiling_other_years_september_is_still_clamped() {
         // The allowance is one billing month, never "every September".
-        assert_eq!(effective_budget_kill_usd(225.0, 2027, 9), 62.0);
-        assert_eq!(effective_budget_kill_usd(225.0, 2025, 9), 62.0);
+        assert_eq!(effective_budget_kill_usd(225.0, 2027, 9), 54.0);
+        assert_eq!(effective_budget_kill_usd(225.0, 2025, 9), 54.0);
     }
 
     #[test]
@@ -3215,8 +3218,9 @@ aws events enable-rule --name tv-prod-daily-start\n"
 
     #[test]
     fn effective_ceiling_never_raises_a_lower_configured_value() {
-        assert_eq!(effective_budget_kill_usd(55.0, 2026, 10), 55.0);
-        assert_eq!(effective_budget_kill_usd(55.0, 2026, 9), 55.0);
+        assert_eq!(effective_budget_kill_usd(50.0, 2026, 10), 50.0);
+        assert_eq!(effective_budget_kill_usd(50.0, 2026, 9), 50.0);
+        assert_eq!(effective_budget_kill_usd(50.0, 2026, 12), 50.0);
         assert_eq!(effective_budget_kill_usd(70.0, 2026, 11), 70.0);
     }
 
@@ -3311,20 +3315,19 @@ aws events enable-rule --name tv-prod-daily-start\n"
     }
 
     #[tokio::test]
-    async fn test_quote54_december_line_is_62_dollars() {
-        // Operator Quote 54 (2026-11-11): from December 2026 the line is $62,
-        // GST included. $61 month-to-date must not stop the box; $63 must.
-        // January 2027 is on the same line. Thursday 10 Dec 2026 and Thursday
-        // 14 Jan 2027, 04:30 UTC = 10:00 IST, past the distrusted first 48 h.
+    async fn test_quote66_december_line_is_54_dollars() {
+        // Operator Quote 66 (2026-12-14): from December 2026 the line is $54,
+        // GST included (<= ₹5,000/mo at ₹92.19/USD). $53 month-to-date must not
+        // stop the box; $55 must. January 2027 is on the same line.
         let env = GuardEnv {
             budget_kill_usd: DEFAULT_BUDGET_KILL_USD,
             ..test_env()
         };
         for (now, spend, should_stop) in [
-            (utc(2026, 12, 10, 4, 30), 61.0, false),
-            (utc(2026, 12, 10, 4, 30), 63.0, true),
-            (utc(2027, 1, 14, 4, 30), 61.0, false),
-            (utc(2027, 1, 14, 4, 30), 63.0, true),
+            (utc(2026, 12, 10, 4, 30), 53.0, false),
+            (utc(2026, 12, 10, 4, 30), 55.0, true),
+            (utc(2027, 1, 14, 4, 30), 53.0, false),
+            (utc(2027, 1, 14, 4, 30), 55.0, true),
         ] {
             let (ec2, sns, events) = (
                 FakeEc2::new("running"),
@@ -3354,8 +3357,8 @@ aws events enable-rule --name tv-prod-daily-start\n"
             if should_stop {
                 let published = sns.published.borrow();
                 assert!(
-                    published[0].message.contains(">= $62 stop-budget"),
-                    "the breach page must name the $62 line: {}",
+                    published[0].message.contains(">= $54 stop-budget"),
+                    "the breach page must name the $54 line: {}",
                     published[0].message
                 );
             }
@@ -3427,14 +3430,14 @@ aws events enable-rule --name tv-prod-daily-start\n"
         assert!(ec2.stopped.borrow().is_empty());
         assert!(events.disabled.borrow().is_empty());
         // November 2026: the same configured $185 is clamped to $140 (Quote 59);
-        // December onward to the standing $62 (Quote 54).
+        // December onward to the standing $54 (Quote 66; was $62 under Quote 54).
         assert_eq!(
             effective_budget_kill_usd(DEFAULT_BUDGET_KILL_USD, 2026, 11),
             140.0
         );
         assert_eq!(
             effective_budget_kill_usd(DEFAULT_BUDGET_KILL_USD, 2026, 12),
-            62.0
+            54.0
         );
     }
 

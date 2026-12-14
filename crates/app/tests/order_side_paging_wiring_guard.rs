@@ -171,9 +171,9 @@ fn test_orders_placed_filter_shape_matches_emitted_series() {
     // log group into the DERIVED name (never the raw identity — a future
     // EMF allowlisting of the raw name must not double-count).
     assert!(
-        tf.contains(&format!("pattern=\"{{$.{PLACED_COUNTER}=*}}\"")),
+        tf.contains(&format!("pattern=\"{{$.{PLACED_COUNTER}>0}}\"")),
         "order-side-alarms.tf filter pattern must match the real emitted \
-         series field $.{PLACED_COUNTER} (mode-agnostic)"
+         series field $.{PLACED_COUNTER} > 0 (sparse, mode-agnostic)"
     );
     assert!(
         tf.contains(&format!("name=\"{PLACED_DERIVED}\"")),

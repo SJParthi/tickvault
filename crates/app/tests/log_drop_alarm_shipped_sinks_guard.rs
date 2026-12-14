@@ -359,7 +359,7 @@ fn check_filter_shape(tf: &str) -> Result<(), String> {
         r#"log_group_name="/tickvault/${var.environment}/metrics""#.to_owned(),
         format!(r#"name="{DERIVED}""#),
         format!(r#"value="$.{LOG_LINES_DROPPED_METRIC}""#),
-        format!(r#"pattern="{{$.{LOG_LINES_DROPPED_METRIC}=*&&("#),
+        format!(r#"pattern="{{$.{LOG_LINES_DROPPED_METRIC}>0&&("#),
         "namespace=local.app_namespace".to_owned(),
     ];
     for n in &need {

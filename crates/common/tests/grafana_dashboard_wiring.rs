@@ -43,8 +43,91 @@ fn shipped_cw_metrics(root: &Path) -> HashSet<String> {
         }
     }
     assert!(
-        !metrics.is_empty(),
-        "cloudwatch-agent.json must declare shipped metrics"
+        metrics.len() >= 9,
+        "cloudwatch-agent.json must declare >= 9 shipped EMF gauges, found {}",
+        metrics.len()
+    );
+
+    // Quote 66 (2026-12-14): event counters moved from EMF onto sparse `> 0`
+    // `/tickvault/<env>/metrics` log metric filters. Collect every concrete
+    // `metric_transformation { name = "tv_..." }` output metric published into
+    // `Tickvault/Prod` (expanding `${each.value.<key>}` from comment-stripped HCL).
+    let tf_dir = root.join("deploy/aws/terraform");
+    for entry in std::fs::read_dir(&tf_dir)
+        .expect("deploy/aws/terraform must exist") // APPROVED: test
+        .flatten()
+    {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("tf") {
+            continue;
+        }
+        let body = std::fs::read_to_string(&path).expect("read .tf"); // APPROVED: test
+        let stripped: String = body
+            .lines()
+            .filter(|l| !l.trim_start().starts_with('#'))
+            .collect::<Vec<_>>()
+            .join("\n");
+        for (at, _) in stripped.match_indices("metric_transformation") {
+            let end = (at + 400).min(stripped.len());
+            for line in stripped[at..end].lines() {
+                let trimmed = line.trim();
+                let Some(rest) = trimmed.strip_prefix("name") else {
+                    continue;
+                };
+                let rest = rest.trim_start();
+                let Some(after_eq) = rest.strip_prefix('=') else {
+                    continue;
+                };
+                let Some(quoted) = after_eq.trim_start().strip_prefix('"') else {
+                    continue;
+                };
+                let Some(name) = quoted.split('"').next() else {
+                    continue;
+                };
+                if !name.starts_with("tv_") {
+                    continue;
+                }
+                if let Some(open) = name.find("${each.value.")
+                    && let Some(close) = name[open + "${each.value.".len()..].find('}')
+                {
+                    let key =
+                        &name[open + "${each.value.".len()..open + "${each.value.".len() + close];
+                    let head = &name[..open];
+                    let tail = &name[open + "${each.value.".len() + close + 1..];
+                    for fline in stripped.lines() {
+                        for (idx, _) in fline.match_indices(key) {
+                            let before_ok = idx == 0
+                                || !fline[..idx]
+                                    .chars()
+                                    .next_back()
+                                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+                            if !before_ok {
+                                continue;
+                            }
+                            let rhs = fline[idx + key.len()..].trim_start();
+                            if let Some(aeq) = rhs.strip_prefix('=')
+                                && let Some(q) = aeq.trim_start().strip_prefix('"')
+                                && let Some(val) = q.split('"').next()
+                                && !val.is_empty()
+                            {
+                                let expanded = format!("{head}{val}{tail}");
+                                if !expanded.contains("${") {
+                                    metrics.insert(expanded);
+                                }
+                            }
+                        }
+                    }
+                } else if !name.contains("${") {
+                    metrics.insert(name.to_owned());
+                }
+            }
+        }
+    }
+
+    assert!(
+        metrics.contains("tv_market_data_persistence_loss_total")
+            && metrics.contains("tv_ticks_dropped_total"),
+        "shipped_cw_metrics() must include concrete sparse log-filter output metrics"
     );
     metrics
 }

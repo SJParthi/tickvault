@@ -260,7 +260,12 @@ resource "aws_budgets_budget" "tv_monthly" {
   #   stop moves to "62" exactly as Quote 54 set (follow-up on or after 1 Dec).
   # 2026-12-02 (Quote 54/59 scheduled cutover): November $140 allowance expired;
   #   standing native stop moves to $62 (incl. 18% GST) matching the guard Lambda.
-  limit_amount      = "62"
+  # 2026-12-14 (operator Quote 66, daily-universe §0): $62 -> $54 (incl. 18% GST)
+  #   so AWS stays strictly <= ₹5,000/month at ₹92.19/USD ($54.00 * ₹92.19 = ₹4,978)
+  #   without downgrading r8g.large / 150 GB gp3 / EIP or dropping any failure-mode
+  #   monitoring (funded by CloudWatch sparse > 0 filters, EMF 23->9, and errcode
+  #   alarm consolidation in the same change).
+  limit_amount      = "54"
   limit_unit        = "USD"
   time_unit         = "MONTHLY"
   time_period_start = "2026-05-01_00:00"

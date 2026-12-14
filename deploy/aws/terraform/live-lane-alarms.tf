@@ -44,6 +44,41 @@
 # from a comment.
 # ===========================================================================
 
+# Quote 66 (2026-12-14): the 7 live-lane counters moved off EMF
+# (`deploy/aws/cloudwatch-agent.json`) onto sparse `> 0` `/metrics` log metric
+# filters ($0/mo custom metric billing during healthy hours; identical `{host}`
+# Sum folding and exact delta extraction for `ticks_dropped` math). The 3 live
+# gauges (`tv_dhan_feed_stack_up`, `tv_dhan_ws_alive_connections`,
+# `tv_dhan_feed_last_tick_age_secs`) remain on EMF.
+locals {
+  live_lane_counter_filters = {
+    "dhan-ws-park"                = { suffix = "dhan_ws_park_total" }
+    "dhan-ws-wal-dropped"         = { suffix = "dhan_ws_wal_dropped_total" }
+    "ticks-lost"                  = { suffix = "ticks_lost_total" }
+    "dhan-live-universe-fallback" = { suffix = "dhan_live_universe_fallback_total" }
+    "tick-spill-quarantined"      = { suffix = "tick_spill_replay_quarantined_total" }
+    "ticks-dropped"               = { suffix = "ticks_dropped_total" }
+    "ticks-spilled"               = { suffix = "ticks_spilled_total" }
+  }
+}
+
+resource "aws_cloudwatch_log_metric_filter" "live_lane_counter_sparse" {
+  for_each   = local.live_lane_counter_filters
+  depends_on = [aws_cloudwatch_log_metric_filter.loss_group]
+
+  name           = "tv-${var.environment}-live-lane-${each.key}-sparse"
+  log_group_name = "/tickvault/${var.environment}/metrics"
+  pattern        = "{ $.tv_${each.value.suffix} > 0 }"
+  metric_transformation {
+    name      = "tv_${each.value.suffix}"
+    namespace = local.app_namespace
+    value     = "$.tv_${each.value.suffix}"
+    dimensions = {
+      host = "$.host"
+    }
+  }
+}
+
 # ---------------------------------------------------------------------------
 # 1. The lane is DOWN
 # ---------------------------------------------------------------------------

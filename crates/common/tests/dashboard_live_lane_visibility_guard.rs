@@ -160,28 +160,29 @@ fn nothing_is_charted_that_can_never_publish() {
 fn the_lane_row_actually_exists_and_is_substantial() {
     // Non-vacuity: the first check passes trivially against an empty selector,
     // which would also silence every kept page that reads an EMF metric.
+    // Quote 66 (2026-12-14): EMF ships the 9 live gauges only; the 14 loss/drop
+    // counters moved onto sparse `> 0` `/metrics` log filters (zero paging lost).
     let selected = emf_selected_names(&read(AGENT_CONFIG));
     for required in [
-        "tv_dhan_feed_stack_up",
-        "tv_dhan_ws_park_total",
-        "tv_ticks_dropped_total",
-        "tv_ticks_spilled_total",
-        "tv_dhan_feed_last_tick_age_secs",
-        "tv_token_remaining_seconds",
         "tv_questdb_disconnected_seconds",
+        "tv_token_remaining_seconds",
+        "tv_boot_completed",
+        "tv_daily_pnl",
+        "tv_questdb_wal_suspended_tables",
         "tv_spill_dir_free_bytes",
+        "tv_dhan_feed_stack_up",
+        "tv_dhan_ws_alive_connections",
+        "tv_dhan_feed_last_tick_age_secs",
     ] {
         assert!(
             selected.iter().any(|s| s == required),
-            "{required} must stay EMF-selected: a page Quote 53 keeps reads it"
+            "{required} must stay EMF-selected: a live gauge page Quote 53/66 keeps reads it"
         );
     }
-    // 2026-12-03 (Quote-53 Tier-1+2 consolidation): 46 -> 23 EMF names as 23
-    // counters moved onto free `/tickvault/prod/metrics` log metric filters
-    // (zero paging lost). Floor sits at 20 (3 under the real 23).
-    assert!(
-        selected.len() >= 20,
-        "only {} names parsed from the selector — the extractor is not matching",
+    assert_eq!(
+        selected.len(),
+        9,
+        "expected exactly the 9 live EMF gauges in {AGENT_CONFIG} (Quote 66), parsed {}: {selected:?}",
         selected.len()
     );
 }

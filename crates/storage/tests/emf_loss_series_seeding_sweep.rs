@@ -117,25 +117,95 @@ fn collect_rs(dir: &Path, out: &mut Vec<(PathBuf, String)>) {
     }
 }
 
-/// The EMF selector's metric names — the ones that actually reach CloudWatch.
-/// A counter outside this list publishes nowhere, so seeding it changes
-/// nothing and this test has no business demanding it.
+/// Every metric name that reaches CloudWatch — either via the EMF gauge
+/// selector (`cloudwatch-agent.json`, 9 live gauges under Quote 66) OR via a
+/// sparse `> 0` `/metrics` log metric filter in Terraform. A counter outside
+/// both lists publishes nowhere, so seeding it changes nothing off-box.
 fn emf_selected() -> BTreeSet<String> {
-    let path = repo_root().join("deploy/aws/cloudwatch-agent.json");
-    let body = std::fs::read_to_string(&path).expect("the EMF selector must be readable");
+    let root = repo_root();
     let mut names = BTreeSet::new();
-    for chunk in body.split("tv_").skip(1) {
+
+    // 1. Always-on EMF gauges from cloudwatch-agent.json.
+    let agent_body = std::fs::read_to_string(root.join("deploy/aws/cloudwatch-agent.json"))
+        .expect("the EMF selector must be readable");
+    for chunk in agent_body.split("tv_").skip(1) {
         let end = chunk
             .find(|c: char| !(c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'))
             .unwrap_or(chunk.len());
         names.insert(format!("tv_{}", &chunk[..end]));
     }
-    // Floor 50 -> 30 on 2026-11-11 (Quote 53); 30 -> 20 on 2026-12-03 (Quote-53
-    // Tier-1+2 consolidation moved 23 counters onto free /metrics log filters,
-    // leaving 23 EMF names).
     assert!(
-        names.len() >= 20,
-        "parsed only {} EMF names — the selector parser is broken",
+        names.len() >= 9,
+        "parsed only {} EMF names from cloudwatch-agent.json — the selector parser is broken",
+        names.len()
+    );
+
+    // 2. Sparse `> 0` /metrics log-filter counters (Quote 53 + Quote 66).
+    // Stripping HCL `#` comments keeps commented-out names from leaking in.
+    for rel in [
+        "deploy/aws/terraform/live-lane-alarms.tf",
+        "deploy/aws/terraform/loss-and-retention-alarms.tf",
+        "deploy/aws/terraform/seal-drop-alarm.tf",
+        "deploy/aws/terraform/data-at-risk-alarms.tf",
+        "deploy/aws/terraform/order-side-alarms.tf",
+        "deploy/aws/terraform/auth-failed-alarm.tf",
+        "deploy/aws/terraform/telegram-drop-alarm.tf",
+    ] {
+        let body = std::fs::read_to_string(root.join(rel))
+            .unwrap_or_else(|e| panic!("cannot read {rel}: {e}"));
+        for line in body.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with('#') {
+                continue;
+            }
+            // `"dhan-ws-park" = { suffix = "dhan_ws_park_total" }` in live-lane-alarms.tf
+            if let Some(at) = trimmed.find("suffix") {
+                let before_ok = at == 0
+                    || !trimmed[..at]
+                        .chars()
+                        .next_back()
+                        .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+                if before_ok {
+                    let after = trimmed[at + "suffix".len()..].trim_start();
+                    if let Some(after) = after.strip_prefix('=')
+                        && let Some(inner) = after.trim_start().strip_prefix('"')
+                        && let Some(suffix) = inner.split('"').next()
+                        && !suffix.is_empty()
+                    {
+                        names.insert(format!("tv_{suffix}"));
+                    }
+                }
+            }
+            // `counter = "tv_..."` in composite filter maps
+            if let Some(at) = trimmed.find("counter") {
+                let after = trimmed[at + "counter".len()..].trim_start();
+                if let Some(after) = after.strip_prefix('=')
+                    && let Some(inner) = after.trim_start().strip_prefix('"')
+                    && let Some(name) = inner.split('"').next()
+                    && name.starts_with("tv_")
+                {
+                    names.insert(name.to_owned());
+                }
+            }
+            // `$.tv_...` in direct log filter patterns
+            for chunk in trimmed.split("$.tv_").skip(1) {
+                let end = chunk
+                    .find(|c: char| !(c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'))
+                    .unwrap_or(chunk.len());
+                if end > 0 {
+                    names.insert(format!("tv_{}", &chunk[..end]));
+                }
+            }
+        }
+    }
+
+    assert!(
+        names.contains("tv_ticks_dropped_total") && names.contains("tv_dhan_ws_wal_dropped_total"),
+        "live-lane sparse filters failed to parse — missing tv_ticks_dropped_total / tv_dhan_ws_wal_dropped_total"
+    );
+    assert!(
+        names.len() >= 30,
+        "parsed only {} CloudWatch-shipped names — the parser is broken",
         names.len()
     );
     names

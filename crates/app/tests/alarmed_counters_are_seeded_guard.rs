@@ -250,21 +250,30 @@ const DERIVED_LOSS_GROUP_METRICS: &[&str] = &[
 const LOSS_GROUP_FILTER_COUNT: usize = 75;
 
 /// Derived metrics produced by whole-counter `/tickvault/<env>/metrics` log
-/// metric filters for consolidated composite alarms (2026-12-03, Quote-53
-/// Tier-1 consolidation): `(derived_metric, terraform_file)`. Every source
-/// counter inside each file's filter map must stay zero-seeded at boot.
-const DERIVED_COMPOSITE_FILTER_METRICS: &[(&str, &str)] = &[
+/// metric filters for consolidated composite alarms (2026-12-03 Quote-53
+/// Tier-1 + 2026-12-14 Quote-66 Option B): `(derived_metric, terraform_file,
+/// local_map_name)`. Every source counter inside each map must stay zero-seeded
+/// at boot.
+const DERIVED_COMPOSITE_FILTER_METRICS: &[(&str, &str, &str)] = &[
     (
         "tv_cold_backup_failures_total",
         "deploy/aws/terraform/data-at-risk-alarms.tf",
+        "cold_backup_failure_filters",
     ),
     (
         "tv_order_audit_chain_loss_total",
         "deploy/aws/terraform/order-side-alarms.tf",
+        "order_audit_chain_loss_filters",
     ),
     (
         "tv_durable_floor_breach_total",
         "deploy/aws/terraform/loss-and-retention-alarms.tf",
+        "durable_floor_breach_filters",
+    ),
+    (
+        "tv_market_data_persistence_loss_total",
+        "deploy/aws/terraform/loss-and-retention-alarms.tf",
+        "market_data_persistence_loss_filters",
     ),
 ];
 
@@ -565,7 +574,7 @@ fn every_alarmed_counter_is_registered_at_boot() {
             || DERIVED_LOSS_GROUP_METRICS.contains(&name.as_str())
             || DERIVED_COMPOSITE_FILTER_METRICS
                 .iter()
-                .any(|(d, _)| d == name)
+                .any(|(d, _, _)| d == name)
             || DERIVED_SLICE_FILTER_METRICS.iter().any(|(d, ..)| d == name)
         {
             continue;
@@ -599,13 +608,39 @@ fn every_composite_filter_source_counter_is_registered_at_boot() {
     let registered = zero_registered_names();
     let mut total_sources = 0usize;
     let mut missing: Vec<String> = Vec::new();
-    for (derived, tf_rel) in DERIVED_COMPOSITE_FILTER_METRICS {
+    for (derived, tf_rel, local_map) in DERIVED_COMPOSITE_FILTER_METRICS {
         let src = read(tf_rel);
         assert!(
             src.contains(derived),
             "{tf_rel} no longer emits derived composite metric {derived}"
         );
-        for line in src.lines() {
+        let map_header = format!("{local_map} = {{");
+        let block = src
+            .split_once(&map_header)
+            .map(|(_, rest)| {
+                let mut depth = 1usize;
+                let mut out = String::new();
+                for line in rest.lines() {
+                    let trimmed = line.trim_start();
+                    if !trimmed.starts_with('#') {
+                        for ch in trimmed.chars() {
+                            match ch {
+                                '{' => depth += 1,
+                                '}' => depth = depth.saturating_sub(1),
+                                _ => {}
+                            }
+                        }
+                    }
+                    if depth == 0 {
+                        break;
+                    }
+                    out.push_str(line);
+                    out.push('\n');
+                }
+                out
+            })
+            .unwrap_or_else(|| panic!("{tf_rel} is missing local map `{map_header}`"));
+        for line in block.lines() {
             let trimmed = line.trim_start();
             if trimmed.starts_with('#') {
                 continue;
@@ -626,14 +661,14 @@ fn every_composite_filter_source_counter_is_registered_at_boot() {
                 if !registered.contains(counter)
                     && !SEEDED_VIA_HANDLE.iter().any(|(n, _)| *n == counter)
                 {
-                    missing.push(format!("{counter} (via {derived} in {tf_rel})"));
+                    missing.push(format!("{counter} (via {derived} in {tf_rel}:{local_map})"));
                 }
             }
         }
     }
     assert_eq!(
-        total_sources, 12,
-        "expected 12 composite filter source counters (3 cold-backup + 6 order-audit + 3 durable-floor), found {total_sources}"
+        total_sources, 16,
+        "expected 16 composite filter source counters (3 cold-backup + 6 order-audit + 3 durable-floor + 4 market-data-persistence), found {total_sources}"
     );
     assert!(
         missing.is_empty(),
@@ -917,7 +952,160 @@ fn every_loss_group_filter_counter_is_registered_at_boot() {
     );
 }
 
-/// The six alarms must name exactly the six derived metrics the filters
+/// Strip `#` comment lines from HCL source so commented-out blocks never
+/// satisfy structural checks.
+fn strip_hcl_comment_lines(src: &str) -> String {
+    src.lines()
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Extract the body of an HCL `name = { ... }` map block (comment-stripped,
+/// brace-balanced while respecting double-quoted strings).
+fn extract_hcl_map_block(src: &str, map_name: &str) -> String {
+    let live = strip_hcl_comment_lines(src);
+    let header = format!("{map_name} = {{");
+    let (_, rest) = live
+        .split_once(&header)
+        .unwrap_or_else(|| panic!("missing HCL map `{header}`"));
+    let mut depth = 1usize;
+    let mut in_str = false;
+    let mut esc = false;
+    let mut end = rest.len();
+    for (idx, ch) in rest.char_indices() {
+        if in_str {
+            if esc {
+                esc = false;
+            } else if ch == '\\' {
+                esc = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_str = true,
+            '{' => depth += 1,
+            '}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    end = idx;
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    rest[..end].to_owned()
+}
+
+/// Parse an HCL double-quoted string starting at the opening `"`, returning
+/// the unescaped wire string and the remaining slice after the closing `"`.
+fn parse_hcl_string(s: &str) -> Option<(String, &str)> {
+    let rest = s.strip_prefix('"')?;
+    let mut out = String::new();
+    let mut chars = rest.char_indices();
+    while let Some((i, ch)) = chars.next() {
+        match ch {
+            '\\' => {
+                let (_, esc) = chars.next()?;
+                match esc {
+                    '"' => out.push('"'),
+                    '\\' => out.push('\\'),
+                    'n' => out.push('\n'),
+                    't' => out.push('\t'),
+                    other => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                }
+            }
+            '"' => return Some((out, &rest[i + 1..])),
+            other => out.push(other),
+        }
+    }
+    None
+}
+
+/// Extract a named string attribute (`key = "..."` with arbitrary spaces) from
+/// a single HCL object snippet.
+fn hcl_attr_string(body: &str, key: &str) -> Option<String> {
+    for (idx, _) in body.match_indices(key) {
+        let before_ok = idx == 0
+            || !body[..idx]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+        if !before_ok {
+            continue;
+        }
+        let after = body[idx + key.len()..].trim_start();
+        if let Some(rhs) = after.strip_prefix('=')
+            && let Some((val, _)) = parse_hcl_string(rhs.trim_start())
+        {
+            return Some(val);
+        }
+    }
+    None
+}
+
+/// Extract a named bare token attribute (`key = 300` or `key = true`) from an
+/// HCL line, ignoring any trailing `# ...` inline comment.
+fn hcl_attr_token(body: &str, key: &str) -> Option<String> {
+    for (idx, _) in body.match_indices(key) {
+        let before_ok = idx == 0
+            || !body[..idx]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+        if !before_ok {
+            continue;
+        }
+        let after = body[idx + key.len()..].trim_start();
+        if let Some(rhs) = after.strip_prefix('=') {
+            let clean = rhs.split('#').next().unwrap_or(rhs).trim();
+            let tok: String = clean
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+                .collect();
+            if !tok.is_empty() {
+                return Some(tok);
+            }
+        }
+    }
+    None
+}
+
+/// Parse an unsliced packed sparse `||` pattern `{ $.tv_a > 0 || $.tv_b > 0 }`
+/// strictly — refuses `&&`, `= *`, `> 05`, missing braces, or stray clauses.
+fn parse_unsliced_pack_counters(pattern: &str) -> Result<Vec<String>, String> {
+    let inner = pattern
+        .strip_prefix("{ ")
+        .and_then(|s| s.strip_suffix(" }"))
+        .ok_or_else(|| format!("pattern must be wrapped in `{{ ... }}`: {pattern}"))?;
+    let mut counters = Vec::new();
+    for term in inner.split(" || ") {
+        let rest = term
+            .strip_prefix("$.")
+            .and_then(|s| s.strip_suffix(" > 0"))
+            .ok_or_else(|| format!("invalid unsliced term `{term}` in pattern: {pattern}"))?;
+        if !rest.starts_with("tv_")
+            || !rest
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+        {
+            return Err(format!("invalid counter identifier `{rest}` in `{term}`"));
+        }
+        counters.push(rest.to_owned());
+    }
+    if counters.is_empty() {
+        return Err(format!("empty packed pattern: {pattern}"));
+    }
+    Ok(counters)
+}
+
+/// The six alarms must name exactly the six derived metrics the packed filters
 /// publish into, so no page reads a metric nothing writes.
 #[test]
 fn the_loss_group_alarms_read_the_metrics_the_filters_write() {
@@ -934,21 +1122,25 @@ fn the_loss_group_alarms_read_the_metrics_the_filters_write() {
         alarmed, derived,
         "the alarms in loss-group-alarms.tf and DERIVED_LOSS_GROUP_METRICS disagree"
     );
-    let src = read("deploy/aws/terraform/loss-group-alarms.tf");
+    let src = strip_hcl_comment_lines(&read("deploy/aws/terraform/loss-group-alarms.tf"));
+    let compact_src: String = src.chars().filter(|c| !c.is_whitespace()).collect();
     assert!(
-        src.contains("name      = \"tv_loss_${each.value.group}_total\""),
-        "the filters no longer publish into tv_loss_<group>_total, so this check \
-         reads the wrong shape"
+        compact_src.contains("for_each=local.loss_group_packed_filters")
+            && compact_src.contains("pattern=each.value.pattern")
+            && compact_src.contains("name=\"tv_loss_${each.value.group}_total\"")
+            && compact_src.contains("value=each.value.value"),
+        "the deployed filters no longer bind local.loss_group_packed_filters (pattern, group, value), \
+         so this check reads the wrong shape"
     );
-    // The filters write `tv_loss_<group>_total` for every group a filter names.
-    let written: std::collections::BTreeSet<String> = src
-        .match_indices("group = \"")
-        .filter_map(|(at, m)| src[at + m.len()..].split('"').next())
+    let packed_block = extract_hcl_map_block(&src, "loss_group_packed_filters");
+    let written: std::collections::BTreeSet<String> = packed_block
+        .lines()
+        .filter_map(|l| hcl_attr_string(l, "group"))
         .map(|group| format!("tv_loss_{group}_total"))
         .collect();
     assert_eq!(
         written, derived,
-        "the groups the filters write and the metrics the alarms read disagree"
+        "the groups local.loss_group_packed_filters writes and the metrics the alarms read disagree"
     );
 }
 
@@ -1028,5 +1220,540 @@ fn bite_an_unseeded_slice_value_is_caught() {
         unseeded_slice_values(&narrowed, source, label, values),
         vec!["errors_jsonl".to_owned()],
         "dropping a sliced value from the boot seed must be caught"
+    );
+}
+
+/// Quote 66 (2026-12-14): strict 1:1 bijection between the 75 audited source
+/// entries in `local.loss_group_filters` and the 13 deployed sparse `> 0`
+/// filters in `local.loss_group_packed_filters` (7 unsliced `||` packs + 6
+/// sliced filters), with bite-proofs against `&&`, `> 05`, and `= *`.
+#[test]
+fn every_loss_group_counter_is_covered_by_a_packed_sparse_filter_in_its_group() {
+    // Bite-proofs for the strict unsliced pack grammar.
+    assert!(
+        parse_unsliced_pack_counters("{ $.tv_a_total > 0 && $.tv_b_total > 0 }").is_err(),
+        "&& inside an unsliced pack would silently disable every counter and MUST fail"
+    );
+    assert!(
+        parse_unsliced_pack_counters("{ $.tv_a_total > 05 }").is_err(),
+        "threshold typo `> 05` MUST fail"
+    );
+    assert!(
+        parse_unsliced_pack_counters("{ $.tv_a_total = * }").is_err(),
+        "non-sparse `= *` MUST fail"
+    );
+    assert!(
+        parse_unsliced_pack_counters("$.tv_a_total > 0").is_err(),
+        "missing outer braces MUST fail"
+    );
+
+    let src = read("deploy/aws/terraform/loss-group-alarms.tf");
+
+    // 1. Parse all 75 audited entries from local.loss_group_filters.
+    let raw_block = extract_hcl_map_block(&src, "loss_group_filters");
+    let mut expected: Vec<(String, String, String)> = Vec::new();
+    for line in raw_block.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some(group) = hcl_attr_string(trimmed, "group") else {
+            continue;
+        };
+        let counter = hcl_attr_string(trimmed, "counter")
+            .unwrap_or_else(|| panic!("loss_group_filters entry missing counter: {trimmed}"));
+        let slice = hcl_attr_string(trimmed, "slice")
+            .unwrap_or_else(|| panic!("loss_group_filters entry missing slice: {trimmed}"));
+        expected.push((group, counter, slice));
+    }
+    assert_eq!(
+        expected.len(),
+        LOSS_GROUP_FILTER_COUNT,
+        "expected {LOSS_GROUP_FILTER_COUNT} entries in local.loss_group_filters, found {}",
+        expected.len()
+    );
+
+    // 2. Parse all 13 packed entries from local.loss_group_packed_filters.
+    let packed_block = extract_hcl_map_block(&src, "loss_group_packed_filters");
+    let mut packed: Vec<(String, String, String, String)> = Vec::new();
+    let mut cur_key: Option<String> = None;
+    let mut cur_group: Option<String> = None;
+    let mut cur_pattern: Option<String> = None;
+    let mut cur_value: Option<String> = None;
+    for line in packed_block.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if cur_key.is_none() {
+            if let Some((k, rest)) = parse_hcl_string(trimmed)
+                && rest.trim_start().starts_with("= {")
+            {
+                cur_key = Some(k);
+            }
+            continue;
+        }
+        if trimmed == "}" {
+            let key = cur_key.take().expect("cur_key set");
+            let group = cur_group
+                .take()
+                .unwrap_or_else(|| panic!("packed filter `{key}` missing group"));
+            let pattern = cur_pattern
+                .take()
+                .unwrap_or_else(|| panic!("packed filter `{key}` missing pattern"));
+            let value = cur_value
+                .take()
+                .unwrap_or_else(|| panic!("packed filter `{key}` missing value"));
+            packed.push((key, group, pattern, value));
+            continue;
+        }
+        if let Some(g) = hcl_attr_string(trimmed, "group") {
+            cur_group = Some(g);
+        }
+        if let Some(p) = hcl_attr_string(trimmed, "pattern") {
+            cur_pattern = Some(p);
+        }
+        if let Some(v) = hcl_attr_string(trimmed, "value") {
+            cur_value = Some(v);
+        }
+    }
+    assert_eq!(
+        packed.len(),
+        13,
+        "expected 13 packed filters (7 unsliced packs + 6 sliced; 91 + 7 = 98 <= 100 apply-race ceiling) \
+         in local.loss_group_packed_filters, found {}",
+        packed.len()
+    );
+
+    // 3. Validate EVERY packed filter strictly and index all covered counters.
+    let mut packed_unsliced: std::collections::BTreeMap<String, (String, String)> =
+        std::collections::BTreeMap::new();
+    let mut packed_sliced: std::collections::BTreeMap<String, (String, String, String, String)> =
+        std::collections::BTreeMap::new();
+    for (key, group, pattern, value) in &packed {
+        assert!(
+            !pattern.contains("= *"),
+            "packed filter `{key}` uses non-sparse `= *`: {pattern}"
+        );
+        assert!(
+            pattern.len() <= 900,
+            "packed filter `{key}` pattern is {} chars (> 900 guard cap; AWS hard limit is 1,024)",
+            pattern.len()
+        );
+        if value == "1" {
+            let counters = parse_unsliced_pack_counters(pattern)
+                .unwrap_or_else(|e| panic!("unsliced packed filter `{key}` invalid: {e}"));
+            for counter in counters {
+                assert!(
+                    packed_unsliced
+                        .insert(counter.clone(), (key.clone(), group.clone()))
+                        .is_none(),
+                    "counter `{counter}` appears in more than one unsliced packed filter (`{key}`)"
+                );
+            }
+        } else {
+            let counter = value.strip_prefix("$.").unwrap_or_else(|| {
+                panic!("sliced filter `{key}` must use value `$.<counter>`, got `{value}`")
+            });
+            assert!(
+                packed_sliced
+                    .insert(
+                        counter.to_owned(),
+                        (key.clone(), group.clone(), pattern.clone(), value.clone()),
+                    )
+                    .is_none(),
+                "sliced counter `{counter}` appears in more than one packed filter (`{key}`)"
+            );
+        }
+    }
+
+    // 4. Verify 1:1 coverage for every one of the 75 audited entries.
+    for (group, counter, slice) in &expected {
+        if slice.is_empty() {
+            let (key, pg) = packed_unsliced.get(counter).unwrap_or_else(|| {
+                panic!("unsliced counter `{counter}` (group `{group}`) missing from loss_group_packed_filters")
+            });
+            assert_eq!(
+                pg, group,
+                "unsliced counter `{counter}` placed in wrong group `{pg}` (expected `{group}`) in `{key}`"
+            );
+        } else {
+            let (key, pg, pattern, value) = packed_sliced.get(counter).unwrap_or_else(|| {
+                panic!("sliced counter `{counter}` (group `{group}`) missing from loss_group_packed_filters")
+            });
+            assert_eq!(
+                pg, group,
+                "sliced counter `{counter}` placed in wrong group `{pg}` (expected `{group}`) in `{key}`"
+            );
+            let expected_val = format!("$.{counter}");
+            assert_eq!(value, &expected_val);
+            let norm_slice = slice.trim();
+            let expected_pattern = format!("{{ $.{counter} > 0 {norm_slice} }}");
+            assert_eq!(
+                pattern, &expected_pattern,
+                "sliced filter `{key}` pattern drifted — expected exact `{expected_pattern}`, got `{pattern}`"
+            );
+        }
+    }
+
+    // 5. Bijection: zero orphan counters in packed filters.
+    assert_eq!(
+        packed_unsliced.len() + packed_sliced.len(),
+        expected.len(),
+        "packed filters cover {} counters, but loss_group_filters lists {}",
+        packed_unsliced.len() + packed_sliced.len(),
+        expected.len()
+    );
+}
+
+/// Extract brace-balanced resource blocks of a given Terraform resource type
+/// from comment-stripped HCL, returning `(resource_label, block_body)`.
+fn extract_tf_resource_blocks(live_hcl: &str, resource_type: &str) -> Vec<(String, String)> {
+    let needle = format!("resource \"{resource_type}\" ");
+    let mut out = Vec::new();
+    let mut rest = live_hcl;
+    while let Some(at) = rest.find(&needle) {
+        let after = &rest[at + needle.len()..];
+        let Some((label, after_label)) = parse_hcl_string(after.trim_start()) else {
+            break;
+        };
+        let Some(brace) = after_label.find('{') else {
+            break;
+        };
+        let body_start = &after_label[brace + 1..];
+        let mut depth = 1usize;
+        let mut in_str = false;
+        let mut esc = false;
+        let mut end = body_start.len();
+        for (i, ch) in body_start.char_indices() {
+            if in_str {
+                if esc {
+                    esc = false;
+                } else if ch == '\\' {
+                    esc = true;
+                } else if ch == '"' {
+                    in_str = false;
+                }
+                continue;
+            }
+            match ch {
+                '"' => in_str = true,
+                '{' => depth += 1,
+                '}' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        end = i;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        out.push((label, body_start[..end].to_owned()));
+        rest = &body_start[end..];
+    }
+    out
+}
+
+/// Parse top-level entries of a local map `{ "key" = { ... } }` into
+/// `(entry_key, attr_map)` where every string attribute is unescaped.
+fn parse_local_map_entries(
+    src: &str,
+    map_name: &str,
+) -> Vec<(String, std::collections::BTreeMap<String, String>)> {
+    let block = extract_hcl_map_block(src, map_name);
+    let mut out = Vec::new();
+    let mut rest = block.as_str();
+    while let Some(quote_pos) = rest.find('"') {
+        let candidate = &rest[quote_pos..];
+        let Some((key, after_key)) = parse_hcl_string(candidate) else {
+            break;
+        };
+        let after_eq = after_key.trim_start();
+        let Some(after_eq) = after_eq.strip_prefix('=') else {
+            rest = after_key;
+            continue;
+        };
+        let after_brace = after_eq.trim_start();
+        let Some(body_rest) = after_brace.strip_prefix('{') else {
+            rest = after_eq;
+            continue;
+        };
+        let mut depth = 1usize;
+        let mut in_str = false;
+        let mut esc = false;
+        let mut end = body_rest.len();
+        for (i, ch) in body_rest.char_indices() {
+            if in_str {
+                if esc {
+                    esc = false;
+                } else if ch == '\\' {
+                    esc = true;
+                } else if ch == '"' {
+                    in_str = false;
+                }
+                continue;
+            }
+            match ch {
+                '"' => in_str = true,
+                '{' => depth += 1,
+                '}' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        end = i;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let body = &body_rest[..end];
+        let mut attrs = std::collections::BTreeMap::new();
+        for attr in [
+            "pattern",
+            "counter",
+            "slice",
+            "suffix",
+            "group",
+            "period",
+            "threshold",
+            "eval",
+            "dta",
+            "ok_recovery",
+        ] {
+            if let Some(v) = hcl_attr_string(body, attr) {
+                attrs.insert(attr.to_owned(), v);
+            } else if let Some(v) = hcl_attr_token(body, attr) {
+                attrs.insert(attr.to_owned(), v);
+            }
+        }
+        out.push((key, attrs));
+        rest = &body_rest[end..];
+    }
+    out
+}
+
+/// Expand every rendered `pattern` emitted by a single
+/// `aws_cloudwatch_log_metric_filter` resource block, failing closed on any
+/// heredoc or unresolved expression.
+fn expand_filter_block_patterns(
+    fname: &str,
+    label: &str,
+    block: &str,
+    file_src: &str,
+) -> Result<Vec<(String, String)>, String> {
+    let for_each_map = block.lines().find_map(|l| {
+        let t = l.trim();
+        let after = t.strip_prefix("for_each")?.trim_start().strip_prefix('=')?;
+        let rhs = after.split('#').next().unwrap_or(after).trim();
+        rhs.strip_prefix("local.").map(str::to_owned)
+    });
+    let pattern_line = block
+        .lines()
+        .map(str::trim)
+        .find(|l| {
+            l.strip_prefix("pattern")
+                .is_some_and(|r| r.trim_start().starts_with('='))
+        })
+        .ok_or_else(|| format!("{fname}:{label} has no `pattern = ...` attribute"))?;
+    let rhs = pattern_line
+        .split_once('=')
+        .map(|(_, r)| r.trim())
+        .unwrap_or_default();
+
+    if rhs == "each.value.pattern" {
+        let map_name = for_each_map.ok_or_else(|| {
+            format!("{fname}:{label} uses `each.value.pattern` without `for_each = local.<map>`")
+        })?;
+        let entries = parse_local_map_entries(file_src, &map_name);
+        if entries.is_empty() {
+            return Err(format!("{fname}:{label} local.{map_name} parsed 0 entries"));
+        }
+        let mut out = Vec::new();
+        for (k, attrs) in entries {
+            let pat = attrs
+                .get("pattern")
+                .ok_or_else(|| format!("{fname}:local.{map_name}[{k}] missing pattern"))?;
+            out.push((format!("{fname}:{label}[{k}]"), pat.clone()));
+        }
+        return Ok(out);
+    }
+
+    let Some((template, _)) = parse_hcl_string(rhs) else {
+        return Err(format!(
+            "{fname}:{label} uses non-literal pattern expression `{rhs}` — fail-closed"
+        ));
+    };
+
+    if !template.contains("${") {
+        return Ok(vec![(format!("{fname}:{label}"), template)]);
+    }
+
+    let map_name = for_each_map.ok_or_else(|| {
+        format!("{fname}:{label} interpolates `{template}` without `for_each = local.<map>`")
+    })?;
+    let entries = parse_local_map_entries(file_src, &map_name);
+    if entries.is_empty() {
+        return Err(format!("{fname}:{label} local.{map_name} parsed 0 entries"));
+    }
+    let mut out = Vec::new();
+    for (k, attrs) in entries {
+        let mut rendered = template.clone();
+        while let Some(open) = rendered.find("${each.value.") {
+            let tail = &rendered[open + "${each.value.".len()..];
+            let Some(close) = tail.find('}') else {
+                return Err(format!(
+                    "{fname}:{label} unterminated interpolation in `{template}`"
+                ));
+            };
+            let attr = &tail[..close];
+            let val = attrs.get(attr).ok_or_else(|| {
+                format!("{fname}:local.{map_name}[{k}] missing interpolated attr `{attr}`")
+            })?;
+            rendered = format!("{}{val}{}", &rendered[..open], &tail[close + 1..]);
+        }
+        if rendered.contains("${") {
+            return Err(format!(
+                "{fname}:{label}[{k}] left unresolved interpolation in `{rendered}`"
+            ));
+        }
+        out.push((format!("{fname}:{label}[{k}]"), rendered));
+    }
+    Ok(out)
+}
+
+/// Quote 66 (2026-12-14): AWS CloudWatch Logs `PutMetricFilter` enforces a hard
+/// 1,024-character ceiling on `filterPattern`. Expand EVERY deployed
+/// `aws_cloudwatch_log_metric_filter` pattern (including `for_each` maps and
+/// `${each.value.*}` interpolations), fail closed on heredocs/expressions, and
+/// pin EVERY rendered pattern to <= 900 characters.
+#[test]
+fn every_cloudwatch_log_metric_filter_pattern_fits_aws_1024_char_ceiling() {
+    const MAX_PATTERN_CHARS: usize = 900;
+
+    // Bite-proof: heredoc/expression must fail closed, not silently pass.
+    let heredoc_err =
+        expand_filter_block_patterns("bite.tf", "bad", "pattern = <<-EOT\n{ $.x > 0 }\nEOT", "");
+    assert!(
+        heredoc_err.is_err(),
+        "heredoc pattern must fail closed rather than silently skipping the length check"
+    );
+
+    let tf_dir = repo_root().join("deploy/aws/terraform");
+    let mut checked = 0usize;
+    let mut violations: Vec<String> = Vec::new();
+    for entry in std::fs::read_dir(&tf_dir)
+        .unwrap_or_else(|e| panic!("cannot read {}: {e}", tf_dir.display()))
+        .flatten()
+    {
+        let path = entry.path();
+        if path.extension().and_then(|x| x.to_str()) != Some("tf") {
+            continue;
+        }
+        let fname = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("<unknown>");
+        let src = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()));
+        let live = strip_hcl_comment_lines(&src);
+        for (label, block) in extract_tf_resource_blocks(&live, "aws_cloudwatch_log_metric_filter")
+        {
+            let expanded = expand_filter_block_patterns(fname, &label, &block, &src)
+                .unwrap_or_else(|e| panic!("pattern expansion failed: {e}"));
+            for (id, rendered) in expanded {
+                checked += 1;
+                if rendered.len() > MAX_PATTERN_CHARS {
+                    violations.push(format!(
+                        "{id}: {} chars (> {MAX_PATTERN_CHARS}): {rendered}",
+                        rendered.len()
+                    ));
+                }
+            }
+        }
+    }
+    assert!(
+        checked >= 60,
+        "expanded only {checked} deployed CloudWatch log metric filter patterns (expected >= 60) — parser is vacuous"
+    );
+    assert!(
+        violations.is_empty(),
+        "CloudWatch metric filter pattern exceeds {MAX_PATTERN_CHARS}-char safety ceiling \
+         (AWS hard limit 1,024 chars):\n{}",
+        violations.join("\n")
+    );
+}
+
+/// Quote 66 (2026-12-14): every error-code filter in `local.error_code_alerts`
+/// (plus standalone `hot_path_02`) must target an existing family alarm in
+/// `local.error_code_alarm_groups` whose `period`, `threshold`, `eval`, `dta`,
+/// and `ok_recovery` match the error code's declared semantics 1:1.
+#[test]
+fn every_error_code_filter_matches_its_family_alarm_semantics() {
+    let src = read("deploy/aws/terraform/error-code-alarms.tf");
+    let alerts = parse_local_map_entries(&src, "error_code_alerts");
+    let groups = parse_local_map_entries(&src, "error_code_alarm_groups");
+
+    assert!(
+        alerts.len() >= 20,
+        "expected >= 20 error_code_alerts entries, found {}",
+        alerts.len()
+    );
+    assert_eq!(
+        groups.len(),
+        6,
+        "expected 6 error_code_alarm_groups families, found {}",
+        groups.len()
+    );
+
+    let group_by_name: std::collections::BTreeMap<
+        String,
+        &std::collections::BTreeMap<String, String>,
+    > = groups
+        .iter()
+        .map(|(k, attrs)| {
+            let g = attrs
+                .get("group")
+                .unwrap_or_else(|| panic!("error_code_alarm_groups[{k}] missing group"));
+            (g.clone(), attrs)
+        })
+        .collect();
+
+    for (code_key, attrs) in &alerts {
+        let g = attrs
+            .get("group")
+            .unwrap_or_else(|| panic!("error_code_alerts[{code_key}] missing group"));
+        let family = group_by_name.get(g).unwrap_or_else(|| {
+            panic!(
+                "error_code_alerts[{code_key}] routes to unknown group `{g}` (not in error_code_alarm_groups)"
+            )
+        });
+        for field in ["period", "threshold", "eval", "dta", "ok_recovery"] {
+            assert_eq!(
+                attrs.get(field),
+                family.get(field),
+                "error_code_alerts[{code_key}].{field} disagrees with its family alarm group `{g}`"
+            );
+        }
+    }
+
+    // Standalone hot_path_02 filter must route into the `data_loss` family (ok_recovery = false).
+    let live = strip_hcl_comment_lines(&src);
+    let hot_path_filter = extract_tf_resource_blocks(&live, "aws_cloudwatch_log_metric_filter")
+        .into_iter()
+        .find(|(label, _)| label == "hot_path_02")
+        .map(|(_, body)| body)
+        .expect("error-code-alarms.tf must define aws_cloudwatch_log_metric_filter.hot_path_02");
+    assert!(
+        hot_path_filter.contains("\"tv_errcode_group_data_loss\""),
+        "hot_path_02 filter must publish into tv_errcode_group_data_loss"
+    );
+    let data_loss = group_by_name
+        .get("data_loss")
+        .expect("data_loss family must exist");
+    assert_eq!(
+        data_loss.get("ok_recovery").map(String::as_str),
+        Some("false"),
+        "data_loss family must keep ok_recovery = false (Rule-11 permanent loss)"
     );
 }
