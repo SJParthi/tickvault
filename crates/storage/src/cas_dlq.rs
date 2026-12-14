@@ -2737,4 +2737,225 @@ mod tests {
 
         let _ = fs::remove_dir_all(&tmp_dir);
     }
+
+    #[tokio::test]
+    async fn test_wave28_cas_dlq_partial_refusal_da13b_confirm_and_resume_helpers() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // 1) Unit-test CasDlqResumeState::confirm_status (suspect, settled-before-episode,
+        //    unsettled-before-episode), fresh_sink_view(live=true), and bounded resume map eviction.
+        let lag = crate::wal_applied_watermark::WATERMARK_DURABILITY_LAG_SECS;
+        let state = CasDlqResumeState {
+            offset: 128,
+            had_malformed: false,
+            acked_eof: true,
+            refused_status: Some(400),
+            first_episode: 2,
+            last_ack_secs: 1_000,
+            last_ack_probes: 10,
+            pending_stock: 5,
+            pending_idx_id: 0,
+            pending_idx_name: 0,
+        };
+        let suspect_view = SpillSinkView {
+            suspect: true,
+            clean_probes: 20,
+            suspect_episodes: 2,
+            episode_start: None,
+            now_unix_secs: 2_000,
+            live: false,
+            market_data_floor_unix_nanos: None,
+            ensured_tables: crate::ilp_table_gate::EnsuredTables::ALL,
+        };
+        assert_eq!(state.confirm_status(&suspect_view), Err(()));
+
+        let settled_view = SpillSinkView {
+            suspect: false,
+            clean_probes: 20,
+            suspect_episodes: 3,
+            episode_start: Some(crate::tick_spill_replay::EpisodeStart {
+                episode: 3,
+                clean_probes: 10 + CAS_DLQ_CONFIRM_PROBES,
+                unix_secs: 1_000 + lag,
+            }),
+            now_unix_secs: 1_000 + lag + 10,
+            ..suspect_view
+        };
+        assert_eq!(state.confirm_status(&settled_view), Ok(true));
+
+        let unsettled_view = SpillSinkView {
+            episode_start: Some(crate::tick_spill_replay::EpisodeStart {
+                episode: 3,
+                clean_probes: 10,
+                unix_secs: 1_000,
+            }),
+            ..settled_view
+        };
+        assert_eq!(state.confirm_status(&unsettled_view), Err(()));
+
+        let live_view = SpillSinkView::current();
+        let _ = fresh_sink_view(&live_view);
+
+        // Exercise MAX_CAS_DLQ_RESUME_ENTRIES eviction + stale-entry pruning.
+        let synthetic_paths: Vec<PathBuf> = (0..=MAX_CAS_DLQ_RESUME_ENTRIES)
+            .map(|i| PathBuf::from(format!("/nonexistent/tv-w28-cas-resume-{i}.ndjson")))
+            .collect();
+        for p in &synthetic_paths {
+            set_cas_dlq_resume_state(p, state);
+        }
+        prune_stale_cas_dlq_resume_entries(&[]);
+
+        // 2) End-to-end 2-chunk CAS DLQ file (> 256 KiB): Chunk 1 returns 204,
+        //    Chunk 2 returns 400 -> deferred quarantine until DA-13b confirmation,
+        //    then confirmed round moves file to quarantine/ and credits Chunk 1 rows.
+        cas_dlq_reset_quarantine_streak();
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "tv-cas-dlq-wave28-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let spill_ticks = tmp_dir.join("spill").join("ticks");
+        let cas_dir = tmp_dir.join("dlq").join(CAS_DLQ_SUBDIR);
+        let replaying_dir = cas_dir.join(CAS_DLQ_REPLAYING_SUBDIR);
+        fs::create_dir_all(&spill_ticks).unwrap();
+        fs::create_dir_all(&replaying_dir).unwrap();
+
+        let good_rec = CasDlqRecordOwned {
+            v: 1,
+            kind: "stock_cas".to_string(),
+            feed: "dhan".to_string(),
+            segment: "NSE_EQ".to_string(),
+            security_id: 1333,
+            ts_ist_nanos: 1_796_897_400_000_000_000,
+            received_at_ist_nanos: Some(1_796_897_400_000_000_000),
+            capture_seq: 1,
+            iep: Some(1500.0),
+            buy_qty_at_iep: Some(10),
+            sell_qty_at_iep: Some(10),
+            imbalance_qty: Some(0),
+            reference_price: Some(1495.0),
+            has_market_orders: Some(false),
+            depth: None,
+            indicative_close: None,
+            index_name: None,
+        };
+        let mut bad_rec = good_rec.clone();
+        bad_rec.security_id = 888_888;
+        let good_line = format!("{}\n", serde_json::to_string(&good_rec).unwrap());
+        let bad_line = format!("{}\n", serde_json::to_string(&bad_rec).unwrap());
+
+        let mut file_bytes = Vec::with_capacity(500_000);
+        // Each stock_cas ILP line is ~220 bytes; 1,400 lines exceeds 256 KiB Chunk 1,
+        // and 70 bad lines (> REPLAY_MAX_REJECTED_LINES_PER_CHUNK=64) in Chunk 2 trigger WholeFileRefused(400).
+        for _ in 0..1_400usize {
+            file_bytes.extend_from_slice(good_line.as_bytes());
+        }
+        for _ in 0..70usize {
+            file_bytes.extend_from_slice(bad_line.as_bytes());
+        }
+        let target_file = replaying_dir.join("cas_v1-2026-12-14-partial.ndjson");
+        fs::write(&target_file, &file_bytes).unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut req = Vec::new();
+                    let mut buf = [0u8; 32_768];
+                    let mut header_end = None;
+                    let mut content_len = 0usize;
+                    while let Ok(n) = stream.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        req.extend_from_slice(&buf[..n]);
+                        if header_end.is_none()
+                            && let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n")
+                        {
+                            header_end = Some(pos + 4);
+                            let hdr = String::from_utf8_lossy(&req[..pos]);
+                            for line in hdr.lines() {
+                                if let Some(v) =
+                                    line.to_ascii_lowercase().strip_prefix("content-length:")
+                                {
+                                    content_len = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                        if let Some(end) = header_end
+                            && req.len() >= end + content_len
+                        {
+                            break;
+                        }
+                    }
+                    let body = header_end.map_or(&[][..], |e| &req[e..]);
+                    let has_bad = body.windows(19).any(|w| w == b"security_id=888888i");
+                    let resp = if has_bad {
+                        "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    } else {
+                        "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    };
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let url = format!("http://{addr}/write?precision=n");
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(10))
+            .build()
+            .unwrap();
+        let v0 = SpillSinkView {
+            suspect: false,
+            clean_probes: 10,
+            suspect_episodes: 0,
+            episode_start: None,
+            now_unix_secs: 1_800_000_000,
+            live: false,
+            market_data_floor_unix_nanos: None,
+            ensured_tables: crate::ilp_table_gate::EnsuredTables::ALL,
+        };
+
+        // Round 1: Chunk 1 lands (204), Chunk 2 refused (400) -> file stays in replaying/ awaiting DA-13b!
+        let r1 = replay_cas_dlq_dir(&spill_ticks, &url, &client, &v0).await;
+        assert!(r1 >= 1_000, "Chunk 1 rows must be counted as replayed");
+        assert!(
+            target_file.exists(),
+            "partially-accepted refused CAS DLQ file must stay staged until DA-13b confirmation"
+        );
+        let st = cas_dlq_resume_state(&target_file);
+        assert!(st.acked_eof);
+        assert_eq!(st.refused_status, Some(400));
+
+        // Round 2 (confirmed): DA-13b probes + lag elapsed -> file moves to quarantine/.
+        let v_confirmed = SpillSinkView {
+            clean_probes: v0.clean_probes + CAS_DLQ_CONFIRM_PROBES,
+            now_unix_secs: v0.now_unix_secs + lag,
+            ..v0
+        };
+        let _ = replay_cas_dlq_dir(&spill_ticks, &url, &client, &v_confirmed).await;
+        assert!(
+            !target_file.exists(),
+            "confirmed partial-refusal CAS DLQ file must move to quarantine/"
+        );
+        let q_dir = cas_dir.join(CAS_DLQ_QUARANTINE_SUBDIR);
+        let quarantined = fs::read_dir(&q_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|n| n.contains("partial") && n.contains("refused"))
+            });
+        assert!(quarantined, "refused CAS DLQ file must land in quarantine/");
+
+        srv.abort();
+        cas_dlq_reset_quarantine_streak();
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
 }

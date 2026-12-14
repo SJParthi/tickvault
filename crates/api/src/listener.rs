@@ -579,4 +579,29 @@ mod tests {
             .expect("CRLF-heavy POST body must not be rejected as leading CRLF flood");
         assert_eq!(got, body);
     }
+
+    #[tokio::test]
+    async fn header_timeout_stream_flush_times_out_after_write_deadline_expires() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let _client = TcpStream::connect(addr).await.expect("connect");
+        let (server, _) = listener.accept().await.expect("accept");
+        let permits = Arc::new(Semaphore::new(2));
+        let permit = Arc::clone(&permits).acquire_owned().await.expect("permit");
+        // header_timeout = 15ms => write_timeout = 45ms.
+        let mut wrapped = HeaderTimeoutStream::new(server, permit, Duration::from_millis(15));
+        let n = wrapped.write(b"ok").await.expect("initial write succeeds");
+        assert_eq!(n, 2);
+        // Let the cumulative write deadline expire before calling flush.
+        tokio::time::sleep(Duration::from_millis(65)).await;
+        let err = wrapped
+            .flush()
+            .await
+            .expect_err("flush after expired write deadline must time out");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        // Shutdown clears any residual write_deadline cleanly.
+        wrapped.shutdown().await.expect("shutdown succeeds");
+        drop(wrapped);
+        assert_eq!(permits.available_permits(), 2);
+    }
 }
