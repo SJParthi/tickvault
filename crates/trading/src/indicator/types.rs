@@ -63,6 +63,42 @@ impl RingBuffer {
         old
     }
 
+    /// Pushes `value` and returns the element exiting a sliding window of
+    /// `window` ticks.
+    ///
+    /// - When `window == 0`: pure no-op returning `None` (leaves `data`, `head`,
+    ///   and `count` untouched so disabled-window calls cannot corrupt a later
+    ///   non-zero window).
+    /// - When `window >= 1`: clamps to `1..=INDICATOR_RING_BUFFER_CAPACITY` (`64`),
+    ///   returning `None` while fewer than `effective_window` elements have been
+    ///   pushed. Reads the exiting slot *before* writing `value`, so
+    ///   `window == INDICATOR_RING_BUFFER_CAPACITY` (64) evicts the exact slot
+    ///   about to be overwritten without off-by-one wrap corruption.
+    ///
+    /// # Performance
+    /// O(1) — at most one conditional array read, one array write, two bitmask ops.
+    #[inline(always)]
+    #[allow(clippy::arithmetic_side_effects, clippy::cast_possible_truncation)] // APPROVED: bitmask guarantees bounds in 0..64; count capped at 64 <= u16::MAX
+    pub fn push_windowed(&mut self, value: f64, window: u16) -> Option<f64> {
+        if window == 0 {
+            return None;
+        }
+        let write_idx = self.head as usize & Self::MASK;
+        let effective_window = (window as usize).min(INDICATOR_RING_BUFFER_CAPACITY);
+        let evicted = if (self.count as usize) >= effective_window {
+            let evict_idx = write_idx.wrapping_sub(effective_window) & Self::MASK;
+            Some(self.data[evict_idx])
+        } else {
+            None
+        };
+        self.data[write_idx] = value;
+        self.head = (write_idx.wrapping_add(1) & Self::MASK) as u16;
+        if (self.count as usize) < INDICATOR_RING_BUFFER_CAPACITY {
+            self.count = self.count.wrapping_add(1);
+        }
+        evicted
+    }
+
     /// Returns the number of elements currently stored.
     #[inline(always)]
     pub const fn len(&self) -> u16 {
@@ -438,17 +474,24 @@ impl Default for IndicatorParams {
 
 impl IndicatorParams {
     /// Computes EMA smoothing factor: `2 / (period + 1)`.
+    ///
+    /// Clamps `period == 0` to `1` (`alpha = 1.0`) so a misconfigured zero
+    /// period cannot yield `alpha = 2.0` (`1 - alpha = -1.0`), which would
+    /// make the recursive EMA oscillate and diverge.
     #[inline(always)]
-    #[allow(clippy::arithmetic_side_effects)] // APPROVED: period is >= 1 by construction, division is safe
+    #[allow(clippy::arithmetic_side_effects)] // APPROVED: period.max(1) >= 1, denominator >= 2.0
     pub fn ema_alpha(period: u16) -> f64 {
-        2.0 / (f64::from(period) + 1.0)
+        2.0 / (f64::from(period.max(1)) + 1.0)
     }
 
     /// Computes Wilder's smoothing factor: `1 / period`.
+    ///
+    /// Clamps `period == 0` to `1` (`factor = 1.0`) so a misconfigured zero
+    /// period cannot divide by zero (`+Inf`) and poison RSI/ATR/ADX with `NaN`.
     #[inline(always)]
-    #[allow(clippy::arithmetic_side_effects)] // APPROVED: period is >= 1 by construction
+    #[allow(clippy::arithmetic_side_effects)] // APPROVED: period.max(1) >= 1, denominator >= 1.0
     pub fn wilder_factor(period: u16) -> f64 {
-        1.0 / f64::from(period)
+        1.0 / f64::from(period.max(1))
     }
 }
 
@@ -988,5 +1031,83 @@ mod tests {
         assert_eq!(snap.sma, 0.0);
         assert_eq!(snap.vwap, 99.5);
         assert_eq!(snap.rsi, 0.0);
+    }
+
+    // -----------------------------------------------------------------------
+    // §28.8 BUG-1 — RingBuffer::push_windowed & zero-period math safety
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_push_windowed_evicts_exact_window_across_wraps() {
+        let mut rb = RingBuffer::new();
+        for i in 1..=200_u32 {
+            let v = f64::from(i);
+            let evicted = rb.push_windowed(v, 5);
+            if i <= 5 {
+                assert_eq!(evicted, None, "window=5 must not evict at tick {i}");
+            } else {
+                assert_eq!(
+                    evicted,
+                    Some(f64::from(i - 5)),
+                    "window=5 must evict tick {} at tick {i}",
+                    i - 5
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_push_windowed_full_capacity_64_and_over_cap_clamped() {
+        let cap = INDICATOR_RING_BUFFER_CAPACITY as u32;
+        for window in [cap as u16, (cap as u16).saturating_add(50)] {
+            let mut rb = RingBuffer::new();
+            for i in 1..=(cap * 3) {
+                let evicted = rb.push_windowed(f64::from(i), window);
+                if i <= cap {
+                    assert_eq!(evicted, None, "window={window} must not evict at tick {i}");
+                } else {
+                    assert_eq!(
+                        evicted,
+                        Some(f64::from(i - cap)),
+                        "window={window} must evict tick {} at tick {i}",
+                        i - cap
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_push_windowed_period_one_and_zero() {
+        let mut rb1 = RingBuffer::new();
+        assert_eq!(rb1.push_windowed(10.0, 1), None);
+        assert_eq!(rb1.push_windowed(20.0, 1), Some(10.0));
+        for i in 3..=130_u32 {
+            assert_eq!(
+                rb1.push_windowed(f64::from(i * 10), 1),
+                Some(f64::from((i - 1) * 10))
+            );
+        }
+
+        let mut rb0 = RingBuffer::new();
+        for i in 1..=100_u32 {
+            assert_eq!(rb0.push_windowed(f64::from(i), 0), None);
+        }
+        assert!(rb0.is_empty(), "window=0 must be a pure no-op");
+        // Switching 0 -> 1 -> 0 -> 1 must never evict a value from a disabled window=0 call.
+        assert_eq!(rb0.push_windowed(10.0, 1), None);
+        assert_eq!(rb0.len(), 1);
+        assert_eq!(rb0.push_windowed(999.0, 0), None);
+        assert_eq!(rb0.len(), 1);
+        assert_eq!(rb0.push_windowed(20.0, 1), Some(10.0));
+        assert_eq!(rb0.len(), 2);
+    }
+
+    #[test]
+    fn test_zero_period_ema_alpha_and_wilder_factor_clamped_to_one() {
+        assert_eq!(IndicatorParams::ema_alpha(0), 1.0);
+        assert_eq!(IndicatorParams::wilder_factor(0), 1.0);
+        assert!(IndicatorParams::ema_alpha(0).is_finite());
+        assert!(IndicatorParams::wilder_factor(0).is_finite());
     }
 }
