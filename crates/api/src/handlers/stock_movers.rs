@@ -923,30 +923,26 @@ pub async fn get_stock_movers(
         (universe, "miss")
     };
     drop(slot);
-    let (reply, body) = match select_json(&universe, &filter) {
-        Ok(pair) => pair,
-        Err(_) => {
-            return (
-                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                "Movers unavailable",
-            )
-                .into_response();
+    let json_body = select_json(&universe, &filter).and_then(|(reply, body)| {
+        if market_open != tickvault_common::market_hours::is_trading_session_now()
+            || !reply.valid_at(chrono::Utc::now().timestamp(), &filter)
+        {
+            serde_json::to_string(&Reply::error(
+                BridgeError::Busy,
+                chrono::Utc::now().timestamp(),
+            ))
+        } else {
+            Ok(body)
         }
-    };
-    if market_open != tickvault_common::market_hours::is_trading_session_now()
-        || !reply.valid_at(chrono::Utc::now().timestamp(), &filter)
-    {
-        let busy = Reply::error(BridgeError::Busy, chrono::Utc::now().timestamp());
-        return match serde_json::to_string(&busy) {
-            Ok(busy_body) => cached_json_response(busy_body, cache_label),
-            Err(_) => (
-                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                "Movers unavailable",
-            )
-                .into_response(),
-        };
+    });
+    match json_body {
+        Ok(body) => cached_json_response(body, cache_label),
+        Err(_) => (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            "Movers unavailable",
+        )
+            .into_response(),
     }
-    cached_json_response(body, cache_label)
 }
 
 /// Test-only: one filter's reply through the production path (build the

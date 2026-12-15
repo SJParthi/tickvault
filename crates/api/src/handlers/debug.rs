@@ -258,20 +258,14 @@ fn read_tail_inner(
             let header = format!(
                 "{{\"truncated\":true,\"file_bytes\":{file_bytes},\"served_bytes\":{served_bytes}}}\n"
             );
-            let hlen = header.len();
-            if hlen <= payload_start {
-                raw[..hlen].copy_from_slice(header.as_bytes());
-                raw.copy_within(payload_start.., hlen);
-                raw.truncate(hlen + served_bytes);
-                String::from_utf8(raw).unwrap_or_default()
-            } else {
-                let mut out = String::with_capacity(hlen + served_bytes);
-                out.push_str(&header);
-                if let Ok(payload) = std::str::from_utf8(&raw[payload_start..]) {
-                    out.push_str(payload);
-                }
-                out
-            }
+            // `MAX_TRUNCATION_HEADER_BYTES` (96) always exceeds the maximum
+            // formatted header length (89 bytes even for two `u64::MAX` values),
+            // and `payload_start >= prefix_pad == 96`.
+            let hlen = header.len().min(payload_start);
+            raw[..hlen].copy_from_slice(&header.as_bytes()[..hlen]);
+            raw.copy_within(payload_start.., hlen);
+            raw.truncate(hlen + served_bytes);
+            String::from_utf8(raw).unwrap_or_default()
         } else {
             if payload_start > 0 {
                 raw.copy_within(payload_start.., 0);
@@ -2197,6 +2191,61 @@ mod tests {
             payload.contains('\u{FFFD}'),
             "invalid bytes must become U+FFFD"
         );
+
+        // Non-truncated invalid UTF-8 tail (`prepend_header == false`).
+        let small_bad = tmp.path().join("errors.jsonl.2026-12-15-12");
+        fs::write(&small_bad, [b'{', 0xff, b'}', b'\n']).unwrap();
+        let tail_small_bad =
+            read_tail_inner(&small_bad, 1024, false).expect("read small invalid utf8 tail");
+        assert!(!tail_small_bad.truncated);
+        assert!(tail_small_bad.body.contains('\u{FFFD}'));
+
+        // `read_to_string_capped_sync` covers Ok, NotFound, TooLarge, InvalidData, and Io (dir).
+        let ok_file = tmp.path().join("small.txt");
+        fs::write(&ok_file, "hello").unwrap();
+        assert_eq!(
+            read_to_string_capped_sync(&ok_file, 16).expect("ok read"),
+            "hello"
+        );
+        assert!(matches!(
+            read_to_string_capped_sync(&tmp.path().join("missing.txt"), 16),
+            Err(CappedReadError::NotFound)
+        ));
+        assert!(matches!(
+            read_to_string_capped_sync(&ok_file, 3),
+            Err(CappedReadError::TooLarge)
+        ));
+        assert!(matches!(
+            read_to_string_capped_sync(&small_bad, 1024),
+            Err(CappedReadError::Io(_))
+        ));
+        assert!(matches!(
+            read_to_string_capped_sync(tmp.path(), 16),
+            Err(CappedReadError::Io(_))
+        ));
+
+        // `build_cross_verify_response_blocking` covers NotFound, ReadFailed, and Ok+summary.
+        let missing_csv = tmp.path().join("cross-verify-1m-2026-12-15.csv");
+        assert!(matches!(
+            build_cross_verify_response_blocking(tmp.path(), &missing_csv),
+            CrossVerifyOutcome::NotFound
+        ));
+        fs::write(&missing_csv, [0xff, 0xfe, b'\n']).unwrap();
+        assert!(matches!(
+            build_cross_verify_response_blocking(tmp.path(), &missing_csv),
+            CrossVerifyOutcome::ReadFailed
+        ));
+        fs::write(&missing_csv, "col1,col2\nrow1,val1\n").unwrap();
+        let summary_file = tmp.path().join("cross-verify-1m-2026-12-15.summary.json");
+        fs::write(&summary_file, r#"{"compared":10,"mismatches":1}"#).unwrap();
+        let CrossVerifyOutcome::Ok(json_body) =
+            build_cross_verify_response_blocking(tmp.path(), &missing_csv)
+        else {
+            panic!("expected Ok cross-verify outcome");
+        };
+        let parsed: serde_json::Value = serde_json::from_str(&json_body).expect("valid json");
+        assert_eq!(parsed["mismatch_rows"], 1);
+        assert_eq!(parsed["summary"]["compared"], 10);
     }
 
     #[tokio::test]
