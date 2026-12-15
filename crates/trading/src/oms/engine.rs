@@ -37,7 +37,7 @@ use super::idempotency::CorrelationTracker;
 use super::order_readiness::{OrderReadinessState, ReadinessRefusal, evaluate_order_readiness};
 use super::placement_telemetry::{self, PaperTradeRecord, PlacementLatency};
 use super::rate_limiter::{OrderBudget, OrderRateLimiter};
-use super::reconciliation::reconcile_orders_with_aliases;
+use super::reconciliation::reconcile_orders_with_active_aliases;
 
 mod order_book;
 mod safety_snapshot;
@@ -871,7 +871,7 @@ impl OrderManagementSystem {
 
         // Step 1: Rate limiter check (runs even in dry-run for realistic simulation)
         self.check_order_book_capacity()?;
-        self.order_budget.try_consume(now_epoch_s())?;
+        self.order_budget.try_consume_now()?;
 
         if let Err(err) = self.rate_limiter.check() {
             self.order_budget.give_back(); // B2 review: nothing sent
@@ -1070,7 +1070,8 @@ impl OrderManagementSystem {
         // Step 6: Create ManagedOrder with status from Dhan response.
         // Dhan can return TRADED or REJECTED immediately; default to Transit if unparsable.
         validation::validate_live_response_order_id(&response.order_id)?;
-        let initial_status = resolve_initial_status(&response.order_status);
+        let (initial_status, needs_reconciliation) =
+            resolve_initial_placement_status(&response.order_status);
 
         let order = ManagedOrder {
             order_id: response.order_id.clone(),
@@ -1090,7 +1091,7 @@ impl OrderManagementSystem {
             lot_size: request.lot_size,
             created_at_us: now_us,
             updated_at_us: now_us,
-            needs_reconciliation: false,
+            needs_reconciliation,
             modification_count: 0,
         };
 
@@ -1170,7 +1171,7 @@ impl OrderManagementSystem {
         validate_disclosed_quantity(request.quantity, request.disclosed_quantity)
             .map_err(|reason| OmsError::RiskRejected { reason })?;
 
-        self.order_budget.try_consume(now_epoch_s())?;
+        self.order_budget.try_consume_now()?;
 
         self.rate_and_circuit_or_give_back()?;
 
@@ -1293,7 +1294,7 @@ impl OrderManagementSystem {
 
         // Cancel is exposure-reducing and creates no new order entry: never
         // block it on MAX_TRACKED_ORDERS capacity.
-        self.order_budget.try_consume(now_epoch_s())?;
+        self.order_budget.try_consume_now()?;
 
         self.rate_and_circuit_or_give_back()?;
 
@@ -1392,6 +1393,21 @@ impl OrderManagementSystem {
         } else if let Some(canonical) = self.order_no_aliases.get(order_id) {
             Some(canonical.clone())
         } else if !update.correlation_id.is_empty() {
+            if self.correlations.is_multi_slice(&update.correlation_id) {
+                let flagged = self
+                    .orders
+                    .flag_reconciliation_for_correlation(&update.correlation_id);
+                error!(
+                    code = ErrorCode::OmsGapReconciliation.code_str(),
+                    order_no = %update.order_no,
+                    correlation_id = %update.correlation_id,
+                    status = %update.status,
+                    flagged_slices = flagged,
+                    "OMS-GAP-02: unknown broker order_no on multi-slice correlation_id — \
+                     refusing correlation-fallback aliasing; flagged slices for reconciliation"
+                );
+                return Ok(None);
+            }
             self.correlations
                 .get_order_id(&update.correlation_id)
                 .cloned()
@@ -1764,8 +1780,12 @@ impl OrderManagementSystem {
             .get_all_orders(access_token.expose_secret())
             .await?;
 
-        let (report, updates) =
-            reconcile_orders_with_aliases(self.orders.map(), &self.order_no_aliases, &dhan_orders);
+        let (report, updates) = reconcile_orders_with_active_aliases(
+            self.orders.map(),
+            self.orders.active_entries().map(|(k, o)| (k.as_ref(), o)),
+            &self.order_no_aliases,
+            &dhan_orders,
+        );
 
         // Apply corrections (status + fill data).
         //
@@ -2300,6 +2320,8 @@ impl OrderManagementSystem {
 
         let entry_order_id = response.order_id.clone();
         let initial_status = resolve_initial_status(&response.order_status);
+        let (entry_status, entry_needs_reconciliation) =
+            resolve_initial_placement_status(&response.order_status);
 
         // Leg snapshot: every parseable leg from the response; the entry
         // snapshot is synthesized from the top level when absent.
@@ -2366,13 +2388,13 @@ impl OrderManagementSystem {
             quantity: request.quantity,
             price: request.price,
             trigger_price: 0.0,
-            status: initial_status,
+            status: entry_status,
             traded_qty: 0,
             avg_traded_price: 0.0,
             lot_size: request.lot_size,
             created_at_us: now_us,
             updated_at_us: now_us,
-            needs_reconciliation: false,
+            needs_reconciliation: entry_needs_reconciliation,
             modification_count: 0,
         };
         let managed = ManagedSuperOrder {
@@ -2936,7 +2958,8 @@ impl OrderManagementSystem {
         }
 
         // CONFIRM parses to Triggered (state_machine.rs); Transit fallback.
-        let initial_status = resolve_initial_status(&response.order_status);
+        let (initial_status, needs_reconciliation) =
+            resolve_initial_placement_status(&response.order_status);
         let order = ManagedOrder {
             order_id: response.order_id.clone(),
             correlation_id: correlation_id.clone(),
@@ -2955,7 +2978,7 @@ impl OrderManagementSystem {
             lot_size: 1,
             created_at_us: now_us,
             updated_at_us: now_us,
-            needs_reconciliation: false,
+            needs_reconciliation,
             modification_count: 0,
         };
 
@@ -3045,7 +3068,9 @@ impl OrderManagementSystem {
                 counter!("tv_orders_placed_total", "mode" => "paper").increment(1);
                 order_ids.push(paper_order_id);
             }
-            if let Some(first) = order_ids.first() {
+            if order_ids.len() > 1 {
+                self.correlations.track_multi_slice(&correlation_id);
+            } else if let Some(first) = order_ids.first() {
                 self.correlations.track(correlation_id, first.clone());
             }
 
@@ -3150,16 +3175,33 @@ impl OrderManagementSystem {
         // log; every tracked row is reconciliation-flagged below (M3), so
         // the REST reconcile recovers the true book state.
         let slice_cap = usize::try_from(exit_rules::MAX_ORDER_SLICES).unwrap_or(usize::MAX);
-        if responses.len() > slice_cap {
+        let remaining_book_cap = Self::MAX_TRACKED_ORDERS.saturating_sub(self.orders.len());
+        let effective_cap = slice_cap.min(remaining_book_cap);
+        if responses.len() > effective_cap {
+            let truncated_ids: Vec<String> = responses[effective_cap..]
+                .iter()
+                .take(16)
+                .map(|r| {
+                    if exit_rules::is_valid_order_id(&r.order_id) {
+                        r.order_id.clone()
+                    } else {
+                        format!("<malformed len={}>", r.order_id.len())
+                    }
+                })
+                .collect();
             error!(
                 code = ErrorCode::ExitOrder01ExecutionDegraded.code_str(),
                 correlation_id = %correlation_id,
                 returned = responses.len(),
-                cap = slice_cap,
-                "slicing response anomaly — row count exceeds MAX_ORDER_SLICES; \
-                 tracking only the first rows (all reconciliation-flagged)"
+                cap = effective_cap,
+                slice_cap,
+                remaining_book_cap,
+                truncated_ids = ?truncated_ids,
+                "slicing response anomaly — row count exceeds effective cap; \
+                 tracking only the first rows to preserve MAX_TRACKED_ORDERS \
+                 (all tracked rows reconciliation-flagged)"
             );
-            responses.truncate(slice_cap);
+            responses.truncate(effective_cap);
         }
 
         // L3: ONE malformed server-supplied id refuses the WHOLE response —
@@ -3224,7 +3266,7 @@ impl OrderManagementSystem {
                 quantity,
                 price: request.price,
                 trigger_price: request.trigger_price,
-                status: resolve_initial_status(&resp.order_status),
+                status: resolve_initial_placement_status(&resp.order_status).0,
                 traded_qty: 0,
                 avg_traded_price: 0.0,
                 lot_size: request.lot_size,
@@ -3239,7 +3281,9 @@ impl OrderManagementSystem {
             counter!("tv_orders_placed_total", "mode" => "live").increment(1);
             order_ids.push(resp.order_id.clone());
         }
-        if let Some(first) = order_ids.first() {
+        if order_ids.len() > 1 {
+            self.correlations.track_multi_slice(&correlation_id);
+        } else if let Some(first) = order_ids.first() {
             self.correlations.track(correlation_id, first.clone());
         }
 
@@ -3302,7 +3346,7 @@ impl OrderManagementSystem {
         // Step 1: the probe consumes the shared GCRA — dry-run included.
         // Read-only execution verification creates no new order entry and must
         // never be blocked by MAX_TRACKED_ORDERS.
-        self.order_budget.try_consume(now_epoch_s())?;
+        self.order_budget.try_consume_now()?;
         if let Err(err) = self.rate_limiter.check() {
             self.order_budget.give_back(); // B2 review: nothing sent
             return Err(err);
@@ -3473,7 +3517,7 @@ impl OrderManagementSystem {
     /// (modify/cancel) — exempt from `MAX_TRACKED_ORDERS` capacity cap so
     /// protective exits and cancellations are never blocked when full.
     fn check_existing_order_gates(&mut self) -> Result<(), OmsError> {
-        self.order_budget.try_consume(now_epoch_s())?;
+        self.order_budget.try_consume_now()?;
 
         if let Err(err) = self.rate_limiter.check() {
             self.order_budget.give_back(); // B2 review: nothing sent
@@ -4460,6 +4504,18 @@ fn check_modification_limit(modification_count: u32, order_id: &str) -> Result<(
 /// Pure function.
 fn resolve_initial_status(response_status: &str) -> OrderStatus {
     parse_order_status(response_status).unwrap_or(OrderStatus::Transit)
+}
+
+/// Resolves initial `ManagedOrder` status + `needs_reconciliation` from a
+/// placement response (`traded_qty == 0`). Never marks an unfilled order
+/// terminal `Traded` on placement: keeps it `Pending` (`needs_reconciliation = true`)
+/// so `OrderBook` active set, `OrderTracker`, safety checkpoints, and multi-fill
+/// `PART_TRADED -> TRADED` updates all work until real fill quantities arrive.
+fn resolve_initial_placement_status(response_status: &str) -> (OrderStatus, bool) {
+    match resolve_initial_status(response_status) {
+        OrderStatus::Traded => (OrderStatus::Pending, true),
+        other => (other, false),
+    }
 }
 
 // ---------------------------------------------------------------------------

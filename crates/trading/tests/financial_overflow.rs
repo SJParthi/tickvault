@@ -30,18 +30,51 @@ fn make_engine_custom(max_loss_pct: f64, max_lots: u32, capital: f64) -> RiskEng
 #[test]
 fn overflow_max_i32_order_lots() {
     let mut engine = make_engine_custom(2.0, u32::MAX, f64::MAX / 2.0);
-    // Order with i32::MAX lots — should not panic
+    // With max_lots = u32::MAX, i32::MAX <= u32::MAX is approved without overflow.
     let result = engine.check_order(1001, i32::MAX);
-    // Will be rejected due to position limit (i32::MAX > u32 threshold depends on config)
-    let _ = result; // Just assert no panic
+    assert!(
+        result.is_approved(),
+        "i32::MAX lots under u32::MAX cap must be approved cleanly, got {result:?}"
+    );
+    // Under a tight cap (100 lots), i32::MAX MUST be rejected with PositionLimitExceeded.
+    let mut tight = make_engine();
+    let rejected = tight.check_order(1001, i32::MAX);
+    assert!(
+        !rejected.is_approved(),
+        "i32::MAX lots under 100-lot cap must be rejected"
+    );
+    assert!(matches!(
+        rejected,
+        tickvault_trading::risk::types::RiskCheck::Rejected {
+            breach: RiskBreach::PositionSizeLimitExceeded,
+            ..
+        }
+    ));
 }
 
 #[test]
 fn overflow_min_i32_order_lots() {
     let mut engine = make_engine_custom(2.0, u32::MAX, 1_000_000.0);
-    // Negative max lots (sell side)
+    // Negative extreme (i32::MIN): unsigned_abs() == 2^31 <= u32::MAX — no panic/overflow.
     let result = engine.check_order(1001, i32::MIN);
-    let _ = result; // No panic
+    assert!(
+        result.is_approved(),
+        "i32::MIN lots under u32::MAX cap must use unsigned_abs without overflow"
+    );
+    // Under a tight cap (100 lots), i32::MIN MUST be rejected (never wrapped positive/small).
+    let mut tight = make_engine();
+    let rejected = tight.check_order(1001, i32::MIN);
+    assert!(
+        !rejected.is_approved(),
+        "i32::MIN lots under 100-lot cap must be rejected"
+    );
+    assert!(matches!(
+        rejected,
+        tickvault_trading::risk::types::RiskCheck::Rejected {
+            breach: RiskBreach::PositionSizeLimitExceeded,
+            ..
+        }
+    ));
 }
 
 #[test]

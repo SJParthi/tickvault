@@ -336,44 +336,56 @@ impl ExpiryScopeAuditWriter {
     /// # Errors
     /// Propagates ILP buffer errors.
     pub fn append_row(&mut self, r: &ExpiryScopeRow) -> Result<()> {
-        self.buffer
-            .table(EXPIRY_SCOPE_AUDIT_TABLE)
-            .context("table")?
-            .symbol("feed", r.feed.as_str())
-            .context("feed")?
-            .symbol("verdict", r.verdict)
-            .context("verdict")?
-            .symbol("reason", r.reason)
-            .context("reason")?
-            .column_ts(
-                "trading_date_ist",
-                TimestampNanos::new(r.trading_date_ist_nanos()),
-            )
-            .context("trading_date_ist")?
-            .column_i64("rows_read", r.rows_read)
-            .context("rows_read")?
-            .column_i64("contracts_checked", r.contracts_checked)
-            .context("contracts_checked")?
-            .column_i64("off_expiry", r.off_expiry)
-            .context("off_expiry")?
-            .column_i64("expired", r.expired)
-            .context("expired")?
-            .column_i64("unlabelled", r.unlabelled)
-            .context("unlabelled")?
-            .column_i64("unknown_underlying", r.unknown_underlying)
-            .context("unknown_underlying")?
-            .column_i64("malformed_labels", r.malformed_labels)
-            .context("malformed_labels")?
-            .column_i64("label_mismatch", r.label_mismatch)
-            .context("label_mismatch")?
-            .column_i64("unresolved", r.unresolved)
-            .context("unresolved")?
-            .column_i64("subscribe_refused", r.subscribe_refused)
-            .context("subscribe_refused")?
-            .column_str("sample_offender", r.bounded_sample())
-            .context("sample_offender")?
-            .at(TimestampNanos::new(r.checked_at_ist_nanos))
-            .context("designated timestamp")?;
+        self.buffer.set_marker().context("set_marker")?;
+        let append_res: Result<()> = (|| {
+            self.buffer
+                .table(EXPIRY_SCOPE_AUDIT_TABLE)
+                .context("table")?
+                .symbol("feed", r.feed.as_str())
+                .context("feed")?
+                .symbol("verdict", r.verdict)
+                .context("verdict")?
+                .symbol("reason", r.reason)
+                .context("reason")?
+                .column_ts(
+                    "trading_date_ist",
+                    TimestampNanos::new(r.trading_date_ist_nanos()),
+                )
+                .context("trading_date_ist")?
+                .column_i64("rows_read", r.rows_read)
+                .context("rows_read")?
+                .column_i64("contracts_checked", r.contracts_checked)
+                .context("contracts_checked")?
+                .column_i64("off_expiry", r.off_expiry)
+                .context("off_expiry")?
+                .column_i64("expired", r.expired)
+                .context("expired")?
+                .column_i64("unlabelled", r.unlabelled)
+                .context("unlabelled")?
+                .column_i64("unknown_underlying", r.unknown_underlying)
+                .context("unknown_underlying")?
+                .column_i64("malformed_labels", r.malformed_labels)
+                .context("malformed_labels")?
+                .column_i64("label_mismatch", r.label_mismatch)
+                .context("label_mismatch")?
+                .column_i64("unresolved", r.unresolved)
+                .context("unresolved")?
+                .column_i64("subscribe_refused", r.subscribe_refused)
+                .context("subscribe_refused")?
+                .column_str("sample_offender", r.bounded_sample())
+                .context("sample_offender")?
+                .at(TimestampNanos::new(r.checked_at_ist_nanos))
+                .context("designated timestamp")?;
+            Ok(())
+        })();
+        if let Err(err) = append_res {
+            crate::audit_spill::rewind_ilp_buffer_after_error(
+                &mut self.buffer,
+                &mut self.pending,
+                None,
+            );
+            return Err(err);
+        }
         self.pending = self.pending.saturating_add(1);
         Ok(())
     }

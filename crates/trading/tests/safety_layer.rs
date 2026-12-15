@@ -784,8 +784,27 @@ mod risk_edge_cases {
         engine.record_fill(1002, -5, 200.0, 50);
         engine.record_fill(1003, 20, 300.0, 75);
 
-        // Verify total unrealized P&L is computed (doesn't panic with multiple positions).
-        let _pnl = engine.total_unrealized_pnl();
+        assert_eq!(engine.net_lots_for(1001), 10);
+        assert_eq!(engine.net_lots_for(1002), -5);
+        assert_eq!(engine.net_lots_for(1003), 20);
+        assert_eq!(engine.position(1001).unwrap().avg_entry_price, 100.0);
+        assert_eq!(engine.position(1002).unwrap().avg_entry_price, 200.0);
+        assert_eq!(engine.position(1003).unwrap().avg_entry_price, 300.0);
+
+        // Before mark-to-market updates, unrealized P&L starts at 0.0 and stays finite.
+        let initial_pnl = engine.total_unrealized_pnl();
+        assert!(initial_pnl.is_finite());
+        assert!((initial_pnl - 0.0).abs() < f64::EPSILON);
+
+        // Mark-to-market updates compute independent P&L across long & short positions:
+        // 1001: +10 * 25 * (102 - 100) = +500
+        // 1002: -5 * 50 * (198 - 200)  = +500
+        // 1003: +20 * 75 * (299 - 300) = -1500
+        // Total = -500.0
+        engine.update_market_price(1001, 102.0);
+        engine.update_market_price(1002, 198.0);
+        engine.update_market_price(1003, 299.0);
+        assert!((engine.total_unrealized_pnl() - (-500.0)).abs() < 1e-6);
     }
 }
 

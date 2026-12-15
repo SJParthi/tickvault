@@ -928,16 +928,37 @@ const RAW_REQUEST_MAX_TIMEOUT_SECS: u64 = 30;
 /// 2.5 MiB remain governed by the exact library throughput formula.
 pub const RAW_REQUEST_MAX_TIMEOUT: Duration = Duration::from_secs(RAW_REQUEST_MAX_TIMEOUT_SECS);
 
+/// The time one POST of `len` bytes may take for a given base timeout and
+/// minimum throughput (`bytes/s`), capped at [`RAW_REQUEST_MAX_TIMEOUT`].
+#[must_use]
+pub fn raw_request_timeout_with(
+    len: usize,
+    request_timeout: Duration,
+    min_throughput_bytes_per_sec: u64,
+) -> Duration {
+    let extra = if min_throughput_bytes_per_sec == 0 {
+        Duration::ZERO
+    } else {
+        #[allow(clippy::cast_precision_loss)]
+        // APPROVED: a byte count well below 2^52, clamped before Duration conversion
+        let secs = (len as f64 / min_throughput_bytes_per_sec as f64)
+            .min(RAW_REQUEST_MAX_TIMEOUT_SECS as f64);
+        Duration::from_secs_f64(secs)
+    };
+    request_timeout
+        .saturating_add(extra)
+        .min(RAW_REQUEST_MAX_TIMEOUT)
+}
+
 /// The time one POST of `len` bytes may take: the library's formula capped at
 /// [`RAW_REQUEST_MAX_TIMEOUT`].
 #[must_use]
 pub fn raw_request_timeout(len: usize) -> Duration {
-    #[allow(clippy::cast_precision_loss)]
-    // APPROVED: a byte count well below 2^52
-    let extra = len as f64 / RAW_REQUEST_MIN_THROUGHPUT_BYTES_PER_SEC as f64;
-    RAW_REQUEST_TIMEOUT
-        .saturating_add(Duration::from_secs_f64(extra))
-        .min(RAW_REQUEST_MAX_TIMEOUT)
+    raw_request_timeout_with(
+        len,
+        RAW_REQUEST_TIMEOUT,
+        RAW_REQUEST_MIN_THROUGHPUT_BYTES_PER_SEC,
+    )
 }
 
 /// One POST handed to the sender thread: the bytes, and where to put the
@@ -972,16 +993,47 @@ type RawJob = (
 pub struct RawIlpSender {
     jobs: mpsc::SyncSender<RawJob>,
     url: String,
+    request_timeout: Duration,
+    min_throughput_bytes_per_sec: u64,
 }
 
 impl RawIlpSender {
-    /// Starts the sender thread for `http://host:port/write`.
+    /// Starts the sender thread for `http://host:port/write` with the default
+    /// tick-writer request timeout and minimum throughput.
     ///
     /// # Errors
     /// The runtime, the client or the thread could not be built.
     pub fn new(host: &str, http_port: u16) -> Result<Self, String> {
+        Self::with_timeouts(
+            host,
+            http_port,
+            RAW_REQUEST_TIMEOUT,
+            RAW_REQUEST_MIN_THROUGHPUT_BYTES_PER_SEC,
+        )
+        .map_err(|err| err.to_string())
+    }
+
+    /// Starts the sender thread for `http://host:port/write` with caller-chosen
+    /// per-request base timeout and minimum throughput (`bytes/s`).
+    ///
+    /// # Errors
+    /// Returns a retryable [`TickIlpError::Send`] if the runtime, HTTP client,
+    /// or sender thread could not be built.
+    pub fn with_timeouts(
+        host: &str,
+        port: u16,
+        request_timeout: Duration,
+        min_throughput_bytes_per_sec: u64,
+    ) -> Result<Self, TickIlpError> {
+        let env_err = |msg: String| {
+            TickIlpError::Send(RawSendError {
+                message: msg,
+                status: None,
+                retryable: true,
+            })
+        };
         // APPROVED: the URL, once per writer
-        let url = format!("http://{host}:{http_port}/write");
+        let url = format!("http://{host}:{port}/write");
         let (jobs, rx) = mpsc::sync_channel::<RawJob>(1);
         // QuestDB is always reached directly: no proxy from the environment.
         let client = reqwest::Client::builder()
@@ -990,29 +1042,47 @@ impl RawIlpSender {
             // another host (security review, 2026-10-30).
             .redirect(reqwest::redirect::Policy::none())
             .build()
-            .map_err(|err| format!("ILP HTTP client: {err}"))?;
+            .map_err(|err| env_err(format!("ILP HTTP client: {err}")))?;
         let thread_url = url.clone(); // APPROVED: once per writer
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
-            .map_err(|err| format!("ILP HTTP runtime: {err}"))?;
+            .map_err(|err| env_err(format!("ILP HTTP runtime: {err}")))?;
         std::thread::Builder::new()
             .name("tv-tick-ilp-http".to_owned())
             .spawn(move || {
                 while let Ok((body, reply)) = rx.recv() {
-                    let outcome = runtime.block_on(post_once(&client, &thread_url, body));
+                    let outcome = runtime.block_on(post_once(
+                        &client,
+                        &thread_url,
+                        body,
+                        request_timeout,
+                        min_throughput_bytes_per_sec,
+                    ));
                     // The caller waits for this; gone means it shut down.
                     let _receiver_gone = reply.send(outcome);
                 }
             })
-            .map_err(|err| format!("ILP HTTP thread: {err}"))?;
-        Ok(Self { jobs, url })
+            .map_err(|err| env_err(format!("ILP HTTP thread: {err}")))?;
+        Ok(Self {
+            jobs,
+            url,
+            request_timeout,
+            min_throughput_bytes_per_sec,
+        })
     }
 
     /// The `/write` URL.
     #[must_use]
     pub fn url(&self) -> &str {
         &self.url
+    }
+
+    /// Effective per-attempt HTTP timeout for a payload of `len` bytes under
+    /// this sender's configured base timeout and minimum throughput.
+    #[must_use]
+    pub fn timeout_for(&self, len: usize) -> Duration {
+        raw_request_timeout_with(len, self.request_timeout, self.min_throughput_bytes_per_sec)
     }
 
     /// Sends `buffer`'s bytes. On success the buffer is cleared (as the
@@ -1077,14 +1147,17 @@ fn gone(url: &str) -> RawSendError {
     }
 }
 
-/// One POST, the library's request with the tick writer's settings. Returns
-/// the bytes whatever the outcome.
+/// One POST, the library's request with the configured timeout settings.
+/// Returns the bytes whatever the outcome.
 async fn post_once(
     client: &reqwest::Client,
     url: &str,
     body: Vec<u8>,
+    request_timeout: Duration,
+    min_throughput_bytes_per_sec: u64,
 ) -> (Vec<u8>, Result<(), RawSendError>) {
-    let timeout = raw_request_timeout(body.len());
+    let timeout =
+        raw_request_timeout_with(body.len(), request_timeout, min_throughput_bytes_per_sec);
     let payload = bytes::Bytes::from(body);
     let sent = client
         .post(url)

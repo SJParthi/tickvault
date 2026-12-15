@@ -1238,4 +1238,380 @@ mod replay_direct {
         }
     }
 }
+
+/// Wave-30 financial boundary + interleaved multi-instrument monotonic test for `parse_candles`.
+#[test]
+fn test_parse_candles_boundary_interleaved_and_extreme_values() {
+    let h = "ts_ist,security_id,exchange_segment,timeframe,open,high,low,close,volume\n";
+    // Empty file and header-only boundaries.
+    assert!(parse_candles("c", b"").is_err());
+    assert!(matches!(
+        parse_candles("c", h.as_bytes()),
+        Err(Refusal::EmptyCandles)
+    ));
+    // Interleaved multi-instrument stream: instrument 1 drops backwards across an
+    // intervening instrument 2 bar — MUST be rejected.
+    let interleaved_oob = format!(
+        "{h}\
+         2026-10-27T09:16:00,1,1,1m,10,12,9,11,100\n\
+         2026-10-27T09:15:00,2,1,1m,20,22,19,21,200\n\
+         2026-10-27T09:15:00,1,1,1m,10,12,9,11,100\n"
+    );
+    let err = parse_candles("c", interleaved_oob.as_bytes()).unwrap_err();
+    assert!(
+        err.to_string().contains("does not rise"),
+        "interleaved backwards bar for same (key, tf) must fail: {err}"
+    );
+    // Duplicate timestamp across intervening instrument — MUST also fail.
+    let interleaved_dup = format!(
+        "{h}\
+         2026-10-27T09:15:00,1,1,1m,10,12,9,11,100\n\
+         2026-10-27T09:15:00,2,1,1m,20,22,19,21,200\n\
+         2026-10-27T09:15:00,1,1,1m,10,12,9,11,100\n"
+    );
+    assert!(parse_candles("c", interleaved_dup.as_bytes()).is_err());
+
+    // Valid interleaved stream with zero volume and u64::MAX volume boundary.
+    let valid_interleaved = format!(
+        "{h}\
+         2026-10-27T09:15:00,1,1,1m,0.0,0.0,0.0,0.0,0\n\
+         2026-10-27T09:15:00,2,1,1m,100.0,100.0,100.0,100.0,{}\n\
+         2026-10-27T09:16:00,1,1,1m,1.0,2.0,0.5,1.5,1\n\
+         2026-10-27T09:15:00,1,1,5m,1.0,2.0,0.5,1.5,1\n",
+        u64::MAX
+    );
+    let parsed = parse_candles("c", valid_interleaved.as_bytes()).unwrap();
+    assert_eq!(parsed.len(), 4);
+    assert_eq!(parsed[0].volume, 0);
+    assert_eq!(parsed[1].volume, u64::MAX);
+}
+
+/// Wave-30 OOM guard: `v4294967295` finishes in O(1) with bounded `gaps` and compact `gap_ranges`.
+#[test]
+fn test_pick_version_extreme_u32_max_no_oom() {
+    let p = pick_version(["v4294967295"]);
+    assert_eq!(p.newest, Some(u32::MAX));
+    assert_eq!(p.gap_ranges, vec![(1, u32::MAX - 1)]);
+    assert_eq!(p.missing_count, u64::from(u32::MAX - 1));
+    assert_eq!(p.gaps.len(), super::select::MAX_ENUMERATED_GAPS);
+    assert_eq!(p.gaps[0], 1);
+}
+
+/// Wave-30 HIGH fix: corrupt `pdates[1]` fails closed instead of silently skipping `gates::sanity`.
+#[test]
+fn test_loader_corrupt_previous_param_snapshot_fails_closed() {
+    let root = temp_root();
+    let vdir = write_version(&root, 1, true, BARS);
+    write_params(&vdir, "2026-10-28", 1.0, true);
+    write_params(&vdir, "2026-10-29", 10.0, true); // +900% jump vs 2026-10-28!
+    write_universe(
+        &root,
+        "2026-10-29",
+        r#"[{"security_id":2885,"exchange_segment":1}]"#,
+    );
+    // Tamper with the older snapshot's params.json (breaks its manifest hash).
+    std::fs::write(vdir.join("params/2026-10-28/params.json"), "{corrupt").unwrap();
+    let (out, alerts) = run(&root, None);
+    assert!(
+        out.live.is_none(),
+        "corrupt previous parameter snapshot must fail closed rather than skip sanity gate"
+    );
+    assert_eq!(alerts.alerts.len(), 1);
+    assert!(
+        refusal_text(&out).contains("previous parameter snapshot"),
+        "{}",
+        refusal_text(&out)
+    );
+}
+
+/// Wave-30 HIGH fix: failed `loader::load` and `SwapRefused` in `apply_with_engine`
+/// never leave the live StrategyEngine configured with `v2` or check-file subset.
+#[test]
+fn test_loader_and_apply_with_engine_restore_previous_on_refusal_and_swap_refused() {
+    use super::engine::{BarInput, IntentSink, StrategyEngine, TickInput};
+    use super::recipe::{ParamSnapshot, Recipe};
+    use super::swap::apply_with_engine;
+
+    struct RecordingEngine {
+        inner: ReferenceDouble,
+        last_version: u32,
+        last_universe: Vec<InstrumentKey>,
+    }
+    impl StrategyEngine for RecordingEngine {
+        fn configure(
+            &mut self,
+            recipe: &Recipe,
+            params: Option<&ParamSnapshot>,
+            universe: &[InstrumentKey],
+        ) -> Result<(), Refusal> {
+            self.inner.configure(recipe, params, universe)?;
+            self.last_version = recipe.version;
+            self.last_universe = universe.to_vec();
+            Ok(())
+        }
+        fn on_tick(&mut self, tick: &TickInput, out: &mut IntentSink) {
+            self.inner.on_tick(tick, out);
+        }
+        fn on_bar(&mut self, bar: &BarInput, out: &mut IntentSink) {
+            self.inner.on_bar(bar, out);
+        }
+        fn value_columns(&self) -> &[String] {
+            self.inner.value_columns()
+        }
+        fn bar_values(&self, key: InstrumentKey, timeframe: u8, out: &mut [f64]) -> bool {
+            self.inner.bar_values(key, timeframe, out)
+        }
+    }
+
+    let root = temp_root();
+    write_version(&root, 1, false, BARS);
+    let ctx = LoadContext {
+        built_commit: COMMIT,
+        trading_day: "2026-10-30",
+        at_ist: "2026-10-30T08:40:00+05:30",
+        is_known: &known,
+    };
+    let mut engine = RecordingEngine {
+        inner: ReferenceDouble::new(),
+        last_version: 0,
+        last_universe: Vec::new(),
+    };
+    let mut alerts = CollectAlerts::default();
+    let out1 = load(&root, &ctx, &mut engine, None, &mut alerts);
+    let prev = out1.live.expect("v1 accepted");
+    assert_eq!(engine.last_version, 1);
+
+    // Case 1: v2 fails replay -> `load` MUST restore engine back to v1!
+    let (c, v, mut s) = check_files(BARS);
+    s = s.replace("exit,sell", "entry,buy");
+    write_folder(
+        &root.join("v2"),
+        &[
+            (RECIPE_FILE, recipe(2, false)),
+            ("check_candles.csv", c),
+            ("check_values.csv", v),
+            ("check_signals.csv", s),
+        ],
+    );
+    let out2 = load(&root, &ctx, &mut engine, Some(&prev), &mut alerts);
+    assert!(!out2.changed);
+    assert_eq!(out2.live.as_ref().map(|a| a.version), Some(1));
+    assert_eq!(
+        engine.last_version, 1,
+        "failed v2 load must restore engine to v1"
+    );
+    assert_eq!(engine.last_universe, prev.instruments);
+
+    // Case 2: v3 passes replay, but `apply_with_engine` refuses mid-session swap
+    // (10:00 IST) -> engine MUST be restored back to v1!
+    write_version(&root, 3, false, BARS);
+    let out3 = load(&root, &ctx, &mut engine, Some(&prev), &mut alerts);
+    assert!(out3.changed);
+    let (live, ev) = apply_with_engine(
+        out3,
+        Some(&prev),
+        &mut engine,
+        true,
+        10 * 3600,
+        "2026-10-30T10:00:00+05:30",
+    );
+    assert_eq!(live.as_ref().map(|a| a.version), Some(1));
+    assert_eq!(ev.last().map(|e| e.kind), Some(AuditKind::SwapRefused));
+    assert_eq!(
+        engine.last_version, 1,
+        "SwapRefused must restore engine back to v1"
+    );
+}
+
+/// Wave-30 hostile-review fix:
+/// (a) pre-replay refusal does NOT call `configure` on the untouched live engine,
+/// (b) restore failure in `load` fails closed (`live: None`, no `KeptPrevious`, alert fired),
+/// (c) `apply_with_engine` does NOT needlessly reconfigure on `Swapped`/unchanged and
+///     fails closed (`live: None`, `AuditKind::Refused`) if restoring on `SwapRefused` fails.
+#[test]
+fn test_loader_and_swap_preserve_untouched_engine_and_fail_closed_on_restore_error() {
+    use super::engine::{BarInput, IntentSink, StrategyEngine, TickInput};
+    use super::recipe::{ParamSnapshot, Recipe};
+    use super::swap::apply_with_engine;
+
+    struct ControlledEngine {
+        inner: ReferenceDouble,
+        configure_calls: usize,
+        last_version: u32,
+        fail_on_version: Option<u32>,
+    }
+    impl StrategyEngine for ControlledEngine {
+        fn configure(
+            &mut self,
+            recipe: &Recipe,
+            params: Option<&ParamSnapshot>,
+            universe: &[InstrumentKey],
+        ) -> Result<(), Refusal> {
+            self.configure_calls += 1;
+            if self.fail_on_version == Some(recipe.version) {
+                return Err(Refusal::Engine(format!(
+                    "injected restore failure for v{}",
+                    recipe.version
+                )));
+            }
+            self.inner.configure(recipe, params, universe)?;
+            self.last_version = recipe.version;
+            Ok(())
+        }
+        fn on_tick(&mut self, tick: &TickInput, out: &mut IntentSink) {
+            self.inner.on_tick(tick, out);
+        }
+        fn on_bar(&mut self, bar: &BarInput, out: &mut IntentSink) {
+            self.inner.on_bar(bar, out);
+        }
+        fn value_columns(&self) -> &[String] {
+            self.inner.value_columns()
+        }
+        fn bar_values(&self, key: InstrumentKey, timeframe: u8, out: &mut [f64]) -> bool {
+            self.inner.bar_values(key, timeframe, out)
+        }
+    }
+
+    let root = temp_root();
+    write_version(&root, 1, false, BARS);
+    let ctx = LoadContext {
+        built_commit: COMMIT,
+        trading_day: "2026-10-30",
+        at_ist: "2026-10-30T08:40:00+05:30",
+        is_known: &known,
+    };
+    let mut engine = ControlledEngine {
+        inner: ReferenceDouble::new(),
+        configure_calls: 0,
+        last_version: 0,
+        fail_on_version: None,
+    };
+    let mut alerts = CollectAlerts::default();
+
+    // Load v1 cleanly and apply before market open -> Swapped MUST NOT re-configure engine.
+    let out1 = load(&root, &ctx, &mut engine, None, &mut alerts);
+    let calls_after_load1 = engine.configure_calls;
+    let (live1, ev1) = apply_with_engine(
+        out1,
+        None,
+        &mut engine,
+        true,
+        8 * 3600,
+        "2026-10-30T08:00:00+05:30",
+    );
+    let prev = live1.expect("v1 swapped live");
+    assert_eq!(ev1.last().map(|e| e.kind), Some(AuditKind::Swapped));
+    assert_eq!(
+        engine.configure_calls, calls_after_load1,
+        "Swapped must not redundantly call configure on an already-configured engine"
+    );
+
+    // (a) Pre-replay refusal (corrupt manifest on v2) MUST NOT touch live engine!
+    let v2_dir = write_version(&root, 2, false, BARS);
+    std::fs::write(v2_dir.join("recipe.json"), "{corrupt").unwrap();
+    let calls_before_pre_replay_refusal = engine.configure_calls;
+    let out_pre = load(&root, &ctx, &mut engine, Some(&prev), &mut alerts);
+    assert_eq!(
+        engine.configure_calls, calls_before_pre_replay_refusal,
+        "pre-replay refusal must NEVER call configure on the untouched live engine"
+    );
+    assert_eq!(out_pre.live.as_ref().map(|a| a.version), Some(1));
+    assert!(!out_pre.changed);
+    assert!(out_pre.events.iter().any(|e| e.kind == AuditKind::Refused));
+    assert!(
+        out_pre
+            .events
+            .iter()
+            .any(|e| e.kind == AuditKind::KeptPrevious)
+    );
+    // Applying an unchanged/refused outcome also does NOT touch engine.
+    let (still_live, _) = apply_with_engine(
+        out_pre,
+        Some(&prev),
+        &mut engine,
+        true,
+        10 * 3600,
+        "2026-10-30T10:00:00+05:30",
+    );
+    assert_eq!(still_live.as_ref().map(|a| a.version), Some(1));
+    assert_eq!(engine.configure_calls, calls_before_pre_replay_refusal);
+
+    // (b) Post-replay failure where restoring v1 fails MUST fail closed (`live: None`,
+    // no `KeptPrevious`, and fires `"restore previous engine"` alert).
+    let (c, v, mut s) = check_files(BARS);
+    s = s.replace("exit,sell", "entry,buy");
+    write_folder(
+        &root.join("v3"),
+        &[
+            (RECIPE_FILE, recipe(3, false)),
+            ("check_candles.csv", c),
+            ("check_values.csv", v),
+            ("check_signals.csv", s),
+        ],
+    );
+    engine.fail_on_version = Some(1);
+    let alerts_before = alerts.alerts.len();
+    let out_restore_fail = load(&root, &ctx, &mut engine, Some(&prev), &mut alerts);
+    assert!(
+        out_restore_fail.live.is_none(),
+        "failed restore in load must fail closed (live: None)"
+    );
+    assert!(!out_restore_fail.changed);
+    assert!(
+        out_restore_fail
+            .events
+            .iter()
+            .all(|e| e.kind != AuditKind::KeptPrevious),
+        "must NOT emit KeptPrevious when restoring previous engine failed"
+    );
+    assert!(
+        out_restore_fail.events.iter().any(|e| {
+            e.kind == AuditKind::Refused && e.detail.contains("restore previous engine failed")
+        }),
+        "must record Refused event for failed restore"
+    );
+    assert!(
+        alerts.alerts[alerts_before..].iter().any(
+            |a| a.contains("restore previous engine") && a.contains("injected restore failure")
+        ),
+        "must alert on failed engine restore: {:?}",
+        &alerts.alerts[alerts_before..]
+    );
+    // Passing fail-closed LoadOutcome through apply_with_engine MUST stay None.
+    let (after_apply, _) = apply_with_engine(
+        out_restore_fail,
+        Some(&prev),
+        &mut engine,
+        true,
+        10 * 3600,
+        "2026-10-30T10:00:00+05:30",
+    );
+    assert!(
+        after_apply.is_none(),
+        "apply_with_engine must preserve fail-closed None from load"
+    );
+
+    // (c) `SwapRefused` where restoring previous v1 fails MUST fail closed (`(None, events)`).
+    write_version(&root, 4, false, BARS);
+    let out4 = load(&root, &ctx, &mut engine, Some(&prev), &mut alerts);
+    assert!(out4.changed);
+    assert_eq!(out4.live.as_ref().map(|a| a.version), Some(4));
+    assert_eq!(engine.last_version, 4);
+    let (live_after_swap_restore_fail, ev_swap_fail) = apply_with_engine(
+        out4,
+        Some(&prev),
+        &mut engine,
+        true,
+        10 * 3600,
+        "2026-10-30T10:00:00+05:30",
+    );
+    assert!(
+        live_after_swap_restore_fail.is_none(),
+        "SwapRefused restore failure must fail closed (None)"
+    );
+    assert_eq!(
+        ev_swap_fail.last().map(|e| e.kind),
+        Some(AuditKind::Refused)
+    );
+}
 // O(1) EXEMPT: end

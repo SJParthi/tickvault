@@ -1301,4 +1301,33 @@ mod tests {
         assert_eq!(snap.day_open, 100.0);
         assert_eq!(snap.day_high, 105.0);
     }
+
+    #[test]
+    fn test_reset_daily_all_disarms_all_slots_and_clears_refused_counter() {
+        let tracker = DayOhlcTracker::new();
+        assert!(tracker.update_tick(101, ExchangeSegment::IdxI, 250.0));
+        assert!(tracker.update_tick(202, ExchangeSegment::NseFno, 420.5));
+        assert_eq!(tracker.len(), 2);
+        assert!(tracker.snapshot(101, ExchangeSegment::IdxI).is_some());
+        assert!(tracker.snapshot(202, ExchangeSegment::NseFno).is_some());
+
+        tracker.refused_full_count.store(7, Ordering::Relaxed);
+        assert_eq!(tracker.refused_full_count.load(Ordering::Relaxed), 7);
+
+        tracker.reset_daily_all();
+
+        // Slots remain allocated (no map re-allocation churn), but every slot is disarmed
+        // and refused_full_count is cleared back to 0.
+        assert_eq!(tracker.len(), 2);
+        assert!(tracker.snapshot(101, ExchangeSegment::IdxI).is_none());
+        assert!(tracker.snapshot(202, ExchangeSegment::NseFno).is_none());
+        assert_eq!(tracker.refused_full_count.load(Ordering::Relaxed), 0);
+
+        // Fresh day ticks re-arm cleanly with new open/high/low/close.
+        assert!(tracker.update_tick(101, ExchangeSegment::IdxI, 300.0));
+        let fresh = tracker.snapshot(101, ExchangeSegment::IdxI).unwrap();
+        assert_eq!(fresh.day_open, 300.0);
+        assert_eq!(fresh.day_high, 300.0);
+        assert_eq!(fresh.day_low, 300.0);
+    }
 }

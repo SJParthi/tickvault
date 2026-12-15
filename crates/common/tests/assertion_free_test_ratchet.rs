@@ -116,7 +116,10 @@ use tickvault_common::source_scan::strip_rust_comments;
 /// 146 -> 145 on 2026-10-30: the order-path work gave `oms::engine`'s
 /// `test_order_latency_metric` a real check (the fixed placement buckets
 /// publish every recorded sample), so it left the count.
-const ASSERTION_FREE_BUDGET: usize = 143;
+/// 143 -> 106 on 2026-12-15 (Wave-30): measured after strengthening 37
+/// assertion-free tests across common, core, api, trading, storage, and app
+/// with genuine behavioral assertions.
+const ASSERTION_FREE_BUDGET: usize = 106;
 
 /// Substrings whose presence means the body asserts something.
 const ASSERTION_MARKERS: [&str; 12] = [

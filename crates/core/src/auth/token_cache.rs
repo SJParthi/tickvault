@@ -210,9 +210,20 @@ pub fn load_token_cache(client_id: &SecretString) -> Option<TokenState> {
         return None;
     }
 
-    // Check minimum remaining validity
+    // Check upper plausibility bound (48h) and minimum remaining validity.
+    // Dhan access tokens are valid for 24h; >48h remaining indicates clock
+    // skew or a corrupted expiry timestamp and must be rejected.
     let now_ist = chrono::Utc::now().with_timezone(&ist);
     let remaining = token.expires_at().signed_duration_since(now_ist);
+    if remaining > chrono::Duration::hours(48) {
+        warn!(
+            remaining_hours = remaining.num_hours(),
+            max_plausible_hours = 48,
+            "cached token has implausible remaining validity (>48h) — ignoring"
+        );
+        delete_cache_file();
+        return None;
+    }
     if remaining.num_hours() < TOKEN_CACHE_MIN_REMAINING_HOURS {
         info!(
             remaining_hours = remaining.num_hours(),
@@ -494,12 +505,51 @@ mod tests {
             "client_id_hash": hash_client_id(&client_id),
             "client_id": "test-invalid-ts",
         });
-        std::fs::write(TOKEN_CACHE_FILE_PATH, entry.to_string()).ok();
+        std::fs::write(TOKEN_CACHE_FILE_PATH, entry.to_string()).expect("write cache fixture");
 
         let result = load_token_cache(&client_id);
-        // i64::MAX may fail DateTime::from_timestamp or the token may be expired
-        // Either way, it should not panic
-        let _ = result;
+        assert!(
+            result.is_none(),
+            "out-of-range i64::MAX expires_at timestamp must be rejected"
+        );
+        assert!(
+            !std::path::Path::new(TOKEN_CACHE_FILE_PATH).exists(),
+            "corrupt/invalid cache file must be deleted on rejection"
+        );
+
+        delete_cache_file();
+    }
+
+    #[test]
+    fn test_load_rejects_implausibly_long_remaining_validity_over_48h() {
+        use chrono::{Duration, Utc};
+
+        let _guard = acquire_cache_lock();
+        delete_cache_file();
+
+        let ist = ist_offset();
+        let now_ist = Utc::now().with_timezone(&ist);
+        let token = TokenState::from_cached(
+            SecretString::from("far-future-jwt".to_string()),
+            now_ist + Duration::hours(49),
+            now_ist,
+        );
+        let client_id = SecretString::from("plausibility-bound-client".to_string());
+        save_token_cache(&token, &client_id);
+        assert!(
+            std::path::Path::new(TOKEN_CACHE_FILE_PATH).exists(),
+            "fixture cache file must exist before load"
+        );
+
+        let loaded = load_token_cache(&client_id);
+        assert!(
+            loaded.is_none(),
+            "cached token with >48h remaining validity must be rejected"
+        );
+        assert!(
+            !std::path::Path::new(TOKEN_CACHE_FILE_PATH).exists(),
+            "implausible cache file must be deleted"
+        );
 
         delete_cache_file();
     }
@@ -522,9 +572,12 @@ mod tests {
     #[test]
     fn test_delete_cache_file_idempotent() {
         let _guard = acquire_cache_lock();
-        // Delete twice — second call should not panic
         delete_cache_file();
         delete_cache_file();
+        assert!(
+            !std::path::Path::new(TOKEN_CACHE_FILE_PATH).exists(),
+            "cache file must remain absent after repeated delete_cache_file calls"
+        );
     }
 
     // -----------------------------------------------------------------------

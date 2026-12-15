@@ -172,24 +172,38 @@ pub fn parse_cloudwatch_events(stdout: &str, limit: i64) -> Vec<serde_json::Valu
             Err(_) => return Vec::new(),
         }
     };
-    let events = payload
-        .as_object()
-        .and_then(|o| o.get("events"))
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
-    let mut out: Vec<serde_json::Value> = Vec::new();
+    parse_cloudwatch_events_value(payload, limit)
+}
+
+/// Extract, sort by `ts_ms`, and trim CloudWatch events from an already-parsed
+/// JSON `Value` (avoids re-parsing up-to-8 MiB replies after shape validation).
+pub(crate) fn parse_cloudwatch_events_value(
+    payload: serde_json::Value,
+    limit: i64,
+) -> Vec<serde_json::Value> {
+    let events = match payload {
+        serde_json::Value::Object(mut map) => match map.remove("events") {
+            Some(serde_json::Value::Array(arr)) => arr,
+            _ => Vec::new(),
+        },
+        _ => Vec::new(),
+    };
+    let mut out: Vec<serde_json::Value> = Vec::with_capacity(events.len());
     for ev in events {
-        let Some(obj) = ev.as_object() else { continue };
-        let message = obj
-            .get("message")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim_end_matches('\n')
-            .to_string();
+        let serde_json::Value::Object(mut obj) = ev else {
+            continue;
+        };
+        let message = match obj.remove("message") {
+            Some(serde_json::Value::String(mut s)) => {
+                let trimmed_len = s.trim_end_matches('\n').len();
+                s.truncate(trimmed_len);
+                s
+            }
+            _ => String::new(),
+        };
         out.push(serde_json::json!({
-            "ts_ms": obj.get("timestamp").cloned().unwrap_or(serde_json::Value::Null),
-            "stream": obj.get("logStreamName").cloned().unwrap_or(serde_json::Value::Null),
+            "ts_ms": obj.remove("timestamp").unwrap_or(serde_json::Value::Null),
+            "stream": obj.remove("logStreamName").unwrap_or(serde_json::Value::Null),
             "message": message,
         }));
     }
@@ -202,7 +216,7 @@ pub fn parse_cloudwatch_events(stdout: &str, limit: i64) -> Vec<serde_json::Valu
             .get("ts_ms")
             .and_then(serde_json::Value::as_f64)
             .unwrap_or(0.0);
-        ka.partial_cmp(&kb).unwrap_or(std::cmp::Ordering::Equal)
+        ka.total_cmp(&kb)
     });
     tail_limit(out, limit)
 }

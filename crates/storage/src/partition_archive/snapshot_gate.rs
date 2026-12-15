@@ -284,6 +284,10 @@ pub(crate) enum WalSnapshotVerdict {
     Behind { writer_txn: i64, target: i64 },
     /// WAL apply is suspended.
     Suspended,
+    /// `partition_archive_audit` WAL apply is suspended (Wave-28 DB-C2):
+    /// refuse fail-closed so verified archive receipts cannot vanish in a
+    /// suspended audit WAL.
+    AuditSuspended,
     /// The table is not in `wal_tables()`.
     NotReported,
     /// The row lacks `writerTxn` or `sequencerTxn`.
@@ -300,6 +304,7 @@ impl WalSnapshotVerdict {
             Self::Reached { .. } => "reached",
             Self::Behind { .. } => "snapshot_timeout",
             Self::Suspended => "suspended",
+            Self::AuditSuspended => "audit_suspended",
             Self::NotReported => "not_reported",
             Self::TxnUnreadable => "txn_unreadable",
             Self::ProbeFailed => "probe_failed",
@@ -782,6 +787,14 @@ pub(crate) async fn wait_for_snapshot<I: ArchiveIo>(
         Ok(rows) => rows,
         Err(_) => return WalSnapshotVerdict::ProbeFailed,
     };
+    // Wave-28 DB-C2 / Wave-30: if `partition_archive_audit` turned
+    // WAL-suspended, refuse fail-closed (both pre-export and pre-drop) so
+    // Step 4's verified receipt cannot vanish into a suspended audit WAL.
+    if super::wal_apply_verdict(&rows, super::PARTITION_ARCHIVE_AUDIT_TABLE)
+        == super::WalApplyVerdict::Suspended
+    {
+        return WalSnapshotVerdict::AuditSuspended;
+    }
     let target = match snapshot_target(&rows, table) {
         Ok(target) => target,
         Err(refusal) => return refusal,
@@ -804,6 +817,12 @@ pub(crate) async fn wait_for_snapshot<I: ArchiveIo>(
         io.pause_for(SNAPSHOT_POLL).await;
         used = used.saturating_add(1);
         verdict = match io.read_wal_rows().await {
+            Ok(rows)
+                if super::wal_apply_verdict(&rows, super::PARTITION_ARCHIVE_AUDIT_TABLE)
+                    == super::WalApplyVerdict::Suspended =>
+            {
+                WalSnapshotVerdict::AuditSuspended
+            }
             Ok(rows) => wal_snapshot_verdict(&rows, table, target),
             Err(_) => WalSnapshotVerdict::ProbeFailed,
         };
@@ -1019,6 +1038,17 @@ fn note_snapshot_refused(
                  skipped (see WAL-SUSPEND-01)"
             );
         }
+        WalSnapshotVerdict::AuditSuspended => {
+            error!(
+                code = ErrorCode::StorageGap04S3ArchiveFailed.code_str(),
+                table,
+                audit_table = super::PARTITION_ARCHIVE_AUDIT_TABLE,
+                partition,
+                stage,
+                "partition archive: partition_archive_audit WAL is SUSPENDED mid-run — \
+                 partition KEPT so verified receipt cannot vanish in a suspended WAL"
+            );
+        }
         WalSnapshotVerdict::Reached { .. }
         | WalSnapshotVerdict::NotReported
         | WalSnapshotVerdict::TxnUnreadable
@@ -1232,6 +1262,7 @@ mod tests {
                 target: 0,
             },
             WalSnapshotVerdict::Suspended,
+            WalSnapshotVerdict::AuditSuspended,
             WalSnapshotVerdict::NotReported,
             WalSnapshotVerdict::TxnUnreadable,
             WalSnapshotVerdict::ProbeFailed,
@@ -1243,6 +1274,7 @@ mod tests {
                 "reached",
                 "snapshot_timeout",
                 "suspended",
+                "audit_suspended",
                 "not_reported",
                 "txn_unreadable",
                 "probe_failed"
@@ -2737,6 +2769,8 @@ mod tests {
         recount_rows: Option<u64>,
         uploaded_this_run: bool,
         probe_fails: bool,
+        audit_suspended: bool,
+        suspend_audit_after_copy: bool,
         held: bool,
         max_target_after_hold: i64,
         events: Vec<Event>,
@@ -2756,6 +2790,8 @@ mod tests {
                 recount_rows: Some(3),
                 uploaded_this_run: true,
                 probe_fails: false,
+                audit_suspended: false,
+                suspend_audit_after_copy: false,
                 held: false,
                 max_target_after_hold: 0,
                 events: Vec::new(),
@@ -2788,12 +2824,16 @@ mod tests {
             if self.held {
                 self.max_target_after_hold = self.max_target_after_hold.max(self.sequencer);
             }
-            Ok(vec![row(
-                DEPTH,
-                false,
-                Some(self.writer),
-                Some(self.sequencer),
-            )])
+            let mut rows = vec![row(DEPTH, false, Some(self.writer), Some(self.sequencer))];
+            if self.audit_suspended {
+                rows.push(row(
+                    super::super::PARTITION_ARCHIVE_AUDIT_TABLE,
+                    true,
+                    Some(1),
+                    Some(2),
+                ));
+            }
+            Ok(rows)
         }
 
         async fn hold_old_hour_writers(&mut self, wait: Duration) -> Option<Self::Hold> {
@@ -2837,6 +2877,9 @@ mod tests {
             });
             // The live writer keeps committing into the current hour.
             self.sequencer += self.commit_after_copy;
+            if self.suspend_audit_after_copy {
+                self.audit_suspended = true;
+            }
             let proof =
                 super::super::verify_archive(table, partition, 3, 30, 20, "ab", Some(3), Some(20))
                     .expect("proof");
@@ -3138,6 +3181,43 @@ mod tests {
         assert_eq!(step, PartitionStep::Done);
         assert_eq!(summary.dropped, 1);
         assert_eq!(io.count(|e| *e == Event::Pause), 1);
+    }
+
+    /// Wave-30 (DB-C2 on snapshot_gate hour-path): if `partition_archive_audit`
+    /// flips to `suspended = true` before Step 6, `wait_for_snapshot` refuses
+    /// fail-closed with `AuditSuspended` and `archive_with_snapshot_gate`
+    /// aborts `DROP PARTITION` (and likewise refuses pre-export when already
+    /// suspended).
+    #[tokio::test]
+    async fn test_audit_table_suspended_before_step6_aborts_drop_partition() {
+        let mut io = FakeIo::new();
+        io.suspend_audit_after_copy = true;
+        let (step, summary) = run(&mut io, 5).await;
+        assert_eq!(step, PartitionStep::WalNotAppliedBeforeDrop);
+        assert_eq!(summary.dropped, 0, "DROP PARTITION must be aborted");
+        assert_eq!(
+            io.count(|e| matches!(e, Event::Copy { .. })),
+            1,
+            "export ran before audit suspended"
+        );
+        assert_eq!(
+            io.count(|e| matches!(e, Event::Drop { .. })),
+            0,
+            "Drop event must never execute when partition_archive_audit is suspended"
+        );
+        assert_eq!(
+            wait_for_snapshot(&mut io, DEPTH, 3).await,
+            WalSnapshotVerdict::AuditSuspended
+        );
+
+        // Pre-export refusal when already suspended at Step 1.
+        let mut io_pre = FakeIo::new();
+        io_pre.audit_suspended = true;
+        let (step_pre, summary_pre) = run(&mut io_pre, 5).await;
+        assert_eq!(step_pre, PartitionStep::WalNotAppliedBeforeExport);
+        assert_eq!(summary_pre.dropped, 0);
+        assert_eq!(io_pre.count(|e| matches!(e, Event::Copy { .. })), 0);
+        assert_eq!(io_pre.count(|e| matches!(e, Event::Drop { .. })), 0);
     }
 }
 

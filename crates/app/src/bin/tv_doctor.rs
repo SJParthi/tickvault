@@ -102,9 +102,28 @@ fn now_utc_iso() -> String {
 // string rather than panicking or erroring.
 // ---------------------------------------------------------------------------
 
+fn parse_systemd_state_output(stdout: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(stdout);
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
 fn collect_systemd_state() -> String {
-    run_cmd(&["systemctl", "is-active", "tickvault"])
-        .unwrap_or_else(|_| "systemctl-not-available".to_string())
+    // `systemctl is-active` returns exit code 3 for `inactive`/`failed` while
+    // printing the real state on stdout — read stdout regardless of exit code
+    // and only fall back when `systemctl` cannot spawn or produced no output.
+    match Command::new("systemctl")
+        .args(["is-active", "tickvault"])
+        .output()
+    {
+        Ok(output) => parse_systemd_state_output(&output.stdout)
+            .unwrap_or_else(|| "systemctl-not-available".to_string()),
+        Err(_) => "systemctl-not-available".to_string(),
+    }
 }
 
 fn collect_docker_state() -> String {
@@ -228,31 +247,46 @@ fn print_plain(r: &Report) {
     println!("{}", r.journal_tail.trim());
 }
 
+fn escape_json_str(s: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c < '\x20' => {
+                let _ = write!(out, "\\u{:04x}", u32::from(c));
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn render_json(r: &Report) -> String {
+    // Minimal RFC 8259 JSON encoder — avoids pulling serde derive for this binary
+    // while escaping every control byte `c < '\x20'` (including ANSI ESC `\x1b`).
+    format!(
+        "{{\n  \"generated_at\": \"{}\",\n  \"systemd_state\": \"{}\",\n  \"docker_state\": \"{}\",\n  \"disk_usage\": \"{}\",\n  \"metrics_snapshot\": \"{}\",\n  \"journal_tail\": \"{}\"\n}}",
+        escape_json_str(&r.generated_at),
+        escape_json_str(&r.systemd_state),
+        escape_json_str(&r.docker_state),
+        escape_json_str(&r.disk_usage),
+        escape_json_str(&r.metrics_snapshot),
+        escape_json_str(&r.journal_tail),
+    )
+}
+
 fn print_json(r: &Report) {
-    // Minimal JSON encoder — avoids pulling serde for this one binary.
-    let escape = |s: &str| {
-        s.replace('\\', "\\\\")
-            .replace('"', "\\\"")
-            .replace('\n', "\\n")
-            .replace('\r', "\\r")
-            .replace('\t', "\\t")
-    };
-    println!("{{");
-    println!("  \"generated_at\": \"{}\",", escape(&r.generated_at));
-    println!("  \"systemd_state\": \"{}\",", escape(&r.systemd_state));
-    println!("  \"docker_state\": \"{}\",", escape(&r.docker_state));
-    println!("  \"disk_usage\": \"{}\",", escape(&r.disk_usage));
-    println!(
-        "  \"metrics_snapshot\": \"{}\",",
-        escape(&r.metrics_snapshot)
-    );
-    println!("  \"journal_tail\": \"{}\"", escape(&r.journal_tail));
-    println!("}}");
+    println!("{}", render_json(r));
 }
 
 #[cfg(test)]
 mod tests {
-    use super::DEFAULT_METRICS_URL;
+    use super::{DEFAULT_METRICS_URL, Report, parse_systemd_state_output, render_json};
 
     /// The default must follow the exporter port the app actually binds,
     /// read from the shipped config rather than restated here.
@@ -268,6 +302,55 @@ mod tests {
         assert!(
             DEFAULT_METRICS_URL.contains(&format!(":{port}/metrics")),
             "tv-doctor default {DEFAULT_METRICS_URL} does not use metrics_port = {port}"
+        );
+    }
+
+    #[test]
+    fn parse_systemd_state_output_preserves_inactive_failed_and_active_states() {
+        assert_eq!(
+            parse_systemd_state_output(b"active\n"),
+            Some("active".to_string())
+        );
+        assert_eq!(
+            parse_systemd_state_output(b"inactive\n"),
+            Some("inactive".to_string())
+        );
+        assert_eq!(
+            parse_systemd_state_output(b"  failed \r\n"),
+            Some("failed".to_string())
+        );
+        assert_eq!(parse_systemd_state_output(b""), None);
+        assert_eq!(parse_systemd_state_output(b"   \n\t "), None);
+    }
+
+    #[test]
+    fn render_json_escapes_ansi_esc_and_all_control_bytes_into_valid_json() {
+        let report = Report {
+            generated_at: "unix_secs=1700000000".to_string(),
+            systemd_state: "failed".to_string(),
+            docker_state: "tv-questdb\tUp 2 hours".to_string(),
+            disk_usage: "/dev/nvme0n1 10% \"ok\" \\path".to_string(),
+            metrics_snapshot: "tv_x 1\n\x00\x08\x0c".to_string(),
+            journal_tail: "\x1b[31mERROR\x1b[0m: fatal\r\nline2".to_string(),
+        };
+        let rendered = render_json(&report);
+        assert!(
+            rendered.contains("\\u001b[31mERROR\\u001b[0m"),
+            "ANSI ESC must be escaped as \\u001b: {rendered}"
+        );
+        assert!(rendered.contains("\\u0000"));
+        assert!(rendered.contains("\\u0008"));
+        assert!(rendered.contains("\\u000c"));
+        let parsed: serde_json::Value =
+            serde_json::from_str(&rendered).expect("rendered tv-doctor report must be valid JSON");
+        assert_eq!(parsed["generated_at"], "unix_secs=1700000000");
+        assert_eq!(parsed["systemd_state"], "failed");
+        assert_eq!(parsed["docker_state"], "tv-questdb\tUp 2 hours");
+        assert_eq!(parsed["disk_usage"], "/dev/nvme0n1 10% \"ok\" \\path");
+        assert_eq!(parsed["metrics_snapshot"], "tv_x 1\n\x00\x08\x0c");
+        assert_eq!(
+            parsed["journal_tail"],
+            "\x1b[31mERROR\x1b[0m: fatal\r\nline2"
         );
     }
 }

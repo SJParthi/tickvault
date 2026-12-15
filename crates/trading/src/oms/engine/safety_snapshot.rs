@@ -71,6 +71,7 @@ impl OrderManagementSystem {
             .map(|(alias, canonical)| (alias.clone(), canonical.clone()))
             .collect();
         order_no_aliases.sort();
+        let multi_slice_correlations = self.correlations.multi_slice_correlations();
         let halt = self.halt.as_ref().map(|h| OmsHaltSnapshot {
             cause: h.cause.to_owned(),
             detail: h.detail.clone(),
@@ -82,16 +83,18 @@ impl OrderManagementSystem {
             halt,
             active_orders,
             order_no_aliases,
+            multi_slice_correlations,
         }
     }
 
     /// Restores persisted OMS safety state at boot.
     ///
-    /// Validates ALL orders and aliases BEFORE mutating `self` (atomic
-    /// fail-closed): rejects cap overflow, duplicate/empty `order_id`s,
-    /// terminal orders inside `active_orders`, `lot_size == 0`, `quantity <= 0`,
-    /// negative `traded_qty`, non-finite or negative floats, and dangling or
-    /// empty `order_no_aliases`.
+    /// Validates ALL orders, aliases, and multi-slice correlation IDs BEFORE
+    /// mutating `self` (atomic fail-closed): rejects cap overflow, duplicate/empty
+    /// `order_id`s, terminal orders inside `active_orders`, `lot_size == 0`,
+    /// `quantity <= 0`, negative `traded_qty`, non-finite or negative floats,
+    /// dangling or empty `order_no_aliases`, and invalid/over-cap
+    /// `multi_slice_correlations`.
     ///
     /// - `order_budget` is ALWAYS restored for the current IST calendar day
     ///   (survives 16:00 IST evening restarts; rolls cleanly at 00:00 IST).
@@ -115,6 +118,16 @@ impl OrderManagementSystem {
         }
         if snap.order_no_aliases.len() > Self::MAX_TRACKED_ORDER_ALIASES {
             return Err("oms_order_no_aliases_exceed_cap");
+        }
+        if snap.multi_slice_correlations.len() > crate::oms::idempotency::MAX_TRACKED_CORRELATIONS {
+            return Err("oms_multi_slice_correlations_exceed_cap");
+        }
+        for corr in &snap.multi_slice_correlations {
+            if corr.is_empty()
+                || corr.len() > tickvault_common::constants::DHAN_CORRELATION_ID_MAX_LENGTH
+            {
+                return Err("oms_invalid_multi_slice_correlation");
+            }
         }
         let mut seen_ids = HashSet::with_capacity(snap.active_orders.len());
         for order in &snap.active_orders {
@@ -164,13 +177,29 @@ impl OrderManagementSystem {
 
         if restore_intraday_orders {
             self.paper_order_counter = self.paper_order_counter.max(snap.paper_order_counter);
+            // Restore multi-slice sentinels BEFORE active_orders so a single
+            // surviving slice from a multi-slice parent stays marked MultiSlice
+            // and can never downgrade back to Single(order_id).
+            for corr in &snap.multi_slice_correlations {
+                let _ = self.correlations.track_multi_slice(corr);
+            }
             let mut restored_active = 0usize;
             for order in &snap.active_orders {
                 self.orders.insert(order.order_id.as_str(), order.clone());
                 if !order.correlation_id.is_empty() {
-                    let _ = self
+                    if self.correlations.is_multi_slice(&order.correlation_id) {
+                        // Already marked as shared across slices.
+                    } else if self
                         .correlations
-                        .track_ref(&order.correlation_id, order.order_id.clone());
+                        .get_order_id(&order.correlation_id)
+                        .is_some_and(|existing| existing != &order.order_id)
+                    {
+                        let _ = self.correlations.track_multi_slice(&order.correlation_id);
+                    } else {
+                        let _ = self
+                            .correlations
+                            .track_ref(&order.correlation_id, order.order_id.clone());
+                    }
                 }
                 restored_active += 1;
             }
@@ -181,6 +210,7 @@ impl OrderManagementSystem {
             info!(
                 restored_active,
                 restored_aliases = snap.order_no_aliases.len(),
+                restored_multi_slice_correlations = snap.multi_slice_correlations.len(),
                 paper_order_counter = self.paper_order_counter,
                 used_today = self.order_budget.used_today(),
                 oms_halted = self.halt.is_some(),

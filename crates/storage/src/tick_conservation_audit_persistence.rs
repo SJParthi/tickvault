@@ -507,37 +507,49 @@ impl TickConservationAuditWriter {
     /// # Errors
     /// Propagates ILP buffer errors.
     pub fn append_row(&mut self, r: &TickConservationRow) -> Result<()> {
-        self.buffer
-            .table(TICK_CONSERVATION_AUDIT_TABLE)
-            .context("table")?
-            .symbol("feed", r.feed.as_str())
-            .context("feed")?
-            .symbol("verdict", r.verdict)
-            .context("verdict")?
-            .symbol("reason", r.reason)
-            .context("reason")?
-            .column_ts(
-                "trading_date_ist",
-                TimestampNanos::new(r.trading_date_ist_nanos()),
-            )
-            .context("trading_date_ist")?
-            .column_i64("accepted_rows", r.accepted_rows)
-            .context("accepted_rows")?
-            .column_i64("db_tick_rows", r.db_tick_rows)
-            .context("db_tick_rows")?
-            .column_i64("not_landed_rows", r.not_landed_rows)
-            .context("not_landed_rows")?
-            .column_i64("shortfall", r.shortfall())
-            .context("shortfall")?
-            .column_i64("count_reads", r.count_reads)
-            .context("count_reads")?
-            .column_ts(
-                "process_start",
-                TimestampNanos::new(r.process_start_ist_nanos),
-            )
-            .context("process_start")?
-            .at(TimestampNanos::new(r.checked_at_ist_nanos))
-            .context("designated timestamp")?;
+        self.buffer.set_marker().context("set_marker")?;
+        let append_res: Result<()> = (|| {
+            self.buffer
+                .table(TICK_CONSERVATION_AUDIT_TABLE)
+                .context("table")?
+                .symbol("feed", r.feed.as_str())
+                .context("feed")?
+                .symbol("verdict", r.verdict)
+                .context("verdict")?
+                .symbol("reason", r.reason)
+                .context("reason")?
+                .column_ts(
+                    "trading_date_ist",
+                    TimestampNanos::new(r.trading_date_ist_nanos()),
+                )
+                .context("trading_date_ist")?
+                .column_i64("accepted_rows", r.accepted_rows)
+                .context("accepted_rows")?
+                .column_i64("db_tick_rows", r.db_tick_rows)
+                .context("db_tick_rows")?
+                .column_i64("not_landed_rows", r.not_landed_rows)
+                .context("not_landed_rows")?
+                .column_i64("shortfall", r.shortfall())
+                .context("shortfall")?
+                .column_i64("count_reads", r.count_reads)
+                .context("count_reads")?
+                .column_ts(
+                    "process_start",
+                    TimestampNanos::new(r.process_start_ist_nanos),
+                )
+                .context("process_start")?
+                .at(TimestampNanos::new(r.checked_at_ist_nanos))
+                .context("designated timestamp")?;
+            Ok(())
+        })();
+        if let Err(err) = append_res {
+            crate::audit_spill::rewind_ilp_buffer_after_error(
+                &mut self.buffer,
+                &mut self.pending,
+                None,
+            );
+            return Err(err);
+        }
         self.pending = self.pending.saturating_add(1);
         Ok(())
     }

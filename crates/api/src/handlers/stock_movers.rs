@@ -28,10 +28,12 @@ use std::time::{Duration, Instant};
 use tickvault_common::constants::{
     EXCHANGE_SEGMENT_NSE_EQ, INDEX_CONSTITUENCY_SLUGS, IST_UTC_OFFSET_SECONDS_I64,
 };
+#[cfg(test)]
+use tickvault_common::operator_movers_universe::select;
 use tickvault_common::operator_movers_universe::{
     ListedStock, MAX_DAILY_MAPPING_BYTES, MAX_MTF_HISTORY_INTERVALS, MAX_UNIVERSE_PRICE_ROWS,
     MoversUniverse, MtfTerms, PriceRow, StockIndices, UNIVERSE_DEFAULT_WINDOW_SECS,
-    UNIVERSE_FORMAT_VERSION, UniverseMembership, UniversePrices, ist_date_of_epoch, select,
+    UNIVERSE_FORMAT_VERSION, UniverseMembership, UniversePrices, ist_date_of_epoch, select_json,
     snapshot_deadline,
 };
 use tickvault_common::operator_movers_wire::{BridgeError, MAX_SOURCE_BYTES, MAX_SOURCE_ROWS};
@@ -921,22 +923,30 @@ pub async fn get_stock_movers(
         (universe, "miss")
     };
     drop(slot);
-    let reply = select(&universe, &filter);
-    let reply = if market_open != tickvault_common::market_hours::is_trading_session_now()
+    let (reply, body) = match select_json(&universe, &filter) {
+        Ok(pair) => pair,
+        Err(_) => {
+            return (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                "Movers unavailable",
+            )
+                .into_response();
+        }
+    };
+    if market_open != tickvault_common::market_hours::is_trading_session_now()
         || !reply.valid_at(chrono::Utc::now().timestamp(), &filter)
     {
-        Reply::error(BridgeError::Busy, chrono::Utc::now().timestamp())
-    } else {
-        reply
-    };
-    match serde_json::to_string(&reply) {
-        Ok(body) => cached_json_response(body, cache_label),
-        Err(_) => (
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-            "Movers unavailable",
-        )
-            .into_response(),
+        let busy = Reply::error(BridgeError::Busy, chrono::Utc::now().timestamp());
+        return match serde_json::to_string(&busy) {
+            Ok(busy_body) => cached_json_response(busy_body, cache_label),
+            Err(_) => (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                "Movers unavailable",
+            )
+                .into_response(),
+        };
     }
+    cached_json_response(body, cache_label)
 }
 
 /// Test-only: one filter's reply through the production path (build the

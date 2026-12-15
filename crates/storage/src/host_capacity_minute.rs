@@ -1585,17 +1585,17 @@ pub fn append_host_row(buffer: &mut Buffer, r: &HostMinuteRow) -> Result<()> {
             .column_i64("wal_writer_cpu_wait_max_ns_per_s", to_i64(max))
             .context("wal_writer_cpu_wait_max_ns_per_s")?;
     }
-    if let Some(v) = r.process_cpu_pct {
+    if let Some(v) = r.process_cpu_pct.filter(|v| v.is_finite()) {
         row = row
             .column_f64("process_cpu_pct", v)
             .context("process_cpu_pct")?;
     }
-    if let Some(v) = r.host_cpu_busy_pct {
+    if let Some(v) = r.host_cpu_busy_pct.filter(|v| v.is_finite()) {
         row = row
             .column_f64("host_cpu_busy_pct", v)
             .context("host_cpu_busy_pct")?;
     }
-    if let Some(v) = r.host_cpu_steal_pct {
+    if let Some(v) = r.host_cpu_steal_pct.filter(|v| v.is_finite()) {
         row = row
             .column_f64("host_cpu_steal_pct", v)
             .context("host_cpu_steal_pct")?;
@@ -1684,7 +1684,7 @@ pub fn append_verdict_row(buffer: &mut Buffer, r: &CapacityVerdictRow) -> Result
             row = row.column_i64(name, to_i64(v)).context(name)?;
         }
     }
-    if let Some(v) = r.worst_host_cpu_busy_pct {
+    if let Some(v) = r.worst_host_cpu_busy_pct.filter(|v| v.is_finite()) {
         row = row
             .column_f64("worst_host_cpu_busy_pct", v)
             .context("worst_host_cpu_busy_pct")?;
@@ -2585,5 +2585,86 @@ mod tests {
             "ts, trading_date_ist, feed"
         );
         assert_eq!(MAX_WS_READER_SLOTS, 4);
+    }
+
+    /// Wave-30: non-finite CPU percentages (`NaN`, `+Inf`, `-Inf`) must be
+    /// omitted rather than encoded into V1 ILP lines (which QuestDB rejects).
+    #[test]
+    fn test_wave30_nonfinite_cpu_pcts_omitted_on_v1_buffer() {
+        let mut host_row = HostMinuteRow {
+            minute_ist_nanos: DAY0 + 60 * NS,
+            sched_seconds: 60,
+            host_cores: 4,
+            ring_refused_frames: 0,
+            reader_wait: None,
+            drain_wait: None,
+            wal_wait: None,
+            process_cpu_pct: Some(f64::NAN),
+            host_cpu_busy_pct: Some(f64::INFINITY),
+            host_cpu_steal_pct: Some(f64::NEG_INFINITY),
+            disk_read_bytes_per_s: None,
+            disk_write_bytes_per_s: None,
+            disk_write_await_us: None,
+            questdb_backlog_txns: None,
+            questdb_backlog_growing_tables: None,
+            ticks_accepted: None,
+            ticks_not_landed: None,
+            ticks_lost: None,
+            clock_offset_ns: None,
+        };
+        let mut buf = Buffer::new(questdb::ingress::ProtocolVersion::V1);
+        append_host_row(&mut buf, &host_row).expect("append non-finite host row");
+        let text = String::from_utf8_lossy(buf.as_bytes()).into_owned();
+        assert!(!text.contains("process_cpu_pct="), "{text}");
+        assert!(!text.contains("host_cpu_busy_pct="), "{text}");
+        assert!(!text.contains("host_cpu_steal_pct="), "{text}");
+        assert!(!text.contains("NaN") && !text.contains("inf"), "{text}");
+
+        // Finite values are still written.
+        host_row.process_cpu_pct = Some(12.5);
+        host_row.host_cpu_busy_pct = Some(34.25);
+        host_row.host_cpu_steal_pct = Some(0.5);
+        buf.clear();
+        append_host_row(&mut buf, &host_row).expect("append finite host row");
+        let finite_text = String::from_utf8_lossy(buf.as_bytes()).into_owned();
+        assert!(
+            finite_text.contains("process_cpu_pct=12.5"),
+            "{finite_text}"
+        );
+        assert!(
+            finite_text.contains("host_cpu_busy_pct=34.25"),
+            "{finite_text}"
+        );
+        assert!(
+            finite_text.contains("host_cpu_steal_pct=0.5"),
+            "{finite_text}"
+        );
+
+        // Verdict row: non-finite worst_host_cpu_busy_pct omitted, finite written.
+        let mut v = DayVerdict::with_calendar(calendar());
+        let mut verdict_row = run_day(&mut v, 0, good).expect("verdict");
+        verdict_row.worst_host_cpu_busy_pct = Some(f64::NAN);
+        buf.clear();
+        append_verdict_row(&mut buf, &verdict_row).expect("append non-finite verdict");
+        let vtext = String::from_utf8_lossy(buf.as_bytes()).into_owned();
+        assert!(!vtext.contains("worst_host_cpu_busy_pct="), "{vtext}");
+
+        verdict_row.worst_host_cpu_busy_pct = Some(f64::INFINITY);
+        buf.clear();
+        append_verdict_row(&mut buf, &verdict_row).expect("append inf verdict");
+        let vtext_inf = String::from_utf8_lossy(buf.as_bytes()).into_owned();
+        assert!(
+            !vtext_inf.contains("worst_host_cpu_busy_pct="),
+            "{vtext_inf}"
+        );
+
+        verdict_row.worst_host_cpu_busy_pct = Some(42.5);
+        buf.clear();
+        append_verdict_row(&mut buf, &verdict_row).expect("append finite verdict");
+        let vtext_ok = String::from_utf8_lossy(buf.as_bytes()).into_owned();
+        assert!(
+            vtext_ok.contains("worst_host_cpu_busy_pct=42.5"),
+            "{vtext_ok}"
+        );
     }
 }

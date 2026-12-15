@@ -41,6 +41,7 @@
 //! holds no state, so every edge below is a unit test rather than a live
 //! surprise.
 
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 
 use tickvault_common::types::ExchangeSegment;
@@ -198,17 +199,102 @@ pub(crate) fn strike_paise(strike: f64) -> Option<i64> {
     Some(paise as i64)
 }
 
+/// Zero-clone index over a candidate slice, grouping references by underlying
+/// in a single O(candidates) pass while preserving first-seen underlying order.
+///
+/// Replaces repeated full-slice scans (`nearest_expiry_for`, `consensus_spot`,
+/// `atm_pair_for`, `order.contains`, and cloning ~20k stock candidates) with
+/// one O(C) build followed by O(1) bucket lookups.
+#[derive(Debug)]
+pub struct CandidateIndex<'a> {
+    by_underlying: HashMap<&'a str, Vec<&'a DepthCandidate>>,
+    order: Vec<&'a str>,
+}
+
+impl<'a> CandidateIndex<'a> {
+    /// Builds an index over every candidate in `candidates` in a single O(C) pass.
+    #[must_use]
+    pub fn build(candidates: &'a [DepthCandidate]) -> Self {
+        Self::build_filtered(candidates, |_| true)
+    }
+
+    /// Builds an index over candidates matching `keep` in a single O(C) pass
+    /// without cloning any [`DepthCandidate`].
+    #[must_use]
+    pub fn build_filtered(
+        candidates: &'a [DepthCandidate],
+        keep: impl Fn(&DepthCandidate) -> bool,
+    ) -> Self {
+        let mut by_underlying: HashMap<&'a str, Vec<&'a DepthCandidate>> = HashMap::new();
+        let mut order: Vec<&'a str> = Vec::new();
+        for c in candidates {
+            if !keep(c) {
+                continue;
+            }
+            let key = c.underlying.as_str();
+            match by_underlying.entry(key) {
+                Entry::Occupied(mut entry) => entry.get_mut().push(c),
+                Entry::Vacant(entry) => {
+                    order.push(key);
+                    entry.insert(vec![c]);
+                }
+            }
+        }
+        Self {
+            by_underlying,
+            order,
+        }
+    }
+
+    /// O(1) lookup of every indexed candidate for `underlying`, in input order.
+    #[must_use]
+    pub fn get(&self, underlying: &str) -> Option<&[&'a DepthCandidate]> {
+        self.by_underlying.get(underlying).map(Vec::as_slice)
+    }
+
+    /// Distinct underlyings in first-seen input order.
+    #[must_use]
+    pub fn underlyings(&self) -> &[&'a str] {
+        &self.order
+    }
+
+    /// Number of distinct indexed underlyings.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.order.len()
+    }
+
+    /// True when no candidates were indexed.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.order.is_empty()
+    }
+}
+
+/// The nearest expiry among an underlying's rows, or `None` when none carry a
+/// positive expiry. Ties are impossible — an expiry is a date — so `min` is
+/// total here.
+#[must_use]
+fn nearest_expiry_iter<'a>(candidates: impl Iterator<Item = &'a DepthCandidate>) -> Option<i64> {
+    candidates
+        .filter(|c| c.expiry_micros > 0)
+        .map(|c| c.expiry_micros)
+        .min()
+}
+
+/// Nearest expiry for one pre-grouped underlying bucket in O(|bucket|).
+#[must_use]
+fn nearest_expiry_from_bucket(bucket: &[&DepthCandidate]) -> Option<i64> {
+    nearest_expiry_iter(bucket.iter().copied())
+}
+
 /// The nearest expiry an underlying has in the slice, or `None` when it has
 /// none.
 ///
 /// Ties are impossible — an expiry is a date — so `min` is total here.
 #[must_use]
-fn nearest_expiry_for(candidates: &[DepthCandidate], underlying: &str) -> Option<i64> {
-    candidates
-        .iter()
-        .filter(|c| c.underlying == underlying && c.expiry_micros > 0)
-        .map(|c| c.expiry_micros)
-        .min()
+pub fn nearest_expiry_for(candidates: &[DepthCandidate], underlying: &str) -> Option<i64> {
+    nearest_expiry_iter(candidates.iter().filter(|c| c.underlying == underlying))
 }
 
 /// Whether a candidate belongs to its underlying's nearest expiry.
@@ -310,10 +396,26 @@ pub fn consensus_spot(
     underlying: &str,
     nearest: Option<i64>,
 ) -> Option<f64> {
+    consensus_spot_iter(
+        candidates.iter().filter(|c| c.underlying == underlying),
+        nearest,
+    )
+}
+
+#[must_use]
+fn consensus_spot_from_bucket(bucket: &[&DepthCandidate], nearest: Option<i64>) -> Option<f64> {
+    consensus_spot_iter(bucket.iter().copied(), nearest)
+}
+
+#[must_use]
+fn consensus_spot_iter<'a>(
+    candidates: impl Iterator<Item = &'a DepthCandidate>,
+    nearest: Option<i64>,
+) -> Option<f64> {
     // APPROVED: not an instrument key — the key is a spot price's f64 bit pattern.
     let mut tally: HashMap<u64, (usize, f64)> = HashMap::new();
     for c in candidates {
-        if c.underlying != underlying || !is_nearest_expiry(c, nearest) {
+        if !is_nearest_expiry(c, nearest) {
             continue;
         }
         if !c.spot.is_finite() || c.spot <= 0.0 {
@@ -340,51 +442,24 @@ pub fn consensus_spot(
     best.map(|(_, value)| value)
 }
 
-/// Groups a candidate slice into per-underlying chain views.
-///
-/// # What is dropped, and why each is dropped rather than guessed
-///
-/// - **A strike with only one leg.** The tracker subscribes a CALL socket and
-///   a PUT socket per underlying; a strike that can fill only one of them
-///   would move one socket and strand the other on a different strike, so the
-///   two sockets would no longer be reading the same book.
-/// - **A non-positive or non-finite strike or spot.** There is no nearest
-///   strike to a spot that is not a number.
-/// - **A contract id of zero or below.** Subscribing instrument 0 is a
-///   well-formed request that returns nothing forever and looks healthy.
-///
-/// Everything dropped is dropped SILENTLY at this layer and counted by the
-/// caller against the totals it already has: this function's contract is
-/// "usable pairs only", and a caller that gets fewer underlyings than it
-/// expects knows immediately.
-///
-/// # Complexity
-///
-/// O(candidates) to bucket, then O(k log k) per underlying to order strikes —
-///
-/// # Current expiry only
-///
-/// Rows outside each underlying's NEAREST expiry are dropped before grouping.
-/// See [`is_nearest_expiry`] — without it, one strike from two expiries shares
-/// a bucket and the later row wins.
+/// Builds one underlying's [`OwnedChainMinute`] from its pre-grouped candidate
+/// bucket in O(|bucket| + k log k) without scanning any other underlying.
 #[must_use]
-pub fn chain_minutes_from_candidates(candidates: &[DepthCandidate]) -> Vec<OwnedChainMinute> {
-    // (underlying, strike_paise) -> (ce, pe)
-    let mut by_strike: HashMap<(&str, i64), (Option<i64>, Option<i64>)> = HashMap::new();
-    let mut order: Vec<&str> = Vec::new();
-    // CURRENT EXPIRY ONLY, per underlying. Resolved once rather than per row:
-    // the slice carries every expiry from today forward, and grouping by
-    // (underlying, strike) without this puts two expiries' contracts in one
-    // bucket. See `is_nearest_expiry`.
-    let mut nearest: HashMap<&str, Option<i64>> = HashMap::new();
-    for c in candidates {
+pub fn chain_minute_from_bucket(
+    underlying: &str,
+    bucket: &[&DepthCandidate],
+) -> Option<OwnedChainMinute> {
+    if !bucket.iter().any(|c| c.is_index_option) {
+        return None;
+    }
+    let nearest = nearest_expiry_from_bucket(bucket);
+    let mut by_strike: HashMap<i64, (Option<i64>, Option<i64>)> = HashMap::new();
+    let mut has_usable = false;
+    for &c in bucket {
         if !c.is_index_option {
             continue;
         }
-        let expiry = *nearest
-            .entry(&c.underlying)
-            .or_insert_with(|| nearest_expiry_for(candidates, &c.underlying));
-        if !is_nearest_expiry(c, expiry) {
+        if !is_nearest_expiry(c, nearest) {
             continue;
         }
         let Some(paise) = strike_paise(c.strike) else {
@@ -393,12 +468,8 @@ pub fn chain_minutes_from_candidates(candidates: &[DepthCandidate]) -> Vec<Owned
         if !c.spot.is_finite() || c.spot <= 0.0 || c.contract_security_id <= 0 {
             continue;
         }
-        if !order.contains(&c.underlying.as_str()) {
-            order.push(&c.underlying);
-        }
-        let slot = by_strike
-            .entry((&c.underlying, paise))
-            .or_insert((None, None));
+        has_usable = true;
+        let slot = by_strike.entry(paise).or_insert((None, None));
         // LOWEST id wins a contested leg, rather than the last row seen.
         //
         // A well-formed chain lists one contract per (underlying, expiry,
@@ -439,115 +510,135 @@ pub fn chain_minutes_from_candidates(candidates: &[DepthCandidate]) -> Vec<Owned
             _ => {}
         }
     }
-
-    let mut out = Vec::with_capacity(order.len());
-    for underlying in order {
-        let mut pairs: Vec<StrikePair> = Vec::new();
-        // The spot the underlying's rows AGREE on, not the last one this
-        // loop happened to touch. `by_strike` is a `HashMap`, so its
-        // iteration order is not stable even between runs of the same
-        // process on identical input — last-wins made this function's own
-        // output non-reproducible whenever the rows disagreed, which under
-        // the per-strike `LATEST ON ts` query is routine. See
-        // [`consensus_spot`].
-        let spot = consensus_spot(
-            candidates,
-            underlying,
-            nearest.get(underlying).copied().flatten(),
-        )
-        .unwrap_or(f64::NAN);
-        for ((u, paise), (ce, pe)) in &by_strike {
-            if *u != underlying {
-                continue;
-            }
-            let (Some(ce), Some(pe)) = (*ce, *pe) else {
-                continue;
-            };
-            // One contract cannot be both legs of its own strike. A chain
-            // that says so is malformed, and honouring it would spend TWO of
-            // the 250 authorized depth slots on a single instrument while
-            // the strike's real other leg goes unsubscribed. Dropping the
-            // strike is the same treatment a half-listed strike already
-            // gets, and for the same reason: a CALL socket and a PUT socket
-            // that are not reading two different books are not doing the job
-            // they were dialed for.
-            if ce == pe {
-                continue;
-            }
-            pairs.push(StrikePair {
-                strike_paise: *paise,
-                ce_security_id: ce,
-                pe_security_id: pe,
-            });
-        }
-        if pairs.is_empty() || !spot.is_finite() {
+    if !has_usable {
+        return None;
+    }
+    // The spot the underlying's rows AGREE on, not the last one this
+    // loop happened to touch. `by_strike` is a `HashMap`, so its
+    // iteration order is not stable even between runs of the same
+    // process on identical input — last-wins made this function's own
+    // output non-reproducible whenever the rows disagreed, which under
+    // the per-strike `LATEST ON ts` query is routine. See
+    // [`consensus_spot`].
+    let spot = consensus_spot_from_bucket(bucket, nearest).unwrap_or(f64::NAN);
+    if !spot.is_finite() {
+        return None;
+    }
+    let mut pairs: Vec<StrikePair> = Vec::with_capacity(by_strike.len());
+    for (paise, (ce, pe)) in by_strike {
+        let (Some(ce), Some(pe)) = (ce, pe) else {
+            continue;
+        };
+        // One contract cannot be both legs of its own strike. A chain
+        // that says so is malformed, and honouring it would spend TWO of
+        // the 250 authorized depth slots on a single instrument while
+        // the strike's real other leg goes unsubscribed. Dropping the
+        // strike is the same treatment a half-listed strike already
+        // gets, and for the same reason: a CALL socket and a PUT socket
+        // that are not reading two different books are not doing the job
+        // they were dialed for.
+        if ce == pe {
             continue;
         }
-        pairs.sort_unstable_by_key(|p| p.strike_paise);
-        out.push(OwnedChainMinute {
-            underlying: underlying.to_owned(),
-            spot,
-            pairs,
+        pairs.push(StrikePair {
+            strike_paise: paise,
+            ce_security_id: ce,
+            pe_security_id: pe,
         });
+    }
+    if pairs.is_empty() {
+        return None;
+    }
+    pairs.sort_unstable_by_key(|p| p.strike_paise);
+    Some(OwnedChainMinute {
+        underlying: underlying.to_owned(),
+        spot,
+        pairs,
+    })
+}
+
+/// Groups a pre-built [`CandidateIndex`] into per-underlying chain views in
+/// O(candidates + sum(k log k)).
+#[must_use]
+pub fn chain_minutes_from_index(index: &CandidateIndex<'_>) -> Vec<OwnedChainMinute> {
+    let mut out = Vec::with_capacity(index.len());
+    for &underlying in index.underlyings() {
+        let Some(bucket) = index.get(underlying) else {
+            continue;
+        };
+        if let Some(minute) = chain_minute_from_bucket(underlying, bucket) {
+            out.push(minute);
+        }
     }
     out
 }
 
-/// The at-the-money pair for one underlying, from the same candidate slice.
+/// Groups a candidate slice into per-underlying chain views.
 ///
-/// Nearest strike by absolute distance from spot, ties going to the LOWER
-/// strike — a deterministic rule, so an exact midpoint does not flip the socket
-/// between two strikes on alternating minutes.
+/// # What is dropped, and why each is dropped rather than guessed
+///
+/// - **A strike with only one leg.** The tracker subscribes a CALL socket and
+///   a PUT socket per underlying; a strike that can fill only one of them
+///   would move one socket and strand the other on a different strike, so the
+///   two sockets would no longer be reading the same book.
+/// - **A non-positive or non-finite strike or spot.** There is no nearest
+///   strike to a spot that is not a number.
+/// - **A contract id of zero or below.** Subscribing instrument 0 is a
+///   well-formed request that returns nothing forever and looks healthy.
+///
+/// Everything dropped is dropped SILENTLY at this layer and counted by the
+/// caller against the totals it already has: this function's contract is
+/// "usable pairs only", and a caller that gets fewer underlyings than it
+/// expects knows immediately.
 ///
 /// # Complexity
 ///
-/// **THREE full passes over `candidates` per call** — `nearest_expiry_for`,
-/// `consensus_spot`, and the loop below — each comparing `c.underlying` as a
-/// string.
+/// O(candidates) single pass to build [`CandidateIndex`], then O(|bucket| + k log k)
+/// per underlying — strictly linear in candidate count across all underlyings.
 ///
-/// ⚠ **CORRECTED 2026-09-12. This read "O(candidates). Called once a minute
-/// for one stock", and the second sentence was false at the call site.**
-/// `depth20_layout::build_depth20_layout` calls it inside
-/// `for stock in ranked`, where `ranked` is `MOVER_STOCKS_TOTAL` = **75**, and
-/// `index_window` calls it twice more. So the real shape is
-/// **O(movers × candidates)** ≈ 75 × 3 × |candidates|, and at the measured
-/// universe (~21,500–23,300 legs) that is roughly **5 million row-visits per
-/// invocation**.
+/// # Current expiry only
 ///
-/// Reachable in production today, on the steering task: the per-minute loop
-/// takes this path from loop start until the first volume ranking publishes
-/// (~09:16), and again after any intra-day restart before a ranking exists;
-/// `attach_depth_when_available` takes it once per 60-second attach retry.
-///
-/// **Flagged, not fixed** — the repair is the decorate-index-lookup shape this
-/// repository already applied to `select_depth_universe` (2026-08-21) and
-/// `fit_atm_window`: one `HashMap<&str, Vec<&DepthCandidate>>` built in a
-/// single O(candidates) pass turns 5M into ~22k plus 75 small lookups. Left
-/// undone here because it is a change to the steering path's data flow rather
-/// than to this function, and it deserves its own measurement.
-///
-/// The reusable half is why the old line read as safe: **a complexity claim on
-/// a callee is a claim about one call.** The cost lives at the call site, and
-/// no docstring here can reveal a loop written there — the same shape this
-/// repository records for a scan inside a comparator.
+/// Rows outside each underlying's NEAREST expiry are dropped before grouping.
+/// See [`is_nearest_expiry`] — without it, one strike from two expiries shares
+/// a bucket and the later row wins.
 #[must_use]
-pub fn atm_pair_for(candidates: &[DepthCandidate], underlying: &str) -> Option<StrikePair> {
-    let mut pairs: HashMap<i64, (Option<i64>, Option<i64>)> = HashMap::new();
+pub fn chain_minutes_from_candidates(candidates: &[DepthCandidate]) -> Vec<OwnedChainMinute> {
+    let index = CandidateIndex::build(candidates);
+    chain_minutes_from_index(&index)
+}
+
+/// The at-the-money pair for one pre-grouped underlying bucket.
+///
+/// Nearest strike by absolute distance from consensus spot, ties going to the
+/// LOWER strike — deterministic so an exact midpoint never flips between
+/// alternating minutes.
+///
+/// # Complexity
+///
+/// O(|bucket| + k log k) where k is the number of distinct strikes in the
+/// bucket — never touches any other underlying's rows.
+#[must_use]
+pub fn atm_pair_from_bucket(bucket: &[&DepthCandidate]) -> Option<StrikePair> {
+    if bucket.is_empty() {
+        return None;
+    }
     // CURRENT EXPIRY ONLY. Without this the same strike from two expiries
     // shares one map slot and the later row wins — so the socket can land on
     // a far-month contract at a strike chosen from this month's spot. See
     // `is_nearest_expiry`.
-    let nearest = nearest_expiry_for(candidates, underlying);
+    let nearest = nearest_expiry_from_bucket(bucket);
     // The spot the rows AGREE on. Neither the first nor the last usable
     // value: both make the at-the-money strike depend on the order the rows
     // arrived in, and the query carries no `ORDER BY`. See
     // [`consensus_spot`] — including why disagreement is routine rather than
     // a data error.
-    let spot = consensus_spot(candidates, underlying, nearest).unwrap_or(f64::NAN);
-    for c in candidates {
-        if c.underlying != underlying {
-            continue;
-        }
+    let spot = consensus_spot_from_bucket(bucket, nearest).unwrap_or(f64::NAN);
+    if !spot.is_finite() {
+        return None;
+    }
+    let spot_paise = strike_paise(spot)?;
+    let mut pairs: HashMap<i64, (Option<i64>, Option<i64>)> = HashMap::new();
+    for &c in bucket {
         if !is_nearest_expiry(c, nearest) {
             continue;
         }
@@ -564,10 +655,6 @@ pub fn atm_pair_for(candidates: &[DepthCandidate], underlying: &str) -> Option<S
             _ => {}
         }
     }
-    if !spot.is_finite() {
-        return None;
-    }
-    let spot_paise = strike_paise(spot)?;
     let mut best: Option<StrikePair> = None;
     let mut best_distance = i64::MAX;
     // Deterministic order, because a `HashMap` iteration is not. Without this
@@ -596,14 +683,35 @@ pub fn atm_pair_for(candidates: &[DepthCandidate], underlying: &str) -> Option<S
     best
 }
 
+/// The at-the-money pair for one underlying, from the same candidate slice.
+///
+/// Nearest strike by absolute distance from spot, ties going to the LOWER
+/// strike — a deterministic rule, so an exact midpoint does not flip the socket
+/// between two strikes on alternating minutes.
+///
+/// # Complexity
+///
+/// Single O(candidates) filter pass into a borrowed bucket, then O(|bucket| + k log k)
+/// via [`atm_pair_from_bucket`]. Callers querying multiple underlyings build
+/// [`CandidateIndex`] once in O(candidates) and call [`atm_pair_from_bucket`]
+/// per underlying in O(1) lookup + O(|bucket| + k log k).
+#[must_use]
+pub fn atm_pair_for(candidates: &[DepthCandidate], underlying: &str) -> Option<StrikePair> {
+    let bucket: Vec<&DepthCandidate> = candidates
+        .iter()
+        .filter(|c| c.underlying == underlying)
+        .collect();
+    atm_pair_from_bucket(&bucket)
+}
+
 /// How many movers the boot set may try per depth-200 socket before it stops.
 ///
-/// Each try is an [`atm_pair_for`] call, which is three passes over the
-/// candidate slice. Bounding the tries bounds the boot attempt at
-/// `DEPTH_200_TOTAL_SOCKETS × this × 3` passes.
+/// Each try is an [`atm_pair_from_bucket`] lookup over a pre-indexed underlying
+/// bucket in [`CandidateIndex`]. Bounding the tries caps the boot walk at
+/// `DEPTH_200_TOTAL_SOCKETS × this` bucket inspections.
 ///
 /// CORRECTED 2026-09-23 (hostile review): a try is counted only when
-/// [`atm_pair_for`] is actually CALLED. Until then a mover with no option
+/// [`atm_pair_from_bucket`] is actually CALLED. Until then a mover with no option
 /// ladder at all (a Nifty Total Market name outside F&O) and a repeated
 /// underlying each consumed a try, so on an ordinary morning the walk could
 /// give up after four non-F&O leaders and dial FEWER than five sockets —
@@ -641,10 +749,11 @@ pub const DEPTH_200_BOOT_MOVER_TRIES_PER_SOCKET: usize = 4;
 ///
 /// # Complexity
 ///
-/// O(candidates) to build the ladder and held-underlying sets, O(movers log
-/// movers) to rank, then at most `budget × DEPTH_200_BOOT_MOVER_TRIES_PER_SOCKET`
-/// calls to [`atm_pair_for`], each O(candidates). Every per-mover rejection is
-/// an O(1) hash probe. Cold path: once per attach attempt, before depth dials.
+/// Zero-clone O(candidates) to build [`CandidateIndex`] over stock options and
+/// scan held contracts, O(movers log movers) to rank, then at most
+/// `budget × DEPTH_200_BOOT_MOVER_TRIES_PER_SOCKET` O(1) index lookups into
+/// [`atm_pair_from_bucket`]. Cold path: once per attach attempt, before depth
+/// dials.
 #[must_use]
 pub fn stock_option_boot_set(
     rows: &[MoverRow],
@@ -655,23 +764,16 @@ pub fn stock_option_boot_set(
     if budget == 0 {
         return Vec::new();
     }
-    let stock_candidates: Vec<DepthCandidate> = candidates
-        .iter()
-        .filter(|c| !c.is_index_option)
-        .cloned()
-        .collect();
+    let stock_index = CandidateIndex::build_filtered(candidates, |c| !c.is_index_option);
     let stock_segment_code = STOCK_OPTION_SEGMENT.binary_code();
     let mut out: Vec<SubscribeInstrument> = Vec::with_capacity(budget);
-    // Underlyings that have at least one stock-option contract today.
-    let mut laddered: HashSet<&str> = HashSet::with_capacity(stock_candidates.len());
     // Underlyings that already hold a socket, or were placed this call.
     let mut taken: HashSet<&str> = HashSet::with_capacity(budget);
     // Held contracts already emitted, so a contract listed twice in the
     // artifact is kept once.
     // APPROVED: single-segment context — every id here is a stock-option leg (STOCK_OPTION_SEGMENT, checked against held above).
     let mut held_emitted: HashSet<u64> = HashSet::with_capacity(held.len());
-    for candidate in &stock_candidates {
-        laddered.insert(candidate.underlying.as_str());
+    for candidate in candidates.iter().filter(|c| !c.is_index_option) {
         let Some(security_id) = u64::try_from(candidate.contract_security_id)
             .ok()
             .filter(|id| *id > 0)
@@ -716,11 +818,14 @@ pub fn stock_option_boot_set(
         }
         let symbol = row.symbol.as_str();
         // Both O(1), and neither spends a try.
-        if taken.contains(symbol) || !laddered.contains(symbol) {
+        if taken.contains(symbol) {
             continue;
         }
+        let Some(bucket) = stock_index.get(symbol) else {
+            continue;
+        };
         tries = tries.saturating_add(1);
-        let Some(pair) = atm_pair_for(&stock_candidates, symbol) else {
+        let Some(pair) = atm_pair_from_bucket(bucket) else {
             continue;
         };
         let leg = if row.pct_change > 0.0 {
@@ -4128,5 +4233,186 @@ mod stock_boot_set_tests {
         // A held id the artifact no longer names still occupies its slot.
         let ghost: HashSet<(u64, u8)> = [(999_u64, segment)].into_iter().collect();
         assert!(stock_option_boot_set(&movers, &candidates, 1, &ghost).is_empty());
+    }
+
+    #[test]
+    fn candidate_index_and_bucket_helpers_cover_empty_expiries_ties_and_scale() {
+        // 1. Empty input.
+        let empty = CandidateIndex::build(&[]);
+        assert!(empty.is_empty());
+        assert_eq!(empty.len(), 0);
+        assert!(empty.underlyings().is_empty());
+        assert!(empty.get("NIFTY").is_none());
+        assert_eq!(atm_pair_from_bucket(&[]), None);
+        assert!(chain_minutes_from_candidates(&[]).is_empty());
+        assert!(stock_option_boot_set(&[], &[], 5, &HashSet::new()).is_empty());
+
+        // 2. Multiple expiries + midpoint tie (lower strike must win) + spot tie (lower spot wins).
+        let near = 1_900_000_000_000_000_i64;
+        let far = 1_905_000_000_000_000_i64;
+        let edge_rows = vec![
+            // Far expiry at exact spot — MUST be ignored in favour of near expiry.
+            DepthCandidate {
+                underlying: "NIFTY".to_owned(),
+                contract_security_id: 9001,
+                expiry_micros: far,
+                strike: 24_525.0,
+                spot: 24_525.0,
+                leg: "CE".to_owned(),
+                is_index_option: true,
+            },
+            DepthCandidate {
+                underlying: "NIFTY".to_owned(),
+                contract_security_id: 9002,
+                expiry_micros: far,
+                strike: 24_525.0,
+                spot: 24_525.0,
+                leg: "PE".to_owned(),
+                is_index_option: true,
+            },
+            // Near expiry: two strikes equidistant (24_500 and 24_550) from spot 24_525.0.
+            // Lower strike (24_500) must win the midpoint tie.
+            DepthCandidate {
+                underlying: "NIFTY".to_owned(),
+                contract_security_id: 1003,
+                expiry_micros: near,
+                strike: 24_550.0,
+                spot: 24_525.0,
+                leg: "CE".to_owned(),
+                is_index_option: true,
+            },
+            DepthCandidate {
+                underlying: "NIFTY".to_owned(),
+                contract_security_id: 1004,
+                expiry_micros: near,
+                strike: 24_550.0,
+                spot: 24_525.0,
+                leg: "PE".to_owned(),
+                is_index_option: true,
+            },
+            DepthCandidate {
+                underlying: "NIFTY".to_owned(),
+                contract_security_id: 1001,
+                expiry_micros: near,
+                strike: 24_500.0,
+                spot: 24_525.0,
+                leg: "CE".to_owned(),
+                is_index_option: true,
+            },
+            DepthCandidate {
+                underlying: "NIFTY".to_owned(),
+                contract_security_id: 1002,
+                expiry_micros: near,
+                strike: 24_500.0,
+                spot: 24_525.0,
+                leg: "PE".to_owned(),
+                is_index_option: true,
+            },
+        ];
+        let idx = CandidateIndex::build(&edge_rows);
+        assert_eq!(idx.underlyings(), &["NIFTY"]);
+        let nifty_bucket = idx.get("NIFTY").expect("NIFTY bucket");
+        let atm = atm_pair_from_bucket(nifty_bucket);
+        assert_eq!(
+            atm,
+            Some(StrikePair {
+                strike_paise: 2_450_000,
+                ce_security_id: 1001,
+                pe_security_id: 1002,
+            })
+        );
+        assert_eq!(atm, atm_pair_for(&edge_rows, "NIFTY"));
+        let minutes = chain_minutes_from_candidates(&edge_rows);
+        assert_eq!(minutes.len(), 1);
+        assert_eq!(minutes[0].underlying, "NIFTY");
+        assert_eq!(minutes[0].spot.to_bits(), 24_525.0_f64.to_bits());
+        assert_eq!(minutes[0].pairs.len(), 2);
+        assert_eq!(minutes[0].pairs[0].strike_paise, 2_450_000);
+        assert_eq!(minutes[0].pairs[1].strike_paise, 2_455_000);
+
+        // 3. 500+ candidates across index + stock underlyings and multiple expiries.
+        let mut many: Vec<DepthCandidate> = Vec::with_capacity(640);
+        let mut next_id = 10_000_i64;
+        for u_idx in 0..32_u32 {
+            let is_idx = u_idx < 4;
+            let name = if is_idx {
+                format!("IDX{u_idx}")
+            } else {
+                format!("STK{u_idx}")
+            };
+            let spot = 1_000.0 + f64::from(u_idx) * 100.0;
+            for exp_offset in [near, far] {
+                for step in -2_i32..=2_i32 {
+                    let strike = spot + f64::from(step) * 50.0;
+                    for leg in ["CE", "PE"] {
+                        many.push(DepthCandidate {
+                            underlying: name.clone(),
+                            contract_security_id: next_id,
+                            expiry_micros: exp_offset,
+                            strike,
+                            spot,
+                            leg: leg.to_owned(),
+                            is_index_option: is_idx,
+                        });
+                        next_id += 1;
+                    }
+                }
+            }
+        }
+        assert!(
+            many.len() >= 500,
+            "expected >= 500 rows, got {}",
+            many.len()
+        );
+
+        let big_idx = CandidateIndex::build(&many);
+        assert_eq!(big_idx.len(), 32);
+        let big_minutes = chain_minutes_from_candidates(&many);
+        assert_eq!(big_minutes.len(), 4, "only the 4 index underlyings");
+        for m in &big_minutes {
+            assert_eq!(
+                m.pairs.len(),
+                5,
+                "5 strikes on nearest expiry for {}",
+                m.underlying
+            );
+            let bucket = big_idx.get(&m.underlying).expect("bucket exists");
+            assert_eq!(
+                chain_minute_from_bucket(&m.underlying, bucket),
+                Some(m.clone())
+            );
+            assert_eq!(
+                atm_pair_from_bucket(bucket),
+                atm_pair_for(&many, &m.underlying)
+            );
+        }
+
+        // Verify zero-clone stock_option_boot_set picks exact ATM CE/PE for stock movers.
+        let movers: Vec<MoverRow> = (4..12_u32)
+            .map(|i| {
+                let pct = 5.0 - f64::from(i) * 0.1;
+                mover(
+                    u64::from(i),
+                    &format!("STK{i}"),
+                    if i % 2 == 0 { pct } else { -pct },
+                )
+            })
+            .collect();
+        let boot = stock_option_boot_set(&movers, &many, 5, &HashSet::new());
+        assert_eq!(boot.len(), 5);
+        for (inst, row) in boot.iter().zip(movers.iter()) {
+            let expected_pair = atm_pair_for(&many, &row.symbol).expect("stock ATM pair");
+            let expected_id = if row.pct_change > 0.0 {
+                expected_pair.ce_security_id
+            } else {
+                expected_pair.pe_security_id
+            };
+            assert_eq!(
+                inst.security_id,
+                u64::try_from(expected_id).expect("positive id"),
+                "boot leg for {} must match atm_pair_for bit-for-bit",
+                row.symbol
+            );
+        }
     }
 }

@@ -1830,3 +1830,101 @@ mod proptest_strategy {
         }
     }
 }
+
+#[test]
+fn test_reset_state_boundary_zero_oob_and_clears_active_position() {
+    let def = make_test_strategy(0, false);
+    let mut instance = StrategyInstance::new(def, 4);
+
+    // Slot 0 enters a long position when RSI < 30 and warm.
+    let entry_snap = IndicatorSnapshot {
+        security_id: 100,
+        slot: 0,
+        rsi: 20.0,
+        last_traded_price: 100.0,
+        atr: 5.0,
+        is_warm: true,
+        ..Default::default()
+    };
+    let sig = instance.evaluate(&entry_snap);
+    assert!(
+        matches!(sig, Signal::EnterLong { .. }),
+        "expected EnterLong on slot 0, got {sig:?}"
+    );
+    // While in position, re-evaluating the entry snapshot returns Hold.
+    assert_eq!(instance.evaluate(&entry_snap), Signal::Hold);
+
+    // Out-of-bounds slots (at capacity and u32::MAX) are safe no-ops and do not
+    // disturb active slot 0.
+    instance.reset_state(4);
+    instance.reset_state(u32::MAX);
+    assert_eq!(
+        instance.evaluate(&entry_snap),
+        Signal::Hold,
+        "OOB reset_state must not disturb active slot 0"
+    );
+
+    // Resetting slot 0 clears accumulated position back to Idle so re-entry works.
+    instance.reset_state(0);
+    let reentry = instance.evaluate(&entry_snap);
+    assert!(
+        matches!(reentry, Signal::EnterLong { .. }),
+        "after reset_state(0), slot 0 must accept fresh entry"
+    );
+}
+
+#[test]
+fn test_reset_vwap_daily_boundary_empty_and_active_slots() {
+    let mut engine = IndicatorEngine::new(IndicatorParams::default());
+    // Empty engine reset is a safe no-op.
+    engine.reset_vwap_daily();
+
+    // Feed ticks at ~100 to accumulate VWAP near 100.
+    let mut before = IndicatorSnapshot::default();
+    for i in 0..20_u32 {
+        let tick = make_tick(100, 100.0, 101.0, 99.0, (i + 1) * 100, 100.0);
+        before = engine.update(&tick);
+    }
+    assert!((before.vwap - 100.0).abs() < 1.0);
+    assert!(before.ema_fast > 0.0);
+
+    // Reset clears accumulated VWAP so next tick at 200 jumps VWAP directly to ~200
+    // while preserving EMA continuity from prior 100s.
+    engine.reset_vwap_daily();
+    let after = engine.update(&make_tick(100, 200.0, 201.0, 199.0, 100, 200.0));
+    assert!(
+        (after.vwap - 200.0).abs() < 1.0,
+        "reset_vwap_daily must discard prior ~100 VWAP, got {}",
+        after.vwap
+    );
+    assert!(
+        after.ema_fast < 150.0,
+        "reset_vwap_daily must preserve non-VWAP EMA continuity, got {}",
+        after.ema_fast
+    );
+}
+
+#[test]
+fn test_reset_bollinger_daily_boundary_empty_and_active_slots() {
+    let mut engine = IndicatorEngine::new(IndicatorParams::default());
+    // Empty engine reset is a safe no-op.
+    engine.reset_bollinger_daily();
+
+    // Feed oscillating ticks to build a wide Bollinger band around 100.
+    let mut before = IndicatorSnapshot::default();
+    for i in 0..30_u32 {
+        let price = if i % 2 == 0 { 80.0 } else { 120.0 };
+        before = engine.update(&make_simple_tick(100, price));
+    }
+    assert!(
+        before.bollinger_upper > before.bollinger_lower,
+        "oscillating ticks must open Bollinger bands"
+    );
+
+    // After daily reset, a single tick at 250 has zero stddev: upper == middle == lower == 250.
+    engine.reset_bollinger_daily();
+    let after = engine.update(&make_simple_tick(100, 250.0));
+    assert!((after.bollinger_middle - 250.0).abs() < 1e-6);
+    assert_eq!(after.bollinger_upper, after.bollinger_middle);
+    assert_eq!(after.bollinger_lower, after.bollinger_middle);
+}

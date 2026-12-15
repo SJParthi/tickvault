@@ -289,41 +289,53 @@ impl NetworkRttSessionWriter {
     /// # Errors
     /// Propagates ILP buffer errors.
     pub fn append_row(&mut self, r: &NetworkRttRow) -> Result<()> {
-        let mut row = self
-            .buffer
-            .table(NETWORK_RTT_SESSION_TABLE)
-            .context("table")?
-            .symbol("feed", r.feed.as_str())
-            .context("feed")?
-            .symbol("host", r.bounded_host())
-            .context("host")?;
-        if let Some(step) = r.error {
-            row = row.symbol("error", step).context("error")?;
-        }
-        row = row
-            .column_ts(
-                "trading_date_ist",
-                TimestampNanos::new(r.trading_date_ist_nanos()),
-            )
-            .context("trading_date_ist")?
-            .column_i64("sample_idx", r.sample_idx)
-            .context("sample_idx")?
-            .column_i64("total_us", r.total_us)
-            .context("total_us")?
-            .column_bool("ok", r.ok)
-            .context("ok")?;
-        if let Some(us) = r.tcp_connect_us {
+        self.buffer.set_marker().context("set_marker")?;
+        let append_res: Result<()> = (|| {
+            let mut row = self
+                .buffer
+                .table(NETWORK_RTT_SESSION_TABLE)
+                .context("table")?
+                .symbol("feed", r.feed.as_str())
+                .context("feed")?
+                .symbol("host", r.bounded_host())
+                .context("host")?;
+            if let Some(step) = r.error {
+                row = row.symbol("error", step).context("error")?;
+            }
             row = row
-                .column_i64("tcp_connect_us", us)
-                .context("tcp_connect_us")?;
+                .column_ts(
+                    "trading_date_ist",
+                    TimestampNanos::new(r.trading_date_ist_nanos()),
+                )
+                .context("trading_date_ist")?
+                .column_i64("sample_idx", r.sample_idx)
+                .context("sample_idx")?
+                .column_i64("total_us", r.total_us)
+                .context("total_us")?
+                .column_bool("ok", r.ok)
+                .context("ok")?;
+            if let Some(us) = r.tcp_connect_us {
+                row = row
+                    .column_i64("tcp_connect_us", us)
+                    .context("tcp_connect_us")?;
+            }
+            if let Some(us) = r.tls_handshake_us {
+                row = row
+                    .column_i64("tls_handshake_us", us)
+                    .context("tls_handshake_us")?;
+            }
+            row.at(TimestampNanos::new(r.attempt_at_ist_nanos))
+                .context("designated timestamp")?;
+            Ok(())
+        })();
+        if let Err(err) = append_res {
+            crate::audit_spill::rewind_ilp_buffer_after_error(
+                &mut self.buffer,
+                &mut self.pending,
+                None,
+            );
+            return Err(err);
         }
-        if let Some(us) = r.tls_handshake_us {
-            row = row
-                .column_i64("tls_handshake_us", us)
-                .context("tls_handshake_us")?;
-        }
-        row.at(TimestampNanos::new(r.attempt_at_ist_nanos))
-            .context("designated timestamp")?;
         self.pending = self.pending.saturating_add(1);
         Ok(())
     }

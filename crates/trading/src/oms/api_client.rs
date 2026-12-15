@@ -4820,8 +4820,23 @@ mod tests {
 
     #[test]
     fn test_error_code_counters() {
-        for code in ["DH-901", "DH-904", "DH-905", "DH-906"] {
+        let expected = [
+            ("DH-901", error_taxonomy::DhanErrorClass::Dh901),
+            ("DH-904", error_taxonomy::DhanErrorClass::Dh904),
+            ("DH-905", error_taxonomy::DhanErrorClass::Dh905),
+            ("DH-906", error_taxonomy::DhanErrorClass::Dh906),
+        ];
+        for (code, expected_class) in expected {
             metrics::counter!("tv_dhan_error_total", "code" => code).increment(1);
+            let err = OmsError::DhanApiError {
+                status_code: 400,
+                message: format!(r#"{{"errorCode":"{code}","errorMessage":"test"}}"#),
+            };
+            assert_eq!(
+                error_taxonomy::classify_oms_error(&err),
+                Some(expected_class),
+                "code {code} must classify to {expected_class:?}"
+            );
         }
     }
 
@@ -6158,3 +6173,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "api_client_boundary_tests.rs"]
+mod api_client_boundary_tests;

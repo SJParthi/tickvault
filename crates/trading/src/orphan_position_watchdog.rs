@@ -408,4 +408,40 @@ mod tests {
             0
         );
     }
+
+    #[test]
+    fn test_evaluate_orphan_positions_boundary_empty_zero_and_overflow() {
+        // Empty slice -> NoOrphans.
+        assert_eq!(
+            evaluate_orphan_positions(&[]),
+            OrphanPositionVerdict::NoOrphans
+        );
+
+        // Flat (zero net_qty) positions -> NoOrphans.
+        let flat = vec![position("101", "NSE_FNO", 0), position("102", "NSE_EQ", 0)];
+        assert_eq!(
+            evaluate_orphan_positions(&flat),
+            OrphanPositionVerdict::NoOrphans
+        );
+
+        // Saturating overflow across i64::MAX + i64::MIN + unparsable security_id -> 0.
+        let extreme = vec![
+            position("not_a_number", "NSE_FNO", i64::MAX),
+            position("202", "NSE_FNO", i64::MIN),
+        ];
+        match evaluate_orphan_positions(&extreme) {
+            OrphanPositionVerdict::OrphansDetected {
+                count,
+                total_abs_net_qty,
+                orphans,
+            } => {
+                assert_eq!(count, 2);
+                assert_eq!(total_abs_net_qty, i64::MAX);
+                assert_eq!(orphans[0].security_id, 0);
+                assert_eq!(orphans[1].security_id, 202);
+                assert_eq!(orphans[1].net_qty, i64::MIN);
+            }
+            other => panic!("expected OrphansDetected, got {other:?}"),
+        }
+    }
 }

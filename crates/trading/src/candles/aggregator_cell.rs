@@ -6262,4 +6262,83 @@ mod open_bucket_ordering_tests {
         assert!(!usable_exchange_price(f32::INFINITY));
         assert!(!usable_exchange_price(f32::NEG_INFINITY));
     }
+
+    #[test]
+    fn test_observe_session_extremes_widened_tracks_deltas_and_ignores_empty_packets() {
+        let mut cell = AggregatorCell::empty();
+        let t1 = ParsedTick {
+            security_id: 1001,
+            exchange_timestamp: OPEN + 5,
+            last_traded_price: 100.0,
+            day_high: 105.0,
+            day_low: 95.0,
+            ..Default::default()
+        };
+        let d1 = cell.observe_session_extremes_widened(&t1, OPEN + 5, &TickPrices::from_tick(&t1));
+        assert_eq!(d1.prev_observed_ts, 0);
+        assert!(d1.new_high.is_none(), "first observation seeds mark only");
+        assert!(d1.new_low.is_none(), "first observation seeds mark only");
+
+        // Packet without usable extremes must not move last_observed_ts.
+        let empty = ParsedTick {
+            security_id: 1001,
+            exchange_timestamp: OPEN + 20,
+            last_traded_price: 101.0,
+            day_high: 0.0,
+            day_low: f32::NAN,
+            ..Default::default()
+        };
+        let d_empty = cell.observe_session_extremes_widened(
+            &empty,
+            OPEN + 20,
+            &TickPrices::from_tick(&empty),
+        );
+        assert_eq!(d_empty.prev_observed_ts, OPEN + 5);
+        assert!(d_empty.new_high.is_none());
+        assert!(d_empty.new_low.is_none());
+
+        // Widening high & low reports both deltas with prev_observed_ts still OPEN + 5.
+        let t2 = ParsedTick {
+            security_id: 1001,
+            exchange_timestamp: OPEN + 30,
+            last_traded_price: 110.0,
+            day_high: 112.0,
+            day_low: 92.0,
+            ..Default::default()
+        };
+        let d2 = cell.observe_session_extremes_widened(&t2, OPEN + 30, &TickPrices::from_tick(&t2));
+        assert_eq!(d2.prev_observed_ts, OPEN + 5);
+        assert_eq!(d2.new_high, Some(112.0));
+        assert_eq!(d2.new_low, Some(92.0));
+    }
+
+    #[test]
+    fn test_would_seal_and_would_catch_up_seal_exact_bucket_boundaries() {
+        let mut cell = AggregatorCell::empty();
+        // Uninitialised frame never seals.
+        assert!(!cell.would_seal(TfIndex::M1, OPEN));
+        assert!(!cell.would_seal(TfIndex::M1, u32::MAX));
+        assert!(!cell.would_catch_up_seal(TfIndex::M1, OPEN + 60));
+        assert!(!cell.would_catch_up_seal(TfIndex::M1, u32::MAX));
+
+        // Open M1 bucket at OPEN (spans [OPEN, OPEN + 60)).
+        let _ = cell.consume_tick(
+            TfIndex::M1,
+            &tick_at(OPEN + 10, 100.0, 10),
+            10,
+            FeedStrategy::DEFAULT,
+            10,
+        );
+        assert_eq!(cell.open_bucket_start(TfIndex::M1), OPEN);
+
+        // Inside the open bucket [OPEN, OPEN + 59]: neither seals.
+        assert!(!cell.would_seal(TfIndex::M1, OPEN));
+        assert!(!cell.would_seal(TfIndex::M1, OPEN + 59));
+        assert!(!cell.would_catch_up_seal(TfIndex::M1, OPEN + 59));
+
+        // At exact exclusive end OPEN + 60: both seal.
+        assert!(cell.would_seal(TfIndex::M1, OPEN + 60));
+        assert!(cell.would_catch_up_seal(TfIndex::M1, OPEN + 60));
+        assert!(cell.would_catch_up_seal(TfIndex::M1, OPEN + 120));
+    }
 }

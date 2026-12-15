@@ -751,3 +751,65 @@ fn test_send_caps_an_oversized_error_body() {
         err.message.len()
     );
 }
+
+/// Wave-30: `RawIlpSender::with_timeouts` uses the configured base timeout and
+/// minimum throughput so a 6.5 MiB candle batch times out in ~6.625s per
+/// attempt at 4 MiB/s rather than hitting the 30s ceiling (120.35s over 4
+/// attempts), and actually enforces that timeout on a black-holed socket.
+#[test]
+fn test_raw_ilp_sender_with_timeouts_honors_configured_throughput_and_timeout() {
+    const SIX_POINT_FIVE_MIB: usize = 6_815_744;
+    const FOUR_MIB_PER_SEC: u64 = 4 * 1024 * 1024;
+    let candle_timeout =
+        raw_request_timeout_with(SIX_POINT_FIVE_MIB, Duration::from_secs(5), FOUR_MIB_PER_SEC);
+    assert_eq!(
+        candle_timeout,
+        Duration::from_millis(6_625),
+        "5s base + 6.5 MiB / 4 MiB/s must be 6.625s, not 30s"
+    );
+    assert_eq!(
+        raw_request_timeout(SIX_POINT_FIVE_MIB),
+        RAW_REQUEST_MAX_TIMEOUT,
+        "default 100 KiB/s throughput hits the 30s cap at 6.5 MiB"
+    );
+    assert_eq!(
+        raw_request_timeout_with(SIX_POINT_FIVE_MIB, Duration::from_millis(250), 0),
+        Duration::from_millis(250),
+        "zero throughput adds zero extension without panicking"
+    );
+
+    // End-to-end black-hole check: listener accepts the TCP connection and
+    // never replies; a 150 ms configured timeout must return a retryable error
+    // well below the 5 s default.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind blackhole");
+    let port = listener.local_addr().expect("addr").port();
+    let (done_tx, done_rx) = mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        if let Ok((_stream, _)) = listener.accept() {
+            let _ = done_rx.recv_timeout(Duration::from_secs(3));
+        }
+    });
+    let sender = RawIlpSender::with_timeouts(
+        "127.0.0.1",
+        port,
+        Duration::from_millis(150),
+        FOUR_MIB_PER_SEC,
+    )
+    .expect("with_timeouts sender");
+    assert_eq!(
+        sender.timeout_for(SIX_POINT_FIVE_MIB),
+        Duration::from_millis(1_775)
+    );
+    let mut buf = OwnIlpBuffer::new();
+    sample_lines(&mut buf);
+    let started = std::time::Instant::now();
+    let err = sender.send(&mut buf).expect_err("blackhole must time out");
+    let elapsed = started.elapsed();
+    let _ = done_tx.send(());
+    assert!(err.retryable, "timeout must be retryable: {err}");
+    assert_eq!(err.status, None);
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "custom 150 ms timeout must govern post_once (took {elapsed:?})"
+    );
+}

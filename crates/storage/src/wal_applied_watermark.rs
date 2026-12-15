@@ -130,6 +130,18 @@ const APPLIED_VERSION: u8 = 1;
 /// bucket — a session of ~6.5 hours spans ~85 buckets, and a segment
 /// (~128 MiB, ~1.6 min at the measured rate) overlaps at most two.
 pub const UNAPPLIED_BUCKET_SHIFT: u32 = 38;
+/// Largest bucket id a `u64` capture sequence can produce.
+const MAX_BUCKET_ID: u64 = u64::MAX >> UNAPPLIED_BUCKET_SHIFT;
+/// Highest capture sequence inside bucket `id`. Total: maps the top bucket
+/// to `u64::MAX` rather than shift-wrapping `(id + 1) << UNAPPLIED_BUCKET_SHIFT`
+/// to `0`.
+const fn bucket_top(id: u64) -> u64 {
+    if id >= MAX_BUCKET_ID {
+        u64::MAX
+    } else {
+        ((id + 1) << UNAPPLIED_BUCKET_SHIFT) - 1
+    }
+}
 /// Slots in the fixed-size bucket table: `128 × 4.6 min ≈ 9.8 h` before ids
 /// wrap onto occupied slots, which is longer than any session this box runs.
 #[cfg(not(feature = "loom"))]
@@ -2403,14 +2415,13 @@ impl AppliedWatermark {
             // provably passed it. Storing the bucket top rather than the
             // seq keeps this an upper bound on every frame the bucket
             // would have held.
-            let bucket_top = ((id + 1) << UNAPPLIED_BUCKET_SHIFT).saturating_sub(1);
+            let top = bucket_top(id);
             // Low before high (PR W review round 3): a bound that reads this
             // high (Acquire) then reads this low, so it never pairs the new
             // high with a stale low.
             self.overflow_low_seq
                 .fetch_min(id << UNAPPLIED_BUCKET_SHIFT, Ordering::SeqCst);
-            self.overflow_high_seq
-                .fetch_max(bucket_top, Ordering::SeqCst);
+            self.overflow_high_seq.fetch_max(top, Ordering::SeqCst);
             self.raise_overflow();
         }
     }
@@ -2825,9 +2836,7 @@ impl AppliedWatermark {
             // first record is just above it, and a range is looked up from
             // that first record, not below it (see
             // `AppliedSnapshot::segment_is_applied`).
-            let hi = ((id + 1) << UNAPPLIED_BUCKET_SHIFT)
-                .saturating_sub(1)
-                .saturating_add(REPLAY_REORDER_SLACK_SEQ);
+            let hi = bucket_top(id).saturating_add(REPLAY_REORDER_SLACK_SEQ);
             state.ranges.add_range_avoiding(lo, hi, spans);
             self.bucket_ids[i].store(0, Ordering::Release);
             self.bucket_counts[i].store(0, Ordering::Release);
@@ -3293,7 +3302,7 @@ impl AppliedWatermark {
     /// due: one load and one compare.
     pub fn persist_if_due(&self, now_nanos: u64) -> bool {
         let last = self.last_persist_nanos.load(Ordering::Acquire);
-        if now_nanos < last.saturating_add(APPLIED_PERSIST_INTERVAL_NANOS) {
+        if now_nanos >= last && now_nanos < last.saturating_add(APPLIED_PERSIST_INTERVAL_NANOS) {
             return false;
         }
         if self
@@ -3914,6 +3923,115 @@ mod tests {
         let wm = AppliedWatermark::new();
         wm.note_ticks_acked(seq(1));
         wm.persist_now(); // must not panic, must not write anywhere
+        let snap = wm.snapshot();
+        assert_eq!(snap.hwm_ticks, seq(1));
+        assert_eq!(snap.hwm_depth, 0);
+        assert_eq!(snap.dir_tag, 0);
+        assert_eq!(wm.last_persist_nanos.load(Ordering::Acquire), 0);
+    }
+
+    /// Wave-30: `note_unapplied(u64::MAX)` colliding with an occupied slot must
+    /// saturate `overflow_high_seq` to `u64::MAX` via `bucket_top` rather than
+    /// shift-wrapping `(id + 1) << UNAPPLIED_BUCKET_SHIFT` to `0`, so a
+    /// subsequent `reset_unapplied_below` never clears the overflow prematurely.
+    #[test]
+    fn test_wave30_note_unapplied_top_bucket_collision_does_not_shift_wrap() {
+        assert_eq!(bucket_top(MAX_BUCKET_ID), u64::MAX);
+        assert_eq!(bucket_top(MAX_BUCKET_ID.saturating_add(1)), u64::MAX);
+        assert_eq!(bucket_top(0), (1u64 << UNAPPLIED_BUCKET_SHIFT) - 1);
+
+        let wm = AppliedWatermark::new();
+        let top_id = u64::MAX >> UNAPPLIED_BUCKET_SHIFT;
+        let colliding_id = top_id - (UNAPPLIED_BUCKETS as u64);
+        assert_eq!(
+            (colliding_id as usize) % UNAPPLIED_BUCKETS,
+            (top_id as usize) % UNAPPLIED_BUCKETS,
+            "occupant and top bucket must hash to the same slot"
+        );
+        wm.note_unapplied(colliding_id << UNAPPLIED_BUCKET_SHIFT);
+        wm.note_unapplied(u64::MAX);
+        assert!(wm.snapshot().overflowed, "collision must raise overflow");
+        assert_eq!(
+            wm.overflow_high_seq.load(Ordering::Acquire),
+            u64::MAX,
+            "top bucket overflow_high_seq must saturate at u64::MAX, never wrap to 0"
+        );
+
+        // Resetting below any finite ceiling strictly less than u64::MAX must NOT
+        // clear the overflow caused by u64::MAX.
+        let finite_ceiling = u64::MAX - (2u64 << UNAPPLIED_BUCKET_SHIFT);
+        wm.reset_unapplied_below(finite_ceiling);
+        assert!(
+            wm.snapshot().overflowed,
+            "reset_unapplied_below below u64::MAX must keep overflow raised"
+        );
+    }
+
+    /// Wave-30: a backward wall-clock jump (`now_nanos < last`) must persist
+    /// immediately and re-anchor `last_persist_nanos` instead of freezing
+    /// persistence until the clock catches back up.
+    #[test]
+    fn test_wave30_persist_if_due_recovers_on_backward_clock_jump() {
+        let dir = scratch("wave30-backward-clock");
+        let wm = AppliedWatermark::new();
+        wm.bind(&dir);
+        let t0 = seq(500);
+        assert!(wm.persist_if_due(t0), "initial persist succeeds");
+
+        let jumped_back = t0 - 60 * 1_000_000_000;
+        assert!(
+            wm.persist_if_due(jumped_back),
+            "backward clock jump must persist immediately instead of freezing"
+        );
+        assert_eq!(
+            wm.last_persist_nanos.load(Ordering::Acquire),
+            jumped_back,
+            "last_persist_nanos must re-anchor to the stepped-back clock"
+        );
+        assert!(
+            !wm.persist_if_due(jumped_back + APPLIED_PERSIST_INTERVAL_NANOS / 2),
+            "normal interval throttling resumes after re-anchor"
+        );
+        assert!(
+            wm.persist_if_due(jumped_back + APPLIED_PERSIST_INTERVAL_NANOS),
+            "next full interval persists normally"
+        );
+    }
+
+    /// Wave-30: `AppliedSnapshot::load_quiet` covers absent (`Ok(None)`),
+    /// valid (`Ok(Some(_))`), and corrupt/wrong-dir (`Err(len)`).
+    #[test]
+    fn test_wave30_load_quiet_absent_valid_and_rejected() {
+        let dir = scratch("wave30-load-quiet");
+        assert_eq!(AppliedSnapshot::load_quiet(&dir), Ok(None));
+
+        let wm = AppliedWatermark::new();
+        wm.bind(&dir);
+        wm.note_ticks_acked(seq(123));
+        // Advance monotonic clock past the durability lag so `hwm_ticks` is
+        // promoted from the lag ring into the persisted snapshot.
+        let t0 = 1_000_000_000_u64;
+        wm.persist_at(t0);
+        wm.persist_at(t0 + WATERMARK_DURABILITY_LAG_SECS * 1_000_000_000);
+        let loaded = AppliedSnapshot::load_quiet(&dir)
+            .expect("valid file parses")
+            .expect("snapshot present");
+        assert_eq!(loaded.hwm_ticks, seq(123));
+        assert_eq!(loaded.dir_tag, dir_tag_of(&dir));
+
+        // Corrupt bytes -> Err(len).
+        std::fs::write(dir.join(APPLIED_WATERMARK_FILE), b"corrupt-watermark").expect("write");
+        assert_eq!(
+            AppliedSnapshot::load_quiet(&dir),
+            Err(b"corrupt-watermark".len())
+        );
+
+        // Valid watermark copied into a different directory -> dir_tag mismatch -> Err(len).
+        let other = scratch("wave30-load-quiet-other");
+        wm.persist_at(t0 + 2 * WATERMARK_DURABILITY_LAG_SECS * 1_000_000_000);
+        let raw = std::fs::read(dir.join(APPLIED_WATERMARK_FILE)).expect("read");
+        std::fs::write(other.join(APPLIED_WATERMARK_FILE), &raw).expect("copy");
+        assert_eq!(AppliedSnapshot::load_quiet(&other), Err(raw.len()));
     }
 
     #[test]

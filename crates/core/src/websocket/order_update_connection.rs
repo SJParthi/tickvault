@@ -2444,13 +2444,15 @@ mod tests {
     fn test_compute_reconnect_backoff_always_non_negative() {
         // PR #624: the first two attempts return 0 by design (instant
         // first reconnect). Beyond that the exponential progression
-        // must never underflow.
-        for failures in 0..=100 {
+        // must stay strictly positive and bounded by the configured cap.
+        assert_eq!(compute_reconnect_backoff_ms(0), 0);
+        assert_eq!(compute_reconnect_backoff_ms(1), 0);
+        for failures in 2..=100 {
             let delay = compute_reconnect_backoff_ms(failures);
-            // `u64` is unsigned so `delay >= 0` is trivially true at
-            // the type level; the assertion documents intent and pins
-            // against any future signed-conversion regression.
-            let _: u64 = delay;
+            assert!(
+                delay > 0 && delay <= ORDER_UPDATE_RECONNECT_MAX_DELAY_MS,
+                "backoff for failures={failures} must be in (0, {ORDER_UPDATE_RECONNECT_MAX_DELAY_MS}], got {delay}"
+            );
         }
     }
 

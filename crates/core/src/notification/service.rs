@@ -45,12 +45,26 @@ use super::coalescer::{
 };
 use super::episode::{
     BOOT_EPISODE_KEY, EPISODE_EDIT_FAILURES_FALLBACK_THRESHOLD, EpisodeAction, EpisodeConfig,
-    EpisodeFamily, EpisodeKey, EpisodePhase, EpisodeRegistry, EpisodeRenderCtx, episode_config_for,
-    episode_snapshot, fnv1a_hash, render_boot_checklist, render_episode_first_page,
-    render_episode_recovered, render_episode_recovering, render_episode_stale_closed,
-    render_episode_steady,
+    EpisodeFamily, EpisodeKey, EpisodePhase, EpisodeRegistry, EpisodeRenderCtx, EpisodeState,
+    episode_config_for, episode_snapshot, fnv1a_hash, render_boot_checklist,
+    render_episode_first_page, render_episode_recovered, render_episode_recovering,
+    render_episode_stale_closed, render_episode_steady,
 };
 use super::events::{NotificationEvent, Severity};
+
+/// Renders the fallback bubble body when an episode has no live `message_id`
+/// to edit: preserves the `Recovering` state instead of falsely rendering `Down`.
+fn render_episode_fallback_body(
+    state: &EpisodeState,
+    event: &NotificationEvent,
+    ctx: &EpisodeRenderCtx,
+) -> String {
+    match state.phase {
+        EpisodePhase::Recovering => render_episode_recovering(state, ctx),
+        EpisodePhase::Down if state.explained => render_episode_steady(state, ctx),
+        EpisodePhase::Down => render_episode_first_page(&event.to_message()),
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Internal State
@@ -600,88 +614,86 @@ impl NotificationService {
             return service;
         }
 
-        let coalescer = Arc::new(TelegramCoalescer::new(config));
-
-        // Spawn the drain task only when the underlying service can actually
-        // send. NoOp mode has no channel to deliver to.
-        if let NotificationMode::Active {
-            bot_token,
-            chat_id,
-            http_client,
-            telegram_api_base_url,
-            ..
-        } = &service.mode
-        {
-            let drain_coalescer = coalescer.clone();
-            let token = bot_token.clone();
-            let chat_id = chat_id.clone();
-            let client = http_client.clone();
-            let base_url = telegram_api_base_url.clone();
-            let interval = config.flush_interval;
-            // 2026-07-07 UX overhaul: the SAME drain ticker also owns the
-            // episode stability promotion (Recovering → green close) and
-            // the market-phase digest window + 15:30 IST close force-drain.
-            let episodes = Arc::clone(&service.episodes);
-            let store_tx = service.episode_store_tx.clone();
-            let episode_mode = service.episode_mode;
-            let boot_lock = Arc::clone(&service.boot_dispatch_lock);
-
-            tokio::spawn(async move {
-                let mut ticker = tokio::time::interval(interval);
-                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                // Skip the immediate first tick so we don't try to drain
-                // an empty coalescer right after spawn.
-                ticker.tick().await;
-                let mut prev_in_market =
-                    tickvault_common::market_hours::is_within_market_hours_ist();
-                loop {
-                    ticker.tick().await;
-                    if episode_mode {
-                        run_episode_tick(
-                            &episodes,
-                            &boot_lock,
-                            &client,
-                            &base_url,
-                            &token,
-                            &chat_id,
-                            store_tx.as_ref(),
-                        )
-                        .await;
-                    }
-                    let now_in_market =
-                        tickvault_common::market_hours::is_within_market_hours_ist();
-                    let force = should_force_drain(prev_in_market, now_in_market);
-                    let window = effective_drain_window(now_in_market, &config);
-                    prev_in_market = now_in_market;
-                    let summaries = if force {
-                        // Market-close boundary — no digest straddles
-                        // overnight (robustness graft).
-                        drain_coalescer.drain_all()
-                    } else {
-                        drain_coalescer.drain_mature_with_window(window)
-                    };
-                    if summaries.is_empty() {
-                        continue;
-                    }
-                    deliver_drained(
-                        &client,
-                        &base_url,
-                        &token,
-                        &chat_id,
-                        summaries,
-                        now_in_market || force,
-                    )
-                    .await;
-                }
-            });
-        }
-
-        // Re-wrap the existing mode with the coalescer attached. We can't
-        // mutate through Arc<Self>; build a fresh struct that takes
-        // ownership of the underlying mode by `Arc::try_unwrap` if the
-        // count is 1, otherwise we share via the safe path below.
+        // Unwrap BEFORE creating the coalescer or spawning the drain loop so a
+        // shared-Arc call never leaks an orphaned background task.
         match Arc::try_unwrap(service) {
             Ok(mut owned) => {
+                let coalescer = Arc::new(TelegramCoalescer::new(config));
+
+                // Spawn the drain task only when the underlying service can actually
+                // send. NoOp mode has no channel to deliver to.
+                if let NotificationMode::Active {
+                    bot_token,
+                    chat_id,
+                    http_client,
+                    telegram_api_base_url,
+                    ..
+                } = &owned.mode
+                {
+                    let drain_coalescer = coalescer.clone();
+                    let token = bot_token.clone();
+                    let chat_id = chat_id.clone();
+                    let client = http_client.clone();
+                    let base_url = telegram_api_base_url.clone();
+                    let interval = config.flush_interval;
+                    // 2026-07-07 UX overhaul: the SAME drain ticker also owns the
+                    // episode stability promotion (Recovering → green close) and
+                    // the market-phase digest window + 15:30 IST close force-drain.
+                    let episodes = Arc::clone(&owned.episodes);
+                    let store_tx = owned.episode_store_tx.clone();
+                    let episode_mode = owned.episode_mode;
+                    let boot_lock = Arc::clone(&owned.boot_dispatch_lock);
+
+                    tokio::spawn(async move {
+                        let mut ticker = tokio::time::interval(interval);
+                        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                        // Skip the immediate first tick so we don't try to drain
+                        // an empty coalescer right after spawn.
+                        ticker.tick().await;
+                        let mut prev_in_market =
+                            tickvault_common::market_hours::is_within_market_hours_ist();
+                        loop {
+                            ticker.tick().await;
+                            if episode_mode {
+                                run_episode_tick(
+                                    &episodes,
+                                    &boot_lock,
+                                    &client,
+                                    &base_url,
+                                    &token,
+                                    &chat_id,
+                                    store_tx.as_ref(),
+                                )
+                                .await;
+                            }
+                            let now_in_market =
+                                tickvault_common::market_hours::is_within_market_hours_ist();
+                            let force = should_force_drain(prev_in_market, now_in_market);
+                            let window = effective_drain_window(now_in_market, &config);
+                            prev_in_market = now_in_market;
+                            let summaries = if force {
+                                // Market-close boundary — no digest straddles
+                                // overnight (robustness graft).
+                                drain_coalescer.drain_all()
+                            } else {
+                                drain_coalescer.drain_mature_with_window(window)
+                            };
+                            if summaries.is_empty() {
+                                continue;
+                            }
+                            deliver_drained(
+                                &client,
+                                &base_url,
+                                &token,
+                                &chat_id,
+                                summaries,
+                                now_in_market || force,
+                            )
+                            .await;
+                        }
+                    });
+                }
+
                 owned.coalescer = Some(coalescer);
                 Arc::new(owned)
             }
@@ -1046,11 +1058,7 @@ impl NotificationService {
                 metrics::counter!("tv_telegram_episode_events_total", "action" => "open")
                     .increment(1);
                 let ctx = EpisodeRenderCtx { now_ms };
-                let body = if decision.state.explained {
-                    render_episode_steady(&decision.state, &ctx)
-                } else {
-                    render_episode_first_page(&event.to_message())
-                };
+                let body = render_episode_fallback_body(&decision.state, &event, &ctx);
                 let message = format!("{} {}", telegram_message_prefix(severity), body);
                 let (ok, msg_id) = send_telegram_chunk_with_retry_returning_id(
                     http_client,
@@ -3993,20 +4001,72 @@ mod tests {
 
     #[tokio::test]
     async fn test_notify_low_severity_with_coalescer_enabled_returns_quickly() {
-        // Build a coalescer-wrapped service; firing a Severity::Low event
-        // must NOT spawn a Telegram send task. We can't observe that
-        // directly without mocking, but we CAN observe that the function
-        // returns before the underlying HTTP would have a chance to fire,
-        // and that the coalescer holds the bucket.
         let service = NotificationService::disabled();
         let service = NotificationService::enable_coalescer(
             service,
             super::super::coalescer::CoalescerConfig::default(),
         );
+        assert!(service.coalescer_enabled());
+        assert!(!service.is_active());
         // NoOp mode short-circuits inside `notify` BEFORE consulting the
-        // coalescer — so this exercises the dropped-counter path. The
-        // assertion is simply that no panic occurs.
-        service.notify(NotificationEvent::AuthenticationSuccess);
+        // coalescer — verify the disabled drop counter increments.
+        let recorder = CapturingRecorder::default();
+        metrics::with_local_recorder(&recorder, || {
+            service.notify(NotificationEvent::AuthenticationSuccess);
+        });
+        assert_eq!(
+            recorder.count_labelled("tv_telegram_dropped_total", "reason", "noop_mode"),
+            1,
+            "NoOp service with coalescer must record noop_mode drop without spawning send"
+        );
+    }
+
+    #[test]
+    fn test_enable_coalescer_on_shared_active_arc_does_not_spawn_drain_task() {
+        // Running in a non-tokio #[test]: if enable_coalescer called tokio::spawn
+        // before Arc::try_unwrap, this would panic with "no reactor running".
+        let service = make_active_service_with_sns();
+        let sibling = Arc::clone(&service);
+        let original_ptr = Arc::as_ptr(&service);
+        let returned = NotificationService::enable_coalescer(
+            service,
+            super::super::coalescer::CoalescerConfig::default(),
+        );
+        assert_eq!(Arc::as_ptr(&returned), original_ptr);
+        assert!(
+            !returned.coalescer_enabled(),
+            "shared Arc must remain unchanged with coalescer disabled"
+        );
+        drop(sibling);
+    }
+
+    #[test]
+    fn test_render_episode_fallback_body_matches_episode_phase() {
+        let key = EpisodeKey {
+            family: EpisodeFamily::MainFeedWs,
+            conn: 0,
+        };
+        let ctx = EpisodeRenderCtx { now_ms: 10_000 };
+        let event = NotificationEvent::Custom {
+            message: "main feed ws disconnected: connection refused".to_string(),
+        };
+
+        // Unexplained Down -> first page with full event message.
+        let mut st = EpisodeState::open(key, Severity::High, 5_000);
+        st.explained = false;
+        let first = render_episode_fallback_body(&st, &event, &ctx);
+        assert_eq!(first, render_episode_first_page(&event.to_message()));
+
+        // Explained Down -> steady summary line.
+        st.explained = true;
+        let steady = render_episode_fallback_body(&st, &event, &ctx);
+        assert_eq!(steady, render_episode_steady(&st, &ctx));
+
+        // Recovering -> recovering summary line (NOT Down text).
+        st.phase = EpisodePhase::Recovering;
+        let recovering = render_episode_fallback_body(&st, &event, &ctx);
+        assert_eq!(recovering, render_episode_recovering(&st, &ctx));
+        assert_ne!(recovering, steady);
     }
 
     // -----------------------------------------------------------------------
@@ -4510,36 +4570,171 @@ mod tests {
         // No panic = success. Both Telegram and SNS paths exercised.
     }
 
+    async fn spawn_counting_http_responder(
+        status_line: &'static str,
+        content_type: &'static str,
+        body: &'static str,
+    ) -> (
+        String,
+        Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind local responder");
+        let addr = listener.local_addr().expect("local addr");
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+        let handle = tokio::spawn(async move {
+            let response = format!(
+                "{status_line}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                hits_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        (format!("http://{addr}"), hits, handle)
+    }
+
+    fn make_active_service_with_endpoints(
+        telegram_base_url: String,
+        sns_endpoint_url: Option<String>,
+    ) -> Arc<NotificationService> {
+        let http_client = reqwest::Client::builder()
+            .timeout(Duration::from_millis(500))
+            .build()
+            .expect("build test reqwest client");
+        let sns_client = sns_endpoint_url.map(|url| {
+            let sns_config = aws_sdk_sns::Config::builder()
+                .endpoint_url(url)
+                .region(aws_sdk_sns::config::Region::new("ap-south-1"))
+                .behavior_version_latest()
+                .credentials_provider(aws_sdk_sns::config::Credentials::new(
+                    "fake-access-key",
+                    "fake-secret-key",
+                    None,
+                    None,
+                    "test",
+                ))
+                .build();
+            aws_sdk_sns::Client::from_conf(sns_config)
+        });
+        let sns_phone_number = sns_client.as_ref().map(|_| "+919876543210".to_string());
+        Arc::new(NotificationService::build(NotificationMode::Active {
+            bot_token: SecretString::from("test-bot-token".to_string()),
+            chat_id: "123456789".to_string(),
+            http_client,
+            telegram_api_base_url: telegram_base_url,
+            sns_client,
+            sns_phone_number,
+        }))
+    }
+
     #[tokio::test]
     async fn test_active_service_with_sns_low_severity_skips_sms() {
-        let service = make_active_service_with_sns();
+        let (tg_url, tg_hits, tg_srv) = spawn_counting_http_responder(
+            "HTTP/1.1 200 OK",
+            "application/json",
+            r#"{"ok":true,"result":{"message_id":101}}"#,
+        )
+        .await;
+        let (sns_url, sns_hits, sns_srv) = spawn_counting_http_responder(
+            "HTTP/1.1 400 Bad Request",
+            "text/xml",
+            "<ErrorResponse/>",
+        )
+        .await;
+        let service = make_active_service_with_endpoints(tg_url, Some(sns_url));
+        assert!(service.is_active());
 
         // StartupComplete is Low severity — only Telegram, not SNS
-        service.notify(NotificationEvent::StartupComplete {
+        let event = NotificationEvent::StartupComplete {
             mode: "PAPER",
             spot_1m_enabled: true,
             spot_1m_indices: 4,
             chain_1m_enabled: true,
             chain_1m_underlyings: 3,
-        });
+        };
+        assert_eq!(event.severity(), Severity::Info);
+        assert!(event.severity() < Severity::High);
+        service.notify(event);
 
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tg_hits.load(std::sync::atomic::Ordering::SeqCst) == 0
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        tg_srv.abort();
+        sns_srv.abort();
+
+        assert_eq!(
+            tg_hits.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "Low-severity StartupComplete must dispatch to Telegram"
+        );
+        assert_eq!(
+            sns_hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "Low-severity event must skip SNS SMS"
+        );
     }
 
     #[tokio::test]
     async fn test_active_service_with_sns_multiple_critical_events() {
-        let service = make_active_service_with_sns();
+        let (tg_url, tg_hits, tg_srv) = spawn_counting_http_responder(
+            "HTTP/1.1 200 OK",
+            "application/json",
+            r#"{"ok":true,"result":{"message_id":202}}"#,
+        )
+        .await;
+        let (sns_url, sns_hits, sns_srv) = spawn_counting_http_responder(
+            "HTTP/1.1 400 Bad Request",
+            "text/xml",
+            "<ErrorResponse/>",
+        )
+        .await;
+        let service = make_active_service_with_endpoints(tg_url, Some(sns_url));
+        assert!(service.is_active());
 
-        // Multiple critical events
-        service.notify(NotificationEvent::AuthenticationFailed {
+        // Multiple critical events — both must hit Telegram and SNS
+        let first = NotificationEvent::AuthenticationFailed {
             reason: "failure 1".to_string(),
-        });
-        service.notify(NotificationEvent::TokenRenewalFailed {
+        };
+        let second = NotificationEvent::TokenRenewalFailed {
             attempts: 5,
             reason: "failure 2".to_string(),
-        });
+        };
+        assert_eq!(first.severity(), Severity::Critical);
+        assert_eq!(second.severity(), Severity::Critical);
+        service.notify(first);
+        service.notify(second);
 
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while (tg_hits.load(std::sync::atomic::Ordering::SeqCst) < 2
+            || sns_hits.load(std::sync::atomic::Ordering::SeqCst) < 2)
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tg_srv.abort();
+        sns_srv.abort();
+
+        assert!(
+            tg_hits.load(std::sync::atomic::Ordering::SeqCst) >= 2,
+            "both Critical events must dispatch to Telegram"
+        );
+        assert!(
+            sns_hits.load(std::sync::atomic::Ordering::SeqCst) >= 2,
+            "both Critical events must trigger SNS SMS publish"
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -4575,13 +4770,32 @@ mod tests {
 
     #[tokio::test]
     async fn test_active_service_rapid_fire_does_not_panic() {
-        let service = make_active_service();
+        let (tg_url, tg_hits, tg_srv) = spawn_counting_http_responder(
+            "HTTP/1.1 200 OK",
+            "application/json",
+            r#"{"ok":true,"result":{"message_id":303}}"#,
+        )
+        .await;
+        let service = make_active_service_with_endpoints(tg_url, None);
+        assert!(service.is_active());
         for i in 0..20 {
             service.notify(NotificationEvent::Custom {
                 message: format!("rapid fire event {i}"),
             });
         }
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tg_hits.load(std::sync::atomic::Ordering::SeqCst) == 0
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        tg_srv.abort();
+        let delivered = tg_hits.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            (1..=20).contains(&delivered),
+            "rapid fire must deliver bounded subset without panicking, got {delivered}"
+        );
     }
 
     // =======================================================================

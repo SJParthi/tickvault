@@ -414,26 +414,38 @@ impl TableStorageDailyWriter {
     /// # Errors
     /// Propagates ILP buffer errors.
     pub fn append_row(&mut self, r: &TableStorageRow) -> Result<()> {
-        self.buffer
-            .table(TABLE_STORAGE_DAILY_TABLE)
-            .context("table")?
-            .symbol("table_name", r.table_name.as_str())
-            .context("table_name")?
-            .column_ts(
-                "trading_date_ist",
-                TimestampNanos::new(r.trading_date_ist_nanos),
-            )
-            .context("trading_date_ist")?
-            .column_i64("disk_bytes", r.disk_bytes)
-            .context("disk_bytes")?
-            .column_i64("partition_count", r.partition_count)
-            .context("partition_count")?
-            .column_i64("row_count", r.row_count)
-            .context("row_count")?
-            .column_bool("measured", r.measured)
-            .context("measured")?
-            .at(TimestampNanos::new(r.ts_ist_nanos))
-            .context("designated timestamp")?;
+        self.buffer.set_marker().context("set_marker")?;
+        let append_res: Result<()> = (|| {
+            self.buffer
+                .table(TABLE_STORAGE_DAILY_TABLE)
+                .context("table")?
+                .symbol("table_name", r.table_name.as_str())
+                .context("table_name")?
+                .column_ts(
+                    "trading_date_ist",
+                    TimestampNanos::new(r.trading_date_ist_nanos),
+                )
+                .context("trading_date_ist")?
+                .column_i64("disk_bytes", r.disk_bytes)
+                .context("disk_bytes")?
+                .column_i64("partition_count", r.partition_count)
+                .context("partition_count")?
+                .column_i64("row_count", r.row_count)
+                .context("row_count")?
+                .column_bool("measured", r.measured)
+                .context("measured")?
+                .at(TimestampNanos::new(r.ts_ist_nanos))
+                .context("designated timestamp")?;
+            Ok(())
+        })();
+        if let Err(err) = append_res {
+            crate::audit_spill::rewind_ilp_buffer_after_error(
+                &mut self.buffer,
+                &mut self.pending,
+                None,
+            );
+            return Err(err);
+        }
         self.pending = self.pending.saturating_add(1);
         Ok(())
     }

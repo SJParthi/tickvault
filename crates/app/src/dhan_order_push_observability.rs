@@ -597,29 +597,58 @@ mod tests {
 
     #[tokio::test]
     async fn test_publish_dhan_event_record_none_sender_is_a_noop() {
-        // Capture disabled: no channel, no panic, no side effect.
+        let _latch_lock = latch_test_guard();
+        // Capture disabled: no channel, no panic, no latch mutation.
+        let before = DHAN_ORDER_SINK_DROP_LATCHED.load(Ordering::Relaxed);
         let update = update_with("PENDING");
         publish_dhan_event_record(None, build_dhan_order_event_record(&update, 1));
+        assert_eq!(
+            DHAN_ORDER_SINK_DROP_LATCHED.load(Ordering::Relaxed),
+            before,
+            "None sender must leave the sink-drop latch untouched"
+        );
     }
 
     #[tokio::test]
     async fn test_publish_dhan_event_record_full_channel_drops_without_blocking() {
         let _latch_lock = latch_test_guard();
-        let (tx, _rx) = mpsc::channel(1);
+        DHAN_ORDER_SINK_DROP_LATCHED.store(false, Ordering::Relaxed);
+        let (tx, mut rx) = mpsc::channel(1);
         let update = update_with("PENDING");
         // Fill the single slot, then publish again — must return (drop),
         // never block the consumer loop.
         publish_dhan_event_record(Some(&tx), build_dhan_order_event_record(&update, 1));
+        assert!(
+            !DHAN_ORDER_SINK_DROP_LATCHED.load(Ordering::Relaxed),
+            "first publish fits in the channel and must not latch a drop"
+        );
         publish_dhan_event_record(Some(&tx), build_dhan_order_event_record(&update, 2));
+        assert!(
+            DHAN_ORDER_SINK_DROP_LATCHED.load(Ordering::Relaxed),
+            "second publish on full channel must latch the sink-drop episode"
+        );
+        let first = rx
+            .try_recv()
+            .unwrap_or_else(|_| panic!("first record must remain queued"));
+        assert_eq!(first.ts_ist_nanos, 1);
+        assert!(
+            rx.try_recv().is_err(),
+            "second record must have been dropped rather than overwriting or blocking"
+        );
     }
 
     #[tokio::test]
     async fn test_publish_dhan_event_record_closed_channel_drops_without_panic() {
         let _latch_lock = latch_test_guard();
+        DHAN_ORDER_SINK_DROP_LATCHED.store(false, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel(1);
         drop(rx);
         let update = update_with("CANCELLED");
         publish_dhan_event_record(Some(&tx), build_dhan_order_event_record(&update, 3));
+        assert!(
+            DHAN_ORDER_SINK_DROP_LATCHED.load(Ordering::Relaxed),
+            "closed-channel drop must latch the sink-drop episode"
+        );
     }
 
     /// Round-2 polish: the sink-drop `error!` is EDGE-LATCHED — a drop

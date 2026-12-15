@@ -133,6 +133,11 @@ pub struct OmsSafetySnapshot {
     /// updates carrying a broker-reassigned `order_no` still resolve cleanly.
     #[serde(default)]
     pub order_no_aliases: Vec<(String, String)>,
+    /// Correlation IDs shared across multiple sliced orders so even if all but
+    /// one slice finished terminal before a restart, late broker WS frames for a
+    /// finished slice never alias onto the remaining active slice.
+    #[serde(default)]
+    pub multi_slice_correlations: Vec<String>,
 }
 
 /// Complete crash-safe trading safety checkpoint written atomically to disk.
@@ -239,6 +244,19 @@ fn validate_state_semantics(state: &TradingSafetyState) -> Result<(), String> {
     for (alias, canonical) in &state.oms.order_no_aliases {
         if alias.is_empty() || canonical.is_empty() {
             return Err("empty alias or canonical order_id in oms.order_no_aliases".to_owned());
+        }
+    }
+    if state.oms.multi_slice_correlations.len() > crate::oms::idempotency::MAX_TRACKED_CORRELATIONS
+    {
+        return Err("oms.multi_slice_correlations exceeds MAX_TRACKED_CORRELATIONS".to_owned());
+    }
+    for corr in &state.oms.multi_slice_correlations {
+        if corr.is_empty()
+            || corr.len() > tickvault_common::constants::DHAN_CORRELATION_ID_MAX_LENGTH
+        {
+            return Err(
+                "empty or over-long correlation_id in oms.multi_slice_correlations".to_owned(),
+            );
         }
     }
     Ok(())
@@ -829,6 +847,7 @@ mod tests {
                     modification_count: 0,
                 }],
                 order_no_aliases: vec![("DHAN-ALIAS-19".to_owned(), "PAPER-19".to_owned())],
+                multi_slice_correlations: vec!["corr-slice-shared".to_owned()],
             },
         }
     }
@@ -890,6 +909,20 @@ mod tests {
             .order_no_aliases
             .push((String::new(), "PAPER-19".to_owned()));
         assert!(encode_framed_safety_state(&empty_alias).is_err());
+
+        let mut empty_multi_corr = state.clone();
+        empty_multi_corr
+            .oms
+            .multi_slice_correlations
+            .push(String::new());
+        assert!(encode_framed_safety_state(&empty_multi_corr).is_err());
+
+        let mut overlong_multi_corr = state.clone();
+        overlong_multi_corr
+            .oms
+            .multi_slice_correlations
+            .push("x".repeat(tickvault_common::constants::DHAN_CORRELATION_ID_MAX_LENGTH + 1));
+        assert!(encode_framed_safety_state(&overlong_multi_corr).is_err());
 
         // 6. Broker overfill (`traded_qty > quantity`) is tolerated so an
         // exchange anomaly cannot permanently poison checkpoints.

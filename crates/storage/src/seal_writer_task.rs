@@ -1904,6 +1904,20 @@ enum ReplayFlushFailure {
     Refused,
 }
 
+/// Returns `true` for the six `questdb::ErrorCode` variants that describe a
+/// transport, auth, TLS, config, or protocol failure rather than a bad row.
+fn is_environment_questdb_code(code: questdb::ErrorCode) -> bool {
+    matches!(
+        code,
+        questdb::ErrorCode::SocketError
+            | questdb::ErrorCode::CouldNotResolveAddr
+            | questdb::ErrorCode::AuthError
+            | questdb::ErrorCode::TlsError
+            | questdb::ErrorCode::HttpNotSupported
+            | questdb::ErrorCode::ConfigError
+    )
+}
+
 /// Classify a replay flush failure. O(chain length), cold.
 fn classify_replay_flush_failure(err: &anyhow::Error) -> ReplayFlushFailure {
     if err
@@ -1912,18 +1926,30 @@ fn classify_replay_flush_failure(err: &anyhow::Error) -> ReplayFlushFailure {
     {
         return ReplayFlushFailure::Environment;
     }
+    if let Some(ilp_err) = err.downcast_ref::<crate::tick_ilp::TickIlpError>() {
+        return match ilp_err {
+            crate::tick_ilp::TickIlpError::Library(e) => {
+                if is_environment_questdb_code(e.code()) {
+                    ReplayFlushFailure::Environment
+                } else {
+                    ReplayFlushFailure::Refused
+                }
+            }
+            crate::tick_ilp::TickIlpError::Send(e) => {
+                if e.retryable || matches!(e.status, Some(401 | 403 | 404 | 429 | 500..=599)) {
+                    ReplayFlushFailure::Environment
+                } else {
+                    ReplayFlushFailure::Refused
+                }
+            }
+            crate::tick_ilp::TickIlpError::Encoder(_) => ReplayFlushFailure::Refused,
+        };
+    }
     match err
         .downcast_ref::<questdb::Error>()
         .map(questdb::Error::code)
     {
-        Some(
-            questdb::ErrorCode::SocketError
-            | questdb::ErrorCode::CouldNotResolveAddr
-            | questdb::ErrorCode::AuthError
-            | questdb::ErrorCode::TlsError
-            | questdb::ErrorCode::HttpNotSupported
-            | questdb::ErrorCode::ConfigError,
-        ) => ReplayFlushFailure::Environment,
+        Some(code) if is_environment_questdb_code(code) => ReplayFlushFailure::Environment,
         _ => ReplayFlushFailure::Refused,
     }
 }
@@ -4237,6 +4263,147 @@ mod tests {
             ReplayFlushFailure::Refused,
             "an unknown cause can be the record"
         );
+    }
+
+    #[test]
+    fn classify_replay_flush_failure_classifies_real_shadow_writer_flush_on_both_encoders() {
+        use std::io::{Read, Write};
+        static KEYED_TRUE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+        fn spawn_one_shot_http(status_line: &'static str, body: &'static str) -> u16 {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind http mock");
+            let port = listener.local_addr().expect("addr").port();
+            std::thread::spawn(move || {
+                // Handle up to 6 requests (covers initial + reconnect retries).
+                for _ in 0..6 {
+                    let Ok((mut stream, _)) = listener.accept() else {
+                        break;
+                    };
+                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(200)));
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf);
+                    let resp = format!(
+                        "HTTP/1.1 {status_line}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            });
+            port
+        }
+
+        // Grab a guaranteed-closed port by binding and immediately dropping.
+        let closed_port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind closed");
+            l.local_addr().expect("addr").port()
+        };
+
+        let mk_cfg = |http_port: u16| tickvault_common::config::QuestDbConfig {
+            host: "127.0.0.1".to_owned(),
+            http_port,
+            pg_port: 1,
+            ilp_port: 1,
+        };
+
+        let row = crate::shadow_seal_columns::ShadowSealRow {
+            table_name: "candles_1m",
+            timestamp_ist_nanos: 1_716_023_700_i64 * 1_000_000_000,
+            security_id: 42,
+            segment: "NSE_EQ",
+            feed: "dhan",
+            open: 100.0,
+            high: 105.0,
+            low: 99.0,
+            close: 102.0,
+            volume: 10,
+            oi: 0,
+            tick_count: 1,
+            close_pct_from_prev_day: 0.0,
+            open_pct: 0.0,
+            change_pct: 0.0,
+            open_gap_pct: 0.0,
+            total_buy_qty: 5,
+            total_sell_qty: 5,
+            open_latency_ns: None,
+            close_latency_ns: None,
+            window_span_latency_ns: None,
+        };
+
+        for encoder in [
+            crate::tick_ilp::TickIlpEncoder::Library,
+            crate::tick_ilp::TickIlpEncoder::Own,
+        ] {
+            // 1. Transport error (connection refused) -> Environment on BOTH encoders.
+            let cfg_closed = mk_cfg(closed_port);
+            let mut w = crate::shadow_candle_writer::ShadowCandleWriter::new_with_encoder(
+                &cfg_closed,
+                encoder,
+            )
+            .expect("writer")
+            .with_keyed_for_test(&KEYED_TRUE);
+            w.append_row(&row).expect("append");
+            let err = w.flush().expect_err("closed port must fail");
+            assert_eq!(
+                classify_replay_flush_failure(&err),
+                ReplayFlushFailure::Environment,
+                "connection-refused from ShadowCandleWriter::flush ({encoder:?}) must classify as Environment, got {err:#}"
+            );
+
+            // 2. HTTP 400 Bad Request -> Refused on BOTH encoders.
+            let bad_port = spawn_one_shot_http("400 Bad Request", "bad line");
+            let cfg_bad = mk_cfg(bad_port);
+            let mut w_bad = crate::shadow_candle_writer::ShadowCandleWriter::new_with_encoder(
+                &cfg_bad, encoder,
+            )
+            .expect("writer")
+            .with_keyed_for_test(&KEYED_TRUE);
+            w_bad.append_row(&row).expect("append");
+            let err_bad = w_bad.flush().expect_err("400 must fail");
+            assert_eq!(
+                classify_replay_flush_failure(&err_bad),
+                ReplayFlushFailure::Refused,
+                "HTTP 400 from ShadowCandleWriter::flush ({encoder:?}) must classify as Refused, got {err_bad:#}"
+            );
+
+            // 3. HTTP 401 Unauthorized -> Environment on BOTH encoders.
+            let auth_port = spawn_one_shot_http("401 Unauthorized", "denied");
+            let cfg_auth = mk_cfg(auth_port);
+            let mut w_auth = crate::shadow_candle_writer::ShadowCandleWriter::new_with_encoder(
+                &cfg_auth, encoder,
+            )
+            .expect("writer")
+            .with_keyed_for_test(&KEYED_TRUE);
+            w_auth.append_row(&row).expect("append");
+            let err_auth = w_auth.flush().expect_err("401 must fail");
+            assert_eq!(
+                classify_replay_flush_failure(&err_auth),
+                ReplayFlushFailure::Environment,
+                "HTTP 401 from ShadowCandleWriter::flush ({encoder:?}) must classify as Environment, got {err_auth:#}"
+            );
+        }
+
+        // 4. Own encoder HTTP 503/429/404 -> Environment, and retryable Send reconnect error -> Environment.
+        for status_line in [
+            "503 Service Unavailable",
+            "429 Too Many Requests",
+            "404 Not Found",
+        ] {
+            let port = spawn_one_shot_http(status_line, "unavailable");
+            let cfg = mk_cfg(port);
+            let mut w = crate::shadow_candle_writer::ShadowCandleWriter::new_with_encoder(
+                &cfg,
+                crate::tick_ilp::TickIlpEncoder::Own,
+            )
+            .expect("writer")
+            .with_keyed_for_test(&KEYED_TRUE);
+            w.append_row(&row).expect("append");
+            let err = w.flush().expect_err("status must fail");
+            assert_eq!(
+                classify_replay_flush_failure(&err),
+                ReplayFlushFailure::Environment,
+                "Own encoder HTTP {status_line} must classify as Environment, got {err:#}"
+            );
+        }
     }
 
     #[test]

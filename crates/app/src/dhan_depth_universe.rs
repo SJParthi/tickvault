@@ -532,15 +532,16 @@ pub fn select_depth_universe(candidates: &[DepthCandidate]) -> DepthSelection {
     // `consensus_spot_by_underlying` for the socket that was silently lost to
     // exactly that.
     let spots = consensus_spot_by_underlying(candidates);
-    let spot_of = |c: &DepthCandidate| -> f64 {
-        spots
-            .get(&c.underlying.trim().to_ascii_uppercase())
-            .copied()
-            .unwrap_or(f64::NAN)
-    };
 
-    // ── Refuse first, so nothing unusable can reach the ranking. ──
-    let mut usable: Vec<(&DepthCandidate, ExchangeSegment)> = Vec::new();
+    // ── Refuse first, grouping usable rows by normalised underlying in ONE O(C) pass. ──
+    //
+    // BTreeMap yields deterministic ascending underlying order without the
+    // quadratic O(U × C) per-underlying filter scan or U × C uppercasing
+    // allocations.
+    let mut by_underlying: std::collections::BTreeMap<
+        String,
+        Vec<(&DepthCandidate, ExchangeSegment)>,
+    > = std::collections::BTreeMap::new();
     for c in candidates {
         if c.contract_security_id <= 0 {
             out.refused_zero_id += 1;
@@ -564,26 +565,22 @@ pub fn select_depth_universe(candidates: &[DepthCandidate]) -> DepthSelection {
             out.refused_depth_ineligible_segment += 1;
             continue;
         }
-        if atm_distance_at(c, spot_of(c)) == f64::MAX {
+        let key = c.underlying.trim().to_ascii_uppercase();
+        let spot = spots.get(&key).copied().unwrap_or(f64::NAN);
+        if atm_distance_at(c, spot) == f64::MAX {
             out.refused_bad_price += 1;
             continue;
         }
-        usable.push((c, segment));
+        by_underlying.entry(key).or_default().push((c, segment));
     }
 
-    // ── Group by underlying, keeping only its nearest expiry. ──
-    let mut underlyings: Vec<String> = usable
-        .iter()
-        .map(|(c, _)| c.underlying.trim().to_ascii_uppercase())
-        .collect();
-    underlyings.sort_unstable();
-    underlyings.dedup();
+    let has_usable = !by_underlying.is_empty();
 
     // Sized to the underlyings that SURVIVED refusal, not to the ones the
     // chain offered. SENSEX is offered every day and refused every day (BSE
     // has no depth book), so sizing on the offered count would reserve a
     // third of the pool for an underlying that can never use it.
-    let each_side = depth_20_strikes_each_side(underlyings.len());
+    let each_side = depth_20_strikes_each_side(by_underlying.len());
     out.depth_20_strikes_each_side = each_side;
 
     let mut chosen_depth_20: std::collections::HashSet<(SecurityId, ExchangeSegment)> =
@@ -599,15 +596,11 @@ pub fn select_depth_universe(candidates: &[DepthCandidate]) -> DepthSelection {
     let mut pair_pool: Vec<(String, usize, f64, SubscribeInstrument, SubscribeInstrument)> =
         Vec::new();
 
-    for underlying in &underlyings {
-        let mut rows: Vec<(&DepthCandidate, ExchangeSegment)> = usable
-            .iter()
-            .filter(|(c, _)| &c.underlying.trim().to_ascii_uppercase() == underlying)
-            .copied()
-            .collect();
+    for (underlying, mut rows) in by_underlying {
         if rows.is_empty() {
             continue;
         }
+        let spot = spots.get(&underlying).copied().unwrap_or(f64::NAN);
         let nearest_expiry = rows.iter().map(|(c, _)| c.expiry_micros).min().unwrap_or(0);
         rows.retain(|(c, _)| c.expiry_micros == nearest_expiry);
 
@@ -642,7 +635,7 @@ pub fn select_depth_universe(candidates: &[DepthCandidate]) -> DepthSelection {
                 let d = by_strike
                     .get(&strike_key(*s))
                     .and_then(|legs| legs.first())
-                    .map_or(f64::MAX, |(c, _)| atm_distance_at(c, spot_of(c)));
+                    .map_or(f64::MAX, |(c, _)| atm_distance_at(c, spot));
                 (d, *s)
             })
             .collect();
@@ -684,9 +677,9 @@ pub fn select_depth_universe(candidates: &[DepthCandidate]) -> DepthSelection {
             let pe = legs.iter().find(|(c, _)| c.leg.eq_ignore_ascii_case("PE"));
             if let (Some((ce_c, ce_seg)), Some((pe_c, pe_seg))) = (ce, pe) {
                 pair_pool.push((
-                    ce_c.underlying.trim().to_ascii_uppercase(),
+                    underlying.clone(),
                     depth_200_priority_rank(&ce_c.underlying),
-                    atm_distance_fraction_at(ce_c, spot_of(ce_c)),
+                    atm_distance_fraction_at(ce_c, spot),
                     SubscribeInstrument {
                         security_id: ce_c.contract_security_id as SecurityId,
                         segment: *ce_seg,
@@ -780,7 +773,7 @@ pub fn select_depth_universe(candidates: &[DepthCandidate]) -> DepthSelection {
     // fallback fires only from a REJECTED pair and an empty pair pool never
     // rejects anything. Five authorized 200-level sockets then sit idle with
     // nothing in the result saying why.
-    if out.depth_200.is_empty() && !usable.is_empty() {
+    if out.depth_200.is_empty() && has_usable {
         out.depth_200_no_pair_available = true;
     }
 
@@ -2270,5 +2263,63 @@ mod failure_metric_tests {
                  that reads as health forever"
             );
         }
+    }
+
+    #[test]
+    fn select_depth_universe_btreemap_grouping_is_deterministic_across_order_and_case() {
+        let near = 1_900_000_000_000_000_i64;
+        let far = 1_905_000_000_000_000_i64;
+        let mut forward = Vec::new();
+        let mut id = 10_000_i64;
+        // Interleave NIFTY, BANKNIFTY, FINNIFTY across mixed case/whitespace, two expiries, and 500+ rows.
+        for (raw_name, spot) in [
+            (" nifty ", 24_500.0),
+            ("BANKNIFTY", 52_000.0),
+            ("finnifty", 23_000.0),
+        ] {
+            for exp in [near, far] {
+                for step in -22_i32..=22_i32 {
+                    let strike = spot + f64::from(step) * 50.0;
+                    for leg in ["CE", "PE"] {
+                        forward.push(DepthCandidate {
+                            underlying: raw_name.to_owned(),
+                            contract_security_id: id,
+                            expiry_micros: exp,
+                            strike,
+                            spot,
+                            leg: leg.to_owned(),
+                            is_index_option: true,
+                        });
+                        id += 1;
+                    }
+                }
+            }
+        }
+        assert!(forward.len() >= 500, "got {} rows", forward.len());
+        let sel_a = select_depth_universe(&forward);
+        // Reversing underlying blocks while keeping strike order must produce
+        // the exact same depth_20 and depth_200 ordering (BTreeMap ascending key order:
+        // BANKNIFTY, FINNIFTY, NIFTY).
+        let mut reordered = Vec::with_capacity(forward.len());
+        let chunk = forward.len() / 3;
+        reordered.extend_from_slice(&forward[2 * chunk..]);
+        reordered.extend_from_slice(&forward[chunk..2 * chunk]);
+        reordered.extend_from_slice(&forward[..chunk]);
+        let sel_b = select_depth_universe(&reordered);
+        assert_eq!(sel_a.depth_20, sel_b.depth_20);
+        assert_eq!(sel_a.depth_200, sel_b.depth_200);
+        assert_eq!(
+            sel_a.depth_20_strikes_each_side,
+            depth_20_strikes_each_side(3)
+        );
+        assert_eq!(sel_a.depth_200.len(), DEPTH_200_MAX_SOCKETS);
+        assert!(!sel_a.depth_200_no_pair_available);
+        // BANKNIFTY sorts alphabetically before FINNIFTY and NIFTY, so the first
+        // depth_20 entries must come from BANKNIFTY's id range (10_180..10_360).
+        assert!(
+            sel_a.depth_20[0].security_id >= 10_180 && sel_a.depth_20[0].security_id < 10_360,
+            "first depth_20 instrument should come from BANKNIFTY (alphabetically first), got {:?}",
+            sel_a.depth_20[0]
+        );
     }
 }

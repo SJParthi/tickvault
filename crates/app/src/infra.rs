@@ -488,9 +488,14 @@ impl ClockSkewSample {
     /// True when `|skew_secs|` exceeds the halt threshold (default 2.0s
     /// per `CLOCK_SKEW_HALT_THRESHOLD_SECS`). Pure function so tests
     /// can drive synthetic skews deterministically.
+    ///
+    /// Fails closed on non-finite inputs (`NaN`, `inf`, `-inf`): a non-finite
+    /// skew or threshold must never bypass the BOOT-03 halt gate.
     #[must_use]
     pub fn exceeds(&self, threshold_secs: f64) -> bool {
-        self.skew_secs.abs() >= threshold_secs
+        !self.skew_secs.is_finite()
+            || !threshold_secs.is_finite()
+            || self.skew_secs.abs() >= threshold_secs
     }
 }
 
@@ -621,6 +626,11 @@ fn parse_chronyc_tracking(stdout: &str) -> Result<ClockSkewSample, String> {
             let skew_secs: f64 = value
                 .parse()
                 .map_err(|e| format!("chronyc tracking value not f64 ('{value}'): {e}"))?;
+            if !skew_secs.is_finite() {
+                return Err(format!(
+                    "chronyc tracking value is not finite ('{value}'): {trimmed}"
+                ));
+            }
             offset = Some(skew_secs);
         }
     }
@@ -3313,6 +3323,42 @@ Leap status     : Not synchronised\n";
         let garbage = CHRONYC_SYNCED.replace("-0.000007441", "abc");
         assert!(parse_chronyc_tracking(&garbage).is_err());
         assert!(parse_chronyc_tracking("").is_err());
+    }
+
+    #[test]
+    fn test_parse_chronyc_tracking_rejects_non_finite_offsets_and_exceeds_fails_closed() {
+        for bad in ["NaN", "nan", "inf", "+inf", "-inf", "infinity", "-infinity"] {
+            let text = CHRONYC_SYNCED.replace("-0.000007441", bad);
+            let err = parse_chronyc_tracking(&text)
+                .expect_err("non-finite chronyc offset must be rejected"); // APPROVED: test
+            assert!(
+                err.contains("not finite"),
+                "expected 'not finite' error for '{bad}', got: {err}"
+            );
+        }
+
+        // ClockSkewSample::exceeds must fail closed on non-finite skew or threshold.
+        for skew in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let sample = ClockSkewSample {
+                skew_secs: skew,
+                source: "chronyc",
+            };
+            assert!(
+                sample.exceeds(2.0),
+                "non-finite skew {skew:?} must fail closed (exceeds == true)"
+            );
+        }
+        let normal = ClockSkewSample {
+            skew_secs: 0.001,
+            source: "chronyc",
+        };
+        assert!(!normal.exceeds(2.0));
+        for bad_threshold in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(
+                normal.exceeds(bad_threshold),
+                "non-finite threshold {bad_threshold:?} must fail closed (exceeds == true)"
+            );
+        }
     }
 
     /// Source scan on `main.rs`: the BOOT-03 `Err(unavailable)` arm must still

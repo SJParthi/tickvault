@@ -2359,4 +2359,19 @@ mod tests {
             format!("generateAccessToken HTTP 500 body={MINT_COOLDOWN_REFUSAL_REASON_PREFIX}");
         assert!(!is_mint_cooldown_refusal(&forged));
     }
+
+    #[test]
+    fn test_remint_cap_reached_boundaries() {
+        for below in 0..REMINT_MAX_ATTEMPTS_PER_EPISODE {
+            assert!(
+                !remint_cap_reached(below),
+                "attempts={below} must be below cap {REMINT_MAX_ATTEMPTS_PER_EPISODE}"
+            );
+        }
+        assert!(remint_cap_reached(REMINT_MAX_ATTEMPTS_PER_EPISODE));
+        assert!(remint_cap_reached(
+            REMINT_MAX_ATTEMPTS_PER_EPISODE.saturating_add(1)
+        ));
+        assert!(remint_cap_reached(u32::MAX));
+    }
 }

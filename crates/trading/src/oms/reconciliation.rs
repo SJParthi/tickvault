@@ -94,6 +94,32 @@ where
     S: std::hash::BuildHasher,
     A: std::hash::BuildHasher,
 {
+    reconcile_orders_with_active_aliases(
+        oms_orders,
+        oms_orders
+            .iter()
+            .filter(|(_, o)| !o.is_terminal())
+            .map(|(k, o)| (k.borrow(), o)),
+        order_no_aliases,
+        dhan_orders,
+    )
+}
+
+/// Reconciles OMS orders against Dhan REST orders using a pre-indexed
+/// active-order iterator for the reverse ghost-order check: O(B + A) instead
+/// of O(B + N), avoiding full-book scans across accumulated terminal day orders.
+pub fn reconcile_orders_with_active_aliases<'a, K, S, A, I>(
+    oms_orders: &HashMap<K, ManagedOrder, S>,
+    active_orders: I,
+    order_no_aliases: &HashMap<String, String, A>,
+    dhan_orders: &[DhanOrderResponse],
+) -> (ReconciliationReport, Vec<ReconciliationUpdate>)
+where
+    K: std::borrow::Borrow<str> + std::hash::Hash + Eq + std::fmt::Display,
+    S: std::hash::BuildHasher,
+    A: std::hash::BuildHasher,
+    I: IntoIterator<Item = (&'a str, &'a ManagedOrder)>,
+{
     let mut report = ReconciliationReport::default();
     let mut updates: Vec<ReconciliationUpdate> = Vec::new();
     let mut dhan_canonical_ids: std::collections::HashSet<&str> =
@@ -200,10 +226,10 @@ where
         }
     }
 
-    // Reverse check: find non-terminal OMS orders not present in Dhan's response
-    // (after resolving broker order_no aliases).
-    for (order_id, oms_order) in oms_orders {
-        if !oms_order.is_terminal() && !dhan_canonical_ids.contains(order_id.borrow()) {
+    // Reverse check: walk ONLY the active (non-terminal) orders — O(A) instead
+    // of scanning accumulated terminal day orders.
+    for (order_id, oms_order) in active_orders {
+        if !oms_order.is_terminal() && !dhan_canonical_ids.contains(order_id) {
             warn!(
                 order_id = %order_id,
                 oms_status = %oms_order.status.as_str(),
@@ -897,5 +923,49 @@ mod tests {
         let (_, updates) = reconcile_orders(&oms, &[dhan]);
         assert_eq!(updates.len(), 1);
         assert_eq!(updates[0].traded_qty, 75);
+    }
+
+    #[test]
+    fn test_reconcile_orders_with_active_aliases_boundary_empty_and_active_only() {
+        let empty_oms: HashMap<String, ManagedOrder> = HashMap::new();
+        let empty_aliases: HashMap<String, String> = HashMap::new();
+        let (rep, updates) = reconcile_orders_with_active_aliases(
+            &empty_oms,
+            std::iter::empty::<(&str, &ManagedOrder)>(),
+            &empty_aliases,
+            &[],
+        );
+        assert_eq!(rep.total_checked, 0);
+        assert_eq!(rep.missing_from_dhan, 0);
+        assert!(updates.is_empty());
+
+        let mut oms = HashMap::new();
+        for i in 0..100 {
+            let id = format!("TERM-{i}");
+            oms.insert(id.clone(), make_managed_order(&id, OrderStatus::Traded));
+        }
+        let active_ghost = make_managed_order("ACT-GHOST", OrderStatus::Pending);
+        let active_present = make_managed_order("ACT-OK", OrderStatus::Confirmed);
+        oms.insert("ACT-GHOST".to_owned(), active_ghost);
+        oms.insert("ACT-OK".to_owned(), active_present);
+
+        let mut aliases = HashMap::new();
+        aliases.insert("BROKER-ALIAS-1".to_owned(), "ACT-OK".to_owned());
+        let broker = vec![make_dhan_order("BROKER-ALIAS-1", "CONFIRMED")];
+
+        let active_only = [
+            ("ACT-GHOST", oms.get("ACT-GHOST").unwrap()),
+            ("ACT-OK", oms.get("ACT-OK").unwrap()),
+        ];
+        let (rep, updates) =
+            reconcile_orders_with_active_aliases(&oms, active_only, &aliases, &broker);
+        assert_eq!(rep.total_checked, 1);
+        assert_eq!(rep.mismatches_found, 0);
+        assert_eq!(rep.missing_from_oms, 0);
+        assert_eq!(
+            rep.missing_from_dhan, 1,
+            "only active ghost order should be flagged; terminal day orders skipped"
+        );
+        assert!(updates.is_empty());
     }
 }

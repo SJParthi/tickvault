@@ -293,44 +293,56 @@ impl LiveFillReportDailyWriter {
     /// # Errors
     /// Propagates ILP buffer errors.
     pub fn append_row(&mut self, r: &LiveFillReportDailyRow) -> Result<()> {
-        self.buffer
-            .table(LIVE_FILL_REPORT_DAILY_TABLE)
-            .context("table")?
-            .symbol("feed", r.feed)
-            .context("feed")?
-            .symbol("status", r.status)
-            .context("status")?
-            .symbol("light", r.light)
-            .context("light")?
-            .column_ts(
-                "trading_date",
-                TimestampNanos::new(r.trading_date_ist_nanos()),
-            )
-            .context("trading_date")?
-            .column_ts("reported_at", TimestampNanos::new(r.reported_at_ist_nanos))
-            .context("reported_at")?;
-        let longs: [(&'static str, i64); 12] = [
-            ("orders", r.orders),
-            ("filled", r.filled),
-            ("partial", r.partial),
-            ("unfilled", r.unfilled),
-            ("skipped", r.skipped),
-            ("rejected", r.rejected),
-            ("worse_than_worst", r.worse_than_worst),
-            ("better_than_worst", r.better_than_worst),
-            ("recheck_skipped", r.recheck_skipped),
-            ("p99_decision_to_sent_us", r.p99_decision_to_sent_us),
-            ("p99_feed_lag_us", r.p99_feed_lag_us),
-            ("max_api_rtt_us", r.max_api_rtt_us),
-        ];
-        for (name, v) in longs {
-            self.buffer.column_i64(name, v).context(name)?;
+        self.buffer.set_marker().context("set_marker")?;
+        let append_res: Result<()> = (|| {
+            self.buffer
+                .table(LIVE_FILL_REPORT_DAILY_TABLE)
+                .context("table")?
+                .symbol("feed", r.feed)
+                .context("feed")?
+                .symbol("status", r.status)
+                .context("status")?
+                .symbol("light", r.light)
+                .context("light")?
+                .column_ts(
+                    "trading_date",
+                    TimestampNanos::new(r.trading_date_ist_nanos()),
+                )
+                .context("trading_date")?
+                .column_ts("reported_at", TimestampNanos::new(r.reported_at_ist_nanos))
+                .context("reported_at")?;
+            let longs: [(&'static str, i64); 12] = [
+                ("orders", r.orders),
+                ("filled", r.filled),
+                ("partial", r.partial),
+                ("unfilled", r.unfilled),
+                ("skipped", r.skipped),
+                ("rejected", r.rejected),
+                ("worse_than_worst", r.worse_than_worst),
+                ("better_than_worst", r.better_than_worst),
+                ("recheck_skipped", r.recheck_skipped),
+                ("p99_decision_to_sent_us", r.p99_decision_to_sent_us),
+                ("p99_feed_lag_us", r.p99_feed_lag_us),
+                ("max_api_rtt_us", r.max_api_rtt_us),
+            ];
+            for (name, v) in longs {
+                self.buffer.column_i64(name, v).context(name)?;
+            }
+            self.buffer
+                .column_bool("s3_uploaded", r.s3_uploaded)
+                .context("s3_uploaded")?
+                .at(TimestampNanos::new(r.trading_date_ist_nanos()))
+                .context("designated timestamp")?;
+            Ok(())
+        })();
+        if let Err(err) = append_res {
+            crate::audit_spill::rewind_ilp_buffer_after_error(
+                &mut self.buffer,
+                &mut self.pending,
+                None,
+            );
+            return Err(err);
         }
-        self.buffer
-            .column_bool("s3_uploaded", r.s3_uploaded)
-            .context("s3_uploaded")?
-            .at(TimestampNanos::new(r.trading_date_ist_nanos()))
-            .context("designated timestamp")?;
         self.pending = self.pending.saturating_add(1);
         Ok(())
     }

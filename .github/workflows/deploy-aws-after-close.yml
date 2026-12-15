@@ -152,26 +152,18 @@ jobs:
       # scheduler-delayed. Overnight deploy coverage is postmerge-catchup's
       # deploy-aws backfill; manual workflow_dispatch is NOT suppressed
       # (operator override stays a real override).
-      - name: Pre-open prep-window gate (08:15-09:15 IST)
+      - name: Trading-day post-close window gate ([15:52, 16:30) IST)
         id: prepwindow
         run: |
           set -euo pipefail
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "manual dispatch — prep-window gate bypassed (operator override)"
-            echo "suppressed=false" >> "$GITHUB_OUTPUT"
-            exit 0
+            echo "manual dispatch — window gate bypassed (operator override)"; echo "suppressed=false" >> "$GITHUB_OUTPUT"; exit 0
           fi
-          # IST = UTC+05:30 → [08:15, 09:15) IST = [02:45, 03:45) UTC.
-          # Single date read (no hour-boundary straddle between two calls);
-          # 10# forces base-10 so zero-padded "08"/"09" never parse as octal.
-          t=$(date -u +%H%M)
-          now_utc_mins=$(( 10#${t:0:2} * 60 + 10#${t:2} ))
-          if [ "$now_utc_mins" -ge 165 ] && [ "$now_utc_mins" -lt 225 ]; then
-            echo "::notice::inside the 08:15-09:15 IST boot-critical prep window — deploy dispatch suppressed (PR-C3 rider, 2026-07-14); the post-close crons / postmerge-catchup / deploy-watchdog cover this merge"
-            echo "suppressed=true" >> "$GITHUB_OUTPUT"
+          read -r ist_day ist_dow ist_hhmm < <(TZ=Asia/Kolkata date '+%F %u %H%M'); ist_num=$((10#${ist_hhmm}))
+          if [ "$ist_dow" -le 5 ] && [ "$ist_num" -ge 1552 ] && [ "$ist_num" -lt 1630 ] && ! grep -qxF "date = \"${ist_day}\"" <(grep -A1 -xF -e '[[trading.nse_holidays]]' -e '[[trading.muhurat_trading_dates]]' config/base.toml 2>/dev/null); then
+            echo "IST ${ist_day} ${ist_hhmm} (dow=${ist_dow}) inside trading-day [15:52, 16:30) window — proceeding"; echo "suppressed=false" >> "$GITHUB_OUTPUT"
           else
-            echo "outside the prep window — proceeding"
-            echo "suppressed=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::IST ${ist_day} ${ist_hhmm} (dow=${ist_dow}) outside Mon-Fri non-holiday/non-Muhurat [15:52, 16:30) IST window — deploy dispatch suppressed"; echo "suppressed=true" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Compare main HEAD vs last successful deploy
@@ -185,59 +177,48 @@ jobs:
           echo "main HEAD = $MAIN_SHA"
 
           # ── FALSE-OK FIX (2026-07-03) — a green NO-OP SKIP run is NOT a deploy ──
-          # A push to main while the box is intentionally stopped (evening /
-          # weekend, outside the 08:30-16:30 IST up-window) exits deploy-aws
-          # GREEN as a deliberate no-op (DEPLOY_SKIP_REASON=intentional_stopped
-          # in its "Ensure instance running" step): the run concludes SUCCESS
-          # with head_sha = the merged commit, but S3 upload / SSM swap / B9
-          # provenance steps are all `skipped` — NOTHING was deployed.
-          #
-          # The old check here took the head_sha of the single most recent
-          # status=success run, so such a skip run poisoned the idempotency
-          # comparison: MAIN_SHA == skip-run sha ⇒ dispatch=false ⇒ the merge
-          # NEVER deploys and the box runs stale code indefinitely. Live proof
-          # (2026-07-03): run 28662389892 (push 18:34 IST, sha 52fcd6f8) was a
-          # green skip while the box actually ran 8ec44176 — only a LATER
-          # CI-only merge moving HEAD saved the Monday-morning cron from
-          # skipping the whole Friday-evening batch.
-          #
-          # Fix: walk the recent successful runs and accept as "last deployed"
-          # only a run whose deploy job actually EXECUTED the B9 provenance
-          # step ("Record deployed binary git SHA") — that step runs exactly
-          # when a verified-healthy binary swap happened (deploy-aws.yml,
-          # `if: success() && env.DEPLOY_SKIP_REASON == ''`). Green skips show
-          # that step as `skipped` and are ignored. If no qualifying run is
-          # found in the window (fresh repo / pre-B9 history / API hiccup),
-          # FAIL OPEN to dispatching: an extra off-hours deploy is idempotent
-          # and cheap; a silently-stale trading box is not.
+          # Walk recent successful runs and accept as "last deployed" only a run
+          # whose B9 provenance step ("Record deployed binary git SHA") succeeded.
           LAST_DEPLOYED=""
-          RUNS=$(gh api \
-            "repos/${{ github.repository }}/actions/workflows/deploy-aws.yml/runs?branch=main&status=success&per_page=10" \
-            --jq '.workflow_runs[] | "\(.id) \(.head_sha)"')
+          RUNS=$(gh api "repos/${{ github.repository }}/actions/workflows/deploy-aws.yml/runs?branch=main&status=success&per_page=10" --jq '.workflow_runs[] | "\(.id) \(.head_sha)"')
           while read -r RUN_ID RUN_SHA; do
             [ -z "${RUN_ID:-}" ] && continue
-            REAL=$(gh api "repos/${{ github.repository }}/actions/runs/${RUN_ID}/jobs?per_page=30" \
-              --jq '[.jobs[].steps[]? | select((.name | contains("Record deployed binary git SHA")) and .conclusion == "success")] | length' \
-              2>/dev/null || echo 0)
-            if [ "${REAL:-0}" -gt 0 ]; then
-              LAST_DEPLOYED="$RUN_SHA"
-              echo "last REAL deploy: run $RUN_ID sha $RUN_SHA (B9 provenance step executed)"
-              break
-            fi
+            REAL=$(gh api "repos/${{ github.repository }}/actions/runs/${RUN_ID}/jobs?per_page=30" --jq '[.jobs[].steps[]? | select((.name | contains("Record deployed binary git SHA")) and .conclusion == "success")] | length' 2>/dev/null || echo 0)
+            if [ "${REAL:-0}" -gt 0 ]; then LAST_DEPLOYED="$RUN_SHA"; echo "last REAL deploy: run $RUN_ID sha $RUN_SHA (B9 provenance step executed)"; break; fi
             echo "run $RUN_ID sha $RUN_SHA concluded success but deployed nothing (green no-op skip) — ignoring"
           done <<< "$RUNS"
           echo "last successful deploy sha = ${LAST_DEPLOYED:-<none>}"
 
-          if [ -z "$LAST_DEPLOYED" ]; then
-            echo "No prior successful deploy on record — dispatching first deploy."
-            echo "dispatch=true" >> "$GITHUB_OUTPUT"
-          elif [ "$MAIN_SHA" != "$LAST_DEPLOYED" ]; then
-            echo "main has moved since last successful deploy — dispatching."
-            echo "dispatch=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "main is already deployed — nothing to do."
-            echo "dispatch=false" >> "$GITHUB_OUTPUT"
+          if [ -n "$LAST_DEPLOYED" ] && [ "$MAIN_SHA" = "$LAST_DEPLOYED" ]; then
+            echo "main is already deployed — nothing to do."; echo "dispatch=false" >> "$GITHUB_OUTPUT"; echo "tf_deferred=false" >> "$GITHUB_OUTPUT"; exit 0
           fi
+
+          # ── TERRAFORM-BEFORE-APP SHA GATE (Wave-30) ──
+          # Never push an app deploy (e.g. Quote-66's trimmed cloudwatch-agent.json)
+          # ahead of unapplied deploy/aws/terraform/ or crates/aws-lambdas/ changes.
+          TF_SHA=""; TF_DATE=""
+          for p in 'deploy/aws/terraform' 'crates/aws-lambdas'; do
+            line=$(gh api "repos/${{ github.repository }}/commits?sha=main&path=${p}&per_page=1" --template '{{range .}}{{.sha}} {{.commit.committer.date}}{{end}}' 2>/dev/null || echo "")
+            sha="${line%% *}"; d="${line#* }"; if [[ "$sha" =~ ^[0-9a-f]{40}$ ]] && [[ "$d" > "$TF_DATE" ]]; then TF_SHA="$sha"; TF_DATE="$d"; fi
+          done
+          TF_APPLIED_SHA=""
+          if [ -n "$TF_SHA" ]; then
+            TF_RUNS=$(gh api "repos/${{ github.repository }}/actions/workflows/terraform-apply.yml/runs?branch=main&status=success&per_page=10" --template '{{range .workflow_runs}}{{printf "%.0f" .id}} {{.head_sha}}{{"\n"}}{{end}}' 2>/dev/null || echo "")
+            while read -r TID TSHA; do
+              [ -z "${TID:-}" ] && continue
+              OK=$(gh api "repos/${{ github.repository }}/actions/runs/${TID}/jobs?per_page=30" --template '{{range .jobs}}{{if and (or (eq .name "Terraform apply") (eq .name "Post-close retry — no drift")) (eq .conclusion "success")}}1{{end}}{{end}}' 2>/dev/null || echo "")
+              if [ -n "$OK" ]; then TF_APPLIED_SHA="$TSHA"; break; fi
+            done <<< "$TF_RUNS"
+            TF_OK=false
+            if [ -n "$TF_APPLIED_SHA" ] && { [ "$TF_SHA" = "$TF_APPLIED_SHA" ] || [[ "$(gh api "repos/${{ github.repository }}/compare/${TF_APPLIED_SHA}...${TF_SHA}" --template '{{.status}}' 2>/dev/null || echo "")" =~ ^(identical|behind)$ ]]; }; then TF_OK=true; fi
+            echo "terraform gate: latest_tf_sha=${TF_SHA} applied_sha=${TF_APPLIED_SHA:-<none>} ok=${TF_OK}"
+            if [ "$TF_OK" != "true" ]; then
+              IN_FLIGHT=$(gh api "repos/${{ github.repository }}/actions/workflows/terraform-apply.yml/runs?branch=main&per_page=5" --template '{{range .workflow_runs}}{{if ne .status "completed"}}1{{end}}{{end}}' 2>/dev/null || echo "")
+              if [ -z "$IN_FLIGHT" ]; then gh workflow run terraform-apply.yml --ref main; echo "::notice::Deferred deploy-aws.yml: Terraform commit ${TF_SHA} not yet applied (last applied ${TF_APPLIED_SHA:-<none>}) — dispatched terraform-apply.yml first"; else echo "::notice::Deferred deploy-aws.yml: Terraform commit ${TF_SHA} not yet applied (last applied ${TF_APPLIED_SHA:-<none>}) — terraform-apply.yml already in-flight"; fi
+              echo "dispatch=false" >> "$GITHUB_OUTPUT"; echo "tf_deferred=true" >> "$GITHUB_OUTPUT"; exit 0
+            fi
+          fi
+          echo "main has undeployed commit and Terraform is current — dispatching deploy-aws.yml."; echo "dispatch=true" >> "$GITHUB_OUTPUT"; echo "tf_deferred=false" >> "$GITHUB_OUTPUT"
 
       - name: Dispatch deploy-aws.yml on main
         if: steps.check.outputs.dispatch == 'true'
@@ -250,14 +231,4 @@ jobs:
 
       - name: Summary
         run: |
-          {
-            echo "## Auto-deploy after market close"
-            echo ""
-            if [ "${{ steps.prepwindow.outputs.suppressed }}" = "true" ]; then
-              echo "⏸️  Inside the 08:15-09:15 IST prep window — dispatch suppressed (PR-C3 rider, 2026-07-14)."
-            elif [ "${{ steps.check.outputs.dispatch }}" = "true" ]; then
-              echo "✅ Dispatched \`deploy-aws.yml\` on \`main\` — operator sees green/red on the deploy-aws run."
-            else
-              echo "ℹ️  \`main\` is already deployed — no action taken (idempotent)."
-            fi
-          } >> "$GITHUB_STEP_SUMMARY"
+          printf '## Auto-deploy after market close\n\n- suppressed: `%s`\n- tf_deferred: `%s`\n- dispatched: `%s`\n' "${{ steps.prepwindow.outputs.suppressed }}" "${{ steps.check.outputs.tf_deferred }}" "${{ steps.check.outputs.dispatch }}" >> "$GITHUB_STEP_SUMMARY"

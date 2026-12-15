@@ -412,14 +412,14 @@ function renderSpeed(speed) {
   speedEl.replaceChildren();
   const age = speed ? Date.now() - speed.captured_at_unix_ms : NaN;
   if (!speed || speed.evidence_version !== 1 || !Number.isSafeInteger(speed.captured_at_unix_ms)
-      || age < 0 || age >= SPEED_RESPONSE_MAX_AGE_MS || !Array.isArray(speed.sections)
+      || age < -5000 || age >= SPEED_RESPONSE_MAX_AGE_MS || !Array.isArray(speed.sections)
       || !speed.sections.every(s => s && Array.isArray(s.tiles) && s.tiles.every(t => t && typeof t.value === "string"))) {
     speedEl.appendChild(el("div", "card", denied || !tokenEl.value.trim()
       ? "UNKNOWN — enter the API token above and press Save."
       : "UNKNOWN — snapshot missing, legacy, or expired; no current colours."));
     return;
   }
-  speedTimer = setTimeout(() => renderSpeed(null), SPEED_RESPONSE_MAX_AGE_MS - age);
+  speedTimer = setTimeout(() => renderSpeed(null), SPEED_RESPONSE_MAX_AGE_MS - Math.max(0, age));
   for (const s of speed.sections) {
     const card = el("div", "card");
     card.appendChild(el("div", "name", s.title));
@@ -749,6 +749,18 @@ mod tests {
                 .get(axum::http::header::LOCATION)
                 .and_then(|v| v.to_str().ok()),
             Some("/dashboard"),
+        );
+    }
+
+    #[test]
+    fn test_dashboard_page_render_speed_tolerates_bounded_clock_skew() {
+        assert!(
+            DASHBOARD_HTML.contains("age < -5000"),
+            "renderSpeed must allow up to 5s of negative browser clock skew"
+        );
+        assert!(
+            DASHBOARD_HTML.contains("SPEED_RESPONSE_MAX_AGE_MS - Math.max(0, age)"),
+            "renderSpeed expiry timer must clamp negative skew so delay never exceeds max age"
         );
     }
 }

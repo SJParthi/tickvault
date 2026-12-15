@@ -611,7 +611,7 @@ async fn execute(
             }
         }
     }
-    book.rebuild_pending_paper(oms);
+    book.sync_pending_paper_order(oms, &order_id, None);
     info!(
         order_id = %order_id,
         security_id = x.security_id,

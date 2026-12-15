@@ -84,6 +84,17 @@ fn service_unavailable_json(
     )
 }
 
+/// Max concurrent in-flight heavy debug payload reads across
+/// `/api/debug/logs/jsonl/latest` and `/api/debug/cross-verify/latest`, so
+/// concurrent scrapes cannot stack multiple 10 MiB buffers in memory.
+const DEBUG_HEAVY_CONCURRENCY_LIMIT: usize = 2;
+static DEBUG_HEAVY_SEMAPHORE: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(DEBUG_HEAVY_CONCURRENCY_LIMIT);
+
+/// Upper bound in bytes for the JSONL truncation marker line
+/// `{"truncated":true,"file_bytes":<u64>,"served_bytes":<u64>}\n` (<= 89 bytes).
+const MAX_TRUNCATION_HEADER_BYTES: usize = 96;
+
 /// GET /api/debug/logs/jsonl/latest — returns the newest errors.jsonl.*
 /// file as application/x-ndjson. Lexical sort is sufficient because the
 /// filenames embed ISO-8601 YYYY-MM-DD-HH suffixes.
@@ -102,6 +113,13 @@ pub async fn logs_jsonl_latest() -> axum::response::Response {
 /// directory so integration tests can verify 404/200/truncation behaviour
 /// without process-global `std::env::set_var` races.
 pub async fn logs_jsonl_latest_in(dir: PathBuf) -> axum::response::Response {
+    let Ok(_permit) = DEBUG_HEAVY_SEMAPHORE.try_acquire() else {
+        return service_unavailable_json(
+            "logs_jsonl_latest_concurrency",
+            "{\"error\":\"too many concurrent log reads\"}",
+        )
+        .into_response();
+    };
     let path = match on_blocking_pool(move || newest_jsonl(&dir)).await {
         Some(Some(path)) => path,
         Some(None) => {
@@ -124,19 +142,11 @@ pub async fn logs_jsonl_latest_in(dir: PathBuf) -> axum::response::Response {
         }
     };
     let read_path = path.clone();
-    match on_blocking_pool(move || read_tail(&read_path, MAX_JSONL_RESPONSE_BYTES)).await {
+    match on_blocking_pool(move || read_tail_inner(&read_path, MAX_JSONL_RESPONSE_BYTES, true))
+        .await
+    {
         Some(Ok(tail)) => {
             let truncated = if tail.truncated { "true" } else { "false" };
-            let body = if tail.truncated {
-                format!(
-                    "{{\"truncated\":true,\"file_bytes\":{},\"served_bytes\":{}}}\n{}",
-                    tail.file_bytes,
-                    tail.body.len(),
-                    tail.body
-                )
-            } else {
-                tail.body
-            };
             (
                 StatusCode::OK,
                 [
@@ -144,7 +154,7 @@ pub async fn logs_jsonl_latest_in(dir: PathBuf) -> axum::response::Response {
                     (header::CACHE_CONTROL, "no-store"),
                     (header::HeaderName::from_static(TRUNCATED_HEADER), truncated),
                 ],
-                body,
+                tail.body,
             )
                 .into_response()
         }
@@ -191,6 +201,7 @@ const TRUNCATED_HEADER: &str = "x-tickvault-truncated";
 #[derive(Debug)]
 struct FileTail {
     body: String,
+    #[cfg(test)]
     file_bytes: u64,
     truncated: bool,
 }
@@ -198,9 +209,21 @@ struct FileTail {
 /// Reads at most `cap` bytes from the end of `path`. When the file is larger,
 /// the reader seeks to `len - cap` and drops everything up to the first
 /// newline, so the body starts on a whole line. Invalid UTF-8 is replaced,
-/// never refused. Blocking: run it on the blocking pool. Memory is at most
-/// `cap` bytes whatever the file size.
+/// never refused. Blocking: run it on the blocking pool.
+///
+/// Single-allocation fast path: for valid UTF-8 files (99.99% of JSONL), the
+/// read buffer is shifted in place and converted via zero-copy
+/// `String::from_utf8` — keeping peak memory at ~1x `cap` instead of 3x `cap`.
+#[cfg(test)]
 fn read_tail(path: &Path, cap: u64) -> std::io::Result<FileTail> {
+    read_tail_inner(path, cap, false)
+}
+
+fn read_tail_inner(
+    path: &Path,
+    cap: u64,
+    include_truncation_header: bool,
+) -> std::io::Result<FileTail> {
     use std::io::{Read, Seek, SeekFrom};
     let mut file = std::fs::File::open(path)?;
     let file_bytes = file.metadata()?.len();
@@ -208,18 +231,82 @@ fn read_tail(path: &Path, cap: u64) -> std::io::Result<FileTail> {
     if start > 0 {
         file.seek(SeekFrom::Start(start))?;
     }
-    let mut raw = Vec::with_capacity(usize::try_from(file_bytes - start).unwrap_or(0));
-    file.take(cap).read_to_end(&mut raw)?;
     let truncated = start > 0;
-    let from = if truncated {
-        raw.iter()
-            .position(|b| *b == b'\n')
-            .map_or(raw.len(), |i| i + 1)
+    let prepend_header = truncated && include_truncation_header;
+    let prefix_pad = if prepend_header {
+        MAX_TRUNCATION_HEADER_BYTES
     } else {
         0
     };
+    let to_read = usize::try_from(file_bytes - start).unwrap_or(0);
+    let mut raw = Vec::with_capacity(prefix_pad.saturating_add(to_read));
+    raw.resize(prefix_pad, 0);
+    file.take(cap).read_to_end(&mut raw)?;
+
+    let payload_start = if truncated {
+        raw[prefix_pad..]
+            .iter()
+            .position(|b| *b == b'\n')
+            .map_or(raw.len(), |i| prefix_pad + i + 1)
+    } else {
+        0
+    };
+
+    let body = if std::str::from_utf8(&raw[payload_start..]).is_ok() {
+        let served_bytes = raw.len() - payload_start;
+        if prepend_header {
+            let header = format!(
+                "{{\"truncated\":true,\"file_bytes\":{file_bytes},\"served_bytes\":{served_bytes}}}\n"
+            );
+            let hlen = header.len();
+            if hlen <= payload_start {
+                raw[..hlen].copy_from_slice(header.as_bytes());
+                raw.copy_within(payload_start.., hlen);
+                raw.truncate(hlen + served_bytes);
+                String::from_utf8(raw).unwrap_or_default()
+            } else {
+                let mut out = String::with_capacity(hlen + served_bytes);
+                out.push_str(&header);
+                if let Ok(payload) = std::str::from_utf8(&raw[payload_start..]) {
+                    out.push_str(payload);
+                }
+                out
+            }
+        } else {
+            if payload_start > 0 {
+                raw.copy_within(payload_start.., 0);
+                raw.truncate(served_bytes);
+            }
+            String::from_utf8(raw).unwrap_or_default()
+        }
+    } else {
+        let payload = &raw[payload_start..];
+        let served_bytes: usize = payload
+            .utf8_chunks()
+            .map(|chunk| chunk.valid().len() + if chunk.invalid().is_empty() { 0 } else { 3 })
+            .sum();
+        let mut out = if prepend_header {
+            let header = format!(
+                "{{\"truncated\":true,\"file_bytes\":{file_bytes},\"served_bytes\":{served_bytes}}}\n"
+            );
+            let mut s = String::with_capacity(header.len() + served_bytes);
+            s.push_str(&header);
+            s
+        } else {
+            String::with_capacity(served_bytes)
+        };
+        for chunk in payload.utf8_chunks() {
+            out.push_str(chunk.valid());
+            if !chunk.invalid().is_empty() {
+                out.push('\u{FFFD}');
+            }
+        }
+        out
+    };
+
     Ok(FileTail {
-        body: String::from_utf8_lossy(&raw[from..]).into_owned(),
+        body,
+        #[cfg(test)]
         file_bytes,
         truncated,
     })
@@ -838,6 +925,96 @@ fn newest_cross_verify_csv(dir: &Path) -> Option<PathBuf> {
         .max()
 }
 
+enum CrossVerifyOutcome {
+    Ok(String),
+    NotFound,
+    ReadFailed,
+}
+
+/// Synchronous TOCTOU-safe capped UTF-8 read used on Tokio's blocking pool so
+/// multi-MiB debug artifact reads and parsing never run on runtime workers.
+fn read_to_string_capped_sync(path: &Path, max_bytes: u64) -> Result<String, CappedReadError> {
+    use std::io::Read as _;
+    let file = std::fs::File::open(path).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            CappedReadError::NotFound
+        } else {
+            CappedReadError::Io(err)
+        }
+    })?;
+    let mut buf = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(CappedReadError::Io)?;
+    if buf.len() as u64 > max_bytes {
+        return Err(CappedReadError::TooLarge);
+    }
+    String::from_utf8(buf)
+        .map_err(|e| CappedReadError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e)))
+}
+
+/// Blocking builder for [`cross_verify_latest`]: runs CSV capped read, line
+/// counting, sibling `.summary.json` parse, and up-to-10 MiB response JSON
+/// serialization off the async runtime worker threads.
+fn build_cross_verify_response_blocking(dir: &Path, csv_path: &Path) -> CrossVerifyOutcome {
+    // Bounded read (post-impl security review): a pathological mismatch
+    // file is not slurped into RAM — `csv` goes null and the caller falls
+    // back to the sibling summary counts.
+    let csv_bytes = std::fs::metadata(csv_path).map(|m| m.len()).unwrap_or(0);
+    let (csv, mismatch_rows) = if csv_bytes > MAX_CROSS_VERIFY_CSV_BYTES {
+        (serde_json::Value::Null, serde_json::Value::Null)
+    } else {
+        match read_to_string_capped_sync(csv_path, MAX_CROSS_VERIFY_CSV_BYTES) {
+            Ok(csv) => {
+                // The CSV is header + one line per mismatched field-cell.
+                let rows = csv.lines().filter(|l| !l.trim().is_empty()).count() as u64;
+                (
+                    serde_json::Value::String(csv),
+                    serde_json::json!(rows.saturating_sub(1)),
+                )
+            }
+            Err(CappedReadError::TooLarge) => (serde_json::Value::Null, serde_json::Value::Null),
+            Err(CappedReadError::NotFound) => return CrossVerifyOutcome::NotFound,
+            Err(CappedReadError::Io(err)) => {
+                tracing::warn!(%err, file = ?csv_path.file_name(), "cross_verify_latest CSV read failed");
+                return CrossVerifyOutcome::ReadFailed;
+            }
+        }
+    };
+    let file_name = csv_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default()
+        .to_string();
+    let date = file_name
+        .strip_prefix(CROSS_VERIFY_CSV_PREFIX)
+        .and_then(|rest| rest.strip_suffix(CROSS_VERIFY_CSV_SUFFIX))
+        .unwrap_or_default()
+        .to_string();
+    // Sibling summary JSON (written by the same run); null when absent
+    // or unparseable (runs that pre-date the summary artefact).
+    let summary_path = dir.join(format!(
+        "{CROSS_VERIFY_CSV_PREFIX}{date}{CROSS_VERIFY_SUMMARY_SUFFIX}"
+    ));
+    let summary: serde_json::Value =
+        match read_to_string_capped_sync(&summary_path, MAX_CROSS_VERIFY_CSV_BYTES) {
+            Ok(body) => serde_json::from_str(&body).unwrap_or(serde_json::Value::Null),
+            Err(_) => serde_json::Value::Null,
+        };
+    // serde_json builds the body — the CSV payload (newlines, quotes) is
+    // escaped correctly by construction, never by hand.
+    let body = serde_json::json!({
+        "date": date,
+        "csv_file": file_name,
+        "csv_bytes": csv_bytes,
+        "mismatch_rows": mismatch_rows,
+        "summary": summary,
+        "csv": csv,
+    })
+    .to_string();
+    CrossVerifyOutcome::Ok(body)
+}
+
 /// GET /api/debug/cross-verify/latest — the latest post-market 1-minute
 /// cross-verification artefacts (visibility directive 2026-06-10).
 ///
@@ -857,6 +1034,12 @@ fn newest_cross_verify_csv(dir: &Path) -> Option<PathBuf> {
 /// run has happened yet — the resolved filesystem path is deliberately
 /// NOT disclosed. Read-only; never blocks the app.
 pub async fn cross_verify_latest() -> impl IntoResponse {
+    let Ok(_permit) = DEBUG_HEAVY_SEMAPHORE.try_acquire() else {
+        return service_unavailable_json(
+            "cross_verify_latest_concurrency",
+            "{\"error\":\"too many concurrent cross-verify reads\"}",
+        );
+    };
     let dir = resolve_cross_verify_dir();
     // Dynamic operator data — never cache (post-impl security review).
     let headers = || {
@@ -883,68 +1066,14 @@ pub async fn cross_verify_latest() -> impl IntoResponse {
             );
         }
     };
-    // Bounded read (post-impl security review): a pathological mismatch
-    // file is not slurped into RAM — `csv` goes null and the caller falls
-    // back to the sibling summary counts.
-    let csv_bytes = tokio::fs::metadata(&csv_path)
-        .await
-        .map(|m| m.len())
-        .unwrap_or(0);
-    let (csv, mismatch_rows) = if csv_bytes > MAX_CROSS_VERIFY_CSV_BYTES {
-        (serde_json::Value::Null, serde_json::Value::Null)
-    } else {
-        match read_to_string_capped(&csv_path, MAX_CROSS_VERIFY_CSV_BYTES).await {
-            Ok(csv) => {
-                // The CSV is header + one line per mismatched field-cell.
-                let rows = csv.lines().filter(|l| !l.trim().is_empty()).count() as u64;
-                (
-                    serde_json::Value::String(csv),
-                    serde_json::json!(rows.saturating_sub(1)),
-                )
-            }
-            Err(CappedReadError::TooLarge) => (serde_json::Value::Null, serde_json::Value::Null),
-            Err(CappedReadError::NotFound) => return not_found(),
-            Err(CappedReadError::Io(err)) => {
-                tracing::warn!(%err, file = ?csv_path.file_name(), "cross_verify_latest CSV read failed");
-                return service_unavailable_json(
-                    "cross_verify_latest_read",
-                    "{\"error\":\"cross-verify read failed\"}",
-                );
-            }
-        }
-    };
-    let file_name = csv_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or_default()
-        .to_string();
-    let date = file_name
-        .strip_prefix(CROSS_VERIFY_CSV_PREFIX)
-        .and_then(|rest| rest.strip_suffix(CROSS_VERIFY_CSV_SUFFIX))
-        .unwrap_or_default()
-        .to_string();
-    // Sibling summary JSON (written by the same run); null when absent
-    // or unparseable (runs that pre-date the summary artefact).
-    let summary_path = dir.join(format!(
-        "{CROSS_VERIFY_CSV_PREFIX}{date}{CROSS_VERIFY_SUMMARY_SUFFIX}"
-    ));
-    let summary: serde_json::Value =
-        match read_to_string_capped(&summary_path, MAX_CROSS_VERIFY_CSV_BYTES).await {
-            Ok(body) => serde_json::from_str(&body).unwrap_or(serde_json::Value::Null),
-            Err(_) => serde_json::Value::Null,
-        };
-    // serde_json builds the body — the CSV payload (newlines, quotes) is
-    // escaped correctly by construction, never by hand.
-    let body = serde_json::json!({
-        "date": date,
-        "csv_file": file_name,
-        "csv_bytes": csv_bytes,
-        "mismatch_rows": mismatch_rows,
-        "summary": summary,
-        "csv": csv,
-    })
-    .to_string();
-    (StatusCode::OK, headers(), body)
+    match on_blocking_pool(move || build_cross_verify_response_blocking(&dir, &csv_path)).await {
+        Some(CrossVerifyOutcome::Ok(body)) => (StatusCode::OK, headers(), body),
+        Some(CrossVerifyOutcome::NotFound) => not_found(),
+        Some(CrossVerifyOutcome::ReadFailed) | None => service_unavailable_json(
+            "cross_verify_latest_read",
+            "{\"error\":\"cross-verify read failed\"}",
+        ),
+    }
 }
 
 /// RFC-8259-complete JSON string interior escaping (covers `\`, `"`, and all
@@ -2028,5 +2157,105 @@ mod tests {
         assert_eq!(hdrs[0], (header::CONTENT_TYPE, "application/json"));
         assert_eq!(hdrs[1], (header::CACHE_CONTROL, "no-store"));
         assert_eq!(err_body, "{\"error\":\"unavailable\"}");
+    }
+
+    #[test]
+    fn read_tail_inner_prepends_exact_header_for_valid_and_invalid_utf8() {
+        let tmp = mktemp("tail-header-utf8");
+        // Valid UTF-8 truncated file
+        let valid_path = tmp.path().join("errors.jsonl.2026-12-15-10");
+        let line = "{\"msg\":\"ok\"}\n";
+        fs::write(&valid_path, line.repeat(20)).unwrap();
+        let cap = (line.len() * 5 + 3) as u64;
+        let tail = read_tail_inner(&valid_path, cap, true).expect("read valid tail");
+        assert!(tail.truncated);
+        let (first_line, rest) = tail.body.split_once('\n').expect("header newline");
+        let meta: serde_json::Value =
+            serde_json::from_str(first_line).expect("truncation header is valid JSON");
+        assert_eq!(meta["truncated"], true);
+        assert_eq!(meta["file_bytes"], (line.len() * 20) as u64);
+        assert_eq!(meta["served_bytes"], rest.len() as u64);
+        assert_eq!(rest, line.repeat(5));
+
+        // Invalid UTF-8 bytes inside truncated tail: replaced with U+FFFD and
+        // `served_bytes` reflects the exact UTF-8-replaced payload byte length.
+        let invalid_path = tmp.path().join("errors.jsonl.2026-12-15-11");
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"prefix-dropped-line\n");
+        raw.extend_from_slice(b"{\"bad\":\"");
+        raw.extend_from_slice(&[0xff, 0xfe]);
+        raw.extend_from_slice(b"\"}\n");
+        fs::write(&invalid_path, &raw).unwrap();
+        let tail_bad =
+            read_tail_inner(&invalid_path, (raw.len() - 5) as u64, true).expect("read bad tail");
+        assert!(tail_bad.truncated);
+        let (hdr, payload) = tail_bad.body.split_once('\n').expect("header newline");
+        let meta_bad: serde_json::Value = serde_json::from_str(hdr).expect("valid header json");
+        assert_eq!(meta_bad["file_bytes"], raw.len() as u64);
+        assert_eq!(meta_bad["served_bytes"], payload.len() as u64);
+        assert!(
+            payload.contains('\u{FFFD}'),
+            "invalid bytes must become U+FFFD"
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // APPROVED: ENV_LOCK serializes global semaphore/env state across tests.
+    async fn debug_heavy_endpoints_shed_with_503_when_semaphore_saturated() {
+        let _env = env_guard();
+        let tmp = mktemp("heavy-sem");
+        let p1 = DEBUG_HEAVY_SEMAPHORE.try_acquire().expect("first permit");
+        let p2 = DEBUG_HEAVY_SEMAPHORE.try_acquire().expect("second permit");
+        assert!(
+            DEBUG_HEAVY_SEMAPHORE.try_acquire().is_err(),
+            "cap must be exactly {DEBUG_HEAVY_CONCURRENCY_LIMIT}"
+        );
+
+        let log_resp = logs_jsonl_latest_in(tmp.path().to_path_buf()).await;
+        assert_eq!(log_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let log_body = axum::body::to_bytes(log_resp.into_body(), usize::MAX)
+            .await
+            .expect("log 503 body");
+        assert!(
+            std::str::from_utf8(&log_body)
+                .expect("utf8")
+                .contains("too many concurrent log reads")
+        );
+
+        let cv_resp = cross_verify_latest().await.into_response();
+        assert_eq!(cv_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let cv_body = axum::body::to_bytes(cv_resp.into_body(), usize::MAX)
+            .await
+            .expect("cv 503 body");
+        assert!(
+            std::str::from_utf8(&cv_body)
+                .expect("utf8")
+                .contains("too many concurrent cross-verify reads")
+        );
+
+        drop((p1, p2));
+        // Once permits are released, empty dir returns 404 (not 503).
+        let after = logs_jsonl_latest_in(tmp.path().to_path_buf()).await;
+        assert_eq!(after.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn cross_verify_latest_offloads_response_building_to_blocking_pool() {
+        let src = include_str!("debug.rs");
+        let production = tickvault_common::source_scan::production_code_only(src);
+        let body = production
+            .split("pub async fn cross_verify_latest")
+            .nth(1)
+            .expect("cross_verify_latest exists");
+        let end = ["\nfn ", "\npub ", "\nasync fn "]
+            .iter()
+            .filter_map(|item| body.find(item))
+            .min()
+            .unwrap_or(body.len());
+        let fn_body = &body[..end];
+        assert!(
+            fn_body.contains("on_blocking_pool(move || build_cross_verify_response_blocking("),
+            "cross_verify_latest must offload CSV line counting, summary parse, and JSON serialization to on_blocking_pool"
+        );
     }
 }
