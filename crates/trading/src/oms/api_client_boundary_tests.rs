@@ -13,7 +13,7 @@ use tokio::net::TcpListener;
 
 use super::*;
 
-fn block_on_test<F: core::future::Future<Output = ()>>(fut: F) {
+pub(super) fn block_on_test<F: core::future::Future<Output = ()>>(fut: F) {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -21,7 +21,10 @@ fn block_on_test<F: core::future::Future<Output = ()>>(fut: F) {
     rt.block_on(fut);
 }
 
-async fn start_boundary_mock(status: u16, body: &str) -> (String, tokio::task::JoinHandle<()>) {
+pub(super) async fn start_boundary_mock(
+    status: u16,
+    body: &str,
+) -> (String, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("local_addr");
     let base_url = format!("http://127.0.0.1:{}", addr.port());
@@ -74,7 +77,7 @@ async fn start_boundary_mock(status: u16, body: &str) -> (String, tokio::task::J
     (base_url, handle)
 }
 
-fn boundary_client(base_url: &str) -> OrderApiClient {
+pub(super) fn boundary_client(base_url: &str) -> OrderApiClient {
     let http = Client::builder()
         .timeout(Duration::from_secs(2))
         .build()
@@ -202,78 +205,6 @@ fn test_exit_all_positions_boundary_rate_limit_and_malformed() {
         let (url, h) = start_boundary_mock(200, "not-json").await;
         let err = boundary_client(&url)
             .exit_all_positions("jwt")
-            .await
-            .unwrap_err();
-        assert!(matches!(err, OmsError::JsonError(_)));
-        h.abort();
-    });
-}
-
-#[test]
-fn test_calculate_margin_boundary_zero_price_and_error() {
-    block_on_test(async {
-        let req = MarginCalculatorRequest {
-            dhan_client_id: "100".to_owned(),
-            exchange_segment: "NSE_FNO".to_owned(),
-            transaction_type: "BUY".to_owned(),
-            quantity: 0,
-            product_type: "INTRADAY".to_owned(),
-            security_id: "52432".to_owned(),
-            price: 0.0,
-            trigger_price: 0.0,
-        };
-        let (url, h) = start_boundary_mock(
-            200,
-            r#"{"totalMargin":0.0,"spanMargin":0.0,"exposureMargin":0.0,"availableBalance":0.0,"insufficientBalance":0.0,"leverage":"1.0"}"#,
-        )
-        .await;
-        let resp = boundary_client(&url)
-            .calculate_margin("jwt", &req)
-            .await
-            .unwrap();
-        assert_eq!(resp.total_margin, 0.0);
-        h.abort();
-
-        let (url, h) = start_boundary_mock(500, r#"{"errorCode":"DH-908"}"#).await;
-        let err = boundary_client(&url)
-            .calculate_margin("jwt", &req)
-            .await
-            .unwrap_err();
-        assert!(matches!(
-            err,
-            OmsError::DhanApiError {
-                status_code: 500,
-                ..
-            }
-        ));
-        h.abort();
-    });
-}
-
-#[test]
-fn test_calculate_multi_margin_boundary_empty_scrip_list_and_error() {
-    block_on_test(async {
-        let req = MultiMarginRequest {
-            dhan_client_id: "TEST-100".to_owned(),
-            include_position: false,
-            include_order: false,
-            scrip_list: vec![],
-        };
-        let (url, h) = start_boundary_mock(
-            200,
-            r#"{"total_margin":"0","span_margin":"0","exposure_margin":"0","equity_margin":"0","fo_margin":"0","commodity_margin":"0","currency":"0","hedge_benefit":"0"}"#,
-        )
-        .await;
-        let resp = boundary_client(&url)
-            .calculate_multi_margin("jwt", &req)
-            .await
-            .unwrap();
-        assert_eq!(resp.total_margin, 0.0);
-        h.abort();
-
-        let (url, h) = start_boundary_mock(200, "invalid").await;
-        let err = boundary_client(&url)
-            .calculate_multi_margin("jwt", &req)
             .await
             .unwrap_err();
         assert!(matches!(err, OmsError::JsonError(_)));

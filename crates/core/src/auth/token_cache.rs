@@ -281,11 +281,35 @@ mod tests {
     /// the lock only protects a cache file, not critical invariants.
     static CACHE_FILE_LOCK: Mutex<()> = Mutex::new(());
 
-    /// Acquires the cache file lock, recovering from poison if a prior test panicked.
-    fn acquire_cache_lock() -> std::sync::MutexGuard<'static, ()> {
-        CACHE_FILE_LOCK
+    /// Guard holding both the in-process mutex (for `cargo test` threads) and
+    /// an OS file lock (for `cargo nextest` concurrent test processes) so two
+    /// tests never race on the shared `TOKEN_CACHE_FILE_PATH`.
+    struct CacheFileLockGuard {
+        _mutex: std::sync::MutexGuard<'static, ()>,
+        _file: Option<std::fs::File>,
+    }
+
+    /// Acquires both the in-process mutex and cross-process file lock,
+    /// recovering from mutex poison if a prior test panicked.
+    fn acquire_cache_lock() -> CacheFileLockGuard {
+        let mutex = CACHE_FILE_LOCK
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let lock_path = format!("{TOKEN_CACHE_FILE_PATH}.test.lock");
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .ok()
+            .inspect(|f| {
+                let _ = f.lock();
+            });
+        CacheFileLockGuard {
+            _mutex: mutex,
+            _file: file,
+        }
     }
 
     #[test]

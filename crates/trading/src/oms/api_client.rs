@@ -6172,6 +6172,80 @@ mod tests {
             });
         }
     }
+
+    #[test]
+    fn test_calculate_margin_boundary_zero_price_and_error() {
+        api_client_boundary_tests::block_on_test(async {
+            let req = MarginCalculatorRequest {
+                dhan_client_id: "100".to_owned(),
+                exchange_segment: "NSE_FNO".to_owned(),
+                transaction_type: "BUY".to_owned(),
+                quantity: 0,
+                product_type: "INTRADAY".to_owned(),
+                security_id: "52432".to_owned(),
+                price: 0.0,
+                trigger_price: 0.0,
+            };
+            let (url, h) = api_client_boundary_tests::start_boundary_mock(
+                200,
+                r#"{"totalMargin":0.0,"spanMargin":0.0,"exposureMargin":0.0,"availableBalance":0.0,"insufficientBalance":0.0,"leverage":"1.0"}"#,
+            )
+            .await;
+            let resp = api_client_boundary_tests::boundary_client(&url)
+                .calculate_margin("jwt", &req)
+                .await
+                .unwrap();
+            assert_eq!(resp.total_margin, 0.0);
+            h.abort();
+
+            let (url, h) =
+                api_client_boundary_tests::start_boundary_mock(500, r#"{"errorCode":"DH-908"}"#)
+                    .await;
+            let err = api_client_boundary_tests::boundary_client(&url)
+                .calculate_margin("jwt", &req)
+                .await
+                .unwrap_err();
+            assert!(matches!(
+                err,
+                OmsError::DhanApiError {
+                    status_code: 500,
+                    ..
+                }
+            ));
+            h.abort();
+        });
+    }
+
+    #[test]
+    fn test_calculate_multi_margin_boundary_empty_scrip_list_and_error() {
+        api_client_boundary_tests::block_on_test(async {
+            let req = MultiMarginRequest {
+                dhan_client_id: "TEST-100".to_owned(),
+                include_position: false,
+                include_order: false,
+                scrip_list: vec![],
+            };
+            let (url, h) = api_client_boundary_tests::start_boundary_mock(
+                200,
+                r#"{"total_margin":"0","span_margin":"0","exposure_margin":"0","equity_margin":"0","fo_margin":"0","commodity_margin":"0","currency":"0","hedge_benefit":"0"}"#,
+            )
+            .await;
+            let resp = api_client_boundary_tests::boundary_client(&url)
+                .calculate_multi_margin("jwt", &req)
+                .await
+                .unwrap();
+            assert_eq!(resp.total_margin, 0.0);
+            h.abort();
+
+            let (url, h) = api_client_boundary_tests::start_boundary_mock(200, "invalid").await;
+            let err = api_client_boundary_tests::boundary_client(&url)
+                .calculate_multi_margin("jwt", &req)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, OmsError::JsonError(_)));
+            h.abort();
+        });
+    }
 }
 
 #[cfg(test)]
