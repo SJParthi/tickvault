@@ -363,8 +363,9 @@ impl RiskEngine {
             return RiskCheck::Rejected {
                 breach: RiskBreach::MaxDailyLossExceeded,
                 // O(1) EXEMPT: error path, only reached on a poisoned book
-                reason: "daily P&L or loss threshold is not a finite number — refusing to trade"
-                    .to_string(),
+                reason: String::from(
+                    "daily P&L or loss threshold is not a finite number — refusing to trade",
+                ),
             };
         }
 

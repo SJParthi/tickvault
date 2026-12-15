@@ -529,10 +529,10 @@ impl SpotBarStore {
     #[must_use]
     pub fn latest_n(&self, key: SlotKey, tf: TfIndex, n: usize) -> Vec<RamBar> {
         if n == 0 {
-            return Vec::new();
+            return Vec::with_capacity(0);
         }
         let Some(slot) = self.find_slot(key) else {
-            return Vec::new();
+            return Vec::with_capacity(0);
         };
         let rings = slot.rings.read();
         let ring = &rings[tf.as_ordinal()];

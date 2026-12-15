@@ -1292,7 +1292,8 @@ const DATA_COLLECTION_END: (u32, u32) = (16, 0);
 ///
 /// Cold path — called once per connection lifecycle. Allocation-free.
 fn is_within_market_hours(calendar: &TradingCalendar) -> bool {
-    is_within_market_hours_at(calendar, Utc::now())
+    let now_utc = Utc::now();
+    is_within_market_hours_at(calendar, now_utc)
 }
 
 /// Pure function: returns `true` if `now_utc` falls inside an active Muhurat
