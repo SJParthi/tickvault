@@ -60,9 +60,9 @@ tokio = { workspace = true }
 # the CVE-fix version deliberately: raising it to match the workspace pin
 # would couple a security floor to an unrelated upgrade decision.
 # SECURITY-FLOOR: AWS-LC X.509 Name Constraints Bypass + CRL scope check (HIGH)
-# Pair this floor with aws-lc-rs 1.19.0, which requires sys ^0.47.0.
-# A 0.46 caret excludes 0.47 and would retain a second native library.
-aws-lc-sys = "0.47.0"
+# Pair this floor with aws-lc-rs 1.20.0, which requires sys ^0.48.0.
+# A 0.47 caret excludes 0.48 and would retain a second native library.
+aws-lc-sys = "0.48.0"
 # SECURITY-FLOOR: transitive of aws-lc-sys; floor tracks the same advisories
 aws-lc-rs = "1.17.0"
 # SECURITY-FLOOR: CRLs-not-authoritative (Moderate) + name-constraints (Low x2)
