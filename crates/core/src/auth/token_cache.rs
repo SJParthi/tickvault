@@ -75,6 +75,18 @@ impl Drop for TokenCacheEntry {
 /// Called after every successful `acquire_token()` and `try_renew_token()`.
 /// Writes atomically (temp file + rename) with 0600 permissions.
 pub fn save_token_cache(token: &TokenState, client_id: &SecretString) {
+    save_token_cache_to_path(
+        std::path::Path::new(TOKEN_CACHE_FILE_PATH),
+        token,
+        client_id,
+    );
+}
+
+fn save_token_cache_to_path(
+    cache_path: &std::path::Path,
+    token: &TokenState,
+    client_id: &SecretString,
+) {
     let entry = TokenCacheEntry {
         access_token: token.access_token().expose_secret().to_string(),
         expires_at_epoch_secs: token.expires_at().timestamp(),
@@ -91,10 +103,13 @@ pub fn save_token_cache(token: &TokenState, client_id: &SecretString) {
         }
     };
 
-    let tmp_path = format!("{TOKEN_CACHE_FILE_PATH}.tmp");
+    let mut tmp_os = cache_path.as_os_str().to_os_string();
+    tmp_os.push(".tmp");
+    let tmp_path = std::path::PathBuf::from(tmp_os);
 
     // Ensure parent directory exists (data/cache/ may not exist on first run).
-    if let Some(parent) = std::path::Path::new(TOKEN_CACHE_FILE_PATH).parent()
+    if let Some(parent) = cache_path.parent()
+        && !parent.as_os_str().is_empty()
         && let Err(err) = std::fs::create_dir_all(parent)
     {
         warn!(?err, "failed to create token cache directory");
@@ -103,7 +118,7 @@ pub fn save_token_cache(token: &TokenState, client_id: &SecretString) {
 
     // Write to temp file first (atomic write pattern)
     let write_result = (|| -> std::io::Result<()> {
-        let mut file = create_owner_only(std::path::Path::new(&tmp_path))?;
+        let mut file = create_owner_only(&tmp_path)?;
 
         file.write_all(json.as_bytes())?;
         file.sync_all()?;
@@ -117,7 +132,7 @@ pub fn save_token_cache(token: &TokenState, client_id: &SecretString) {
     }
 
     // Atomic rename
-    if let Err(err) = std::fs::rename(&tmp_path, TOKEN_CACHE_FILE_PATH) {
+    if let Err(err) = std::fs::rename(&tmp_path, cache_path) {
         warn!(?err, "failed to rename token cache file");
         drop(std::fs::remove_file(&tmp_path));
         return;
@@ -149,7 +164,14 @@ fn create_owner_only(path: &std::path::Path) -> std::io::Result<std::fs::File> {
 /// Returns `None` if the cache file doesn't exist, is corrupt, belongs to
 /// a different client_id, or the token has insufficient remaining validity.
 pub fn load_token_cache(client_id: &SecretString) -> Option<TokenState> {
-    let content = match std::fs::read_to_string(TOKEN_CACHE_FILE_PATH) {
+    load_token_cache_from_path(std::path::Path::new(TOKEN_CACHE_FILE_PATH), client_id)
+}
+
+fn load_token_cache_from_path(
+    cache_path: &std::path::Path,
+    client_id: &SecretString,
+) -> Option<TokenState> {
+    let content = match std::fs::read_to_string(cache_path) {
         Ok(c) => Zeroizing::new(c),
         Err(_) => {
             debug!("no token cache file found — will do full auth");
@@ -161,7 +183,7 @@ pub fn load_token_cache(client_id: &SecretString) -> Option<TokenState> {
         Ok(e) => e,
         Err(err) => {
             warn!(?err, "token cache file is corrupt — ignoring");
-            delete_cache_file();
+            delete_cache_file_at(cache_path);
             return None;
         }
     };
@@ -169,7 +191,7 @@ pub fn load_token_cache(client_id: &SecretString) -> Option<TokenState> {
     // Validate this cache belongs to the current account
     if entry.client_id_hash != hash_client_id(client_id) {
         warn!("token cache client_id mismatch — different account, ignoring");
-        delete_cache_file();
+        delete_cache_file_at(cache_path);
         return None;
     }
 
@@ -180,7 +202,7 @@ pub fn load_token_cache(client_id: &SecretString) -> Option<TokenState> {
         Some(dt) => dt.with_timezone(&ist),
         None => {
             warn!("token cache has invalid expires_at timestamp");
-            delete_cache_file();
+            delete_cache_file_at(cache_path);
             return None;
         }
     };
@@ -189,7 +211,7 @@ pub fn load_token_cache(client_id: &SecretString) -> Option<TokenState> {
         Some(dt) => dt.with_timezone(&ist),
         None => {
             warn!("token cache has invalid issued_at timestamp");
-            delete_cache_file();
+            delete_cache_file_at(cache_path);
             return None;
         }
     };
@@ -206,7 +228,7 @@ pub fn load_token_cache(client_id: &SecretString) -> Option<TokenState> {
     // Validate token hasn't expired
     if !token.is_valid() {
         info!("cached token has expired — will do full auth");
-        delete_cache_file();
+        delete_cache_file_at(cache_path);
         return None;
     }
 
@@ -221,7 +243,7 @@ pub fn load_token_cache(client_id: &SecretString) -> Option<TokenState> {
             max_plausible_hours = 48,
             "cached token has implausible remaining validity (>48h) — ignoring"
         );
-        delete_cache_file();
+        delete_cache_file_at(cache_path);
         return None;
     }
     if remaining.num_hours() < TOKEN_CACHE_MIN_REMAINING_HOURS {
@@ -230,7 +252,7 @@ pub fn load_token_cache(client_id: &SecretString) -> Option<TokenState> {
             min_required = TOKEN_CACHE_MIN_REMAINING_HOURS,
             "cached token has insufficient remaining validity — will do full auth"
         );
-        delete_cache_file();
+        delete_cache_file_at(cache_path);
         return None;
     }
 
@@ -245,7 +267,11 @@ pub fn load_token_cache(client_id: &SecretString) -> Option<TokenState> {
 
 /// Deletes the token cache file (best-effort, no error on failure).
 pub fn delete_cache_file() {
-    drop(std::fs::remove_file(TOKEN_CACHE_FILE_PATH));
+    delete_cache_file_at(std::path::Path::new(TOKEN_CACHE_FILE_PATH));
+}
+
+fn delete_cache_file_at(cache_path: &std::path::Path) {
+    drop(std::fs::remove_file(cache_path));
 }
 
 // ---------------------------------------------------------------------------
@@ -518,8 +544,11 @@ mod tests {
 
     #[test]
     fn test_load_token_cache_invalid_expires_at_timestamp() {
-        let _guard = acquire_cache_lock();
-        delete_cache_file();
+        let cache_path = std::env::temp_dir().join(format!(
+            "tv-token-cache-invalid-expires-{}.json",
+            std::process::id()
+        ));
+        delete_cache_file_at(&cache_path);
 
         let client_id = SecretString::from("test-invalid-ts".to_string());
         let entry = serde_json::json!({
@@ -529,27 +558,30 @@ mod tests {
             "client_id_hash": hash_client_id(&client_id),
             "client_id": "test-invalid-ts",
         });
-        std::fs::write(TOKEN_CACHE_FILE_PATH, entry.to_string()).expect("write cache fixture");
+        std::fs::write(&cache_path, entry.to_string()).expect("write cache fixture");
 
-        let result = load_token_cache(&client_id);
+        let result = load_token_cache_from_path(&cache_path, &client_id);
         assert!(
             result.is_none(),
             "out-of-range i64::MAX expires_at timestamp must be rejected"
         );
         assert!(
-            !std::path::Path::new(TOKEN_CACHE_FILE_PATH).exists(),
+            !cache_path.exists(),
             "corrupt/invalid cache file must be deleted on rejection"
         );
 
-        delete_cache_file();
+        delete_cache_file_at(&cache_path);
     }
 
     #[test]
     fn test_load_rejects_implausibly_long_remaining_validity_over_48h() {
         use chrono::{Duration, Utc};
 
-        let _guard = acquire_cache_lock();
-        delete_cache_file();
+        let cache_path = std::env::temp_dir().join(format!(
+            "tv-token-cache-over-48h-{}.json",
+            std::process::id()
+        ));
+        delete_cache_file_at(&cache_path);
 
         let ist = ist_offset();
         let now_ist = Utc::now().with_timezone(&ist);
@@ -559,23 +591,23 @@ mod tests {
             now_ist,
         );
         let client_id = SecretString::from("plausibility-bound-client".to_string());
-        save_token_cache(&token, &client_id);
+        save_token_cache_to_path(&cache_path, &token, &client_id);
         assert!(
-            std::path::Path::new(TOKEN_CACHE_FILE_PATH).exists(),
+            cache_path.exists(),
             "fixture cache file must exist before load"
         );
 
-        let loaded = load_token_cache(&client_id);
+        let loaded = load_token_cache_from_path(&cache_path, &client_id);
         assert!(
             loaded.is_none(),
             "cached token with >48h remaining validity must be rejected"
         );
         assert!(
-            !std::path::Path::new(TOKEN_CACHE_FILE_PATH).exists(),
+            !cache_path.exists(),
             "implausible cache file must be deleted"
         );
 
-        delete_cache_file();
+        delete_cache_file_at(&cache_path);
     }
 
     // -----------------------------------------------------------------------
@@ -595,12 +627,21 @@ mod tests {
 
     #[test]
     fn test_delete_cache_file_idempotent() {
-        let _guard = acquire_cache_lock();
-        delete_cache_file();
-        delete_cache_file();
+        let cache_path = std::env::temp_dir().join(format!(
+            "tv-token-cache-delete-idempotent-{}.json",
+            std::process::id()
+        ));
+        std::fs::write(&cache_path, "{}").expect("create delete fixture");
+        assert!(cache_path.exists());
+        delete_cache_file_at(&cache_path);
         assert!(
-            !std::path::Path::new(TOKEN_CACHE_FILE_PATH).exists(),
-            "cache file must remain absent after repeated delete_cache_file calls"
+            !cache_path.exists(),
+            "cache file must be removed by first delete_cache_file_at call"
+        );
+        delete_cache_file_at(&cache_path);
+        assert!(
+            !cache_path.exists(),
+            "cache file must remain absent after repeated delete_cache_file_at calls"
         );
     }
 
