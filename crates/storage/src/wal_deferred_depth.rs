@@ -877,7 +877,7 @@ impl DeferredDepth {
             return false;
         }
         let last = self.last_persist_nanos.load(Ordering::Acquire);
-        if now_nanos < last.saturating_add(DEFERRED_PERSIST_INTERVAL_NANOS) {
+        if now_nanos >= last && now_nanos < last.saturating_add(DEFERRED_PERSIST_INTERVAL_NANOS) {
             return false;
         }
         if self
@@ -1680,5 +1680,39 @@ mod tests {
             !d.persist_checked(),
             "the directory is gone: the write fails"
         );
+    }
+
+    /// Wave-30: a backward wall-clock jump (`now_nanos < last`) must trigger
+    /// an immediate persist and re-anchor `last_persist_nanos` rather than
+    /// freezing persistence for the entire backward step duration.
+    #[test]
+    fn test_wave30_persist_if_due_recovers_on_backward_clock_jump() {
+        let dir = scratch("backward-clock");
+        let d = DeferredDepth::new_for_tests();
+        d.bind(&dir);
+        let t0 = seq(500);
+        assert!(d.defer_lost_range(seq(10), seq(10)));
+        assert!(d.persist_if_due(t0), "initial persist succeeds");
+
+        // Mark dirty again and jump wall clock backward by 60 seconds.
+        assert!(d.defer_lost_range(seq(20), seq(20)));
+        let jumped_back = t0 - 60 * 1_000_000_000;
+        assert!(
+            d.persist_if_due(jumped_back),
+            "backward wall-clock step must persist immediately instead of freezing"
+        );
+        // Immediately after re-anchoring, normal interval throttling resumes.
+        assert!(d.defer_lost_range(seq(30), seq(30)));
+        assert!(
+            !d.persist_if_due(jumped_back + DEFERRED_PERSIST_INTERVAL_NANOS / 2),
+            "half an interval after re-anchor stays throttled"
+        );
+        assert!(
+            d.persist_if_due(jumped_back + DEFERRED_PERSIST_INTERVAL_NANOS),
+            "one full interval after re-anchor persists again"
+        );
+        let disk = DeferredDepthSnapshot::load(&dir).expect("persisted file loads");
+        assert!(disk.segment_is_deferred(seq(30), Some(seq(31))));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

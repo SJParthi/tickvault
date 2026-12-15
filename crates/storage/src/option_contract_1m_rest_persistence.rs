@@ -422,69 +422,81 @@ impl OptionContract1mRestWriter {
     /// # Errors
     /// Propagates ILP buffer errors (table/column append failure).
     pub fn append_row(&mut self, r: &OptionContract1mRestRow) -> Result<()> {
-        let mut row = self
-            .buffer
-            .table(OPTION_CONTRACT_1M_REST_TABLE)
-            .context("table")?
-            // Symbols BEFORE columns (ILP tags-before-fields rule).
-            .symbol("exchange_segment", r.exchange_segment)
-            .context("exchange_segment")?
-            .symbol("feed", OPTION_CONTRACT_1M_REST_FEED_GROWW)
-            .context("feed")?
-            .symbol("source", OPTION_CONTRACT_1M_REST_SOURCE_GROWW_CANDLES)
-            .context("source")?
-            .symbol("underlying_symbol", r.underlying_symbol)
-            .context("underlying_symbol")?
-            .symbol("leg", r.leg)
-            .context("leg")?
-            // Moneyness audit-mirror stamp (2026-07-14) — a SYMBOL tag,
-            // before every `.column_*` (ILP tags-before-fields rule).
-            .symbol("moneyness", r.moneyness)
-            .context("moneyness")?
-            .column_str("groww_symbol", r.groww_symbol.as_str())
-            .context("groww_symbol")?
-            .column_ts(
-                "trading_date_ist",
-                TimestampNanos::new(r.trading_date_ist_nanos),
-            )
-            .context("trading_date_ist")?
-            .column_i64("security_id", r.security_id)
-            .context("security_id")?
-            .column_ts("expiry", TimestampNanos::new(r.expiry_ist_nanos))
-            .context("expiry")?;
-        if r.strike.is_finite() {
-            row = row.column_f64("strike", r.strike).context("strike")?;
-        }
-        if r.open.is_finite() {
-            row = row.column_f64("open", r.open).context("open")?;
-        }
-        if r.high.is_finite() {
-            row = row.column_f64("high", r.high).context("high")?;
-        }
-        if r.low.is_finite() {
-            row = row.column_f64("low", r.low).context("low")?;
-        }
-        if r.close.is_finite() {
-            row = row.column_f64("close", r.close).context("close")?;
-        }
-        row = row
-            .column_i64("volume", r.volume)
-            .context("volume")?
-            .column_i64("oi", r.oi)
-            .context("oi")?
-            .column_i64("close_to_data_ms", r.close_to_data_ms)
-            .context("close_to_data_ms")?
-            .column_ts("fetched_at", TimestampNanos::new(r.fetched_at_ist_nanos))
-            .context("fetched_at")?;
-        // The anchor spot the moneyness was classified against (0.0 =
-        // no fresh anchor → moneyness UNKNOWN) — audit recompute.
-        if r.underlying_spot.is_finite() {
+        self.buffer.set_marker().context("set_marker")?;
+        let append_res: Result<()> = (|| {
+            let mut row = self
+                .buffer
+                .table(OPTION_CONTRACT_1M_REST_TABLE)
+                .context("table")?
+                // Symbols BEFORE columns (ILP tags-before-fields rule).
+                .symbol("exchange_segment", r.exchange_segment)
+                .context("exchange_segment")?
+                .symbol("feed", OPTION_CONTRACT_1M_REST_FEED_GROWW)
+                .context("feed")?
+                .symbol("source", OPTION_CONTRACT_1M_REST_SOURCE_GROWW_CANDLES)
+                .context("source")?
+                .symbol("underlying_symbol", r.underlying_symbol)
+                .context("underlying_symbol")?
+                .symbol("leg", r.leg)
+                .context("leg")?
+                // Moneyness audit-mirror stamp (2026-07-14) — a SYMBOL tag,
+                // before every `.column_*` (ILP tags-before-fields rule).
+                .symbol("moneyness", r.moneyness)
+                .context("moneyness")?
+                .column_str("groww_symbol", r.groww_symbol.as_str())
+                .context("groww_symbol")?
+                .column_ts(
+                    "trading_date_ist",
+                    TimestampNanos::new(r.trading_date_ist_nanos),
+                )
+                .context("trading_date_ist")?
+                .column_i64("security_id", r.security_id)
+                .context("security_id")?
+                .column_ts("expiry", TimestampNanos::new(r.expiry_ist_nanos))
+                .context("expiry")?;
+            if r.strike.is_finite() {
+                row = row.column_f64("strike", r.strike).context("strike")?;
+            }
+            if r.open.is_finite() {
+                row = row.column_f64("open", r.open).context("open")?;
+            }
+            if r.high.is_finite() {
+                row = row.column_f64("high", r.high).context("high")?;
+            }
+            if r.low.is_finite() {
+                row = row.column_f64("low", r.low).context("low")?;
+            }
+            if r.close.is_finite() {
+                row = row.column_f64("close", r.close).context("close")?;
+            }
             row = row
-                .column_f64("underlying_spot", r.underlying_spot)
-                .context("underlying_spot")?;
+                .column_i64("volume", r.volume)
+                .context("volume")?
+                .column_i64("oi", r.oi)
+                .context("oi")?
+                .column_i64("close_to_data_ms", r.close_to_data_ms)
+                .context("close_to_data_ms")?
+                .column_ts("fetched_at", TimestampNanos::new(r.fetched_at_ist_nanos))
+                .context("fetched_at")?;
+            // The anchor spot the moneyness was classified against (0.0 =
+            // no fresh anchor → moneyness UNKNOWN) — audit recompute.
+            if r.underlying_spot.is_finite() {
+                row = row
+                    .column_f64("underlying_spot", r.underlying_spot)
+                    .context("underlying_spot")?;
+            }
+            row.at(TimestampNanos::new(r.ts_ist_nanos))
+                .context("designated timestamp")?;
+            Ok(())
+        })();
+        if let Err(err) = append_res {
+            crate::audit_spill::rewind_ilp_buffer_after_error(
+                &mut self.buffer,
+                &mut self.pending,
+                None,
+            );
+            return Err(err);
         }
-        row.at(TimestampNanos::new(r.ts_ist_nanos))
-            .context("designated timestamp")?;
         self.pending = self.pending.saturating_add(1);
         Ok(())
     }
@@ -543,6 +555,9 @@ impl OptionContract1mRestWriter {
     /// `tv_groww_contract1m_rows_discarded_total` so a discard is never
     /// silent.
     pub fn discard_pending(&mut self) -> usize {
+        if self.pending == 0 && self.buffer.is_empty() {
+            return 0;
+        }
         let dropped = self.pending;
         if dropped > 0 {
             metrics::counter!("tv_groww_contract1m_rows_discarded_total").increment(dropped as u64);
@@ -806,26 +821,36 @@ mod tests {
     // transport-error arms.
     // ========================================================================
 
-    const MOCK_HTTP_200: &str = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}";
-    const MOCK_HTTP_500: &str =
-        "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 13\r\n\r\n{\"error\":\"x\"}";
+    const MOCK_HTTP_200: &str =
+        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{}";
+    const MOCK_HTTP_500: &str = "HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\nContent-Length: 13\r\n\r\n{\"error\":\"x\"}";
 
-    async fn spawn_mock_http(response: &'static str) -> u16 {
+    async fn spawn_counting_mock_http(
+        response: &'static str,
+    ) -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_bg = std::sync::Arc::clone(&seen);
         tokio::spawn(async move {
             loop {
                 if let Ok((mut stream, _)) = listener.accept().await {
+                    let seen_conn = std::sync::Arc::clone(&seen_bg);
                     tokio::spawn(async move {
                         use tokio::io::{AsyncReadExt, AsyncWriteExt};
                         let mut buf = [0u8; 8192];
-                        let _ = stream.read(&mut buf).await;
+                        let n = stream.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                        seen_conn
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .push(req);
                         let _ = stream.write_all(response.as_bytes()).await;
                     });
                 }
             }
         });
-        port
+        (port, seen)
     }
 
     fn mock_cfg(http_port: u16) -> QuestDbConfig {
@@ -845,18 +870,44 @@ mod tests {
 
     #[tokio::test]
     async fn test_ensure_option_contract_1m_rest_table_mock_200_completes() {
-        // Success path: the CREATE + every ADD COLUMN self-heal + the DEDUP
+        // Success path: RENAME + CREATE + 20 ADD COLUMN self-heals + DEDUP
         // ENABLE all take the Ok(2xx) arm.
-        let port = spawn_mock_http(MOCK_HTTP_200).await;
+        let (port, seen) = spawn_counting_mock_http(MOCK_HTTP_200).await;
         ensure_option_contract_1m_rest_table(&mock_cfg(port)).await;
+        let reqs = seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert_eq!(
+            reqs.len(),
+            23,
+            "expected RENAME + CREATE + 20 ALTER + DEDUP: {reqs:?}"
+        );
+        assert!(reqs.iter().any(|r| r.contains("RENAME")), "{reqs:?}");
+        assert!(reqs.iter().any(|r| r.contains("CREATE")), "{reqs:?}");
+        assert!(reqs.iter().any(|r| r.contains("DEDUP")), "{reqs:?}");
     }
 
     #[tokio::test]
     async fn test_ensure_option_contract_1m_rest_table_mock_500_degrades_without_panic() {
-        // Non-2xx path: every DDL statement takes the log-and-continue arm
-        // (best-effort degrade — SPOT1M-02 leg=contract_1m, never a panic).
-        let port = spawn_mock_http(MOCK_HTTP_500).await;
+        // Non-2xx path: RENAME 500 triggers the follow-up `SELECT count()`
+        // split-history probe inside `try_rename_legacy_table`, then CREATE +
+        // 20 ALTER + DEDUP ENABLE all take the log-and-continue arm.
+        let (port, seen) = spawn_counting_mock_http(MOCK_HTTP_500).await;
         ensure_option_contract_1m_rest_table(&mock_cfg(port)).await;
+        let reqs = seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert_eq!(
+            reqs.len(),
+            24,
+            "expected RENAME + SELECT split probe + CREATE + 20 ALTER + DEDUP on 500"
+        );
+        assert!(
+            reqs.iter().any(|r| r.contains("SELECT")),
+            "failed RENAME must issue legacy-table existence probe: {reqs:?}"
+        );
     }
 
     #[tokio::test]

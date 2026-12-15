@@ -73,7 +73,7 @@ use reqwest::Client;
 use tracing::{error, info, warn};
 
 use tickvault_common::config::QuestDbConfig;
-use tickvault_common::sanitize::sanitize_ilp_symbol;
+use tickvault_common::sanitize::{sanitize_audit_string, sanitize_ilp_symbol};
 
 /// `/exec` HTTP timeout for DDL. Matches the other `*_persistence` modules.
 const QUESTDB_EXEC_TIMEOUT_SECS: u64 = 10;
@@ -763,14 +763,14 @@ pub fn build_index_constituency_expiry_sql(
     today_ist_nanos: i64,
 ) -> String {
     let today_micros = today_ist_nanos / 1_000;
-    let feed_symbol = sanitize_ilp_symbol(feed);
+    let feed_symbol = sanitize_audit_string(sanitize_ilp_symbol(feed).as_ref());
     format!(
         "UPDATE {QUESTDB_TABLE_INDEX_CONSTITUENCY} \
          SET status = '{INDEX_CONSTITUENCY_STATUS_EXPIRED}', expired_date = {today_micros} \
          WHERE status = '{INDEX_CONSTITUENCY_STATUS_ACTIVE}' \
          AND feed = '{feed}' AND dry_run = {dry_run} \
          AND (last_seen_date IS NULL OR last_seen_date < {today_micros});",
-        feed = feed_symbol.as_ref()
+        feed = feed_symbol
     )
 }
 
@@ -1525,6 +1525,52 @@ mod tests {
             gate.wait(std::time::Duration::from_millis(1)).await,
             "gate must be open for waiters immediately after the wrapper returns, \
              even when the inner TRUNCATE failed"
+        );
+    }
+
+    /// Wave-30: `build_index_constituency_expiry_sql` must sanitize `'`, `;`,
+    /// and `--` so a hostile `feed` cannot break out of the single-quoted SQL
+    /// literal or comment out the `dry_run` predicate.
+    #[test]
+    fn test_wave30_build_index_constituency_expiry_sql_blocks_sql_injection() {
+        let hostile = "dhan' OR 1=1; DROP TABLE index_constituency; --";
+        let sql = build_index_constituency_expiry_sql(hostile, true, 1_770_000_000_000_000_000);
+        // Extract the text inside `AND feed = '<here>' AND dry_run = true`.
+        let after_feed = sql
+            .split("AND feed = '")
+            .nth(1)
+            .expect("feed predicate present");
+        let literal = after_feed
+            .split("' AND dry_run = true")
+            .next()
+            .expect("dry_run predicate intact after feed literal");
+        assert!(
+            literal.contains("''"),
+            "single quote must be doubled per QuestDB SQL escaping: {sql}"
+        );
+        assert!(
+            !literal.replace("''", "").contains('\''),
+            "no unescaped lone single quote may appear inside feed literal: {sql}"
+        );
+        assert!(
+            !literal.contains(';'),
+            "semicolon must not appear inside feed literal: {sql}"
+        );
+        assert!(
+            !literal.contains("--"),
+            "SQL comment sequence -- must not appear inside feed literal: {sql}"
+        );
+        // Only the final statement terminator `;` may exist in the whole query.
+        assert_eq!(
+            sql.matches(';').count(),
+            1,
+            "only one trailing statement terminator allowed: {sql}"
+        );
+        // Normal feed names pass through untouched.
+        let clean = build_index_constituency_expiry_sql("dhan", false, 1_770_000_000_000_000_000);
+        assert!(
+            clean.contains("AND feed = 'dhan' AND dry_run = false"),
+            "{clean}"
         );
     }
 }

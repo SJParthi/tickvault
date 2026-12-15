@@ -413,61 +413,73 @@ impl WsConnectionDailyWriter {
     /// # Errors
     /// Propagates ILP buffer errors (table/column append failure).
     pub fn append_row(&mut self, r: &WsConnectionDailyRow) -> Result<()> {
-        self.buffer
-            .table(WS_CONNECTION_DAILY_TABLE)
-            .context("table")?
-            // Symbols BEFORE columns (ILP tags-before-fields rule).
-            .symbol("feed", r.feed.as_str())
-            .context("feed")?
-            .symbol("ws_type", r.ws_type.as_str())
-            .context("ws_type")?
-            .column_ts(
-                "trading_date_ist",
-                TimestampNanos::new(r.trading_date_ist_nanos),
-            )
-            .context("trading_date_ist")?
-            .column_i64("connection_index", r.connection_index)
-            .context("connection_index")?
-            .column_i64("pool_size", r.pool_size)
-            .context("pool_size")?
-            .column_i64("connects", r.connects)
-            .context("connects")?
-            .column_i64("reconnects", r.reconnects)
-            .context("reconnects")?
-            .column_i64("disconnect_events", r.disconnect_events)
-            .context("disconnect_events")?
-            .column_i64("disconnects_market", r.disconnects_market)
-            .context("disconnects_market")?
-            .column_i64("disconnects_off_hours", r.disconnects_off_hours)
-            .context("disconnects_off_hours")?
-            .column_i64("stalls", r.stalls)
-            .context("stalls")?
-            .column_i64("restarts", r.restarts)
-            .context("restarts")?
-            .column_i64("blame_broker", r.blame_broker)
-            .context("blame_broker")?
-            .column_i64("blame_ours", r.blame_ours)
-            .context("blame_ours")?
-            .column_i64("blame_indeterminate", r.blame_indeterminate)
-            .context("blame_indeterminate")?
-            .column_i64("total_down_secs", r.total_down_secs)
-            .context("total_down_secs")?
-            .column_i64("max_down_secs", r.max_down_secs)
-            .context("max_down_secs")?
-            .column_i64("total_attempts", r.total_attempts)
-            .context("total_attempts")?
-            .column_i64("max_attempts", r.max_attempts)
-            .context("max_attempts")?
-            .column_bool("saw_any_event", r.saw_any_event)
-            .context("saw_any_event")?
-            .column_bool("dial_started", r.dial_started)
-            .context("dial_started")?
-            .column_bool("episodes_complete", r.episodes_complete)
-            .context("episodes_complete")?
-            .column_bool("clean_day", r.clean_day())
-            .context("clean_day")?
-            .at(TimestampNanos::new(r.ts_ist_nanos))
-            .context("designated timestamp")?;
+        self.buffer.set_marker().context("set_marker")?;
+        let append_res: Result<()> = (|| {
+            self.buffer
+                .table(WS_CONNECTION_DAILY_TABLE)
+                .context("table")?
+                // Symbols BEFORE columns (ILP tags-before-fields rule).
+                .symbol("feed", r.feed.as_str())
+                .context("feed")?
+                .symbol("ws_type", r.ws_type.as_str())
+                .context("ws_type")?
+                .column_ts(
+                    "trading_date_ist",
+                    TimestampNanos::new(r.trading_date_ist_nanos),
+                )
+                .context("trading_date_ist")?
+                .column_i64("connection_index", r.connection_index)
+                .context("connection_index")?
+                .column_i64("pool_size", r.pool_size)
+                .context("pool_size")?
+                .column_i64("connects", r.connects)
+                .context("connects")?
+                .column_i64("reconnects", r.reconnects)
+                .context("reconnects")?
+                .column_i64("disconnect_events", r.disconnect_events)
+                .context("disconnect_events")?
+                .column_i64("disconnects_market", r.disconnects_market)
+                .context("disconnects_market")?
+                .column_i64("disconnects_off_hours", r.disconnects_off_hours)
+                .context("disconnects_off_hours")?
+                .column_i64("stalls", r.stalls)
+                .context("stalls")?
+                .column_i64("restarts", r.restarts)
+                .context("restarts")?
+                .column_i64("blame_broker", r.blame_broker)
+                .context("blame_broker")?
+                .column_i64("blame_ours", r.blame_ours)
+                .context("blame_ours")?
+                .column_i64("blame_indeterminate", r.blame_indeterminate)
+                .context("blame_indeterminate")?
+                .column_i64("total_down_secs", r.total_down_secs)
+                .context("total_down_secs")?
+                .column_i64("max_down_secs", r.max_down_secs)
+                .context("max_down_secs")?
+                .column_i64("total_attempts", r.total_attempts)
+                .context("total_attempts")?
+                .column_i64("max_attempts", r.max_attempts)
+                .context("max_attempts")?
+                .column_bool("saw_any_event", r.saw_any_event)
+                .context("saw_any_event")?
+                .column_bool("dial_started", r.dial_started)
+                .context("dial_started")?
+                .column_bool("episodes_complete", r.episodes_complete)
+                .context("episodes_complete")?
+                .column_bool("clean_day", r.clean_day())
+                .context("clean_day")?
+                .at(TimestampNanos::new(r.ts_ist_nanos))
+                .context("designated timestamp")?;
+            Ok(())
+        })();
+        if let Err(err) = append_res {
+            crate::audit_spill::rewind_ilp_buffer_after_error(
+                &mut self.buffer,
+                &mut self.pending,
+                None,
+            );
+            return Err(err);
+        }
         self.pending = self.pending.saturating_add(1);
         Ok(())
     }

@@ -151,9 +151,15 @@ fn build_client_config(force_http11_alpn: bool) -> Result<rustls::ClientConfig, 
         });
     }
 
-    let mut config = rustls::ClientConfig::builder()
-        .with_root_certificates(root_store)
-        .with_no_client_auth();
+    let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(|err| WebSocketError::TlsConfigurationFailed {
+        reason: format!("failed to configure TLS protocol versions: {err}"),
+    })?
+    .with_root_certificates(root_store)
+    .with_no_client_auth();
 
     if force_http11_alpn {
         // Force HTTP/1.1 ALPN — required for WebSocket upgrade through proxies.

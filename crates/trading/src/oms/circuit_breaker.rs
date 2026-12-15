@@ -13,7 +13,7 @@
 //! - Reset timeout: time before transitioning from Open to Half-Open
 
 use std::sync::OnceLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::sync::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
@@ -24,6 +24,12 @@ use tickvault_common::constants::{
 };
 
 use super::types::OmsError;
+
+/// Positive monotonic epoch base (1 year in ms) so `0` unambiguously means
+/// "closed / not opened" and `1` unambiguously represents an already-expired
+/// open window (`now_mono_ms() - 1 >> reset_timeout`) for deterministic tests
+/// and loom models without sleeping or consulting wall clock (`SystemTime`).
+const MONO_EPOCH_BASE_MS: u64 = 365 * 86_400 * 1_000;
 
 // ---------------------------------------------------------------------------
 // Circuit Breaker State
@@ -46,15 +52,19 @@ pub enum CircuitState {
 
 /// Circuit breaker wrapping Dhan REST API calls.
 ///
-/// Uses atomic counters for lock-free state tracking.
+/// Uses atomic counters and a monotonic `Instant` anchor (immune to NTP
+/// wall-clock jumps) for lock-free state tracking.
 /// Cold path — checked before each order submission.
 pub struct OrderCircuitBreaker {
     /// Number of consecutive failures.
     consecutive_failures: AtomicU32,
     /// Failure threshold before opening the circuit.
     failure_threshold: u32,
-    /// Timestamp (epoch secs) when the circuit was opened.
-    opened_at_secs: AtomicU64,
+    /// Monotonic timestamp (ms since `anchor` + [`MONO_EPOCH_BASE_MS`]) when
+    /// the circuit was opened. `0` means not opened.
+    opened_at_ms: AtomicU64,
+    /// Monotonic clock anchor, lazily initialized on first timestamp read.
+    anchor: OnceLock<Instant>,
     /// Duration before transitioning from Open to Half-Open.
     reset_timeout: Duration,
     /// Gate for Half-Open: only one probe request allowed.
@@ -78,7 +88,8 @@ impl OrderCircuitBreaker {
         Self {
             consecutive_failures: AtomicU32::new(0),
             failure_threshold: OMS_CIRCUIT_BREAKER_FAILURE_THRESHOLD,
-            opened_at_secs: AtomicU64::new(0),
+            opened_at_ms: AtomicU64::new(0),
+            anchor: OnceLock::new(),
             reset_timeout: Duration::from_secs(OMS_CIRCUIT_BREAKER_RESET_SECS),
             half_open_probe_sent: AtomicBool::new(false),
             state_gauge: OnceLock::new(),
@@ -87,9 +98,9 @@ impl OrderCircuitBreaker {
 
     /// A breaker already past its open window, waiting for its first probe.
     ///
-    /// For the loom model only (audit H3): loom cannot advance the wall clock,
-    /// so a model reaches HalfOpen by opening the circuit at epoch second 1
-    /// with the real reset timeout. Compiled only with the `loom` feature.
+    /// For the loom model only (audit H3): loom cannot advance the clock,
+    /// so a model reaches HalfOpen by opening the circuit at monotonic ms 1
+    /// (`MONO_EPOCH_BASE_MS - 1 >> reset_timeout`). Compiled only with `loom`.
     #[cfg(feature = "loom")]
     #[doc(hidden)]
     // TEST-EXEMPT: model constructor, exercised by every test in tests/loom_circuit_breaker.rs
@@ -97,11 +108,20 @@ impl OrderCircuitBreaker {
         Self {
             consecutive_failures: AtomicU32::new(OMS_CIRCUIT_BREAKER_FAILURE_THRESHOLD),
             failure_threshold: OMS_CIRCUIT_BREAKER_FAILURE_THRESHOLD,
-            opened_at_secs: AtomicU64::new(1),
+            opened_at_ms: AtomicU64::new(1),
+            anchor: OnceLock::new(),
             reset_timeout: Duration::from_secs(OMS_CIRCUIT_BREAKER_RESET_SECS),
             half_open_probe_sent: AtomicBool::new(false),
             state_gauge: OnceLock::new(),
         }
+    }
+
+    /// Current monotonic timestamp in ms (`>= MONO_EPOCH_BASE_MS`), immune to
+    /// wall-clock / NTP backward or forward jumps.
+    fn now_mono_ms(&self) -> u64 {
+        let anchor = *self.anchor.get_or_init(Instant::now);
+        let elapsed = u64::try_from(anchor.elapsed().as_millis()).unwrap_or(u64::MAX);
+        MONO_EPOCH_BASE_MS.saturating_add(elapsed)
     }
 
     /// Checks if a request is allowed through the circuit breaker.
@@ -157,7 +177,7 @@ impl OrderCircuitBreaker {
         if prev >= self.failure_threshold {
             info!("circuit breaker CLOSED — Dhan API recovered");
         }
-        self.opened_at_secs.store(0, Ordering::Relaxed);
+        self.opened_at_ms.store(0, Ordering::Relaxed);
         self.half_open_probe_sent.store(false, Ordering::Relaxed);
         self.state_gauge().set(0.0_f64);
     }
@@ -172,11 +192,11 @@ impl OrderCircuitBreaker {
             .saturating_add(1);
 
         if new_count >= self.failure_threshold {
-            let now_secs = now_epoch_secs();
+            let now_ms = self.now_mono_ms();
             // Atomically set opened_at only if not already set (avoids TOCTOU race).
             if self
-                .opened_at_secs
-                .compare_exchange(0, now_secs, Ordering::Relaxed, Ordering::Relaxed)
+                .opened_at_ms
+                .compare_exchange(0, now_ms, Ordering::Relaxed, Ordering::Relaxed)
                 .is_ok()
             {
                 self.half_open_probe_sent.store(false, Ordering::Relaxed);
@@ -193,18 +213,10 @@ impl OrderCircuitBreaker {
                      ALL order submissions blocked until recovery."
                 );
             } else if self.half_open_probe_sent.load(Ordering::Acquire) {
-                // Audit 2026-10-04 (found writing the H3 loom model): the
-                // circuit was already open and the half-open probe was spent,
-                // so this failure is the probe's (or one in flight with it).
-                // Before, `opened_at` kept its OLD value and the probe flag
-                // stayed set: `state()` read HalfOpen for ever and `check()`
-                // refused every request, including the next probe, until a
-                // manual `reset()`. Re-arm the open window from now and free
-                // the probe, so another probe is allowed one reset timeout
-                // later. The window is stored before the flag is released, so
-                // the `check()` that wins the next probe re-reads it and backs
-                // off while the new window is still open. O(1), three atomics.
-                self.opened_at_secs.store(now_secs, Ordering::Release);
+                // Audit 2026-10-04 (found writing the H3 loom model): re-arm
+                // the open window from now and free the probe so another probe
+                // is allowed one reset timeout later.
+                self.opened_at_ms.store(now_ms, Ordering::Release);
                 self.half_open_probe_sent.store(false, Ordering::Release);
                 self.state_gauge().set(1.0_f64);
                 warn!(
@@ -228,13 +240,14 @@ impl OrderCircuitBreaker {
             return CircuitState::Closed;
         }
 
-        let opened_at = self.opened_at_secs.load(Ordering::Relaxed);
+        let opened_at = self.opened_at_ms.load(Ordering::Relaxed);
         if opened_at == 0 {
             return CircuitState::Closed;
         }
 
-        let elapsed_secs = now_epoch_secs().saturating_sub(opened_at);
-        if elapsed_secs >= self.reset_timeout.as_secs() {
+        let elapsed_ms = self.now_mono_ms().saturating_sub(opened_at);
+        let reset_timeout_ms = u64::try_from(self.reset_timeout.as_millis()).unwrap_or(u64::MAX);
+        if elapsed_ms >= reset_timeout_ms {
             CircuitState::HalfOpen
         } else {
             CircuitState::Open
@@ -256,54 +269,35 @@ impl OrderCircuitBreaker {
     }
 
     /// Gives back the HalfOpen probe that a `check()` just took, when the
-    /// caller then refused the request itself before sending anything (a halt,
-    /// readiness or sandbox refusal, or a failed token fetch), or the broker's
-    /// answer was a class this breaker does not count (a throttle, an 805, a
-    /// failed token refresh: R19), so no outcome is recorded. Added 2026-11-13
-    /// (audit B2, widened by its follow-up the same day): without it
-    /// the probe flag stayed set with no success or failure ever recorded, so
-    /// `check()` refused every later order with "probe already in flight"
-    /// until the daily reset. Does nothing unless the breaker reads HalfOpen,
-    /// so it never touches an open window or a closed breaker. The OMS owns
-    /// the breaker through `&mut self`, so while it reads HalfOpen with the
-    /// flag set, the probe can only be the one the same call took. O(1), at
-    /// most three atomic loads and one store.
+    /// caller then refused the request itself before sending anything or the
+    /// broker's answer was a class this breaker does not count (R19).
+    ///
+    /// Unconditionally clears `half_open_probe_sent` (`SeqCst`) so a probe flag
+    /// can NEVER stay permanently latched and deadlock future HalfOpen recovery
+    /// even if state changed between `check()` and `release_probe()`. Does not
+    /// touch `consecutive_failures` or `opened_at_ms`. O(1), one atomic store.
     pub fn release_probe(&self) {
-        if self.state() == CircuitState::HalfOpen {
-            self.half_open_probe_sent.store(false, Ordering::Release);
-        }
+        self.half_open_probe_sent.store(false, Ordering::SeqCst);
     }
 
     /// Test seam: a breaker past its open window, waiting for its first
-    /// probe (a unit test cannot advance the wall clock).
+    /// probe (a unit test cannot sleep for the full reset timeout).
     #[cfg(test)]
     pub(crate) fn force_half_open_for_test(&self) {
         self.consecutive_failures
             .store(self.failure_threshold, Ordering::Relaxed);
-        self.opened_at_secs.store(1, Ordering::Relaxed);
+        self.opened_at_ms.store(1, Ordering::Relaxed);
         self.half_open_probe_sent.store(false, Ordering::Relaxed);
     }
 
     /// Resets the circuit breaker to closed state (operator override).
     pub fn reset(&self) {
         self.consecutive_failures.store(0, Ordering::Relaxed);
-        self.opened_at_secs.store(0, Ordering::Relaxed);
+        self.opened_at_ms.store(0, Ordering::Relaxed);
         self.half_open_probe_sent.store(false, Ordering::Relaxed);
         self.state_gauge().set(0.0_f64);
         info!("circuit breaker manually reset to CLOSED");
     }
-}
-
-// ---------------------------------------------------------------------------
-// Helper
-// ---------------------------------------------------------------------------
-
-/// Returns the current time as epoch seconds.
-fn now_epoch_secs() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
 }
 
 // ---------------------------------------------------------------------------
@@ -450,7 +444,7 @@ mod tests {
         cb.record_success();
         assert_eq!(cb.state(), CircuitState::Closed);
         assert_eq!(cb.consecutive_failures.load(Ordering::Relaxed), 0);
-        assert_eq!(cb.opened_at_secs.load(Ordering::Relaxed), 0);
+        assert_eq!(cb.opened_at_ms.load(Ordering::Relaxed), 0);
         assert!(!cb.half_open_probe_sent.load(Ordering::Relaxed));
     }
 
@@ -479,7 +473,8 @@ mod tests {
             consecutive_failures: AtomicU32::new(OMS_CIRCUIT_BREAKER_FAILURE_THRESHOLD),
             failure_threshold: OMS_CIRCUIT_BREAKER_FAILURE_THRESHOLD,
             // Set opened_at far enough in the past to transition to HalfOpen
-            opened_at_secs: AtomicU64::new(1),
+            opened_at_ms: AtomicU64::new(1),
+            anchor: OnceLock::new(),
             reset_timeout: Duration::from_secs(0), // Immediate transition
             half_open_probe_sent: AtomicBool::new(false),
             state_gauge: OnceLock::new(),
@@ -505,7 +500,8 @@ mod tests {
         let cb = OrderCircuitBreaker {
             consecutive_failures: AtomicU32::new(OMS_CIRCUIT_BREAKER_FAILURE_THRESHOLD),
             failure_threshold: OMS_CIRCUIT_BREAKER_FAILURE_THRESHOLD,
-            opened_at_secs: AtomicU64::new(1),
+            opened_at_ms: AtomicU64::new(1),
+            anchor: OnceLock::new(),
             reset_timeout: Duration::from_secs(0),
             half_open_probe_sent: AtomicBool::new(false),
             state_gauge: OnceLock::new(),
@@ -536,7 +532,8 @@ mod tests {
         let cb = OrderCircuitBreaker {
             consecutive_failures: AtomicU32::new(OMS_CIRCUIT_BREAKER_FAILURE_THRESHOLD),
             failure_threshold: OMS_CIRCUIT_BREAKER_FAILURE_THRESHOLD,
-            opened_at_secs: AtomicU64::new(1),
+            opened_at_ms: AtomicU64::new(1),
+            anchor: OnceLock::new(),
             reset_timeout: Duration::from_secs(OMS_CIRCUIT_BREAKER_RESET_SECS),
             half_open_probe_sent: AtomicBool::new(false),
             state_gauge: OnceLock::new(),
@@ -552,12 +549,12 @@ mod tests {
             CircuitState::Open,
             "a failed probe re-opens the circuit for another reset timeout"
         );
-        assert!(cb.opened_at_secs.load(Ordering::Relaxed) > 1);
+        assert!(cb.opened_at_ms.load(Ordering::Relaxed) >= MONO_EPOCH_BASE_MS);
         assert!(!cb.half_open_probe_sent.load(Ordering::Relaxed));
         assert!(cb.check().is_err(), "no probe inside the new window");
 
         // Once the new window has passed, exactly one probe is allowed again.
-        cb.opened_at_secs.store(1, Ordering::Relaxed);
+        cb.opened_at_ms.store(1, Ordering::Relaxed);
         assert!(cb.check().is_ok(), "the next window allows a probe");
         assert!(cb.check().is_err(), "and only one");
     }
@@ -570,10 +567,10 @@ mod tests {
         for _ in 0..OMS_CIRCUIT_BREAKER_FAILURE_THRESHOLD {
             cb.record_failure();
         }
-        let opened_at = cb.opened_at_secs.load(Ordering::Relaxed);
+        let opened_at = cb.opened_at_ms.load(Ordering::Relaxed);
         assert_ne!(opened_at, 0);
         cb.record_failure();
-        assert_eq!(cb.opened_at_secs.load(Ordering::Relaxed), opened_at);
+        assert_eq!(cb.opened_at_ms.load(Ordering::Relaxed), opened_at);
         assert_eq!(cb.state(), CircuitState::Open);
     }
 
@@ -583,15 +580,11 @@ mod tests {
 
     #[test]
     fn open_transitions_to_half_open_after_timeout() {
-        let cb = OrderCircuitBreaker {
-            consecutive_failures: AtomicU32::new(OMS_CIRCUIT_BREAKER_FAILURE_THRESHOLD),
-            failure_threshold: OMS_CIRCUIT_BREAKER_FAILURE_THRESHOLD,
-            // Set opened_at to current time — should be Open initially
-            opened_at_secs: AtomicU64::new(now_epoch_secs()),
-            reset_timeout: Duration::from_secs(OMS_CIRCUIT_BREAKER_RESET_SECS),
-            half_open_probe_sent: AtomicBool::new(false),
-            state_gauge: OnceLock::new(),
-        };
+        let cb = OrderCircuitBreaker::new();
+        let now_ms = cb.now_mono_ms();
+        cb.consecutive_failures
+            .store(OMS_CIRCUIT_BREAKER_FAILURE_THRESHOLD, Ordering::Relaxed);
+        cb.opened_at_ms.store(now_ms, Ordering::Relaxed);
 
         // Should be Open (not enough time elapsed)
         assert_eq!(cb.state(), CircuitState::Open);
@@ -599,29 +592,25 @@ mod tests {
 
     #[test]
     fn open_with_expired_timeout_is_half_open() {
-        let past = now_epoch_secs().saturating_sub(OMS_CIRCUIT_BREAKER_RESET_SECS + 1);
-        let cb = OrderCircuitBreaker {
-            consecutive_failures: AtomicU32::new(OMS_CIRCUIT_BREAKER_FAILURE_THRESHOLD),
-            failure_threshold: OMS_CIRCUIT_BREAKER_FAILURE_THRESHOLD,
-            opened_at_secs: AtomicU64::new(past),
-            reset_timeout: Duration::from_secs(OMS_CIRCUIT_BREAKER_RESET_SECS),
-            half_open_probe_sent: AtomicBool::new(false),
-            state_gauge: OnceLock::new(),
-        };
+        let cb = OrderCircuitBreaker::new();
+        let past = cb
+            .now_mono_ms()
+            .saturating_sub((OMS_CIRCUIT_BREAKER_RESET_SECS + 1) * 1_000);
+        cb.consecutive_failures
+            .store(OMS_CIRCUIT_BREAKER_FAILURE_THRESHOLD, Ordering::Relaxed);
+        cb.opened_at_ms.store(past, Ordering::Relaxed);
 
         assert_eq!(cb.state(), CircuitState::HalfOpen);
     }
 
     #[test]
     fn state_closed_when_failures_at_threshold_but_opened_at_zero() {
-        // Covers the defensive branch at line 157: opened_at == 0
-        // with failures >= threshold. This can happen if the AtomicU64
-        // for opened_at was reset (e.g., by record_success) while
-        // failures counter hasn't been atomically synchronized yet.
+        // Covers the defensive branch: opened_at == 0 with failures >= threshold.
         let cb = OrderCircuitBreaker {
             consecutive_failures: AtomicU32::new(OMS_CIRCUIT_BREAKER_FAILURE_THRESHOLD),
             failure_threshold: OMS_CIRCUIT_BREAKER_FAILURE_THRESHOLD,
-            opened_at_secs: AtomicU64::new(0), // zero despite high failures
+            opened_at_ms: AtomicU64::new(0), // zero despite high failures
+            anchor: OnceLock::new(),
             reset_timeout: Duration::from_secs(OMS_CIRCUIT_BREAKER_RESET_SECS),
             half_open_probe_sent: AtomicBool::new(false),
             state_gauge: OnceLock::new(),
@@ -636,7 +625,8 @@ mod tests {
         let cb = OrderCircuitBreaker {
             consecutive_failures: AtomicU32::new(OMS_CIRCUIT_BREAKER_FAILURE_THRESHOLD),
             failure_threshold: OMS_CIRCUIT_BREAKER_FAILURE_THRESHOLD,
-            opened_at_secs: AtomicU64::new(1),
+            opened_at_ms: AtomicU64::new(1),
+            anchor: OnceLock::new(),
             reset_timeout: Duration::from_secs(0),
             half_open_probe_sent: AtomicBool::new(false),
             state_gauge: OnceLock::new(),
@@ -650,8 +640,6 @@ mod tests {
         // Probe fails — record_failure increments counter, keeps circuit open
         cb.record_failure();
 
-        // opened_at_secs gets updated, so state depends on timing.
-        // But consecutive_failures is now > threshold, so it's at least Open.
         let state = cb.state();
         assert!(
             state == CircuitState::Open || state == CircuitState::HalfOpen,
@@ -670,7 +658,8 @@ mod tests {
                 OMS_CIRCUIT_BREAKER_FAILURE_THRESHOLD.saturating_add(5),
             ),
             failure_threshold: OMS_CIRCUIT_BREAKER_FAILURE_THRESHOLD,
-            opened_at_secs: AtomicU64::new(now_epoch_secs().saturating_sub(100)),
+            opened_at_ms: AtomicU64::new(MONO_EPOCH_BASE_MS.saturating_sub(100_000)),
+            anchor: OnceLock::new(),
             reset_timeout: Duration::from_secs(0),
             half_open_probe_sent: AtomicBool::new(true),
             state_gauge: OnceLock::new(),
@@ -680,7 +669,7 @@ mod tests {
         cb.record_success();
 
         assert_eq!(cb.consecutive_failures.load(Ordering::Relaxed), 0);
-        assert_eq!(cb.opened_at_secs.load(Ordering::Relaxed), 0);
+        assert_eq!(cb.opened_at_ms.load(Ordering::Relaxed), 0);
         assert!(!cb.half_open_probe_sent.load(Ordering::Relaxed));
         assert_eq!(cb.state(), CircuitState::Closed);
     }
@@ -692,7 +681,8 @@ mod tests {
         let cb = OrderCircuitBreaker {
             consecutive_failures: AtomicU32::new(1),
             failure_threshold: OMS_CIRCUIT_BREAKER_FAILURE_THRESHOLD,
-            opened_at_secs: AtomicU64::new(0),
+            opened_at_ms: AtomicU64::new(0),
+            anchor: OnceLock::new(),
             reset_timeout: Duration::from_secs(OMS_CIRCUIT_BREAKER_RESET_SECS),
             half_open_probe_sent: AtomicBool::new(false),
             state_gauge: OnceLock::new(),
@@ -713,7 +703,8 @@ mod tests {
         let cb = OrderCircuitBreaker {
             consecutive_failures: AtomicU32::new(OMS_CIRCUIT_BREAKER_FAILURE_THRESHOLD),
             failure_threshold: OMS_CIRCUIT_BREAKER_FAILURE_THRESHOLD,
-            opened_at_secs: AtomicU64::new(1),
+            opened_at_ms: AtomicU64::new(1),
+            anchor: OnceLock::new(),
             reset_timeout: Duration::from_secs(0),
             half_open_probe_sent: AtomicBool::new(false),
             state_gauge: OnceLock::new(),
@@ -746,20 +737,34 @@ mod tests {
         assert!(cb.check().is_ok(), "released probe can be taken again");
     }
 
-    /// `release_probe` never touches a closed breaker or an open window.
+    /// Wave-30 HIGH fix: `release_probe` unconditionally clears a stale
+    /// `half_open_probe_sent` flag (preventing permanent probe deadlock even
+    /// if the state changed between `check()` and `release_probe()`) while
+    /// leaving `state()` (Closed / Open) and failure counts untouched.
     #[test]
-    fn test_release_probe_is_a_no_op_outside_half_open() {
+    fn test_release_probe_clears_probe_flag_without_altering_state() {
         let cb = OrderCircuitBreaker::new();
         cb.release_probe();
         assert_eq!(cb.state(), CircuitState::Closed);
+        assert!(!cb.half_open_probe_sent.load(Ordering::SeqCst));
+
         for _ in 0..OMS_CIRCUIT_BREAKER_FAILURE_THRESHOLD {
             cb.record_failure();
         }
         assert_eq!(cb.state(), CircuitState::Open);
-        cb.half_open_probe_sent.store(true, Ordering::Relaxed);
+        cb.half_open_probe_sent.store(true, Ordering::SeqCst);
         cb.release_probe();
-        assert!(cb.half_open_probe_sent.load(Ordering::Relaxed));
+        assert!(
+            !cb.half_open_probe_sent.load(Ordering::SeqCst),
+            "release_probe must unconditionally clear half_open_probe_sent to prevent deadlock"
+        );
         assert_eq!(cb.state(), CircuitState::Open);
+        assert_eq!(cb.failure_count(), OMS_CIRCUIT_BREAKER_FAILURE_THRESHOLD);
+
+        // Once timeout elapses, a probe can immediately proceed (not deadlocked).
+        cb.opened_at_ms.store(1, Ordering::SeqCst);
+        assert_eq!(cb.state(), CircuitState::HalfOpen);
+        assert!(cb.check().is_ok());
     }
 
     // -----------------------------------------------------------------------
@@ -829,18 +834,45 @@ mod tests {
     #[test]
     fn open_exactly_at_reset_timeout_is_half_open() {
         let reset_secs = 60_u64;
-        let opened_at = now_epoch_secs().saturating_sub(reset_secs);
         let cb = OrderCircuitBreaker {
             consecutive_failures: AtomicU32::new(OMS_CIRCUIT_BREAKER_FAILURE_THRESHOLD),
             failure_threshold: OMS_CIRCUIT_BREAKER_FAILURE_THRESHOLD,
-            opened_at_secs: AtomicU64::new(opened_at),
+            opened_at_ms: AtomicU64::new(0),
+            anchor: OnceLock::new(),
             reset_timeout: Duration::from_secs(reset_secs),
             half_open_probe_sent: AtomicBool::new(false),
             state_gauge: OnceLock::new(),
         };
+        let opened_at = cb.now_mono_ms().saturating_sub(reset_secs * 1_000);
+        cb.opened_at_ms.store(opened_at, Ordering::Relaxed);
 
-        // elapsed_secs >= reset_timeout → HalfOpen
+        // elapsed_ms >= reset_timeout_ms → HalfOpen
         assert_eq!(cb.state(), CircuitState::HalfOpen);
+    }
+
+    #[test]
+    fn test_monotonic_clock_is_nondecreasing_and_immune_to_wall_clock() {
+        let cb = OrderCircuitBreaker::new();
+        let t1 = cb.now_mono_ms();
+        let t2 = cb.now_mono_ms();
+        assert!(t1 >= MONO_EPOCH_BASE_MS);
+        assert!(t2 >= t1, "monotonic clock must never move backward");
+
+        // Sub-second reset timeout transitions accurately via monotonic Instant.
+        let fast = OrderCircuitBreaker {
+            consecutive_failures: AtomicU32::new(0),
+            failure_threshold: 1,
+            opened_at_ms: AtomicU64::new(0),
+            anchor: OnceLock::new(),
+            reset_timeout: Duration::from_millis(200),
+            half_open_probe_sent: AtomicBool::new(false),
+            state_gauge: OnceLock::new(),
+        };
+        fast.record_failure();
+        assert_eq!(fast.state(), CircuitState::Open);
+        std::thread::sleep(Duration::from_millis(220));
+        assert_eq!(fast.state(), CircuitState::HalfOpen);
+        assert!(fast.check().is_ok());
     }
 
     // -----------------------------------------------------------------------
@@ -856,12 +888,15 @@ mod tests {
             cb.record_failure();
         }
 
-        let first_opened = cb.opened_at_secs.load(Ordering::Relaxed);
-        assert!(first_opened > 0, "opened_at must be set after threshold");
+        let first_opened = cb.opened_at_ms.load(Ordering::Relaxed);
+        assert!(
+            first_opened >= MONO_EPOCH_BASE_MS,
+            "opened_at_ms must be set after threshold"
+        );
 
         // Additional failure should NOT change opened_at (CAS fails because != 0)
         cb.record_failure();
-        let second_opened = cb.opened_at_secs.load(Ordering::Relaxed);
+        let second_opened = cb.opened_at_ms.load(Ordering::Relaxed);
         assert_eq!(
             first_opened, second_opened,
             "opened_at must not change on subsequent failures"
@@ -882,8 +917,23 @@ mod tests {
     #[test]
     fn test_circuit_breaker_metric() {
         let cb = OrderCircuitBreaker::new();
-        cb.state_gauge().set(0.0_f64);
-        cb.state_gauge().set(1.0_f64);
-        cb.state_gauge().set(2.0_f64);
+        assert_eq!(cb.state(), CircuitState::Closed);
+        assert!(cb.check().is_ok());
+
+        for _ in 0..OMS_CIRCUIT_BREAKER_FAILURE_THRESHOLD {
+            cb.record_failure();
+        }
+        assert_eq!(cb.state(), CircuitState::Open);
+        assert!(matches!(cb.check(), Err(OmsError::CircuitBreakerOpen)));
+
+        cb.force_half_open_for_test();
+        assert_eq!(cb.state(), CircuitState::HalfOpen);
+        assert!(cb.check().is_ok());
+
+        cb.record_success();
+        assert_eq!(cb.state(), CircuitState::Closed);
+        assert_eq!(cb.failure_count(), 0);
+        // Cached gauge handle stays bound across every state transition.
+        assert!(cb.state_gauge.get().is_some());
     }
 }

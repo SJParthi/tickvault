@@ -91,11 +91,15 @@ fn f(name: &str, row: usize, field: &str, s: &str) -> Result<f64, Refusal> {
     Ok(v)
 }
 
-fn key_ts(name: &str, row: usize, c: &[&str]) -> Result<(String, InstrumentKey, String), Refusal> {
+fn key_ts(
+    name: &str,
+    row: usize,
+    c: &[&str],
+) -> Result<(String, i64, InstrumentKey, String), Refusal> {
     let ts = c[0];
-    if chrono::NaiveDateTime::parse_from_str(ts, "%Y-%m-%dT%H:%M:%S").is_err() {
-        return Err(bad(name, row, format!("ts_ist {ts:?}")));
-    }
+    let parsed = chrono::NaiveDateTime::parse_from_str(ts, "%Y-%m-%dT%H:%M:%S")
+        .map_err(|_| bad(name, row, format!("ts_ist {ts:?}")))?;
+    let ts_secs = parsed.and_utc().timestamp();
     let security_id = c[1]
         .parse::<u64>()
         .map_err(|_| bad(name, row, "security_id"))?;
@@ -107,6 +111,7 @@ fn key_ts(name: &str, row: usize, c: &[&str]) -> Result<(String, InstrumentKey, 
     }
     Ok((
         ts.to_owned(),
+        ts_secs,
         InstrumentKey {
             security_id,
             exchange_segment,
@@ -124,13 +129,14 @@ pub fn parse_candles(name: &str, bytes: &[u8]) -> Result<Vec<CheckBar>, Refusal>
         return Err(Refusal::EmptyCandles);
     }
     let mut out = Vec::with_capacity(rows.len());
-    let mut prev: Option<(InstrumentKey, String, String)> = None;
+    let mut last_ts: std::collections::HashMap<(InstrumentKey, String), i64> =
+        std::collections::HashMap::new();
     for (row, line) in rows {
         let c: Vec<&str> = line.split(',').collect();
         if c.len() != 9 {
             return Err(bad(name, row, format!("{} columns, want 9", c.len())));
         }
-        let (ts_ist, key, timeframe) = key_ts(name, row, &c)?;
+        let (ts_ist, ts_secs, key, timeframe) = key_ts(name, row, &c)?;
         let (open, high, low, close) = (
             f(name, row, "open", c[4])?,
             f(name, row, "high", c[5])?,
@@ -141,16 +147,15 @@ pub fn parse_candles(name: &str, bytes: &[u8]) -> Result<Vec<CheckBar>, Refusal>
             return Err(bad(name, row, "low <= open, close <= high does not hold"));
         }
         let volume = c[8].parse::<u64>().map_err(|_| bad(name, row, "volume"))?;
-        // Per instrument and timeframe, time must strictly rise (a duplicate or
-        // out-of-order bar would replay differently from the backtest).
-        if let Some((pk, ptf, pts)) = &prev
-            && *pk == key
-            && *ptf == timeframe
-            && *pts >= ts_ist
+        // Per (instrument, timeframe) series, time must strictly rise even when
+        // multiple instruments or timeframes are interleaved in the CSV.
+        let series_key = (key, timeframe.clone());
+        if let Some(&prev_ts) = last_ts.get(&series_key)
+            && prev_ts >= ts_secs
         {
             return Err(bad(name, row, "bar time does not rise for this instrument"));
         }
-        prev = Some((key, timeframe.clone(), ts_ist.clone()));
+        last_ts.insert(series_key, ts_secs);
         out.push(CheckBar {
             row,
             ts_ist,
@@ -182,7 +187,7 @@ pub fn parse_values(name: &str, bytes: &[u8]) -> Result<CheckValues, Refusal> {
         if c.len() != want {
             return Err(bad(name, row, format!("{} columns, want {want}", c.len())));
         }
-        let (ts_ist, key, timeframe) = key_ts(name, row, &c)?;
+        let (ts_ist, _ts_secs, key, timeframe) = key_ts(name, row, &c)?;
         let mut values = Vec::with_capacity(columns.len());
         for (i, col) in columns.iter().enumerate() {
             values.push(f(name, row, col, c[4 + i])?);
@@ -209,7 +214,7 @@ pub fn parse_signals(name: &str, bytes: &[u8]) -> Result<Vec<SignalRow>, Refusal
         if c.len() != 10 {
             return Err(bad(name, row, format!("{} columns, want 10", c.len())));
         }
-        let (ts_ist, key, timeframe) = key_ts(name, row, &c)?;
+        let (ts_ist, _ts_secs, key, timeframe) = key_ts(name, row, &c)?;
         let signal = match c[4] {
             "none" => SignalKind::None,
             "entry" => SignalKind::Entry,

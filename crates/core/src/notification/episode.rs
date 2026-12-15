@@ -1060,6 +1060,11 @@ impl EpisodeRegistry {
         let mut reopened = false;
         let state = match inner.get_mut(&key) {
             Some(st) => {
+                if escalated {
+                    st.message_id = None;
+                    st.explained = false;
+                    st.last_render_hash = 0;
+                }
                 st.last_event_ms = now_ms;
                 // R1: a real event landed in THIS process — the bubble is
                 // reconfirmed (restores the REST stale-expiry exemption
@@ -2190,6 +2195,34 @@ mod tests {
         assert!(d.escalated, "escalation edge must be flagged");
         assert_eq!(d.state.severity_peak, Severity::High);
         assert_eq!(d.state.occurrences, 2, "the escalating drop still folds");
+        assert_eq!(
+            d.state.message_id, None,
+            "escalation must clear the old Low bubble message_id"
+        );
+        assert!(
+            !d.state.explained,
+            "escalation must reset explained until the new High bubble lands"
+        );
+        assert_eq!(d.state.last_render_hash, 0);
+
+        // If the escalation POST fails (no record_sent), the next High event
+        // must retry a fresh bubble (SendNewFallback) instead of editing the old
+        // Low bubble #42.
+        let retry = reg.apply_event(
+            key(),
+            EpisodeRole::Progress,
+            Severity::High,
+            0,
+            NOW + 2000,
+            &cfg(),
+        );
+        assert_eq!(
+            retry.action,
+            EpisodeAction::SendNewFallback,
+            "failed escalation POST must retry fresh instead of editing old Low bubble"
+        );
+        assert!(!retry.state.explained);
+
         // A plain first open is NOT an escalation.
         let reg2 = EpisodeRegistry::new();
         let d2 = reg2.apply_event(key(), EpisodeRole::Open, Severity::High, 0, NOW, &cfg());

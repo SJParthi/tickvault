@@ -241,7 +241,21 @@ fn mask_ip(ip: &str) -> String {
 // TEST-EXEMPT: requires real network access for full integration
 pub fn spawn_ip_monitor(
     config: IpMonitorConfig,
+    shutdown_rx: watch::Receiver<bool>,
+) -> (watch::Receiver<bool>, tokio::task::JoinHandle<()>) {
+    spawn_ip_monitor_with_urls(
+        config,
+        shutdown_rx,
+        PUBLIC_IP_CHECK_PRIMARY_URL.to_string(),
+        PUBLIC_IP_CHECK_FALLBACK_URL.to_string(),
+    )
+}
+
+fn spawn_ip_monitor_with_urls(
+    config: IpMonitorConfig,
     mut shutdown_rx: watch::Receiver<bool>,
+    primary_url: String,
+    fallback_url: String,
 ) -> (watch::Receiver<bool>, tokio::task::JoinHandle<()>) {
     let (tx, rx) = watch::channel(false);
 
@@ -279,7 +293,13 @@ pub fn spawn_ip_monitor(
                 }
             }
 
-            let result = check_current_ip(&config.expected_ip, timeout).await;
+            let result = check_current_ip_with_urls(
+                &config.expected_ip,
+                timeout,
+                &primary_url,
+                &fallback_url,
+            )
+            .await;
 
             match &result {
                 IpCheckResult::Match => {
@@ -421,19 +441,35 @@ pub fn spawn_ip_monitor(
 /// Checks the current public IP against the expected IP.
 ///
 /// Tries primary URL first, then fallback.
+#[cfg(test)]
 async fn check_current_ip(expected: &str, timeout: Duration) -> IpCheckResult {
-    match fetch_ip(PUBLIC_IP_CHECK_PRIMARY_URL, timeout).await {
+    check_current_ip_with_urls(
+        expected,
+        timeout,
+        PUBLIC_IP_CHECK_PRIMARY_URL,
+        PUBLIC_IP_CHECK_FALLBACK_URL,
+    )
+    .await
+}
+
+async fn check_current_ip_with_urls(
+    expected: &str,
+    timeout: Duration,
+    primary_url: &str,
+    fallback_url: &str,
+) -> IpCheckResult {
+    match fetch_ip(primary_url, timeout).await {
         Ok(actual) => return compare_ips(expected, &actual),
         Err(err) => {
             warn!(
-                url = PUBLIC_IP_CHECK_PRIMARY_URL,
+                url = primary_url,
                 %err,
                 "GAP-NET-01: primary IP check failed, trying fallback"
             );
         }
     }
 
-    match fetch_ip(PUBLIC_IP_CHECK_FALLBACK_URL, timeout).await {
+    match fetch_ip(fallback_url, timeout).await {
         Ok(actual) => compare_ips(expected, &actual),
         Err(err) => IpCheckResult::CheckFailed {
             reason: format!("both primary and fallback IP checks failed: {err}"),
@@ -1413,23 +1449,55 @@ mod tests {
 
     #[tokio::test]
     async fn test_spawn_ip_monitor_mismatch_signals_watch_channel() {
-        // If IP check returns a mismatch, the watch channel should emit true.
-        // We use a very short interval and an IP that won't match any real check.
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind local mock");
+        let port = listener.local_addr().expect("local addr").port();
+        let server = tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut req_buf = [0_u8; 512];
+                let _ = stream.read(&mut req_buf).await;
+                let body = "198.51.100.42";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let config = IpMonitorConfig::new("203.0.113.255".to_string(), 1);
-        let (mut rx, handle) = spawn_ip_monitor(config, shutdown_rx);
+        let mut config = IpMonitorConfig::new("203.0.113.255".to_string(), 0);
+        config.confirm_threshold = 2;
+        let url = format!("http://127.0.0.1:{port}/ip");
+        let (mut rx, handle) = spawn_ip_monitor_with_urls(config, shutdown_rx, url.clone(), url);
 
-        // Wait for at least one check cycle (1s + check time)
-        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert!(
+            !*rx.borrow(),
+            "mismatch watch channel must start false before confirmation"
+        );
+        tokio::time::timeout(Duration::from_secs(5), rx.changed())
+            .await
+            .expect("mismatch signal should arrive promptly")
+            .expect("watch sender must remain alive until shutdown");
+        assert!(
+            *rx.borrow_and_update(),
+            "confirmed IP mismatch must signal true on watch channel"
+        );
 
-        // Shut down
-        let _ = shutdown_tx.send(true);
-        let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
-
-        // On CI without network: CheckFailed (no signal, stays false).
-        // On dev with network: Mismatch (signals true) or CheckFailed.
-        // Either outcome is valid — just verify no panic.
-        let _signal = *rx.borrow_and_update();
+        assert!(shutdown_tx.send(true).is_ok());
+        let join = tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("ip monitor must stop promptly on shutdown");
+        assert!(join.is_ok(), "ip monitor task must exit cleanly");
+        server.abort();
     }
 
     // -----------------------------------------------------------------------

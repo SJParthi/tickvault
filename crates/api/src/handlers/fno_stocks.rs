@@ -519,7 +519,11 @@ pub(super) async fn query_fno_rows(
     if resp.content_length().is_some_and(|n| n > body_limit as u64) {
         return Err(QueryFailure::Refused);
     }
-    let mut bytes = Vec::with_capacity(body_limit);
+    let initial_cap = resp
+        .content_length()
+        .map_or(4_096, |n| usize::try_from(n).unwrap_or(body_limit))
+        .min(body_limit);
+    let mut bytes = Vec::with_capacity(initial_cap);
     while let Some(chunk) = resp.chunk().await.map_err(|_| QueryFailure::Refused)? {
         if chunk.len() > body_limit.saturating_sub(bytes.len()) {
             return Err(QueryFailure::Refused);

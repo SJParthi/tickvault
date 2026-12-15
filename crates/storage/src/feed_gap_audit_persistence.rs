@@ -321,37 +321,49 @@ impl FeedGapAuditWriter {
     /// # Errors
     /// Propagates ILP buffer errors.
     pub fn append_row(&mut self, r: &FeedGapRow) -> Result<()> {
-        self.buffer
-            .table(FEED_GAP_AUDIT_TABLE)
-            .context("table")?
-            // Symbols BEFORE columns (ILP tags-before-fields rule).
-            .symbol("feed", r.feed.as_str())
-            .context("feed")?
-            .symbol("ws_type", r.ws_type.as_str())
-            .context("ws_type")?
-            .symbol("reason", r.reason)
-            .context("reason")?
-            .column_ts("gap_end", TimestampNanos::new(r.gap_end_ist_nanos))
-            .context("gap_end")?
-            .column_ts(
-                "trading_date_ist",
-                TimestampNanos::new(r.trading_date_ist_nanos()),
-            )
-            .context("trading_date_ist")?
-            .column_i64("connection_index", r.connection_index)
-            .context("connection_index")?
-            .column_i64("dhan_code", r.dhan_code)
-            .context("dhan_code")?
-            .column_i64("instruments_held", r.instruments_held)
-            .context("instruments_held")?
-            .column_i64("down_secs", r.down_secs())
-            .context("down_secs")?
-            .column_i64("attempts", r.attempts)
-            .context("attempts")?
-            .column_bool("open_at_shutdown", r.open_at_shutdown)
-            .context("open_at_shutdown")?
-            .at(TimestampNanos::new(r.gap_start_ist_nanos))
-            .context("designated timestamp")?;
+        self.buffer.set_marker().context("set_marker")?;
+        let append_res: Result<()> = (|| {
+            self.buffer
+                .table(FEED_GAP_AUDIT_TABLE)
+                .context("table")?
+                // Symbols BEFORE columns (ILP tags-before-fields rule).
+                .symbol("feed", r.feed.as_str())
+                .context("feed")?
+                .symbol("ws_type", r.ws_type.as_str())
+                .context("ws_type")?
+                .symbol("reason", r.reason)
+                .context("reason")?
+                .column_ts("gap_end", TimestampNanos::new(r.gap_end_ist_nanos))
+                .context("gap_end")?
+                .column_ts(
+                    "trading_date_ist",
+                    TimestampNanos::new(r.trading_date_ist_nanos()),
+                )
+                .context("trading_date_ist")?
+                .column_i64("connection_index", r.connection_index)
+                .context("connection_index")?
+                .column_i64("dhan_code", r.dhan_code)
+                .context("dhan_code")?
+                .column_i64("instruments_held", r.instruments_held)
+                .context("instruments_held")?
+                .column_i64("down_secs", r.down_secs())
+                .context("down_secs")?
+                .column_i64("attempts", r.attempts)
+                .context("attempts")?
+                .column_bool("open_at_shutdown", r.open_at_shutdown)
+                .context("open_at_shutdown")?
+                .at(TimestampNanos::new(r.gap_start_ist_nanos))
+                .context("designated timestamp")?;
+            Ok(())
+        })();
+        if let Err(err) = append_res {
+            crate::audit_spill::rewind_ilp_buffer_after_error(
+                &mut self.buffer,
+                &mut self.pending,
+                None,
+            );
+            return Err(err);
+        }
         self.pending = self.pending.saturating_add(1);
         Ok(())
     }

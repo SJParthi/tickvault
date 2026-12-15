@@ -769,28 +769,141 @@ mod tests {
     /// compile-check as much as a runtime check.
     #[test]
     fn test_zl_p0_1_heartbeat_gauge_builds_for_all_ws_types() {
-        let _live = build_heartbeat_gauge("live_feed", "conn-0".to_string());
-        let _d20 = build_heartbeat_gauge("depth_20", "NIFTY".to_string());
-        let _d200 = build_heartbeat_gauge("depth_200", "NIFTY-ATM-CE".to_string());
-        let _ord = build_heartbeat_gauge("order_update", "order-update".to_string());
-        // If any of these fail to compile or panic at runtime, the
-        // four WS spawn sites that depend on this helper must be
-        // audited before this test is relaxed.
+        let recorded = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        struct KeyRecorder(Arc<std::sync::Mutex<Vec<String>>>);
+        impl metrics::Recorder for KeyRecorder {
+            fn describe_counter(
+                &self,
+                _: metrics::KeyName,
+                _: Option<metrics::Unit>,
+                _: metrics::SharedString,
+            ) {
+            }
+            fn describe_gauge(
+                &self,
+                _: metrics::KeyName,
+                _: Option<metrics::Unit>,
+                _: metrics::SharedString,
+            ) {
+            }
+            fn describe_histogram(
+                &self,
+                _: metrics::KeyName,
+                _: Option<metrics::Unit>,
+                _: metrics::SharedString,
+            ) {
+            }
+            fn register_counter(
+                &self,
+                _: &metrics::Key,
+                _: &metrics::Metadata<'_>,
+            ) -> metrics::Counter {
+                metrics::Counter::noop()
+            }
+            fn register_gauge(
+                &self,
+                key: &metrics::Key,
+                _: &metrics::Metadata<'_>,
+            ) -> metrics::Gauge {
+                if let Ok(mut guard) = self.0.lock() {
+                    guard.push(key.to_string());
+                }
+                metrics::Gauge::noop()
+            }
+            fn register_histogram(
+                &self,
+                _: &metrics::Key,
+                _: &metrics::Metadata<'_>,
+            ) -> metrics::Histogram {
+                metrics::Histogram::noop()
+            }
+        }
+        metrics::with_local_recorder(&KeyRecorder(Arc::clone(&recorded)), || {
+            let _live = build_heartbeat_gauge("live_feed", "conn-0".to_string());
+            let _d20 = build_heartbeat_gauge("depth_20", "NIFTY".to_string());
+            let _d200 = build_heartbeat_gauge("depth_200", "NIFTY-ATM-CE".to_string());
+            let _ord = build_heartbeat_gauge("order_update", "order-update".to_string());
+        });
+        let keys = recorded.lock().expect("lock recorded keys");
+        assert_eq!(keys.len(), 4);
+        assert!(
+            keys.iter()
+                .all(|k| k.contains("tv_ws_last_frame_epoch_secs"))
+        );
+        assert!(keys.iter().any(|k| k.contains("live_feed")));
+        assert!(keys.iter().any(|k| k.contains("order_update")));
     }
 
-    /// Setting the gauge must not panic even with extreme values
-    /// (0, negative, very large, NaN). The watchdog gauge is set from
-    /// `chrono::Utc::now().timestamp() as f64` which can in principle
-    /// be any f64; proving that the helper returns a Gauge that
-    /// accepts the full f64 range prevents a latent "only positive"
-    /// assumption from creeping in.
+    /// Setting the gauge must record extreme values without panicking.
     #[test]
     fn test_zl_p0_1_heartbeat_gauge_accepts_extreme_values() {
-        let gauge = build_heartbeat_gauge("live_feed", "regression".to_string());
-        gauge.set(0.0);
-        gauge.set(-1.0);
-        gauge.set(f64::MAX);
-        gauge.set(1_700_000_000.0); // realistic epoch seconds
+        let values = Arc::new(std::sync::Mutex::new(Vec::<f64>::new()));
+        struct ValueGauge(Arc<std::sync::Mutex<Vec<f64>>>);
+        impl metrics::GaugeFn for ValueGauge {
+            fn increment(&self, _: f64) {}
+            fn decrement(&self, _: f64) {}
+            fn set(&self, value: f64) {
+                if let Ok(mut guard) = self.0.lock() {
+                    guard.push(value);
+                }
+            }
+        }
+        struct ValueRecorder(Arc<std::sync::Mutex<Vec<f64>>>);
+        impl metrics::Recorder for ValueRecorder {
+            fn describe_counter(
+                &self,
+                _: metrics::KeyName,
+                _: Option<metrics::Unit>,
+                _: metrics::SharedString,
+            ) {
+            }
+            fn describe_gauge(
+                &self,
+                _: metrics::KeyName,
+                _: Option<metrics::Unit>,
+                _: metrics::SharedString,
+            ) {
+            }
+            fn describe_histogram(
+                &self,
+                _: metrics::KeyName,
+                _: Option<metrics::Unit>,
+                _: metrics::SharedString,
+            ) {
+            }
+            fn register_counter(
+                &self,
+                _: &metrics::Key,
+                _: &metrics::Metadata<'_>,
+            ) -> metrics::Counter {
+                metrics::Counter::noop()
+            }
+            fn register_gauge(
+                &self,
+                _: &metrics::Key,
+                _: &metrics::Metadata<'_>,
+            ) -> metrics::Gauge {
+                metrics::Gauge::from_arc(Arc::new(ValueGauge(Arc::clone(&self.0))))
+            }
+            fn register_histogram(
+                &self,
+                _: &metrics::Key,
+                _: &metrics::Metadata<'_>,
+            ) -> metrics::Histogram {
+                metrics::Histogram::noop()
+            }
+        }
+        metrics::with_local_recorder(&ValueRecorder(Arc::clone(&values)), || {
+            let gauge = build_heartbeat_gauge("live_feed", "regression".to_string());
+            gauge.set(0.0);
+            gauge.set(-1.0);
+            gauge.set(f64::MAX);
+            gauge.set(1_700_000_000.0);
+        });
+        assert_eq!(
+            *values.lock().expect("lock recorded values"),
+            vec![0.0, -1.0, f64::MAX, 1_700_000_000.0]
+        );
     }
 
     /// Regression canary for the exact function signature of
@@ -807,9 +920,15 @@ mod tests {
             Arc::clone(&notify),
         );
         let handle = spawn_with_panic_notify(watchdog);
-        // The handle must be a JoinHandle<()> that can be aborted.
+        // The handle must be a JoinHandle<()> that terminates as cancelled when aborted.
         handle.abort();
-        // Abort should not block; give it a moment to settle.
-        tokio::task::yield_now().await;
+        let join_err = handle
+            .await
+            .expect_err("aborted watchdog task must resolve with cancelled JoinError");
+        assert!(
+            join_err.is_cancelled(),
+            "expected cancelled JoinError, got: {join_err:?}"
+        );
+        assert_eq!(counter.load(Ordering::Relaxed), 0);
     }
 }

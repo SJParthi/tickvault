@@ -162,65 +162,93 @@ mod tests {
 
     #[test]
     fn test_totp_secret_with_whitespace_is_handled() {
-        // totp-rs `Secret::try_from_base32` may or may not strip whitespace.
-        // If it does, this produces a valid code. If not, it returns an error.
-        // Either way, the function must NOT panic.
+        // Interior spaces are not RFC 4648 base32 characters — must return a
+        // typed TotpGenerationFailed error without panicking.
         let secret = SecretString::from("OBWG C2LO FVZX I4TJ NZTS 243F MNZG K5BN".to_string());
-        let _result = generate_totp_code(&secret);
-        // No assertion on Ok/Err — the invariant is "no panic".
+        let err = generate_totp_code(&secret).expect_err("spaces inside base32 must fail");
+        assert!(
+            matches!(err, ApplicationError::TotpGenerationFailed { ref reason } if !reason.is_empty()),
+            "expected TotpGenerationFailed with non-empty reason, got: {err}"
+        );
     }
 
     #[test]
     fn test_totp_secret_with_leading_trailing_whitespace() {
-        // Leading/trailing whitespace around an otherwise-valid secret.
+        // Leading/trailing whitespace is not valid base32 unless trimmed upstream.
         let secret = SecretString::from("  OBWGC2LOFVZXI4TJNZTS243FMNZGK5BN  ".to_string());
-        let _result = generate_totp_code(&secret);
-        // No assertion on Ok/Err — the invariant is "no panic".
+        let err = generate_totp_code(&secret).expect_err("surrounding whitespace must fail");
+        assert!(
+            matches!(err, ApplicationError::TotpGenerationFailed { ref reason } if !reason.is_empty()),
+            "expected TotpGenerationFailed with non-empty reason, got: {err}"
+        );
     }
 
     #[test]
     fn test_totp_secret_with_lowercase_base32() {
-        // Base32 is case-insensitive per RFC 4648. Test lowercase input.
-        let secret = SecretString::from("obwgc2lofvzxi4tjnzts243fmnzgk5bn".to_string());
-        let _result = generate_totp_code(&secret);
-        // No assertion on Ok/Err — depends on totp-rs handling.
-        // The invariant is "no panic".
+        // totp-rs 6.x enforces uppercase RFC 4648 base32: lowercase secrets
+        // must fail cleanly with TotpGenerationFailed while the uppercase
+        // equivalent produces a valid 6-digit code.
+        let lower = SecretString::from("obwgc2lofvzxi4tjnzts243fmnzgk5bn".to_string());
+        let err = generate_totp_code_at_unix_time(&lower, 1_700_000_000)
+            .expect_err("lowercase base32 must be rejected by strict decoder");
+        assert!(
+            matches!(err, ApplicationError::TotpGenerationFailed { ref reason } if reason.contains("invalid base32")),
+            "expected TotpGenerationFailed(invalid base32), got: {err}"
+        );
+        let upper = SecretString::from(TEST_TOTP_SECRET.to_string());
+        let upper_code =
+            generate_totp_code_at_unix_time(&upper, 1_700_000_000).expect("uppercase base32");
+        assert_eq!(upper_code.len(), TOTP_DIGITS);
+        assert!(upper_code.chars().all(|c| c.is_ascii_digit()));
     }
 
     #[test]
     fn test_totp_short_secret_produces_code_or_error() {
-        // A very short but technically valid base32 string (8 chars = 40 bits).
+        // A very short base32 string (8 chars = 40 bits) is rejected by the
+        // 128-bit minimum key length check in totp-rs.
         let secret = SecretString::from("MFRGGZDF".to_string());
-        let _result = generate_totp_code(&secret);
-        // Short secrets are rejected by the builder (128-bit minimum).
-        // The invariant is "no panic".
+        let err = generate_totp_code(&secret).expect_err("40-bit secret must be rejected");
+        assert!(
+            matches!(err, ApplicationError::TotpGenerationFailed { ref reason } if !reason.is_empty()),
+            "expected TotpGenerationFailed, got: {err}"
+        );
     }
 
     #[test]
     fn test_totp_single_char_secret_returns_error() {
-        // A single character base32 string — too short for TOTP.
+        // A single character base32 string — too short / invalid for TOTP.
         let secret = SecretString::from("A".to_string());
-        let result = generate_totp_code(&secret);
-        // Either invalid base32 or TOTP init failure. The invariant is "no panic".
-        // Very short secrets are rejected by the builder (128-bit minimum).
-        let _is_error = result.is_err();
+        let err = generate_totp_code(&secret).expect_err("single-char secret must fail");
+        assert!(
+            matches!(err, ApplicationError::TotpGenerationFailed { ref reason } if !reason.is_empty()),
+            "expected TotpGenerationFailed, got: {err}"
+        );
     }
 
     #[test]
     fn test_totp_with_padding_chars() {
-        // Base32 with padding characters (=).
+        // Short padded base32 (8 data chars = 40 bits) must be rejected cleanly
+        // with TotpGenerationFailed rather than panicking.
         let secret = SecretString::from("OBWGC2LO======".to_string());
-        let _result = generate_totp_code(&secret);
-        // Padding may or may not be valid — the invariant is "no panic".
+        let err = generate_totp_code(&secret).expect_err("short padded secret must fail");
+        assert!(
+            matches!(err, ApplicationError::TotpGenerationFailed { ref reason } if !reason.is_empty()),
+            "expected TotpGenerationFailed, got: {err}"
+        );
     }
 
     #[test]
     fn test_totp_max_length_secret_no_panic() {
-        // Very long base32 secret (256 chars).
+        // Very long valid base32 secret (256 chars = 1280 bits) must generate a
+        // valid 6-digit numeric TOTP code.
         let long_secret = "OBWGC2LOFVZXI4TJ".repeat(16);
         let secret = SecretString::from(long_secret);
-        let _result = generate_totp_code(&secret);
-        // The invariant is "no panic".
+        let code = generate_totp_code(&secret).expect("long valid base32 must succeed");
+        assert_eq!(code.len(), TOTP_DIGITS);
+        assert!(
+            code.chars().all(|c| c.is_ascii_digit()),
+            "expected 6 ASCII digits, got: {code}"
+        );
     }
 
     #[test]

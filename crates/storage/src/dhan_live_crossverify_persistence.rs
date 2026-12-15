@@ -1076,47 +1076,59 @@ impl DhanLiveXverifyAuditWriter {
         f: &DhanLiveXverifyCellFinding,
         attempt_at_ist_nanos: i64,
     ) -> Result<()> {
-        let mut row = self
-            .buffer
-            .table(DHAN_LIVE_XVERIFY_CELL_AUDIT_TABLE)
-            .context("table")?
-            .symbol("feed", DHAN_LIVE_XVERIFY_FEED)
-            .context("feed")?
-            .symbol("segment", f.segment.as_str())
-            .context("segment")?
-            .symbol("kind", f.kind.as_str())
-            .context("kind")?
-            .symbol("field", f.field)
-            .context("field")?
-            .column_ts(
-                "trading_date_ist",
-                TimestampNanos::new(f.trading_date_ist_nanos),
-            )
-            .context("trading_date_ist")?
-            .column_i64("security_id", f.security_id)
-            .context("security_id")?
-            .column_ts("minute_ts_ist", TimestampNanos::new(f.minute_ts_ist_nanos))
-            .context("minute_ts_ist")?;
-        if f.live_value.is_finite() {
-            row = row
-                .column_f64("live_value", f.live_value)
-                .context("live_value")?;
+        self.buffer.set_marker().context("set_marker")?;
+        let append_res: Result<()> = (|| {
+            let mut row = self
+                .buffer
+                .table(DHAN_LIVE_XVERIFY_CELL_AUDIT_TABLE)
+                .context("table")?
+                .symbol("feed", DHAN_LIVE_XVERIFY_FEED)
+                .context("feed")?
+                .symbol("segment", f.segment.as_str())
+                .context("segment")?
+                .symbol("kind", f.kind.as_str())
+                .context("kind")?
+                .symbol("field", f.field)
+                .context("field")?
+                .column_ts(
+                    "trading_date_ist",
+                    TimestampNanos::new(f.trading_date_ist_nanos),
+                )
+                .context("trading_date_ist")?
+                .column_i64("security_id", f.security_id)
+                .context("security_id")?
+                .column_ts("minute_ts_ist", TimestampNanos::new(f.minute_ts_ist_nanos))
+                .context("minute_ts_ist")?;
+            if f.live_value.is_finite() {
+                row = row
+                    .column_f64("live_value", f.live_value)
+                    .context("live_value")?;
+            }
+            if f.rest_value.is_finite() {
+                row = row
+                    .column_f64("rest_value", f.rest_value)
+                    .context("rest_value")?;
+            }
+            row.column_i64("live_volume", f.live_volume)
+                .context("live_volume")?
+                .column_i64("rest_volume", f.rest_volume)
+                .context("rest_volume")?
+                .column_i64("diff_paise", f.diff_paise)
+                .context("diff_paise")?
+                .column_ts("attempt_at", TimestampNanos::new(attempt_at_ist_nanos))
+                .context("attempt_at")?
+                .at(TimestampNanos::new(f.run_ts_ist_nanos))
+                .context("designated timestamp")?;
+            Ok(())
+        })();
+        if let Err(err) = append_res {
+            crate::audit_spill::rewind_ilp_buffer_after_error(
+                &mut self.buffer,
+                &mut self.pending,
+                None,
+            );
+            return Err(err);
         }
-        if f.rest_value.is_finite() {
-            row = row
-                .column_f64("rest_value", f.rest_value)
-                .context("rest_value")?;
-        }
-        row.column_i64("live_volume", f.live_volume)
-            .context("live_volume")?
-            .column_i64("rest_volume", f.rest_volume)
-            .context("rest_volume")?
-            .column_i64("diff_paise", f.diff_paise)
-            .context("diff_paise")?
-            .column_ts("attempt_at", TimestampNanos::new(attempt_at_ist_nanos))
-            .context("attempt_at")?
-            .at(TimestampNanos::new(f.run_ts_ist_nanos))
-            .context("designated timestamp")?;
         self.pending = self.pending.saturating_add(1);
         Ok(())
     }
@@ -1128,47 +1140,59 @@ impl DhanLiveXverifyAuditWriter {
     /// # Errors
     /// Propagates ILP buffer errors (table/column append failure).
     pub fn append_rest_tape(&mut self, r: &DhanRestTapeRow) -> Result<()> {
-        let mut row = self
-            .buffer
-            .table(DHAN_REST_1M_TAPE_TABLE)
-            .context("table")?
-            .symbol("feed", DHAN_LIVE_XVERIFY_FEED)
-            .context("feed")?
-            .symbol("source", DHAN_REST_1M_TAPE_SOURCE_SWEEP)
-            .context("source")?
-            .symbol("segment", r.segment.as_str())
-            .context("segment")?
-            .symbol("instrument", r.instrument.as_str())
-            .context("instrument")?
-            .column_ts(
-                "trading_date_ist",
-                TimestampNanos::new(r.trading_date_ist_nanos),
-            )
-            .context("trading_date_ist")?
-            .column_i64("security_id", r.security_id)
-            .context("security_id")?;
-        if r.open.is_finite() {
-            row = row.column_f64("open", r.open).context("open")?;
+        self.buffer.set_marker().context("set_marker")?;
+        let append_res: Result<()> = (|| {
+            let mut row = self
+                .buffer
+                .table(DHAN_REST_1M_TAPE_TABLE)
+                .context("table")?
+                .symbol("feed", DHAN_LIVE_XVERIFY_FEED)
+                .context("feed")?
+                .symbol("source", DHAN_REST_1M_TAPE_SOURCE_SWEEP)
+                .context("source")?
+                .symbol("segment", r.segment.as_str())
+                .context("segment")?
+                .symbol("instrument", r.instrument.as_str())
+                .context("instrument")?
+                .column_ts(
+                    "trading_date_ist",
+                    TimestampNanos::new(r.trading_date_ist_nanos),
+                )
+                .context("trading_date_ist")?
+                .column_i64("security_id", r.security_id)
+                .context("security_id")?;
+            if r.open.is_finite() {
+                row = row.column_f64("open", r.open).context("open")?;
+            }
+            if r.high.is_finite() {
+                row = row.column_f64("high", r.high).context("high")?;
+            }
+            if r.low.is_finite() {
+                row = row.column_f64("low", r.low).context("low")?;
+            }
+            if r.close.is_finite() {
+                row = row.column_f64("close", r.close).context("close")?;
+            }
+            row.column_i64("volume", r.volume)
+                .context("volume")?
+                .column_ts("fetched_at", TimestampNanos::new(r.fetched_at_nanos))
+                .context("fetched_at")?
+                // The MINUTE is the designated timestamp, not the run time. A
+                // human asking "what was the 09:16 price" is asking about market
+                // time; stamping the run time would file every candle of the day
+                // under one instant and make that question unanswerable.
+                .at(TimestampNanos::new(r.minute_ts_ist_nanos))
+                .context("designated timestamp")?;
+            Ok(())
+        })();
+        if let Err(err) = append_res {
+            crate::audit_spill::rewind_ilp_buffer_after_error(
+                &mut self.buffer,
+                &mut self.pending,
+                None,
+            );
+            return Err(err);
         }
-        if r.high.is_finite() {
-            row = row.column_f64("high", r.high).context("high")?;
-        }
-        if r.low.is_finite() {
-            row = row.column_f64("low", r.low).context("low")?;
-        }
-        if r.close.is_finite() {
-            row = row.column_f64("close", r.close).context("close")?;
-        }
-        row.column_i64("volume", r.volume)
-            .context("volume")?
-            .column_ts("fetched_at", TimestampNanos::new(r.fetched_at_nanos))
-            .context("fetched_at")?
-            // The MINUTE is the designated timestamp, not the run time. A
-            // human asking "what was the 09:16 price" is asking about market
-            // time; stamping the run time would file every candle of the day
-            // under one instant and make that question unanswerable.
-            .at(TimestampNanos::new(r.minute_ts_ist_nanos))
-            .context("designated timestamp")?;
         self.pending = self.pending.saturating_add(1);
         Ok(())
     }
@@ -1178,80 +1202,92 @@ impl DhanLiveXverifyAuditWriter {
     /// # Errors
     /// Propagates ILP buffer errors.
     pub fn append_daily(&mut self, r: &DhanLiveXverifyDailyRow) -> Result<()> {
-        self.buffer
-            .table(DHAN_LIVE_XVERIFY_DAILY_TABLE)
-            .context("table")?
-            .symbol("feed", DHAN_LIVE_XVERIFY_FEED)
-            .context("feed")?
-            .symbol("outcome", r.outcome.as_str())
-            .context("outcome")?
-            .symbol("missing_judgeable", r.missing_judgeable.as_str())
-            .context("missing_judgeable")?
-            .column_ts(
-                "trading_date_ist",
-                TimestampNanos::new(r.trading_date_ist_nanos),
-            )
-            .context("trading_date_ist")?
-            .column_i64("instruments", r.instruments)
-            .context("instruments")?
-            .column_i64("minutes_compared", r.minutes_compared)
-            .context("minutes_compared")?
-            .column_i64("cells_diverged", r.cells_diverged)
-            .context("cells_diverged")?
-            .column_i64("missing_live", r.missing_live)
-            .context("missing_live")?
-            .column_i64("missing_live_traded", r.missing_live_traded)
-            .context("missing_live_traded")?
-            .column_i64("missing_live_zero_volume", r.missing_live_zero_volume)
-            .context("missing_live_zero_volume")?
-            .column_i64("missing_rest", r.missing_rest)
-            .context("missing_rest")?
-            .column_i64("tail_unsealed", r.tail_unsealed)
-            .context("tail_unsealed")?
-            .column_i64("out_of_session", r.out_of_session)
-            .context("out_of_session")?
-            .column_i64("noise_p50_paise", r.noise_p50_paise)
-            .context("noise_p50_paise")?
-            .column_i64("noise_p95_paise", r.noise_p95_paise)
-            .context("noise_p95_paise")?
-            .column_i64("noise_max_paise", r.noise_max_paise)
-            .context("noise_max_paise")?
-            .column_i64("tolerance_paise", r.tolerance_paise)
-            .context("tolerance_paise")?
-            .column_i64("late_excused", r.late_excused)
-            .context("late_excused")?
-            .column_i64("missing_live_unjudged", r.missing_live_unjudged)
-            .context("missing_live_unjudged")?
-            .column_ts("attempt_at", TimestampNanos::new(r.attempt_at_ist_nanos))
-            .context("attempt_at")?
-            .column_bool("run_complete", r.run_complete)
-            .context("run_complete")?
-            .column_bool("missing_minutes_would_page", r.missing_minutes_would_page)
-            .context("missing_minutes_would_page")?
-            .column_i64("planned_instrument_minutes", r.planned_instrument_minutes)
-            .context("planned_instrument_minutes")?
-            .column_i64("covered_instrument_minutes", r.covered_instrument_minutes)
-            .context("covered_instrument_minutes")?
-            .column_bool("coverage_known", r.coverage_known)
-            .context("coverage_known")?
-            .column_i64("cells_boundary_consistent", r.cells_boundary_consistent)
-            .context("cells_boundary_consistent")?
-            .column_i64("cells_close_within_bar", r.cells_close_within_bar)
-            .context("cells_close_within_bar")?
-            .column_i64("cells_unexplained", r.cells_unexplained)
-            .context("cells_unexplained")?
-            .column_i64("cells_unexplained_open", r.cells_unexplained_open)
-            .context("cells_unexplained_open")?
-            .column_i64("cells_unexplained_high", r.cells_unexplained_high)
-            .context("cells_unexplained_high")?
-            .column_i64("cells_unexplained_low", r.cells_unexplained_low)
-            .context("cells_unexplained_low")?
-            .column_i64("cells_unexplained_close", r.cells_unexplained_close)
-            .context("cells_unexplained_close")?
-            .column_i64("index_missing_rest_closing", r.index_missing_rest_closing)
-            .context("index_missing_rest_closing")?
-            .at(TimestampNanos::new(r.run_ts_ist_nanos))
-            .context("designated timestamp")?;
+        self.buffer.set_marker().context("set_marker")?;
+        let append_res: Result<()> = (|| {
+            self.buffer
+                .table(DHAN_LIVE_XVERIFY_DAILY_TABLE)
+                .context("table")?
+                .symbol("feed", DHAN_LIVE_XVERIFY_FEED)
+                .context("feed")?
+                .symbol("outcome", r.outcome.as_str())
+                .context("outcome")?
+                .symbol("missing_judgeable", r.missing_judgeable.as_str())
+                .context("missing_judgeable")?
+                .column_ts(
+                    "trading_date_ist",
+                    TimestampNanos::new(r.trading_date_ist_nanos),
+                )
+                .context("trading_date_ist")?
+                .column_i64("instruments", r.instruments)
+                .context("instruments")?
+                .column_i64("minutes_compared", r.minutes_compared)
+                .context("minutes_compared")?
+                .column_i64("cells_diverged", r.cells_diverged)
+                .context("cells_diverged")?
+                .column_i64("missing_live", r.missing_live)
+                .context("missing_live")?
+                .column_i64("missing_live_traded", r.missing_live_traded)
+                .context("missing_live_traded")?
+                .column_i64("missing_live_zero_volume", r.missing_live_zero_volume)
+                .context("missing_live_zero_volume")?
+                .column_i64("missing_rest", r.missing_rest)
+                .context("missing_rest")?
+                .column_i64("tail_unsealed", r.tail_unsealed)
+                .context("tail_unsealed")?
+                .column_i64("out_of_session", r.out_of_session)
+                .context("out_of_session")?
+                .column_i64("noise_p50_paise", r.noise_p50_paise)
+                .context("noise_p50_paise")?
+                .column_i64("noise_p95_paise", r.noise_p95_paise)
+                .context("noise_p95_paise")?
+                .column_i64("noise_max_paise", r.noise_max_paise)
+                .context("noise_max_paise")?
+                .column_i64("tolerance_paise", r.tolerance_paise)
+                .context("tolerance_paise")?
+                .column_i64("late_excused", r.late_excused)
+                .context("late_excused")?
+                .column_i64("missing_live_unjudged", r.missing_live_unjudged)
+                .context("missing_live_unjudged")?
+                .column_ts("attempt_at", TimestampNanos::new(r.attempt_at_ist_nanos))
+                .context("attempt_at")?
+                .column_bool("run_complete", r.run_complete)
+                .context("run_complete")?
+                .column_bool("missing_minutes_would_page", r.missing_minutes_would_page)
+                .context("missing_minutes_would_page")?
+                .column_i64("planned_instrument_minutes", r.planned_instrument_minutes)
+                .context("planned_instrument_minutes")?
+                .column_i64("covered_instrument_minutes", r.covered_instrument_minutes)
+                .context("covered_instrument_minutes")?
+                .column_bool("coverage_known", r.coverage_known)
+                .context("coverage_known")?
+                .column_i64("cells_boundary_consistent", r.cells_boundary_consistent)
+                .context("cells_boundary_consistent")?
+                .column_i64("cells_close_within_bar", r.cells_close_within_bar)
+                .context("cells_close_within_bar")?
+                .column_i64("cells_unexplained", r.cells_unexplained)
+                .context("cells_unexplained")?
+                .column_i64("cells_unexplained_open", r.cells_unexplained_open)
+                .context("cells_unexplained_open")?
+                .column_i64("cells_unexplained_high", r.cells_unexplained_high)
+                .context("cells_unexplained_high")?
+                .column_i64("cells_unexplained_low", r.cells_unexplained_low)
+                .context("cells_unexplained_low")?
+                .column_i64("cells_unexplained_close", r.cells_unexplained_close)
+                .context("cells_unexplained_close")?
+                .column_i64("index_missing_rest_closing", r.index_missing_rest_closing)
+                .context("index_missing_rest_closing")?
+                .at(TimestampNanos::new(r.run_ts_ist_nanos))
+                .context("designated timestamp")?;
+            Ok(())
+        })();
+        if let Err(err) = append_res {
+            crate::audit_spill::rewind_ilp_buffer_after_error(
+                &mut self.buffer,
+                &mut self.pending,
+                None,
+            );
+            return Err(err);
+        }
         self.pending = self.pending.saturating_add(1);
         Ok(())
     }
@@ -1391,6 +1427,9 @@ impl DhanLiveXverifyAuditWriter {
     /// `tv_dhan_live_xverify_audit_rows_discarded_total` so a discard is
     /// never silent.
     pub fn discard_pending(&mut self) -> usize {
+        if self.pending == 0 && self.buffer.is_empty() {
+            return 0;
+        }
         let dropped = self.pending;
         if dropped > 0 {
             metrics::counter!("tv_dhan_live_xverify_audit_rows_discarded_total")
@@ -1410,6 +1449,9 @@ impl DhanLiveXverifyAuditWriter {
     /// `audit_rows` member and pages: a deliberate stop of a recomputable
     /// write is not a lost audit row. The caller must log the stop. O(1).
     pub fn abandon_pending(&mut self) -> usize {
+        if self.pending == 0 && self.buffer.is_empty() {
+            return 0;
+        }
         let dropped = self.pending;
         if dropped > 0 {
             metrics::counter!(DHAN_LIVE_XVERIFY_AUDIT_ROWS_ABANDONED_COUNTER)

@@ -164,13 +164,15 @@ pub fn installed_calendar_session_day(date: chrono::NaiveDate) -> Option<Session
 /// list. A missing calendar year has no authoritative regular-day schedule.
 #[must_use]
 pub fn covered_calendar_session_day(date: chrono::NaiveDate) -> Option<SessionDayInfo> {
-    calendar_session_day(
-        SESSION_CALENDAR
-            .get()
-            .map(Arc::as_ref)
-            .filter(|calendar| calendar.covers_year(date)),
-        date,
-    )
+    covered_calendar_session_day_with(SESSION_CALENDAR.get().map(Arc::as_ref), date)
+}
+
+/// [`covered_calendar_session_day`] over an explicit calendar. Pure, O(1).
+fn covered_calendar_session_day_with(
+    calendar: Option<&TradingCalendar>,
+    date: chrono::NaiveDate,
+) -> Option<SessionDayInfo> {
+    calendar_session_day(calendar.filter(|cal| cal.covers_year(date)), date)
 }
 
 /// What [`installed_calendar_session_day`] reports for one date.
@@ -1369,4 +1371,110 @@ fn test_in_muhurat_session_at_boundaries() {
     // Out-of-range timestamps (DateTime::from_timestamp returns None) -> false.
     assert!(!in_muhurat_session_at(Some(&cal), i64::MAX));
     assert!(!in_muhurat_session_at(Some(&cal), i64::MIN));
+}
+
+#[cfg(test)]
+#[test]
+fn test_covered_calendar_session_day_weekday_weekend_holiday_muhurat_and_year_boundaries() {
+    use crate::config::{MuhuratTradingEntry, NseHolidayEntry, TradingConfig};
+    let cfg = TradingConfig {
+        market_open_time: "09:00:00".to_string(),
+        market_close_time: "15:30:00".to_string(),
+        order_cutoff_time: "15:29:00".to_string(),
+        data_collection_start: "09:00:00".to_string(),
+        data_collection_end: "15:30:00".to_string(),
+        timezone: "Asia/Kolkata".to_string(),
+        max_orders_per_second: 10,
+        nse_holidays: vec![NseHolidayEntry {
+            date: "2026-01-26".to_string(),
+            name: "Republic Day".to_string(),
+        }],
+        muhurat_trading_dates: vec![
+            MuhuratTradingEntry {
+                date: "2026-11-08".to_string(),
+                name: "Diwali 2026".to_string(),
+                session_start_ist: "18:00".to_string(),
+                session_end_ist: "19:15".to_string(),
+            },
+            MuhuratTradingEntry {
+                date: "2026-12-31".to_string(),
+                name: "Year-end Muhurat without times".to_string(),
+                ..Default::default()
+            },
+        ],
+        nse_mock_trading_dates: vec![],
+    };
+    let cal = TradingCalendar::from_config(&cfg).expect("calendar");
+    let d = |y, m, dd| chrono::NaiveDate::from_ymd_opt(y, m, dd).expect("date");
+
+    // Regular covered weekday (2026-01-01 Thursday, year start boundary).
+    assert_eq!(
+        covered_calendar_session_day_with(Some(&cal), d(2026, 1, 1)),
+        Some(SessionDayInfo {
+            trading: true,
+            muhurat_end_secs: None,
+        })
+    );
+    // Regular covered weekday (Monday 2026-11-09).
+    assert_eq!(
+        covered_calendar_session_day_with(Some(&cal), d(2026, 11, 9)),
+        Some(SessionDayInfo {
+            trading: true,
+            muhurat_end_secs: None,
+        })
+    );
+    // Covered weekend (Saturday 2026-11-07).
+    assert_eq!(
+        covered_calendar_session_day_with(Some(&cal), d(2026, 11, 7)),
+        Some(SessionDayInfo {
+            trading: false,
+            muhurat_end_secs: None,
+        })
+    );
+    // Covered NSE weekday holiday (Monday 2026-01-26).
+    assert_eq!(
+        covered_calendar_session_day_with(Some(&cal), d(2026, 1, 26)),
+        Some(SessionDayInfo {
+            trading: false,
+            muhurat_end_secs: None,
+        })
+    );
+    // Covered Muhurat date with published session end (Sunday 2026-11-08).
+    assert_eq!(
+        covered_calendar_session_day_with(Some(&cal), d(2026, 11, 8)),
+        Some(SessionDayInfo {
+            trading: false,
+            muhurat_end_secs: Some(19 * 3600 + 15 * 60),
+        })
+    );
+    // Covered year-end boundary (2026-12-31) with unpublished Muhurat times -> 86_400.
+    assert_eq!(
+        covered_calendar_session_day_with(Some(&cal), d(2026, 12, 31)),
+        Some(SessionDayInfo {
+            trading: true,
+            muhurat_end_secs: Some(86_400),
+        })
+    );
+    // Uncovered adjacent year boundaries return None (no authoritative holiday list).
+    assert_eq!(
+        covered_calendar_session_day_with(Some(&cal), d(2025, 12, 31)),
+        None
+    );
+    assert_eq!(
+        covered_calendar_session_day_with(Some(&cal), d(2027, 1, 1)),
+        None
+    );
+    // No calendar installed -> None.
+    assert_eq!(
+        covered_calendar_session_day_with(None, d(2026, 11, 9)),
+        None
+    );
+
+    // Public wrapper reads whichever process calendar is installed (if any) and respects covers_year.
+    for probe in [d(2025, 12, 31), d(2026, 11, 9), d(2027, 1, 1)] {
+        assert_eq!(
+            covered_calendar_session_day(probe),
+            covered_calendar_session_day_with(SESSION_CALENDAR.get().map(Arc::as_ref), probe)
+        );
+    }
 }

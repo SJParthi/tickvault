@@ -161,6 +161,22 @@ impl OrderBook {
             key,
         })
     }
+
+    /// Flags every active order carrying `correlation_id` for reconciliation.
+    /// O(active), zero allocation. Does not alter `status`, so the active set
+    /// invariant stays intact.
+    pub(crate) fn flag_reconciliation_for_correlation(&mut self, correlation_id: &str) -> usize {
+        let mut flagged = 0usize;
+        for key in &self.active {
+            if let Some(order) = self.map.get_mut(key)
+                && order.correlation_id == correlation_id
+            {
+                order.needs_reconciliation = true;
+                flagged += 1;
+            }
+        }
+        flagged
+    }
 }
 
 /// A mutable order handle that keeps the active set exact.
@@ -361,6 +377,32 @@ mod tests {
         assert_eq!(book.get_key_arc("a").as_deref(), Some("a"));
         assert_eq!(book.get_key_arc("b").as_deref(), Some("b"));
         assert!(book.get_key_arc("missing").is_none());
+    }
+
+    #[test]
+    fn test_flag_reconciliation_for_correlation_flags_only_matching_active_orders() {
+        let mut book = OrderBook::with_capacity(4);
+        let mut s1 = order("s1", OrderStatus::Pending);
+        s1.correlation_id = "corr-multi".to_owned();
+        let mut s2 = order("s2", OrderStatus::Transit);
+        s2.correlation_id = "corr-multi".to_owned();
+        let mut term = order("s3", OrderStatus::Traded);
+        term.correlation_id = "corr-multi".to_owned();
+        let mut other = order("o1", OrderStatus::Pending);
+        other.correlation_id = "corr-other".to_owned();
+
+        book.insert("s1", s1);
+        book.insert("s2", s2);
+        book.insert("s3", term);
+        book.insert("o1", other);
+
+        let flagged = book.flag_reconciliation_for_correlation("corr-multi");
+        assert_eq!(flagged, 2);
+        assert!(book.get("s1").unwrap().needs_reconciliation);
+        assert!(book.get("s2").unwrap().needs_reconciliation);
+        assert!(!book.get("s3").unwrap().needs_reconciliation);
+        assert!(!book.get("o1").unwrap().needs_reconciliation);
+        assert_eq!(book.active_count(), scan(&book));
     }
 
     proptest! {

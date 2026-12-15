@@ -66,7 +66,7 @@ if [[ -f "${DRAIN_LOCK}" ]]; then
 fi
 
 # Pre-flight: QuestDB reachable?
-if ! curl -fsS -m 5 "${TV_QUESTDB_URL}/" > /dev/null 2>&1; then
+if ! curl -fsS -m 5 "${TV_QUESTDB_URL}/exec?query=SELECT%201" > /dev/null 2>&1; then
     log "error=questdb_unreachable url=${TV_QUESTDB_URL}"
     exit 1
 fi

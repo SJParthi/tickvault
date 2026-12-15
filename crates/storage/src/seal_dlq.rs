@@ -91,6 +91,31 @@ const SEAL_DLQ_DIR: &str = "data/dlq";
 // provenance through the DLQ NDJSON) makes the record non-`Copy`. The DLQ path
 // is the cold last-resort tier (NDJSON serialize/deserialize), never the hot
 // path, so a `Clone`-only record is fine — every conversion uses `&self`.
+/// Serde adapter for `f64` fields of [`SealDlqRecord`]:
+/// - Serialize: non-finite values (`NaN`, `±Inf`) sanitize to `0.0` so
+///   `serde_json` never emits `null` for a float field.
+/// - Deserialize: JSON `null` (e.g., legacy DLQ lines written before this
+///   sanitizer) or non-finite values map to `0.0` instead of dropping the whole
+///   candle record.
+mod finite_f64_or_zero {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub(super) fn serialize<S>(value: &f64, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_f64(if value.is_finite() { *value } else { 0.0 })
+    }
+
+    pub(super) fn deserialize<'de, D>(deserializer: D) -> Result<f64, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let opt = Option::<f64>::deserialize(deserializer)?;
+        Ok(opt.filter(|v| v.is_finite()).unwrap_or(0.0))
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct SealDlqRecord {
     /// The seal-record format this line was written under — the SAME number
@@ -127,15 +152,15 @@ pub struct SealDlqRecord {
     pub bucket_start_cumulative: u64,
     #[serde(default)]
     pub oi: i64,
-    #[serde(default)]
+    #[serde(default, with = "finite_f64_or_zero")]
     pub open: f64,
-    #[serde(default)]
+    #[serde(default, with = "finite_f64_or_zero")]
     pub high: f64,
-    #[serde(default)]
+    #[serde(default, with = "finite_f64_or_zero")]
     pub low: f64,
-    #[serde(default)]
+    #[serde(default, with = "finite_f64_or_zero")]
     pub close: f64,
-    #[serde(default)]
+    #[serde(default, with = "finite_f64_or_zero")]
     pub close_pct_from_prev_day: f64,
     /// The PREVIOUS sealed bar's close — the baseline the persisted `volume`'s
     /// SIGN is measured against (`LiveCandleState::signed_volume`).
@@ -151,22 +176,22 @@ pub struct SealDlqRecord {
     /// written by a version that did not carry it. `signed_volume()` reports
     /// such a bar POSITIVE, which is the documented default rather than a
     /// claim that the close rose.
-    #[serde(default)]
+    #[serde(default, with = "finite_f64_or_zero")]
     pub bucket_open_prev_close: f64,
     #[serde(default)]
     pub total_buy_qty: u32,
     #[serde(default)]
     pub total_sell_qty: u32,
     /// §31 Option 2 (2026-06-01): % vs the official 09:15 session open.
-    #[serde(default)]
+    #[serde(default, with = "finite_f64_or_zero")]
     pub open_pct: f64,
     /// Operator request 2026-06-02: headline day change % (close vs
     /// yesterday's close).
-    #[serde(default)]
+    #[serde(default, with = "finite_f64_or_zero")]
     pub change_pct: f64,
     /// Operator request 2026-06-02: opening gap % (today's 09:15 open vs
     /// yesterday's close).
-    #[serde(default)]
+    #[serde(default, with = "finite_f64_or_zero")]
     pub open_gap_pct: f64,
     /// Broker-source feed label (`"dhan"` / `"groww"`). `#[serde(default)]` ⇒
     /// pre-feed DLQ NDJSON records (no `feed` key) deserialise to `""`, which
@@ -1849,6 +1874,68 @@ mod tests {
             "sync_written must fail when dlq_dir is missing"
         );
         assert!(writer.has_unsynced_writes());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Wave-30: non-finite floats (`NaN`, `+Inf`, `-Inf`) in `SealDlqRecord`
+    /// must never serialize as `null` or be dropped by `read_all`,
+    /// `read_staged_dlq`, or `classify_last_line`, and legacy DLQ lines that
+    /// already contain `null` float fields must still deserialize cleanly.
+    #[test]
+    fn test_wave30_nonfinite_f64_round_trips_and_null_fields_deserialize_to_zero() {
+        let dir = temp_dlq_dir("wave30-nonfinite");
+        let writer = SealDlqWriter::with_dlq_dir_for_test(dir.clone());
+        let now = da14_now();
+        let mut rec = SealDlqRecord::from(&mk_serialized_seal(77, 1, 0, 1_716_000_900, 100.0));
+        rec.open = f64::NAN;
+        rec.high = f64::INFINITY;
+        rec.low = f64::NEG_INFINITY;
+        rec.close = 101.25;
+        rec.close_pct_from_prev_day = f64::NAN;
+        rec.bucket_open_prev_close = f64::INFINITY;
+        rec.open_pct = f64::NEG_INFINITY;
+        rec.change_pct = f64::NAN;
+        rec.open_gap_pct = f64::INFINITY;
+
+        writer.append_record(&rec, now).expect("append non-finite");
+        let raw_line = std::fs::read_to_string(writer.dlq_path(now)).expect("read raw");
+        assert!(
+            !raw_line.contains("null"),
+            "serialized DLQ line must never contain JSON null for float fields: {raw_line}"
+        );
+        assert_eq!(
+            classify_last_line(raw_line.trim_end_matches('\n').as_bytes()),
+            LastLine::CompleteUnterminated,
+            "classify_last_line must recognize sanitized record as complete"
+        );
+
+        let loaded = writer.read_all(now).expect("read_all");
+        assert_eq!(loaded.len(), 1, "record must not be silently dropped");
+        let got = &loaded[0];
+        assert_eq!(got.security_id, 77);
+        assert_eq!(got.open, 0.0);
+        assert_eq!(got.high, 0.0);
+        assert_eq!(got.low, 0.0);
+        assert_eq!(got.close, 101.25);
+        assert_eq!(got.close_pct_from_prev_day, 0.0);
+        assert_eq!(got.bucket_open_prev_close, 0.0);
+        assert_eq!(got.open_pct, 0.0);
+        assert_eq!(got.change_pct, 0.0);
+        assert_eq!(got.open_gap_pct, 0.0);
+
+        // Legacy on-disk line where serde_json previously wrote `null` for all 9 floats.
+        let legacy_null = format!(
+            r#"{{"format_version":{SEAL_SPILL_FORMAT_VERSION},"security_id":88,"open":null,"high":null,"low":null,"close":null,"close_pct_from_prev_day":null,"bucket_open_prev_close":null,"open_pct":null,"change_pct":null,"open_gap_pct":null,"feed":"dhan"}}"#
+        );
+        assert_eq!(
+            classify_last_line(legacy_null.as_bytes()),
+            LastLine::CompleteUnterminated
+        );
+        let parsed: SealDlqRecord = serde_json::from_str(&legacy_null).expect("parse legacy null");
+        assert_eq!(parsed.security_id, 88);
+        assert_eq!(parsed.open, 0.0);
+        assert_eq!(parsed.open_gap_pct, 0.0);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

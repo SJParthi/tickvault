@@ -174,6 +174,43 @@ pub fn is_deferred_renewal_failure(err: &ApplicationError) -> bool {
     }
 }
 
+/// One-second slack past integer-second cooldown boundaries so the next check
+/// clears `mint_cooldown_allows`.
+const DEFERRED_RENEWAL_SLACK_SECS: u64 = 1;
+
+/// Computes the bounded sleep duration after a deferred renewal failure so
+/// [`TokenManager::renewal_loop`] waits out the remaining cooldown window
+/// without burning retry attempts or tripping the circuit breaker.
+#[must_use]
+fn deferred_renewal_wait(
+    err: &ApplicationError,
+    elapsed_since_last_mint: Option<Duration>,
+) -> Duration {
+    let cooldown = Duration::from_secs(DHAN_TOKEN_GENERATION_COOLDOWN_SECS);
+    let slack = Duration::from_secs(DEFERRED_RENEWAL_SLACK_SECS);
+    match err {
+        ApplicationError::AuthenticationFailed { reason }
+            if reason.starts_with(MINT_COOLDOWN_REFUSAL_REASON_PREFIX) =>
+        {
+            let remaining = elapsed_since_last_mint
+                .map_or(cooldown, |elapsed| cooldown.saturating_sub(elapsed));
+            // Add slack past the integer-second boundary so the next check
+            // clears `mint_cooldown_allows`, bounded to cooldown + slack.
+            remaining
+                .saturating_add(slack)
+                .min(cooldown.saturating_add(slack))
+        }
+        ApplicationError::AuthenticationFailed { reason }
+            if reason.starts_with(RENEW_FAILURE_REUSED_REASON_PREFIX) =>
+        {
+            Duration::from_millis(RENEW_FAILURE_REUSE_MS).saturating_add(slack)
+        }
+        _ => Duration::from_secs(
+            tickvault_common::constants::TOKEN_RENEWAL_CIRCUIT_BREAKER_RESET_SECS,
+        ),
+    }
+}
+
 /// 808 refresh-once (scope lock 2026-10-06): how long a failed
 /// stale-credential renewal (outright, or deferred by the mint cooldown or
 /// the RESILIENCE-03 lock) is reused for later callers that saw the same
@@ -272,7 +309,7 @@ pub struct TokenManager {
     /// its own ≥130s floor — deliberately UNGATED, no boot deadlock.
     /// std Mutex, poisoning-safe reads (`unwrap_or_else(into_inner)`),
     /// cold path only.
-    last_mint_attempt: std::sync::Mutex<Option<std::time::Instant>>,
+    last_mint_attempt: std::sync::Mutex<Option<tokio::time::Instant>>,
     /// SINGLE-FLIGHT gate for the whole renew-or-mint sequence (2026-08-14).
     ///
     /// ## The stampede this closes
@@ -1203,16 +1240,17 @@ impl TokenManager {
             });
         }
 
-        // H3 (2026-07-14 fix round): stamp the mint ATTEMPT (post-tripwire —
-        // a lock-refused call never touched Dhan, so it never stamps) so the
-        // shared `renew_with_fallback` cooldown gate sees boot mints,
-        // watchdog mints, sweep mints and renewal-loop fallbacks alike.
+        let totp_code = generate_totp_code(&self.credentials.totp_secret)?;
+
+        // H3 (2026-07-14 fix round): stamp the mint ATTEMPT (post-tripwire and
+        // post-local-TOTP — a lock refusal or local TOTP error never touched
+        // Dhan, so it never engages the 125s cooldown) so the shared
+        // `renew_with_fallback` cooldown gate sees boot mints, watchdog mints,
+        // sweep mints and renewal-loop fallbacks alike.
         *self
             .last_mint_attempt
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(std::time::Instant::now());
-
-        let totp_code = generate_totp_code(&self.credentials.totp_secret)?;
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(tokio::time::Instant::now());
 
         let url = join_api_url(&self.auth_base_url, DHAN_GENERATE_TOKEN_PATH);
 
@@ -1619,12 +1657,12 @@ impl TokenManager {
             let max_delay = Duration::from_millis(self.network_config.retry_max_delay_ms);
 
             let mut succeeded = false;
+            let mut deferred = false;
 
             while attempts < max_attempts {
-                attempts = attempts.saturating_add(1);
-
                 match self.renew_with_fallback_since(seen_generation, false).await {
                     Ok(()) => {
+                        attempts = attempts.saturating_add(1);
                         // Update token remaining gauge after successful renewal.
                         {
                             let guard = self.token.load();
@@ -1653,7 +1691,28 @@ impl TokenManager {
                         succeeded = true;
                         break;
                     }
+                    Err(err) if is_deferred_renewal_failure(&err) => {
+                        let elapsed = self
+                            .last_mint_attempt
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .map(|at| at.elapsed());
+                        let wait = deferred_renewal_wait(&err, elapsed);
+                        warn!(
+                            wait_secs = wait.as_secs(),
+                            attempts,
+                            error = %err,
+                            "token renewal deferred by cooldown/guard — sleeping out remaining window without counting against retries or circuit breaker"
+                        );
+                        tokio::time::sleep(wait).await;
+                        if attempts == 0 {
+                            deferred = true;
+                            break;
+                        }
+                        continue;
+                    }
                     Err(err) => {
+                        attempts = attempts.saturating_add(1);
                         warn!(
                             attempt = attempts,
                             max_attempts,
@@ -1673,6 +1732,8 @@ impl TokenManager {
 
             if succeeded {
                 consecutive_circuit_breaker_cycles = 0;
+            } else if deferred {
+                continue;
             } else {
                 consecutive_circuit_breaker_cycles =
                     consecutive_circuit_breaker_cycles.saturating_add(1);
@@ -2622,7 +2683,7 @@ mod tests {
         *manager
             .last_mint_attempt
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(std::time::Instant::now());
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(tokio::time::Instant::now());
         let dialled = manager.renew_generation();
 
         let first = manager
@@ -5445,7 +5506,7 @@ mod tests {
         *manager
             .last_mint_attempt
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(std::time::Instant::now());
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(tokio::time::Instant::now());
         let result = manager.renew_with_fallback().await;
         let err = result.expect_err("must fail: renew unreachable + mint gated");
         let rendered = format!("{err}");
@@ -5474,7 +5535,7 @@ mod tests {
         *manager
             .last_mint_attempt
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = std::time::Instant::now()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = tokio::time::Instant::now()
             .checked_sub(Duration::from_secs(
                 DHAN_TOKEN_GENERATION_COOLDOWN_SECS + 60,
             ));
@@ -5513,6 +5574,294 @@ mod tests {
             acquire_body.contains("last_mint_attempt"),
             "acquire_token must STAMP the mint attempt so all \
              renew_with_fallback callers share one cooldown window"
+        );
+        let totp_pos = acquire_body
+            .find("generate_totp_code(")
+            .expect("acquire_token must generate TOTP code");
+        let stamp_pos = acquire_body
+            .find("last_mint_attempt")
+            .expect("acquire_token must stamp last_mint_attempt");
+        assert!(
+            totp_pos < stamp_pos,
+            "generate_totp_code must run BEFORE stamping last_mint_attempt so local TOTP failure never engages the 125s Dhan cooldown"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_acquire_token_local_totp_failure_does_not_stamp_mint_cooldown() {
+        let mut manager =
+            make_test_manager_with_totp(None, "https://127.0.0.1:1", "https://127.0.0.1:1");
+        // Replace TOTP secret with invalid base32 so generate_totp_code fails locally.
+        Arc::get_mut(&mut manager)
+            .expect("unique test manager Arc")
+            .credentials
+            .totp_secret = secrecy::SecretString::from("!!!not-valid-base32!!!".to_string());
+        let err = manager
+            .acquire_token()
+            .await
+            .expect_err("invalid TOTP secret must fail locally");
+        assert!(
+            matches!(err, ApplicationError::TotpGenerationFailed { .. }),
+            "expected TotpGenerationFailed, got: {err:?}"
+        );
+        let stamped = *manager
+            .last_mint_attempt
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(
+            stamped.is_none(),
+            "local TOTP failure must NOT stamp last_mint_attempt / engage 125s cooldown"
+        );
+    }
+
+    #[test]
+    fn test_deferred_renewal_wait_is_bounded_for_every_deferral_kind() {
+        let cooldown = Duration::from_secs(DHAN_TOKEN_GENERATION_COOLDOWN_SECS);
+        let cooldown_err = ApplicationError::AuthenticationFailed {
+            reason: format!("{MINT_COOLDOWN_REFUSAL_REASON_PREFIX} — 40s ago"),
+        };
+        assert_eq!(
+            deferred_renewal_wait(&cooldown_err, Some(Duration::from_secs(40))),
+            Duration::from_secs(DHAN_TOKEN_GENERATION_COOLDOWN_SECS - 40 + 1)
+        );
+        assert_eq!(
+            deferred_renewal_wait(&cooldown_err, Some(cooldown + Duration::from_secs(10))),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            deferred_renewal_wait(&cooldown_err, None),
+            cooldown + Duration::from_secs(1)
+        );
+
+        let reused_err = ApplicationError::AuthenticationFailed {
+            reason: format!("{RENEW_FAILURE_REUSED_REASON_PREFIX}: previous error"),
+        };
+        assert_eq!(
+            deferred_renewal_wait(&reused_err, None),
+            Duration::from_millis(RENEW_FAILURE_REUSE_MS) + Duration::from_secs(1)
+        );
+
+        let lock_err = ApplicationError::AuthenticationFailed {
+            reason: format!("{RESILIENCE03_MINT_REFUSAL_REASON_PREFIX} — lock lost"),
+        };
+        assert_eq!(
+            deferred_renewal_wait(&lock_err, None),
+            Duration::from_secs(
+                tickvault_common::constants::TOKEN_RENEWAL_CIRCUIT_BREAKER_RESET_SECS
+            )
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_renewal_loop_defers_on_mint_cooldown_without_tripping_circuit_breaker() {
+        // An already-expired token triggers an immediate renewal attempt in renewal_loop.
+        // With last_mint_attempt stamped now and unreachable endpoints, renew_or_mint
+        // returns MINT_COOLDOWN_REFUSAL_REASON_PREFIX (a deferred failure).
+        // The loop must wait out the cooldown instead of burning retries and halting
+        // via the circuit breaker.
+        let ist = tickvault_common::trading_calendar::ist_offset();
+        let now_ist = chrono::Utc::now().with_timezone(&ist);
+        let expired = TokenState::from_cached(
+            secrecy::SecretString::from("expired-jwt".to_string()),
+            now_ist - chrono::Duration::seconds(60),
+            now_ist - chrono::Duration::hours(24),
+        );
+        let mut manager =
+            make_test_manager_with_totp(Some(expired), "http://127.0.0.1:1", "http://127.0.0.1:1");
+        {
+            let inner = Arc::get_mut(&mut manager).expect("unique test manager Arc");
+            inner.network_config.retry_max_attempts = 1;
+            inner.network_config.retry_initial_delay_ms = 10;
+            inner.network_config.retry_max_delay_ms = 10;
+        }
+        *manager
+            .last_mint_attempt
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(tokio::time::Instant::now());
+
+        let handle = tokio::spawn(Arc::clone(&manager).renewal_loop());
+
+        // Let the first renewal attempt hit the mint cooldown and enter the
+        // bounded cooldown sleep. Even with retry_max_attempts=1, the task must
+        // stay alive (NOT circuit-breaker halt) and abort cleanly on shutdown.
+        tokio::time::advance(Duration::from_secs(5)).await;
+        tokio::task::yield_now().await;
+        assert!(
+            !handle.is_finished(),
+            "cooldown deferral must sleep rather than halt the renewal loop"
+        );
+        handle.abort();
+        let join_err = handle
+            .await
+            .expect_err("aborted renewal loop cancels cleanly");
+        assert!(join_err.is_cancelled());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_renewal_loop_exhausts_retries_and_trips_circuit_breaker_across_mint_cooldown() {
+        use std::collections::HashMap;
+        use std::pin::Pin;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::task::{Context, Poll};
+
+        struct MapCounter(Arc<AtomicU64>);
+        impl metrics::CounterFn for MapCounter {
+            fn increment(&self, value: u64) {
+                self.0.fetch_add(value, Ordering::Relaxed);
+            }
+            fn absolute(&self, _: u64) {}
+        }
+
+        #[derive(Default)]
+        struct RenewalMetricsRecorder {
+            counts: std::sync::Mutex<HashMap<String, Arc<AtomicU64>>>,
+        }
+        impl RenewalMetricsRecorder {
+            fn count(&self, key: &str) -> u64 {
+                self.counts
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get(key)
+                    .map_or(0, |c| c.load(Ordering::Relaxed))
+            }
+        }
+        impl metrics::Recorder for RenewalMetricsRecorder {
+            fn describe_counter(
+                &self,
+                _: metrics::KeyName,
+                _: Option<metrics::Unit>,
+                _: metrics::SharedString,
+            ) {
+            }
+            fn describe_gauge(
+                &self,
+                _: metrics::KeyName,
+                _: Option<metrics::Unit>,
+                _: metrics::SharedString,
+            ) {
+            }
+            fn describe_histogram(
+                &self,
+                _: metrics::KeyName,
+                _: Option<metrics::Unit>,
+                _: metrics::SharedString,
+            ) {
+            }
+            fn register_counter(
+                &self,
+                key: &metrics::Key,
+                _: &metrics::Metadata<'_>,
+            ) -> metrics::Counter {
+                let mut label_parts: Vec<String> = key
+                    .labels()
+                    .map(|l| format!("{}={}", l.key(), l.value()))
+                    .collect();
+                label_parts.sort();
+                let full_key = if label_parts.is_empty() {
+                    key.name().to_string()
+                } else {
+                    format!("{}[{}]", key.name(), label_parts.join(","))
+                };
+                let mut map = self
+                    .counts
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let slot = Arc::clone(
+                    map.entry(full_key)
+                        .or_insert_with(|| Arc::new(AtomicU64::new(0))),
+                );
+                metrics::Counter::from_arc(Arc::new(MapCounter(slot)))
+            }
+            fn register_gauge(
+                &self,
+                _: &metrics::Key,
+                _: &metrics::Metadata<'_>,
+            ) -> metrics::Gauge {
+                metrics::Gauge::noop()
+            }
+            fn register_histogram(
+                &self,
+                _: &metrics::Key,
+                _: &metrics::Metadata<'_>,
+            ) -> metrics::Histogram {
+                metrics::Histogram::noop()
+            }
+        }
+
+        struct WithRecorder<'a, F> {
+            recorder: &'a RenewalMetricsRecorder,
+            fut: Pin<Box<F>>,
+        }
+        impl<F: std::future::Future> std::future::Future for WithRecorder<'_, F> {
+            type Output = F::Output;
+            fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+                let recorder = self.recorder;
+                let fut = self.fut.as_mut();
+                metrics::with_local_recorder(recorder, || fut.poll(cx))
+            }
+        }
+
+        // Regression (Wave-30): with retry_max_attempts=2 and last_mint_attempt=None,
+        // attempt 1 fails and stamps last_mint_attempt; attempt 2 then hits the 125s
+        // mint cooldown deferral. Previously the deferral broke out of the retry loop
+        // and reset `attempts` to 0 forever, preventing TokenRenewalFailed alerts and
+        // the circuit breaker from ever firing.
+        let ist = tickvault_common::trading_calendar::ist_offset();
+        let now_ist = chrono::Utc::now().with_timezone(&ist);
+        let expired = TokenState::from_cached(
+            secrecy::SecretString::from("expired-jwt".to_string()),
+            now_ist - chrono::Duration::seconds(60),
+            now_ist - chrono::Duration::hours(24),
+        );
+        let mut manager =
+            make_test_manager_with_totp(Some(expired), "http://127.0.0.1:1", "http://127.0.0.1:1");
+        {
+            let inner = Arc::get_mut(&mut manager).expect("unique test manager Arc");
+            inner.network_config.retry_max_attempts = 2;
+            inner.network_config.retry_initial_delay_ms = 10;
+            inner.network_config.retry_max_delay_ms = 10;
+        }
+        assert!(
+            manager
+                .last_mint_attempt
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_none(),
+            "test precondition: last_mint_attempt starts as None"
+        );
+
+        let recorder = RenewalMetricsRecorder::default();
+        let fut = WithRecorder {
+            recorder: &recorder,
+            fut: Box::pin(Arc::clone(&manager).renewal_loop()),
+        };
+        tokio::time::timeout(Duration::from_secs(3600), fut)
+            .await
+            .expect(
+                "renewal_loop must exhaust retries and halt via circuit breaker, not spin forever",
+            );
+
+        let max_cycles =
+            u64::from(tickvault_common::constants::TOKEN_RENEWAL_MAX_CIRCUIT_BREAKER_CYCLES);
+        assert_eq!(
+            recorder.count("tv_token_renewals_total[result=failed,trigger=scheduled]"),
+            max_cycles,
+            "every consecutive failure cycle must exhaust max_attempts=2 and emit failed metric"
+        );
+        assert_eq!(
+            recorder
+                .count("tv_token_renewals_total[result=circuit_breaker_halt,trigger=scheduled]"),
+            1,
+            "circuit breaker must halt after max consecutive failure cycles"
+        );
+        assert_eq!(
+            recorder.count("tv_telegram_dropped_total[reason=noop_mode]"),
+            max_cycles + 1,
+            "notifier.notify(TokenRenewalFailed) must fire on every failed cycle plus circuit breaker halt"
+        );
+        assert!(
+            recorder.count("tv_token_mint_cooldown_skipped_total") >= max_cycles,
+            "mid-retry mint cooldown deferral must actually be exercised"
         );
     }
 }

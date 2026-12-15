@@ -40,7 +40,9 @@
 
 use tickvault_core::websocket::pool_supervisor::SubscribeInstrument;
 
-use crate::depth_rebalance::{MoverRow, atm_pair_for};
+use crate::depth_rebalance::{
+    CandidateIndex, MoverRow, atm_pair_from_bucket, chain_minute_from_bucket,
+};
 use crate::dhan_depth_universe::{DepthCandidate, contract_segment_for_underlying};
 use crate::movers::{MOVER_STOCKS_TOTAL, MoverSelection, rank_movers};
 
@@ -111,15 +113,11 @@ impl Depth20Layout {
     }
 }
 
-/// One index underlying's ±`each_side` window, both legs, ascending by strike.
-///
-/// Returns fewer than the full window when the chain is short on one side,
-/// which is normal near the edges of a freshly-listed expiry. It never pads:
-/// a strike that does not exist cannot be subscribed, and inventing one
-/// subscribes an instrument id that returns silence forever.
+/// One index underlying's ±`each_side` window, both legs, ascending by strike,
+/// resolved from a pre-built [`CandidateIndex`] in O(1) lookup + O(|bucket| + k log k).
 #[must_use]
-pub fn index_window(
-    candidates: &[DepthCandidate],
+fn index_window_from_index(
+    index: &CandidateIndex<'_>,
     underlying: &str,
     each_side: usize,
 ) -> Vec<SubscribeInstrument> {
@@ -129,11 +127,13 @@ pub fn index_window(
         // comes back as silence — indistinguishable from a quiet book.
         return Vec::new();
     };
-    let minutes = crate::depth_rebalance::chain_minutes_from_candidates(candidates);
-    let Some(minute) = minutes.iter().find(|m| m.underlying == underlying) else {
+    let Some(bucket) = index.get(underlying) else {
         return Vec::new();
     };
-    let Some(atm) = atm_pair_for(candidates, underlying) else {
+    let Some(minute) = chain_minute_from_bucket(underlying, bucket) else {
+        return Vec::new();
+    };
+    let Some(atm) = atm_pair_from_bucket(bucket) else {
         return Vec::new();
     };
     // The pairs are already sorted ascending, so the at-the-money strike's
@@ -165,6 +165,25 @@ pub fn index_window(
     out
 }
 
+/// One index underlying's ±`each_side` window, both legs, ascending by strike.
+///
+/// Returns fewer than the full window when the chain is short on one side,
+/// which is normal near the edges of a freshly-listed expiry. It never pads:
+/// a strike that does not exist cannot be subscribed, and inventing one
+/// subscribes an instrument id that returns silence forever.
+#[must_use]
+pub fn index_window(
+    candidates: &[DepthCandidate],
+    underlying: &str,
+    each_side: usize,
+) -> Vec<SubscribeInstrument> {
+    if contract_segment_for_underlying(underlying).is_none() {
+        return Vec::new();
+    }
+    let index = CandidateIndex::build(candidates);
+    index_window_from_index(&index, underlying, each_side)
+}
+
 /// Builds the operator's depth-20 layout.
 ///
 /// # Why the movers are packed rather than one socket per group
@@ -177,10 +196,12 @@ pub fn index_window(
 ///
 /// # Complexity
 ///
-/// O(candidates) per index underlying and per mover. Cold path, once a minute.
+/// Single O(candidates) pass to build [`CandidateIndex`], then O(1) lookup +
+/// O(|bucket| + k log k) per index underlying and per ranked mover.
 #[must_use]
 pub fn build_depth20_layout(candidates: &[DepthCandidate], movers: &[MoverRow]) -> Depth20Layout {
     let mut out = Depth20Layout::default();
+    let index = CandidateIndex::build(candidates);
 
     // No instrument may appear twice in the WHOLE layout -- and that includes
     // twice inside ONE index socket, which is the sharpest form of it.
@@ -207,7 +228,8 @@ pub fn build_depth20_layout(candidates: &[DepthCandidate], movers: &[MoverRow]) 
     let mut seen: std::collections::HashSet<(u64, tickvault_common::types::ExchangeSegment)> =
         std::collections::HashSet::new();
     for underlying in DEPTH_20_INDEX_UNDERLYINGS {
-        let instruments = index_window(candidates, underlying, DEPTH_20_INDEX_STRIKES_EACH_SIDE);
+        let instruments =
+            index_window_from_index(&index, underlying, DEPTH_20_INDEX_STRIKES_EACH_SIDE);
         if instruments.is_empty() {
             out.index_underlyings_unresolved.push(underlying.to_owned());
         }
@@ -290,7 +312,7 @@ pub fn build_depth20_layout(candidates: &[DepthCandidate], movers: &[MoverRow]) 
             out.movers_unresolved = out.movers_unresolved.saturating_add(1);
             continue;
         };
-        let Some(pair) = atm_pair_for(candidates, symbol) else {
+        let Some(pair) = index.get(symbol).and_then(atm_pair_from_bucket) else {
             // A ranked stock whose ladder is not in the slice. Counted rather
             // than silently skipped: at any real scale a rising count here
             // means the contract artifact and the candle frames disagree about

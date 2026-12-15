@@ -138,10 +138,14 @@ fn server_config() -> Arc<rustls::ServerConfig> {
     let key = rustls::pki_types::PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(
         TEST_KEY_DER.to_vec(),
     ));
-    let mut config = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(vec![cert], key)
-        .expect("the embedded certificate and key match");
+    let mut config = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("safe default TLS protocol versions")
+    .with_no_client_auth()
+    .with_single_cert(vec![cert], key)
+    .expect("the embedded certificate and key match");
     // No post-handshake tickets: the server then writes nothing after the
     // client's Finished, so the client's close cannot race a server write.
     config.send_tls13_tickets = 0;
@@ -156,9 +160,13 @@ fn trusting_client_config() -> rustls::ClientConfig {
             TEST_CERT_DER.to_vec(),
         ))
         .expect("the embedded certificate is a valid trust anchor");
-    let mut config = rustls::ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let mut config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("safe default TLS protocol versions")
+    .with_root_certificates(roots)
+    .with_no_client_auth();
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     config
 }
@@ -166,9 +174,13 @@ fn trusting_client_config() -> rustls::ClientConfig {
 fn untrusting_client_config() -> Arc<rustls::ClientConfig> {
     install_crypto_provider();
     Arc::new(
-        rustls::ClientConfig::builder()
-            .with_root_certificates(rustls::RootCertStore::empty())
-            .with_no_client_auth(),
+        rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .expect("safe default TLS protocol versions")
+        .with_root_certificates(rustls::RootCertStore::empty())
+        .with_no_client_auth(),
     )
 }
 

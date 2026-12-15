@@ -25,7 +25,7 @@
 //! - **Hard disk ceilings:** 64 MiB total directory cap (covering active,
 //!   `replaying/`, and `quarantine/`) + `SPILL_MIN_FREE_HEADROOM_BYTES` floor.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
 #[cfg(unix)]
@@ -168,11 +168,74 @@ fn fresh_sink_view(view: &SpillSinkView) -> SpillSinkView {
     }
 }
 
+/// Bounded FIFO store for per-file CAS DLQ replay resume state (Wave-30 F10):
+/// eliminates lock-held `stat()` (`p.exists()`) syscalls and `O(M * L)` linear
+/// scans during replay pruning and bounded-capacity eviction.
+#[derive(Default)]
+struct CasDlqResumeStore {
+    map: HashMap<PathBuf, (u64, CasDlqResumeState)>,
+    order: VecDeque<(u64, PathBuf)>,
+    next_gen: u64,
+}
+
+impl CasDlqResumeStore {
+    fn get(&self, path: &Path) -> CasDlqResumeState {
+        self.map
+            .get(path)
+            .map(|(_, state)| *state)
+            .unwrap_or_default()
+    }
+
+    fn set(&mut self, path: &Path, state: CasDlqResumeState) {
+        if let Some((_, existing)) = self.map.get_mut(path) {
+            *existing = state;
+            return;
+        }
+        // O(1) amortized FIFO eviction without calling `stat()` under lock.
+        while self.map.len() >= MAX_CAS_DLQ_RESUME_ENTRIES {
+            let Some((queued_gen, oldest)) = self.order.pop_front() else {
+                if let Some(evict) = self.map.keys().next().cloned() {
+                    self.map.remove(&evict);
+                } else {
+                    break;
+                }
+                continue;
+            };
+            if self.map.get(&oldest).is_some_and(|(g, _)| *g == queued_gen) {
+                self.map.remove(&oldest);
+            }
+        }
+        self.next_gen = self.next_gen.wrapping_add(1);
+        let entry_gen = self.next_gen;
+        let owned = path.to_path_buf();
+        self.order.push_back((entry_gen, owned.clone()));
+        self.map.insert(owned, (entry_gen, state));
+    }
+
+    fn remove(&mut self, path: &Path) {
+        if self.map.remove(path).is_some()
+            && self.order.len() > MAX_CAS_DLQ_RESUME_ENTRIES.saturating_mul(2)
+        {
+            self.order
+                .retain(|(queued_gen, p)| self.map.get(p).is_some_and(|(g, _)| *g == *queued_gen));
+        }
+    }
+
+    fn retain_live(&mut self, live: &HashSet<&Path>) {
+        if self.map.is_empty() {
+            return;
+        }
+        self.map.retain(|p, _| live.contains(p.as_path()));
+        self.order
+            .retain(|(queued_gen, p)| self.map.get(p).is_some_and(|(g, _)| *g == *queued_gen));
+    }
+}
+
 /// Bounded in-process replay state per `replaying/` file so transient HTTP 500s
 /// never re-POST chunk #1, never lose `had_malformed` across rounds, and wait
 /// for DA-13b confirmation before unlinking.
-static CAS_DLQ_RESUME_STATE: LazyLock<Mutex<HashMap<PathBuf, CasDlqResumeState>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+static CAS_DLQ_RESUME_STATE: LazyLock<Mutex<CasDlqResumeStore>> =
+    LazyLock::new(|| Mutex::new(CasDlqResumeStore::default()));
 
 /// Persistent consecutive permanent-refusal streak across replay rounds so a
 /// broken `cas_snapshots` schema stops at 3 files total instead of 3 per round.
@@ -192,24 +255,13 @@ fn cas_dlq_resume_state(path: &Path) -> CasDlqResumeState {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get(path)
-        .copied()
-        .unwrap_or_default()
 }
 
 fn set_cas_dlq_resume_state(path: &Path, state: CasDlqResumeState) {
-    let mut map = CAS_DLQ_RESUME_STATE
+    CAS_DLQ_RESUME_STATE
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if map.len() >= MAX_CAS_DLQ_RESUME_ENTRIES && !map.contains_key(path) {
-        map.retain(|p, _| p.exists());
-        if map.len() >= MAX_CAS_DLQ_RESUME_ENTRIES {
-            // Bounded cap: drop one oldest/arbitrary entry only if > 256 live files exist.
-            if let Some(evict) = map.keys().next().cloned() {
-                map.remove(&evict);
-            }
-        }
-    }
-    map.insert(path.to_path_buf(), state);
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .set(path, state);
 }
 
 fn forget_cas_dlq_resume_offset(path: &Path) {
@@ -220,13 +272,11 @@ fn forget_cas_dlq_resume_offset(path: &Path) {
 }
 
 fn prune_stale_cas_dlq_resume_entries(live_paths: &[PathBuf]) {
-    let mut map = CAS_DLQ_RESUME_STATE
+    let live: HashSet<&Path> = live_paths.iter().map(PathBuf::as_path).collect();
+    CAS_DLQ_RESUME_STATE
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if map.is_empty() {
-        return;
-    }
-    map.retain(|p, _| live_paths.iter().any(|live| live == p) || p.exists());
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .retain_live(&live);
 }
 
 fn cas_dlq_record_quarantine_streak(status: u16) -> (bool, u32) {
@@ -2741,6 +2791,7 @@ mod tests {
     #[tokio::test]
     async fn test_wave28_cas_dlq_partial_refusal_da13b_confirm_and_resume_helpers() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let _streak_guard = CAS_DLQ_STREAK_TEST_LOCK.lock().await;
 
         // 1) Unit-test CasDlqResumeState::confirm_status (suspect, settled-before-episode,
         //    unsettled-before-episode), fresh_sink_view(live=true), and bounded resume map eviction.
@@ -2957,5 +3008,114 @@ mod tests {
         srv.abort();
         cas_dlq_reset_quarantine_streak();
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    /// Wave-30 F10: `CasDlqResumeStore` evicts oldest entries in FIFO order
+    /// at `MAX_CAS_DLQ_RESUME_ENTRIES` without calling `stat()`, and
+    /// `retain_live` retains strictly the provided live paths (even when an
+    /// evicted path still exists on disk).
+    #[test]
+    fn test_wave30_cas_dlq_resume_store_fifo_eviction_and_hashset_prune() {
+        let mut store = CasDlqResumeStore::default();
+        let mk_state = |offset: u64| CasDlqResumeState {
+            offset,
+            ..CasDlqResumeState::default()
+        };
+        for i in 0..(MAX_CAS_DLQ_RESUME_ENTRIES + 5) {
+            let p = PathBuf::from(format!("/nonexistent/fifo-{i}.ndjson"));
+            store.set(&p, mk_state(i as u64 + 1));
+        }
+        assert_eq!(store.map.len(), MAX_CAS_DLQ_RESUME_ENTRIES);
+        for evicted in 0..5 {
+            let p = PathBuf::from(format!("/nonexistent/fifo-{evicted}.ndjson"));
+            assert_eq!(
+                store.get(&p).offset,
+                0,
+                "oldest entry {evicted} must have been evicted in FIFO order"
+            );
+        }
+        let head_path = PathBuf::from("/nonexistent/fifo-5.ndjson");
+        let kept_path = PathBuf::from("/nonexistent/fifo-10.ndjson");
+        assert_eq!(store.get(&head_path).offset, 6);
+        assert_eq!(store.get(&kept_path).offset, 11);
+
+        // Updating an existing entry does not evict anything.
+        store.set(&kept_path, mk_state(999));
+        assert_eq!(store.map.len(), MAX_CAS_DLQ_RESUME_ENTRIES);
+        assert_eq!(store.get(&kept_path).offset, 999);
+
+        // Inserting a brand-new entry into a full store evicts the FIFO head
+        // (fifo-5.ndjson), and `retain_live` prunes even an existing on-disk
+        // path ("/") when it is absent from `live`.
+        let existing_path = PathBuf::from("/");
+        store.set(&existing_path, mk_state(42));
+        assert_eq!(
+            store.get(&head_path).offset,
+            0,
+            "inserting into full store must evict FIFO head"
+        );
+        assert_eq!(store.get(&existing_path).offset, 42);
+        let mut live = HashSet::new();
+        live.insert(kept_path.as_path());
+        store.retain_live(&live);
+        assert_eq!(store.map.len(), 1);
+        assert_eq!(store.get(&kept_path).offset, 999);
+        assert_eq!(
+            store.get(&existing_path).offset,
+            0,
+            "retain_live must rely strictly on live HashSet, not stat()/exists()"
+        );
+    }
+
+    /// Wave-30 hostile review fix: stale FIFO tombstones in `order` must never
+    /// evict a freshly re-inserted live path sharing the same `PathBuf`.
+    #[test]
+    fn test_wave30_cas_dlq_resume_store_stale_tombstone_never_evicts_reinserted_path() {
+        let mut store = CasDlqResumeStore::default();
+        let mk_state = |offset: u64| CasDlqResumeState {
+            offset,
+            ..CasDlqResumeState::default()
+        };
+        let p = PathBuf::from("/nonexistent/reused-p.ndjson");
+
+        // set(P) -> remove(P) leaves a stale generation-1 tombstone at queue head.
+        store.set(&p, mk_state(100));
+        store.remove(&p);
+
+        // Fill 255 distinct paths Q_1..=Q_255.
+        for i in 1..MAX_CAS_DLQ_RESUME_ENTRIES {
+            let q = PathBuf::from(format!("/nonexistent/q-{i}.ndjson"));
+            store.set(&q, mk_state(i as u64));
+        }
+        assert_eq!(store.map.len(), MAX_CAS_DLQ_RESUME_ENTRIES - 1);
+
+        // Re-insert P (fills slot 256 with a newer generation) then insert Q_256.
+        store.set(&p, mk_state(777));
+        assert_eq!(store.map.len(), MAX_CAS_DLQ_RESUME_ENTRIES);
+
+        let q_last = PathBuf::from(format!(
+            "/nonexistent/q-{MAX_CAS_DLQ_RESUME_ENTRIES}.ndjson"
+        ));
+        store.set(&q_last, mk_state(MAX_CAS_DLQ_RESUME_ENTRIES as u64));
+
+        assert_eq!(store.map.len(), MAX_CAS_DLQ_RESUME_ENTRIES);
+        assert_eq!(
+            store.get(&p).offset,
+            777,
+            "re-inserted live path P must survive eviction of its stale tombstone"
+        );
+        let q_1 = PathBuf::from("/nonexistent/q-1.ndjson");
+        let q_2 = PathBuf::from("/nonexistent/q-2.ndjson");
+        assert_eq!(
+            store.get(&q_1).offset,
+            0,
+            "oldest live path Q_1 must be evicted when Q_256 arrives"
+        );
+        assert_eq!(store.get(&q_2).offset, 2, "Q_2 must remain intact");
+        assert_eq!(
+            store.get(&q_last).offset,
+            MAX_CAS_DLQ_RESUME_ENTRIES as u64,
+            "newly inserted Q_256 must be tracked"
+        );
     }
 }

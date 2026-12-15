@@ -152,11 +152,24 @@ impl CorrelationKey {
             bytes,
         })
     }
+    /// Returns the inline correlation ID bytes as a UTF-8 string slice.
+    fn as_str(&self) -> Option<&str> {
+        std::str::from_utf8(&self.bytes[..usize::from(self.len)]).ok()
+    }
 }
 
 // ---------------------------------------------------------------------------
 // CorrelationTracker
 // ---------------------------------------------------------------------------
+
+/// Target of a tracked correlation ID.
+enum CorrelationTarget {
+    /// Single-order correlation ID mapping unambiguously to one canonical order ID.
+    Single(String),
+    /// Multi-slice correlation ID shared across N > 1 slice orders.
+    /// Must NEVER resolve to a single slice via correlation fallback in `handle_order_update`.
+    MultiSlice,
+}
 
 /// Tracks correlation ID to order ID mappings for idempotency.
 ///
@@ -164,8 +177,8 @@ impl CorrelationKey {
 /// Bounded at [`MAX_TRACKED_CORRELATIONS`] — see the module docs for the
 /// refuse-never-evict rationale.
 pub struct CorrelationTracker {
-    /// Maps correlation_id (our UUID, inline) → order_id (Dhan's ID).
-    index: HashMap<CorrelationKey, String, ahash::RandomState>,
+    /// Maps correlation_id (our UUID, inline) → single order_id or multi-slice sentinel.
+    index: HashMap<CorrelationKey, CorrelationTarget, ahash::RandomState>,
     /// Ids drawn ahead of use; see [`CORRELATION_ID_POOL_SIZE`].
     id_pool: Vec<[u8; DHAN_CORRELATION_ID_MAX_LENGTH]>,
 }
@@ -198,8 +211,10 @@ impl CorrelationTracker {
         for index in 0..capacity {
             let mut bytes = [0u8; DHAN_CORRELATION_ID_MAX_LENGTH];
             bytes[..8].copy_from_slice(&(index as u64).to_le_bytes());
-            self.index
-                .insert(CorrelationKey { len: 8, bytes }, String::new());
+            self.index.insert(
+                CorrelationKey { len: 8, bytes },
+                CorrelationTarget::Single(String::new()),
+            );
         }
         self.index.clear();
     }
@@ -289,8 +304,12 @@ impl CorrelationTracker {
 
         // An overwrite is not new capacity, so it is checked FIRST — a
         // full tracker must still accept updates for orders it already holds.
+        // Never downgrade a MultiSlice sentinel back to Single: once shared
+        // across slices, single-order correlation fallback stays disabled.
         if let Some(slot) = self.index.get_mut(&key) {
-            *slot = order_id;
+            if !matches!(slot, CorrelationTarget::MultiSlice) {
+                *slot = CorrelationTarget::Single(order_id);
+            }
             return TrackOutcome::Replaced;
         }
 
@@ -311,16 +330,86 @@ impl CorrelationTracker {
             return TrackOutcome::CapacityExhausted;
         }
 
-        self.index.insert(key, order_id);
+        self.index.insert(key, CorrelationTarget::Single(order_id));
         TrackOutcome::Tracked
+    }
+
+    /// Marks `correlation_id` as shared across multiple sliced orders so
+    /// [`Self::get_order_id`] refuses single-order fallback resolution and
+    /// [`Self::is_multi_slice`] returns `true`. Bounded by [`MAX_TRACKED_CORRELATIONS`].
+    pub fn track_multi_slice(&mut self, correlation_id: &str) -> TrackOutcome {
+        let Some(key) = CorrelationKey::new(correlation_id) else {
+            metrics::counter!("tv_oms_correlations_refused_total", "reason" => "id_too_long")
+                .increment(1);
+            error!(
+                code = ErrorCode::OmsGapIdempotency.code_str(),
+                correlation_id = %correlation_id,
+                len = correlation_id.len(),
+                max_len = DHAN_CORRELATION_ID_MAX_LENGTH,
+                "REFUSED to track multi-slice correlation — id exceeds Dhan correlationId limit"
+            );
+            return TrackOutcome::IdTooLong;
+        };
+
+        if let Some(slot) = self.index.get_mut(&key) {
+            *slot = CorrelationTarget::MultiSlice;
+            return TrackOutcome::Replaced;
+        }
+
+        if self.index.len() >= MAX_TRACKED_CORRELATIONS {
+            metrics::counter!("tv_oms_correlations_refused_total", "reason" => "capacity")
+                .increment(1);
+            error!(
+                code = ErrorCode::OmsGapIdempotency.code_str(),
+                correlation_id = %correlation_id,
+                cap = MAX_TRACKED_CORRELATIONS,
+                live = self.index.len(),
+                "REFUSED to track multi-slice correlation — tracker is at capacity"
+            );
+            return TrackOutcome::CapacityExhausted;
+        }
+
+        self.index.insert(key, CorrelationTarget::MultiSlice);
+        TrackOutcome::Tracked
+    }
+
+    /// Returns `true` when `correlation_id` is tracked as a multi-slice correlation ID. O(1).
+    #[must_use]
+    pub fn is_multi_slice(&self, correlation_id: &str) -> bool {
+        CorrelationKey::new(correlation_id)
+            .and_then(|key| self.index.get(&key))
+            .is_some_and(|target| matches!(target, CorrelationTarget::MultiSlice))
+    }
+
+    /// Returns all currently tracked [`CorrelationTarget::MultiSlice`] correlation
+    /// IDs in deterministic sorted order, bounded by [`MAX_TRACKED_CORRELATIONS`].
+    ///
+    /// Cold path — called when capturing a crash-safe OMS snapshot.
+    // O(1) EXEMPT: cold-path crash-safe snapshot, bounded by MAX_TRACKED_CORRELATIONS
+    #[must_use]
+    pub fn multi_slice_correlations(&self) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .index
+            .iter()
+            .filter_map(|(key, target)| match target {
+                CorrelationTarget::MultiSlice => key.as_str().map(str::to_owned),
+                CorrelationTarget::Single(_) => None,
+            })
+            .take(MAX_TRACKED_CORRELATIONS)
+            .collect();
+        out.sort();
+        out
     }
 
     /// Looks up the order ID for a given correlation ID. O(1) average.
     ///
-    /// An ID too long to have been storable returns `None` — consistent with
-    /// the [`TrackOutcome::IdTooLong`] refusal, never a truncated near-match.
+    /// Returns `None` for unknown IDs, IDs exceeding the Dhan length limit, and
+    /// multi-slice correlation IDs (which do not uniquely identify one slice).
     pub fn get_order_id(&self, correlation_id: &str) -> Option<&String> {
-        self.index.get(&CorrelationKey::new(correlation_id)?)
+        match self.index.get(&CorrelationKey::new(correlation_id)?) {
+            Some(CorrelationTarget::Single(order_id)) => Some(order_id),
+            Some(CorrelationTarget::MultiSlice) | None => None,
+        }
     }
 
     /// Returns true if the correlation ID is tracked. O(1) average.
@@ -775,5 +864,77 @@ mod tests {
             assert_eq!(by_ref.get_order_id(corr), by_value.get_order_id(corr));
         }
         assert_eq!(by_ref.get_order_id("corr-a"), Some(&"order-2".to_owned()));
+    }
+
+    #[test]
+    fn test_track_multi_slice_and_is_multi_slice_refuse_single_order_fallback() {
+        let mut tracker = CorrelationTracker::new();
+        assert_eq!(
+            tracker.track_multi_slice("corr-slice-1"),
+            TrackOutcome::Tracked
+        );
+        assert!(tracker.is_multi_slice("corr-slice-1"));
+        assert!(tracker.contains("corr-slice-1"));
+        assert!(
+            tracker.get_order_id("corr-slice-1").is_none(),
+            "multi-slice correlation must never resolve to a single slice order"
+        );
+        assert_eq!(
+            tracker.track_multi_slice("corr-slice-1"),
+            TrackOutcome::Replaced
+        );
+
+        // Single-order correlation upgrades cleanly to multi-slice.
+        assert_eq!(
+            tracker.track("corr-upgrade".to_owned(), "ORD-1".to_owned()),
+            TrackOutcome::Tracked
+        );
+        assert!(!tracker.is_multi_slice("corr-upgrade"));
+        assert_eq!(
+            tracker.track_multi_slice("corr-upgrade"),
+            TrackOutcome::Replaced
+        );
+        assert!(tracker.is_multi_slice("corr-upgrade"));
+        assert!(tracker.get_order_id("corr-upgrade").is_none());
+
+        // track_ref / track MUST NEVER downgrade a MultiSlice sentinel back to Single.
+        assert_eq!(
+            tracker.track_ref("corr-upgrade", "ORD-LATE".to_owned()),
+            TrackOutcome::Replaced
+        );
+        assert!(tracker.is_multi_slice("corr-upgrade"));
+        assert!(
+            tracker.get_order_id("corr-upgrade").is_none(),
+            "track_ref must never downgrade MultiSlice back to Single"
+        );
+        assert_eq!(
+            tracker.track("corr-slice-1".to_owned(), "ORD-SINGLE".to_owned()),
+            TrackOutcome::Replaced
+        );
+        assert!(tracker.is_multi_slice("corr-slice-1"));
+        assert!(tracker.get_order_id("corr-slice-1").is_none());
+
+        // Single-only correlation is excluded from multi_slice_correlations();
+        // returned list is deterministic and sorted.
+        assert_eq!(
+            tracker.track("corr-single-only".to_owned(), "ORD-S".to_owned()),
+            TrackOutcome::Tracked
+        );
+        assert_eq!(
+            tracker.multi_slice_correlations(),
+            vec!["corr-slice-1".to_owned(), "corr-upgrade".to_owned()]
+        );
+
+        // Over-long ID refused cleanly.
+        let too_long = "z".repeat(DHAN_CORRELATION_ID_MAX_LENGTH + 1);
+        assert_eq!(
+            tracker.track_multi_slice(&too_long),
+            TrackOutcome::IdTooLong
+        );
+        assert!(!tracker.is_multi_slice(&too_long));
+
+        tracker.clear();
+        assert!(!tracker.is_multi_slice("corr-slice-1"));
+        assert!(tracker.multi_slice_correlations().is_empty());
     }
 }

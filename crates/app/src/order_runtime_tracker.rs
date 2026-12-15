@@ -721,7 +721,6 @@ async fn drive_collected_due(
         return;
     }
     let due = std::mem::take(&mut tracker.due);
-    let mut changed = false;
     for (id, kind) in &due {
         match kind {
             StepKind::Wait => {}
@@ -738,23 +737,28 @@ async fn drive_collected_due(
                 );
             }
             StepKind::Resend => {
-                changed |=
+                let (cancelled_old, placed_new) =
                     resend(tracker, oms, risk, self_test, ctx, id, now_us, secs_of_day).await;
                 tracker.ensure_heap_synced(id);
+                if cancelled_old {
+                    book.sync_pending_paper_order(oms, id, None);
+                }
+                if let Some(new_id) = placed_new {
+                    book.sync_pending_paper_order(oms, &new_id, None);
+                }
             }
             StepKind::PlacePending => {
-                changed |=
-                    place_pending(tracker, oms, risk, self_test, ctx, id, now_us, secs_of_day)
-                        .await;
+                if let Some(new_id) =
+                    place_pending(tracker, oms, risk, self_test, ctx, id, now_us, secs_of_day).await
+                {
+                    book.sync_pending_paper_order(oms, &new_id, None);
+                }
                 tracker.ensure_heap_synced(id);
             }
         }
     }
     tracker.due = due;
     tracker.due.clear();
-    if changed {
-        book.rebuild_pending_paper(oms);
-    }
 }
 
 /// Stops asking for a re-send of `id` (left open, or alerted already).
@@ -763,7 +767,8 @@ fn stop_watch(tracker: &mut OrderTracker, id: &str) {
 }
 
 /// Cancels the open remainder of `id` and sends what [`plan_send`] allows as
-/// MARKET. Returns whether the order set changed.
+/// MARKET. Returns `(old_cancelled, newly_placed_order_id)` so the caller can
+/// sync `pending_paper` in O(1) without a full book rebuild.
 // APPROVED: argument list mirrors the single-owner loop's split borrows
 #[allow(clippy::too_many_arguments)]
 async fn resend(
@@ -775,17 +780,17 @@ async fn resend(
     id: &str,
     now_us: i64,
     secs_of_day: u32,
-) -> bool {
+) -> (bool, Option<String>) {
     let Some(order) = oms.order(id) else {
         tracker.remove_watch(id);
-        return false;
+        return (false, None);
     };
     let remaining = order.quantity.saturating_sub(order.traded_qty);
     let shape = OrderShape::of(order);
     if remaining <= 0 {
         // Nothing left to send: stop asking (the order ends on its next update).
         stop_watch(tracker, id);
-        return false;
+        return (false, None);
     }
     if !oms.is_dry_run() {
         // Live, a cancel returns when the request is sent, not when it has
@@ -800,14 +805,14 @@ async fn resend(
             "order tracker: live order still open at 30 s; not re-sent without a \
              confirmed cancel"
         );
-        return false;
+        return (false, None);
     }
     let cutoff = no_orders_cutoff_secs_ist(&ctx.calendar, now_us);
     if secs_of_day >= cutoff {
         // Never sent at or after session close (15:30 regular, Muhurat end on Muhurat days).
         stop_watch(tracker, id);
         info!(order_id = %id, cutoff_secs_ist = cutoff, "order tracker: open order not re-sent after session cutoff");
-        return false;
+        return (false, None);
     }
     match oms.cancel_order(id).await {
         Ok(()) => {}
@@ -815,12 +820,12 @@ async fn resend(
             tracker.mutate_watch(id, |w| {
                 w.retry_at_us = now_us.saturating_add(RETRY_AFTER_US);
             });
-            return false;
+            return (false, None);
         }
         Err(OmsError::OrderTerminal { .. }) => {
             // It ended meanwhile.
             tracker.remove_watch(id);
-            return false;
+            return (false, None);
         }
         Err(err) => {
             stop_watch(tracker, id);
@@ -832,7 +837,7 @@ async fn resend(
                 ?err,
                 "OMS-GAP-01: open order could not be cancelled for its re-send; left open"
             );
-            return false;
+            return (false, None);
         }
     }
     // The fill state the cancel left (dry-run: exact).
@@ -841,7 +846,7 @@ async fn resend(
         .map_or(remaining, |o| o.quantity.saturating_sub(o.traded_qty));
     let waited_on_by_self_test = names_order(self_test, id);
     tracker.mutate_watch(id, |w| w.self_test = waited_on_by_self_test);
-    match plan_send(&shape, remaining, risk, ctx) {
+    let placed_new = match plan_send(&shape, remaining, risk, ctx) {
         SendPlan::Send(qty) => {
             if qty < remaining {
                 report_not_resent(id, remaining.saturating_sub(qty), "above_position");
@@ -856,7 +861,7 @@ async fn resend(
                 resends,
                 now_us,
             )
-            .await;
+            .await
         }
         SendPlan::Nothing(reason) => {
             tracker.remove_watch(id);
@@ -868,14 +873,15 @@ async fn resend(
                     super::SKIP_TEXT_FEED_TIME,
                 );
             }
+            None
         }
-    }
-    true
+    };
+    (true, placed_new)
 }
 
 /// Sends again a remainder already cancelled (an earlier re-send refused by
 /// a gate that clears with time), re-deciding with [`plan_send`] each time.
-/// Returns whether the order set changed.
+/// Returns the newly placed order id when placement succeeded.
 // APPROVED: argument list mirrors the single-owner loop's split borrows
 #[allow(clippy::too_many_arguments)]
 async fn place_pending(
@@ -887,16 +893,14 @@ async fn place_pending(
     id: &str,
     now_us: i64,
     secs_of_day: u32,
-) -> bool {
-    let Some(watch) = tracker.get_watch(id) else {
-        return false;
-    };
+) -> Option<String> {
+    let watch = tracker.get_watch(id)?;
     let qty = watch.resend_pending_qty;
     let shape = match oms.order(id) {
         Some(order) => OrderShape::of(order),
         None => {
             tracker.remove_watch(id);
-            return false;
+            return None;
         }
     };
     if watch.self_test && !names_order(self_test, id) {
@@ -904,7 +908,7 @@ async fn place_pending(
         // not sent again.
         tracker.remove_watch(id);
         report_not_resent(id, qty, "self_test_ended");
-        return false;
+        return None;
     }
     let cutoff = no_orders_cutoff_secs_ist(&ctx.calendar, now_us);
     if secs_of_day >= cutoff {
@@ -918,7 +922,7 @@ async fn place_pending(
             cutoff_secs_ist = cutoff,
             "OMS-GAP-01: cancelled remainder not sent again before session cutoff"
         );
-        return false;
+        return None;
     }
     match plan_send(&shape, qty, risk, ctx) {
         SendPlan::Send(send) => {
@@ -934,8 +938,7 @@ async fn place_pending(
                 watch.resends,
                 now_us,
             )
-            .await;
-            true
+            .await
         }
         SendPlan::Nothing(reason) => {
             tracker.remove_watch(id);
@@ -947,13 +950,14 @@ async fn place_pending(
                     super::SKIP_TEXT_FEED_TIME,
                 );
             }
-            false
+            None
         }
     }
 }
 
 /// Places `request` as the next re-send of `old_id`; on a refusal that
 /// clears with time keeps the quantity pending and retries in 1 s.
+/// Returns `Some(new_id)` when the replacement order was accepted by the OMS.
 async fn place_again(
     tracker: &mut OrderTracker,
     oms: &mut OrderManagementSystem,
@@ -962,7 +966,7 @@ async fn place_again(
     request: PlaceOrderRequest,
     resends: u8,
     now_us: i64,
-) {
+) -> Option<String> {
     let qty = request.quantity;
     match oms.place_order(request).await {
         Ok(new_id) => {
@@ -981,12 +985,14 @@ async fn place_again(
                 attempt,
                 "order tracker: unfilled order cancelled and sent again as MARKET"
             );
+            Some(new_id)
         }
         Err(err) if refusal_clears_with_time(&err) => {
             tracker.mutate_watch(old_id, |w| {
                 w.resend_pending_qty = qty;
                 w.retry_at_us = now_us.saturating_add(RETRY_AFTER_US);
             });
+            None
         }
         Err(err) => {
             tracker.remove_watch(old_id);
@@ -999,6 +1005,7 @@ async fn place_again(
                 ?err,
                 "OMS-GAP-01: cancelled remainder could not be sent again"
             );
+            None
         }
     }
 }

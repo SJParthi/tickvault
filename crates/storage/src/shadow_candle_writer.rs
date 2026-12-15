@@ -972,13 +972,23 @@ impl ShadowCandleWriter {
             (TickIlpEncoder::Library, _) => Sender::from_conf(conf)
                 .map(|s| TickIlpSender::Library(Box::new(s))) // APPROVED: cold reconnect only
                 .context("shadow reconnect: ILP sender rebuild failed")?,
-            (TickIlpEncoder::Own, Some((host, port))) => RawIlpSender::new(host, *port)
-                .map(TickIlpSender::Own)
-                .map_err(|err| anyhow::anyhow!("shadow reconnect: own ILP sender: {err}"))?,
+            (TickIlpEncoder::Own, Some((host, port))) => RawIlpSender::with_timeouts(
+                host,
+                *port,
+                std::time::Duration::from_millis(SEAL_FLUSH_REQUEST_TIMEOUT_MS),
+                SEAL_FLUSH_REQUEST_MIN_THROUGHPUT_BYTES_PER_SEC,
+            )
+            .map(TickIlpSender::Own)
+            .context("shadow reconnect: own ILP sender")?,
             (TickIlpEncoder::Own, None) => {
-                return Err(anyhow::anyhow!(
-                    "shadow reconnect: own ILP sender has no endpoint (disconnected test writer)"
-                ));
+                return Err(anyhow::Error::new(crate::tick_ilp::TickIlpError::Send(
+                    crate::tick_ilp::RawSendError {
+                        message: "shadow reconnect: own ILP sender has no endpoint (disconnected test writer)"
+                            .to_owned(),
+                        status: None,
+                        retryable: true,
+                    },
+                )));
             }
         };
         self.sender = Some(new_sender);
@@ -1694,6 +1704,39 @@ mod tests {
         assert!(
             cycle_ms < crate::seal_writer_loop::FINAL_DRAIN_BUDGET_SECS * 1_000,
             "one failed flush cycle can block {cycle_ms} ms, past the {} s shutdown drain",
+            crate::seal_writer_loop::FINAL_DRAIN_BUDGET_SECS
+        );
+    }
+
+    #[test]
+    fn test_regression_own_encoder_flush_cycle_fits_the_shutdown_drain_budget() {
+        const SIX_POINT_FIVE_MIB: usize = 6_815_744;
+        let cfg = QuestDbConfig {
+            host: "127.0.0.1".to_owned(),
+            http_port: 1,
+            pg_port: 1,
+            ilp_port: 1,
+        };
+        let writer =
+            ShadowCandleWriter::new_with_encoder(&cfg, TickIlpEncoder::Own).expect("own writer");
+        let per_attempt = match writer.sender.as_ref() {
+            Some(TickIlpSender::Own(raw)) => raw.timeout_for(SIX_POINT_FIVE_MIB),
+            other => panic!("expected Own sender, got {other:?}"),
+        };
+        assert_eq!(
+            per_attempt,
+            std::time::Duration::from_millis(6_625),
+            "6.5 MiB batch on Own encoder must time out in 6.625s, not 30s"
+        );
+        let attempts = crate::ilp_flush_reconnect::ILP_FLUSH_RECONNECT_MAX_RETRIES as u64 + 1;
+        let backoff_ms: u64 = crate::ilp_flush_reconnect::ILP_FLUSH_RECONNECT_BACKOFF_MS
+            .iter()
+            .sum();
+        let cycle_ms =
+            attempts * u64::try_from(per_attempt.as_millis()).unwrap_or(u64::MAX) + backoff_ms;
+        assert!(
+            cycle_ms < crate::seal_writer_loop::FINAL_DRAIN_BUDGET_SECS * 1_000,
+            "Own encoder failed flush cycle can block {cycle_ms} ms, past the {} s shutdown drain",
             crate::seal_writer_loop::FINAL_DRAIN_BUDGET_SECS
         );
     }

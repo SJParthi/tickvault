@@ -182,6 +182,12 @@ impl ReadinessRefusal {
     }
 }
 
+/// Maximum tolerated backward wall-clock delta (seconds) between a reader's
+/// `now_epoch_s` and the probe's `last_ok` / `stamped` timestamps before
+/// failing closed. Absorbs benign 1–2s second-boundary reader/writer races
+/// while still failing closed on real backward NTP steps.
+pub const MAX_BACKWARD_SKEW_SECS: u64 = 2;
+
 /// PURE per-order gate. O(1), atomics + saturating arithmetic, NO I/O
 /// (RAM-first). Evaluation order, first failure wins: probed → fresh
 /// (`now − last_ok ≤ MAX_AGE`) → profile_ok → effective headroom
@@ -201,6 +207,11 @@ pub fn evaluate_order_readiness(
     if last_attempt == 0 || last_ok == 0 {
         return Err(ReadinessRefusal::NeverProbed);
     }
+    // Fail closed on real backward wall-clock (NTP) jumps while tolerating a
+    // benign <= MAX_BACKWARD_SKEW_SECS second-boundary reader/writer race.
+    if last_ok.saturating_sub(now_epoch_s) > MAX_BACKWARD_SKEW_SECS {
+        return Err(ReadinessRefusal::Stale { age_secs: u64::MAX });
+    }
     let age = now_epoch_s.saturating_sub(last_ok);
     if age > ORDER_READINESS_MAX_AGE_SECS {
         return Err(ReadinessRefusal::Stale { age_secs: age });
@@ -209,6 +220,9 @@ pub fn evaluate_order_readiness(
         return Err(ReadinessRefusal::ProfileInvalid);
     }
     let (headroom, stamped) = unpack_headroom(state.headroom_packed.load(ORD));
+    if stamped.saturating_sub(now_epoch_s) > MAX_BACKWARD_SKEW_SECS {
+        return Err(ReadinessRefusal::Stale { age_secs: u64::MAX });
+    }
     let elapsed = now_epoch_s.saturating_sub(stamped);
     let effective = headroom.saturating_sub(elapsed);
     if effective < ORDER_TOKEN_HEADROOM_MIN_SECS {
@@ -602,14 +616,94 @@ mod tests {
     #[test]
     fn test_evaluate_order_readiness_zero_and_u64_max_now_saturate() {
         let state = ready_state(1_000);
-        // now = 0 (before stamp): saturating_sub keeps age 0 -> but last_ok=1000
-        // fresh; headroom elapsed saturates to 0 -> passes (no panic).
-        let _ = evaluate_order_readiness(&state, 0);
+        // now = 0 (before stamp): fail-closed on backward clock jump.
+        assert_eq!(
+            evaluate_order_readiness(&state, 0),
+            Err(ReadinessRefusal::Stale { age_secs: u64::MAX })
+        );
         // now = u64::MAX: huge age -> Stale, no overflow panic.
         assert!(matches!(
             evaluate_order_readiness(&state, u64::MAX),
             Err(ReadinessRefusal::Stale { .. })
         ));
+    }
+
+    #[test]
+    fn test_evaluate_order_readiness_backward_clock_jump_fails_closed() {
+        // Case 1: benign 1s/2s second-boundary reader/writer race vs last_ok -> Ok,
+        // while real backward NTP jumps (3s, 10s, 500s) fail closed.
+        let state = ready_state(10_000);
+        assert_eq!(evaluate_order_readiness(&state, 10_000), Ok(()));
+        assert_eq!(
+            evaluate_order_readiness(&state, 9_999),
+            Ok(()),
+            "1s second-boundary race must be tolerated"
+        );
+        assert_eq!(
+            evaluate_order_readiness(&state, 10_000 - MAX_BACKWARD_SKEW_SECS),
+            Ok(()),
+            "2s boundary skew must be tolerated"
+        );
+        assert_eq!(
+            evaluate_order_readiness(&state, 10_000 - MAX_BACKWARD_SKEW_SECS - 1),
+            Err(ReadinessRefusal::Stale { age_secs: u64::MAX }),
+            "3s backward jump must fail closed"
+        );
+        assert_eq!(
+            evaluate_order_readiness(&state, 9_990),
+            Err(ReadinessRefusal::Stale { age_secs: u64::MAX }),
+            "10s backward jump must fail closed"
+        );
+        assert_eq!(
+            evaluate_order_readiness(&state, 9_500),
+            Err(ReadinessRefusal::Stale { age_secs: u64::MAX })
+        );
+
+        // Case 2: now >= last_ok, checking headroom stamped skew tolerance (1s/2s Ok, 3s+/10s Err).
+        let skewed = ready_state(10_000);
+        skewed
+            .headroom_packed
+            .store(pack_headroom(20_000, 10_050), ORD);
+        assert_eq!(evaluate_order_readiness(&skewed, 10_050), Ok(()));
+        assert_eq!(evaluate_order_readiness(&skewed, 10_049), Ok(()));
+        assert_eq!(
+            evaluate_order_readiness(&skewed, 10_050 - MAX_BACKWARD_SKEW_SECS),
+            Ok(())
+        );
+        assert_eq!(
+            evaluate_order_readiness(&skewed, 10_050 - MAX_BACKWARD_SKEW_SECS - 1),
+            Err(ReadinessRefusal::Stale { age_secs: u64::MAX })
+        );
+        assert_eq!(
+            evaluate_order_readiness(&skewed, 10_040),
+            Err(ReadinessRefusal::Stale { age_secs: u64::MAX })
+        );
+        assert_eq!(
+            evaluate_order_readiness(&skewed, 10_010),
+            Err(ReadinessRefusal::Stale { age_secs: u64::MAX })
+        );
+    }
+
+    #[test]
+    fn test_clear_refusal_latch_returns_prior_state_and_resets() {
+        let state = OrderReadinessState::new();
+        assert!(
+            !state.clear_refusal_latch(),
+            "clearing an unlatched state returns false"
+        );
+        assert!(state.latch_refusal());
+        assert!(
+            state.clear_refusal_latch(),
+            "clearing a latched state returns true"
+        );
+        assert!(
+            !state.clear_refusal_latch(),
+            "second clear is idempotent and returns false"
+        );
+        assert!(
+            state.latch_refusal(),
+            "latch is re-armed after clear_refusal_latch"
+        );
     }
 
     #[test]

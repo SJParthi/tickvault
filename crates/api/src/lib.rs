@@ -692,8 +692,12 @@ mod tests {
         let _router = build_router_with_auth(state, &[], auth_config, false);
     }
 
-    #[test]
-    fn test_build_router_smoke_test_dry_run() {
+    #[tokio::test]
+    async fn test_build_router_smoke_test_dry_run() {
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use tower::ServiceExt;
+
         let state = state::SharedAppState::new(
             tickvault_common::config::QuestDbConfig {
                 host: "127.0.0.1".to_string(),
@@ -722,8 +726,35 @@ mod tests {
             },
             std::sync::Arc::new(state::SystemHealthStatus::new()),
         );
-        // dry_run=true → TV_API_TOKEN not needed
-        let _router = build_router(state, &[], true);
+        // dry_run=true → TV_API_TOKEN not needed; verify the built router
+        // actually serves /health with 200 OK and Cache-Control: no-store.
+        let router = build_router(state, &[], true);
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .uri("/health")
+                    .body(Body::empty())
+                    .expect("build /health request"),
+            )
+            .await
+            .expect("oneshot /health");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response
+                .headers()
+                .get(axum::http::header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("read /health body");
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&body).expect("/health returns valid JSON");
+        assert!(
+            parsed.get("status").is_some(),
+            "/health JSON must include status field: {parsed}"
+        );
     }
 
     #[tokio::test]

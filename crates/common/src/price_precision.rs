@@ -240,10 +240,15 @@ fn f32_to_f64_clean_via_text(v: f32) -> f64 {
 #[inline]
 #[must_use]
 pub fn round_to_2dp(value: f64) -> f64 {
-    if !value.is_finite() {
+    if !value.is_finite() || value.abs() >= 1_125_899_906_842_624.0 {
         return value;
     }
-    let rounded = (value * 100.0).round() / 100.0;
+    let rounded = if value.abs() >= 45_035_996_273_704.0 {
+        let int = value.trunc();
+        int + ((value - int) * 100.0).round() / 100.0
+    } else {
+        (value * 100.0).round() / 100.0
+    };
     if rounded == 0.0 { 0.0 } else { rounded }
 }
 
@@ -337,15 +342,70 @@ mod tests {
 
     #[test]
     fn test_round_to_2dp_normalises_negative_zero() {
-        let r = round_to_2dp(-0.0001);
-        assert_eq!(r, 0.0);
-        assert!(r.is_sign_positive(), "must normalise -0.0 -> 0.0");
+        for input in [-0.0_f64, -0.0001_f64] {
+            let r = round_to_2dp(input);
+            assert_eq!(r, 0.0);
+            assert!(
+                r.is_sign_positive(),
+                "must normalise {input} -> +0.0, got {r:?}"
+            );
+        }
     }
 
     #[test]
     fn test_round_to_2dp_passes_through_non_finite() {
         assert!(round_to_2dp(f64::NAN).is_nan());
-        assert!(round_to_2dp(f64::INFINITY).is_infinite());
+        assert_eq!(round_to_2dp(f64::INFINITY), f64::INFINITY);
+        assert_eq!(round_to_2dp(f64::NEG_INFINITY), f64::NEG_INFINITY);
+    }
+
+    #[test]
+    fn test_round_to_2dp_large_finite_magnitudes_do_not_overflow_or_corrupt() {
+        for v in [
+            f64::MAX,
+            f64::MIN,
+            1e307,
+            -1e307,
+            4_503_599_627_370_496.0,
+            -4_503_599_627_370_496.0,
+            // 2^52 - 1 (previously corrupted by `(v * 100.0).round() / 100.0` losing precision above 2^53)
+            4_503_599_627_370_495.0,
+            -4_503_599_627_370_495.0,
+            4_503_599_627_370_495.5,
+            -4_503_599_627_370_495.5,
+            // 2^50 boundary (ULP >= 0.25 -> already exact at 2dp)
+            1_125_899_906_842_624.0,
+            -1_125_899_906_842_624.0,
+            // 2^50 - 2 and 2^49 - 1 inside the trunc()+fract() band [45_035_996_273_704.0, 2^50)
+            1_125_899_906_842_622.0,
+            -1_125_899_906_842_622.0,
+            562_949_953_421_311.0,
+            -562_949_953_421_311.0,
+        ] {
+            let r = round_to_2dp(v);
+            assert!(
+                r.is_finite(),
+                "round_to_2dp({v:e}) must stay finite, got {r}"
+            );
+            assert_eq!(
+                r, v,
+                "round_to_2dp({v}) must preserve exact value without corruption, got {r}"
+            );
+        }
+        // Inside [45_035_996_273_704.0, 2^50), fractional parts round to 2dp via trunc()+fract().
+        assert_eq!(
+            round_to_2dp(45_035_996_273_705.0 + 0.5),
+            45_035_996_273_705.5
+        );
+        assert_eq!(
+            round_to_2dp(-(45_035_996_273_705.0 + 0.5)),
+            -45_035_996_273_705.5
+        );
+        // At 45_035_996_273_704.0 (ULP = 1/128 = 0.0078125), fractional 1/128 rounds to 0.01.
+        assert_eq!(
+            round_to_2dp(45_035_996_273_704.0 + (1.0 / 128.0)),
+            45_035_996_273_704.0 + 0.01
+        );
     }
 
     #[test]

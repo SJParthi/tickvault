@@ -1401,26 +1401,40 @@ mod tests {
     // file-local mock HTTP server (same idiom as tick_persistence::tests).
     // ========================================================================
 
-    const P2C_HTTP_200: &str = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}";
-    const P2C_HTTP_400: &str =
-        "HTTP/1.1 400 Bad Request\r\nContent-Length: 13\r\n\r\n{\"error\":\"x\"}";
+    const P2C_HTTP_200: &str =
+        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{}";
+    const P2C_HTTP_400: &str = "HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 13\r\n\r\n{\"error\":\"x\"}";
 
-    async fn p2c_spawn_mock_http(response: &'static str) -> u16 {
+    async fn p2c_spawn_counting_mock_http(
+        response: &'static str,
+    ) -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_bg = std::sync::Arc::clone(&seen);
         tokio::spawn(async move {
             loop {
                 if let Ok((mut stream, _)) = listener.accept().await {
+                    let seen_conn = std::sync::Arc::clone(&seen_bg);
                     tokio::spawn(async move {
                         use tokio::io::{AsyncReadExt, AsyncWriteExt};
                         let mut buf = [0u8; 8192];
-                        let _ = stream.read(&mut buf).await;
+                        let n = stream.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                        seen_conn
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .push(req);
                         let _ = stream.write_all(response.as_bytes()).await;
                     });
                 }
             }
         });
-        port
+        (port, seen)
+    }
+
+    async fn p2c_spawn_mock_http(response: &'static str) -> u16 {
+        p2c_spawn_counting_mock_http(response).await.0
     }
 
     fn p2c_cfg(http_port: u16) -> QuestDbConfig {
@@ -1432,25 +1446,53 @@ mod tests {
         }
     }
 
-    /// P2c: the 21-table DDL walk (CREATE + DEDUP + self-heal ALTERs)
-    /// completes without panic against a 200-everything QuestDB.
+    /// P2c: the candle-table DDL walk (CREATE + DEDUP + self-heal ALTERs)
+    /// completes without panic against a 200-everything QuestDB, issuing CREATE
+    /// and DEDUP statements for every emitted candle table.
     #[tokio::test]
     async fn test_ensure_shadow_candle_tables_with_mock_200() {
-        let port = p2c_spawn_mock_http(P2C_HTTP_200).await;
+        let (port, seen) = p2c_spawn_counting_mock_http(P2C_HTTP_200).await;
         assert!(ensure_shadow_candle_tables(&p2c_cfg(port)).await);
         // Audit PR31a: a fully accepted ensure opens the candle writer's gate.
         // Only the set direction is asserted: the latch is process-wide and
         // never cleared, so "still false after a refusal" is not observable
         // once any test in this binary has run this one.
         assert!(CANDLE_TABLES_KEYED.load(std::sync::atomic::Ordering::Acquire));
+        let reqs = seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let expected_tables = emitted_candle_table_names().len();
+        assert_eq!(
+            reqs.iter().filter(|r| r.contains("CREATE")).count(),
+            expected_tables,
+            "must issue one CREATE TABLE per emitted candle table"
+        );
+        assert_eq!(
+            reqs.iter()
+                .filter(|r| r.contains("ALTER") && r.contains("DEDUP"))
+                .count(),
+            expected_tables,
+            "must issue one ALTER DEDUP ENABLE per emitted candle table"
+        );
     }
 
     /// P2c: a 400-everything QuestDB exercises every error/warn arm of the
-    /// DDL walk; the function is best-effort and must not panic or hang.
+    /// DDL walk; the function returns `false` and must not panic or hang.
     #[tokio::test]
     async fn test_ensure_shadow_candle_tables_with_mock_400() {
-        let port = p2c_spawn_mock_http(P2C_HTTP_400).await;
-        ensure_shadow_candle_tables(&p2c_cfg(port)).await;
+        let (port, seen) = p2c_spawn_counting_mock_http(P2C_HTTP_400).await;
+        assert!(
+            !ensure_shadow_candle_tables(&p2c_cfg(port)).await,
+            "400-everything QuestDB must report unkeyed (false)"
+        );
+        assert!(
+            !seen
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty(),
+            "must have attempted DDL queries against the mock server"
+        );
     }
 
     /// P2c: legacy-drop marker lifecycle — first run (marker absent) sweeps
