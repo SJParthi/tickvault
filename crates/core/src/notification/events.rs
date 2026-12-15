@@ -2542,7 +2542,7 @@ impl NotificationEvent {
                      Skew: {skew_secs:+.3}s (threshold ±{threshold_secs:.2}s)\n\
                      IST timestamp math + DEDUP keys cannot be trusted.\n\
                      Run on host: `chronyc tracking` then `chronyc -a makestep`.\n\
-                     Restart the app once `Last offset` < {threshold_secs:.2}s."
+                     Restart the app once `Last offset` &lt; {threshold_secs:.2}s."
                 )
             }
             Self::ShutdownInitiated { class } => match class {
@@ -2574,7 +2574,7 @@ impl NotificationEvent {
                 failed,
             } => {
                 let total = checks_passed + checks_failed;
-                let failed_list = failed.join(", ");
+                let failed_list = html_escape(&failed.join(", "));
                 format!(
                     "<b>Market-open self-test DEGRADED @ 09:16 IST</b>\n\
                      {checks_passed}/{total} sub-checks green; {checks_failed} failed.\n\
@@ -2587,7 +2587,7 @@ impl NotificationEvent {
                 checks_failed,
                 failed,
             } => {
-                let failed_list = failed.join(", ");
+                let failed_list = html_escape(&failed.join(", "));
                 format!(
                     "<b>MARKET-OPEN SELF-TEST CRITICAL @ 09:16 IST</b>\n\
                      {checks_failed} sub-check(s) failed (≥1 critical).\n\
@@ -5418,20 +5418,38 @@ mod tests {
     /// Strip valid `<b>`/`</b>` tags, then assert no other `<` / `>` remain.
     #[test]
     fn test_realtime_guarantee_critical_body_has_no_unescaped_html_brackets() {
-        let event = NotificationEvent::RealtimeGuaranteeCritical {
-            score: 0.0,
-            weakest: "phase2_health",
-        };
-        let body = event.to_message();
-        let stripped = body.replace("<b>", "").replace("</b>", "");
-        assert!(
-            !stripped.contains('<'),
-            "Telegram HTML mode rejects unescaped '<' — body was: {body}"
-        );
-        assert!(
-            !stripped.contains('>'),
-            "Telegram HTML mode rejects unescaped '>' — body was: {body}"
-        );
+        let cases = [
+            NotificationEvent::RealtimeGuaranteeCritical {
+                score: 0.0,
+                weakest: "phase2_health",
+            },
+            NotificationEvent::BootClockSkewExceeded {
+                skew_secs: 2.345,
+                threshold_secs: 0.50,
+                source: "chronyc <tracking> & ntp".to_string(),
+            },
+            NotificationEvent::SelfTestDegraded {
+                checks_passed: 3,
+                checks_failed: 1,
+                failed: vec!["ws <lag> & db"],
+            },
+            NotificationEvent::SelfTestCritical {
+                checks_failed: 2,
+                failed: vec!["auth <401>", "clock > 1s & skew"],
+            },
+        ];
+        for event in cases {
+            let body = event.to_message();
+            let stripped = body.replace("<b>", "").replace("</b>", "");
+            assert!(
+                !stripped.contains('<'),
+                "Telegram HTML mode rejects unescaped '<' — body was: {body}"
+            );
+            assert!(
+                !stripped.contains('>'),
+                "Telegram HTML mode rejects unescaped '>' — body was: {body}"
+            );
+        }
     }
 
     /// Same regression check for the Degraded variant — its body used to

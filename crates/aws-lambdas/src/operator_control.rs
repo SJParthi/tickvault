@@ -203,6 +203,11 @@ pub const SQL_MAX_ROWS: i64 = 1000;
 const SQL_MAX_BYTES: usize = 20_000;
 const SQL_COMPLETE: &str = "\nTV_SQL_OK\n";
 const SQL_HTTP_OK: &str = "\nTV_SQL_HTTP_200\n";
+const SQL_TOO_LARGE: &str = "\nTV_SQL_TOO_LARGE\n";
+// Match qdb_console_front / qdb_console_proxy query length ceiling before URL-quoting.
+const MAX_SQL_LEN: usize = crate::qdb_console_proxy::MAX_SQL_LEN;
+// Bound authenticated JSON/base64 request bodies pre-decode (ample for a MAX_SQL_LEN query).
+const MAX_REQUEST_BODY_BYTES: usize = 128 * 1024;
 
 /// legacy: `_QDB_LINK_TTL_SECS = 90` — TTL of the one-click console link
 /// token minted by the `qdb_console_url` action. The console front Lambda
@@ -360,13 +365,81 @@ pub enum AuthFailureRecord {
     },
 }
 
+#[derive(Debug, Default)]
+struct AuthFailureState {
+    table: std::collections::HashMap<String, AuthFailures>,
+    // Min-heap of `(window_end, source)` for O(log N) amortized expiration when
+    // the table reaches `AUTH_FAILURE_MAX_SOURCES`, preventing head-of-line
+    // blocking after backward clock jumps.
+    expiry_queue: std::collections::BinaryHeap<std::cmp::Reverse<(i64, String)>>,
+}
+
+impl AuthFailureState {
+    fn push_expiry(&mut self, window_end: i64, source: String) {
+        // Bound stale heap entries accumulated by repeated `record_success` or
+        // window restarts so memory stays O(AUTH_FAILURE_MAX_SOURCES) at
+        // amortized O(log N) cost; never runs on the full-table `Untracked` path.
+        if self.expiry_queue.len() >= AUTH_FAILURE_MAX_SOURCES.saturating_mul(2) {
+            let mut kept = std::collections::HashSet::with_capacity(self.table.len());
+            self.expiry_queue
+                .retain(|std::cmp::Reverse((queued_end, src))| {
+                    let is_current = self.table.get(src).is_some_and(|e| {
+                        e.window_start.saturating_add(AUTH_FAILURE_WINDOW_SECS) == *queued_end
+                    });
+                    is_current && kept.insert(src.clone())
+                });
+        }
+        self.expiry_queue
+            .push(std::cmp::Reverse((window_end, source)));
+    }
+
+    fn prune_expired_front(&mut self, now: i64) {
+        while let Some(std::cmp::Reverse((window_end, src))) = self.expiry_queue.peek() {
+            let window_end = *window_end;
+            if window_end <= now {
+                let Some(std::cmp::Reverse((_, src))) = self.expiry_queue.pop() else {
+                    break;
+                };
+                if let Some(entry) = self.table.get(&src) {
+                    let ends = entry.window_start.saturating_add(AUTH_FAILURE_WINDOW_SECS);
+                    if now >= ends || now < entry.window_start {
+                        self.table.remove(&src);
+                    }
+                }
+                continue;
+            }
+            // Earliest window_end > now: stop in O(1) when earliest window is live.
+            // Pop only if the top entry is stale (already removed/restarted)
+            // or invalidated by a clock step-back (`now < entry.window_start`).
+            let drop_front = match self.table.get(src) {
+                None => true,
+                Some(entry) => {
+                    let ends = entry.window_start.saturating_add(AUTH_FAILURE_WINDOW_SECS);
+                    ends != window_end || now < entry.window_start
+                }
+            };
+            if !drop_front {
+                break;
+            }
+            let Some(std::cmp::Reverse((_, src))) = self.expiry_queue.pop() else {
+                break;
+            };
+            if let Some(entry) = self.table.get(&src)
+                && now < entry.window_start
+            {
+                self.table.remove(&src);
+            }
+        }
+    }
+}
+
 /// Per-container table of failed key attempts per source. Every operation
-/// takes one lock and one hash probe — O(1) — except a failure arriving
-/// while the table is full, which prunes expired windows first:
-/// O(`AUTH_FAILURE_MAX_SOURCES`), bounded, and only on that path.
+/// takes one lock and O(log N) amortized work: a failure arriving while the
+/// table is full pops only expired minimum-`window_end` entries from a min-heap
+/// and returns `Untracked` in O(1) when the earliest window is still live.
 #[derive(Debug)]
 pub struct AuthFailureGuard {
-    table: std::sync::Mutex<std::collections::HashMap<String, AuthFailures>>,
+    state: std::sync::Mutex<AuthFailureState>,
     untracked_total: std::sync::atomic::AtomicU64,
 }
 
@@ -380,27 +453,27 @@ impl AuthFailureGuard {
     /// An empty table.
     pub fn new() -> Self {
         Self {
-            table: std::sync::Mutex::new(std::collections::HashMap::new()),
+            state: std::sync::Mutex::new(AuthFailureState::default()),
             untracked_total: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
-    fn table(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<String, AuthFailures>> {
-        self.table
+    fn state(&self) -> std::sync::MutexGuard<'_, AuthFailureState> {
+        self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// May `source` present a key at `now`? An expired window is dropped.
     pub fn check(&self, source: &str, now: i64) -> AuthGate {
-        let mut table = self.table();
-        let Some(entry) = table.get(source).copied() else {
+        let mut state = self.state();
+        let Some(entry) = state.table.get(source).copied() else {
             return AuthGate::Allowed;
         };
         let ends = entry.window_start.saturating_add(AUTH_FAILURE_WINDOW_SECS);
         if now >= ends || now < entry.window_start {
             // Window over (or the clock stepped back past its start): forget.
-            table.remove(source);
+            state.table.remove(source);
             return AuthGate::Allowed;
         }
         if entry.failures >= AUTH_FAILURE_LIMIT {
@@ -414,54 +487,63 @@ impl AuthFailureGuard {
 
     /// Count one failed attempt by `source` at `now`.
     pub fn record_failure(&self, source: &str, now: i64) -> AuthFailureRecord {
-        let mut table = self.table();
-        if let Some(entry) = table.get_mut(source) {
+        let mut state = self.state();
+        let restarted = if let Some(entry) = state.table.get_mut(source) {
             let ends = entry.window_start.saturating_add(AUTH_FAILURE_WINDOW_SECS);
             if now >= ends || now < entry.window_start {
                 *entry = AuthFailures {
                     window_start: now,
                     failures: 1,
                 };
-                return AuthFailureRecord::Counted(1);
-            }
-            entry.failures = entry.failures.saturating_add(1);
-            return if entry.failures == AUTH_FAILURE_LIMIT {
-                AuthFailureRecord::LockedOut
+                true
             } else {
-                AuthFailureRecord::Counted(entry.failures)
-            };
+                entry.failures = entry.failures.saturating_add(1);
+                return if entry.failures == AUTH_FAILURE_LIMIT {
+                    AuthFailureRecord::LockedOut
+                } else {
+                    AuthFailureRecord::Counted(entry.failures)
+                };
+            }
+        } else {
+            false
+        };
+        if restarted {
+            state.push_expiry(
+                now.saturating_add(AUTH_FAILURE_WINDOW_SECS),
+                source.to_string(),
+            );
+            return AuthFailureRecord::Counted(1);
         }
-        if table.len() >= AUTH_FAILURE_MAX_SOURCES {
-            table.retain(|_, e| {
-                now >= e.window_start
-                    && now < e.window_start.saturating_add(AUTH_FAILURE_WINDOW_SECS)
-            });
+        if state.table.len() >= AUTH_FAILURE_MAX_SOURCES {
+            state.prune_expired_front(now);
         }
-        if table.len() >= AUTH_FAILURE_MAX_SOURCES {
+        if state.table.len() >= AUTH_FAILURE_MAX_SOURCES {
             let untracked_total = self
                 .untracked_total
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
                 .saturating_add(1);
             return AuthFailureRecord::Untracked { untracked_total };
         }
-        table.insert(
-            source.to_string(),
+        let key = source.to_string();
+        state.table.insert(
+            key.clone(),
             AuthFailures {
                 window_start: now,
                 failures: 1,
             },
         );
+        state.push_expiry(now.saturating_add(AUTH_FAILURE_WINDOW_SECS), key);
         AuthFailureRecord::Counted(1)
     }
 
     /// A correct key from `source`: forget its failures.
     pub fn record_success(&self, source: &str) {
-        self.table().remove(source);
+        self.state().table.remove(source);
     }
 
     /// Sources currently tracked (tests and diagnostics).
     pub fn tracked_sources(&self) -> usize {
-        self.table().len()
+        self.state().table.len()
     }
 }
 
@@ -919,11 +1001,15 @@ pub fn parse_view(stdout: &str) -> Value {
 // --------------------------------------------------------------- latency snap
 
 /// legacy: `_avg_ns` (handler.py:486-493) — sum/count → average nanoseconds,
-/// or None if no samples.
+/// or None if no samples or any operand/result is non-finite.
 pub fn avg_ns(sum_v: &str, count_v: &str) -> Option<f64> {
     let s: f64 = sum_v.trim().parse().ok()?;
     let c: f64 = count_v.trim().parse().ok()?;
-    if c > 0.0 { Some(s / c) } else { None }
+    if !s.is_finite() || !c.is_finite() || c <= 0.0 {
+        return None;
+    }
+    let avg = s / c;
+    avg.is_finite().then_some(avg)
 }
 
 // ---- `parse_rest_lat_row` is RETIRED 2026-09-17 ----
@@ -966,10 +1052,21 @@ fn prom_label<'a>(line: &'a str, label: &str) -> Option<&'a str> {
     Some(&rest[..end])
 }
 
-/// The numeric sample at the end of a Prometheus series line.
+/// The finite numeric sample at the end of a Prometheus series line.
 fn prom_value(line: &str) -> Option<f64> {
     line.rsplit_once(' ')
         .and_then(|(_, v)| v.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite())
+}
+
+/// Parse a Prometheus histogram `le` bucket label: accepts exact `"+Inf"`
+/// (`f64::INFINITY`) or a finite `f64`, rejecting `NaN`, `-Inf`, and garbage.
+fn parse_prom_le(le: &str) -> Option<f64> {
+    if le == "+Inf" {
+        return Some(f64::INFINITY);
+    }
+    let bound = le.parse::<f64>().ok()?;
+    bound.is_finite().then_some(bound)
 }
 
 /// Per-connection `{connection, samples, p50_ms, p99_ms}` rows from the raw
@@ -1025,7 +1122,9 @@ fn parse_ws_lag_rows(raw: &[String]) -> Vec<Value> {
             entry.endpoint = Some(endpoint.to_string());
         }
         if line.starts_with("tv_dhan_ws_lag_ms_bucket") {
-            if let Some(le) = prom_label(line, "le") {
+            if let Some(le) = prom_label(line, "le")
+                && parse_prom_le(le).is_some()
+            {
                 entry.buckets.insert(le.to_string(), value);
             }
         } else if line.starts_with("tv_dhan_ws_lag_ms_count") {
@@ -1061,13 +1160,13 @@ fn parse_ws_lag_rows(raw: &[String]) -> Vec<Value> {
                 || c.receive_buffer_bytes.is_some()
         })
         .map(|(slot, c)| {
-            // Sort by numeric bound; `+Inf` sorts last by construction.
+            // Sort by numeric bound with a strict total order; `+Inf` sorts last.
             let mut bounds: Vec<(f64, &String, f64)> = c
                 .buckets
                 .iter()
-                .map(|(le, cum)| (le.parse::<f64>().unwrap_or(f64::INFINITY), le, *cum))
+                .filter_map(|(le, cum)| parse_prom_le(le).map(|bound| (bound, le, *cum)))
                 .collect();
-            bounds.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+            bounds.sort_by(|a, b| a.0.total_cmp(&b.0));
 
             let count = c.count;
             let quantile = |q: f64| -> Value {
@@ -1625,16 +1724,18 @@ enum SqlQueryError {
     InvalidCsv,
 }
 
+const SQL_MAX_DOWNLOAD_BYTES: usize = 1_048_576;
+
 fn sql_query_command(query: &str) -> String {
     let enc = url_quote(query);
-    // Keep the existing read-only SQL/row gates. pipefail preserves curl's
-    // nonzero status; the byte probe and trailer reject truncation, including
-    // SSM truncation. Include the fixed HTTP-status frame plus one extra byte
-    // in the probe: even a truncated body ending in a forged status frame is
-    // one byte over the body cap. Physical-line caps cut multiline CSV cells.
+    // Keep the existing read-only SQL/row gates. Capture into a temp file
+    // (cleaned up via EXIT/INT/TERM trap and bounded by --max-filesize) so HTTP
+    // status and byte-size checks never truncate the status trailer
+    // (csv.len() >= SQL_MAX_BYTES + 2) or trigger SIGPIPE under pipefail
+    // (> 64 KiB pipe buffer). Non-200 replies emit only their status marker so
+    // upstream bodies are never leaked.
     format!(
-        "bash -o pipefail -c \"curl -fsS --max-time 5 -w '\\nTV_SQL_HTTP_%{{http_code}}\\n' 'http://127.0.0.1:9000/exp?query={enc}&limit={SQL_MAX_ROWS}'|head -c {}&&printf '\\nTV_SQL_OK\\n'\"",
-        SQL_MAX_BYTES + SQL_HTTP_OK.len() + 1
+        "f=$(mktemp)||exit 1;trap 'rm -f \"$f\"' EXIT INT TERM;c=$(curl -sS --max-time 5 -o \"$f\" --max-filesize {SQL_MAX_DOWNLOAD_BYTES} -w '%{{http_code}}' 'http://127.0.0.1:9000/exp?query={enc}&limit={SQL_MAX_ROWS}')||exit 1;if [ \"$c\" != 200 ];then printf '\\nTV_SQL_HTTP_%s\\n\\nTV_SQL_OK\\n' \"$c\";else n=$(wc -c < \"$f\")||exit 1;if [ $((n)) -gt {SQL_MAX_BYTES} ];then printf '\\nTV_SQL_TOO_LARGE\\n\\nTV_SQL_OK\\n';else cat \"$f\"&&printf '\\nTV_SQL_HTTP_200\\n\\nTV_SQL_OK\\n';fi;fi"
     )
 }
 
@@ -1645,7 +1746,10 @@ fn completed_sql_csv(stdout: String, stderr: &str) -> Result<String, SqlQueryErr
     let framed = stdout
         .strip_suffix(SQL_COMPLETE)
         .ok_or(SqlQueryError::Incomplete)?;
-    // curl -f alone accepts redirects. Only an exact HTTP 200 is data.
+    if framed == SQL_TOO_LARGE {
+        return Err(SqlQueryError::TooLarge);
+    }
+    // Only an exact HTTP 200 is data; non-200 replies carry only their status marker.
     let csv = framed
         .strip_suffix(SQL_HTTP_OK)
         .ok_or(SqlQueryError::Failed)?;
@@ -1886,16 +1990,25 @@ pub async fn route<S: OpsShell>(event: &Value, shell: &S) -> Value {
         Some(Value::String(s)) if !s.is_empty() => {
             let decoded_owned;
             let json_str: &str = if is_b64 {
+                if s.len() > MAX_REQUEST_BODY_BYTES.div_ceil(3) * 4 {
+                    return resp(413, &json!({"error": "request body too large"}));
+                }
                 use base64::Engine as _;
                 let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(s) else {
                     return resp(400, &json!({"error": "invalid base64 body"}));
                 };
+                if bytes.len() > MAX_REQUEST_BODY_BYTES {
+                    return resp(413, &json!({"error": "request body too large"}));
+                }
                 let Ok(text) = String::from_utf8(bytes) else {
                     return resp(400, &json!({"error": "invalid UTF-8 body"}));
                 };
                 decoded_owned = text;
                 &decoded_owned
             } else {
+                if s.len() > MAX_REQUEST_BODY_BYTES {
+                    return resp(413, &json!({"error": "request body too large"}));
+                }
                 s.as_str()
             };
             match serde_json::from_str::<Value>(json_str) {
@@ -2224,11 +2337,17 @@ pub async fn route<S: OpsShell>(event: &Value, shell: &S) -> Value {
             )
         }
         "sql" => {
-            // READ-ONLY console query (Data tab box + DB tab). Writes are
-            // blocked server-side by is_safe_sql; cap_sql_rows clamps/appends
-            // LIMIT; the /exp `limit=` param + `head` bound the output
-            // regardless.
+            // READ-ONLY console query (Data tab box + DB tab). Length is capped
+            // before regex/URL-quoting; writes are blocked server-side by
+            // is_safe_sql; cap_sql_rows clamps/appends LIMIT; the /exp `limit=`
+            // param + temp-file size check bound the output regardless.
             let q = payload_str(&payload, "query").to_string();
+            if q.chars().count() > MAX_SQL_LEN {
+                return resp(
+                    400,
+                    &json!({"error": format!("query too long (max {MAX_SQL_LEN} chars)")}),
+                );
+            }
             if !is_safe_sql(&q) {
                 return resp(
                     400,
@@ -8319,5 +8438,452 @@ data-pull phase, so the system is never blinded mid-trade";
         assert!(body.get("csv").is_none());
         assert!(body.get("rows").is_none());
         assert!(!body.to_string().contains("private_"));
+    }
+
+    #[test]
+    fn test_auth_failure_guard_fifo_expiry_staggered_restart_and_bounded_queue() {
+        let g = AuthFailureGuard::new();
+        // Stagger 100 entries at t=0 and the rest at t=100 to fill the table.
+        for i in 0..100 {
+            assert_eq!(
+                g.record_failure(&format!("early-{i}"), 0),
+                AuthFailureRecord::Counted(1)
+            );
+        }
+        for i in 100..AUTH_FAILURE_MAX_SOURCES {
+            assert_eq!(
+                g.record_failure(&format!("late-{i}"), 100),
+                AuthFailureRecord::Counted(1)
+            );
+        }
+        assert_eq!(g.tracked_sources(), AUTH_FAILURE_MAX_SOURCES);
+
+        // All windows are live at t=150: new sources return Untracked in O(1).
+        assert_eq!(
+            g.record_failure("overflow-a", 150),
+            AuthFailureRecord::Untracked { untracked_total: 1 }
+        );
+        assert_eq!(
+            g.record_failure("overflow-b", 150),
+            AuthFailureRecord::Untracked { untracked_total: 2 }
+        );
+        assert_eq!(g.tracked_sources(), AUTH_FAILURE_MAX_SOURCES);
+
+        // Restart early-0 at t=AUTH_FAILURE_WINDOW_SECS so its old queue slot
+        // is now stale while its table entry is live until 2*window.
+        assert_eq!(
+            g.record_failure("early-0", AUTH_FAILURE_WINDOW_SECS),
+            AuthFailureRecord::Counted(1)
+        );
+
+        // New source at t=AUTH_FAILURE_WINDOW_SECS prunes early-1..early-99
+        // (99 expired), preserves restarted early-0, stops at live late-100,
+        // and inserts itself.
+        assert_eq!(
+            g.record_failure("fresh", AUTH_FAILURE_WINDOW_SECS),
+            AuthFailureRecord::Counted(1)
+        );
+        assert_eq!(g.tracked_sources(), AUTH_FAILURE_MAX_SOURCES - 98);
+        // early-0 must still be live with count incrementing to 2.
+        assert_eq!(
+            g.record_failure("early-0", AUTH_FAILURE_WINDOW_SECS + 1),
+            AuthFailureRecord::Counted(2)
+        );
+
+        // Clock step-back when full evicts stepped-back front entries.
+        let g_back = AuthFailureGuard::new();
+        for i in 0..AUTH_FAILURE_MAX_SOURCES {
+            g_back.record_failure(&format!("t-{i}"), 1_000);
+        }
+        assert_eq!(
+            g_back.record_failure("after-stepback", 500),
+            AuthFailureRecord::Counted(1)
+        );
+        assert_eq!(g_back.tracked_sources(), 1);
+
+        // Repeated failure+success churn behind a live anchor stays bounded.
+        let g_churn = AuthFailureGuard::new();
+        assert_eq!(
+            g_churn.record_failure("anchor", 0),
+            AuthFailureRecord::Counted(1)
+        );
+        for _ in 0..(AUTH_FAILURE_MAX_SOURCES * 3) {
+            assert_eq!(
+                g_churn.record_failure("flaky", 0),
+                AuthFailureRecord::Counted(1)
+            );
+            g_churn.record_success("flaky");
+        }
+        assert_eq!(g_churn.tracked_sources(), 1);
+        assert!(
+            g_churn.state().expiry_queue.len() <= AUTH_FAILURE_MAX_SOURCES * 2,
+            "expiry_queue must remain memory-bounded under success/failure churn"
+        );
+    }
+
+    /// Wave-30 hostile review fix: a backward clock jump must never leave
+    /// earlier-expiring sources head-of-line blocked behind a later-expiring
+    /// source at the front of `expiry_queue`.
+    #[test]
+    fn test_auth_failure_guard_min_heap_avoids_head_of_line_blocking_after_backward_clock_step() {
+        let g = AuthFailureGuard::new();
+        // src_A fails at t=1000 (window_end = 1300).
+        assert_eq!(
+            g.record_failure("src_A", 1_000),
+            AuthFailureRecord::Counted(1)
+        );
+
+        // Clock steps back to t=800; 4,095 B_i sources fail (window_end = 1100).
+        for i in 0..(AUTH_FAILURE_MAX_SOURCES - 1) {
+            assert_eq!(
+                g.record_failure(&format!("B_{i}"), 800),
+                AuthFailureRecord::Counted(1)
+            );
+        }
+        assert_eq!(g.tracked_sources(), AUTH_FAILURE_MAX_SOURCES);
+
+        // Clock advances to t=1100: all 4,095 B_i are expired while src_A is
+        // still live (1000 <= 1100 < 1300). A new source must evict all expired
+        // B_i via the min-heap and be tracked instead of returning Untracked.
+        assert_eq!(
+            g.record_failure("src_new", 1_100),
+            AuthFailureRecord::Counted(1)
+        );
+        assert_eq!(
+            g.tracked_sources(),
+            2,
+            "all 4,095 expired B_i must be evicted, leaving only live src_A and src_new"
+        );
+        assert_eq!(
+            g.record_failure("src_A", 1_100),
+            AuthFailureRecord::Counted(2),
+            "live src_A must remain tracked"
+        );
+    }
+
+    #[test]
+    fn test_sql_query_command_and_too_large_boundaries() {
+        let cmd = sql_query_command("SELECT 1");
+        assert!(
+            cmd.contains("mktemp"),
+            "command must stage body in temp file: {cmd}"
+        );
+        assert!(
+            cmd.contains("trap 'rm -f \"$f\"' EXIT INT TERM"),
+            "command must clean up temp file on EXIT, INT, and TERM: {cmd}"
+        );
+        assert!(cmd.contains(&format!(
+            "curl -sS --max-time 5 -o \"$f\" --max-filesize {SQL_MAX_DOWNLOAD_BYTES}"
+        )));
+        assert!(cmd.contains("wc -c < \"$f\""));
+        assert!(cmd.contains(&SQL_MAX_BYTES.to_string()));
+        assert!(cmd.contains("TV_SQL_TOO_LARGE"));
+        assert!(cmd.contains("TV_SQL_HTTP_200"));
+        assert!(cmd.contains("TV_SQL_OK"));
+        assert!(cmd.contains("query=SELECT%201&limit=1000"));
+        assert!(
+            !cmd.contains("head -c") && !cmd.contains("pipefail"),
+            "must not pipe into head -c under pipefail (causes SIGPIPE > 64 KiB): {cmd}"
+        );
+
+        // Exact cap succeeds.
+        assert_eq!(
+            completed_sql_csv(
+                format!("{}{SQL_HTTP_OK}{SQL_COMPLETE}", "x".repeat(SQL_MAX_BYTES)),
+                ""
+            )
+            .unwrap()
+            .len(),
+            SQL_MAX_BYTES
+        );
+        // SQL_MAX_BYTES + 1, SQL_MAX_BYTES + 2, and > 64 KiB all return TooLarge.
+        for size in [SQL_MAX_BYTES + 1, SQL_MAX_BYTES + 2, 70_000] {
+            assert_eq!(
+                completed_sql_csv(
+                    format!("{}{SQL_HTTP_OK}{SQL_COMPLETE}", "x".repeat(size)),
+                    ""
+                ),
+                Err(SqlQueryError::TooLarge),
+                "size={size}"
+            );
+        }
+        // On-box TV_SQL_TOO_LARGE sentinel returns TooLarge cleanly.
+        assert_eq!(
+            completed_sql_csv(format!("{SQL_TOO_LARGE}{SQL_COMPLETE}"), ""),
+            Err(SqlQueryError::TooLarge)
+        );
+        // Embedded TV_SQL_TOO_LARGE inside a valid CSV is preserved, not confused with sentinel.
+        let embedded = format!("col\n\"{SQL_TOO_LARGE}\"\n");
+        assert_eq!(
+            completed_sql_csv(format!("{embedded}{SQL_HTTP_OK}{SQL_COMPLETE}"), ""),
+            Ok(embedded)
+        );
+        // Non-200 status marker emitted without body still maps to Failed.
+        assert_eq!(
+            completed_sql_csv(format!("\nTV_SQL_HTTP_500\n{SQL_COMPLETE}"), ""),
+            Err(SqlQueryError::Failed)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_sql_route_too_large_sentinel_oversized_query_and_body_cap() {
+        // 1) On-box TV_SQL_TOO_LARGE sentinel surfaces the dedicated TooLarge message.
+        let shell_big = MockShell {
+            invocation: Ok((
+                "Success".to_string(),
+                format!("{SQL_TOO_LARGE}{SQL_COMPLETE}"),
+                String::new(),
+            )),
+            ..MockShell::default()
+        };
+        let resp_big = post(&shell_big, json!({"action": "sql", "query": "SELECT 1"})).await;
+        assert_eq!(status_of(&resp_big), 502);
+        let body_big = body_of(&resp_big);
+        assert_eq!(body_big["ok"], false);
+        assert!(
+            body_big["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("too large")),
+            "expected too-large message, got {body_big}"
+        );
+
+        // 2) SQL query exceeding MAX_SQL_LEN is rejected with 400 before SSM/url_quote.
+        let shell_forbid = MockShell {
+            forbid_ssm: Some("oversized query or body must not reach SSM"),
+            ..MockShell::default()
+        };
+        let too_long_sql = format!("SELECT '{}'", "a".repeat(MAX_SQL_LEN));
+        assert!(too_long_sql.chars().count() > MAX_SQL_LEN);
+        let resp_long = post(
+            &shell_forbid,
+            json!({"action": "sql", "query": too_long_sql}),
+        )
+        .await;
+        assert_eq!(status_of(&resp_long), 400);
+        assert!(
+            body_of(&resp_long)["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("query too long"))
+        );
+
+        // 3) Query at exact MAX_SQL_LEN is accepted and reaches SSM.
+        let prefix = "SELECT '";
+        let suffix = "'";
+        let exact_sql = format!(
+            "{prefix}{}{suffix}",
+            "a".repeat(MAX_SQL_LEN - prefix.len() - suffix.len())
+        );
+        assert_eq!(exact_sql.chars().count(), MAX_SQL_LEN);
+        let shell_ok = MockShell {
+            invocation: Ok((
+                "Success".to_string(),
+                format!("v\n1\n{SQL_HTTP_OK}{SQL_COMPLETE}"),
+                String::new(),
+            )),
+            ..MockShell::default()
+        };
+        let resp_exact = post(&shell_ok, json!({"action": "sql", "query": exact_sql})).await;
+        assert_eq!(status_of(&resp_exact), 200);
+
+        // 4) Oversized plain string event["body"] rejected with 413 pre-JSON-decode.
+        let huge_plain = json!({
+            "requestContext": {"http": {"method": "POST"}},
+            "headers": {"authorization": format!("Bearer {AUTH_SECRET}")},
+            "body": "x".repeat(MAX_REQUEST_BODY_BYTES + 1),
+        });
+        let resp_plain = route(&huge_plain, &shell_forbid).await;
+        assert_eq!(status_of(&resp_plain), 413);
+        assert_eq!(body_of(&resp_plain)["error"], "request body too large");
+
+        // 5) Oversized base64 event["body"] rejected with 413 pre-base64-decode.
+        use base64::Engine as _;
+        let encoded_over =
+            base64::engine::general_purpose::STANDARD
+                .encode(vec![b' '; MAX_REQUEST_BODY_BYTES + 1]);
+        let huge_b64 = json!({
+            "requestContext": {"http": {"method": "POST"}},
+            "headers": {"authorization": format!("Bearer {AUTH_SECRET}")},
+            "isBase64Encoded": true,
+            "body": encoded_over,
+        });
+        let resp_b64 = route(&huge_b64, &shell_forbid).await;
+        assert_eq!(status_of(&resp_b64), 413);
+        assert_eq!(body_of(&resp_b64)["error"], "request body too large");
+    }
+
+    #[test]
+    fn test_non_finite_prometheus_values_rejected_in_avg_ns_and_ws_lag_rows() {
+        // avg_ns must reject NaN, +/-Inf operands, and overflowing ratios.
+        for (sum_v, count_v) in [
+            ("NaN", "1.0"),
+            ("1.0", "NaN"),
+            ("inf", "inf"),
+            ("inf", "1.0"),
+            ("-inf", "1.0"),
+            ("+Inf", "1.0"),
+            ("1.0", "inf"),
+            ("1e308", "1e-308"),
+            ("100", "-5"),
+        ] {
+            assert_eq!(
+                avg_ns(sum_v, count_v),
+                None,
+                "avg_ns({sum_v:?}, {count_v:?}) must return None"
+            );
+        }
+        assert_eq!(avg_ns("250.0", "2.0"), Some(125.0));
+
+        // prom_value rejects NaN and +/-Inf samples.
+        assert_eq!(prom_value("metric{a=\"1\"} 42.5"), Some(42.5));
+        assert_eq!(prom_value("metric{a=\"1\"} NaN"), None);
+        assert_eq!(prom_value("metric{a=\"1\"} +Inf"), None);
+        assert_eq!(prom_value("metric{a=\"1\"} -Inf"), None);
+        assert_eq!(prom_value("metric{a=\"1\"} inf"), None);
+
+        // parse_ws_lag_rows drops le="NaN", le="-Inf", le="garbage", and non-finite
+        // sample values without panicking during sort or corrupting quantiles.
+        let raw: Vec<String> = [
+            r#"tv_dhan_ws_lag_ms_bucket{connection="0",le="NaN"} 100"#,
+            r#"tv_dhan_ws_lag_ms_bucket{connection="0",le="-Inf"} 100"#,
+            r#"tv_dhan_ws_lag_ms_bucket{connection="0",le="garbage"} 100"#,
+            r#"tv_dhan_ws_lag_ms_bucket{connection="0",le="250"} 100"#,
+            r#"tv_dhan_ws_lag_ms_bucket{connection="0",le="100"} 60"#,
+            r#"tv_dhan_ws_lag_ms_bucket{connection="0",le="+Inf"} 100"#,
+            r#"tv_dhan_ws_lag_ms_bucket{connection="0",le="50"} NaN"#,
+            r#"tv_dhan_ws_lag_ms_count{connection="0"} 100"#,
+            r#"tv_dhan_ws_conn_instruments{connection="0"} +Inf"#,
+            // A connection with only non-finite / NaN entries must not emit a row.
+            r#"tv_dhan_ws_lag_ms_count{connection="9"} NaN"#,
+            r#"tv_dhan_ws_lag_ms_bucket{connection="9",le="NaN"} 10"#,
+        ]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+
+        let rows = parse_ws_lag_rows(&raw);
+        assert_eq!(
+            rows.len(),
+            1,
+            "only valid connection 0 should appear: {rows:?}"
+        );
+        assert_eq!(rows[0]["connection"], "0");
+        assert_eq!(rows[0]["p50_ms"], 100.0);
+        assert_eq!(rows[0]["p99_ms"], 250.0);
+        assert!(rows[0]["instruments"].is_null());
+    }
+
+    #[test]
+    fn test_cap_sql_rows_with_comprehensive() {
+        // LIMIT injection for SELECT and WITH with custom caps.
+        assert_eq!(
+            cap_sql_rows_with("SELECT * FROM ticks", 25),
+            "SELECT * FROM ticks LIMIT 25"
+        );
+        assert_eq!(
+            cap_sql_rows_with("WITH c AS (SELECT 1) SELECT * FROM c", 15),
+            "WITH c AS (SELECT 1) SELECT * FROM c LIMIT 15"
+        );
+        // Non-positive caps clamp to 1.
+        assert_eq!(cap_sql_rows_with("SELECT 1", 0), "SELECT 1 LIMIT 1");
+        assert_eq!(
+            cap_sql_rows_with("SELECT 1 LIMIT 5", -10),
+            "SELECT 1 LIMIT 1"
+        );
+
+        // Trailing semicolon and whitespace stripping.
+        assert_eq!(
+            cap_sql_rows_with("  SELECT * FROM ticks ;  ", 10),
+            "SELECT * FROM ticks LIMIT 10"
+        );
+        assert_eq!(
+            cap_sql_rows_with("SELECT * FROM ticks LIMIT 50;", 10),
+            "SELECT * FROM ticks LIMIT 10"
+        );
+
+        // Existing positive LIMIT: below, equal, above, and overflowing i64.
+        assert_eq!(
+            cap_sql_rows_with("SELECT * FROM t LIMIT 5", 10),
+            "SELECT * FROM t LIMIT 5"
+        );
+        assert_eq!(
+            cap_sql_rows_with("SELECT * FROM t LIMIT 10", 10),
+            "SELECT * FROM t LIMIT 10"
+        );
+        assert_eq!(
+            cap_sql_rows_with("SELECT * FROM t LIMIT 11", 10),
+            "SELECT * FROM t LIMIT 10"
+        );
+        assert_eq!(
+            cap_sql_rows_with("SELECT * FROM t LIMIT 99999999999999999999999", 10),
+            "SELECT * FROM t LIMIT 10"
+        );
+
+        // Negative tail LIMIT: within cap, at cap, exceeding cap, overflow.
+        assert_eq!(
+            cap_sql_rows_with("SELECT * FROM t LIMIT -5", 10),
+            "SELECT * FROM t LIMIT -5"
+        );
+        assert_eq!(
+            cap_sql_rows_with("SELECT * FROM t LIMIT -10", 10),
+            "SELECT * FROM t LIMIT -10"
+        );
+        assert_eq!(
+            cap_sql_rows_with("SELECT * FROM t LIMIT -25", 10),
+            "SELECT * FROM t LIMIT -10"
+        );
+        assert_eq!(
+            cap_sql_rows_with("SELECT * FROM t LIMIT -99999999999999999999999", 10),
+            "SELECT * FROM t LIMIT -10"
+        );
+
+        // Range LIMIT lo, hi: same-sign within/over cap, mixed-sign, overflow.
+        assert_eq!(
+            cap_sql_rows_with("SELECT * FROM t LIMIT 10, 15", 10),
+            "SELECT * FROM t LIMIT 10, 15"
+        );
+        assert_eq!(
+            cap_sql_rows_with("SELECT * FROM t LIMIT 10, 50", 10),
+            "SELECT * FROM t LIMIT 10, 20"
+        );
+        assert_eq!(
+            cap_sql_rows_with("SELECT * FROM t LIMIT -20, -15", 10),
+            "SELECT * FROM t LIMIT -20, -15"
+        );
+        assert_eq!(
+            cap_sql_rows_with("SELECT * FROM t LIMIT -50, -5", 10),
+            "SELECT * FROM t LIMIT -50, -40"
+        );
+        assert_eq!(
+            cap_sql_rows_with("SELECT * FROM t LIMIT 5, -1", 10),
+            "SELECT * FROM t LIMIT 10"
+        );
+        assert_eq!(
+            cap_sql_rows_with("SELECT * FROM t LIMIT -5, 10", 10),
+            "SELECT * FROM t LIMIT 10"
+        );
+        assert_eq!(
+            cap_sql_rows_with(
+                "SELECT * FROM t LIMIT 99999999999999999999, 999999999999999999999",
+                10
+            ),
+            "SELECT * FROM t LIMIT 10"
+        );
+
+        // Non-SELECT/WITH statements left untouched (save trailing semicolon).
+        assert_eq!(cap_sql_rows_with("SHOW TABLES;", 10), "SHOW TABLES");
+        assert_eq!(
+            cap_sql_rows_with("EXPLAIN SELECT * FROM ticks", 10),
+            "EXPLAIN SELECT * FROM ticks"
+        );
+
+        // Subquery inner LIMIT or trailing comment does not suppress outer LIMIT injection.
+        assert_eq!(
+            cap_sql_rows_with("SELECT * FROM (SELECT 1 LIMIT 5)", 10),
+            "SELECT * FROM (SELECT 1 LIMIT 5) LIMIT 10"
+        );
+        assert_eq!(
+            cap_sql_rows_with("SELECT 1 LIMIT 5 -- trailing comment", 10),
+            "SELECT 1 LIMIT 5 -- trailing comment LIMIT 10"
+        );
     }
 }

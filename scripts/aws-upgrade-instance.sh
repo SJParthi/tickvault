@@ -172,9 +172,8 @@ esac
 # strictly here too (defence-in-depth): an EC2 instance type is letters/digits
 # with one dot, e.g. m8g.large / t4g.medium. Reject anything with a shell
 # metacharacter so it can never inject through the eval.
-if [[ ! "$FROM_TYPE" =~ ^[a-z0-9]+\.[a-z0-9]+$ ]]; then
-  die "Refusing --from '${FROM_TYPE}': not a valid EC2 instance type (expected e.g. m8g.large)."
-fi
+[[ "$FROM_TYPE" =~ ^[a-z0-9]+\.[a-z0-9]+$ ]] || die "Refusing --from '${FROM_TYPE}': not a valid EC2 instance type (expected e.g. m8g.large)."
+[[ "$REGION" =~ ^[a-z0-9-]+$ ]] || die "Refusing AWS_REGION '${REGION}': not a valid AWS region."
 
 is_uint() { case "$1" in ''|*[!0-9]*) return 1 ;; *) return 0 ;; esac; }
 
@@ -243,6 +242,7 @@ IID=$(aws ec2 describe-instances --region "$REGION" \
 if [ "$(printf '%s' "$IID" | wc -w | tr -d ' ')" != "1" ]; then
   die "Multiple instances matched Name=${NAME_TAG}: ${IID}. Refusing to act ambiguously."
 fi
+[[ "$IID" =~ ^i-[0-9a-f]+$ ]] || die "Invalid instance id '${IID}' (expected i-<hex>)."
 ok "Instance: ${IID}"
 
 CUR_TYPE=$(aws ec2 describe-instances --region "$REGION" --instance-ids "$IID" \
@@ -313,7 +313,7 @@ ok "Root device ${ROOT_DEV} → volume ${VOL_ID}"
 # flip so the larger disk is already in place when the box comes back up.
 # ---------------------------------------------------------------------------
 if [ "$WANT_EBS" -eq 1 ]; then
-  [ "$VOL_ID" != "None" ] || die "Could not resolve the root EBS volume id — cannot resize."
+  [[ "$VOL_ID" =~ ^vol-[0-9a-f]+$ ]] || die "Invalid root EBS volume id '${VOL_ID}' (expected vol-<hex>) — cannot resize."
 
   # gp3 can GROW online but can NEVER shrink. Guard --ebs-size against the
   # CURRENT volume size: refuse a shrink (would be rejected by AWS / risk data

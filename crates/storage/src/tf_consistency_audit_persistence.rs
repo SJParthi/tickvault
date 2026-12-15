@@ -336,48 +336,60 @@ impl TfConsistencyAuditWriter {
     /// # Errors
     /// Propagates ILP buffer errors (table/column append failure).
     pub fn append_finding(&mut self, f: &TfConsistencyFinding) -> Result<()> {
-        let mut row = self
-            .buffer
-            .table(TF_CONSISTENCY_AUDIT_TABLE)
-            .context("table")?
-            // Symbols BEFORE columns (ILP tags-before-fields rule).
-            .symbol("feed", f.feed)
-            .context("feed")?
-            .symbol("segment", f.segment.as_str())
-            .context("segment")?
-            .symbol("tf", f.tf)
-            .context("tf")?
-            .symbol("category", f.category.as_str())
-            .context("category")?
-            .symbol("field", f.field)
-            .context("field")?
-            .column_ts(
-                "trading_date_ist",
-                TimestampNanos::new(f.trading_date_ist_nanos),
-            )
-            .context("trading_date_ist")?
-            .column_i64("security_id", f.security_id)
-            .context("security_id")?
-            .column_ts("bucket_ts_ist", TimestampNanos::new(f.bucket_ts_ist_nanos))
-            .context("bucket_ts_ist")?;
-        if f.stored_value.is_finite() {
-            row = row
-                .column_f64("stored_value", f.stored_value)
-                .context("stored_value")?;
+        self.buffer.set_marker().context("set_marker")?;
+        let append_res: Result<()> = (|| {
+            let mut row = self
+                .buffer
+                .table(TF_CONSISTENCY_AUDIT_TABLE)
+                .context("table")?
+                // Symbols BEFORE columns (ILP tags-before-fields rule).
+                .symbol("feed", f.feed)
+                .context("feed")?
+                .symbol("segment", f.segment.as_str())
+                .context("segment")?
+                .symbol("tf", f.tf)
+                .context("tf")?
+                .symbol("category", f.category.as_str())
+                .context("category")?
+                .symbol("field", f.field)
+                .context("field")?
+                .column_ts(
+                    "trading_date_ist",
+                    TimestampNanos::new(f.trading_date_ist_nanos),
+                )
+                .context("trading_date_ist")?
+                .column_i64("security_id", f.security_id)
+                .context("security_id")?
+                .column_ts("bucket_ts_ist", TimestampNanos::new(f.bucket_ts_ist_nanos))
+                .context("bucket_ts_ist")?;
+            if f.stored_value.is_finite() {
+                row = row
+                    .column_f64("stored_value", f.stored_value)
+                    .context("stored_value")?;
+            }
+            if f.recomputed_value.is_finite() {
+                row = row
+                    .column_f64("recomputed_value", f.recomputed_value)
+                    .context("recomputed_value")?;
+            }
+            row.column_i64("stored_volume", f.stored_volume)
+                .context("stored_volume")?
+                .column_i64("recomputed_volume", f.recomputed_volume)
+                .context("recomputed_volume")?
+                .column_i64("one_m_rows", f.one_m_rows)
+                .context("one_m_rows")?
+                .at(TimestampNanos::new(f.run_ts_ist_nanos))
+                .context("designated timestamp")?;
+            Ok(())
+        })();
+        if let Err(err) = append_res {
+            crate::audit_spill::rewind_ilp_buffer_after_error(
+                &mut self.buffer,
+                &mut self.pending,
+                None,
+            );
+            return Err(err);
         }
-        if f.recomputed_value.is_finite() {
-            row = row
-                .column_f64("recomputed_value", f.recomputed_value)
-                .context("recomputed_value")?;
-        }
-        row.column_i64("stored_volume", f.stored_volume)
-            .context("stored_volume")?
-            .column_i64("recomputed_volume", f.recomputed_volume)
-            .context("recomputed_volume")?
-            .column_i64("one_m_rows", f.one_m_rows)
-            .context("one_m_rows")?
-            .at(TimestampNanos::new(f.run_ts_ist_nanos))
-            .context("designated timestamp")?;
         self.pending = self.pending.saturating_add(1);
         Ok(())
     }
@@ -436,6 +448,9 @@ impl TfConsistencyAuditWriter {
     /// `tv_tf_verify_audit_rows_discarded_total` so a discard is never
     /// silent.
     pub fn discard_pending(&mut self) -> usize {
+        if self.pending == 0 && self.buffer.is_empty() {
+            return 0;
+        }
         let dropped = self.pending;
         if dropped > 0 {
             metrics::counter!("tv_tf_verify_audit_rows_discarded_total").increment(dropped as u64);
@@ -648,26 +663,36 @@ mod tests {
     // ensure code paths: success (200), non-2xx (500) and transport-error.
     // ========================================================================
 
-    const MOCK_HTTP_200: &str = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}";
-    const MOCK_HTTP_500: &str =
-        "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 13\r\n\r\n{\"error\":\"x\"}";
+    const MOCK_HTTP_200: &str =
+        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{}";
+    const MOCK_HTTP_500: &str = "HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\nContent-Length: 13\r\n\r\n{\"error\":\"x\"}";
 
-    async fn spawn_mock_http(response: &'static str) -> u16 {
+    async fn spawn_counting_mock_http(
+        response: &'static str,
+    ) -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_bg = std::sync::Arc::clone(&seen);
         tokio::spawn(async move {
             loop {
                 if let Ok((mut stream, _)) = listener.accept().await {
+                    let seen_conn = std::sync::Arc::clone(&seen_bg);
                     tokio::spawn(async move {
                         use tokio::io::{AsyncReadExt, AsyncWriteExt};
                         let mut buf = [0u8; 8192];
-                        let _ = stream.read(&mut buf).await;
+                        let n = stream.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                        seen_conn
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .push(req);
                         let _ = stream.write_all(response.as_bytes()).await;
                     });
                 }
             }
         });
-        port
+        (port, seen)
     }
 
     fn mock_cfg(http_port: u16) -> QuestDbConfig {
@@ -687,18 +712,38 @@ mod tests {
 
     #[tokio::test]
     async fn test_ensure_tf_consistency_audit_table_mock_200_completes() {
-        // Success path: the CREATE + every ADD COLUMN self-heal + the DEDUP
-        // ENABLE all take the Ok(2xx) arm.
-        let port = spawn_mock_http(MOCK_HTTP_200).await;
+        // Success path: CREATE + 13 ADD COLUMN self-heals + DEDUP ENABLE
+        // all take the Ok(2xx) arm.
+        let (port, seen) = spawn_counting_mock_http(MOCK_HTTP_200).await;
         ensure_tf_consistency_audit_table(&mock_cfg(port)).await;
+        let reqs = seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert_eq!(
+            reqs.len(),
+            15,
+            "expected CREATE + 13 ALTER + DEDUP: {reqs:?}"
+        );
+        assert!(reqs.iter().any(|r| r.contains("CREATE")), "{reqs:?}");
+        assert!(reqs.iter().any(|r| r.contains("DEDUP")), "{reqs:?}");
     }
 
     #[tokio::test]
     async fn test_ensure_tf_consistency_audit_table_mock_500_degrades_without_panic() {
         // Non-2xx path: every DDL statement takes the log-and-continue arm
         // (best-effort degrade — TF-VERIFY-02, never a panic, never blocks).
-        let port = spawn_mock_http(MOCK_HTTP_500).await;
+        let (port, seen) = spawn_counting_mock_http(MOCK_HTTP_500).await;
         ensure_tf_consistency_audit_table(&mock_cfg(port)).await;
+        let reqs = seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert_eq!(
+            reqs.len(),
+            15,
+            "must still attempt all 15 DDL requests on 500"
+        );
     }
 
     #[tokio::test]

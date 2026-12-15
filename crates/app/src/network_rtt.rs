@@ -459,9 +459,13 @@ mod tests {
     fn empty_roots_config() -> Arc<rustls::ClientConfig> {
         install_crypto_provider();
         Arc::new(
-            rustls::ClientConfig::builder()
-                .with_root_certificates(rustls::RootCertStore::empty())
-                .with_no_client_auth(),
+            rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .expect("safe default TLS protocol versions")
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_no_client_auth(),
         )
     }
 
@@ -555,9 +559,13 @@ mod tests {
     #[test]
     fn test_full_handshake_config_turns_resumption_off_and_keeps_alpn() {
         install_crypto_provider();
-        let mut shared = rustls::ClientConfig::builder()
-            .with_root_certificates(rustls::RootCertStore::empty())
-            .with_no_client_auth();
+        let mut shared = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .expect("safe default TLS protocol versions")
+        .with_root_certificates(rustls::RootCertStore::empty())
+        .with_no_client_auth();
         shared.alpn_protocols = vec![b"http/1.1".to_vec()];
         let full = full_handshake_config(&shared);
         assert_eq!(full.alpn_protocols, vec![b"http/1.1".to_vec()]);

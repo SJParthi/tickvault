@@ -59,11 +59,11 @@ on:
       - 'crates/aws-lambdas/**'
       - '.github/workflows/terraform-apply.yml'
   schedule:
-    # 10:26 UTC = 15:56 IST Mon–Fri — post-close retry for market-hours-blocked
-    # applies (just past the guard's 09:00-15:52 IST / 03:30-10:22 UTC band; Wave-19A).
+    # 10:22 UTC = 15:52 IST Mon–Fri — post-close retry for market-hours-blocked
+    # applies (at the end of the 09:00-15:52 IST / 03:30-10:22 UTC band; ahead of 15:53 app deploy).
     # 10:50 UTC = 16:20 IST + 11:35 UTC = 17:05 IST — scheduler-drop retries
     # (2026-07-02 — see header; plan-gated apply makes extras free no-ops).
-    - cron: '26 10 * * 1-5'
+    - cron: '22 10 * * 1-5'
     - cron: '50 10 * * 1-5'
     - cron: '35 11 * * 1-5'
   workflow_dispatch:
@@ -172,23 +172,31 @@ jobs:
     outputs:
       bootstrap_ready: ${{ steps.check.outputs.bootstrap_ready }}
     steps:
+      - name: Read the NSE calendar's Muhurat dates
+        if: github.event_name == 'schedule'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: config/base.toml
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
       - name: Check whether AWS bootstrap secrets are configured
         id: check
         env:
           OIDC_ROLE: ${{ secrets.AWS_TERRAFORM_ROLE_ARN }}
           ACCESS_KEY: ${{ secrets.AWS_ACCESS_KEY_ID }}
         run: |
-          if [ -n "${OIDC_ROLE}" ] || [ -n "${ACCESS_KEY}" ]; then
-            echo "bootstrap_ready=true" >> $GITHUB_OUTPUT
-            echo "✅ Bootstrap secrets present — terraform plan + apply will run."
-          else
+          if [ -z "${OIDC_ROLE}" ] && [ -z "${ACCESS_KEY}" ]; then
             echo "bootstrap_ready=false" >> $GITHUB_OUTPUT
-            echo "::notice::AWS bootstrap secrets not yet configured — skipping terraform plan + apply."
-            echo "::notice::Follow deploy/aws/terraform/BOOTSTRAP-ONE-TIME.md (40 sec) to enable automation."
-            echo ""
-            echo "Skipped jobs: terraform-plan, guard-market-hours, terraform-apply, notify."
-            echo "This is the EXPECTED state for a fresh repo. Workflow exits 0."
+            printf '::notice::AWS bootstrap secrets not yet configured — skipping terraform plan + apply.\n::notice::Follow deploy/aws/terraform/BOOTSTRAP-ONE-TIME.md (40 sec) to enable automation.\n\nSkipped jobs: terraform-plan, guard-market-hours, terraform-apply, notify.\nThis is the EXPECTED state for a fresh repo. Workflow exits 0.\n'
+            exit 0
           fi
+          if [ "${{ github.event_name }}" = "schedule" ]; then
+            DOW=$(TZ='Asia/Kolkata' date +%u); HHMM=$((10#$(TZ='Asia/Kolkata' date +%H%M))); MUHURAT=no; grep -A1 -xF '[[trading.muhurat_trading_dates]]' config/base.toml | grep -qxF "date = \"$(TZ=Asia/Kolkata date +%F)\"" && MUHURAT=yes
+            if [ "$MUHURAT" = "yes" ] || { [ "$DOW" -le 5 ] && [ "$HHMM" -ge 900 ] && [ "$HHMM" -lt 1552 ]; }; then echo "bootstrap_ready=false" >> $GITHUB_OUTPUT; echo "::notice::Scheduled terraform-apply skipped during market hours / Muhurat (IST dow=$DOW hhmm=$HHMM muhurat=$MUHURAT) before building Lambdas."; exit 0; fi
+          fi
+          echo "bootstrap_ready=true" >> $GITHUB_OUTPUT
+          echo "✅ Bootstrap secrets present — terraform plan + apply will run."
 
   # ─────────────────────────────────────────────────────────────────
   # Job 1: terraform plan — runs on EVERY trigger (post-bootstrap), gates Job 2

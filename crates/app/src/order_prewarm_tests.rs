@@ -11,9 +11,13 @@ fn install_crypto_provider() {
 
 fn empty_roots_tls() -> OrderTls {
     install_crypto_provider();
-    let base = rustls::ClientConfig::builder()
-        .with_root_certificates(rustls::RootCertStore::empty())
-        .with_no_client_auth();
+    let base = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("safe default TLS protocol versions") // APPROVED: test
+    .with_root_certificates(rustls::RootCertStore::empty())
+    .with_no_client_auth();
     order_tls_from(&base)
 }
 
@@ -178,9 +182,13 @@ async fn test_prewarm_once_unresolvable_host_is_dns_failed() {
 #[test]
 fn test_order_tls_from_sets_reqwest_alpn_no_early_data_tickets_stored_zero() {
     install_crypto_provider();
-    let mut base = rustls::ClientConfig::builder()
-        .with_root_certificates(rustls::RootCertStore::empty())
-        .with_no_client_auth();
+    let mut base = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("safe default TLS protocol versions") // APPROVED: test
+    .with_root_certificates(rustls::RootCertStore::empty())
+    .with_no_client_auth();
     base.alpn_protocols = vec![b"http/1.1".to_vec()];
     base.enable_early_data = true;
     let tls = order_tls_from(&base);
@@ -326,9 +334,13 @@ fn runtime_key_server_config() -> Arc<rustls::ServerConfig> {
         vec![rustls::pki_types::CertificateDer::from(vec![0x30, 0x00])],
         key,
     );
-    let config = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_cert_resolver(Arc::new(OneKey(Arc::new(certified))));
+    let config = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("safe default TLS protocol versions") // APPROVED: test
+    .with_no_client_auth()
+    .with_cert_resolver(Arc::new(OneKey(Arc::new(certified))));
     Arc::new(config)
 }
 
@@ -408,10 +420,14 @@ async fn completing_tls_server() -> (u16, tokio::task::JoinHandle<ServerSaw>) {
 #[tokio::test]
 async fn test_prewarm_once_full_handshake_sends_no_application_data() {
     install_crypto_provider();
-    let base = rustls::ClientConfig::builder()
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(AcceptAnyServer))
-        .with_no_client_auth();
+    let base = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("safe default TLS protocol versions") // APPROVED: test
+    .dangerous()
+    .with_custom_certificate_verifier(Arc::new(AcceptAnyServer))
+    .with_no_client_auth();
     let tls = order_tls_from(&base);
     let (port, server) = completing_tls_server().await;
     let outcome = prewarm_once("127.0.0.1", port, &tls).await;

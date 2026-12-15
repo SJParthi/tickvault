@@ -721,7 +721,7 @@ async fn auth_rejections_log_path_peer_and_the_reload_hint() {
     );
 
     // request_tracing logged all four requests with their status and a
-    // two-decimal duration string.
+    // numeric duration rounded to at most 2 decimal places.
     let completed: Vec<&CapturedEvent> = captured
         .iter()
         .filter(|e| e.message().contains("API request completed"))
@@ -734,11 +734,18 @@ async fn auth_rejections_log_path_peer_and_the_reload_hint() {
     assert_eq!(statuses, vec!["401", "401", "401", "200"]);
     for event in &completed {
         let duration = event.field("duration_ms").expect("duration_ms field");
-        let (_, decimals) = duration
-            .split_once('.')
-            .unwrap_or_else(|| panic!("duration_ms must be formatted with decimals: {duration}"));
-        assert_eq!(decimals.len(), 2, "duration_ms uses {{:.2}}: {duration}");
-        assert!(duration.parse::<f64>().is_ok_and(|d| d >= 0.0));
+        assert!(
+            duration
+                .parse::<f64>()
+                .is_ok_and(|d| d >= 0.0 && d.is_finite()),
+            "duration_ms must be a finite non-negative f64: {duration}"
+        );
+        if let Some((_, decimals)) = duration.split_once('.') {
+            assert!(
+                decimals.len() <= 2,
+                "duration_ms must have <= 2 decimal digits: {duration}"
+            );
+        }
     }
 }
 

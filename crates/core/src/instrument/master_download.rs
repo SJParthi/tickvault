@@ -512,4 +512,52 @@ mod tests {
         };
         assert!(e.to_string().contains(&MAX_CSV_BODY_BYTES.to_string()));
     }
+
+    #[tokio::test]
+    async fn test_fetch_csv_hardened_validates_status_content_type_and_returns_body() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let server = tokio::spawn(async move {
+            let responses = [
+                "HTTP/1.1 200 OK\r\nContent-Type: text/csv; charset=utf-8\r\nContent-Length: 14\r\nConnection: close\r\n\r\nSYM,ID\nTCS,1\n\n",
+                "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nContent-Length: 6\r\nConnection: close\r\n\r\ndenied",
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 11\r\nConnection: close\r\n\r\n<html></html>",
+            ];
+            for resp in responses {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0_u8; 512];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("client");
+        let url = format!("http://127.0.0.1:{port}/master.csv");
+
+        let body = fetch_csv_hardened(&client, &url, Some("tickvault-test-ua"))
+            .await
+            .expect("valid CSV response must succeed");
+        assert_eq!(body, "SYM,ID\nTCS,1\n\n");
+
+        let status_err = fetch_csv_hardened(&client, &url, None)
+            .await
+            .expect_err("HTTP 403 must be rejected");
+        assert!(matches!(status_err, DownloadError::Status(403)));
+
+        let ct_err = fetch_csv_hardened(&client, &url, None)
+            .await
+            .expect_err("text/html must be rejected");
+        assert!(matches!(ct_err, DownloadError::ContentType(ref ct) if ct.contains("text/html")));
+
+        let _ = server.await;
+    }
 }

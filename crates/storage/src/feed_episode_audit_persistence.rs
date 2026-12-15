@@ -280,43 +280,55 @@ impl FeedEpisodeAuditWriter {
             .chars()
             .take(EPISODE_EVIDENCE_MAX_CHARS)
             .collect();
-        self.buffer
-            .table(FEED_EPISODE_AUDIT_TABLE)
-            .context("table")?
-            // Symbols BEFORE columns (ILP tags-before-fields rule).
-            .symbol("feed", r.feed.as_str())
-            .context("feed")?
-            .symbol("ws_type", r.ws_type.as_str())
-            .context("ws_type")?
-            .symbol("episode_kind", r.episode_kind)
-            .context("episode_kind")?
-            .symbol("blame", r.blame.as_str())
-            .context("blame")?
-            .symbol("blame_reason", r.blame_reason)
-            .context("blame_reason")?
-            .symbol("source", r.source.as_str())
-            .context("source")?
-            .symbol("detector", r.detector)
-            .context("detector")?
-            .column_ts(
-                "trading_date_ist",
-                TimestampNanos::new(r.trading_date_ist_nanos),
-            )
-            .context("trading_date_ist")?
-            .column_i64("connection_index", r.connection_index)
-            .context("connection_index")?
-            .column_i64("dhan_code", r.dhan_code)
-            .context("dhan_code")?
-            .column_i64("down_secs", r.down_secs)
-            .context("down_secs")?
-            .column_bool("market_hours", r.market_hours)
-            .context("market_hours")?
-            .column_str("evidence", safe_evidence.as_str())
-            .context("evidence")?
-            .column_bool("run_partial", r.run_partial)
-            .context("run_partial")?
-            .at(TimestampNanos::new(r.ts_ist_nanos))
-            .context("designated timestamp")?;
+        self.buffer.set_marker().context("set_marker")?;
+        let append_res: Result<()> = (|| {
+            self.buffer
+                .table(FEED_EPISODE_AUDIT_TABLE)
+                .context("table")?
+                // Symbols BEFORE columns (ILP tags-before-fields rule).
+                .symbol("feed", r.feed.as_str())
+                .context("feed")?
+                .symbol("ws_type", r.ws_type.as_str())
+                .context("ws_type")?
+                .symbol("episode_kind", r.episode_kind)
+                .context("episode_kind")?
+                .symbol("blame", r.blame.as_str())
+                .context("blame")?
+                .symbol("blame_reason", r.blame_reason)
+                .context("blame_reason")?
+                .symbol("source", r.source.as_str())
+                .context("source")?
+                .symbol("detector", r.detector)
+                .context("detector")?
+                .column_ts(
+                    "trading_date_ist",
+                    TimestampNanos::new(r.trading_date_ist_nanos),
+                )
+                .context("trading_date_ist")?
+                .column_i64("connection_index", r.connection_index)
+                .context("connection_index")?
+                .column_i64("dhan_code", r.dhan_code)
+                .context("dhan_code")?
+                .column_i64("down_secs", r.down_secs)
+                .context("down_secs")?
+                .column_bool("market_hours", r.market_hours)
+                .context("market_hours")?
+                .column_str("evidence", safe_evidence.as_str())
+                .context("evidence")?
+                .column_bool("run_partial", r.run_partial)
+                .context("run_partial")?
+                .at(TimestampNanos::new(r.ts_ist_nanos))
+                .context("designated timestamp")?;
+            Ok(())
+        })();
+        if let Err(err) = append_res {
+            crate::audit_spill::rewind_ilp_buffer_after_error(
+                &mut self.buffer,
+                &mut self.pending,
+                None,
+            );
+            return Err(err);
+        }
         self.pending = self.pending.saturating_add(1);
         Ok(())
     }
@@ -551,26 +563,40 @@ mod tests {
     // non-2xx (500) and transport-error arms.
     // ========================================================================
 
-    const MOCK_HTTP_200: &str = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}";
-    const MOCK_HTTP_500: &str =
-        "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 13\r\n\r\n{\"error\":\"x\"}";
+    const MOCK_HTTP_200: &str =
+        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{}";
+    const MOCK_HTTP_500: &str = "HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\nContent-Length: 13\r\n\r\n{\"error\":\"x\"}";
 
-    async fn spawn_mock_http(response: &'static str) -> u16 {
+    async fn spawn_counting_mock_http(
+        response: &'static str,
+    ) -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_bg = std::sync::Arc::clone(&seen);
         tokio::spawn(async move {
             loop {
                 if let Ok((mut stream, _)) = listener.accept().await {
+                    let seen_conn = std::sync::Arc::clone(&seen_bg);
                     tokio::spawn(async move {
                         use tokio::io::{AsyncReadExt, AsyncWriteExt};
                         let mut buf = [0u8; 8192];
-                        let _ = stream.read(&mut buf).await;
+                        let n = stream.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                        seen_conn
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .push(req);
                         let _ = stream.write_all(response.as_bytes()).await;
                     });
                 }
             }
         });
-        port
+        (port, seen)
+    }
+
+    async fn spawn_mock_http(response: &'static str) -> u16 {
+        spawn_counting_mock_http(response).await.0
     }
 
     fn mock_cfg(http_port: u16) -> QuestDbConfig {
@@ -592,16 +618,33 @@ mod tests {
     async fn test_ensure_feed_episode_audit_table_mock_200_completes() {
         // Success path: CREATE DDL + feed self-heal ALTER + DEDUP ENABLE all
         // take the Ok(2xx) arm.
-        let port = spawn_mock_http(MOCK_HTTP_200).await;
+        let (port, seen) = spawn_counting_mock_http(MOCK_HTTP_200).await;
         ensure_feed_episode_audit_table(&mock_cfg(port)).await;
+        let reqs = seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert_eq!(reqs.len(), 3, "expected CREATE + ALTER + DEDUP: {reqs:?}");
+        assert!(reqs.iter().any(|r| r.contains("CREATE")), "{reqs:?}");
+        assert!(reqs.iter().any(|r| r.contains("DEDUP")), "{reqs:?}");
     }
 
     #[tokio::test]
     async fn test_ensure_feed_episode_audit_table_mock_500_degrades_without_panic() {
         // Non-2xx path: every DDL statement takes the log-and-continue arm
         // (best-effort degrade — SCOREBOARD-01, never a panic, never blocks).
-        let port = spawn_mock_http(MOCK_HTTP_500).await;
-        ensure_feed_episode_audit_table_with(&mock_cfg(port), 1, true).await;
+        let (port, seen) = spawn_counting_mock_http(MOCK_HTTP_500).await;
+        let failed = ensure_feed_episode_audit_table_with(&mock_cfg(port), 1, true).await;
+        assert_eq!(
+            failed, 3,
+            "all 3 DDL statements must report failure on HTTP 500"
+        );
+        assert_eq!(
+            seen.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .len(),
+            3
+        );
     }
 
     #[tokio::test]

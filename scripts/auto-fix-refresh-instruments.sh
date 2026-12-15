@@ -36,7 +36,7 @@ log() {
 }
 
 log "starting"
-
+if [[ "${TV_API_TOKEN}" == *$'\r'* || "${TV_API_TOKEN}" == *$'\n'* ]]; then log "error=invalid_api_token"; exit 1; fi
 if ! curl -fsS -m 5 "${TV_API_URL}/health" > /dev/null 2>&1; then
     log "error=api_unreachable url=${TV_API_URL}"
     exit 1
@@ -47,19 +47,18 @@ if [[ "${DRY_RUN}" == "1" ]]; then
     exit 0
 fi
 
+RESP_FILE=$(umask 077 && mktemp)
+HDR_FILE=$(umask 077 && mktemp)
+trap 'rm -f "${RESP_FILE}" "${HDR_FILE}"' EXIT
 AUTH_ARG=()
-if [[ -n "${TV_API_TOKEN}" ]]; then
-    AUTH_ARG=(-H "Authorization: Bearer ${TV_API_TOKEN}")
-fi
-
-HTTP_STATUS=$(curl -fsS -m 60 -o /tmp/rebuild-response.json -w "%{http_code}" \
-    -X POST "${TV_API_URL}/api/instruments/rebuild" \
-    "${AUTH_ARG[@]}" || echo "000")
+if [[ -n "${TV_API_TOKEN}" ]]; then printf 'Authorization: Bearer %s\n' "${TV_API_TOKEN}" > "${HDR_FILE}"; AUTH_ARG=(-H "@${HDR_FILE}"); fi
+HTTP_STATUS=$(curl -sS -m 60 ${AUTH_ARG[@]+"${AUTH_ARG[@]}"} -o "${RESP_FILE}" -w "%{http_code}" -X POST "${TV_API_URL}/api/instruments/rebuild" || true)
+HTTP_STATUS="${HTTP_STATUS:-000}"
 
 if [[ "${HTTP_STATUS}" =~ ^2 ]]; then
     log "fix=ok http_status=${HTTP_STATUS}"
     exit 0
 else
-    log "fix=failed http_status=${HTTP_STATUS} response=$(head -c 200 /tmp/rebuild-response.json 2>/dev/null || echo '')"
+    log "fix=failed http_status=${HTTP_STATUS} response=$(head -c 200 "${RESP_FILE}" 2>/dev/null || echo '')"
     exit 2
 fi

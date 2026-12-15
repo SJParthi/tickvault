@@ -94,6 +94,10 @@ pub struct ApiAuthConfig {
     /// SSM ~60s into a rotation instead of waiting the full periodic
     /// cadence. Shared across clones like the token holder.
     reload_hint: Arc<TokenReloadHint>,
+    /// Wave-30: per-failure-class 1/s auth-failure log throttles shared across
+    /// per-request clones of this config so distinct failure classes never
+    /// silence each other and independent configs/tests never cross-contaminate.
+    auth_fail_log_throttles: Arc<AuthFailLogThrottles>,
     /// Whether authentication is enabled. Boot-time decision ONLY —
     /// rotation can never enable/disable auth ([`Self::rotate_bearer_token`]
     /// rejects empty/invalid values, so an enabled config stays enabled).
@@ -262,6 +266,7 @@ impl ApiAuthConfig {
                 notify: Notify::new(),
                 last_trigger_epoch_secs: AtomicU64::new(0),
             }),
+            auth_fail_log_throttles: Arc::new(AuthFailLogThrottles::new()),
             enabled,
         }
     }
@@ -280,6 +285,7 @@ impl ApiAuthConfig {
                 notify: Notify::new(),
                 last_trigger_epoch_secs: AtomicU64::new(0),
             }),
+            auth_fail_log_throttles: Arc::new(AuthFailLogThrottles::new()),
             enabled,
         }
     }
@@ -292,6 +298,7 @@ impl ApiAuthConfig {
                 notify: Notify::new(),
                 last_trigger_epoch_secs: AtomicU64::new(0),
             }),
+            auth_fail_log_throttles: Arc::new(AuthFailLogThrottles::new()),
             enabled: false,
         }
     }
@@ -536,6 +543,74 @@ fn sanitize_forwarded_peer(forwarded: &str) -> String {
     }
 }
 
+/// O(1) lock-free 1-per-second log throttle for unauthenticated 401 bursts.
+///
+/// Under a credential/scanner flood, `tv_api_auth_failed_total` MUST still
+/// increment on every rejection (exact alarm fidelity), while the `warn!`
+/// emission (and its `client_peer_label` / `truncate_log_path` work) is capped
+/// at one log line per second. Suppressed rejections are counted atomically
+/// and surfaced via `suppressed` on the next emitted warning.
+struct AuthFailLogThrottle {
+    last_logged_epoch_secs: AtomicU64,
+    suppressed: AtomicU64,
+}
+
+impl AuthFailLogThrottle {
+    const fn new() -> Self {
+        Self {
+            last_logged_epoch_secs: AtomicU64::new(0),
+            suppressed: AtomicU64::new(0),
+        }
+    }
+
+    /// Returns `Some(suppressed_count)` when this caller claims the 1-second
+    /// log slot for `now_epoch_secs`, or `None` when suppressed.
+    fn try_acquire(&self, now_epoch_secs: u64) -> Option<u64> {
+        let slot = now_epoch_secs.max(1);
+        let mut last = self.last_logged_epoch_secs.load(Ordering::Relaxed);
+        while slot > last {
+            match self.last_logged_epoch_secs.compare_exchange_weak(
+                last,
+                slot,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Some(self.suppressed.swap(0, Ordering::AcqRel)),
+                Err(actual) => last = actual,
+            }
+        }
+        self.suppressed.fetch_add(1, Ordering::Relaxed);
+        None
+    }
+}
+
+/// Per-failure-class auth-failure log throttles owned by [`ApiAuthConfig`]
+/// (shared across per-request clones via `Arc`). Giving each class its own
+/// throttle ensures missing/malformed probe bursts never silence invalid-bearer
+/// warnings and independent configs/tests never cross-contaminate.
+struct AuthFailLogThrottles {
+    invalid_bearer: AuthFailLogThrottle,
+    malformed_header: AuthFailLogThrottle,
+    missing_header: AuthFailLogThrottle,
+}
+
+impl AuthFailLogThrottles {
+    const fn new() -> Self {
+        Self {
+            invalid_bearer: AuthFailLogThrottle::new(),
+            malformed_header: AuthFailLogThrottle::new(),
+            missing_header: AuthFailLogThrottle::new(),
+        }
+    }
+}
+
+fn now_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or_default()
+}
+
 /// Movers remain authenticated even when paper boot disables auth for other
 /// development endpoints. Empty configured tokens cannot authenticate an empty
 /// Bearer value, even if the public enabled flag was set independently.
@@ -568,17 +643,6 @@ pub async fn require_bearer_auth(
         return Ok(next.run(request).await);
     }
 
-    // BUG-3 fix (2026-07-05): auth-failure warns carry the request path
-    // (URI path only — NEVER the query string, which could carry tokens)
-    // and a sanitized peer label, so the operator can distinguish their own
-    // browser from a credential probe. Header VALUES are never logged.
-    //
-    // Borrowed, not copied (2026-10-30 O(1) sweep): the path is read only
-    // by the three 401 arms, and `.to_string()` allocated it on every
-    // request, accepted ones included. The borrow ends before the accept
-    // arm moves `request` into `next.run`, so the logged text is unchanged.
-    let request_path = truncate_log_path(request.uri().path());
-
     // Extract Authorization header
     let auth_header = request
         .headers()
@@ -596,6 +660,7 @@ pub async fn require_bearer_auth(
             let current_token = config.load_bearer_token();
             let expected = current_token.expose_secret().as_bytes();
             if expected.is_empty() {
+                let request_path = truncate_log_path(request.uri().path());
                 warn!(
                     path = %request_path,
                     peer = %client_peer_label(&request),
@@ -608,13 +673,12 @@ pub async fn require_bearer_auth(
                 Ok(next.run(request).await)
             } else {
                 // 401-burst visibility (2026-07-10): SINGLE UNLABELED counter —
-                // one increment per bearer-auth rejection, no per-401 log beyond
-                // the pre-existing BUG-3 warn (log-amplification defence; the
-                // warn already carries path + peer for forensics). Feeds the
-                // tv-<env>-api-auth-failed CloudWatch alarm via the metrics log
-                // group delta-extraction route (auth-failed-alarm.tf); the
-                // series is pre-registered at 0 in main.rs post-recorder-install
-                // (first-sample baseline). Lockstep ratchet:
+                // one increment per bearer-auth rejection; the warn itself is
+                // capped at 1/s per failure class via config.auth_fail_log_throttles
+                // so 401 floods cannot amplify CloudWatch logs or allocate peer
+                // strings per probe.
+                // Feeds tv-<env>-api-auth-failed via metrics log group delta
+                // extraction (auth-failed-alarm.tf). Lockstep ratchet:
                 // crates/app/tests/auth_failed_alarm_wiring_guard.rs.
                 metrics::counter!("tv_api_auth_failed_total").increment(1);
                 // W2#7 (2026-07-10): a WELL-FORMED but mismatched bearer may be
@@ -630,32 +694,58 @@ pub async fn require_bearer_auth(
                 {
                     debug!("GAP-SEC-01: mismatched bearer — out-of-band token re-read hinted");
                 }
-                warn!(
-                    path = %request_path,
-                    peer = %client_peer_label(&request),
-                    "GAP-SEC-01: API auth failed — invalid bearer token"
-                );
+                // BUG-3 fix (2026-07-05) + Wave-30 per-class 1/s throttle: compute
+                // path and sanitized peer label lazily ONLY when emitting.
+                if let Some(suppressed) = config
+                    .auth_fail_log_throttles
+                    .invalid_bearer
+                    .try_acquire(now_unix_secs())
+                {
+                    let request_path = truncate_log_path(request.uri().path());
+                    warn!(
+                        path = %request_path,
+                        peer = %client_peer_label(&request),
+                        suppressed,
+                        "GAP-SEC-01: API auth failed — invalid bearer token"
+                    );
+                }
                 Err(StatusCode::UNAUTHORIZED)
             }
         }
         Some(_) => {
             // 401-burst counter — see the invalid-token arm comment.
             metrics::counter!("tv_api_auth_failed_total").increment(1);
-            warn!(
-                path = %request_path,
-                peer = %client_peer_label(&request),
-                "GAP-SEC-01: API auth failed — malformed Authorization header"
-            );
+            if let Some(suppressed) = config
+                .auth_fail_log_throttles
+                .malformed_header
+                .try_acquire(now_unix_secs())
+            {
+                let request_path = truncate_log_path(request.uri().path());
+                warn!(
+                    path = %request_path,
+                    peer = %client_peer_label(&request),
+                    suppressed,
+                    "GAP-SEC-01: API auth failed — malformed Authorization header"
+                );
+            }
             Err(StatusCode::UNAUTHORIZED)
         }
         None => {
             // 401-burst counter — see the invalid-token arm comment.
             metrics::counter!("tv_api_auth_failed_total").increment(1);
-            warn!(
-                path = %request_path,
-                peer = %client_peer_label(&request),
-                "GAP-SEC-01: API auth failed — missing Authorization header"
-            );
+            if let Some(suppressed) = config
+                .auth_fail_log_throttles
+                .missing_header
+                .try_acquire(now_unix_secs())
+            {
+                let request_path = truncate_log_path(request.uri().path());
+                warn!(
+                    path = %request_path,
+                    peer = %client_peer_label(&request),
+                    suppressed,
+                    "GAP-SEC-01: API auth failed — missing Authorization header"
+                );
+            }
             Err(StatusCode::UNAUTHORIZED)
         }
     }
@@ -765,6 +855,20 @@ fn status_label(status: u16) -> &'static str {
     }
 }
 
+/// True for rejection/probe/shed statuses whose per-request completion logs are
+/// downgraded to `debug` so scanner/401/429/503 storms cannot flood info logs.
+#[inline]
+fn is_debug_only_request_status(status: u16) -> bool {
+    matches!(status, 401 | 404 | 429 | 503)
+}
+
+/// Rounds request duration in milliseconds to 2 decimal places numerically
+/// without allocating a formatted `String` on every HTTP response.
+#[inline]
+fn round_duration_ms(duration_ms: f64) -> f64 {
+    (duration_ms * 100.0).round() / 100.0
+}
+
 /// Request tracing middleware — logs every HTTP request with method, path,
 /// status code, and duration. Emits `tv_api_request_duration_ms` histogram
 /// for Prometheus/Grafana dashboards.
@@ -804,14 +908,25 @@ pub async fn request_tracing(request: Request, next: Next) -> Response {
     )
     .record(duration_ms);
 
+    let duration_ms_rounded = round_duration_ms(duration_ms);
     // Structured log for audit trail — includes all 5W fields.
-    tracing::info!(
-        http.method = method,
-        http.path = %path,
-        http.status = status,
-        duration_ms = format!("{duration_ms:.2}"),
-        "API request completed"
-    );
+    if is_debug_only_request_status(status) {
+        tracing::debug!(
+            http.method = method,
+            http.path = %path,
+            http.status = status,
+            duration_ms = duration_ms_rounded,
+            "API request completed"
+        );
+    } else {
+        tracing::info!(
+            http.method = method,
+            http.path = %path,
+            http.status = status,
+            duration_ms = duration_ms_rounded,
+            "API request completed"
+        );
+    }
 
     response
 }
@@ -2585,5 +2700,279 @@ mod metric_label_cardinality_tests {
         let m: &'static str = method_label(&Method::GET);
         let s: &'static str = status_label(200);
         assert_eq!((m, s), ("GET", "200"));
+    }
+
+    #[test]
+    fn auth_fail_log_throttle_caps_at_once_per_second_and_reports_suppressed() {
+        let throttle = super::AuthFailLogThrottle::new();
+        assert_eq!(throttle.try_acquire(1_700_000_000), Some(0));
+        // Same second: suppressed, counted atomically.
+        assert_eq!(throttle.try_acquire(1_700_000_000), None);
+        assert_eq!(throttle.try_acquire(1_700_000_000), None);
+        // Backwards clock skew: also suppressed, never panics or floods.
+        assert_eq!(throttle.try_acquire(1_699_999_999), None);
+        // Next second: emits and drains all 3 suppressed hits.
+        assert_eq!(throttle.try_acquire(1_700_000_001), Some(3));
+        // Subsequent second with no intermediate drops: reports 0 suppressed.
+        assert_eq!(throttle.try_acquire(1_700_000_002), Some(0));
+        // Fresh throttle at epoch 0 still permits the first emit.
+        let fresh = super::AuthFailLogThrottle::new();
+        assert_eq!(fresh.try_acquire(0), Some(0));
+        assert_eq!(fresh.try_acquire(0), None);
+    }
+
+    #[test]
+    fn auth_fail_log_throttles_isolate_failure_classes_and_configs_while_sharing_clones() {
+        let cfg_a = super::ApiAuthConfig::new("a-token-0123456789abcdef01234567".to_string());
+        let cfg_a_clone = cfg_a.clone();
+        let cfg_b = super::ApiAuthConfig::new("b-token-0123456789abcdef01234567".to_string());
+        let t = 1_700_000_010;
+
+        // Distinct failure classes on the same config do NOT silence each other.
+        assert_eq!(
+            cfg_a.auth_fail_log_throttles.invalid_bearer.try_acquire(t),
+            Some(0)
+        );
+        assert_eq!(
+            cfg_a
+                .auth_fail_log_throttles
+                .malformed_header
+                .try_acquire(t),
+            Some(0)
+        );
+        assert_eq!(
+            cfg_a.auth_fail_log_throttles.missing_header.try_acquire(t),
+            Some(0)
+        );
+
+        // Per-request clones of the same config SHARE the per-class throttle.
+        assert_eq!(
+            cfg_a_clone
+                .auth_fail_log_throttles
+                .invalid_bearer
+                .try_acquire(t),
+            None
+        );
+        assert_eq!(
+            cfg_a_clone
+                .auth_fail_log_throttles
+                .malformed_header
+                .try_acquire(t),
+            None
+        );
+        assert_eq!(
+            cfg_a_clone
+                .auth_fail_log_throttles
+                .missing_header
+                .try_acquire(t),
+            None
+        );
+
+        // Independent ApiAuthConfig instances never cross-contaminate.
+        assert_eq!(
+            cfg_b.auth_fail_log_throttles.invalid_bearer.try_acquire(t),
+            Some(0)
+        );
+        assert_eq!(
+            cfg_b
+                .auth_fail_log_throttles
+                .malformed_header
+                .try_acquire(t),
+            Some(0)
+        );
+        assert_eq!(
+            cfg_b.auth_fail_log_throttles.missing_header.try_acquire(t),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn request_tracing_downgrades_probe_and_shed_statuses_and_rounds_numerically() {
+        for status in [401u16, 404, 429, 503] {
+            assert!(
+                super::is_debug_only_request_status(status),
+                "status {status} must downgrade to debug"
+            );
+        }
+        for status in [200u16, 201, 204, 400, 403, 500, 502] {
+            assert!(
+                !super::is_debug_only_request_status(status),
+                "status {status} must stay at info"
+            );
+        }
+        assert!((super::round_duration_ms(12.3456) - 12.35).abs() < 1e-9);
+        assert!((super::round_duration_ms(0.004) - 0.0).abs() < 1e-9);
+
+        // Cover `truncate_log_path` <= 128B fast path, > 128B ASCII, and multi-byte UTF-8 boundary.
+        assert_eq!(super::truncate_log_path("/health"), "/health");
+        let long_ascii = format!("/{}", "a".repeat(160));
+        let trunc_ascii = super::truncate_log_path(&long_ascii);
+        assert!(trunc_ascii.ends_with("...") && trunc_ascii.len() == 131);
+        let long_utf8 = format!("/{}{}", "a".repeat(126), "₹₹₹");
+        let trunc_utf8 = super::truncate_log_path(&long_utf8);
+        assert!(trunc_utf8.ends_with("...") && trunc_utf8.len() <= 131);
+    }
+
+    #[tokio::test]
+    async fn request_tracing_emits_debug_for_401_404_429_503_and_numeric_duration() {
+        use axum::Router;
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use axum::routing::get;
+        use std::sync::{Arc, Mutex};
+        use tower::ServiceExt;
+
+        #[derive(Clone, Default)]
+        struct CaptureSub {
+            events: Arc<Mutex<Vec<(tracing::Level, bool)>>>,
+        }
+        struct DurationF64Visitor {
+            saw_f64: bool,
+        }
+        impl tracing::field::Visit for DurationF64Visitor {
+            fn record_f64(&mut self, field: &tracing::field::Field, _value: f64) {
+                if field.name() == "duration_ms" {
+                    self.saw_f64 = true;
+                }
+            }
+            fn record_debug(
+                &mut self,
+                _field: &tracing::field::Field,
+                _value: &dyn std::fmt::Debug,
+            ) {
+            }
+        }
+        impl tracing::Subscriber for CaptureSub {
+            fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+                true
+            }
+            fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {
+            }
+            fn event(&self, event: &tracing::Event<'_>) {
+                let mut visitor = DurationF64Visitor { saw_f64: false };
+                event.record(&mut visitor);
+                if let Ok(mut guard) = self.events.lock() {
+                    guard.push((*event.metadata().level(), visitor.saw_f64));
+                }
+            }
+            fn enter(&self, _span: &tracing::span::Id) {}
+            fn exit(&self, _span: &tracing::span::Id) {}
+        }
+
+        struct WithDispatch<F> {
+            dispatch: tracing::Dispatch,
+            fut: std::pin::Pin<Box<F>>,
+        }
+        impl<F: std::future::Future> std::future::Future for WithDispatch<F> {
+            type Output = F::Output;
+            fn poll(
+                mut self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Self::Output> {
+                let dispatch = self.dispatch.clone();
+                let fut = self.fut.as_mut();
+                tracing::dispatcher::with_default(&dispatch, || fut.poll(cx))
+            }
+        }
+
+        let app = Router::new()
+            .route("/ok", get(|| async { StatusCode::OK }))
+            .route("/unauth", get(|| async { StatusCode::UNAUTHORIZED }))
+            .route("/rl", get(|| async { StatusCode::TOO_MANY_REQUESTS }))
+            .route(
+                "/unavail",
+                get(|| async { StatusCode::SERVICE_UNAVAILABLE }),
+            )
+            .route("/err", get(|| async { StatusCode::INTERNAL_SERVER_ERROR }))
+            .layer(axum::middleware::from_fn(super::request_tracing));
+
+        for (uri, expected_status, expected_level) in [
+            ("/ok", StatusCode::OK, tracing::Level::INFO),
+            (
+                "/err",
+                StatusCode::INTERNAL_SERVER_ERROR,
+                tracing::Level::INFO,
+            ),
+            ("/unauth", StatusCode::UNAUTHORIZED, tracing::Level::DEBUG),
+            ("/missing", StatusCode::NOT_FOUND, tracing::Level::DEBUG),
+            ("/rl", StatusCode::TOO_MANY_REQUESTS, tracing::Level::DEBUG),
+            (
+                "/unavail",
+                StatusCode::SERVICE_UNAVAILABLE,
+                tracing::Level::DEBUG,
+            ),
+        ] {
+            let sub = CaptureSub::default();
+            let events = Arc::clone(&sub.events);
+            let dispatch = tracing::Dispatch::new(sub);
+            let resp = WithDispatch {
+                dispatch,
+                fut: Box::pin(
+                    app.clone().oneshot(
+                        Request::builder()
+                            .uri(uri)
+                            .body(Body::empty())
+                            .expect("build request"),
+                    ),
+                ),
+            }
+            .await
+            .expect("oneshot request");
+            assert_eq!(resp.status(), expected_status, "uri={uri}");
+            let captured = events.lock().expect("events lock").clone();
+            assert!(
+                captured
+                    .iter()
+                    .any(|(lvl, saw_f64)| *lvl == expected_level && *saw_f64),
+                "uri={uri} expected level={expected_level} with numeric f64 duration_ms, got {captured:?}"
+            );
+        }
+
+        // Exercise CaptureSub span lifecycle and all three require_bearer_auth
+        // failure-class WARN branches under an active subscriber.
+        let sub = CaptureSub::default();
+        let events = Arc::clone(&sub.events);
+        let dispatch = tracing::Dispatch::new(sub);
+        tracing::dispatcher::with_default(&dispatch, || {
+            let span = tracing::info_span!("mw_test", k = tracing::field::Empty);
+            span.record("k", 1);
+            span.follows_from(span.id());
+            let _entered = span.enter();
+        });
+        let auth_cfg = super::ApiAuthConfig::new("secret-token-for-warn-coverage".to_owned());
+        let auth_app = Router::new()
+            .route("/priv", get(|| async { StatusCode::OK }))
+            .layer(axum::middleware::from_fn_with_state(
+                auth_cfg,
+                super::require_bearer_auth,
+            ));
+        for auth_hdr in [None, Some("Basic abc"), Some("Bearer wrong-token")] {
+            let mut builder = Request::builder().uri("/priv");
+            if let Some(hdr) = auth_hdr {
+                builder = builder.header("authorization", hdr);
+            }
+            let resp = WithDispatch {
+                dispatch: dispatch.clone(),
+                fut: Box::pin(
+                    auth_app
+                        .clone()
+                        .oneshot(builder.body(Body::empty()).expect("build auth req")),
+                ),
+            }
+            .await
+            .expect("auth oneshot");
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        }
+        let warn_count = events
+            .lock()
+            .expect("events lock")
+            .iter()
+            .filter(|(lvl, _)| *lvl == tracing::Level::WARN)
+            .count();
+        assert_eq!(warn_count, 3, "each failure class must emit one WARN");
     }
 }

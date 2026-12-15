@@ -801,6 +801,17 @@ pub fn decode_bidask_json(raw: &[u8]) -> Result<TruedataBidAsk, TruedataDecodeEr
     let bid_qty = parse_i32(it.next().ok_or_else(|| bad(3))?).ok_or_else(|| bad(4))?;
     let ask = parse_f32(it.next().ok_or_else(|| bad(4))?).ok_or_else(|| bad(5))?;
     let ask_qty = parse_i32(it.next().ok_or_else(|| bad(5))?).ok_or_else(|| bad(6))?;
+    if !it.is_finished() {
+        if it.next().is_some() {
+            return Err(bad(TD_JSON_BIDASK_FIELDS.saturating_add(1)));
+        }
+        if !it.is_finished() || it.is_malformed() {
+            return Err(bad(TD_JSON_BIDASK_FIELDS));
+        }
+    }
+    if it.is_malformed() {
+        return Err(bad(TD_JSON_BIDASK_FIELDS));
+    }
     Ok(TruedataBidAsk {
         symbol_id,
         timestamp_secs,
@@ -854,9 +865,6 @@ pub fn decode_greeks_json(raw: &[u8]) -> Result<TruedataGreeks, TruedataDecodeEr
     let symbol_id = parse_i32(it.next().ok_or_else(|| bad(0))?).ok_or_else(|| bad(1))?;
     let timestamp_secs =
         parse_iso_timestamp(it.next().ok_or_else(|| bad(1))?).ok_or_else(|| bad(2))?;
-    let mut num = |idx: usize| -> Result<f64, TruedataDecodeError> {
-        parse_f64(it.next().ok_or_else(|| bad(idx))?).ok_or_else(|| bad(idx))
-    };
     // FIELD ORDER: the SDK's JSON dataclass, NOT the v2.6 p.17 prose.
     //
     // The prose lists "delta, gamma, theta, vega, rho, IV" — IV last. The
@@ -872,15 +880,32 @@ pub fn decode_greeks_json(raw: &[u8]) -> Result<TruedataGreeks, TruedataDecodeEr
     // JSON order puts theta before gamma. The two are read from different
     // positions here for exactly that reason. Greeks are backend-enabled
     // and never subscribed, so nothing depends on it today.
+    let (iv, delta, theta, gamma, vega, rho) = {
+        let mut num = |idx: usize| -> Result<f64, TruedataDecodeError> {
+            parse_f64(it.next().ok_or_else(|| bad(idx))?).ok_or_else(|| bad(idx))
+        };
+        (num(2)?, num(3)?, num(4)?, num(5)?, num(6)?, num(7)?)
+    };
+    if !it.is_finished() {
+        if it.next().is_some() {
+            return Err(bad(TD_JSON_GREEKS_FIELDS.saturating_add(1)));
+        }
+        if !it.is_finished() || it.is_malformed() {
+            return Err(bad(TD_JSON_GREEKS_FIELDS));
+        }
+    }
+    if it.is_malformed() {
+        return Err(bad(TD_JSON_GREEKS_FIELDS));
+    }
     Ok(TruedataGreeks {
         symbol_id,
         timestamp_secs,
-        iv: num(2)?,
-        delta: num(3)?,
-        theta: num(4)?,
-        gamma: num(5)?,
-        vega: num(6)?,
-        rho: num(7)?,
+        iv,
+        delta,
+        theta,
+        gamma,
+        vega,
+        rho,
     })
 }
 
@@ -1913,5 +1938,44 @@ mod nested_tests {
                 "negative time component must return None, never panic: {bad}"
             );
         }
+    }
+
+    #[test]
+    fn test_decode_bidask_and_greeks_json_reject_trailing_fields_and_unterminated_arrays() {
+        let bidask_extra =
+            br#"{"bidask":["950000606","2/18/2020 3:43:45 PM","3698","34","3700","54","extra"]}"#;
+        assert_eq!(
+            decode_bidask_json(bidask_extra),
+            Err(TruedataDecodeError::UnexpectedLength {
+                msg_code: b'Q',
+                len: TD_JSON_BIDASK_FIELDS + 1
+            })
+        );
+        let bidask_unterminated =
+            br#"{"bidask":["950000606","2/18/2020 3:43:45 PM","3698","34","3700","54""#;
+        assert_eq!(
+            decode_bidask_json(bidask_unterminated),
+            Err(TruedataDecodeError::UnexpectedLength {
+                msg_code: b'Q',
+                len: TD_JSON_BIDASK_FIELDS
+            })
+        );
+
+        let greeks_extra = br#"{"greeks":["301680343","2024-02-14T09:42:02","0.2015","0.0331","-6.0417","0.0005","0.8335","0.0198","extra"]}"#;
+        assert_eq!(
+            decode_greeks_json(greeks_extra),
+            Err(TruedataDecodeError::UnexpectedLength {
+                msg_code: b'G',
+                len: TD_JSON_GREEKS_FIELDS + 1
+            })
+        );
+        let greeks_unterminated = br#"{"greeks":["301680343","2024-02-14T09:42:02","0.2015","0.0331","-6.0417","0.0005","0.8335","0.0198""#;
+        assert_eq!(
+            decode_greeks_json(greeks_unterminated),
+            Err(TruedataDecodeError::UnexpectedLength {
+                msg_code: b'G',
+                len: TD_JSON_GREEKS_FIELDS
+            })
+        );
     }
 }

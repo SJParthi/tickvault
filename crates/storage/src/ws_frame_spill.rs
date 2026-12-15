@@ -4457,8 +4457,7 @@ pub use replay_retry::{
     WAL_REPLAY_READ_RETRIED_COUNTER, WAL_REPLAY_STAGE_FAILED_COUNTER,
 };
 use replay_retry::{
-    forget_segment_read_failures, note_listing_refused, note_segment_read_failure,
-    note_stage_failure,
+    ReadFailurePass, note_listing_refused, note_segment_read_failure, note_stage_failure,
 };
 use shutdown_outcome::WalShutdownOutcome;
 
@@ -4834,6 +4833,7 @@ pub fn replay_all_with_report_guarded<P: AsRef<Path>, R: Fn() -> Option<u64>>(
     // The same, without the pass-start assumption: set only by a real skip.
     let mut real_gap = false;
     let mut leading_gap: Option<bool> = None;
+    let read_failures = ReadFailurePass::begin(wal_dir);
     for (seg_idx, path) in segments.iter().enumerate() {
         if gap_before_segment.get(seg_idx).copied().unwrap_or(false) {
             gap_pending = true;
@@ -4862,7 +4862,7 @@ pub fn replay_all_with_report_guarded<P: AsRef<Path>, R: Fn() -> Option<u64>>(
         }
         match replay_segment_core(path, applied.as_ref(), &|_, _| true, true) {
             Ok(read) => {
-                forget_segment_read_failures(path);
+                read_failures.forget(path);
                 let SegmentRead {
                     frames: mut batch,
                     dropped_as_applied: dropped,
@@ -4941,53 +4941,26 @@ pub fn replay_all_with_report_guarded<P: AsRef<Path>, R: Fn() -> Option<u64>>(
         }
         consumed += 1;
     }
-    // Archive the skipped segments this pass got past (see `pending_skips`).
-    // A rename that fails leaves the segment a `*.wal`; the next pass skips
-    // it again, so nothing applied is ever re-read by accident of this.
+    read_failures.finish();
+    // Restore skipped segments whose following kept segment wasn't read;
+    // archiving skipped segments before the stop waits until restores succeed.
     // O(1) EXEMPT: begin — one rename per skipped segment, boot replay cold path
-    // Either failed restore holds the pass: confirming by glob would archive
-    // the unread segment that remains in `replaying/`.
     let mut restore_failures = 0usize;
+    let kept_was_read = |i| i < consumed && !read_failed.get(i).copied().unwrap_or(false);
     for (path, next_kept) in &pending_skips {
-        if *next_kept > consumed {
-            // Past the stop. A leftover in `replaying/` goes back to the live
-            // dir, exactly as a deferred kept segment does below: left there,
-            // the confirm would archive it by glob and the next pass would
-            // never see the gap it leaves (review, 2026-09-29).
-            if path.parent() == Some(replaying_dir.as_path())
-                && let Some(name) = path.file_name()
-                && let Err(err) = move_segment(path, &wal_dir.join(name))
-            {
-                // Withhold confirm even for a skipped segment past the stop;
-                // the next pass still needs to see its gap.
-                restore_failures = restore_failures.saturating_add(1);
-                error!(
-                    code = ErrorCode::WsSpill02FrameDropped.code_str(),
-                    segment = ?path,
-                    error = %err,
-                    "WAL replay could not return a SKIPPED staged segment to the live \
-                     directory. Refusing this pass so its gap remains visible on retry."
-                );
-            }
-            continue;
-        }
-        let Some(name) = path.file_name() else {
-            continue;
-        };
-        drop(std::fs::create_dir_all(&archive_dir));
-        let bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-        match archive_segment(
-            path,
-            &archive_dir.join(name),
-            ArchiveDecision::AppliedWatermark,
-        ) {
-            Ok(()) => {
-                skipped_segments = skipped_segments.saturating_add(1);
-                skipped_bytes = skipped_bytes.saturating_add(bytes);
-            }
-            Err(err) => {
-                warn!(segment = ?path, error = %err, "could not archive an applied WAL segment; it stays and is skipped again next pass");
-            }
+        if !kept_was_read(*next_kept)
+            && path.parent() == Some(replaying_dir.as_path())
+            && let Some(name) = path.file_name()
+            && let Err(err) = move_segment(path, &wal_dir.join(name))
+        {
+            restore_failures = restore_failures.saturating_add(1);
+            error!(
+                code = ErrorCode::WsSpill02FrameDropped.code_str(),
+                segment = ?path,
+                error = %err,
+                "WAL replay could not return a SKIPPED staged segment to the live \
+                 directory. Refusing this pass so its gap remains visible on retry."
+            );
         }
     }
     // O(1) EXEMPT: end
@@ -5068,6 +5041,32 @@ pub fn replay_all_with_report_guarded<P: AsRef<Path>, R: Fn() -> Option<u64>>(
             "WAL replay: {restore_failures} staged segment(s) could not be restored; holding the pass for retry"
         );
     }
+
+    // O(1) EXEMPT: begin — archive skipped segments whose following kept segment was read
+    for (path, next_kept) in &pending_skips {
+        if !kept_was_read(*next_kept) {
+            continue;
+        }
+        let Some(name) = path.file_name() else {
+            continue;
+        };
+        drop(std::fs::create_dir_all(&archive_dir));
+        let bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        match archive_segment(
+            path,
+            &archive_dir.join(name),
+            ArchiveDecision::AppliedWatermark,
+        ) {
+            Ok(()) => {
+                skipped_segments = skipped_segments.saturating_add(1);
+                skipped_bytes = skipped_bytes.saturating_add(bytes);
+            }
+            Err(err) => {
+                warn!(segment = ?path, error = %err, "could not archive an applied WAL segment; it stays and is skipped again next pass");
+            }
+        }
+    }
+    // O(1) EXEMPT: end
 
     let deferred = segments.len().saturating_sub(consumed);
     if deferred > 0 {

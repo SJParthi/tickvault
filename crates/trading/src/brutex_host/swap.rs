@@ -44,8 +44,11 @@ pub fn apply(
 ) {
     use super::audit::{AuditEvent, AuditKind};
     let mut events = outcome.events;
-    let Some(new) = outcome.live.filter(|_| outcome.changed) else {
-        return (current.cloned(), events);
+    if !outcome.changed {
+        return (outcome.live, events);
+    }
+    let Some(new) = outcome.live else {
+        return (None, events);
     };
     let event = |kind, detail: String| AuditEvent {
         at_ist: at_ist.to_owned(),
@@ -67,5 +70,48 @@ pub fn apply(
             (current.cloned(), events)
         }
     }
+}
+
+/// Applies a load outcome AND reconciles the live [`super::engine::StrategyEngine`]:
+/// ONLY when the swap is refused (`SwapRefused`, where `load` left `engine`
+/// configured with the refused candidate), restores `engine` back to `current`
+/// so a refused candidate can never remain configured on the live engine (and
+/// without needlessly re-configuring/wiping an already-live or untouched engine).
+/// Fails closed (`(None, events)`) if restoring `engine` fails.
+#[must_use]
+pub fn apply_with_engine<E: super::engine::StrategyEngine + ?Sized>(
+    outcome: super::loader::LoadOutcome,
+    current: Option<&super::loader::Accepted>,
+    engine: &mut E,
+    is_trading_day: bool,
+    secs_of_day_ist: u32,
+    at_ist: &str,
+) -> (
+    Option<super::loader::Accepted>,
+    Vec<super::audit::AuditEvent>,
+) {
+    let (live, mut events) = apply(outcome, current, is_trading_day, secs_of_day_ist, at_ist);
+    if events
+        .last()
+        .is_some_and(|e| e.kind == super::audit::AuditKind::SwapRefused)
+        && let Some(ref active) = live
+        && let Err(err) = engine.configure(
+            &active.recipe,
+            active.params.as_ref().map(|(_, s)| s),
+            &active.instruments,
+        )
+    {
+        events.push(super::audit::AuditEvent {
+            at_ist: at_ist.to_owned(),
+            kind: super::audit::AuditKind::Refused,
+            strategy: active.strategy.clone(),
+            version: Some(active.version),
+            params_date: active.params.as_ref().map(|(d, _)| d.clone()),
+            universe_date: active.universe_date.clone(),
+            detail: format!("engine reconcile after swap decision failed: {err}"),
+        });
+        return (None, events);
+    }
+    (live, events)
 }
 // O(1) EXEMPT: end

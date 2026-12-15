@@ -41,27 +41,112 @@ struct SecurityFeedState {
     error_gap_alerted: bool,
 }
 
+/// Maximum number of individual per-instrument `error!` log lines emitted
+/// inside a single scan (`detect_stale_instruments`) or 30s window
+/// (`record_tick`) before coalescing the remainder into ONE summary `error!`.
+const MAX_INDIVIDUAL_ERROR_LOGS: u32 = 5;
+
+/// Fixed-size, `Copy`, O(1) incremental aggregator tracking count, min/max gap,
+/// and the worst 3 `(security_id, gap_secs)` entries with zero heap allocation
+/// and zero sorting.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Top3GapSummary {
+    count: u64,
+    min_gap: u32,
+    max_gap: u32,
+    /// Descending by `gap_secs`; only `..usize::from(top3_len)` are valid.
+    top3: [(u64, u32); 3],
+    top3_len: u8,
+}
+
+impl Top3GapSummary {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    #[inline]
+    fn record(&mut self, security_id: u64, gap_secs: u32) {
+        if self.count == 0 {
+            self.min_gap = gap_secs;
+            self.max_gap = gap_secs;
+        } else {
+            self.min_gap = self.min_gap.min(gap_secs);
+            self.max_gap = self.max_gap.max(gap_secs);
+        }
+        self.count = self.count.saturating_add(1);
+
+        let len = usize::from(self.top3_len);
+        // Update existing SID in place if already in top3 and new gap is worse.
+        for i in 0..len {
+            if self.top3[i].0 == security_id {
+                if gap_secs > self.top3[i].1 {
+                    self.top3[i].1 = gap_secs;
+                    let mut j = i;
+                    while j > 0 && self.top3[j].1 > self.top3[j - 1].1 {
+                        self.top3.swap(j, j - 1);
+                        j -= 1;
+                    }
+                }
+                return;
+            }
+        }
+        // Insert into sorted descending top3 (at most 3 elements, O(1)).
+        let mut insert_pos = len;
+        for i in 0..len {
+            if gap_secs > self.top3[i].1 {
+                insert_pos = i;
+                break;
+            }
+        }
+        if insert_pos >= 3 {
+            return;
+        }
+        let new_len = (len + 1).min(3);
+        let mut idx = new_len - 1;
+        while idx > insert_pos {
+            self.top3[idx] = self.top3[idx - 1];
+            idx -= 1;
+        }
+        self.top3[insert_pos] = (security_id, gap_secs);
+        self.top3_len = new_len as u8;
+    }
+
+    fn format_worst_3(&self) -> String {
+        use std::fmt::Write as _;
+        let len = usize::from(self.top3_len);
+        let mut out = String::with_capacity(len * 24);
+        for i in 0..len {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            let (sid, gap) = self.top3[i];
+            if write!(out, "SID {sid}={gap}s").is_err() {
+                break;
+            }
+        }
+        out
+    }
+}
+
 /// Tracks tick gaps per security for feed health monitoring.
 ///
 /// Cold-path component — called once per tick from the trading pipeline.
 /// Pre-allocate capacity based on expected universe size.
 ///
 /// # Log Noise Reduction
-/// WARN-level gaps are aggregated into a periodic summary (every 30 seconds)
-/// instead of emitting one log line per instrument. Only ERROR-level gaps
-/// (>= 120s, possible disconnection) are logged immediately per-instrument.
-/// This prevents console flooding from illiquid F&O instruments.
+/// WARN-level gaps are aggregated in O(1) space/time (`Top3GapSummary`) into a
+/// periodic summary (every 30 seconds). ERROR-level gaps and stale LTP alerts
+/// emit up to [`MAX_INDIVIDUAL_ERROR_LOGS`] individual lines per window/scan and
+/// coalesce any excess into ONE summary `error!` with total count and worst 3 SIDs.
 pub struct TickGapTracker {
     /// Per-instrument feed state, keyed on the I-P1-11 COMPOSITE
     /// `(security_id, exchange_segment_code)`.
-    ///
-    /// security_id ALONE is not unique: Dhan reuses the same numeric id across
-    /// segments (the live 2026-04-17 case had id 27 as both a FINNIFTY index
-    /// value and an NSE_EQ instrument). Keyed on the id alone, two genuinely
-    /// different instruments SHARE one gap state — each one's ticks reset the
-    /// other's timer, so a real silence on either is masked by activity on the
-    /// other and never reported. A gap detector that cannot tell two
-    /// instruments apart silently under-reports exactly what it exists to find.
     states: HashMap<(u64, u8), SecurityFeedState>,
     /// Total gap warnings emitted (for metrics/alerting).
     total_warnings: u64,
@@ -73,34 +158,17 @@ pub struct TickGapTracker {
     refused_instruments: u64,
     /// Total stale LTP alerts emitted (for metrics/alerting).
     total_stale_alerts: u64,
-    /// Aggregated warning gaps since last summary log (security_id, gap_secs).
-    /// Flushed every `LOG_SUMMARY_INTERVAL_SECS` into a single summary line.
-    ///
-    /// ⚠ UNBOUNDED WITHIN A FLUSH WINDOW, and the `with_capacity(64)` at
-    /// construction is a PRE-SIZE, not a bound (the distinction CLAUDE.md's
-    /// O(1) table records as insufficient for `oms/engine` and
-    /// `order_runtime`). One entry is pushed per WARN EVENT, not per
-    /// instrument — and unlike the ERROR arm, which latches on
-    /// `error_gap_alerted`, the WARN arm has NO edge latch, so a single
-    /// instrument gapping repeatedly pushes repeatedly. Its only drain is
-    /// `flush_warning_summary`, called from inside `record_tick` and gated on
-    /// 30 seconds elapsed, so a burst inside one window is bounded by nothing
-    /// but the burst.
-    ///
-    /// DORMANT, which is why this is recorded rather than repaired:
-    /// `record_tick` has ZERO production callers (`main.rs` states "no
-    /// producer today", and the surviving caller is
-    /// `detect_stale_instruments`). The Vec cannot grow at all as the tree
-    /// stands, and optimising a structure with no live writer changes nothing
-    /// a trade depends on — the 2026-08-20 `spot_bar_store` lesson.
-    ///
-    /// The correct fix WHEN a tick producer is wired is an edge latch on the
-    /// WARN arm mirroring `error_gap_alerted`, NOT a cap: a latch bounds this
-    /// at one entry per instrument AND stops the duplicate warnings at
-    /// source, where a cap would silently discard real gaps.
-    pending_warn_gaps: Vec<(u64, u32)>,
+    /// O(1) fixed-size incremental aggregator for WARN-level gaps since the
+    /// last periodic summary flush (zero heap alloc, zero sort).
+    pending_warn_summary: Top3GapSummary,
     /// Wall-clock of last summary log emission.
     last_summary_log: Instant,
+    /// Individual `instrument_gap` ERROR lines emitted in the current 30s window.
+    error_logs_in_window: u32,
+    /// O(1) coalesced summary for excess `instrument_gap` ERRORs in the current window.
+    suppressed_error_gaps: Top3GapSummary,
+    /// Window start for `instrument_gap` ERROR storm capping.
+    error_log_window_start: Instant,
 }
 
 /// Interval between aggregated warning summary log emissions.
@@ -127,14 +195,18 @@ impl TickGapTracker {
     }
 
     pub fn new(capacity: usize) -> Self {
+        let now = Instant::now();
         Self {
             states: HashMap::with_capacity(capacity),
             total_warnings: 0,
             total_errors: 0,
             refused_instruments: 0,
             total_stale_alerts: 0,
-            pending_warn_gaps: Vec::with_capacity(64),
-            last_summary_log: Instant::now(),
+            pending_warn_summary: Top3GapSummary::default(),
+            last_summary_log: now,
+            error_logs_in_window: 0,
+            suppressed_error_gaps: Top3GapSummary::default(),
+            error_log_window_start: now,
         }
     }
 
@@ -182,30 +254,6 @@ impl TickGapTracker {
         // I-P1-11: the composite is the only unique instrument key.
         let key = (security_id, exchange_segment_code);
         // Backlog-tick filter — MUST run BEFORE any state mutation.
-        //
-        // On new Phase 2 subscription (or process restart), Dhan replays
-        // the instrument's last trade as a "backlog" tick whose
-        // `exchange_timestamp` is minutes to hours old. Production
-        // evidence (2026-04-24 12:07 IST, 988 gap ERRORs in 15 min):
-        // SID 76918 replayed a tick at ts=1777031498 (12:02:38 IST) at
-        // wall clock 1777032558 (12:09:18 IST), age 1060s. Before this
-        // fix, the filter correctly skipped the gap check but still
-        // wrote `last_exchange_timestamp = exchange_timestamp` — so the
-        // next real-time tick at ts=12:09:18 computed
-        // `12:09:18 - 12:02:38 = 1060s` and fired ERROR.
-        //
-        // The fix: on backlog detection, make NO state mutation at all.
-        // - If no state exists yet for this SID, do NOT `or_insert` (a
-        //   backlog-only first tick should leave the tracker empty; the
-        //   real-time tick that follows seeds state correctly).
-        // - If state exists, do NOT touch `last_exchange_timestamp`,
-        //   `tick_count`, `last_wall_clock`, or any flag. Warmup is
-        //   defined over real-time ticks only.
-        //
-        // `IST_UTC_OFFSET_SECONDS` is added at the `record_tick` entry
-        // point because Dhan's WS `exchange_timestamp` is IST epoch
-        // seconds (per data-integrity rule — LTT is IST, not UTC). We
-        // already receive `now_ist_secs` in that frame.
         #[allow(clippy::cast_possible_truncation)] // APPROVED: u32 suffices for ~136 years
         let tick_age_secs: u32 = {
             let delta = now_ist_secs.saturating_sub(u64::from(exchange_timestamp));
@@ -221,29 +269,9 @@ impl TickGapTracker {
         }
 
         let now = Instant::now();
-        // BOUND (2026-08-19, found by the O(1) audit). `states` grew per
-        // unseen security_id with no cap and no eviction — the `with_capacity`
-        // at construction is a pre-size, not a bound. Left alone it grows for
-        // the process lifetime, which is the class this file's own header
-        // never claimed to handle.
-        //
-        // FAIL-CLOSED on a NEW instrument, never evicting a tracked one — the
-        // `day_ohlc_tracker::MAX_TRACKED_INSTRUMENTS` precedent, and the right
-        // shape here for a specific reason: eviction would silently reset a
-        // tracked instrument's gap state, so the next tick after eviction
-        // would look like a first tick and its gap would go unreported. A
-        // detector that quietly forgets what it was watching is worse than one
-        // that refuses to watch more and says so.
-        //
-        // Refusing to TRACK a new instrument only costs gap detection for that
-        // instrument; refusing loudly means the operator learns the universe
-        // outgrew the bound rather than discovering silent blind spots.
         if self.states.len() >= Self::MAX_TRACKED_INSTRUMENTS && !self.states.contains_key(&key) {
             self.refused_instruments = self.refused_instruments.saturating_add(1);
             metrics::counter!("tv_tick_gap_tracker_refused_total").increment(1);
-            // Power-of-two throttle: at the cap this fires per tick for every
-            // untracked instrument, and an unthrottled line would bury the
-            // signal it is raising.
             if self.refused_instruments.is_power_of_two() {
                 tracing::error!(
                     code = "RISK-GAP-02",
@@ -259,6 +287,14 @@ impl TickGapTracker {
             }
             return TickGapResult::Ok;
         }
+
+        // Roll the error-storm capping window before mutating per-instrument state.
+        if now.duration_since(self.error_log_window_start)
+            >= std::time::Duration::from_secs(LOG_SUMMARY_INTERVAL_SECS)
+        {
+            self.flush_suppressed_error_summary(now);
+        }
+
         let state = self.states.entry(key).or_insert(SecurityFeedState {
             last_exchange_timestamp: exchange_timestamp,
             tick_count: 0,
@@ -279,34 +315,34 @@ impl TickGapTracker {
 
         // Compute gap (handle out-of-order timestamps gracefully).
         let gap_secs = exchange_timestamp.saturating_sub(state.last_exchange_timestamp);
+        let prev_ts = state.last_exchange_timestamp;
 
         let result = if gap_secs >= TICK_GAP_ERROR_THRESHOLD_SECS {
-            // ERROR: possible disconnection — edge-triggered per instrument.
-            // Log + Telegram fires ONCE when the gap first crosses threshold.
-            // Subsequent ticks still in gap are counted but suppressed to
-            // avoid Telegram spam for illiquid options that legitimately
-            // don't trade for minutes. The flag clears in the recovery
-            // branch below (gap_secs < WARN) once ticks resume normally.
+            // ERROR: possible disconnection — edge-triggered per instrument and
+            // storm-capped per 30s window to avoid alert floods on reconnect.
             self.total_errors = self.total_errors.saturating_add(1);
             if !state.error_gap_alerted {
-                // TICK-GAP-01, not RISK-GAP-03: that code's filter pages on
-                // every line, and this fires once per silent instrument.
-                error!(
-                    code = tickvault_common::error_code::ErrorCode::TickGap01TrackerGap.code_str(),
-                    source = "instrument_gap",
-                    security_id = security_id,
-                    gap_secs = gap_secs,
-                    last_ts = state.last_exchange_timestamp,
-                    current_ts = exchange_timestamp,
-                    "tick feed gap — possible disconnection"
-                );
                 state.error_gap_alerted = true;
+                if self.error_logs_in_window < MAX_INDIVIDUAL_ERROR_LOGS {
+                    self.error_logs_in_window = self.error_logs_in_window.saturating_add(1);
+                    error!(
+                        code =
+                            tickvault_common::error_code::ErrorCode::TickGap01TrackerGap.code_str(),
+                        source = "instrument_gap",
+                        security_id = security_id,
+                        gap_secs = gap_secs,
+                        last_ts = prev_ts,
+                        current_ts = exchange_timestamp,
+                        "tick feed gap — possible disconnection"
+                    );
+                } else {
+                    self.suppressed_error_gaps.record(security_id, gap_secs);
+                }
             }
             TickGapResult::Error { gap_secs }
         } else if gap_secs >= TICK_GAP_ALERT_THRESHOLD_SECS {
-            // WARN: normal illiquidity gap — aggregate into periodic summary
-            // instead of flooding the console with one line per instrument.
-            self.pending_warn_gaps.push((security_id, gap_secs));
+            // WARN: normal illiquidity gap — aggregate in O(1) space/time.
+            self.pending_warn_summary.record(security_id, gap_secs);
             self.total_warnings = self.total_warnings.saturating_add(1);
             TickGapResult::Warning { gap_secs }
         } else {
@@ -319,8 +355,7 @@ impl TickGapTracker {
         state.last_exchange_timestamp = exchange_timestamp;
 
         // Flush aggregated warning summary every LOG_SUMMARY_INTERVAL_SECS.
-        // Must be AFTER state borrow ends (state.last_exchange_timestamp above).
-        if !self.pending_warn_gaps.is_empty()
+        if !self.pending_warn_summary.is_empty()
             && self.last_summary_log.elapsed()
                 >= std::time::Duration::from_secs(LOG_SUMMARY_INTERVAL_SECS)
         {
@@ -330,59 +365,41 @@ impl TickGapTracker {
         result
     }
 
+    /// Emits ONE coalesced `error!` line for any excess `instrument_gap` alerts
+    /// suppressed during the last window, then resets the window counter. O(1).
+    fn flush_suppressed_error_summary(&mut self, now: Instant) {
+        if !self.suppressed_error_gaps.is_empty() {
+            let suppressed = self.suppressed_error_gaps.count;
+            let total_in_window = suppressed.saturating_add(u64::from(self.error_logs_in_window));
+            let min_gap = self.suppressed_error_gaps.min_gap;
+            let max_gap = self.suppressed_error_gaps.max_gap;
+            let worst = self.suppressed_error_gaps.format_worst_3();
+            error!(
+                code = tickvault_common::error_code::ErrorCode::TickGap01TrackerGap.code_str(),
+                source = "instrument_gap_summary",
+                total_gap_errors = total_in_window,
+                suppressed_count = suppressed,
+                min_gap_secs = min_gap,
+                max_gap_secs = max_gap,
+                worst = %worst,
+                "tick feed gap error storm coalesced: {suppressed} additional instruments had gaps ({min_gap}-{max_gap}s)"
+            );
+            self.suppressed_error_gaps.clear();
+        }
+        self.error_logs_in_window = 0;
+        self.error_log_window_start = now;
+    }
+
     /// Flushes accumulated warning gaps into a single summary log line.
-    ///
-    /// Instead of `N` separate WARN lines (one per illiquid instrument),
-    /// emits ONE summary: "42 instruments had feed gaps (30-90s) in last 30s".
-    /// The worst 3 security_ids are included for debugging.
+    /// O(1) time and O(1) space: no heap growth, no sort.
     fn flush_warning_summary(&mut self) {
-        let count = self.pending_warn_gaps.len();
-        if count == 0 {
+        if self.pending_warn_summary.is_empty() {
             return;
         }
-
-        // Find the worst gap (largest gap_secs) for the summary.
-        let max_gap = self
-            .pending_warn_gaps
-            .iter()
-            .map(|(_, g)| *g)
-            .max()
-            .unwrap_or(0);
-        let min_gap = self
-            .pending_warn_gaps
-            .iter()
-            .map(|(_, g)| *g)
-            .min()
-            .unwrap_or(0);
-
-        // Include up to 3 worst security_ids for debugging.
-        //
-        // O(1) EXEMPT: begin — O(n log n) sort + one `format!` per sample,
-        // where n is the warnings accumulated since the last flush.
-        //
-        // ⚠ CORRECTED 2026-09-08. This marker read "cold path, called once
-        // every 30s (not per tick)". The CADENCE is 30 seconds; the CONTEXT
-        // is not cold — `flush_warning_summary` is called SYNCHRONOUSLY from
-        // inside `record_tick`, which is the per-tick entry point. It is a
-        // periodic pause of the caller, not background work, exactly as
-        // CLAUDE.md draws the distinction for `catch_up_seal_all`.
-        //
-        // The verdict is unchanged and still EXEMPT: n is small, the work is
-        // bounded by the flush interval, and a summary line is worth its cost.
-        // What was wrong is only the WORDS — "cold path" tells a reader
-        // auditing the tick path for allocations to stop reading here, and
-        // this block allocates. That is the reassuring-direction staleness
-        // CLAUDE.md's O(1) table header exists to warn about, and it is the
-        // more expensive direction to be wrong in.
-        self.pending_warn_gaps
-            .sort_unstable_by_key(|&(_, gap)| std::cmp::Reverse(gap));
-        let worst_3: Vec<_> = self.pending_warn_gaps.iter().take(3).collect();
-        let sample_str: String = worst_3
-            .iter()
-            .map(|(sid, gap)| format!("SID {sid}={gap}s"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        // O(1) EXEMPT: end
+        let count = self.pending_warn_summary.count;
+        let min_gap = self.pending_warn_summary.min_gap;
+        let max_gap = self.pending_warn_summary.max_gap;
+        let sample_str = self.pending_warn_summary.format_worst_3();
 
         warn!(
             gap_count = count,
@@ -392,7 +409,7 @@ impl TickGapTracker {
             "tick feed gaps (30s summary): {count} instruments had gaps ({min_gap}-{max_gap}s)"
         );
 
-        self.pending_warn_gaps.clear();
+        self.pending_warn_summary.clear();
         self.last_summary_log = Instant::now();
     }
 
@@ -423,12 +440,22 @@ impl TickGapTracker {
     ///
     /// Each stale instrument is alerted only once per staleness episode.
     /// When a new tick arrives, `stale_alerted` resets (in `record_tick`).
+    /// Caps individual `error!` lines at [`MAX_INDIVIDUAL_ERROR_LOGS`] per scan
+    /// and emits ONE coalesced summary `error!` carrying total count and worst 3 SIDs.
     ///
     /// Returns the count of newly-stale instruments detected in this scan.
     pub fn detect_stale_instruments(&mut self) -> u32 {
-        let now = Instant::now();
+        self.detect_stale_instruments_at(Instant::now())
+    }
+
+    /// Deterministic inner form of [`Self::detect_stale_instruments`] accepting
+    /// an explicit monotonic `now` instant so tests can advance time forward
+    /// without relying on `Instant::checked_sub` (which fails on fresh VMs with
+    /// uptime shorter than `STALE_LTP_THRESHOLD_SECS`).
+    pub(crate) fn detect_stale_instruments_at(&mut self, now: Instant) -> u32 {
         let threshold = std::time::Duration::from_secs(STALE_LTP_THRESHOLD_SECS);
         let mut newly_stale: u32 = 0;
+        let mut stale_summary = Top3GapSummary::default();
 
         for (&security_id, state) in &mut self.states {
             // Only check instruments that have passed warmup.
@@ -436,27 +463,42 @@ impl TickGapTracker {
                 continue;
             }
 
-            let elapsed = now.duration_since(state.last_wall_clock);
+            let elapsed = now.saturating_duration_since(state.last_wall_clock);
             if elapsed >= threshold && !state.stale_alerted {
-                // TICK-GAP-01, not RISK-GAP-03, for the reason the
-                // instrument-gap line above gives: that code's filter pages
-                // on every line, and this fires once per stale instrument.
-                // (2026-10-20: this line carried no code at all. The tag
-                // guard's `contains("code =")` matched the field
-                // `exchange_segment_code =` below and counted it as coded.)
-                error!(
-                    code = tickvault_common::error_code::ErrorCode::TickGap01TrackerGap.code_str(),
-                    source = "stale_ltp",
-                    security_id = security_id.0,
-                    exchange_segment_code = security_id.1,
-                    frozen_secs = elapsed.as_secs(),
-                    last_exchange_ts = state.last_exchange_timestamp,
-                    "stale LTP detected — no tick for >10 minutes"
-                );
+                let frozen_secs = elapsed.as_secs();
+                let frozen_u32 = u32::try_from(frozen_secs).unwrap_or(u32::MAX);
+                stale_summary.record(security_id.0, frozen_u32);
+                if newly_stale < MAX_INDIVIDUAL_ERROR_LOGS {
+                    error!(
+                        code =
+                            tickvault_common::error_code::ErrorCode::TickGap01TrackerGap.code_str(),
+                        source = "stale_ltp",
+                        security_id = security_id.0,
+                        exchange_segment_code = security_id.1,
+                        frozen_secs = frozen_secs,
+                        last_exchange_ts = state.last_exchange_timestamp,
+                        "stale LTP detected — no tick for >10 minutes"
+                    );
+                }
                 state.stale_alerted = true;
                 self.total_stale_alerts = self.total_stale_alerts.saturating_add(1);
                 newly_stale = newly_stale.saturating_add(1);
             }
+        }
+
+        if newly_stale > MAX_INDIVIDUAL_ERROR_LOGS {
+            let suppressed = newly_stale.saturating_sub(MAX_INDIVIDUAL_ERROR_LOGS);
+            let worst = stale_summary.format_worst_3();
+            error!(
+                code = tickvault_common::error_code::ErrorCode::TickGap01TrackerGap.code_str(),
+                source = "stale_ltp_summary",
+                newly_stale = newly_stale,
+                suppressed_count = suppressed,
+                min_frozen_secs = stale_summary.min_gap,
+                max_frozen_secs = stale_summary.max_gap,
+                worst = %worst,
+                "stale LTP error storm coalesced: {newly_stale} instruments frozen >10m ({suppressed} suppressed)"
+            );
         }
 
         if newly_stale > 0 {
@@ -468,13 +510,16 @@ impl TickGapTracker {
 
     /// Resets all tracking state (call at daily reset).
     pub fn reset(&mut self) {
-        // Flush any pending warnings before clearing state.
+        // Flush any pending summaries before clearing state.
         self.flush_warning_summary();
+        self.flush_suppressed_error_summary(Instant::now());
         self.states.clear();
         self.total_warnings = 0;
         self.total_errors = 0;
         self.total_stale_alerts = 0;
-        self.pending_warn_gaps.clear();
+        self.pending_warn_summary.clear();
+        self.suppressed_error_gaps.clear();
+        self.error_logs_in_window = 0;
     }
 
     /// Drops per-SID state for a set of securities. Intended caller:
@@ -2063,6 +2108,114 @@ mod tests {
             tracker.tracked_securities(),
             2,
             "(13, IDX_I) and (13, NSE_EQ) are two instruments -- keying on the              bare id would let one mask the other's silence"
+        );
+    }
+
+    #[test]
+    fn test_top3_gap_summary_o1_incremental_min_max_and_dedup() {
+        let mut s = Top3GapSummary::default();
+        assert!(s.is_empty());
+        assert_eq!(s.format_worst_3(), "");
+
+        s.record(101, 40);
+        s.record(102, 85);
+        s.record(103, 55);
+        s.record(104, 70);
+        s.record(105, 30);
+        // Same SID 103 with a worse gap updates in place without duplicate top3 entries.
+        s.record(103, 95);
+
+        assert_eq!(s.count, 6);
+        assert_eq!(s.min_gap, 30);
+        assert_eq!(s.max_gap, 95);
+        assert_eq!(s.top3_len, 3);
+        assert_eq!(s.top3, [(103, 95), (102, 85), (104, 70)]);
+        assert_eq!(s.format_worst_3(), "SID 103=95s, SID 102=85s, SID 104=70s");
+
+        s.clear();
+        assert!(s.is_empty());
+        assert_eq!(s.top3_len, 0);
+    }
+
+    #[test]
+    fn test_error_storm_cap_coalesces_excess_stale_and_gap_errors() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        struct ErrorCounter(Arc<AtomicU32>);
+        impl tracing::Subscriber for ErrorCounter {
+            fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+                true
+            }
+            fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+            fn event(&self, ev: &tracing::Event<'_>) {
+                if *ev.metadata().level() == tracing::Level::ERROR {
+                    self.0.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            fn enter(&self, _: &tracing::span::Id) {}
+            fn exit(&self, _: &tracing::span::Id) {}
+        }
+
+        // 1) Stale storm: 12 newly-stale instruments => 5 individual + 1 summary = 6 error! events.
+        let count = Arc::new(AtomicU32::new(0));
+        tracing::subscriber::with_default(ErrorCounter(Arc::clone(&count)), || {
+            let mut tracker = TickGapTracker::new(16);
+            let now = Instant::now();
+            for sid in 1..=12_u64 {
+                tracker.states.insert(
+                    (sid, 1),
+                    SecurityFeedState {
+                        last_exchange_timestamp: 1_700_000_000,
+                        tick_count: TICK_GAP_MIN_TICKS_BEFORE_ACTIVE + 1,
+                        last_wall_clock: now,
+                        stale_alerted: false,
+                        error_gap_alerted: false,
+                    },
+                );
+            }
+            let future = now + std::time::Duration::from_secs(STALE_LTP_THRESHOLD_SECS + 60);
+            let newly_stale = tracker.detect_stale_instruments_at(future);
+            assert_eq!(newly_stale, 12);
+            assert_eq!(tracker.total_stale_alerts(), 12);
+        });
+        assert_eq!(
+            count.load(Ordering::Relaxed),
+            MAX_INDIVIDUAL_ERROR_LOGS + 1,
+            "12 stale instruments must emit exactly 5 individual + 1 coalesced summary error!"
+        );
+
+        // 2) Gap storm: 10 instruments crossing error threshold inside one window
+        // => 5 individual error! events + suppressed_error_gaps holds 5 until flush.
+        let gap_count = Arc::new(AtomicU32::new(0));
+        tracing::subscriber::with_default(ErrorCounter(Arc::clone(&gap_count)), || {
+            let mut tracker = TickGapTracker::new(16);
+            let base = 1_700_000_000_u32;
+            for sid in 1..=10_u64 {
+                for i in 0..=TICK_GAP_MIN_TICKS_BEFORE_ACTIVE {
+                    let _ = tracker.record_tick(sid, 1, base + i);
+                }
+            }
+            let jump = base + TICK_GAP_MIN_TICKS_BEFORE_ACTIVE + TICK_GAP_ERROR_THRESHOLD_SECS + 10;
+            for sid in 1..=10_u64 {
+                let res = tracker.record_tick(sid, 1, jump + sid as u32);
+                assert!(matches!(res, TickGapResult::Error { .. }));
+            }
+            assert_eq!(tracker.total_errors(), 10);
+            assert_eq!(tracker.suppressed_error_gaps.count, 5);
+            assert_eq!(gap_count.load(Ordering::Relaxed), MAX_INDIVIDUAL_ERROR_LOGS);
+
+            // Flushing emits exactly 1 coalesced summary error!
+            tracker.flush_suppressed_error_summary(Instant::now());
+            assert!(tracker.suppressed_error_gaps.is_empty());
+        });
+        assert_eq!(
+            gap_count.load(Ordering::Relaxed),
+            MAX_INDIVIDUAL_ERROR_LOGS + 1
         );
     }
 }

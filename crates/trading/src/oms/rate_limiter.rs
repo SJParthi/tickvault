@@ -25,6 +25,7 @@
 //! is off and the GCRA alone applies.
 
 use std::num::NonZeroU32;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -134,6 +135,9 @@ pub struct OrderRateLimiter {
     /// with the production recorder (found by the DHAT window added with the
     /// strict 1-second window; no gate exercised the refusal path before).
     denied_total: OnceLock<metrics::Counter>,
+    /// Last monotonic second (+1, 0 = never warned) when a denial `warn!` was
+    /// emitted — throttles denial logs to 1/s while still counting every denial.
+    last_denied_warn_sec: AtomicU64,
 }
 
 impl OrderRateLimiter {
@@ -160,6 +164,7 @@ impl OrderRateLimiter {
             anchor: Instant::now(),
             allowed_total: OnceLock::new(),
             denied_total: OnceLock::new(),
+            last_denied_warn_sec: AtomicU64::new(0),
         }
     }
 
@@ -213,7 +218,16 @@ impl OrderRateLimiter {
             self.denied_total
                 .get_or_init(|| metrics::counter!("tv_rate_limiter_denied_total"))
                 .increment(1);
-            warn!("order rate limit hit — SEBI max orders/sec exceeded, rejecting");
+            let now_sec = self.anchor.elapsed().as_secs().saturating_add(1);
+            let prev = self.last_denied_warn_sec.load(Ordering::Relaxed);
+            if now_sec > prev
+                && self
+                    .last_denied_warn_sec
+                    .compare_exchange(prev, now_sec, Ordering::Relaxed, Ordering::Relaxed)
+                    .is_ok()
+            {
+                warn!("order rate limit hit — SEBI max orders/sec exceeded, rejecting");
+            }
             Err(OmsError::RateLimited)
         }
     }
@@ -327,6 +341,13 @@ impl TierWindow {
 
     /// Rolls the window forward if it has expired, then reports whether one
     /// more request fits. Does NOT consume — see [`Self::consume`].
+    ///
+    /// Rolling windows NEVER pull `window_start_secs` backward on a retrograde
+    /// timestamp: doing so would allow a backward-then-forward clock oscillation
+    /// to clear `used` early and admit 2× the broker limit inside one real minute.
+    /// Production callers drive rolling tiers from a monotonic [`Instant`] anchor
+    /// via [`OrderBudget::try_consume_now`] so NTP steps can neither stall nor
+    /// reopen the rolling window.
     fn would_admit(&mut self, now_secs: u64) -> bool {
         if self.ist_calendar_day {
             let start = ist_day_start_secs(now_secs);
@@ -353,6 +374,15 @@ impl TierWindow {
     }
 }
 
+/// Current Unix wall-clock epoch seconds (used only for the IST calendar-day
+/// tier and snapshot wall-clock alignment).
+fn current_wall_epoch_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 /// The broker's per-minute, per-hour and per-day order tiers.
 ///
 /// Checked BESIDE [`OrderRateLimiter`], never instead of it: the per-second
@@ -363,6 +393,12 @@ pub struct OrderBudget {
     minute: TierWindow,
     hour: TierWindow,
     day: TierWindow,
+    /// Monotonic origin `(anchor, base_secs)` for production rolling `minute`
+    /// and `hour` windows (matching [`OrderRateLimiter::anchor`] /
+    /// [`super::circuit_breaker::OrderCircuitBreaker`]). Lazily initialized on
+    /// the first monotonic call or restore so [`Self::new`] stays `const fn`
+    /// and [`OrderBudget`] stays `Copy`.
+    mono_anchor: Option<(Instant, u64)>,
 }
 
 impl Default for OrderBudget {
@@ -384,11 +420,35 @@ impl OrderBudget {
             minute: TierWindow::new(Self::MAX_PER_MINUTE, 60),
             hour: TierWindow::new(Self::MAX_PER_HOUR, 3_600),
             day: TierWindow::ist_day(Self::MAX_PER_DAY),
+            mono_anchor: None,
         }
     }
 
-    /// Admits one order against all three tiers, or refuses naming the tier
-    /// that ran out.
+    /// Monotonically non-decreasing seconds anchored on the first production
+    /// call or checkpoint restore, completely immune to NTP wall-clock jumps.
+    fn mono_now_secs(&mut self, wall_now_secs: u64) -> u64 {
+        let (anchor, base_secs) = *self
+            .mono_anchor
+            .get_or_insert_with(|| (Instant::now(), wall_now_secs.max(1)));
+        base_secs.saturating_add(anchor.elapsed().as_secs())
+    }
+
+    /// Production admission: drives rolling `minute` and `hour` windows from a
+    /// monotonic [`Instant`] anchor (immune to NTP wall-clock steps and clock
+    /// oscillation) while aligning the `day` tier to the IST calendar date.
+    ///
+    /// # Errors
+    /// [`OmsError::OrderBudgetExhausted`] naming the tier, its limit, and the
+    /// seconds until that window rolls.
+    pub fn try_consume_now(&mut self) -> Result<(), OmsError> {
+        let wall_secs = current_wall_epoch_secs();
+        let mono_secs = self.mono_now_secs(wall_secs);
+        self.try_consume_at(mono_secs, wall_secs)
+    }
+
+    /// Deterministic admission taking an explicit monotonic timestamp
+    /// `mono_secs` (for the rolling `minute` and `hour` tiers) and wall-clock
+    /// `wall_secs` (for the IST calendar `day` tier).
     ///
     /// Consumption is ALL-OR-NOTHING: a refusal by any tier consumes from
     /// none of them. Consuming from the tiers that had room would let a
@@ -398,16 +458,16 @@ impl OrderBudget {
     /// # Errors
     /// [`OmsError::OrderBudgetExhausted`] naming the tier, its limit, and the
     /// seconds until that window rolls.
-    pub fn try_consume(&mut self, now_secs: u64) -> Result<(), OmsError> {
-        for (tier, window) in [
-            ("minute", &mut self.minute),
-            ("hour", &mut self.hour),
-            ("day", &mut self.day),
+    pub fn try_consume_at(&mut self, mono_secs: u64, wall_secs: u64) -> Result<(), OmsError> {
+        for (tier, window, tier_now) in [
+            ("minute", &mut self.minute, mono_secs),
+            ("hour", &mut self.hour, mono_secs),
+            ("day", &mut self.day, wall_secs),
         ] {
-            if !window.would_admit(now_secs) {
+            if !window.would_admit(tier_now) {
                 let retry_after_secs = window
                     .window_secs
-                    .saturating_sub(now_secs.saturating_sub(window.window_start_secs));
+                    .saturating_sub(tier_now.saturating_sub(window.window_start_secs));
                 // One literal label per tier: a non-literal label value sends the
                 // macro down its allocating arm (a label `Vec` per call), so a
                 // refusal storm would allocate per order. `tier` is one of the
@@ -449,6 +509,17 @@ impl OrderBudget {
         Ok(())
     }
 
+    /// Admits one order against all three tiers using a single deterministic
+    /// timestamp `now_secs` (used by unit tests and benches). Production OMS
+    /// paths call [`Self::try_consume_now`].
+    ///
+    /// # Errors
+    /// [`OmsError::OrderBudgetExhausted`] naming the tier, its limit, and the
+    /// seconds until that window rolls.
+    pub fn try_consume(&mut self, now_secs: u64) -> Result<(), OmsError> {
+        self.try_consume_at(now_secs, now_secs)
+    }
+
     /// Gives back the one order the last successful [`Self::try_consume`]
     /// counted, on every tier, when a later local gate refused that order and
     /// nothing reached the broker (B2 review, 2026-11-13). Without it a
@@ -472,16 +543,46 @@ impl OrderBudget {
 
     /// Captures all three tier windows for crash-safe persistence. O(1), zero alloc.
     #[must_use]
-    pub const fn snapshot(&self) -> OrderBudgetSnapshot {
+    pub fn snapshot(&self) -> OrderBudgetSnapshot {
+        self.snapshot_at(current_wall_epoch_secs())
+    }
+
+    /// Captures all three tier windows anchored to `wall_now_secs`. When
+    /// monotonic rolling windows are active, emits `wall_now_secs - elapsed`
+    /// for unexpired minute/hour tiers so checkpoints remain accurate across
+    /// restarts even after runtime NTP wall-clock steps.
+    #[must_use]
+    pub fn snapshot_at(&self, wall_now_secs: u64) -> OrderBudgetSnapshot {
+        let map_rolling = |w: TierWindow| -> TierWindowSnapshot {
+            let Some((anchor, base_secs)) = self.mono_anchor else {
+                return TierWindowSnapshot {
+                    used: w.used,
+                    window_start_secs: w.window_start_secs,
+                };
+            };
+            if w.used == 0 {
+                return TierWindowSnapshot {
+                    used: 0,
+                    window_start_secs: 0,
+                };
+            }
+            let mono_now = base_secs.saturating_add(anchor.elapsed().as_secs());
+            let elapsed = mono_now.saturating_sub(w.window_start_secs);
+            if elapsed >= w.window_secs {
+                TierWindowSnapshot {
+                    used: 0,
+                    window_start_secs: 0,
+                }
+            } else {
+                TierWindowSnapshot {
+                    used: w.used,
+                    window_start_secs: wall_now_secs.saturating_sub(elapsed),
+                }
+            }
+        };
         OrderBudgetSnapshot {
-            minute: TierWindowSnapshot {
-                used: self.minute.used,
-                window_start_secs: self.minute.window_start_secs,
-            },
-            hour: TierWindowSnapshot {
-                used: self.hour.used,
-                window_start_secs: self.hour.window_start_secs,
-            },
+            minute: map_rolling(self.minute),
+            hour: map_rolling(self.hour),
             day: TierWindowSnapshot {
                 used: self.day.used,
                 window_start_secs: self.day.window_start_secs,
@@ -496,9 +597,10 @@ impl OrderBudget {
     ///   A backward NTP step of up to 1 day preserves the count while clamping
     ///   `window_start_secs` to `today_start` so future timestamps can never pin
     ///   the day window forever.
-    /// - The rolling minute/hour tiers are restored only while their saved window
-    ///   has not yet expired at `now_secs`, clamping `window_start_secs` to
-    ///   `now_secs` so backward clock skew never extends a lockout past 1 window.
+    /// - The rolling minute/hour tiers are restored onto a fresh monotonic
+    ///   [`Instant`] anchor only while their saved window has not yet expired at
+    ///   `now_secs`, preserving elapsed offsets without letting backward clock
+    ///   skew extend a lockout past 1 window.
     pub fn restore_from(&mut self, snap: OrderBudgetSnapshot, now_secs: u64) {
         let today_start = ist_day_start_secs(now_secs);
         let max_sane_day_start = today_start.saturating_add(self.day.window_secs);
@@ -508,19 +610,25 @@ impl OrderBudget {
             self.day.window_start_secs = today_start;
             self.day.used = snap.day.used.min(self.day.limit);
         }
-        if snap.hour.window_start_secs > 0
+        let hour_restored = snap.hour.window_start_secs > 0
             && now_secs.saturating_sub(snap.hour.window_start_secs) < self.hour.window_secs
-            && snap.hour.window_start_secs <= now_secs.saturating_add(self.hour.window_secs)
-        {
-            self.hour.window_start_secs = snap.hour.window_start_secs.min(now_secs);
-            self.hour.used = snap.hour.used.min(self.hour.limit);
-        }
-        if snap.minute.window_start_secs > 0
+            && snap.hour.window_start_secs <= now_secs.saturating_add(self.hour.window_secs);
+        let minute_restored = snap.minute.window_start_secs > 0
             && now_secs.saturating_sub(snap.minute.window_start_secs) < self.minute.window_secs
-            && snap.minute.window_start_secs <= now_secs.saturating_add(self.minute.window_secs)
-        {
-            self.minute.window_start_secs = snap.minute.window_start_secs.min(now_secs);
-            self.minute.used = snap.minute.used.min(self.minute.limit);
+            && snap.minute.window_start_secs <= now_secs.saturating_add(self.minute.window_secs);
+        if hour_restored || minute_restored {
+            let base_secs = now_secs.max(1);
+            self.mono_anchor = Some((Instant::now(), base_secs));
+            if hour_restored {
+                let elapsed = now_secs.saturating_sub(snap.hour.window_start_secs);
+                self.hour.window_start_secs = base_secs.saturating_sub(elapsed);
+                self.hour.used = snap.hour.used.min(self.hour.limit);
+            }
+            if minute_restored {
+                let elapsed = now_secs.saturating_sub(snap.minute.window_start_secs);
+                self.minute.window_start_secs = base_secs.saturating_sub(elapsed);
+                self.minute.used = snap.minute.used.min(self.minute.limit);
+            }
         }
     }
 
@@ -595,8 +703,117 @@ mod tests {
 
     #[test]
     fn test_rate_limiter_metrics() {
-        metrics::counter!("tv_rate_limiter_allowed_total").increment(1);
-        metrics::counter!("tv_rate_limiter_denied_total").increment(1);
+        let limiter = OrderRateLimiter::new(2);
+        assert!(limiter.check().is_ok());
+        assert!(limiter.check().is_ok());
+        assert!(matches!(limiter.check(), Err(OmsError::RateLimited)));
+        assert!(
+            limiter.allowed_total.get().is_some(),
+            "allowed metric counter must be initialized after admissions"
+        );
+        assert!(
+            limiter.denied_total.get().is_some(),
+            "denied metric counter must be initialized after refusal"
+        );
+        let first_warn_sec = limiter.last_denied_warn_sec.load(Ordering::Relaxed);
+        assert!(first_warn_sec >= 1, "first denial must emit throttled warn");
+        // Immediate repeated denials within the same second still refuse and
+        // keep last_denied_warn_sec throttled.
+        for _ in 0..5 {
+            assert!(matches!(limiter.check(), Err(OmsError::RateLimited)));
+        }
+        assert_eq!(
+            limiter.last_denied_warn_sec.load(Ordering::Relaxed),
+            first_warn_sec
+        );
+    }
+
+    #[test]
+    fn test_order_budget_backward_ntp_step_does_not_stall_minute_or_hour_window() {
+        let mut budget = OrderBudget::new();
+        let t0 = 10_000_u64;
+        for _ in 0..OrderBudget::MAX_PER_MINUTE {
+            budget.try_consume_at(t0, t0).expect("fill minute");
+        }
+        assert!(matches!(
+            budget.try_consume_at(t0, t0),
+            Err(OmsError::OrderBudgetExhausted { tier: "minute", .. })
+        ));
+
+        // Backward NTP wall-clock jump of 1,000s while monotonic clock continues
+        // ticking forward: must NOT double-spend, must NOT stall for 1,060s, and
+        // must recover cleanly 60 monotonic seconds later.
+        let wall_back = t0 - 1_000;
+        assert!(
+            matches!(
+                budget.try_consume_at(t0, wall_back),
+                Err(OmsError::OrderBudgetExhausted {
+                    tier: "minute",
+                    retry_after_secs: 60,
+                    ..
+                })
+            ),
+            "backward NTP wall-clock jump must preserve spent minute count"
+        );
+        assert!(
+            budget.try_consume_at(t0 + 59, wall_back + 59).is_err(),
+            "still within 60 monotonic seconds of window start"
+        );
+        budget.try_consume_at(t0 + 60, wall_back + 60).expect(
+            "minute window must recover 60 monotonic seconds later despite backward NTP jump",
+        );
+    }
+
+    #[test]
+    fn test_order_budget_clock_oscillation_cannot_admit_more_than_250_per_minute() {
+        // Backward-then-forward clock oscillation in deterministic try_consume(now_secs)
+        // must NEVER pull window_start_secs backward and reopen the minute ceiling on
+        // bounce-back (which would otherwise admit 500/min = 2x SEBI/broker ceiling).
+        let mut budget = OrderBudget::new();
+        let t0 = 10_000_u64;
+        let mut admitted = 0_u32;
+        for _ in 0..OrderBudget::MAX_PER_MINUTE {
+            budget.try_consume(t0).expect("fill minute");
+            admitted += 1;
+        }
+        assert_eq!(admitted, OrderBudget::MAX_PER_MINUTE);
+
+        // Oscillate backward by 100s, 1_000s, then bounce back to t0 and t0 + 59.
+        for probe_t in [t0 - 100, t0, t0 - 1_000, t0 + 1, t0 - 60, t0 + 59] {
+            assert!(
+                matches!(
+                    budget.try_consume(probe_t),
+                    Err(OmsError::OrderBudgetExhausted { tier: "minute", .. })
+                ),
+                "oscillation at t={probe_t} must NEVER admit >250/min"
+            );
+        }
+        assert_eq!(budget.used_today(), OrderBudget::MAX_PER_MINUTE);
+
+        // Only once 60s genuinely elapse past t0 does the next minute open.
+        budget
+            .try_consume(t0 + 60)
+            .expect("minute rolls only at t0 + 60");
+
+        // Same invariant holds for production try_consume_now() + snapshot_at() roundtrip:
+        let mut live = OrderBudget::new();
+        for _ in 0..OrderBudget::MAX_PER_MINUTE {
+            live.try_consume_now().expect("fill live minute");
+        }
+        assert!(matches!(
+            live.try_consume_now(),
+            Err(OmsError::OrderBudgetExhausted { tier: "minute", .. })
+        ));
+        assert!(live.mono_anchor.is_some());
+        let snap = live.snapshot_at(1_796_200_000);
+        assert_eq!(snap.minute.used, OrderBudget::MAX_PER_MINUTE);
+        assert!(snap.minute.window_start_secs <= 1_796_200_000);
+        let mut restored = OrderBudget::new();
+        restored.restore_from(snap, 1_796_200_010);
+        assert!(matches!(
+            restored.try_consume_now(),
+            Err(OmsError::OrderBudgetExhausted { tier: "minute", .. })
+        ));
     }
 
     // -- 2026-08-22: the three unenforced broker tiers ----------------------
@@ -1154,5 +1371,41 @@ mod tests {
             corrupt.try_consume(now_secs),
             Err(OmsError::OrderBudgetExhausted { tier: "day", .. })
         ));
+    }
+
+    #[test]
+    fn test_snapshot_at_boundary_zero_expired_and_monotonic_elapsed() {
+        // Fresh unanchored budget: zero boundary returns all zeros.
+        let empty = OrderBudget::new();
+        let s0 = empty.snapshot_at(0);
+        assert_eq!(s0.minute.used, 0);
+        assert_eq!(s0.hour.used, 0);
+        assert_eq!(s0.day.used, 0);
+
+        // Monotonic anchored budget: unexpired minute/hour emit wall_now - elapsed,
+        // zero wall_now saturates cleanly, and u64::MAX does not overflow.
+        let mut live = OrderBudget::new();
+        live.try_consume_now().expect("admit 1");
+        let zero_wall = live.snapshot_at(0);
+        assert_eq!(zero_wall.minute.used, 1);
+        assert_eq!(zero_wall.minute.window_start_secs, 0);
+        let max_wall = live.snapshot_at(u64::MAX);
+        assert_eq!(max_wall.minute.used, 1);
+        assert_eq!(max_wall.hour.used, 1);
+
+        // Expired monotonic window emits (used=0, window_start_secs=0) even if
+        // try_consume_now has not yet been called to roll the counter.
+        let mut expired = OrderBudget::new();
+        let now_anchor = 10_000_u64;
+        expired.mono_anchor = Some((Instant::now(), now_anchor));
+        expired.minute.used = 50;
+        expired.minute.window_start_secs = now_anchor - 60;
+        expired.hour.used = 200;
+        expired.hour.window_start_secs = now_anchor - 3_600;
+        let s_exp = expired.snapshot_at(1_796_200_000);
+        assert_eq!(s_exp.minute.used, 0);
+        assert_eq!(s_exp.minute.window_start_secs, 0);
+        assert_eq!(s_exp.hour.used, 0);
+        assert_eq!(s_exp.hour.window_start_secs, 0);
     }
 }

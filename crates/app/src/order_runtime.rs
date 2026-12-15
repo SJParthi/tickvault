@@ -283,9 +283,49 @@ fn rate_limit_refusal_starts_episode(last: &AtomicI64, now_secs: i64) -> bool {
 /// is sync fire-and-forget (service.rs — F19: never blocks this task).
 pub struct NotifierAlertSink(pub Arc<NotificationService>);
 
+/// Pure OMS alert -> Telegram `NotificationEvent` mapping used by
+/// [`NotifierAlertSink::fire`]. Cluster-F variants and suppressed rate-limit
+/// repeats map to `None` (log-sink-only by contract).
+fn notifier_event_for_oms_alert(
+    alert: OmsAlert,
+    page_rate_limit: bool,
+) -> Option<NotificationEvent> {
+    match alert {
+        OmsAlert::OrderRejected {
+            correlation_id,
+            reason,
+        } => Some(NotificationEvent::OrderRejected {
+            correlation_id,
+            reason,
+        }),
+        OmsAlert::CircuitBreakerOpened {
+            consecutive_failures,
+        } => Some(NotificationEvent::CircuitBreakerOpened {
+            consecutive_failures,
+        }),
+        OmsAlert::CircuitBreakerClosed => Some(NotificationEvent::CircuitBreakerClosed),
+        OmsAlert::RateLimitExhausted { limit_type } => {
+            page_rate_limit.then_some(NotificationEvent::RateLimitExhausted { limit_type })
+        }
+        OmsAlert::OrderReadinessRefused { .. }
+        | OmsAlert::OmsHalted { .. }
+        | OmsAlert::Dh904LadderExhausted { .. }
+        | OmsAlert::OrderApiStopAll { .. } => None,
+    }
+}
+
+/// Pure risk halt -> Telegram `NotificationEvent` mapping used by
+/// [`NotifierAlertSink::fire_risk_halt`].
+fn notifier_event_for_risk_halt(reason: &'static str) -> NotificationEvent {
+    NotificationEvent::RiskHalt {
+        reason: reason.to_string(),
+    }
+}
+
 impl OmsAlertSink for NotifierAlertSink {
     fn fire(&self, alert: OmsAlert) {
-        match alert {
+        let mut page_rate_limit = false;
+        match &alert {
             OmsAlert::OrderRejected {
                 correlation_id,
                 reason,
@@ -296,10 +336,6 @@ impl OmsAlertSink for NotifierAlertSink {
                     reason = %reason,
                     "OMS-GAP-01: order rejected (lifecycle event routed to Telegram)"
                 );
-                self.0.notify(NotificationEvent::OrderRejected {
-                    correlation_id,
-                    reason,
-                });
             }
             OmsAlert::CircuitBreakerOpened {
                 consecutive_failures,
@@ -309,30 +345,22 @@ impl OmsAlertSink for NotifierAlertSink {
                     consecutive_failures,
                     "OMS-GAP-03: order circuit breaker OPENED — order API calls halted"
                 );
-                self.0.notify(NotificationEvent::CircuitBreakerOpened {
-                    consecutive_failures,
-                });
             }
             OmsAlert::CircuitBreakerClosed => {
                 info!("order circuit breaker closed — order API calls resumed");
-                self.0.notify(NotificationEvent::CircuitBreakerClosed);
             }
             OmsAlert::RateLimitExhausted { limit_type } => {
                 let now_secs = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
-                let page =
+                page_rate_limit =
                     rate_limit_refusal_starts_episode(&RATE_LIMIT_LAST_REFUSAL_SECS, now_secs);
                 error!(
                     code = ErrorCode::OmsGapRateLimit.code_str(),
                     limit_type = %limit_type,
-                    paged = page,
+                    paged = page_rate_limit,
                     "OMS-GAP-04: order rate limit exhausted — order rejected"
                 );
-                if page {
-                    self.0
-                        .notify(NotificationEvent::RateLimitExhausted { limit_type });
-                }
             }
             // Cluster-F alert classes (#1558: readiness refusal / OMS halt /
             // DH-904 ladder exhaustion / DATA-805 stop-all) are
@@ -342,16 +370,19 @@ impl OmsAlertSink for NotifierAlertSink {
             // `error!` at each fire site, so the sink deliberately routes
             // NOTHING here — a notify() would be an unauthorized new Dhan
             // page class; a second error! would double-log the same episode.
-            alert @ (OmsAlert::OrderReadinessRefused { .. }
+            OmsAlert::OrderReadinessRefused { .. }
             | OmsAlert::OmsHalted { .. }
             | OmsAlert::Dh904LadderExhausted { .. }
-            | OmsAlert::OrderApiStopAll { .. }) => {
+            | OmsAlert::OrderApiStopAll { .. } => {
                 debug!(
                     message = %alert.operator_message(),
                     "cluster-F OMS alert observed by the sink — log-sink-only \
                      by contract (engine already emitted the coded error)"
                 );
             }
+        }
+        if let Some(event) = notifier_event_for_oms_alert(alert, page_rate_limit) {
+            self.0.notify(event);
         }
     }
 }
@@ -362,9 +393,7 @@ impl RiskAlertSink for NotifierAlertSink {
             code = ErrorCode::RiskGapPreTrade.code_str(),
             reason, "RISK-GAP-01: risk halt fired — routing Critical Telegram"
         );
-        self.0.notify(NotificationEvent::RiskHalt {
-            reason: reason.to_string(),
-        });
+        self.0.notify(notifier_event_for_risk_halt(reason));
     }
 }
 
@@ -1197,6 +1226,8 @@ struct BookState {
     /// Gates the `RISK-GAP-02` `error!` log on power-of-two counts so >25k
     /// saturation cannot storm `errors.log` while the counter stays exact.
     sid_refused_count: u64,
+    /// Diagnostic count of full `rebuild_pending_paper` passes since boot/daily reset.
+    rebuild_pending_paper_calls: u64,
 }
 
 impl BookState {
@@ -1285,10 +1316,15 @@ impl BookState {
             live_fill_exit_retry: Vec::new(),
             restored_order_fold_baseline: HashMap::new(),
             sid_refused_count: 0,
+            rebuild_pending_paper_calls: 0,
         }
     }
 
     fn clear(&mut self) {
+        debug!(
+            rebuild_pending_paper_calls = self.rebuild_pending_paper_calls,
+            "order_runtime book state cleared for daily reset"
+        );
         self.mirror.clear();
         self.tripwire.clear();
         self.tripwire_reported.clear();
@@ -1298,6 +1334,7 @@ impl BookState {
         self.live_fill_exit_retry.clear();
         self.restored_order_fold_baseline.clear();
         self.sid_refused_count = 0;
+        self.rebuild_pending_paper_calls = 0;
     }
 
     /// Rebuilds the `(security_id, segment)` → pending-PAPER-order index from
@@ -1306,6 +1343,7 @@ impl BookState {
     /// Empty buckets are pruned via `retain` so [`Self::has_pending_paper`]
     /// (`contains_key`) stays exact.
     fn rebuild_pending_paper(&mut self, oms: &OrderManagementSystem) {
+        self.rebuild_pending_paper_calls = self.rebuild_pending_paper_calls.saturating_add(1);
         for ids in self.pending_paper.values_mut() {
             ids.clear();
         }
@@ -2369,10 +2407,13 @@ async fn handle_order_update_event(
         return;
     }
     metrics::counter!("tv_order_update_events_total", "outcome" => "consumed").increment(1);
+    let active_before = oms.active_order_count();
     let mut filled_canonical_id: Option<String> = None;
     let mut placed_close: Option<String> = None;
+    let mut handled_ok = false;
     match oms.handle_order_update(update) {
         Ok(Some(fill)) => {
+            handled_ok = true;
             let order_id = fill.order_id.clone();
             if apply_fill(risk, book, &fill, ctx.leg_pnl_tx.as_ref()) {
                 placed_close =
@@ -2382,6 +2423,7 @@ async fn handle_order_update_event(
             filled_canonical_id = Some(order_id);
         }
         Ok(None) => {
+            handled_ok = true;
             // F3: a replayed/foreign fill-carrying update on an EMPTY book —
             // never silent (the engine's unknown-order arm stays debug).
             if update.traded_qty > 0 && oms.order(&update.order_no).is_none() {
@@ -2403,14 +2445,21 @@ async fn handle_order_update_event(
             debug!(?err, order_no = %log_safe_id(&update.order_no), "order update handling error");
         }
     }
-    // HP-2: sync the affected order(s) incrementally in O(1); fall back to a
-    // Vec-reusing rebuild only for the rare non-fill update resolved via a
-    // broker alias or correlation_id whose canonical key differs from `order_no`.
+    // HP-2 / O(1) F7: sync the affected order(s) incrementally in O(1).
+    // Unknown/untracked broker updates (`Ok(None)` with `oms.order(&order_no)`
+    // still `None` and `active_order_count()` unchanged) and `Err(_)` mutate
+    // zero orders in `pending_paper`, so we skip any rebuild in O(1). The
+    // fallback rebuild runs only when a correlation-resolved terminal
+    // transition mutated an active order whose `order_no` was empty or refused
+    // by a full alias table (`active_order_count() != active_before`).
     if let Some(canonical_id) = filled_canonical_id {
         book.sync_pending_paper_order(oms, &canonical_id, None);
-    } else if oms.order(&update.order_no).is_some() {
+    } else if handled_ok && oms.order(&update.order_no).is_some() {
         book.sync_pending_paper_order(oms, &update.order_no, None);
-    } else if !book.pending_paper.is_empty() {
+    } else if handled_ok
+        && oms.active_order_count() != active_before
+        && !book.pending_paper.is_empty()
+    {
         book.rebuild_pending_paper(oms);
     }
     if let Some(close_id) = placed_close {
@@ -4500,14 +4549,88 @@ mod tests {
         );
     }
 
-    /// M4 (partial — honest scope): exercises every NotifierAlertSink arm
-    /// (all 4 OmsAlert variants + the risk halt) through the PRODUCTION sink
-    /// against a disabled NotificationService — the mapping code executes;
-    /// asserting the emitted NotificationEvent payloads would need a capture
-    /// seam NotificationService does not expose (flagged in the plan).
+    /// M4: exercises every NotifierAlertSink arm (all paged + log-sink-only
+    /// OmsAlert variants and RiskHalt) through the production sink AND asserts
+    /// the exact `NotificationEvent` payloads produced by its pure mappers.
     #[test]
     fn test_alert_sink_event_mapping() {
+        assert!(matches!(
+            notifier_event_for_oms_alert(
+                OmsAlert::OrderRejected {
+                    correlation_id: "corr-1".to_string(),
+                    reason: "test".to_string(),
+                },
+                true,
+            ),
+            Some(NotificationEvent::OrderRejected {
+                ref correlation_id,
+                ref reason,
+            }) if correlation_id == "corr-1" && reason == "test"
+        ));
+        assert!(matches!(
+            notifier_event_for_oms_alert(
+                OmsAlert::CircuitBreakerOpened {
+                    consecutive_failures: 3,
+                },
+                true,
+            ),
+            Some(NotificationEvent::CircuitBreakerOpened {
+                consecutive_failures: 3,
+            })
+        ));
+        assert!(matches!(
+            notifier_event_for_oms_alert(OmsAlert::CircuitBreakerClosed, true),
+            Some(NotificationEvent::CircuitBreakerClosed)
+        ));
+        assert!(matches!(
+            notifier_event_for_oms_alert(
+                OmsAlert::RateLimitExhausted {
+                    limit_type: "per_second".to_string(),
+                },
+                true,
+            ),
+            Some(NotificationEvent::RateLimitExhausted { ref limit_type })
+                if limit_type == "per_second"
+        ));
+        assert!(
+            notifier_event_for_oms_alert(
+                OmsAlert::RateLimitExhausted {
+                    limit_type: "per_second".to_string(),
+                },
+                false,
+            )
+            .is_none(),
+            "suppressed rate-limit repeat must not emit a Telegram page"
+        );
+        // Cluster-F alerts are log-sink-only by contract.
+        for cluster_f in [
+            OmsAlert::OrderReadinessRefused {
+                reason: "no_probe",
+                correlation_id: "c9".to_string(),
+            },
+            OmsAlert::OmsHalted {
+                cause: "test",
+                detail: "halted".to_string(),
+            },
+            OmsAlert::Dh904LadderExhausted {
+                operation: "place",
+                attempts: 3,
+            },
+            OmsAlert::OrderApiStopAll { cooldown_secs: 60 },
+        ] {
+            assert!(
+                notifier_event_for_oms_alert(cluster_f, true).is_none(),
+                "cluster-F OMS alert must stay log-sink-only"
+            );
+        }
+        assert!(matches!(
+            notifier_event_for_risk_halt("MaxDailyLossExceeded"),
+            NotificationEvent::RiskHalt { ref reason } if reason == "MaxDailyLossExceeded"
+        ));
+
+        // Exercise the live sink path as well, verifying rate-limit episode tracking updates.
         let sink = NotifierAlertSink(NotificationService::disabled());
+        assert!(!sink.0.is_active());
         sink.fire(OmsAlert::OrderRejected {
             correlation_id: "corr-1".to_string(),
             reason: "test".to_string(),
@@ -4519,6 +4642,11 @@ mod tests {
         sink.fire(OmsAlert::RateLimitExhausted {
             limit_type: "per_second".to_string(),
         });
+        assert!(
+            RATE_LIMIT_LAST_REFUSAL_SECS.load(Ordering::Relaxed) > 0,
+            "firing RateLimitExhausted must stamp the episode tracker"
+        );
+        sink.fire(OmsAlert::OrderApiStopAll { cooldown_secs: 60 });
         RiskAlertSink::fire_risk_halt(&sink, "MaxDailyLossExceeded");
     }
 
@@ -6116,5 +6244,102 @@ mod tests {
         market_close_sweep(&mut oms, &mut book).await;
         assert!(book.pending_paper.is_empty());
         assert_pending_paper_parity(&book, &oms);
+    }
+
+    #[tokio::test]
+    async fn test_unknown_order_no_update_skips_rebuild_pending_paper() {
+        let ctx = make_ctx();
+        let mut oms = make_oms();
+        let mut risk = make_risk();
+        let mut book = BookState::new();
+        let mut self_test = SelfTestState::new();
+
+        let id_a = place_paper(&mut oms, 13, TransactionType::Buy).await;
+        let id_b = place_paper(&mut oms, 14, TransactionType::Buy).await;
+        book.sync_pending_paper_order(&oms, &id_a, None);
+        book.sync_pending_paper_order(&oms, &id_b, None);
+        assert_eq!(book.rebuild_pending_paper_calls, 0);
+        assert!(book.has_pending_paper(13, ExchangeSegment::IdxI));
+        assert!(book.has_pending_paper(14, ExchangeSegment::IdxI));
+
+        // 1) Unknown broker order_no (non-fill CANCELLED) must NOT trigger rebuild_pending_paper.
+        let order_a = oms.order(&id_a).cloned().expect("tracked id_a"); // APPROVED: test
+        let mut unknown_cancel = synthesize_paper_fill(&order_a, 100.0, 0).expect("base update"); // APPROVED: test
+        unknown_cancel.order_no = "UNTRACKED-BROKER-777".to_owned();
+        unknown_cancel.correlation_id = "UNTRACKED-CORR-777".to_owned();
+        unknown_cancel.status = "CANCELLED".to_owned();
+        unknown_cancel.traded_qty = 0;
+        unknown_cancel.traded_price = 0.0;
+        unknown_cancel.avg_traded_price = 0.0;
+        handle_order_update_event(
+            &mut oms,
+            &mut risk,
+            &mut book,
+            &mut self_test,
+            &ctx,
+            &unknown_cancel,
+            true,
+        )
+        .await;
+        assert_eq!(
+            book.rebuild_pending_paper_calls, 0,
+            "unknown order_no CANCELLED update must skip rebuild_pending_paper in O(1)"
+        );
+        assert!(book.has_pending_paper(13, ExchangeSegment::IdxI));
+        assert!(book.has_pending_paper(14, ExchangeSegment::IdxI));
+
+        // 2) Unknown broker order_no carrying a fill (orphan fill) must ALSO skip rebuild.
+        let mut unknown_fill = synthesize_paper_fill(&order_a, 100.0, 0).expect("base update"); // APPROVED: test
+        unknown_fill.order_no = "UNTRACKED-BROKER-888".to_owned();
+        unknown_fill.correlation_id = "UNTRACKED-CORR-888".to_owned();
+        handle_order_update_event(
+            &mut oms,
+            &mut risk,
+            &mut book,
+            &mut self_test,
+            &ctx,
+            &unknown_fill,
+            true,
+        )
+        .await;
+        assert_eq!(
+            book.rebuild_pending_paper_calls, 0,
+            "unknown order_no fill update must skip rebuild_pending_paper in O(1)"
+        );
+
+        // 3) Known order TRADED fill syncs incrementally via canonical id (0 rebuilds).
+        let fill_a = synthesize_paper_fill(&order_a, 100.0, 0).expect("fill_a"); // APPROVED: test
+        handle_order_update_event(
+            &mut oms,
+            &mut risk,
+            &mut book,
+            &mut self_test,
+            &ctx,
+            &fill_a,
+            true,
+        )
+        .await;
+        assert_eq!(book.rebuild_pending_paper_calls, 0);
+        assert!(!book.has_pending_paper(13, ExchangeSegment::IdxI));
+        assert!(book.has_pending_paper(14, ExchangeSegment::IdxI));
+
+        // 4) Err(InvalidTransition) on terminal id_a while id_b is still pending must skip rebuild.
+        let mut invalid_after_traded = fill_a;
+        invalid_after_traded.status = "PENDING".to_owned();
+        handle_order_update_event(
+            &mut oms,
+            &mut risk,
+            &mut book,
+            &mut self_test,
+            &ctx,
+            &invalid_after_traded,
+            true,
+        )
+        .await;
+        assert_eq!(
+            book.rebuild_pending_paper_calls, 0,
+            "Err(InvalidTransition) must skip rebuild_pending_paper in O(1)"
+        );
+        assert!(book.has_pending_paper(14, ExchangeSegment::IdxI));
     }
 }

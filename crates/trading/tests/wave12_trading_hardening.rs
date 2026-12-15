@@ -207,6 +207,7 @@ fn test_has_write_failure_latches_on_unwritable_path() {
             halt: None,
             active_orders: Vec::new(),
             order_no_aliases: Vec::new(),
+            multi_slice_correlations: Vec::new(),
         },
     });
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);

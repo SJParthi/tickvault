@@ -631,75 +631,87 @@ impl FeedScoreboardWriter {
     /// # Errors
     /// Propagates ILP buffer errors (table/column append failure).
     pub fn append_daily_row(&mut self, r: &FeedScoreboardDailyRow) -> Result<()> {
-        let mut row = self
-            .buffer
-            .table(FEED_SCOREBOARD_DAILY_TABLE)
-            .context("table")?
-            // Symbols BEFORE columns (ILP tags-before-fields rule).
-            .symbol("feed", r.feed)
-            .context("feed")?
-            .symbol("coverage_source", r.coverage_source.as_str())
-            .context("coverage_source")?
-            .symbol("outcome", r.outcome.as_str())
-            .context("outcome")?
-            .column_ts(
-                "trading_date_ist",
-                TimestampNanos::new(r.trading_date_ist_nanos),
-            )
-            .context("trading_date_ist")?
-            .column_i64("ticks_captured", r.ticks_captured)
-            .context("ticks_captured")?
-            .column_i64("instruments_seen", r.instruments_seen)
-            .context("instruments_seen")?
-            .column_i64("mapped_instruments", r.mapped_instruments)
-            .context("mapped_instruments")?
-            .column_i64("unmapped_instruments", r.unmapped_instruments)
-            .context("unmapped_instruments")?
-            .column_i64("covered_instrument_minutes", r.covered_instrument_minutes)
-            .context("covered_instrument_minutes")?
-            .column_i64("unique_win_minutes", r.unique_win_minutes)
-            .context("unique_win_minutes")?
-            .column_i64("both_minutes", r.both_minutes)
-            .context("both_minutes")?
-            .column_i64("lag_p50_ms", r.lag_p50_ms)
-            .context("lag_p50_ms")?
-            .column_i64("lag_p99_ms", r.lag_p99_ms)
-            .context("lag_p99_ms")?
-            .column_i64("lag_max_ms", r.lag_max_ms)
-            .context("lag_max_ms")?
-            .column_i64("lag_samples", r.lag_samples)
-            .context("lag_samples")?
-            .column_i64("lag_floor_ms", r.lag_floor_ms)
-            .context("lag_floor_ms")?
-            .column_i64("disconnects_market", r.disconnects_market)
-            .context("disconnects_market")?
-            .column_i64("disconnects_off_hours", r.disconnects_off_hours)
-            .context("disconnects_off_hours")?
-            .column_i64("reconnects", r.reconnects)
-            .context("reconnects")?
-            .column_i64("stalls", r.stalls)
-            .context("stalls")?
-            .column_i64("blame_broker", r.blame_broker)
-            .context("blame_broker")?
-            .column_i64("blame_ours", r.blame_ours)
-            .context("blame_ours")?
-            .column_i64("blame_indeterminate", r.blame_indeterminate)
-            .context("blame_indeterminate")?
-            .column_i64("restarts_detected", r.restarts_detected)
-            .context("restarts_detected")?
-            .column_i64("streaming_minutes", r.streaming_minutes)
-            .context("streaming_minutes")?
-            .column_i64("session_minutes", r.session_minutes)
-            .context("session_minutes")?;
-        if r.uptime_pct.is_finite() {
-            row = row
-                .column_f64("uptime_pct", r.uptime_pct)
-                .context("uptime_pct")?;
+        self.buffer.set_marker().context("set_marker")?;
+        let append_res: Result<()> = (|| {
+            let mut row = self
+                .buffer
+                .table(FEED_SCOREBOARD_DAILY_TABLE)
+                .context("table")?
+                // Symbols BEFORE columns (ILP tags-before-fields rule).
+                .symbol("feed", r.feed)
+                .context("feed")?
+                .symbol("coverage_source", r.coverage_source.as_str())
+                .context("coverage_source")?
+                .symbol("outcome", r.outcome.as_str())
+                .context("outcome")?
+                .column_ts(
+                    "trading_date_ist",
+                    TimestampNanos::new(r.trading_date_ist_nanos),
+                )
+                .context("trading_date_ist")?
+                .column_i64("ticks_captured", r.ticks_captured)
+                .context("ticks_captured")?
+                .column_i64("instruments_seen", r.instruments_seen)
+                .context("instruments_seen")?
+                .column_i64("mapped_instruments", r.mapped_instruments)
+                .context("mapped_instruments")?
+                .column_i64("unmapped_instruments", r.unmapped_instruments)
+                .context("unmapped_instruments")?
+                .column_i64("covered_instrument_minutes", r.covered_instrument_minutes)
+                .context("covered_instrument_minutes")?
+                .column_i64("unique_win_minutes", r.unique_win_minutes)
+                .context("unique_win_minutes")?
+                .column_i64("both_minutes", r.both_minutes)
+                .context("both_minutes")?
+                .column_i64("lag_p50_ms", r.lag_p50_ms)
+                .context("lag_p50_ms")?
+                .column_i64("lag_p99_ms", r.lag_p99_ms)
+                .context("lag_p99_ms")?
+                .column_i64("lag_max_ms", r.lag_max_ms)
+                .context("lag_max_ms")?
+                .column_i64("lag_samples", r.lag_samples)
+                .context("lag_samples")?
+                .column_i64("lag_floor_ms", r.lag_floor_ms)
+                .context("lag_floor_ms")?
+                .column_i64("disconnects_market", r.disconnects_market)
+                .context("disconnects_market")?
+                .column_i64("disconnects_off_hours", r.disconnects_off_hours)
+                .context("disconnects_off_hours")?
+                .column_i64("reconnects", r.reconnects)
+                .context("reconnects")?
+                .column_i64("stalls", r.stalls)
+                .context("stalls")?
+                .column_i64("blame_broker", r.blame_broker)
+                .context("blame_broker")?
+                .column_i64("blame_ours", r.blame_ours)
+                .context("blame_ours")?
+                .column_i64("blame_indeterminate", r.blame_indeterminate)
+                .context("blame_indeterminate")?
+                .column_i64("restarts_detected", r.restarts_detected)
+                .context("restarts_detected")?
+                .column_i64("streaming_minutes", r.streaming_minutes)
+                .context("streaming_minutes")?
+                .column_i64("session_minutes", r.session_minutes)
+                .context("session_minutes")?;
+            if r.uptime_pct.is_finite() {
+                row = row
+                    .column_f64("uptime_pct", r.uptime_pct)
+                    .context("uptime_pct")?;
+            }
+            row.column_bool("partial_coverage", r.partial_coverage)
+                .context("partial_coverage")?
+                .at(TimestampNanos::new(r.ts_ist_nanos))
+                .context("designated timestamp")?;
+            Ok(())
+        })();
+        if let Err(err) = append_res {
+            crate::audit_spill::rewind_ilp_buffer_after_error(
+                &mut self.buffer,
+                &mut self.pending,
+                None,
+            );
+            return Err(err);
         }
-        row.column_bool("partial_coverage", r.partial_coverage)
-            .context("partial_coverage")?
-            .at(TimestampNanos::new(r.ts_ist_nanos))
-            .context("designated timestamp")?;
         self.pending = self.pending.saturating_add(1);
         Ok(())
     }
@@ -709,49 +721,61 @@ impl FeedScoreboardWriter {
     /// # Errors
     /// Propagates ILP buffer errors (table/column append failure).
     pub fn append_coverage_row(&mut self, r: &FeedCoverageDailyRow) -> Result<()> {
-        self.buffer
-            .table(FEED_COVERAGE_DAILY_TABLE)
-            .context("table")?
-            .symbol("exchange_segment", r.exchange_segment.as_str())
-            .context("exchange_segment")?
-            .symbol("feed", r.feed.as_str())
-            .context("feed")?
-            // 2026-08-10 (security review): `symbol_name` is the ONLY field on
-            // this row sourced from vendor text (the Dhan/Groww instrument
-            // master) rather than a fixed enum, and it was the ONLY `.symbol()`
-            // call in the crate reaching ILP unsanitized. ILP tags are
-            // comma/equals delimited and QuestDB auto-creates unknown columns
-            // from a frame, so a master row whose name contained `,x=1` would
-            // have spliced an attacker-chosen column into this table. Its two
-            // neighbours above are enum-backed and cannot carry a delimiter.
-            .symbol(
-                "symbol_name",
-                sanitize_ilp_symbol(r.symbol_name.as_str()).as_ref(),
-            )
-            .context("symbol_name")?
-            .column_ts(
-                "trading_date_ist",
-                TimestampNanos::new(r.trading_date_ist_nanos),
-            )
-            .context("trading_date_ist")?
-            .column_i64("security_id", r.security_id)
-            .context("security_id")?
-            .column_i64("dhan_minutes", r.dhan_minutes)
-            .context("dhan_minutes")?
-            .column_i64("groww_minutes", r.groww_minutes)
-            .context("groww_minutes")?
-            .column_i64("dhan_only_minutes", r.dhan_only_minutes)
-            .context("dhan_only_minutes")?
-            .column_i64("groww_only_minutes", r.groww_only_minutes)
-            .context("groww_only_minutes")?
-            .column_i64("both_minutes", r.both_minutes)
-            .context("both_minutes")?
-            .column_bool("mapped", r.mapped)
-            .context("mapped")?
-            .column_bool("partial_coverage", r.partial_coverage)
-            .context("partial_coverage")?
-            .at(TimestampNanos::new(r.ts_ist_nanos))
-            .context("designated timestamp")?;
+        self.buffer.set_marker().context("set_marker")?;
+        let append_res: Result<()> = (|| {
+            self.buffer
+                .table(FEED_COVERAGE_DAILY_TABLE)
+                .context("table")?
+                .symbol("exchange_segment", r.exchange_segment.as_str())
+                .context("exchange_segment")?
+                .symbol("feed", r.feed.as_str())
+                .context("feed")?
+                // 2026-08-10 (security review): `symbol_name` is the ONLY field on
+                // this row sourced from vendor text (the Dhan/Groww instrument
+                // master) rather than a fixed enum, and it was the ONLY `.symbol()`
+                // call in the crate reaching ILP unsanitized. ILP tags are
+                // comma/equals delimited and QuestDB auto-creates unknown columns
+                // from a frame, so a master row whose name contained `,x=1` would
+                // have spliced an attacker-chosen column into this table. Its two
+                // neighbours above are enum-backed and cannot carry a delimiter.
+                .symbol(
+                    "symbol_name",
+                    sanitize_ilp_symbol(r.symbol_name.as_str()).as_ref(),
+                )
+                .context("symbol_name")?
+                .column_ts(
+                    "trading_date_ist",
+                    TimestampNanos::new(r.trading_date_ist_nanos),
+                )
+                .context("trading_date_ist")?
+                .column_i64("security_id", r.security_id)
+                .context("security_id")?
+                .column_i64("dhan_minutes", r.dhan_minutes)
+                .context("dhan_minutes")?
+                .column_i64("groww_minutes", r.groww_minutes)
+                .context("groww_minutes")?
+                .column_i64("dhan_only_minutes", r.dhan_only_minutes)
+                .context("dhan_only_minutes")?
+                .column_i64("groww_only_minutes", r.groww_only_minutes)
+                .context("groww_only_minutes")?
+                .column_i64("both_minutes", r.both_minutes)
+                .context("both_minutes")?
+                .column_bool("mapped", r.mapped)
+                .context("mapped")?
+                .column_bool("partial_coverage", r.partial_coverage)
+                .context("partial_coverage")?
+                .at(TimestampNanos::new(r.ts_ist_nanos))
+                .context("designated timestamp")?;
+            Ok(())
+        })();
+        if let Err(err) = append_res {
+            crate::audit_spill::rewind_ilp_buffer_after_error(
+                &mut self.buffer,
+                &mut self.pending,
+                None,
+            );
+            return Err(err);
+        }
         self.pending = self.pending.saturating_add(1);
         Ok(())
     }
@@ -1201,26 +1225,40 @@ mod tests {
     // non-2xx (500) and transport-error arms.
     // ========================================================================
 
-    const MOCK_HTTP_200: &str = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}";
-    const MOCK_HTTP_500: &str =
-        "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 13\r\n\r\n{\"error\":\"x\"}";
+    const MOCK_HTTP_200: &str =
+        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{}";
+    const MOCK_HTTP_500: &str = "HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\nContent-Length: 13\r\n\r\n{\"error\":\"x\"}";
 
-    async fn spawn_mock_http(response: &'static str) -> u16 {
+    async fn spawn_counting_mock_http(
+        response: &'static str,
+    ) -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_bg = std::sync::Arc::clone(&seen);
         tokio::spawn(async move {
             loop {
                 if let Ok((mut stream, _)) = listener.accept().await {
+                    let seen_conn = std::sync::Arc::clone(&seen_bg);
                     tokio::spawn(async move {
                         use tokio::io::{AsyncReadExt, AsyncWriteExt};
                         let mut buf = [0u8; 8192];
-                        let _ = stream.read(&mut buf).await;
+                        let n = stream.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                        seen_conn
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .push(req);
                         let _ = stream.write_all(response.as_bytes()).await;
                     });
                 }
             }
         });
-        port
+        (port, seen)
+    }
+
+    async fn spawn_mock_http(response: &'static str) -> u16 {
+        spawn_counting_mock_http(response).await.0
     }
 
     fn mock_cfg(http_port: u16) -> QuestDbConfig {
@@ -1242,16 +1280,42 @@ mod tests {
     async fn test_ensure_feed_scoreboard_tables_mock_200_completes() {
         // Success path: both CREATE DDLs + both feed self-heal ALTERs +
         // both DEDUP ENABLEs take the Ok(2xx) arm.
-        let port = spawn_mock_http(MOCK_HTTP_200).await;
+        let (port, seen) = spawn_counting_mock_http(MOCK_HTTP_200).await;
         ensure_feed_scoreboard_tables(&mock_cfg(port)).await;
+        let reqs = seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert_eq!(
+            reqs.len(),
+            6,
+            "expected 6 DDL requests (2 tables x 3): {reqs:?}"
+        );
+        assert_eq!(reqs.iter().filter(|r| r.contains("CREATE")).count(), 2);
+        assert_eq!(
+            reqs.iter()
+                .filter(|r| r.contains("ALTER") && r.contains("DEDUP"))
+                .count(),
+            2
+        );
     }
 
     #[tokio::test]
     async fn test_ensure_feed_scoreboard_tables_mock_500_degrades_without_panic() {
         // Non-2xx path: every DDL statement takes the log-and-continue arm
         // (best-effort degrade — SCOREBOARD-01, never a panic, never blocks).
-        let port = spawn_mock_http(MOCK_HTTP_500).await;
-        ensure_feed_scoreboard_tables_with(&mock_cfg(port), 1, true).await;
+        let (port, seen) = spawn_counting_mock_http(MOCK_HTTP_500).await;
+        let failed = ensure_feed_scoreboard_tables_with(&mock_cfg(port), 1, true).await;
+        assert_eq!(
+            failed, 6,
+            "all 6 DDL statements must report failure on HTTP 500"
+        );
+        assert_eq!(
+            seen.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .len(),
+            6
+        );
     }
 
     #[tokio::test]

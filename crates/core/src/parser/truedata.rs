@@ -516,7 +516,11 @@ impl TradeSanity {
             trade.high,
             trade.low,
             trade.prev_close,
-        ] {
+            trade.atp,
+        ]
+        .into_iter()
+        .chain([trade.bid, trade.ask].into_iter().flatten())
+        {
             if !price.is_finite() {
                 return Self::NonFinitePrice;
             }
@@ -1784,6 +1788,73 @@ mod control_frame_tests {
                 let _ = decode_heartbeat_binary(&f);
                 let _ = decode_market_status_binary(&f);
             }
+        }
+    }
+
+    #[test]
+    fn test_trade_sanity_checks_atp_bid_and_ask_finite_and_non_negative() {
+        let base = TruedataTrade {
+            symbol_id: 100,
+            timestamp_secs: 1_700_000_000,
+            ltp: 100.0,
+            last_trade_qty: 10,
+            atp: 0.0,
+            tot_volume: 100,
+            open: 99.0,
+            high: 101.0,
+            low: 98.0,
+            prev_close: 99.5,
+            oi: 0,
+            prev_oi: 0,
+            turnover: 10_000.0,
+            special_tag: 0,
+            seq_no: 1,
+            bid: Some(0.0),
+            bid_qty: Some(0),
+            ask: Some(0.0),
+            ask_qty: Some(0),
+        };
+        // Zero atp/bid/ask remain plausible (pre-open / illiquid quotes).
+        assert_eq!(TradeSanity::check(&base), TradeSanity::Plausible);
+
+        for mut bad in [
+            TruedataTrade {
+                atp: f32::NAN,
+                ..base
+            },
+            TruedataTrade {
+                atp: f32::INFINITY,
+                ..base
+            },
+            TruedataTrade {
+                bid: Some(f32::NAN),
+                ..base
+            },
+            TruedataTrade {
+                ask: Some(f32::NEG_INFINITY),
+                ..base
+            },
+        ] {
+            assert_eq!(TradeSanity::check(&bad), TradeSanity::NonFinitePrice);
+            bad.bid = None;
+            bad.ask = None;
+            if bad.atp.is_finite() {
+                assert_eq!(TradeSanity::check(&bad), TradeSanity::Plausible);
+            }
+        }
+
+        for bad in [
+            TruedataTrade { atp: -0.05, ..base },
+            TruedataTrade {
+                bid: Some(-1.0),
+                ..base
+            },
+            TruedataTrade {
+                ask: Some(-0.01),
+                ..base
+            },
+        ] {
+            assert_eq!(TradeSanity::check(&bad), TradeSanity::NegativePrice);
         }
     }
 }

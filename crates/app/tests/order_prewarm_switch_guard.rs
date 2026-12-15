@@ -38,9 +38,13 @@ async fn test_switch_off_builds_the_plain_client_and_spawns_no_prewarm() {
     let cal = calendar();
     let client = order_runtime_http_client(false, "https://127.0.0.1/v2", Arc::clone(&cal));
     assert!(client.is_ok(), "the plain order client builds");
-    let base = rustls::ClientConfig::builder()
-        .with_root_certificates(rustls::RootCertStore::empty())
-        .with_no_client_auth();
+    let base = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("safe default TLS protocol versions") // APPROVED: test
+    .with_root_certificates(rustls::RootCertStore::empty())
+    .with_no_client_auth();
     assert!(
         spawn_daily_order_prewarm("127.0.0.1".to_string(), order_tls_from(&base), cal),
         "with the switch off, no pre-warm task was spawned before this one"

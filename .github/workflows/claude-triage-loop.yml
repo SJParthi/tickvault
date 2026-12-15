@@ -86,7 +86,7 @@ jobs:
             echo "::warning title=Triage loop skipped::ANTHROPIC_API_KEY repo secret is empty — add it in Settings > Secrets and variables > Actions to enable the zero-touch triage loop."
             echo "present=false" >> "$GITHUB_OUTPUT"
           else
-            echo "present=true" >> "$GITHUB_OUTPUT"
+            echo "present=true" >> "$GITHUB_OUTPUT"; echo "timestamp=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Run Claude Co-work triage pass
@@ -107,7 +107,7 @@ jobs:
             do not re-implement its logic.
 
             This is scheduled pass ${{ github.run_id }} at
-            ${{ github.event.head_commit.timestamp }}.
+            ${{ steps.keycheck.outputs.timestamp }}.
 
             ${{ inputs.force_full_pass == 'true' && 'OVERRIDE: ignore dedup state for this pass.' || '' }}
 

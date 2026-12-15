@@ -321,6 +321,50 @@ struct LastSecond {
     bar: SecondBar,
 }
 
+/// Fixed-size bounded set of the newest late-tick bucket opens per
+/// `(instrument, frame)`. Sized (`8`) to cover the maximum bars waiting in
+/// [`ReleaseQueue`] per key (`bars_waiting_per_key`), so concurrent late ticks
+/// for distinct queued buckets `B1 < B2` in either arrival order never mask
+/// `B1`'s `skip:late_price` refusal. O(1) memory and time, zero allocation.
+const LATE_BUCKET_RING_LEN: usize = 8;
+
+#[derive(Debug, Clone, Copy)]
+struct LateBucketRing {
+    buckets: [i64; LATE_BUCKET_RING_LEN],
+}
+
+impl LateBucketRing {
+    const EMPTY: Self = Self {
+        buckets: [i64::MIN; LATE_BUCKET_RING_LEN],
+    };
+
+    #[inline]
+    fn record(&mut self, open: i64) {
+        if self.buckets.contains(&open) {
+            return;
+        }
+        // Replace the smallest (empty `i64::MIN` or oldest) slot if `open` is
+        // newer, so both `(B1, B2)` and `(B2, B1)` arrival orders are kept and
+        // an ancient stray tick cannot evict currently waiting recent buckets.
+        let mut min_idx = 0;
+        let mut min_val = self.buckets[0];
+        for (i, &v) in self.buckets.iter().enumerate().skip(1) {
+            if v < min_val {
+                min_val = v;
+                min_idx = i;
+            }
+        }
+        if open > min_val {
+            self.buckets[min_idx] = open;
+        }
+    }
+
+    #[inline]
+    fn contains(&self, open: i64) -> bool {
+        self.buckets.contains(&open)
+    }
+}
+
 /// See the module docs.
 #[derive(Debug)]
 pub struct LiveFillChain<E: StrategyEngine> {
@@ -337,9 +381,9 @@ pub struct LiveFillChain<E: StrategyEngine> {
     closed: ClosedBars,
     released: Vec<ClosedBar>,
     index: HashMap<InstrumentKey, u32, ahash::RandomState>,
-    /// Per (instrument, frame): the newest bucket open (IST s) a late price
-    /// landed in; `i64::MIN` for none.
-    late_bucket: Vec<i64>,
+    /// Per (instrument, frame): fixed-size ring of recent bucket opens (IST s)
+    /// that received a late price; `i64::MIN` slots mean empty.
+    late_bucket: Vec<LateBucketRing>,
     quotes: Vec<Quote>,
     last_second: Vec<Option<LastSecond>>,
     /// Signed shares this chain's paper fills hold, per instrument, as sent:
@@ -469,7 +513,7 @@ impl<E: StrategyEngine> LiveFillChain<E> {
             queue: ReleaseQueue::with_capacity(bar_cap),
             closed: ClosedBars::with_capacity(bar_cap),
             released: Vec::with_capacity(bar_cap),
-            late_bucket: vec![i64::MIN; keys * nf],
+            late_bucket: vec![LateBucketRing::EMPTY; keys * nf],
             quotes: vec![Quote::default(); keys],
             last_second: vec![None; keys],
             net_shares: vec![0; keys],
@@ -563,7 +607,9 @@ impl<E: StrategyEngine> LiveFillChain<E> {
         );
         let mut drained = Vec::with_capacity(self.released.capacity());
         self.queue.release_due(i64::MAX, &mut drained);
-        self.late_bucket.iter_mut().for_each(|v| *v = i64::MIN);
+        self.late_bucket
+            .iter_mut()
+            .for_each(|v| *v = LateBucketRing::EMPTY);
         self.quotes.iter_mut().for_each(|q| *q = Quote::default());
         self.last_second.iter_mut().for_each(|s| *s = None);
         self.net_shares.iter_mut().for_each(|n| *n = 0);
@@ -1047,10 +1093,7 @@ impl<E: StrategyEngine> LiveFillChain<E> {
                 continue;
             }
             let open = bucket_open(secs, self.frames_secs[fi]);
-            let slot = &mut self.late_bucket[ki as usize * nf + fi];
-            if open > *slot {
-                *slot = open;
-            }
+            self.late_bucket[ki as usize * nf + fi].record(open);
             self.pending
                 .on_late_tick(ki, u8::try_from(fi).unwrap_or(u8::MAX), secs, price_paise);
         }
@@ -1441,7 +1484,7 @@ impl<E: StrategyEngine> LiveFillChain<E> {
         }
         let nf = self.frames_secs.len();
         let fi = bar.frame_index as usize;
-        if self.late_bucket[ki as usize * nf + fi] == bar.bucket_open_secs {
+        if self.late_bucket[ki as usize * nf + fi].contains(bar.bucket_open_secs) {
             self.counters.late_price_skipped = self.counters.late_price_skipped.saturating_add(1);
             self.refuse_unplaced(intent, Some(bar), REASON_LATE_PRICE);
             return;

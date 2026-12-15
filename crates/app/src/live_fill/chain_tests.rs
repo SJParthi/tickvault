@@ -2742,3 +2742,82 @@ fn test_wave19a_cas_gate_blocks_post_1530_nse_eq_second_bars_but_keeps_nse_fno()
     );
     assert_eq!(c.counters().marks, 3, "only the NSE_FNO bar emitted a mark");
 }
+
+fn assert_concurrent_late_buckets_both_refused(b1_then_b2: bool) {
+    let mut s = setup(true);
+    s.engine_frames_secs = vec![1];
+    let mut c = LiveFillChain::new(emitting(), s, params(), (OPEN - 600) * NS).expect("chain");
+    let mut f = Feed::new();
+
+    // Feed 1s bars at OPEN+0, OPEN+1 (B1), OPEN+2 (B2), OPEN+3 so B1 and B2 are
+    // both closed and queued simultaneously under open_wait_ms = 2_500ms
+    // (B1 releases at OPEN+4.5s, B2 releases at OPEN+5.5s).
+    for offset in 0..=3_u16 {
+        f.cum += 100;
+        let sec = OPEN + i64::from(offset);
+        let rx = sec * NS + 100_000_000;
+        let mut t = tap(sec, rx, 100.0 + f32::from(offset), f.cum, 0);
+        t.volume_delta = 100;
+        t.first_bucket_volume_delta = 100;
+        c.on_tap(&t);
+        pass(&mut c, rx + 50_000_000);
+        c.drain_outputs(|o| f.out.push(o));
+    }
+
+    // Both B1 (OPEN+1) and B2 (OPEN+2) are still queued (neither released yet).
+    let b1 = OPEN + 1;
+    let b2 = OPEN + 2;
+    let late_order = if b1_then_b2 { [b1, b2] } else { [b2, b1] };
+    for (idx, late_sec) in late_order.into_iter().enumerate() {
+        f.cum += 1;
+        let rx = (OPEN + 3) * NS + 300_000_000 + i64::try_from(idx).expect("idx") * 100_000_000;
+        let mut t = tap(late_sec, rx, 101.5, f.cum, 0);
+        t.volume_delta = 1;
+        t.first_bucket_volume_delta = 1;
+        c.on_tap(&t);
+    }
+
+    // Advance past both releases (OPEN+4.5s and OPEN+5.5s).
+    f.passes(&mut c, (OPEN + 3) * NS + 500_000_000, (OPEN + 7) * NS);
+
+    assert_eq!(
+        c.counters().late_ticks,
+        2,
+        "both late ticks must be counted"
+    );
+    assert_eq!(
+        c.counters().late_price_skipped,
+        2,
+        "BOTH B1 and B2 must be refused skip:late_price (b1_then_b2={b1_then_b2})"
+    );
+    let late_rejects: Vec<_> = events(&f.out)
+        .into_iter()
+        .filter(|(kind, _, reason)| {
+            *kind == LiveOrderEventKind::Reject && reason.as_deref() == Some(REASON_LATE_PRICE)
+        })
+        .collect();
+    assert_eq!(
+        late_rejects.len(),
+        2,
+        "expected two skip:late_price rejects for B1 and B2 (b1_then_b2={b1_then_b2}), got {late_rejects:?}"
+    );
+    assert_eq!(
+        c.held_orders(),
+        0,
+        "neither B1 nor B2 may leak a held order (b1_then_b2={b1_then_b2})"
+    );
+    assert!(
+        executions(&f.out).is_empty(),
+        "neither B1 nor B2 may produce an execution (b1_then_b2={b1_then_b2})"
+    );
+}
+
+#[test]
+fn test_concurrent_late_ticks_b1_then_b2_never_masks_b1() {
+    assert_concurrent_late_buckets_both_refused(true);
+}
+
+#[test]
+fn test_concurrent_late_ticks_b2_then_b1_never_masks_b1() {
+    assert_concurrent_late_buckets_both_refused(false);
+}

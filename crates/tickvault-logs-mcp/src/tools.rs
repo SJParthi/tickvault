@@ -30,8 +30,8 @@ use crate::legacy_compat::{
 };
 use crate::signature::signature_hash;
 use crate::sigv4::{
-    AmzNow, build_cloudwatch_sigv4_request, filter_and_trim_portal_events, parse_cloudwatch_events,
-    parse_portal_logs_raw,
+    AmzNow, build_cloudwatch_sigv4_request, filter_and_trim_portal_events,
+    parse_cloudwatch_events_value, parse_portal_logs_raw,
 };
 
 pub const ERRORS_JSONL_PREFIX: &str = "errors.jsonl";
@@ -325,71 +325,98 @@ fn open_regular_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
     Ok(file)
 }
 
-/// Read at most the last `cap` bytes of `path`. `Ok((bytes, true))` when the
-/// file was longer: the cut lands mid-line, so the partial first line is
-/// dropped and only whole lines come back.
-fn read_tail_capped(path: &Path, cap: u64) -> std::io::Result<(Vec<u8>, bool)> {
+/// Read at most the last `cap` bytes of `path`. Returns `(buf, start, truncated)`
+/// where `&buf[start..]` holds only whole lines (without shifting `buf`). When
+/// `truncated` is `true`, the file was longer than `cap`: if the window landed
+/// mid-line, `start` advances past the partial first line.
+fn read_tail_capped(path: &Path, cap: u64) -> std::io::Result<(Vec<u8>, usize, bool)> {
     use std::io::{Read, Seek, SeekFrom};
     let mut file = open_regular_nofollow(path)?;
     let len = file.metadata()?.len();
-    let mut out = Vec::new();
     if len <= cap {
         // Read the length seen at the size check, not to EOF: a file that
         // grows meanwhile would otherwise end mid-line while reporting
         // `truncated = false`.
+        let mut out = Vec::with_capacity(
+            usize::try_from(len)
+                .unwrap_or(0)
+                .min(LOG_READ_MAX_BYTES as usize),
+        );
         file.take(len).read_to_end(&mut out)?;
-        return Ok((out, false));
+        return Ok((out, 0, false));
     }
-    // One byte before the window says whether the window starts on a line
-    // boundary: if that byte is a newline the first line is whole and kept;
-    // otherwise it is the tail of a cut line and is dropped.
+    // Probe one byte before the window into a stack `[u8; 1]` so we never read
+    // it into `out` and never `memmove` up to 32 MiB with `out.remove(0)`.
     file.seek(SeekFrom::Start(len - cap - 1))?;
-    file.take(cap + 1).read_to_end(&mut out)?;
-    let starts_on_boundary = out.first() == Some(&b'\n');
-    if out.is_empty() {
-        return Ok((out, true));
-    }
-    out.remove(0);
-    if !starts_on_boundary {
-        match out.iter().position(|&b| b == b'\n') {
-            Some(newline) => {
-                out.drain(..=newline);
-            }
-            None => out.clear(),
+    let mut probe = [0u8; 1];
+    match file.read_exact(&mut probe) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+            return Ok((Vec::new(), 0, true));
         }
+        Err(e) => return Err(e),
     }
-    Ok((out, true))
+    let starts_on_boundary = probe[0] == b'\n';
+    let mut out = Vec::with_capacity(
+        usize::try_from(cap)
+            .unwrap_or(0)
+            .min(LOG_READ_MAX_BYTES as usize),
+    );
+    file.take(cap).read_to_end(&mut out)?;
+    let start = if starts_on_boundary {
+        0
+    } else {
+        match out.iter().position(|&b| b == b'\n') {
+            Some(newline) => newline + 1,
+            None => out.len(),
+        }
+    };
+    Ok((out, start, true))
 }
 
-/// Keep only the last `limit` newline-terminated lines of `bytes` (plus an
-/// unterminated last line), so the line index built afterwards is sized by
-/// the reply rather than by the 32 MiB read. Returns the number of lines
-/// the buffer held before trimming, counted by newline bytes.
+/// Locate the start offset of the last `limit` newline-terminated lines (plus an
+/// unterminated last line) in `bytes` without mutating or moving the buffer.
+/// Returns `(start_offset, total_lines)` where `&bytes[start_offset..]` is the
+/// kept tail and `total_lines` is the line count of `bytes` by `\n` bytes.
 ///
+/// Scans backward from the end to find `start_offset` in `O(tail_bytes)` time
+/// (eliminating both the double forward scan and the 32 MiB `drain` `memmove`).
 /// Splitting on `\n` alone keeps at least `limit` lines under the legacy
 /// splitter too, which also breaks on `\r` and a few other separators.
-fn keep_last_lines(bytes: &mut Vec<u8>, limit: i64) -> usize {
-    let unterminated = usize::from(bytes.last().is_some_and(|&b| b != b'\n'));
-    let total = bytes.iter().filter(|&&b| b == b'\n').count() + unterminated;
+fn keep_last_lines(bytes: &[u8], limit: i64) -> (usize, usize) {
+    if bytes.is_empty() {
+        return (0, 0);
+    }
+    // Every non-empty slice has `(# of '\n' in bytes[..end]) + 1` lines,
+    // whether or not it ends with a trailing '\n'.
+    let end = if bytes.last() == Some(&b'\n') {
+        bytes.len() - 1
+    } else {
+        bytes.len()
+    };
     if limit <= 0 {
-        bytes.clear();
-        return total;
+        let total = bytes[..end].iter().filter(|&&b| b == b'\n').count() + 1;
+        return (bytes.len(), total);
     }
     let keep = usize::try_from(limit).unwrap_or(usize::MAX);
-    if total > keep {
-        // The newline that ends line (total - keep - 1), counting from 0.
-        let mut seen = 0usize;
-        let skip = total - keep;
-        if let Some(cut) = bytes.iter().position(|&b| {
-            if b == b'\n' {
-                seen += 1;
+    let mut newlines_seen = 0usize;
+    let mut start = 0usize;
+    let mut cut_idx: Option<usize> = None;
+    for (idx, &b) in bytes[..end].iter().enumerate().rev() {
+        if b == b'\n' {
+            newlines_seen += 1;
+            if newlines_seen == keep {
+                start = idx + 1;
+                cut_idx = Some(idx);
+                break;
             }
-            seen == skip
-        }) {
-            bytes.drain(..=cut);
         }
     }
-    total
+    let total = match cut_idx {
+        Some(idx) => newlines_seen + bytes[..idx].iter().filter(|&&b| b == b'\n').count() + 1,
+        None => newlines_seen + 1,
+    };
+    (start, total)
 }
 
 fn clamp_tail_limit(limit: i64) -> i64 {
@@ -441,15 +468,16 @@ pub fn tool_tail_errors(ctx: &Ctx, limit: i64, code: Option<&str>) -> Value {
         // per-line JSON parse and is skipped by the existing per-line
         // semantics. Wave-26: genuinely unreadable files are surfaced in
         // `unreadable_files` rather than vanishing silently.
-        let Ok((bytes, cut)) = read_tail_capped(f, LOG_READ_MAX_BYTES) else {
+        let Ok((bytes, start, cut)) = read_tail_capped(f, LOG_READ_MAX_BYTES) else {
             unreadable_files.push(name.clone());
             continue;
         };
-        scanned_bytes = scanned_bytes.saturating_add(bytes.len() as u64);
+        let tail = &bytes[start..];
+        scanned_bytes = scanned_bytes.saturating_add(tail.len() as u64);
         if cut {
             truncated_files.push(name.clone());
         }
-        let raw = decode_utf8_replace(&bytes);
+        let raw = decode_utf8_replace(tail);
         let text = legacy_textmode(&raw);
         let lines = legacy_splitlines(&text);
         for line in lines.iter().rev() {
@@ -604,15 +632,16 @@ pub fn tool_list_novel_signatures(ctx: &Ctx, since_minutes: i64) -> Result<Value
         // per-line JSON parse and is skipped by the existing per-line
         // semantics. Wave-26: genuinely unreadable files are surfaced in
         // `unreadable_files` rather than vanishing silently.
-        let Ok((bytes, cut)) = read_tail_capped(f, LOG_READ_MAX_BYTES) else {
+        let Ok((bytes, start, cut)) = read_tail_capped(f, LOG_READ_MAX_BYTES) else {
             unreadable_files.push(name.clone());
             continue;
         };
-        scanned_bytes = scanned_bytes.saturating_add(bytes.len() as u64);
+        let tail = &bytes[start..];
+        scanned_bytes = scanned_bytes.saturating_add(tail.len() as u64);
         if cut {
             truncated_files.push(name.clone());
         }
-        let raw = decode_utf8_replace(&bytes);
+        let raw = decode_utf8_replace(tail);
         let text = legacy_textmode(&raw);
         for line in legacy_splitlines(&text) {
             let Some(ev) = parse_event(line) else {
@@ -754,7 +783,7 @@ pub fn tool_triage_log_tail(ctx: &Ctx, limit: i64) -> Value {
     if !path.exists() {
         return json!({"path": path.to_string_lossy(), "exists": false, "lines": []});
     }
-    let (bytes, truncated) = match read_tail_capped(&path, LOG_READ_MAX_BYTES) {
+    let (bytes, read_start, truncated) = match read_tail_capped(&path, LOG_READ_MAX_BYTES) {
         Ok(read) => read,
         Err(err) => {
             return json!({
@@ -766,9 +795,9 @@ pub fn tool_triage_log_tail(ctx: &Ctx, limit: i64) -> Value {
         }
     };
     let limit = clamp_tail_limit(limit);
-    let mut bytes = bytes;
-    let lines_read = keep_last_lines(&mut bytes, limit);
-    let text = legacy_textmode(&decode_utf8_replace(&bytes));
+    let tail_bytes = &bytes[read_start..];
+    let (lines_start, lines_read) = keep_last_lines(tail_bytes, limit);
+    let text = legacy_textmode(&decode_utf8_replace(&tail_bytes[lines_start..]));
     let lines = legacy_splitlines(&text);
     let tail: &[&str] = if lines.len() as i64 > limit {
         legacy_neg_slice(&lines, limit)
@@ -811,15 +840,16 @@ pub fn tool_signature_history(ctx: &Ctx, signature: &Value, limit: i64) -> Value
         // per-line JSON parse and is skipped by the existing per-line
         // semantics. Wave-26: genuinely unreadable files are surfaced in
         // `unreadable_files` rather than vanishing silently.
-        let Ok((bytes, cut)) = read_tail_capped(f, LOG_READ_MAX_BYTES) else {
+        let Ok((bytes, start, cut)) = read_tail_capped(f, LOG_READ_MAX_BYTES) else {
             unreadable_files.push(name.clone());
             continue;
         };
-        scanned_bytes = scanned_bytes.saturating_add(bytes.len() as u64);
+        let tail = &bytes[start..];
+        scanned_bytes = scanned_bytes.saturating_add(tail.len() as u64);
         if cut {
             truncated_files.push(name.clone());
         }
-        let raw = decode_utf8_replace(&bytes);
+        let raw = decode_utf8_replace(tail);
         let text = legacy_textmode(&raw);
         for line in legacy_splitlines(&text) {
             let Some(ev) = parse_event(line) else {
@@ -1818,21 +1848,23 @@ pub fn tool_app_log_tail(ctx: &Ctx, limit: i64, date: Option<&str>) -> Value {
         });
     };
     let primary_path = source.path().to_path_buf();
-    let (mut bytes, mut truncated) = match read_tail_capped(&primary_path, LOG_READ_MAX_BYTES) {
-        Ok(read) => read,
-        Err(err) => {
-            return json!({
-                "ok": false,
-                "error": err.to_string(),
-                "path": primary_path.to_string_lossy(),
-            });
-        }
-    };
+    let (bytes, read_start, mut truncated) =
+        match read_tail_capped(&primary_path, LOG_READ_MAX_BYTES) {
+            Ok(read) => read,
+            Err(err) => {
+                return json!({
+                    "ok": false,
+                    "error": err.to_string(),
+                    "path": primary_path.to_string_lossy(),
+                });
+            }
+        };
     let limit = clamp_tail_limit(limit);
     let limit_usize = usize::try_from(limit).unwrap_or(usize::MAX);
-    let mut total_bytes_read = bytes.len() as u64;
-    let lines_read = keep_last_lines(&mut bytes, limit);
-    let text = legacy_textmode(&decode_utf8_replace(&bytes));
+    let tail_bytes = &bytes[read_start..];
+    let mut total_bytes_read = tail_bytes.len() as u64;
+    let (lines_start, lines_read) = keep_last_lines(tail_bytes, limit);
+    let text = legacy_textmode(&decode_utf8_replace(&tail_bytes[lines_start..]));
     let parsed_lines = legacy_file_lines(&text);
     let mut total_lines = if lines_read as i64 > limit {
         lines_read
@@ -1889,18 +1921,20 @@ pub fn tool_app_log_tail(ctx: &Ctx, limit: i64, date: Option<&str>) -> Value {
                 truncated = true;
                 break;
             }
-            let Ok((mut prev_bytes, prev_cut)) = read_tail_capped(&candidate, remaining_bytes)
+            let Ok((prev_bytes, prev_read_start, prev_cut)) =
+                read_tail_capped(&candidate, remaining_bytes)
             else {
                 break;
             };
-            total_bytes_read = total_bytes_read.saturating_add(prev_bytes.len() as u64);
+            let prev_slice = &prev_bytes[prev_read_start..];
+            total_bytes_read = total_bytes_read.saturating_add(prev_slice.len() as u64);
             if prev_cut {
                 truncated = true;
             }
             let needed = limit_usize.saturating_sub(collected_count);
             let needed_i64 = i64::try_from(needed).unwrap_or(LOG_TAIL_MAX_LINES);
-            let prev_lines_read = keep_last_lines(&mut prev_bytes, needed_i64);
-            let prev_text = legacy_textmode(&decode_utf8_replace(&prev_bytes));
+            let (prev_lines_start, prev_lines_read) = keep_last_lines(prev_slice, needed_i64);
+            let prev_text = legacy_textmode(&decode_utf8_replace(&prev_slice[prev_lines_start..]));
             let prev_parsed = legacy_file_lines(&prev_text);
             let prev_total = if prev_lines_read as i64 > needed_i64 {
                 prev_lines_read
@@ -2455,12 +2489,14 @@ fn cloudwatch_via_sigv4(
                 });
             }
         };
-    // Wave-27: validate JSON object shape before parse_cloudwatch_events so
-    // HTML proxy pages or corrupt bodies never report ok: true with 0 events.
-    if let Err(err_reply) = validate_cloudwatch_sigv4_payload(&payload, &group, &region) {
-        return err_reply;
-    }
-    let events = parse_cloudwatch_events(&payload, limit);
+    // Wave-27: validate JSON object shape before extracting events so HTML
+    // proxy pages or corrupt bodies never report ok: true with 0 events.
+    // Wave-30 [O(1) F13]: reuse the parsed Value to eliminate the double 8 MiB JSON parse.
+    let parsed = match validate_cloudwatch_sigv4_payload(&payload, &group, &region) {
+        Ok(val) => val,
+        Err(err_reply) => return err_reply,
+    };
+    let events = parse_cloudwatch_events_value(parsed, limit);
     json!({
         "ok": true,
         "source": "cloudwatch_sigv4",
@@ -2477,9 +2513,9 @@ fn validate_cloudwatch_sigv4_payload(
     payload: &str,
     group: &str,
     region: &str,
-) -> Result<(), Value> {
+) -> Result<Value, Value> {
     match serde_json::from_str::<Value>(payload) {
-        Ok(Value::Object(ref map)) if map.get("events").is_none_or(Value::is_array) => Ok(()),
+        Ok(val @ Value::Object(_)) if val.get("events").is_none_or(Value::is_array) => Ok(val),
         Ok(_) => Err(json!({
             "ok": false,
             "source": "cloudwatch_sigv4",
@@ -3673,38 +3709,79 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("f.log");
         std::fs::write(&path, "first line\nsecond\nthird\n").unwrap();
-        // Under the cap: the whole file, not cut.
-        let (all, cut) = read_tail_capped(&path, 1024).unwrap();
+        // Under the cap: the whole file, not cut, start == 0.
+        let (all, start, cut) = read_tail_capped(&path, 1024).unwrap();
+        assert_eq!(start, 0);
         assert_eq!(
-            (all.as_slice(), cut),
+            (&all[start..], cut),
             (b"first line\nsecond\nthird\n".as_slice(), false)
         );
-        // A cap that lands mid-line drops the partial line.
-        let (tail, cut) = read_tail_capped(&path, 10).unwrap();
+        // A cap that lands mid-line drops the partial line via start offset (no memmove).
+        let (buf, start, cut) = read_tail_capped(&path, 10).unwrap();
         assert!(cut);
-        assert_eq!(tail, b"third\n");
+        assert!(start > 0);
+        assert_eq!(&buf[start..], b"third\n");
         // A cap inside the last line leaves nothing rather than half a line.
-        let (none, cut) = read_tail_capped(&path, 3).unwrap();
+        let (buf, start, cut) = read_tail_capped(&path, 3).unwrap();
         assert!(cut);
-        assert!(none.is_empty());
-        // A window that starts exactly on a line boundary keeps that line
+        assert!(buf[start..].is_empty());
+        // A window that starts exactly on a line boundary keeps that line at start == 0
         // (the off-by-one the first version had: it dropped it).
-        let (tail, cut) = read_tail_capped(&path, 6).unwrap();
+        let (buf, start, cut) = read_tail_capped(&path, 6).unwrap();
         assert!(cut);
-        assert_eq!(tail, b"third\n");
-        let (tail, cut) = read_tail_capped(&path, 13).unwrap();
+        assert_eq!(start, 0);
+        assert_eq!(&buf[start..], b"third\n");
+        let (buf, start, cut) = read_tail_capped(&path, 13).unwrap();
         assert!(cut);
-        assert_eq!(tail, b"second\nthird\n");
+        assert_eq!(start, 0);
+        assert_eq!(&buf[start..], b"second\nthird\n");
         // A last line with no trailing newline survives a cut too.
         let open_ended = dir.join("g.log");
         std::fs::write(&open_ended, "a\nb\nc").unwrap();
-        let (tail, cut) = read_tail_capped(&open_ended, 3).unwrap();
+        let (buf, start, cut) = read_tail_capped(&open_ended, 3).unwrap();
         assert!(cut);
-        assert_eq!(tail, b"b\nc");
+        assert_eq!(start, 0);
+        assert_eq!(&buf[start..], b"b\nc");
         // Exactly at the file length is not a cut.
         let len = std::fs::metadata(&path).unwrap().len();
-        let (_, cut) = read_tail_capped(&path, len).unwrap();
+        let (_, start, cut) = read_tail_capped(&path, len).unwrap();
+        assert_eq!(start, 0);
         assert!(!cut);
+
+        // Empty file returns empty slice with truncated == false (even at cap == 0).
+        let empty = dir.join("empty.log");
+        std::fs::write(&empty, "").unwrap();
+        let (buf, start, cut) = read_tail_capped(&empty, 0).unwrap();
+        assert_eq!((&buf[start..], cut), (b"".as_slice(), false));
+
+        // Non-empty file at cap == 0 returns empty slice with truncated == true.
+        let (buf, start, cut) = read_tail_capped(&path, 0).unwrap();
+        assert_eq!((&buf[start..], cut), (b"".as_slice(), true));
+
+        // Single line with no newline truncated mid-line yields empty slice.
+        let no_nl = dir.join("nonl.log");
+        std::fs::write(&no_nl, "abcdefghij").unwrap();
+        let (buf, start, cut) = read_tail_capped(&no_nl, 5).unwrap();
+        assert!(cut);
+        assert!(buf[start..].is_empty());
+
+        // CRLF exact boundary, split between \r and \n, and mid-line truncation.
+        let crlf = dir.join("crlf.log");
+        std::fs::write(&crlf, "line1\r\nline2\r\nline3\r\n").unwrap();
+        // Exact boundary before "line3\r\n" (7 bytes) keeps whole line3.
+        let (buf, start, cut) = read_tail_capped(&crlf, 7).unwrap();
+        assert!(cut);
+        assert_eq!(start, 0);
+        assert_eq!(&buf[start..], b"line3\r\n");
+        // Landing between \r and \n (cap == 8: "\nline3\r\n") skips stray \n cleanly.
+        let (buf, start, cut) = read_tail_capped(&crlf, 8).unwrap();
+        assert!(cut);
+        assert_eq!(&buf[start..], b"line3\r\n");
+        // Mid-line CRLF truncation drops partial line2 and keeps line3.
+        let (buf, start, cut) = read_tail_capped(&crlf, 10).unwrap();
+        assert!(cut);
+        assert_eq!(&buf[start..], b"line3\r\n");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3718,21 +3795,74 @@ mod tests {
 
     #[test]
     fn keep_last_lines_sizes_the_index_by_the_reply() {
-        let mut b = b"1\n2\n3\n4\n".to_vec();
-        assert_eq!(keep_last_lines(&mut b, 2), 4);
-        assert_eq!(b, b"3\n4\n");
+        let b = b"1\n2\n3\n4\n";
+        let (start, total) = keep_last_lines(b, 2);
+        assert_eq!(total, 4);
+        assert_eq!(&b[start..], b"3\n4\n");
+        // Exact limit == lines keeps everything from offset 0.
+        let (start, total) = keep_last_lines(b, 4);
+        assert_eq!((start, total), (0, 4));
+        assert_eq!(&b[start..], b"1\n2\n3\n4\n");
+        // limit == 1 keeps only the final line.
+        let (start, total) = keep_last_lines(b, 1);
+        assert_eq!(total, 4);
+        assert_eq!(&b[start..], b"4\n");
+        // limit == 0 and negative limit return empty tail while preserving total_lines.
+        let (start, total) = keep_last_lines(b, 0);
+        assert_eq!(total, 4);
+        assert!(b[start..].is_empty());
+        let (start, total) = keep_last_lines(b, -3);
+        assert_eq!(total, 4);
+        assert!(b[start..].is_empty());
         // An unterminated last line counts as a line and is kept.
-        let mut b = b"1\n2\n3".to_vec();
-        assert_eq!(keep_last_lines(&mut b, 2), 3);
-        assert_eq!(b, b"2\n3");
-        // Fewer lines than the limit: untouched.
-        let mut b = b"1\n2\n".to_vec();
-        assert_eq!(keep_last_lines(&mut b, 5), 2);
-        assert_eq!(b, b"1\n2\n");
+        let b = b"1\n2\n3";
+        let (start, total) = keep_last_lines(b, 2);
+        assert_eq!(total, 3);
+        assert_eq!(&b[start..], b"2\n3");
+        let (start, total) = keep_last_lines(b, 1);
+        assert_eq!(total, 3);
+        assert_eq!(&b[start..], b"3");
+        // CRLF lines keep exact CRLF bytes and count accurately.
+        let b = b"a\r\nb\r\nc\r\n";
+        let (start, total) = keep_last_lines(b, 2);
+        assert_eq!(total, 3);
+        assert_eq!(&b[start..], b"b\r\nc\r\n");
+        // Fewer lines than the limit: untouched from offset 0.
+        let b = b"1\n2\n";
+        let (start, total) = keep_last_lines(b, 5);
+        assert_eq!((start, total), (0, 2));
+        assert_eq!(&b[start..], b"1\n2\n");
         // Empty input.
-        let mut b = Vec::new();
-        assert_eq!(keep_last_lines(&mut b, 3), 0);
-        assert!(b.is_empty());
+        let (start, total) = keep_last_lines(b"", 3);
+        assert_eq!((start, total), (0, 0));
+    }
+
+    #[test]
+    fn wave30_sigv4_single_parse_returns_value_and_parses_events() {
+        let raw = r#"{"events":[
+            {"timestamp": 300, "logStreamName": "s3", "message": "third\n\n"},
+            {"timestamp": 100, "logStreamName": "s1", "message": "first"},
+            {"timestamp": 200, "logStreamName": "s2", "message": "second\n"},
+            "ignored-non-object"
+        ]}"#;
+        let parsed = validate_cloudwatch_sigv4_payload(raw, "/tv/app", "ap-south-1")
+            .expect("valid CloudWatch JSON must return parsed Value");
+        assert!(parsed.is_object());
+        let events = parse_cloudwatch_events_value(parsed, 2);
+        assert_eq!(events.len(), 2);
+        assert_eq!(
+            events[0],
+            json!({"ts_ms": 200, "stream": "s2", "message": "second"})
+        );
+        assert_eq!(
+            events[1],
+            json!({"ts_ms": 300, "stream": "s3", "message": "third"})
+        );
+
+        // Object with omitted `events` key validates and yields empty event list.
+        let empty_obj = validate_cloudwatch_sigv4_payload("{}", "/tv/app", "ap-south-1")
+            .expect("empty JSON object is valid");
+        assert!(parse_cloudwatch_events_value(empty_obj, 10).is_empty());
     }
 
     #[test]

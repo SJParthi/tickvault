@@ -618,4 +618,22 @@ mod tests {
         ensure_market_data_floor_loaded();
         assert!(BOOT_LOAD.is_completed());
     }
+
+    #[test]
+    fn test_wave30_report_floor_ahead_of_wall_clock_counts_refusal() {
+        let recorder = KeyRecorder::default();
+        let path = Path::new("/tmp/market_data_floor.txt");
+        metrics::with_local_recorder(&recorder, || {
+            report_floor_ahead_of_wall_clock("file", path, 2_000_000_000_000, 1_000_000_000_000);
+            report_floor_ahead_of_wall_clock("marker", path, i64::MAX, i64::MIN);
+        });
+        let keys = recorder.keys();
+        assert_eq!(
+            keys.iter()
+                .filter(|k| k.as_str() == format!("{MARKET_DATA_FLOOR_REFUSED_COUNTER}{{}}"))
+                .count(),
+            2,
+            "both file and marker calls must increment MARKET_DATA_FLOOR_REFUSED_COUNTER: {keys:?}"
+        );
+    }
 }

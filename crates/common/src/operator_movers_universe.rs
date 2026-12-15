@@ -496,19 +496,19 @@ impl<'a> MembershipView<'a> {
     }
 }
 
-struct PricedStock {
+struct PricedStock<'a> {
     qualifies: bool,
     security_id: u64,
-    name: String,
+    name: &'a str,
     ltp: f64,
     prev_close: Option<f64>,
     change: Option<f64>,
     change_pct: Option<f64>,
     volume: Option<u64>,
-    last_trade_ist: String,
+    ts_ist_secs: i64,
 }
 
-struct PriceView {
+struct PriceView<'a> {
     status: SourceStatus,
     market_open: bool,
     observed: i64,
@@ -517,10 +517,10 @@ struct PriceView {
     total: usize,
     stocks_priced: usize,
     window_secs: i64,
-    stocks: Vec<PricedStock>,
+    stocks: Vec<PricedStock<'a>>,
 }
 
-impl PriceView {
+impl PriceView<'_> {
     fn empty(status: SourceStatus, market_open: bool, total: usize, observed: i64) -> Self {
         Self {
             status,
@@ -537,7 +537,11 @@ impl PriceView {
 }
 
 /// The price engine over the selected names (the API's `compute_for_list`).
-fn price_view(universe: &MoversUniverse, names: &HashMap<Key, &str>, filter: &Filter) -> PriceView {
+fn price_view<'a>(
+    universe: &'a MoversUniverse,
+    names: &HashMap<Key, &'a str>,
+    filter: &Filter,
+) -> PriceView<'a> {
     let total = names.len();
     let open = universe.market_open;
     let now = universe.observed_at_epoch_secs;
@@ -606,13 +610,13 @@ fn price_view(universe: &MoversUniverse, names: &HashMap<Key, &str>, filter: &Fi
         stocks.push(PricedStock {
             qualifies,
             security_id: row.security_id,
-            name: (*name).to_string(),
+            name,
             ltp: row.ltp,
             prev_close,
             change,
             change_pct,
             volume: row.volume,
-            last_trade_ist: hh_mm_ss(row.ts_ist_secs),
+            ts_ist_secs: row.ts_ist_secs,
         });
     }
     let Some(newest) = newest.filter(|_| !stocks.is_empty()) else {
@@ -643,24 +647,58 @@ fn price_view(universe: &MoversUniverse, names: &HashMap<Key, &str>, filter: &Fi
     }
 }
 
+/// Lightweight candidate held through filtering and `select_page`; per-row heap
+/// allocations (`segment`, `name`, `last_trade_ist`, `indices`, `volume_text`)
+/// are deferred until after the <= `SELECTION_LIMIT` page rows are chosen.
+struct PageCandidate<'a> {
+    security_id: u64,
+    name: &'a str,
+    ltp: f64,
+    prev_close: Option<f64>,
+    change: Option<f64>,
+    change_pct: Option<f64>,
+    volume: Option<u64>,
+    ts_ist_secs: i64,
+}
+
 /// Protocol v2 clients omitting sort fields retain the original percentage,
 /// name and identity ordering. The losers view reversed that entire order.
 fn compare_for_page(
     filter: &Filter,
-    left: &MemberStock,
-    right: &MemberStock,
+    a: &PageCandidate<'_>,
+    b: &PageCandidate<'_>,
 ) -> std::cmp::Ordering {
     if filter.sort_by.is_some() {
-        return filter.compare_rows(left, right);
+        return filter.compare_price_fields(
+            (
+                a.security_id,
+                UNIVERSE_NSE_EQ_SEGMENT,
+                a.name,
+                a.ltp,
+                a.change,
+                a.change_pct,
+                None,
+                a.volume,
+            ),
+            (
+                b.security_id,
+                UNIVERSE_NSE_EQ_SEGMENT,
+                b.name,
+                b.ltp,
+                b.change,
+                b.change_pct,
+                None,
+                b.volume,
+            ),
+        );
     }
-    let (a, b) = (&left.price, &right.price);
     let order = match (a.change_pct, b.change_pct) {
         (Some(x), Some(y)) => y.total_cmp(&x),
         (Some(_), None) => std::cmp::Ordering::Less,
         (None, Some(_)) => std::cmp::Ordering::Greater,
         (None, None) => std::cmp::Ordering::Equal,
     }
-    .then_with(|| a.name.cmp(&b.name))
+    .then_with(|| a.name.cmp(b.name))
     .then_with(|| a.security_id.cmp(&b.security_id));
     if filter.direction == Direction::Losers {
         order.reverse()
@@ -671,12 +709,12 @@ fn compare_for_page(
 
 /// Isolate the requested ranks in linear time and sort just the returned page.
 /// The comparator totally orders validated, unique stock identities.
-fn select_page(mut matches: Vec<MemberStock>, filter: &Filter) -> Vec<MemberStock> {
+fn select_page<'a>(mut matches: Vec<PageCandidate<'a>>, filter: &Filter) -> Vec<PageCandidate<'a>> {
     let start = filter.offset;
     if start >= matches.len() {
         return Vec::new();
     }
-    let compare = |a: &MemberStock, b: &MemberStock| compare_for_page(filter, a, b);
+    let compare = |a: &PageCandidate<'_>, b: &PageCandidate<'_>| compare_for_page(filter, a, b);
     if start > 0 {
         matches.select_nth_unstable_by(start - 1, compare);
     }
@@ -689,13 +727,25 @@ fn select_page(mut matches: Vec<MemberStock>, filter: &Filter) -> Vec<MemberStoc
     matches.into_iter().skip(start).take(count).collect()
 }
 
+fn valid_priced_fields(row: &PricedStock<'_>) -> bool {
+    !row.name.is_empty()
+        && row.name.len() <= 128
+        && !row.name.chars().any(char::is_control)
+        && row.ltp.is_finite()
+        && row.ltp > 0.0
+        && [row.prev_close, row.change, row.change_pct]
+            .into_iter()
+            .flatten()
+            .all(f64::is_finite)
+}
+
 fn finish(
-    prices: PriceView,
+    prices: PriceView<'_>,
     filter: &Filter,
     membership: Option<&MembershipView<'_>>,
     fno: Option<&HashMap<Key, &str>>,
     mtf_coverage: Option<MtfCoverage>,
-) -> Reply {
+) -> (Reply, Option<String>) {
     let observed = prices.observed;
     let index_names = membership.map_or_else(Vec::new, |m| m.indices.to_vec());
     let membership_status = match membership {
@@ -706,9 +756,14 @@ fn finish(
     let mut ids = HashSet::with_capacity(prices.stocks.len());
     let mut selected = Vec::with_capacity(prices.stocks.len());
     for row in prices.stocks {
-        let price = Stock {
+        if !valid_priced_fields(&row) || !ids.insert(row.security_id) {
+            return (Reply::error(BridgeError::InvalidResponse, observed), None);
+        }
+        if !row.qualifies || !filter.matches_name_and_change(row.name, row.change_pct) {
+            continue;
+        }
+        selected.push(PageCandidate {
             security_id: row.security_id,
-            segment: UNIVERSE_NSE_EQ_SEGMENT.into(),
             name: row.name,
             ltp: row.ltp,
             prev_close: row.prev_close,
@@ -716,41 +771,50 @@ fn finish(
             change_pct: row.change_pct,
             // A zero cumulative cannot prove a reported zero; unavailable.
             volume: row.volume.filter(|volume| *volume > 0),
-            // The captured value is an estimate; never shown as actual value.
-            value_cr: None,
-            last_trade_ist: row.last_trade_ist,
-        };
-        if !price.valid() || !ids.insert(price.security_id) {
-            return Reply::error(BridgeError::InvalidResponse, observed);
-        }
-        if !row.qualifies || !filter.matches_price(&price) {
-            continue;
-        }
-        let key = (price.security_id, UNIVERSE_NSE_EQ_SEGMENT_CODE);
-        let indices = membership
-            .and_then(|m| m.by_stock.get(&key))
-            .map(|i| i.to_vec())
-            .unwrap_or_default();
-        let eligible = fno.map(|f| f.contains_key(&key));
-        let volume_text = price.volume.map(|volume| volume.to_string());
-        let mtf_leverage = mtf_coverage.and_then(|_| {
-            membership?
-                .mtf?
-                .leverage_by_security_id
-                .get(&price.security_id)
-                .copied()
-        });
-        selected.push(MemberStock {
-            mtf_leverage,
-            price,
-            company_name: None,
-            volume_text,
-            indices,
-            fno: eligible,
+            ts_ist_secs: row.ts_ist_secs,
         });
     }
     let matching_total = selected.len();
-    let rows = select_page(selected, filter);
+    let page = select_page(selected, filter);
+    let rows = page
+        .into_iter()
+        .map(|row| {
+            let key = (row.security_id, UNIVERSE_NSE_EQ_SEGMENT_CODE);
+            let indices = membership
+                .and_then(|m| m.by_stock.get(&key))
+                .map(|i| i.to_vec())
+                .unwrap_or_default();
+            let eligible = fno.map(|f| f.contains_key(&key));
+            let volume_text = row.volume.map(|volume| volume.to_string());
+            let mtf_leverage = mtf_coverage.and_then(|_| {
+                membership?
+                    .mtf?
+                    .leverage_by_security_id
+                    .get(&row.security_id)
+                    .copied()
+            });
+            MemberStock {
+                mtf_leverage,
+                price: Stock {
+                    security_id: row.security_id,
+                    segment: UNIVERSE_NSE_EQ_SEGMENT.into(),
+                    name: row.name.to_owned(),
+                    ltp: row.ltp,
+                    prev_close: row.prev_close,
+                    change: row.change,
+                    change_pct: row.change_pct,
+                    volume: row.volume,
+                    // The captured value is an estimate; never shown as actual value.
+                    value_cr: None,
+                    last_trade_ist: hh_mm_ss(row.ts_ist_secs),
+                },
+                company_name: None,
+                volume_text,
+                indices,
+                fno: eligible,
+            }
+        })
+        .collect();
     let snapshot = Snapshot {
         mtf_coverage,
         filter: filter.clone(),
@@ -780,10 +844,10 @@ fn finish(
         rows,
     };
     let Some(valid_until_epoch_secs) = snapshot_deadline(observed) else {
-        return Reply::error(BridgeError::InvalidResponse, observed);
+        return (Reply::error(BridgeError::InvalidResponse, observed), None);
     };
     if !snapshot.valid() {
-        return Reply::error(BridgeError::InvalidResponse, observed);
+        return (Reply::error(BridgeError::InvalidResponse, observed), None);
     }
     let reply = Reply {
         valid_until_epoch_secs,
@@ -793,19 +857,13 @@ fn finish(
             snapshot: Box::new(snapshot),
         },
     };
-    if serde_json::to_vec(&reply).map_or(true, |bytes| bytes.len() > MAX_WIRE_BYTES) {
-        return Reply::error(BridgeError::ResponseTooLarge, observed);
+    match serde_json::to_string(&reply) {
+        Ok(json) if json.len() <= MAX_WIRE_BYTES => (reply, Some(json)),
+        _ => (Reply::error(BridgeError::ResponseTooLarge, observed), None),
     }
-    reply
 }
 
-/// The filtered, paged movers reply for `filter` from one universe: exactly
-/// what the per-filter API path returned for the same rows, lists and times
-/// (pinned by the API's property test against that path). Ranking takes O(n)
-/// comparisons plus O(p log p) for the returned page of p ≤ [`SELECTION_LIMIT`].
-/// n ≤ [`MAX_UNIVERSE_PRICE_ROWS`]. Every failure is a typed reply.
-#[must_use]
-pub fn select(universe: &MoversUniverse, filter: &Filter) -> Reply {
+fn select_inner(universe: &MoversUniverse, filter: &Filter) -> (Reply, Option<String>) {
     let now = universe.observed_at_epoch_secs;
     let open = universe.market_open;
     let fno = universe.fno.as_deref().map(name_map);
@@ -856,7 +914,7 @@ pub fn select(universe: &MoversUniverse, filter: &Filter) -> Reply {
         .map(|(key, name)| (*key, *name))
         .collect();
     if names.len() > MAX_SOURCE_ROWS {
-        return Reply::error(BridgeError::ResponseTooLarge, now);
+        return (Reply::error(BridgeError::ResponseTooLarge, now), None);
     }
     let mut mtf_coverage = None;
     if filter.category == Some(MoversCategory::Mtf) {
@@ -899,6 +957,38 @@ pub fn select(universe: &MoversUniverse, filter: &Filter) -> Reply {
         fno.as_ref(),
         mtf_coverage,
     )
+}
+
+/// The filtered, paged movers reply for `filter` from one universe: exactly
+/// what the per-filter API path returned for the same rows, lists and times
+/// (pinned by the API's property test against that path). Ranking takes O(n)
+/// comparisons plus O(p log p) for the returned page of p ≤ [`SELECTION_LIMIT`].
+/// n ≤ [`MAX_UNIVERSE_PRICE_ROWS`]. Every failure is a typed reply.
+#[must_use]
+pub fn select(universe: &MoversUniverse, filter: &Filter) -> Reply {
+    select_inner(universe, filter).0
+}
+
+/// Like [`select`], and also returns the serialized JSON buffer checked against
+/// [`MAX_WIRE_BYTES`] so HTTP callers can serve it directly without serializing
+/// the reply a second time.
+///
+/// # Errors
+///
+/// Returns a [`serde_json::Error`] only if serializing a fallback error reply
+/// fails.
+pub fn select_json(
+    universe: &MoversUniverse,
+    filter: &Filter,
+) -> Result<(Reply, String), serde_json::Error> {
+    let (reply, json) = select_inner(universe, filter);
+    match json {
+        Some(body) => Ok((reply, body)),
+        None => {
+            let body = serde_json::to_string(&reply)?;
+            Ok((reply, body))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1911,5 +2001,64 @@ mod tests {
             snapshot(select(&epoch_u, &mtf_filter)).status,
             SourceStatus::Live
         );
+    }
+
+    #[test]
+    fn test_select_json_matches_select_and_reuses_single_serialization() {
+        let rows: Vec<PriceRow> = (1..=60)
+            .map(|id| PriceRow {
+                volume: Some(id * 1_000),
+                ..row(id, 100.0 + id as f64, 5)
+            })
+            .collect();
+        let mut u = universe(rows);
+        u.fno = Some((1..=60).map(listed).collect());
+        u.membership = Some(UniverseMembership {
+            mtf: None,
+            names: (1..=60).map(listed).collect(),
+            indices: vec!["Nifty 50".into(), "Nifty Bank".into()],
+            by_stock: (1..=60)
+                .map(|id| StockIndices {
+                    security_id: id,
+                    segment_code: UNIVERSE_NSE_EQ_SEGMENT_CODE,
+                    indices: if id % 2 == 0 { vec![0, 1] } else { vec![0] },
+                })
+                .collect(),
+            partial: false,
+        });
+        let filter = Filter {
+            fno_only: false,
+            offset: SELECTION_LIMIT,
+            sort_by: Some(SortColumn::Volume),
+            sort_order: Some(SortOrder::Desc),
+            ..Filter::default()
+        };
+        let expected = select(&u, &filter);
+        let (reply, json) = select_json(&u, &filter).expect("select_json snapshot");
+        assert_eq!(reply, expected);
+        assert!(json.len() <= MAX_WIRE_BYTES);
+        let roundtrip: Reply = serde_json::from_str(&json).expect("valid reply JSON");
+        assert_eq!(roundtrip, expected);
+        let snap = snapshot(reply);
+        assert_eq!(snap.matching_total, 60);
+        assert_eq!(snap.rows.len(), SELECTION_LIMIT);
+        assert_eq!(snap.rows[0].price.security_id, 40);
+        assert_eq!(snap.rows[0].price.segment, UNIVERSE_NSE_EQ_SEGMENT);
+        assert_eq!(snap.rows[0].volume_text.as_deref(), Some("40000"));
+        assert_eq!(snap.rows[0].indices, vec![0, 1]);
+
+        // Error reply path (source rows > MAX_SOURCE_ROWS) also returns matching JSON.
+        let mut oversized = universe(vec![row(1, 101.0, 5)]);
+        oversized.fno = Some((1..=(MAX_SOURCE_ROWS as u64 + 1)).map(listed).collect());
+        let (err_reply, err_json) =
+            select_json(&oversized, &Filter::default()).expect("select_json error");
+        assert_eq!(
+            err_reply.outcome,
+            Outcome::Error {
+                code: BridgeError::ResponseTooLarge
+            }
+        );
+        let parsed_err: Reply = serde_json::from_str(&err_json).expect("valid error JSON");
+        assert_eq!(parsed_err, err_reply);
     }
 }

@@ -1632,4 +1632,108 @@ mod tests {
         }
         assert!(up.calls.borrow().is_empty());
     }
+
+    #[test]
+    fn test_read_capped_empty_exact_overflow_multichunk_and_errors() {
+        struct MockBody {
+            steps: std::collections::VecDeque<Result<Vec<u8>, BodyReadError>>,
+            observed_max_lens: Vec<usize>,
+        }
+        impl BodyRead for MockBody {
+            fn read_chunk(&mut self, max_len: usize) -> Result<Vec<u8>, BodyReadError> {
+                self.observed_max_lens.push(max_len);
+                self.steps.pop_front().unwrap_or(Ok(Vec::new()))
+            }
+        }
+
+        // 1) Empty stream returns empty vec with over=false.
+        let mut empty = MockBody {
+            steps: std::collections::VecDeque::from([Ok(Vec::new())]),
+            observed_max_lens: Vec::new(),
+        };
+        let (buf, over) = read_capped(&mut empty).unwrap();
+        assert!(buf.is_empty());
+        assert!(!over);
+        assert_eq!(empty.observed_max_lens, vec![READ_CHUNK]);
+
+        // 2) Multi-chunk stream under cap concatenates all chunks cleanly.
+        let mut multi = MockBody {
+            steps: std::collections::VecDeque::from([
+                Ok(b"hello ".to_vec()),
+                Ok(b"world".to_vec()),
+                Ok(b"!".to_vec()),
+                Ok(Vec::new()),
+            ]),
+            observed_max_lens: Vec::new(),
+        };
+        let (buf, over) = read_capped(&mut multi).unwrap();
+        assert_eq!(buf, b"hello world!");
+        assert!(!over);
+        assert_eq!(multi.observed_max_lens, vec![READ_CHUNK; 4]);
+
+        // 3) Exact MAX_BODY_BYTES across multiple chunks returns over=false.
+        let full_chunks = MAX_BODY_BYTES / READ_CHUNK;
+        let rem = MAX_BODY_BYTES % READ_CHUNK;
+        let mut exact_steps = std::collections::VecDeque::new();
+        for _ in 0..full_chunks {
+            exact_steps.push_back(Ok(vec![b'a'; READ_CHUNK]));
+        }
+        if rem > 0 {
+            exact_steps.push_back(Ok(vec![b'b'; rem]));
+        }
+        exact_steps.push_back(Ok(Vec::new()));
+        let mut exact = MockBody {
+            steps: exact_steps,
+            observed_max_lens: Vec::new(),
+        };
+        let (buf, over) = read_capped(&mut exact).unwrap();
+        assert_eq!(buf.len(), MAX_BODY_BYTES);
+        assert!(!over);
+
+        // 4) Exact cap + 1 byte in a subsequent chunk truncates at cap, sets over=true,
+        // and stops reading before pulling trailing chunks.
+        let mut over_steps = std::collections::VecDeque::new();
+        for _ in 0..full_chunks {
+            over_steps.push_back(Ok(vec![b'x'; READ_CHUNK]));
+        }
+        if rem > 0 {
+            over_steps.push_back(Ok(vec![b'y'; rem]));
+        }
+        over_steps.push_back(Ok(vec![b'z']));
+        over_steps.push_back(Err(BodyReadError::Other)); // must NOT be polled
+        let mut cap_plus_one = MockBody {
+            steps: over_steps,
+            observed_max_lens: Vec::new(),
+        };
+        let (buf, over) = read_capped(&mut cap_plus_one).unwrap();
+        assert_eq!(buf.len(), MAX_BODY_BYTES);
+        assert!(over);
+        assert_eq!(
+            cap_plus_one.steps.len(),
+            1,
+            "read_capped must stop pulling chunks once cap is exceeded"
+        );
+
+        // 5) Mid-chunk overflow slices to exact remaining room.
+        let mut mid = MockBody {
+            steps: std::collections::VecDeque::from([
+                Ok(vec![b'm'; MAX_BODY_BYTES - 3]),
+                Ok(b"ABCDEF".to_vec()),
+            ]),
+            observed_max_lens: Vec::new(),
+        };
+        let (buf, over) = read_capped(&mut mid).unwrap();
+        assert_eq!(buf.len(), MAX_BODY_BYTES);
+        assert!(over);
+        assert_eq!(&buf[MAX_BODY_BYTES - 3..], b"ABC");
+
+        // 6) Transport errors propagate directly.
+        for err in [BodyReadError::Timeout, BodyReadError::Other] {
+            let mut failing = MockBody {
+                steps: std::collections::VecDeque::from([Ok(b"partial".to_vec()), Err(err)]),
+                observed_max_lens: Vec::new(),
+            };
+            assert_eq!(read_capped(&mut failing), Err(err));
+        }
+    }
 }

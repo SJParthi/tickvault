@@ -2526,4 +2526,126 @@ mod tests {
             "/exec responses must always retain Cache-Control: no-store"
         );
     }
+
+    #[test]
+    fn test_build_sql_raw_query_comprehensive() {
+        let make_params = |pairs: &[(&str, Value)]| -> serde_json::Map<String, Value> {
+            pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), v.clone()))
+                .collect()
+        };
+
+        // 1) Valid query on /exec appends LIMIT, forwards whitelisted params, drops unknown/null.
+        let params = make_params(&[
+            ("query", json!("SELECT * FROM ticks")),
+            ("count", json!("true")),
+            ("timings", json!("true")),
+            ("nm", json!("")),
+            ("explain", Value::Null),
+            ("evil_param", json!("injected")),
+        ]);
+        let (capped, raw) = build_sql_raw_query("/exec", &params).unwrap();
+        assert_eq!(capped, "SELECT * FROM ticks LIMIT 1000");
+        assert!(
+            raw.contains("query=SELECT+%2A+FROM+ticks+LIMIT+1000"),
+            "{raw}"
+        );
+        assert!(raw.contains("&count=true"), "{raw}");
+        assert!(raw.contains("&timings=true"), "{raw}");
+        assert!(raw.contains("&nm="), "{raw}");
+        assert!(
+            !raw.contains("explain="),
+            "null param must be omitted: {raw}"
+        );
+        assert!(
+            !raw.contains("evil_param"),
+            "unknown param must be dropped: {raw}"
+        );
+        assert!(
+            !raw.contains("&limit="),
+            "/exec without limit param must not inject one: {raw}"
+        );
+
+        // 2) Missing limit param on /exp injects limit=SQL_MAX_ROWS.
+        let exp_params = make_params(&[("query", json!("SELECT 1"))]);
+        let (capped_exp, raw_exp) = build_sql_raw_query("/exp", &exp_params).unwrap();
+        assert_eq!(capped_exp, "SELECT 1 LIMIT 1000");
+        assert!(
+            raw_exp.ends_with(&format!("&limit={SQL_MAX_ROWS}")),
+            "/exp without limit must append limit={SQL_MAX_ROWS}: {raw_exp}"
+        );
+
+        // 3) Explicit limit param is clamped when oversized and preserved when within cap.
+        let small_limit = make_params(&[("query", json!("SELECT 1")), ("limit", json!("25"))]);
+        let (_, raw_small) = build_sql_raw_query("/exp", &small_limit).unwrap();
+        assert!(raw_small.contains("&limit=25"), "{raw_small}");
+
+        let huge_limit = make_params(&[
+            ("query", json!("SELECT 1 LIMIT 999999")),
+            ("limit", json!("999999")),
+        ]);
+        let (capped_huge, raw_huge) = build_sql_raw_query("/exec", &huge_limit).unwrap();
+        assert_eq!(capped_huge, "SELECT 1 LIMIT 1000");
+        assert!(raw_huge.contains("&limit=1000"), "{raw_huge}");
+
+        // 4) Missing / whitespace-only query returns 400.
+        for empty_params in [
+            make_params(&[]),
+            make_params(&[("query", json!("   "))]),
+            make_params(&[("query", Value::Null)]),
+        ] {
+            let err = build_sql_raw_query("/exec", &empty_params).unwrap_err();
+            assert_eq!(err["statusCode"], json!(400));
+            let body: Value = serde_json::from_str(err["body"].as_str().unwrap()).unwrap();
+            assert_eq!(body["error"], "missing query parameter");
+        }
+
+        // 5) Oversized query (> MAX_SQL_LEN chars) returns 400 with 200-char truncated echo.
+        let over_q = format!("SELECT '{}'", "a".repeat(MAX_SQL_LEN));
+        assert!(over_q.chars().count() > MAX_SQL_LEN);
+        let err =
+            build_sql_raw_query("/exec", &make_params(&[("query", json!(over_q))])).unwrap_err();
+        assert_eq!(err["statusCode"], json!(400));
+        let body: Value = serde_json::from_str(err["body"].as_str().unwrap()).unwrap();
+        assert!(body["error"].as_str().unwrap().contains("query too long"));
+        assert_eq!(body["query"].as_str().unwrap().chars().count(), 200);
+
+        // 6) Mutating / chained / commented queries are rejected with 400.
+        for bad in [
+            "DROP TABLE ticks",
+            "SELECT 1; SELECT 2",
+            "SELECT 1 -- comment",
+        ] {
+            let err =
+                build_sql_raw_query("/exec", &make_params(&[("query", json!(bad))])).unwrap_err();
+            assert_eq!(err["statusCode"], json!(400), "{bad}");
+            let body: Value = serde_json::from_str(err["body"].as_str().unwrap()).unwrap();
+            assert!(
+                body["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("read-only console")
+            );
+        }
+
+        // 7) Special characters (&, +, %, quotes, Unicode) are URL-encoded safely.
+        let special_q = "SELECT 'a&b+c%20₹' LIMIT 5";
+        let (capped_sp, raw_sp) =
+            build_sql_raw_query("/exec", &make_params(&[("query", json!(special_q))])).unwrap();
+        assert_eq!(capped_sp, special_q);
+        assert!(
+            raw_sp.contains("%26"),
+            "ampersand must be encoded: {raw_sp}"
+        );
+        assert!(raw_sp.contains("%2B"), "plus must be encoded: {raw_sp}");
+        assert!(
+            raw_sp.contains("%2520"),
+            "percent must be encoded: {raw_sp}"
+        );
+        assert!(
+            raw_sp.contains("%E2%82%B9"),
+            "UTF-8 rupee sign must be encoded: {raw_sp}"
+        );
+    }
 }

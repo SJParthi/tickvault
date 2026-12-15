@@ -387,11 +387,13 @@ impl S3Cold {
     }
 
     /// GetObject streamed into a new local file. The file is written to
-    /// `path` and `sync_all`ed; returns the bytes written. Cold path: the
-    /// read-only brutex strategy download (`strategy_recipe_fetch`), once
-    /// before the open or in the dry-run CLI. (Written for the one-off
-    /// 2026-10-22 rebuild restore; kept when that tool was deleted
-    /// 2026-10-29 because the strategy download reads the bucket the same way.)
+    /// `path`, `flush`ed, and `sync_all`ed; returns the bytes written. Removes
+    /// any partial file at `path` if streaming, writing, flushing, or syncing
+    /// fails. Cold path: the read-only brutex strategy download
+    /// (`strategy_recipe_fetch`), once before the open or in the dry-run CLI.
+    /// (Written for the one-off 2026-10-22 rebuild restore; kept when that tool
+    /// was deleted 2026-10-29 because the strategy download reads the bucket
+    /// the same way.)
     // TEST-EXEMPT: one AWS SDK call; the download plan around it is tested in strategy_recipe_fetch
     pub(crate) async fn get_to_path(&self, key: &str, path: &Path) -> Result<u64> {
         let resp = self
@@ -403,26 +405,8 @@ impl S3Cold {
             .await
             .map_err(|e| anyhow::anyhow!("{}", aws_sdk_s3::error::DisplayErrorContext(&e)))
             .with_context(|| format!("S3 GetObject {key}"))?;
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("create {}", parent.display()))?;
-        }
-        let mut file =
-            std::fs::File::create(path).with_context(|| format!("create {}", path.display()))?;
         let mut body = resp.body;
-        let mut written: u64 = 0;
-        while let Some(chunk) = body
-            .try_next()
-            .await
-            .with_context(|| format!("S3 GetObject body {key}"))?
-        {
-            file.write_all(&chunk)
-                .with_context(|| format!("write {}", path.display()))?;
-            written = written.saturating_add(chunk.len() as u64);
-        }
-        file.sync_all()
-            .with_context(|| format!("fsync {}", path.display()))?;
-        Ok(written)
+        write_chunks_to_path(key, path, &mut body).await
     }
 
     /// Every key under `prefix` with its size (ListObjectsV2, all pages).
@@ -471,6 +455,100 @@ impl S3Cold {
             .context("S3 DeleteObject for a stale post-mismatch archive object")?;
         Ok(())
     }
+}
+
+trait ByteChunkSource {
+    async fn next_chunk(&mut self) -> Result<Option<bytes::Bytes>>;
+}
+
+impl ByteChunkSource for aws_sdk_s3::primitives::ByteStream {
+    async fn next_chunk(&mut self) -> Result<Option<bytes::Bytes>> {
+        self.try_next().await.map_err(anyhow::Error::from)
+    }
+}
+
+trait DurableFile {
+    async fn write_all(&mut self, chunk: &[u8]) -> std::io::Result<()>;
+    async fn flush(&mut self) -> std::io::Result<()>;
+    async fn sync_all(&mut self) -> std::io::Result<()>;
+}
+
+impl DurableFile for tokio::fs::File {
+    async fn write_all(&mut self, chunk: &[u8]) -> std::io::Result<()> {
+        tokio::io::AsyncWriteExt::write_all(self, chunk).await
+    }
+
+    async fn flush(&mut self) -> std::io::Result<()> {
+        tokio::io::AsyncWriteExt::flush(self).await
+    }
+
+    async fn sync_all(&mut self) -> std::io::Result<()> {
+        tokio::fs::File::sync_all(self).await
+    }
+}
+
+async fn write_chunks_into_file<S: ByteChunkSource, F: DurableFile>(
+    key: &str,
+    path: &Path,
+    mut file: F,
+    source: &mut S,
+) -> Result<u64> {
+    let mut written: u64 = 0;
+    while let Some(chunk) = source
+        .next_chunk()
+        .await
+        .with_context(|| format!("S3 GetObject body {key}"))?
+    {
+        file.write_all(&chunk)
+            .await
+            .with_context(|| format!("write {}", path.display()))?;
+        written = written.saturating_add(chunk.len() as u64);
+    }
+    file.flush()
+        .await
+        .with_context(|| format!("flush {}", path.display()))?;
+    file.sync_all()
+        .await
+        .with_context(|| format!("fsync {}", path.display()))?;
+    Ok(written)
+}
+
+async fn write_chunks_to_path_with<S: ByteChunkSource, F: DurableFile>(
+    key: &str,
+    path: &Path,
+    file: F,
+    source: &mut S,
+) -> Result<u64> {
+    let result = write_chunks_into_file(key, path, file, source).await;
+    if result.is_err()
+        && let Err(rm_err) = tokio::fs::remove_file(path).await
+        && rm_err.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::debug!(
+            path = %path.display(),
+            error = %rm_err,
+            "failed to remove partial S3 download after error"
+        );
+    }
+    result
+}
+
+async fn write_chunks_to_path<S: ByteChunkSource>(
+    key: &str,
+    path: &Path,
+    source: &mut S,
+) -> Result<u64> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .with_context(|| format!("create {}", parent.display()))?;
+    }
+    let file = tokio::fs::File::create(path)
+        .await
+        .with_context(|| format!("create {}", path.display()))?;
+    write_chunks_to_path_with(key, path, file, source).await
 }
 
 #[cfg(test)]
@@ -618,5 +696,182 @@ mod tests {
         // Bucket-hostile values also resolve None (fail-closed).
         assert_eq!(resolve_environment_from(Some("../etc"), None), None);
         assert_eq!(resolve_environment_from(Some("a b"), None), None);
+    }
+
+    struct ScriptedChunkSource {
+        items: std::collections::VecDeque<Result<bytes::Bytes>>,
+    }
+
+    impl ByteChunkSource for ScriptedChunkSource {
+        async fn next_chunk(&mut self) -> Result<Option<bytes::Bytes>> {
+            match self.items.pop_front() {
+                Some(Ok(chunk)) => Ok(Some(chunk)),
+                Some(Err(err)) => Err(err),
+                None => Ok(None),
+            }
+        }
+    }
+
+    struct RecordingFile {
+        inner: Option<tokio::fs::File>,
+        ops: std::sync::Arc<std::sync::Mutex<Vec<&'static str>>>,
+        fail_flush: bool,
+    }
+
+    impl DurableFile for RecordingFile {
+        async fn write_all(&mut self, chunk: &[u8]) -> std::io::Result<()> {
+            self.ops.lock().expect("ops lock").push("write");
+            if let Some(file) = self.inner.as_mut() {
+                tokio::io::AsyncWriteExt::write_all(file, chunk).await?;
+            }
+            Ok(())
+        }
+
+        async fn flush(&mut self) -> std::io::Result<()> {
+            self.ops.lock().expect("ops lock").push("flush");
+            if self.fail_flush {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::StorageFull,
+                    "simulated ENOSPC on final async write",
+                ));
+            }
+            if let Some(file) = self.inner.as_mut() {
+                tokio::io::AsyncWriteExt::flush(file).await?;
+            }
+            Ok(())
+        }
+
+        async fn sync_all(&mut self) -> std::io::Result<()> {
+            self.ops.lock().expect("ops lock").push("sync_all");
+            if let Some(file) = self.inner.as_mut() {
+                file.sync_all().await?;
+            }
+            Ok(())
+        }
+    }
+
+    fn temp_s3_dir(tag: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir =
+            std::env::temp_dir().join(format!("tv-s3-cold-{tag}-{}-{nanos}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp s3 dir");
+        dir
+    }
+
+    #[tokio::test]
+    async fn test_get_to_path_streams_complete_file_and_removes_partial_file_on_stream_error() {
+        let dir = temp_s3_dir("stream-cleanup");
+
+        // 1. Happy path writes all chunks cleanly into nested directory.
+        let ok_path = dir.join("nested").join("ok.bin");
+        let mut ok_src = ScriptedChunkSource {
+            items: std::collections::VecDeque::from([
+                Ok(bytes::Bytes::from_static(b"hello ")),
+                Ok(bytes::Bytes::from_static(b"world")),
+            ]),
+        };
+        let written = write_chunks_to_path("k-ok", &ok_path, &mut ok_src)
+            .await
+            .expect("happy path succeeds");
+        assert_eq!(written, 11);
+        assert_eq!(std::fs::read(&ok_path).expect("read ok"), b"hello world");
+
+        // 2. Mid-stream error removes the partial file at `path`.
+        let partial_path = dir.join("nested").join("partial.bin");
+        let mut fail_src = ScriptedChunkSource {
+            items: std::collections::VecDeque::from([
+                Ok(bytes::Bytes::from_static(b"truncated-prefix")),
+                Err(anyhow::anyhow!("simulated TCP reset mid-body")),
+            ]),
+        };
+        let err = write_chunks_to_path("k-fail", &partial_path, &mut fail_src)
+            .await
+            .expect_err("mid-stream error must propagate");
+        assert!(
+            err.to_string().contains("S3 GetObject body k-fail"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            !partial_path.exists(),
+            "partial file must be removed when streaming fails"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_get_to_path_flushes_before_sync_all_and_cleans_up_on_flush_error() {
+        let dir = temp_s3_dir("flush-before-sync");
+
+        // 1. Verify strict write -> flush -> sync_all ordering.
+        let ok_path = dir.join("ordered.bin");
+        let ok_file = tokio::fs::File::create(&ok_path).await.expect("create");
+        let ops_ok = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut ok_src = ScriptedChunkSource {
+            items: std::collections::VecDeque::from([
+                Ok(bytes::Bytes::from_static(b"chunk-1")),
+                Ok(bytes::Bytes::from_static(b"chunk-2")),
+            ]),
+        };
+        let written = write_chunks_to_path_with(
+            "k-order",
+            &ok_path,
+            RecordingFile {
+                inner: Some(ok_file),
+                ops: std::sync::Arc::clone(&ops_ok),
+                fail_flush: false,
+            },
+            &mut ok_src,
+        )
+        .await
+        .expect("ordered write succeeds");
+        assert_eq!(written, 14);
+        assert_eq!(
+            *ops_ok.lock().expect("ops"),
+            vec!["write", "write", "flush", "sync_all"],
+            "flush must execute immediately before sync_all"
+        );
+        assert_eq!(std::fs::read(&ok_path).expect("read"), b"chunk-1chunk-2");
+
+        // 2. Verify a final-chunk flush error (ENOSPC) is surfaced, sync_all is
+        //    never reached, and the partial file is deleted from disk.
+        let enospc_path = dir.join("enospc.bin");
+        let enospc_file = tokio::fs::File::create(&enospc_path).await.expect("create");
+        let ops_err = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut enospc_src = ScriptedChunkSource {
+            items: std::collections::VecDeque::from([Ok(bytes::Bytes::from_static(
+                b"final-chunk",
+            ))]),
+        };
+        let err = write_chunks_to_path_with(
+            "k-enospc",
+            &enospc_path,
+            RecordingFile {
+                inner: Some(enospc_file),
+                ops: std::sync::Arc::clone(&ops_err),
+                fail_flush: true,
+            },
+            &mut enospc_src,
+        )
+        .await
+        .expect_err("flush ENOSPC must propagate instead of being swallowed");
+        assert!(
+            err.to_string().contains("flush"),
+            "error must report flush context: {err}"
+        );
+        assert_eq!(
+            *ops_err.lock().expect("ops"),
+            vec!["write", "flush"],
+            "sync_all must not run after flush fails"
+        );
+        assert!(
+            !enospc_path.exists(),
+            "partial file must be removed when flush fails"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

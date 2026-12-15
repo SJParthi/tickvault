@@ -1991,57 +1991,214 @@ mod tests {
     /// must enter none of them.
     #[test]
     fn boot_drain_observability_covers_every_branch_and_emits_nothing_when_idle() {
-        // All-zero: the clean-boot shape. Every guard must refuse.
-        record_boot_drain_observability(&BootDrainOutcome::default());
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex};
 
-        // Each field alone, so a branch cannot pass by riding another's guard.
-        for outcome in [
-            BootDrainOutcome {
-                seals_recovered: 3,
-                ..Default::default()
-            },
-            BootDrainOutcome {
-                seals_reingested: 2,
-                ..Default::default()
-            },
-            BootDrainOutcome {
-                records_undecodable: 1,
-                ..Default::default()
-            },
-            BootDrainOutcome {
-                seals_left_pending: 7,
-                ..Default::default()
-            },
-            BootDrainOutcome {
-                seals_superseded: 5,
-                ..Default::default()
-            },
-        ] {
-            record_boot_drain_observability(&outcome);
+        #[derive(Default)]
+        struct LabelCounterRecorder {
+            counts: Arc<Mutex<HashMap<(String, Option<String>), u64>>>,
+        }
+        struct Handle {
+            counts: Arc<Mutex<HashMap<(String, Option<String>), u64>>>,
+            key: (String, Option<String>),
+        }
+        impl metrics::CounterFn for Handle {
+            fn increment(&self, value: u64) {
+                let mut map = self
+                    .counts
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                *map.entry(self.key.clone()).or_insert(0) += value;
+            }
+            fn absolute(&self, value: u64) {
+                let mut map = self
+                    .counts
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                map.insert(self.key.clone(), value);
+            }
+        }
+        impl metrics::Recorder for LabelCounterRecorder {
+            fn describe_counter(
+                &self,
+                _: metrics::KeyName,
+                _: Option<metrics::Unit>,
+                _: metrics::SharedString,
+            ) {
+            }
+            fn describe_gauge(
+                &self,
+                _: metrics::KeyName,
+                _: Option<metrics::Unit>,
+                _: metrics::SharedString,
+            ) {
+            }
+            fn describe_histogram(
+                &self,
+                _: metrics::KeyName,
+                _: Option<metrics::Unit>,
+                _: metrics::SharedString,
+            ) {
+            }
+            fn register_counter(
+                &self,
+                key: &metrics::Key,
+                _: &metrics::Metadata<'_>,
+            ) -> metrics::Counter {
+                let kind = key
+                    .labels()
+                    .find(|l| l.key() == "kind")
+                    .map(|l| l.value().to_owned());
+                metrics::Counter::from_arc(Arc::new(Handle {
+                    counts: Arc::clone(&self.counts),
+                    key: (key.name().to_owned(), kind),
+                }))
+            }
+            fn register_gauge(
+                &self,
+                _: &metrics::Key,
+                _: &metrics::Metadata<'_>,
+            ) -> metrics::Gauge {
+                metrics::Gauge::noop()
+            }
+            fn register_histogram(
+                &self,
+                _: &metrics::Key,
+                _: &metrics::Metadata<'_>,
+            ) -> metrics::Histogram {
+                metrics::Histogram::noop()
+            }
+        }
+        impl LabelCounterRecorder {
+            fn snapshot(&self) -> HashMap<(String, Option<String>), u64> {
+                self.counts
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone()
+            }
         }
 
-        // All four at once — the worst real boot: something recovered, something
-        // re-ingested, something undecodable, and something still on disk.
-        record_boot_drain_observability(&BootDrainOutcome {
-            files_staged: 4,
-            seals_recovered: 900,
-            seals_reingested: 850,
-            files_archived: 3,
-            files_left_pending: 1,
-            seals_left_pending: 50,
-            records_undecodable: 2,
-            seals_append_failed: 3,
-            seals_superseded: 4,
-            seals_untracked: 1,
-            summary_seeded: 6,
-            summary_refused: 1,
-            summary_not_persisted: 2,
-            files_held_sink_suspect: 1,
-            files_awaiting_confirm: 1,
-            seals_awaiting_confirm: 8,
-            seals_unrecovered: 5,
-            files_refused: 1,
+        // All-zero: the clean-boot shape. Every guard must refuse so ZERO series are emitted.
+        let idle_rec = LabelCounterRecorder::default();
+        metrics::with_local_recorder(&idle_rec, || {
+            record_boot_drain_observability(&BootDrainOutcome::default());
         });
+        assert!(
+            idle_rec.snapshot().is_empty(),
+            "idle boot drain must emit zero counters, got {:?}",
+            idle_rec.snapshot()
+        );
+
+        // Each field alone, so a branch cannot pass by riding another's guard.
+        for (outcome, expected_kind, expected_val) in [
+            (
+                BootDrainOutcome {
+                    seals_recovered: 3,
+                    ..Default::default()
+                },
+                "boot_recovered",
+                3u64,
+            ),
+            (
+                BootDrainOutcome {
+                    seals_reingested: 2,
+                    ..Default::default()
+                },
+                "boot_reingested",
+                2u64,
+            ),
+            (
+                BootDrainOutcome {
+                    records_undecodable: 1,
+                    ..Default::default()
+                },
+                "boot_undecodable",
+                1u64,
+            ),
+            (
+                BootDrainOutcome {
+                    seals_left_pending: 7,
+                    ..Default::default()
+                },
+                "boot_pending",
+                7u64,
+            ),
+            (
+                BootDrainOutcome {
+                    seals_superseded: 5,
+                    ..Default::default()
+                },
+                "boot_superseded",
+                5u64,
+            ),
+        ] {
+            let rec = LabelCounterRecorder::default();
+            metrics::with_local_recorder(&rec, || record_boot_drain_observability(&outcome));
+            let snap = rec.snapshot();
+            assert_eq!(
+                snap.len(),
+                1,
+                "only one branch should fire for {expected_kind}: {snap:?}"
+            );
+            assert_eq!(
+                snap.get(&(
+                    "tv_seal_writer_drain_total".to_owned(),
+                    Some(expected_kind.to_owned())
+                )),
+                Some(&expected_val),
+                "unexpected count for {expected_kind}: {snap:?}"
+            );
+        }
+
+        // All fields at once — verify every drain counter kind matches its field value.
+        let all_rec = LabelCounterRecorder::default();
+        metrics::with_local_recorder(&all_rec, || {
+            record_boot_drain_observability(&BootDrainOutcome {
+                files_staged: 4,
+                seals_recovered: 900,
+                seals_reingested: 850,
+                files_archived: 3,
+                files_left_pending: 1,
+                seals_left_pending: 50,
+                records_undecodable: 2,
+                seals_append_failed: 3,
+                seals_superseded: 4,
+                seals_untracked: 1,
+                summary_seeded: 6,
+                summary_refused: 1,
+                summary_not_persisted: 2,
+                files_held_sink_suspect: 1,
+                files_awaiting_confirm: 1,
+                seals_awaiting_confirm: 8,
+                seals_unrecovered: 5,
+                files_refused: 1,
+            });
+        });
+        let snap = all_rec.snapshot();
+        for (kind, expected) in [
+            ("boot_recovered", 900u64),
+            ("boot_reingested", 850),
+            ("boot_undecodable", 2),
+            ("boot_pending", 50),
+            ("boot_append_failed", 3),
+            ("boot_superseded", 4),
+            ("boot_untracked", 1),
+            ("boot_summary_seeded", 6),
+            ("boot_summary_refused", 1),
+            ("boot_summary_not_persisted", 2),
+            ("boot_held_sink_suspect", 1),
+            ("boot_awaiting_confirm", 8),
+            ("boot_unrecovered", 5),
+        ] {
+            assert_eq!(
+                snap.get(&(
+                    "tv_seal_writer_drain_total".to_owned(),
+                    Some(kind.to_owned())
+                )),
+                Some(&expected),
+                "missing or wrong count for kind={kind}: {snap:?}"
+            );
+        }
     }
 
     #[tokio::test]

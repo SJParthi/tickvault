@@ -2639,8 +2639,19 @@ mod tests {
 
     #[test]
     fn test_pnl_metrics_exported() {
-        metrics::gauge!("tv_realized_pnl").set(0.0_f64);
-        metrics::gauge!("tv_unrealized_pnl").set(0.0_f64);
+        let mut engine = make_engine();
+        engine.record_fill(1001, 2, 100.0, 25);
+        engine.update_market_price(1001, 104.0);
+        // Unrealized: 2 lots * 25 qty/lot * (104 - 100) = +200.0
+        assert!((engine.total_unrealized_pnl() - 200.0).abs() < 1e-6);
+        assert!((engine.total_realized_pnl() - 0.0).abs() < f64::EPSILON);
+
+        // Close half (1 lot) at 106.0 -> realized +150.0, remaining 1 lot unrealized @ 106 -> +150.0.
+        engine.record_fill(1001, -1, 106.0, 25);
+        engine.update_market_price(1001, 106.0);
+        assert!((engine.total_realized_pnl() - 150.0).abs() < 1e-6);
+        assert!((engine.total_unrealized_pnl() - 150.0).abs() < 1e-6);
+        assert_eq!(engine.net_lots_for(1001), 1);
     }
 
     // -----------------------------------------------------------------------

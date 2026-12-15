@@ -390,73 +390,85 @@ impl WsEventAuditWriter {
     /// Propagates ILP buffer errors (table/column append failure).
     pub fn append_row(&mut self, r: &WsEventAuditRow) -> Result<()> {
         let safe_reason = redact_url_params(&r.reason);
-        self.buffer
-            .table(WS_EVENT_AUDIT_TABLE)
-            .context("table")?
-            .symbol("feed", r.feed.as_str())
-            .context("feed")?
-            .symbol("ws_type", r.ws_type.as_str())
-            .context("ws_type")?
-            .symbol("event_kind", r.event_kind.as_str())
-            .context("event_kind")?
-            .symbol("source", r.source.as_str())
-            .context("source")?;
-        // Audit M8 (2026-10-04): the subscription-change facts. ILP needs
-        // every symbol before the first non-symbol column, so the two segment
-        // symbols go here. An absent fact is LEFT OUT of the row, which
-        // QuestDB stores as NULL — a lifecycle row reads exactly as before.
-        let sub = &r.subscription;
-        if let Some(i) = sub.instrument {
+        self.buffer.set_marker().context("set_marker")?;
+        let append_res: Result<()> = (|| {
             self.buffer
-                .symbol("segment", i.segment.as_str())
-                .context("segment")?;
-        }
-        if let Some(i) = sub.new_instrument {
-            self.buffer
-                .symbol("new_segment", i.segment.as_str())
-                .context("new_segment")?;
-        }
-        if let Some(i) = sub.instrument {
-            self.buffer
-                .column_i64("security_id", audit_security_id(i.security_id))
-                .context("security_id")?;
-        }
-        if let Some(i) = sub.new_instrument {
-            self.buffer
-                .column_i64("new_security_id", audit_security_id(i.security_id))
-                .context("new_security_id")?;
-        }
-        for (name, value) in [
-            ("instruments_added", sub.added),
-            ("instruments_removed", sub.removed),
-            ("instruments_held", sub.held),
-        ] {
-            if let Some(v) = value {
-                self.buffer.column_i64(name, i64::from(v)).context(name)?;
+                .table(WS_EVENT_AUDIT_TABLE)
+                .context("table")?
+                .symbol("feed", r.feed.as_str())
+                .context("feed")?
+                .symbol("ws_type", r.ws_type.as_str())
+                .context("ws_type")?
+                .symbol("event_kind", r.event_kind.as_str())
+                .context("event_kind")?
+                .symbol("source", r.source.as_str())
+                .context("source")?;
+            // Audit M8 (2026-10-04): the subscription-change facts. ILP needs
+            // every symbol before the first non-symbol column, so the two segment
+            // symbols go here. An absent fact is LEFT OUT of the row, which
+            // QuestDB stores as NULL — a lifecycle row reads exactly as before.
+            let sub = &r.subscription;
+            if let Some(i) = sub.instrument {
+                self.buffer
+                    .symbol("segment", i.segment.as_str())
+                    .context("segment")?;
             }
+            if let Some(i) = sub.new_instrument {
+                self.buffer
+                    .symbol("new_segment", i.segment.as_str())
+                    .context("new_segment")?;
+            }
+            if let Some(i) = sub.instrument {
+                self.buffer
+                    .column_i64("security_id", audit_security_id(i.security_id))
+                    .context("security_id")?;
+            }
+            if let Some(i) = sub.new_instrument {
+                self.buffer
+                    .column_i64("new_security_id", audit_security_id(i.security_id))
+                    .context("new_security_id")?;
+            }
+            for (name, value) in [
+                ("instruments_added", sub.added),
+                ("instruments_removed", sub.removed),
+                ("instruments_held", sub.held),
+            ] {
+                if let Some(v) = value {
+                    self.buffer.column_i64(name, i64::from(v)).context(name)?;
+                }
+            }
+            self.buffer
+                .column_ts(
+                    "trading_date_ist",
+                    TimestampNanos::new(r.trading_date_ist_nanos),
+                )
+                .context("trading_date_ist")?
+                .column_i64("connection_index", r.connection_index)
+                .context("connection_index")?
+                .column_i64("pool_size", r.pool_size)
+                .context("pool_size")?
+                .column_str("reason", safe_reason.as_str())
+                .context("reason")?
+                .column_i64("dhan_code", r.dhan_code)
+                .context("dhan_code")?
+                .column_i64("down_secs", r.down_secs)
+                .context("down_secs")?
+                .column_i64("attempts", r.attempts)
+                .context("attempts")?
+                .column_bool("market_hours", r.market_hours)
+                .context("market_hours")?
+                .at(TimestampNanos::new(r.event_ts_ist_nanos))
+                .context("designated timestamp")?;
+            Ok(())
+        })();
+        if let Err(err) = append_res {
+            crate::audit_spill::rewind_ilp_buffer_after_error(
+                &mut self.buffer,
+                &mut self.pending,
+                None,
+            );
+            return Err(err);
         }
-        self.buffer
-            .column_ts(
-                "trading_date_ist",
-                TimestampNanos::new(r.trading_date_ist_nanos),
-            )
-            .context("trading_date_ist")?
-            .column_i64("connection_index", r.connection_index)
-            .context("connection_index")?
-            .column_i64("pool_size", r.pool_size)
-            .context("pool_size")?
-            .column_str("reason", safe_reason.as_str())
-            .context("reason")?
-            .column_i64("dhan_code", r.dhan_code)
-            .context("dhan_code")?
-            .column_i64("down_secs", r.down_secs)
-            .context("down_secs")?
-            .column_i64("attempts", r.attempts)
-            .context("attempts")?
-            .column_bool("market_hours", r.market_hours)
-            .context("market_hours")?
-            .at(TimestampNanos::new(r.event_ts_ist_nanos))
-            .context("designated timestamp")?;
         self.pending = self.pending.saturating_add(1);
         Ok(())
     }

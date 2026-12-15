@@ -611,20 +611,48 @@ mod tests {
 
     #[test]
     fn sampler_sample_once_tolerates_source_returning_none() {
-        let handles = Arc::new(SubsystemMemoryHandles::register());
-        let sampler = SubsystemMemorySampler::new(Arc::clone(&handles));
-        sampler
-            .register_source("rescue_ring", || None)
-            .expect("catalog component");
-        // Must not panic + must continue updating heartbeat.
-        sampler.sample_once(1_700_000_000.0, false);
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        metrics::with_local_recorder(&recorder, || {
+            let handles = Arc::new(SubsystemMemoryHandles::register());
+            let sampler = SubsystemMemorySampler::new(Arc::clone(&handles));
+            sampler
+                .register_source("rescue_ring", || None)
+                .expect("catalog component");
+            // Must not panic + must continue updating heartbeat.
+            sampler.sample_once(1_700_000_000.0, false);
+        });
+        let rendered = handle.render();
+        assert!(
+            rendered.contains("tv_subsystem_memory_sampler_last_update_seconds 1700000000"),
+            "heartbeat gauge must update even when source returns None: {rendered}"
+        );
+        assert!(
+            rendered.contains("tv_market_hours_active 0"),
+            "market_hours_active gauge must reflect false: {rendered}"
+        );
     }
 
     #[test]
     fn handles_increment_eviction_does_not_panic_for_any_tf() {
-        let h = SubsystemMemoryHandles::register();
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        metrics::with_local_recorder(&recorder, || {
+            let h = SubsystemMemoryHandles::register();
+            for tf in Tf::ALL {
+                h.increment_eviction(tf);
+            }
+        });
+        let rendered = handle.render();
         for tf in Tf::ALL {
-            h.increment_eviction(tf); // no-op on no-recorder env, must not panic
+            let expected = format!(
+                "tv_in_mem_evictions_total{{tf=\"{}\"}} 1",
+                tf.as_static_str()
+            );
+            assert!(
+                rendered.contains(&expected),
+                "expected eviction counter line `{expected}` in:\n{rendered}"
+            );
         }
     }
 
@@ -633,47 +661,94 @@ mod tests {
         // Defence-in-depth: if a future bug somehow passes a non-
         // catalog component, we MUST drop it (rather than silently
         // creating a new gauge series and breaking L126).
-        let h = SubsystemMemoryHandles::register();
-        // No assertion needed — this must simply not panic / not
-        // register a new gauge. Cardinality contract is enforced by
-        // `metrics_catalog::tests::allowed_components_*`.
-        h.set_component("foreign_component_should_be_dropped", 1.0);
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let gauge_count = metrics::with_local_recorder(&recorder, || {
+            let h = SubsystemMemoryHandles::register();
+            h.set_component("foreign_component_should_be_dropped", 1.0);
+            h.set_component("rescue_ring", 2048.0);
+            assert!(
+                !h.component_gauges
+                    .contains_key("foreign_component_should_be_dropped")
+            );
+            h.component_gauges.len()
+        });
+        assert_eq!(gauge_count, ALLOWED_SUBSYSTEM_COMPONENTS.len());
+        let rendered = handle.render();
+        assert!(
+            !rendered.contains("foreign_component_should_be_dropped"),
+            "unknown label must never create a Prometheus series: {rendered}"
+        );
+        assert!(
+            rendered
+                .contains("tv_subsystem_memory_estimated_bytes{component=\"rescue_ring\"} 2048"),
+            "catalog component gauge must still update: {rendered}"
+        );
     }
 
     #[test]
     fn test_increment_eviction_does_not_panic() {
-        let h = SubsystemMemoryHandles::register();
-        for tf in Tf::ALL {
-            h.increment_eviction(tf);
-        }
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        metrics::with_local_recorder(&recorder, || {
+            let h = SubsystemMemoryHandles::register();
+            for tf in Tf::ALL {
+                h.increment_eviction(tf);
+            }
+            assert_eq!(h.eviction_counters.len(), Tf::ALL.len());
+        });
+        let rendered = handle.render();
+        assert!(rendered.contains("tv_in_mem_evictions_total"));
     }
 
     #[test]
     fn test_set_component_does_not_panic_for_catalog_label() {
-        let h = SubsystemMemoryHandles::register();
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        metrics::with_local_recorder(&recorder, || {
+            let h = SubsystemMemoryHandles::register();
+            for &c in ALLOWED_SUBSYSTEM_COMPONENTS {
+                h.set_component(c, 1024.0);
+            }
+        });
+        let rendered = handle.render();
         for &c in ALLOWED_SUBSYSTEM_COMPONENTS {
-            h.set_component(c, 1024.0);
+            let expected = format!("tv_subsystem_memory_estimated_bytes{{component=\"{c}\"}} 1024");
+            assert!(
+                rendered.contains(&expected),
+                "missing `{expected}` in rendered metrics:\n{rendered}"
+            );
         }
     }
 
     #[test]
     fn test_touch_heartbeat_accepts_unix_seconds() {
         // L125: heartbeat is a UNIX-seconds gauge updated every tick.
-        // Sanity-check the API: the function must not panic on a
-        // realistic value and must accept a `f64` so subsecond
-        // precision is preserved.
-        let h = SubsystemMemoryHandles::register();
-        h.touch_heartbeat(1_700_000_000.123_f64);
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        metrics::with_local_recorder(&recorder, || {
+            let h = SubsystemMemoryHandles::register();
+            h.touch_heartbeat(1_700_000_000.123_f64);
+        });
+        let rendered = handle.render();
+        assert!(
+            rendered.contains("tv_subsystem_memory_sampler_last_update_seconds 1700000000.123"),
+            "heartbeat gauge must preserve subsecond precision: {rendered}"
+        );
     }
 
     #[test]
     fn test_set_market_hours_active_accepts_both_values() {
-        // L129 quiet-hours gate is a 0/1 gauge. The wrapper takes a
-        // `bool` so the conversion is centralised — assert both
-        // branches execute without panic.
-        let h = SubsystemMemoryHandles::register();
-        h.set_market_hours_active(true);
-        h.set_market_hours_active(false);
+        // L129 quiet-hours gate is a 0/1 gauge.
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        metrics::with_local_recorder(&recorder, || {
+            let h = SubsystemMemoryHandles::register();
+            h.set_market_hours_active(true);
+            assert!(handle.render().contains("tv_market_hours_active 1"));
+            h.set_market_hours_active(false);
+        });
+        assert!(handle.render().contains("tv_market_hours_active 0"));
     }
 
     #[test]

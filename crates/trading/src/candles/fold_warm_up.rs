@@ -250,4 +250,22 @@ mod tests {
         assert!(!inside);
         assert!(warm_up_enabled());
     }
+
+    #[test]
+    fn test_touch_state_boundary_zero_extreme_and_nan_bits() {
+        let zero = LiveCandleState::empty();
+        assert_eq!(touch_state(&zero), 0, "empty zeroed state XORs to 0");
+
+        let mut extreme = LiveCandleState::empty();
+        extreme.open = f64::MAX;
+        extreme.prev_day_close = f64::MIN;
+        extreme.bucket_start_ist_secs = u32::MAX;
+        extreme.net_volume_classified = true;
+        let expected = f64::MAX.to_bits() ^ f64::MIN.to_bits() ^ u64::from(u32::MAX) ^ 1_u64;
+        assert_eq!(touch_state(&extreme), expected);
+
+        let mut nan_state = LiveCandleState::empty();
+        nan_state.open = f64::NAN;
+        assert_eq!(touch_state(&nan_state), f64::NAN.to_bits());
+    }
 }

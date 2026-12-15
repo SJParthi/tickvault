@@ -175,7 +175,18 @@ impl OrderSideMsg {
     #[must_use]
     pub fn produces_order_audit_row(&self) -> bool {
         // Audit OBS-8 (2026-10-11): a RiskHalt now writes one row too.
-        !matches!(self, Self::PnlEod { .. })
+        // Cluster F log-sink-only OmsAlert variants return None from
+        // `alert_row_parts` and write no order_audit row, so they must not
+        // increment `stats.received` and cause false OMS-GAP-02 EOD mismatches.
+        match self {
+            Self::PnlEod { .. } => false,
+            Self::Alert(alert) => alert_row_parts(alert).is_some(),
+            Self::RiskHalt { .. }
+            | Self::Placed { .. }
+            | Self::PlaceFailed { .. }
+            | Self::Cancelled { .. }
+            | Self::CancelFailed { .. } => true,
+        }
     }
 }
 
@@ -1608,5 +1619,64 @@ mod tests {
             "daily loss limit hit (risk_breach=MaxDailyLossExceeded)"
         );
         assert_eq!(risk_halt_row("ManualHalt", false, "dhan").mode, "live");
+    }
+
+    /// Sp4 #7 regression: Cluster F log-sink-only OmsAlert variants emit no
+    /// `order_audit` row, so `produces_order_audit_row()` must return false
+    /// and enqueuing them alongside `PnlEod` must reconcile cleanly (no false
+    /// OMS-GAP-02 mismatch).
+    #[tokio::test]
+    async fn test_cluster_f_oms_alerts_do_not_cause_false_eod_reconcile_mismatch() {
+        let cluster_f_alerts = [
+            OmsAlert::OrderReadinessRefused {
+                reason: "no_probe",
+                correlation_id: "c9".to_string(),
+            },
+            OmsAlert::OmsHalted {
+                cause: "dh904",
+                detail: "halted".to_string(),
+            },
+            OmsAlert::Dh904LadderExhausted {
+                operation: "place",
+                attempts: 3,
+            },
+            OmsAlert::OrderApiStopAll { cooldown_secs: 60 },
+        ];
+        for alert in &cluster_f_alerts {
+            assert!(
+                !OrderSideMsg::Alert(alert.clone()).produces_order_audit_row(),
+                "Cluster F alert must not count as row-producing: {alert:?}"
+            );
+        }
+
+        let (tx, rx) = mpsc::channel::<OrderSideMsg>(8);
+        let stats = Arc::new(OrderSideDayStats::default());
+        for alert in cluster_f_alerts {
+            try_send_order_side(&tx, &stats, OrderSideMsg::Alert(alert));
+        }
+        try_send_order_side(
+            &tx,
+            &stats,
+            OrderSideMsg::PnlEod {
+                realized: 0.0,
+                unrealized: 0.0,
+            },
+        );
+        drop(tx);
+
+        let _serial = SPILL_TESTS.lock().await;
+        let _cleanup = ProcessSpillCleanup;
+        run_order_side_consumer(rx, test_wiring(true, vec![]), Arc::clone(&stats)).await;
+
+        let received = stats.received.load(Ordering::Relaxed);
+        let appended = stats.appended.load(Ordering::Relaxed);
+        let dropped = stats.dropped.load(Ordering::Relaxed);
+        assert_eq!(received, 0);
+        assert_eq!(appended, 0);
+        assert_eq!(dropped, 0);
+        assert_eq!(
+            classify_order_side_reconcile(received, appended, dropped, true, Some(appended)),
+            ReconcileVerdict::Reconciled
+        );
     }
 }

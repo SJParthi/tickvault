@@ -113,6 +113,8 @@ struct SignatureGroup {
     count: usize,
     first_seen: String,
     last_seen: String,
+    first_seen_epoch: Option<i64>,
+    last_seen_epoch: Option<i64>,
 }
 
 /// Configuration for the summary writer task.
@@ -321,17 +323,28 @@ fn record_event(
             count: 0,
             first_seen: timestamp_str.clone(),
             last_seen: timestamp_str.clone(),
+            first_seen_epoch: ts_epoch,
+            last_seen_epoch: ts_epoch,
         });
     entry.count = entry.count.saturating_add(1);
-    // `first_seen` stays as the earliest string we observed; `last_seen`
-    // tracks the latest. RFC3339 strings compare lexicographically.
-    if timestamp_str < entry.first_seen {
-        entry.first_seen = timestamp_str.clone();
-    }
-    if timestamp_str > entry.last_seen {
-        entry.last_seen = timestamp_str;
+    // Compare timestamps via parsed epoch seconds so sentinel "unknown"
+    // never overwrites a real timestamp and mixed timezone offsets order
+    // chronologically.
+    if let Some(ts) = ts_epoch {
+        if entry.first_seen_epoch.is_none_or(|cur| ts < cur) {
+            entry.first_seen_epoch = Some(ts);
+            entry.first_seen = timestamp_str.clone();
+        }
+        if entry.last_seen_epoch.is_none_or(|cur| ts > cur) {
+            entry.last_seen_epoch = Some(ts);
+            entry.last_seen = timestamp_str;
+        }
     }
 }
+
+/// Maximum directory entries inspected by [`discover_jsonl_files`] so a
+/// runaway file count in the log directory cannot stall the summary scan.
+const MAX_DISCOVERED_DIR_ENTRIES: usize = 4_096;
 
 /// Returns every `errors.jsonl*` file under `dir`, sorted newest-first
 /// by filename (the rolling appender's names sort lexicographically =
@@ -355,7 +368,10 @@ fn discover_jsonl_files(dir: &Path) -> Result<Vec<PathBuf>> {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(files),
         Err(err) => return Err(err).with_context(|| format!("read_dir {}", dir.display())),
     };
-    for entry in entries.flatten() {
+    for entry in entries.take(MAX_DISCOVERED_DIR_ENTRIES).flatten() {
+        if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
+            continue;
+        }
         let path = entry.path();
         let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
             continue;
@@ -475,12 +491,12 @@ fn render_markdown(
             "| {} | `{}` | {} | {} | {} | `{}` | {} | {} | {} |\n",
             idx + 1,
             group.signature,
-            group.code.as_deref().unwrap_or("-"),
-            group.severity.as_deref().unwrap_or("-"),
+            escape_md(group.code.as_deref().unwrap_or("-")),
+            escape_md(group.severity.as_deref().unwrap_or("-")),
             group.count,
-            group.target,
-            group.first_seen,
-            group.last_seen,
+            escape_md(&group.target),
+            escape_md(&group.first_seen),
+            escape_md(&group.last_seen),
             escape_md(&group.message_sample),
         ));
     }
@@ -496,7 +512,7 @@ fn render_markdown(
             out.push_str(&format!(
                 "- `{}` — {} — {}\n",
                 group.signature,
-                group.code.as_deref().unwrap_or("(no code)"),
+                escape_md(group.code.as_deref().unwrap_or("(no code)")),
                 escape_md(&group.message_sample)
             ));
         }
@@ -512,7 +528,7 @@ fn render_markdown(
 }
 
 fn escape_md(s: &str) -> String {
-    s.replace('|', "\\|").replace('\n', " ")
+    s.replace('|', "\\|").replace(['\r', '\n'], " ")
 }
 
 /// Atomic write: `{path}.tmp` → rename → `{path}`.
@@ -1190,6 +1206,8 @@ mod tests {
             count,
             first_seen: "2026-04-18T10:00:00Z".to_string(),
             last_seen: "2026-04-18T10:05:00Z".to_string(),
+            first_seen_epoch: Some(1_776_506_400),
+            last_seen_epoch: Some(1_776_506_700),
         };
 
         // Mixed DUP-01 (count 2) and NOVEL-01 (count 1).
@@ -1218,6 +1236,133 @@ mod tests {
             !dups_md.contains("## Novel signatures"),
             "Novel signatures section must be absent when no group has count == 1: {dups_md}"
         );
+    }
+
+    #[test]
+    fn test_record_event_orders_timestamps_by_epoch_and_never_lets_unknown_overwrite() {
+        let mut groups = HashMap::new();
+        let mut stats = ScanStats::default();
+        let cutoff = 1_776_500_000;
+
+        // First event has missing timestamp -> starts as "unknown"
+        record_event(
+            RawEvent {
+                timestamp: None,
+                target: Some("t::ts".into()),
+                code: Some("TS-01".into()),
+                severity: Some("high".into()),
+                message: Some("same error".into()),
+            },
+            cutoff,
+            &mut groups,
+            &mut stats,
+        );
+        // Second event has a real IST timestamp (09:45:11Z) -> replaces "unknown"
+        record_event(
+            RawEvent {
+                timestamp: Some("2026-04-18T15:15:11+05:30".into()),
+                target: Some("t::ts".into()),
+                code: Some("TS-01".into()),
+                severity: Some("high".into()),
+                message: Some("same error".into()),
+            },
+            cutoff,
+            &mut groups,
+            &mut stats,
+        );
+        // Third event has an EARLIER UTC timestamp (09:45:10Z) despite lex-comparison
+        // against "+05:30" string: epoch compare must pick 09:45:10Z as first_seen.
+        record_event(
+            RawEvent {
+                timestamp: Some("2026-04-18T09:45:10Z".into()),
+                target: Some("t::ts".into()),
+                code: Some("TS-01".into()),
+                severity: Some("high".into()),
+                message: Some("same error".into()),
+            },
+            cutoff,
+            &mut groups,
+            &mut stats,
+        );
+        // Fourth event has missing timestamp ("unknown") -> must NOT overwrite last_seen!
+        record_event(
+            RawEvent {
+                timestamp: None,
+                target: Some("t::ts".into()),
+                code: Some("TS-01".into()),
+                severity: Some("high".into()),
+                message: Some("same error".into()),
+            },
+            cutoff,
+            &mut groups,
+            &mut stats,
+        );
+
+        let group = groups.values().next().expect("single signature group");
+        assert_eq!(group.count, 4);
+        assert_eq!(group.first_seen, "2026-04-18T09:45:10Z");
+        assert_eq!(group.last_seen, "2026-04-18T15:15:11+05:30");
+    }
+
+    #[test]
+    fn test_escape_md_escapes_cr_and_all_table_fields() {
+        assert_eq!(escape_md("a|b\rc\nd"), "a\\|b c d");
+        let cfg = SummaryWriterConfig::new("/tmp/unused");
+        let mut groups = HashMap::new();
+        groups.insert(
+            "deadbeef01234567".to_string(),
+            SignatureGroup {
+                signature: "deadbeef01234567".to_string(),
+                code: Some("C|1\r\nX".to_string()),
+                severity: Some("hi|gh\r".to_string()),
+                target: "mod|a\nb".to_string(),
+                message_sample: "msg|1\r\n2".to_string(),
+                count: 1,
+                first_seen: "t1|a\r".to_string(),
+                last_seen: "t2|b\n".to_string(),
+                first_seen_epoch: None,
+                last_seen_epoch: None,
+            },
+        );
+        let md = render_markdown(&groups, &ScanStats::default(), &cfg, 100);
+        assert!(
+            !md.contains('\r'),
+            "markdown must contain zero CR bytes: {md:?}"
+        );
+        assert!(md.contains("C\\|1  X"), "{md}");
+        assert!(md.contains("hi\\|gh "), "{md}");
+        assert!(md.contains("`mod\\|a b`"), "{md}");
+        assert!(md.contains("t1\\|a "), "{md}");
+        assert!(md.contains("t2\\|b "), "{md}");
+        assert!(md.contains("msg\\|1  2"), "{md}");
+    }
+
+    #[test]
+    fn test_discover_jsonl_files_ignores_directories_and_symlinks() {
+        let tmp = std::env::temp_dir().join(format!(
+            "tv-discover-regular-only-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0),
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).expect("create temp dir");
+        let regular = tmp.join("errors.jsonl.2026-12-15-10");
+        fs::write(&regular, "{}\n").expect("write regular file");
+        fs::create_dir(tmp.join("errors.jsonl.subdir")).expect("create subdir");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&regular, tmp.join("errors.jsonl.symlink"))
+            .expect("create symlink");
+
+        let found = discover_jsonl_files(&tmp).expect("discover");
+        assert_eq!(
+            found,
+            vec![regular],
+            "discover_jsonl_files must return only regular files"
+        );
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]

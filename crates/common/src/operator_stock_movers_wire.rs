@@ -113,6 +113,17 @@ impl Default for Filter {
         }
     }
 }
+pub(crate) type PriceCompareFields<'a> = (
+    u64,
+    &'a str,
+    &'a str,
+    f64,
+    Option<f64>,
+    Option<f64>,
+    Option<f64>,
+    Option<u64>,
+);
+
 impl Filter {
     pub fn valid(&self) -> bool {
         self.index
@@ -154,16 +165,17 @@ impl Filter {
         filter.valid().then_some(filter)
     }
     pub fn matches_price(&self, stock: &Stock) -> bool {
-        stock
-            .name
-            .to_uppercase()
-            .contains(&self.search.to_uppercase())
+        self.matches_name_and_change(&stock.name, stock.change_pct)
+    }
+
+    pub(crate) fn matches_name_and_change(&self, name: &str, change_pct: Option<f64>) -> bool {
+        (self.search.is_empty() || contains_case_insensitive(name, &self.search))
             && match self.direction {
                 Direction::All => true,
-                Direction::Gainers => stock.change_pct.is_some_and(|n| {
+                Direction::Gainers => change_pct.is_some_and(|n| {
                     n > 0.0 || (n == 0.0 && self.category == Some(MoversCategory::ExtremeOpenings))
                 }),
-                Direction::Losers => stock.change_pct.is_some_and(|n| {
+                Direction::Losers => change_pct.is_some_and(|n| {
                     n < 0.0 || (n == 0.0 && self.category == Some(MoversCategory::ExtremeOpenings))
                 }),
             }
@@ -173,6 +185,37 @@ impl Filter {
     /// Explicit sorts keep missing numeric fields last and break ties by
     /// identity. Omitted sort fields retain earlier v2 tie compatibility.
     pub fn compare_rows(&self, left: &MemberStock, right: &MemberStock) -> Ordering {
+        let a = &left.price;
+        let b = &right.price;
+        self.compare_price_fields(
+            (
+                a.security_id,
+                a.segment.as_str(),
+                a.name.as_str(),
+                a.ltp,
+                a.change,
+                a.change_pct,
+                a.value_cr,
+                a.volume,
+            ),
+            (
+                b.security_id,
+                b.segment.as_str(),
+                b.name.as_str(),
+                b.ltp,
+                b.change,
+                b.change_pct,
+                b.value_cr,
+                b.volume,
+            ),
+        )
+    }
+
+    pub(crate) fn compare_price_fields(
+        &self,
+        a: PriceCompareFields<'_>,
+        b: PriceCompareFields<'_>,
+    ) -> Ordering {
         let column = self.sort_by.unwrap_or(SortColumn::ChangePct);
         let order = self
             .sort_order
@@ -181,24 +224,34 @@ impl Filter {
             } else {
                 SortOrder::Desc
             });
-        let a = &left.price;
-        let b = &right.price;
         let primary = match column {
-            SortColumn::Name => ordered_values(Some(a.name.as_str()), Some(b.name.as_str()), order),
-            SortColumn::Ltp => ordered_values(Some(a.ltp), Some(b.ltp), order),
-            SortColumn::Change => ordered_values(a.change, b.change, order),
-            SortColumn::ChangePct => ordered_values(a.change_pct, b.change_pct, order),
-            SortColumn::ValueCr => ordered_values(a.value_cr, b.value_cr, order),
+            SortColumn::Name => ordered_values(Some(a.2), Some(b.2), order),
+            SortColumn::Ltp => ordered_values(Some(a.3), Some(b.3), order),
+            SortColumn::Change => ordered_values(a.4, b.4, order),
+            SortColumn::ChangePct => ordered_values(a.5, b.5, order),
+            SortColumn::ValueCr => ordered_values(a.6, b.6, order),
             // Compare u64 directly: f64 would collapse distinct volumes >2^53.
-            SortColumn::Volume => ordered_values(a.volume, b.volume, order),
+            SortColumn::Volume => ordered_values(a.7, b.7, order),
         };
         if self.sort_by.is_none() {
             return primary;
         }
         primary
-            .then_with(|| a.security_id.cmp(&b.security_id))
-            .then_with(|| a.segment.cmp(&b.segment))
+            .then_with(|| a.0.cmp(&b.0))
+            .then_with(|| a.1.cmp(b.1))
     }
+}
+
+fn contains_case_insensitive(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if haystack.is_ascii() && needle.is_ascii() {
+        let nb = needle.as_bytes();
+        let hb = haystack.as_bytes();
+        return nb.len() <= hb.len() && hb.windows(nb.len()).any(|w| w.eq_ignore_ascii_case(nb));
+    }
+    haystack.to_uppercase().contains(&needle.to_uppercase())
 }
 
 fn ordered_values<T: PartialOrd>(left: Option<T>, right: Option<T>, order: SortOrder) -> Ordering {
@@ -837,6 +890,22 @@ mod tests {
         assert!(
             Filter {
                 search: "SSE".into(),
+                ..Filter::default()
+            }
+            .matches_price(&price)
+        );
+        // Needle longer than symbol name must return false without panicking.
+        price.name = "TCS".into();
+        assert!(
+            !Filter {
+                search: "TCSLTD".into(),
+                ..Filter::default()
+            }
+            .matches_price(&price)
+        );
+        assert!(
+            Filter {
+                search: "tcs".into(),
                 ..Filter::default()
             }
             .matches_price(&price)

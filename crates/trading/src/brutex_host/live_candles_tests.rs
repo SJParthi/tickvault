@@ -907,3 +907,41 @@ fn test_on_trade_takes_the_folds_volume_and_the_first_session_delta() {
         "the book's own baseline is untouched"
     );
 }
+
+#[test]
+fn test_on_trade_boundary_zero_negative_nan_and_unknown_key() {
+    let mut b = book(1, &[60]);
+    let mut out = ClosedBars::with_capacity(8);
+    let vol = TradeVolume {
+        delta: 0,
+        first_session_delta: 0,
+        stale: false,
+        restart: false,
+    };
+
+    // Unknown key refused cleanly.
+    assert_eq!(
+        b.on_trade(key(999), OPEN, ns(OPEN) + LAT_NS, 100.0, vol, &mut out),
+        TickVerdict::RefusedUnknownKey
+    );
+
+    // Non-positive and non-finite prices refused cleanly.
+    for bad_price in [0.0, -0.0, -10.5, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert_eq!(
+            b.on_trade(key(1), OPEN, ns(OPEN) + LAT_NS, bad_price, vol, &mut out),
+            TickVerdict::RefusedPrice,
+            "price {bad_price} must be refused"
+        );
+    }
+
+    // Valid zero-volume trade at exact market open accepted and produces bar on clock flush.
+    assert_eq!(
+        b.on_trade(key(1), OPEN, ns(OPEN) + LAT_NS, 100.25, vol, &mut out),
+        TickVerdict::Accepted { late_frames: 0 }
+    );
+    b.on_clock(ns(OPEN + 60) + LAT_NS, &mut out);
+    assert_eq!(out.bars().len(), 1);
+    assert_eq!(out.bars()[0].volume, 0);
+    assert_eq!(out.bars()[0].open, 100.25);
+    assert_eq!(out.bars()[0].close, 100.25);
+}

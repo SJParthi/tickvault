@@ -79,7 +79,8 @@ pub fn load<E: StrategyEngine + ?Sized>(
         universe_date,
         detail,
     };
-    match try_load(root, ctx, engine, previous, &strategy) {
+    let mut engine_touched = false;
+    match try_load(root, ctx, engine, previous, &strategy, &mut engine_touched) {
         Ok((acc, note)) => {
             let unchanged = previous == Some(&acc);
             events.push(ev(
@@ -109,6 +110,28 @@ pub fn load<E: StrategyEngine + ?Sized>(
             ));
             alerts.refused(&strategy, &what, &reason);
             if let Some(p) = previous {
+                if engine_touched
+                    && let Err(restore_err) = engine.configure(
+                        &p.recipe,
+                        p.params.as_ref().map(|(_, s)| s),
+                        &p.instruments,
+                    )
+                {
+                    let restore_reason = restore_err.to_string();
+                    events.push(ev(
+                        AuditKind::Refused,
+                        Some(p.version),
+                        p.params.as_ref().map(|(d, _)| d.clone()),
+                        p.universe_date.clone(),
+                        format!("restore previous engine failed: {restore_reason}"),
+                    ));
+                    alerts.refused(&strategy, "restore previous engine", &restore_reason);
+                    return LoadOutcome {
+                        live: None,
+                        changed: false,
+                        events,
+                    };
+                }
                 events.push(ev(
                     AuditKind::KeptPrevious,
                     Some(p.version),
@@ -181,6 +204,7 @@ fn try_load<E: StrategyEngine + ?Sized>(
     engine: &mut E,
     previous: Option<&Accepted>,
     strategy: &str,
+    engine_touched: &mut bool,
 ) -> Result<(Accepted, String), Failure> {
     let pick = pick_version(subdirs(root).iter().map(String::as_str));
     let Some(version) = pick.newest else {
@@ -209,19 +233,24 @@ fn try_load<E: StrategyEngine + ?Sized>(
     }
     let vchecks = check_set(&vfolder).map_err(|r| at_version("version check files", r))?;
 
-    // The approved METHOD replays with the recipe's own settings.
-    let mut replayed =
-        run_replay(engine, &recipe, None, &vchecks).map_err(|r| at_version("version replay", r))?;
-
     let mut note = String::new();
-    if !pick.gaps.is_empty() {
-        note.push_str(&format!("; version gap: {:?} not published", pick.gaps));
+    if pick.missing_count > 0 {
+        if usize::try_from(pick.missing_count).ok() == Some(pick.gaps.len()) {
+            note.push_str(&format!("; version gap: {:?} not published", pick.gaps));
+        } else {
+            note.push_str(&format!(
+                "; version gap: {} versions not published (ranges: {:?})",
+                pick.missing_count, pick.gap_ranges
+            ));
+        }
     }
     if !pick.malformed.is_empty() {
         note.push_str(&format!("; ignored malformed folders {:?}", pick.malformed));
     }
 
-    let (params, universe_date, instruments) = if recipe.dynamic {
+    // Validate ALL universe, parameter, winner-gate, sanity-gate, and static
+    // instrument checks BEFORE touching `engine` with any replay.
+    let (params, universe_date, instruments, param_checks) = if recipe.dynamic {
         // UNIVERSE snapshot.
         let udir = root.join("universe");
         let (udates, ubad) =
@@ -296,23 +325,35 @@ fn try_load<E: StrategyEngine + ?Sized>(
         gates::winner_gate(&gfile).map_err(|r| at_version("parameter snapshot", r))?;
         // Sanity against the previous snapshot: the live one if it is this
         // version, else the next older dated snapshot of this version.
+        // Fail closed when `pdates.get(1)` exists on disk but is corrupt/tampered
+        // instead of silently bypassing `gates::sanity`.
         let prev_params: Option<ParamSnapshot> = match previous {
             Some(p) if p.version == version => p.params.as_ref().map(|(_, s)| s.clone()),
-            _ => pdates.get(1).and_then(|d| {
-                let f = verify_folder(&pdir.join(d)).ok()?;
-                parse_json::<ParamSnapshot>(f.file(PARAMS_FILE).ok()?, PARAMS_FILE).ok()
-            }),
+            _ => match pdates.get(1) {
+                Some(d) => {
+                    let f = verify_folder(&pdir.join(d))
+                        .map_err(|r| at_version("previous parameter snapshot", r))?;
+                    let prev_snap: ParamSnapshot = parse_json(
+                        f.file(PARAMS_FILE)
+                            .map_err(|r| at_version("previous parameter snapshot", r))?,
+                        PARAMS_FILE,
+                    )
+                    .map_err(|r| at_version("previous parameter snapshot", r))?;
+                    Some(prev_snap)
+                }
+                None => None,
+            },
         };
         gates::sanity(&psnap, prev_params.as_ref(), recipe.sanity_limits)
             .map_err(|r| at_version("parameter snapshot", r))?;
         let pchecks =
             check_set(&pfolder).map_err(|r| at_version("parameter snapshot check files", r))?;
-        let r2 = run_replay(engine, &recipe, Some(&psnap), &pchecks)
-            .map_err(|r| at_version("parameter snapshot replay", r))?;
-        replayed.bars += r2.bars;
-        replayed.values_checked += r2.values_checked;
-        replayed.signals_checked += r2.signals_checked;
-        (Some((pdate, psnap)), Some(udate), usnap.instruments)
+        (
+            Some((pdate, psnap)),
+            Some(udate),
+            usnap.instruments,
+            Some(pchecks),
+        )
     } else {
         for k in &recipe.instruments {
             if !(ctx.is_known)(*k) {
@@ -325,8 +366,21 @@ fn try_load<E: StrategyEngine + ?Sized>(
                 ));
             }
         }
-        (None, None, recipe.instruments.clone())
+        (None, None, recipe.instruments.clone(), None)
     };
+
+    // Now replay the approved method (and parameter snapshot for dynamic).
+    // Any failure from here on causes `load` to restore `engine` back to `previous`.
+    *engine_touched = true;
+    let mut replayed =
+        run_replay(engine, &recipe, None, &vchecks).map_err(|r| at_version("version replay", r))?;
+    if let (Some((_, psnap)), Some(pchecks)) = (params.as_ref(), param_checks.as_ref()) {
+        let r2 = run_replay(engine, &recipe, Some(psnap), pchecks)
+            .map_err(|r| at_version("parameter snapshot replay", r))?;
+        replayed.bars += r2.bars;
+        replayed.values_checked += r2.values_checked;
+        replayed.signals_checked += r2.signals_checked;
+    }
 
     // Configure for live with exactly what was checked.
     engine
