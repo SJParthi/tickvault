@@ -422,7 +422,8 @@ impl OptionContract1mRestWriter {
     /// # Errors
     /// Propagates ILP buffer errors (table/column append failure).
     pub fn append_row(&mut self, r: &OptionContract1mRestRow) -> Result<()> {
-        self.buffer
+        let mut row = self
+            .buffer
             .table(OPTION_CONTRACT_1M_REST_TABLE)
             .context("table")?
             // Symbols BEFORE columns (ILP tags-before-fields rule).
@@ -450,17 +451,23 @@ impl OptionContract1mRestWriter {
             .column_i64("security_id", r.security_id)
             .context("security_id")?
             .column_ts("expiry", TimestampNanos::new(r.expiry_ist_nanos))
-            .context("expiry")?
-            .column_f64("strike", r.strike)
-            .context("strike")?
-            .column_f64("open", r.open)
-            .context("open")?
-            .column_f64("high", r.high)
-            .context("high")?
-            .column_f64("low", r.low)
-            .context("low")?
-            .column_f64("close", r.close)
-            .context("close")?
+            .context("expiry")?;
+        if r.strike.is_finite() {
+            row = row.column_f64("strike", r.strike).context("strike")?;
+        }
+        if r.open.is_finite() {
+            row = row.column_f64("open", r.open).context("open")?;
+        }
+        if r.high.is_finite() {
+            row = row.column_f64("high", r.high).context("high")?;
+        }
+        if r.low.is_finite() {
+            row = row.column_f64("low", r.low).context("low")?;
+        }
+        if r.close.is_finite() {
+            row = row.column_f64("close", r.close).context("close")?;
+        }
+        row = row
             .column_i64("volume", r.volume)
             .context("volume")?
             .column_i64("oi", r.oi)
@@ -468,12 +475,15 @@ impl OptionContract1mRestWriter {
             .column_i64("close_to_data_ms", r.close_to_data_ms)
             .context("close_to_data_ms")?
             .column_ts("fetched_at", TimestampNanos::new(r.fetched_at_ist_nanos))
-            .context("fetched_at")?
-            // The anchor spot the moneyness was classified against (0.0 =
-            // no fresh anchor → moneyness UNKNOWN) — audit recompute.
-            .column_f64("underlying_spot", r.underlying_spot)
-            .context("underlying_spot")?
-            .at(TimestampNanos::new(r.ts_ist_nanos))
+            .context("fetched_at")?;
+        // The anchor spot the moneyness was classified against (0.0 =
+        // no fresh anchor → moneyness UNKNOWN) — audit recompute.
+        if r.underlying_spot.is_finite() {
+            row = row
+                .column_f64("underlying_spot", r.underlying_spot)
+                .context("underlying_spot")?;
+        }
+        row.at(TimestampNanos::new(r.ts_ist_nanos))
             .context("designated timestamp")?;
         self.pending = self.pending.saturating_add(1);
         Ok(())

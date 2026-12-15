@@ -131,7 +131,8 @@ impl LiveFillReportDailyRow {
     /// IST midnight of the reported day.
     #[must_use]
     pub const fn trading_date_ist_nanos(&self) -> i64 {
-        self.day_ist_nanos - self.day_ist_nanos.rem_euclid(NANOS_PER_DAY)
+        self.day_ist_nanos
+            .saturating_sub(self.day_ist_nanos.rem_euclid(NANOS_PER_DAY))
     }
 }
 
@@ -343,6 +344,20 @@ impl LiveFillReportDailyWriter {
             return Ok(());
         }
         let Some(sender) = self.sender.as_mut() else {
+            let dropped = crate::ilp_overflow::discard_if_overflowing(
+                &mut self.buffer,
+                &mut self.pending,
+                LIVE_FILL_REPORT_DAILY_TABLE,
+            );
+            if dropped > 0 {
+                anyhow::bail!(
+                    "live_fill_report_daily: no ILP sender (QuestDB unreachable); {}",
+                    crate::ilp_overflow::flush_failure_context(
+                        "live_fill_report_daily ILP flush",
+                        dropped,
+                    )
+                );
+            }
             anyhow::bail!("live_fill_report_daily: no ILP sender (QuestDB unreachable)");
         };
         if let Err(err) = sender.flush(&mut self.buffer) {

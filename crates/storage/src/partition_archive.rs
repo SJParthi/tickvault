@@ -1329,34 +1329,46 @@ impl PartitionArchiveAuditWriter {
 
     /// Appends one audit row (cold path, once per partition attempt).
     pub(crate) fn append_row(&mut self, r: &PartitionArchiveAuditRow) -> Result<()> {
-        self.buffer
-            .table(PARTITION_ARCHIVE_AUDIT_TABLE)
-            .context("table")?
-            .symbol("table_name", &r.table_name)
-            .context("table_name")?
-            .symbol("partition_name", &r.partition_name)
-            .context("partition_name")?
-            .symbol("outcome", r.outcome.as_str())
-            .context("outcome")?
-            // `feed` is a DEDUP-key SYMBOL — ALWAYS written (2026-06-28
-            // feed-in-key override). `all` = the archive covers every feed's
-            // rows. Symbols precede fields (ILP tags-before-fields rule).
-            .symbol("feed", ARCHIVE_FEED_ALL)
-            .context("feed")?
-            .column_i64("rows_archived", r.rows_archived)
-            .context("rows_archived")?
-            .column_i64("csv_bytes", r.csv_bytes)
-            .context("csv_bytes")?
-            .column_i64("gzip_bytes", r.gzip_bytes)
-            .context("gzip_bytes")?
-            .column_str("gzip_sha256", &r.gzip_sha256)
-            .context("gzip_sha256")?
-            .column_str("s3_key", &r.s3_key)
-            .context("s3_key")?
-            .column_str("detail", &r.detail)
-            .context("detail")?
-            .at(TimestampNanos::new(r.ts_ist_nanos))
-            .context("designated timestamp")?;
+        self.buffer.set_marker().context("set_marker")?;
+        let append_res: Result<()> = (|| {
+            self.buffer
+                .table(PARTITION_ARCHIVE_AUDIT_TABLE)
+                .context("table")?
+                .symbol("table_name", &r.table_name)
+                .context("table_name")?
+                .symbol("partition_name", &r.partition_name)
+                .context("partition_name")?
+                .symbol("outcome", r.outcome.as_str())
+                .context("outcome")?
+                // `feed` is a DEDUP-key SYMBOL — ALWAYS written (2026-06-28
+                // feed-in-key override). `all` = the archive covers every feed's
+                // rows. Symbols precede fields (ILP tags-before-fields rule).
+                .symbol("feed", ARCHIVE_FEED_ALL)
+                .context("feed")?
+                .column_i64("rows_archived", r.rows_archived)
+                .context("rows_archived")?
+                .column_i64("csv_bytes", r.csv_bytes)
+                .context("csv_bytes")?
+                .column_i64("gzip_bytes", r.gzip_bytes)
+                .context("gzip_bytes")?
+                .column_str("gzip_sha256", &r.gzip_sha256)
+                .context("gzip_sha256")?
+                .column_str("s3_key", &r.s3_key)
+                .context("s3_key")?
+                .column_str("detail", &r.detail)
+                .context("detail")?
+                .at(TimestampNanos::new(r.ts_ist_nanos))
+                .context("designated timestamp")?;
+            Ok(())
+        })();
+        if let Err(err) = append_res {
+            crate::audit_spill::rewind_ilp_buffer_after_error(
+                &mut self.buffer,
+                &mut self.pending,
+                None,
+            );
+            return Err(err);
+        }
         self.pending = self.pending.saturating_add(1);
         Ok(())
     }
@@ -1383,7 +1395,7 @@ impl PartitionArchiveAuditWriter {
     /// shadow-writer `discard_pending` poisoned-buffer defense: one
     /// server-rejected row must never wedge every later flush of the run).
     pub(crate) fn discard_pending(&mut self) {
-        if self.pending == 0 {
+        if self.pending == 0 && self.buffer.is_empty() {
             return;
         }
         self.buffer.clear();

@@ -1220,7 +1220,7 @@ resource "aws_cloudwatch_log_metric_filter" "log_schema_flat_errors" {
 # The same errors as seen in the NESTED schema -- app.log's shape. This is the
 # control. It is what proves the app is still producing errors when the flat
 # count is zero, which is the difference between "a quiet session" and "the
-# stream that feeds 27 alarms has stopped arriving".
+# stream that feeds 21 coded-error filters (of 23 on tv_app) has stopped arriving".
 resource "aws_cloudwatch_log_metric_filter" "log_schema_nested_errors" {
   name           = "tv-${var.environment}-log-schema-nested-errors"
   log_group_name = aws_cloudwatch_log_group.tv_app.name
@@ -1252,10 +1252,10 @@ resource "aws_cloudwatch_metric_alarm" "errcode_stream_silent" {
     The log stream that every coded-error alarm depends on has STOPPED arriving,
     while the app is still producing errors.
 
-    25 of the 27 metric filters on this log group read $.code, which only
+    21 of the 23 metric filters on this log group read $.code, which only
     exists in data/logs/machine/errors.jsonl. This alarm fires when the app.log
     stream shows errors ($.fields.code) and errors.jsonl shows none -- meaning
-    those 25 alarms are silent and CANNOT fire, whatever breaks next.
+    those 21 filters are silent and CANNOT fire, whatever breaks next.
 
     The log group still looks healthy, so app-log-ingestion-silent will NOT
     catch this. That is why this alarm exists.

@@ -254,7 +254,7 @@ pub type LatencyMinuteRows = [LatencyMinuteRow; STAGES_PER_MINUTE];
 /// The minute start (IST nanos) holding `ist_nanos`.
 #[must_use]
 pub const fn minute_floor_ist_nanos(ist_nanos: i64) -> i64 {
-    ist_nanos - ist_nanos.rem_euclid(NANOS_PER_MINUTE)
+    ist_nanos.saturating_sub(ist_nanos.rem_euclid(NANOS_PER_MINUTE))
 }
 
 /// The wall clock now, as IST epoch nanos (UTC + 5:30; the Greeks-style

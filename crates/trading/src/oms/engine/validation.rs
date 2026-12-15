@@ -157,13 +157,16 @@ pub(super) fn extract_verify_fill_event(
 /// so `RiskEngine` never misses a fill and partial probes without a valid
 /// `probe_avg_price` never poison subsequent VWAP delta math.
 ///
-/// Returns `true` if `order.traded_qty` or `order.avg_traded_price` changed.
+/// Returns `(mutated, flagged_reconcile)` where `mutated` is `true` if
+/// `order.traded_qty` or `order.avg_traded_price` changed, and
+/// `flagged_reconcile` is `true` if this call rejected the fill and flagged
+/// `order.needs_reconciliation`.
 pub(super) fn apply_verify_fill_mutation(
     order: &mut super::ManagedOrder,
     verdict: &super::ExecutionVerdict,
     probe_avg_price: Option<f64>,
     pending_fills: &mut Vec<super::FillEvent>,
-) -> bool {
+) -> (bool, bool) {
     match verdict {
         super::ExecutionVerdict::Filled {
             traded_qty,
@@ -171,11 +174,11 @@ pub(super) fn apply_verify_fill_mutation(
         } => {
             if *traded_qty <= 0 && order.traded_qty == 0 {
                 order.needs_reconciliation = true;
-                return false;
+                return (false, true);
             }
             if !verify_fill_is_sane(order.traded_qty, *traded_qty, Some(*avg_price)) {
                 order.needs_reconciliation = true;
-                return false;
+                return (false, true);
             }
             if *traded_qty > order.traded_qty {
                 let Some(fill) = extract_verify_fill_event(order, *traded_qty, *avg_price) else {
@@ -187,18 +190,18 @@ pub(super) fn apply_verify_fill_mutation(
                         "OMS-GAP-02: verify probe Filled could not derive FillEvent — leaving baseline for reconcile"
                     );
                     order.needs_reconciliation = true;
-                    return false;
+                    return (false, true);
                 };
                 pending_fills.push(fill);
                 order.traded_qty = *traded_qty;
                 order.avg_traded_price = *avg_price;
-                true
+                (true, false)
             } else if *avg_price > 0.0 && (order.avg_traded_price - *avg_price).abs() > f64::EPSILON
             {
                 order.avg_traded_price = *avg_price;
-                true
+                (true, false)
             } else {
-                false
+                (false, false)
             }
         }
         super::ExecutionVerdict::PartiallyFilled { traded_qty, .. } => {
@@ -211,27 +214,29 @@ pub(super) fn apply_verify_fill_mutation(
                     pending_fills.push(fill);
                     order.traded_qty = *traded_qty;
                     order.avg_traded_price = p;
-                    return true;
+                    return (true, false);
                 }
                 // Missing or invalid avg price on a partial probe: keep
                 // `order.traded_qty` untouched so a later WS fill computes the
                 // true VWAP instead of a 2x-corrupted delta, and flag reconcile.
                 order.needs_reconciliation = true;
-                false
+                (false, true)
+            } else if !verify_fill_is_sane(order.traded_qty, *traded_qty, None) {
+                order.needs_reconciliation = true;
+                (false, true)
             } else {
-                if !verify_fill_is_sane(order.traded_qty, *traded_qty, None) {
-                    order.needs_reconciliation = true;
-                }
-                false
+                (false, false)
             }
         }
-        _ => false,
+        _ => (false, false),
     }
 }
 
 /// Computes the incremental slice fill price from cumulative broker VWAPs.
 ///
 /// Rejects non-finite or non-positive `wire_avg_price` outright (`None`).
+/// Short-circuits first fills (`old_qty == 0`) directly to `wire_avg_price`
+/// so extreme prices (e.g. `1e308`) never overflow `new_qty * wire_avg_price`.
 /// When 2-decimal-place broker VWAP rounding makes
 /// `(new_qty * wire_avg - old_qty * old_avg) <= 0.0` on a subsequent partial
 /// slice despite a positive finite `wire_avg_price`, falls back to
@@ -245,6 +250,9 @@ pub(super) fn resolve_fill_delta_price(
 ) -> Option<(f64, bool)> {
     if !wire_avg_price.is_finite() || wire_avg_price <= 0.0 || qty_delta <= 0 {
         return None;
+    }
+    if old_qty == 0 {
+        return Some((wire_avg_price, false));
     }
     let safe_old_avg = if old_avg.is_finite() && old_avg > 0.0 {
         old_avg

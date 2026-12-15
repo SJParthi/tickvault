@@ -359,6 +359,27 @@ mod tests {
         assert_eq!(f32_to_f64_clean(21004.95_f32), 21004.95_f64);
     }
 
+    #[test]
+    fn test_hit_at_scale_direct_fast_path_and_neighbour_probe() {
+        // Direct O(1) verification of `hit_at_scale` so mutations that force
+        // the arithmetic fast path to miss (falling back to the identical text
+        // path in `f32_to_f64_clean`) are caught immediately.
+        assert_eq!(
+            hit_at_scale(23925.65_f32, f64::from(23925.65_f32), 100.0),
+            Some(23925.65_f64)
+        );
+        assert_eq!(
+            hit_at_scale(10.20_f32, f64::from(10.20_f32), 100.0),
+            Some(10.20_f64)
+        );
+        assert_eq!(hit_at_scale(1.234_f32, f64::from(1.234_f32), 100.0), None);
+        // Second-neighbour probe: scaled > nearest -> nearest + 1.0,
+        // scaled < nearest and exact scaled == nearest -> nearest - 1.0.
+        assert_eq!(hit_at_scale(10.20_f32, 10.194_f64, 100.0), Some(10.20_f64));
+        assert_eq!(hit_at_scale(10.20_f32, 10.206_f64, 100.0), Some(10.20_f64));
+        assert_eq!(hit_at_scale(1.0_f32, 2.0_f64, 1.0), Some(1.0_f64));
+    }
+
     /// Bit comparison that treats every NaN as equal to every NaN.
     fn same_bits(left: f64, right: f64) -> bool {
         left.to_bits() == right.to_bits() || (left.is_nan() && right.is_nan())

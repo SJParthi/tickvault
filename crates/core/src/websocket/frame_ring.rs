@@ -446,7 +446,7 @@ impl<T> FrameRingReceiver<T> {
                 // (keeps the spin off), never over-reports.
                 let parked_at = Instant::now();
                 notified.await;
-                quick_wake = !spun && parked_at.elapsed() < self.spin_before_park;
+                quick_wake = should_rearm_spin(spun, parked_at.elapsed(), self.spin_before_park);
             }
         }
     }
@@ -583,6 +583,14 @@ impl<T> FrameRingReceiver<T> {
     pub fn is_empty(&self) -> bool {
         self.shared.queue.is_empty()
     }
+}
+
+/// Pure re-arm predicate for adaptive spin: re-arms only after a sleep with no
+/// preceding spin whose wake arrived strictly inside the spin budget.
+#[must_use]
+#[inline]
+fn should_rearm_spin(spun: bool, parked_for: Duration, budget: Duration) -> bool {
+    !spun && parked_for < budget
 }
 
 #[cfg(test)]
@@ -1508,5 +1516,27 @@ mod tests {
             rx.spin_stats().hits,
             u64::from(FRAME_RING_SPIN_MAX_CONSECUTIVE_HITS)
         );
+    }
+
+    #[test]
+    fn test_should_rearm_spin_boundary() {
+        let budget = Duration::from_micros(20);
+        assert!(should_rearm_spin(
+            false,
+            Duration::from_nanos(19_999),
+            budget
+        ));
+        assert!(!should_rearm_spin(false, Duration::from_micros(20), budget));
+        assert!(!should_rearm_spin(
+            false,
+            Duration::from_nanos(20_001),
+            budget
+        ));
+        assert!(!should_rearm_spin(
+            true,
+            Duration::from_nanos(19_999),
+            budget
+        ));
+        assert!(!should_rearm_spin(true, Duration::ZERO, budget));
     }
 }

@@ -139,9 +139,11 @@ fn persist_order_record(writer: &mut OrderUpdateEventsWriter, record: &OrderUpda
         );
         return;
     }
+    let pending_before = writer.pending();
     if let Err(err) = blocking_flush(|| writer.flush()) {
         counter!("tv_order_update_events_persist_errors_total", "stage" => "flush").increment(1);
-        let discarded = writer.discard_pending();
+        let still_pending = writer.discard_pending();
+        let discarded = pending_before.max(still_pending);
         error!(
             code = ErrorCode::OrderEvt01PersistFailed.code_str(),
             stage = "flush",
@@ -176,9 +178,11 @@ fn persist_position_record(
         );
         return;
     }
+    let pending_before = writer.pending();
     if let Err(err) = blocking_flush(|| writer.flush()) {
         counter!("tv_order_update_events_persist_errors_total", "stage" => "flush").increment(1);
-        let discarded = writer.discard_pending();
+        let still_pending = writer.discard_pending();
+        let discarded = pending_before.max(still_pending);
         error!(
             code = ErrorCode::OrderEvt01PersistFailed.code_str(),
             stage = "flush",
@@ -460,6 +464,160 @@ mod tests {
             }),
             "config/base.toml [order_update_events] must set enabled = true \
              (the deliberate opt-in; serde default is OFF)"
+        );
+    }
+
+    fn position_record() -> PositionUpdateEventRecord {
+        PositionUpdateEventRecord {
+            ts_ist_nanos: 1_770_000_900_000_000_000,
+            feed: tickvault_common::feed::Feed::Truedata,
+            event_seq: 7,
+            symbol_isin: "INE002A01018".to_string(),
+            security_id: -1,
+            exchange_segment: "NSE_EQ".to_string(),
+            symbol: "RELIANCE".to_string(),
+            exchange: "NSE".to_string(),
+            tr_time_stamp: 1_770_000_899,
+            search_id: "reliance-industries-ltd".to_string(),
+            product: "MIS".to_string(),
+            contract_id: String::new(),
+            equity_type: "EQ".to_string(),
+            display_name: "Reliance Industries".to_string(),
+            underlying_id: String::new(),
+            nse_market_lot: 1,
+            bse_market_lot: 0,
+            underlying_asset_type: String::new(),
+            freeze_qty: 0,
+            nse_credit_qty: Some(10.0),
+            nse_credit_price: Some(2_847.50),
+            nse_debit_qty: None,
+            nse_debit_price: None,
+            bse_credit_qty: None,
+            bse_credit_price: None,
+            bse_debit_qty: None,
+            bse_debit_price: None,
+            detail_raw: "position_valid=true".to_string(),
+        }
+    }
+
+    /// Keeps a second, inert `tracing` dispatcher registered for the test
+    /// process so a sibling thread hitting the callsite with no subscriber
+    /// never caches it as `never`.
+    fn keep_callsite_interest_shared() {
+        static ANCHOR: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
+        ANCHOR.get_or_init(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()));
+    }
+
+    /// Wave-29 [H4]: `OrderUpdateEventsWriter::flush` / `PositionUpdateEventsWriter::flush`
+    /// discard pending rows internally on error; the consumer MUST capture `pending()`
+    /// before `flush()` so the `ORDER-EVT-01` error log reports `discarded = 1` (not `0`).
+    #[tokio::test]
+    async fn test_persist_flush_failure_logs_true_discarded_count() {
+        use tracing_subscriber::layer::SubscriberExt;
+
+        #[derive(Default)]
+        struct FlushErrorVisitor {
+            code: Option<String>,
+            stage: Option<String>,
+            channel: Option<String>,
+            discarded: Option<u64>,
+        }
+
+        impl tracing::field::Visit for FlushErrorVisitor {
+            fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+                if field.name() == "discarded" {
+                    self.discarded = Some(value);
+                }
+            }
+
+            fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                match field.name() {
+                    "code" => self.code = Some(value.to_string()),
+                    "stage" => self.stage = Some(value.to_string()),
+                    "channel" => self.channel = Some(value.to_string()),
+                    _ => {}
+                }
+            }
+
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                if field.name() == "discarded"
+                    && self.discarded.is_none()
+                    && let Ok(parsed) = format!("{value:?}").parse::<u64>()
+                {
+                    self.discarded = Some(parsed);
+                }
+            }
+        }
+
+        struct CaptureLayer(Arc<Mutex<Vec<(String, String, u64)>>>);
+
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for CaptureLayer {
+            fn on_event(
+                &self,
+                event: &tracing::Event<'_>,
+                _ctx: tracing_subscriber::layer::Context<'_, S>,
+            ) {
+                if *event.metadata().level() != tracing::Level::ERROR {
+                    return;
+                }
+                let mut visitor = FlushErrorVisitor::default();
+                event.record(&mut visitor);
+                if visitor.stage.as_deref() == Some("flush")
+                    && let (Some(code), Some(channel), Some(discarded)) =
+                        (visitor.code, visitor.channel, visitor.discarded)
+                {
+                    self.0
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .push((code, channel, discarded));
+                }
+            }
+        }
+
+        keep_callsite_interest_shared();
+        let captured: Arc<Mutex<Vec<(String, String, u64)>>> = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::registry().with(CaptureLayer(Arc::clone(&captured)));
+
+        let mut order_writer = OrderUpdateEventsWriter::for_test();
+        let mut position_writer = PositionUpdateEventsWriter::for_test();
+        let order_rec = order_record();
+        let position_rec = position_record();
+
+        tracing::subscriber::with_default(subscriber, || {
+            persist_order_record(&mut order_writer, &order_rec);
+            persist_position_record(&mut position_writer, &position_rec);
+        });
+
+        assert_eq!(
+            order_writer.pending(),
+            0,
+            "failed flush must discard pending order rows"
+        );
+        assert_eq!(
+            position_writer.pending(),
+            0,
+            "failed flush must discard pending position rows"
+        );
+
+        let events = captured
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        assert_eq!(
+            events,
+            vec![
+                (
+                    ErrorCode::OrderEvt01PersistFailed.code_str().to_string(),
+                    "order".to_string(),
+                    1,
+                ),
+                (
+                    ErrorCode::OrderEvt01PersistFailed.code_str().to_string(),
+                    "position".to_string(),
+                    1,
+                ),
+            ],
+            "failed 1-row flushes must log discarded = 1 (not 0) for both order and position channels"
         );
     }
 }

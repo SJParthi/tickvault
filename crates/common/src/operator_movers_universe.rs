@@ -1665,4 +1665,251 @@ mod tests {
         assert_eq!(snapshot_deadline(session_end - 1), Some(session_end));
         assert!(snapshot_deadline(i64::MAX).is_none());
     }
+
+    #[test]
+    fn test_select_exact_page_limit_membership_status_and_positive_volume() {
+        // 1. Exact SELECTION_LIMIT (20) matching rows kills `select_page` `>` -> `>=`.
+        let exact_ids: Vec<u64> = (1..=SELECTION_LIMIT as u64).collect();
+        let mut u = universe(
+            exact_ids
+                .iter()
+                .map(|&id| row(id, 100.0 + id as f64, 5))
+                .collect(),
+        );
+        u.fno = Some(exact_ids.iter().copied().map(listed).collect());
+        let s = snapshot(select(&u, &Filter::default()));
+        assert_eq!(s.matching_total, SELECTION_LIMIT);
+        assert_eq!(s.rows.len(), SELECTION_LIMIT);
+        assert_eq!(s.rows[0].price.security_id, SELECTION_LIMIT as u64);
+        assert_eq!(s.rows[SELECTION_LIMIT - 1].price.security_id, 1);
+
+        // 2. MembershipStatus::Available (`partial = false`) vs Partial (`partial = true`).
+        assert_eq!(s.membership_status, MembershipStatus::Available);
+        u.membership.as_mut().unwrap().partial = true;
+        let partial = snapshot(select(&u, &Filter::default()));
+        assert_eq!(partial.membership_status, MembershipStatus::Partial);
+
+        // 3. Positive volume is preserved in both numeric `volume` and `volume_text`.
+        let vol_u = universe(vec![row(4, 101.0, 5)]);
+        let vol_s = snapshot(select(&vol_u, &Filter::default()));
+        assert_eq!(vol_s.rows.len(), 1);
+        assert_eq!(vol_s.rows[0].price.volume, Some(1_004));
+        assert_eq!(vol_s.rows[0].volume_text.as_deref(), Some("1004"));
+    }
+
+    #[test]
+    fn test_select_rejects_filtered_out_duplicate_id_and_invalid_stock_name() {
+        let losers_only = Filter {
+            direction: Direction::Losers,
+            ..Filter::default()
+        };
+
+        // Duplicate security_id on gainer rows that `Direction::Losers` would filter out
+        // must still fail with InvalidResponse at `finish` validation (before `matches_price`).
+        let dup_u = universe(vec![row(2, 101.0, 5), row(2, 102.0, 5)]);
+        assert_eq!(
+            select(&dup_u, &losers_only).outcome,
+            Outcome::Error {
+                code: BridgeError::InvalidResponse
+            }
+        );
+
+        // Invalid stock name (> 128 bytes) on a gainer row filtered out by `Direction::Losers`
+        // must also fail with InvalidResponse.
+        let mut bad_name_u = universe(vec![row(2, 101.0, 5)]);
+        bad_name_u.fno.as_mut().unwrap()[0].name = "X".repeat(129);
+        assert_eq!(
+            select(&bad_name_u, &losers_only).outcome,
+            Outcome::Error {
+                code: BridgeError::InvalidResponse
+            }
+        );
+    }
+
+    #[test]
+    fn test_select_wire_bytes_exact_limit_and_overflow() {
+        // Build a valid 20-row universe with 64 index names (50 backslash-padded to 96 bytes
+        // so base JSON sits ~18.2 KB, within plain-ASCII stock-name padding distance of 20,000).
+        let ids: Vec<u64> = (1..=SELECTION_LIMIT as u64).collect();
+        let indices: Vec<String> = (0..MAX_INDEX_NAMES)
+            .map(|i| {
+                if i < 50 {
+                    format!("I{i:02}{}", "\\".repeat(MAX_INDEX_NAME_BYTES - 3))
+                } else {
+                    format!("I{i:02}")
+                }
+            })
+            .collect();
+        let stock_list = |ids: &[u64]| -> Vec<ListedStock> {
+            ids.iter()
+                .map(|&id| ListedStock {
+                    security_id: id,
+                    segment_code: UNIVERSE_NSE_EQ_SEGMENT_CODE,
+                    name: format!("S{id:02}"),
+                })
+                .collect()
+        };
+        let mut u = MoversUniverse {
+            format_version: UNIVERSE_FORMAT_VERSION,
+            trading_date_ist: ist_date_of_epoch(OBSERVED).unwrap(),
+            observed_at_epoch_secs: OBSERVED,
+            read_at_ist_secs: ist(OBSERVED),
+            market_open: true,
+            window_secs: UNIVERSE_DEFAULT_WINDOW_SECS,
+            prices: UniversePrices::Rows {
+                rows: ids
+                    .iter()
+                    .map(|&id| row(id, 100.0 + id as f64, 5))
+                    .collect(),
+            },
+            fno: Some(stock_list(&ids)),
+            membership: Some(UniverseMembership {
+                mtf: None,
+                names: stock_list(&ids),
+                indices,
+                by_stock: ids
+                    .iter()
+                    .map(|&id| StockIndices {
+                        security_id: id,
+                        segment_code: UNIVERSE_NSE_EQ_SEGMENT_CODE,
+                        indices: (0..MAX_INDEX_NAMES).collect(),
+                    })
+                    .collect(),
+                partial: false,
+            }),
+        };
+        assert!(u.valid());
+
+        let base_reply = select(&u, &Filter::default());
+        assert!(matches!(base_reply.outcome, Outcome::Snapshot { .. }));
+        let base_len = serde_json::to_vec(&base_reply).unwrap().len();
+        assert!(
+            base_len < MAX_WIRE_BYTES,
+            "base reply length {base_len} must start below {MAX_WIRE_BYTES}"
+        );
+
+        let mut remaining = MAX_WIRE_BYTES - base_len;
+        if let Some(fno) = u.fno.as_mut() {
+            for stock in fno.iter_mut() {
+                let cap = 128_usize.saturating_sub(stock.name.len());
+                let add = remaining.min(cap);
+                stock.name.push_str(&"x".repeat(add));
+                remaining -= add;
+                if remaining == 0 {
+                    break;
+                }
+            }
+        }
+        if remaining > 0
+            && let Some(m) = u.membership.as_mut()
+        {
+            for name in m.indices.iter_mut().skip(50) {
+                let cap = MAX_INDEX_NAME_BYTES.saturating_sub(name.len());
+                let add = remaining.min(cap);
+                name.push_str(&"x".repeat(add));
+                remaining -= add;
+                if remaining == 0 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(remaining, 0, "must pad reply to exact MAX_WIRE_BYTES");
+
+        let exact_reply = select(&u, &Filter::default());
+        assert!(matches!(exact_reply.outcome, Outcome::Snapshot { .. }));
+        assert_eq!(
+            serde_json::to_vec(&exact_reply).unwrap().len(),
+            MAX_WIRE_BYTES
+        );
+
+        // One more ASCII byte pushes the serialized reply to MAX_WIRE_BYTES + 1 -> ResponseTooLarge.
+        let pushed = u
+            .fno
+            .as_mut()
+            .and_then(|stocks| stocks.iter_mut().find(|s| s.name.len() < 128))
+            .map(|s| s.name.push('x'))
+            .or_else(|| {
+                u.membership
+                    .as_mut()
+                    .and_then(|m| {
+                        m.indices
+                            .iter_mut()
+                            .skip(50)
+                            .find(|name| name.len() < MAX_INDEX_NAME_BYTES)
+                    })
+                    .map(|name| name.push('x'))
+            })
+            .is_some();
+        assert!(pushed, "at least one field retains room for +1 byte");
+        assert_eq!(
+            select(&u, &Filter::default()).outcome,
+            Outcome::Error {
+                code: BridgeError::ResponseTooLarge
+            }
+        );
+    }
+
+    #[test]
+    fn test_select_fno_without_membership_source_rows_cap_and_epoch_zero_mtf() {
+        // 6. fno_only=true, index=None with membership=None still serves Live + Unavailable.
+        let mut no_mem = universe(vec![row(2, 101.0, 5)]);
+        no_mem.membership = None;
+        let s = snapshot(select(&no_mem, &Filter::default()));
+        assert_eq!(s.status, SourceStatus::Live);
+        assert_eq!(s.membership_status, MembershipStatus::Unavailable);
+        assert_eq!(s.stocks_priced, 1);
+
+        // 7. Exact MAX_SOURCE_ROWS is valid; MAX_SOURCE_ROWS + 1 fails with ResponseTooLarge.
+        let mut at_cap = universe(vec![row(1, 101.0, 5)]);
+        at_cap.fno = Some((1..=MAX_SOURCE_ROWS as u64).map(listed).collect());
+        let cap_s = snapshot(select(&at_cap, &Filter::default()));
+        assert_eq!(cap_s.universe_total, MAX_SOURCE_ROWS);
+        assert_eq!(cap_s.stocks_priced, 1);
+
+        at_cap
+            .fno
+            .as_mut()
+            .unwrap()
+            .push(listed(MAX_SOURCE_ROWS as u64 + 1));
+        assert_eq!(
+            select(&at_cap, &Filter::default()).outcome,
+            Outcome::Error {
+                code: BridgeError::ResponseTooLarge
+            }
+        );
+
+        // 8. 1970-01-01 universe isolates `mtf.observed_at_epoch_secs > 0` from the date check.
+        let mut epoch_u = universe(vec![PriceRow {
+            ts_ist_secs: ist(60),
+            ..row(2, 101.0, 0)
+        }]);
+        epoch_u.trading_date_ist = "1970-01-01".into();
+        epoch_u.observed_at_epoch_secs = 60;
+        epoch_u.read_at_ist_secs = ist(60);
+        epoch_u.membership.as_mut().unwrap().mtf = Some(MtfTerms {
+            observed_at_epoch_secs: 0,
+            leverage_by_security_id: [(2, 1.0)].into(),
+        });
+        let mtf_filter = Filter {
+            category: Some(MoversCategory::Mtf),
+            ..Filter::default()
+        };
+        assert_eq!(
+            snapshot(select(&epoch_u, &mtf_filter)).status,
+            SourceStatus::NoMtfList
+        );
+        // observed_at_epoch_secs == 1 on the same 1970-01-01 date succeeds.
+        epoch_u
+            .membership
+            .as_mut()
+            .unwrap()
+            .mtf
+            .as_mut()
+            .unwrap()
+            .observed_at_epoch_secs = 1;
+        assert_eq!(
+            snapshot(select(&epoch_u, &mtf_filter)).status,
+            SourceStatus::Live
+        );
+    }
 }

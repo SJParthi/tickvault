@@ -1076,7 +1076,8 @@ impl DhanLiveXverifyAuditWriter {
         f: &DhanLiveXverifyCellFinding,
         attempt_at_ist_nanos: i64,
     ) -> Result<()> {
-        self.buffer
+        let mut row = self
+            .buffer
             .table(DHAN_LIVE_XVERIFY_CELL_AUDIT_TABLE)
             .context("table")?
             .symbol("feed", DHAN_LIVE_XVERIFY_FEED)
@@ -1095,12 +1096,18 @@ impl DhanLiveXverifyAuditWriter {
             .column_i64("security_id", f.security_id)
             .context("security_id")?
             .column_ts("minute_ts_ist", TimestampNanos::new(f.minute_ts_ist_nanos))
-            .context("minute_ts_ist")?
-            .column_f64("live_value", f.live_value)
-            .context("live_value")?
-            .column_f64("rest_value", f.rest_value)
-            .context("rest_value")?
-            .column_i64("live_volume", f.live_volume)
+            .context("minute_ts_ist")?;
+        if f.live_value.is_finite() {
+            row = row
+                .column_f64("live_value", f.live_value)
+                .context("live_value")?;
+        }
+        if f.rest_value.is_finite() {
+            row = row
+                .column_f64("rest_value", f.rest_value)
+                .context("rest_value")?;
+        }
+        row.column_i64("live_volume", f.live_volume)
             .context("live_volume")?
             .column_i64("rest_volume", f.rest_volume)
             .context("rest_volume")?
@@ -1121,7 +1128,8 @@ impl DhanLiveXverifyAuditWriter {
     /// # Errors
     /// Propagates ILP buffer errors (table/column append failure).
     pub fn append_rest_tape(&mut self, r: &DhanRestTapeRow) -> Result<()> {
-        self.buffer
+        let mut row = self
+            .buffer
             .table(DHAN_REST_1M_TAPE_TABLE)
             .context("table")?
             .symbol("feed", DHAN_LIVE_XVERIFY_FEED)
@@ -1138,16 +1146,20 @@ impl DhanLiveXverifyAuditWriter {
             )
             .context("trading_date_ist")?
             .column_i64("security_id", r.security_id)
-            .context("security_id")?
-            .column_f64("open", r.open)
-            .context("open")?
-            .column_f64("high", r.high)
-            .context("high")?
-            .column_f64("low", r.low)
-            .context("low")?
-            .column_f64("close", r.close)
-            .context("close")?
-            .column_i64("volume", r.volume)
+            .context("security_id")?;
+        if r.open.is_finite() {
+            row = row.column_f64("open", r.open).context("open")?;
+        }
+        if r.high.is_finite() {
+            row = row.column_f64("high", r.high).context("high")?;
+        }
+        if r.low.is_finite() {
+            row = row.column_f64("low", r.low).context("low")?;
+        }
+        if r.close.is_finite() {
+            row = row.column_f64("close", r.close).context("close")?;
+        }
+        row.column_i64("volume", r.volume)
             .context("volume")?
             .column_ts("fetched_at", TimestampNanos::new(r.fetched_at_nanos))
             .context("fetched_at")?

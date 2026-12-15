@@ -193,6 +193,23 @@ mod tests {
         );
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn test_idle_probe_close_frame_is_never_live_activity() {
+        let mut probe = IdleProbe::new(9);
+        assert!(
+            !probe.observe(&Message::Close(None)),
+            "Close frame during Ping send must return false"
+        );
+        assert!(
+            !probe.sent(),
+            "Close frame during Ping send must not mark saw_activity"
+        );
+        assert!(
+            !probe.observe(&Message::Close(None)),
+            "Close frame while awaiting Pong must return false"
+        );
+    }
+
     #[tokio::test]
     async fn test_session_watchdog_drop_and_restart_abort_owned_tasks() {
         let counter = Arc::new(AtomicU64::new(0));

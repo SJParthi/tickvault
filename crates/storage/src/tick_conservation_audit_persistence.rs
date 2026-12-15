@@ -98,7 +98,8 @@ impl TickConservationRow {
     /// IST midnight of the checked day.
     #[must_use]
     pub const fn trading_date_ist_nanos(&self) -> i64 {
-        self.day_ist_nanos - self.day_ist_nanos.rem_euclid(NANOS_PER_DAY)
+        self.day_ist_nanos
+            .saturating_sub(self.day_ist_nanos.rem_euclid(NANOS_PER_DAY))
     }
 
     /// Accepted minus database rows; `0` when the count is unknown. Negative
@@ -611,6 +612,20 @@ impl TickConservationAuditWriter {
             return Ok(());
         }
         let Some(sender) = self.sender.as_mut() else {
+            let dropped = crate::ilp_overflow::discard_if_overflowing(
+                &mut self.buffer,
+                &mut self.pending,
+                TICK_CONSERVATION_AUDIT_TABLE,
+            );
+            if dropped > 0 {
+                anyhow::bail!(
+                    "tick_conservation_audit: no ILP sender (QuestDB unreachable); {}",
+                    crate::ilp_overflow::flush_failure_context(
+                        "tick_conservation_audit ILP flush",
+                        dropped,
+                    )
+                );
+            }
             anyhow::bail!("tick_conservation_audit: no ILP sender (QuestDB unreachable)");
         };
         if let Err(err) = sender.flush(&mut self.buffer) {

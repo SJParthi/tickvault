@@ -121,6 +121,29 @@ mod tests {
         );
     }
 
+    /// When forced outside market hours, the helper must sleep for at least
+    /// one second (virtual time under `start_paused = true`).
+    #[tokio::test(start_paused = true)]
+    async fn defer_sleeps_when_outside_market_hours() {
+        struct ForceOutsideGuard;
+        impl Drop for ForceOutsideGuard {
+            fn drop(&mut self) {
+                tickvault_common::market_hours::set_test_force_outside_market_hours(false);
+            }
+        }
+        tickvault_common::market_hours::set_test_force_outside_market_hours(true);
+        let _guard = ForceOutsideGuard;
+
+        let start = tokio::time::Instant::now();
+        defer_until_market_open_ist("test_kind", "off_hours").await;
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed >= Duration::from_secs(1),
+            "defer_until_market_open_ist must sleep at least 1s outside market hours, took {:?}",
+            elapsed
+        );
+    }
+
     /// The metric name constants must stay stable — Prometheus dashboards
     /// and alert rules reference them by literal string.
     #[test]

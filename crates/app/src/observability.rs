@@ -76,10 +76,11 @@ pub const APP_LOG_PREFIX: &str = "app";
 ///
 /// 2026-05-09 — `LogCategory::Movers` retired (operator directive
 /// "Also retire LogCategory::Movers" after the QuestDB movers
-/// infrastructure was dropped in PR #539). The 4 RAM-tracker tracing
+/// infrastructure was dropped in PR #539). The 4 historical RAM-tracker
 /// targets (`mover_classifier`, `movers_window`, `option_movers`,
-/// `top_movers`) are now folded into `LogCategory::LiveTicks`. The
-/// existing on-disk `data/logs/movers/` directory is orphaned;
+/// `top_movers`) were later deleted and pruned from `LogCategory::LiveTicks`
+/// in Wave-29 (H5), leaving only live source modules pinned by unit tests.
+/// The existing on-disk `data/logs/movers/` directory is orphaned;
 /// operator deletes manually.
 pub const CATEGORY_CANDLES_DIR: &str = "data/logs/machine/candles";
 pub const CATEGORY_CANDLES_PREFIX: &str = "candles";
@@ -103,6 +104,9 @@ pub enum LogCategory {
 }
 
 impl LogCategory {
+    /// Every variant. Used by [`Self::all`], retention sweepers, and tests.
+    pub const ALL: [Self; 2] = [Self::Candles, Self::LiveTicks];
+
     #[must_use]
     pub fn dir(self) -> &'static str {
         match self {
@@ -122,42 +126,36 @@ impl LogCategory {
     /// Every variant. Used by retention sweepers + tests.
     #[must_use]
     pub fn all() -> [Self; 2] {
-        [Self::Candles, Self::LiveTicks]
+        Self::ALL
     }
 }
 
 /// Returns the list of `tracing` `target` prefixes routed to the given
 /// category. Each entry is a Rust module path verified against the live
-/// `crates/{core,storage,trading}/src/` tree on 2026-05-02.
+/// `crates/{core,storage,trading}/src/` tree (pinned by
+/// `test_all_log_category_targets_resolve_to_existing_source_modules`).
 ///
 /// `tracing_subscriber::filter::Targets` does prefix matching on `target`
-/// by default, so an entry like `tickvault_core::pipeline::candle_aggregator`
-/// matches that exact module's logs.
+/// by default, so an entry like `tickvault_trading::candles`
+/// matches that module and all its submodules.
 #[must_use]
 pub fn build_category_targets(cat: LogCategory) -> &'static [&'static str] {
     match cat {
         LogCategory::Candles => &[
-            "tickvault_core::pipeline::candle_aggregator",
-            // PR-E (2026-05-26): tickvault_storage::candle_persistence retired.
-            "tickvault_storage::materialized_views",
+            "tickvault_trading::candles",
+            "tickvault_storage::shadow_candle_writer",
+            "tickvault_storage::shadow_persistence",
+            "tickvault_storage::seal_writer_task",
+            "tickvault_storage::seal_writer_runner",
+            "tickvault_storage::seal_writer_loop",
+            "tickvault_storage::seal_spill",
+            "tickvault_storage::seal_dlq",
         ],
-        // 2026-05-09: the 4 RAM-tracker targets formerly under
-        // `LogCategory::Movers` (mover_classifier, movers_window,
-        // option_movers, top_movers) are folded into LiveTicks since
-        // they run inline with the tick processor and the QuestDB
-        // movers infrastructure was retired in PR #539.
         LogCategory::LiveTicks => &[
             "tickvault_core::websocket",
-            // tick_gap_detector target retired in PR-C3 (2026-07-14).
-            // Stage-2 dead-WS sweep (2026-07-17): tick_processor /
-            // volume_monotonicity_guard / tick_persistence /
-            // tick_spill_drain targets retired — the modules were deleted
-            // with the dead Dhan tick chain.
-            "tickvault_core::pipeline::depth_sequence_tracker",
-            "tickvault_core::pipeline::mover_classifier",
-            "tickvault_core::pipeline::movers_window",
-            "tickvault_core::pipeline::option_movers",
-            "tickvault_core::pipeline::top_movers",
+            "tickvault_storage::tick_persistence",
+            "tickvault_storage::depth_persistence",
+            "tickvault_storage::ws_frame_spill",
         ],
         // PR-D (2026-05-26): LogCategory::Historical variant retired
         // alongside the deleted Dhan historical fetch chain.
@@ -2227,26 +2225,26 @@ mod tests {
         assert_eq!(LogCategory::LiveTicks.prefix(), "live_ticks");
     }
 
-    /// 2026-05-09 ratchet: the 4 RAM-tracker tracing targets that
-    /// formerly routed to `LogCategory::Movers` MUST now route to
-    /// `LogCategory::LiveTicks`. Operator directive after the PR #539
-    /// QuestDB movers infrastructure retirement: "Also retire
-    /// LogCategory::Movers". Blocks regression to a separate movers
-    /// category.
+    /// Wave-29 [H5]: `LogCategory::Candles` routes live candle aggregation,
+    /// shadow persistence, and seal-writer modules (replacing deleted ghost
+    /// targets `candle_aggregator` and `materialized_views`).
     #[test]
-    fn test_build_category_targets_live_ticks_includes_movers_ram_tracker_targets() {
-        let targets = build_category_targets(LogCategory::LiveTicks);
+    fn test_build_category_targets_candles_covers_live_candle_and_seal_modules() {
+        let targets = build_category_targets(LogCategory::Candles);
         let expected = [
-            "tickvault_core::pipeline::mover_classifier",
-            "tickvault_core::pipeline::movers_window",
-            "tickvault_core::pipeline::option_movers",
-            "tickvault_core::pipeline::top_movers",
+            "tickvault_trading::candles",
+            "tickvault_storage::shadow_candle_writer",
+            "tickvault_storage::shadow_persistence",
+            "tickvault_storage::seal_writer_task",
+            "tickvault_storage::seal_writer_runner",
+            "tickvault_storage::seal_writer_loop",
+            "tickvault_storage::seal_spill",
+            "tickvault_storage::seal_dlq",
         ];
         for e in expected {
             assert!(
                 targets.contains(&e),
-                "post-2026-05-09 LiveTicks targets MUST include {e} \
-                 (formerly under retired LogCategory::Movers)"
+                "LogCategory::Candles targets MUST include live module `{e}`"
             );
         }
     }
@@ -2257,11 +2255,18 @@ mod tests {
     #[test]
     fn test_build_category_targets_live_ticks_covers_websocket_and_pipeline() {
         let targets = build_category_targets(LogCategory::LiveTicks);
-        assert!(targets.contains(&"tickvault_core::websocket"));
-        // Stage-2 dead-WS sweep (2026-07-17): the tick_processor /
-        // tick_persistence targets retired with the deleted tick chain.
+        for expected in [
+            "tickvault_core::websocket",
+            "tickvault_storage::tick_persistence",
+            "tickvault_storage::depth_persistence",
+            "tickvault_storage::ws_frame_spill",
+        ] {
+            assert!(
+                targets.contains(&expected),
+                "LogCategory::LiveTicks targets MUST include live module `{expected}`"
+            );
+        }
         assert!(!targets.contains(&"tickvault_core::pipeline::tick_processor"));
-        assert!(!targets.contains(&"tickvault_storage::tick_persistence"));
     }
 
     #[test]
@@ -2272,6 +2277,66 @@ mod tests {
                 !targets.is_empty(),
                 "category {cat:?} must route at least one module"
             );
+        }
+    }
+
+    /// Wave-29 [H5] ratchet: every `tracing` target prefix in
+    /// [`build_category_targets`] across [`LogCategory::ALL`] MUST resolve to
+    /// an existing `crates/<crate>/src/<path>.rs` or `<path>/mod.rs` source
+    /// module so deleted/renamed modules can never silently leave a category
+    /// log sink dead.
+    #[test]
+    fn test_all_log_category_targets_resolve_to_existing_source_modules() {
+        let workspace_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..");
+        for cat in LogCategory::ALL {
+            let targets = build_category_targets(cat);
+            assert!(
+                !targets.is_empty(),
+                "category {cat:?} must route at least one module"
+            );
+            let mut seen = std::collections::HashSet::new();
+            for &target in targets {
+                assert!(
+                    seen.insert(target),
+                    "duplicate target `{target}` in LogCategory::{cat:?}"
+                );
+                let mut parts = target.split("::");
+                let crate_ident = parts.next().unwrap_or_else(|| {
+                    panic!("target `{target}` in {cat:?} must start with a crate name")
+                });
+                let crate_dir = match crate_ident {
+                    "tickvault_app" => "app",
+                    "tickvault_api" => "api",
+                    "tickvault_common" => "common",
+                    "tickvault_core" => "core",
+                    "tickvault_storage" => "storage",
+                    "tickvault_trading" => "trading",
+                    "tickvault_logs_mcp" => "tickvault-logs-mcp",
+                    other => panic!(
+                        "unrecognized crate `{other}` in LogCategory::{cat:?} target `{target}`"
+                    ),
+                };
+                let rel_parts: Vec<&str> = parts.collect();
+                assert!(
+                    !rel_parts.is_empty(),
+                    "target `{target}` in {cat:?} must name a module under `{crate_ident}`"
+                );
+                let mut base = workspace_root.join("crates").join(crate_dir).join("src");
+                for seg in &rel_parts {
+                    base.push(seg);
+                }
+                let file_rs = base.with_extension("rs");
+                let mod_rs = base.join("mod.rs");
+                assert!(
+                    file_rs.is_file() || mod_rs.is_file(),
+                    "LogCategory::{cat:?} target `{target}` does not resolve to an existing \
+                     source module (checked {} and {})",
+                    file_rs.display(),
+                    mod_rs.display()
+                );
+            }
         }
     }
 

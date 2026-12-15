@@ -221,6 +221,7 @@ fn sanitize_labels(mut labels: CandleContractLabels) -> CandleContractLabels {
             truncated += 1;
         }
     }
+    labels.retain(|_, v| !v.is_empty());
     // O(1) EXEMPT: end
     // Registered at 0 by every publish, so the series exists from boot.
     metrics::counter!(CONTRACT_LABELS_TRUNCATED_COUNTER).increment(truncated);

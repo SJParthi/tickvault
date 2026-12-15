@@ -270,4 +270,205 @@ mod tests {
             );
         }
     }
+
+    struct RawFramesIo {
+        inbound: Vec<u8>,
+        offset: usize,
+    }
+
+    impl AsyncRead for RawFramesIo {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buffer: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            if self.offset < self.inbound.len() {
+                let remaining = &self.inbound[self.offset..];
+                let to_copy = remaining.len().min(buffer.remaining());
+                buffer.put_slice(&remaining[..to_copy]);
+                self.offset += to_copy;
+                Poll::Ready(Ok(()))
+            } else {
+                Poll::Pending
+            }
+        }
+    }
+
+    impl AsyncWrite for RawFramesIo {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buffer: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(buffer.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct TestLogBuf(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for TestLogBuf {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if let Ok(mut g) = self.0.lock() {
+                g.extend_from_slice(bytes);
+            }
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl TestLogBuf {
+        fn text(&self) -> String {
+            String::from_utf8_lossy(
+                &self
+                    .0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            )
+            .into_owned()
+        }
+    }
+
+    async fn run_raw_frames_session(
+        inbound: Vec<u8>,
+        wal_spill: Option<&Arc<WsFrameSpill>>,
+    ) -> Result<(), OrderUpdateConnectionError> {
+        let active = metrics::Gauge::noop();
+        let stream = WebSocketStream::from_raw_socket(
+            RawFramesIo { inbound, offset: 0 },
+            Role::Client,
+            Some(order_update_websocket_config()),
+        )
+        .await;
+        let (orders, _receiver) = broadcast::channel(4);
+        let mut stable = false;
+        listen_on_connected_order_stream(
+            stream,
+            active,
+            OrderUpdateSession {
+                client_id: "fixture-client",
+                access_token: "fixture-token",
+                order_sender: &orders,
+                wal_spill,
+                authenticated_signal: None,
+                authenticated_latch: None,
+                notifier: None,
+                failures_before_attempt: 0,
+                stability_reached: &mut stable,
+                test_watchdog_notify: None,
+            },
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn test_wal_spill_queued_silent_and_dropped_emits_ws_spill_02() {
+        let wal_dir = std::env::temp_dir().join(format!(
+            "tv-order-ws-spill-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0),
+        ));
+        let _ = std::fs::remove_dir_all(&wal_dir);
+        std::fs::create_dir_all(&wal_dir).expect("create temp wal dir");
+
+        let payload =
+            br#"{"Data":{"OrderNo":"1124091136546","Status":"Pending","SecurityId":"14366"}}"#;
+        let mut text_then_close = Vec::with_capacity(2 + payload.len() + 2);
+        text_then_close.push(0x81);
+        text_then_close.push(payload.len() as u8);
+        text_then_close.extend_from_slice(payload);
+        text_then_close.extend_from_slice(&[0x88, 0x00]);
+
+        let spill = Arc::new(WsFrameSpill::new(&wal_dir).expect("start WsFrameSpill"));
+
+        // Queued (Spilled): MUST NOT emit WS-SPILL-02 order_update_wal error.
+        crate::test_support::keep_callsite_interest_shared();
+        let queued_logs = TestLogBuf::default();
+        let queued_writer = queued_logs.clone();
+        let queued_sub = tracing_subscriber::fmt()
+            .with_writer(move || queued_writer.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::DEBUG)
+            .finish();
+        let queued_res = {
+            let _guard = tracing::subscriber::set_default(queued_sub);
+            run_raw_frames_session(text_then_close.clone(), Some(&spill)).await
+        };
+        assert!(queued_res.is_ok(), "queued session closed cleanly");
+        let queued_out = queued_logs.text();
+        assert!(
+            !queued_out.contains("order_update_wal"),
+            "Spilled frame must not log order_update_wal drop error: {queued_out}"
+        );
+        assert!(
+            !queued_out.contains("WAL spill dropped OrderUpdate frame"),
+            "Spilled frame must not log WS-SPILL-02 drop message: {queued_out}"
+        );
+
+        // Shut down the WAL writer so append_with_seq returns AppendOutcome::Dropped.
+        let _ = spill.shutdown(Duration::from_secs(5));
+
+        let dropped_logs = TestLogBuf::default();
+        let dropped_writer = dropped_logs.clone();
+        let dropped_sub = tracing_subscriber::fmt()
+            .with_writer(move || dropped_writer.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::DEBUG)
+            .finish();
+        let dropped_res = {
+            let _guard = tracing::subscriber::set_default(dropped_sub);
+            run_raw_frames_session(text_then_close, Some(&spill)).await
+        };
+        assert!(dropped_res.is_ok(), "dropped-spill session closed cleanly");
+        let dropped_out = dropped_logs.text();
+        assert!(
+            dropped_out.contains("WS-SPILL-02")
+                && dropped_out.contains("order_update_wal")
+                && dropped_out.contains("WAL spill dropped OrderUpdate frame"),
+            "Dropped WAL append must emit coded WS-SPILL-02 error from order_update_wal: {dropped_out}"
+        );
+
+        let _ = std::fs::remove_dir_all(&wal_dir);
+    }
+
+    #[tokio::test]
+    async fn test_raw_ping_then_close_emits_ping_debug_log() {
+        crate::test_support::keep_callsite_interest_shared();
+        let logs = TestLogBuf::default();
+        let writer = logs.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::DEBUG)
+            .finish();
+        // Raw unmasked WebSocket Ping [0x89, 0x00] followed by Close [0x88, 0x00].
+        let result = {
+            let _guard = tracing::subscriber::set_default(subscriber);
+            run_raw_frames_session(vec![0x89, 0x00, 0x88, 0x00], None).await
+        };
+        assert!(result.is_ok(), "Ping + Close session must end cleanly");
+        let out = logs.text();
+        assert!(
+            out.contains("order update WebSocket ping received"),
+            "Message::Ping arm must emit debug ping log: {out}"
+        );
+        assert!(
+            out.contains("order update WebSocket close frame received"),
+            "Message::Close arm must emit info close log: {out}"
+        );
+    }
 }

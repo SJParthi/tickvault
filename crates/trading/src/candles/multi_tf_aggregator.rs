@@ -4830,6 +4830,14 @@ mod tests {
         assert_eq!(unwrap_u32_cumulative(max, 5, true), u64::from(max));
         // A later day (or an unseeded slot): the raw value, never a wrap.
         assert_eq!(unwrap_u32_cumulative(3, u64::from(max - 5), false), 3);
+        // Exact CUMULATIVE_WRAP_WINDOW bounds (kills 1005:31, 1009:38).
+        let w = CUMULATIVE_WRAP_WINDOW as u32;
+        let t = (span - CUMULATIVE_WRAP_WINDOW) as u32;
+        let (wu, tu) = (u64::from(w), u64::from(t));
+        assert_eq!(unwrap_u32_cumulative(w - 1, tu, true), span + wu - 1);
+        assert_eq!(unwrap_u32_cumulative(w, tu, true), wu);
+        assert_eq!(unwrap_u32_cumulative(t, span + wu - 1, true), tu);
+        assert_eq!(unwrap_u32_cumulative(t, span + wu, true), span + tu);
     }
 
     /// Review round 18, all three defects (reproduced by a randomized restart
@@ -7975,6 +7983,12 @@ mod tests {
             carry, 0,
             "inventing a direction here would sign every following flat tick"
         );
+        // With carry = 1, kills 1047:26 (`||` -> `&&` or `<=` -> `<`).
+        let mut carried = 1i8;
+        for bad_prev in [0.0, -10.0, f64::INFINITY, f64::NAN] {
+            assert!(classify_tick_volume(bad_prev, 100.0, 500, &mut carried).is_none());
+            assert_eq!(carried, 1);
+        }
 
         // Absent-price sentinel and poisoned prices on the current side: real
         // volume arrived under a price we cannot read.
@@ -11144,6 +11158,7 @@ mod tests {
         // Simulate the ceiling by asserting the guard's own arithmetic: the
         // real ceiling is a const, so drive it through the private path.
         agg.force_capacity_for_test(2);
+        assert!(!agg.exhausted_logged);
         let stats = agg.consume_tick(
             Feed::Dhan,
             &tick(3, SEG_IDX, OPEN, 100.0, 1),
@@ -11153,6 +11168,7 @@ mod tests {
             },
         );
         assert!(stats.slot_exhausted, "must fail CLOSED");
+        assert!(agg.exhausted_logged);
         assert!(!stats.folded());
         assert_eq!(agg.len(), 2, "the table must not grow past capacity");
         assert_eq!(agg.slots_exhausted_total(), 1, "the drop must be counted");
@@ -11174,6 +11190,26 @@ mod tests {
         );
         assert!(stats2.slot_exhausted);
         assert_eq!(agg.slots_exhausted_total(), 2);
+    }
+
+    #[test]
+    fn consume_tick_plausible_timestamp_exact_inclusive_bounds() {
+        let mut agg = MultiTfAggregator::default();
+        let lo = MIN_PLAUSIBLE_EXCHANGE_TS_SECS;
+        let hi = MAX_PLAUSIBLE_EXCHANGE_TS_SECS;
+        for (sid, ts, want) in [
+            (1, lo, false),
+            (2, lo - 1, true),
+            (3, hi, false),
+            (4, hi + 1, true),
+        ] {
+            let t = tick(sid, SEG_IDX, ts, 100.0, 1);
+            assert_eq!(
+                agg.consume_tick(Feed::Dhan, &t, None, ignore_seal)
+                    .refused_timestamp,
+                want
+            );
+        }
     }
 
     #[test]

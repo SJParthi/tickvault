@@ -75,6 +75,11 @@ rand = "0.10.1"
 # §39.2). NON-DEFAULT — the broker_order_events seam is always compiled, but
 # this feature marks the order-side build surface so the lattice guard can
 # assert it exists in BOTH manifests and is never in a `default = [...]` set.
+#
+# Wave-29 (hostile review R1-HIGH-1): NON-DEFAULT feature gating test-only
+# cross-crate overrides (e.g. `market_hours::set_test_force_outside_market_hours`).
+# Cargo resolver = "2" isolates [dev-dependencies] features from normal/release builds.
+test-support = []
 
 [dev-dependencies]
 criterion = { workspace = true }

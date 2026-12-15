@@ -539,6 +539,18 @@ fn emit_in_market_outage_page(
     }
 }
 
+/// Fallback sleep duration (1 hour) when the calendar cannot resolve the next
+/// market open (e.g., timestamp out of `NaiveDate` range).
+const ORDER_UPDATE_POST_CLOSE_FALLBACK_SLEEP_SECS: u64 = 3_600;
+
+/// Resolves the post-close sleep duration in seconds for `now_utc`, falling back
+/// to [`ORDER_UPDATE_POST_CLOSE_FALLBACK_SLEEP_SECS`] if the calendar returns `None`.
+fn resolve_post_close_sleep_secs(calendar: &TradingCalendar, now_utc: i64) -> u64 {
+    calendar
+        .secs_until_next_market_open(now_utc)
+        .unwrap_or(ORDER_UPDATE_POST_CLOSE_FALLBACK_SLEEP_SECS)
+}
+
 /// Wave 2 Item 6 (G1, WS-GAP-04) — order update post-close sleep.
 ///
 /// Mirrors the main-feed + depth sleep paths. Sleeps until the next
@@ -559,9 +571,7 @@ async fn order_update_post_close_sleep(
     >,
 ) {
     let now_utc = chrono::Utc::now().timestamp();
-    let sleep_secs = calendar
-        .secs_until_next_market_open(now_utc)
-        .unwrap_or(60 * 60);
+    let sleep_secs = resolve_post_close_sleep_secs(calendar, now_utc);
     info!(
         attempt,
         sleep_secs,
@@ -1282,17 +1292,22 @@ const DATA_COLLECTION_END: (u32, u32) = (16, 0);
 ///
 /// Cold path — called once per connection lifecycle. Allocation-free.
 fn is_within_market_hours(calendar: &TradingCalendar) -> bool {
-    let now_utc = Utc::now();
+    is_within_market_hours_at(calendar, Utc::now())
+}
+
+/// Pure function: returns `true` if `now_utc` falls inside an active Muhurat
+/// session or inside `[09:00, 16:00)` IST on a regular trading day.
+fn is_within_market_hours_at(calendar: &TradingCalendar, now_utc: chrono::DateTime<Utc>) -> bool {
     if tickvault_common::market_hours::in_muhurat_session_at(Some(calendar), now_utc.timestamp()) {
         return true;
     }
+    let now_ist = now_utc.with_timezone(&ist_offset());
     // Check trading day first (weekend + holiday check via calendar).
-    if !calendar.is_trading_day_today() {
+    if !calendar.is_trading_day(now_ist.date_naive()) {
         return false;
     }
 
-    let now_ist = now_utc.with_timezone(&ist_offset()).time();
-    is_time_within_data_collection_window(now_ist)
+    is_time_within_data_collection_window(now_ist.time())
 }
 
 /// Pure function: checks if a given IST time falls within [09:00, 16:00).
@@ -1831,6 +1846,10 @@ mod tests {
         );
         assert_eq!(config.max_frame_size, Some(ORDER_UPDATE_MAX_MESSAGE_BYTES));
         assert_eq!(config.max_message_size, config.max_frame_size);
+        assert_eq!(ORDER_UPDATE_READ_BUFFER_BYTES, 16_384);
+        assert_eq!(ORDER_UPDATE_WRITE_BUFFER_BYTES, 4_096);
+        assert_eq!(ORDER_UPDATE_MAX_MESSAGE_BYTES, 65_536);
+        assert_eq!(ORDER_UPDATE_MAX_WRITE_BUFFER_BYTES, 65_536);
         assert_eq!(config.read_buffer_size, ORDER_UPDATE_READ_BUFFER_BYTES);
         assert_eq!(config.write_buffer_size, ORDER_UPDATE_WRITE_BUFFER_BYTES);
         assert_eq!(
@@ -3150,14 +3169,64 @@ mod tests {
             redacted_frame_excerpt(r#"{"Data":{"Remarks":"clientId","ClientId":"7"}}"#),
             r#"{"Data":{"Remarks":"clientId","ClientId":"<redacted>"}}"#
         );
-        // `null` and booleans are not account ids and pass through verbatim.
-        let raw = r#"{"Data":{"clientId":null,"MktType":"XX"}}"#;
-        assert_eq!(redacted_frame_excerpt(raw), raw);
+        // Exact redaction with spaces around colon (colon > 0, ws > 0) and suffix after key (kq > 0).
+        assert_eq!(
+            redacted_frame_excerpt(r#"{"Data":{"client_id" : "1106656882","MktType":"XX"}}"#),
+            r#"{"Data":{"client_id" : "<redacted>","MktType":"XX"}}"#
+        );
+        assert_eq!(
+            redacted_frame_excerpt(r#"{"Data":{"ClientId": 1106656882,"MktType":"XX"}}"#),
+            r#"{"Data":{"ClientId": <redacted>,"MktType":"XX"}}"#
+        );
+        assert_eq!(
+            redacted_frame_excerpt(r#"{"Data":{"clientIdKey"  :  "1106656882"}}"#),
+            r#"{"Data":{"clientIdKey"  :  "<redacted>"}}"#
+        );
+        assert_eq!(
+            redacted_frame_excerpt(r#"{"Data":{"clientId":-1106656882}}"#),
+            r#"{"Data":{"clientId":<redacted>}}"#
+        );
+        // `null`, booleans, empty value, and non-numeric leading dot/plus pass through verbatim.
+        for verbatim in [
+            r#"{"Data":{"clientId":null,"MktType":"XX"}}"#,
+            r#"{"clientId":"#,
+            r#"{"clientId":.5}"#,
+            r#"{"clientId":+5}"#,
+        ] {
+            assert_eq!(
+                redacted_frame_excerpt(verbatim),
+                verbatim,
+                "non-account value must not be redacted: {verbatim}"
+            );
+        }
     }
 
     /// The bound exists so a malformed-frame storm cannot flood the sink.
     #[test]
     fn test_hollow_excerpt_is_length_bounded() {
+        // Exact 1024-byte input must pass through untouched without truncation.
+        let exact = "a".repeat(ORDER_UPDATE_EXCERPT_MAX_BYTES);
+        assert_eq!(exact.len(), 1024);
+        assert_eq!(
+            redacted_frame_excerpt(&exact),
+            exact,
+            "exact 1024-byte excerpt must not be truncated"
+        );
+
+        // Over-cap ASCII input keeps exact 1024-byte prefix + truncation marker.
+        let over = format!("HEAD{}", "x".repeat(ORDER_UPDATE_EXCERPT_MAX_BYTES + 50));
+        let out_over = redacted_frame_excerpt(&over);
+        let prefix = out_over
+            .strip_suffix("…[truncated]")
+            .expect("over-cap excerpt must end with truncation marker");
+        assert_eq!(
+            prefix.len(),
+            ORDER_UPDATE_EXCERPT_MAX_BYTES,
+            "truncated prefix must keep exact max byte budget"
+        );
+        assert!(prefix.starts_with("HEAD"));
+        assert_eq!(prefix, &over[..ORDER_UPDATE_EXCERPT_MAX_BYTES]);
+
         let raw = format!(r#"{{"Data":{{"Remarks":"{}"}}}}"#, "x".repeat(4096));
         let out = redacted_frame_excerpt(&raw);
         assert!(

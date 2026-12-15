@@ -98,7 +98,8 @@ impl FeedGapRow {
     /// IST midnight of the gap start: the day the gap belongs to.
     #[must_use]
     pub const fn trading_date_ist_nanos(&self) -> i64 {
-        self.gap_start_ist_nanos - self.gap_start_ist_nanos.rem_euclid(NANOS_PER_DAY)
+        self.gap_start_ist_nanos
+            .saturating_sub(self.gap_start_ist_nanos.rem_euclid(NANOS_PER_DAY))
     }
 
     /// The gap's length in whole seconds, never negative (a clock step
@@ -365,6 +366,17 @@ impl FeedGapAuditWriter {
             return Ok(());
         }
         let Some(sender) = self.sender.as_mut() else {
+            let dropped = crate::ilp_overflow::discard_if_overflowing(
+                &mut self.buffer,
+                &mut self.pending,
+                FEED_GAP_AUDIT_TABLE,
+            );
+            if dropped > 0 {
+                anyhow::bail!(
+                    "feed_gap_audit: no ILP sender (QuestDB unreachable); {}",
+                    crate::ilp_overflow::flush_failure_context("feed_gap_audit ILP flush", dropped)
+                );
+            }
             anyhow::bail!("feed_gap_audit: no ILP sender (QuestDB unreachable)");
         };
         if let Err(err) = sender.flush(&mut self.buffer) {

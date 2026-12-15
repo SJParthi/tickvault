@@ -855,30 +855,43 @@ const MAX_RUNBOOK_FILES: usize = 1_024;
 const MAX_RUNBOOK_PREVIEW_CHARS: usize = 2_000;
 
 /// Recursive `*.md` walk (legacy `Path.rglob("*.md")` equivalent for the
-/// runbook/rules trees — no symlinked dirs exist there), bounded in depth and
-/// file count so a pathological tree cannot stall or OOM the MCP server.
-/// Returns `true` when either bound truncated the walk.
+/// runbook/rules trees — no symlinked dirs exist there), bounded in depth,
+/// file count, and total directory entries visited so a pathological tree
+/// (e.g. a non-`.md` flood) cannot stall or OOM the MCP server.
+/// Returns `true` when any bound truncated the walk.
 fn rglob_md(dir: &Path, out: &mut Vec<PathBuf>) -> bool {
-    rglob_md_bounded(dir, out, 0)
+    let mut entries_visited = 0usize;
+    rglob_md_bounded(dir, out, 0, &mut entries_visited, MAX_GREP_ENTRIES)
 }
 
-fn rglob_md_bounded(dir: &Path, out: &mut Vec<PathBuf>, depth: usize) -> bool {
-    if depth >= MAX_RUNBOOK_DEPTH || out.len() >= MAX_RUNBOOK_FILES {
+fn rglob_md_bounded(
+    dir: &Path,
+    out: &mut Vec<PathBuf>,
+    depth: usize,
+    entries_visited: &mut usize,
+    max_entries: usize,
+) -> bool {
+    if depth >= MAX_RUNBOOK_DEPTH
+        || out.len() >= MAX_RUNBOOK_FILES
+        || *entries_visited >= max_entries
+    {
         return true;
     }
     let Ok(rd) = std::fs::read_dir(dir) else {
         return false;
     };
     let mut truncated = false;
-    for entry in rd.flatten() {
-        if out.len() >= MAX_RUNBOOK_FILES {
+    for entry_res in rd {
+        if out.len() >= MAX_RUNBOOK_FILES || *entries_visited >= max_entries {
             truncated = true;
             break;
         }
+        *entries_visited = entries_visited.saturating_add(1);
+        let Ok(entry) = entry_res else { continue };
         let path = entry.path();
         let Ok(ft) = entry.file_type() else { continue };
         if ft.is_dir() {
-            if rglob_md_bounded(&path, out, depth + 1) {
+            if rglob_md_bounded(&path, out, depth + 1, entries_visited, max_entries) {
                 truncated = true;
             }
         } else if ft.is_file() {
@@ -1692,46 +1705,88 @@ pub fn tool_docker_status(ctx: &Ctx) -> Value {
 /// O(1) bounded lookup (`<= 24` direct `lstat` probes) for the latest hourly
 /// structured app log under `<logs_dir>/machine/app.<YYYY-MM-DD>-HH` written by
 /// `crates/app/src/observability.rs` on AWS production hosts.
-fn latest_machine_app_log(log_dir: &Path, date: &str) -> Option<PathBuf> {
+fn latest_machine_app_log_with_hour(log_dir: &Path, date: &str) -> Option<(PathBuf, u8)> {
     let machine_dir = log_dir.join("machine");
     for hour in (0..24u8).rev() {
         let candidate = config::pathlib_lexical(&machine_dir.join(format!("app.{date}-{hour:02}")));
         if std::fs::symlink_metadata(&candidate).is_ok_and(|m| m.is_file()) {
-            return Some(candidate);
+            return Some((candidate, hour));
         }
     }
     None
 }
 
-/// Resolves the live application log file for `date` (`YYYY-MM-DD`).
+enum AppLogSource {
+    Direct(PathBuf),
+    Hourly {
+        path: PathBuf,
+        date: String,
+        hour: u8,
+    },
+}
+
+impl AppLogSource {
+    fn path(&self) -> &Path {
+        match self {
+            Self::Direct(p) | Self::Hourly { path: p, .. } => p,
+        }
+    }
+
+    #[cfg(test)]
+    fn into_path(self) -> PathBuf {
+        match self {
+            Self::Direct(p) | Self::Hourly { path: p, .. } => p,
+        }
+    }
+}
+
+/// Resolves the live application log source for `date` (`YYYY-MM-DD`).
 ///
 /// `tracing_appender::rolling::hourly` stamps `machine/app.<YYYY-MM-DD>-HH`
 /// in UTC, so between `00:00` and `05:30` IST the live file carries `utc_date`
 /// (`ist_date - 1`). When `default_date_used` is true and `utc_date != date`,
 /// falls back to `utc_date` hourly then direct file.
+fn resolve_app_log_source(
+    log_dir: &Path,
+    date: &str,
+    utc_date: &str,
+    default_date_used: bool,
+) -> Option<AppLogSource> {
+    let direct_file = config::pathlib_lexical(&log_dir.join(format!("app.{date}.log")));
+    if std::fs::symlink_metadata(&direct_file).is_ok() {
+        return Some(AppLogSource::Direct(direct_file));
+    }
+    if let Some((path, hour)) = latest_machine_app_log_with_hour(log_dir, date) {
+        return Some(AppLogSource::Hourly {
+            path,
+            date: date.to_string(),
+            hour,
+        });
+    }
+    if default_date_used && utc_date != date {
+        if let Some((path, hour)) = latest_machine_app_log_with_hour(log_dir, utc_date) {
+            return Some(AppLogSource::Hourly {
+                path,
+                date: utc_date.to_string(),
+                hour,
+            });
+        }
+        let utc_direct_file = config::pathlib_lexical(&log_dir.join(format!("app.{utc_date}.log")));
+        if std::fs::symlink_metadata(&utc_direct_file).is_ok() {
+            return Some(AppLogSource::Direct(utc_direct_file));
+        }
+    }
+    None
+}
+
+#[cfg(test)]
 fn resolve_app_log_file(
     log_dir: &Path,
     date: &str,
     utc_date: &str,
     default_date_used: bool,
 ) -> Option<PathBuf> {
-    let direct_file = config::pathlib_lexical(&log_dir.join(format!("app.{date}.log")));
-    if std::fs::symlink_metadata(&direct_file).is_ok() {
-        return Some(direct_file);
-    }
-    if let Some(hourly) = latest_machine_app_log(log_dir, date) {
-        return Some(hourly);
-    }
-    if default_date_used && utc_date != date {
-        if let Some(hourly_utc) = latest_machine_app_log(log_dir, utc_date) {
-            return Some(hourly_utc);
-        }
-        let utc_direct_file = config::pathlib_lexical(&log_dir.join(format!("app.{utc_date}.log")));
-        if std::fs::symlink_metadata(&utc_direct_file).is_ok() {
-            return Some(utc_direct_file);
-        }
-    }
-    None
+    resolve_app_log_source(log_dir, date, utc_date, default_date_used).map(AppLogSource::into_path)
 }
 
 /// the retired reference implementation `tool_app_log_tail`.
@@ -1754,7 +1809,7 @@ pub fn tool_app_log_tail(ctx: &Ctx, limit: i64, date: Option<&str>) -> Value {
             "log_dir": log_dir.to_string_lossy(),
         });
     }
-    let Some(log_file) = resolve_app_log_file(&log_dir, &date, &utc_date, default_date_used) else {
+    let Some(source) = resolve_app_log_source(&log_dir, &date, &utc_date, default_date_used) else {
         let direct_file = config::pathlib_lexical(&log_dir.join(format!("app.{date}.log")));
         return json!({
             "ok": false,
@@ -1762,28 +1817,119 @@ pub fn tool_app_log_tail(ctx: &Ctx, limit: i64, date: Option<&str>) -> Value {
             "log_dir": log_dir.to_string_lossy(),
         });
     };
-    let (bytes, truncated) = match read_tail_capped(&log_file, LOG_READ_MAX_BYTES) {
+    let primary_path = source.path().to_path_buf();
+    let (mut bytes, mut truncated) = match read_tail_capped(&primary_path, LOG_READ_MAX_BYTES) {
         Ok(read) => read,
         Err(err) => {
             return json!({
                 "ok": false,
                 "error": err.to_string(),
-                "path": log_file.to_string_lossy(),
+                "path": primary_path.to_string_lossy(),
             });
         }
     };
     let limit = clamp_tail_limit(limit);
-    let mut bytes = bytes;
+    let limit_usize = usize::try_from(limit).unwrap_or(usize::MAX);
+    let mut total_bytes_read = bytes.len() as u64;
     let lines_read = keep_last_lines(&mut bytes, limit);
     let text = legacy_textmode(&decode_utf8_replace(&bytes));
-    let lines = legacy_file_lines(&text);
-    let tail: &[&str] = legacy_neg_slice(&lines, limit);
+    let parsed_lines = legacy_file_lines(&text);
+    let mut total_lines = if lines_read as i64 > limit {
+        lines_read
+    } else {
+        parsed_lines.len()
+    };
+    let newest_tail: Vec<String> = legacy_neg_slice(&parsed_lines, limit)
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+    let mut collected_count = newest_tail.len();
+    let mut chunks: Vec<Vec<String>> = vec![newest_tail];
+
+    // Wave-29 [M6]: when an hourly `machine/app.<date>-HH` file just rolled
+    // over and holds fewer than `limit` lines, roll backward across immediately
+    // preceding contiguous hour file(s) — including across UTC midnight
+    // (`00` -> `prev_day-23`, i.e. 05:30 IST), capped at 24 preceding hours —
+    // within the shared `LOG_READ_MAX_BYTES` budget so a rollover never blinds triage.
+    if let AppLogSource::Hourly {
+        date: file_date,
+        hour,
+        ..
+    } = source
+    {
+        let machine_dir = log_dir.join("machine");
+        let step_prev_hour = |date_str: &str, h: u8| -> Option<(String, u8)> {
+            if h > 0 {
+                return Some((date_str.to_owned(), h - 1));
+            }
+            let prev_date = chrono::NaiveDate::parse_from_str(date_str, "%Y-%m-%d")
+                .ok()
+                .and_then(|d| d.pred_opt())?;
+            Some((prev_date.format("%Y-%m-%d").to_string(), 23))
+        };
+
+        let mut cur_date = file_date;
+        let mut cur_hour = hour;
+        let mut hours_stepped: u32 = 0;
+        while hours_stepped < 24 && collected_count < limit_usize && !truncated {
+            let Some((next_date, next_hour)) = step_prev_hour(&cur_date, cur_hour) else {
+                break;
+            };
+            cur_date = next_date;
+            cur_hour = next_hour;
+            hours_stepped += 1;
+
+            let candidate =
+                config::pathlib_lexical(&machine_dir.join(format!("app.{cur_date}-{cur_hour:02}")));
+            if !std::fs::symlink_metadata(&candidate).is_ok_and(|m| m.is_file()) {
+                break;
+            }
+            let remaining_bytes = LOG_READ_MAX_BYTES.saturating_sub(total_bytes_read);
+            if remaining_bytes == 0 {
+                truncated = true;
+                break;
+            }
+            let Ok((mut prev_bytes, prev_cut)) = read_tail_capped(&candidate, remaining_bytes)
+            else {
+                break;
+            };
+            total_bytes_read = total_bytes_read.saturating_add(prev_bytes.len() as u64);
+            if prev_cut {
+                truncated = true;
+            }
+            let needed = limit_usize.saturating_sub(collected_count);
+            let needed_i64 = i64::try_from(needed).unwrap_or(LOG_TAIL_MAX_LINES);
+            let prev_lines_read = keep_last_lines(&mut prev_bytes, needed_i64);
+            let prev_text = legacy_textmode(&decode_utf8_replace(&prev_bytes));
+            let prev_parsed = legacy_file_lines(&prev_text);
+            let prev_total = if prev_lines_read as i64 > needed_i64 {
+                prev_lines_read
+            } else {
+                prev_parsed.len()
+            };
+            let prev_tail: Vec<String> = legacy_neg_slice(&prev_parsed, needed_i64)
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect();
+            total_lines = total_lines.saturating_add(prev_total);
+            collected_count = collected_count.saturating_add(prev_tail.len());
+            chunks.push(prev_tail);
+        }
+    }
+
+    chunks.reverse();
+    let mut combined: Vec<String> = Vec::with_capacity(collected_count);
+    for chunk in chunks {
+        combined.extend(chunk);
+    }
+    let tail_start = combined.len().saturating_sub(limit_usize);
+    let tail = &combined[tail_start..];
     json!({
         "ok": true,
-        "path": log_file.to_string_lossy(),
-        // Lines in the part that was read; the whole file when `truncated`
+        "path": primary_path.to_string_lossy(),
+        // Lines in the part that was read; the whole file(s) when `truncated`
         // is false.
-        "total_lines": if lines_read as i64 > limit { lines_read } else { lines.len() },
+        "total_lines": total_lines,
         "returned": tail.len(),
         "truncated": truncated,
         "lines": tail,
@@ -1842,13 +1988,33 @@ fn legacy_relative_to(path: &Path, root: &Path) -> Option<String> {
 
 const MAX_GREP_DEPTH: usize = 32;
 const MAX_GREP_FILES: usize = 10_000;
+const MAX_GREP_ENTRIES: usize = 100_000;
 const MAX_GREP_BYTES: u64 = 128 * 1024 * 1024;
 
-#[derive(Default)]
 struct GrepBudget {
     files_visited: usize,
+    entries_visited: usize,
+    max_entries: usize,
     bytes_read: u64,
     truncated: bool,
+}
+
+impl Default for GrepBudget {
+    fn default() -> Self {
+        Self::with_max_entries(MAX_GREP_ENTRIES)
+    }
+}
+
+impl GrepBudget {
+    fn with_max_entries(max_entries: usize) -> Self {
+        Self {
+            files_visited: 0,
+            entries_visited: 0,
+            max_entries,
+            bytes_read: 0,
+            truncated: false,
+        }
+    }
 }
 
 fn grep_single_file(
@@ -1928,6 +2094,7 @@ fn grep_walk(
     }
     if depth >= MAX_GREP_DEPTH
         || budget.files_visited >= MAX_GREP_FILES
+        || budget.entries_visited >= budget.max_entries
         || budget.bytes_read >= MAX_GREP_BYTES
     {
         budget.truncated = true;
@@ -1937,11 +2104,16 @@ fn grep_walk(
         return Ok(());
     };
     let mut subdirs: Vec<PathBuf> = Vec::new();
-    for entry in rd.flatten() {
-        if budget.files_visited >= MAX_GREP_FILES || budget.bytes_read >= MAX_GREP_BYTES {
+    for entry_res in rd {
+        if budget.files_visited >= MAX_GREP_FILES
+            || budget.entries_visited >= budget.max_entries
+            || budget.bytes_read >= MAX_GREP_BYTES
+        {
             budget.truncated = true;
             return Ok(());
         }
+        budget.entries_visited = budget.entries_visited.saturating_add(1);
+        let Ok(entry) = entry_res else { continue };
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
         let Ok(ft) = entry.file_type() else { continue };
@@ -2518,7 +2690,7 @@ const DESC_DOCTOR: &str = "Invoke `bash scripts/doctor.sh` and return the parsed
 const DESC_GIT: &str = "Return the last N commits on the current branch with sha/author/date/subject. Lets Claude investigate 'what changed recently' without leaving the MCP surface.";
 const DESC_API: &str = "HTTP GET against the tickvault app's own REST API (port 3001 by default). Paths: /health, /api/stats, /api/quote/{security_id}, /api/feeds/health, /api/debug/speed-health, /api/debug/cas, /api/debug/spill/status, /api/debug/logs/summary. Returns status + json (or text).";
 const DESC_DOCKER: &str = "Return `docker compose ps --format json` for the tickvault stack. Gives Claude container name/service/state/health without shelling into the host.";
-const DESC_APP_LOG: &str = "Last N lines of data/logs/app.YYYY-MM-DD.log (full INFO/DEBUG output, not just ERRORs). Optional `date` (YYYY-MM-DD) picks a different day; defaults to today UTC. Reads at most the last 32 MiB of the file and returns at most 5000 lines; `truncated` says when the file was longer.";
+const DESC_APP_LOG: &str = "Last N lines of data/logs/app.YYYY-MM-DD.log (full INFO/DEBUG output, not just ERRORs). Optional `date` (YYYY-MM-DD) picks a different day; defaults to today IST. Reads at most the last 32 MiB of the file and returns at most 5000 lines; `truncated` says when the file was longer.";
 const DESC_CLOUDWATCH: &str = "Read recent PROD logs — fully automated, no human paste/download. PREFERRED: direct CloudWatch read via a SigV4-signed HTTPS request — the ONLY input is a read-only AWS key in the env (AWS_ACCESS_KEY_ID + AWS_SECRET_ACCESS_KEY [+ AWS_SESSION_TOKEN], AWS_DEFAULT_REGION); no aws CLI, no portal, no boto3. NEXT: the operator-control dashboard's logs endpoint (TICKVAULT_PORTAL_URL + TICKVAULT_PORTAL_TOKEN). Args: minutes (lookback; SigV4 path), filter_pattern (CloudWatch filter on SigV4, substring on portal, e.g. \"ERROR\" or \"WS-GAP-05\"), limit (default 100). The AWS secret/token is NEVER logged nor returned. Clear ok=false error if no path is configured."; // secret-scan-ignore: env-var NAMES in a tool description, no credential value
 
 /// (name, description) pairs in registry order — used by the self-test.
@@ -4421,6 +4593,116 @@ mod failure_arm_tests {
         let res = tool_grep_codebase(&ctx, "SENSITIVE_NEEDLE", Some("data"), None).unwrap();
         assert_eq!(res["ok"], json!(true));
         assert_eq!(res["match_count"], json!(0));
+        drop(std::fs::remove_dir_all(&base));
+    }
+
+    #[test]
+    fn test_wave29_grep_walk_and_rglob_cap_non_matching_entries() {
+        let base = std::env::temp_dir().join(format!("tv_mcp_entries_w29_{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&base));
+        std::fs::create_dir_all(&base).unwrap();
+        for i in 0..200usize {
+            std::fs::write(base.join(format!("nonmatch_{i:03}.txt")), "hello\n").unwrap();
+        }
+
+        // 1) grep_walk increments entries_visited BEFORE file_glob/metadata/size
+        //    filtering so 200 non-matching files hit a 50-entry cap and set truncated=true.
+        let regex = regex::Regex::new("hello").unwrap();
+        let mut budget = GrepBudget::with_max_entries(50);
+        let mut matches = Vec::new();
+        grep_walk(
+            &base,
+            &base,
+            &regex,
+            Some("*.rs"),
+            200,
+            0,
+            &mut budget,
+            &mut matches,
+        )
+        .unwrap();
+        assert!(
+            budget.truncated,
+            "grep_walk must set truncated=true when non-matching entries exceed max_entries"
+        );
+        assert_eq!(budget.entries_visited, 50);
+        assert_eq!(
+            budget.files_visited, 0,
+            "non-matching files must not be opened"
+        );
+        assert!(matches.is_empty());
+
+        // 2) rglob_md_bounded likewise caps non-.md directory floods.
+        let mut md_found = Vec::new();
+        let mut md_entries_visited = 0usize;
+        let md_truncated = rglob_md_bounded(&base, &mut md_found, 0, &mut md_entries_visited, 50);
+        assert!(
+            md_truncated,
+            "rglob_md_bounded must report truncated=true on non-.md entry flood"
+        );
+        assert_eq!(md_entries_visited, 50);
+        assert!(md_found.is_empty());
+
+        drop(std::fs::remove_dir_all(&base));
+    }
+
+    #[test]
+    fn test_wave29_app_log_tail_spans_preceding_hour_and_desc_mentions_ist() {
+        let base =
+            std::env::temp_dir().join(format!("tv_mcp_hour_roll_w29_{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&base));
+        let machine = base.join("data").join("logs").join("machine");
+        std::fs::create_dir_all(&machine).unwrap();
+
+        let hour09_body: String = (0..50).map(|i| format!("h09-line{i:02}\n")).collect();
+        std::fs::write(machine.join("app.2026-12-14-09"), hour09_body).unwrap();
+        std::fs::write(
+            machine.join("app.2026-12-14-10"),
+            "h10-line00\nh10-line01\n",
+        )
+        .unwrap();
+
+        let ctx = Ctx {
+            repo_root: base.clone(),
+            cfg: config::EndpointsConfig::default(),
+        };
+        let out = tool_app_log_tail(&ctx, 20, Some("2026-12-14"));
+        assert_eq!(out["ok"], json!(true), "{out}");
+        assert_eq!(out["returned"], json!(20));
+        assert_eq!(out["total_lines"], json!(52));
+        assert_eq!(out["truncated"], json!(false));
+        assert!(
+            out["path"]
+                .as_str()
+                .unwrap_or("")
+                .ends_with("app.2026-12-14-10"),
+            "primary path should remain newest hour file: {out}"
+        );
+
+        let mut expected: Vec<Value> = (32..50).map(|i| json!(format!("h09-line{i:02}"))).collect();
+        expected.push(json!("h10-line00"));
+        expected.push(json!("h10-line01"));
+        assert_eq!(out["lines"], Value::Array(expected));
+
+        assert!(DESC_APP_LOG.contains("defaults to today IST"));
+        assert!(!DESC_APP_LOG.contains("defaults to today UTC"));
+
+        // Hostile-review R3-MEDIUM-2: midnight UTC rollover (hour 00 -> prev_day-23).
+        std::fs::write(
+            machine.join("app.2026-12-14-23"),
+            "prev23-a\nprev23-b\nprev23-c\n",
+        )
+        .unwrap();
+        std::fs::write(machine.join("app.2026-12-15-00"), "mid00-a\n").unwrap();
+        let midnight = tool_app_log_tail(&ctx, 4, Some("2026-12-15"));
+        assert_eq!(midnight["ok"], json!(true), "{midnight}");
+        assert_eq!(midnight["returned"], json!(4));
+        assert_eq!(midnight["truncated"], json!(false));
+        assert_eq!(
+            midnight["lines"],
+            json!(["prev23-a", "prev23-b", "prev23-c", "mid00-a"])
+        );
+
         drop(std::fs::remove_dir_all(&base));
     }
 }

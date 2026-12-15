@@ -429,3 +429,5 @@ pub mod wal_unapplied_ranges;
 // Stage-2 dead-WS sweep (2026-07-17): the `tick_persistence_testing` shim and
 // `spill_dir_test_lock` (both consumed only by the deleted tick benches/DHAT
 // tests) retired with the tick chain.
+#[cfg(test)]
+mod wave29_internal_boundary_test;

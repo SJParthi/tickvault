@@ -275,8 +275,7 @@ fn now_epoch_s() -> u64 {
 /// emit metrics. Returns whether the snapshot is now READY. ANY probe failure
 /// ⇒ not-ready (fail-closed; the refusal is non-destructive, so this is
 /// deliberately blunter than the watchdog's transient split).
-// FINANCIAL-TEST-EXEMPT: async I/O shell; the decision math is covered by the
-// evaluate_order_readiness + apply_probe_outcome boundary/proptest suites.
+// FINANCIAL-TEST-EXEMPT: async I/O shell; decision math covered by evaluate_order_readiness + apply_probe_outcome boundary tests
 pub async fn refresh_order_readiness(
     probe: &dyn ReadinessProbe,
     state: &OrderReadinessState,
@@ -407,8 +406,7 @@ async fn supervise_order_readiness_refresher(
 /// rather than silently disabling the gate.
 // WIRING-EXEMPT: seam handoff — the app-side boot owns the one-line spawn; the
 // trading test suite exercises it via a mock ReadinessProbe.
-// FINANCIAL-TEST-EXEMPT: scheduling loop; the pure schedule math is covered by
-// next_readiness_probe_wait_secs boundary tests.
+// FINANCIAL-TEST-EXEMPT: scheduling loop; pure schedule math covered by next_readiness_probe_wait_secs boundary tests
 pub fn spawn_order_readiness_refresher(
     probe: Arc<dyn ReadinessProbe>,
     state: Arc<OrderReadinessState>,

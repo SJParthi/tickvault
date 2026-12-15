@@ -314,9 +314,6 @@ impl CasOverlayState {
             self.active.clear();
             self.expires_at = None;
             self.armed_for_804_until = None;
-            if cleared > 0 {
-                publish_overlay_live_len(0);
-            }
             if armed {
                 let day = self.session_day_ist;
                 self.aborted_session_day = Some(day);
@@ -2980,28 +2977,258 @@ mod tests {
         // Wave-28 (WS-C1 + Reviewer 1): armed CAS disconnect with 811-814 clears
         // overlay and latches the session CAS breaker so respawn never re-sends
         // poisoned CAS subscriptions.
-        for code in [
-            DATA_API_INVALID_EXPIRY_DATE,
-            DATA_API_INVALID_DATE_FORMAT,
-            DATA_API_INVALID_SECURITY_ID,
-            DATA_API_INVALID_REQUEST,
-        ] {
-            let mut ov_bad = CasOverlayState::default();
-            let t = tokio::time::Instant::now();
-            ov_bad.active = vec![eq];
-            ov_bad.session_day_ist = 2026_1214;
-            ov_bad.expires_at = Some(t + Duration::from_secs(300));
-            ov_bad.armed_for_804_until = Some(t + CAS_804_GRACE);
-            ov_bad.on_disconnect(Some(code), t);
-            assert_eq!(ov_bad.active_len(), 0);
-            assert!(ov_bad.is_aborted_for_day(2026_1214));
-            assert_eq!(
-                cas_abort_state(),
-                (2026_1214, code),
-                "armed disconnect {code} must latch session CAS breaker"
-            );
-            reset_cas_aborted_session_day_for_test();
+        {
+            use tracing_subscriber::layer::SubscriberExt as _;
+
+            #[derive(Default)]
+            struct StageVisitor(Option<String>);
+            impl tracing::field::Visit for StageVisitor {
+                fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                    if field.name() == "stage" {
+                        self.0 = Some(value.to_owned());
+                    }
+                }
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    if field.name() == "stage" && self.0.is_none() {
+                        self.0 = Some(format!("{value:?}").trim_matches('"').to_owned());
+                    }
+                }
+            }
+            struct StageLayer(Arc<StdMutex<Vec<String>>>);
+            impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for StageLayer {
+                fn on_event(
+                    &self,
+                    event: &tracing::Event<'_>,
+                    _ctx: tracing_subscriber::layer::Context<'_, S>,
+                ) {
+                    let mut visitor = StageVisitor::default();
+                    event.record(&mut visitor);
+                    if let Some(stage) = visitor.0 {
+                        self.0.lock().expect("lock").push(stage);
+                    }
+                }
+            }
+
+            crate::test_support::keep_callsite_interest_shared();
+            for (code, expected_stage) in [
+                (DATA_API_INVALID_EXPIRY_DATE, "disconnect_811"),
+                (DATA_API_INVALID_DATE_FORMAT, "disconnect_812"),
+                (DATA_API_INVALID_SECURITY_ID, "disconnect_813"),
+                (DATA_API_INVALID_REQUEST, "disconnect_814"),
+            ] {
+                let mut ov_bad = CasOverlayState::default();
+                let t = tokio::time::Instant::now();
+                ov_bad.active = vec![eq];
+                ov_bad.session_day_ist = 2026_1214;
+                ov_bad.expires_at = Some(t + Duration::from_secs(300));
+                ov_bad.armed_for_804_until = Some(t + CAS_804_GRACE);
+                let stages = Arc::new(StdMutex::new(Vec::new()));
+                let subscriber =
+                    tracing_subscriber::registry().with(StageLayer(Arc::clone(&stages)));
+                tracing::subscriber::with_default(subscriber, || {
+                    ov_bad.on_disconnect(Some(code), t);
+                });
+                assert_eq!(
+                    stages.lock().expect("lock").as_slice(),
+                    &[expected_stage],
+                    "armed disconnect {code} must emit exact stage {expected_stage}"
+                );
+                assert_eq!(ov_bad.active_len(), 0);
+                assert!(ov_bad.is_aborted_for_day(2026_1214));
+                assert_eq!(
+                    cas_abort_state(),
+                    (2026_1214, code),
+                    "armed disconnect {code} must latch session CAS breaker"
+                );
+                reset_cas_aborted_session_day_for_test();
+            }
         }
+    }
+
+    #[tokio::test]
+    async fn test_is_aborted_for_day_zero_and_local_vs_global_latch() {
+        let _lock = CAS_ASYNC_LOCK.lock().await;
+        reset_cas_aborted_session_day_for_test();
+
+        let mut overlay = CasOverlayState::default();
+        assert!(
+            !overlay.is_aborted_for_day(0),
+            "day 0 must never be treated as aborted when global latch is 0"
+        );
+        overlay.aborted_session_day = Some(0);
+        assert!(
+            !overlay.is_aborted_for_day(0),
+            "Some(0) must never treat sentinel day 0 as aborted"
+        );
+
+        overlay.aborted_session_day = Some(2026_1208);
+        assert_eq!(cas_abort_state(), (0, 0));
+        assert!(
+            overlay.is_aborted_for_day(2026_1208),
+            "local aborted_session_day matches even when global CAS_ABORT_STATE is 0"
+        );
+        assert!(!overlay.is_aborted_for_day(2026_1209));
+
+        overlay.aborted_session_day = None;
+        CAS_ABORT_STATE.store(
+            pack_abort_state(2026_1208, DATA_API_INSTRUMENTS_EXCEED_LIMIT),
+            Ordering::Release,
+        );
+        assert!(
+            overlay.is_aborted_for_day(2026_1208),
+            "global CAS_ABORT_STATE latch matches even when local aborted_session_day is None"
+        );
+        assert!(!overlay.is_aborted_for_day(2026_1209));
+        assert!(!overlay.is_aborted_for_day(0));
+
+        reset_cas_aborted_session_day_for_test();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_send_cas_batches_paces_only_between_multiple_chunks() {
+        let _lock = CAS_ASYNC_LOCK.lock().await;
+        let (mut sock, _state) = MockCasSocket::new();
+        let mut sup = live_supervisor(DhanEndpointType::MainFeed);
+        let sink = DummySink;
+        let mut throttle = DrainThrottle::default();
+
+        let one_chunk: Vec<SubscribeInstrument> = (1..=SUBSCRIPTION_BATCH_SIZE as u64)
+            .map(|id| SubscribeInstrument {
+                security_id: id,
+                segment: ExchangeSegment::NseEquity,
+            })
+            .collect();
+        let t0 = tokio::time::Instant::now();
+        let run1 = send_cas_batches(
+            &mut sock,
+            &mut sup,
+            &sink,
+            &mut throttle,
+            CasWireOp::CasSubscribe,
+            &one_chunk,
+            t0 + Duration::from_secs(10),
+        )
+        .await;
+        assert!(!run1.failed);
+        assert_eq!(run1.sent, SUBSCRIPTION_BATCH_SIZE);
+        assert_eq!(
+            t0.elapsed(),
+            Duration::ZERO,
+            "single-chunk batch must not sleep CAS_BATCH_PACE after the final chunk"
+        );
+
+        let two_chunks: Vec<SubscribeInstrument> = (1..=(SUBSCRIPTION_BATCH_SIZE as u64 + 1))
+            .map(|id| SubscribeInstrument {
+                security_id: id,
+                segment: ExchangeSegment::NseEquity,
+            })
+            .collect();
+        let t1 = tokio::time::Instant::now();
+        let run2 = send_cas_batches(
+            &mut sock,
+            &mut sup,
+            &sink,
+            &mut throttle,
+            CasWireOp::CasSubscribe,
+            &two_chunks,
+            t1 + Duration::from_secs(10),
+        )
+        .await;
+        assert!(!run2.failed);
+        assert_eq!(run2.sent, SUBSCRIPTION_BATCH_SIZE + 1);
+        assert_eq!(
+            t1.elapsed(),
+            CAS_BATCH_PACE,
+            "two-chunk batch must sleep exactly one CAS_BATCH_PACE between chunks"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_apply_cas_subscribe_exact_5000_cap_and_prior_day_abort_clear() {
+        let _lock = CAS_ASYNC_LOCK.lock().await;
+        reset_cas_aborted_session_day_for_test();
+        let sink = DummySink;
+        let mut throttle = DrainThrottle::default();
+
+        // Exact cap: 4,900 continuous + 100 CAS == 5,000 must succeed.
+        let (mut sock1, _state1) = MockCasSocket::new();
+        let mut sup1 = live_supervisor(DhanEndpointType::MainFeed);
+        let guard_4900 = main_guard(4_900);
+        let mut overlay1 = CasOverlayState::default();
+        let cohort_100: Vec<SubscribeInstrument> = (1..=100)
+            .map(|id| SubscribeInstrument {
+                security_id: id,
+                segment: ExchangeSegment::NseEquity,
+            })
+            .collect();
+        let exp1 = tokio::time::Instant::now() + Duration::from_secs(600);
+        let (tx1, rx1) = tokio::sync::oneshot::channel();
+        let dec1 = apply_cas_subscribe(
+            &mut sock1,
+            &mut sup1,
+            &sink,
+            &mut throttle,
+            &guard_4900,
+            &mut overlay1,
+            cohort_100,
+            exp1,
+            2026_1208,
+            Some(tx1),
+        )
+        .await;
+        assert!(dec1.is_none());
+        assert_eq!(
+            rx1.await.expect("ack"),
+            CasOutcome::Applied { subscribed: 100 },
+            "exact 5,000 cap (4,900 + 100) must be applied, not refused"
+        );
+
+        // Stale prior-day (Day 1) abort latch must be cleared to (0, 0) on Day 2 subscribe.
+        CAS_ABORT_STATE.store(
+            pack_abort_state(2026_1209, DATA_API_INSTRUMENTS_EXCEED_LIMIT),
+            Ordering::Release,
+        );
+        assert_eq!(
+            cas_abort_state(),
+            (2026_1209, DATA_API_INSTRUMENTS_EXCEED_LIMIT)
+        );
+        let (mut sock2, _state2) = MockCasSocket::new();
+        let mut sup2 = live_supervisor(DhanEndpointType::MainFeed);
+        let guard_10 = main_guard(10);
+        let mut overlay2 = CasOverlayState::default();
+        let exp2 = tokio::time::Instant::now() + Duration::from_secs(600);
+        let (tx2, rx2) = tokio::sync::oneshot::channel();
+        let dec2 = apply_cas_subscribe(
+            &mut sock2,
+            &mut sup2,
+            &sink,
+            &mut throttle,
+            &guard_10,
+            &mut overlay2,
+            vec![SubscribeInstrument {
+                security_id: 1333,
+                segment: ExchangeSegment::NseEquity,
+            }],
+            exp2,
+            2026_1210,
+            Some(tx2),
+        )
+        .await;
+        assert!(dec2.is_none());
+        assert_eq!(
+            rx2.await.expect("ack"),
+            CasOutcome::Applied { subscribed: 1 }
+        );
+        assert_eq!(
+            cas_abort_state(),
+            (0, 0),
+            "Day-2 apply_cas_subscribe must clear stale Day-1 CAS_ABORT_STATE"
+        );
+        reset_cas_aborted_session_day_for_test();
     }
 
     #[test]

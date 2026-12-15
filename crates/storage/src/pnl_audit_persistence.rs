@@ -238,6 +238,7 @@ pub async fn ensure_pnl_audit_table(questdb_config: &QuestDbConfig) -> bool {
     ));
     let dedup_index = statements.len().saturating_sub(1);
     let mut keyed = false;
+    let mut all_ok = true;
     for (index, ddl) in statements.iter().enumerate() {
         match client
             .get(&base_url)
@@ -247,6 +248,7 @@ pub async fn ensure_pnl_audit_table(questdb_config: &QuestDbConfig) -> bool {
         {
             Ok(resp) if resp.status().is_success() => keyed |= index == dedup_index,
             Ok(resp) => {
+                all_ok = false;
                 let status = resp.status();
                 let body = resp.text().await.unwrap_or_default();
                 metrics::counter!("tv_pnl_audit_persist_errors_total", "stage" => "ensure_ddl")
@@ -262,6 +264,7 @@ pub async fn ensure_pnl_audit_table(questdb_config: &QuestDbConfig) -> bool {
                      missing — duplicate-row window until a later ensure succeeds)");
             }
             Err(err) => {
+                all_ok = false;
                 metrics::counter!("tv_pnl_audit_persist_errors_total", "stage" => "ensure_ddl")
                     .increment(1);
                 error!(
@@ -275,7 +278,7 @@ pub async fn ensure_pnl_audit_table(questdb_config: &QuestDbConfig) -> bool {
             }
         }
     }
-    keyed
+    all_ok && keyed
 }
 
 /// ILP-over-HTTP conf — per-flush server ACK (the 2026-07-05

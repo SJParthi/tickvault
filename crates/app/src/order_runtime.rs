@@ -1171,10 +1171,12 @@ struct BookState {
     /// HP-2: composite `(security_id, segment)` → pending PAPER order ids —
     /// the O(1) per-mark filler index. Composite since audit M7 (2026-10-04):
     /// `ManagedOrder` records its segment, so a mark on another segment of the
-    /// same numeric id finds nothing to fill. REBUILT (O(N_all_orders), cold — order events are low-rate)
-    /// via [`Self::rebuild_pending_paper`] after every order-mutating
-    /// event; per-mark reads are one HashMap lookup, zero alloc on the
-    /// no-pending path.
+    /// same numeric id finds nothing to fill. Maintained incrementally via
+    /// [`Self::insert_pending_paper`] / [`Self::remove_pending_paper`] /
+    /// [`Self::sync_pending_paper_order`] on single-order mutations, with
+    /// [`Self::rebuild_pending_paper`] (reusing bucket `Vec` buffers) reserved
+    /// for bulk boot/reconcile/sweep passes; per-mark reads are one HashMap
+    /// lookup, zero alloc on the no-pending path.
     pending_paper: HashMap<(u64, ExchangeSegment), Vec<Arc<str>>, ahash::RandomState>,
     /// Reusable scratch buffer for `process_mark`'s paper-fill loop so even the
     /// fill-triggering slow-path performs zero heap allocation (C2 companion).
@@ -1190,6 +1192,11 @@ struct BookState {
     /// before a crash restart (only active orders are persisted in the OMS
     /// checkpoint), keeping `local_reconcile` Leg 2 exact after recovery.
     restored_order_fold_baseline: HashMap<(u64, ExchangeSegment), i64>,
+    /// Count of new security ids refused by [`Self::can_admit_sid`] after
+    /// hitting [`Self::MAX_TRACKED_SIDS`] today (cleared at the daily reset).
+    /// Gates the `RISK-GAP-02` `error!` log on power-of-two counts so >25k
+    /// saturation cannot storm `errors.log` while the counter stays exact.
+    sid_refused_count: u64,
 }
 
 impl BookState {
@@ -1204,8 +1211,9 @@ impl BookState {
     /// reset was the only thing holding them, and the box being switched off
     /// at 17:30 was the backstop behind that.
     ///
-    /// `pending_paper` is deliberately NOT checked here: it is rebuilt from
-    /// scratch out of the OMS book on every order event, so capping
+    /// `pending_paper` is deliberately NOT checked here: it mirrors the OMS
+    /// active-order book (maintained incrementally on single-order paths and
+    /// rebuilt on bulk paths), so capping
     /// `OrderManagementSystem::MAX_TRACKED_ORDERS` bounds it transitively. A
     /// second check would suggest a second source of growth that does not
     /// exist.
@@ -1240,23 +1248,27 @@ impl BookState {
     /// the tripwire has room for. Two maps with different growth axes need
     /// their own bounds; conflating them is the mistake `oms/engine.rs`
     /// already had to revert once.
-    fn can_admit_sid(&self, sid: u64) -> bool {
+    fn can_admit_sid(&mut self, sid: u64) -> bool {
         if self.tripwire.contains_key(&sid) {
             return true;
         }
         let tracked = self.tripwire.len();
         if tracked >= Self::MAX_TRACKED_SIDS {
             metrics::counter!("tv_order_runtime_sid_refused_total").increment(1);
-            error!(
-                code = ErrorCode::RiskGapPositionPnl.code_str(),
-                security_id = sid,
-                tracked,
-                max = Self::MAX_TRACKED_SIDS,
-                "paper book is FULL - refusing a new security id for the segment \
-                 tripwire. Its fills are still recorded and mirrored; what is lost \
-                 is the I-P1-11 cross-segment check for this id today. Already \
-                 tracked ids are unaffected; cleared by the daily reset."
-            );
+            self.sid_refused_count = self.sid_refused_count.saturating_add(1);
+            if self.sid_refused_count.is_power_of_two() {
+                error!(
+                    code = ErrorCode::RiskGapPositionPnl.code_str(),
+                    security_id = sid,
+                    tracked,
+                    max = Self::MAX_TRACKED_SIDS,
+                    refused_total = self.sid_refused_count,
+                    "paper book is FULL - refusing a new security id for the segment \
+                     tripwire. Its fills are still recorded and mirrored; what is lost \
+                     is the I-P1-11 cross-segment check for this id today. Already \
+                     tracked ids are unaffected; cleared by the daily reset."
+                );
+            }
             return false;
         }
         true
@@ -1272,6 +1284,7 @@ impl BookState {
             reconcile_scratch: ReconcileScratch::default(),
             live_fill_exit_retry: Vec::new(),
             restored_order_fold_baseline: HashMap::new(),
+            sid_refused_count: 0,
         }
     }
 
@@ -1284,14 +1297,18 @@ impl BookState {
         self.reconcile_scratch.clear();
         self.live_fill_exit_retry.clear();
         self.restored_order_fold_baseline.clear();
+        self.sid_refused_count = 0;
     }
 
-    /// Rebuilds the sid → pending-PAPER-order index from the OMS book.
-    /// O(active-set capacity + active orders), sharing `OrderBook`'s `Arc<str>`
-    /// keys with zero `String` allocation — COLD path (called on order-mutating
-    /// events only, never per mark).
+    /// Rebuilds the `(security_id, segment)` → pending-PAPER-order index from
+    /// the OMS active set, reusing existing bucket `Vec` allocations in place
+    /// instead of dropping and reallocating them on every bulk refresh.
+    /// Empty buckets are pruned via `retain` so [`Self::has_pending_paper`]
+    /// (`contains_key`) stays exact.
     fn rebuild_pending_paper(&mut self, oms: &OrderManagementSystem) {
-        self.pending_paper.clear();
+        for ids in self.pending_paper.values_mut() {
+            ids.clear();
+        }
         for (key_arc, order) in oms.active_order_entries() {
             if key_arc.starts_with("PAPER-") {
                 self.pending_paper
@@ -1300,12 +1317,83 @@ impl BookState {
                     .push(Arc::clone(key_arc));
             }
         }
+        self.pending_paper.retain(|_, ids| !ids.is_empty());
+    }
+
+    /// O(bucket_len) incremental insert of one active `PAPER-` order into
+    /// `pending_paper`. Idempotent: a duplicate id in the same bucket is ignored.
+    fn insert_pending_paper(&mut self, key: (u64, ExchangeSegment), key_arc: Arc<str>) {
+        if !key_arc.starts_with("PAPER-") {
+            return;
+        }
+        let ids = self.pending_paper.entry(key).or_default();
+        if !ids
+            .iter()
+            .any(|existing| existing.as_ref() == key_arc.as_ref())
+        {
+            ids.push(key_arc);
+        }
+    }
+
+    /// O(bucket_len) incremental removal of one order id from `pending_paper`,
+    /// pruning the instrument key when its bucket empties so
+    /// [`Self::has_pending_paper`] (`contains_key`) stays exact.
+    fn remove_pending_paper(&mut self, key: (u64, ExchangeSegment), order_id: &str) {
+        let remove_bucket = if let Some(ids) = self.pending_paper.get_mut(&key) {
+            if let Some(pos) = ids.iter().position(|id| id.as_ref() == order_id) {
+                ids.swap_remove(pos);
+            }
+            ids.is_empty()
+        } else {
+            false
+        };
+        if remove_bucket {
+            self.pending_paper.remove(&key);
+        }
+    }
+
+    /// O(bucket_len) incremental sync of a single order id (canonical or broker
+    /// alias) against the OMS book, replacing full [`Self::rebuild_pending_paper`]
+    /// on single-order paths. Always normalises through `order.order_id` so
+    /// alias- or correlation-resolved updates never strand a terminal `PAPER-`
+    /// order in `pending_paper`.
+    fn sync_pending_paper_order(
+        &mut self,
+        oms: &OrderManagementSystem,
+        order_id: &str,
+        fallback_key: Option<(u64, ExchangeSegment)>,
+    ) {
+        if let Some(order) = oms.order(order_id) {
+            let key = (order.security_id, order.exchange_segment);
+            let canonical_id = order.order_id.as_str();
+            if let Some(fk) = fallback_key
+                && fk != key
+            {
+                self.remove_pending_paper(fk, canonical_id);
+                if order_id != canonical_id {
+                    self.remove_pending_paper(fk, order_id);
+                }
+            }
+            if canonical_id.starts_with("PAPER-") && !order.is_terminal() {
+                if let Some(key_arc) = oms.order_key_arc(canonical_id) {
+                    self.insert_pending_paper(key, key_arc);
+                }
+            } else {
+                self.remove_pending_paper(key, canonical_id);
+                if order_id != canonical_id {
+                    self.remove_pending_paper(key, order_id);
+                }
+            }
+        } else if let Some(key) = fallback_key {
+            self.remove_pending_paper(key, order_id);
+        }
     }
 
     /// O(1) per-mark check: does this composite instrument have a pending
     /// paper order?
     fn has_pending_paper(&self, sid: u64, segment: ExchangeSegment) -> bool {
-        // Entries are inserted non-empty by construction (rebuild).
+        // Entries are non-empty by construction (maintained by incremental
+        // insert/remove and `retain` in `rebuild_pending_paper`).
         self.pending_paper.contains_key(&(sid, segment))
     }
 
@@ -1847,6 +1935,7 @@ async fn run_order_runtime(
                     );
                     risk.force_halt_corrupt_state();
                     oms.force_halt_corrupt_state(u64::try_from(now_boot).unwrap_or(0));
+                    book.clear();
                     None
                 }
             }
@@ -2280,12 +2369,17 @@ async fn handle_order_update_event(
         return;
     }
     metrics::counter!("tv_order_update_events_total", "outcome" => "consumed").increment(1);
+    let mut filled_canonical_id: Option<String> = None;
+    let mut placed_close: Option<String> = None;
     match oms.handle_order_update(update) {
         Ok(Some(fill)) => {
             let order_id = fill.order_id.clone();
             if apply_fill(risk, book, &fill, ctx.leg_pnl_tx.as_ref()) {
-                advance_self_test_on_fill(oms, risk, self_test, ctx, &order_id, paper_fill).await;
+                placed_close =
+                    advance_self_test_on_fill(oms, risk, self_test, ctx, &order_id, paper_fill)
+                        .await;
             }
+            filled_canonical_id = Some(order_id);
         }
         Ok(None) => {
             // F3: a replayed/foreign fill-carrying update on an EMPTY book —
@@ -2309,10 +2403,19 @@ async fn handle_order_update_event(
             debug!(?err, order_no = %log_safe_id(&update.order_no), "order update handling error");
         }
     }
-    // HP-2: the update may have created/advanced/terminated an order (and
-    // advance_self_test_on_fill may have placed the close) — refresh the
-    // per-sid pending index (cold path; order events are low-rate).
-    book.rebuild_pending_paper(oms);
+    // HP-2: sync the affected order(s) incrementally in O(1); fall back to a
+    // Vec-reusing rebuild only for the rare non-fill update resolved via a
+    // broker alias or correlation_id whose canonical key differs from `order_no`.
+    if let Some(canonical_id) = filled_canonical_id {
+        book.sync_pending_paper_order(oms, &canonical_id, None);
+    } else if oms.order(&update.order_no).is_some() {
+        book.sync_pending_paper_order(oms, &update.order_no, None);
+    } else if !book.pending_paper.is_empty() {
+        book.rebuild_pending_paper(oms);
+    }
+    if let Some(close_id) = placed_close {
+        book.sync_pending_paper_order(oms, &close_id, None);
+    }
 }
 
 /// Arm-2 body: tripwire → self-test sid pick → mark apply → paper filler.
@@ -2360,17 +2463,18 @@ async fn process_mark(
         let today = crate::trade_safety::ist_day_now();
         if ctx.safety.blocked_on(today).is_some() {
             self_test.skip_with(today, SKIP_OUTCOME_FEED_TIME, SKIP_TEXT_FEED_TIME);
-        } else {
-            start_self_test_entry(oms, self_test, mark.security_id, mark.segment_code).await;
-            // HP-2: the entry placement changed the pending set.
-            book.rebuild_pending_paper(oms);
+        } else if let Some(entry_id) =
+            start_self_test_entry(oms, self_test, mark.security_id, mark.segment_code).await
+        {
+            // HP-2: O(1) incremental insert of the new self-test entry order.
+            book.sync_pending_paper_order(oms, &entry_id, None);
         }
     }
 
     // Runtime-side filter: only sids with a position or a pending paper
     // order reach the risk engine's market_prices map (keeps it small).
     // HP-2: both checks are O(1) lookups — NO per-mark scan/alloc over the
-    // whole order book (the pending index is rebuilt on order events).
+    // whole order book (the pending index is maintained on order events).
     // Composite lookups (audit M7): a position or pending order on another
     // segment of the same numeric id is a different instrument and must not
     // admit this mark.
@@ -2391,7 +2495,7 @@ async fn process_mark(
 
     // Next-mark paper filler (F12 fill-once: the pending index holds
     // non-terminal PAPER orders only, and a filled order goes terminal
-    // Traded + drops out on the rebuild).
+    // Traded + drops out on sync).
     // `pending_paper` is keyed on the composite `(security_id, segment)` since
     // audit M7 (2026-10-04), so a mark on a DIFFERENT segment of the same
     // numeric id finds no pending order here and cannot fill one placed on
@@ -2399,10 +2503,11 @@ async fn process_mark(
     // Until then the index was bare-sid and `segment_matches_first_seen`
     // closed that path; the key now closes it by construction.
     if paper_fill && oms.is_dry_run() && has_pending_paper {
+        let bucket_key = (mark.security_id, mark_segment);
         // C1 O(1)/zero-alloc fast path: if every pending order on this
         // instrument is a resting PAPER- LIMIT whose trigger price the mark has
         // not reached, count resting ticks without allocating or cloning a Vec.
-        let Some(ids) = book.pending_paper.get(&(mark.security_id, mark_segment)) else {
+        let Some(ids) = book.pending_paper.get(&bucket_key) else {
             return;
         };
         let all_resting = mark.price.is_finite()
@@ -2419,12 +2524,11 @@ async fn process_mark(
         }
         let mut pending = std::mem::take(&mut book.pending_scratch);
         pending.clear();
-        if let Some(ids) = book.pending_paper.get(&(mark.security_id, mark_segment)) {
+        if let Some(ids) = book.pending_paper.get(&bucket_key) {
             pending.extend(ids.iter().cloned());
         }
-        let mut any_changed = false;
         for order_id in &pending {
-            if fill_paper_order(
+            let (changed, placed_close) = fill_paper_order(
                 oms,
                 risk,
                 book,
@@ -2434,23 +2538,25 @@ async fn process_mark(
                 price,
                 mark.segment_code,
             )
-            .await
-            {
-                any_changed = true;
+            .await;
+            if changed {
+                book.sync_pending_paper_order(oms, order_id, Some(bucket_key));
+                if let Some(close_id) = placed_close {
+                    book.sync_pending_paper_order(oms, &close_id, None);
+                }
             }
         }
         pending.clear();
         book.pending_scratch = pending;
-        if any_changed {
-            book.rebuild_pending_paper(oms);
-        }
     }
 }
 
 /// Synthesize + route one paper fill through the CANONICAL arm-1 path
 /// (state machine, metrics, and fill code all exercised identically).
-/// Returns `true` when `pending_paper` should be refreshed post-loop (fill
-/// synthesized, or a stale missing/terminal id needs pruning).
+/// Returns `(changed, placed_close)` where `changed` is `true` when
+/// `pending_paper` should sync `order_id` (fill synthesized, or a stale
+/// missing/terminal id needs pruning) and `placed_close` carries any self-test
+/// close order id newly placed during fill advancement.
 // APPROVED: argument list mirrors the single-owner loop's split borrows
 #[allow(clippy::too_many_arguments)]
 async fn fill_paper_order(
@@ -2462,7 +2568,7 @@ async fn fill_paper_order(
     order_id: &str,
     mark: f64,
     segment_code: u8,
-) -> bool {
+) -> (bool, Option<String>) {
     // PAPER-prefix assertion (F12): a non-paper id in this path is a logic
     // bug — drop loudly, never synthesize a fill for a real order id.
     if !order_id.starts_with("PAPER-") {
@@ -2472,10 +2578,10 @@ async fn fill_paper_order(
             "OMS-GAP-06: paper filler reached a NON-PAPER order id — dropping \
              (synthetic fills are only ever produced for PAPER-n orders)"
         );
-        return true;
+        return (true, None);
     }
     let Some(order_ref) = oms.order(order_id) else {
-        return true;
+        return (true, None);
     };
     // Cluster H3: a LIMIT whose price the mark has not reached rests (no
     // fill); it is retried on the next mark. Not a deferral (the mark is
@@ -2483,33 +2589,35 @@ async fn fill_paper_order(
     // order costs no copy per mark.
     if mark.is_finite() && mark > 0.0 && !paper_limit_reached(order_ref, mark) {
         metrics::counter!("tv_paper_fills_resting_total").increment(1);
-        return false;
+        return (false, None);
     }
     let order = order_ref.clone();
     let Some(synthetic) = synthesize_paper_fill(&order, mark, segment_code) else {
         // F20: zero/absent/non-finite mark — defer, retry on the next mark.
         metrics::counter!("tv_paper_fills_deferred_total").increment(1);
-        return false;
+        return (false, None);
     };
     match oms.handle_order_update(&synthetic) {
         Ok(Some(fill)) => {
             metrics::counter!("tv_paper_fills_synthesized_total").increment(1);
             let filled_order_id = fill.order_id.clone();
-            if apply_fill(risk, book, &fill, ctx.leg_pnl_tx.as_ref()) {
-                advance_self_test_on_fill(oms, risk, self_test, ctx, &filled_order_id, true).await;
-            }
-            true
+            let placed_close = if apply_fill(risk, book, &fill, ctx.leg_pnl_tx.as_ref()) {
+                advance_self_test_on_fill(oms, risk, self_test, ctx, &filled_order_id, true).await
+            } else {
+                None
+            };
+            (true, placed_close)
         }
         Ok(None) => {
             metrics::counter!("tv_paper_fills_deferred_total").increment(1);
-            true
+            (true, None)
         }
         Err(err) => {
             debug!(
                 ?err,
                 order_id, "paper fill synthesis rejected by state machine"
             );
-            true
+            (true, None)
         }
     }
 }
@@ -2754,7 +2862,7 @@ async fn drive_self_test_timers(
                 // benign; the dangling-position check below still fires.
                 debug!(?err, order_id = %order_id, "self-test timeout cancel refused");
             }
-            book.rebuild_pending_paper(oms);
+            book.sync_pending_paper_order(oms, &order_id, None);
             report_dangling_self_test_position(risk, sid, "timeout");
         }
         self_test.fail(today, "timeout");
@@ -2789,7 +2897,8 @@ async fn drive_self_test_timers(
 }
 
 /// Mark-arm half: the first usable mark picks the sid and places the entry
-/// paper order (qty 1 unit, lot_size 1 → 1 lot).
+/// paper order (qty 1 unit, lot_size 1 → 1 lot). Returns the placed order id
+/// so the caller can update `pending_paper` in O(1).
 ///
 /// Cluster H4a (2026-11-28, owner: "always it shodu leb amrket roder"): a
 /// MARKET order at price 0. Dhan converts an API MARKET order to a LIMIT with
@@ -2800,7 +2909,7 @@ async fn start_self_test_entry(
     self_test: &mut SelfTestState,
     sid: u64,
     _segment_code: u8,
-) {
+) -> Option<String> {
     let request = PlaceOrderRequest {
         security_id: sid,
         exchange_segment: tickvault_common::types::ExchangeSegment::IdxI,
@@ -2817,7 +2926,9 @@ async fn start_self_test_entry(
     match oms.place_order(request).await {
         Ok(order_id) => {
             info!(order_id = %order_id, security_id = sid, "paper self-test entry order placed");
+            let placed = order_id.clone();
             self_test.phase = SelfTestPhase::AwaitingEntryFill { order_id, sid };
+            Some(placed)
         }
         Err(err) => {
             warn!(
@@ -2829,12 +2940,14 @@ async fn start_self_test_entry(
             // succeeds (a halted risk engine is irrelevant here — the
             // self-test bypasses check_order by design: it exercises the
             // OMS/fill chain, not the pre-trade gate).
+            None
         }
     }
 }
 
 /// Fill-path half: advance the state machine when one of OUR self-test
-/// orders fills.
+/// orders fills. Returns the newly placed close order id (if any) so the
+/// caller can update `pending_paper` in O(1).
 async fn advance_self_test_on_fill(
     oms: &mut OrderManagementSystem,
     risk: &RiskEngine,
@@ -2842,7 +2955,7 @@ async fn advance_self_test_on_fill(
     ctx: &RuntimeCtx,
     filled_order_id: &str,
     paper_fill_enabled: bool,
-) {
+) -> Option<String> {
     let today = ist_day_number(chrono::Utc::now().timestamp());
     match &self_test.phase {
         SelfTestPhase::AwaitingEntryFill { order_id, sid } if order_id == filled_order_id => {
@@ -2850,13 +2963,13 @@ async fn advance_self_test_on_fill(
             // IDX_I by the E4 self-test gate — see `report_dangling_self_test_position`.
             if risk.net_lots_for_in_segment(sid, ExchangeSegment::IdxI) == 0 {
                 self_test.fail(today, "entry_fill_net_lots_zero");
-                return;
+                return None;
             }
             if !paper_fill_enabled {
                 // Without the filler the close leg can never fill — end
                 // honestly rather than dangle until timeout.
                 self_test.fail(today, "paper_fill_disabled_mid_cycle");
-                return;
+                return None;
             }
             // Place the close (opposite side, same 1-lot size).
             let request = PlaceOrderRequest {
@@ -2875,10 +2988,12 @@ async fn advance_self_test_on_fill(
             match oms.place_order(request).await {
                 Ok(close_id) => {
                     info!(order_id = %close_id, security_id = sid, "paper self-test close order placed");
+                    let placed = close_id.clone();
                     self_test.phase = SelfTestPhase::AwaitingCloseFill {
                         order_id: close_id,
                         sid,
                     };
+                    Some(placed)
                 }
                 Err(err) => {
                     warn!(?err, "paper self-test close placement failed");
@@ -2887,6 +3002,7 @@ async fn advance_self_test_on_fill(
                     // of the day. Loud, never silent.
                     report_dangling_self_test_position(risk, sid, "close_placement_failed");
                     self_test.fail(today, "close_placement_failed");
+                    None
                 }
             }
         }
@@ -2915,9 +3031,11 @@ async fn advance_self_test_on_fill(
                     },
                 );
             }
+            None
         }
         _ => {
             let _ = (oms, ctx); // non-self-test fills need no advancement
+            None
         }
     }
 }
@@ -5710,5 +5828,293 @@ mod tests {
         assert!(!close_sweep_due_for_session(
             &cal, utc_sweep, sod_sweep, today, today
         ));
+    }
+
+    /// Wave-29 [O(1) & Log-Storm]: >25k tripwire saturation MUST throttle
+    /// `RISK-GAP-02` `error!` logs to powers of two (`1, 2, 4, 8, 16, ...`)
+    /// while counting every refusal and resetting at `BookState::clear`.
+    #[test]
+    fn test_can_admit_sid_power_of_two_throttles_error_logs() {
+        use std::sync::atomic::AtomicUsize;
+        use tracing_subscriber::layer::SubscriberExt;
+
+        fn keep_callsite_interest_shared() {
+            static ANCHOR: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
+            ANCHOR.get_or_init(|| {
+                tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default())
+            });
+        }
+
+        #[derive(Default)]
+        struct CodeVisitor {
+            is_risk_gap_02: bool,
+        }
+
+        impl tracing::field::Visit for CodeVisitor {
+            fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                if field.name() == "code" && value == ErrorCode::RiskGapPositionPnl.code_str() {
+                    self.is_risk_gap_02 = true;
+                }
+            }
+
+            fn record_debug(
+                &mut self,
+                _field: &tracing::field::Field,
+                _value: &dyn std::fmt::Debug,
+            ) {
+            }
+        }
+
+        struct RiskGap02Counter(Arc<AtomicUsize>);
+
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for RiskGap02Counter {
+            fn on_event(
+                &self,
+                event: &tracing::Event<'_>,
+                _ctx: tracing_subscriber::layer::Context<'_, S>,
+            ) {
+                if *event.metadata().level() != tracing::Level::ERROR {
+                    return;
+                }
+                let mut visitor = CodeVisitor::default();
+                event.record(&mut visitor);
+                if visitor.is_risk_gap_02 {
+                    self.0.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+
+        keep_callsite_interest_shared();
+        let error_logs = Arc::new(AtomicUsize::new(0));
+        let subscriber =
+            tracing_subscriber::registry().with(RiskGap02Counter(Arc::clone(&error_logs)));
+
+        let mut book = BookState::new();
+        for sid in 0..BookState::MAX_TRACKED_SIDS as u64 {
+            book.tripwire.insert(sid, 0);
+        }
+
+        tracing::subscriber::with_default(subscriber, || {
+            // Already-tracked sid is admitted without incrementing refusals or logging.
+            assert!(book.can_admit_sid(0));
+            assert_eq!(book.sid_refused_count, 0);
+            assert_eq!(error_logs.load(Ordering::Relaxed), 0);
+
+            // 16 refusals -> power-of-two logs at 1, 2, 4, 8, 16 (5 logs).
+            for i in 0..16u64 {
+                assert!(!book.can_admit_sid(100_000 + i));
+            }
+            assert_eq!(book.sid_refused_count, 16);
+            assert_eq!(
+                error_logs.load(Ordering::Relaxed),
+                5,
+                "16 refusals must emit exactly 5 power-of-two RISK-GAP-02 logs (1,2,4,8,16)"
+            );
+
+            // 17th refusal is not a power of two -> no additional log.
+            assert!(!book.can_admit_sid(200_000));
+            assert_eq!(book.sid_refused_count, 17);
+            assert_eq!(error_logs.load(Ordering::Relaxed), 5);
+
+            // Daily reset clears the refusal counter so the first refusal next day logs again.
+            book.clear();
+            assert_eq!(book.sid_refused_count, 0);
+            for sid in 0..BookState::MAX_TRACKED_SIDS as u64 {
+                book.tripwire.insert(sid, 0);
+            }
+            assert!(!book.can_admit_sid(300_000));
+            assert_eq!(book.sid_refused_count, 1);
+            assert_eq!(error_logs.load(Ordering::Relaxed), 6);
+        });
+    }
+
+    /// Wave-29 [O(1) & Log-Storm]: incremental `sync_pending_paper_order` and
+    /// Vec-reusing `rebuild_pending_paper` maintain exact parity with
+    /// `oms.active_order_entries()` across placement, self-test entry+close,
+    /// fill, cancel, and close-sweep paths.
+    #[tokio::test]
+    async fn test_pending_paper_incremental_and_rebuild_parity() {
+        use std::collections::BTreeSet;
+
+        fn assert_pending_paper_parity(book: &BookState, oms: &OrderManagementSystem) {
+            let mut expected: HashMap<(u64, ExchangeSegment), BTreeSet<String>> = HashMap::new();
+            for (key_arc, order) in oms.active_order_entries() {
+                if key_arc.starts_with("PAPER-") {
+                    expected
+                        .entry((order.security_id, order.exchange_segment))
+                        .or_default()
+                        .insert(key_arc.as_ref().to_string());
+                }
+            }
+            assert_eq!(
+                book.pending_paper.len(),
+                expected.len(),
+                "pending_paper instrument key count drifted from oms.active_order_entries()"
+            );
+            for (key, ids) in &book.pending_paper {
+                assert!(
+                    !ids.is_empty(),
+                    "pending_paper must never keep empty bucket {key:?}"
+                );
+                let actual_set: BTreeSet<String> =
+                    ids.iter().map(|id| id.as_ref().to_string()).collect();
+                assert_eq!(
+                    actual_set.len(),
+                    ids.len(),
+                    "duplicate order id in pending_paper bucket {key:?}"
+                );
+                assert_eq!(
+                    expected.get(key),
+                    Some(&actual_set),
+                    "pending_paper bucket {key:?} drifted from oms.active_order_entries()"
+                );
+            }
+        }
+
+        let ctx = make_ctx();
+        let mut oms = make_oms();
+        let mut risk = make_risk();
+        let mut book = BookState::new();
+        let mut self_test = SelfTestState::new();
+
+        // 1) Incremental inserts across multiple instruments and segments.
+        let id_a = place_paper(&mut oms, 13, TransactionType::Buy).await;
+        let id_b = place_paper(&mut oms, 13, TransactionType::Sell).await;
+        let id_c = oms
+            .place_order(PlaceOrderRequest {
+                security_id: 13,
+                exchange_segment: ExchangeSegment::NseEquity,
+                transaction_type: TransactionType::Buy,
+                order_type: OrderType::Limit,
+                product_type: ProductType::Intraday,
+                validity: OrderValidity::Day,
+                quantity: 1,
+                price: 100.0,
+                trigger_price: 0.0,
+                lot_size: 1,
+                expiry_date: None,
+            })
+            .await
+            .expect("paper equity placement"); // APPROVED: test
+        let id_d = place_paper(&mut oms, 99, TransactionType::Buy).await;
+
+        for id in [&id_a, &id_b, &id_c, &id_d] {
+            book.sync_pending_paper_order(&oms, id, None);
+        }
+        // Idempotent re-sync must not duplicate ids.
+        book.sync_pending_paper_order(&oms, &id_a, None);
+        assert_pending_paper_parity(&book, &oms);
+
+        // 2) rebuild_pending_paper reuses existing Vec heap buffers for retained buckets.
+        let key_13 = (13, ExchangeSegment::IdxI);
+        let ptr_before = book.pending_paper[&key_13].as_ptr();
+        let cap_before = book.pending_paper[&key_13].capacity();
+        book.rebuild_pending_paper(&oms);
+        assert_eq!(
+            book.pending_paper[&key_13].as_ptr(),
+            ptr_before,
+            "rebuild_pending_paper must reuse existing bucket Vec allocation"
+        );
+        assert_eq!(book.pending_paper[&key_13].capacity(), cap_before);
+        assert_pending_paper_parity(&book, &oms);
+
+        // 3) Fill via handle_order_update_event removes terminal order & prunes empty bucket.
+        let order_d = oms.order(&id_d).cloned().expect("tracked id_d"); // APPROVED: test
+        let fill_d = synthesize_paper_fill(&order_d, 100.0, 0).expect("fill_d"); // APPROVED: test
+        handle_order_update_event(
+            &mut oms,
+            &mut risk,
+            &mut book,
+            &mut self_test,
+            &ctx,
+            &fill_d,
+            true,
+        )
+        .await;
+        assert!(!book.has_pending_paper(99, ExchangeSegment::IdxI));
+        assert_pending_paper_parity(&book, &oms);
+
+        // 4) Self-test entry -> fill -> close placement -> close fill via process_mark.
+        self_test.phase = SelfTestPhase::AwaitingMark;
+        self_test.started_at = std::time::Instant::now();
+        process_mark(
+            &mut oms,
+            &mut risk,
+            &mut book,
+            &mut self_test,
+            &ctx,
+            MarkUpdate {
+                security_id: 77,
+                segment_code: ExchangeSegment::IdxI.binary_code(),
+                price: 100.0,
+            },
+            true,
+            None,
+        )
+        .await;
+        assert!(
+            book.has_pending_paper(77, ExchangeSegment::IdxI),
+            "self-test close order must enter pending_paper incrementally"
+        );
+        assert_pending_paper_parity(&book, &oms);
+
+        process_mark(
+            &mut oms,
+            &mut risk,
+            &mut book,
+            &mut self_test,
+            &ctx,
+            MarkUpdate {
+                security_id: 77,
+                segment_code: ExchangeSegment::IdxI.binary_code(),
+                price: 101.0,
+            },
+            true,
+            None,
+        )
+        .await;
+        assert_eq!(self_test.phase, SelfTestPhase::Idle);
+        assert!(!book.has_pending_paper(77, ExchangeSegment::IdxI));
+        assert_pending_paper_parity(&book, &oms);
+
+        // 5) Single-order cancel + incremental sync.
+        oms.cancel_order(&id_c)
+            .await
+            .expect("cancel paper equity order"); // APPROVED: test
+        book.sync_pending_paper_order(&oms, &id_c, None);
+        assert!(!book.has_pending_paper(13, ExchangeSegment::NseEquity));
+        assert_pending_paper_parity(&book, &oms);
+
+        // 5b) Hostile-review R3-HIGH-1 regression: non-fill terminal update
+        // arriving under a broker alias + correlation_id must remove the
+        // canonical `PAPER-*` id from `pending_paper` (never strand it).
+        let order_b = oms.order(&id_b).cloned().expect("tracked id_b"); // APPROVED: test
+        let mut alias_cancel = synthesize_paper_fill(&order_b, 100.0, 0).expect("base update"); // APPROVED: test
+        alias_cancel.order_no = "BROKER-ALIAS-999".to_owned();
+        alias_cancel.status = "CANCELLED".to_owned();
+        alias_cancel.traded_qty = 0;
+        alias_cancel.traded_price = 0.0;
+        alias_cancel.avg_traded_price = 0.0;
+        handle_order_update_event(
+            &mut oms,
+            &mut risk,
+            &mut book,
+            &mut self_test,
+            &ctx,
+            &alias_cancel,
+            true,
+        )
+        .await;
+        assert_pending_paper_parity(&book, &oms);
+        assert_eq!(
+            book.pending_paper.get(&key_13).map(Vec::len),
+            Some(1),
+            "only id_a should remain pending on key_13 after alias-resolved cancel of id_b"
+        );
+
+        // 6) Bulk market_close_sweep clears all remaining pending orders.
+        market_close_sweep(&mut oms, &mut book).await;
+        assert!(book.pending_paper.is_empty());
+        assert_pending_paper_parity(&book, &oms);
     }
 }

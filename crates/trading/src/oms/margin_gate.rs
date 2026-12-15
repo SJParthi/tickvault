@@ -362,10 +362,11 @@ pub fn decide_entry(
     // try_from is unreachable-but-fail-closed (the product / 100 always
     // fits back into i64 for percent <= 100), so a failure degrades the
     // budget to 0 (refuse) rather than panicking.
+    let pct = u64::from(tenant_budget_percent.min(100));
     let usable = if available <= 0 {
         0
     } else {
-        i64::try_from(i128::from(available) * i128::from(tenant_budget_percent) / 100).unwrap_or(0)
+        i64::try_from(i128::from(available) * i128::from(pct) / 100).unwrap_or(0)
     };
 
     // (7) The budget verdict.
@@ -1480,5 +1481,73 @@ mod tests {
         );
         gate.allow_rest_for_test();
         assert!(!gate.is_enabled());
+    }
+
+    #[test]
+    fn test_check_exit_boundary_always_allowed_even_when_disabled_or_empty_client() {
+        let gate = MarginGate::new(
+            Arc::new(OrderApiClient::new(
+                reqwest::Client::new(),
+                "http://127.0.0.1:1".to_owned(),
+                String::new(),
+            )),
+            Arc::new(StaticTokens),
+            String::new(),
+            DhanMarginGateConfig {
+                enabled: false,
+                tenant_budget_percent: 0,
+                rest_self_cap_per_sec: 0,
+            },
+        );
+        assert_eq!(gate.check_exit(), MarginVerdict::ExitAlwaysAllowed);
+    }
+
+    #[test]
+    fn test_check_entry_boundary_disabled_mismatch_and_pct_over_100_clamped() {
+        // BUG-10 regression: decide_entry clamps tenant_budget_percent to 100
+        // so u8::MAX (255) never authorizes > 100% of pooled available balance.
+        let margin = make_margin(1500.0, 0.0);
+        let funds = make_funds("C-1", 1000.0);
+        let verdict = decide_entry(&margin, &funds, "C-1", u8::MAX);
+        assert!(
+            matches!(verdict, MarginVerdict::RefusedTenantBudget(snap) if snap.usable_paise == 100_000),
+            "tenant_budget_percent=255 must clamp usable to 100% of available (100_000 paise), got {verdict:?}"
+        );
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let gate = make_gate(
+                "http://127.0.0.1:1",
+                Arc::new(StaticTokens),
+                DhanMarginGateConfig {
+                    enabled: false,
+                    tenant_budget_percent: 50,
+                    rest_self_cap_per_sec: 5,
+                },
+            );
+            let mut req = make_calc_request();
+            req.dhan_client_id = "WRONG".to_owned();
+            assert_eq!(gate.check_entry(&req).await, MarginVerdict::SkippedDisabled);
+
+            let mut enabled_gate = make_gate(
+                "http://127.0.0.1:1",
+                Arc::new(StaticTokens),
+                DhanMarginGateConfig {
+                    enabled: true,
+                    tenant_budget_percent: 50,
+                    rest_self_cap_per_sec: 5,
+                },
+            );
+            enabled_gate.allow_rest_for_test();
+            assert_eq!(
+                enabled_gate.check_entry(&req).await,
+                MarginVerdict::RefusedImplausible {
+                    reason: ImplausibleReason::ClientIdMismatch
+                }
+            );
+        });
     }
 }

@@ -240,8 +240,20 @@ impl RiskEngine {
         } else {
             0.0
         };
+        let max_daily_loss_fraction = safe_pct / 100.0;
+        let max_loss = safe_capital * max_daily_loss_fraction;
+        let invalid_loss_limit = !max_loss.is_finite();
+        if invalid_loss_limit {
+            error!(
+                code = ErrorCode::RiskGapPreTrade.code_str(),
+                capital = safe_capital,
+                max_daily_loss_percent = safe_pct,
+                "RISK-GAP-01: max daily loss threshold overflowed to non-finite — \
+                 starting HALTED (fail-closed)"
+            );
+        }
         Self {
-            max_daily_loss_fraction: safe_pct / 100.0,
+            max_daily_loss_fraction,
             max_position_lots,
             capital: safe_capital,
             positions: HashMap::with_capacity(POSITIONS_INITIAL_CAPACITY),
@@ -253,8 +265,12 @@ impl RiskEngine {
             marks_rejected: 0,
             mark_capacity_reported: false,
             total_realized_pnl: 0.0,
-            halted: false,
-            halt_reason: None,
+            halted: invalid_loss_limit,
+            halt_reason: if invalid_loss_limit {
+                Some(RiskBreach::MaxDailyLossExceeded)
+            } else {
+                None
+            },
             total_checks: 0,
             total_rejections: 0,
             alert_sink: None,
@@ -334,19 +350,21 @@ impl RiskEngine {
         // exactly why it must be kept: a guard whose siblings make it
         // unreachable is free, and the day one of those guards is relaxed is
         // the day this one is the only thing left.
-        if !total_pnl.is_finite() {
+        if !total_pnl.is_finite() || !max_loss.is_finite() {
             error!(
                 code = ErrorCode::RiskGapPreTrade.code_str(),
                 total_pnl,
-                "RISK-GAP-01: total P&L is NON-FINITE at the pre-trade gate — \
-                 REFUSING the order and halting; a poisoned book must never trade"
+                max_loss,
+                "RISK-GAP-01: total P&L or max daily loss threshold is NON-FINITE at the \
+                 pre-trade gate — REFUSING the order and halting; a poisoned book must never trade"
             );
             self.trigger_halt(RiskBreach::MaxDailyLossExceeded);
             self.total_rejections = self.total_rejections.saturating_add(1);
             return RiskCheck::Rejected {
                 breach: RiskBreach::MaxDailyLossExceeded,
                 // O(1) EXEMPT: error path, only reached on a poisoned book
-                reason: "daily P&L is not a finite number — refusing to trade".to_string(),
+                reason: "daily P&L or loss threshold is not a finite number — refusing to trade"
+                    .to_string(),
             };
         }
 
@@ -369,13 +387,15 @@ impl RiskEngine {
 
         // Check 2: Position size limit — read the COMPOSITE row so a
         // same-id/different-segment instrument can never net against this one.
+        // Widen to i64 before adding so `i32::MAX + 1` or `i32::MIN - 1` cannot
+        // saturate back inside `max_position_lots` and silently approve overflow.
         let current_pos = self
             .positions
             .get(&(security_id, segment))
             .copied()
             .unwrap_or_default();
-        let new_net = current_pos.net_lots.saturating_add(order_lots);
-        if new_net.unsigned_abs() > self.max_position_lots {
+        let new_net = i64::from(current_pos.net_lots).saturating_add(i64::from(order_lots));
+        if new_net.unsigned_abs() > u64::from(self.max_position_lots) {
             self.total_rejections = self.total_rejections.saturating_add(1);
             return RiskCheck::Rejected {
                 breach: RiskBreach::PositionSizeLimitExceeded,
@@ -463,6 +483,7 @@ impl RiskEngine {
             metrics::counter!("tv_risk_position_capacity_halt_total").increment(1);
             self.trigger_halt(RiskBreach::PositionCapacityExhausted);
         }
+        let mut realized_pnl_overflowed = false;
         let pos = self.positions.entry(key).or_default();
 
         // Check if this fill reduces or closes the position (generates realized P&L)
@@ -491,9 +512,9 @@ impl RiskEngine {
             // silently zeroing realized P&L on a close.
             let realized = pnl_per_lot * f64::from(closing_lots) * f64::from(pos.lot_size);
             // S1 overflow guard: an extreme-but-finite price can overflow either
-            // the product OR the running accumulator sum to ±inf; skipping the
-            // add (loudly) beats poisoning the accumulator the halt comparison
-            // and crash-safe snapshot read.
+            // the product OR the running accumulator sum to ±inf; keep the
+            // accumulator finite AND fail closed by latching a daily-loss halt
+            // so unmeasured extreme P&L can never continue trading.
             let next_pos_realized = pos.realized_pnl + realized;
             let next_total_realized = self.total_realized_pnl + realized;
             if realized.is_finite()
@@ -509,10 +530,11 @@ impl RiskEngine {
                     fill_price,
                     closing_lots,
                     "RISK-GAP-02: realized P&L product or accumulator overflowed to non-finite — \
-                     SKIPPED (accumulator kept finite; investigate the fill price)"
+                     failing CLOSED (halting trading; accumulator kept finite)"
                 );
                 metrics::counter!("tv_risk_fill_rejected_total", "reason" => "pnl_overflow")
                     .increment(1);
+                realized_pnl_overflowed = true;
             }
             metrics::gauge!("tv_realized_pnl").set(self.total_realized_pnl);
         }
@@ -525,10 +547,13 @@ impl RiskEngine {
         if pos.net_lots == 0 {
             pos.avg_entry_price = 0.0;
         } else if (old_lots >= 0 && filled_lots > 0) || (old_lots <= 0 && filled_lots < 0) {
-            // Adding to position: weighted average
-            let old_value = pos.avg_entry_price * f64::from(old_lots.unsigned_abs());
-            let new_value = fill_price * f64::from(filled_lots.unsigned_abs());
-            let denominator = f64::from(pos.net_lots.unsigned_abs());
+            // Adding to position: weighted average using exact widened lot
+            // magnitudes rather than saturated `pos.net_lots`.
+            let old_abs = f64::from(old_lots.unsigned_abs());
+            let filled_abs = f64::from(filled_lots.unsigned_abs());
+            let old_value = pos.avg_entry_price * old_abs;
+            let new_value = fill_price * filled_abs;
+            let denominator = old_abs + filled_abs;
             // Safety: denominator is always > 0 here because this branch only runs
             // when adding same-direction lots. Guard against division by zero anyway.
             if denominator > 0.0 {
@@ -582,6 +607,9 @@ impl RiskEngine {
         // unrealized contribution is recomputed here, after every early
         // return above (same reason as the two indexes).
         self.refresh_unrealized(key);
+        if realized_pnl_overflowed {
+            self.trigger_halt(RiskBreach::MaxDailyLossExceeded);
+        }
         self.state_revision = self.state_revision.wrapping_add(1);
     }
 
@@ -781,12 +809,13 @@ impl RiskEngine {
         // as "no loss" would silently bypass the halt. Fail CLOSED instead
         // (defense-in-depth; the record_fill/update_market_price guards make
         // this structurally unreachable with guarded inputs).
-        if !total_pnl.is_finite() {
+        if !total_pnl.is_finite() || !max_loss.is_finite() {
             error!(
                 code = ErrorCode::RiskGapPreTrade.code_str(),
                 total_pnl,
-                "RISK-GAP-01: total P&L is NON-FINITE — failing CLOSED (halt); \
-                 a poisoned book must never trade"
+                max_loss,
+                "RISK-GAP-01: total P&L or max daily loss threshold is NON-FINITE — \
+                 failing CLOSED (halt); a poisoned book must never trade"
             );
             self.trigger_halt(RiskBreach::MaxDailyLossExceeded);
             return true;
@@ -1038,8 +1067,12 @@ impl RiskEngine {
     }
 
     /// Returns the configured max daily loss amount (in rupees).
+    ///
+    /// Fails closed to `0.0` if `capital * max_daily_loss_fraction` overflows
+    /// to a non-finite float.
     pub fn max_daily_loss_amount(&self) -> f64 {
-        self.capital * self.max_daily_loss_fraction
+        let amount = self.capital * self.max_daily_loss_fraction;
+        if amount.is_finite() { amount } else { 0.0 }
     }
 
     // -----------------------------------------------------------------------
@@ -1222,7 +1255,7 @@ impl RiskEngine {
     /// `order_side_wiring_guard` scans the prefix before the FIRST
     /// `#[cfg(test)]` marker, so this attr must not precede the halt fn.
     #[cfg(test)]
-    // TEST-EXEMPT: cfg(test)-only accumulator poison helper (exercised by the fail-closed halt test)
+    // FINANCIAL-TEST-EXEMPT: test-only fault-injection helper
     pub(crate) fn poison_realized_pnl_for_test(&mut self, value: f64) {
         self.total_realized_pnl = value;
     }

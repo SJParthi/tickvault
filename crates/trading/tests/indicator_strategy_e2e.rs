@@ -583,6 +583,56 @@ fn test_engine_sma_slides_window() {
     );
 }
 
+#[test]
+fn test_allocated_slots_boundary_zero_and_cap() {
+    let mut engine = IndicatorEngine::new(IndicatorParams::default());
+    assert_eq!(
+        engine.allocated_slots(),
+        0,
+        "fresh engine starts at zero allocated slots"
+    );
+
+    // Rejected non-finite tick leaves allocated_slots at 0.
+    let _ = engine.update(&make_simple_tick(1, f32::NAN));
+    assert_eq!(engine.allocated_slots(), 0);
+
+    // Fill to exact capacity and verify cap saturation cannot exceed MAX_INDICATOR_INSTRUMENTS.
+    for i in 0..MAX_INDICATOR_INSTRUMENTS {
+        let id = (1_u64 << 62) + i as u64;
+        let snap = engine.update(&make_simple_tick(id, 100.0));
+        assert!(snap.ema_fast > 0.0);
+    }
+    assert_eq!(engine.allocated_slots(), MAX_INDICATOR_INSTRUMENTS);
+
+    // Additional distinct security IDs past capacity remain pinned at cap.
+    for extra in 0..4_u64 {
+        let overflow_id = (1_u64 << 62) + MAX_INDICATOR_INSTRUMENTS as u64 + extra;
+        let snap = engine.update(&make_simple_tick(overflow_id, 250.0));
+        assert_eq!(snap.ema_fast, 0.0);
+        assert!(!snap.is_warm);
+    }
+    assert_eq!(engine.allocated_slots(), MAX_INDICATOR_INSTRUMENTS);
+}
+
+#[test]
+fn test_warmup_from_candles_boundary_empty_and_small() {
+    let mut engine = IndicatorEngine::new(IndicatorParams::default());
+
+    // Empty slice burns 0 slots and processes 0 candles.
+    assert_eq!(engine.warmup_from_candles(10, &[]), 0);
+    assert_eq!(engine.allocated_slots(), 0);
+
+    // Small valid positive tick-size candle (0.05) plus non-finite/zero candles.
+    let mixed = [
+        (f64::NAN, 1.0, 0.0, 0.05, 10.0), // skipped (NaN open)
+        (0.05, 0.10, 0.05, 0.05, 10.0),   // accepted
+        (10.0, 11.0, 9.0, 0.0, 100.0),    // skipped (zero close)
+    ];
+    assert_eq!(engine.warmup_from_candles(12, &mixed), 1);
+    assert_eq!(engine.allocated_slots(), 1);
+    assert_eq!(engine.warmup_count(12), 1);
+}
+
 // =========================================================================
 // SECTION 9: INDICATOR ENGINE — VWAP
 // =========================================================================

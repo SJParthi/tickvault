@@ -129,7 +129,8 @@ impl CasSessionAuditRow {
     /// IST midnight of the checked trading day in IST epoch nanos. O(1).
     #[must_use]
     pub const fn trading_date_ist_nanos(&self) -> i64 {
-        self.day_ist_nanos - self.day_ist_nanos.rem_euclid(NANOS_PER_DAY)
+        self.day_ist_nanos
+            .saturating_sub(self.day_ist_nanos.rem_euclid(NANOS_PER_DAY))
     }
 
     /// Computes IST epoch nanos from UTC Unix seconds. O(1).

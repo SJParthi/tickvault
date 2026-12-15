@@ -2728,4 +2728,155 @@ mod tests {
             "unticked Day D+1 instrument must still trigger NeverTicked: {reports:?}"
         );
     }
+
+    #[test]
+    fn test_last_trade_millis_boundary_extreme_values() {
+        let mut d = detector();
+        // Untracked key -> None.
+        assert_eq!(d.last_trade_millis(NIFTY), None);
+
+        // Seeded-only key has never traded -> None.
+        assert!(d.seed(NIFTY, 1_000));
+        assert_eq!(d.last_trade_millis(NIFTY), None);
+
+        // First observation establishes snapshot volume (not a trade).
+        let _ = d.observe(obs(NIFTY, 1_000, 100, 0, 2_000));
+        assert_eq!(d.last_trade_millis(NIFTY), None);
+
+        // Flat volume does not advance last_trade_millis.
+        let _ = d.observe(obs(NIFTY, 1_001, 100, 0, 3_000));
+        assert_eq!(d.last_trade_millis(NIFTY), None);
+
+        // Volume rise records trade timestamp.
+        let _ = d.observe(obs(NIFTY, 1_002, 101, 0, 4_000));
+        assert_eq!(d.last_trade_millis(NIFTY), Some(4_000));
+
+        // Backward volume (regression) must not update last_trade_millis.
+        let _ = d.observe(obs(NIFTY, 1_003, 50, 0, 5_000));
+        assert_eq!(d.last_trade_millis(NIFTY), Some(4_000));
+
+        // Monotonic ceiling u64::MAX on a volume rise is preserved without overflow.
+        let _ = d.observe(obs(NIFTY, 1_004, u32::MAX, 0, u64::MAX));
+        assert_eq!(d.last_trade_millis(NIFTY), Some(u64::MAX));
+
+        // Post-reset_session_keep_seeded and post-reset_session both return None.
+        d.reset_session_keep_seeded(10_000);
+        assert_eq!(d.last_trade_millis(NIFTY), None);
+        d.reset_session();
+        assert_eq!(d.last_trade_millis(NIFTY), None);
+    }
+
+    #[test]
+    fn test_suspects_loss_boundary_thresholds() {
+        let assessment = |ltt: LttVerdict, volume: VolumeVerdict, refused: bool| TickAssessment {
+            ltt,
+            volume,
+            oi: OiVerdict::Unchanged,
+            refused,
+        };
+
+        // Healthy and boundary non-anomalous variants must return false.
+        assert!(
+            !assessment(LttVerdict::FirstSight, VolumeVerdict::FirstSight, false).suspects_loss()
+        );
+        assert!(!assessment(LttVerdict::Repeated, VolumeVerdict::Unchanged, false).suspects_loss());
+        assert!(
+            !assessment(
+                LttVerdict::Advanced { by_secs: u32::MAX },
+                VolumeVerdict::Advanced { delta: u32::MAX },
+                false,
+            )
+            .suspects_loss()
+        );
+        // Capacity refusal alone does not imply packet loss.
+        assert!(
+            !assessment(LttVerdict::FirstSight, VolumeVerdict::FirstSight, true).suspects_loss()
+        );
+
+        // Minimum-magnitude backward LTT triggers suspects_loss.
+        assert!(
+            assessment(
+                LttVerdict::Backward { by_secs: 1 },
+                VolumeVerdict::Unchanged,
+                false,
+            )
+            .suspects_loss()
+        );
+        // Minimum-magnitude volume regression triggers suspects_loss.
+        assert!(
+            assessment(
+                LttVerdict::Repeated,
+                VolumeVerdict::Regressed {
+                    previous: 1,
+                    current: 0,
+                },
+                false,
+            )
+            .suspects_loss()
+        );
+        // Suspected volume gap triggers suspects_loss.
+        assert!(
+            assessment(
+                LttVerdict::Advanced { by_secs: 1 },
+                VolumeVerdict::SuspectedGap {
+                    delta: 1,
+                    baseline: 0,
+                },
+                false,
+            )
+            .suspects_loss()
+        );
+        // Both anomalous simultaneously still returns true.
+        assert!(
+            assessment(
+                LttVerdict::Backward { by_secs: u32::MAX },
+                VolumeVerdict::Regressed {
+                    previous: u32::MAX,
+                    current: 0,
+                },
+                false,
+            )
+            .suspects_loss()
+        );
+    }
+
+    #[test]
+    fn test_scan_silence_slots_boundary_limits() {
+        let mut d = TickGapDetector::with_capacity(4, DetectorConfig::default());
+
+        // Empty detector emits zero reports at both time extremes.
+        let mut seen = Vec::new();
+        d.scan_silence_slots(0, |slot, report| seen.push((slot, report)));
+        d.scan_silence_slots(u64::MAX, |slot, report| seen.push((slot, report)));
+        assert!(seen.is_empty());
+
+        // Seed two instruments and verify dense 0..n slot assignment plus saturating time bounds.
+        assert!(d.seed(NIFTY, 10_000));
+        assert!(d.seed(BANKNIFTY, 20_000));
+
+        // now_millis < seeded timestamp saturates silent_millis to 0 without underflow.
+        d.scan_silence_slots(5_000, |slot, report| seen.push((slot, report)));
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].0, 0);
+        assert_eq!(seen[0].1.key, NIFTY);
+        assert_eq!(seen[0].1.silent_millis, 0);
+        assert_eq!(seen[1].0, 1);
+        assert_eq!(seen[1].1.key, BANKNIFTY);
+        assert_eq!(seen[1].1.silent_millis, 0);
+
+        // Extreme now_millis == u64::MAX computes saturating silent_millis without panic.
+        seen.clear();
+        d.scan_silence_slots(u64::MAX, |slot, report| seen.push((slot, report)));
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].1.silent_millis, u64::MAX - 10_000);
+        assert_eq!(seen[0].1.verdict, SilenceVerdict::NeverTicked);
+        assert_eq!(seen[1].1.silent_millis, u64::MAX - 20_000);
+        assert_eq!(seen[1].1.verdict, SilenceVerdict::NeverTicked);
+
+        // Post-reset emits zero reports.
+        d.reset_session();
+        seen.clear();
+        d.scan_silence_slots(u64::MAX, |slot, report| seen.push((slot, report)));
+        assert!(seen.is_empty());
+    }
 }

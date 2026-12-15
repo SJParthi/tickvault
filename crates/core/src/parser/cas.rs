@@ -669,4 +669,26 @@ mod tests {
         };
         assert_eq!(&index_name[..usize::from(index_name_len)], b"NIFTY?50?");
     }
+
+    #[test]
+    fn test_cas_index_packet_exchange_segment_code_returns_nonzero_segment() {
+        let raw_by_id = build_cas_index_value_bytes(EXCHANGE_SEGMENT_NSE_EQ, 1333, 25_000.0);
+        let hdr_by_id = PacketHeader {
+            response_code: RESPONSE_CODE_CAS_INDEX_VALUE,
+            message_length: 12,
+            exchange_segment_code: EXCHANGE_SEGMENT_NSE_EQ,
+            security_id: 1333,
+        };
+        let by_id = parse_cas_index_value_packet(&raw_by_id, &hdr_by_id, 100)
+            .expect("valid 12B non-zero segment");
+        assert_eq!(by_id.exchange_segment_code(), EXCHANGE_SEGMENT_NSE_EQ);
+        assert_eq!(by_id.exchange_segment_code(), 1);
+
+        let raw_by_name =
+            build_cas_index_name_bytes(EXCHANGE_SEGMENT_NSE_EQ, b"NIFTY 50", 25_000.0);
+        let by_name =
+            parse_cas_index_name_packet(&raw_by_name, 200).expect("valid 33B non-zero segment");
+        assert_eq!(by_name.exchange_segment_code(), EXCHANGE_SEGMENT_NSE_EQ);
+        assert_eq!(by_name.exchange_segment_code(), 1);
+    }
 }

@@ -63,7 +63,7 @@
 //!     A foreign holder is left alone (logged at WARN, not ERROR).
 
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, anyhow};
 use aws_sdk_ssm::Client as SsmClient;
@@ -568,7 +568,7 @@ async fn try_acquire_lock_at_path(
 
     // Step 2 — read the existing holder. The version and the read instant
     // feed the takeover's write check (2026-10-01, R7).
-    let read_at = Instant::now();
+    let read_at = tokio::time::Instant::now();
     let (raw, read_v) = match get_parameter_versioned(ssm, path).await {
         Ok(Some(value)) => value,
         Ok(None) => {
@@ -847,7 +847,7 @@ async fn write_and_verify(
     payload: &str,
     host_id: &str,
     read_v: i64,
-    read_at: Instant,
+    read_at: tokio::time::Instant,
     settle: Duration,
 ) -> Result<AcquireOutcome> {
     let put_v = put_parameter(ssm, path, payload, true)
@@ -2558,6 +2558,47 @@ mod tests {
         (url, handle)
     }
 
+    /// Like [`start_ssm_stub`], but counts accepted requests and sleeps each
+    /// response's configured `delay` (after reading the request) so paused-clock
+    /// tests can hit exact virtual latency boundaries.
+    async fn start_ssm_stub_with_delays(
+        responses: Vec<(Duration, (u16, String))>,
+    ) -> (
+        String,
+        Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind delayed ssm stub");
+        let url = format!(
+            "http://127.0.0.1:{}",
+            listener.local_addr().expect("local addr").port()
+        );
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_task = Arc::clone(&hits);
+        let handle = tokio::spawn(async move {
+            for (delay, (status, body)) in responses {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut buf = vec![0u8; 8192];
+                let _ = stream.read(&mut buf).await;
+                hits_task.fetch_add(1, Ordering::SeqCst);
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                let response = format!(
+                    "HTTP/1.1 {status} STUB\r\nContent-Type: application/x-amz-json-1.1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        (url, hits, handle)
+    }
+
     /// Real `aws-sdk-ssm` client pointed at the stub (or at a
     /// connection-refused port for transport-error paths). Retries are
     /// DISABLED so each SSM call maps to exactly one stub connection.
@@ -3196,15 +3237,35 @@ mod tests {
         let ours = LockValue::new("host-a", now_unix_secs())
             .to_json()
             .expect("serialise our value");
-        let (url, _stub) = start_ssm_stub(vec![
-            get_parameter_response(&ours),
-            (200, "{}".to_string()), // DeleteParameter OK
+        let (url, hits, _stub) = start_ssm_stub_with_delays(vec![
+            (Duration::ZERO, get_parameter_response(&ours)),
+            (Duration::ZERO, (200, "{}".to_string())), // DeleteParameter OK
         ])
         .await;
         let ssm = stub_ssm_client(&url);
         release_instance_lock(&ssm, "testenv", "host-a")
             .await
             .expect("owned release must delete cleanly");
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            2,
+            "release_instance_lock must issue both GetParameter and DeleteParameter"
+        );
+
+        // 500 error from SSM must propagate as Err (not swallowed as Ok(())).
+        let (err_url, err_hits, _err_stub) = start_ssm_stub_with_delays(vec![(
+            Duration::ZERO,
+            (
+                500,
+                r#"{"__type":"InternalServerError","message":"ssm failure"}"#.to_string(),
+            ),
+        )])
+        .await;
+        let err = release_instance_lock(&stub_ssm_client(&err_url), "testenv", "host-a")
+            .await
+            .expect_err("SSM 500 during release_instance_lock must propagate Err");
+        assert!(format!("{err:#}").contains("GetParameter failed"));
+        assert_eq!(err_hits.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
@@ -3317,26 +3378,68 @@ mod tests {
         let displaced = LockValue::new("victim-host", now_unix_secs())
             .to_json()
             .expect("serialise displaced value");
-        let (url, _s1) =
-            start_ssm_stub(vec![get_parameter_response(&displaced), put_ok_response()]).await;
+        let (url, hits1, _s1) = start_ssm_stub_with_delays(vec![
+            (Duration::ZERO, get_parameter_response(&displaced)),
+            (Duration::ZERO, put_ok_response()),
+        ])
+        .await;
         force_takeover_instance_lock(&stub_ssm_client(&url), "testenv", "host-b")
             .await
             .expect("force takeover with displaced holder");
+        assert_eq!(hits1.load(Ordering::SeqCst), 2);
 
         // Lock absent: still overwrites (audit line says lock absent).
-        let (url2, _s2) =
-            start_ssm_stub(vec![get_parameter_absent_response(), put_ok_response()]).await;
+        let (url2, hits2, _s2) = start_ssm_stub_with_delays(vec![
+            (Duration::ZERO, get_parameter_absent_response()),
+            (Duration::ZERO, put_ok_response()),
+        ])
+        .await;
         force_takeover_instance_lock(&stub_ssm_client(&url2), "testenv", "host-b")
             .await
             .expect("force takeover with absent lock");
+        assert_eq!(hits2.load(Ordering::SeqCst), 2);
+
+        // PutParameter 500 error must propagate as Err (never swallowed as Ok(())).
+        let (url3, hits3, _s3) = start_ssm_stub_with_delays(vec![
+            (Duration::ZERO, get_parameter_absent_response()),
+            (
+                Duration::ZERO,
+                (
+                    500,
+                    r#"{"__type":"InternalServerError","message":"put failed"}"#.to_string(),
+                ),
+            ),
+        ])
+        .await;
+        let err = force_takeover_instance_lock(&stub_ssm_client(&url3), "testenv", "host-b")
+            .await
+            .expect_err("SSM 500 during force_takeover_instance_lock must propagate Err");
+        assert!(format!("{err:#}").contains("force-takeover failed"));
+        assert_eq!(hits3.load(Ordering::SeqCst), 2);
     }
 
     // -----------------------------------------------------------------------
     // spawn_instance_lock_heartbeat — lifecycle against the stub
     // -----------------------------------------------------------------------
 
+    static SHUTDOWN_LATCH_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    struct ShutdownLatchResetGuard;
+    impl Drop for ShutdownLatchResetGuard {
+        fn drop(&mut self) {
+            RELEASED_AT_SHUTDOWN.store(false, Ordering::Release);
+        }
+    }
+
     #[tokio::test]
     async fn test_instance_lock_heartbeat_shutdown_releases_and_exits() {
+        let _guard = SHUTDOWN_LATCH_TEST_LOCK.lock().await;
+        RELEASED_AT_SHUTDOWN.store(false, Ordering::Release);
+        let _reset = ShutdownLatchResetGuard;
+        assert!(
+            !lock_released_at_shutdown(),
+            "lock_released_at_shutdown() must be false before shutdown is signalled"
+        );
         // Shutdown before the first 30s renewal tick: the select! takes
         // the shutdown arm (permit stored by notify_one), flips the flag,
         // performs the final ownership-checked release, and returns.
@@ -3376,6 +3479,8 @@ mod tests {
     /// happen as `released`.
     #[tokio::test]
     async fn test_instance_lock_heartbeat_shutdown_reports_a_release_that_did_not_delete() {
+        let _guard = SHUTDOWN_LATCH_TEST_LOCK.lock().await;
+        let _reset = ShutdownLatchResetGuard;
         for (response, expected) in [
             (
                 get_parameter_response("not a lock value"),
@@ -3482,10 +3587,239 @@ mod tests {
 
     #[tokio::test]
     async fn test_ownership_lost_resolves_when_notified() {
+        use futures_util::FutureExt as _;
+
         let _guard = OWNERSHIP_LOST_TEST_LOCK.lock().await;
+        let fut = ownership_lost();
+        tokio::pin!(fut);
+        assert!(
+            fut.as_mut().now_or_never().is_none(),
+            "ownership_lost() must remain pending BEFORE OWNERSHIP_LOST.notify_one()"
+        );
         OWNERSHIP_LOST.notify_one();
-        tokio::time::timeout(Duration::from_secs(1), ownership_lost())
+        tokio::time::timeout(Duration::from_secs(1), fut)
             .await
-            .expect("ownership_lost() must resolve when a permit is stored");
+            .expect("ownership_lost() must resolve when notified");
+    }
+
+    #[test]
+    fn test_release_ttl_margin_secs_is_exact_20() {
+        assert_eq!(INSTANCE_LOCK_RELEASE_TTL_MARGIN_SECS, 20);
+    }
+
+    #[tokio::test]
+    async fn test_stale_takeover_logs_acquired_only_when_outcome_is_acquired() {
+        let stale = lock_json("dead-host", 1);
+        let ours = lock_json("host-a", now_unix_secs());
+        let peer = lock_json("peer", now_unix_secs());
+
+        // Acquired: must log "RESILIENCE-01 lock acquired (stale takeover)".
+        let acquired_sink = HeartbeatLogSink::default();
+        let acquired_outcome = {
+            let _log_guard = acquired_sink.install();
+            let (url, _stub) = start_ssm_stub(vec![
+                parameter_already_exists_response(),
+                get_v(&stale, 3),
+                put_ok_v(4),
+                get_v(&ours, 4),
+            ])
+            .await;
+            try_acquire_lock_at_path(
+                &stub_ssm_client(&url),
+                &compute_instance_lock_path("testenv"),
+                "host-a",
+                Duration::ZERO,
+            )
+            .await
+            .expect("acquired stale takeover")
+        };
+        assert_eq!(acquired_outcome, AcquireOutcome::Acquired);
+        let acquired_logs = acquired_sink.text();
+        assert!(
+            acquired_logs.contains("RESILIENCE-01 lock acquired (stale takeover)"),
+            "Acquired stale takeover must emit acquired info log: {acquired_logs}"
+        );
+
+        // AlreadyHeld (lost race): must NOT log "RESILIENCE-01 lock acquired (stale takeover)".
+        let lost_sink = HeartbeatLogSink::default();
+        let lost_outcome = {
+            let _log_guard = lost_sink.install();
+            let (url, _stub) = start_ssm_stub(vec![
+                parameter_already_exists_response(),
+                get_v(&stale, 3),
+                put_ok_v(4),
+                get_v(&peer, 5),
+            ])
+            .await;
+            try_acquire_lock_at_path(
+                &stub_ssm_client(&url),
+                &compute_instance_lock_path("testenv"),
+                "host-a",
+                Duration::ZERO,
+            )
+            .await
+            .expect("lost stale takeover")
+        };
+        assert_eq!(
+            lost_outcome,
+            AcquireOutcome::AlreadyHeld {
+                holder: "peer".to_string()
+            }
+        );
+        let lost_logs = lost_sink.text();
+        assert!(
+            !lost_logs.contains("RESILIENCE-01 lock acquired (stale takeover)"),
+            "AlreadyHeld stale takeover must NOT log acquired: {lost_logs}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_renew_lock_at_path_10s_settle_and_5s_ok_vs_6s_inconclusive() {
+        let ours = lock_json("host-a", now_unix_secs());
+
+        // 1. 10s Fischer settle must actually advance virtual time by >= 10s.
+        let (url_settle, _s_settle) =
+            start_ssm_stub(vec![get_v(&ours, 5), put_ok_v(6), get_v(&ours, 6)]).await;
+        let t0 = tokio::time::Instant::now();
+        let renewed = renew_instance_lock(&stub_ssm_client(&url_settle), "testenv", "host-a")
+            .await
+            .expect("renew with 10s settle");
+        assert!(renewed);
+        assert!(
+            t0.elapsed() >= Duration::from_secs(INSTANCE_LOCK_TAKEOVER_SETTLE_SECS),
+            "renew_instance_lock must sleep the 10s Fischer settle, elapsed {:?}",
+            t0.elapsed()
+        );
+
+        // 2. Exact 5s get->put window is within bound -> Ok(true).
+        let (url_5s, _hits_5s, _s_5s) = start_ssm_stub_with_delays(vec![
+            (Duration::ZERO, get_v(&ours, 5)),
+            (
+                Duration::from_secs(INSTANCE_LOCK_TAKEOVER_MAX_WINDOW_SECS),
+                put_ok_v(6),
+            ),
+            (Duration::ZERO, get_v(&ours, 6)),
+        ])
+        .await;
+        let ok_5s = renew_lock_at_path(
+            &stub_ssm_client(&url_5s),
+            "/tickvault/testenv/instance-lock",
+            "host-a",
+            Duration::ZERO,
+        )
+        .await
+        .expect("exact 5s get->put window must be Ok(true)");
+        assert!(ok_5s);
+
+        // 3. 6s get->put window exceeds 5s bound -> Err("inconclusive").
+        let (url_6s, _hits_6s, _s_6s) = start_ssm_stub_with_delays(vec![
+            (Duration::ZERO, get_v(&ours, 5)),
+            (
+                Duration::from_secs(INSTANCE_LOCK_TAKEOVER_MAX_WINDOW_SECS + 1),
+                put_ok_v(6),
+            ),
+            (Duration::ZERO, get_v(&ours, 6)),
+        ])
+        .await;
+        let err_6s = renew_lock_at_path(
+            &stub_ssm_client(&url_6s),
+            "/tickvault/testenv/instance-lock",
+            "host-a",
+            Duration::ZERO,
+        )
+        .await
+        .expect_err("6s get->put window must fail as inconclusive");
+        assert!(
+            format!("{err_6s:#}").contains("inconclusive"),
+            "6s renew failure must name inconclusive: {err_6s:#}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_write_and_verify_5s_exact_ok_vs_6s_err() {
+        let ours = lock_json("host-a", now_unix_secs());
+        let path = "/tickvault/testenv/instance-lock";
+
+        // Exact 5s window -> Ok(AcquireOutcome::Acquired).
+        let (url_5s, _hits_5s, _s_5s) = start_ssm_stub_with_delays(vec![
+            (
+                Duration::from_secs(INSTANCE_LOCK_TAKEOVER_MAX_WINDOW_SECS),
+                put_ok_v(4),
+            ),
+            (Duration::ZERO, get_v(&ours, 4)),
+        ])
+        .await;
+        let read_at_5s = tokio::time::Instant::now();
+        let outcome_5s = write_and_verify(
+            &stub_ssm_client(&url_5s),
+            path,
+            &ours,
+            "host-a",
+            3,
+            read_at_5s,
+            Duration::ZERO,
+        )
+        .await
+        .expect("exact 5s takeover window must succeed");
+        assert_eq!(outcome_5s, AcquireOutcome::Acquired);
+
+        // 6s window -> Err("takeover unverified").
+        let (url_6s, _hits_6s, _s_6s) = start_ssm_stub_with_delays(vec![
+            (
+                Duration::from_secs(INSTANCE_LOCK_TAKEOVER_MAX_WINDOW_SECS + 1),
+                put_ok_v(4),
+            ),
+            (Duration::ZERO, get_v(&ours, 4)),
+        ])
+        .await;
+        let read_at_6s = tokio::time::Instant::now();
+        let err_6s = write_and_verify(
+            &stub_ssm_client(&url_6s),
+            path,
+            &ours,
+            "host-a",
+            3,
+            read_at_6s,
+            Duration::ZERO,
+        )
+        .await
+        .expect_err("6s takeover window must fail as unverified");
+        assert!(
+            format!("{err_6s:#}").contains("takeover unverified"),
+            "6s write_and_verify error must name takeover unverified: {err_6s:#}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_release_lock_at_path_2s_exact_deleted_vs_3s_skipped_unsafe() {
+        let ours = lock_json("host-a", now_unix_secs());
+        let path = "/tickvault/testenv/instance-lock";
+
+        // Exact 2s GetParameter latency -> Deleted (2 requests: Get + Delete).
+        let (url_2s, hits_2s, _s_2s) = start_ssm_stub_with_delays(vec![
+            (
+                Duration::from_secs(INSTANCE_LOCK_RELEASE_MAX_GET_SECS),
+                get_parameter_response(&ours),
+            ),
+            (Duration::ZERO, (200, "{}".to_string())),
+        ])
+        .await;
+        let found_2s = release_lock_at_path(&stub_ssm_client(&url_2s), path, "host-a")
+            .await
+            .expect("exact 2s get latency must delete");
+        assert_eq!(found_2s, ReleaseFound::Deleted);
+        assert_eq!(hits_2s.load(Ordering::SeqCst), 2);
+
+        // 3s GetParameter latency -> SkippedUnsafe (1 request: Get only, no Delete).
+        let (url_3s, hits_3s, _s_3s) = start_ssm_stub_with_delays(vec![(
+            Duration::from_secs(INSTANCE_LOCK_RELEASE_MAX_GET_SECS + 1),
+            get_parameter_response(&ours),
+        )])
+        .await;
+        let found_3s = release_lock_at_path(&stub_ssm_client(&url_3s), path, "host-a")
+            .await
+            .expect("3s get latency must skip delete safely");
+        assert_eq!(found_3s, ReleaseFound::SkippedUnsafe);
+        assert_eq!(hits_3s.load(Ordering::SeqCst), 1);
     }
 }
