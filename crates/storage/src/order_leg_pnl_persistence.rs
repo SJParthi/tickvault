@@ -35,7 +35,7 @@ const NANOS_PER_DAY: i64 = 86_400 * 1_000_000_000;
 
 /// Floor an IST wall-clock nanosecond timestamp to IST midnight.
 fn ist_midnight_nanos(ts_ist_nanos: i64) -> i64 {
-    ts_ist_nanos - ts_ist_nanos.rem_euclid(NANOS_PER_DAY)
+    ts_ist_nanos.saturating_sub(ts_ist_nanos.rem_euclid(NANOS_PER_DAY))
 }
 
 /// Column set (name, QuestDB type) — the designated `ts` column is separate.
@@ -59,9 +59,9 @@ const ORDER_LEG_PNL_COLUMNS: &[(&str, &str)] = &[
     ("mode", "SYMBOL"),
 ];
 
-// FINANCIAL-TEST-EXEMPT: DDL string assembly — no price/order arithmetic.
 /// Build the idempotent CREATE TABLE statement.
 #[must_use]
+// FINANCIAL-TEST-EXEMPT: DDL string assembly — no price/order arithmetic.
 pub fn order_leg_pnl_create_ddl() -> String {
     let mut cols = String::new();
     for (name, ty) in ORDER_LEG_PNL_COLUMNS {
@@ -124,6 +124,7 @@ pub async fn ensure_order_leg_pnl_table(questdb_config: &QuestDbConfig) -> bool 
     ddls.extend(order_leg_pnl_alter_ddls());
     let dedup_index = ddls.len().saturating_sub(1);
     let mut keyed = false;
+    let mut all_ok = true;
     for (index, ddl) in ddls.iter().enumerate() {
         match client
             .get(&base_url)
@@ -133,6 +134,7 @@ pub async fn ensure_order_leg_pnl_table(questdb_config: &QuestDbConfig) -> bool 
         {
             Ok(response) if response.status().is_success() => keyed |= index == dedup_index,
             Ok(response) => {
+                all_ok = false;
                 metrics::counter!("tv_order_leg_pnl_persist_errors_total", "stage" => "ensure_ddl")
                     .increment(1);
                 error!(
@@ -143,6 +145,7 @@ pub async fn ensure_order_leg_pnl_table(questdb_config: &QuestDbConfig) -> bool 
                 );
             }
             Err(err) => {
+                all_ok = false;
                 metrics::counter!("tv_order_leg_pnl_persist_errors_total", "stage" => "ensure_ddl")
                     .increment(1);
                 error!(
@@ -154,7 +157,7 @@ pub async fn ensure_order_leg_pnl_table(questdb_config: &QuestDbConfig) -> bool 
             }
         }
     }
-    keyed
+    all_ok && keyed
 }
 
 /// ILP-over-HTTP sender conf — HTTP port (9000), never the TCP ILP port.

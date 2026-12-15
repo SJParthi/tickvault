@@ -19,11 +19,15 @@
 //! real problems and MUST fire an ERROR + Telegram alert.
 //!
 //! # Test override
-//! `TEST_FORCE_IN_MARKET_HOURS` is a `#[cfg(test)]`-only atomic override so
-//! tests can pin the helper to `true` regardless of wall-clock. Production
-//! never reads it. Callers that already define their own `TEST_FORCE_*`
-//! atomic should migrate to [`set_test_force_in_market_hours`].
+//! `TEST_FORCE_IN_MARKET_HOURS` is a `#[doc(hidden)]` atomic override kept
+//! unconditional because sibling integration tests read it across crate
+//! boundaries; production never calls [`set_test_force_in_market_hours`].
+//! `TEST_FORCE_OUTSIDE_MARKET_HOURS` is strictly gated behind
+//! `#[cfg(any(test, feature = "test-support"))]` so release builds compile it
+//! out completely.
 
+#[cfg(any(test, feature = "test-support"))]
+use std::cell::Cell;
 use std::sync::{Arc, OnceLock};
 
 use crate::constants::{
@@ -98,6 +102,9 @@ pub fn is_trading_session_now() -> bool {
 /// asked about the IST date of `utc_secs`, not today. O(1).
 #[must_use]
 pub fn is_trading_session_at(utc_secs: i64) -> bool {
+    if test_force_outside_market_hours() {
+        return false;
+    }
     if TEST_FORCE_IN_MARKET_HOURS.load(std::sync::atomic::Ordering::Relaxed) {
         return true;
     }
@@ -265,6 +272,39 @@ pub fn set_test_force_in_market_hours(value: bool) {
     TEST_FORCE_IN_MARKET_HOURS.store(value, std::sync::atomic::Ordering::Relaxed);
 }
 
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    /// Thread-local test-only override: force market-hours helpers to behave as
+    /// outside market hours on the calling thread regardless of wall-clock or
+    /// `TEST_FORCE_IN_MARKET_HOURS`.
+    static TEST_FORCE_OUTSIDE_MARKET_HOURS: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Test-only thread-local override: pin market-hours helpers to outside market
+/// hours on the current thread (checked before `TEST_FORCE_IN_MARKET_HOURS` so
+/// parallel tests setting the global in-hours flag cannot interfere).
+/// Tests MUST reset back to `false` in a `Drop` guard.
+///
+/// Strictly gated behind `#[cfg(any(test, feature = "test-support"))]` so
+/// normal/release builds never compile the TLS cell or setter.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn set_test_force_outside_market_hours(value: bool) {
+    TEST_FORCE_OUTSIDE_MARKET_HOURS.with(|flag| flag.set(value));
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[inline]
+fn test_force_outside_market_hours() -> bool {
+    TEST_FORCE_OUTSIDE_MARKET_HOURS.with(Cell::get)
+}
+
+#[cfg(not(any(test, feature = "test-support")))]
+#[inline]
+const fn test_force_outside_market_hours() -> bool {
+    false
+}
+
 // ----- Pure seconds-of-day helpers (2026-10-10) ------------------------------
 //
 // Every wall-clock function below reads the clock ONCE and hands the reading to
@@ -377,6 +417,9 @@ fn secs_until_market_open_from(sec_of_day: u32) -> u64 {
 /// rebalancer ticks. Zero per-tick impact.
 #[inline]
 pub fn is_within_market_hours_ist() -> bool {
+    if test_force_outside_market_hours() {
+        return false;
+    }
     if TEST_FORCE_IN_MARKET_HOURS.load(std::sync::atomic::Ordering::Relaxed) {
         return true;
     }
@@ -412,12 +455,15 @@ pub fn is_within_market_hours_ist() -> bool {
 /// scheduler tick (≥10s cadence).
 ///
 /// # Test override
-/// Honours `TEST_FORCE_IN_MARKET_HOURS` for parity with
-/// [`is_within_market_hours_ist`] — when set, returns `true`
-/// regardless of weekday or wall-clock.
+/// Honours `TEST_FORCE_IN_MARKET_HOURS` (and `TEST_FORCE_OUTSIDE_MARKET_HOURS`
+/// under `cfg(any(test, feature = "test-support"))`) for parity with
+/// [`is_within_market_hours_ist`].
 #[inline]
 // TEST-EXEMPT: covered by the tests in this file's `tests` module (`trading_session_returns_bool_without_panic`, `trading_session_force_override_returns_true_when_set`, `trading_session_implies_market_hours`, `in_trading_session_at_*`, `is_ist_weekend_at_*`, `trading_session_helper_contains_weekend_gate`).
 pub fn is_within_trading_session_ist() -> bool {
+    if test_force_outside_market_hours() {
+        return false;
+    }
     if TEST_FORCE_IN_MARKET_HOURS.load(std::sync::atomic::Ordering::Relaxed) {
         return true;
     }
@@ -437,6 +483,9 @@ pub fn is_within_trading_session_ist() -> bool {
 /// deterministic value so tests don't sleep for hours.
 #[inline]
 pub fn secs_until_next_ist_midnight() -> u64 {
+    if test_force_outside_market_hours() {
+        return u64::from(SECONDS_PER_DAY);
+    }
     if TEST_FORCE_IN_MARKET_HOURS.load(std::sync::atomic::Ordering::Relaxed) {
         return 1;
     }
@@ -456,11 +505,18 @@ pub fn secs_until_next_ist_midnight() -> u64 {
 /// boundary.
 ///
 /// # Test override
+/// When `TEST_FORCE_OUTSIDE_MARKET_HOURS` is set (test builds only), returns
+/// 00:00 IST (`0`) so `secs_until_next_market_open_ist()` yields a positive
+/// deterministic sleep duration (`32_400` s) regardless of wall clock.
 /// When `TEST_FORCE_IN_MARKET_HOURS` is set, returns 09:30 IST
 /// (33000) — a deterministic in-market sec-of-day so tests get
 /// repeatable phase classification regardless of wall clock.
 #[inline]
 pub fn now_ist_secs_of_day() -> u32 {
+    if test_force_outside_market_hours() {
+        // Deterministic 00:00 IST for tests — strictly outside market hours.
+        return 0;
+    }
     if TEST_FORCE_IN_MARKET_HOURS.load(std::sync::atomic::Ordering::Relaxed) {
         // Deterministic 09:30 IST for tests — within OPEN phase.
         return 9 * 3600 + 30 * 60;
@@ -566,6 +622,43 @@ mod tests {
         // After reset, helper falls through to real wall-clock check;
         // we only assert no panic and a bool was produced.
         let _ = is_within_market_hours_ist();
+    }
+
+    #[test]
+    fn test_set_test_force_outside_market_hours() {
+        struct ResetOutside;
+        impl Drop for ResetOutside {
+            fn drop(&mut self) {
+                set_test_force_outside_market_hours(false);
+            }
+        }
+        // Hold the global in-hours override true so the assertion is
+        // independent of wall-clock time.
+        let _force_in = ForceHours::set(true);
+        assert!(is_within_market_hours_ist());
+
+        let _reset_outside = ResetOutside;
+        set_test_force_outside_market_hours(true);
+        assert!(
+            !is_within_market_hours_ist(),
+            "thread-local outside-hours override must force is_within_market_hours_ist() to false"
+        );
+        assert!(!is_within_trading_session_ist());
+        assert!(!is_trading_session_at(1_700_000_000));
+        assert_eq!(now_ist_secs_of_day(), 0);
+        assert_eq!(
+            secs_until_next_market_open_ist(),
+            u64::from(TICK_PERSIST_START_SECS_OF_DAY_IST)
+        );
+        assert_eq!(secs_until_next_ist_midnight(), u64::from(SECONDS_PER_DAY));
+
+        set_test_force_outside_market_hours(false);
+        assert!(
+            is_within_market_hours_ist(),
+            "clearing the outside-hours override must restore the in-hours state"
+        );
+        assert!(is_within_trading_session_ist());
+        assert_eq!(secs_until_next_market_open_ist(), 0);
     }
 
     // ----- is_within_trading_session_ist (Wave-Holiday-Gate 2026-05-09) -----

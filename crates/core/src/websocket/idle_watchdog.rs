@@ -174,9 +174,7 @@ impl IdleWatchdog {
     /// the clock, but it can arise from out-of-order bookkeeping in a caller,
     /// and moving the arm-point backwards would shorten the window.
     pub fn record_activity(&mut self, now: Instant) {
-        if now > self.last_activity {
-            self.last_activity = now;
-        }
+        self.last_activity = self.last_activity.max(now);
     }
 
     /// How long the socket has been silent as of `now`.

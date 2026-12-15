@@ -472,6 +472,17 @@ impl WsEventAuditWriter {
             return Ok(());
         }
         let Some(sender) = self.sender.as_mut() else {
+            let dropped = crate::ilp_overflow::discard_if_overflowing(
+                &mut self.buffer,
+                &mut self.pending,
+                "ws_event_audit",
+            );
+            if dropped > 0 {
+                anyhow::bail!(
+                    "ws_event_audit: no ILP sender (QuestDB unreachable); {}",
+                    crate::ilp_overflow::flush_failure_context("ws_event_audit ILP flush", dropped)
+                );
+            }
             anyhow::bail!("ws_event_audit: no ILP sender (QuestDB unreachable)");
         };
         if let Err(err) = sender.flush(&mut self.buffer) {

@@ -1338,10 +1338,17 @@ fn aligned_feed_line(f: &FeedScoreLine, name_width: usize) -> String {
     }
     if segments.is_empty() {
         // Wholly unmeasured feed: honest, not silent (audit Rule 11).
-        return format!("{}: no numbers recorded today \u{26a0}\u{fe0f}", f.name);
+        return format!(
+            "{}: no numbers recorded today \u{26a0}\u{fe0f}",
+            html_escape(&f.name)
+        );
     }
     let padded = format!("{:<name_width$}", f.name);
-    format!("<code>{padded}: {}</code>", segments.join(" \u{b7} "))
+    format!(
+        "<code>{}: {}</code>",
+        html_escape(&padded),
+        segments.join(" \u{b7} ")
+    )
 }
 
 /// One feed's segment of the optional `Incidents:` line — total blamed
@@ -1363,10 +1370,11 @@ fn incident_segment(f: &FeedScoreLine) -> String {
     if unclear > 0 {
         split.push(format!("unclear {unclear}"));
     }
+    let escaped_name = html_escape(&f.name);
     let mut s = if split.is_empty() {
-        format!("{} {total}", f.name)
+        format!("{escaped_name} {total}")
     } else {
-        format!("{} {total} ({})", f.name, split.join(" / "))
+        format!("{escaped_name} {total} ({})", split.join(" / "))
     };
     if f.stalls > 0 {
         s.push_str(&format!(" \u{b7} stalls {}", f.stalls));
@@ -1426,7 +1434,7 @@ fn format_feed_status_block(feeds: &[FeedStatusLine]) -> String {
         };
         out.push_str(&format!(
             "  {name}: {instruments} — {tick}\n",
-            name = feed.name
+            name = html_escape(&feed.name)
         ));
     }
     out
@@ -1839,6 +1847,7 @@ impl NotificationEvent {
                 // 2026-07-03 feed parity: the digest names EVERY enabled
                 // market-data feed, not just the Dhan connection count.
                 let feed_block = format_feed_status_block(feeds);
+                let trading_date_ist = html_escape(trading_date_ist);
                 format!(
                     "<b>End-of-day digest @ 15:31:30 IST</b>\n\
                      Trading date: {trading_date_ist}\n\
@@ -1859,6 +1868,7 @@ impl NotificationEvent {
                 // Operator-charter §G wording: plain English, IST 12-hour
                 // time, real numbers, no library names, no file paths
                 // (points at the portal card, not a path).
+                let trading_date_ist = html_escape(trading_date_ist);
                 let clean = *mismatches == 0 && *missing == 0 && !*degraded && *compared > 0;
                 if clean {
                     format!(
@@ -1952,12 +1962,13 @@ impl NotificationEvent {
                     // day — the run's identity date) so a forced
                     // TICKVAULT_TF_VERIFY_DATE past-day backfill's PASS
                     // card is distinguishable from today's daily check.
-                    let date = render_compact_date_ist(dhan_date_ist);
+                    let date = html_escape(&render_compact_date_ist(dhan_date_ist));
                     format!(
                         "\u{2705} Timeframe check 3:40 PM \u{b7} {date} — {candles} candles \
                          across {instruments_fmt} instruments, all match."
                     )
                 } else if status_label == "no_data" {
+                    let dhan_date_ist = html_escape(dhan_date_ist);
                     format!(
                         "\u{1f515} <b>Daily timeframe check @ 3:40 PM IST — nothing to check</b>\n\
                          Dhan day: {dhan_date_ist}\n\
@@ -1972,6 +1983,7 @@ impl NotificationEvent {
                     // tail note rides along here too (refuter round 2) —
                     // un-catch-up-able tail buckets stay unverified even on
                     // a blind day.
+                    let dhan_date_ist = html_escape(dhan_date_ist);
                     format!(
                         "\u{1f198} <b>Daily timeframe check @ 3:40 PM IST — BLIND</b>\n\
                          Dhan day: {dhan_date_ist}\n\
@@ -1983,6 +1995,7 @@ impl NotificationEvent {
                          3. Re-run the check once the database is healthy."
                     )
                 } else {
+                    let dhan_date_ist = html_escape(dhan_date_ist);
                     let coverage_note = if *degraded {
                         "\nCoverage was PARTIAL — some data could not be read, \
                          so today's check cannot vouch for everything."
@@ -2106,7 +2119,7 @@ impl NotificationEvent {
                 // trading date — a past-day backfill/rerun card
                 // (TICKVAULT_SCOREBOARD_DATE) is otherwise
                 // indistinguishable from today's and claims "won today".
-                let date = render_compact_date_ist(trading_date_ist);
+                let date = html_escape(&render_compact_date_ist(trading_date_ist));
                 let prepared = prepared_at_ms.map_or_else(String::new, |ts| {
                     format!(
                         " \u{b7} prepared {} IST",
@@ -2143,7 +2156,10 @@ impl NotificationEvent {
                         // (`no-rest-except-live-feed-2026-06-27.md` §12.10),
                         // and there is no digest to carry. The OFF line is
                         // one line, full stop.
-                        let off_line = format!("{}: OFF today (excluded from verdict)", f.name);
+                        let off_line = format!(
+                            "{}: OFF today (excluded from verdict)",
+                            html_escape(&f.name)
+                        );
                         lines.push(off_line);
                     } else {
                         lines.push(aligned_feed_line(f, name_width));
@@ -2272,6 +2288,7 @@ impl NotificationEvent {
                 connection_index,
                 sleep_secs,
             } => {
+                let feed = html_escape(feed);
                 format!(
                     "<b>WS-GAP-04 {feed} feed sleeping (slot {})</b>\nSleep for {sleep_secs}s until next NSE market open",
                     connection_index.saturating_add(1)
@@ -2282,6 +2299,7 @@ impl NotificationEvent {
                 connection_index,
                 slept_for_secs,
             } => {
+                let feed = html_escape(feed);
                 format!(
                     "<b>WS-GAP-04 {feed} feed waking (slot {})</b>\nSlept {slept_for_secs}s — attempting reconnect",
                     connection_index.saturating_add(1)
@@ -2293,6 +2311,7 @@ impl NotificationEvent {
                 remaining_secs_before,
                 threshold_secs,
             } => {
+                let feed = html_escape(feed);
                 format!(
                     "<b>AUTH-GAP-03 {feed} feed (slot {}) wake-time token renewed</b>\nRemaining before renewal: {remaining_secs_before}s (threshold {threshold_secs}s)",
                     connection_index.saturating_add(1)
@@ -2321,6 +2340,7 @@ impl NotificationEvent {
                 derivative_count,
                 underlying_count,
             } => {
+                let source = html_escape(source);
                 format!(
                     "<b>Instruments OK</b>\nSource: {source}\nDerivatives: {derivative_count}\nUnderlyings: {underlying_count}"
                 )
@@ -2345,10 +2365,11 @@ impl NotificationEvent {
             Self::IpVerificationSuccess { verified_ip } => {
                 // SECURITY: Mask the last two octets to prevent IP exposure
                 // in Telegram messages. Show only network prefix for confirmation.
-                let masked = mask_ip_for_notification(verified_ip);
+                let masked = html_escape(&mask_ip_for_notification(verified_ip));
                 format!("<b>IP verified</b> — {masked}")
             }
             Self::StaticIpBootCheckPassed { ip_flag } => {
+                let ip_flag = html_escape(ip_flag);
                 format!(
                     "<b>Static IP boot check passed</b>\nDhan reports orders allowed from this IP ({ip_flag} slot)."
                 )
@@ -2629,6 +2650,7 @@ impl NotificationEvent {
                 "<b>Circuit breaker CLOSED</b>\nOrder API calls resumed".to_string()
             }
             Self::RateLimitExhausted { limit_type } => {
+                let limit_type = html_escape(limit_type);
                 format!("<b>Rate limit EXHAUSTED</b>\nLimit: {limit_type}")
             }
             Self::RiskHalt { reason } => {
@@ -7211,5 +7233,193 @@ mod tests {
             msg.contains("treated as trading days"),
             "past-cliff body must state the live consequence: {msg}"
         );
+    }
+
+    #[test]
+    fn test_m5_chaos_html_escapes_dynamic_string_fields_in_message_body() {
+        let payload = "<bad-tag>&\"x\"</bad-tag>";
+        let escaped = "&lt;bad-tag&gt;&amp;\"x\"&lt;/bad-tag&gt;";
+        let events = vec![
+            NotificationEvent::StaticIpBootCheckPassed {
+                ip_flag: payload.to_string(),
+            },
+            NotificationEvent::RateLimitExhausted {
+                limit_type: payload.to_string(),
+            },
+            NotificationEvent::InstrumentBuildSuccess {
+                source: payload.to_string(),
+                derivative_count: 10,
+                underlying_count: 2,
+            },
+            NotificationEvent::WebSocketSleepEntered {
+                feed: payload.to_string(),
+                connection_index: 0,
+                sleep_secs: 60,
+            },
+            NotificationEvent::WebSocketSleepResumed {
+                feed: payload.to_string(),
+                connection_index: 0,
+                slept_for_secs: 60,
+            },
+            NotificationEvent::WebSocketTokenForceRenewedOnWake {
+                feed: payload.to_string(),
+                connection_index: 0,
+                remaining_secs_before: 100,
+                threshold_secs: 14_400,
+            },
+            NotificationEvent::EndOfDayDigest {
+                trading_date_ist: payload.to_string(),
+                main_feed_active: 1,
+                main_feed_total: 1,
+                token_remaining_hours: 20,
+                feeds: vec![FeedStatusLine {
+                    name: payload.to_string(),
+                    instruments: Some(10),
+                    last_tick_age_secs: Some(1),
+                }],
+            },
+            NotificationEvent::CrossVerify1mSummary {
+                trading_date_ist: payload.to_string(),
+                instruments: 1,
+                compared: 10,
+                mismatches: 0,
+                missing: 0,
+                degraded: false,
+            },
+            NotificationEvent::CrossVerify1mSummary {
+                trading_date_ist: payload.to_string(),
+                instruments: 1,
+                compared: 0,
+                mismatches: 0,
+                missing: 0,
+                degraded: false,
+            },
+            NotificationEvent::CrossVerify1mSummary {
+                trading_date_ist: payload.to_string(),
+                instruments: 1,
+                compared: 10,
+                mismatches: 1,
+                missing: 0,
+                degraded: false,
+            },
+            NotificationEvent::TfConsistencySummary {
+                dhan_date_ist: payload.to_string(),
+                instruments: 1,
+                buckets_compared: 10,
+                mismatches: 0,
+                missing_tf_rows: 0,
+                no_coverage: 0,
+                off_grid: 0,
+                duplicates: 0,
+                degraded: false,
+                truncated: false,
+                status_label: "pass".to_string(),
+                top_detail: vec![],
+            },
+            NotificationEvent::TfConsistencySummary {
+                dhan_date_ist: payload.to_string(),
+                instruments: 0,
+                buckets_compared: 0,
+                mismatches: 0,
+                missing_tf_rows: 0,
+                no_coverage: 0,
+                off_grid: 0,
+                duplicates: 0,
+                degraded: false,
+                truncated: false,
+                status_label: "no_data".to_string(),
+                top_detail: vec![],
+            },
+            NotificationEvent::TfConsistencySummary {
+                dhan_date_ist: payload.to_string(),
+                instruments: 1,
+                buckets_compared: 0,
+                mismatches: 0,
+                missing_tf_rows: 0,
+                no_coverage: 0,
+                off_grid: 0,
+                duplicates: 0,
+                degraded: true,
+                truncated: false,
+                status_label: "blind".to_string(),
+                top_detail: vec![],
+            },
+            NotificationEvent::TfConsistencySummary {
+                dhan_date_ist: payload.to_string(),
+                instruments: 1,
+                buckets_compared: 10,
+                mismatches: 1,
+                missing_tf_rows: 0,
+                no_coverage: 0,
+                off_grid: 0,
+                duplicates: 0,
+                degraded: false,
+                truncated: false,
+                status_label: "fail".to_string(),
+                top_detail: vec![],
+            },
+            NotificationEvent::DualFeedDailyScorecard {
+                trading_date_ist: payload.to_string(),
+                prepared_at_ms: None,
+                dhan: FeedScoreLine {
+                    name: payload.to_string(),
+                    ticks: 100,
+                    exclusive_minutes: -1,
+                    lag_p50_ms: 10,
+                    lag_p99_ms: 20,
+                    drops_market: 0,
+                    blame_broker: 1,
+                    blame_ours: 0,
+                    blame_unclear: 0,
+                    stalls: 0,
+                    restarts: 0,
+                    streaming_minutes: 10,
+                },
+                session_minutes: 375,
+                partial_coverage: false,
+                degraded: false,
+                early_run: false,
+                restart_partial: false,
+                dhan_feed_off: false,
+            },
+            NotificationEvent::DualFeedDailyScorecard {
+                trading_date_ist: payload.to_string(),
+                prepared_at_ms: None,
+                dhan: FeedScoreLine {
+                    name: payload.to_string(),
+                    ticks: -1,
+                    exclusive_minutes: -1,
+                    lag_p50_ms: -1,
+                    lag_p99_ms: -1,
+                    drops_market: -1,
+                    blame_broker: 0,
+                    blame_ours: 0,
+                    blame_unclear: 0,
+                    stalls: 0,
+                    restarts: 0,
+                    streaming_minutes: -1,
+                },
+                session_minutes: 375,
+                partial_coverage: false,
+                degraded: false,
+                early_run: false,
+                restart_partial: false,
+                dhan_feed_off: true,
+            },
+        ];
+
+        for event in events {
+            let rendered = event.to_message();
+            assert!(
+                !rendered.contains("<bad-tag>"),
+                "raw <bad-tag> leaked into Telegram HTML for {}: {rendered}",
+                event.topic()
+            );
+            assert!(
+                rendered.contains(escaped),
+                "escaped payload missing for {}: {rendered}",
+                event.topic()
+            );
+        }
     }
 }

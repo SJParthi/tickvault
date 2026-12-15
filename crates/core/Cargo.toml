@@ -60,6 +60,7 @@ dhat = []
 # Groww shared-master writer consumes) are now compiled unconditionally.
 
 [dev-dependencies]
+tickvault-common = { path = "../common", features = ["test-support"] }
 proptest = { workspace = true }
 criterion = { workspace = true }
 dhat = { workspace = true }

@@ -431,8 +431,10 @@ const fn is_unknown_height(height: u64) -> bool {
 #[must_use]
 pub fn prune_view(wal_dir: &Path) -> DeferredDepthSnapshot {
     let mut snap = deferred_depth().snapshot();
-    if let Some(disk) = DeferredDepthSnapshot::load(wal_dir) {
-        snap.absorb(&disk);
+    match DeferredDepthSnapshot::load_file(wal_dir) {
+        MarksFile::Loaded(disk) => snap.absorb(&disk),
+        MarksFile::Absent => {}
+        MarksFile::Rejected => snap.raise_overflow_height(u64::MAX),
     }
     snap
 }

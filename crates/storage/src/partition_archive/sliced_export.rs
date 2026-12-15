@@ -926,4 +926,50 @@ mod tests {
         assert!(join(&[b"ts,v\n1,a\n", b"ts,v\r\n2,b\r\n"], 3).is_err());
         assert!(join(&[b"", b"ts,v\n"], 3).is_err());
     }
+
+    #[test]
+    fn test_ordered_export_slice_secs_boundary_hour_day_and_empty() {
+        assert_eq!(
+            ordered_export_slice_secs("2026-11-15T09"),
+            ORDERED_EXPORT_HOUR_SLICE_SECS
+        );
+        assert_eq!(
+            ordered_export_slice_secs("2026-11-15"),
+            ORDERED_EXPORT_DAY_SLICE_SECS
+        );
+        assert_eq!(ordered_export_slice_secs(""), ORDERED_EXPORT_DAY_SLICE_SECS);
+        assert_eq!(
+            ordered_export_slice_secs("2026-11-15T09:00"),
+            ORDERED_EXPORT_DAY_SLICE_SECS
+        );
+    }
+
+    #[test]
+    fn test_ordered_export_slices_boundary_hour_day_and_malformed() {
+        let hour = ordered_export_slices("2026-11-15T09").expect("valid hour partition");
+        assert_eq!(hour.len(), 6, "60 min / 10 min = 6 slices");
+        assert_eq!(
+            hour.first().map(|s| s.0.as_str()),
+            Some("2026-11-15T09:00:00.000000Z")
+        );
+        assert_eq!(
+            hour.last().map(|s| s.1.as_str()),
+            Some("2026-11-15T10:00:00.000000Z")
+        );
+
+        let day = ordered_export_slices("2026-11-15").expect("valid day partition");
+        assert_eq!(day.len(), 24, "24 hours / 1 hour = 24 slices");
+        assert_eq!(
+            day.first().map(|s| s.0.as_str()),
+            Some("2026-11-15T00:00:00.000000Z")
+        );
+        assert_eq!(
+            day.last().map(|s| s.1.as_str()),
+            Some("2026-11-16T00:00:00.000000Z")
+        );
+
+        assert!(ordered_export_slices("").is_none());
+        assert!(ordered_export_slices("2026-99-99").is_none());
+        assert!(ordered_export_slices("2026-11-15T25").is_none());
+    }
 }

@@ -372,6 +372,7 @@ pub struct SpotBarStore {
     slots: RwLock<HashMap<SlotKey, std::sync::Arc<Slot>>>,
     middle_inserts: AtomicU64,
     dropped_over_window: AtomicU64,
+    slot_exhausted_refusals: AtomicU64,
 }
 
 impl SpotBarStore {
@@ -388,6 +389,7 @@ impl SpotBarStore {
             slots: RwLock::new(HashMap::with_capacity(8)),
             middle_inserts: AtomicU64::new(0),
             dropped_over_window: AtomicU64::new(0),
+            slot_exhausted_refusals: AtomicU64::new(0),
         }
     }
 
@@ -426,17 +428,28 @@ impl SpotBarStore {
         // point the growth becomes real and silent. Bounded by construction now,
         // and loud at the boundary rather than discovered as memory pressure.
         if slots.len() >= MAX_SPOT_BAR_SLOTS {
+            let live = slots.len();
+            // Drop the exclusive write lock BEFORE logging so readers are never
+            // stalled behind I/O formatting on capacity saturation.
+            drop(slots);
             metrics::counter!("tv_spot_bar_slots_exhausted_total").increment(1);
-            tracing::error!(
-                code = tickvault_common::error_code::ErrorCode::RamStore01Degraded.code_str(),
-                source = "spot_bar_slots_full",
-                feed = key.feed.as_str(),
-                security_id = key.security_id,
-                cap = MAX_SPOT_BAR_SLOTS,
-                live = slots.len(),
-                "spot bar store slot capacity exhausted — this instrument's bars \
-                 are NOT being retained in RAM; raise MAX_SPOT_BAR_SLOTS"
-            );
+            let refusals = self
+                .slot_exhausted_refusals
+                .fetch_add(1, Ordering::Relaxed)
+                .saturating_add(1);
+            if refusals.is_power_of_two() {
+                tracing::error!(
+                    code = tickvault_common::error_code::ErrorCode::RamStore01Degraded.code_str(),
+                    source = "spot_bar_slots_full",
+                    feed = key.feed.as_str(),
+                    security_id = key.security_id,
+                    cap = MAX_SPOT_BAR_SLOTS,
+                    live,
+                    refusals,
+                    "spot bar store slot capacity exhausted — this instrument's bars \
+                     are NOT being retained in RAM; raise MAX_SPOT_BAR_SLOTS"
+                );
+            }
             return None;
         }
         let mut rings = Vec::with_capacity(TF_COUNT);
@@ -515,13 +528,17 @@ impl SpotBarStore {
     /// contract (§28) — allocates the result Vec; never on a hot path.
     #[must_use]
     pub fn latest_n(&self, key: SlotKey, tf: TfIndex, n: usize) -> Vec<RamBar> {
-        let mut out = Vec::with_capacity(n);
+        if n == 0 {
+            return Vec::with_capacity(0);
+        }
         let Some(slot) = self.find_slot(key) else {
-            return out;
+            return Vec::with_capacity(0);
         };
         let rings = slot.rings.read();
         let ring = &rings[tf.as_ordinal()];
-        for bar in ring.bars.iter().rev().take(n) {
+        let take = n.min(ring.bars.len());
+        let mut out = Vec::with_capacity(take);
+        for bar in ring.bars.iter().rev().take(take) {
             out.push(*bar);
         }
         out
@@ -1382,5 +1399,95 @@ mod tests {
             cap as usize,
             "the retained window itself must be untouched by the refusal"
         );
+    }
+
+    #[test]
+    fn test_estimated_capacity_bytes_boundary_zero_and_u32_max() {
+        assert_eq!(estimated_capacity_bytes(0, 8), 0);
+        assert_eq!(estimated_capacity_bytes(35, 0), 0);
+        let huge = estimated_capacity_bytes(u32::MAX, u32::MAX);
+        assert!(
+            huge > 0,
+            "u32::MAX inputs must saturate without overflow panic"
+        );
+    }
+
+    #[test]
+    fn test_append_sealed_boundary_zero_days_replace_and_cap_exhausted() {
+        // spot_days=0 clamps each ring capacity to 1.
+        let store = SpotBarStore::new(0);
+        assert_eq!(
+            store.append_sealed(key(), TfIndex::M1, bar(OPEN0, 100.0)),
+            UpsertOutcome::Appended
+        );
+        assert_eq!(
+            store.append_sealed(key(), TfIndex::M1, bar(OPEN0, 101.0)),
+            UpsertOutcome::Replaced
+        );
+        assert_eq!(
+            store.bar_at(key(), TfIndex::M1, OPEN0).map(|b| b.close),
+            Some(101.0)
+        );
+        // Newer bar evicts the single resident bar at capacity=1.
+        assert_eq!(
+            store.append_sealed(key(), TfIndex::M1, bar(OPEN0 + 60, 102.0)),
+            UpsertOutcome::Appended
+        );
+        assert!(store.bar_at(key(), TfIndex::M1, OPEN0).is_none());
+        assert_eq!(
+            store
+                .bar_at(key(), TfIndex::M1, OPEN0 + 60)
+                .map(|b| b.close),
+            Some(102.0)
+        );
+    }
+
+    #[test]
+    fn test_latest_n_boundary_zero_and_usize_max_no_abort() {
+        // BUG-6 regression: usize::MAX on both empty and populated slots must
+        // NEVER attempt Vec::with_capacity(usize::MAX) and abort.
+        let store = SpotBarStore::new(1);
+        assert!(store.latest_n(key(), TfIndex::M1, 0).is_empty());
+        assert!(store.latest_n(key(), TfIndex::M1, usize::MAX).is_empty());
+
+        store.append_sealed(key(), TfIndex::M1, bar(OPEN0, 100.0));
+        store.append_sealed(key(), TfIndex::M1, bar(OPEN0 + 60, 105.0));
+        assert!(store.latest_n(key(), TfIndex::M1, 0).is_empty());
+        let all = store.latest_n(key(), TfIndex::M1, usize::MAX);
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].close, 105.0);
+        assert_eq!(all[1].close, 100.0);
+    }
+
+    #[test]
+    fn test_bar_at_boundary_missing_slot_zero_and_u32_max() {
+        let store = SpotBarStore::new(1);
+        assert!(store.bar_at(key(), TfIndex::M1, 0).is_none());
+        assert!(store.bar_at(key(), TfIndex::M1, u32::MAX).is_none());
+
+        store.append_sealed(key(), TfIndex::M1, bar(0, 50.0));
+        store.append_sealed(key(), TfIndex::M1, bar(u32::MAX, 99.0));
+        assert_eq!(
+            store.bar_at(key(), TfIndex::M1, 0).map(|b| b.close),
+            Some(50.0)
+        );
+        assert_eq!(
+            store.bar_at(key(), TfIndex::M1, u32::MAX).map(|b| b.close),
+            Some(99.0)
+        );
+        assert!(store.bar_at(key(), TfIndex::M1, 1).is_none());
+    }
+
+    #[test]
+    fn test_depth_days_boundary_empty_single_and_multi_day() {
+        let store = SpotBarStore::new(3);
+        assert_eq!(store.depth_days(key()), 0);
+
+        store.append_sealed(key(), TfIndex::M1, bar(DAY0 + 33_300, 100.0));
+        store.append_sealed(key(), TfIndex::M1, bar(DAY0 + 33_360, 101.0));
+        assert_eq!(store.depth_days(key()), 1);
+
+        store.append_sealed(key(), TfIndex::M1, bar(DAY0 + 86_400 + 33_300, 102.0));
+        assert_eq!(store.depth_days(key()), 2);
     }
 }

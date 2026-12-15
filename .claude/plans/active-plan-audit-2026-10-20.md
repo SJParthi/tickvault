@@ -3397,3 +3397,48 @@ Revert the single PR (`git revert`): restores `$62` cap, `INR_PER_USD = 85.0`, p
 #### Observability
 All 100% of metrics stay live on local `/metrics`; all 75 loss-group counters, all 6 persistence counters, all 21 `ErrorCode` filters, and all live-lane / persistence / durable-floor / SEBI audit / budget / liveness alarms continue paging SNS -> Telegram Webhook Lambda; Grafana Cloud operator dashboard queries live `Tickvault/Prod` metrics; daily budget digest reports real INR at `₹92.19/USD` against the `$54` (`₹4,978`) stop line.
 
+### Wave-29 — 2026-12-15: Extreme-Permutation Financial/OMS/Risk/DB/Audit/Logging/O(1) Hardening, Live Mutation Kill Sweep, `mutation.yml` Fix & Post-Quote-66 Grafana Polish (`common`, `core`, `trading`, `storage`, `app`, `tickvault-logs-mcp`, `.github/workflows/mutation.yml`, `deploy/grafana-cloud`)
+
+#### Design
+- **Financial, OMS & Risk Extreme-Permutation Fixes (`crates/trading`):**
+  - `indicator/` (§28 frozen boundary respected): `crates/trading/src/indicator/{engine,types}.rs` remain byte-identical to respect `operator_boundary_indicator_strategy_guard.rs` (§28); BUG-1 (SMA window eviction / `sma_period == 64` / `wilder_factor(0)` / all-NaN warmup) is documented explicitly for an operator-approved §28 lift, while non-frozen `crates/trading/tests/indicator_strategy_e2e.rs` adds boundary tests for `allocated_slots` and `warmup_from_candles`.
+  - `risk/engine.rs`: widen `check_order_in_segment` position-limit check to `i64`, compute `record_fill_in_segment` weighted-average denominator without `i32` saturation distortion, fail closed when `capital * max_daily_loss_fraction` overflows to `+inf`, and halt on overflowing realized loss.
+  - `oms/engine.rs`, `oms/engine/validation.rs`, `oms/exit_rules.rs`, `oms/margin_gate.rs`: fix non-terminal `reconcile()` overwriting `avg_traded_price` with `0.0`, stop `apply_verify_verdict` latching terminal `Traded` when fill price is invalid, short-circuit `resolve_fill_delta_price` when `old_qty == 0` (preventing `1e308` overflow swallow), validate `Limit` `Entry` brackets in `modify_super_order_leg` and `r.price > 0.0` in `validate_super_order_request`, reject `-0.0` consistently via `.to_bits()`, clamp `tenant_budget_percent.min(100)` in `decide_entry`, and power-of-two throttle `check_order_book_capacity` saturation logs.
+  - `in_mem/spot_bar_store.rs` & `in_mem/day_ohlc_tracker.rs`: bound `SpotBarStore::latest_n` `Vec::with_capacity(n.min(ring.bars.len()))` after slot lookup, drop write lock before throttled saturation error logging in `find_or_create_slot`, reject implausible prices before slot insertion in `DayOhlcTracker::update_tick_with_exchange_open`, and power-of-two throttle `DayOhlcTracker` saturation logs.
+- **Zero-Loss DB, Auditing, Logging, Notification & MCP Chaos Fixes (`crates/storage`, `crates/core`, `crates/app`, `crates/tickvault-logs-mcp`):**
+  - `storage`: add `set_marker()`/`rewind_ilp_buffer_after_error` + fix `discard_pending()` when `pending == 0` in `day_repair_audit_persistence.rs` and `partition_archive.rs`; enforce `discard_if_overflowing` when `sender` is `None` across all 10 `ilp_overflow` writers; guard non-finite `f64` before `column_f64` in `dhan_live_crossverify_persistence.rs`, `option_contract_1m_rest_persistence.rs`, `tf_consistency_audit_persistence.rs`, `feed_scoreboard_persistence.rs`; fail-closed `wal_deferred_depth::prune_view` on `MarksFile::Rejected`; track `all_ok && keyed` across all 6 financial/audit `ensure_*_table` functions; drop empty sanitized labels in `candle_contract_labels::sanitize_labels` and sanitize-before-empty-check in `index_constituency_persistence.rs`; replace `ts - ts.rem_euclid(...)` with `.saturating_sub(...)` across all 9 persistence modules (`i64::MIN` abort fix); walk `replaying/` and `refused/` + `.ndjson.*` in `seal_dlq::dlq_bytes_at`.
+  - `core/notification`: chunk >3,800-char single lines on char boundaries in `split_message_for_telegram`, rewrite `mask_phone` char-safely (eliminating UTF-8 byte-slice abort), and wrap unescaped `events.rs` string fields in `html_escape`.
+  - `app`: fix `order_update_events_boot.rs` logging `discarded = 0` on flush failure; update `observability.rs` `LogCategory::Candles` and `LiveTicks` to live module paths with a source-tree test guard; power-of-two throttle `order_runtime.rs::can_admit_sid` `RISK-GAP-02` saturation logs and maintain `pending_paper` incrementally in `O(1)` where safe.
+  - `tickvault-logs-mcp`: bound directory entries in `grep_walk` and `rglob_md_bounded`, roll backward across prior hour file in `tool_app_log_tail`, and fix stale `DESC_APP_LOG` UTC text.
+- **Live Mutation Testing (`49364875067`) Kill Sweep & `.github/workflows/mutation.yml` Timeout Fix (`common`, `core`, `trading`, `.github/workflows/mutation.yml`):**
+  - Kill all killable live surviving mutants from run `49364875067` across `operator_movers_wire.rs`, `operator_movers_universe.rs`, `moneyness.rs`, `price_precision.rs`, `multi_tf_aggregator.rs`, `pool_supervisor/cas.rs` (plus remove dead duplicate lines 317-319), `parser/cas.rs`, `frame_ring.rs`, `idle_watchdog.rs` (`.max(now)`), `market_hours_gate.rs`, `idle_probe.rs`, `order_update_connection.rs`, `notification/service.rs`, `summary_writer.rs`, and `instance_lock.rs`.
+  - Fix `.github/workflows/mutation.yml` 350m timeout by setting `CARGO_PROFILE_DEV_DEBUG: "0"`, switching to `cargo-nextest@0.9.148` (`--test-tool=nextest`), and raising weekly shards `8 -> 32` (updating `crates/common/tests/github_workflow_guard.rs` in lockstep; keeping `shell_budget_guard.rs` <= 79 lines and `tool_install_pinning_guard.rs` green).
+- **Post-Quote-66 Grafana Dashboard & Doc Honesty (`deploy/grafana-cloud`, `.claude/rules/project/aws-budget.md`, `docs/claude-rules-full/project/`):**
+  - Update Panel 11 `noValue` from `"NO DATA (STALE)"` to `"0 (OK — sparse >0)"` so healthy days do not false-alarm visually, close gapped `refId`s (`F`, `B`, `C`), align Panel 9 (`Minimum` + `reduceOptions`), fix stale comment counts in `cloudwatch_metric_filter_quota_guard.rs`, `error-code-alarms.tf`, `loss-group-alarms.tf`, and record honest AWS `DataTransfer-Regional-Bytes` reality (no fake cross-zone Terraform lever; `s3_gateway` already deployed).
+- **Financial Test Gap Burn-Down:** Add sync `#[test]` unit + boundary tests covering all 30 `NO_TEST` entries and high-risk `NO_BOUNDARY` entries, ratcheting `.claude/hooks/.financial-test-baseline` DOWN from `155` and `.claude/hooks/.test-count-baseline` UP from `19,356`.
+
+#### Edge Cases
+- `IndicatorEngine` SMA exact window transitions at `len == sma_period`, `sma_period == 1`, `sma_period == 64`, `period == 0`, and all-NaN warmup.
+- `RiskEngine` at `i32::MAX`/`i32::MIN`, `f64::MAX`, `NaN`, `±Inf`, and overflowing realized P&L.
+- `OMS` off-lot partial fills, `1e308` first fill, `0.0` non-terminal reconcile, invalid-price verify verdict, `-0.0` prices, inverted `Limit` super-order modifies, and `tenant_budget_percent > 100`.
+- Storage ILP mid-row error at `pending == 0`, `sender == None` > `MAX_PENDING_ROWS` (100,000 rows) overflow, `NaN`/`±Inf` batch injection, `i64::MIN` midnight nanos, corrupt `deferred_depth.tvdd`, empty sanitized contract symbols, and `dlq/replaying/` + `dlq/refused/` byte accounting.
+- Telegram single-line > 4096 chars, non-ASCII phone masking, HTML special chars, and MCP directory-walk flood / hourly log rollover.
+
+#### Failure Modes
+- Any regression in file-size ratchets (`source_size_ratchet_guard.rs`) is prevented by placing new OMS/storage/candle tests in sibling test files (`crates/trading/src/oms/engine/tests/extreme_permutations_tests.rs`, `crates/trading/tests/`, `crates/storage/tests/`).
+- Any regression in `mutation.yml` guard pins (`github_workflow_guard.rs`, `shell_budget_guard.rs`, `tool_install_pinning_guard.rs`, `workflow_tee_pipefail_guard.rs`) is caught by `cargo test -p tickvault-common`.
+- Any hot-path allocation regression is caught by CI `DHAT Zero-Alloc` (`43/43`) and `Coverage & Perf`.
+
+#### Test Plan
+- Targeted crate tests across `tickvault-common`, `tickvault-core`, `tickvault-trading`, `tickvault-storage`, `tickvault-app`, `tickvault-logs-mcp`.
+- `cargo fmt --all -- --check` and `cargo clippy --all-targets -- -D warnings` on touched crates.
+- All repo hooks (`plan-gate.sh`, `banned-pattern-scanner.sh`, `pub-fn-test-guard.sh`, `pub-fn-wiring-guard.sh`, `test-count-guard.sh .`, `financial-test-guard.sh .`, `secret-scanner.sh`, `data-integrity-guard.sh`, `dedup-latency-scanner.sh`).
+- Full GitHub Actions CI (`All Green` + `Terraform plan`).
+
+#### Rollback
+Single PR revert (`git revert`) cleanly restores all prior behavior with zero schema, data, or EC2/AWS state migrations.
+
+#### Observability
+Fixes dead `LogCategory::Candles` / stale `LiveTicks` log streams, restores real discarded counts in `ORDER-EVT-01`, restores `tv_seal_dlq_bytes` visibility across `replaying/` and `refused/`, throttles 5 saturation log storms (adding `code =` on `IndicatorEngine` so `ErrorCoalescer` protects `errors.jsonl`), fixes Panel 11 false `"NO DATA (STALE)"` on Grafana Cloud, and unblocks weekly `Mutation Testing` shards from timing out.
+
+

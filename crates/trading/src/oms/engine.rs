@@ -11,6 +11,7 @@
 //! Token access is via a callback trait to decouple from the core crate.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -266,6 +267,7 @@ pub struct OrderManagementSystem {
     /// order runtime. See `placement_telemetry`.
     placement_latency: PlacementLatency,
     pending_verify_fills: Vec<FillEvent>,
+    order_book_full_refusals: AtomicU64,
 }
 
 /// Cluster F: order-path halt record. Set idempotently; cleared only by an
@@ -383,14 +385,21 @@ impl OrderManagementSystem {
         let tracked = self.orders.len();
         if tracked >= Self::MAX_TRACKED_ORDERS {
             metrics::counter!("tv_oms_order_book_full_total").increment(1);
-            tracing::error!(
-                code = ErrorCode::OmsGapRateLimit.code_str(),
-                tracked,
-                max = Self::MAX_TRACKED_ORDERS,
-                "OMS order book is FULL for today - refusing the placement. No \
-                 order was sent, so nothing is held that the book has not \
-                 recorded. Cleared by the daily reset."
-            );
+            let refusals = self
+                .order_book_full_refusals
+                .fetch_add(1, Ordering::Relaxed)
+                .saturating_add(1);
+            if refusals.is_power_of_two() {
+                tracing::error!(
+                    code = ErrorCode::OmsGapRateLimit.code_str(),
+                    tracked,
+                    max = Self::MAX_TRACKED_ORDERS,
+                    refusals,
+                    "OMS order book is FULL for today - refusing the placement. No \
+                     order was sent, so nothing is held that the book has not \
+                     recorded. Cleared by the daily reset."
+                );
+            }
             return Err(OmsError::OrderBookFull {
                 tracked,
                 max: Self::MAX_TRACKED_ORDERS,
@@ -443,6 +452,7 @@ impl OrderManagementSystem {
             paper_placed_total: OnceLock::new(),
             placement_latency: PlacementLatency::new(),
             pending_verify_fills: Vec::new(),
+            order_book_full_refusals: AtomicU64::new(0),
         };
         oms.prefault_order_book();
         oms
@@ -1866,10 +1876,25 @@ impl OrderManagementSystem {
                     continue;
                 }
                 order.traded_qty = update.traded_qty;
-                if update.avg_traded_price.is_finite() && update.avg_traded_price >= 0.0 {
+                let price_valid = update.avg_traded_price.is_finite()
+                    && (update.avg_traded_price > 0.0
+                        || (update.traded_qty == 0 && update.avg_traded_price == 0.0));
+                if price_valid {
                     order.avg_traded_price = update.avg_traded_price;
+                    order.needs_reconciliation = false;
+                } else {
+                    warn!(
+                        code = ErrorCode::OmsGapReconciliation.code_str(),
+                        order_id = %update.order_id,
+                        broker_qty = update.traded_qty,
+                        broker_avg_price = update.avg_traded_price,
+                        local_avg_price = order.avg_traded_price,
+                        "OMS-GAP-02: broker reconcile snapshot reported invalid \
+                         avg_traded_price for filled order — preserving local \
+                         avg_traded_price and keeping needs_reconciliation=true"
+                    );
+                    order.needs_reconciliation = true;
                 }
-                order.needs_reconciliation = false;
                 order.updated_at_us = now_epoch_us();
             }
         }
@@ -1992,6 +2017,7 @@ impl OrderManagementSystem {
         self.total_updates = 0;
         self.paper_order_counter = 0;
         self.circuit_breaker.reset();
+        self.order_book_full_refusals.store(0, Ordering::Relaxed);
         self.state_revision = self.state_revision.wrapping_add(1);
         // 2026-11-13 (audit B2 finding 9, then its follow-up): the order
         // budget is NOT cleared here. Its day tier is the IST calendar date
@@ -2415,7 +2441,13 @@ impl OrderManagementSystem {
         }
 
         // Step 0: registry lookup + gates (copy out to end the borrow).
-        let (modification_count, entry_status_raw, target_status_raw, stop_status_raw) = {
+        let (
+            modification_count,
+            transaction_type,
+            entry_status_raw,
+            target_status_raw,
+            stop_status_raw,
+        ) = {
             let so = self
                 .super_orders
                 .get(order_id)
@@ -2424,6 +2456,7 @@ impl OrderManagementSystem {
                 })?;
             (
                 so.modification_count,
+                so.transaction_type,
                 so.entry_status_raw.clone(),
                 so.target.status_raw.clone(),
                 so.stop_loss.status_raw.clone(),
@@ -2507,6 +2540,43 @@ impl OrderManagementSystem {
         }
 
         validate_modify_super_fields(&modify)?;
+        if let ModifySuperOrderLeg::Entry {
+            order_type,
+            price,
+            target_price,
+            stop_loss_price,
+            ..
+        } = &modify
+        {
+            match order_type {
+                OrderType::Limit => {
+                    validate_super_order_prices(
+                        transaction_type.as_str(),
+                        *price,
+                        *target_price,
+                        *stop_loss_price,
+                    )?;
+                }
+                OrderType::Market => match transaction_type {
+                    TransactionType::Buy if target_price <= stop_loss_price => {
+                        return Err(OmsError::RiskRejected {
+                            reason: format!(
+                                "BUY MARKET super order modify requires targetPrice ({target_price}) > stopLossPrice ({stop_loss_price})"
+                            ),
+                        });
+                    }
+                    TransactionType::Sell if target_price >= stop_loss_price => {
+                        return Err(OmsError::RiskRejected {
+                            reason: format!(
+                                "SELL MARKET super order modify requires targetPrice ({target_price}) < stopLossPrice ({stop_loss_price})"
+                            ),
+                        });
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
 
         // Steps 1+2: budget + rate limiter + circuit breaker (existing order: exempt from capacity cap).
         self.check_existing_order_gates()?;
@@ -3809,13 +3879,14 @@ impl OrderManagementSystem {
         match verdict {
             ExecutionVerdict::Filled { .. } => {
                 if let Some(mut order) = self.orders.get_mut(order_id) {
-                    state_changed |= validation::apply_verify_fill_mutation(
+                    let (mutated, flagged_reconcile) = validation::apply_verify_fill_mutation(
                         &mut order,
                         verdict,
                         probe_avg_price,
                         &mut self.pending_verify_fills,
                     );
-                    if order.status != OrderStatus::Traded {
+                    state_changed |= mutated;
+                    if !flagged_reconcile && order.status != OrderStatus::Traded {
                         if is_valid_transition(order.status, OrderStatus::Traded) {
                             order.status = OrderStatus::Traded;
                             state_changed = true;
@@ -3828,12 +3899,13 @@ impl OrderManagementSystem {
             }
             ExecutionVerdict::PartiallyFilled { .. } => {
                 if let Some(mut order) = self.orders.get_mut(order_id) {
-                    state_changed |= validation::apply_verify_fill_mutation(
+                    let (mutated, _) = validation::apply_verify_fill_mutation(
                         &mut order,
                         verdict,
                         probe_avg_price,
                         &mut self.pending_verify_fills,
                     );
+                    state_changed |= mutated;
                     if order.status != OrderStatus::PartTraded
                         && is_valid_transition(order.status, OrderStatus::PartTraded)
                     {
@@ -3995,7 +4067,7 @@ fn validate_modify_super_fields(modify: &ModifySuperOrderLeg) -> Result<(), OmsE
         }
     }
     fn trailing_ok(value: f64) -> Result<(), OmsError> {
-        if value.is_finite() && value >= 0.0 {
+        if value.is_finite() && value >= 0.0 && value.to_bits() != (-0.0_f64).to_bits() {
             Ok(())
         } else {
             Err(OmsError::RiskRejected {
@@ -4031,7 +4103,7 @@ fn validate_modify_super_fields(modify: &ModifySuperOrderLeg) -> Result<(), OmsE
                 });
             }
             if *order_type == OrderType::Market {
-                if *price != 0.0 {
+                if price.to_bits() != 0.0_f64.to_bits() {
                     return Err(OmsError::RiskRejected {
                         reason: format!(
                             "MARKET super order modify must have price=0.0, got {price}"
@@ -9846,4 +9918,5 @@ mod tests {
     // `engine/tests/*.rs` submodules to keep `engine.rs` under its size pin.
     mod b2_tests;
     mod capacity_and_exit_tests;
+    mod extreme_permutations_tests;
 }

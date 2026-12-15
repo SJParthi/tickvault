@@ -372,6 +372,7 @@ impl Default for DayOhlc {
 #[derive(Debug, Clone)]
 pub struct DayOhlcTracker {
     inner: Arc<PapayaHashMap<(u64, ExchangeSegment), Mutex<DayOhlc>>>,
+    refused_full_count: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl DayOhlcTracker {
@@ -419,6 +420,7 @@ impl DayOhlcTracker {
             // "never grows past 4 SIDs", which stopped being true the moment
             // the 25,000 bound was added above it.)
             inner: Arc::new(PapayaHashMap::with_capacity(Self::TRACKER_CAPACITY)),
+            refused_full_count: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
     }
 
@@ -428,9 +430,9 @@ impl DayOhlcTracker {
     /// (or on a fresh tracker), auto-arms `day_open = day_high = day_low =
     /// day_close = last_price`. On subsequent calls, updates high/low/close.
     ///
-    /// Returns `true` when the tick was recorded, `false` when the instrument
-    /// could not be admitted because the tracker is at
-    /// [`Self::MAX_TRACKED_INSTRUMENTS`].
+    /// Returns `true` when the tick was recorded, `false` when the price was
+    /// implausible or the instrument could not be admitted because the tracker
+    /// is at [`Self::MAX_TRACKED_INSTRUMENTS`].
     ///
     /// # Refusal is fail-closed and LOUD
     ///
@@ -442,9 +444,9 @@ impl DayOhlcTracker {
     /// refusing the newcomer.
     ///
     /// A refusal increments `tv_day_ohlc_tracker_refused_total` and logs at
-    /// `error!`. It is never silent: a silently-refused instrument would carry
-    /// a stale or absent day high/low into every downstream consumer while
-    /// every counter read normal.
+    /// `error!` (power-of-two throttled). It is never silent: a silently-refused
+    /// instrument would carry a stale or absent day high/low into every
+    /// downstream consumer while every counter read normal.
     #[inline]
     pub fn update_tick_with_exchange_open(
         &self,
@@ -453,6 +455,12 @@ impl DayOhlcTracker {
         last_price: f64,
         exchange_day_open: f64,
     ) -> bool {
+        // Gate implausible prices BEFORE allocating or inserting a slot so a
+        // corrupt stream (NaN/Inf/<=0/subnormal/>1e7) can never fill
+        // MAX_TRACKED_INSTRUMENTS with zombie disarmed slots.
+        if !is_plausible_price(last_price) {
+            return false;
+        }
         let pinned = self.inner.pin();
         let key = (security_id, segment);
         if let Some(slot) = pinned.get(&key) {
@@ -478,17 +486,24 @@ impl DayOhlcTracker {
         // beats an exact bound that costs a lock.
         if pinned.len() >= Self::MAX_TRACKED_INSTRUMENTS {
             metrics::counter!("tv_day_ohlc_tracker_refused_total").increment(1);
-            tracing::error!(
-                code = tickvault_common::error_code::ErrorCode::RamStore01Degraded.code_str(),
-                source = "day_ohlc_full",
-                security_id,
-                ?segment,
-                tracked = pinned.len(),
-                max = Self::MAX_TRACKED_INSTRUMENTS,
-                "day OHLC tracker is FULL — refusing a new instrument; its day \
-                 high/low/open will be absent downstream. Already-tracked \
-                 instruments are unaffected."
-            );
+            let refusals = self
+                .refused_full_count
+                .fetch_add(1, Ordering::Relaxed)
+                .saturating_add(1);
+            if refusals.is_power_of_two() {
+                tracing::error!(
+                    code = tickvault_common::error_code::ErrorCode::RamStore01Degraded.code_str(),
+                    source = "day_ohlc_full",
+                    security_id,
+                    ?segment,
+                    tracked = pinned.len(),
+                    max = Self::MAX_TRACKED_INSTRUMENTS,
+                    refusals,
+                    "day OHLC tracker is FULL — refusing a new instrument; its day \
+                     high/low/open will be absent downstream. Already-tracked \
+                     instruments are unaffected."
+                );
+            }
             return false;
         }
         let mut fresh = DayOhlc::disarmed();
@@ -540,6 +555,7 @@ impl DayOhlcTracker {
         for (_key, slot) in pinned.iter() {
             slot.lock().reset_daily();
         }
+        self.refused_full_count.store(0, Ordering::Relaxed);
     }
 }
 
@@ -1201,5 +1217,88 @@ mod tests {
             "a refused tick must not become the day close — that would publish \
              a zero price as the last traded value"
         );
+    }
+
+    #[test]
+    fn test_is_plausible_price_boundary_min_max_nan_inf_subnormal() {
+        assert!(!is_plausible_price(f64::NAN));
+        assert!(!is_plausible_price(f64::INFINITY));
+        assert!(!is_plausible_price(f64::NEG_INFINITY));
+        assert!(!is_plausible_price(0.0));
+        assert!(!is_plausible_price(-0.0));
+        assert!(!is_plausible_price(-1.0));
+        assert!(!is_plausible_price(f64::MIN_POSITIVE));
+        assert!(!is_plausible_price(DAY_OPEN_MIN_PLAUSIBLE_PRICE - 1e-9));
+        assert!(is_plausible_price(DAY_OPEN_MIN_PLAUSIBLE_PRICE));
+        assert!(is_plausible_price(DAY_OPEN_MAX_PLAUSIBLE_PRICE));
+        assert!(!is_plausible_price(DAY_OPEN_MAX_PLAUSIBLE_PRICE + 0.01));
+    }
+
+    #[test]
+    fn test_update_tick_boundary_zombie_slot_prevented_and_plausible_bounds() {
+        // BUG-8 regression: implausible prices on unseen SIDs must NOT allocate
+        // zombie disarmed slots that exhaust MAX_TRACKED_INSTRUMENTS.
+        let tracker = DayOhlcTracker::new();
+        for (i, bad) in [
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            0.0,
+            -1.0,
+            1e-320,
+            DAY_OPEN_MAX_PLAUSIBLE_PRICE + 1.0,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(
+                !tracker.update_tick(10_000 + i as u64, ExchangeSegment::IdxI, bad),
+                "implausible price {bad} must be refused"
+            );
+        }
+        assert_eq!(
+            tracker.len(),
+            0,
+            "refused implausible ticks must consume zero tracker slots"
+        );
+
+        // Exact inclusive bounds arm cleanly on both DayOhlc and DayOhlcTracker.
+        let mut d = DayOhlc::disarmed();
+        d.update_tick(DAY_OPEN_MIN_PLAUSIBLE_PRICE);
+        d.update_tick(DAY_OPEN_MAX_PLAUSIBLE_PRICE);
+        assert!(d.is_armed());
+        assert_eq!(d.day_low, DAY_OPEN_MIN_PLAUSIBLE_PRICE);
+        assert_eq!(d.day_high, DAY_OPEN_MAX_PLAUSIBLE_PRICE);
+
+        assert!(tracker.update_tick(1, ExchangeSegment::IdxI, DAY_OPEN_MIN_PLAUSIBLE_PRICE));
+        assert_eq!(tracker.len(), 1);
+    }
+
+    #[test]
+    fn test_update_tick_with_exchange_open_boundary_nan_subnormal_and_throttle() {
+        // DayOhlc boundary checks: invalid LTP rejected, valid exchange open widens range.
+        let mut d = DayOhlc::disarmed();
+        d.update_tick_with_exchange_open(f64::NAN, 100.0);
+        assert!(!d.is_armed());
+        d.update_tick_with_exchange_open(105.0, 100.0);
+        assert!(d.is_armed());
+        assert_eq!(d.day_open, 100.0);
+        assert_eq!(d.day_low, 100.0);
+        assert_eq!(d.day_high, 105.0);
+
+        // DayOhlcTracker: invalid LTP with valid exchange open must NOT burn a slot.
+        let tracker = DayOhlcTracker::new();
+        assert!(!tracker.update_tick_with_exchange_open(
+            55,
+            ExchangeSegment::IdxI,
+            f64::NAN,
+            100.0
+        ));
+        assert!(!tracker.update_tick_with_exchange_open(56, ExchangeSegment::IdxI, 1e-320, 100.0));
+        assert_eq!(tracker.len(), 0);
+        assert!(tracker.update_tick_with_exchange_open(57, ExchangeSegment::IdxI, 105.0, 100.0));
+        let snap = tracker.snapshot(57, ExchangeSegment::IdxI).unwrap();
+        assert_eq!(snap.day_open, 100.0);
+        assert_eq!(snap.day_high, 105.0);
     }
 }

@@ -1941,11 +1941,38 @@ async fn deliver_drained(
 /// the chunk over.
 pub(crate) const TELEGRAM_CHUNK_LIMIT_CHARS: usize = 3800;
 
+const PRE_OPEN_TAG: &str = "<pre>";
+const PRE_CLOSE_TAG: &str = "</pre>";
+
+/// Updates whether the running output is currently inside an open `<pre>` block
+/// by checking the rightmost `<pre>` vs `</pre>` tag in `piece`.
+fn update_pre_state(piece: &str, inside_pre: &mut bool) {
+    match (piece.rfind(PRE_OPEN_TAG), piece.rfind(PRE_CLOSE_TAG)) {
+        (Some(open), Some(close)) => *inside_pre = open > close,
+        (Some(_), None) => *inside_pre = true,
+        (None, Some(_)) => *inside_pre = false,
+        (None, None) => {}
+    }
+}
+
+/// If `s` ends with a proper prefix of `<pre>` or `</pre>`, returns the byte
+/// index before that partial tag so hard char-boundary splits never tear a
+/// `<pre>` tag in half.
+fn trim_partial_pre_tag(s: &str) -> usize {
+    for partial in ["</pre", "</pr", "</p", "</", "<pre", "<pr", "<p", "<"] {
+        if s.ends_with(partial) {
+            return s.len().saturating_sub(partial.len());
+        }
+    }
+    s.len()
+}
+
 /// Splits a potentially huge Telegram message into ordered chunks, each
 /// ≤ `TELEGRAM_CHUNK_LIMIT_CHARS` characters. Splits on newline boundaries
-/// (never mid-row). Preserves open/close `<pre>` HTML tags across chunks
-/// so the monospace formatting stays intact when Telegram re-parses each
-/// chunk independently.
+/// where possible, and falls back to `char_indices()` boundaries when any
+/// single line exceeds `TELEGRAM_CHUNK_LIMIT_CHARS` (M5). Preserves open/close
+/// `<pre>` HTML tags across chunks and reserves closing-tag budget when inside
+/// `<pre>` so every chunk stays strictly within `TELEGRAM_CHUNK_LIMIT_CHARS`.
 ///
 /// Parthiban directive 2026-04-21: cross-match FAILED report must show
 /// every violation — no truncation. On a heavy-gap day this can produce
@@ -1956,35 +1983,93 @@ pub(crate) fn split_message_for_telegram(full: &str) -> Vec<String> {
         return vec![full.to_string()];
     }
 
+    let effective_limit = |in_pre: bool| -> usize {
+        if in_pre {
+            TELEGRAM_CHUNK_LIMIT_CHARS.saturating_sub(PRE_CLOSE_TAG.len())
+        } else {
+            TELEGRAM_CHUNK_LIMIT_CHARS
+        }
+    };
+
+    let flush_chunk = |chunks: &mut Vec<String>,
+                       current: &mut String,
+                       current_chars: &mut usize,
+                       inside_pre: bool| {
+        if inside_pre {
+            current.push_str(PRE_CLOSE_TAG);
+        }
+        chunks.push(std::mem::take(current));
+        *current_chars = 0;
+        if inside_pre {
+            current.push_str(PRE_OPEN_TAG);
+            *current_chars = PRE_OPEN_TAG.len();
+        }
+    };
+
     let mut chunks: Vec<String> = Vec::new();
     let mut current = String::new();
+    let mut current_chars: usize = 0;
     let mut inside_pre = false;
 
     for line in full.split_inclusive('\n') {
-        let would_overflow = current.chars().count().saturating_add(line.chars().count())
-            > TELEGRAM_CHUNK_LIMIT_CHARS;
+        let line_chars = line.chars().count();
+        let mut next_pre = inside_pre;
+        update_pre_state(line, &mut next_pre);
+        let limit = effective_limit(next_pre);
 
-        if would_overflow && !current.is_empty() {
-            // Close any open <pre> before emitting the chunk so Telegram
-            // doesn't render the rest of the message as plain text.
-            if inside_pre {
-                current.push_str("</pre>");
-            }
-            chunks.push(std::mem::take(&mut current));
-            // Re-open <pre> at the top of the next chunk for continuity.
-            if inside_pre {
-                current.push_str("<pre>");
-            }
+        let is_empty_or_bare_pre = current.is_empty() || (inside_pre && current == PRE_OPEN_TAG);
+        if current_chars.saturating_add(line_chars) > limit && !is_empty_or_bare_pre {
+            flush_chunk(&mut chunks, &mut current, &mut current_chars, inside_pre);
         }
 
-        current.push_str(line);
-
-        // Track <pre> state so split/resume keeps monospace contiguous.
-        if line.contains("<pre>") {
-            inside_pre = true;
+        if current_chars.saturating_add(line_chars) <= limit {
+            current.push_str(line);
+            current_chars = current_chars.saturating_add(line_chars);
+            inside_pre = next_pre;
+            continue;
         }
-        if line.contains("</pre>") {
-            inside_pre = false;
+
+        // Single line exceeds the remaining chunk budget — split on UTF-8
+        // `char_indices()` boundaries while preserving `<pre>` / `</pre>`.
+        let mut rem = line;
+        while !rem.is_empty() {
+            let rem_chars = rem.chars().count();
+            let mut rem_end_pre = inside_pre;
+            update_pre_state(rem, &mut rem_end_pre);
+            if current_chars.saturating_add(rem_chars) <= effective_limit(rem_end_pre) {
+                current.push_str(rem);
+                current_chars = current_chars.saturating_add(rem_chars);
+                inside_pre = rem_end_pre;
+                break;
+            }
+
+            let reserve = if inside_pre || rem.contains(PRE_OPEN_TAG) {
+                PRE_CLOSE_TAG.len()
+            } else {
+                0
+            };
+            let avail = TELEGRAM_CHUNK_LIMIT_CHARS
+                .saturating_sub(current_chars)
+                .saturating_sub(reserve)
+                .max(1);
+            let raw_cut = rem
+                .char_indices()
+                .nth(avail)
+                .map_or(rem.len(), |(idx, _)| idx);
+            let cut = if raw_cut < rem.len() {
+                let trimmed = rem.get(..raw_cut).map_or(raw_cut, trim_partial_pre_tag);
+                if trimmed > 0 { trimmed } else { raw_cut }
+            } else {
+                raw_cut
+            };
+            let (head, tail) = rem.split_at_checked(cut).unwrap_or((rem, ""));
+            current.push_str(head);
+            current_chars = current_chars.saturating_add(head.chars().count());
+            update_pre_state(head, &mut inside_pre);
+            rem = tail;
+            if !rem.is_empty() {
+                flush_chunk(&mut chunks, &mut current, &mut current_chars, inside_pre);
+            }
         }
     }
 
@@ -2477,9 +2562,86 @@ async fn send_chunked_page(
 // Alert-send task count (PR47, row 166)
 // ---------------------------------------------------------------------------
 
+/// Encapsulates the inflight alert-send task counter and its soft/hard cap
+/// one-shot log latches. Production uses [`GLOBAL_INFLIGHT_TRACKER`]; unit
+/// tests that saturate the 512-slot hard cap instantiate isolated trackers so
+/// parallel `service.notify(...)` tests never drop alerts.
+struct InflightTracker {
+    inflight: AtomicU64,
+    soft_cap_latched: std::sync::atomic::AtomicBool,
+    hard_cap_latched: std::sync::atomic::AtomicBool,
+}
+
+impl InflightTracker {
+    const fn new() -> Self {
+        Self {
+            inflight: AtomicU64::new(0),
+            soft_cap_latched: std::sync::atomic::AtomicBool::new(false),
+            hard_cap_latched: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    #[cfg(test)]
+    fn count(&self) -> u64 {
+        self.inflight.load(Ordering::Relaxed)
+    }
+
+    fn start(&'static self) -> InflightAlertTask {
+        let now = self
+            .inflight
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1);
+        publish_inflight_alert_tasks(now);
+        InflightAlertTask { tracker: self }
+    }
+
+    fn try_start(&'static self, admit_past_cap: bool) -> Option<InflightAlertTask> {
+        let now = self
+            .inflight
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1);
+        if !inflight_cap_admits(now, admit_past_cap) {
+            self.inflight.fetch_sub(1, Ordering::Relaxed);
+            self.note_cap_refusal(now > ALERT_SEND_TASKS_HARD_CAP);
+            return None;
+        }
+        if now <= ALERT_SEND_TASKS_SOFT_CAP / 2 {
+            self.soft_cap_latched.store(false, Ordering::Relaxed);
+        }
+        if now <= ALERT_SEND_TASKS_HARD_CAP / 2 {
+            self.hard_cap_latched.store(false, Ordering::Relaxed);
+        }
+        publish_inflight_alert_tasks(now);
+        Some(InflightAlertTask { tracker: self })
+    }
+
+    fn note_cap_refusal(&self, hard_cap_hit: bool) {
+        metrics::counter!("tv_telegram_dropped_total", "reason" => "inflight_cap").increment(1);
+        if hard_cap_hit {
+            if !self.hard_cap_latched.swap(true, Ordering::Relaxed) {
+                error!(
+                    target: "notification",
+                    code = tickvault_common::error_code::ErrorCode::Telegram01Dropped.code_str(),
+                    source = "inflight_hard_cap",
+                    cap = ALERT_SEND_TASKS_HARD_CAP,
+                    "notification: inflight alert-send HARD cap hit; even High/Critical/Resolve alerts are being dropped until Telegram backlog clears"
+                );
+            }
+        } else if !self.soft_cap_latched.swap(true, Ordering::Relaxed) {
+            warn!(
+                target: "notification",
+                code = tickvault_common::error_code::ErrorCode::Telegram01Dropped.code_str(),
+                source = "inflight_cap",
+                cap = ALERT_SEND_TASKS_SOFT_CAP,
+                "notification: too many alert sends running; alerts below High are counted, not sent, until the backlog clears (High and Critical pages still go)"
+            );
+        }
+    }
+}
+
 /// Alert-send tasks currently running (Telegram bypass sends, SMS copies,
 /// episode dispatches). Published on `tv_telegram_send_tasks_inflight`.
-static ALERT_SEND_TASKS_INFLIGHT: AtomicU64 = AtomicU64::new(0);
+static GLOBAL_INFLIGHT_TRACKER: InflightTracker = InflightTracker::new();
 
 /// Counts one spawned alert-send task while it lives.
 ///
@@ -2498,16 +2660,14 @@ static ALERT_SEND_TASKS_INFLIGHT: AtomicU64 = AtomicU64::new(0);
 /// Critical page must never be dropped or delayed) still holds: Critical and
 /// High pages, their SMS copies and every recovery edge start without the
 /// cap. A refusal is counted on `tv_telegram_dropped_total{reason="inflight_cap"}`.
-pub(crate) struct InflightAlertTask;
+pub(crate) struct InflightAlertTask {
+    tracker: &'static InflightTracker,
+}
 
 impl InflightAlertTask {
     /// Counts a task in. Call before `tokio::spawn` and move the value in.
     pub(crate) fn start() -> Self {
-        let now = ALERT_SEND_TASKS_INFLIGHT
-            .fetch_add(1, Ordering::Relaxed)
-            .saturating_add(1);
-        publish_inflight_alert_tasks(now);
-        Self
+        GLOBAL_INFLIGHT_TRACKER.start()
     }
 
     /// Counts a task in unless it is below High, not a recovery edge, and
@@ -2516,22 +2676,7 @@ impl InflightAlertTask {
     /// logged once per crossing of the cap. O(1): one `fetch_add`, at most
     /// one `fetch_sub`, no allocation.
     pub(crate) fn try_start(admit_past_cap: bool) -> Option<Self> {
-        let now = ALERT_SEND_TASKS_INFLIGHT
-            .fetch_add(1, Ordering::Relaxed)
-            .saturating_add(1);
-        if !inflight_cap_admits(now, admit_past_cap) {
-            ALERT_SEND_TASKS_INFLIGHT.fetch_sub(1, Ordering::Relaxed);
-            note_inflight_cap_refusal(now > ALERT_SEND_TASKS_HARD_CAP);
-            return None;
-        }
-        if now <= ALERT_SEND_TASKS_SOFT_CAP / 2 {
-            INFLIGHT_CAP_LATCHED.store(false, Ordering::Relaxed);
-        }
-        if now <= ALERT_SEND_TASKS_HARD_CAP / 2 {
-            INFLIGHT_HARD_CAP_LATCHED.store(false, Ordering::Relaxed);
-        }
-        publish_inflight_alert_tasks(now);
-        Some(Self)
+        GLOBAL_INFLIGHT_TRACKER.try_start(admit_past_cap)
     }
 }
 
@@ -2549,16 +2694,6 @@ pub(crate) const ALERT_SEND_TASKS_SOFT_CAP: u64 = 256;
 /// tokio tasks, sockets, and memory. 512 preserves 256 reserved slots strictly
 /// above the soft cap for High/Critical/Resolve while keeping RAM/FDs bounded.
 pub(crate) const ALERT_SEND_TASKS_HARD_CAP: u64 = 512;
-
-/// One `warn!` per crossing of the soft cap; cleared once the count falls to
-/// half of it.
-static INFLIGHT_CAP_LATCHED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-/// One `error!` per crossing of the hard cap (High/Critical/Resolve dropped);
-/// cleared once the count falls to half of the hard cap.
-static INFLIGHT_HARD_CAP_LATCHED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
 
 /// Whether an alert may start a send task past [`ALERT_SEND_TASKS_SOFT_CAP`]:
 /// High and Critical always (up to [`ALERT_SEND_TASKS_HARD_CAP`]), and an
@@ -2579,32 +2714,9 @@ fn inflight_cap_admits(now: u64, admit_past_cap: bool) -> bool {
     admit_past_cap || now <= ALERT_SEND_TASKS_SOFT_CAP
 }
 
-fn note_inflight_cap_refusal(hard_cap_hit: bool) {
-    metrics::counter!("tv_telegram_dropped_total", "reason" => "inflight_cap").increment(1);
-    if hard_cap_hit {
-        if !INFLIGHT_HARD_CAP_LATCHED.swap(true, Ordering::Relaxed) {
-            error!(
-                target: "notification",
-                code = tickvault_common::error_code::ErrorCode::Telegram01Dropped.code_str(),
-                source = "inflight_hard_cap",
-                cap = ALERT_SEND_TASKS_HARD_CAP,
-                "notification: inflight alert-send HARD cap hit; even High/Critical/Resolve alerts are being dropped until Telegram backlog clears"
-            );
-        }
-    } else if !INFLIGHT_CAP_LATCHED.swap(true, Ordering::Relaxed) {
-        warn!(
-            target: "notification",
-            code = tickvault_common::error_code::ErrorCode::Telegram01Dropped.code_str(),
-            source = "inflight_cap",
-            cap = ALERT_SEND_TASKS_SOFT_CAP,
-            "notification: too many alert sends running; alerts below High are counted, not sent, until the backlog clears (High and Critical pages still go)"
-        );
-    }
-}
-
 impl Drop for InflightAlertTask {
     fn drop(&mut self) {
-        let before = ALERT_SEND_TASKS_INFLIGHT.fetch_sub(1, Ordering::Relaxed);
+        let before = self.tracker.inflight.fetch_sub(1, Ordering::Relaxed);
         publish_inflight_alert_tasks(before.saturating_sub(1));
     }
 }
@@ -2719,21 +2831,27 @@ fn strip_html_tags(s: &str) -> String {
 /// Masks a phone number for safe logging.
 ///
 /// `"+919876543210"` → `"+91XXXXX43210"`.
+/// Uses `char` iteration (never raw byte slicing) so non-ASCII UTF-8 input can
+/// never panic on a mid-codepoint boundary (M5).
 fn mask_phone(phone: &str) -> String {
-    if phone.len() <= 8 {
+    const KEEP_PREFIX: usize = 3;
+    const KEEP_SUFFIX: usize = 5;
+    let char_count = phone.chars().count();
+    if char_count <= KEEP_PREFIX.saturating_add(KEEP_SUFFIX) {
         return "***".to_string();
     }
-    let keep_prefix: usize = 3;
-    let keep_suffix: usize = 5;
-    let mask_len = phone
-        .len()
-        .saturating_sub(keep_prefix.saturating_add(keep_suffix));
-    format!(
-        "{}{}{}",
-        &phone[..keep_prefix],
-        "X".repeat(mask_len),
-        &phone[phone.len().saturating_sub(keep_suffix)..]
-    )
+    let mask_len = char_count.saturating_sub(KEEP_PREFIX.saturating_add(KEEP_SUFFIX));
+    let mut out = String::with_capacity(phone.len());
+    for c in phone.chars().take(KEEP_PREFIX) {
+        out.push(c);
+    }
+    for _ in 0..mask_len {
+        out.push('X');
+    }
+    for c in phone.chars().skip(char_count.saturating_sub(KEEP_SUFFIX)) {
+        out.push(c);
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -2749,11 +2867,11 @@ mod tests {
     /// module: a top-level `#[cfg(test)]` item ends the loss-counter
     /// guard's scan of this file early, hiding every counter below it.
     fn inflight_alert_tasks() -> u64 {
-        ALERT_SEND_TASKS_INFLIGHT.load(Ordering::Relaxed)
+        GLOBAL_INFLIGHT_TRACKER.count()
     }
 
-    /// A `metrics::Recorder` that records counter increments in memory, so a
-    /// test can assert on a counter the production code emits.
+    /// A `metrics::Recorder` that records counter increments and gauge updates
+    /// in memory, so a test can assert on metrics the production code emits.
     ///
     /// WHY THIS EXISTS, and why it adds no dependency. Three
     /// `test_disabled_service_*` tests below used to end after a `notify()`
@@ -2777,6 +2895,7 @@ mod tests {
     #[derive(Clone, Default)]
     struct CapturingRecorder {
         counters: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, u64>>>,
+        gauges: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<f64>>>>,
     }
 
     impl CapturingRecorder {
@@ -2811,6 +2930,14 @@ mod tests {
                 })
                 .unwrap_or(0)
         }
+
+        /// Most recently `set()` gauge value for `name`.
+        fn last_gauge(&self, name: &str) -> Option<f64> {
+            self.gauges
+                .lock()
+                .ok()
+                .and_then(|m| m.get(name).and_then(|vals| vals.last().copied()))
+        }
     }
 
     /// One counter handle. Keyed by the rendered `name{label=value,...}` so
@@ -2829,6 +2956,33 @@ mod tests {
         fn absolute(&self, value: u64) {
             if let Ok(mut m) = self.counters.lock() {
                 m.insert(self.key.clone(), value);
+            }
+        }
+    }
+
+    struct CapturedGauge {
+        key: String,
+        gauges: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<f64>>>>,
+    }
+
+    impl metrics::GaugeFn for CapturedGauge {
+        fn increment(&self, value: f64) {
+            if let Ok(mut m) = self.gauges.lock() {
+                let entry = m.entry(self.key.clone()).or_default();
+                let next = entry.last().copied().unwrap_or(0.0) + value;
+                entry.push(next);
+            }
+        }
+        fn decrement(&self, value: f64) {
+            if let Ok(mut m) = self.gauges.lock() {
+                let entry = m.entry(self.key.clone()).or_default();
+                let next = entry.last().copied().unwrap_or(0.0) - value;
+                entry.push(next);
+            }
+        }
+        fn set(&self, value: f64) {
+            if let Ok(mut m) = self.gauges.lock() {
+                m.entry(self.key.clone()).or_default().push(value);
             }
         }
     }
@@ -2877,8 +3031,11 @@ mod tests {
                 counters: std::sync::Arc::clone(&self.counters),
             }))
         }
-        fn register_gauge(&self, _: &metrics::Key, _: &metrics::Metadata<'_>) -> metrics::Gauge {
-            metrics::Gauge::noop()
+        fn register_gauge(&self, key: &metrics::Key, _: &metrics::Metadata<'_>) -> metrics::Gauge {
+            metrics::Gauge::from_arc(std::sync::Arc::new(CapturedGauge {
+                key: render_key(key),
+                gauges: std::sync::Arc::clone(&self.gauges),
+            }))
         }
         fn register_histogram(
             &self,
@@ -5290,11 +5447,39 @@ mod tests {
 
     #[test]
     fn test_inflight_alert_tasks_counts_while_alive() {
-        let first = InflightAlertTask::start();
-        let second = InflightAlertTask::start();
-        assert!(inflight_alert_tasks() >= 2, "both tasks are counted");
-        drop(first);
-        drop(second);
+        static TRACKER: InflightTracker = InflightTracker::new();
+        let recorder = CapturingRecorder::default();
+        metrics::with_local_recorder(&recorder, || {
+            let first = TRACKER.start();
+            assert_eq!(TRACKER.count(), 1);
+            assert_eq!(
+                recorder.last_gauge("tv_telegram_send_tasks_inflight"),
+                Some(1.0)
+            );
+            let second = TRACKER.start();
+            assert_eq!(TRACKER.count(), 2);
+            assert_eq!(
+                recorder.last_gauge("tv_telegram_send_tasks_inflight"),
+                Some(2.0)
+            );
+            drop(second);
+            assert_eq!(TRACKER.count(), 1);
+            assert_eq!(
+                recorder.last_gauge("tv_telegram_send_tasks_inflight"),
+                Some(1.0)
+            );
+            drop(first);
+            assert_eq!(TRACKER.count(), 0);
+            assert_eq!(
+                recorder.last_gauge("tv_telegram_send_tasks_inflight"),
+                Some(0.0)
+            );
+        });
+        // Also exercise the global entrypoints without saturating or asserting
+        // exact counts against concurrent `service.notify()` tests.
+        let global = InflightAlertTask::start();
+        assert!(inflight_alert_tasks() >= 1);
+        drop(global);
     }
 
     #[test]
@@ -5340,26 +5525,484 @@ mod tests {
 
     #[test]
     fn test_try_start_refuses_low_severity_past_the_cap_and_never_high() {
-        // Fill past the cap with plain counted tasks (other tests only add
-        // to the count, so the cap is exceeded whatever else runs).
+        static TRACKER: InflightTracker = InflightTracker::new();
         let held: Vec<InflightAlertTask> = (0..=ALERT_SEND_TASKS_SOFT_CAP)
-            .map(|_| InflightAlertTask::start())
+            .map(|_| TRACKER.start())
             .collect();
-        let before = inflight_alert_tasks();
-        assert!(before > ALERT_SEND_TASKS_SOFT_CAP);
-        let refused = InflightAlertTask::try_start(false);
+        let before = TRACKER.count();
+        assert_eq!(before, ALERT_SEND_TASKS_SOFT_CAP + 1);
+        let refused = TRACKER.try_start(false);
         assert!(
             refused.is_none(),
             "a low-severity send past the cap is refused"
         );
-        assert!(
-            inflight_alert_tasks() <= before,
-            "a refusal gives its slot back"
-        );
-        let admitted = InflightAlertTask::try_start(true);
+        assert_eq!(TRACKER.count(), before, "a refusal gives its slot back");
+        let admitted = TRACKER.try_start(true);
         assert!(admitted.is_some(), "a High/Critical send is never refused");
         drop(admitted);
         drop(held);
+        assert_eq!(TRACKER.count(), 0);
+    }
+
+    #[test]
+    fn test_inflight_cap_soft_vs_hard_latches_hysteresis_counter_and_gauge() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        static TRACKER: InflightTracker = InflightTracker::new();
+
+        #[derive(Default)]
+        struct SourceVisitor(Option<String>);
+        impl tracing::field::Visit for SourceVisitor {
+            fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                if field.name() == "source" {
+                    self.0 = Some(value.to_owned());
+                }
+            }
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                if field.name() == "source" && self.0.is_none() {
+                    self.0 = Some(format!("{value:?}").trim_matches('"').to_owned());
+                }
+            }
+        }
+        struct CapLogLayer(std::sync::Arc<std::sync::Mutex<Vec<(tracing::Level, String)>>>);
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for CapLogLayer {
+            fn on_event(
+                &self,
+                event: &tracing::Event<'_>,
+                _ctx: tracing_subscriber::layer::Context<'_, S>,
+            ) {
+                let mut visitor = SourceVisitor::default();
+                event.record(&mut visitor);
+                if let Some(src) = visitor.0
+                    && let Ok(mut guard) = self.0.lock()
+                {
+                    guard.push((*event.metadata().level(), src));
+                }
+            }
+        }
+
+        crate::test_support::keep_callsite_interest_shared();
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let subscriber =
+            tracing_subscriber::registry().with(CapLogLayer(std::sync::Arc::clone(&events)));
+        let recorder = CapturingRecorder::default();
+
+        let sync_to = |held: &mut Vec<InflightAlertTask>, target: u64| {
+            while TRACKER.count() > target {
+                if held.pop().is_none() {
+                    break;
+                }
+            }
+            while TRACKER.count() < target {
+                held.push(TRACKER.start());
+            }
+        };
+
+        tracing::subscriber::with_default(subscriber, || {
+            metrics::with_local_recorder(&recorder, || {
+                let mut held: Vec<InflightAlertTask> = Vec::new();
+
+                // Exact 512 boundary (`inflight == 511`, candidate `now == 512`):
+                // Low-severity (`admit_past_cap = false`) hits SOFT cap, NOT hard cap.
+                sync_to(&mut held, ALERT_SEND_TASKS_HARD_CAP - 1);
+                assert_eq!(TRACKER.count(), 511);
+                assert!(TRACKER.try_start(false).is_none());
+                assert!(TRACKER.soft_cap_latched.load(Ordering::Relaxed));
+                assert!(
+                    !TRACKER.hard_cap_latched.load(Ordering::Relaxed),
+                    "now == 512 refusal must NOT latch hard cap (only > 512)"
+                );
+                assert_eq!(
+                    recorder.count_labelled("tv_telegram_dropped_total", "reason", "inflight_cap"),
+                    1
+                );
+                // Repeat soft-cap refusal increments counter but emits NO second warn!
+                assert!(TRACKER.try_start(false).is_none());
+                assert_eq!(
+                    recorder.count_labelled("tv_telegram_dropped_total", "reason", "inflight_cap"),
+                    2
+                );
+                {
+                    let log = events.lock().unwrap();
+                    assert_eq!(
+                        log.as_slice(),
+                        &[(tracing::Level::WARN, "inflight_cap".to_string())],
+                        "soft-cap refusal must log exactly one WARN: {log:?}"
+                    );
+                }
+
+                // High-severity (`admit_past_cap = true`) at `now == 512` IS admitted.
+                let t512 = TRACKER
+                    .try_start(true)
+                    .expect("now == 512 must be admitted for High/Critical/Resolve");
+                assert_eq!(TRACKER.count(), 512);
+                assert_eq!(
+                    recorder.last_gauge("tv_telegram_send_tasks_inflight"),
+                    Some(512.0)
+                );
+
+                // Exact 513 boundary (`inflight == 512`, candidate `now == 513`):
+                // Even High/Critical/Resolve hits HARD cap, latching one-shot ERROR.
+                assert!(TRACKER.try_start(true).is_none());
+                assert!(TRACKER.hard_cap_latched.load(Ordering::Relaxed));
+                assert_eq!(
+                    recorder.count_labelled("tv_telegram_dropped_total", "reason", "inflight_cap"),
+                    3
+                );
+                // Repeat hard-cap refusal increments counter but emits NO second error!
+                assert!(TRACKER.try_start(true).is_none());
+                assert_eq!(
+                    recorder.count_labelled("tv_telegram_dropped_total", "reason", "inflight_cap"),
+                    4
+                );
+                {
+                    let log = events.lock().unwrap();
+                    assert_eq!(
+                        log.as_slice(),
+                        &[
+                            (tracing::Level::WARN, "inflight_cap".to_string()),
+                            (tracing::Level::ERROR, "inflight_hard_cap".to_string()),
+                        ],
+                        "hard-cap refusal must log exactly one ERROR: {log:?}"
+                    );
+                }
+
+                // Drop t512: Drop must decrement count and publish gauge 511.0.
+                drop(t512);
+                assert_eq!(TRACKER.count(), 511);
+                assert_eq!(
+                    recorder.last_gauge("tv_telegram_send_tasks_inflight"),
+                    Some(511.0)
+                );
+
+                // Hard-cap hysteresis boundary: 257 stays latched, 256 clears!
+                sync_to(&mut held, ALERT_SEND_TASKS_HARD_CAP / 2); // 256 held -> next now == 257
+                let t257 = TRACKER.try_start(true).expect("257 admitted");
+                assert!(
+                    TRACKER.hard_cap_latched.load(Ordering::Relaxed),
+                    "now == 257 must NOT clear hard-cap latch (half of 512 is 256)"
+                );
+                assert!(TRACKER.soft_cap_latched.load(Ordering::Relaxed));
+                drop(t257);
+
+                sync_to(&mut held, ALERT_SEND_TASKS_HARD_CAP / 2 - 1); // 255 held -> next now == 256
+                let t256 = TRACKER.try_start(true).expect("256 admitted");
+                assert!(
+                    !TRACKER.hard_cap_latched.load(Ordering::Relaxed),
+                    "now == 256 MUST clear hard-cap latch"
+                );
+                assert!(
+                    TRACKER.soft_cap_latched.load(Ordering::Relaxed),
+                    "now == 256 must NOT clear soft-cap latch (half of 256 is 128)"
+                );
+                drop(t256);
+
+                // Soft-cap hysteresis boundary: 129 stays latched, 128 clears!
+                sync_to(&mut held, ALERT_SEND_TASKS_SOFT_CAP / 2); // 128 held -> next now == 129
+                let t129 = TRACKER.try_start(false).expect("129 admitted");
+                assert!(
+                    TRACKER.soft_cap_latched.load(Ordering::Relaxed),
+                    "now == 129 must NOT clear soft-cap latch (half of 256 is 128)"
+                );
+                drop(t129);
+
+                sync_to(&mut held, ALERT_SEND_TASKS_SOFT_CAP / 2 - 1); // 127 held -> next now == 128
+                let t128 = TRACKER.try_start(false).expect("128 admitted");
+                assert!(
+                    !TRACKER.soft_cap_latched.load(Ordering::Relaxed),
+                    "now == 128 MUST clear soft-cap latch"
+                );
+                drop(t128);
+
+                drop(held);
+                assert_eq!(TRACKER.count(), 0);
+            });
+        });
+    }
+
+    /// Loopback server returning a scripted `(status_line, json_body)` sequence
+    /// and counting hits.
+    async fn start_scripted_sequence_server(
+        responses: Vec<(&'static str, String)>,
+    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://127.0.0.1:{}", addr.port());
+        let hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let hits_task = std::sync::Arc::clone(&hits);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let idx = hits_task.fetch_add(1, Ordering::SeqCst);
+                let (status_line, body) = responses.get(idx).cloned().unwrap_or((
+                    "HTTP/1.1 500 Internal Server Error",
+                    r#"{"ok":false}"#.into(),
+                ));
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let _ = stream.read(&mut buf).await;
+                    let response = format!(
+                        "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        (base_url, hits)
+    }
+
+    #[tokio::test]
+    async fn test_retry_exhaustion_does_not_sleep_after_final_attempt() {
+        let token = SecretString::from("test-bot-token".to_string());
+        let seq = || {
+            vec![
+                (
+                    "HTTP/1.1 500 Internal Server Error",
+                    r#"{"ok":false,"description":"upstream error"}"#.to_string(),
+                ),
+                (
+                    "HTTP/1.1 500 Internal Server Error",
+                    r#"{"ok":false,"description":"upstream error"}"#.to_string(),
+                ),
+                (
+                    "HTTP/1.1 429 Too Many Requests",
+                    r#"{"ok":false,"error_code":429,"parameters":{"retry_after":2}}"#.to_string(),
+                ),
+            ]
+        };
+
+        // 1. send_telegram_chunk_with_retry_returning_id (line 2324)
+        let (base_url, hits) = start_scripted_sequence_server(seq()).await;
+        let started = std::time::Instant::now();
+        let (ok, id) = send_telegram_chunk_with_retry_returning_id(
+            &short_timeout_client(),
+            &base_url,
+            &token,
+            "1",
+            "x",
+        )
+        .await;
+        assert!(!ok);
+        assert_eq!(id, None);
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "must NOT sleep final 429 retry_after=2s after attempt 3: {:?}",
+            started.elapsed()
+        );
+
+        // 2. edit_telegram_message_with_retry (line 2414)
+        let (base_url2, hits2) = start_scripted_sequence_server(seq()).await;
+        let started2 = std::time::Instant::now();
+        let outcome = edit_telegram_message_with_retry(
+            &short_timeout_client(),
+            &base_url2,
+            &token,
+            "1",
+            42,
+            "x",
+        )
+        .await;
+        assert_eq!(outcome, EditOutcome::Transient);
+        assert_eq!(hits2.load(Ordering::SeqCst), 3);
+        assert!(
+            started2.elapsed() < Duration::from_secs(1),
+            "edit must NOT sleep final 429 retry_after=2s after attempt 3: {:?}",
+            started2.elapsed()
+        );
+
+        // 3. send_telegram_chunk_with_retry
+        let (base_url3, hits3) = start_scripted_sequence_server(seq()).await;
+        let started3 = std::time::Instant::now();
+        let ok3 =
+            send_telegram_chunk_with_retry(&short_timeout_client(), &base_url3, &token, "1", "x")
+                .await;
+        assert!(!ok3);
+        assert_eq!(hits3.load(Ordering::SeqCst), 3);
+        assert!(
+            started3.elapsed() < Duration::from_secs(1),
+            "chunk send must NOT sleep final 429 retry_after=2s after attempt 3: {:?}",
+            started3.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_send_chunked_page_prefixes_part_headers_only_when_multiple_chunks() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://127.0.0.1:{}", addr.port());
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let captured_task = std::sync::Arc::clone(&captured);
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let captured_conn = std::sync::Arc::clone(&captured_task);
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    let mut buf = [0u8; 1024];
+                    let mut header_end = None;
+                    let mut content_len: usize = 0;
+                    while let Ok(n) = stream.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        raw.extend_from_slice(&buf[..n]);
+                        if header_end.is_none()
+                            && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                        {
+                            let end = pos + 4;
+                            header_end = Some(end);
+                            let headers = String::from_utf8_lossy(&raw[..pos]);
+                            for line in headers.lines() {
+                                if let Some((k, v)) = line.split_once(':')
+                                    && k.trim().eq_ignore_ascii_case("content-length")
+                                {
+                                    content_len = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                        if let Some(end) = header_end
+                            && raw.len() >= end + content_len
+                        {
+                            break;
+                        }
+                    }
+                    if let Some(end) = header_end
+                        && let Ok(val) = serde_json::from_slice::<serde_json::Value>(
+                            &raw[end..raw.len().min(end + content_len)],
+                        )
+                        && let Some(text) = val.get("text").and_then(|v| v.as_str())
+                    {
+                        captured_conn.lock().unwrap().push(text.to_string());
+                    }
+                    let ok_body = r#"{"ok":true,"result":{"message_id":99}}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ok_body}",
+                        ok_body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let token = SecretString::from("test-bot-token".to_string());
+        let client = short_timeout_client();
+
+        // Single chunk: MUST NOT prepend "(Part 1/1)\n".
+        let lost1 = send_chunked_page(
+            &client,
+            &base_url,
+            &token,
+            "1",
+            &["solo payload".to_string()],
+        )
+        .await;
+        assert_eq!(lost1, 0);
+        assert_eq!(
+            captured.lock().unwrap().as_slice(),
+            &["solo payload".to_string()],
+            "single-chunk page must not have (Part 1/1) prefix"
+        );
+
+        captured.lock().unwrap().clear();
+
+        // Two chunks: MUST prepend "(Part 1/2)\n" and "(Part 2/2)\n".
+        let lost2 = send_chunked_page(
+            &client,
+            &base_url,
+            &token,
+            "1",
+            &["first".to_string(), "second".to_string()],
+        )
+        .await;
+        assert_eq!(lost2, 0);
+        assert_eq!(
+            captured.lock().unwrap().as_slice(),
+            &[
+                "(Part 1/2)\nfirst".to_string(),
+                "(Part 2/2)\nsecond".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_m5_chaos_split_oversized_single_line_and_non_ascii_mask_phone() {
+        // Oversized single line without newlines must chunk strictly within TELEGRAM_CHUNK_LIMIT_CHARS.
+        let huge = "x".repeat(10_000);
+        let chunks = split_message_for_telegram(&huge);
+        assert_eq!(chunks.len(), 3);
+        for (i, c) in chunks.iter().enumerate() {
+            assert!(
+                c.chars().count() <= TELEGRAM_CHUNK_LIMIT_CHARS,
+                "chunk {i} exceeded limit: {}",
+                c.chars().count()
+            );
+        }
+        assert_eq!(chunks.concat(), huge);
+
+        // Multi-byte UTF-8 oversized single line must split on char_indices() without panic.
+        let huge_utf8 = "₹".repeat(10_000);
+        let utf8_chunks = split_message_for_telegram(&huge_utf8);
+        assert_eq!(utf8_chunks.len(), 3);
+        for (i, c) in utf8_chunks.iter().enumerate() {
+            assert!(
+                c.chars().count() <= TELEGRAM_CHUNK_LIMIT_CHARS,
+                "utf8 chunk {i} exceeded limit: {}",
+                c.chars().count()
+            );
+        }
+        assert_eq!(utf8_chunks.concat(), huge_utf8);
+
+        // Oversized single line wrapped in <pre>...</pre> preserves balanced tags AND <= limit.
+        let huge_pre = format!("<pre>{}</pre>", "x".repeat(10_000));
+        let pre_chunks = split_message_for_telegram(&huge_pre);
+        assert!(pre_chunks.len() >= 3);
+        for (i, c) in pre_chunks.iter().enumerate() {
+            assert!(
+                c.chars().count() <= TELEGRAM_CHUNK_LIMIT_CHARS,
+                "pre chunk {i} exceeded limit: {}",
+                c.chars().count()
+            );
+            assert!(c.starts_with("<pre>"), "pre chunk {i} missing <pre>");
+            assert!(c.ends_with("</pre>"), "pre chunk {i} missing </pre>");
+        }
+
+        // Oversized line where split boundary would land mid-<pre> tag must back up cleanly.
+        let boundary_tag = format!("{}<pre>{}</pre>", "a".repeat(3792), "b".repeat(100));
+        let tag_chunks = split_message_for_telegram(&boundary_tag);
+        assert_eq!(tag_chunks.len(), 2);
+        assert_eq!(tag_chunks[0], "a".repeat(3792));
+        assert_eq!(tag_chunks[1], format!("<pre>{}</pre>", "b".repeat(100)));
+
+        let mut in_pre = false;
+        update_pre_state("<pre>ok</pre>", &mut in_pre);
+        assert!(!in_pre);
+        update_pre_state("</pre><pre>reopened", &mut in_pre);
+        assert!(in_pre);
+        assert_eq!(trim_partial_pre_tag("abc<p"), 3);
+        assert_eq!(trim_partial_pre_tag("abc</pr"), 3);
+        assert_eq!(trim_partial_pre_tag("abc"), 3);
+
+        // Non-ASCII mask_phone must never panic on multi-byte UTF-8 boundaries.
+        assert_eq!(mask_phone("₹₹₹₹"), "***");
+        assert_eq!(mask_phone("☎+919876543210"), "☎+9XXXXXX43210");
+        assert_eq!(mask_phone("+91₹₹₹₹₹43210"), "+91XXXXX43210");
+        assert_eq!(mask_phone("😀😀😀😀😀😀😀😀😀"), "😀😀😀X😀😀😀😀😀");
     }
 
     #[test]

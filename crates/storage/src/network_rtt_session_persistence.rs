@@ -116,7 +116,8 @@ impl NetworkRttRow {
     /// IST midnight of the attempt's day.
     #[must_use]
     pub const fn trading_date_ist_nanos(&self) -> i64 {
-        self.attempt_at_ist_nanos - self.attempt_at_ist_nanos.rem_euclid(NANOS_PER_DAY)
+        self.attempt_at_ist_nanos
+            .saturating_sub(self.attempt_at_ist_nanos.rem_euclid(NANOS_PER_DAY))
     }
 
     /// `host` cut to [`NETWORK_RTT_HOST_MAX_BYTES`] on a char boundary. Pure.
@@ -337,6 +338,20 @@ impl NetworkRttSessionWriter {
             return Ok(());
         }
         let Some(sender) = self.sender.as_mut() else {
+            let dropped = crate::ilp_overflow::discard_if_overflowing(
+                &mut self.buffer,
+                &mut self.pending,
+                NETWORK_RTT_SESSION_TABLE,
+            );
+            if dropped > 0 {
+                anyhow::bail!(
+                    "network_rtt_session: no ILP sender (QuestDB unreachable); {}",
+                    crate::ilp_overflow::flush_failure_context(
+                        "network_rtt_session ILP flush",
+                        dropped,
+                    )
+                );
+            }
             anyhow::bail!("network_rtt_session: no ILP sender (QuestDB unreachable)");
         };
         if let Err(err) = sender.flush(&mut self.buffer) {

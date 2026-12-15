@@ -95,12 +95,12 @@ const NANOS_PER_DAY: i64 = 86_400 * 1_000_000_000;
 /// IST midnight (nanos) of the IST instant `ts_ist_nanos`.
 #[must_use]
 fn ist_midnight_nanos(ts_ist_nanos: i64) -> i64 {
-    ts_ist_nanos - ts_ist_nanos.rem_euclid(NANOS_PER_DAY)
+    ts_ist_nanos.saturating_sub(ts_ist_nanos.rem_euclid(NANOS_PER_DAY))
 }
 
 /// The idempotent `CREATE TABLE` DDL for `order_update_events`. Pure.
-// FINANCIAL-TEST-EXEMPT: pure DDL string builder — no financial arithmetic ("order" is the table name)
 #[must_use]
+// FINANCIAL-TEST-EXEMPT: pure DDL string builder — no financial arithmetic ("order" is the table name)
 pub fn order_update_events_create_ddl() -> String {
     format!(
         "CREATE TABLE IF NOT EXISTS {ORDER_UPDATE_EVENTS_TABLE} (\
@@ -261,6 +261,7 @@ pub async fn ensure_order_update_events_table(questdb_config: &QuestDbConfig) ->
     ));
     let dedup_index = statements.len().saturating_sub(1);
     let mut keyed = false;
+    let mut all_ok = true;
     for (index, ddl) in statements.iter().enumerate() {
         match client
             .get(&base_url)
@@ -270,6 +271,7 @@ pub async fn ensure_order_update_events_table(questdb_config: &QuestDbConfig) ->
         {
             Ok(resp) if resp.status().is_success() => keyed |= index == dedup_index,
             Ok(resp) => {
+                all_ok = false;
                 let status = resp.status();
                 let body = resp.text().await.unwrap_or_default();
                 metrics::counter!("tv_order_update_events_persist_errors_total", "stage" => "ensure_ddl")
@@ -286,6 +288,7 @@ pub async fn ensure_order_update_events_table(questdb_config: &QuestDbConfig) ->
                      ensure succeeds)");
             }
             Err(err) => {
+                all_ok = false;
                 metrics::counter!("tv_order_update_events_persist_errors_total", "stage" => "ensure_ddl")
                     .increment(1);
                 error!(
@@ -298,7 +301,7 @@ pub async fn ensure_order_update_events_table(questdb_config: &QuestDbConfig) ->
             }
         }
     }
-    keyed
+    all_ok && keyed
 }
 
 /// ILP-over-HTTP conf — per-flush server ACK (the 2026-07-05

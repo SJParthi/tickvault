@@ -20,7 +20,7 @@
   "annotations": {
     "list": []
   },
-  "description": "TickVault operator mobile & desktop dashboard (\u20b90 Grafana Cloud, zero EC2 RAM). Every CloudWatch metric is verified against deploy/aws/cloudwatch-agent.json and every QuestDB panel is SELECT-only.",
+  "description": "TickVault operator mobile & desktop dashboard (\u20b90 Grafana Cloud, zero EC2 RAM). Every CloudWatch metric is verified against deploy/aws/cloudwatch-agent.json (60s EMF gauges) or deploy/aws/terraform/*.tf (sparse > 0 log metric filters) and every QuestDB panel is SELECT-only.",
   "editable": true,
   "fiscalYearStartMonth": 3,
   "graphTooltip": 1,
@@ -36,7 +36,7 @@
         "y": 0
       },
       "id": 1,
-      "title": "Health at a Glance (CloudWatch Tickvault/Prod \u2014 60s EMF)",
+      "title": "Health at a Glance (CloudWatch Tickvault/Prod \u2014 60s EMF gauges + sparse >0 filters)",
       "type": "row"
     },
     {
@@ -542,9 +542,18 @@
           "period": "60",
           "refId": "A",
           "region": "ap-south-1",
-          "statistic": "Average"
+          "statistic": "Minimum"
         }
-      ]
+      ],
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "last"
+          ],
+          "fields": "",
+          "values": false
+        }
+      }
     },
     {
       "datasource": {
@@ -609,7 +618,7 @@
       },
       "fieldConfig": {
         "defaults": {
-          "noValue": "NO DATA (STALE)",
+          "noValue": "0 (OK — sparse >0)",
           "thresholds": {
             "mode": "absolute",
             "steps": [
@@ -708,7 +717,7 @@
           "metricName": "tv_depth_rows_dropped_total",
           "namespace": "Tickvault/Prod",
           "period": "60",
-          "refId": "G",
+          "refId": "F",
           "region": "ap-south-1",
           "statistic": "Sum"
         },
@@ -721,7 +730,7 @@
           "metricName": "tv_ticks_dropped_total",
           "namespace": "Tickvault/Prod",
           "period": "60",
-          "refId": "H",
+          "refId": "G",
           "region": "ap-south-1",
           "statistic": "Sum"
         },
@@ -734,7 +743,7 @@
           "metricName": "tv_ticks_spilled_total",
           "namespace": "Tickvault/Prod",
           "period": "60",
-          "refId": "I",
+          "refId": "H",
           "region": "ap-south-1",
           "statistic": "Sum"
         },
@@ -742,7 +751,7 @@
           "expression": "IF(FILL(m_dropped, 0) - FILL(m_spilled, 0) > 0, FILL(m_dropped, 0) - FILL(m_spilled, 0), 0)",
           "id": "e_perm_drop",
           "label": "Permanent Unspilled Tick Drops",
-          "refId": "J",
+          "refId": "I",
           "region": "ap-south-1"
         },
         {
@@ -754,7 +763,7 @@
           "metricName": "tv_depth_rows_spilled_total",
           "namespace": "Tickvault/Prod",
           "period": "60",
-          "refId": "K",
+          "refId": "J",
           "region": "ap-south-1",
           "statistic": "Sum"
         },
@@ -762,7 +771,7 @@
           "expression": "IF(FILL(m_depth_dropped, 0) - FILL(m_depth_spilled, 0) > 0, FILL(m_depth_dropped, 0) - FILL(m_depth_spilled, 0), 0)",
           "id": "e_perm_depth_drop",
           "label": "Permanent Unspilled Depth Drops",
-          "refId": "L",
+          "refId": "K",
           "region": "ap-south-1"
         }
       ]
@@ -884,7 +893,7 @@
           "metricName": "tv_seal_writer_drain_dropped_total",
           "namespace": "Tickvault/Prod",
           "period": "60",
-          "refId": "D",
+          "refId": "B",
           "region": "ap-south-1",
           "statistic": "Sum"
         },
@@ -895,7 +904,7 @@
           "metricName": "tv_tick_spill_replay_quarantined_total",
           "namespace": "Tickvault/Prod",
           "period": "60",
-          "refId": "E",
+          "refId": "C",
           "region": "ap-south-1",
           "statistic": "Sum"
         },
@@ -906,7 +915,7 @@
           "metricName": "tv_dhan_live_universe_fallback_total",
           "namespace": "Tickvault/Prod",
           "period": "60",
-          "refId": "F",
+          "refId": "D",
           "region": "ap-south-1",
           "statistic": "Sum"
         }

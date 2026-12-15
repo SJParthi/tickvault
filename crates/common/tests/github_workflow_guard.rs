@@ -687,13 +687,23 @@ fn mutation_weekly_sweep_is_sharded_with_a_timeout_it_can_finish_in() {
     let wf = read(MUTATION_WORKFLOW);
     must_contain(
         &wf,
-        "fromJSON('[0, 1, 2, 3, 4, 5, 6, 7]')",
+        "fromJSON('[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31]')",
         "mutation sweep shard matrix",
     );
     must_contain(
         &wf,
-        "MUTATION_SHARDS: ${{ github.event_name == 'push' && 1 || 8 }}",
+        "MUTATION_SHARDS: ${{ github.event_name == 'push' && 1 || 32 }}",
         "mutation shard count matches the matrix",
+    );
+    must_contain(
+        &wf,
+        "CARGO_PROFILE_DEV_DEBUG: \"0\"",
+        "mutation builds drop DWARF debug info to fit within shard timeout",
+    );
+    must_contain(
+        &wf,
+        "--test-tool=nextest",
+        "cargo mutants runs tests through nextest",
     );
     must_contain(
         &wf,

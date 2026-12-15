@@ -788,6 +788,44 @@ mod tests {
             "the exact checked_add boundary (spot + step/2 == i64::MAX) \
              still computes — the guard rejects only genuine overflow"
         );
+        // Exact 1-paise spot boundary on the smallest positive even step (2):
+        // spot_paise == 1 is valid (`< 1`, never `<= 1`) and rounds half-up to 2.
+        assert_eq!(atm_strike_paise(1, 2), Some(2));
+    }
+
+    #[test]
+    fn test_classify_moneyness_paise_direct_operand_boundaries() {
+        // Exact 1-paise valid boundaries for strike, spot, and atm individually
+        // (kills `< 1` -> `<= 1` on each operand).
+        assert_eq!(classify_moneyness_paise("CE", 1, 2, 2), Moneyness::Itm);
+        assert_eq!(classify_moneyness_paise("CE", 2, 1, 3), Moneyness::Otm);
+        assert_eq!(classify_moneyness_paise("CE", 2, 3, 1), Moneyness::Itm);
+        // Individual 0 and -1 invalid operands directly on classify_moneyness_paise
+        // (kills deleting or inverting each `< 1` check or turning `||` into `&&`).
+        assert_eq!(
+            classify_moneyness_paise("CE", 0, 100, 100),
+            Moneyness::Unknown
+        );
+        assert_eq!(
+            classify_moneyness_paise("CE", -1, 100, 100),
+            Moneyness::Unknown
+        );
+        assert_eq!(
+            classify_moneyness_paise("CE", 100, 0, 100),
+            Moneyness::Unknown
+        );
+        assert_eq!(
+            classify_moneyness_paise("CE", 100, -1, 100),
+            Moneyness::Unknown
+        );
+        assert_eq!(
+            classify_moneyness_paise("CE", 100, 100, 0),
+            Moneyness::Unknown
+        );
+        assert_eq!(
+            classify_moneyness_paise("CE", 100, 100, -1),
+            Moneyness::Unknown
+        );
     }
 
     // -- The CE/PE direction ratchet (real capture numbers) ----------------

@@ -631,7 +631,8 @@ impl FeedScoreboardWriter {
     /// # Errors
     /// Propagates ILP buffer errors (table/column append failure).
     pub fn append_daily_row(&mut self, r: &FeedScoreboardDailyRow) -> Result<()> {
-        self.buffer
+        let mut row = self
+            .buffer
             .table(FEED_SCOREBOARD_DAILY_TABLE)
             .context("table")?
             // Symbols BEFORE columns (ILP tags-before-fields rule).
@@ -689,10 +690,13 @@ impl FeedScoreboardWriter {
             .column_i64("streaming_minutes", r.streaming_minutes)
             .context("streaming_minutes")?
             .column_i64("session_minutes", r.session_minutes)
-            .context("session_minutes")?
-            .column_f64("uptime_pct", r.uptime_pct)
-            .context("uptime_pct")?
-            .column_bool("partial_coverage", r.partial_coverage)
+            .context("session_minutes")?;
+        if r.uptime_pct.is_finite() {
+            row = row
+                .column_f64("uptime_pct", r.uptime_pct)
+                .context("uptime_pct")?;
+        }
+        row.column_bool("partial_coverage", r.partial_coverage)
             .context("partial_coverage")?
             .at(TimestampNanos::new(r.ts_ist_nanos))
             .context("designated timestamp")?;
@@ -761,6 +765,20 @@ impl FeedScoreboardWriter {
             return Ok(());
         }
         let Some(sender) = self.sender.as_mut() else {
+            let dropped = crate::ilp_overflow::discard_if_overflowing(
+                &mut self.buffer,
+                &mut self.pending,
+                "feed_scoreboard_daily",
+            );
+            if dropped > 0 {
+                anyhow::bail!(
+                    "feed_scoreboard: no ILP sender (QuestDB unreachable); {}",
+                    crate::ilp_overflow::flush_failure_context(
+                        "feed_scoreboard ILP flush",
+                        dropped,
+                    )
+                );
+            }
             anyhow::bail!("feed_scoreboard: no ILP sender (QuestDB unreachable)");
         };
         if let Err(err) = sender.flush(&mut self.buffer) {

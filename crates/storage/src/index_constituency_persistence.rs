@@ -670,9 +670,10 @@ fn build_index_constituency_ilp_row(
     // row. Expiry is only ever applied afterwards, by the UPDATE in
     // `mark_missing_index_constituents_expired`, to rows today did NOT touch.
     buffer.symbol("status", INDEX_CONSTITUENCY_STATUS_ACTIVE)?;
-    // Optional SYMBOL — skip when empty (→ NULL, not empty ILP symbol).
-    if !row.isin.is_empty() {
-        buffer.symbol("isin", sanitize_ilp_symbol(row.isin).as_ref())?;
+    // Optional SYMBOL — skip when empty after sanitization (→ NULL, not empty ILP symbol).
+    let isin = sanitize_ilp_symbol(row.isin);
+    if !isin.is_empty() {
+        buffer.symbol("isin", isin.as_ref())?;
     }
     // ── Fields. ──
     buffer.column_i64("security_id", row.security_id)?;

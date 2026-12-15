@@ -820,16 +820,35 @@ impl Default for SealDlqWriter {
 /// dashboard rather than discovered when the volume fills.
 #[must_use]
 pub fn dlq_bytes_at(dlq_dir: &Path) -> u64 {
-    // O(1) EXEMPT: periodic cold measurement, never the per-seal append
-    let Ok(entries) = std::fs::read_dir(dlq_dir) else {
-        return 0; // missing dir — nothing written yet, the healthy case
-    };
-    entries
-        .flatten()
-        .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("ndjson"))
-        .filter_map(|e| e.metadata().ok())
-        .map(|m| m.len())
-        .sum()
+    // O(1) EXEMPT: begin — periodic cold measurement, never the per-seal append
+    let dirs = [
+        dlq_dir.to_path_buf(),
+        dlq_dir.join(crate::seal_writer_task::SEAL_REPLAYING_SUBDIR),
+        dlq_dir.join(crate::seal_writer_task::SEAL_REFUSED_SUBDIR),
+    ];
+    let mut total = 0_u64;
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue; // missing dir — nothing written yet, the healthy case
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if !name
+                .to_str()
+                .is_some_and(crate::seal_spill::is_seal_file_name)
+            {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if meta.is_file() {
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    // O(1) EXEMPT: end
+    total
 }
 
 /// Measures the DLQ and publishes `tv_seal_dlq_bytes`. Cold path — called

@@ -182,9 +182,18 @@ pub fn validate_super_order_request(r: &PlaceSuperOrderRequest) -> Result<(), Om
         });
     }
 
-    if r.order_type == OrderType::Market && r.price != 0.0 {
+    if r.order_type == OrderType::Market {
+        if r.price.to_bits() != 0.0_f64.to_bits() {
+            return Err(OmsError::RiskRejected {
+                reason: format!("MARKET super order must have price=0.0, got {}", r.price),
+            });
+        }
+    } else if r.price <= 0.0 {
         return Err(OmsError::RiskRejected {
-            reason: format!("MARKET super order must have price=0.0, got {}", r.price),
+            reason: format!(
+                "LIMIT super order entry price must be positive, got {}",
+                r.price
+            ),
         });
     }
 
@@ -244,7 +253,7 @@ pub fn validate_super_order_request(r: &PlaceSuperOrderRequest) -> Result<(), Om
         }
     }
 
-    if r.trailing_jump < 0.0 {
+    if r.trailing_jump < 0.0 || r.trailing_jump.to_bits() == (-0.0_f64).to_bits() {
         return Err(OmsError::RiskRejected {
             reason: format!(
                 "super order trailingJump must be >= 0.0, got {}",

@@ -336,7 +336,8 @@ impl TfConsistencyAuditWriter {
     /// # Errors
     /// Propagates ILP buffer errors (table/column append failure).
     pub fn append_finding(&mut self, f: &TfConsistencyFinding) -> Result<()> {
-        self.buffer
+        let mut row = self
+            .buffer
             .table(TF_CONSISTENCY_AUDIT_TABLE)
             .context("table")?
             // Symbols BEFORE columns (ILP tags-before-fields rule).
@@ -358,12 +359,18 @@ impl TfConsistencyAuditWriter {
             .column_i64("security_id", f.security_id)
             .context("security_id")?
             .column_ts("bucket_ts_ist", TimestampNanos::new(f.bucket_ts_ist_nanos))
-            .context("bucket_ts_ist")?
-            .column_f64("stored_value", f.stored_value)
-            .context("stored_value")?
-            .column_f64("recomputed_value", f.recomputed_value)
-            .context("recomputed_value")?
-            .column_i64("stored_volume", f.stored_volume)
+            .context("bucket_ts_ist")?;
+        if f.stored_value.is_finite() {
+            row = row
+                .column_f64("stored_value", f.stored_value)
+                .context("stored_value")?;
+        }
+        if f.recomputed_value.is_finite() {
+            row = row
+                .column_f64("recomputed_value", f.recomputed_value)
+                .context("recomputed_value")?;
+        }
+        row.column_i64("stored_volume", f.stored_volume)
             .context("stored_volume")?
             .column_i64("recomputed_volume", f.recomputed_volume)
             .context("recomputed_volume")?

@@ -482,6 +482,20 @@ impl WsConnectionDailyWriter {
             return Ok(());
         }
         let Some(sender) = self.sender.as_mut() else {
+            let dropped = crate::ilp_overflow::discard_if_overflowing(
+                &mut self.buffer,
+                &mut self.pending,
+                "ws_connection_daily",
+            );
+            if dropped > 0 {
+                anyhow::bail!(
+                    "ws_connection_daily: no ILP sender (QuestDB unreachable); {}",
+                    crate::ilp_overflow::flush_failure_context(
+                        "ws_connection_daily ILP flush",
+                        dropped,
+                    )
+                );
+            }
             anyhow::bail!("ws_connection_daily: no ILP sender (QuestDB unreachable)");
         };
         if let Err(err) = sender.flush(&mut self.buffer) {

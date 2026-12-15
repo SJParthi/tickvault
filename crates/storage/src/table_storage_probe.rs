@@ -447,6 +447,20 @@ impl TableStorageDailyWriter {
             return Ok(());
         }
         let Some(sender) = self.sender.as_mut() else {
+            let dropped = crate::ilp_overflow::discard_if_overflowing(
+                &mut self.buffer,
+                &mut self.pending,
+                "table_storage_daily",
+            );
+            if dropped > 0 {
+                anyhow::bail!(
+                    "table_storage_daily: no ILP sender (QuestDB unreachable); {}",
+                    crate::ilp_overflow::flush_failure_context(
+                        "table_storage_daily ILP flush",
+                        dropped,
+                    )
+                );
+            }
             anyhow::bail!("table_storage_daily: no ILP sender (QuestDB unreachable)");
         };
         if let Err(err) = sender.flush(&mut self.buffer) {

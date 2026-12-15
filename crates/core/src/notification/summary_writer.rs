@@ -991,7 +991,233 @@ mod tests {
         let cfg = SummaryWriterConfig::new("/tmp/unused");
         let md = render_markdown(&HashMap::new(), &stats, &cfg, 0);
         assert!(md.contains("Partial read:** 2 file(s)"), "{md}");
+        assert!(
+            md.contains("larger than 8 MiB; only their last 8 MiB"),
+            "partial read banner must report exact 8 MiB tail cap: {md}"
+        );
         assert!(md.contains("Zero ERROR-level events"));
+    }
+
+    #[test]
+    fn test_max_tail_bytes_per_file_is_exact_8_mib() {
+        assert_eq!(MAX_TAIL_BYTES_PER_FILE, 8_388_608);
+    }
+
+    #[test]
+    fn test_scan_file_tail_drops_valid_json_line_at_seek_boundary_and_keeps_exact_cap_whole() {
+        let dir = scratch_dir("cut-valid");
+        let early = event_line("EARLY-01", "before tail");
+        let cut_valid = event_line("CUT-01", "valid json right at seek offset");
+        let tail = event_line("TAIL-01", "surviving tail event");
+        let body = format!("{early}\n{cut_valid}\n{tail}\n");
+        let path = dir.join("errors.jsonl.2099-01-01-00");
+        fs::write(&path, &body).unwrap_or_else(|e| panic!("write: {e}"));
+
+        // Seek lands at the exact start of `cut_valid` (`start == early.len() + 1 > 0`).
+        // Even though `cut_valid` is valid JSON, the first line after a non-zero seek
+        // MUST be dropped so truncated reads never parse a partial/misaligned record.
+        let cap = (cut_valid.len() + 1 + tail.len() + 1) as u64;
+        let mut groups = HashMap::new();
+        let mut stats = ScanStats::default();
+        scan_file_tail(&path, cap, 0, &mut groups, &mut stats)
+            .unwrap_or_else(|e| panic!("scan: {e}"));
+        assert_eq!(stats.truncated_files, 1);
+        assert_eq!(groups.len(), 1, "cut_valid must be dropped: {groups:?}");
+        assert_eq!(
+            groups.values().next().and_then(|g| g.code.as_deref()),
+            Some("TAIL-01")
+        );
+
+        // Exact-size cap (`len == max_tail_bytes` => `start == 0`) reads whole without truncation.
+        let mut whole_groups = HashMap::new();
+        let mut whole_stats = ScanStats::default();
+        scan_file_tail(
+            &path,
+            body.len() as u64,
+            0,
+            &mut whole_groups,
+            &mut whole_stats,
+        )
+        .unwrap_or_else(|e| panic!("scan whole: {e}"));
+        assert_eq!(whole_stats, ScanStats::default());
+        assert_eq!(whole_groups.len(), 3);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_record_event_cutoff_boundary_and_out_of_order_first_last_seen() {
+        let cutoff_ts = "2026-04-18T10:00:00Z";
+        let cutoff_epoch = parse_rfc3339_to_epoch(cutoff_ts).expect("valid rfc3339");
+        let make = |ts: &str, code: &str| RawEvent {
+            timestamp: Some(ts.to_string()),
+            target: Some("t::boundary".to_string()),
+            code: Some(code.to_string()),
+            severity: Some("high".to_string()),
+            message: Some("same msg".to_string()),
+        };
+
+        // ts == cutoff_epoch - 1 is excluded; ts == cutoff_epoch is included.
+        let mut groups = HashMap::new();
+        let mut stats = ScanStats::default();
+        record_event(
+            make("2026-04-18T09:59:59Z", "OLD-01"),
+            cutoff_epoch,
+            &mut groups,
+            &mut stats,
+        );
+        assert!(groups.is_empty(), "event 1s before cutoff must be excluded");
+
+        record_event(
+            make(cutoff_ts, "EQ-01"),
+            cutoff_epoch,
+            &mut groups,
+            &mut stats,
+        );
+        assert_eq!(
+            groups.len(),
+            1,
+            "event at exact cutoff_epoch must be included"
+        );
+
+        // Out-of-order timestamps (t2, t1, t3) must compute exact first_seen=t1, last_seen=t3.
+        let mut ooo_groups = HashMap::new();
+        let mut ooo_stats = ScanStats::default();
+        let t1 = "2026-04-18T10:00:01Z";
+        let t2 = "2026-04-18T10:00:02Z";
+        let t3 = "2026-04-18T10:00:03Z";
+        record_event(
+            make(t2, "OOO-01"),
+            cutoff_epoch,
+            &mut ooo_groups,
+            &mut ooo_stats,
+        );
+        record_event(
+            make(t1, "OOO-01"),
+            cutoff_epoch,
+            &mut ooo_groups,
+            &mut ooo_stats,
+        );
+        record_event(
+            make(t3, "OOO-01"),
+            cutoff_epoch,
+            &mut ooo_groups,
+            &mut ooo_stats,
+        );
+
+        assert_eq!(ooo_groups.len(), 1);
+        let group = ooo_groups.values().next().expect("one group");
+        assert_eq!(group.count, 3);
+        assert_eq!(group.first_seen, t1);
+        assert_eq!(group.last_seen, t3);
+    }
+
+    #[test]
+    fn test_file_last_written_before_exact_mtime_boundary() {
+        let dir = scratch_dir("mtime-exact");
+        let path = dir.join("errors.jsonl.2099-01-01-00");
+        fs::write(&path, "{}\n").unwrap_or_else(|e| panic!("write: {e}"));
+
+        let mtime_secs = i64::try_from(
+            fs::metadata(&path)
+                .and_then(|m| m.modified())
+                .expect("mtime")
+                .duration_since(UNIX_EPOCH)
+                .expect("post-epoch")
+                .as_secs(),
+        )
+        .expect("fits i64");
+
+        assert!(
+            !file_last_written_before(&path, mtime_secs),
+            "mtime == cutoff_epoch must NOT be skipped"
+        );
+        assert!(
+            !file_last_written_before(&path, mtime_secs - 1),
+            "mtime > cutoff_epoch must NOT be skipped"
+        );
+        assert!(
+            file_last_written_before(&path, mtime_secs + 1),
+            "mtime < cutoff_epoch MUST be skipped"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_discover_jsonl_files_missing_dir_ok_empty_regular_file_err_and_newest_first() {
+        let dir = scratch_dir("discover");
+        let missing = dir.join("does-not-exist");
+        let empty = discover_jsonl_files(&missing).expect("missing dir returns Ok(vec![])");
+        assert!(empty.is_empty());
+
+        let regular_file = dir.join("not-a-directory");
+        fs::write(&regular_file, "plain").unwrap_or_else(|e| panic!("write: {e}"));
+        assert!(
+            discover_jsonl_files(&regular_file).is_err(),
+            "non-NotFound read_dir error on regular file must propagate Err"
+        );
+
+        let older = dir.join("errors.jsonl.2026-04-18-09");
+        let newer = dir.join("errors.jsonl.2026-04-18-10");
+        let unrelated = dir.join("other.log");
+        fs::write(&older, "").unwrap_or_else(|e| panic!("write: {e}"));
+        fs::write(&newer, "").unwrap_or_else(|e| panic!("write: {e}"));
+        fs::write(&unrelated, "").unwrap_or_else(|e| panic!("write: {e}"));
+
+        let found = discover_jsonl_files(&dir).expect("discover existing dir");
+        assert_eq!(found, vec![newer, older]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_render_markdown_default_banners_absent_and_novel_signatures_filtering() {
+        let cfg = SummaryWriterConfig::new("/tmp/unused");
+
+        // Default stats: neither Partial read nor Signature cap reached banner appears.
+        let empty_md = render_markdown(&HashMap::new(), &ScanStats::default(), &cfg, 100);
+        assert!(!empty_md.contains("**Partial read:**"), "{empty_md}");
+        assert!(
+            !empty_md.contains("**Signature cap reached:**"),
+            "{empty_md}"
+        );
+        assert!(!empty_md.contains("## Novel signatures"), "{empty_md}");
+
+        let make_group = |sig: &str, code: &str, count: usize| SignatureGroup {
+            signature: sig.to_string(),
+            code: Some(code.to_string()),
+            severity: Some("high".to_string()),
+            target: "t::md".to_string(),
+            message_sample: format!("msg {code}"),
+            count,
+            first_seen: "2026-04-18T10:00:00Z".to_string(),
+            last_seen: "2026-04-18T10:05:00Z".to_string(),
+        };
+
+        // Mixed DUP-01 (count 2) and NOVEL-01 (count 1).
+        let mut mixed = HashMap::new();
+        mixed.insert("aaaa".to_string(), make_group("aaaa", "DUP-01", 2));
+        mixed.insert("bbbb".to_string(), make_group("bbbb", "NOVEL-01", 1));
+        let mixed_md = render_markdown(&mixed, &ScanStats::default(), &cfg, 200);
+        assert!(!mixed_md.contains("**Partial read:**"), "{mixed_md}");
+        assert!(
+            !mixed_md.contains("**Signature cap reached:**"),
+            "{mixed_md}"
+        );
+        assert!(mixed_md.contains("| 1 | `aaaa` | DUP-01 |"), "{mixed_md}");
+        assert!(mixed_md.contains("| 2 | `bbbb` | NOVEL-01 |"), "{mixed_md}");
+        let (_, novel_section) = mixed_md
+            .split_once("## Novel signatures (single occurrence in window)")
+            .expect("Novel signatures section must be rendered when a count==1 group exists");
+        assert!(novel_section.contains("NOVEL-01"), "{novel_section}");
+        assert!(!novel_section.contains("DUP-01"), "{novel_section}");
+
+        // Only count > 1 groups -> Novel signatures section must be absent.
+        let mut dups_only = HashMap::new();
+        dups_only.insert("aaaa".to_string(), make_group("aaaa", "DUP-01", 2));
+        let dups_md = render_markdown(&dups_only, &ScanStats::default(), &cfg, 200);
+        assert!(
+            !dups_md.contains("## Novel signatures"),
+            "Novel signatures section must be absent when no group has count == 1: {dups_md}"
+        );
     }
 
     #[test]

@@ -52,6 +52,8 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
 
 jobs:
   # 2026-10-06 (audit H2, second half): the weekly sweep could never finish.
@@ -64,6 +66,10 @@ jobs:
   # runner minutes are free. A push run mutates only the lines the push
   # changed (`--in-diff`), which is what fits in 60 minutes; it was the
   # whole crate before, and the push history records it cancelled at the cap.
+  # 2026-12-15 (Wave-29): raised weekly shards 8 -> 32, dropped DWARF debug
+  # symbols (`CARGO_PROFILE_DEV_DEBUG: "0"`), and switched to pinned
+  # `cargo-nextest@0.9.148` (`--test-tool=nextest`, `--timeout=180`) after
+  # live run 49364875067 hit the 350-minute shard timeout.
   mutants:
     name: "Mutation Testing (critical crates, shard ${{ matrix.shard }})"
     runs-on: ubuntu-latest
@@ -71,9 +77,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: ${{ github.event_name == 'push' && fromJSON('[0]') || fromJSON('[0, 1, 2, 3, 4, 5, 6, 7]') }}
+        shard: ${{ github.event_name == 'push' && fromJSON('[0]') || fromJSON('[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31]') }}
     env:
-      MUTATION_SHARDS: ${{ github.event_name == 'push' && 1 || 8 }}
+      MUTATION_SHARDS: ${{ github.event_name == 'push' && 1 || 32 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -91,6 +97,11 @@ jobs:
         uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # cargo-mutants
         with:
           tool: cargo-mutants
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2
+        with:
+          tool: cargo-nextest@0.9.148
 
       - name: Determine changed crates
         id: changed
@@ -138,11 +149,9 @@ jobs:
         # pipefail is MANDATORY here: without it, `| tee` masks cargo-mutants
         # failures (the step exits with tee's status 0) — run 28654790130 went
         # green with ZERO mutants tested after `--test-threads` became an
-        # unrecognized top-level flag. cargo-mutants passes args after the
-        # first `--` to `cargo test` and after the second `--` to the test
-        # binary; `--test-threads` is a libtest (test binary) flag, so the
-        # correct shape preserving the original intent (bound test
-        # parallelism to 2 threads) is `-- -- --test-threads=2`.
+        # unrecognized top-level flag. Wave-29 switched to `--test-tool=nextest`
+        # + `--timeout=180` + `CARGO_PROFILE_DEV_DEBUG: "0"` across 32 shards so
+        # weekly runs complete well inside the 350-minute job timeout.
         #
         # `--in-place` (2026-10-04): by default cargo-mutants copies the tree
         # into a scratch directory WITHOUT `.git`, so every guard test that
@@ -158,9 +167,9 @@ jobs:
             ${{ steps.changed.outputs.in_diff }} \
             --shard "${{ matrix.shard }}/${MUTATION_SHARDS}" \
             --in-place \
-            --timeout=300 \
+            --test-tool=nextest \
+            --timeout=180 \
             --no-shuffle \
-            -- -- --test-threads=2 \
             2>&1 | tee mutation-results.txt
 
       - name: Check for survived mutants

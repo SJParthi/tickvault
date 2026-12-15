@@ -382,7 +382,7 @@ fn secs_of_day(ist_nanos: i64) -> u32 {
 
 fn ist_midnight(ist_nanos: i64) -> i64 {
     let day = i64::from(SECONDS_PER_DAY) * NANOS_PER_SECOND;
-    ist_nanos - ist_nanos.rem_euclid(day)
+    ist_nanos.saturating_sub(ist_nanos.rem_euclid(day))
 }
 
 // ---------------------------------------------------------------------------

@@ -431,50 +431,62 @@ impl DayRepairAuditWriter {
     /// # Errors
     /// Propagates ILP buffer errors (a negative timestamp among them).
     pub fn append_row(&mut self, r: &DayRepairAuditRow) -> Result<()> {
-        let mut row = self
-            .buffer
-            .table(DAY_REPAIR_AUDIT_TABLE)
-            .context("table")?
-            .symbol("repair_day", symbol_value(&r.repair_day, 10))
-            .context("repair_day")?
-            .symbol("step", r.step.as_str())
-            .context("step")?
-            .symbol(
-                "object",
-                symbol_value(&r.object, DAY_REPAIR_OBJECT_MAX_BYTES),
-            )
-            .context("object")?
-            .symbol("feed", DAY_REPAIR_FEED_ALL)
-            .context("feed")?
-            .symbol("outcome", r.outcome.as_str())
-            .context("outcome")?
-            .symbol("run_id", symbol_value(&r.run_id, 64))
-            .context("run_id")?;
-        if let Some(n) = r.row_count {
+        self.buffer.set_marker().context("set_marker")?;
+        let append_res: Result<()> = (|| {
+            let mut row = self
+                .buffer
+                .table(DAY_REPAIR_AUDIT_TABLE)
+                .context("table")?
+                .symbol("repair_day", symbol_value(&r.repair_day, 10))
+                .context("repair_day")?
+                .symbol("step", r.step.as_str())
+                .context("step")?
+                .symbol(
+                    "object",
+                    symbol_value(&r.object, DAY_REPAIR_OBJECT_MAX_BYTES),
+                )
+                .context("object")?
+                .symbol("feed", DAY_REPAIR_FEED_ALL)
+                .context("feed")?
+                .symbol("outcome", r.outcome.as_str())
+                .context("outcome")?
+                .symbol("run_id", symbol_value(&r.run_id, 64))
+                .context("run_id")?;
+            if let Some(n) = r.row_count {
+                row = row
+                    .column_i64("row_count", i64::try_from(n).unwrap_or(i64::MAX))
+                    .context("row_count")?;
+            }
+            if let Some(n) = r.byte_count {
+                row = row
+                    .column_i64("byte_count", i64::try_from(n).unwrap_or(i64::MAX))
+                    .context("byte_count")?;
+            }
             row = row
-                .column_i64("row_count", i64::try_from(n).unwrap_or(i64::MAX))
-                .context("row_count")?;
+                .column_str("sha256", bounded_str(&r.sha256, 64))
+                .context("sha256")?
+                .column_str(
+                    "s3_key",
+                    bounded_str(&r.s3_key, DAY_REPAIR_S3_KEY_MAX_BYTES),
+                )
+                .context("s3_key")?
+                .column_str(
+                    "detail",
+                    bounded_str(&r.detail, DAY_REPAIR_DETAIL_MAX_BYTES),
+                )
+                .context("detail")?;
+            row.at(TimestampNanos::new(r.ts_ist_nanos))
+                .context("designated timestamp")?;
+            Ok(())
+        })();
+        if let Err(err) = append_res {
+            crate::audit_spill::rewind_ilp_buffer_after_error(
+                &mut self.buffer,
+                &mut self.pending,
+                None,
+            );
+            return Err(err);
         }
-        if let Some(n) = r.byte_count {
-            row = row
-                .column_i64("byte_count", i64::try_from(n).unwrap_or(i64::MAX))
-                .context("byte_count")?;
-        }
-        row = row
-            .column_str("sha256", bounded_str(&r.sha256, 64))
-            .context("sha256")?
-            .column_str(
-                "s3_key",
-                bounded_str(&r.s3_key, DAY_REPAIR_S3_KEY_MAX_BYTES),
-            )
-            .context("s3_key")?
-            .column_str(
-                "detail",
-                bounded_str(&r.detail, DAY_REPAIR_DETAIL_MAX_BYTES),
-            )
-            .context("detail")?;
-        row.at(TimestampNanos::new(r.ts_ist_nanos))
-            .context("designated timestamp")?;
         self.pending = self.pending.saturating_add(1);
         Ok(())
     }
@@ -505,7 +517,7 @@ impl DayRepairAuditWriter {
 
     /// Discards buffered-but-unflushed rows.
     pub fn discard_pending(&mut self) {
-        if self.pending == 0 {
+        if self.pending == 0 && self.buffer.is_empty() {
             return;
         }
         self.buffer.clear();

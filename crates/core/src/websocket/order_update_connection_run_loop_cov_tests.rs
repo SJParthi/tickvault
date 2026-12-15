@@ -992,6 +992,116 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_resolve_post_close_sleep_secs_fallback_3600_and_normal() {
+        let cal = calendar(true);
+        let far_future = 100_000_000_i64 * 86_400; // exceeds NaiveDate range -> calendar returns None
+        assert!(cal.secs_until_next_market_open(far_future).is_none());
+        assert_eq!(
+            resolve_post_close_sleep_secs(&cal, far_future),
+            3_600,
+            "when calendar cannot resolve next open, fallback must be exactly 3,600s"
+        );
+        assert_eq!(ORDER_UPDATE_POST_CLOSE_FALLBACK_SLEEP_SECS, 3_600);
+
+        let now = Utc::now().timestamp();
+        let expected = cal
+            .secs_until_next_market_open(now)
+            .expect("current timestamp resolves next open");
+        assert_eq!(resolve_post_close_sleep_secs(&cal, now), expected);
+    }
+
+    #[test]
+    fn test_is_within_market_hours_at_weekday_trading_vs_holiday_and_muhurat_today() {
+        use chrono::{TimeZone, Timelike};
+        use tickvault_common::config::MuhuratTradingEntry;
+
+        let make_cal = |holidays: Vec<NseHolidayEntry>, muhurat: Vec<MuhuratTradingEntry>| {
+            let cfg = TradingConfig {
+                market_open_time: "09:00:00".to_string(),
+                market_close_time: "15:30:00".to_string(),
+                order_cutoff_time: "15:29:00".to_string(),
+                data_collection_start: "09:00:00".to_string(),
+                data_collection_end: "15:30:00".to_string(),
+                timezone: "Asia/Kolkata".to_string(),
+                max_orders_per_second: 10,
+                nse_holidays: holidays,
+                muhurat_trading_dates: muhurat,
+                nse_mock_trading_dates: vec![],
+            };
+            TradingCalendar::from_config(&cfg).expect("calendar builds")
+        };
+
+        // Wednesday 2026-04-15 12:00:00 IST == 06:30:00 UTC.
+        let wed_1200_ist = Utc.with_ymd_and_hms(2026, 4, 15, 6, 30, 0).unwrap();
+        let wed_1600_ist = Utc.with_ymd_and_hms(2026, 4, 15, 10, 30, 0).unwrap();
+        // Saturday 2026-04-18 12:00:00 IST == 06:30:00 UTC.
+        let sat_1200_ist = Utc.with_ymd_and_hms(2026, 4, 18, 6, 30, 0).unwrap();
+        // Sunday 2026-11-08 18:30:00 IST == 13:00:00 UTC (inside 18:00..19:15 Muhurat).
+        let sun_muhurat = Utc.with_ymd_and_hms(2026, 11, 8, 13, 0, 0).unwrap();
+
+        let regular_cal = make_cal(vec![], vec![]);
+        assert!(
+            is_within_market_hours_at(&regular_cal, wed_1200_ist),
+            "regular weekday 12:00 IST must be within market hours"
+        );
+        assert!(
+            !is_within_market_hours_at(&regular_cal, wed_1600_ist),
+            "weekday 16:00 IST (exclusive end) must be outside market hours"
+        );
+        assert!(
+            !is_within_market_hours_at(&regular_cal, sat_1200_ist),
+            "weekend 12:00 IST must be outside market hours"
+        );
+
+        let holiday_wed_cal = make_cal(
+            vec![NseHolidayEntry {
+                date: "2026-04-15".to_string(),
+                name: "Test Holiday".to_string(),
+            }],
+            vec![],
+        );
+        assert!(
+            !is_within_market_hours_at(&holiday_wed_cal, wed_1200_ist),
+            "holiday weekday 12:00 IST must be outside market hours"
+        );
+
+        let muhurat_sun_cal = make_cal(
+            vec![],
+            vec![MuhuratTradingEntry {
+                date: "2026-11-08".to_string(),
+                name: "Diwali Muhurat".to_string(),
+                session_start_ist: "18:00".to_string(),
+                session_end_ist: "19:15".to_string(),
+            }],
+        );
+        assert!(
+            is_within_market_hours_at(&muhurat_sun_cal, sun_muhurat),
+            "active Muhurat session on Sunday must be within market hours"
+        );
+
+        // Wall-clock wrapper `is_within_market_hours`: Muhurat covering today (00:00..23:59 IST)
+        // returns true regardless of regular hours; holiday-today returns false.
+        let now_ist = Utc::now().with_timezone(&ist_offset());
+        let today = now_ist.date_naive();
+        assert!(!is_within_market_hours(&calendar(true)));
+        if now_ist.hour() < 23 || now_ist.minute() < 58 {
+            let muhurat_today_cal = make_cal(
+                vec![],
+                vec![MuhuratTradingEntry {
+                    date: today.format("%Y-%m-%d").to_string(),
+                    name: "Full-day test Muhurat".to_string(),
+                    session_start_ist: "00:00".to_string(),
+                    session_end_ist: "23:59".to_string(),
+                }],
+            );
+            assert!(
+                is_within_market_hours(&muhurat_today_cal),
+                "is_within_market_hours must return true when today has an active Muhurat session"
+            );
+        }
+    }
+
     // ---------------------------------------------------------------------------
     // connect_and_listen — the pre-dial checks
     // ---------------------------------------------------------------------------
