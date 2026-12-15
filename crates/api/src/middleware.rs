@@ -2802,6 +2802,15 @@ mod metric_label_cardinality_tests {
         }
         assert!((super::round_duration_ms(12.3456) - 12.35).abs() < 1e-9);
         assert!((super::round_duration_ms(0.004) - 0.0).abs() < 1e-9);
+
+        // Cover `truncate_log_path` <= 128B fast path, > 128B ASCII, and multi-byte UTF-8 boundary.
+        assert_eq!(super::truncate_log_path("/health"), "/health");
+        let long_ascii = format!("/{}", "a".repeat(160));
+        let trunc_ascii = super::truncate_log_path(&long_ascii);
+        assert!(trunc_ascii.ends_with("...") && trunc_ascii.len() == 131);
+        let long_utf8 = format!("/{}{}", "a".repeat(126), "₹₹₹");
+        let trunc_utf8 = super::truncate_log_path(&long_utf8);
+        assert!(trunc_utf8.ends_with("...") && trunc_utf8.len() <= 131);
     }
 
     #[tokio::test]
@@ -2922,5 +2931,48 @@ mod metric_label_cardinality_tests {
                 "uri={uri} expected level={expected_level} with numeric f64 duration_ms, got {captured:?}"
             );
         }
+
+        // Exercise CaptureSub span lifecycle and all three require_bearer_auth
+        // failure-class WARN branches under an active subscriber.
+        let sub = CaptureSub::default();
+        let events = Arc::clone(&sub.events);
+        let dispatch = tracing::Dispatch::new(sub);
+        tracing::dispatcher::with_default(&dispatch, || {
+            let span = tracing::info_span!("mw_test", k = tracing::field::Empty);
+            span.record("k", 1);
+            span.follows_from(span.id());
+            let _entered = span.enter();
+        });
+        let auth_cfg = super::ApiAuthConfig::new("secret-token-for-warn-coverage".to_owned());
+        let auth_app = Router::new()
+            .route("/priv", get(|| async { StatusCode::OK }))
+            .layer(axum::middleware::from_fn_with_state(
+                auth_cfg,
+                super::require_bearer_auth,
+            ));
+        for auth_hdr in [None, Some("Basic abc"), Some("Bearer wrong-token")] {
+            let mut builder = Request::builder().uri("/priv");
+            if let Some(hdr) = auth_hdr {
+                builder = builder.header("authorization", hdr);
+            }
+            let resp = WithDispatch {
+                dispatch: dispatch.clone(),
+                fut: Box::pin(
+                    auth_app
+                        .clone()
+                        .oneshot(builder.body(Body::empty()).expect("build auth req")),
+                ),
+            }
+            .await
+            .expect("auth oneshot");
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        }
+        let warn_count = events
+            .lock()
+            .expect("events lock")
+            .iter()
+            .filter(|(lvl, _)| *lvl == tracing::Level::WARN)
+            .count();
+        assert_eq!(warn_count, 3, "each failure class must emit one WARN");
     }
 }
