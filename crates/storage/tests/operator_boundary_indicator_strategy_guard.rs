@@ -43,16 +43,16 @@ const FROZEN_DIRS: &[&str] = &[
 const ENGINE_REL: &str = "crates/trading/src/indicator/engine.rs";
 const ENGINE_STATES_FIELD: &str = "states: Vec<IndicatorState>,";
 
-/// Content pin captured 2026-06-06; re-blessed 2026-06-29 for the §28.1 narrow
-/// `security_id` u32→u64 widening lift (operator-approved plan
-/// `active-plan-groww-security-id-u64.md`). Tuple =
-/// (path-relative-to-repo-root, fnv1a64, byte_len, line_count).
+/// Content pin captured 2026-06-06; re-blessed 2026-06-29 (§28.1), 2026-08-07
+/// (§28.2/§28.3), 2026-08-09 (§28.4), and 2026-12-15 (§28.8 narrow BUG-1 lift:
+/// `indicator/engine.rs` + `indicator/types.rs` ONLY; all 10 other pins unchanged).
+/// Tuple = (path-relative-to-repo-root, fnv1a64, byte_len, line_count).
 const BOUNDARY_FILES: &[(&str, u64, usize, usize)] = &[
     (
         "crates/trading/src/indicator/engine.rs",
-        0x7678513682a80a70,
-        90247,
-        2292,
+        0x9e311d0038aa22ee,
+        95612,
+        2424,
     ),
     (
         "crates/trading/src/indicator/mod.rs",
@@ -74,9 +74,9 @@ const BOUNDARY_FILES: &[(&str, u64, usize, usize)] = &[
     ),
     (
         "crates/trading/src/indicator/types.rs",
-        0xc115ec25e58a19e1,
-        33321,
-        992,
+        0x14583b5585d4515d,
+        38422,
+        1113,
     ),
     (
         "crates/trading/src/strategy/config.rs",

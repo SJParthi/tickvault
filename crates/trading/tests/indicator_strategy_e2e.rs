@@ -554,33 +554,157 @@ fn test_engine_sma_matches_manual_average() {
 
 #[test]
 fn test_engine_sma_slides_window() {
+    // REGRESSION 2026-12-15 (daily-universe §28.8 BUG-1): previously asserted
+    // `150.0 / 3.0 = 50.0` (encoding the unwrapped-64-ring bug where `evicted`
+    // was 0.0 until tick 65, inflating SMA by `64 / sma_period`). True sliding
+    // SMA(3) of [10, 20, 30, 40, 50] is `(30 + 40 + 50) / 3 = 40.0`.
     let params = IndicatorParams {
         sma_period: 3,
         ..Default::default()
     };
     let mut engine = IndicatorEngine::new(params);
 
-    // Feed 5 prices with SMA period 3
-    // Ring buffer capacity is 64 — no eviction yet.
-    // Engine logic: if ring.len() <= sma_period, sum += price (accumulate)
-    //               else sum += price - evicted (evicted=0 from ring init)
-    // So running_sum = 10+20+30+40+50 = 150
-    // SMA = running_sum / min(ring.len(), sma_period) = 150 / 3 = 50
     let prices = [10.0_f32, 20.0, 30.0, 40.0, 50.0];
-    let mut snap = IndicatorSnapshot::default();
-    for &p in &prices {
-        snap = engine.update(&make_simple_tick(10, p));
+    let expected = [10.0_f64, 15.0, 20.0, 30.0, 40.0];
+    for (&p, &want) in prices.iter().zip(expected.iter()) {
+        let snap = engine.update(&make_simple_tick(10, p));
+        assert!(
+            (snap.sma - want).abs() < 1e-9,
+            "SMA(3) after price {p} must be {want}, got {}",
+            snap.sma
+        );
     }
+}
 
-    // With ring capacity 64, the running sum accumulates all values
-    // because evicted is always 0 (ring hasn't wrapped yet).
-    // SMA = 150/3 = 50 (denominator clamped to sma_period)
-    let expected = 150.0 / 3.0;
+#[test]
+fn test_engine_sma_exact_sliding_window_all_boundary_periods() {
+    // Verify SMA matches brute-force trailing-window mean at EVERY tick across
+    // multiple ring wraps for period 1, default 20, exact capacity 64, and
+    // over-capacity 100 (clamped to 64).
+    for (period, effective) in [(1_u16, 1_usize), (20, 20), (64, 64), (100, 64)] {
+        let params = IndicatorParams {
+            sma_period: period,
+            ..Default::default()
+        };
+        let mut engine = IndicatorEngine::new(params);
+        let mut history: Vec<f64> = Vec::with_capacity(200);
+        for i in 1..=200_u32 {
+            let p = 100.0_f32 + ((i * 7) % 31) as f32;
+            history.push(f64::from(p));
+            let snap = engine.update(&make_simple_tick(11, p));
+            let start = history.len().saturating_sub(effective);
+            let slice = &history[start..];
+            let want = slice.iter().sum::<f64>() / (slice.len() as f64);
+            assert!(
+                (snap.sma - want).abs() < 1e-9,
+                "period={period} (effective={effective}) tick={i}: want SMA {want}, got {}",
+                snap.sma
+            );
+        }
+    }
+}
+
+#[test]
+fn test_engine_zero_periods_never_poison_indicators() {
+    let params = IndicatorParams {
+        ema_fast_period: 0,
+        ema_slow_period: 0,
+        macd_signal_period: 0,
+        rsi_period: 0,
+        sma_period: 0,
+        atr_period: 0,
+        adx_period: 0,
+        ..Default::default()
+    };
+    let mut engine = IndicatorEngine::new(params);
+    let mut last = IndicatorSnapshot::default();
+    for i in 1..=50_u32 {
+        let p = 100.0_f32 + i as f32;
+        last = engine.update(&ParsedTick {
+            security_id: 42,
+            last_traded_price: p,
+            day_high: p + 2.0,
+            day_low: p - 2.0,
+            volume: 1000,
+            ..Default::default()
+        });
+    }
+    assert_eq!(last.sma, 0.0, "sma_period=0 must keep SMA at 0.0");
     assert!(
-        (snap.sma - expected).abs() < 0.1,
-        "SMA(3) with unwrapped ring should be {expected}, got {}",
-        snap.sma
+        (last.ema_fast - 150.0).abs() < 1e-9,
+        "ema_fast(0) clamped to alpha=1.0 must track latest price 150.0, got {}",
+        last.ema_fast
     );
+    assert!(
+        (last.rsi - 100.0).abs() < 1e-9,
+        "rsi(0) clamped to wf=1.0 on strictly rising prices must be 100.0 (not NaN/0), got {}",
+        last.rsi
+    );
+    assert!(
+        (last.atr - 4.0).abs() < 1e-9,
+        "atr(0) clamped to wf=1.0 with H-L=4.0 must equal 4.0 (not NaN/0), got {}",
+        last.atr
+    );
+    assert!(
+        (last.adx - 100.0).abs() < 1e-9,
+        "adx(0) clamped to wf=1.0 on pure uptrend must equal 100.0 (not NaN/0), got {}",
+        last.adx
+    );
+}
+
+#[test]
+fn test_engine_atr_period_independent_from_rsi_period() {
+    let fast_atr_params = IndicatorParams {
+        rsi_period: 14,
+        atr_period: 2,
+        ..Default::default()
+    };
+    let slow_atr_params = IndicatorParams {
+        rsi_period: 14,
+        atr_period: 20,
+        ..Default::default()
+    };
+    let mut fast_eng = IndicatorEngine::new(fast_atr_params);
+    let mut slow_eng = IndicatorEngine::new(slow_atr_params);
+
+    // Tick 1: seed prev_close=100; Tick 2: seed ATR = TR = 2.0; Tick 3: shock TR = 22.0.
+    let ticks = [
+        ParsedTick {
+            security_id: 77,
+            last_traded_price: 100.0,
+            day_high: 101.0,
+            day_low: 99.0,
+            volume: 100,
+            ..Default::default()
+        },
+        ParsedTick {
+            security_id: 77,
+            last_traded_price: 100.0,
+            day_high: 101.0,
+            day_low: 99.0,
+            volume: 100,
+            ..Default::default()
+        },
+        ParsedTick {
+            security_id: 77,
+            last_traded_price: 110.0,
+            day_high: 112.0,
+            day_low: 90.0,
+            volume: 100,
+            ..Default::default()
+        },
+    ];
+    let mut fast_snap = IndicatorSnapshot::default();
+    let mut slow_snap = IndicatorSnapshot::default();
+    for t in &ticks {
+        fast_snap = fast_eng.update(t);
+        slow_snap = slow_eng.update(t);
+    }
+    // Tick 3 expected: fast ATR = 2*(1-0.5) + 22*0.5 = 12.0; slow ATR = 2*0.95 + 22*0.05 = 3.0.
+    assert!((fast_snap.atr - 12.0).abs() < 1e-9, "got {}", fast_snap.atr);
+    assert!((slow_snap.atr - 3.0).abs() < 1e-9, "got {}", slow_snap.atr);
+    // RSI must remain identical because both used rsi_period = 14.
+    assert!((fast_snap.rsi - slow_snap.rsi).abs() < 1e-12);
 }
 
 #[test]

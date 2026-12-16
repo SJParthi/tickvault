@@ -3495,3 +3495,43 @@ Closes the post-close Quote-66 alarm blind window, fixes dropped CRITICAL BOOT-0
 
 
 
+
+
+---
+
+### §28.8 Narrow Lift — `IndicatorEngine` `BUG-1` O(1) Repair (2026-12-15)
+
+**Authorization:** Operator verbatim `"yes fix and resolve evryhting dude okay?"` (2026-12-15), recorded in `docs/claude-rules-full/project/daily-universe-scope-expansion-2026-05-27.md` §28.8 and `.claude/rules/project/daily-universe-scope-expansion-2026-05-27.md` prior to code edits.
+
+#### Design
+- **`crates/trading/src/indicator/types.rs`:**
+  - Add O(1) bitmask `RingBuffer::push_windowed(&mut self, value: f64, window: u16) -> Option<f64>` (zero heap allocation, preserves existing `RingBuffer::push` verbatim). Reads `(write_idx.wrapping_sub(effective_window)) & MASK` *before* overwriting `data[write_idx]`, handling all windows `1..=64` (`INDICATOR_RING_BUFFER_CAPACITY`) including exact full-capacity wrap at `window == 64`.
+  - Clamp `period.max(1)` in `IndicatorParams::ema_alpha` and `IndicatorParams::wilder_factor` so `period == 0` yields bounded `1.0` instead of diverging `alpha = 2.0` or `+Inf` / `NaN` poisoning.
+- **`crates/trading/src/indicator/engine.rs`:**
+  - Preserve `states: Vec<IndicatorState>,` and all existing `IndicatorState`/`IndicatorSnapshot` layouts verbatim.
+  - Replace `state.sma_ring.push(price)` + `if state.sma_ring.len() <= sma_period` in `IndicatorEngine::update` with `sma_period = self.params.sma_period.min(INDICATOR_RING_BUFFER_CAPACITY as u16)` and `state.sma_ring.push_windowed(price, sma_period)`, skipping accumulation when `sma_period == 0`.
+  - Pre-compute `atr_wilder_factor = IndicatorParams::wilder_factor(params.atr_period)` in `IndicatorEngine::new` and use it in ATR smoothing so custom `atr_period != rsi_period` is honored (bit-identical for default `14 == 14`).
+  - Clamp only finite negative `bb_variance` (`<= 0.0`) to `0.0` before `.sqrt()` to guard tiny negative Welford rounding while preserving `NaN`/`±Inf` for `sanitize_nan_inf()`.
+- **`crates/storage/tests/operator_boundary_indicator_strategy_guard.rs`:** Re-bless ONLY `crates/trading/src/indicator/engine.rs` and `crates/trading/src/indicator/types.rs` in `BOUNDARY_FILES`; all 10 other frozen file pins stay unchanged.
+- **`crates/trading/tests/indicator_strategy_e2e.rs`:** Update `test_engine_sma_slides_window` (which previously encoded the unwrapped-ring bug `150 / 3 = 50.0`) to assert exact sliding SMA `(30 + 40 + 50) / 3 = 40.0`, and add boundary tests for `sma_period ∈ {0, 1, 3, 20, 64, 200}`, `wilder_factor(0)`, `ema_alpha(0)`, and distinct `atr_period != rsi_period`.
+
+#### Edge Cases
+- `sma_period == 0` over 1,000 ticks (returns `0.0`, `sma_running_sum` stays `0.0`).
+- `sma_period == 1` across wraparound past tick 64 (always equals latest tick price).
+- `sma_period == 3` and default `sma_period == 20` across ticks `1..=200` (matches brute-force sliding window mean at every tick).
+- `sma_period == 64` (exact `INDICATOR_RING_BUFFER_CAPACITY`) at ticks `64, 65, 66, 128, 129, 200` (previously grew unboundedly after tick 64).
+- `sma_period == 200 > 64` (clamped cleanly to 64-tick window without unbounded growth or panic).
+- `IndicatorParams { ema_fast_period: 0, ema_slow_period: 0, macd_signal_period: 0, rsi_period: 0, atr_period: 0, adx_period: 0, .. }` (all finite, bounded, non-poisoned across 50 ticks).
+- Distinct `atr_period: 4` vs `rsi_period: 14` (ATR reacts faster than `atr_period: 14`).
+
+#### Failure Modes
+- `operator_boundary_indicator_strategy_guard` (`3/3`), `error_code_tag_guard` (preserving the 1 allowlisted `tracing::error!` in `engine.rs`), `rule_cited_guard_exists_guard`, `assertion_free_test_ratchet`, `financial-test-guard.sh` (stays `0`), `pub-fn-test-guard.sh` (`<= 272`), `pub-fn-wiring-guard.sh`, and `banned-pattern-scanner.sh` are verified locally.
+
+#### Test Plan
+- `cargo test -p tickvault-trading`, `cargo test -p tickvault-storage --test operator_boundary_indicator_strategy_guard`, `cargo test -p tickvault-common --test error_code_tag_guard --test rule_cited_guard_exists_guard --test assertion_free_test_ratchet`, `cargo clippy -p tickvault-trading -p tickvault-storage --no-deps --tests -- -D warnings`, all CI `Repo Guards`, hostile diff review, and full GitHub Actions CI (`All Green` + `Terraform plan`).
+
+#### Rollback
+Single PR revert (`git revert`) restores `engine.rs`, `types.rs`, the §28.8 lift doc, and the prior `BOUNDARY_FILES` hashes cleanly.
+
+#### Observability
+No new alarms, log lines, or EMF metrics; preserves `tv_indicator_nan_guard_fired_total`, `tv_indicator_tick_rejected_total`, and `tv_indicator_slot_exhausted_total` untouched while preventing silent `3.2×` SMA corruption and zero-period `NaN` poisoning.

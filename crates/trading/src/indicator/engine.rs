@@ -17,7 +17,7 @@
 
 use std::collections::HashMap;
 
-use tickvault_common::constants::MAX_INDICATOR_INSTRUMENTS;
+use tickvault_common::constants::{INDICATOR_RING_BUFFER_CAPACITY, MAX_INDICATOR_INSTRUMENTS};
 use tickvault_common::tick_types::ParsedTick;
 
 use super::types::{IndicatorParams, IndicatorSnapshot, IndicatorState};
@@ -57,8 +57,10 @@ pub struct IndicatorEngine {
     alpha_slow: f64,
     /// Pre-computed EMA alpha for MACD signal.
     alpha_signal: f64,
-    /// Pre-computed Wilder factor for RSI/ATR/ADX.
+    /// Pre-computed Wilder factor for RSI smoothing.
     wilder_factor: f64,
+    /// Pre-computed Wilder factor for ATR smoothing (§28.8).
+    atr_wilder_factor: f64,
     /// Pre-computed Wilder factor for ADX smoothing.
     adx_wilder_factor: f64,
     /// Count of ticks REFUSED at ingest by [`tick_prices_are_sane`].
@@ -140,6 +142,7 @@ impl IndicatorEngine {
             alpha_slow: IndicatorParams::ema_alpha(params.ema_slow_period),
             alpha_signal: IndicatorParams::ema_alpha(params.macd_signal_period),
             wilder_factor: IndicatorParams::wilder_factor(params.rsi_period),
+            atr_wilder_factor: IndicatorParams::wilder_factor(params.atr_period),
             adx_wilder_factor: IndicatorParams::wilder_factor(params.adx_period),
             rejected_ticks: 0,
             params,
@@ -378,7 +381,7 @@ impl IndicatorEngine {
             let tr3 = (low - state.prev_close).abs();
             let true_range = tr1.max(tr2).max(tr3);
 
-            let wf = self.wilder_factor;
+            let wf = self.atr_wilder_factor;
             if state.warmup_count == 2 {
                 state.atr = true_range;
             } else {
@@ -486,13 +489,22 @@ impl IndicatorEngine {
         let delta2 = price - state.bb_mean;
         state.bb_m2 += delta * delta2;
 
-        // ---- SMA (ring buffer + running sum) ----
-        let evicted = state.sma_ring.push(price);
-        let sma_period = self.params.sma_period;
-        if state.sma_ring.len() <= sma_period {
-            state.sma_running_sum += price;
-        } else {
-            state.sma_running_sum += price - evicted;
+        // ---- SMA (ring buffer + running sum, §28.8 BUG-1 fix) ----
+        // Clamp configured period to compile-time ring capacity (64) so a
+        // period >= 64 evicts cleanly instead of growing unboundedly, and skip
+        // accumulation when `sma_period == 0` so `sma_running_sum` stays 0.0.
+        // APPROVED: INDICATOR_RING_BUFFER_CAPACITY (64) <= u16::MAX.
+        #[allow(clippy::cast_possible_truncation)]
+        let sma_period = self
+            .params
+            .sma_period
+            .min(INDICATOR_RING_BUFFER_CAPACITY as u16);
+        if sma_period > 0 {
+            if let Some(evicted) = state.sma_ring.push_windowed(price, sma_period) {
+                state.sma_running_sum += price - evicted;
+            } else {
+                state.sma_running_sum += price;
+            }
         }
 
         // ---- Store previous values for next tick ----
@@ -511,7 +523,12 @@ impl IndicatorEngine {
         };
 
         let bb_variance = if state.bb_count > 1 {
-            state.bb_m2 / (n - 1.0)
+            let raw = state.bb_m2 / (n - 1.0);
+            if raw.is_finite() && raw <= 0.0 {
+                0.0
+            } else {
+                raw
+            }
         } else {
             0.0
         };
@@ -2288,5 +2305,120 @@ mod tests {
         ];
         assert_eq!(engine.warmup_from_candles(305, &candles), 0);
         assert_eq!(engine.warmup_count(305), 0);
+    }
+
+    // -----------------------------------------------------------------------
+    // §28.8 BUG-1 — SMA sliding-window state, zero-period safety & BB clamp
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_sma_period_64_evicts_cleanly_after_full_ring() {
+        let params = IndicatorParams {
+            sma_period: 64,
+            ..Default::default()
+        };
+        let mut engine = IndicatorEngine::new(params);
+        // Feed 64 ticks of 100.0, then 64 ticks of 200.0.
+        for _ in 0..64 {
+            let snap = engine.update(&make_tick(501, 100.0, 101.0, 99.0, 100));
+            assert!((snap.sma - 100.0).abs() < 1e-9);
+        }
+        // Tick 65: 63 × 100 + 1 × 200 = 6500 → SMA = 6500 / 64.
+        let tick65 = engine.update(&make_tick(501, 200.0, 201.0, 199.0, 100));
+        assert!(
+            (tick65.sma - (6500.0 / 64.0)).abs() < 1e-9,
+            "tick 65 SMA(64) must evict tick 1 (got {})",
+            tick65.sma
+        );
+        // Remaining 63 ticks of 200.0 → window is 64 × 200.0 → SMA = 200.0.
+        let mut last = tick65;
+        for _ in 0..63 {
+            last = engine.update(&make_tick(501, 200.0, 201.0, 199.0, 100));
+        }
+        assert!(
+            (last.sma - 200.0).abs() < 1e-9,
+            "after 64 ticks at 200.0, SMA(64) must equal 200.0, got {}",
+            last.sma
+        );
+        assert!(
+            (engine.state_mut_for_test(501).sma_running_sum - 12_800.0).abs() < 1e-9,
+            "sma_running_sum must equal exact window sum 12800.0"
+        );
+    }
+
+    #[test]
+    fn test_sma_period_zero_never_accumulates_running_sum() {
+        let params = IndicatorParams {
+            sma_period: 0,
+            ..Default::default()
+        };
+        let mut engine = IndicatorEngine::new(params);
+        for _ in 0..200 {
+            let snap = engine.update(&make_tick(502, 500.0, 505.0, 495.0, 100));
+            assert_eq!(snap.sma, 0.0);
+        }
+        assert_eq!(
+            engine.state_mut_for_test(502).sma_running_sum,
+            0.0,
+            "sma_period=0 must not accumulate unbounded sma_running_sum"
+        );
+    }
+
+    #[test]
+    fn test_zero_period_params_keep_internal_state_finite() {
+        let params = IndicatorParams {
+            ema_fast_period: 0,
+            ema_slow_period: 0,
+            macd_signal_period: 0,
+            rsi_period: 0,
+            sma_period: 0,
+            atr_period: 0,
+            adx_period: 0,
+            ..Default::default()
+        };
+        let mut engine = IndicatorEngine::new(params);
+        for i in 1..=30_u32 {
+            let p = 100.0 + i as f32;
+            let _ = engine.update(&make_tick(503, p, p + 3.0, p - 3.0, 500));
+        }
+        assert_state_finite(&mut engine, 503, "zero-period params state check");
+        assert!(
+            engine.state_mut_for_test(503).atr > 0.0,
+            "ATR state must remain positive and finite under atr_period=0"
+        );
+    }
+
+    #[test]
+    fn test_negative_bb_m2_rounding_clamps_variance_without_nan() {
+        let mut engine = default_engine();
+        engine.update(&make_tick(504, 100.0, 101.0, 99.0, 100));
+        // Simulate tiny negative IEEE-754 rounding residual in Welford bb_m2.
+        engine.state_mut_for_test(504).bb_m2 = -1e-12;
+        let snap = engine.update(&make_tick(504, 100.0, 101.0, 99.0, 100));
+        assert!(
+            (snap.bollinger_upper - 100.0).abs() < 1e-9
+                && (snap.bollinger_lower - 100.0).abs() < 1e-9,
+            "tiny negative bb_m2 must clamp to 0 variance (bands == mean), not NaN->0.0: upper={} lower={}",
+            snap.bollinger_upper,
+            snap.bollinger_lower
+        );
+    }
+
+    #[test]
+    fn test_non_finite_bb_m2_is_not_masked_before_sanitizer() {
+        for poison in [f64::NAN, f64::NEG_INFINITY] {
+            let mut engine = default_engine();
+            engine.update(&make_tick(505, 100.0, 101.0, 99.0, 100));
+            engine.state_mut_for_test(505).bb_m2 = poison;
+            let snap = engine.update(&make_tick(505, 100.0, 101.0, 99.0, 100));
+            assert_eq!(
+                snap.bollinger_upper, 0.0,
+                "poisoned bb_m2={poison} must reach sanitize_nan_inf (clamped to 0.0), not masked to mean 100.0"
+            );
+            assert_eq!(
+                snap.bollinger_lower, 0.0,
+                "poisoned bb_m2={poison} must reach sanitize_nan_inf (clamped to 0.0), not masked to mean 100.0"
+            );
+        }
     }
 }

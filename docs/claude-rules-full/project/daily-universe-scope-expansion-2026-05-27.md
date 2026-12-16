@@ -2135,6 +2135,72 @@ alarm, filter or EMF name; a flag that survives into the next IST day; failing
 open when the marker cannot be read at start; reusing this lift for any other
 change.
 
+### §28.8 — NARROW LIFT for `IndicatorEngine` SMA sliding-window eviction, `atr_period` wiring & zero-period math repair (`BUG-1`, operator-approved 2026-12-15)
+
+**The verbatim operator authorization (2026-12-15, typed directly in-session):**
+
+> "yes fix and resolve evryhting dude okay?"
+
+Given in DIRECT response to a live audit enumerating exactly three remaining items —
+item #2 reading verbatim: *"§28 Narrow Operator Lift for `IndicatorEngine` `BUG-1`
+(SMA window eviction / `sma_period == 64` / `wilder_factor(0)`)"* — matching the
+exact §28.2 / §28.3 / §28.4 authorization shape. Recorded here BEFORE any code
+change, per this file's rule-file-first protocol.
+
+**The defects this lift repairs (Verified in source 2026-12-15):**
+1. **SMA sliding-window eviction bug (`crates/trading/src/indicator/engine.rs:489-496`):**
+   `RingBuffer` has compile-time capacity `INDICATOR_RING_BUFFER_CAPACITY` (`64`), while
+   default `sma_period` is `20`. `engine.rs` called `state.sma_ring.push(price)` and
+   subtracted `evicted` (the slot overwritten 64 ticks ago, which is `0.0` for ticks
+   `21..=64` and the value 64 ticks ago thereafter) while dividing by
+   `sma_ring.len().min(sma_period)` (`20`). Consequently:
+   - For `1 <= sma_period < 64`: ticks `sma_period+1..=64` accumulated without evicting
+     and ticks `> 64` evicted 64 ticks back instead of `sma_period` ticks back — leaving
+     `sma` permanently `64 / sma_period`× overstated (`3.2×` for default `sma_period = 20`;
+     `21.3×` for `sma_period = 3`).
+   - For `sma_period == 64` (or `> 64`): `state.sma_ring.len()` caps at `64`, so
+     `state.sma_ring.len() <= sma_period` stayed `true` forever and `sma_running_sum`
+     never evicted at all, growing unboundedly toward infinity.
+   - For `sma_period == 0`: `sma_running_sum` still accumulated without bound even though
+     `sma` returned `0.0`.
+2. **Zero-period division-by-zero / unstable alpha (`crates/trading/src/indicator/types.rs:443-452`):**
+   `IndicatorParams::wilder_factor(0)` computed `1.0 / 0.0 = +Inf`, poisoning RSI, ATR,
+   and ADX state with `NaN` on the second tick (`0.0 * -Inf`). `IndicatorParams::ema_alpha(0)`
+   computed `2.0 / 1.0 = 2.0` (`1.0 - alpha = -1.0`), turning the EMA into an unstable
+   diverging oscillator.
+3. **Unread `params.atr_period` (`crates/trading/src/indicator/engine.rs:142,381`):**
+   `IndicatorEngine` reused `self.wilder_factor` (computed from `params.rsi_period`) for
+   ATR smoothing, silently ignoring `params.atr_period` whenever `atr_period != rsi_period`.
+4. **Welford negative-zero rounding (`crates/trading/src/indicator/engine.rs:514`):**
+   Clamps finite negative `bb_variance` (`raw.is_finite() && raw <= 0.0`) to `0.0` before
+   `.sqrt()` so tiny negative IEEE-754 rounding in `bb_m2` cannot yield `NaN` on constant
+   prices while preserving genuine `NaN`/`±Inf` for `sanitize_nan_inf()`.
+
+**Scope of THIS lift (narrow, mechanical, O(1), zero-allocation):**
+ONLY `crates/trading/src/indicator/types.rs` and `crates/trading/src/indicator/engine.rs`
+may change inside the §28 frozen area:
+- Add O(1) bitmask `RingBuffer::push_windowed(&mut self, value: f64, window: u16) -> Option<f64>`
+  keeping existing `RingBuffer::push` unchanged; use it in `IndicatorEngine::update` with
+  `sma_period` clamped to `INDICATOR_RING_BUFFER_CAPACITY` (`64`), skipping accumulation
+  when `sma_period == 0`.
+- Clamp `period.max(1)` inside `IndicatorParams::ema_alpha` and `IndicatorParams::wilder_factor`.
+- Pre-compute `atr_wilder_factor` from `params.atr_period` in `IndicatorEngine::new` and
+  use it in ATR smoothing (bit-identical for default `rsi_period == atr_period == 14`).
+- Clamp only finite negative `bb_variance` (`<= 0.0`) to `0.0` before `.sqrt()` (preserving `NaN`/`±Inf`).
+- `states: Vec<IndicatorState>,`, `IndicatorState` layout, `IndicatorSnapshot` layout,
+  `obi.rs`, `indicator/mod.rs`, `indicator/tests.rs`, and ALL 7 files under
+  `crates/trading/src/strategy/` stay byte-for-byte UNCHANGED.
+
+**REJECT:** any edit to `crates/trading/src/strategy/`, `indicator/obi.rs`, or
+`IndicatorEngine::states` field; any heap allocation or `O(N)` loop in `update()`;
+wiring `spawn_trading_pipeline` into production; any change to `dry_run`, OMS, or live
+orders; reusing this lift for any other indicator/strategy change.
+
+**Re-bless:** ONLY `crates/trading/src/indicator/engine.rs` and
+`crates/trading/src/indicator/types.rs` are re-blessed in `BOUNDARY_FILES` of
+`crates/storage/tests/operator_boundary_indicator_strategy_guard.rs`; all 10 other
+frozen file pins remain byte-identical and the guard stays ACTIVE.
+
 ## §31.1 — Constituent → Dhan `security_id` mapping contract (LOCKED 2026-06-06)
 
 > **Authority for Sub-PR #4.** This is the precise, fail-closed mapping the
