@@ -68,9 +68,9 @@ fi
 # ---------------------------------------------------------------------------
 # Send Telegram message
 # ---------------------------------------------------------------------------
-PAYLOAD=$(jq -n --arg chat_id "${CHAT_ID}" --arg text "${MESSAGE}" '{chat_id: $chat_id, text: $text, parse_mode: "HTML"}')
-RESPONSE=$(curl -sS --max-time 15 -X POST "${TELEGRAM_API}/bot${BOT_TOKEN}/sendMessage" \
-    -H "Content-Type: application/json" -d "${PAYLOAD}")
+PAYLOAD=$(jq -n --arg chat_id "${CHAT_ID}" --arg text "${MESSAGE}" '{chat_id: $chat_id, text: $text}')
+RESPONSE=$(printf 'url = "%s/bot%s/sendMessage"\n' "${TELEGRAM_API}" "${BOT_TOKEN}" \
+    | curl -sS --max-time 15 -K - -X POST -H "Content-Type: application/json" -d "${PAYLOAD}")
 
 # Check response
 OK=$(echo "${RESPONSE}" | jq -r '.ok // false' 2>/dev/null || echo "false")

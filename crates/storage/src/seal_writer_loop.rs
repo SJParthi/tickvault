@@ -801,20 +801,15 @@ fn lock_finished_marks() -> std::sync::MutexGuard<'static, Vec<std::path::PathBu
 /// open fails instead of writing through it (2026-10-11; `fs::write` followed
 /// it). The rename replaces a link at `path` rather than its target.
 fn write_mark_file(path: &std::path::Path, record: &UnwrittenSealRecord) -> std::io::Result<()> {
-    use std::io::Write as _;
     let tmp = path.with_extension("mark.tmp");
-    match std::fs::remove_file(&tmp) {
-        Ok(()) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => return Err(err),
+    crate::wal_applied_watermark::write_fresh(&tmp, record.to_line().as_bytes())?;
+    std::fs::rename(&tmp, path)?;
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        crate::seal_spill::sync_directory(parent)?;
     }
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp)?;
-    file.write_all(record.to_line().as_bytes())?;
-    drop(file);
-    std::fs::rename(&tmp, path)
+    Ok(())
 }
 
 /// A failed marker write: counted every time, and when `log` is set reported

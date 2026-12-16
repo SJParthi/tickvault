@@ -987,6 +987,8 @@ pub struct EpisodeStart {
     pub clean_probes: u64,
     /// Wall clock when it began, Unix seconds.
     pub unix_secs: u64,
+    /// Monotonic clock seconds (`wal_applied_watermark::mono_nanos() / 1_000_000_000`) when it began.
+    pub mono_secs: u64,
 }
 
 /// What the replay knows about the database and the clock for one round.
@@ -1004,8 +1006,11 @@ pub struct SpillSinkView {
     pub suspect_episodes: u64,
     /// Where the latest of those episodes began, when known.
     pub episode_start: Option<EpisodeStart>,
-    /// Wall clock, Unix seconds.
+    /// Wall clock, Unix seconds (calendar-age retention only).
     pub now_unix_secs: u64,
+    /// Monotonic clock seconds (`wal_applied_watermark::mono_nanos() / 1_000_000_000`),
+    /// used strictly for DA-13b `WATERMARK_DURABILITY_LAG_SECS` confirmation.
+    pub mono_secs: u64,
     /// Read from the process (`current`), so an ack stamps the probe count
     /// and clock AT THE ACK, not at the round's start: a long round's own
     /// probes must not count as having run after its last ack. `false`
@@ -1025,7 +1030,7 @@ pub struct SpillSinkView {
 
 impl SpillSinkView {
     /// The view right now, from the process-wide applied watermark and the
-    /// wall clock. O(1): a few atomic loads and one clock read.
+    /// wall + monotonic clocks. O(1): a few atomic loads and clock reads.
     ///
     /// The episode count is read BEFORE and AFTER the suspect flag (audit
     /// DA-13b review). The watcher sets the flag and then bumps the count, so
@@ -1040,13 +1045,16 @@ impl SpillSinkView {
         let episodes_before = wm.suspect_episode_count();
         let suspect = wm.is_sink_suspect();
         let clean_probes = wm.clean_probe_count();
-        let episode_start = wm
-            .last_episode_start()
-            .map(|(episode, clean_probes, unix_secs)| EpisodeStart {
-                episode,
-                clean_probes,
-                unix_secs,
-            });
+        let episode_start =
+            wm.last_episode_start_mono()
+                .map(
+                    |(episode, clean_probes, unix_secs, mono_secs)| EpisodeStart {
+                        episode,
+                        clean_probes,
+                        unix_secs,
+                        mono_secs,
+                    },
+                );
         let episodes_after = wm.suspect_episode_count();
         Self {
             suspect: suspect || episodes_before != episodes_after,
@@ -1057,6 +1065,7 @@ impl SpillSinkView {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
                 .unwrap_or(0),
+            mono_secs: crate::wal_applied_watermark::mono_nanos() / 1_000_000_000,
             live: true,
             market_data_floor_unix_nanos:
                 crate::market_data_floor::installed_market_data_floor_unix_nanos(),
@@ -1077,20 +1086,20 @@ struct PendingAcks {
     /// Suspicion episodes when the FIRST unconfirmed ack landed: an episode
     /// after it may have lied about any of them.
     first_episode: u64,
-    /// When the LAST ack landed, and how many clean probes had run by then.
-    last_ack_secs: u64,
+    /// Monotonic second when the LAST ack landed, and how many clean probes had run by then.
+    last_ack_mono_secs: u64,
     last_ack_probes: u64,
 }
 
 impl PendingAcks {
     /// `Ok` once these acks are confirmed: the sink is not suspect, at least
     /// [`SPILL_EMPTY_CONFIRM_PROBES`] clean probes ran after the last one and
-    /// the durability lag passed, all before any suspicion episode began. An
-    /// episode that began and ended between two rounds no longer voids acks
-    /// it cannot have touched: the watermark records where the latest one
-    /// began, and acks confirmed by then are settled. Only when more than one
-    /// episode began since, or the start record is unreadable, does doubt
-    /// remain, and doubt re-sends.
+    /// the durability lag passed on monotonic time, all before any suspicion
+    /// episode began. An episode that began and ended between two rounds no
+    /// longer voids acks it cannot have touched: the watermark records where
+    /// the latest one began, and acks confirmed by then are settled. Only when
+    /// more than one episode began since, or the start record is unreadable,
+    /// does doubt remain, and doubt re-sends.
     fn confirmed_at(&self, view: &SpillSinkView) -> Result<(), &'static str> {
         if view.suspect {
             return Err(EMPTY_DEFER_REASONS[0]);
@@ -1099,14 +1108,14 @@ impl PendingAcks {
         let needed_probes = self
             .last_ack_probes
             .saturating_add(SPILL_EMPTY_CONFIRM_PROBES);
-        let needed_secs = self.last_ack_secs.saturating_add(lag);
+        let needed_mono_secs = self.last_ack_mono_secs.saturating_add(lag);
         if view.suspect_episodes != self.first_episode {
             let settled_before_episode = view.suspect_episodes
                 == self.first_episode.saturating_add(1)
                 && view.episode_start.is_some_and(|start| {
                     start.episode == view.suspect_episodes
                         && start.clean_probes >= needed_probes
-                        && start.unix_secs >= needed_secs
+                        && start.mono_secs >= needed_mono_secs
                 });
             return if settled_before_episode {
                 Ok(())
@@ -1116,7 +1125,7 @@ impl PendingAcks {
         }
         if view.clean_probes < needed_probes {
             Err(EMPTY_DEFER_REASONS[1])
-        } else if view.now_unix_secs < needed_secs {
+        } else if view.mono_secs < needed_mono_secs {
             Err(EMPTY_DEFER_REASONS[2])
         } else {
             Ok(())
@@ -1185,21 +1194,21 @@ fn ack_stamps()
 /// archive's pending check), and a later ack opens a fresh range. Cold
 /// replay path, one lock and one probe.
 pub(crate) fn note_spill_ack(path: &Path, view: &SpillSinkView, from: u64, through: u64) {
-    let (ack_secs, ack_probes) = if view.live {
+    let (ack_mono_secs, ack_probes) = if view.live {
         let now = SpillSinkView::current();
         (
-            now.now_unix_secs.max(view.now_unix_secs),
+            now.mono_secs.max(view.mono_secs),
             now.clean_probes.max(view.clean_probes),
         )
     } else {
-        (view.now_unix_secs, view.clean_probes)
+        (view.mono_secs, view.clean_probes)
     };
     if let Ok(mut m) = ack_stamps().lock() {
         let state = m.entry(path.to_path_buf()).or_default();
         state.pending = Some(match state.pending {
             Some(prev) => PendingAcks {
                 through: prev.through.max(through),
-                last_ack_secs: ack_secs,
+                last_ack_mono_secs: ack_mono_secs,
                 last_ack_probes: ack_probes,
                 ..prev
             },
@@ -1207,7 +1216,7 @@ pub(crate) fn note_spill_ack(path: &Path, view: &SpillSinkView, from: u64, throu
                 from,
                 through,
                 first_episode: view.suspect_episodes,
-                last_ack_secs: ack_secs,
+                last_ack_mono_secs: ack_mono_secs,
                 last_ack_probes: ack_probes,
             },
         });
@@ -1978,41 +1987,37 @@ pub(crate) fn set_aside_rejected_lines(
     set_aside_lines_with_suffix(dir, spill_path, chunk, rejected, REJECTED_LINES_SUFFIX)
 }
 
-/// What [`split_unensured_out_of_tick_file`] did with one chunk.
-enum HeldSplit {
+/// What [`plan_unensured_split`] planned for one chunk before posting.
+enum HeldPlan {
     /// Hold the whole file as before: not a tick rescue file, or the chunk
     /// names another table not yet ensured (`ticks` itself, or a depth row).
     HoldWholeFile,
-    /// Moving the held lines failed; nothing from the chunk is posted.
-    Failed(std::io::Error),
-    /// The chunk without the held lines, and how many lines were moved.
-    Kept(Vec<u8>, u64),
+    /// The chunk without the held lines, plus the deferred held-file writes
+    /// committed only once the chunk is consumed (2xx / isolated / empty).
+    Split {
+        kept: Vec<u8>,
+        rest: String,
+        moved: Vec<(crate::ilp_table_gate::GatedTable, Vec<u8>)>,
+        lines: u64,
+    },
 }
 
-/// B1 review 4: for a tick rescue file (`ticks-<feed>-<hour>.ilp`), moves the
-/// lines of `tick_quotes` and `feed_aux_packets` (when not yet ensured) to
-/// that table's own held file, `held-<table>-replay-<feed>-<hour>.ilp` in the same
-/// folder (synced, and the folder synced, before the caller advances past
-/// them), and returns the rest of the chunk. The held file is held whole by
-/// the next rounds until its table is ensured, as the writer's own
-/// set-aside files are. `-replay-` keeps it apart from the file the writer
-/// thread appends to. A crash after the move and before the resume offset is
-/// recorded moves the same lines again; both tables' DEDUP keys carry
-/// `capture_seq`, so the copy upserts onto itself. Cold: O(chunk).
-fn split_unensured_out_of_tick_file(
-    dir: &Path,
+/// Pure in-memory split of movable unensured tables out of a tick rescue chunk.
+/// Side-file writes and counter increments are deferred to [`commit_unensured_split`]
+/// until QuestDB accepts the chunk (or nothing remains to POST), so transient
+/// 503/timeout retries never amplify duplicate `held-*` rows or counters. Cold: O(chunk).
+fn plan_unensured_split(
     spill_path: &Path,
     chunk: &[u8],
     ensured: crate::ilp_table_gate::EnsuredTables,
-) -> HeldSplit {
+) -> HeldPlan {
     use crate::ilp_table_gate::GatedTable;
-    use std::io::Write as _;
     let Some(rest) = spill_path
         .file_name()
         .and_then(|n| n.to_str())
         .and_then(|n| n.strip_prefix("ticks-"))
     else {
-        return HeldSplit::HoldWholeFile;
+        return HeldPlan::HoldWholeFile;
     };
     let table_of = |line: &[u8]| {
         GatedTable::from_measurement(crate::ilp_table_gate::measurement_name(line))
@@ -2048,28 +2053,79 @@ fn split_unensured_out_of_tick_file(
                     }
                 }
             }
-            Some(_) => return HeldSplit::HoldWholeFile,
+            Some(_) => return HeldPlan::HoldWholeFile,
         }
     }
     // O(1) EXEMPT: end
-    for (table, bytes) in &moved {
+    HeldPlan::Split {
+        kept,
+        rest: rest.to_owned(),
+        moved,
+        lines,
+    }
+}
+
+/// Non-mutating preflight check that no planned held-file destination is
+/// occupied by a directory or non-file node, so an unwritable path holds the
+/// chunk BEFORE any ticks from that chunk are posted (B1 review 5) without
+/// writing or creating any file on transient retries.
+fn preflight_held_targets(
+    dir: &Path,
+    rest: &str,
+    moved: &[(crate::ilp_table_gate::GatedTable, Vec<u8>)],
+) -> std::io::Result<()> {
+    for (table, _) in moved {
         let target = dir.join(format!(
             "{}-replay-{rest}",
             crate::tick_persistence::held_spill_prefix(*table)
         ));
-        let written = std::fs::OpenOptions::new()
+        match std::fs::metadata(&target) {
+            Ok(meta) if !meta.is_file() => {
+                return Err(std::io::Error::other(format!(
+                    "held target {} is not a regular file",
+                    target.display()
+                )));
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
+/// Commits deferred held-file appends after the chunk has been accepted (or
+/// emptied), syncing each target and the parent directory before incrementing
+/// [`SPILL_LINES_MOVED_TO_HELD_FILE_COUNTER`]. Cold: O(moved).
+fn commit_unensured_split(
+    dir: &Path,
+    rest: &str,
+    moved: &[(crate::ilp_table_gate::GatedTable, Vec<u8>)],
+    lines: u64,
+) -> std::io::Result<()> {
+    use std::io::Write as _;
+    for (table, bytes) in moved {
+        let target = dir.join(format!(
+            "{}-replay-{rest}",
+            crate::tick_persistence::held_spill_prefix(*table)
+        ));
+        std::fs::OpenOptions::new()
             .create(true)
             .read(true)
             .append(true)
             .open(&target)
             .and_then(|mut file| {
-                let pre_len = file.metadata().map_or(0, |m| m.len());
+                let pre_len = file.metadata()?.len();
                 #[cfg(unix)]
                 if pre_len > 0 {
                     use std::os::unix::fs::FileExt;
                     let mut last = [0u8; 1];
-                    if file.read_exact_at(&mut last, pre_len - 1).is_ok() && last[0] != b'\n' {
-                        file.write_all(b"\n")?;
+                    if file.read_exact_at(&mut last, pre_len - 1).is_ok()
+                        && last[0] != b'\n'
+                        && let Err(err) = file.write_all(b"\n")
+                    {
+                        drop(file.set_len(pre_len));
+                        return Err(err);
                     }
                 }
                 if let Err(err) = file.write_all(bytes) {
@@ -2077,22 +2133,17 @@ fn split_unensured_out_of_tick_file(
                     return Err(err);
                 }
                 file.sync_data()
-            });
-        if let Err(err) = written {
-            return HeldSplit::Failed(err);
-        }
+            })?;
     }
     if !moved.is_empty() {
-        if let Err(err) = std::fs::File::open(dir).and_then(|d| d.sync_all()) {
-            return HeldSplit::Failed(err);
-        }
+        crate::seal_spill::sync_directory(dir)?;
         metrics::counter!(SPILL_LINES_MOVED_TO_HELD_FILE_COUNTER).increment(lines);
     }
-    HeldSplit::Kept(kept, lines)
+    Ok(())
 }
 
 /// B1 review 4: lines moved out of a tick rescue file into their table's own
-/// held file by [`split_unensured_out_of_tick_file`]. Not a loss (the lines
+/// held file by [`commit_unensured_split`]. Not a loss (the lines
 /// are kept and replayed once the table is ensured). Local `/metrics` only.
 pub const SPILL_LINES_MOVED_TO_HELD_FILE_COUNTER: &str =
     "tv_spill_replay_lines_moved_to_held_file_total";
@@ -2130,8 +2181,13 @@ pub(crate) fn set_aside_lines_with_suffix(
         .create(true)
         .append(true)
         .open(&target)?;
-    file.write_all(&out)?;
+    let pre_len = file.metadata()?.len();
+    if let Err(err) = file.write_all(&out) {
+        drop(file.set_len(pre_len));
+        return Err(err);
+    }
     file.sync_data()?;
+    crate::seal_spill::sync_directory(&quarantine)?;
     Ok(out.len() as u64)
 }
 
@@ -2650,87 +2706,67 @@ pub(crate) async fn replay_spill_dir_quiesced(
                 // until the table was repaired by hand. When `ticks` itself is
                 // ensured, the held table's lines are moved to that table's
                 // own held file and the rest of the chunk is posted.
+                type PendingHeldSplit = (
+                    crate::ilp_table_gate::GatedTable,
+                    String,
+                    Vec<(crate::ilp_table_gate::GatedTable, Vec<u8>)>,
+                    u64,
+                );
                 let mut split_kept: Option<Vec<u8>> = None;
+                let mut pending_held: Option<PendingHeldSplit> = None;
                 if let Some(table) =
                     crate::ilp_table_gate::first_unensured_in_lines(raw, view.ensured_tables)
                 {
-                    match split_unensured_out_of_tick_file(dir, &path, raw, view.ensured_tables) {
-                        HeldSplit::HoldWholeFile => {
+                    match plan_unensured_split(&path, raw, view.ensured_tables) {
+                        HeldPlan::HoldWholeFile => {
                             held_table = Some(table);
                             break 'file;
                         }
-                        HeldSplit::Failed(err) => {
-                            // B1 review 5: held, not failed. A failed move
-                            // (full disk, an unwritable held-file path) used
-                            // to stop the whole round, so every spill file
-                            // behind this one waited too. It is held exactly
-                            // as before B1 (the file and its offset are kept,
-                            // the round moves on to the next file).
-                            warn!(
-                                code = ErrorCode::TickSpill01FileQuarantined.code_str(),
-                                source = "spill_held_lines_set_aside_failed",
-                                path = %path.display(),
-                                table = table.name(),
-                                %err,
-                                "tick spill rows for a table not yet created with its keys \
-                                 could NOT be moved to their own held file; the spill file is \
-                                 held intact and retried next round, nothing from this chunk \
-                                 is posted, and the next spill file is still replayed"
-                            );
-                            held_table = Some(table);
-                            break 'file;
-                        }
-                        HeldSplit::Kept(kept, moved) => {
-                            outcome.lines_moved_to_held_file =
-                                outcome.lines_moved_to_held_file.saturating_add(moved);
+                        HeldPlan::Split {
+                            kept,
+                            rest,
+                            moved,
+                            lines,
+                        } => {
+                            if let Err(err) = preflight_held_targets(dir, &rest, &moved) {
+                                // B1 review 5: held, not failed. A failed move
+                                // (full disk, an unwritable held-file path) used
+                                // to stop the whole round, so every spill file
+                                // behind this one waited too. It is held exactly
+                                // as before B1 (the file and its offset are kept,
+                                // the round moves on to the next file).
+                                warn!(
+                                    code = ErrorCode::TickSpill01FileQuarantined.code_str(),
+                                    source = "spill_held_lines_set_aside_failed",
+                                    path = %path.display(),
+                                    table = table.name(),
+                                    %err,
+                                    "tick spill rows for a table not yet created with its keys \
+                                     could NOT be moved to their own held file; the spill file is \
+                                     held intact and retried next round, nothing from this chunk \
+                                     is posted, and the next spill file is still replayed"
+                                );
+                                held_table = Some(table);
+                                break 'file;
+                            }
                             split_kept = Some(kept);
+                            pending_held = Some((table, rest, moved, lines));
                         }
                     }
                 }
-                let raw: &[u8] = split_kept.as_deref().unwrap_or(raw);
+                let raw_for_floor: &[u8] = split_kept.as_deref().unwrap_or(raw);
                 // The market-data floor FIRST (live audit F2/F5/F6,
                 // 2026-10-29): the window filter judges the time of day only,
                 // so after a wipe a file holding rows from earlier days was
                 // replayed in full. A line older than the floor is kept in
-                // `quarantine/<file>.below-floor-lines` and never posted. Kept
-                // on a re-send too: a duplicate in quarantine is harmless, a
-                // dropped row is not. With no floor this borrows `raw`.
-                let floor_kept = split_below_floor(raw, floor_ist_nanos, &mut below_floor);
-                if !below_floor.is_empty() {
-                    match set_aside_lines_with_suffix(
-                        dir,
-                        &path,
-                        raw,
-                        &below_floor,
-                        BELOW_FLOOR_LINES_SUFFIX,
-                    ) {
-                        Ok(_) => {
-                            let lines = below_floor.len() as u64;
-                            metrics::counter!(
-                                crate::market_data_floor::SPILL_REPLAY_BELOW_FLOOR_COUNTER,
-                                "dir" => dir_label(dir),
-                                "unit" => "line"
-                            )
-                            .increment(lines);
-                            below_floor_lines = below_floor_lines.saturating_add(lines);
-                            outcome.lines_below_floor =
-                                outcome.lines_below_floor.saturating_add(lines);
-                        }
-                        Err(err) => {
-                            warn!(
-                                code = ErrorCode::TickSpill01FileQuarantined.code_str(),
-                                source = "spill_below_floor_set_aside_failed",
-                                path = %path.display(),
-                                %err,
-                                "spill lines older than the market-data floor could NOT be \
-                                 written to quarantine — the file is kept intact and retried \
-                                 next round; nothing from this chunk is posted"
-                            );
-                            failed = true;
-                            break 'file;
-                        }
-                    }
-                }
+                // `quarantine/<file>.below-floor-lines` and never posted.
+                // Side-file appends (both held and below-floor) are deferred
+                // until this chunk is actually consumed (empty, HTTP 2xx, or
+                // per-line isolation), so a transient 503/timeout retry never
+                // duplicates side-file bytes or counters. With no floor this
+                // borrows `raw_for_floor`.
+                let floor_kept =
+                    split_below_floor(raw_for_floor, floor_ist_nanos, &mut below_floor);
                 let raw: &[u8] = &floor_kept;
                 // The depth spill is ARRIVAL-clocked (see the CLOCK CHOICE note in
                 // `line_is_positively_out_of_window`); every other spill dir is
@@ -2741,6 +2777,74 @@ pub(crate) async fn replay_spill_dir_quiesced(
                 let (chunk, refused_lines) =
                     retain_lines_for_window(raw, replay_policy_for_dir(dir).window);
                 let chunk_refused = len.saturating_sub(chunk.len() as u64);
+                // Commits deferred held-table and below-floor side-file writes
+                // once the chunk is consumed (empty, HTTP 2xx, or isolated).
+                enum SideFileCommitErr {
+                    Held(crate::ilp_table_gate::GatedTable),
+                    BelowFloor,
+                }
+                let mut commit_deferred_side_files =
+                    |outcome: &mut SpillReplayOutcome,
+                     below_floor_lines: &mut u64|
+                     -> Result<(), SideFileCommitErr> {
+                        if let Some((table, rest, moved, lines)) = pending_held.take() {
+                            match commit_unensured_split(dir, &rest, &moved, lines) {
+                                Ok(()) => {
+                                    outcome.lines_moved_to_held_file =
+                                        outcome.lines_moved_to_held_file.saturating_add(lines);
+                                }
+                                Err(err) => {
+                                    warn!(
+                                        code = ErrorCode::TickSpill01FileQuarantined.code_str(),
+                                        source = "spill_held_lines_set_aside_failed",
+                                        path = %path.display(),
+                                        table = table.name(),
+                                        %err,
+                                        "tick spill rows for a table not yet created with its keys \
+                                         could NOT be moved to their own held file; the spill file is \
+                                         held intact and retried next round, nothing from this chunk \
+                                         is posted, and the next spill file is still replayed"
+                                    );
+                                    return Err(SideFileCommitErr::Held(table));
+                                }
+                            }
+                        }
+                        if !below_floor.is_empty() {
+                            match set_aside_lines_with_suffix(
+                                dir,
+                                &path,
+                                raw_for_floor,
+                                &below_floor,
+                                BELOW_FLOOR_LINES_SUFFIX,
+                            ) {
+                                Ok(_) => {
+                                    let lines = below_floor.len() as u64;
+                                    metrics::counter!(
+                                        crate::market_data_floor::SPILL_REPLAY_BELOW_FLOOR_COUNTER,
+                                        "dir" => dir_label(dir),
+                                        "unit" => "line"
+                                    )
+                                    .increment(lines);
+                                    *below_floor_lines = below_floor_lines.saturating_add(lines);
+                                    outcome.lines_below_floor =
+                                        outcome.lines_below_floor.saturating_add(lines);
+                                }
+                                Err(err) => {
+                                    warn!(
+                                        code = ErrorCode::TickSpill01FileQuarantined.code_str(),
+                                        source = "spill_below_floor_set_aside_failed",
+                                        path = %path.display(),
+                                        %err,
+                                        "spill lines older than the market-data floor could NOT be \
+                                         written to quarantine — the file is kept intact and retried \
+                                         next round; nothing from this chunk is posted"
+                                    );
+                                    return Err(SideFileCommitErr::BelowFloor);
+                                }
+                            }
+                        }
+                        Ok(())
+                    };
                 // Counted on a re-send too (2026-10-13 (DA-13b review)): a
                 // re-send must never drop a line without a count, whatever
                 // the first pass did with it. The verdict depends only on the
@@ -2772,8 +2876,17 @@ pub(crate) async fn replay_spill_dir_quiesced(
                     );
                 }
                 if chunk.is_empty() {
-                    // Every line in this chunk was out of window. Nothing to
-                    // POST, but the bytes are consumed: count them accepted so
+                    if let Err(err) =
+                        commit_deferred_side_files(&mut outcome, &mut below_floor_lines)
+                    {
+                        match err {
+                            SideFileCommitErr::Held(table) => held_table = Some(table),
+                            SideFileCommitErr::BelowFloor => failed = true,
+                        }
+                        break 'file;
+                    }
+                    // Every line in this chunk was held, below floor, or out of window.
+                    // Nothing to POST, and the bytes are consumed: count them accepted so
                     // the resume offset advances past them.
                     refused_bytes = refused_bytes.saturating_add(chunk_refused);
                     accepted = accepted.saturating_add(len);
@@ -2785,6 +2898,15 @@ pub(crate) async fn replay_spill_dir_quiesced(
                 let sent = chunk.clone();
                 match client.post(url).body(chunk).send().await {
                     Ok(resp) if resp.status().is_success() => {
+                        if let Err(err) =
+                            commit_deferred_side_files(&mut outcome, &mut below_floor_lines)
+                        {
+                            match err {
+                                SideFileCommitErr::Held(table) => held_table = Some(table),
+                                SideFileCommitErr::BelowFloor => failed = true,
+                            }
+                            break 'file;
+                        }
                         refused_bytes = refused_bytes.saturating_add(chunk_refused);
                         accepted = accepted.saturating_add(len);
                         acked = true;
@@ -2811,6 +2933,18 @@ pub(crate) async fn replay_spill_dir_quiesced(
                                 LineIsolation::Isolated(rejected) => {
                                     let rejected_bytes: u64 =
                                         rejected.iter().map(|r| r.len() as u64).sum();
+                                    if let Err(err) = commit_deferred_side_files(
+                                        &mut outcome,
+                                        &mut below_floor_lines,
+                                    ) {
+                                        match err {
+                                            SideFileCommitErr::Held(table) => {
+                                                held_table = Some(table);
+                                            }
+                                            SideFileCommitErr::BelowFloor => failed = true,
+                                        }
+                                        break 'file;
+                                    }
                                     // Kept and counted on a re-send too (see
                                     // `repeat` above): a duplicate line in
                                     // quarantine is harmless, a dropped row
@@ -3871,6 +4005,9 @@ pub(crate) mod tests {
         later.now_unix_secs = later
             .now_unix_secs
             .saturating_add(crate::wal_applied_watermark::WATERMARK_DURABILITY_LAG_SECS);
+        later.mono_secs = later
+            .mono_secs
+            .saturating_add(crate::wal_applied_watermark::WATERMARK_DURABILITY_LAG_SECS);
         later
     }
 
@@ -4251,6 +4388,39 @@ pub(crate) mod tests {
     }
 
     use super::*;
+
+    /// What [`split_unensured_out_of_tick_file`] did with one chunk.
+    enum HeldSplit {
+        /// Hold the whole file as before: not a tick rescue file, or the chunk
+        /// names another table not yet ensured (`ticks` itself, or a depth row).
+        HoldWholeFile,
+        /// Moving the held lines failed; nothing from the chunk is posted.
+        #[allow(dead_code)]
+        Failed(std::io::Error),
+        /// The chunk without the held lines, and how many lines were moved.
+        Kept(Vec<u8>, u64),
+    }
+
+    /// B1 review 4 helper combining [`plan_unensured_split`] and [`commit_unensured_split`].
+    fn split_unensured_out_of_tick_file(
+        dir: &Path,
+        spill_path: &Path,
+        chunk: &[u8],
+        ensured: crate::ilp_table_gate::EnsuredTables,
+    ) -> HeldSplit {
+        match plan_unensured_split(spill_path, chunk, ensured) {
+            HeldPlan::HoldWholeFile => HeldSplit::HoldWholeFile,
+            HeldPlan::Split {
+                kept,
+                rest,
+                moved,
+                lines,
+            } => match commit_unensured_split(dir, &rest, &moved, lines) {
+                Ok(()) => HeldSplit::Kept(kept, lines),
+                Err(err) => HeldSplit::Failed(err),
+            },
+        }
+    }
 
     fn cat(payload: &[u8], ranges: &[std::ops::Range<usize>]) -> Vec<u8> {
         let mut out = Vec::new();
@@ -5906,6 +6076,7 @@ ticks,segment=NSE_EQ,feed=dhan security_id=4i 4\n";
         // Two probes, inside the durability lag.
         let mut early = confirmed_spill_view(&view);
         early.now_unix_secs = view.now_unix_secs + 1;
+        early.mono_secs = view.mono_secs + 1;
         let _ = replay_spill_dir(&dir, &url, &client, &early).await;
         assert_eq!(size(&closed), len, "inside the durability lag");
 
@@ -5981,11 +6152,13 @@ ticks,segment=NSE_EQ,feed=dhan security_id=4i 4\n";
         after_episode.suspect_episodes = view.suspect_episodes + 1;
         after_episode.clean_probes = view.clean_probes + 5;
         after_episode.now_unix_secs = view.now_unix_secs + 300;
+        after_episode.mono_secs = view.mono_secs + 300;
         // The episode began after two clean probes and the lag had passed.
         after_episode.episode_start = Some(EpisodeStart {
             episode: after_episode.suspect_episodes,
             clean_probes: view.clean_probes + SPILL_EMPTY_CONFIRM_PROBES,
             unix_secs: view.now_unix_secs + lag,
+            mono_secs: view.mono_secs + lag,
         });
         assert!(
             !rewind_after_suspicion(&path, &after_episode, "ticks"),
@@ -6003,6 +6176,7 @@ ticks,segment=NSE_EQ,feed=dhan security_id=4i 4\n";
             episode: early.suspect_episodes,
             clean_probes: view.clean_probes + 1,
             unix_secs: view.now_unix_secs + lag,
+            mono_secs: view.mono_secs + lag,
         });
         // Two episodes since the ack, or no start record: doubt re-sends.
         let mut two_episodes = after_episode;
@@ -6017,27 +6191,37 @@ ticks,segment=NSE_EQ,feed=dhan security_id=4i 4\n";
         forget_resume_offset(&path);
     }
 
-    /// A live view's ack is stamped with the clock read AT the ack, not the
-    /// round's start: probes and time that passed during a long round, before
-    /// the ack, must not count towards its confirmation.
-    ///
-    /// Bite: stamp `view.now_unix_secs` for a live view and the verdict
-    /// below reads `Ok`.
+    /// A live view's ack is stamped with the monotonic clock read AT the ack,
+    /// not the round's start: probes and time that passed during a long round,
+    /// before the ack, must not count towards its confirmation, and a wall-clock
+    /// jump cannot bypass `WATERMARK_DURABILITY_LAG_SECS`.
     #[test]
     fn test_regression_da13b_a_live_ack_is_stamped_at_the_ack_not_the_round_start() {
         let path = temp_dir("da13b-live-stamp").join("ticks-dhan-1.ilp");
         let mut round_start = test_spill_view();
         round_start.live = true;
         round_start.now_unix_secs = 0;
+        round_start.mono_secs = 0;
         note_spill_ack(&path, &round_start, 0, 1);
         let mut later = round_start;
         later.live = false;
         later.clean_probes = u64::MAX / 2;
-        later.now_unix_secs = 1_000;
+        later.now_unix_secs = 1_000_000;
+        later.mono_secs = SpillSinkView::current().mono_secs.saturating_add(1);
         assert_eq!(
             drained_file_empty_verdict(&path, &later),
             Err("durability_lag"),
-            "the ack was stamped at the real clock, so the lag has not passed"
+            "the ack was stamped at the monotonic clock, so a wall jump cannot bypass lag"
+        );
+        // Rewinding wall clock while advancing monotonic clock past lag confirms cleanly.
+        later.now_unix_secs = 0;
+        later.mono_secs = SpillSinkView::current()
+            .mono_secs
+            .saturating_add(crate::wal_applied_watermark::WATERMARK_DURABILITY_LAG_SECS + 1);
+        assert_eq!(
+            drained_file_empty_verdict(&path, &later),
+            Ok(()),
+            "backward wall-clock step must not freeze monotonic durability confirmation"
         );
         forget_resume_offset(&path);
     }

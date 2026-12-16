@@ -494,4 +494,40 @@ mod tests {
         let resp: Value = serde_json::from_str(text.trim()).unwrap();
         assert_eq!(resp["error"]["code"], -32700);
     }
+
+    #[test]
+    fn test_handle_request_routes_methods_and_notifications() {
+        let ctx = test_ctx();
+        let init = handle_request(&ctx, &json!({"id": "init-1", "method": "initialize"})).unwrap();
+        assert_eq!(init["id"], "init-1");
+        assert_eq!(init["result"]["serverInfo"]["name"], "tickvault-logs");
+        let list = handle_request(&ctx, &json!({"id": 2, "method": "tools/list"})).unwrap();
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 14);
+        assert!(handle_request(&ctx, &json!({"method": "notifications/initialized"})).is_none());
+        let missing = handle_request(&ctx, &json!({"id": 3, "method": "does/not/exist"})).unwrap();
+        assert_eq!(missing["error"]["code"], -32601);
+    }
+
+    #[test]
+    fn test_run_stdio_loop_processes_stream_to_eof() {
+        let ctx = test_ctx();
+        // Verify public stdio entrypoint signature without blocking on process stdin.
+        let _stdio_entry: fn(&Ctx) = run_stdio_loop;
+        let input = concat!(
+            "{\"id\":1,\"method\":\"initialize\"}\n",
+            "{\"method\":\"notifications/initialized\"}\n",
+            "   \n",
+            "{\"id\":2,\"method\":\"tools/list\"}\n"
+        );
+        let mut out = Vec::new();
+        run_loop(&ctx, std::io::Cursor::new(input.as_bytes()), &mut out);
+        let text = String::from_utf8(out).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2);
+        let r1: Value = serde_json::from_str(lines[0]).unwrap();
+        let r2: Value = serde_json::from_str(lines[1]).unwrap();
+        assert_eq!(r1["id"], 1);
+        assert_eq!(r2["id"], 2);
+        assert_eq!(r2["result"]["tools"].as_array().unwrap().len(), 14);
+    }
 }

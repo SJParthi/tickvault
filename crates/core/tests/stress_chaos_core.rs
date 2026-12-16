@@ -64,43 +64,96 @@ mod stress_parser_malformed {
     use super::*;
     use tickvault_core::parser::dispatch_frame;
 
+    use tickvault_core::parser::types::{ParseError, ParsedFrame};
+
     #[test]
     fn test_stress_parser_all_zeros_all_sizes() {
-        // All-zero buffers of varying sizes should never panic.
+        // All-zero buffers of varying sizes must fail deterministically (code 0 is unknown).
         for size in 0..=200 {
             let buf = vec![0u8; size];
-            let _ = dispatch_frame(&buf, 0);
+            let res = dispatch_frame(&buf, 0);
+            if size < 8 {
+                assert!(
+                    matches!(
+                        res,
+                        Err(ParseError::InsufficientBytes {
+                            expected: 8,
+                            actual
+                        }) if actual == size
+                    ),
+                    "size={size} expected InsufficientBytes(8, {size}), got {res:?}"
+                );
+            } else {
+                assert!(
+                    matches!(res, Err(ParseError::UnknownResponseCode(0))),
+                    "size={size} expected UnknownResponseCode(0), got {res:?}"
+                );
+            }
         }
     }
 
     #[test]
     fn test_stress_parser_all_0xff_all_sizes() {
-        // All-0xFF buffers should never panic.
+        // All-0xFF buffers must fail deterministically (code 0xFF is unknown).
         for size in 0..=200 {
             let buf = vec![0xFFu8; size];
-            let _ = dispatch_frame(&buf, 0);
+            let res = dispatch_frame(&buf, 0);
+            if size < 8 {
+                assert!(
+                    matches!(res, Err(ParseError::InsufficientBytes { .. })),
+                    "size={size} expected InsufficientBytes, got {res:?}"
+                );
+            } else {
+                assert!(
+                    matches!(res, Err(ParseError::UnknownResponseCode(0xFF))),
+                    "size={size} expected UnknownResponseCode(0xFF), got {res:?}"
+                );
+            }
         }
     }
 
     #[test]
     fn test_stress_parser_alternating_bytes() {
-        // Alternating 0xAA/0x55 pattern.
+        // Alternating 0xAA/0x55 pattern (response code 0xAA is unknown).
         for size in 0..=200 {
             let buf: Vec<u8> = (0..size)
                 .map(|i| if i % 2 == 0 { 0xAA } else { 0x55 })
                 .collect();
-            let _ = dispatch_frame(&buf, 0);
+            let res = dispatch_frame(&buf, 0);
+            if size < 8 {
+                assert!(
+                    matches!(res, Err(ParseError::InsufficientBytes { .. })),
+                    "size={size} expected InsufficientBytes, got {res:?}"
+                );
+            } else {
+                assert!(
+                    matches!(res, Err(ParseError::UnknownResponseCode(0xAA))),
+                    "size={size} expected UnknownResponseCode(0xAA), got {res:?}"
+                );
+            }
         }
     }
 
     #[test]
     fn test_stress_parser_every_response_code_with_zeros() {
-        // Try every possible response code byte with zeroed payload.
+        // Try every possible response code byte with a 200-byte zeroed payload.
+        const KNOWN_STANDARD_CODES: [u8; 10] = [1, 2, 4, 5, 6, 7, 8, 9, 10, 50];
         for code in 0..=255_u8 {
             let mut buf = vec![0u8; 200];
             buf[0] = code;
             buf[1..3].copy_from_slice(&200_u16.to_le_bytes());
-            let _ = dispatch_frame(&buf, 0);
+            let res = dispatch_frame(&buf, 0);
+            if KNOWN_STANDARD_CODES.contains(&code) {
+                assert!(
+                    res.is_ok(),
+                    "known response code {code} with 200 zeroed bytes must parse Ok, got {res:?}"
+                );
+            } else {
+                assert!(
+                    matches!(res, Err(ParseError::UnknownResponseCode(c)) if c == code),
+                    "unknown response code {code} must return UnknownResponseCode({code}), got {res:?}"
+                );
+            }
         }
     }
 
@@ -110,8 +163,16 @@ mod stress_parser_malformed {
         let full_packet = make_ticker(13, 24500.0, 1772073900);
         for len in 0..full_packet.len() {
             let truncated = &full_packet[..len];
-            let _ = dispatch_frame(truncated, 0);
+            let res = dispatch_frame(truncated, 0);
+            assert!(
+                matches!(res, Err(ParseError::InsufficientBytes { actual, .. }) if actual == len),
+                "truncated ticker len={len} must fail with InsufficientBytes, got {res:?}"
+            );
         }
+        assert!(matches!(
+            dispatch_frame(&full_packet, 0),
+            Ok(ParsedFrame::Tick(_))
+        ));
     }
 
     #[test]
@@ -119,8 +180,16 @@ mod stress_parser_malformed {
         let full_packet = make_quote(13, 24500.0);
         for len in 0..full_packet.len() {
             let truncated = &full_packet[..len];
-            let _ = dispatch_frame(truncated, 0);
+            let res = dispatch_frame(truncated, 0);
+            assert!(
+                matches!(res, Err(ParseError::InsufficientBytes { actual, .. }) if actual == len),
+                "truncated quote len={len} must fail with InsufficientBytes, got {res:?}"
+            );
         }
+        assert!(matches!(
+            dispatch_frame(&full_packet, 0),
+            Ok(ParsedFrame::Tick(_))
+        ));
     }
 
     #[test]
@@ -128,8 +197,16 @@ mod stress_parser_malformed {
         let full_packet = make_full(13, 24500.0);
         for len in 0..full_packet.len() {
             let truncated = &full_packet[..len];
-            let _ = dispatch_frame(truncated, 0);
+            let res = dispatch_frame(truncated, 0);
+            assert!(
+                matches!(res, Err(ParseError::InsufficientBytes { actual, .. }) if actual == len),
+                "truncated full packet len={len} must fail with InsufficientBytes, got {res:?}"
+            );
         }
+        assert!(matches!(
+            dispatch_frame(&full_packet, 0),
+            Ok(ParsedFrame::TickWithDepth(_, _))
+        ));
     }
 
     #[test]
@@ -394,11 +471,14 @@ mod stress_disconnect_codes {
 
     #[test]
     fn test_stress_disconnect_code_from_all_u16() {
-        // Every u16 value should produce a valid DisconnectCode (or Unknown).
-        // Must never panic.
+        // Every u16 value must round-trip cleanly through DisconnectCode::from_u16 -> as_u16.
         for code in 0..=u16::MAX {
             let dc = DisconnectCode::from_u16(code);
-            let _ = format!("{dc:?}"); // Debug must not panic
+            assert_eq!(dc.as_u16(), code, "roundtrip mismatch for code={code}");
+            assert!(
+                !format!("{dc:?}").is_empty(),
+                "Debug formatting must be non-empty for code={code}"
+            );
         }
     }
 
@@ -503,13 +583,25 @@ mod stress_connection_state {
 
 mod stress_parser_header {
     use tickvault_core::parser::dispatch_frame;
+    use tickvault_core::parser::types::{ParseError, ParsedFrame};
 
     #[test]
     fn test_stress_header_every_length_0_to_200() {
-        // Must never panic regardless of input length.
+        // Response code 2 = Ticker (requires 16 bytes: 8-byte header + 8-byte payload).
         for len in 0..=200 {
             let buf = vec![2u8; len]; // response code 2 = ticker
-            let _ = dispatch_frame(&buf, 0);
+            let res = dispatch_frame(&buf, 0);
+            if len < 16 {
+                assert!(
+                    matches!(res, Err(ParseError::InsufficientBytes { actual, .. }) if actual == len),
+                    "len={len} expected InsufficientBytes, got {res:?}"
+                );
+            } else {
+                assert!(
+                    matches!(res, Ok(ParsedFrame::Tick(_))),
+                    "len={len} expected Ok(ParsedFrame::Tick(_)), got {res:?}"
+                );
+            }
         }
     }
 

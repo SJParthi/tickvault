@@ -172,7 +172,10 @@ fn read_last_paged_week(path: &Path) -> Option<IsoWeekKey> {
 /// # Errors
 /// Any I/O error creating the folder or writing, syncing or renaming the file.
 fn write_last_paged_week(path: &Path, week: IsoWeekKey) -> std::io::Result<()> {
-    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let dir = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
     std::fs::create_dir_all(dir)?;
     let tmp = path.with_extension("tmp");
     // A stale temp file from a crashed write is removed first, then the new

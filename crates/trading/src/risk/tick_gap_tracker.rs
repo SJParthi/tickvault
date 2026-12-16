@@ -692,8 +692,26 @@ impl TickGapTracker {
     ) -> BackwardsJumpResult {
         use std::collections::hash_map::Entry;
 
+        let at_capacity = self.states.len() >= Self::MAX_TRACKED_INSTRUMENTS;
         match self.states.entry((security_id, exchange_segment_code)) {
             Entry::Vacant(v) => {
+                if at_capacity {
+                    self.refused_instruments = self.refused_instruments.saturating_add(1);
+                    metrics::counter!("tv_tick_gap_tracker_refused_total").increment(1);
+                    if self.refused_instruments.is_power_of_two() {
+                        tracing::error!(
+                            code = "RISK-GAP-02",
+                            security_id,
+                            tracked = self.states.len(),
+                            cap = Self::MAX_TRACKED_INSTRUMENTS,
+                            refused_total = self.refused_instruments,
+                            "tick-gap tracker at capacity — REFUSING to track a new \
+                             instrument in backwards-jump detection. Out-of-order \
+                             detection is now blind for it; the tracked set is unaffected."
+                        );
+                    }
+                    return BackwardsJumpResult::FirstSeen;
+                }
                 v.insert(SecurityFeedState {
                     last_exchange_timestamp: exchange_timestamp,
                     tick_count: 0,
@@ -2217,5 +2235,244 @@ mod tests {
             gap_count.load(Ordering::Relaxed),
             MAX_INDIVIDUAL_ERROR_LOGS + 1
         );
+    }
+
+    #[test]
+    fn test_detect_timestamp_backwards_jump_capacity_bound_and_ordering() {
+        let mut tracker = TickGapTracker::new(8);
+        let base: u32 = 1_700_000_000;
+
+        // First seen, monotonic normal, and small vs error-threshold backwards jumps.
+        assert_eq!(
+            tracker.detect_timestamp_backwards_jump(10, 1, base + 100),
+            BackwardsJumpResult::FirstSeen
+        );
+        assert_eq!(
+            tracker.detect_timestamp_backwards_jump(10, 1, base + 100),
+            BackwardsJumpResult::Normal
+        );
+        assert_eq!(
+            tracker.detect_timestamp_backwards_jump(10, 1, base + 120),
+            BackwardsJumpResult::Normal
+        );
+        assert_eq!(
+            tracker.detect_timestamp_backwards_jump(10, 1, base + 115),
+            BackwardsJumpResult::Backwards {
+                delta_secs: 5,
+                last_seen: base + 120,
+            }
+        );
+        assert_eq!(tracker.total_errors(), 0);
+        assert_eq!(
+            tracker.detect_timestamp_backwards_jump(
+                10,
+                1,
+                base + 120 - TICK_GAP_ERROR_THRESHOLD_SECS
+            ),
+            BackwardsJumpResult::Backwards {
+                delta_secs: TICK_GAP_ERROR_THRESHOLD_SECS,
+                last_seen: base + 120,
+            }
+        );
+        assert_eq!(tracker.total_errors(), 1);
+
+        // Fill map to exact MAX_TRACKED_INSTRUMENTS capacity.
+        let cap = TickGapTracker::MAX_TRACKED_INSTRUMENTS;
+        let now = Instant::now();
+        while tracker.states.len() < cap {
+            let sid = tracker.states.len() as u64 + 1_000_000;
+            tracker.states.insert(
+                (sid, 1),
+                SecurityFeedState {
+                    last_exchange_timestamp: base,
+                    tick_count: 1,
+                    last_wall_clock: now,
+                    stale_alerted: false,
+                    error_gap_alerted: false,
+                },
+            );
+        }
+        assert_eq!(tracker.tracked_securities(), cap);
+        assert_eq!(tracker.refused_instruments(), 0);
+
+        // Unseen instrument at capacity must be refused cleanly without growing map.
+        assert_eq!(
+            tracker.detect_timestamp_backwards_jump(9_999_999, 1, base + 50),
+            BackwardsJumpResult::FirstSeen
+        );
+        assert_eq!(
+            tracker.tracked_securities(),
+            cap,
+            "detect_timestamp_backwards_jump must not grow map past MAX_TRACKED_INSTRUMENTS"
+        );
+        assert_eq!(
+            tracker.refused_instruments(),
+            1,
+            "capacity refusal in detect_timestamp_backwards_jump must be counted"
+        );
+
+        // Already-tracked instrument still detects backwards jumps at capacity.
+        assert_eq!(
+            tracker.detect_timestamp_backwards_jump(10, 1, base + 110),
+            BackwardsJumpResult::Backwards {
+                delta_secs: 10,
+                last_seen: base + 120,
+            }
+        );
+        assert_eq!(tracker.refused_instruments(), 1);
+    }
+
+    #[test]
+    fn test_record_tick_with_now_ist_filters_backlog_and_detects_live_gaps() {
+        let mut tracker = TickGapTracker::new(8);
+        let now_ist: u64 = 1_750_000_000;
+        let live_ts: u32 = now_ist as u32;
+
+        // Backlog tick (age inside (BACKLOG_TICK_AGE_THRESHOLD_SECS, BACKLOG_TICK_AGE_MAX_SECS])
+        // is ignored before creating state.
+        let backlog_ts = live_ts - BACKLOG_TICK_AGE_THRESHOLD_SECS - 30;
+        assert_eq!(
+            tracker.record_tick_with_now_ist(501, 1, backlog_ts, now_ist),
+            TickGapResult::Ok
+        );
+        assert_eq!(tracker.tracked_securities(), 0);
+
+        // Warm up with fresh live ticks, then trigger warning and error gaps.
+        for i in 0..=TICK_GAP_MIN_TICKS_BEFORE_ACTIVE {
+            assert_eq!(
+                tracker.record_tick_with_now_ist(501, 1, live_ts + i, now_ist + u64::from(i)),
+                TickGapResult::Ok
+            );
+        }
+        let after_warmup = live_ts + TICK_GAP_MIN_TICKS_BEFORE_ACTIVE;
+        let warn_ts = after_warmup + TICK_GAP_ALERT_THRESHOLD_SECS;
+        assert_eq!(
+            tracker.record_tick_with_now_ist(501, 1, warn_ts, u64::from(warn_ts)),
+            TickGapResult::Warning {
+                gap_secs: TICK_GAP_ALERT_THRESHOLD_SECS
+            }
+        );
+        let err_ts = warn_ts + TICK_GAP_ERROR_THRESHOLD_SECS;
+        assert_eq!(
+            tracker.record_tick_with_now_ist(501, 1, err_ts, u64::from(err_ts)),
+            TickGapResult::Error {
+                gap_secs: TICK_GAP_ERROR_THRESHOLD_SECS
+            }
+        );
+    }
+
+    #[test]
+    fn test_total_warnings_counts_warning_gaps_only() {
+        let mut tracker = TickGapTracker::new(8);
+        let base: u32 = 1_700_000_000;
+        assert_eq!(tracker.total_warnings(), 0);
+        for i in 0..=TICK_GAP_MIN_TICKS_BEFORE_ACTIVE {
+            let _ = tracker.record_tick(201, 1, base + i);
+        }
+        let mut ts = base + TICK_GAP_MIN_TICKS_BEFORE_ACTIVE;
+        ts += TICK_GAP_ALERT_THRESHOLD_SECS;
+        assert!(matches!(
+            tracker.record_tick(201, 1, ts),
+            TickGapResult::Warning { .. }
+        ));
+        assert_eq!(tracker.total_warnings(), 1);
+        // Error-level gap must not increment total_warnings.
+        ts += TICK_GAP_ERROR_THRESHOLD_SECS;
+        assert!(matches!(
+            tracker.record_tick(201, 1, ts),
+            TickGapResult::Error { .. }
+        ));
+        assert_eq!(tracker.total_warnings(), 1);
+    }
+
+    #[test]
+    fn test_total_errors_counts_error_gaps_and_large_backwards_jumps() {
+        let mut tracker = TickGapTracker::new(8);
+        let base: u32 = 1_700_000_000;
+        assert_eq!(tracker.total_errors(), 0);
+        for i in 0..=TICK_GAP_MIN_TICKS_BEFORE_ACTIVE {
+            let _ = tracker.record_tick(202, 1, base + i);
+        }
+        let ts = base + TICK_GAP_MIN_TICKS_BEFORE_ACTIVE + TICK_GAP_ERROR_THRESHOLD_SECS;
+        assert!(matches!(
+            tracker.record_tick(202, 1, ts),
+            TickGapResult::Error { .. }
+        ));
+        assert_eq!(tracker.total_errors(), 1);
+
+        // Large backwards jump also increments total_errors.
+        let res =
+            tracker.detect_timestamp_backwards_jump(202, 1, ts - TICK_GAP_ERROR_THRESHOLD_SECS);
+        assert!(matches!(res, BackwardsJumpResult::Backwards { .. }));
+        assert_eq!(tracker.total_errors(), 2);
+    }
+
+    #[test]
+    fn test_tracked_securities_counts_distinct_composite_keys() {
+        let mut tracker = TickGapTracker::new(8);
+        assert_eq!(tracker.tracked_securities(), 0);
+        let base: u32 = 1_700_000_000;
+        let _ = tracker.record_tick(27, 0, base);
+        assert_eq!(tracker.tracked_securities(), 1);
+        // Same security_id on a different segment is a distinct tracked instrument.
+        let _ = tracker.record_tick(27, 1, base);
+        assert_eq!(tracker.tracked_securities(), 2);
+        // Repeat tick on existing composite key does not double-count.
+        let _ = tracker.record_tick(27, 1, base + 1);
+        assert_eq!(tracker.tracked_securities(), 2);
+    }
+
+    #[test]
+    fn test_total_stale_alerts_and_detect_stale_instruments_at_episode_lifecycle() {
+        let mut tracker = TickGapTracker::new(8);
+        assert_eq!(tracker.total_stale_alerts(), 0);
+        let now = Instant::now();
+        // Warmup-only instrument (tick_count <= MIN) must never alert as stale.
+        tracker.states.insert(
+            (301, 1),
+            SecurityFeedState {
+                last_exchange_timestamp: 1_700_000_000,
+                tick_count: TICK_GAP_MIN_TICKS_BEFORE_ACTIVE,
+                last_wall_clock: now,
+                stale_alerted: false,
+                error_gap_alerted: false,
+            },
+        );
+        // Active instrument past warmup.
+        tracker.states.insert(
+            (302, 1),
+            SecurityFeedState {
+                last_exchange_timestamp: 1_700_000_000,
+                tick_count: TICK_GAP_MIN_TICKS_BEFORE_ACTIVE + 1,
+                last_wall_clock: now,
+                stale_alerted: false,
+                error_gap_alerted: false,
+            },
+        );
+        // Below threshold: zero alerts.
+        let before_threshold = now + std::time::Duration::from_secs(STALE_LTP_THRESHOLD_SECS - 1);
+        assert_eq!(tracker.detect_stale_instruments_at(before_threshold), 0);
+        assert_eq!(tracker.total_stale_alerts(), 0);
+
+        // At threshold: exactly 1 newly stale (302 only), and a repeat scan does not double-alert.
+        let at_threshold = now + std::time::Duration::from_secs(STALE_LTP_THRESHOLD_SECS);
+        assert_eq!(tracker.detect_stale_instruments_at(at_threshold), 1);
+        assert_eq!(tracker.total_stale_alerts(), 1);
+        assert_eq!(tracker.detect_stale_instruments_at(at_threshold), 0);
+        assert_eq!(tracker.total_stale_alerts(), 1);
+
+        // Fresh tick resets stale_alerted so a later staleness episode fires again.
+        let _ = tracker.record_tick(302, 1, 1_700_000_010);
+        let next_stale =
+            Instant::now() + std::time::Duration::from_secs(STALE_LTP_THRESHOLD_SECS + 5);
+        assert_eq!(tracker.detect_stale_instruments_at(next_stale), 1);
+        assert_eq!(tracker.total_stale_alerts(), 2);
+    }
+
+    #[test]
+    fn test_detect_stale_instruments_at_returns_zero_on_empty_tracker() {
+        let mut tracker = TickGapTracker::new(4);
+        assert_eq!(tracker.detect_stale_instruments_at(Instant::now()), 0);
+        assert_eq!(tracker.total_stale_alerts(), 0);
     }
 }

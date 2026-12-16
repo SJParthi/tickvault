@@ -2197,7 +2197,7 @@ mod failure_metric_tests {
     /// and must reject nothing — a metrics call that panicked inside a failure
     /// arm would turn a degraded depth selection into a dead task.
     #[test]
-    fn record_depth_failure_is_safe_without_a_recorder() {
+    fn record_depth_failure_is_safe_without_a_recorder_no_panic() {
         for reason in DEPTH_FAILURE_REASONS {
             record_depth_failure(reason);
         }

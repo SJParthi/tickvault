@@ -1730,4 +1730,65 @@ mod tests {
         assert!(!registry.contains_with_segment(13, ExchangeSegment::NseFno));
         assert!(!registry.contains_with_segment(9_999, ExchangeSegment::IdxI));
     }
+
+    #[test]
+    fn test_get_underlying_security_id_found_and_missing() {
+        let mut nifty = sample_instrument(13, SubscriptionCategory::MajorIndexValue);
+        nifty.exchange_segment = ExchangeSegment::IdxI;
+        nifty.underlying_symbol = "NIFTY".to_string();
+        let registry = InstrumentRegistry::from_instruments(vec![nifty]);
+        assert_eq!(registry.get_underlying_security_id("NIFTY"), Some(13));
+        assert_eq!(registry.get_underlying_security_id("UNKNOWN"), None);
+    }
+
+    #[test]
+    fn test_make_stock_equity_instrument_from_archived_preserves_fields() {
+        let underlying = FnoUnderlying {
+            underlying_symbol: "INFY".to_string(),
+            underlying_security_id: 1594,
+            price_feed_security_id: 1594,
+            price_feed_segment: ExchangeSegment::NseEquity,
+            derivative_segment: ExchangeSegment::NseFno,
+            kind: crate::instrument_types::UnderlyingKind::Stock,
+            lot_size: 400,
+            contract_count: 40,
+        };
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&underlying).unwrap();
+        let archived = rkyv::access::<ArchivedFnoUnderlying, rkyv::rancor::Error>(&bytes).unwrap();
+        let inst = make_stock_equity_instrument_from_archived(archived, FeedMode::Full);
+        assert_eq!(inst.security_id, 1594);
+        assert_eq!(inst.exchange_segment, ExchangeSegment::NseEquity);
+        assert_eq!(inst.category, SubscriptionCategory::StockEquity);
+        assert_eq!(inst.display_label, "INFY");
+        assert_eq!(inst.feed_mode, FeedMode::Full);
+    }
+
+    #[test]
+    fn test_make_derivative_instrument_from_archived_maps_strike_and_option_type() {
+        let contract = DerivativeContract {
+            security_id: 61234,
+            underlying_symbol: "BANKNIFTY".to_string(),
+            instrument_kind: DhanInstrumentKind::OptionIndex,
+            exchange_segment: ExchangeSegment::NseFno,
+            expiry_date: NaiveDate::from_ymd_opt(2026, 4, 30).unwrap(),
+            strike_price: 51000.0,
+            option_type: Some(OptionType::Put),
+            lot_size: 15,
+            tick_size: 0.05,
+            symbol_name: "BANKNIFTY-30APR26-51000-PE".to_string(),
+            display_name: "BANKNIFTY 51000 PE Apr26".to_string(),
+        };
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&contract).unwrap();
+        let archived =
+            rkyv::access::<ArchivedDerivativeContract, rkyv::rancor::Error>(&bytes).unwrap();
+        let inst = make_derivative_instrument_from_archived(
+            archived,
+            SubscriptionCategory::IndexDerivative,
+            FeedMode::Quote,
+        );
+        assert_eq!(inst.security_id, 61234);
+        assert_eq!(inst.strike_price, Some(51000.0));
+        assert_eq!(inst.option_type, Some(OptionType::Put));
+        assert_eq!(inst.feed_mode, FeedMode::Quote);
+    }
 }

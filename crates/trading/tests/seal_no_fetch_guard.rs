@@ -1,11 +1,8 @@
 //! Ratchet: the candle seal paths are pure in-RAM — no I/O may ever enter them.
-//! Scans the PRODUCTION region (before `#[cfg(test)]`) of the two seal files.
+//! Scans the PRODUCTION region (all non-`#[cfg(test)]` code) of the two seal files.
 
-fn production_region(src: &str) -> &str {
-    match src.find("#[cfg(test)]") {
-        Some(i) => &src[..i],
-        None => src,
-    }
+fn production_region(src: &str) -> String {
+    tickvault_common::source_scan::production_code_only(src)
 }
 
 /// Strip line + block comments, but treat `://` (inside string literals/URLs) as code.
@@ -46,9 +43,9 @@ const NEEDLES: &[&str] = &[
     "connect(",
 ];
 
-fn scan(path: &str) {
+fn assert_seal_path_no_io(path: &str) {
     let src = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("cannot read {path}: {e}"));
-    let prod = strip_comments(production_region(&src));
+    let prod = strip_comments(&production_region(&src));
     for n in NEEDLES {
         assert!(
             !prod.contains(n),
@@ -65,17 +62,22 @@ fn seal_paths_contain_no_io() {
     // aggregator files (aggregator_cell.rs / multi_tf_aggregator.rs) to the
     // SURVIVING pure seal-path modules — the ring, the shared candle state,
     // and the seal-time pct stamping stay in-RAM I/O-free.
-    scan("src/candles/seal_ring.rs");
-    scan("src/candles/live_candle_state.rs");
+    assert_seal_path_no_io("src/candles/seal_ring.rs");
+    assert_seal_path_no_io("src/candles/live_candle_state.rs");
 }
 
 #[test]
 fn scanner_is_not_vacuous() {
     // self-test: a poisoned snippet must trip the scan
     let poisoned = "fn f() { let _ = reqwest::Client::new(); }";
-    let prod = strip_comments(production_region(poisoned));
+    let prod = strip_comments(&production_region(poisoned));
     assert!(prod.contains("reqwest"));
     // and comment-stripping must NOT hide code after a URL-like `://`
     let url = "let u = \"http://x\"; reqwest::get(u);";
     assert!(strip_comments(url).contains("reqwest"));
+    // and production code placed AFTER a `#[cfg(test)] mod tests { ... }` block
+    // must still be scanned (never truncated by naive `find("#[cfg(test)]")`).
+    let tail_poison = "#[cfg(test)]\nmod tests { fn ok() {} }\nfn prod_tail() { let _ = reqwest::Client::new(); }";
+    let tail_prod = strip_comments(&production_region(tail_poison));
+    assert!(tail_prod.contains("reqwest"));
 }

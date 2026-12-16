@@ -1140,11 +1140,8 @@ mod tests {
 
     #[test]
     fn test_ipv4_with_leading_zeros() {
-        // Rust's Ipv4Addr parser handles leading zeros
-        // "01.01.01.01" may or may not parse depending on implementation
-        let result = validate_ipv4_format("01.01.01.01");
-        // Either ok or err is fine — just ensure no panic
-        let _ = result;
+        // Rust's Ipv4Addr rejects leading-zero octets (RFC ambiguity with octal).
+        assert!(validate_ipv4_format("01.01.01.01").is_err());
     }
 
     #[test]

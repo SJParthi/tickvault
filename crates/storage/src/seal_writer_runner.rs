@@ -1869,7 +1869,7 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
-    fn test_global_seal_sender_before_install_returns_none() {
+    fn test_global_seal_sender_before_install_returns_none_no_panic() {
         // Note: the OnceLock is process-global. Other tests in this
         // mod may have installed a sender. We assert "Option<...>"
         // type — either None (clean test run) or Some (after another
@@ -2014,7 +2014,7 @@ mod tests {
     }
 
     #[test]
-    fn test_global_seal_overflow_is_none_before_install() {
+    fn test_global_seal_overflow_is_none_before_install_no_panic() {
         // Mirrors the sender's own contract test. A producer that sees `None`
         // has no durable tier and must count the seal as lost rather than
         // claiming a rescue that did not happen.

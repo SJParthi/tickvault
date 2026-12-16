@@ -1796,4 +1796,34 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn test_read_file_nofollow_reads_regular_file_and_refuses_missing_and_symlink() {
+        let dir = std::env::temp_dir().join(format!(
+            "tv-read-nofollow-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        std::fs::create_dir_all(&dir).expect("create tempdir");
+        let regular = dir.join("value.txt");
+        std::fs::write(&regular, "12345\n").expect("write regular file");
+        assert_eq!(
+            read_file_nofollow(&regular).expect("regular file must read"),
+            "12345\n"
+        );
+        assert!(
+            read_file_nofollow(&dir.join("missing.txt")).is_err(),
+            "missing file must return Err"
+        );
+        #[cfg(unix)]
+        {
+            let link = dir.join("link.txt");
+            std::os::unix::fs::symlink(&regular, &link).expect("create symlink");
+            assert!(
+                read_file_nofollow(&link).is_err(),
+                "symlink must be refused by O_NOFOLLOW"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

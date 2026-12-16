@@ -1408,4 +1408,65 @@ mod tests {
         assert_eq!(s_exp.hour.used, 0);
         assert_eq!(s_exp.hour.window_start_secs, 0);
     }
+
+    #[test]
+    fn test_try_consume_now_admits_minute_quota_and_refuses_excess() {
+        let mut budget = OrderBudget::new();
+        for _ in 0..OrderBudget::MAX_PER_MINUTE {
+            budget
+                .try_consume_now()
+                .expect("orders within per-minute ceiling must be admitted");
+        }
+        assert_eq!(budget.used_today(), OrderBudget::MAX_PER_MINUTE);
+        let err = budget
+            .try_consume_now()
+            .expect_err("order past per-minute ceiling must be refused");
+        assert!(
+            matches!(
+                err,
+                OmsError::OrderBudgetExhausted {
+                    tier: "minute",
+                    limit,
+                    ..
+                } if limit == OrderBudget::MAX_PER_MINUTE
+            ),
+            "expected minute tier exhaustion, got {err:?}"
+        );
+        assert_eq!(
+            budget.used_today(),
+            OrderBudget::MAX_PER_MINUTE,
+            "refused order must not burn day budget"
+        );
+    }
+
+    #[test]
+    fn test_try_consume_at_separates_monotonic_and_wall_clocks_atomically() {
+        let mut budget = OrderBudget::new();
+        let day_wall = 1_796_200_000_u64;
+        // Fill the minute window at mono=1_000, wall=day_wall.
+        for _ in 0..OrderBudget::MAX_PER_MINUTE {
+            budget
+                .try_consume_at(1_000, day_wall)
+                .expect("within minute limit");
+        }
+        // Wall clock jumping forward by 120s must NOT roll the monotonic minute window!
+        let err = budget
+            .try_consume_at(1_010, day_wall + 120)
+            .expect_err("minute tier must follow monotonic clock, not wall clock");
+        assert!(matches!(
+            err,
+            OmsError::OrderBudgetExhausted { tier: "minute", .. }
+        ));
+        assert_eq!(
+            budget.used_today(),
+            OrderBudget::MAX_PER_MINUTE,
+            "refusal must be atomic and consume zero from hour/day tiers"
+        );
+
+        // Advancing monotonic clock past 60s rolls the minute tier even if wall clock steps back.
+        budget
+            .try_consume_at(1_061, day_wall.saturating_sub(30))
+            .expect("monotonic minute roll must admit even when wall clock stepped backward");
+        assert_eq!(budget.used_today(), OrderBudget::MAX_PER_MINUTE + 1);
+    }
 }

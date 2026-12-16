@@ -7440,4 +7440,29 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn test_to_message_formats_variants_and_escapes_html() {
+        let auth_failed = NotificationEvent::AuthenticationFailed {
+            reason: "invalid <pin> & token".to_string(),
+        };
+        let rendered_auth = auth_failed.to_message();
+        assert!(
+            rendered_auth.contains("invalid &lt;pin&gt; &amp; token"),
+            "to_message must HTML-escape reason: {rendered_auth}"
+        );
+        assert!(!rendered_auth.contains("<pin>"));
+
+        let renewed = NotificationEvent::TokenRenewed.to_message();
+        assert!(
+            !renewed.trim().is_empty(),
+            "TokenRenewed to_message must be non-empty"
+        );
+
+        let shutdown = NotificationEvent::ShutdownComplete.to_message();
+        assert!(
+            shutdown.contains("tickvault stopped"),
+            "ShutdownComplete to_message must state shutdown: {shutdown}"
+        );
+    }
 }

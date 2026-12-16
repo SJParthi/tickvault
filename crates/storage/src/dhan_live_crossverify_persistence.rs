@@ -1078,17 +1078,29 @@ impl DhanLiveXverifyAuditWriter {
     ) -> Result<()> {
         self.buffer.set_marker().context("set_marker")?;
         let append_res: Result<()> = (|| {
+            let segment_clean = tickvault_common::sanitize::sanitize_ilp_symbol(f.segment.as_str());
+            let segment = if segment_clean.is_empty() {
+                "n/a"
+            } else {
+                segment_clean.as_ref()
+            };
+            let field_clean = tickvault_common::sanitize::sanitize_ilp_symbol(f.field);
+            let field = if field_clean.is_empty() {
+                "n/a"
+            } else {
+                field_clean.as_ref()
+            };
             let mut row = self
                 .buffer
                 .table(DHAN_LIVE_XVERIFY_CELL_AUDIT_TABLE)
                 .context("table")?
                 .symbol("feed", DHAN_LIVE_XVERIFY_FEED)
                 .context("feed")?
-                .symbol("segment", f.segment.as_str())
+                .symbol("segment", segment)
                 .context("segment")?
                 .symbol("kind", f.kind.as_str())
                 .context("kind")?
-                .symbol("field", f.field)
+                .symbol("field", field)
                 .context("field")?
                 .column_ts(
                     "trading_date_ist",
@@ -1142,6 +1154,19 @@ impl DhanLiveXverifyAuditWriter {
     pub fn append_rest_tape(&mut self, r: &DhanRestTapeRow) -> Result<()> {
         self.buffer.set_marker().context("set_marker")?;
         let append_res: Result<()> = (|| {
+            let segment_clean = tickvault_common::sanitize::sanitize_ilp_symbol(r.segment.as_str());
+            let segment = if segment_clean.is_empty() {
+                "n/a"
+            } else {
+                segment_clean.as_ref()
+            };
+            let instrument_clean =
+                tickvault_common::sanitize::sanitize_ilp_symbol(r.instrument.as_str());
+            let instrument = if instrument_clean.is_empty() {
+                "n/a"
+            } else {
+                instrument_clean.as_ref()
+            };
             let mut row = self
                 .buffer
                 .table(DHAN_REST_1M_TAPE_TABLE)
@@ -1150,9 +1175,9 @@ impl DhanLiveXverifyAuditWriter {
                 .context("feed")?
                 .symbol("source", DHAN_REST_1M_TAPE_SOURCE_SWEEP)
                 .context("source")?
-                .symbol("segment", r.segment.as_str())
+                .symbol("segment", segment)
                 .context("segment")?
-                .symbol("instrument", r.instrument.as_str())
+                .symbol("instrument", instrument)
                 .context("instrument")?
                 .column_ts(
                     "trading_date_ist",

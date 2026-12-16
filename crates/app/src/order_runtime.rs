@@ -744,7 +744,7 @@ fn reconcile_window_ok_for_session(
     if let Some((start, end)) = today_date.and_then(|d| calendar.muhurat_session_secs(d)) {
         return (start..end.saturating_add(300)).contains(&secs_of_day);
     }
-    reconcile_window_ok(secs_of_day) && calendar.is_trading_day_today()
+    reconcile_window_ok(secs_of_day) && today_date.is_some_and(|d| calendar.is_trading_day(d))
 }
 
 /// 15:30:00 IST — continuous equity/expiring-index close where the daily
@@ -790,7 +790,7 @@ fn close_sweep_due_for_session(
         secs_of_day,
         today,
         last_sweep_day,
-        calendar.is_trading_day_today(),
+        today_date.is_some_and(|d| calendar.is_trading_day(d)),
     )
 }
 
@@ -5955,6 +5955,81 @@ mod tests {
         ));
         assert!(!close_sweep_due_for_session(
             &cal, utc_sweep, sod_sweep, today, today
+        ));
+    }
+
+    #[test]
+    fn test_session_gates_use_explicit_timestamp_trading_day_not_wall_clock() {
+        let cal = TradingCalendar::from_config(&tickvault_common::config::TradingConfig {
+            market_open_time: "09:15:00".to_owned(),
+            market_close_time: "15:30:00".to_owned(),
+            order_cutoff_time: "15:29:00".to_owned(),
+            data_collection_start: "09:00:00".to_owned(),
+            data_collection_end: "16:00:00".to_owned(),
+            timezone: "Asia/Kolkata".to_owned(),
+            max_orders_per_second: 10,
+            nse_holidays: vec![tickvault_common::config::NseHolidayEntry {
+                date: "2026-12-25".to_owned(),
+                name: "Christmas".to_owned(),
+            }],
+            muhurat_trading_dates: Vec::new(),
+            nse_mock_trading_dates: Vec::new(),
+        })
+        .expect("calendar");
+        let ist_ts = |y: i32, mo: u32, d: u32, h: u32, mi: u32| -> (i64, u32) {
+            let dt = chrono::NaiveDate::from_ymd_opt(y, mo, d)
+                .unwrap()
+                .and_hms_opt(h, mi, 0)
+                .unwrap();
+            let utc = dt.and_utc().timestamp() - i64::from(IST_UTC_OFFSET_SECONDS);
+            (utc, h * 3600 + mi * 60)
+        };
+        // 2026-12-16 is a Wednesday (trading day).
+        let (wd_utc, wd_reconcile_sod) = ist_ts(2026, 12, 16, 10, 0);
+        let (wd_sweep_utc, wd_sweep_sod) = ist_ts(2026, 12, 16, 15, 35);
+        assert!(reconcile_window_ok_for_session(
+            &cal,
+            wd_utc,
+            wd_reconcile_sod
+        ));
+        assert!(close_sweep_due_for_session(
+            &cal,
+            wd_sweep_utc,
+            wd_sweep_sod,
+            ist_day_number(wd_sweep_utc),
+            -1
+        ));
+
+        // 2026-12-25 is a configured NSE holiday -> must be false regardless of wall clock.
+        let (hol_utc, hol_reconcile_sod) = ist_ts(2026, 12, 25, 10, 0);
+        let (hol_sweep_utc, hol_sweep_sod) = ist_ts(2026, 12, 25, 15, 35);
+        assert!(!reconcile_window_ok_for_session(
+            &cal,
+            hol_utc,
+            hol_reconcile_sod
+        ));
+        assert!(!close_sweep_due_for_session(
+            &cal,
+            hol_sweep_utc,
+            hol_sweep_sod,
+            ist_day_number(hol_sweep_utc),
+            -1
+        ));
+
+        // 2026-12-19 is a Saturday -> must be false regardless of wall clock.
+        let (sat_utc, sat_reconcile_sod) = ist_ts(2026, 12, 19, 10, 0);
+        let (sat_sweep_utc, sat_sweep_sod) = ist_ts(2026, 12, 19, 15, 35);
+        assert!(!reconcile_window_ok_for_session(
+            &cal,
+            sat_utc,
+            sat_reconcile_sod
+        ));
+        assert!(!close_sweep_due_for_session(
+            &cal,
+            sat_sweep_utc,
+            sat_sweep_sod,
+            ist_day_number(sat_sweep_utc),
+            -1
         ));
     }
 

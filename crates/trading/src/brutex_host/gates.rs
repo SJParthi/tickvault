@@ -27,6 +27,12 @@ pub fn sanity(
     previous: Option<&ParamSnapshot>,
     limits: SanityLimits,
 ) -> Result<(), Refusal> {
+    if !limits.max_param_change_fraction.is_finite() || limits.max_param_change_fraction < 0.0 {
+        return Err(Refusal::Gate(format!(
+            "max_param_change_fraction must be finite and >= 0.0, got {}",
+            limits.max_param_change_fraction
+        )));
+    }
     if new.params.is_empty() {
         return Err(Refusal::Gate("parameter snapshot is empty".to_owned()));
     }
@@ -47,9 +53,14 @@ pub fn sanity(
     }
     for (name, v) in &new.params {
         let p = prev.params[name];
+        if !p.is_finite() {
+            return Err(Refusal::Gate(format!(
+                "previous parameter {name} is not finite"
+            )));
+        }
         let base = p.abs().max(f64::MIN_POSITIVE);
         let change = (v - p).abs() / base;
-        if change > limits.max_param_change_fraction {
+        if !change.is_finite() || change > limits.max_param_change_fraction {
             return Err(Refusal::Gate(format!(
                 "parameter {name} moved {:.1}% ({p} to {v}), limit {:.1}%",
                 change * 100.0,

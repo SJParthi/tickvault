@@ -22,8 +22,12 @@
 
 #[test]
 fn phase2_9_l14_suite_retired_with_boot_ordering_gate() {
-    // Tombstone: the module-level doc above records why every assertion in
-    // this suite retired and what a future re-wire would have to restore.
+    // Tombstone: verify the retired boot_ordering_gate.rs module stays deleted.
+    let core_src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    assert!(
+        !core_src.join("pipeline/boot_ordering_gate.rs").exists(),
+        "retired pipeline/boot_ordering_gate.rs must stay deleted"
+    );
 }
 
 // RETIRED (PR-C2, 2026-07-13 — Dhan live-WS lane deletion, operator

@@ -239,79 +239,50 @@ pub fn sanitize_audit_string(input: &str) -> String {
     // multi-byte sequences.
     let truncated: String = input.chars().take(MAX_AUDIT_STR_LEN).collect();
     let mut out = String::with_capacity(truncated.len());
-    let mut prev_was_dash = false;
     for ch in truncated.chars() {
         let cp = ch as u32;
         match ch {
             // Strip ALL ASCII control chars except plain space —
             // newlines, tabs, NUL, etc. They have no place in a
             // one-line audit diagnostic and break SQL string literals.
-            _ if cp < 0x20 => {
-                prev_was_dash = false;
-                continue;
-            }
+            _ if cp < 0x20 => continue,
             // ASCII DELETE.
-            _ if cp == 0x7f => {
-                prev_was_dash = false;
-                continue;
-            }
+            _ if cp == 0x7f => continue,
             // C1 control characters (U+0080..U+009F).
-            _ if (0x80..=0x9f).contains(&cp) => {
-                prev_was_dash = false;
-                continue;
-            }
+            _ if (0x80..=0x9f).contains(&cp) => continue,
             // Wave-2-D adversarial review (MEDIUM): strip Unicode
             // direction-override and zero-width characters that
             // (a) can reverse-render Telegram text in a way that
             // conceals malicious payload (U+202E RIGHT-TO-LEFT
             // OVERRIDE), and (b) break grep/jq parsing of audit
             // logs (zero-width spaces, BOM).
-            '\u{202a}'..='\u{202e}' => {
-                prev_was_dash = false;
-                continue;
-            } // bidi overrides
-            '\u{2066}'..='\u{2069}' => {
-                prev_was_dash = false;
-                continue;
-            } // bidi isolates
-            '\u{200b}'..='\u{200f}' => {
-                prev_was_dash = false;
-                continue;
-            } // zero-widths + LRM/RLM
-            '\u{feff}' => {
-                prev_was_dash = false;
-                continue;
-            } // BOM
+            '\u{202a}'..='\u{202e}' => continue, // bidi overrides
+            '\u{2066}'..='\u{2069}' => continue, // bidi isolates
+            '\u{200b}'..='\u{200f}' => continue, // zero-widths + LRM/RLM
+            '\u{feff}' => continue,              // BOM
             // Wave 3-C: defense-in-depth strip of SQL-structural
             // tokens. `;` ends a statement; `--` opens a line
             // comment. QuestDB `/exec` accepts multi-statement
             // `query=`, so stripping `;` removes the multi-statement
-            // attack class entirely. The double-dash check uses
-            // `prev_was_dash` to also strip the second dash.
-            ';' => {
-                prev_was_dash = false;
-                continue;
-            }
-            '-' if prev_was_dash => {
-                // Two dashes in a row: drop both. The first dash was
-                // already pushed; pop it.
+            // attack class entirely. Checking `out.ends_with('-')`
+            // ensures stripped characters (`-;-`, `-\n-`, `-\0-`,
+            // `-\u{200b}-`) can never coalesce into `--`.
+            ';' => continue,
+            '-' if out.ends_with('-') => {
+                // Two dashes adjacent in the emitted output: drop both.
                 let _ = out.pop();
-                prev_was_dash = false;
                 continue;
             }
             '-' => {
                 out.push('-');
-                prev_was_dash = true;
             }
             // Single-quote doubling per QuestDB SQL escape.
             '\'' => {
                 out.push_str("''");
-                prev_was_dash = false;
             }
             // Standard char.
             c => {
                 out.push(c);
-                prev_was_dash = false;
             }
         }
     }
@@ -1640,5 +1611,28 @@ mod tests {
             out2.contains("\"status\":\"visible\""),
             "escaped trailing backslash swallowed sibling field: {out2}"
         );
+    }
+
+    #[test]
+    fn test_sanitize_audit_string_blocks_stripped_char_dash_bypass() {
+        for payload in [
+            "a-;-b",
+            "a-\n-b",
+            "a-\0-b",
+            "a-\u{200b}-b",
+            "a-\u{202e}-b",
+            "a-\u{feff}-b",
+            "a-\u{0085}-b",
+        ] {
+            let out = sanitize_audit_string(payload);
+            assert!(
+                !out.contains("--"),
+                "SQL double-dash survived from {payload:?} -> {out:?}"
+            );
+            assert_eq!(
+                out, "ab",
+                "bypass payload {payload:?} must drop both dashes"
+            );
+        }
     }
 }

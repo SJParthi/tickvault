@@ -424,26 +424,40 @@ impl OptionContract1mRestWriter {
     pub fn append_row(&mut self, r: &OptionContract1mRestRow) -> Result<()> {
         self.buffer.set_marker().context("set_marker")?;
         let append_res: Result<()> = (|| {
+            fn clean_sym(raw: &str) -> std::borrow::Cow<'_, str> {
+                let s = tickvault_common::sanitize::sanitize_ilp_symbol(raw);
+                if s.is_empty() {
+                    std::borrow::Cow::Borrowed("n/a")
+                } else {
+                    s
+                }
+            }
+            let exchange_segment = clean_sym(r.exchange_segment);
+            let underlying_symbol = clean_sym(r.underlying_symbol);
+            let leg = clean_sym(r.leg);
+            let moneyness = clean_sym(r.moneyness);
+            let groww_symbol =
+                tickvault_common::sanitize::sanitize_ilp_string(r.groww_symbol.as_str());
             let mut row = self
                 .buffer
                 .table(OPTION_CONTRACT_1M_REST_TABLE)
                 .context("table")?
                 // Symbols BEFORE columns (ILP tags-before-fields rule).
-                .symbol("exchange_segment", r.exchange_segment)
+                .symbol("exchange_segment", exchange_segment.as_ref())
                 .context("exchange_segment")?
                 .symbol("feed", OPTION_CONTRACT_1M_REST_FEED_GROWW)
                 .context("feed")?
                 .symbol("source", OPTION_CONTRACT_1M_REST_SOURCE_GROWW_CANDLES)
                 .context("source")?
-                .symbol("underlying_symbol", r.underlying_symbol)
+                .symbol("underlying_symbol", underlying_symbol.as_ref())
                 .context("underlying_symbol")?
-                .symbol("leg", r.leg)
+                .symbol("leg", leg.as_ref())
                 .context("leg")?
                 // Moneyness audit-mirror stamp (2026-07-14) — a SYMBOL tag,
                 // before every `.column_*` (ILP tags-before-fields rule).
-                .symbol("moneyness", r.moneyness)
+                .symbol("moneyness", moneyness.as_ref())
                 .context("moneyness")?
-                .column_str("groww_symbol", r.groww_symbol.as_str())
+                .column_str("groww_symbol", groww_symbol.as_str())
                 .context("groww_symbol")?
                 .column_ts(
                     "trading_date_ist",

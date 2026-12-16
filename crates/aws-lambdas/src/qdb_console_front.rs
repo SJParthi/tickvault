@@ -2648,4 +2648,53 @@ mod tests {
             "UTF-8 rupee sign must be encoded: {raw_sp}"
         );
     }
+
+    #[test]
+    fn test_clamp_limit_param_caps_range_and_single_value() {
+        assert_eq!(clamp_limit_param("0,500000"), format!("0,{SQL_MAX_ROWS}"));
+        assert_eq!(clamp_limit_param("500000"), SQL_MAX_ROWS.to_string());
+        assert_eq!(clamp_limit_param("10,25"), "10,25");
+        assert_eq!(clamp_limit_param("garbage"), SQL_MAX_ROWS.to_string());
+        assert_eq!(clamp_limit_param("0,-1"), SQL_MAX_ROWS.to_string());
+    }
+
+    #[test]
+    fn test_mint_signed_produces_exp_and_hex_hmac() {
+        let tok = mint_signed("top-secret", "sess", 1_900_000_000);
+        let (exp, sig) = tok.split_once('.').expect("dotted token");
+        assert_eq!(exp, "1900000000");
+        assert_eq!(sig.len(), 64);
+        assert!(sig.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn test_verify_signed_accepts_valid_and_rejects_expired_or_tampered() {
+        let tok = mint_signed("top-secret", "sess", 2_000);
+        assert!(verify_signed("top-secret", "sess", &tok, 1_999));
+        assert!(!verify_signed("top-secret", "sess", &tok, 2_001));
+        assert!(!verify_signed("wrong-secret", "sess", &tok, 1_999));
+        assert!(!verify_signed("top-secret", "other", &tok, 1_999));
+        assert!(!verify_signed("top-secret", "sess", "malformed", 1_999));
+    }
+
+    #[test]
+    fn test_build_static_query_forwards_only_allowlisted_params() {
+        let mut params = Map::new();
+        params.insert("v".to_string(), json!("123"));
+        params.insert("ignored_evil".to_string(), json!("drop"));
+        let q = build_static_query(&params);
+        assert!(!q.contains("ignored_evil"));
+    }
+
+    #[tokio::test]
+    async fn test_handle_core_rejects_traversal_and_serves_login_unauthenticated() {
+        let mut deps = FakeDeps::new();
+        let traversal = event_full("GET", "/../etc/passwd", None, None, None, None, false);
+        let r_trav = handle_core(&traversal, 1_700_000_000, &mut deps).await;
+        assert_eq!(r_trav["statusCode"], json!(403));
+
+        let root = event_full("GET", "/", None, None, None, None, false);
+        let r_login = handle_core(&root, 1_700_000_000, &mut deps).await;
+        assert_eq!(r_login["statusCode"], json!(401));
+    }
 }

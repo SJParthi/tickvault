@@ -10,6 +10,16 @@
 
 #[test]
 fn fno_extraction_verification_suite_retired_with_the_dhan_instrument_chain() {
-    // Tombstone: the module-level doc above records why every assertion in
-    // this suite retired.
+    // Tombstone: verify the retired Dhan CSV / F&O extractor modules stay deleted.
+    let core_src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    assert!(
+        !core_src
+            .join("instruments/fno_underlying_extractor.rs")
+            .exists(),
+        "retired fno_underlying_extractor.rs must stay deleted"
+    );
+    assert!(
+        !core_src.join("instruments/csv_parser.rs").exists(),
+        "retired csv_parser.rs must stay deleted"
+    );
 }

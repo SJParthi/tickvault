@@ -503,4 +503,32 @@ mod tests {
         assert!((tick.day_high - 101.0).abs() < 0.01);
         assert!((tick.day_low - 97.0).abs() < 0.01);
     }
+
+    #[test]
+    fn test_parse_quote_packet_decodes_ohlc_and_rejects_short_slice() {
+        let (buf, hdr) = make_quote_packet(
+            2,
+            1333,
+            1520.5,
+            25,
+            1_772_073_900,
+            1518.0,
+            75_000,
+            12_000,
+            14_000,
+            1510.0,
+            1505.0,
+            1530.0,
+            1500.0,
+        );
+        let tick = parse_quote_packet(&buf, &hdr, 555_000).unwrap();
+        assert_eq!(tick.security_id, 1333);
+        assert!((tick.last_traded_price - 1520.5).abs() < 0.01);
+        assert_eq!(tick.volume, 75_000);
+        assert_eq!(tick.received_at_nanos, 555_000);
+        assert!(matches!(
+            parse_quote_packet(&buf[..buf.len() - 1], &hdr, 0),
+            Err(ParseError::InsufficientBytes { .. })
+        ));
+    }
 }

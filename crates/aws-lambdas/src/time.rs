@@ -49,4 +49,12 @@ mod tests {
         let t = Utc.with_ymd_and_hms(2026, 7, 17, 18, 30, 0).unwrap();
         assert_eq!(today_ist_string(t), "2026-07-18");
     }
+
+    #[test]
+    fn test_today_ist_string_handles_year_boundary_rollover() {
+        let before = Utc.with_ymd_and_hms(2026, 12, 31, 18, 29, 59).unwrap();
+        let at_midnight = Utc.with_ymd_and_hms(2026, 12, 31, 18, 30, 0).unwrap();
+        assert_eq!(today_ist_string(before), "2026-12-31");
+        assert_eq!(today_ist_string(at_midnight), "2027-01-01");
+    }
 }

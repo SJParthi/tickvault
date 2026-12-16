@@ -95,4 +95,16 @@ mod tests {
     fn test_validate_market_status_large_buffer() {
         assert!(validate_market_status_packet(&[0u8; 1000]).is_ok());
     }
+
+    #[test]
+    fn test_validate_market_status_packet_accepts_full_header_and_rejects_short() {
+        assert!(validate_market_status_packet(&[7u8; 8]).is_ok());
+        assert!(matches!(
+            validate_market_status_packet(&[7u8; 7]),
+            Err(ParseError::InsufficientBytes {
+                expected: 8,
+                actual: 7
+            })
+        ));
+    }
 }

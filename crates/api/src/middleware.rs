@@ -2975,4 +2975,50 @@ mod metric_label_cardinality_tests {
             .count();
         assert_eq!(warn_count, 3, "each failure class must emit one WARN");
     }
+
+    #[tokio::test]
+    async fn test_require_bearer_auth_allows_valid_and_rejects_missing_or_wrong_tokens() {
+        use axum::Router;
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use axum::routing::get;
+        use tower::ServiceExt;
+
+        let token = "valid-bearer-token-with-at-least-32-chars";
+        let cfg = super::ApiAuthConfig::new(token.to_owned());
+        let app = Router::new()
+            .route("/protected", get(|| async { StatusCode::OK }))
+            .layer(axum::middleware::from_fn_with_state(
+                cfg,
+                super::require_bearer_auth,
+            ));
+
+        // Valid bearer token -> 200 OK.
+        let ok_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/protected")
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .expect("valid request"),
+            )
+            .await
+            .expect("oneshot");
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+
+        // Missing or wrong bearer token -> 401 UNAUTHORIZED.
+        for bad in [None, Some("Bearer wrong-token"), Some("Basic abc")] {
+            let mut req = Request::builder().uri("/protected");
+            if let Some(h) = bad {
+                req = req.header("authorization", h);
+            }
+            let resp = app
+                .clone()
+                .oneshot(req.body(Body::empty()).expect("bad request"))
+                .await
+                .expect("oneshot");
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        }
+    }
 }

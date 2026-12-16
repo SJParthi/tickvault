@@ -65,6 +65,12 @@ fn resolve_logs_dir() -> PathBuf {
 /// Returns 404 with `{"error": "summary not yet generated"}` if the file
 /// does not exist. Never panics on missing files.
 pub async fn logs_summary() -> impl IntoResponse {
+    let Ok(_permit) = DEBUG_HEAVY_SEMAPHORE.try_acquire() else {
+        return service_unavailable_json(
+            "logs_summary_concurrency",
+            "{\"error\":\"too many concurrent log summary reads\"}",
+        );
+    };
     let path = resolve_logs_dir().join(ERRORS_SUMMARY_FILENAME);
     read_text_file(&path, "text/markdown; charset=utf-8").await
 }
@@ -85,8 +91,9 @@ fn service_unavailable_json(
 }
 
 /// Max concurrent in-flight heavy debug payload reads across
-/// `/api/debug/logs/jsonl/latest` and `/api/debug/cross-verify/latest`, so
-/// concurrent scrapes cannot stack multiple 10 MiB buffers in memory.
+/// `/api/debug/logs/summary`, `/api/debug/logs/jsonl/latest`,
+/// `/api/debug/spill/status`, and `/api/debug/cross-verify/latest`, so
+/// concurrent scrapes cannot stack multiple 10 MiB buffers or directory scans.
 const DEBUG_HEAVY_CONCURRENCY_LIMIT: usize = 2;
 static DEBUG_HEAVY_SEMAPHORE: tokio::sync::Semaphore =
     tokio::sync::Semaphore::const_new(DEBUG_HEAVY_CONCURRENCY_LIMIT);
@@ -361,6 +368,12 @@ pub async fn spill_status() -> impl IntoResponse {
 /// Core implementation of [`spill_status`] taking an explicit spill directory
 /// so integration tests avoid process-global `std::env::set_var` races.
 pub async fn spill_status_in(dir: PathBuf) -> impl IntoResponse {
+    let Ok(_permit) = DEBUG_HEAVY_SEMAPHORE.try_acquire() else {
+        return service_unavailable_json(
+            "spill_status_concurrency",
+            "{\"error\":\"too many concurrent spill status scans\"}",
+        );
+    };
     // The scan stats every spill file, so it runs on the blocking pool and
     // never on a runtime worker (O(1) sweep S4, 2026-10-03).
     match on_blocking_pool(move || spill_status_body_in(&dir)).await {
@@ -1091,27 +1104,17 @@ enum CappedReadError {
 }
 
 /// Reads at most `max_bytes` from `path` into a UTF-8 `String` (TOCTOU-safe).
-/// Checks `max_bytes + 1` bytes BEFORE UTF-8 decoding so oversized files return
-/// [`CappedReadError::TooLarge`] instead of mid-codepoint UTF-8 errors.
+/// Runs file I/O and UTF-8 validation on Tokio's blocking pool so up to 10 MiB
+/// buffers never block async worker threads.
 async fn read_to_string_capped(path: &Path, max_bytes: u64) -> Result<String, CappedReadError> {
-    use tokio::io::AsyncReadExt as _;
-    let file = tokio::fs::File::open(path).await.map_err(|err| {
-        if err.kind() == std::io::ErrorKind::NotFound {
-            CappedReadError::NotFound
-        } else {
-            CappedReadError::Io(err)
-        }
-    })?;
-    let mut buf = Vec::new();
-    file.take(max_bytes.saturating_add(1))
-        .read_to_end(&mut buf)
+    let owned = path.to_path_buf();
+    on_blocking_pool(move || read_to_string_capped_sync(&owned, max_bytes))
         .await
-        .map_err(CappedReadError::Io)?;
-    if buf.len() as u64 > max_bytes {
-        return Err(CappedReadError::TooLarge);
-    }
-    String::from_utf8(buf)
-        .map_err(|e| CappedReadError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e)))
+        .unwrap_or_else(|| {
+            Err(CappedReadError::Io(std::io::Error::other(
+                "blocking file read unavailable",
+            )))
+        })
 }
 
 /// True for strict hourly-rotated `errors.jsonl.YYYY-MM-DD-HH` (or bare
@@ -2282,10 +2285,38 @@ mod tests {
                 .contains("too many concurrent cross-verify reads")
         );
 
+        let sum_resp = logs_summary().await.into_response();
+        assert_eq!(sum_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let sum_body = axum::body::to_bytes(sum_resp.into_body(), usize::MAX)
+            .await
+            .expect("summary 503 body");
+        assert!(
+            std::str::from_utf8(&sum_body)
+                .expect("utf8")
+                .contains("too many concurrent log summary reads")
+        );
+
+        let spill_resp = spill_status_in(tmp.path().to_path_buf())
+            .await
+            .into_response();
+        assert_eq!(spill_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let spill_body = axum::body::to_bytes(spill_resp.into_body(), usize::MAX)
+            .await
+            .expect("spill 503 body");
+        assert!(
+            std::str::from_utf8(&spill_body)
+                .expect("utf8")
+                .contains("too many concurrent spill status scans")
+        );
+
         drop((p1, p2));
-        // Once permits are released, empty dir returns 404 (not 503).
+        // Once permits are released, empty dir returns 404 (not 503) and spill_status returns 200.
         let after = logs_jsonl_latest_in(tmp.path().to_path_buf()).await;
         assert_eq!(after.status(), StatusCode::NOT_FOUND);
+        let after_spill = spill_status_in(tmp.path().to_path_buf())
+            .await
+            .into_response();
+        assert_eq!(after_spill.status(), StatusCode::OK);
     }
 
     #[test]

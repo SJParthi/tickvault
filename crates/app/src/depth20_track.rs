@@ -1530,4 +1530,72 @@ mod adversarial_tests {
         }
         pre_register_depth20_counters();
     }
+
+    #[test]
+    fn test_swap_count_and_plan_depth20_minute_pair_departures_and_arrivals() {
+        let s = |id: u64| SubscribeInstrument {
+            security_id: id,
+            segment: tickvault_common::types::ExchangeSegment::NseFno,
+        };
+        let held = vec![vec![s(1), s(2), s(3)]];
+        let desired = crate::depth20_layout::Depth20Layout {
+            sockets: vec![crate::depth20_layout::Depth20Socket {
+                underlying: Some("NIFTY".to_owned()),
+                instruments: vec![s(1), s(2), s(4)],
+            }],
+            ..Default::default()
+        };
+        let plan = plan_depth20_minute(&held, &desired);
+        assert!(!plan.is_quiet());
+        assert_eq!(plan.swap_count(), 1);
+        assert_eq!(plan.sockets[0].swaps, vec![(s(3), s(4))]);
+    }
+
+    #[test]
+    fn test_pre_register_depth20_counters_registers_all_series_at_zero() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        metrics::with_local_recorder(&recorder, || {
+            pre_register_depth20_counters();
+        });
+        let rendered = handle.render();
+        assert!(rendered.contains(&format!("{DEPTH20_SWAPS_SENT} 0")));
+        for reason in DEPTH20_REFUSAL_REASONS {
+            assert!(
+                rendered.contains(&format!("{DEPTH20_SWAPS_REFUSED}{{reason=\"{reason}\"}} 0")),
+                "missing pre-registered refusal reason {reason}:\n{rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_apply_depth20_plan_queues_swap_and_updates_held_set() {
+        let s = |id: u64| SubscribeInstrument {
+            security_id: id,
+            segment: tickvault_common::types::ExchangeSegment::NseFno,
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let mut sockets = vec![Depth20LiveSocket {
+            tx,
+            held: vec![s(10), s(20)],
+            pending: Vec::new(),
+        }];
+        let plan = Depth20Plan {
+            sockets: vec![Depth20SocketPlan {
+                socket: 0,
+                swaps: vec![(s(20), s(30))],
+                unfunded_arrivals: 0,
+                unused_departures: 0,
+            }],
+            sockets_left_alone: 0,
+        };
+        let sent = apply_depth20_plan(&mut sockets, &plan);
+        assert_eq!(sent, 1);
+        assert_eq!(sockets[0].held, vec![s(10), s(30)]);
+        assert_eq!(sockets[0].pending.len(), 1);
+        assert!(
+            rx.try_recv().is_ok(),
+            "swap command must reach socket channel"
+        );
+    }
 }

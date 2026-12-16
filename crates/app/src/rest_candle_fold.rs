@@ -4120,4 +4120,91 @@ mod tests {
         assert!(slots.replace_or_insert(SidDayFold::new(Feed::Dhan, 14, 0)));
         assert_eq!(slots.len(), 4);
     }
+
+    #[test]
+    fn test_set_global_fold_bar_sender_is_first_wins_idempotent() {
+        let (tx1, _rx1) = mpsc::channel(4);
+        let _first = set_global_fold_bar_sender(tx1);
+        assert!(
+            global_fold_bar_sender().is_some(),
+            "global fold bar sender must be installed after set_global_fold_bar_sender"
+        );
+        let (tx2, _rx2) = mpsc::channel(4);
+        assert!(
+            !set_global_fold_bar_sender(tx2),
+            "second set_global_fold_bar_sender must return false (first-wins OnceLock)"
+        );
+    }
+
+    #[test]
+    fn test_force_seal_open_and_open_bucket_count_track_and_flush_open_buckets() {
+        let mut engine = SidFoldState::new(Feed::Dhan, 13, 0);
+        assert_eq!(engine.open_bucket_count(), 0);
+        let bar = bar_at(0, 100.0, 105.0, 99.0, 102.0, 10);
+        let outcome = engine.fold_bar(&bar);
+        assert!(matches!(outcome, FoldOutcome::Folded(_)));
+        assert!(
+            engine.open_bucket_count() > 0,
+            "folding an opening bar must open higher-timeframe buckets"
+        );
+        let sealed = engine.force_seal_open();
+        assert!(!sealed.is_empty());
+        assert_eq!(
+            engine.open_bucket_count(),
+            0,
+            "force_seal_open must drain every open bucket"
+        );
+    }
+
+    #[test]
+    fn test_ist_date_of_nanos_round_trips_with_day_start_nanos() {
+        let d = NaiveDate::from_ymd_opt(2026, 12, 16).expect("valid date");
+        let start = day_start_nanos(d);
+        assert_eq!(ist_date_of_nanos(start), Some(d));
+        assert_eq!(ist_date_of_nanos(start + 9 * 3600 * 1_000_000_000), Some(d));
+    }
+
+    #[tokio::test]
+    async fn test_run_rest_candle_fold_reports_missing_receiver_slot_and_exits() {
+        let slot: SharedFoldReceiverSlot = Arc::new(Mutex::new(None));
+        let mut cfg = RestCandleFoldConfig::default();
+        cfg.catchup_days = 0;
+        let qdb = QuestDbConfig {
+            host: "127.0.0.1".to_string(),
+            http_port: 1,
+            pg_port: 1,
+            ilp_port: 1,
+        };
+        let started = std::time::Instant::now();
+        run_rest_candle_fold(RestCandleFoldParams {
+            config: cfg,
+            questdb: qdb,
+            receiver_slot: Arc::clone(&slot),
+        })
+        .await;
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "empty receiver slot must exit immediately"
+        );
+        assert!(slot.lock().expect("slot lock").is_none());
+    }
+
+    #[tokio::test]
+    async fn test_spawn_supervised_rest_candle_fold_exits_cleanly_when_sender_drops() {
+        let (tx, rx) = mpsc::channel(4);
+        drop(tx);
+        let mut cfg = RestCandleFoldConfig::default();
+        cfg.catchup_days = 0;
+        let qdb = QuestDbConfig {
+            host: "127.0.0.1".to_string(),
+            http_port: 1,
+            pg_port: 1,
+            ilp_port: 1,
+        };
+        let handle = spawn_supervised_rest_candle_fold(cfg, qdb, rx);
+        let res = tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("supervisor must stop promptly once bar channel closes");
+        assert!(res.is_ok(), "supervisor must exit cleanly");
+    }
 }

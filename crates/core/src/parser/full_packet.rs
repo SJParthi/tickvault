@@ -760,4 +760,37 @@ mod tests {
         assert!(depth[1].bid_price.is_nan());
         assert!(depth[3].ask_price.is_nan());
     }
+
+    #[test]
+    fn test_parse_full_packet_extracts_tick_depth_and_rejects_short_slice() {
+        let (buf, hdr) = make_full_packet(
+            2,
+            42,
+            1234.5,
+            10,
+            1_772_073_900,
+            1230.0,
+            5000,
+            2500,
+            2500,
+            1000,
+            1200,
+            800,
+            1220.0,
+            1215.0,
+            1240.0,
+            1210.0,
+            None,
+        );
+        let (tick, depth) = parse_full_packet(&buf, &hdr, 123_456).unwrap();
+        assert_eq!(tick.security_id, 42);
+        assert!((tick.last_traded_price - 1234.5).abs() < 0.01);
+        assert_eq!(tick.open_interest, 1000);
+        assert_eq!(tick.received_at_nanos, 123_456);
+        assert_eq!(depth.len(), 5);
+        assert!(matches!(
+            parse_full_packet(&buf[..buf.len() - 1], &hdr, 0),
+            Err(ParseError::InsufficientBytes { .. })
+        ));
+    }
 }

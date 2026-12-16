@@ -19,8 +19,16 @@
 
 #[test]
 fn daily_universe_boot_wiring_suite_retired_with_dhan_live_ws_lane() {
-    // Tombstone: the module-level doc above records why every assertion in
-    // this suite retired. Re-introducing a Dhan instrument download requires
-    // a fresh dated operator quote in websocket-connection-scope-lock.md
-    // FIRST (§D of the amendment).
+    let retired =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/daily_universe_boot.rs");
+    assert!(
+        !retired.exists(),
+        "retired daily_universe_boot.rs must remain deleted: {}",
+        retired.display()
+    );
+    let main_src = include_str!("../src/main.rs");
+    assert!(
+        !main_src.contains("run_daily_universe_boot"),
+        "retired run_daily_universe_boot call must remain absent from main.rs"
+    );
 }

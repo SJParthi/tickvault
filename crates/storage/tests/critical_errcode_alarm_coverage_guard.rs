@@ -603,6 +603,10 @@ fn report_critical_paging_coverage() {
     )));
     let sources = collect_prod_rs_sources();
     let crits = critical_codes();
+    assert!(
+        !crits.is_empty(),
+        "critical_codes() must report at least one Severity::Critical ErrorCode"
+    );
     println!(
         "total variants={} critical={} alarm-covered codes={}",
         ErrorCode::all().len(),

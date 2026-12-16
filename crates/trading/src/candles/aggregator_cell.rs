@@ -6341,4 +6341,99 @@ mod open_bucket_ordering_tests {
         assert!(cell.would_catch_up_seal(TfIndex::M1, OPEN + 60));
         assert!(cell.would_catch_up_seal(TfIndex::M1, OPEN + 120));
     }
+
+    #[test]
+    fn test_open_bucket_start_tracks_uninit_open_roll_and_force_seal() {
+        let mut cell = AggregatorCell::empty();
+        assert_eq!(cell.open_bucket_start(TfIndex::M1), 0);
+        assert_eq!(cell.open_bucket_start(TfIndex::M5), 0);
+
+        let _ = cell.consume_tick(
+            TfIndex::M1,
+            &tick_at(OPEN + 15, 100.0, 10),
+            0,
+            FeedStrategy::DEFAULT,
+            10,
+        );
+        assert_eq!(cell.open_bucket_start(TfIndex::M1), OPEN);
+        assert_eq!(cell.open_bucket_start(TfIndex::M5), 0);
+
+        // Rolling into the next minute advances open_bucket_start by 60s.
+        let _ = cell.consume_tick(
+            TfIndex::M1,
+            &tick_at(OPEN + 75, 102.0, 25),
+            10,
+            FeedStrategy::DEFAULT,
+            25,
+        );
+        assert_eq!(cell.open_bucket_start(TfIndex::M1), OPEN + 60);
+
+        // Force-sealing resets open_bucket_start back to 0.
+        let sealed = cell.force_seal(TfIndex::M1);
+        assert!(sealed.is_some());
+        assert_eq!(cell.open_bucket_start(TfIndex::M1), 0);
+    }
+
+    #[test]
+    fn test_consume_tick_with_extremes_adopts_session_extremes_and_signed_volume() {
+        let mut cell = AggregatorCell::empty();
+        let t1 = ParsedTick {
+            security_id: 1001,
+            exchange_timestamp: OPEN + 5,
+            last_traded_price: 100.0,
+            day_high: 100.0,
+            day_low: 100.0,
+            ..Default::default()
+        };
+        let p1 = TickPrices::from_tick(&t1);
+        let d1 = cell.observe_session_extremes_widened(&t1, OPEN + 5, &p1);
+        let o1 = cell.consume_tick_with_extremes(
+            TfIndex::M1,
+            &t1,
+            p1,
+            0,
+            FeedStrategy::DEFAULT,
+            10,
+            d1,
+            Some(10),
+            OPEN + 5,
+            false,
+        );
+        assert_eq!(o1, ConsumeOutcome::Updated);
+
+        // Second tick inside the SAME M1 bucket widens session high & low beyond LTP.
+        let t2 = ParsedTick {
+            security_id: 1001,
+            exchange_timestamp: OPEN + 25,
+            last_traded_price: 101.0,
+            day_high: 112.5,
+            day_low: 94.0,
+            ..Default::default()
+        };
+        let p2 = TickPrices::from_tick(&t2);
+        let d2 = cell.observe_session_extremes_widened(&t2, OPEN + 25, &p2);
+        assert_eq!(d2.new_high, Some(112.5));
+        assert_eq!(d2.new_low, Some(94.0));
+        let o2 = cell.consume_tick_with_extremes(
+            TfIndex::M1,
+            &t2,
+            p2,
+            10,
+            FeedStrategy::DEFAULT,
+            35,
+            d2,
+            Some(25),
+            OPEN + 25,
+            false,
+        );
+        assert_eq!(o2, ConsumeOutcome::Updated);
+
+        let snap = cell.snapshot(TfIndex::M1);
+        assert_eq!(snap.bucket_start_ist_secs, OPEN);
+        assert!((snap.high - 112.5).abs() < 1e-6);
+        assert!((snap.low - 94.0).abs() < 1e-6);
+        assert!((snap.close - 101.0).abs() < 1e-6);
+        assert_eq!(snap.volume, 35);
+        assert_eq!(snap.net_volume(), Some(35));
+    }
 }

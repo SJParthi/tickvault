@@ -1730,4 +1730,44 @@ mod tests {
             "closing market order must be placed to flatten position"
         );
     }
+
+    #[tokio::test]
+    async fn test_dispatch_exit_command_disabled_drops_without_touching_oms() {
+        let mut oms = make_dry_run_oms();
+        let mut risk = RiskEngine::new(2.0, 100, 1_000_000.0);
+        let mut cfg = ExitOrdersConfig::default();
+        cfg.enabled = false;
+
+        let res = dispatch_exit_command(
+            &mut oms,
+            &mut risk,
+            ExitCommand::CloseAll {
+                security_id: 49081,
+                exchange_segment: ExchangeSegment::NseFno,
+                freeze_limit: 1800,
+            },
+            &cfg,
+        )
+        .await;
+        assert!(res.is_ok(), "disabled exit layer drops cleanly with Ok(())");
+        assert!(
+            oms.active_orders().is_empty(),
+            "disabled exit layer must not touch OMS"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_execute_exit_for_security_refuses_unknown_segment_without_touching_oms() {
+        let mut oms = make_dry_run_oms();
+        let mut risk = RiskEngine::new(2.0, 100, 1_000_000.0);
+        let cfg = enabled_cfg(1800);
+        let observer: OrderSideObserver = None;
+
+        // Segment code 255 is unknown -> fail-closed before touching OMS.
+        execute_exit_for_security(&mut oms, &mut risk, 49081, &cfg, &observer, 255).await;
+        assert!(
+            oms.active_orders().is_empty(),
+            "unknown exchange segment code must refuse exit before placing orders"
+        );
+    }
 }

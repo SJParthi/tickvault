@@ -42,6 +42,11 @@ use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const DEFAULT_JOURNAL_LINES: usize = 200;
+const MIN_JOURNAL_LINES: usize = 1;
+const MAX_JOURNAL_LINES: usize = 5_000;
+/// Cap the Prometheus scrape body at 4 MiB so a rogue/broken exporter cannot
+/// exhaust memory during an incident triage capture.
+const MAX_METRICS_FILESIZE_BYTES: &str = "4194304";
 /// The app's Prometheus exporter: `config/base.toml` `metrics_port = 9091`.
 /// Until 2026-10-06 this said 9090, so the default report always read
 /// "metrics-unreachable" (audit 2026-10-06). Pinned against the config by
@@ -49,14 +54,74 @@ const DEFAULT_JOURNAL_LINES: usize = 200;
 const DEFAULT_METRICS_URL: &str = "http://127.0.0.1:9091/metrics";
 const DEFAULT_SPILL_DIR: &str = "/opt/tickvault/data/spill";
 
+fn clamp_journal_lines(lines: usize) -> usize {
+    lines.clamp(MIN_JOURNAL_LINES, MAX_JOURNAL_LINES)
+}
+
+/// Validates that `--metrics-url` targets an explicit loopback port
+/// (`http://127.0.0.1:<port>[/...]` or `http://[::1]:<port>[/...]`), rejecting
+/// leading `-` (curl option injection), control/whitespace characters,
+/// curl URL globbing metacharacters (`{`, `}`, `[`, `]`) in the path/query,
+/// `file://`, userinfo (`@`), backslashes, and any non-loopback host.
+fn is_valid_loopback_metrics_url(url: &str) -> bool {
+    if url.is_empty()
+        || url.starts_with('-')
+        || url.contains('\\')
+        || url.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return false;
+    }
+    let Some(rest) = url
+        .strip_prefix("http://127.0.0.1:")
+        .or_else(|| url.strip_prefix("http://[::1]:"))
+    else {
+        return false;
+    };
+    let (port_str, tail) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    if tail.bytes().any(|b| matches!(b, b'{' | b'}' | b'[' | b']')) {
+        return false;
+    }
+    !port_str.is_empty()
+        && port_str.bytes().all(|b| b.is_ascii_digit())
+        && port_str.parse::<u16>().is_ok_and(|port| port > 0)
+}
+
+fn metrics_curl_args(url: &str) -> Result<[&str; 9], &'static str> {
+    if !is_valid_loopback_metrics_url(url) {
+        return Err("metrics-url-rejected");
+    }
+    Ok([
+        "curl",
+        "-s",
+        "-g",
+        "--max-time",
+        "3",
+        "--max-filesize",
+        MAX_METRICS_FILESIZE_BYTES,
+        "--",
+        url,
+    ])
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let format = parse_flag(&args, "--format").unwrap_or_else(|| "markdown".to_string());
     let metrics_url =
         parse_flag(&args, "--metrics-url").unwrap_or_else(|| DEFAULT_METRICS_URL.to_string());
-    let journal_lines: usize = parse_flag(&args, "--journal-lines")
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(DEFAULT_JOURNAL_LINES);
+    if !is_valid_loopback_metrics_url(&metrics_url) {
+        eprintln!(
+            "tv-doctor: invalid --metrics-url (must start with http://127.0.0.1:<port> or http://[::1]:<port>)"
+        );
+        std::process::exit(1);
+    }
+    let journal_lines: usize = clamp_journal_lines(
+        parse_flag(&args, "--journal-lines")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(DEFAULT_JOURNAL_LINES),
+    );
 
     let report = Report {
         generated_at: now_utc_iso(),
@@ -144,21 +209,25 @@ fn collect_disk_usage() -> String {
 }
 
 fn collect_journal_tail(lines: usize) -> String {
+    let clamped = clamp_journal_lines(lines);
     run_cmd(&[
         "journalctl",
         "-u",
         "tickvault",
         "-n",
-        &lines.to_string(),
+        &clamped.to_string(),
         "--no-pager",
     ])
     .unwrap_or_else(|_| "journalctl-not-available".to_string())
 }
 
 fn collect_metrics_snapshot(url: &str) -> String {
+    let Ok(argv) = metrics_curl_args(url) else {
+        return "metrics-url-rejected".to_string();
+    };
     // Uses curl instead of reqwest to keep the binary small and
     // avoid pulling a tokio runtime for a one-shot probe.
-    match run_cmd(&["curl", "-s", "--max-time", "3", url]) {
+    match run_cmd(&argv) {
         Ok(body) => {
             // Filter to just the DLT metrics — ignore process_* / go_*
             body.lines()
@@ -286,7 +355,11 @@ fn print_json(r: &Report) {
 
 #[cfg(test)]
 mod tests {
-    use super::{DEFAULT_METRICS_URL, Report, parse_systemd_state_output, render_json};
+    use super::{
+        DEFAULT_METRICS_URL, MAX_JOURNAL_LINES, MAX_METRICS_FILESIZE_BYTES, MIN_JOURNAL_LINES,
+        Report, clamp_journal_lines, collect_metrics_snapshot, is_valid_loopback_metrics_url,
+        metrics_curl_args, parse_systemd_state_output, render_json,
+    };
 
     /// The default must follow the exporter port the app actually binds,
     /// read from the shipped config rather than restated here.
@@ -303,6 +376,109 @@ mod tests {
             DEFAULT_METRICS_URL.contains(&format!(":{port}/metrics")),
             "tv-doctor default {DEFAULT_METRICS_URL} does not use metrics_port = {port}"
         );
+        assert!(is_valid_loopback_metrics_url(DEFAULT_METRICS_URL));
+    }
+
+    #[test]
+    fn metrics_url_validation_accepts_loopback_and_rejects_option_injection_and_non_loopback() {
+        assert!(is_valid_loopback_metrics_url(
+            "http://127.0.0.1:9091/metrics"
+        ));
+        assert!(is_valid_loopback_metrics_url("http://[::1]:9091/metrics"));
+        assert!(is_valid_loopback_metrics_url("http://127.0.0.1:8080"));
+        assert!(is_valid_loopback_metrics_url("http://[::1]:65535/metrics"));
+
+        for bad in [
+            "",
+            "--config=/etc/passwd",
+            "-o/tmp/pwn",
+            "file:///etc/passwd",
+            "http://169.254.169.254:80/latest/meta-data/",
+            "https://127.0.0.1:9091/metrics",
+            "http://localhost:9091/metrics",
+            "http://127.0.0.1:9091@evil.example/metrics",
+            "http://127.0.0.1:9091/metrics\n-o /tmp/x",
+            "http://127.0.0.1:9091/metrics\r\n",
+            "http://127.0.0.1:9091/metrics --output /tmp/x",
+            "http://127.0.0.1:0/metrics",
+            "http://127.0.0.1:70000/metrics",
+            "http://127.0.0.1:/metrics",
+            "http://127.0.0.1:9091\\@evil/metrics",
+        ] {
+            assert!(
+                !is_valid_loopback_metrics_url(bad),
+                "URL must be rejected: {bad:?}"
+            );
+            assert_eq!(collect_metrics_snapshot(bad), "metrics-url-rejected");
+        }
+    }
+
+    #[test]
+    fn metrics_curl_args_includes_max_filesize_and_option_terminator() {
+        let argv = metrics_curl_args("http://127.0.0.1:9091/metrics").expect("valid URL");
+        assert_eq!(
+            argv,
+            [
+                "curl",
+                "-s",
+                "-g",
+                "--max-time",
+                "3",
+                "--max-filesize",
+                MAX_METRICS_FILESIZE_BYTES,
+                "--",
+                "http://127.0.0.1:9091/metrics",
+            ]
+        );
+        assert!(metrics_curl_args("--config=/etc/passwd").is_err());
+    }
+
+    #[test]
+    fn metrics_url_rejects_curl_globbing_and_curl_args_passes_globoff() {
+        for glob_url in [
+            "http://127.0.0.1:9091/metrics?[1-100000]",
+            "http://[::1]:9091/metrics?[1-100000]",
+            "http://127.0.0.1:9091/{metrics,health}",
+            "http://127.0.0.1:9091/metrics?a={1,2}",
+            "http://127.0.0.1:9091/metrics?x=[",
+            "http://127.0.0.1:9091/metrics?x=]",
+            "http://127.0.0.1:9091/metrics?x={",
+            "http://127.0.0.1:9091/metrics?x=}",
+        ] {
+            assert!(
+                !is_valid_loopback_metrics_url(glob_url),
+                "curl globbing URL must be rejected: {glob_url:?}"
+            );
+            assert!(
+                metrics_curl_args(glob_url).is_err(),
+                "metrics_curl_args must reject globbing URL: {glob_url:?}"
+            );
+            assert_eq!(collect_metrics_snapshot(glob_url), "metrics-url-rejected");
+        }
+
+        // Valid IPv4 and IPv6 loopback URLs must still be accepted, and `-g`
+        // (`--globoff`) must be present in the curl invocation.
+        for ok_url in ["http://127.0.0.1:9091/metrics", "http://[::1]:9091/metrics"] {
+            assert!(
+                is_valid_loopback_metrics_url(ok_url),
+                "valid loopback URL must be accepted: {ok_url:?}"
+            );
+            let argv = metrics_curl_args(ok_url).expect("valid loopback URL");
+            assert!(
+                argv.contains(&"-g"),
+                "metrics_curl_args must pass -g (--globoff) to disable curl URL globbing: {argv:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn clamp_journal_lines_bounds_to_one_through_five_thousand() {
+        assert_eq!(clamp_journal_lines(0), MIN_JOURNAL_LINES);
+        assert_eq!(clamp_journal_lines(1), 1);
+        assert_eq!(clamp_journal_lines(200), 200);
+        assert_eq!(clamp_journal_lines(5_000), MAX_JOURNAL_LINES);
+        assert_eq!(clamp_journal_lines(5_001), MAX_JOURNAL_LINES);
+        assert_eq!(clamp_journal_lines(usize::MAX), MAX_JOURNAL_LINES);
     }
 
     #[test]

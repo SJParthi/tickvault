@@ -418,14 +418,30 @@ mod exchange_segment_ab_tests {
     /// AB-SEG-01: Exchange segment enum covers all Dhan segments.
     #[test]
     fn ab_all_exchange_segments_exist() {
-        let _idx = ExchangeSegment::IdxI;
-        let _nse_eq = ExchangeSegment::NseEquity;
-        let _nse_fno = ExchangeSegment::NseFno;
-        let _nse_currency = ExchangeSegment::NseCurrency;
-        let _bse_eq = ExchangeSegment::BseEquity;
-        let _mcx_comm = ExchangeSegment::McxComm;
-        let _bse_currency = ExchangeSegment::BseCurrency;
-        let _bse_fno = ExchangeSegment::BseFno;
+        let all = [
+            ExchangeSegment::IdxI,
+            ExchangeSegment::NseEquity,
+            ExchangeSegment::NseFno,
+            ExchangeSegment::NseCurrency,
+            ExchangeSegment::BseEquity,
+            ExchangeSegment::McxComm,
+            ExchangeSegment::BseCurrency,
+            ExchangeSegment::BseFno,
+        ];
+        assert_eq!(all.len(), 8);
+        for seg in all {
+            let code = match seg {
+                ExchangeSegment::IdxI => 0,
+                ExchangeSegment::NseEquity => 1,
+                ExchangeSegment::NseFno => 2,
+                ExchangeSegment::NseCurrency => 3,
+                ExchangeSegment::BseEquity => 4,
+                ExchangeSegment::McxComm => 5,
+                ExchangeSegment::BseCurrency => 7,
+                ExchangeSegment::BseFno => 8,
+            };
+            assert_eq!(seg.binary_code(), code);
+        }
     }
 
     /// AB-SEG-02: Exchange segment binary_code() matches Dhan spec.
@@ -479,16 +495,34 @@ mod order_types_ab_tests {
     /// AB-ORD-01: All 10 order status variants exist (includes Confirmed).
     #[test]
     fn ab_all_order_statuses() {
-        let _transit = OrderStatus::Transit;
-        let _pending = OrderStatus::Pending;
-        let _confirmed = OrderStatus::Confirmed;
-        let _rejected = OrderStatus::Rejected;
-        let _cancelled = OrderStatus::Cancelled;
-        let _part_traded = OrderStatus::PartTraded;
-        let _traded = OrderStatus::Traded;
-        let _expired = OrderStatus::Expired;
-        let _closed = OrderStatus::Closed;
-        let _triggered = OrderStatus::Triggered;
+        let all = [
+            OrderStatus::Transit,
+            OrderStatus::Pending,
+            OrderStatus::Confirmed,
+            OrderStatus::Rejected,
+            OrderStatus::Cancelled,
+            OrderStatus::PartTraded,
+            OrderStatus::Traded,
+            OrderStatus::Expired,
+            OrderStatus::Closed,
+            OrderStatus::Triggered,
+        ];
+        assert_eq!(all.len(), 10);
+        for status in all {
+            let expected = match status {
+                OrderStatus::Transit => "TRANSIT",
+                OrderStatus::Pending => "PENDING",
+                OrderStatus::Confirmed => "CONFIRMED",
+                OrderStatus::Rejected => "REJECTED",
+                OrderStatus::Cancelled => "CANCELLED",
+                OrderStatus::PartTraded => "PART_TRADED",
+                OrderStatus::Traded => "TRADED",
+                OrderStatus::Expired => "EXPIRED",
+                OrderStatus::Closed => "CLOSED",
+                OrderStatus::Triggered => "TRIGGERED",
+            };
+            assert_eq!(status.as_str(), expected);
+        }
     }
 
     /// AB-ORD-02: OrderStatus as_str produces correct Dhan strings.
@@ -540,10 +574,22 @@ mod instrument_types_ab_tests {
     /// AB-INST-01: All 4 instrument type variants exist.
     #[test]
     fn ab_all_instrument_types() {
-        let _index = InstrumentType::Index;
-        let _equity = InstrumentType::Equity;
-        let _future = InstrumentType::Future;
-        let _option = InstrumentType::Option;
+        let all = [
+            InstrumentType::Index,
+            InstrumentType::Equity,
+            InstrumentType::Future,
+            InstrumentType::Option,
+        ];
+        assert_eq!(all.len(), 4);
+        for kind in all {
+            let expected = match kind {
+                InstrumentType::Index => "Index",
+                InstrumentType::Equity => "Equity",
+                InstrumentType::Future => "Future",
+                InstrumentType::Option => "Option",
+            };
+            assert_eq!(kind.as_str(), expected);
+        }
     }
 
     /// AB-INST-02: InstrumentType as_str produces correct strings.
@@ -576,9 +622,16 @@ mod feed_mode_ab_tests {
     /// AB-FEED-01: All feed modes exist.
     #[test]
     fn ab_all_feed_modes() {
-        let _ticker = FeedMode::Ticker;
-        let _quote = FeedMode::Quote;
-        let _full = FeedMode::Full;
+        let all = [FeedMode::Ticker, FeedMode::Quote, FeedMode::Full];
+        assert_eq!(all.len(), 3);
+        for mode in all {
+            let expected = match mode {
+                FeedMode::Ticker => "Ticker",
+                FeedMode::Quote => "Quote",
+                FeedMode::Full => "Full",
+            };
+            assert_eq!(mode.as_str(), expected);
+        }
     }
 
     /// AB-FEED-02: FeedMode as_str produces correct strings.

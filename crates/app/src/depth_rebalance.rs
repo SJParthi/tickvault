@@ -1945,6 +1945,9 @@ pub async fn run_depth_rebalance(
                     write_tomorrows_seed(&date_ist, &sockets, &depth20);
                 }
             }
+            // Keep the rebalance heartbeat fresh post-close so the stall alarm
+            // does not climb forever while the steering loop intentionally holds.
+            heartbeat.store(now_epoch_secs(), std::sync::atomic::Ordering::Relaxed);
             continue;
         }
 
@@ -2159,7 +2162,9 @@ fn write_tomorrows_seed(
     // (Dhan documents derivative ids as unstable). An unreadable artifact
     // stamps zeros — identity unknown — and the seed is still written, so the
     // pre-2026-09-08 behaviour is the floor, never a lost seed.
-    let identities = match crate::dhan_contract_universe::read_contract_artifact(date_ist) {
+    let identities = match tickvault_storage::off_worker::off_worker(|| {
+        crate::dhan_contract_universe::read_contract_artifact(date_ist)
+    }) {
         Ok(rows) => crate::depth_seed::identity_index(&rows),
         Err(err) => {
             tracing::warn!(
@@ -3416,7 +3421,7 @@ mod fifth_socket_tests {
             .split_once("\n#[cfg(test)]")
             .map_or(source, |(before, _)| before);
         let attach = production
-            .find("pub async fn load_attach_inputs")
+            .find(concat!("pub async fn ", "load_attach_inputs"))
             .expect("the attach loader exists");
         let attach_body = &production[attach..];
         assert!(
@@ -4414,5 +4419,303 @@ mod stock_boot_set_tests {
                 row.symbol
             );
         }
+    }
+
+    #[test]
+    fn test_as_minute_borrows_owned_chain_minute() {
+        let owned = OwnedChainMinute {
+            underlying: "NIFTY".to_owned(),
+            spot: 24_500.0,
+            pairs: vec![StrikePair {
+                strike_paise: 2_450_000,
+                ce_security_id: 101,
+                pe_security_id: 102,
+            }],
+        };
+        let view = owned.as_minute();
+        assert_eq!(view.underlying, "NIFTY");
+        assert!((view.spot - 24_500.0).abs() < f64::EPSILON);
+        assert_eq!(view.pairs.len(), 1);
+        assert_eq!(view.pairs[0].ce_security_id, 101);
+    }
+
+    #[test]
+    fn test_build_filtered_indexes_only_matching_candidates() {
+        let rows = vec![
+            DepthCandidate {
+                underlying: "NIFTY".to_owned(),
+                contract_security_id: 1,
+                expiry_micros: 1_900_000_000_000_000,
+                strike: 24_500.0,
+                spot: 24_500.0,
+                leg: "CE".to_owned(),
+                is_index_option: true,
+            },
+            DepthCandidate {
+                underlying: "RELIANCE".to_owned(),
+                contract_security_id: 2,
+                expiry_micros: 1_900_000_000_000_000,
+                strike: 1_400.0,
+                spot: 1_400.0,
+                leg: "CE".to_owned(),
+                is_index_option: false,
+            },
+        ];
+        let idx = CandidateIndex::build_filtered(&rows, |c| c.is_index_option);
+        assert_eq!(idx.len(), 1);
+        assert_eq!(idx.underlyings(), &["NIFTY"]);
+        assert!(idx.get("RELIANCE").is_none());
+    }
+
+    #[test]
+    fn test_nearest_expiry_for_picks_smallest_positive_expiry() {
+        let rows = vec![
+            DepthCandidate {
+                underlying: "NIFTY".to_owned(),
+                contract_security_id: 1,
+                expiry_micros: 0,
+                strike: 24_500.0,
+                spot: 24_500.0,
+                leg: "CE".to_owned(),
+                is_index_option: true,
+            },
+            DepthCandidate {
+                underlying: "NIFTY".to_owned(),
+                contract_security_id: 2,
+                expiry_micros: 2_000_000,
+                strike: 24_500.0,
+                spot: 24_500.0,
+                leg: "CE".to_owned(),
+                is_index_option: true,
+            },
+            DepthCandidate {
+                underlying: "NIFTY".to_owned(),
+                contract_security_id: 3,
+                expiry_micros: 1_000_000,
+                strike: 24_500.0,
+                spot: 24_500.0,
+                leg: "PE".to_owned(),
+                is_index_option: true,
+            },
+        ];
+        assert_eq!(nearest_expiry_for(&rows, "NIFTY"), Some(1_000_000));
+        assert_eq!(nearest_expiry_for(&rows, "UNKNOWN"), None);
+    }
+
+    #[test]
+    fn test_chain_minute_from_bucket_and_chain_minutes_from_index_and_candidates() {
+        let exp = 1_900_000_000_000_000;
+        let rows = vec![
+            DepthCandidate {
+                underlying: "NIFTY".to_owned(),
+                contract_security_id: 11,
+                expiry_micros: exp,
+                strike: 24_500.0,
+                spot: 24_500.0,
+                leg: "CE".to_owned(),
+                is_index_option: true,
+            },
+            DepthCandidate {
+                underlying: "NIFTY".to_owned(),
+                contract_security_id: 12,
+                expiry_micros: exp,
+                strike: 24_500.0,
+                spot: 24_500.0,
+                leg: "PE".to_owned(),
+                is_index_option: true,
+            },
+            DepthCandidate {
+                underlying: "RELIANCE".to_owned(),
+                contract_security_id: 21,
+                expiry_micros: exp,
+                strike: 1_400.0,
+                spot: 1_400.0,
+                leg: "CE".to_owned(),
+                is_index_option: false,
+            },
+        ];
+        let index = CandidateIndex::build(&rows);
+        let bucket = index.get("NIFTY").expect("NIFTY bucket");
+        let minute = chain_minute_from_bucket("NIFTY", bucket).expect("NIFTY minute");
+        assert_eq!(minute.pairs.len(), 1);
+        assert_eq!(minute.pairs[0].ce_security_id, 11);
+        assert_eq!(minute.pairs[0].pe_security_id, 12);
+        assert_eq!(chain_minutes_from_index(&index), vec![minute.clone()]);
+        assert_eq!(chain_minutes_from_candidates(&rows), vec![minute]);
+    }
+
+    #[test]
+    fn test_chain_minutes_from_candidates_filters_non_index_and_far_expiry() {
+        let near = 1_900_000_000_000_000;
+        let far = 1_902_592_000_000_000;
+        let rows = vec![
+            DepthCandidate {
+                underlying: "NIFTY".to_owned(),
+                contract_security_id: 101,
+                expiry_micros: near,
+                strike: 24_500.0,
+                spot: 24_500.0,
+                leg: "CE".to_owned(),
+                is_index_option: true,
+            },
+            DepthCandidate {
+                underlying: "NIFTY".to_owned(),
+                contract_security_id: 102,
+                expiry_micros: near,
+                strike: 24_500.0,
+                spot: 24_500.0,
+                leg: "PE".to_owned(),
+                is_index_option: true,
+            },
+            DepthCandidate {
+                underlying: "NIFTY".to_owned(),
+                contract_security_id: 999,
+                expiry_micros: far,
+                strike: 24_500.0,
+                spot: 24_500.0,
+                leg: "CE".to_owned(),
+                is_index_option: true,
+            },
+            DepthCandidate {
+                underlying: "INFY".to_owned(),
+                contract_security_id: 201,
+                expiry_micros: near,
+                strike: 1_500.0,
+                spot: 1_500.0,
+                leg: "CE".to_owned(),
+                is_index_option: false,
+            },
+        ];
+        let minutes = chain_minutes_from_candidates(&rows);
+        assert_eq!(minutes.len(), 1);
+        assert_eq!(minutes[0].underlying, "NIFTY");
+        assert_eq!(minutes[0].pairs.len(), 1);
+        assert_eq!(minutes[0].pairs[0].ce_security_id, 101);
+        assert_eq!(minutes[0].pairs[0].pe_security_id, 102);
+    }
+
+    #[test]
+    fn test_atm_pair_from_bucket_and_atm_pair_for_tie_break_to_lower_strike() {
+        let exp = 1_900_000_000_000_000;
+        let rows = vec![
+            DepthCandidate {
+                underlying: "NIFTY".to_owned(),
+                contract_security_id: 31,
+                expiry_micros: exp,
+                strike: 24_500.0,
+                spot: 24_525.0,
+                leg: "CE".to_owned(),
+                is_index_option: true,
+            },
+            DepthCandidate {
+                underlying: "NIFTY".to_owned(),
+                contract_security_id: 32,
+                expiry_micros: exp,
+                strike: 24_500.0,
+                spot: 24_525.0,
+                leg: "PE".to_owned(),
+                is_index_option: true,
+            },
+            DepthCandidate {
+                underlying: "NIFTY".to_owned(),
+                contract_security_id: 33,
+                expiry_micros: exp,
+                strike: 24_550.0,
+                spot: 24_525.0,
+                leg: "CE".to_owned(),
+                is_index_option: true,
+            },
+            DepthCandidate {
+                underlying: "NIFTY".to_owned(),
+                contract_security_id: 34,
+                expiry_micros: exp,
+                strike: 24_550.0,
+                spot: 24_525.0,
+                leg: "PE".to_owned(),
+                is_index_option: true,
+            },
+        ];
+        let idx = CandidateIndex::build(&rows);
+        let bucket = idx.get("NIFTY").expect("NIFTY bucket");
+        let from_bucket = atm_pair_from_bucket(bucket).expect("ATM pair from bucket");
+        let from_slice = atm_pair_for(&rows, "NIFTY").expect("ATM pair from slice");
+        assert_eq!(from_bucket, from_slice);
+        assert_eq!(from_bucket.strike_paise, 2_450_000);
+        assert_eq!(from_bucket.ce_security_id, 31);
+        assert_eq!(from_bucket.pe_security_id, 32);
+    }
+
+    #[test]
+    fn test_build_movers_query_and_build_preopen_movers_query_sql_contracts() {
+        let day_micros = 1_700_000_000_000_000_i64;
+        let q = build_movers_query(day_micros);
+        let expected_open = day_micros + (9 * 3600 + 15 * 60) * 1_000_000;
+        assert!(q.contains("FROM candles_1m"));
+        assert!(q.contains(&format!("ts >= {expected_open}")));
+        assert!(q.contains("LATEST ON ts PARTITION BY security_id"));
+
+        let pre = build_preopen_movers_query(day_micros);
+        assert!(pre.contains("FROM ticks"));
+        assert!(pre.contains(&format!("ts >= {day_micros}")));
+        assert!(pre.contains("ltp > 0 AND close > 0"));
+    }
+
+    #[test]
+    fn test_rebalance_age_value_handles_uninitialized_normal_and_backward_clock() {
+        assert_eq!(rebalance_age_value(0, 1_700_000_000), f64::from(u16::MAX));
+        assert_eq!(rebalance_age_value(-1, 1_700_000_000), f64::from(u16::MAX));
+        assert_eq!(rebalance_age_value(1_000, 1_045), 45.0);
+        assert_eq!(rebalance_age_value(1_045, 1_000), 0.0);
+    }
+
+    #[test]
+    fn test_pre_register_rebalance_counters_seeds_all_series_at_zero() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        metrics::with_local_recorder(&recorder, || {
+            pre_register_rebalance_counters();
+        });
+        let rendered = handle.render();
+        assert!(rendered.contains(&format!("{REBALANCE_SWAPS_SENT} 0")));
+        for reason in REBALANCE_REFUSAL_REASONS {
+            assert!(
+                rendered.contains(&format!(
+                    "{REBALANCE_SWAPS_REFUSED}{{reason=\"{reason}\"}} 0"
+                )),
+                "missing pre-registered refusal reason {reason}:\n{rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_apply_decision_sends_swap_and_updates_socket_held() {
+        let old_inst = SubscribeInstrument {
+            security_id: 1001,
+            segment: ExchangeSegment::NseFno,
+        };
+        let new_inst = SubscribeInstrument {
+            security_id: 2002,
+            segment: ExchangeSegment::NseFno,
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let mut sockets = vec![RebalanceSocket {
+            tx,
+            connection_index: 0,
+            held: Some(old_inst),
+            pending: None,
+        }];
+        let decision = RebalanceDecision {
+            atm_swaps: vec![PlannedSwap {
+                socket_index: 0,
+                old: old_inst,
+                new: new_inst,
+                reason: crate::depth200_atm::SwitchReason::SpotMoved,
+            }],
+        };
+        let sent = apply_decision(&mut sockets, &decision);
+        assert_eq!(sent, 1);
+        assert_eq!(sockets[0].held, Some(new_inst));
+        assert!(sockets[0].pending.is_some());
+        assert!(rx.try_recv().is_ok());
     }
 }

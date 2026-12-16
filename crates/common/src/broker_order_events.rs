@@ -1340,4 +1340,99 @@ mod tests {
             "out-of-i32-range multiplier → -1 sentinel"
         );
     }
+
+    #[test]
+    fn test_new_push_active_channel_defaults_false_and_propagates_updates() {
+        let (tx, mut rx) = new_push_active_channel();
+        assert_eq!(*rx.borrow(), PUSH_ACTIVE_DEFAULT);
+        assert!(!*rx.borrow());
+        tx.send(true).expect("receiver is alive");
+        assert!(*rx.borrow_and_update());
+        tx.send(false).expect("receiver is alive");
+        assert!(!*rx.borrow_and_update());
+    }
+
+    #[test]
+    fn test_from_dhan_status_maps_all_known_and_unknown_values() {
+        assert_eq!(
+            BrokerOrderStatus::from_dhan_status("TRANSIT"),
+            BrokerOrderStatus::Pending
+        );
+        assert_eq!(
+            BrokerOrderStatus::from_dhan_status(" pending "),
+            BrokerOrderStatus::Pending
+        );
+        assert_eq!(
+            BrokerOrderStatus::from_dhan_status("CONFIRMED"),
+            BrokerOrderStatus::Open
+        );
+        assert_eq!(
+            BrokerOrderStatus::from_dhan_status("TRIGGERED"),
+            BrokerOrderStatus::Open
+        );
+        assert_eq!(
+            BrokerOrderStatus::from_dhan_status("PART_TRADED"),
+            BrokerOrderStatus::PartiallyFilled
+        );
+        assert_eq!(
+            BrokerOrderStatus::from_dhan_status("partially_filled"),
+            BrokerOrderStatus::PartiallyFilled
+        );
+        assert_eq!(
+            BrokerOrderStatus::from_dhan_status("TRADED"),
+            BrokerOrderStatus::Filled
+        );
+        assert_eq!(
+            BrokerOrderStatus::from_dhan_status("CLOSED"),
+            BrokerOrderStatus::Filled
+        );
+        assert_eq!(
+            BrokerOrderStatus::from_dhan_status("CANCELLED"),
+            BrokerOrderStatus::Cancelled
+        );
+        assert_eq!(
+            BrokerOrderStatus::from_dhan_status("REJECTED"),
+            BrokerOrderStatus::Rejected
+        );
+        assert_eq!(
+            BrokerOrderStatus::from_dhan_status("EXPIRED"),
+            BrokerOrderStatus::Expired
+        );
+        assert_eq!(
+            BrokerOrderStatus::from_dhan_status("MYSTERY"),
+            BrokerOrderStatus::Unknown
+        );
+    }
+
+    #[test]
+    fn test_build_dhan_order_event_record_maps_core_fields_and_monotonic_seq() {
+        let mut u: OrderUpdate =
+            serde_json::from_str("{}").expect("OrderUpdate fields are serde-default");
+        u.order_no = "ORD-123".to_string();
+        u.status = "TRADED".to_string();
+        u.security_id = "2885".to_string();
+        u.exchange = "NSE".to_string();
+        u.segment = "E".to_string();
+        u.txn_type = "B".to_string();
+        u.quantity = 10;
+        u.traded_qty = 10;
+        u.avg_traded_price = 1234.5;
+
+        let r1 = build_dhan_order_event_record(&u, 100);
+        let r2 = build_dhan_order_event_record(&u, 200);
+        assert_eq!(r1.feed, Feed::Dhan);
+        assert_eq!(r1.order_id, "ORD-123");
+        assert_eq!(r1.status, "FILLED");
+        assert_eq!(r1.raw_status, "TRADED");
+        assert_eq!(r1.security_id, 2885);
+        assert_eq!(r1.exchange_segment, "NSE_EQ");
+        assert_eq!(r1.transaction_type, "BUY");
+        assert_eq!(r1.quantity, 10);
+        assert_eq!(r1.traded_qty, 10);
+        assert!((r1.avg_traded_price - 1234.5).abs() < f64::EPSILON);
+        assert!(
+            r2.event_seq > r1.event_seq,
+            "event_seq must strictly increase"
+        );
+    }
 }

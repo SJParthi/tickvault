@@ -3160,13 +3160,18 @@ impl DepthWriter {
                     .symbol(depth_col("contract"), &**name)
                     .context("contract")?;
             }
-            self.buffer
+            let mut row_buf = self
+                .buffer
                 .column_i64(depth_col("security_id"), row.security_id)
                 .context("security_id")?
                 .column_i64(depth_col("level"), row.level)
-                .context("level")?
-                .column_f64(depth_col("price"), row.price)
-                .context("price")?
+                .context("level")?;
+            if row.price.is_finite() {
+                row_buf = row_buf
+                    .column_f64(depth_col("price"), row.price)
+                    .context("price")?;
+            }
+            row_buf
                 .column_i64(depth_col("quantity"), row.quantity)
                 .context("quantity")?
                 .column_i64(depth_col("orders"), row.orders)
@@ -3549,6 +3554,19 @@ impl DepthWriter {
         self.pending = 0;
         self.dropped = self.dropped.saturating_add(rows as u64);
         rows
+    }
+
+    /// Quietly clears buffered/staged rows in memory without spilling, counting
+    /// drops, emitting `HOT-PATH-02`, or mutating global WAL watermarks.
+    pub fn clear_pending_in_memory(&mut self) {
+        self.buffer.clear();
+        self.staged.clear_rows();
+        self.pending = 0;
+        let _ = self.take_pending_range();
+        self.pending_unbacked = false;
+        self.retained_spans = 0;
+        self.contract_label = None;
+        self.book_label = None;
     }
 
     /// Splits this writer into a PRODUCER half and a network SINK half.
@@ -5430,8 +5448,11 @@ mod tests {
         }
         buf.column_i64("security_id", row.security_id)
             .and_then(|b| b.column_i64("level", row.level))
-            .and_then(|b| b.column_f64("price", row.price))
-            .and_then(|b| b.column_i64("quantity", row.quantity))
+            .expect("fields");
+        if row.price.is_finite() {
+            buf.column_f64("price", row.price).expect("price");
+        }
+        buf.column_i64("quantity", row.quantity)
             .and_then(|b| b.column_i64("orders", row.orders))
             .and_then(|b| b.column_i64("capture_seq", row.capture_seq))
             .and_then(|b| b.at(TimestampNanos::new(row.ts_nanos)))
@@ -9232,6 +9253,85 @@ mod tests {
             "the staged batch is still recycled"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_clear_pending_in_memory_clears_buffers_without_spilling() {
+        let level_dir = spill_tmp("clear-pending-in-memory-level");
+        let mut level_writer =
+            DepthWriter::for_test(Feed::Dhan).with_spill_dir_for_test(level_dir.clone());
+        let ts = 1_793_268_000_000_000_000_i64;
+        level_writer
+            .append_row(&DepthRow {
+                security_id: 13,
+                segment: "NSE_EQ",
+                depth_kind: DEPTH_KIND_20,
+                side: DEPTH_SIDE_BID,
+                level: 1,
+                price: 100.5,
+                quantity: 10,
+                orders: 1,
+                capture_seq: 42,
+                ts_nanos: ts,
+            })
+            .expect("append level row");
+        level_writer.mark_pending_unbacked();
+        level_writer.retained_spans = 3;
+        assert_eq!(level_writer.pending(), 1);
+        assert!(!level_writer.buffer_bytes().is_empty());
+        assert_eq!(level_writer.pending_min_seq, 42);
+        assert_eq!(level_writer.pending_max_seq, 42);
+        assert!(level_writer.pending_unbacked());
+
+        level_writer.clear_pending_in_memory();
+
+        assert_eq!(level_writer.pending(), 0);
+        assert!(level_writer.buffer_bytes().is_empty());
+        assert_eq!(level_writer.pending_min_seq, 0);
+        assert_eq!(level_writer.pending_max_seq, 0);
+        assert!(!level_writer.pending_unbacked());
+        assert_eq!(level_writer.retained_spans, 0);
+        assert_eq!(level_writer.dropped(), 0);
+        assert_eq!(level_writer.rescued(), 0);
+        assert!(
+            !level_dir.exists()
+                || std::fs::read_dir(&level_dir)
+                    .map(|mut it| it.next().is_none())
+                    .unwrap_or(false),
+            "clear_pending_in_memory must never create spill files"
+        );
+
+        let book_dir = spill_tmp("clear-pending-in-memory-book");
+        let mut book_writer =
+            DepthWriter::for_test_book(Feed::Dhan).with_spill_dir_for_test(book_dir.clone());
+        let (p, q, o) = book_levels(5);
+        book_writer
+            .append_book_row(&book_row(&p[..5], &q[..5], &o[..5], 77))
+            .expect("append book row");
+        book_writer.mark_pending_unbacked();
+        assert!(book_writer.pending() > 0);
+        assert!(!book_writer.staged.is_empty());
+
+        book_writer.clear_pending_in_memory();
+
+        assert_eq!(book_writer.pending(), 0);
+        assert!(book_writer.buffer_bytes().is_empty());
+        assert!(book_writer.staged.is_empty());
+        assert_eq!(book_writer.pending_min_seq, 0);
+        assert_eq!(book_writer.pending_max_seq, 0);
+        assert!(!book_writer.pending_unbacked());
+        assert_eq!(book_writer.dropped(), 0);
+        assert_eq!(book_writer.rescued(), 0);
+        assert!(
+            !book_dir.exists()
+                || std::fs::read_dir(&book_dir)
+                    .map(|mut it| it.next().is_none())
+                    .unwrap_or(false),
+            "clear_pending_in_memory must never spill book rows"
+        );
+
+        let _ = std::fs::remove_dir_all(&level_dir);
+        let _ = std::fs::remove_dir_all(&book_dir);
     }
 }
 

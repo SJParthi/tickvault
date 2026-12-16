@@ -242,44 +242,78 @@ pub fn read_record_at(
     file_len: u64,
     scratch: &mut Vec<u8>,
 ) -> std::io::Result<RecordAt> {
+    let mut unlimited = u64::MAX;
+    Ok(
+        read_record_at_budgeted(file, offset, file_len, scratch, &mut unlimited)?
+            .unwrap_or(RecordAt::Corrupt),
+    )
+}
+
+/// Budgeted variant of [`read_record_at`] used during resync scanning so a
+/// corrupt file packed with fake `FRAME_MAGIC` headers cannot trigger quadratic
+/// disk reads. Returns `Ok(None)` when `remaining_budget` is exhausted before
+/// the header or payload read is issued.
+fn read_record_at_budgeted(
+    file: &File,
+    offset: u64,
+    file_len: u64,
+    scratch: &mut Vec<u8>,
+    remaining_budget: &mut u64,
+) -> std::io::Result<Option<RecordAt>> {
     let header_end = offset.saturating_add(FRAME_HEADER_BYTES as u64);
     if header_end > file_len {
-        return Ok(RecordAt::Incomplete);
+        return Ok(Some(RecordAt::Incomplete));
     }
+    let header_cost = FRAME_HEADER_BYTES as u64;
+    if *remaining_budget < header_cost {
+        return Ok(None);
+    }
+    *remaining_budget -= header_cost;
     let mut header = [0_u8; FRAME_HEADER_BYTES];
     file.read_exact_at(&mut header, offset)?;
     if header[0..4] != FRAME_MAGIC
         || (header[4] != ILP_VERSION_1 && header[4] != ILP_VERSION_2)
         || header[5..8] != [0, 0, 0]
     {
-        return Ok(RecordAt::Corrupt);
+        return Ok(Some(RecordAt::Corrupt));
     }
     let len = u32::from_le_bytes([header[8], header[9], header[10], header[11]]) as usize;
     if len > MAX_RECORD_PAYLOAD_BYTES {
-        return Ok(RecordAt::Corrupt);
+        return Ok(Some(RecordAt::Corrupt));
     }
     let next = header_end.saturating_add(len as u64);
     if next > file_len {
-        return Ok(RecordAt::Incomplete);
+        return Ok(Some(RecordAt::Incomplete));
     }
+    let payload_cost = len as u64;
+    if *remaining_budget < payload_cost {
+        return Ok(None);
+    }
+    *remaining_budget -= payload_cost;
     scratch.clear();
     scratch.resize(len, 0);
     file.read_exact_at(scratch, header_end)?;
     let crc = u32::from_le_bytes([header[12], header[13], header[14], header[15]]);
     if record_crc(&header[4..12], scratch) != crc {
-        return Ok(RecordAt::Corrupt);
+        return Ok(Some(RecordAt::Corrupt));
     }
-    Ok(RecordAt::Whole {
+    Ok(Some(RecordAt::Whole {
         version: header[4],
         next,
-    })
+    }))
 }
 
 /// Bytes scanned per read while looking for the next record after a bad one.
 const RESYNC_WINDOW_BYTES: usize = 1024 * 1024;
 
+/// Maximum total header + payload bytes verified during one [`find_next_record`]
+/// resync scan. Bounds worst-case disk amplification to `min(2 * file_len, 128 MiB)`
+/// even when a corrupt file repeats valid-looking `FRAME_MAGIC` headers.
+const RESYNC_MAX_VERIFY_BUDGET_BYTES: u64 = 128 * 1024 * 1024;
+
 /// The offset of the first whole, CRC-valid record at or after `from`, or
-/// `None` when there is none before `file_len`.
+/// `None` when there is none before `file_len` (or the verification byte
+/// budget is exhausted, in which case the caller quarantines the tail).
 ///
 /// # Errors
 /// Only I/O errors.
@@ -290,33 +324,55 @@ pub fn find_next_record(
     scratch: &mut Vec<u8>,
 ) -> std::io::Result<Option<u64>> {
     // O(1) EXEMPT: begin — cold, runs only after a corrupt record.
+    let mut verify_budget = file_len
+        .saturating_mul(2)
+        .min(RESYNC_MAX_VERIFY_BUDGET_BYTES);
     let mut window = vec![0_u8; RESYNC_WINDOW_BYTES]; // APPROVED: cold path, after corruption
     let mut start = from;
     while start < file_len {
         let want = usize::try_from(file_len - start)
             .unwrap_or(usize::MAX)
             .min(RESYNC_WINDOW_BYTES);
+        if want < FRAME_MAGIC.len() {
+            break;
+        }
         file.read_exact_at(&mut window[..want], start)?;
+        // Match all 4 bytes of FRAME_MAGIC inside the window. Offsets within
+        // the trailing `FRAME_MAGIC.len() - 1` bytes are checked in full at the
+        // start of the overlapping next window (and cannot start a whole record
+        // on the final window because fewer than 4 bytes remain before EOF).
+        let last_full = want - FRAME_MAGIC.len();
         let mut i = 0_usize;
-        while i < want {
-            let magic_matches = if i + FRAME_MAGIC.len() <= want {
-                window[i..i + FRAME_MAGIC.len()] == FRAME_MAGIC
-            } else {
-                window[i] == FRAME_MAGIC[0]
-            };
-            if magic_matches {
+        while i <= last_full {
+            if window[i..i + FRAME_MAGIC.len()] == FRAME_MAGIC {
                 let candidate = start + i as u64;
-                if matches!(
-                    read_record_at(file, candidate, file_len, scratch)?,
-                    RecordAt::Whole { .. }
-                ) {
-                    return Ok(Some(candidate));
+                match read_record_at_budgeted(
+                    file,
+                    candidate,
+                    file_len,
+                    scratch,
+                    &mut verify_budget,
+                )? {
+                    Some(RecordAt::Whole { .. }) => return Ok(Some(candidate)),
+                    Some(RecordAt::Incomplete | RecordAt::Corrupt) => {}
+                    None => {
+                        warn!(
+                            from,
+                            candidate,
+                            file_len,
+                            "depth framed resync hit verification byte cap; quarantining remaining tail"
+                        );
+                        return Ok(None);
+                    }
                 }
             }
             i += 1;
         }
+        if start.saturating_add(want as u64) >= file_len {
+            break;
+        }
         // Overlap by the magic length less one, so a magic split across two
-        // windows is still seen.
+        // windows is still seen in full on the next window.
         let advance = want.saturating_sub(FRAME_MAGIC.len() - 1).max(1);
         start = start.saturating_add(advance as u64);
     }

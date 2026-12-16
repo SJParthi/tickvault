@@ -434,7 +434,7 @@ mod tests {
     /// Incrementing through a cached handle is sound with no recorder
     /// installed, which is the state every unit test runs in.
     #[test]
-    fn incrementing_a_cached_handle_is_safe_without_a_recorder() {
+    fn incrementing_a_cached_handle_is_safe_without_a_recorder_no_panic() {
         let c = fold_counters();
         c.open_clamped.increment(1);
         c.volume_regression_suppressed.increment(1);
@@ -458,6 +458,30 @@ mod tests {
                 std::ptr::from_ref(&c.session_extreme_regressed_low)
             ),
             "high and low must be distinct handles or the two series merge"
+        );
+    }
+
+    #[test]
+    fn test_fold_counters_returns_singleton_with_distinct_handles() {
+        let a = fold_counters();
+        let b = fold_counters();
+        assert!(
+            std::ptr::eq(a, b),
+            "fold_counters() must return the same &'static OnceLock instance"
+        );
+        assert!(
+            !std::ptr::eq(
+                std::ptr::from_ref(&a.tick_refused_price),
+                std::ptr::from_ref(&a.tick_refused_timestamp)
+            ),
+            "distinct refusal reason handles must occupy distinct slots"
+        );
+        assert!(
+            !std::ptr::eq(
+                std::ptr::from_ref(&a.cumulative_regression),
+                std::ptr::from_ref(&a.cumulative_reanchored)
+            ),
+            "regression and reanchor handles must be distinct"
         );
     }
 }

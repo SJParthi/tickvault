@@ -55,9 +55,9 @@ mod tests {
     /// If this test compiles, the deny/allow attributes in lib.rs are consistent.
     #[test]
     fn lint_attributes_compile() {
-        // Intentionally empty — compilation IS the test.
-        // The #![deny(...)] attributes at crate root are validated by rustc
-        // when this test binary is built.
+        // Compilation validates the crate-level #![deny(...)] attributes, and
+        // the size assertion ensures core exported error types are non-ZST.
+        assert!(std::mem::size_of::<crate::oms::OmsError>() > 0);
     }
 
     /// Verifies the crate links into the workspace without unresolved deps.

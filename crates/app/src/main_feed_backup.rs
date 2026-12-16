@@ -2847,4 +2847,47 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn test_published_keys_returns_sorted_published_contracts() {
+        let _guard = TEST_PUBLISH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let set = [
+            SubscribeInstrument {
+                security_id: 900,
+                segment: ExchangeSegment::NseFno,
+            },
+            SubscribeInstrument {
+                security_id: 100,
+                segment: ExchangeSegment::NseFno,
+            },
+        ];
+        publish_backup_set(&set, 1_700_000_000_000_000_000);
+        let keys = published_keys();
+        assert_eq!(keys, vec![(100, SEG), (900, SEG)]);
+        publish_backup_set(&[], 1_700_000_001_000_000_000);
+        assert!(published_keys().is_empty());
+    }
+
+    #[test]
+    fn test_dedup_mut_exposes_selected_replay_dedup_table() {
+        let ts = 1_700_000_000_000_000_000_i64;
+        let history = PersistedBackupHistory {
+            publications: vec![PersistedBackupSet {
+                published_at_nanos: ts,
+                process_started_at_nanos: ts,
+                contracts: vec![(500, SEG)],
+            }],
+            trimmed_through_day: None,
+        };
+        let mut replay = ReplayBackup::new(&history).expect("non-empty history");
+        assert!(replay.select(ts + 1_000));
+        assert!(
+            !replay.dedup_mut().is_empty(),
+            "dedup_mut must expose active replay dedup table after select"
+        );
+        assert!(
+            replay.dedup_mut().holds(500, SEG),
+            "dedup_mut table must hold the selected published contract"
+        );
+    }
 }

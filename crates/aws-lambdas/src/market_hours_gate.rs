@@ -652,4 +652,17 @@ mod tests {
             "budget-stop latch and NSE calendar check must run before describe_instances"
         );
     }
+
+    #[test]
+    fn test_holiday_marker_matches_today_trims_and_compares() {
+        assert!(holiday_marker_matches_today(
+            Some(" 2026-12-25\n"),
+            "2026-12-25"
+        ));
+        assert!(!holiday_marker_matches_today(
+            Some("2026-12-24"),
+            "2026-12-25"
+        ));
+        assert!(!holiday_marker_matches_today(None, "2026-12-25"));
+    }
 }

@@ -1176,16 +1176,21 @@ mod tests {
 
     #[test]
     fn test_create_log_file_writer_at_relative_no_parent() {
-        // A relative path with no slash has the parent "".
-        // This exercises the unwrap_or fallback to "data/logs".
-        let result = create_log_file_writer_at("justfilename.log");
-        // Should succeed because it creates "data/logs" fallback.
-        // Actually, Path::new("justfilename.log").parent() is Some(""),
-        // and create_dir_all("") succeeds (no-op).
-        // The file is created in current dir.
-        if result.is_some() {
-            let _ = std::fs::remove_file("justfilename.log");
-        }
+        let dir = std::env::temp_dir().join(format!(
+            "tv-boot-helpers-log-writer-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let path = dir.join("justfilename.log");
+        let path_str = path.to_string_lossy();
+        let result = create_log_file_writer_at(&path_str);
+        assert!(
+            result.is_some(),
+            "create_log_file_writer_at must open the log file in an isolated temp dir"
+        );
+        assert!(path.is_file(), "log file must be created on disk");
+        drop(result);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // -----------------------------------------------------------------------
@@ -1403,5 +1408,28 @@ mod tests {
             src.matches("layered_config_figment(").count() >= 2,
             "the boot and the gate must both call layered_config_figment"
         );
+    }
+
+    #[test]
+    fn test_create_error_log_writer_opens_error_log_file() {
+        assert!(
+            ERROR_LOG_FILE_PATH.ends_with("errors.log"),
+            "error log path must end with errors.log, got {ERROR_LOG_FILE_PATH}"
+        );
+        let existed = std::path::Path::new(ERROR_LOG_FILE_PATH).exists();
+        let writer = create_error_log_writer();
+        assert!(
+            writer.is_some(),
+            "create_error_log_writer must open {ERROR_LOG_FILE_PATH}"
+        );
+        assert!(std::path::Path::new(ERROR_LOG_FILE_PATH).is_file());
+        drop(writer);
+        if !existed
+            && std::fs::metadata(ERROR_LOG_FILE_PATH)
+                .map(|m| m.len() == 0)
+                .unwrap_or(false)
+        {
+            let _ = std::fs::remove_file(ERROR_LOG_FILE_PATH);
+        }
     }
 }

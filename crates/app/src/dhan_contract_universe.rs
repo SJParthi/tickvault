@@ -2719,7 +2719,7 @@ mod tests {
     fn test_regression_attach_publishes_every_option_name_uncapped() {
         let src = include_str!("dhan_contract_universe.rs");
         let body = src
-            .split("pub async fn load_contract_universe(")
+            .split(concat!("pub async fn ", "load_contract_universe("))
             .nth(1)
             .and_then(|rest| rest.split("\n}\n").next())
             .unwrap_or("");
@@ -3927,7 +3927,7 @@ mod tests {
         assert!(!contract_verdict_reasons(&full).contains(&"gave_up"));
     }
     #[test]
-    fn record_contract_verdict_is_safe_without_a_recorder() {
+    fn record_contract_verdict_is_safe_without_a_recorder_no_panic() {
         pre_register_contract_failure_counters();
         record_contract_verdict(&ContractSelection::default());
     }

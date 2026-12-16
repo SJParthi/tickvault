@@ -89,5 +89,14 @@ mod tests {
     fn init_is_idempotent() {
         init_lambda_tracing();
         init_lambda_tracing(); // second call must not panic
+        assert!(tracing::dispatcher::has_been_set());
+    }
+
+    #[test]
+    fn test_init_lambda_tracing_sets_global_dispatcher_idempotently() {
+        init_lambda_tracing();
+        assert!(tracing::dispatcher::has_been_set());
+        init_lambda_tracing();
+        assert!(tracing::dispatcher::has_been_set());
     }
 }

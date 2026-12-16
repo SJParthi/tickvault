@@ -3535,3 +3535,73 @@ Single PR revert (`git revert`) restores `engine.rs`, `types.rs`, the §28.8 lif
 
 #### Observability
 No new alarms, log lines, or EMF metrics; preserves `tv_indicator_nan_guard_fired_total`, `tv_indicator_tick_rejected_total`, and `tv_indicator_slot_exhausted_total` untouched while preventing silent `3.2×` SMA corruption and zero-period `NaN` poisoning.
+
+
+---
+
+### Wave-31 — Zero Legacy Ratchets, Extreme Chaos Permutations & Full-Stack O(1) Hardening (2026-12-16)
+
+**Scope:** All 8 workspace crates (`common`, `core`, `trading` non-§28 only, `storage`, `api`, `app`, `aws-lambdas`, `tickvault-logs-mcp`) plus `scripts/notify-telegram.sh`, `deploy/aws/terraform/user-data.sh.tftpl`, and `.github/workflows/{terraform-apply,postmerge-catchup,deploy-aws-after-close}.yml`. **ZERO edits** to frozen §28 paths (`crates/trading/src/{indicator,strategy}/`), IAM policies (`oidc.tf`), or S3 lifecycle rules (`main.tf`).
+
+#### Design
+- **Lane 1 (`crates/common`, `crates/core`, `crates/api`):**
+  - `trading_calendar.rs` + `order_update_connection.rs`: fix `secs_until_next_market_open()` returning 24h/72h during `[09:00, 16:00)` IST and handle `chosen?` cleanly; return immediately on `sleep_secs == 0`.
+  - `operator_movers_universe.rs` + `operator_stock_movers_wire.rs`: finite check on `pct` in `change_against` (preventing single extreme `prev_close` from DoSing all 1,000 movers); total `f64::total_cmp` comparator in `ordered_values`.
+  - `sanitize.rs`: replace `prev_was_dash` with `out.ends_with('-')` so stripped chars (`-;-`, `-\n-`) cannot bypass SQL `--` removal.
+  - `silent_swap.rs`: CAS `CLEARING_SENTINEL` in `store()` to close lock-free lost-update race against `note_packet_with`.
+  - `token_manager.rs`: short-circuit `RESILIENCE-03` lock-loss in `renew_or_mint()` and stop `renewal_loop` on lock loss to prevent 60s CRITICAL SMS storms.
+  - `notification/{coalescer,service,episode}.rs`: drive elapsed window/throttle/stability/GC timers from monotonic clock (`Instant`) so backward NTP steps cannot stall alerts.
+  - `api/src/handlers/debug.rs` & `health.rs`: gate `logs_summary` & `spill_status_in` with `DEBUG_HEAVY_SEMAPHORE` + offload `read_text_file` UTF-8; fix `SubsystemStatus::serialize` field count `7 → 8`.
+  - `assertion_free_test_ratchet.rs`: mask `ByteClass::Str` during `#[test]` / closer detection (eliminating 11 scanner false positives); fix all 63 `common`/`core`/`api` assertion-free tests and cover all 48 untested `pub fn`s.
+- **Lane 2 (`crates/trading` non-§28 ONLY):**
+  - `oms/engine.rs`: move downward `traded_qty` guard BEFORE `order.status` mutation + enforce `is_valid_transition`.
+  - `risk/engine.rs`: enforce `MAX_PLAUSIBLE_MARK_PRICE` on `record_fill_in_segment` and trigger `MaxDailyLossExceeded` halt on non-finite unrealized P&L / running-sum overflow in `refresh_unrealized`.
+  - `brutex_host/gates.rs`: reject non-finite/negative `max_param_change_fraction`, non-finite `previous.params`, and non-finite `change`.
+  - `risk/tick_gap_tracker.rs`: cap `detect_timestamp_backwards_jump` insertions at `MAX_TRACKED_INSTRUMENTS`.
+  - `in_mem/day_ohlc_tracker.rs`: atomic `get_or_insert_with` on first-tick insert.
+  - Fix all 5 touchable `trading` assertion-free tests and cover all 23 non-§28 untested `pub fn`s (`0` touches in `indicator/` or `strategy/`).
+- **Lane 3 (`crates/storage`):**
+  - `tick_spill_replay.rs`: defer `held-*` / `.below-floor-lines` side-file appends until chunk commit (2xx or empty) + `pre_len` rollback + quarantine dir sync.
+  - `seal_writer_task.rs`, `tick_spill_replay.rs`, `audit_spill.rs`, `cas_dlq.rs`, `wal_applied_watermark.rs`: drive DA-13b `WATERMARK_DURABILITY_LAG_SECS` and `SEAL_REPLAY_PARK_SECS` from monotonic seconds (immune to backward/forward NTP jumps).
+  - `depth_persistence.rs` & `shadow_candle_writer.rs`: guard ILP v1 `column_f64` with `is_finite()` to prevent single-row HTTP 400 batch poisoning.
+  - `wal_clock_step.rs`, `ws_frame_spill/replay_retry.rs`, `seal_writer_loop.rs`: `write_fresh` + atomic rename + `sync_directory(parent)`.
+  - `cas_dlq.rs` & `tick_persistence.rs`: `pre_len` torn-write rollback, `sync_data` + dir sync on rotation/below-floor, coded `CAS-CAPTURE-01` logging without forgetting resume offset on open/seek errors.
+  - `audit_spill.rs`: per-file chunk high-water offset preventing duplicate quarantine appends + dir sync in `quarantine()`.
+  - `s3_cold.rs`, `strategy_recipe_fetch.rs`, `raw_frame_fetch.rs`: atomic sibling temp write + `sync_all` + rename + dir sync; sibling temp-dir swap; `spawn_blocking` `gunzip_to`.
+  - `depth_spill_frame.rs`: bounded total resync verification budget + 4-byte magic check across window boundaries.
+  - `dhan_live_crossverify_persistence.rs`, `option_contract_1m_rest_persistence.rs`, `day_repair_audit_persistence.rs`: `sanitize_ilp_symbol` (with non-empty fallback) + `sanitize_ilp_string`.
+  - `index_constituency_persistence.rs` & `shadow_persistence.rs`: `off_worker` + `write_fresh` + atomic rename + dir sync for migration markers.
+  - Fix all 8 non-A1 `storage` assertion-free tests and cover all 25 untested `pub fn`s.
+- **Lane 4 (`crates/app` excluding `dhan_feed_stack.rs`):**
+  - `infra.rs`: 5s timeout + `kill_on_drop(true)` on `chronyc`; async `is_service_reachable` resolving `(host, port)` with timeout.
+  - `dhan_feed_stack/deferred_depth_pass.rs`: clear sink pending rows on failed/disk_stop/cancelled + separate `cancelled` flag + 1s cancel-aware settle slices.
+  - `bin/tv_doctor.rs`: loopback-only `--metrics-url` validation + `--` + `--max-filesize`; clamp `--journal-lines` `1..=5_000`.
+  - `live_fill/mod.rs`: spawn `tv-live-fill` BEFORE publishing `TAP_SLOT`/`PAPER_SLOT`; record `BootOutcome::Off` on failure.
+  - `depth_rebalance.rs`: store heartbeat before post-15:40 branch + `off_worker` around `read_contract_artifact`.
+  - `observability.rs`: call `set_global_recorder` BEFORE spawning exporter/tally/upkeep.
+  - `order_runtime.rs`: use explicit `today_date` for `calendar.is_trading_day(d)` instead of wall-clock `is_trading_day_today()`.
+  - `calendar_staleness.rs` & `depth_book_since.rs`: guard empty `parent()` (`""` -> `"."`) before `File::open(dir)?.sync_all()`.
+  - `order_prewarm.rs` & `network_rtt.rs`: iterate all resolved DNS `addrs` up to `deadline`.
+  - Fix all 20 non-A1 `app` assertion-free tests and cover all 44 untested `pub fn`s outside `dhan_feed_stack.rs`.
+- **Lane 5 (`crates/app/src/dhan_feed_stack.rs`):**
+  - Fix partial offload spawn in `LiveIngest::spawn_offload_writer` and `DepthIngest::spawn_offload_writer` so rescue spawn failure never orphans the running primary writer thread or skips final drain.
+  - Strengthen `report_unfolded_wal_frames_is_silent_on_an_empty_batch` via `with_local_recorder` and cover all 25 untested `pub fn` hits in `dhan_feed_stack.rs`.
+- **Lane 6 (`crates/aws-lambdas`, `crates/tickvault-logs-mcp`, `scripts/notify-telegram.sh`, `deploy/aws/terraform/user-data.sh.tftpl`, `.github/workflows/`):**
+  - `tickvault-logs-mcp`: bounded `nextToken` pagination in `cloudwatch_via_sigv4` + `"truncated"` flag; `.trim()` `aws_credentials` + strict `region_ok`; cover all 44 untested `pub fn`s.
+  - `aws-lambdas`: NSE-holiday gating in `hard_stop_guard::in_up_window` & `start_watchdog::is_within_operating_hours`; persist updated `line` in SSM ping-state on ceiling cut; `operator_control::firing_alarms()` `max_records(100)` + bounded pagination; `muhurat_window.rs` midnight-IST rollover `today - 1 day`; fix `logging.rs:89` assertion-free test; cover all 62 untested `pub fn`s.
+  - `scripts/notify-telegram.sh` (HTML-safe + `curl -K -` within 84-line/2-jq budget), `deploy/aws/terraform/user-data.sh.tftpl` (drop unmanaged `/system` Never-Expire block + `drop_device: true` + `aggregation_dimensions` within 266-line/16KB budget), and `.github/workflows/{terraform-apply,postmerge-catchup,deploy-aws-after-close}.yml` (watch the 4 cross-crate Lambda wire files in `crates/common/src/`).
+
+#### Edge Cases
+- Stale OMS `reconcile` snapshot (`PartTraded` + `Pending/Cancelled` with `traded_qty: 0`); Order-Update WS exhaust at `08:59:59.95 IST`; `RiskEngine` `1e308` unrealized P&L overflow; `SilentSwapRegister` concurrent `store` vs `note_packet_with`; `prev_close = 1e-308` movers; `NaN` in `brutex_host::gates::sanity()`; `RESILIENCE-03` lock loss; `sanitize_audit_string("-;- DROP")`; backward & forward NTP steps across coalescer/episodes and all 4 DA-13b spill confirmers; `NaN`/`Inf` in `DepthWriter` & `ShadowCandleWriter`; partial rescue-thread spawn failure; hung `chronyd`; mid-bucket `deferred_depth_pass` failure + cancel; `tv_doctor --metrics-url --config=...`; bare filename `depth_book_since`; AAAA-first IPv4-only DNS; CloudWatch `FilterLogEvents` >1 MiB sparse log page 1; weekday NSE holiday (`2026-12-25`); 60 firing CloudWatch alarms; Muhurat `23:00 IST` midnight rollover; Quote-66 `\$62 → \$54` SSM ping-state line update.
+
+#### Failure Modes
+- Verify `operator_boundary_indicator_strategy_guard` (`3/3`, ZERO §28 touches), `shell_budget_guard`, `user_data_size_guard`, `github_workflow_guard`, `muhurat_workflow_freeze_guard`, `rust_only_guard`, `error_code_tag_guard`, `assertion_free_test_ratchet` (`106 → 3`), `pub-fn-test-guard.sh` (`271 → 0`), `financial-test-guard.sh` (`0`), `banned-pattern-scanner.sh`, `dedup-latency-scanner.sh`, `test-count-guard.sh`, and `plan-gate.sh`.
+
+#### Test Plan
+- Crate-by-crate `cargo test` and `cargo clippy --tests -- -D warnings` across all 8 workspace crates (`CARGO_PROFILE_DEV_DEBUG=0`), full `Repo Guards` suite, 3-agent hostile diff review, and full GitHub Actions CI (`All Green` + `Terraform plan`).
+
+#### Rollback
+Single PR revert (`git revert`) restores all 8 crates, workflow path filters, scripts, templates, and ratchets cleanly with zero destructive AWS or schema migration.
+
+#### Observability
+Closes the `operator_control` >20-alarm blind spot, MCP `FilterLogEvents` `nextToken` empty-result blind spot, `depth_rebalance` post-15:40 stale-heartbeat false alarm, `chronyc` hang false-GREEN clock-skew alarm, `notify-telegram.sh` HTML-400 silent alert drops, `TokenManager` `RESILIENCE-03` 60s SMS storm, `cas_dlq` silent open/seek error swallowing, and `user-data.sh.tftpl` unmanaged `/system` log group leak.

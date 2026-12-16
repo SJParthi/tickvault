@@ -380,4 +380,13 @@ mod tests {
     fn test_digest_subject_is_legacy_literal() {
         assert_eq!(DIGEST_SUBJECT, "[BUDGET] daily AWS cost");
     }
+
+    #[test]
+    fn test_emoji_for_pct_boundaries_and_negative() {
+        assert_eq!(emoji_for_pct(-5.0), "🟢");
+        assert_eq!(emoji_for_pct(49.9), "🟢");
+        assert_eq!(emoji_for_pct(50.0), "🟡");
+        assert_eq!(emoji_for_pct(80.0), "🟠");
+        assert_eq!(emoji_for_pct(100.0), "🔴");
+    }
 }

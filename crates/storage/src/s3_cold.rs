@@ -545,10 +545,38 @@ async fn write_chunks_to_path<S: ByteChunkSource>(
             .await
             .with_context(|| format!("create {}", parent.display()))?;
     }
-    let file = tokio::fs::File::create(path)
+    let mut tmp_name = path
+        .file_name()
+        .map(std::ffi::OsStr::to_os_string)
+        .unwrap_or_else(|| std::ffi::OsString::from("download"));
+    tmp_name.push(".tmp");
+    let tmp = path.with_file_name(tmp_name);
+    match tokio::fs::remove_file(&tmp).await {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(err).with_context(|| format!("remove stale {}", tmp.display()));
+        }
+    }
+    let file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
         .await
-        .with_context(|| format!("create {}", path.display()))?;
-    write_chunks_to_path_with(key, path, file, source).await
+        .with_context(|| format!("create {}", tmp.display()))?;
+    let written = write_chunks_to_path_with(key, &tmp, file, source).await?;
+    if let Err(err) = tokio::fs::rename(&tmp, path).await {
+        let _gone = tokio::fs::remove_file(&tmp).await;
+        return Err(err).with_context(|| format!("rename {} -> {}", tmp.display(), path.display()));
+    }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let parent_owned = parent.to_path_buf();
+        crate::off_worker::off_worker(move || crate::seal_spill::sync_directory(&parent_owned))
+            .with_context(|| format!("sync parent dir {}", parent.display()))?;
+    }
+    Ok(written)
 }
 
 #[cfg(test)]

@@ -1058,6 +1058,62 @@ mod tests {
         assert_eq!(extract_dhan_error_code_token(qty_map), None);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn test_remaining_secs_tracks_unengaged_latched_rounded_and_expired_states() {
+        let latch = BrokerCooldownLatch::new();
+        assert_eq!(latch.remaining_secs(), None);
+
+        assert!(latch.engage(30));
+        assert_eq!(latch.remaining_secs(), Some(30));
+
+        // Partial second elapsed rounds UP via div_ceil(1_000).
+        tokio::time::advance(std::time::Duration::from_millis(1_200)).await;
+        assert_eq!(latch.remaining_secs(), Some(29));
+
+        // Once deadline passes, remaining_secs returns None.
+        tokio::time::advance(std::time::Duration::from_secs(29)).await;
+        assert_eq!(latch.remaining_secs(), None);
+    }
+
+    #[test]
+    fn test_classify_dhan_error_maps_json_codes_envelopes_and_http_status_fallbacks() {
+        // Explicit Dhan errorCode (string and numeric) wins over HTTP status.
+        assert_eq!(
+            classify_dhan_error(400, r#"{"errorCode":"DH-901","errorMessage":"bad token"}"#),
+            DhanErrorClass::Dh901
+        );
+        assert_eq!(
+            classify_dhan_error(429, r#"{"errorCode":805,"errorMessage":"too many"}"#),
+            DhanErrorClass::Data805
+        );
+        assert_eq!(
+            classify_dhan_error(400, r#"{"errorCode":"DH-999"}"#),
+            DhanErrorClass::UnknownCode
+        );
+        // Documented HTTP 429 data-map envelope.
+        assert_eq!(
+            classify_dhan_error(429, r#"{"data":{"805":"stop all"},"status":"failed"}"#),
+            DhanErrorClass::Data805
+        );
+        // Non-JSON / WAF / HTML falls through to raw HTTP status.
+        assert_eq!(
+            classify_dhan_error(401, "<html>DH-901 blocked by WAF</html>"),
+            DhanErrorClass::AuthNoCode
+        );
+        assert_eq!(
+            classify_dhan_error(429, "rate limited"),
+            DhanErrorClass::Http429NoCode
+        );
+        assert_eq!(
+            classify_dhan_error(503, "service unavailable"),
+            DhanErrorClass::ServerErrorNoCode
+        );
+        assert_eq!(
+            classify_dhan_error(400, "malformed"),
+            DhanErrorClass::ClientErrorNoCode
+        );
+    }
+
     // --- proptests ---
 
     proptest::proptest! {

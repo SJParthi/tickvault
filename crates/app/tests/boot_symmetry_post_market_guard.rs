@@ -25,6 +25,10 @@
 
 #[test]
 fn boot_symmetry_post_market_suite_retired_with_dhan_live_ws_lane() {
-    // Tombstone: the module-level doc above records why every assertion in
-    // this suite retired.
+    let main_src = include_str!("../src/main.rs");
+    assert!(
+        !main_src.contains("fn spawn_post_market_tasks")
+            && !main_src.contains("spawn_post_market_tasks("),
+        "retired spawn_post_market_tasks helper must remain absent from main.rs"
+    );
 }

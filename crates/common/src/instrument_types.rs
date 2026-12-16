@@ -3567,4 +3567,53 @@ mod tests {
 
     // PR-C3 (2026-07-14): the `locked_4_idx_i()` constructor test family
     // retired with the deleted constructor + `locked_universe.rs`.
+
+    #[test]
+    fn test_stock_count_contains_stock_and_contains_index() {
+        let mut map = IndexConstituencyMap::default();
+        assert_eq!(map.stock_count(), 0);
+        assert!(!map.contains_stock("RELIANCE"));
+        assert!(!map.contains_index("NIFTY 50"));
+
+        map.index_to_constituents.insert(
+            "NIFTY 50".to_string(),
+            vec![IndexConstituent {
+                symbol: "RELIANCE".to_string(),
+                isin: "INE002A01018".to_string(),
+                index_name: "NIFTY 50".to_string(),
+                weight: 10.0,
+                sector: "Energy".to_string(),
+                last_updated: NaiveDate::from_ymd_opt(2026, 4, 1).unwrap(),
+            }],
+        );
+        map.stock_to_indices
+            .insert("RELIANCE".to_string(), vec!["NIFTY 50".to_string()]);
+        map.stock_to_indices
+            .insert("TCS".to_string(), vec!["NIFTY 50".to_string()]);
+
+        assert_eq!(map.stock_count(), 2);
+        assert!(map.contains_stock("RELIANCE"));
+        assert!(map.contains_stock("TCS"));
+        assert!(!map.contains_stock("HDFCBANK"));
+        assert!(map.contains_index("NIFTY 50"));
+        assert!(!map.contains_index("NIFTY IT"));
+    }
+
+    #[test]
+    fn test_contains_stock_reflects_reverse_index_membership() {
+        let mut map = IndexConstituencyMap::default();
+        map.stock_to_indices
+            .insert("INFY".to_string(), vec!["NIFTY IT".to_string()]);
+        assert!(map.contains_stock("INFY"));
+        assert!(!map.contains_stock("WIPRO"));
+    }
+
+    #[test]
+    fn test_contains_index_reflects_forward_index_membership() {
+        let mut map = IndexConstituencyMap::default();
+        map.index_to_constituents
+            .insert("NIFTY BANK".to_string(), Vec::new());
+        assert!(map.contains_index("NIFTY BANK"));
+        assert!(!map.contains_index("NIFTY AUTO"));
+    }
 }

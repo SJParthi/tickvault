@@ -17,6 +17,9 @@
 
 #[test]
 fn instrument_build_failed_wiring_suite_retired_with_dhan_live_ws_lane() {
-    // Tombstone: the module-level doc above records why every assertion in
-    // this suite retired.
+    let main_src = include_str!("../src/main.rs");
+    assert!(
+        !main_src.contains("load_instruments("),
+        "retired load_instruments( call must remain absent from main.rs"
+    );
 }

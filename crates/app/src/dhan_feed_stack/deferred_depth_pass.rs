@@ -149,6 +149,9 @@ pub const AFTER_CLOSE_PAUSE: Duration = Duration::from_secs(AFTER_CLOSE_PAUSE_SE
 pub const AFTER_CLOSE_SETTLE_SECS: u64 = 65;
 /// [`AFTER_CLOSE_SETTLE_SECS`] as a `Duration`.
 pub const AFTER_CLOSE_SETTLE: Duration = Duration::from_secs(AFTER_CLOSE_SETTLE_SECS);
+/// Cancel-check granularity during [`AFTER_CLOSE_SETTLE`]: shutdown exits
+/// within one second instead of blocking for the full 65 s settle window.
+const AFTER_CLOSE_SETTLE_SLICE: Duration = Duration::from_secs(1); // APPROVED: named constant
 /// The pass pauses while QuestDB's largest WAL apply lag (transactions) is
 /// above this, or unknown. MEASURED 2026-10-21: a live session reads 12–350
 /// once caught up; on 20 Oct the pass, pausing only on a GROWING lag, drove
@@ -1064,6 +1067,7 @@ pub fn run_after_close_pass(
         };
         let mut failed = false;
         let mut disk_stop = false;
+        let mut cancelled = false;
         let mut damaged = false;
         let mut bucket_no_receipt = 0u64;
         // PR AA (owner Quote 51): this bucket's rows go into OLD depth
@@ -1093,7 +1097,7 @@ pub fn run_after_close_pass(
             damaged |= read.damaged;
             for frame in &read.frames {
                 if cancel.load(Ordering::Acquire) {
-                    failed = true;
+                    cancelled = true;
                     break 'segments;
                 }
                 if frame.received_at_nanos == WAL_RECEIPT_UNKNOWN_NANOS {
@@ -1136,7 +1140,6 @@ pub fn run_after_close_pass(
                         Ok(QuiescedFlush::Flushed) => {}
                         Ok(QuiescedFlush::DiskLow) => {
                             disk_stop = true;
-                            failed = true;
                             break 'segments;
                         }
                         Err(_) => {
@@ -1148,12 +1151,24 @@ pub fn run_after_close_pass(
             }
         }
         // Flush at every bucket edge so no ILP batch spans two buckets.
-        if !failed && flush_quiesced(sink, None, &mut quiesce_wait).is_err() {
+        if !failed
+            && !disk_stop
+            && !cancelled
+            && flush_quiesced(sink, None, &mut quiesce_wait).is_err()
+        {
             failed = true;
+        }
+        if cancelled {
+            discard_pending_rows(sink);
+            summary.buckets_carried += 1;
+            overflow_complete = false;
+            summary.stop = Some(PassStop::Cancelled);
+            break;
         }
         if disk_stop {
             // The unflushed rows of this bucket are not sent: it stays
             // marked and is rewritten onto the same keys next evening.
+            discard_pending_rows(sink);
             summary.buckets_carried += 1;
             overflow_complete = false;
             report_disk_floor_stop(signals, wal_dir, id);
@@ -1161,6 +1176,9 @@ pub fn run_after_close_pass(
             break;
         }
         if failed {
+            // Discard buffered rows from this aborted bucket so none leak into
+            // the next bucket's ILP batch (preserves one-bucket-per-batch).
+            discard_pending_rows(sink);
             summary.buckets_carried += 1;
             overflow_complete = false;
             pass_counter("write_failed");
@@ -1216,26 +1234,39 @@ pub fn run_after_close_pass(
     }
 
     // Settle: acks from a lagging or suspended table are not proof. Wait one
-    // suspension poll, then require a healthy QuestDB before clearing.
-    if !done.is_empty() {
-        (signals.sleep)(AFTER_CLOSE_SETTLE);
-        let healthy = loop {
+    // suspension poll (in cancel-checked 1s slices), then require a healthy
+    // QuestDB before clearing.
+    if !done.is_empty() && !cancel.load(Ordering::Acquire) {
+        let mut settle_cancelled = false;
+        let mut remaining = AFTER_CLOSE_SETTLE;
+        while !remaining.is_zero() {
             if cancel.load(Ordering::Acquire) {
-                break false;
+                settle_cancelled = true;
+                break;
             }
-            if (signals.lag_growing_tables)() == 0 && !(signals.sink_suspect)() {
-                break true;
-            }
-            // Past the morning stop plus one settle (the window wraps
-            // midnight, so "past" is the daytime gap before 15:45).
-            let now = (signals.now_secs_ist)();
-            if now >= AFTER_CLOSE_DEPTH_STOP_SECS_IST + AFTER_CLOSE_SETTLE.as_secs()
-                && now < AFTER_CLOSE_DEPTH_START_SECS_IST
-            {
-                break false;
-            }
-            (signals.sleep)(AFTER_CLOSE_PAUSE);
-        };
+            let slice = remaining.min(AFTER_CLOSE_SETTLE_SLICE);
+            (signals.sleep)(slice);
+            remaining = remaining.saturating_sub(slice);
+        }
+        let healthy = !settle_cancelled
+            && loop {
+                if cancel.load(Ordering::Acquire) {
+                    settle_cancelled = true;
+                    break false;
+                }
+                if (signals.lag_growing_tables)() == 0 && !(signals.sink_suspect)() {
+                    break true;
+                }
+                // Past the morning stop plus one settle (the window wraps
+                // midnight, so "past" is the daytime gap before 15:45).
+                let now = (signals.now_secs_ist)();
+                if now >= AFTER_CLOSE_DEPTH_STOP_SECS_IST + AFTER_CLOSE_SETTLE.as_secs()
+                    && now < AFTER_CLOSE_DEPTH_START_SECS_IST
+                {
+                    break false;
+                }
+                (signals.sleep)(AFTER_CLOSE_PAUSE);
+            };
         if healthy {
             for &(id, kinds) in &done {
                 marks.clear(id, kinds);
@@ -1248,14 +1279,23 @@ pub fn run_after_close_pass(
             marks.persist_now();
         } else {
             summary.buckets_carried += done.len() as u64;
-            warn!(
-                code = ErrorCode::WsSpill01WriterRespawn.code_str(),
-                source = "deferred_depth_carryover",
-                buckets = done.len(),
-                "after-close depth pass wrote its buckets but QuestDB never showed healthy \
-                 before the deadline — the marks stay and the next pass rewrites them onto the \
-                 same keys"
-            );
+            if settle_cancelled {
+                summary.stop = Some(PassStop::Cancelled);
+            } else {
+                warn!(
+                    code = ErrorCode::WsSpill01WriterRespawn.code_str(),
+                    source = "deferred_depth_carryover",
+                    buckets = done.len(),
+                    "after-close depth pass wrote its buckets but QuestDB never showed healthy \
+                     before the deadline — the marks stay and the next pass rewrites them onto the \
+                     same keys"
+                );
+            }
+        }
+    } else if !done.is_empty() {
+        summary.buckets_carried += done.len() as u64;
+        if summary.stop.is_none() {
+            summary.stop = Some(PassStop::Cancelled);
         }
     }
     // Whatever happened, the marks on disk reflect this pass's end state.
@@ -1272,6 +1312,21 @@ pub fn run_after_close_pass(
         "after-close deferred-depth pass finished"
     );
     summary
+}
+
+/// Drops buffered rows in memory on an aborted, disk-stopped, or cancelled
+/// bucket so no leftover rows leak into a subsequent bucket's ILP batch
+/// (preserving the one-bucket-per-batch invariant) without writing a depth
+/// spill file or firing `HOT-PATH-02`.
+fn discard_pending_rows(sink: &mut DepthIngest) {
+    if sink.writer.pending() > 0 {
+        sink.writer.clear_pending_in_memory();
+    }
+    if let Some(book) = sink.book.as_deref_mut()
+        && book.levels.pending() > 0
+    {
+        book.levels.clear_pending_in_memory();
+    }
 }
 
 /// What [`flush_quiesced`] did.
@@ -2737,11 +2792,15 @@ mod tests {
         let marks = DeferredDepth::new_for_tests();
         marks.note_shed(seq, ShedDepth::Inline);
         let clock = Cell::new(IN_WINDOW);
-        let marked_during_settle = Cell::new(None);
+        let settle_slices = Cell::new(0u64);
+        let marked_during_settle = Cell::new(Some(true));
         let sleep = |d: Duration| {
-            if d == AFTER_CLOSE_SETTLE {
+            if d == AFTER_CLOSE_SETTLE_SLICE {
+                settle_slices.set(settle_slices.get() + 1);
                 let marked = !marks.snapshot().marked_buckets().is_empty();
-                marked_during_settle.set(Some(marked));
+                if !marked {
+                    marked_during_settle.set(Some(false));
+                }
             }
             clock.set(clock.get() + d.as_secs());
         };
@@ -2763,6 +2822,7 @@ mod tests {
             &signals,
         );
         assert_eq!(summary.buckets_cleared, 1);
+        assert_eq!(settle_slices.get(), AFTER_CLOSE_SETTLE.as_secs());
         assert_eq!(
             marked_during_settle.get(),
             Some(true),
@@ -2785,7 +2845,7 @@ mod tests {
         let clock = Cell::new(IN_WINDOW);
         let settling = Cell::new(false);
         let sleep = |d: Duration| {
-            if d == AFTER_CLOSE_SETTLE {
+            if d == AFTER_CLOSE_SETTLE_SLICE {
                 settling.set(true);
             }
             // Wraps at midnight like the real IST clock: the window does.
@@ -3114,6 +3174,74 @@ mod tests {
             .await
             .expect("a cancelled supervisor must exit promptly")
             .expect("the supervisor task must not panic");
+    }
+
+    #[test]
+    fn test_regression_settle_cancel_stops_on_first_1s_slice() {
+        let (dir, seq) = wal_with_one_refused_frame("settle-cancel");
+        let marks = DeferredDepth::new_for_tests();
+        marks.note_shed(seq, ShedDepth::Inline);
+        let cancel = AtomicBool::new(false);
+        let slices = Cell::new(0u64);
+        let sleep = |d: Duration| {
+            assert_eq!(d, AFTER_CLOSE_SETTLE_SLICE);
+            slices.set(slices.get() + 1);
+            if slices.get() == 2 {
+                cancel.store(true, Ordering::Release);
+            }
+        };
+        let signals = PassSignals {
+            now_secs_ist: &|| IN_WINDOW,
+            lag_growing_tables: &|| 0,
+            apply_lag: &|| Some(0),
+            sink_suspect: &|| false,
+            disk_free_fraction: &|_| Some(HEALTHY_FREE),
+            disk_free_bytes: &|_| Some(u64::MAX),
+            request_space: &|| {},
+            sleep: &sleep,
+        };
+        let mut sink = DepthIngest::for_test();
+        let summary = run_after_close_pass(&mut sink, &marks, &dir, &cancel, &signals);
+        assert_eq!(slices.get(), 2, "cancel must abort settle within 1s slices");
+        assert_eq!(summary.stop, Some(PassStop::Cancelled));
+        assert_eq!(summary.buckets_cleared, 0);
+        assert_eq!(summary.buckets_carried, 1);
+        assert_eq!(sink.pending_rows(), 0);
+        assert!(!marks.snapshot().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_discard_pending_rows_clears_both_writers_in_memory_without_spill_or_drop() {
+        let frame = full_packet(13);
+        let (seq, rx) = in_session();
+        let mut sink = DepthIngest::for_test_book(rx);
+
+        // Post-switch frame stages on `sink.writer` (book writer); pre-switch
+        // frame stages on `sink.book.levels` (level writer).
+        let book_rows = rewrite_inline_depth(&mut sink, &frame, seq, rx, pass_counters());
+        let level_rows = rewrite_inline_depth(&mut sink, &frame, seq + 1, rx - 1, pass_counters());
+        assert_eq!(book_rows, 10);
+        assert_eq!(level_rows, 10);
+        assert!(sink.writer.pending() > 0);
+        assert!(sink.book.as_ref().expect("book wired").levels.pending() > 0);
+        assert_eq!(sink.writer.dropped(), 0);
+        assert_eq!(sink.book.as_ref().expect("book wired").levels.dropped(), 0);
+
+        discard_pending_rows(&mut sink);
+
+        assert_eq!(sink.writer.pending(), 0);
+        assert_eq!(sink.book.as_ref().expect("book wired").levels.pending(), 0);
+        assert_eq!(
+            sink.writer.dropped(),
+            0,
+            "in-memory clear must not spill or increment writer dropped_rows"
+        );
+        assert_eq!(
+            sink.book.as_ref().expect("book wired").levels.dropped(),
+            0,
+            "in-memory clear must not spill or increment level writer dropped_rows"
+        );
     }
 }
 

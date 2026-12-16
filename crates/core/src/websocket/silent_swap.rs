@@ -287,8 +287,22 @@ impl SilentSwapRegister {
             self.armed_at_nanos.get(idx),
             self.elapsed_nanos.get(idx),
         ) {
-            while slot.load(Ordering::Acquire) == CLEARING_SENTINEL {
-                std::hint::spin_loop();
+            let mut cur = slot.load(Ordering::Acquire);
+            loop {
+                if cur == CLEARING_SENTINEL {
+                    std::hint::spin_loop();
+                    cur = slot.load(Ordering::Acquire);
+                    continue;
+                }
+                match slot.compare_exchange_weak(
+                    cur,
+                    CLEARING_SENTINEL,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => break,
+                    Err(observed) => cur = observed,
+                }
             }
             el.store(-1, Ordering::Relaxed);
             at.store(armed_at_nanos, Ordering::Relaxed);
@@ -917,5 +931,43 @@ mod tests {
         let ok = depth_frame(70_002, ExchangeSegment::NseFno, DEEP_DEPTH_FEED_CODE_ASK);
         reg.note_frame(SLOT + 1, &ok, t0);
         assert_eq!(watch.poll_in(&reg, at(t0, 90)), Some(new));
+    }
+
+    #[test]
+    fn test_silent_swap_store_cas_prevents_lost_update_race() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let reg = Arc::new(SilentSwapRegister::new());
+        let done = Arc::new(AtomicBool::new(false));
+        let reg_reader = Arc::clone(&reg);
+        let done_reader = Arc::clone(&done);
+
+        // Reader thread continuously notes packets for the awaited contract.
+        let reader = std::thread::spawn(move || {
+            let mut cleared = 0u64;
+            while !done_reader.load(Ordering::Acquire) {
+                if let Some(el) = reg_reader.note_packet(SLOT, 70_002, 2, 2_000_000) {
+                    assert!(el >= 0, "elapsed nanos must never be negative, got {el}");
+                    cleared += 1;
+                }
+            }
+            cleared
+        });
+
+        // Writer thread repeatedly arms and cancels through store()'s CAS loop.
+        let word = pack(70_002, 2).expect("packable");
+        for i in 0..2_000_i64 {
+            reg.store(SLOT, word, 1_000_000 + (i % 1000));
+            let _ = reg.take_elapsed(SLOT);
+            reg.store(SLOT, 0, 0);
+        }
+        done.store(true, Ordering::Release);
+        let _ = reader.join().expect("reader thread must not panic");
+
+        // Final clean arm + note_packet must observe exact elapsed nanos.
+        reg.store(SLOT, word, 500_000);
+        assert_eq!(reg.note_packet(SLOT, 70_002, 2, 500_250), Some(250));
+        assert_eq!(reg.take_elapsed(SLOT), Some(250));
     }
 }

@@ -1646,6 +1646,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_run_mint_and_publish_with_trims_valid_jwt_and_rejects_non_jwt() {
+        let store = FakeStore::healthy("prod");
+        let jwt = sample_jwt();
+        let minter = FakeMinter(Ok(format!("  {jwt}\n")));
+        let path = run_mint_and_publish_with(&store, &minter, "prod", SSM_DHAN_SERVICE)
+            .await
+            .expect("trimmed JWT must publish");
+        assert_eq!(path, "/tickvault/prod/dhan/access-token");
+        assert_eq!(store.writes(), vec![(path, jwt)]);
+
+        let bad_store = FakeStore::healthy("prod");
+        let bad_minter = FakeMinter(Ok("not-a-jwt".to_string()));
+        assert!(
+            run_mint_and_publish_with(&bad_store, &bad_minter, "prod", SSM_DHAN_SERVICE)
+                .await
+                .is_err()
+        );
+        assert!(bad_store.writes().is_empty());
+    }
+
+    #[tokio::test]
     async fn orchestration_writes_to_the_env_it_was_given_never_a_hardcoded_prod() {
         let store = FakeStore::healthy("staging");
         let minter = FakeMinter(Ok(sample_jwt()));

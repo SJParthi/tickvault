@@ -937,4 +937,35 @@ mod tests {
         assert!(!tracker.is_multi_slice("corr-slice-1"));
         assert!(tracker.multi_slice_correlations().is_empty());
     }
+
+    #[test]
+    fn test_multi_slice_correlations_returns_sorted_multi_slice_ids_only() {
+        let mut tracker = CorrelationTracker::new();
+        assert!(tracker.multi_slice_correlations().is_empty());
+
+        // Mix single-order and multi-slice correlations in unsorted insertion order.
+        assert_eq!(
+            tracker.track("single-a".to_owned(), "ORD-1".to_owned()),
+            TrackOutcome::Tracked
+        );
+        assert_eq!(tracker.track_multi_slice("z-slice"), TrackOutcome::Tracked);
+        assert_eq!(tracker.track_multi_slice("a-slice"), TrackOutcome::Tracked);
+        assert_eq!(
+            tracker.track("single-b".to_owned(), "ORD-2".to_owned()),
+            TrackOutcome::Tracked
+        );
+        assert_eq!(tracker.track_multi_slice("m-slice"), TrackOutcome::Tracked);
+
+        assert_eq!(
+            tracker.multi_slice_correlations(),
+            vec![
+                "a-slice".to_owned(),
+                "m-slice".to_owned(),
+                "z-slice".to_owned()
+            ]
+        );
+
+        tracker.clear();
+        assert!(tracker.multi_slice_correlations().is_empty());
+    }
 }

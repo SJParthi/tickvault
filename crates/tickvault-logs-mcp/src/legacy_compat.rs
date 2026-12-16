@@ -392,4 +392,74 @@ mod tests {
         assert!(legacy_fnmatch("a].rs", "a[]].rs"));
         assert!(legacy_fnmatch("a[.rs", "a[.rs"));
     }
+
+    #[test]
+    fn test_legacy_slice_chars_zero_and_multibyte() {
+        assert_eq!(legacy_slice_chars("αβγδ", 0), "");
+        assert_eq!(legacy_slice_chars("αβγδ", 3), "αβγ");
+        assert_eq!(legacy_slice_chars("αβ", 10), "αβ");
+    }
+
+    #[test]
+    fn test_legacy_tail_chars_zero_and_multibyte() {
+        assert_eq!(legacy_tail_chars("αβγδ", 0), "αβγδ");
+        assert_eq!(legacy_tail_chars("αβγδ", 2), "γδ");
+        assert_eq!(legacy_tail_chars("αβ", 5), "αβ");
+    }
+
+    #[test]
+    fn test_legacy_splitlines_mixed_endings_and_empty_lines() {
+        assert_eq!(legacy_splitlines("\n\r\n\r"), vec!["", "", ""]);
+        assert_eq!(
+            legacy_splitlines("one\r\ntwo\rthree\n"),
+            vec!["one", "two", "three"]
+        );
+    }
+
+    #[test]
+    fn test_legacy_rstrip_newline_preserves_cr_and_spaces() {
+        assert_eq!(legacy_rstrip_newline("hello\n\n"), "hello");
+        assert_eq!(legacy_rstrip_newline("hello \r\n"), "hello \r");
+        assert_eq!(legacy_rstrip_newline("plain"), "plain");
+    }
+
+    #[test]
+    fn test_legacy_int_handles_trimmed_strings_bools_and_rejects_null() {
+        use serde_json::json;
+        assert_eq!(legacy_int(&json!(" -17 ")).unwrap(), -17);
+        assert_eq!(legacy_int(&json!(false)).unwrap(), 0);
+        assert!(legacy_int(&json!(null)).is_err());
+        assert!(legacy_int(&json!([])).is_err());
+    }
+
+    #[test]
+    fn test_legacy_urllib_quote_encodes_spaces_and_reserved() {
+        assert_eq!(
+            legacy_urllib_quote("a/b c?d=1&e=2"),
+            "a/b%20c%3Fd%3D1%26e%3D2"
+        );
+        assert_eq!(legacy_urllib_quote("AZaz09_.-~/"), "AZaz09_.-~/");
+    }
+
+    #[test]
+    fn test_legacy_fnmatch_edge_cases() {
+        assert!(legacy_fnmatch("foo.rs", "*"));
+        assert!(legacy_fnmatch("abc", "a?c"));
+        assert!(!legacy_fnmatch("ac", "a?c"));
+        assert!(legacy_fnmatch("z", "[x-z]"));
+        assert!(!legacy_fnmatch("z", "[!x-z]"));
+    }
+
+    #[test]
+    fn test_decode_utf8_ignore_handles_valid_and_truncated_sequences() {
+        assert_eq!(decode_utf8_ignore(b"ok\xc3\x28end"), "ok(end");
+        assert_eq!(decode_utf8_ignore(b"\xe2\x28\xa1"), "(");
+        assert_eq!(decode_utf8_ignore(b"pure"), "pure");
+    }
+
+    #[test]
+    fn test_decode_utf8_replace_substitutes_replacement_char() {
+        assert_eq!(decode_utf8_replace(b"x\x80y"), "x\u{fffd}y");
+        assert_eq!(decode_utf8_replace(b"valid"), "valid");
+    }
 }

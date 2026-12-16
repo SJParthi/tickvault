@@ -395,7 +395,16 @@ fn write_read_failure_book(
     }
     // O(1) EXEMPT: end
     let tmp = book.with_extension("tvrf.tmp");
-    let written = std::fs::write(&tmp, text.as_bytes()).and_then(|()| std::fs::rename(&tmp, book));
+    let written = crate::wal_applied_watermark::write_fresh(&tmp, text.as_bytes())
+        .and_then(|()| std::fs::rename(&tmp, book))
+        .and_then(|()| {
+            if let Some(parent) = book.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                crate::seal_spill::sync_directory(parent)?;
+            }
+            Ok(())
+        });
     if let Err(err) = written {
         warn!(
             code = ErrorCode::WsSpill04SegmentUnreadable.code_str(),

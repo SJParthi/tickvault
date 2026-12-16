@@ -657,4 +657,30 @@ mod tests {
         assert_copy::<PaperTradeRecord>();
         assert!(std::mem::size_of::<PaperTradeRecord>() <= 48);
     }
+
+    #[test]
+    fn test_published_count_tracks_recorded_and_published_samples() {
+        let latency = PlacementLatency::new();
+        assert_eq!(latency.published_count(), 0);
+
+        // Publishing with no recorded samples leaves published_count at 0.
+        latency.publish();
+        assert_eq!(latency.published_count(), 0);
+
+        // Recorded samples are counted once publish() runs.
+        latency.record_ns(50);
+        latency.record_ns(500);
+        latency.record_ns(50_000);
+        assert_eq!(latency.published_count(), 0);
+        latency.publish();
+        assert_eq!(latency.published_count(), 3);
+
+        // Repeating publish() with no new samples is a no-op; adding more advances count.
+        latency.publish();
+        assert_eq!(latency.published_count(), 3);
+        latency.record_ns(1_000_000);
+        latency.record_ns(u64::MAX);
+        latency.publish();
+        assert_eq!(latency.published_count(), 5);
+    }
 }

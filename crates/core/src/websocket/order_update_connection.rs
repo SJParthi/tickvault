@@ -570,8 +570,29 @@ async fn order_update_post_close_sleep(
         &tokio::sync::mpsc::Sender<tickvault_common::ws_event_types::WsEventAuditRow>,
     >,
 ) {
-    let now_utc = chrono::Utc::now().timestamp();
+    order_update_post_close_sleep_at(
+        calendar,
+        chrono::Utc::now().timestamp(),
+        attempt,
+        notifier,
+        ws_audit_tx,
+    )
+    .await;
+}
+
+async fn order_update_post_close_sleep_at(
+    calendar: &TradingCalendar,
+    now_utc: i64,
+    attempt: u32,
+    notifier: Option<&Arc<crate::notification::NotificationService>>,
+    ws_audit_tx: Option<
+        &tokio::sync::mpsc::Sender<tickvault_common::ws_event_types::WsEventAuditRow>,
+    >,
+) {
     let sleep_secs = resolve_post_close_sleep_secs(calendar, now_utc);
+    if sleep_secs == 0 {
+        return;
+    }
     info!(
         attempt,
         sleep_secs,
@@ -2036,6 +2057,10 @@ mod tests {
     fn test_fire_authenticated_signal_accepts_none() {
         // Both signal and latch absent — must not panic.
         fire_authenticated_signal_once(None, None);
+        // Signal absent with latch present — latch must stay false.
+        let latch = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        fire_authenticated_signal_once(None, Some(&latch));
+        assert!(!latch.load(std::sync::atomic::Ordering::Acquire));
     }
 
     #[test]

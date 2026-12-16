@@ -506,9 +506,10 @@ impl DayOhlcTracker {
             }
             return false;
         }
-        let mut fresh = DayOhlc::disarmed();
-        fresh.update_tick_with_exchange_open(last_price, exchange_day_open);
-        pinned.insert(key, Mutex::new(fresh));
+        pinned
+            .get_or_insert_with(key, || Mutex::new(DayOhlc::disarmed()))
+            .lock()
+            .update_tick_with_exchange_open(last_price, exchange_day_open);
         true
     }
 
@@ -1329,5 +1330,59 @@ mod tests {
         assert_eq!(fresh.day_open, 300.0);
         assert_eq!(fresh.day_high, 300.0);
         assert_eq!(fresh.day_low, 300.0);
+    }
+
+    #[test]
+    fn test_concurrent_first_tick_updates_never_clobber_extremes() {
+        use std::sync::Barrier;
+
+        let tracker = Arc::new(DayOhlcTracker::new());
+        let threads = 4usize;
+        let rounds = 200u64;
+        let barrier = Arc::new(Barrier::new(threads));
+
+        let handles: Vec<_> = (0..threads)
+            .map(|tid| {
+                let tracker = Arc::clone(&tracker);
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    // Distinct prices per thread so losing ANY first-tick write
+                    // drops either the min (100.0) or the max (250.0).
+                    let price = 100.0 + (tid as f64) * 50.0;
+                    for sid in 1..=rounds {
+                        barrier.wait();
+                        assert!(tracker.update_tick_with_exchange_open(
+                            sid,
+                            ExchangeSegment::IdxI,
+                            price,
+                            0.0,
+                        ));
+                    }
+                })
+            })
+            .collect();
+
+        for h in handles {
+            h.join().expect("worker thread panicked");
+        }
+
+        assert_eq!(tracker.len(), rounds as usize);
+        let expected_low = 100.0;
+        let expected_high = 100.0 + ((threads - 1) as f64) * 50.0;
+        for sid in 1..=rounds {
+            let snap = tracker
+                .snapshot(sid, ExchangeSegment::IdxI)
+                .expect("every raced instrument must be armed");
+            assert_eq!(
+                snap.day_low, expected_low,
+                "sid {sid} lost concurrent first-tick low (got {})",
+                snap.day_low
+            );
+            assert_eq!(
+                snap.day_high, expected_high,
+                "sid {sid} lost concurrent first-tick high (got {})",
+                snap.day_high
+            );
+        }
     }
 }

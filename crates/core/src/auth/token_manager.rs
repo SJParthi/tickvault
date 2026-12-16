@@ -174,6 +174,18 @@ pub fn is_deferred_renewal_failure(err: &ApplicationError) -> bool {
     }
 }
 
+/// True iff `err` is our own prefix-anchored RESILIENCE-03 dual-instance lock
+/// refusal (terminal for this process — a peer owns the Dhan session).
+#[must_use]
+fn is_lock_lost_renewal_failure(err: &ApplicationError) -> bool {
+    matches!(
+        err,
+        ApplicationError::AuthenticationFailed { reason }
+            | ApplicationError::TokenRenewalFailed { reason, .. }
+            if reason.starts_with(RESILIENCE03_MINT_REFUSAL_REASON_PREFIX)
+    )
+}
+
 /// One-second slack past integer-second cooldown boundaries so the next check
 /// clears `mint_cooldown_allows`.
 const DEFERRED_RENEWAL_SLACK_SECS: u64 = 1;
@@ -358,6 +370,10 @@ pub struct TokenManager {
     /// instead of each sending their own renewal and login. Only [`Self::force_renewal_unless_replaced`] reads or
     /// writes it. Cold path: one lock per post-disconnect refresh.
     recent_stale_failure: std::sync::Mutex<Option<(u64, std::time::Instant, String)>>,
+    /// One-shot latch for the RESILIENCE-03 peer-lock-loss CRITICAL alert on
+    /// `renew_or_mint()` so peer lock loss pages the operator once per manager
+    /// without causing a 60s SMS storm on subsequent callers.
+    resilience03_lock_loss_paged: std::sync::atomic::AtomicBool,
 }
 
 impl TokenManager {
@@ -462,6 +478,7 @@ impl TokenManager {
             renew_generation: std::sync::atomic::AtomicU64::new(0),
             stale_credential_paged_generation: std::sync::atomic::AtomicU64::new(0),
             recent_stale_failure: std::sync::Mutex::new(None),
+            resilience03_lock_loss_paged: std::sync::atomic::AtomicBool::new(false),
         });
 
         // Set when SSM held a well-formed, unexpired token that Dhan REJECTED.
@@ -1211,6 +1228,8 @@ impl TokenManager {
                     ),
                 });
             }
+            self.resilience03_lock_loss_paged
+                .store(true, std::sync::atomic::Ordering::Release);
             error!(
                 code = tickvault_common::error_code::ErrorCode::Resilience03MintRefusedLockNotHeld
                     .code_str(),
@@ -1563,13 +1582,91 @@ impl TokenManager {
         }
     }
 
+    /// Handles a `RESILIENCE-03` refusal returned by [`Self::try_renew_token`].
+    ///
+    /// - During graceful shutdown (`shutting_down == true`), logs at `info!`
+    ///   with `stage = "shutting_down"` (matching [`Self::acquire_token`]) and
+    ///   returns without paging.
+    /// - Otherwise, emits ONE latched `error!` (CRITICAL) +
+    ///   [`NotificationEvent::AuthenticationFailed`] alert on the first refusal
+    ///   for this manager so peer-lock loss is never silent while subsequent
+    ///   callers do not trigger an SMS storm.
+    fn handle_resilience03_renewal_refusal(
+        &self,
+        reason: &str,
+        renew_err: &ApplicationError,
+        shutting_down: bool,
+    ) -> ApplicationError {
+        if shutting_down {
+            info!(
+                code = tickvault_common::error_code::ErrorCode::Resilience03MintRefusedLockNotHeld
+                    .code_str(),
+                stage = "shutting_down",
+                error = %renew_err,
+                "RESILIENCE-03: refusing renewToken — this process is stopping \
+                 and has released the dual-instance lock"
+            );
+            return ApplicationError::AuthenticationFailed {
+                reason: reason.to_string(),
+            };
+        }
+        if !self
+            .resilience03_lock_loss_paged
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            error!(
+                code = tickvault_common::error_code::ErrorCode::Resilience03MintRefusedLockNotHeld
+                    .code_str(),
+                severity =
+                    tickvault_common::error_code::ErrorCode::Resilience03MintRefusedLockNotHeld
+                        .severity()
+                        .as_str(),
+                error = %renew_err,
+                "RESILIENCE-03: refusing renewToken — this process no longer \
+                 holds the dual-instance lock; a peer instance owns the Dhan session \
+                 and renewing would invalidate its token (one active token at a time)"
+            );
+            self.notifier
+                .notify(NotificationEvent::AuthenticationFailed {
+                    reason: "RESILIENCE-03: token renewal refused — another tickvault \
+                         instance holds the dual-instance lock"
+                        .to_string(),
+                });
+        } else {
+            warn!(
+                code = tickvault_common::error_code::ErrorCode::Resilience03MintRefusedLockNotHeld
+                    .code_str(),
+                error = %renew_err,
+                "RESILIENCE-03: renewToken refused due to lost instance lock — \
+                 alert already emitted; short-circuiting without acquire_token fallback"
+            );
+        }
+        ApplicationError::AuthenticationFailed {
+            reason: reason.to_string(),
+        }
+    }
+
     /// `renewToken`, falling back to `generateAccessToken` unless the mint
-    /// cooldown holds it back. Runs under [`Self::renew_gate`], taken by the
-    /// caller.
+    /// cooldown or a lost dual-instance lock holds it back. Runs under
+    /// [`Self::renew_gate`], taken by the caller.
     async fn renew_or_mint(&self) -> Result<(), ApplicationError> {
         match self.try_renew_token().await {
             Ok(()) => Ok(()),
             Err(renew_err) => {
+                // RESILIENCE-03 lock refusal is permanent for this process:
+                // emit one latched CRITICAL alert (unless shutting down) and
+                // short-circuit here instead of falling through to
+                // `acquire_token()`.
+                if let ApplicationError::TokenRenewalFailed { reason, .. }
+                | ApplicationError::AuthenticationFailed { reason } = &renew_err
+                    && reason.starts_with(RESILIENCE03_MINT_REFUSAL_REASON_PREFIX)
+                {
+                    return Err(self.handle_resilience03_renewal_refusal(
+                        reason,
+                        &renew_err,
+                        crate::instance_lock::lock_released_at_shutdown(),
+                    ));
+                }
                 let elapsed_secs = self
                     .last_mint_attempt
                     .lock()
@@ -1658,6 +1755,7 @@ impl TokenManager {
 
             let mut succeeded = false;
             let mut deferred = false;
+            let mut lock_lost = false;
 
             while attempts < max_attempts {
                 match self.renew_with_fallback_since(seen_generation, false).await {
@@ -1689,6 +1787,20 @@ impl TokenManager {
                         .increment(1);
                         self.notifier.notify(NotificationEvent::TokenRenewed);
                         succeeded = true;
+                        break;
+                    }
+                    Err(err) if is_lock_lost_renewal_failure(&err) => {
+                        // A lost dual-instance lock is terminal for this process:
+                        // latch and halt the renewal loop instead of spinning on
+                        // 60s deferral sleeps forever.
+                        warn!(
+                            code = tickvault_common::error_code::ErrorCode::Resilience03MintRefusedLockNotHeld
+                                .code_str(),
+                            attempts,
+                            error = %err,
+                            "RESILIENCE-03: halting token renewal loop — dual-instance lock no longer held"
+                        );
+                        lock_lost = true;
                         break;
                     }
                     Err(err) if is_deferred_renewal_failure(&err) => {
@@ -1730,6 +1842,9 @@ impl TokenManager {
                 }
             }
 
+            if lock_lost {
+                break;
+            }
             if succeeded {
                 consecutive_circuit_breaker_cycles = 0;
             } else if deferred {
@@ -2194,6 +2309,7 @@ impl TokenManager {
             renew_generation: std::sync::atomic::AtomicU64::new(0),
             stale_credential_paged_generation: std::sync::atomic::AtomicU64::new(0),
             recent_stale_failure: std::sync::Mutex::new(None),
+            resilience03_lock_loss_paged: std::sync::atomic::AtomicBool::new(false),
         })
     }
 }
@@ -3523,6 +3639,7 @@ mod tests {
             renew_generation: std::sync::atomic::AtomicU64::new(0),
             stale_credential_paged_generation: std::sync::atomic::AtomicU64::new(0),
             recent_stale_failure: std::sync::Mutex::new(None),
+            resilience03_lock_loss_paged: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -3922,6 +4039,7 @@ mod tests {
             renew_generation: std::sync::atomic::AtomicU64::new(0),
             stale_credential_paged_generation: std::sync::atomic::AtomicU64::new(0),
             recent_stale_failure: std::sync::Mutex::new(None),
+            resilience03_lock_loss_paged: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -4384,6 +4502,7 @@ mod tests {
             renew_generation: std::sync::atomic::AtomicU64::new(0),
             stale_credential_paged_generation: std::sync::atomic::AtomicU64::new(0),
             recent_stale_failure: std::sync::Mutex::new(None),
+            resilience03_lock_loss_paged: std::sync::atomic::AtomicBool::new(false),
         });
 
         let handle = manager.spawn_renewal_task();
@@ -4564,6 +4683,7 @@ mod tests {
             renew_generation: std::sync::atomic::AtomicU64::new(0),
             stale_credential_paged_generation: std::sync::atomic::AtomicU64::new(0),
             recent_stale_failure: std::sync::Mutex::new(None),
+            resilience03_lock_loss_paged: std::sync::atomic::AtomicBool::new(false),
         });
 
         let handle = tokio::spawn(Arc::clone(&manager).renewal_loop());
@@ -4633,6 +4753,7 @@ mod tests {
             renew_generation: std::sync::atomic::AtomicU64::new(0),
             stale_credential_paged_generation: std::sync::atomic::AtomicU64::new(0),
             recent_stale_failure: std::sync::Mutex::new(None),
+            resilience03_lock_loss_paged: std::sync::atomic::AtomicBool::new(false),
         });
 
         let handle = tokio::spawn(Arc::clone(&manager).renewal_loop());
@@ -5223,8 +5344,13 @@ mod tests {
 
     #[test]
     fn test_global_token_manager_accessor_returns_option() {
-        // Type-check the accessor signature; value depends on test ordering.
-        let _: Option<&'static Arc<TokenManager>> = super::global_token_manager();
+        // Ensure a manager is installed (idempotent across test order) and verify Some.
+        let _ = super::set_global_token_manager(make_test_manager(None));
+        let global: Option<&'static Arc<TokenManager>> = super::global_token_manager();
+        assert!(
+            global.is_some(),
+            "global_token_manager must return Some after installation"
+        );
     }
 
     #[tokio::test]
@@ -5863,6 +5989,227 @@ mod tests {
             recorder.count("tv_token_mint_cooldown_skipped_total") >= max_cycles,
             "mid-retry mint cooldown deferral must actually be exercised"
         );
+    }
+
+    #[test]
+    fn test_mint_cooldown_allows_respects_cooldown_boundary() {
+        assert!(
+            mint_cooldown_allows(None),
+            "first mint attempt in process must always be allowed"
+        );
+        assert!(
+            !mint_cooldown_allows(Some(0)),
+            "0s elapsed must be blocked by cooldown"
+        );
+        assert!(
+            !mint_cooldown_allows(Some(DHAN_TOKEN_GENERATION_COOLDOWN_SECS - 1)),
+            "one second before cooldown expiry must be blocked"
+        );
+        assert!(
+            mint_cooldown_allows(Some(DHAN_TOKEN_GENERATION_COOLDOWN_SECS)),
+            "exact cooldown boundary must allow mint"
+        );
+        assert!(
+            mint_cooldown_allows(Some(DHAN_TOKEN_GENERATION_COOLDOWN_SECS + 60)),
+            "well past cooldown must allow mint"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_renew_or_mint_short_circuits_resilience03_without_acquire_token() {
+        use std::sync::atomic::AtomicBool;
+
+        let ist = tickvault_common::trading_calendar::ist_offset();
+        let now_ist = chrono::Utc::now().with_timezone(&ist);
+        let expired = TokenState::from_cached(
+            secrecy::SecretString::from("expired-jwt".to_string()),
+            now_ist - chrono::Duration::seconds(60),
+            now_ist - chrono::Duration::hours(24),
+        );
+        let mut manager =
+            make_test_manager_with_totp(Some(expired), "http://127.0.0.1:1", "http://127.0.0.1:1");
+        {
+            let inner = Arc::get_mut(&mut manager).expect("unique test manager Arc");
+            inner.instance_lock_held = Some(Arc::new(AtomicBool::new(false)));
+        }
+
+        let err = manager
+            .renew_or_mint()
+            .await
+            .expect_err("lost lock must refuse renew_or_mint");
+        match &err {
+            ApplicationError::AuthenticationFailed { reason } => {
+                assert!(
+                    reason.starts_with(RESILIENCE03_MINT_REFUSAL_REASON_PREFIX),
+                    "expected RESILIENCE03 refusal prefix, got: {reason}"
+                );
+                assert!(
+                    reason.contains("RenewToken skipped"),
+                    "must preserve try_renew_token refusal without falling through to acquire_token: {reason}"
+                );
+            }
+            other => panic!("expected AuthenticationFailed, got {other:?}"),
+        }
+        assert!(
+            manager
+                .last_mint_attempt
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_none(),
+            "short-circuit must not stamp last_mint_attempt"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_renewal_loop_halts_immediately_on_instance_lock_loss() {
+        use std::sync::atomic::AtomicBool;
+
+        let ist = tickvault_common::trading_calendar::ist_offset();
+        let now_ist = chrono::Utc::now().with_timezone(&ist);
+        let expired = TokenState::from_cached(
+            secrecy::SecretString::from("expired-jwt".to_string()),
+            now_ist - chrono::Duration::seconds(60),
+            now_ist - chrono::Duration::hours(24),
+        );
+        let mut manager =
+            make_test_manager_with_totp(Some(expired), "http://127.0.0.1:1", "http://127.0.0.1:1");
+        {
+            let inner = Arc::get_mut(&mut manager).expect("unique test manager Arc");
+            inner.instance_lock_held = Some(Arc::new(AtomicBool::new(false)));
+            inner.network_config.retry_max_attempts = 3;
+        }
+
+        let started = tokio::time::Instant::now();
+        tokio::time::timeout(Duration::from_secs(5), Arc::clone(&manager).renewal_loop())
+            .await
+            .expect("renewal_loop must halt immediately on lost instance lock instead of spinning on 60s deferrals");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "lock-loss halt must not sleep on deferral timers (elapsed = {:?})",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn test_resilience03_renewal_refusal_latches_once_and_skips_page_on_shutdown() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        struct OneCounter(Arc<AtomicU64>);
+        impl metrics::CounterFn for OneCounter {
+            fn increment(&self, value: u64) {
+                self.0.fetch_add(value, Ordering::Relaxed);
+            }
+            fn absolute(&self, _: u64) {}
+        }
+
+        struct NotifyCounterRecorder {
+            noop_notifies: Arc<AtomicU64>,
+        }
+        impl metrics::Recorder for NotifyCounterRecorder {
+            fn describe_counter(
+                &self,
+                _: metrics::KeyName,
+                _: Option<metrics::Unit>,
+                _: metrics::SharedString,
+            ) {
+            }
+            fn describe_gauge(
+                &self,
+                _: metrics::KeyName,
+                _: Option<metrics::Unit>,
+                _: metrics::SharedString,
+            ) {
+            }
+            fn describe_histogram(
+                &self,
+                _: metrics::KeyName,
+                _: Option<metrics::Unit>,
+                _: metrics::SharedString,
+            ) {
+            }
+            fn register_counter(
+                &self,
+                key: &metrics::Key,
+                _: &metrics::Metadata<'_>,
+            ) -> metrics::Counter {
+                if key.name() == "tv_telegram_dropped_total"
+                    && key
+                        .labels()
+                        .any(|l| l.key() == "reason" && l.value() == "noop_mode")
+                {
+                    metrics::Counter::from_arc(Arc::new(OneCounter(Arc::clone(
+                        &self.noop_notifies,
+                    ))))
+                } else {
+                    metrics::Counter::noop()
+                }
+            }
+            fn register_gauge(
+                &self,
+                _: &metrics::Key,
+                _: &metrics::Metadata<'_>,
+            ) -> metrics::Gauge {
+                metrics::Gauge::noop()
+            }
+            fn register_histogram(
+                &self,
+                _: &metrics::Key,
+                _: &metrics::Metadata<'_>,
+            ) -> metrics::Histogram {
+                metrics::Histogram::noop()
+            }
+        }
+
+        let manager = TokenManager::new_for_test(None);
+        let reason =
+            format!("{RESILIENCE03_MINT_REFUSAL_REASON_PREFIX} — RenewToken skipped (fail-closed)");
+        let renew_err = ApplicationError::TokenRenewalFailed {
+            attempts: 0,
+            reason: reason.clone(),
+        };
+        let noop_notifies = Arc::new(AtomicU64::new(0));
+        let recorder = NotifyCounterRecorder {
+            noop_notifies: Arc::clone(&noop_notifies),
+        };
+
+        metrics::with_local_recorder(&recorder, || {
+            // 1) Graceful shutdown: must NOT page and must NOT burn the latch.
+            let shutdown_err =
+                manager.handle_resilience03_renewal_refusal(&reason, &renew_err, true);
+            assert!(is_lock_lost_renewal_failure(&shutdown_err));
+            assert_eq!(
+                noop_notifies.load(Ordering::Relaxed),
+                0,
+                "shutdown lock release must not emit AuthenticationFailed notification"
+            );
+            assert!(
+                !manager.resilience03_lock_loss_paged.load(Ordering::Acquire),
+                "shutdown path must not latch peer-lock-loss alert"
+            );
+
+            // 2) First peer-lock-loss refusal: emits ONE AuthenticationFailed alert.
+            let first_err = manager.handle_resilience03_renewal_refusal(&reason, &renew_err, false);
+            assert!(is_lock_lost_renewal_failure(&first_err));
+            assert_eq!(
+                noop_notifies.load(Ordering::Relaxed),
+                1,
+                "first RESILIENCE-03 renewal refusal must emit AuthenticationFailed alert"
+            );
+            assert!(
+                manager.resilience03_lock_loss_paged.load(Ordering::Acquire),
+                "latch must be set after emitting the alert"
+            );
+
+            // 3) Second peer-lock-loss refusal: latched — must NOT page again.
+            let second_err =
+                manager.handle_resilience03_renewal_refusal(&reason, &renew_err, false);
+            assert!(is_lock_lost_renewal_failure(&second_err));
+            assert_eq!(
+                noop_notifies.load(Ordering::Relaxed),
+                1,
+                "subsequent RESILIENCE-03 refusals must stay latched at 1 alert"
+            );
+        });
     }
 }
 

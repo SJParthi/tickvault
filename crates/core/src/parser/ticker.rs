@@ -208,4 +208,18 @@ mod tests {
         let tick = parse_ticker_packet(&buf, &hdr, 0).unwrap();
         assert!((tick.last_traded_price - 24500.0).abs() < 0.01);
     }
+
+    #[test]
+    fn test_parse_ticker_packet_decodes_fields_and_rejects_short_slice() {
+        let (buf, hdr) = make_ticker_packet(2, 13, 24501.25, 1_772_073_901);
+        let tick = parse_ticker_packet(&buf, &hdr, 888_000).unwrap();
+        assert_eq!(tick.security_id, 13);
+        assert!((tick.last_traded_price - 24501.25).abs() < 0.01);
+        assert_eq!(tick.exchange_timestamp, 1_772_073_901);
+        assert_eq!(tick.received_at_nanos, 888_000);
+        assert!(matches!(
+            parse_ticker_packet(&buf[..buf.len() - 1], &hdr, 0),
+            Err(ParseError::InsufficientBytes { .. })
+        ));
+    }
 }

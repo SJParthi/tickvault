@@ -73,6 +73,9 @@ pub const CAS_DLQ_QUARANTINE_SUBDIR: &str = "quarantine";
 /// Local Prometheus counter for Tier-3 CAS DLQ writes (emitted here, never in `tick_persistence.rs`).
 pub const CAS_DLQ_RESCUED_METRIC: &str = "tv_cas_dlq_rescued_total";
 
+/// Local Prometheus counter for Tier-3 CAS DLQ replay open/seek failures.
+pub const CAS_DLQ_REPLAY_OPEN_SEEK_FAILED_METRIC: &str = "tv_cas_dlq_replay_open_seek_failed_total";
+
 /// Hard total byte ceiling on `data/dlq/cas/` (64 MiB across active + replaying + quarantine).
 pub const CAS_DLQ_MAX_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -94,6 +97,7 @@ const CAS_DLQ_REPLAY_HTTP_TIMEOUT: StdDuration =
     StdDuration::from_secs(CAS_DLQ_REPLAY_HTTP_TIMEOUT_SECS);
 
 static C_CAS_DLQ_RESCUED: OnceLock<Counter> = OnceLock::new();
+static C_CAS_DLQ_REPLAY_OPEN_SEEK_FAILED: OnceLock<Counter> = OnceLock::new();
 
 /// Serializes active-file appends against replay rotation into `replaying/`.
 static CAS_DLQ_IO_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
@@ -121,7 +125,9 @@ struct CasDlqResumeState {
     /// to byte 0 instead of permanently losing the accepted chunks (Reviewer 2 HIGH #6).
     refused_status: Option<u16>,
     first_episode: u64,
-    last_ack_secs: u64,
+    /// Monotonic second (`wal_applied_watermark::mono_nanos() / 1_000_000_000`)
+    /// at last ACK so `WATERMARK_DURABILITY_LAG_SECS` is immune to NTP jumps.
+    mono_secs: u64,
     last_ack_probes: u64,
     pending_stock: u64,
     pending_idx_id: u64,
@@ -138,14 +144,14 @@ impl CasDlqResumeState {
         }
         let lag = crate::wal_applied_watermark::WATERMARK_DURABILITY_LAG_SECS;
         let needed_probes = self.last_ack_probes.saturating_add(CAS_DLQ_CONFIRM_PROBES);
-        let needed_secs = self.last_ack_secs.saturating_add(lag);
+        let needed_mono_secs = self.mono_secs.saturating_add(lag);
         if view.suspect_episodes != self.first_episode {
             let settled_before_episode = view.suspect_episodes
                 == self.first_episode.saturating_add(1)
                 && view.episode_start.is_some_and(|start| {
                     start.episode == view.suspect_episodes
                         && start.clean_probes >= needed_probes
-                        && start.unix_secs >= needed_secs
+                        && start.mono_secs >= needed_mono_secs
                 });
             return if settled_before_episode {
                 Ok(true)
@@ -153,7 +159,7 @@ impl CasDlqResumeState {
                 Err(())
             };
         }
-        Ok(view.clean_probes >= needed_probes && view.now_unix_secs >= needed_secs)
+        Ok(view.clean_probes >= needed_probes && view.mono_secs >= needed_mono_secs)
     }
 }
 
@@ -247,6 +253,9 @@ static CAS_DLQ_QUARANTINE_STREAK: LazyLock<Mutex<QuarantineStreak>> =
 pub fn prewarm_cas_dlq_counters() {
     C_CAS_DLQ_RESCUED
         .get_or_init(|| metrics::counter!(CAS_DLQ_RESCUED_METRIC))
+        .increment(0);
+    C_CAS_DLQ_REPLAY_OPEN_SEEK_FAILED
+        .get_or_init(|| metrics::counter!(CAS_DLQ_REPLAY_OPEN_SEEK_FAILED_METRIC))
         .increment(0);
 }
 
@@ -896,16 +905,23 @@ fn append_ndjson_block_with_limits(
         .read(true)
         .append(true)
         .open(&path)?;
+    let pre_len = file.metadata()?.len();
     // Crash-safe torn-tail repair: if a prior crash left a partial NDJSON line
     // without a trailing '\n', isolate it with one newline so the new record
     // starts cleanly on its own line.
     let repair_bytes = if file_ends_mid_line(&file) {
-        file.write_all(b"\n")?;
+        if let Err(err) = file.write_all(b"\n") {
+            drop(file.set_len(pre_len));
+            return Err(err);
+        }
         1_u64
     } else {
         0_u64
     };
-    file.write_all(payload)?;
+    if let Err(err) = file.write_all(payload) {
+        drop(file.set_len(pre_len));
+        return Err(err);
+    }
     if sync {
         file.sync_data()?;
         if !existed {
@@ -1079,33 +1095,72 @@ pub(crate) fn rescue_staged_cas_to_dlq(
 
 /// Atomically rotates active `cas_v1-*.ndjson` files into `replaying/` under
 /// `CAS_DLQ_IO_LOCK` so concurrent rescues open a fresh daily file and can
-/// never race replay unlinking.
+/// never race replay unlinking. Drops `CAS_DLQ_IO_LOCK` before post-rename
+/// directory syncs and `replaying/` directory scan.
 fn rotate_active_cas_dlq_to_replaying(cas_dlq_dir: &Path) -> Vec<PathBuf> {
-    let _io_guard = CAS_DLQ_IO_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let replaying_dir = cas_dlq_dir.join(CAS_DLQ_REPLAYING_SUBDIR);
-    let (_, _, active_paths) = scan_dir_predicate(cas_dlq_dir, is_active_cas_dlq_name);
-    if !active_paths.is_empty() && fs::create_dir_all(&replaying_dir).is_ok() {
-        let now_nanos = Utc::now().timestamp_nanos_opt().unwrap_or(0).max(0);
-        for src in active_paths {
-            let Some(stem) = src.file_stem().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            let seq = CAS_DLQ_ROTATE_SEQ.fetch_add(1, Ordering::Relaxed);
-            // APPROVED: cold-path atomic rename target inside replaying/
-            let dst = replaying_dir.join(format!("{stem}-{now_nanos}-{seq}.ndjson"));
-            if let Err(err) = fs::rename(&src, &dst) {
-                error!(
-                    code = ErrorCode::CasCapture01Anomaly.code_str(),
-                    severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
-                    stage = "cas_dlq_replay_failed",
-                    ?err,
-                    src = %src.display(),
-                    dst = %dst.display(),
-                    "CAS-CAPTURE-01: failed rotating active Tier-3 CAS DLQ file into replaying/"
-                );
+    let rotated = {
+        let _io_guard = CAS_DLQ_IO_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (_, _, active_paths) = scan_dir_predicate(cas_dlq_dir, is_active_cas_dlq_name);
+        let mut rotated = false;
+        if !active_paths.is_empty() && fs::create_dir_all(&replaying_dir).is_ok() {
+            let now_nanos = Utc::now().timestamp_nanos_opt().unwrap_or(0).max(0);
+            for src in active_paths {
+                let Some(stem) = src.file_stem().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if let Err(err) = fs::File::open(&src).and_then(|f| f.sync_data()) {
+                    error!(
+                        code = ErrorCode::CasCapture01Anomaly.code_str(),
+                        severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
+                        stage = "cas_dlq_replay_failed",
+                        ?err,
+                        src = %src.display(),
+                        "CAS-CAPTURE-01: failed syncing active Tier-3 CAS DLQ file before rotation"
+                    );
+                }
+                let seq = CAS_DLQ_ROTATE_SEQ.fetch_add(1, Ordering::Relaxed);
+                // APPROVED: cold-path atomic rename target inside replaying/
+                let dst = replaying_dir.join(format!("{stem}-{now_nanos}-{seq}.ndjson"));
+                if let Err(err) = fs::rename(&src, &dst) {
+                    error!(
+                        code = ErrorCode::CasCapture01Anomaly.code_str(),
+                        severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
+                        stage = "cas_dlq_replay_failed",
+                        ?err,
+                        src = %src.display(),
+                        dst = %dst.display(),
+                        "CAS-CAPTURE-01: failed rotating active Tier-3 CAS DLQ file into replaying/"
+                    );
+                } else {
+                    rotated = true;
+                }
             }
+        }
+        rotated
+    };
+    if rotated {
+        if let Err(err) = crate::seal_spill::sync_directory(&replaying_dir) {
+            error!(
+                code = ErrorCode::CasCapture01Anomaly.code_str(),
+                severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
+                stage = "cas_dlq_replay_failed",
+                ?err,
+                dir = %replaying_dir.display(),
+                "CAS-CAPTURE-01: failed syncing replaying/ directory after CAS DLQ rotation"
+            );
+        }
+        if let Err(err) = crate::seal_spill::sync_directory(cas_dlq_dir) {
+            error!(
+                code = ErrorCode::CasCapture01Anomaly.code_str(),
+                severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
+                stage = "cas_dlq_replay_failed",
+                ?err,
+                dir = %cas_dlq_dir.display(),
+                "CAS-CAPTURE-01: failed syncing active CAS DLQ directory after rotation"
+            );
         }
     }
     let (_, _, replaying_paths) = scan_dir_predicate(&replaying_dir, is_active_cas_dlq_name);
@@ -1135,18 +1190,29 @@ fn quarantine_cas_dlq_file(cas_dlq_dir: &Path, path: &Path, tag: &str) -> std::i
         );
         return Err(err);
     }
+    crate::seal_spill::sync_directory(&q_dir)?;
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        crate::seal_spill::sync_directory(parent)?;
+    }
     forget_cas_dlq_resume_offset(path);
     Ok(())
 }
 
-/// Appends one pre-reset (`ts_ist_nanos < market_data_floor`) NDJSON line into
-/// `data/dlq/cas/quarantine/<name>.below-floor-lines` so a fresh-start wipe is
-/// never resurrected by Tier-3 CAS DLQ replay while still retaining forensics.
-fn append_below_floor_cas_dlq_line(
+/// Appends a batch of pre-reset (`ts_ist_nanos < market_data_floor`) NDJSON
+/// lines into `data/dlq/cas/quarantine/<name>.below-floor-lines` with a single
+/// `sync_data` + `sync_directory` per flushed batch/file so a fresh-start wipe
+/// is never resurrected by Tier-3 CAS DLQ replay while still retaining
+/// forensics without per-line fsync overhead.
+fn append_below_floor_cas_dlq_block(
     cas_dlq_dir: &Path,
     path: &Path,
-    raw_line: &[u8],
+    payload: &[u8],
 ) -> std::io::Result<()> {
+    if payload.is_empty() {
+        return Ok(());
+    }
     let q_dir = cas_dlq_dir.join(CAS_DLQ_QUARANTINE_SUBDIR);
     fs::create_dir_all(&q_dir)?;
     let base = path
@@ -1155,11 +1221,41 @@ fn append_below_floor_cas_dlq_line(
         .unwrap_or("cas_v1-unknown.ndjson");
     let dst = q_dir.join(format!("{base}.below-floor-lines"));
     let mut file = OpenOptions::new().create(true).append(true).open(&dst)?;
-    file.write_all(raw_line)?;
-    if !raw_line.ends_with(b"\n") {
-        file.write_all(b"\n")?;
+    let pre_len = file.metadata()?.len();
+    if let Err(err) = file.write_all(payload) {
+        drop(file.set_len(pre_len));
+        return Err(err);
     }
+    file.sync_data()?;
+    crate::seal_spill::sync_directory(&q_dir)?;
     Ok(())
+}
+
+fn flush_below_floor_cas_dlq_buf(
+    cas_dlq_dir: &Path,
+    path: &Path,
+    below_floor_buf: &mut Vec<u8>,
+) -> bool {
+    if below_floor_buf.is_empty() {
+        return true;
+    }
+    match append_below_floor_cas_dlq_block(cas_dlq_dir, path, below_floor_buf) {
+        Ok(()) => {
+            below_floor_buf.clear();
+            true
+        }
+        Err(err) => {
+            error!(
+                code = ErrorCode::CasCapture01Anomaly.code_str(),
+                severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
+                stage = "cas_dlq_replay_failed",
+                ?err,
+                path = %path.display(),
+                "CAS-CAPTURE-01: failed setting aside below-floor Tier-3 CAS DLQ lines"
+            );
+            false
+        }
+    }
 }
 
 /// Reads one newline-delimited byte slice up to [`MAX_CAS_DLQ_LINE_BYTES`].
@@ -1370,6 +1466,7 @@ pub(crate) async fn replay_cas_dlq_dir(
     let mut chunk = OwnIlpBuffer::new();
     chunk.reserve(CAS_DLQ_REPLAY_CHUNK_BYTES.saturating_add(2_048));
     let mut raw_line: Vec<u8> = Vec::with_capacity(4_096);
+    let mut below_floor_buf: Vec<u8> = Vec::new();
     let mut total_replayed = 0u64;
     let mut probed_past_head = false;
     let floor_ist_nanos = view
@@ -1377,6 +1474,7 @@ pub(crate) async fn replay_cas_dlq_dir(
         .map(|f| f.saturating_add(IST_UTC_OFFSET_SECONDS_I64.saturating_mul(1_000_000_000)));
 
     for path in paths {
+        below_floor_buf.clear();
         let mut prev_state = cas_dlq_resume_state(&path);
 
         // DA-13b confirmation check for a file whose final chunk already reached
@@ -1484,9 +1582,22 @@ pub(crate) async fn replay_cas_dlq_dir(
         if start_view.suspect {
             break;
         }
-        let Ok(mut file) = fs::File::open(&path) else {
-            forget_cas_dlq_resume_offset(&path);
-            continue;
+        let mut file = match fs::File::open(&path) {
+            Ok(f) => f,
+            Err(err) => {
+                C_CAS_DLQ_REPLAY_OPEN_SEEK_FAILED
+                    .get_or_init(|| metrics::counter!(CAS_DLQ_REPLAY_OPEN_SEEK_FAILED_METRIC))
+                    .increment(1);
+                error!(
+                    code = ErrorCode::CasCapture01Anomaly.code_str(),
+                    severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
+                    stage = "cas_dlq_replay_open_failed",
+                    ?err,
+                    path = %path.display(),
+                    "CAS-CAPTURE-01: failed opening replaying Tier-3 CAS DLQ file; keeping resume state intact for retry"
+                );
+                continue;
+            }
         };
         let file_len = file.metadata().map_or(0, |m| m.len());
         let start_offset = prev_state.offset.min(file_len);
@@ -1495,8 +1606,21 @@ pub(crate) async fn replay_cas_dlq_dir(
         } else {
             start_view.suspect_episodes
         };
-        if start_offset > 0 && file.seek(SeekFrom::Start(start_offset)).is_err() {
-            forget_cas_dlq_resume_offset(&path);
+        if start_offset > 0
+            && let Err(err) = file.seek(SeekFrom::Start(start_offset))
+        {
+            C_CAS_DLQ_REPLAY_OPEN_SEEK_FAILED
+                .get_or_init(|| metrics::counter!(CAS_DLQ_REPLAY_OPEN_SEEK_FAILED_METRIC))
+                .increment(1);
+            error!(
+                code = ErrorCode::CasCapture01Anomaly.code_str(),
+                severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
+                stage = "cas_dlq_replay_seek_failed",
+                ?err,
+                path = %path.display(),
+                start_offset,
+                "CAS-CAPTURE-01: failed seeking replaying Tier-3 CAS DLQ file; keeping resume state intact for retry"
+            );
             continue;
         }
         let mut reader = BufReader::new(file);
@@ -1604,23 +1728,21 @@ pub(crate) async fn replay_cas_dlq_dir(
 
             // Wave-25: enforce `market_data_floor_unix_nanos` so a fresh-start
             // wipe can never be undone by older Tier-3 CAS DLQ files.
+            // Buffer per chunk/file so below-floor files do a single fsync per
+            // batch instead of per line.
             if let Some(floor) = floor_ist_nanos {
                 let row_ts = match &row {
                     DecodedDlqRow::Stock(s) => s.ts_ist_nanos,
                     DecodedDlqRow::Index(ix) => ix.ts_ist_nanos,
                 };
                 if row_ts < floor {
-                    if let Err(err) =
-                        append_below_floor_cas_dlq_line(&cas_dlq_dir, &path, &raw_line)
+                    below_floor_buf.extend_from_slice(&raw_line);
+                    if !raw_line.ends_with(b"\n") {
+                        below_floor_buf.push(b'\n');
+                    }
+                    if below_floor_buf.len() >= CAS_DLQ_REPLAY_CHUNK_BYTES
+                        && !flush_below_floor_cas_dlq_buf(&cas_dlq_dir, &path, &mut below_floor_buf)
                     {
-                        error!(
-                            code = ErrorCode::CasCapture01Anomaly.code_str(),
-                            severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
-                            stage = "cas_dlq_replay_failed",
-                            ?err,
-                            path = %path.display(),
-                            "CAS-CAPTURE-01: failed setting aside below-floor Tier-3 CAS DLQ line"
-                        );
                         transient_failed = true;
                         break;
                     }
@@ -1688,7 +1810,7 @@ pub(crate) async fn replay_cas_dlq_dir(
                             acked_eof: false,
                             refused_status: None,
                             first_episode: pre.suspect_episodes,
-                            last_ack_secs: pre.now_unix_secs,
+                            mono_secs: pre.mono_secs,
                             last_ack_probes: pre.clean_probes,
                             pending_stock: 0,
                             pending_idx_id: 0,
@@ -1741,7 +1863,7 @@ pub(crate) async fn replay_cas_dlq_dir(
                                     acked_eof: false,
                                     refused_status: None,
                                     first_episode: post.suspect_episodes,
-                                    last_ack_secs: post.now_unix_secs,
+                                    mono_secs: post.mono_secs,
                                     last_ack_probes: post.clean_probes,
                                     pending_stock: 0,
                                     pending_idx_id: 0,
@@ -1749,6 +1871,11 @@ pub(crate) async fn replay_cas_dlq_dir(
                                 },
                             );
                             suspect_aborted = true;
+                            break;
+                        }
+                        if !flush_below_floor_cas_dlq_buf(&cas_dlq_dir, &path, &mut below_floor_buf)
+                        {
+                            transient_failed = true;
                             break;
                         }
                         set_cas_dlq_resume_state(
@@ -1759,7 +1886,7 @@ pub(crate) async fn replay_cas_dlq_dir(
                                 acked_eof: false,
                                 refused_status: None,
                                 first_episode: earliest_episode,
-                                last_ack_secs: post.now_unix_secs,
+                                mono_secs: post.mono_secs,
                                 last_ack_probes: post.clean_probes,
                                 pending_stock,
                                 pending_idx_id,
@@ -1805,7 +1932,7 @@ pub(crate) async fn replay_cas_dlq_dir(
                             acked_eof: false,
                             refused_status: None,
                             first_episode: post.suspect_episodes,
-                            last_ack_secs: post.now_unix_secs,
+                            mono_secs: post.mono_secs,
                             last_ack_probes: post.clean_probes,
                             pending_stock: 0,
                             pending_idx_id: 0,
@@ -1834,7 +1961,7 @@ pub(crate) async fn replay_cas_dlq_dir(
                         acked_eof: false,
                         refused_status: None,
                         first_episode: pre.suspect_episodes,
-                        last_ack_secs: pre.now_unix_secs,
+                        mono_secs: pre.mono_secs,
                         last_ack_probes: pre.clean_probes,
                         pending_stock: 0,
                         pending_idx_id: 0,
@@ -1872,6 +1999,10 @@ pub(crate) async fn replay_cas_dlq_dir(
                     if rows_landed > 0 {
                         cas_dlq_reset_quarantine_streak();
                     }
+                    if !flush_below_floor_cas_dlq_buf(&cas_dlq_dir, &path, &mut below_floor_buf) {
+                        total_replayed = total_replayed.saturating_add(file_replayed);
+                        break;
+                    }
                     let post = fresh_sink_view(view);
                     set_cas_dlq_resume_state(
                         &path,
@@ -1881,7 +2012,7 @@ pub(crate) async fn replay_cas_dlq_dir(
                             acked_eof: false,
                             refused_status: None,
                             first_episode: earliest_episode,
-                            last_ack_secs: post.now_unix_secs,
+                            mono_secs: post.mono_secs,
                             last_ack_probes: post.clean_probes,
                             pending_stock,
                             pending_idx_id,
@@ -1910,7 +2041,7 @@ pub(crate) async fn replay_cas_dlq_dir(
                                     acked_eof: false,
                                     refused_status: None,
                                     first_episode: post.suspect_episodes,
-                                    last_ack_secs: post.now_unix_secs,
+                                    mono_secs: post.mono_secs,
                                     last_ack_probes: post.clean_probes,
                                     pending_stock: 0,
                                     pending_idx_id: 0,
@@ -1926,6 +2057,10 @@ pub(crate) async fn replay_cas_dlq_dir(
         }
 
         total_replayed = total_replayed.saturating_add(file_replayed);
+
+        if !flush_below_floor_cas_dlq_buf(&cas_dlq_dir, &path, &mut below_floor_buf) {
+            break;
+        }
 
         if let Some(status) = whole_file_refused {
             // Wave-25: status-aware streak check + one-file lookahead probe
@@ -1943,7 +2078,7 @@ pub(crate) async fn replay_cas_dlq_dir(
                                 acked_eof: false,
                                 refused_status: None,
                                 first_episode: post.suspect_episodes,
-                                last_ack_secs: post.now_unix_secs,
+                                mono_secs: post.mono_secs,
                                 last_ack_probes: post.clean_probes,
                                 pending_stock: 0,
                                 pending_idx_id: 0,
@@ -1994,7 +2129,7 @@ pub(crate) async fn replay_cas_dlq_dir(
                             acked_eof: false,
                             refused_status: None,
                             first_episode: post.suspect_episodes,
-                            last_ack_secs: post.now_unix_secs,
+                            mono_secs: post.mono_secs,
                             last_ack_probes: post.clean_probes,
                             pending_stock: 0,
                             pending_idx_id: 0,
@@ -2011,7 +2146,7 @@ pub(crate) async fn replay_cas_dlq_dir(
                         acked_eof: true,
                         refused_status: Some(status),
                         first_episode: earliest_episode,
-                        last_ack_secs: post.now_unix_secs,
+                        mono_secs: post.mono_secs,
                         last_ack_probes: post.clean_probes,
                         pending_stock,
                         pending_idx_id,
@@ -2090,7 +2225,7 @@ pub(crate) async fn replay_cas_dlq_dir(
                     acked_eof: false,
                     refused_status: None,
                     first_episode: post.suspect_episodes,
-                    last_ack_secs: post.now_unix_secs,
+                    mono_secs: post.mono_secs,
                     last_ack_probes: post.clean_probes,
                     pending_stock: 0,
                     pending_idx_id: 0,
@@ -2108,7 +2243,7 @@ pub(crate) async fn replay_cas_dlq_dir(
                 acked_eof: true,
                 refused_status: None,
                 first_episode: earliest_episode,
-                last_ack_secs: post.now_unix_secs,
+                mono_secs: post.mono_secs,
                 last_ack_probes: post.clean_probes,
                 pending_stock,
                 pending_idx_id,
@@ -2142,6 +2277,7 @@ mod tests {
             suspect_episodes: 0,
             episode_start: None,
             now_unix_secs: 1_796_900_000,
+            mono_secs: 1_000,
             market_data_floor_unix_nanos: None,
         }
     }
@@ -2150,6 +2286,9 @@ mod tests {
         SpillSinkView {
             clean_probes: base.clean_probes + CAS_DLQ_CONFIRM_PROBES,
             now_unix_secs: base.now_unix_secs
+                + crate::wal_applied_watermark::WATERMARK_DURABILITY_LAG_SECS
+                + 1,
+            mono_secs: base.mono_secs
                 + crate::wal_applied_watermark::WATERMARK_DURABILITY_LAG_SECS
                 + 1,
             ..base
@@ -2694,6 +2833,7 @@ mod tests {
             suspect_episodes: 0,
             episode_start: None,
             now_unix_secs: 1_800_000_000,
+            mono_secs: 1_000,
             live: false,
             market_data_floor_unix_nanos: Some(1_790_000_000_000_000_000),
             ensured_tables: crate::ilp_table_gate::EnsuredTables::ALL,
@@ -2802,7 +2942,7 @@ mod tests {
             acked_eof: true,
             refused_status: Some(400),
             first_episode: 2,
-            last_ack_secs: 1_000,
+            mono_secs: 1_000,
             last_ack_probes: 10,
             pending_stock: 5,
             pending_idx_id: 0,
@@ -2814,6 +2954,7 @@ mod tests {
             suspect_episodes: 2,
             episode_start: None,
             now_unix_secs: 2_000,
+            mono_secs: 2_000,
             live: false,
             market_data_floor_unix_nanos: None,
             ensured_tables: crate::ilp_table_gate::EnsuredTables::ALL,
@@ -2828,8 +2969,10 @@ mod tests {
                 episode: 3,
                 clean_probes: 10 + CAS_DLQ_CONFIRM_PROBES,
                 unix_secs: 1_000 + lag,
+                mono_secs: 1_000 + lag,
             }),
             now_unix_secs: 1_000 + lag + 10,
+            mono_secs: 1_000 + lag + 10,
             ..suspect_view
         };
         assert_eq!(state.confirm_status(&settled_view), Ok(true));
@@ -2839,10 +2982,30 @@ mod tests {
                 episode: 3,
                 clean_probes: 10,
                 unix_secs: 1_000,
+                mono_secs: 1_000,
             }),
             ..settled_view
         };
         assert_eq!(state.confirm_status(&unsettled_view), Err(()));
+
+        // Forward NTP wall jump without monotonic lag must NOT confirm;
+        // backward NTP wall jump with monotonic lag MUST confirm.
+        let ntp_fwd = SpillSinkView {
+            suspect_episodes: 2,
+            episode_start: None,
+            now_unix_secs: 9_999_999,
+            mono_secs: 1_000 + lag - 1,
+            ..settled_view
+        };
+        assert_eq!(state.confirm_status(&ntp_fwd), Ok(false));
+        let ntp_back = SpillSinkView {
+            suspect_episodes: 2,
+            episode_start: None,
+            now_unix_secs: 0,
+            mono_secs: 1_000 + lag,
+            ..settled_view
+        };
+        assert_eq!(state.confirm_status(&ntp_back), Ok(true));
 
         let live_view = SpillSinkView::current();
         let _ = fresh_sink_view(&live_view);
@@ -2967,6 +3130,7 @@ mod tests {
             suspect_episodes: 0,
             episode_start: None,
             now_unix_secs: 1_800_000_000,
+            mono_secs: 1_000,
             live: false,
             market_data_floor_unix_nanos: None,
             ensured_tables: crate::ilp_table_gate::EnsuredTables::ALL,
@@ -2987,6 +3151,7 @@ mod tests {
         let v_confirmed = SpillSinkView {
             clean_probes: v0.clean_probes + CAS_DLQ_CONFIRM_PROBES,
             now_unix_secs: v0.now_unix_secs + lag,
+            mono_secs: v0.mono_secs + lag,
             ..v0
         };
         let _ = replay_cas_dlq_dir(&spill_ticks, &url, &client, &v_confirmed).await;

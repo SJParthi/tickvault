@@ -88,15 +88,50 @@ pub fn build_cloudwatch_sigv4_request(
     session_token: Option<&str>,
     amz_now: &AmzNow,
 ) -> (String, Vec<u8>, Vec<(String, String)>) {
+    build_cloudwatch_sigv4_request_paged(
+        region,
+        log_group,
+        start_ms,
+        limit,
+        filter_pattern,
+        None,
+        access_key,
+        secret_key,
+        session_token,
+        amz_now,
+    )
+}
+
+/// Paged builder for a SigV4-signed CloudWatch Logs `FilterLogEvents` POST
+/// supporting optional `nextToken` pagination and trimming credential/header values.
+// APPROVED: extends the positional legacy SigV4 builder with optional nextToken pagination.
+#[allow(clippy::too_many_arguments)]
+pub fn build_cloudwatch_sigv4_request_paged(
+    region: &str,
+    log_group: &str,
+    start_ms: i64,
+    limit: i64,
+    filter_pattern: Option<&str>,
+    next_token: Option<&str>,
+    access_key: &str,
+    secret_key: &str,
+    session_token: Option<&str>,
+    amz_now: &AmzNow,
+) -> (String, Vec<u8>, Vec<(String, String)>) {
+    let region = region.trim();
+    let access_key = access_key.trim();
+    let secret_key = secret_key.trim();
+    let session_token = session_token.map(str::trim).filter(|t| !t.is_empty());
+
     let service = "logs";
     let host = format!("logs.{region}.amazonaws.com");
     let url = format!("https://{host}/");
-    let amz_date = &amz_now.amz_date;
-    let date_stamp = &amz_now.date_stamp;
+    let amz_date = amz_now.amz_date.trim();
+    let date_stamp = amz_now.date_stamp.trim();
     let target = "Logs_20140328.FilterLogEvents";
     let content_type = "application/x-amz-json-1.1";
 
-    // legacy: json.dumps({logGroupName, startTime, limit[, filterPattern]},
+    // legacy: json.dumps({logGroupName, startTime, limit[, filterPattern][, nextToken]},
     // separators=(",", ":")) — insertion order, compact.
     let clamped_limit = limit.clamp(1, 10_000);
     let group_json = serde_json::Value::String(log_group.to_string()).to_string();
@@ -109,18 +144,25 @@ pub fn build_cloudwatch_sigv4_request(
         let fp_json = serde_json::Value::String(fp.to_string()).to_string();
         body_str.push_str(&format!(",\"filterPattern\":{fp_json}"));
     }
+    if let Some(token) = next_token
+        && !token.is_empty()
+    {
+        let token_json = serde_json::Value::String(token.to_string()).to_string();
+        body_str.push_str(&format!(",\"nextToken\":{token_json}"));
+    }
     body_str.push('}');
     let body = body_str.into_bytes();
     let payload_hash = sha256_hex(&body);
 
     // Canonical headers sorted by lowercase name (x-amz-security-token
-    // slots BEFORE x-amz-target when present).
+    // slots BEFORE x-amz-target when present). Trim every header value so
+    // canonical signing and outbound HTTP headers stay identical.
     let mut header_pairs: Vec<(String, String)> = vec![
-        ("content-type".into(), content_type.into()),
-        ("host".into(), host.clone()),
-        ("x-amz-content-sha256".into(), payload_hash.clone()),
-        ("x-amz-date".into(), amz_date.clone()),
-        ("x-amz-target".into(), target.into()),
+        ("content-type".into(), content_type.trim().into()),
+        ("host".into(), host.trim().into()),
+        ("x-amz-content-sha256".into(), payload_hash.trim().into()),
+        ("x-amz-date".into(), amz_date.into()),
+        ("x-amz-target".into(), target.trim().into()),
     ];
     if let Some(token) = session_token {
         header_pairs.push(("x-amz-security-token".into(), token.to_string()));
@@ -128,7 +170,7 @@ pub fn build_cloudwatch_sigv4_request(
     header_pairs.sort_by(|a, b| a.0.cmp(&b.0));
     let canon_headers: String = header_pairs
         .iter()
-        .map(|(name, value)| format!("{name}:{value}\n"))
+        .map(|(name, value)| format!("{name}:{}\n", value.trim()))
         .collect();
     let signed_headers: String = header_pairs
         .iter()
@@ -148,11 +190,11 @@ pub fn build_cloudwatch_sigv4_request(
         "AWS4-HMAC-SHA256 Credential={access_key}/{scope}, SignedHeaders={signed_headers}, Signature={signature}"
     );
     let mut headers: Vec<(String, String)> = vec![
-        ("Content-Type".into(), content_type.into()),
-        ("X-Amz-Date".into(), amz_date.clone()),
+        ("Content-Type".into(), content_type.trim().into()),
+        ("X-Amz-Date".into(), amz_date.into()),
         ("X-Amz-Content-Sha256".into(), payload_hash),
-        ("X-Amz-Target".into(), target.into()),
-        ("Authorization".into(), authorization),
+        ("X-Amz-Target".into(), target.trim().into()),
+        ("Authorization".into(), authorization.trim().into()),
     ];
     if let Some(token) = session_token {
         headers.push(("X-Amz-Security-Token".into(), token.to_string()));
@@ -440,5 +482,170 @@ mod tests {
         let out = filter_and_trim_portal_events(events, Some("ERROR"), 1);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0]["message"], "foo ERROR two");
+    }
+
+    #[test]
+    fn test_sigv4_signing_key_derives_deterministic_key_per_scope() {
+        let k1 = sigv4_signing_key("secret", "20261216", "ap-south-1", "logs");
+        let k2 = sigv4_signing_key("secret", "20261216", "us-east-1", "logs");
+        assert_eq!(
+            k1,
+            sigv4_signing_key("secret", "20261216", "ap-south-1", "logs")
+        );
+        assert_ne!(k1, k2);
+    }
+
+    #[test]
+    fn test_from_utc_formats_amz_date_and_stamp() {
+        let dt = chrono::DateTime::parse_from_rfc3339("2026-12-16T07:08:09Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let amz = AmzNow::from_utc(dt);
+        assert_eq!(amz.amz_date, "20261216T070809Z");
+        assert_eq!(amz.date_stamp, "20261216");
+    }
+
+    #[test]
+    fn test_build_cloudwatch_sigv4_request_trims_credentials_and_session_token() {
+        let amz = AmzNow {
+            amz_date: " 20261216T070809Z \n".into(),
+            date_stamp: " 20261216 ".into(),
+        };
+        let (url_dirty, body_dirty, headers_dirty) = build_cloudwatch_sigv4_request(
+            " ap-south-1\n",
+            "/tickvault/prod/app",
+            1000,
+            50,
+            Some("ERR"),
+            " AKID123\r\n",
+            "\tSECRET456 ",
+            Some("  TOK789\n"),
+            &amz,
+        );
+        let clean_amz = AmzNow {
+            amz_date: "20261216T070809Z".into(),
+            date_stamp: "20261216".into(),
+        };
+        let (url_clean, body_clean, headers_clean) = build_cloudwatch_sigv4_request(
+            "ap-south-1",
+            "/tickvault/prod/app",
+            1000,
+            50,
+            Some("ERR"),
+            "AKID123",
+            "SECRET456",
+            Some("TOK789"),
+            &clean_amz,
+        );
+        assert_eq!(url_dirty, url_clean);
+        assert_eq!(body_dirty, body_clean);
+        assert_eq!(headers_dirty, headers_clean);
+        // Whitespace-only session token must be omitted completely.
+        let (_, _, no_tok_headers) = build_cloudwatch_sigv4_request(
+            "ap-south-1",
+            "/tickvault/prod/app",
+            1000,
+            50,
+            None,
+            "AKID123",
+            "SECRET456",
+            Some("   \n\t "),
+            &clean_amz,
+        );
+        assert!(
+            no_tok_headers
+                .iter()
+                .all(|(k, _)| k != "X-Amz-Security-Token")
+        );
+    }
+
+    #[test]
+    fn test_build_cloudwatch_sigv4_request_paged_includes_next_token_and_signs_body() {
+        let amz = AmzNow {
+            amz_date: "20261216T070809Z".into(),
+            date_stamp: "20261216".into(),
+        };
+        let (_, body_page1, headers_page1) = build_cloudwatch_sigv4_request_paged(
+            "ap-south-1",
+            "/tickvault/prod/app",
+            1000,
+            50,
+            Some("ERROR"),
+            None,
+            "AKID",
+            "SECRET",
+            None,
+            &amz,
+        );
+        let (_, body_page2, headers_page2) = build_cloudwatch_sigv4_request_paged(
+            "ap-south-1",
+            "/tickvault/prod/app",
+            1000,
+            50,
+            Some("ERROR"),
+            Some("tok-page-2"),
+            "AKID",
+            "SECRET",
+            None,
+            &amz,
+        );
+        let s1 = String::from_utf8(body_page1).unwrap();
+        let s2 = String::from_utf8(body_page2).unwrap();
+        assert!(!s1.contains("nextToken"));
+        assert!(s2.contains("\"nextToken\":\"tok-page-2\""));
+        assert_ne!(headers_page1, headers_page2);
+        // Empty next_token behaves identically to None.
+        let (_, body_empty, _) = build_cloudwatch_sigv4_request_paged(
+            "ap-south-1",
+            "/tickvault/prod/app",
+            1000,
+            50,
+            Some("ERROR"),
+            Some(""),
+            "AKID",
+            "SECRET",
+            None,
+            &amz,
+        );
+        assert_eq!(String::from_utf8(body_empty).unwrap(), s1);
+    }
+
+    #[test]
+    fn test_parse_cloudwatch_events_value_sorts_and_caps_limit() {
+        let payload = serde_json::json!({
+            "events": [
+                {"timestamp": 300, "logStreamName": "s3", "message": "third\n\n"},
+                {"timestamp": 100, "logStreamName": "s1", "message": "first"},
+                {"timestamp": 200, "logStreamName": "s2", "message": "second\n"}
+            ]
+        });
+        let out = parse_cloudwatch_events_value(payload, 2);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0]["ts_ms"], 200);
+        assert_eq!(out[0]["message"], "second");
+        assert_eq!(out[1]["ts_ms"], 300);
+        assert_eq!(out[1]["message"], "third");
+    }
+
+    #[test]
+    fn test_parse_portal_logs_raw_ignores_outside_markers() {
+        let out =
+            parse_portal_logs_raw("ignore\nERR_BEGIN\nerr1\nERR_END\nAPP_BEGIN\napp1\nAPP_END");
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0]["section"], "err");
+        assert_eq!(out[0]["message"], "err1");
+        assert_eq!(out[1]["section"], "app");
+        assert_eq!(out[1]["message"], "app1");
+    }
+
+    #[test]
+    fn test_filter_and_trim_portal_events_handles_empty_filter_and_limit() {
+        let events = parse_portal_logs_raw("APP_BEGIN\none\ntwo ERR\nthree ERR\nAPP_END");
+        let filtered = filter_and_trim_portal_events(events.clone(), Some(" ERR "), 1);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0]["message"], "three ERR");
+        let unfiltered = filter_and_trim_portal_events(events, None, 2);
+        assert_eq!(unfiltered.len(), 2);
+        assert_eq!(unfiltered[0]["message"], "two ERR");
     }
 }

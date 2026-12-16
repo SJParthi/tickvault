@@ -2820,4 +2820,83 @@ mod tests {
             "chat_id=-100&text=a+b%26c%3D%E2%9C%85"
         );
     }
+
+    #[test]
+    fn test_redact_new_state_reason_strips_raw_reason_value() {
+        let raw =
+            r#"{"AlarmName":"a","NewStateReason":"Threshold Crossed: 1 > 0","State":"ALARM"}"#;
+        let out = redact_new_state_reason(raw);
+        assert!(!out.contains("Threshold Crossed"));
+        assert!(out.contains("\"AlarmName\":\"a\""));
+        assert_eq!(redact_new_state_reason("plain message"), "plain message");
+    }
+
+    #[test]
+    fn test_format_plain_sns_includes_subject_and_message() {
+        let msg = format_plain_sns(
+            Some(&json!("[INFO] Daily summary")),
+            &json!("All systems healthy"),
+        );
+        assert!(msg.contains("Daily summary"));
+        assert!(msg.contains("All systems healthy"));
+    }
+
+    #[test]
+    fn test_should_suppress_ok_respects_repeat_window() {
+        let mut cache = AlertCache::default();
+        assert!(!should_suppress_ok("alarm-a", 1000.0, &cache));
+        cache.insert("alarm-a".to_string(), ("OK".to_string(), 1000.0, 0));
+        assert!(should_suppress_ok("alarm-a", 1000.0 + 60.0, &cache));
+        assert!(!should_suppress_ok(
+            "alarm-a",
+            1000.0 + OK_REPEAT_SUPPRESS_SECS + 1.0,
+            &cache
+        ));
+    }
+
+    #[test]
+    fn test_fold_records_formats_plain_sns_record() {
+        let mut cache = AlertCache::default();
+        let records = vec![json!({
+            "Sns": {
+                "Subject": "Test notice",
+                "Message": "Hello operator"
+            }
+        })];
+        let texts = fold_records(&records, 1_700_000_000.0, &mut cache);
+        assert_eq!(texts.len(), 1);
+        assert!(texts[0].contains("Hello operator"));
+    }
+
+    #[test]
+    fn test_telegram_form_pairs_sets_chat_text_and_disables_preview() {
+        let pairs = telegram_form_pairs("-100123", "hello");
+        assert_eq!(pairs[0], ("chat_id", "-100123".to_string()));
+        assert_eq!(pairs[1], ("text", "hello".to_string()));
+        assert_eq!(pairs[2], ("disable_web_page_preview", "true".to_string()));
+    }
+
+    #[tokio::test]
+    async fn test_send_texts_counts_successes_and_records_failures() {
+        let texts = vec!["one".to_string(), "two".to_string()];
+        let out = send_texts(&texts, 2, |t| async move {
+            if t == "one" {
+                Ok((200, "ok".to_string()))
+            } else {
+                Err("network timeout".to_string())
+            }
+        })
+        .await;
+        assert_eq!(out["sent"], json!(1));
+        assert_eq!(out["failures"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn test_is_match_and_matches_clock_only_validate_ist_clocks() {
+        let re = ist_12h_re();
+        assert!(re.is_match("started at 9:15 AM IST today"));
+        assert!(!re.is_match("no timestamp here"));
+        assert!(regex_lite::Re::matches_clock_only("12:30 PM"));
+        assert!(!regex_lite::Re::matches_clock_only("12:30 PM IST"));
+    }
 }

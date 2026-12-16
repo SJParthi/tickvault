@@ -42,7 +42,7 @@ fn read(path: &str) -> String {
     fs::read_to_string(&p).unwrap_or_else(|e| panic!("failed to read {}: {e}", p.display()))
 }
 
-fn must_contain(haystack: &str, needle: &str, label: &str) {
+fn assert_contains(haystack: &str, needle: &str, label: &str) {
     assert!(
         haystack.contains(needle),
         "{label}: expected to contain {needle:?}"
@@ -67,8 +67,8 @@ fn r1_workflow_file_exists() {
 #[test]
 fn r2_triggers_on_main_push_with_terraform_path_filter() {
     let body = read(WORKFLOW);
-    must_contain(&body, "branches: [main]", "trigger branches");
-    must_contain(
+    assert_contains(&body, "branches: [main]", "trigger branches");
+    assert_contains(
         &body,
         "deploy/aws/terraform/**",
         "path filter for terraform changes",
@@ -78,8 +78,8 @@ fn r2_triggers_on_main_push_with_terraform_path_filter() {
 #[test]
 fn r3_has_both_plan_and_apply_jobs() {
     let body = read(WORKFLOW);
-    must_contain(&body, "terraform-plan:", "terraform-plan job");
-    must_contain(&body, "terraform-apply:", "terraform-apply job");
+    assert_contains(&body, "terraform-plan:", "terraform-plan job");
+    assert_contains(&body, "terraform-apply:", "terraform-apply job");
 }
 
 #[test]
@@ -90,13 +90,13 @@ fn r3b_has_preflight_job_that_gates_downstream_on_bootstrap_secrets() {
     // blocking merges. The preflight job sets `bootstrap_ready=true|false`
     // and ALL downstream jobs gate on it via `needs.preflight.outputs.bootstrap_ready == 'true'`.
     let body = read(WORKFLOW);
-    must_contain(&body, "preflight:", "preflight job exists");
-    must_contain(
+    assert_contains(&body, "preflight:", "preflight job exists");
+    assert_contains(
         &body,
         "bootstrap_ready",
         "preflight emits bootstrap_ready output",
     );
-    must_contain(
+    assert_contains(
         &body,
         "needs.preflight.outputs.bootstrap_ready == 'true'",
         "downstream jobs gated on preflight result",
@@ -115,12 +115,12 @@ fn r3b_has_preflight_job_that_gates_downstream_on_bootstrap_secrets() {
 #[test]
 fn r4_uses_pinned_setup_terraform_action() {
     let body = read(WORKFLOW);
-    // 2026-10-09 (stress audit RO-5/SEC-2): was `must_contain("…@v4")`. A tag
+    // 2026-10-09 (stress audit RO-5/SEC-2): was `assert_contains("…@v4")`. A tag
     // can be moved by whoever controls the action's repository, and this job
     // holds production credentials, so the pin is now a commit SHA with the
     // tag kept as a comment.
     assert_pinned_to_sha_with_tag(&body, "hashicorp/setup-terraform", "v4");
-    must_contain(
+    assert_contains(
         &body,
         "terraform_version: 1.9.8",
         "terraform version pinned",
@@ -159,16 +159,16 @@ fn assert_pinned_to_sha_with_tag(body: &str, action: &str, tag: &str) {
 #[test]
 fn r6_has_market_hours_guard_job() {
     let body = read(WORKFLOW);
-    must_contain(&body, "guard-market-hours:", "guard-market-hours job");
-    must_contain(&body, "03:30-10:15 UTC", "IST market-hours window comment");
-    must_contain(&body, "confirm_market_hours", "override input present");
+    assert_contains(&body, "guard-market-hours:", "guard-market-hours job");
+    assert_contains(&body, "03:30-10:15 UTC", "IST market-hours window comment");
+    assert_contains(&body, "confirm_market_hours", "override input present");
 }
 
 #[test]
 fn r7_has_sns_publish_for_success_and_failure() {
     let body = read(WORKFLOW);
-    must_contain(&body, "Notify on success", "success notify step");
-    must_contain(&body, "Notify on failure", "failure notify step");
+    assert_contains(&body, "Notify on success", "success notify step");
+    assert_contains(&body, "Notify on failure", "failure notify step");
     let publish_count = body.matches("aws sns publish").count();
     assert!(
         publish_count >= 2,
@@ -179,12 +179,12 @@ fn r7_has_sns_publish_for_success_and_failure() {
 #[test]
 fn r8_injects_s3_backend_bucket_via_backend_config_flag() {
     let body = read(WORKFLOW);
-    must_contain(
+    assert_contains(
         &body,
         r#"-backend-config="bucket=tv-terraform-state-"#,
         "dynamic S3 backend bucket injection at terraform init time",
     );
-    must_contain(
+    assert_contains(
         &body,
         r#"-backend-config="dynamodb_table=tv-terraform-locks""#,
         "DynamoDB lock table backend config",
@@ -202,12 +202,12 @@ fn r9_bootstrap_script_exists_and_is_executable_and_idempotent() {
     );
     let body = read(BOOTSTRAP_SCRIPT);
     // Idempotency = each create call is gated by a head/describe check.
-    must_contain(
+    assert_contains(
         &body,
         "aws s3api head-bucket",
         "S3 bucket existence check before create (idempotency)",
     );
-    must_contain(
+    assert_contains(
         &body,
         "aws dynamodb describe-table",
         "DynamoDB table existence check before create (idempotency)",
@@ -219,17 +219,17 @@ fn r10_bootstrap_runbook_exists_and_names_oidc_cleanup() {
     let p = repo_root().join(BOOTSTRAP_RUNBOOK);
     assert!(p.exists(), "{BOOTSTRAP_RUNBOOK} must exist");
     let body = read(BOOTSTRAP_RUNBOOK);
-    must_contain(
+    assert_contains(
         &body,
         "AWS_TERRAFORM_ROLE_ARN",
         "post-bootstrap OIDC migration step (charter §C security hardening)",
     );
-    must_contain(
+    assert_contains(
         &body,
         "Delete the access key",
         "explicit access-key cleanup step",
     );
-    must_contain(&body, "40 seconds", "honest envelope total time");
+    assert_contains(&body, "40 seconds", "honest envelope total time");
 }
 
 // ─────────────────────────────────────────────────────────────────
@@ -247,18 +247,18 @@ fn r11_deploy_aws_has_push_to_main_trigger_with_rust_paths() {
     // The original workflow only triggered on tag push + workflow_dispatch.
     // PR #772 added push to main with path filters so any merge to main
     // touching Rust code auto-deploys (outside market hours).
-    must_contain(&body, "branches: [main]", "main branch push trigger");
-    must_contain(&body, "'crates/**'", "Rust source path filter");
-    must_contain(&body, "'Cargo.toml'", "Cargo manifest path filter");
-    must_contain(&body, "'Cargo.lock'", "Cargo.lock path filter");
-    must_contain(
+    assert_contains(&body, "branches: [main]", "main branch push trigger");
+    assert_contains(&body, "'crates/**'", "Rust source path filter");
+    assert_contains(&body, "'Cargo.toml'", "Cargo manifest path filter");
+    assert_contains(&body, "'Cargo.lock'", "Cargo.lock path filter");
+    assert_contains(
         &body,
         "'deploy/systemd/**'",
         "systemd unit path filter (binary integration)",
     );
     // Existing triggers must still be present
-    must_contain(&body, "'v*.*.*'", "existing tag trigger preserved");
-    must_contain(
+    assert_contains(&body, "'v*.*.*'", "existing tag trigger preserved");
+    assert_contains(
         &body,
         "workflow_dispatch:",
         "existing manual dispatch preserved",
@@ -270,8 +270,8 @@ fn r12_deploy_aws_has_preflight_gate() {
     let body = read(DEPLOY_AWS_WORKFLOW);
     // Mirrors the terraform-apply.yml preflight pattern — gates downstream
     // jobs on bootstrap secret presence so pre-bootstrap PRs don't go red.
-    must_contain(&body, "preflight:", "deploy-aws preflight job");
-    must_contain(
+    assert_contains(&body, "preflight:", "deploy-aws preflight job");
+    assert_contains(
         &body,
         "bootstrap_ready",
         "deploy-aws preflight emits bootstrap_ready",
@@ -291,17 +291,17 @@ fn r13_deploy_aws_header_documents_push_trigger() {
     let body = read(DEPLOY_AWS_WORKFLOW);
     // The header comment must list all 3 triggers so future readers
     // can grep the file without needing to parse the YAML.
-    must_contain(
+    assert_contains(
         &body,
         "Push to main with Rust",
         "header documents push-to-main trigger",
     );
-    must_contain(
+    assert_contains(
         &body,
         "guard_market_hours",
         "header documents market-hours safety net",
     );
-    must_contain(&body, "preflight job", "header documents preflight gate");
+    assert_contains(&body, "preflight job", "header documents preflight gate");
 }
 
 // ─────────────────────────────────────────────────────────────────
@@ -327,11 +327,11 @@ fn r14_one_shot_script_exists_and_is_executable() {
 fn r15_one_shot_script_verifies_prereqs_and_aws_auth() {
     let body = read(ONE_SHOT_SCRIPT);
     // Pre-flight checks ensure the script never half-runs with bad inputs.
-    must_contain(&body, "require_cli aws", "aws CLI prereq check");
-    must_contain(&body, "require_cli gh", "gh CLI prereq check");
-    must_contain(&body, "aws sts get-caller-identity", "AWS auth probe");
-    must_contain(&body, "gh auth status", "GitHub auth probe");
-    must_contain(
+    assert_contains(&body, "require_cli aws", "aws CLI prereq check");
+    assert_contains(&body, "require_cli gh", "gh CLI prereq check");
+    assert_contains(&body, "aws sts get-caller-identity", "AWS auth probe");
+    assert_contains(&body, "gh auth status", "GitHub auth probe");
+    assert_contains(
         &body,
         "aws configure get aws_access_key_id",
         "reads key from ~/.aws/credentials (no prompts, no manual paste)",
@@ -341,22 +341,22 @@ fn r15_one_shot_script_verifies_prereqs_and_aws_auth() {
 #[test]
 fn r16_one_shot_script_sets_required_github_secrets() {
     let body = read(ONE_SHOT_SCRIPT);
-    must_contain(
+    assert_contains(
         &body,
         "gh secret set AWS_ACCESS_KEY_ID",
         "pushes AWS_ACCESS_KEY_ID to GitHub Secrets",
     );
-    must_contain(
+    assert_contains(
         &body,
         "gh secret set AWS_SECRET_ACCESS_KEY",
         "pushes AWS_SECRET_ACCESS_KEY to GitHub Secrets",
     );
-    must_contain(
+    assert_contains(
         &body,
         r#"gh workflow run "${WORKFLOW_FILE}""#,
         "triggers the terraform-apply workflow",
     );
-    must_contain(&body, "gh run watch", "tails the run live");
+    assert_contains(&body, "gh run watch", "tails the run live");
 }
 
 #[test]
@@ -365,27 +365,27 @@ fn r17_one_shot_script_has_oidc_upgrade_mode() {
     // Charter §C "100% security hardening" requires migrating off
     // long-lived keys within the first deploy week. The script must
     // automate this — operator runs `--upgrade-to-oidc` once.
-    must_contain(
+    assert_contains(
         &body,
         "--upgrade-to-oidc",
         "OIDC migration mode is documented",
     );
-    must_contain(
+    assert_contains(
         &body,
         "do_upgrade_to_oidc",
         "OIDC migration function exists",
     );
-    must_contain(
+    assert_contains(
         &body,
         "AWS_TERRAFORM_ROLE_ARN",
         "sets the OIDC role ARN secret",
     );
-    must_contain(
+    assert_contains(
         &body,
         "aws iam delete-access-key",
         "deletes the bootstrap keys",
     );
-    must_contain(
+    assert_contains(
         &body,
         "gh secret delete AWS_ACCESS_KEY_ID",
         "removes the long-lived key from GitHub",
@@ -399,12 +399,12 @@ fn r18_one_shot_script_redacts_secret_values_from_logs() {
     // The script logs first-4-and-last-4 of the access key ID (safe —
     // public information) and the byte length of the secret (also safe).
     // It must NEVER `echo` or `log` the full secret value.
-    must_contain(
+    assert_contains(
         &body,
         r#"(value hidden)"#,
         "secret access key value is hidden in log output",
     );
-    must_contain(
+    assert_contains(
         &body,
         r#"printf '%s' "${AWS_SK_VAL}" | gh secret set"#,
         "secret value piped via printf to avoid argv exposure",
@@ -430,7 +430,7 @@ fn r19_bootstrap_runbook_documents_one_shot_script_as_recommended_path() {
     // point. The manual procedure stays as a fallback for operators
     // who don't have `gh` CLI configured.
     let body = read(BOOTSTRAP_RUNBOOK);
-    must_contain(
+    assert_contains(
         &body,
         "aws-one-shot-bootstrap.sh",
         "runbook recommends the one-shot script as the automated path",
@@ -450,7 +450,7 @@ const CI_WORKFLOW: &str = ".github/workflows/ci.yml";
 fn r17_ci_test_matrix_runs_integration_tests_not_just_lib() {
     let ci = read(CI_WORKFLOW);
     // The per-crate nextest run line must exist...
-    must_contain(
+    assert_contains(
         &ci,
         "cargo nextest run -p tickvault-${{ matrix.crate }}",
         "ci.yml test matrix",
@@ -515,17 +515,17 @@ fn r20_no_workflow_publishes_the_operator_key() {
         !step.contains("--with-decryption"),
         "the portal step must not read the stored operator key"
     );
-    must_contain(
+    assert_contains(
         step,
         "The key is never sent in a message.",
         "portal message tells the operator where the key is instead",
     );
-    must_contain(
+    assert_contains(
         step,
         r#"PORTAL_ATTRIBUTES: '{"TickvaultEntry":{"DataType":"String","StringValue":"operator-portal"}}'"#,
         "the private Telegram bot button needs the publisher's explicit portal marker",
     );
-    must_contain(
+    assert_contains(
         step,
         "tap Open Tickvault",
         "the portal announcement names its private-chat button",
@@ -546,14 +546,14 @@ fn r20_no_workflow_publishes_the_operator_key() {
     // Rotation (owner chose "Rotate after fix", 2026-09-27): only the exact
     // word "rotate" overwrites the stored key, and a failed overwrite fails
     // the step instead of reporting success.
-    must_contain(step, "rotate_console_key", "rotation is a manual input");
-    must_contain(
+    assert_contains(step, "rotate_console_key", "rotation is a manual input");
+    assert_contains(
         step,
         "[ \"$ROTATE_CONSOLE_KEY\" = \"rotate\" ]",
         "rotation needs the exact word",
     );
-    must_contain(step, "--overwrite", "rotation replaces the stored key");
-    must_contain(
+    assert_contains(step, "--overwrite", "rotation replaces the stored key");
+    assert_contains(
         step,
         "console key rotation FAILED",
         "a failed rotation is loud",
@@ -561,22 +561,22 @@ fn r20_no_workflow_publishes_the_operator_key() {
     // Security review (PR36a): the first-time save and the key itself are
     // checked too, so neither an empty key nor a failed save is reported as
     // a live portal.
-    must_contain(
+    assert_contains(
         step,
         "[ ${#KEY} -ne 40 ]",
         "a key is stored only after its length is checked",
     );
-    must_contain(
+    assert_contains(
         step,
         "console key generation FAILED",
         "an empty or short key is loud",
     );
-    must_contain(
+    assert_contains(
         step,
         "console key creation FAILED",
         "a failed first-time save is loud",
     );
-    must_contain(
+    assert_contains(
         step,
         "could not read the stored key; the old key is still in place",
         "a rotation that fell into the create branch is not reported as done",
@@ -610,63 +610,63 @@ fn r21_manual_deploy_needs_main_and_all_green() {
     );
     let rest = &body[start + 1..];
     let step = &rest[..rest.find("\n      - name:").unwrap_or(rest.len())];
-    must_contain(
+    assert_contains(
         step,
         "if: github.event_name == 'workflow_dispatch'",
         "the gate runs on every manual run",
     );
-    must_contain(
+    assert_contains(
         step,
         "[ \"$RUN_REF\" != \"refs/heads/main\" ]",
         "only main can be deployed by hand",
     );
     // Audit PR36c (2026-10-03): a pushed v*.*.* tag runs the same gate, and
     // its commit must already be on main.
-    must_contain(
+    assert_contains(
         step,
         "if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')",
         "the gate runs on every manual run AND every tag run",
     );
-    must_contain(
+    assert_contains(
         step,
         "compare/main...${RUN_SHA}",
         "a tag's commit is compared with main",
     );
-    must_contain(
+    assert_contains(
         step,
         "identical|behind)",
         "only a commit already on main (main's head or an ancestor) passes",
     );
-    must_contain(step, "check_name=All%20Green", "reads the All Green check");
-    must_contain(
+    assert_contains(step, "check_name=All%20Green", "reads the All Green check");
+    assert_contains(
         step,
         ".app.slug == \"github-actions\"",
         "only an All Green posted by GitHub Actions counts",
     );
-    must_contain(
+    assert_contains(
         step,
         ".merge_commit_sha == \\\"${RUN_SHA}\\\"",
         "the pull request must be the one merged as this commit",
     );
-    must_contain(step, "could not read", "an API failure refuses the deploy");
+    assert_contains(step, "could not read", "an API failure refuses the deploy");
     assert!(
         !step.contains("continue-on-error"),
         "the gate must be able to fail the run"
     );
     let job = &body[pre.rfind("\n  preflight:").expect("preflight job")..];
     let job = &job[..job.find("\n  build:").expect("build job after preflight")];
-    must_contain(job, "checks: read", "preflight may read check runs");
-    must_contain(
+    assert_contains(job, "checks: read", "preflight may read check runs");
+    assert_contains(
         job,
         "pull-requests: read",
         "preflight may read pull requests",
     );
-    must_contain(
+    assert_contains(
         job,
         "- name: Report whether the prod environment is limited to main",
         "the prod environment's branch rule is reported on every run",
     );
-    must_contain(
+    assert_contains(
         job,
         "prod environment accepts runs from ANY branch",
         "a missing branch rule is a visible warning",
@@ -685,42 +685,42 @@ const MUTATION_WORKFLOW: &str = ".github/workflows/mutation.yml";
 #[test]
 fn mutation_weekly_sweep_is_sharded_with_a_timeout_it_can_finish_in() {
     let wf = read(MUTATION_WORKFLOW);
-    must_contain(
+    assert_contains(
         &wf,
         "fromJSON('[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31]')",
         "mutation sweep shard matrix",
     );
-    must_contain(
+    assert_contains(
         &wf,
         "MUTATION_SHARDS: ${{ github.event_name == 'push' && 1 || 32 }}",
         "mutation shard count matches the matrix",
     );
-    must_contain(
+    assert_contains(
         &wf,
         "CARGO_PROFILE_DEV_DEBUG: \"0\"",
         "mutation builds drop DWARF debug info to fit within shard timeout",
     );
-    must_contain(
+    assert_contains(
         &wf,
         "--test-tool=nextest",
         "cargo mutants runs tests through nextest",
     );
-    must_contain(
+    assert_contains(
         &wf,
         "--shard \"${{ matrix.shard }}/${MUTATION_SHARDS}\"",
         "cargo mutants runs one shard per job",
     );
-    must_contain(
+    assert_contains(
         &wf,
         "timeout-minutes: ${{ github.event_name == 'push' && 60 || 350 }}",
         "scheduled shards get the long timeout",
     );
-    must_contain(
+    assert_contains(
         &wf,
         "fail-fast: false",
         "one shard's result never cancels the others",
     );
-    must_contain(
+    assert_contains(
         &wf,
         "name: mutation-results-shard-${{ matrix.shard }}",
         "each shard uploads its own results",

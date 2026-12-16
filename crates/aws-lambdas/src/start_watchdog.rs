@@ -177,11 +177,10 @@ pub trait SnsApi {
 
 /// Legacy `_is_within_operating_hours`: 08:00-17:00 IST on a Monday-Friday.
 pub fn is_within_operating_hours(now_utc: DateTime<Utc>) -> bool {
-    let ist_now = now_utc.with_timezone(&ist());
-    // Sat=5, Sun=6 — weekends are always curfew.
-    if chrono::Datelike::weekday(&ist_now).num_days_from_monday() >= 5 {
+    if !crate::nse_calendar::is_nse_trading_day_at(now_utc) {
         return false;
     }
+    let ist_now = now_utc.with_timezone(&ist());
     let minutes = ist_now.hour() * 60 + ist_now.minute();
     (OPERATING_OPEN_IST_MINUTES..OPERATING_CLOSE_IST_MINUTES).contains(&minutes)
 }
@@ -3547,6 +3546,88 @@ mod tests {
         .await
         .expect("run_watchdog");
         assert_eq!(out["stopped"], json!(true));
+    }
+
+    #[test]
+    fn test_is_within_operating_hours_rejects_weekday_nse_holidays() {
+        // Fri 2026-12-25 (Christmas) is a weekday NSE holiday: 11:00 IST (05:30 UTC)
+        // must be outside operating hours.
+        assert!(!is_within_operating_hours(utc(2026, 12, 25, 5, 30)));
+        assert!(!is_within_operating_hours(utc(2026, 11, 10, 4, 30)));
+        // Thu 2026-12-24 11:00 IST (05:30 UTC) is an ordinary trading day.
+        assert!(is_within_operating_hours(utc(2026, 12, 24, 5, 30)));
+    }
+
+    #[test]
+    fn test_parse_keep_alive_timestamp_parses_iso_and_rejects_garbage() {
+        let dt = parse_keep_alive_timestamp("2026-12-24T22:00:00+05:30").expect("valid iso");
+        assert_eq!(dt, utc(2026, 12, 24, 16, 30));
+        let date_only = parse_keep_alive_timestamp("2026-12-25").expect("date only");
+        assert_eq!(date_only, utc(2026, 12, 24, 18, 30));
+        assert!(parse_keep_alive_timestamp("not-a-date").is_none());
+        assert!(parse_keep_alive_timestamp("   ").is_none());
+    }
+
+    #[test]
+    fn test_format_ist_12h_strips_leading_zero() {
+        // 03:30 UTC = 9:00 AM IST; 07:15 UTC = 12:45 PM IST.
+        assert_eq!(format_ist_12h(utc(2026, 12, 24, 3, 30)), "9:00 AM");
+        assert_eq!(format_ist_12h(utc(2026, 12, 24, 7, 15)), "12:45 PM");
+    }
+
+    #[tokio::test]
+    async fn test_instance_info_try_self_start_try_self_stop_and_holiday_stop_is_today() {
+        let launch = utc(2026, 12, 24, 3, 0);
+        let ec2 = FakeEc2::new(Some("running")).launch(launch);
+        let (state, got_launch) = instance_info(&ec2, "i-0test").await;
+        assert_eq!(state, "running");
+        assert_eq!(got_launch, Some(launch));
+
+        let err_ec2 = FakeEc2::new(None);
+        let (err_state, err_launch) = instance_info(&err_ec2, "i-0test").await;
+        assert_eq!(err_state, "unknown");
+        assert_eq!(err_launch, None);
+
+        assert_eq!(try_self_start(&ec2, "i-0test").await, StartAttempt::Started);
+        assert_eq!(ec2.start_calls.borrow().len(), 1);
+        assert!(try_self_stop(&ec2, "i-0test").await);
+        assert_eq!(ec2.stop_calls.borrow().len(), 1);
+
+        let fail_ec2 = FakeEc2::new(Some("stopped")).start_raises().stop_raises();
+        assert_ne!(
+            try_self_start(&fail_ec2, "i-0test").await,
+            StartAttempt::Started
+        );
+        assert!(!try_self_stop(&fail_ec2, "i-0test").await);
+
+        let ssm = FakeSsm::empty().holiday("2026-12-25");
+        assert!(
+            holiday_stop_is_today(&ssm, DEFAULT_HOLIDAY_STOP_PARAM, utc(2026, 12, 25, 4, 30)).await
+        );
+        assert!(
+            !holiday_stop_is_today(&ssm, DEFAULT_HOLIDAY_STOP_PARAM, utc(2026, 12, 24, 4, 30))
+                .await
+        );
+    }
+
+    #[tokio::test]
+    async fn test_run_watchdog_curfew_stops_box_on_weekday_nse_holiday() {
+        // Fri 2026-12-25 (Christmas): box launched 2h ago at 09:00 IST (03:30 UTC),
+        // curfew runs at 11:00 IST (05:30 UTC).
+        let ec2 = FakeEc2::new(Some("running")).launch(utc(2026, 12, 25, 3, 30));
+        let sns = FakeSns::default();
+        let out = run_watchdog(
+            &json!({"mode": "curfew_check"}),
+            &test_env(),
+            &ec2,
+            &FakeSsm::empty(),
+            &sns,
+            utc(2026, 12, 25, 5, 30),
+        )
+        .await
+        .expect("run_watchdog");
+        assert_eq!(out["stopped"], json!(true));
+        assert_eq!(ec2.stop_calls.borrow().len(), 1);
     }
 }
 

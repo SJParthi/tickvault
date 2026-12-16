@@ -12979,13 +12979,8 @@ mod tests {
         );
     }
 
-    proptest! {
-        #[test]
-        fn prop_classify_disconnect_is_total_over_every_u16(raw in any::<u16>()) {
-            // Annexure rule: never panic on an unknown code.
-            let _ = classify_disconnect(Some(DisconnectCode::from_u16(raw)));
-        }
-    }
+    // `prop_classify_disconnect_is_total_over_every_u16` relocated to
+    // `pool_supervisor/cov_part1_tests.rs` to stay below the 26,000-line source-size ratchet.
 
     // -- phase + label vocabulary ------------------------------------------
 

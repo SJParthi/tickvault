@@ -811,12 +811,10 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp);
 
         let cfg = SummaryWriterConfig::new(&tmp);
-        // Missing dir -> discover returns 0 files, regenerate_summary
-        // then tries to write the summary into a non-existent dir and
-        // will fail. We accept either Ok(0) or Err — what we care about
-        // is no panic.
+        // Missing dir -> discover returns 0 files, then atomic write into the
+        // non-existent directory must return Err (never silently succeed or panic).
         let result = regenerate_summary(&cfg);
-        let _ = result;
+        assert!(result.is_err(), "writing into missing dir must return Err");
     }
 
     #[test]

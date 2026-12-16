@@ -137,9 +137,11 @@ pub fn plan_download(
 }
 
 /// Lists, plans and downloads one strategy into `staging_root/<strategy>/`
-/// (cleared first, so a file removed upstream cannot linger). Returns the local
-/// strategy folder for the loader. Read-only on S3.
-// TEST-EXEMPT: two read-only AWS SDK calls (list + get) around the pure plan_download, which is tested
+/// via a sibling staging directory swapped into place only after every key
+/// succeeds (so a transient S3 error never wipes a previously healthy copy,
+/// while a completed download never leaves files removed upstream). Returns
+/// the local strategy folder for the loader. Read-only on S3.
+// TEST-EXEMPT: two read-only AWS SDK calls (list + get) around the pure plan_download and swap_staged_strategy_dir, which are tested
 pub async fn fetch_strategy(
     s3: &S3Cold,
     strategy: &str,
@@ -150,15 +152,120 @@ pub async fn fetch_strategy(
         .list_keys(&format!("{RECIPE_ROOT_PREFIX}{strategy}/"))
         .await?;
     let plan = plan_download(&listing, strategy, trading_day)?;
-    let dest = staging_root.join(strategy);
-    if dest.exists() {
-        std::fs::remove_dir_all(&dest).with_context(|| format!("clear {}", dest.display()))?;
-    }
-    std::fs::create_dir_all(&dest).with_context(|| format!("create {}", dest.display()))?;
-    for (key, local, _) in &plan.files {
-        s3.get_to_path(key, &dest.join(local)).await?;
-    }
+    let dest = fetch_strategy_into(staging_root, strategy, &plan, |key, target| async move {
+        s3.get_to_path(&key, &target).await.map(|_| ())
+    })
+    .await?;
     Ok((dest, plan))
+}
+
+/// Stages all planned files into a sibling temporary directory under
+/// `staging_root` and atomically swaps it into `staging_root/<strategy>` only
+/// after every download succeeds. On any error, the temporary directory is
+/// removed and any pre-existing `staging_root/<strategy>` is left untouched.
+async fn fetch_strategy_into<F, Fut>(
+    staging_root: &Path,
+    strategy: &str,
+    plan: &DownloadPlan,
+    mut fetch_file: F,
+) -> Result<PathBuf>
+where
+    F: FnMut(String, PathBuf) -> Fut,
+    Fut: std::future::Future<Output = Result<()>>,
+{
+    static STAGE_NONCE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let dest = staging_root.join(strategy);
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let seq = STAGE_NONCE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let pid = std::process::id();
+    let tmp_dir = staging_root.join(format!(".{strategy}.tmp-{pid}-{nonce}-{seq}"));
+    let old_dir = staging_root.join(format!(".{strategy}.old-{pid}-{nonce}-{seq}"));
+
+    let root_owned = staging_root.to_path_buf();
+    let tmp_owned = tmp_dir.clone();
+    crate::off_worker::off_worker(move || -> Result<()> {
+        std::fs::create_dir_all(&root_owned)
+            .with_context(|| format!("create {}", root_owned.display()))?;
+        if tmp_owned.exists() {
+            std::fs::remove_dir_all(&tmp_owned)
+                .with_context(|| format!("clear stale {}", tmp_owned.display()))?;
+        }
+        std::fs::create_dir_all(&tmp_owned)
+            .with_context(|| format!("create {}", tmp_owned.display()))?;
+        Ok(())
+    })?;
+
+    for (key, local, _) in &plan.files {
+        let target = tmp_dir.join(local);
+        if let Err(err) = fetch_file(key.clone(), target).await {
+            let cleanup_tmp = tmp_dir.clone();
+            crate::off_worker::off_worker(move || {
+                let _gone = std::fs::remove_dir_all(&cleanup_tmp);
+            });
+            return Err(err);
+        }
+    }
+
+    let root_owned = staging_root.to_path_buf();
+    let dest_owned = dest.clone();
+    let tmp_owned = tmp_dir;
+    crate::off_worker::off_worker(move || -> Result<()> {
+        swap_staged_strategy_dir(&root_owned, &dest_owned, &tmp_owned, &old_dir)
+    })?;
+    Ok(dest)
+}
+
+/// Atomically replaces `dest` with `tmp_dir` inside `staging_root`, rolling
+/// back to the previous `dest` if the swap rename fails, and syncing
+/// `staging_root` on success.
+fn swap_staged_strategy_dir(
+    staging_root: &Path,
+    dest: &Path,
+    tmp_dir: &Path,
+    old_dir: &Path,
+) -> Result<()> {
+    let _synced = crate::seal_spill::sync_directory(tmp_dir);
+    let had_existing = std::fs::symlink_metadata(dest).is_ok();
+    if had_existing {
+        if std::fs::symlink_metadata(old_dir).is_ok()
+            && let Err(err) = std::fs::remove_dir_all(old_dir)
+        {
+            let _gone = std::fs::remove_dir_all(tmp_dir);
+            return Err(err).with_context(|| format!("clear stale backup {}", old_dir.display()));
+        }
+        if let Err(err) = std::fs::rename(dest, old_dir) {
+            let _gone = std::fs::remove_dir_all(tmp_dir);
+            return Err(err).with_context(|| {
+                format!(
+                    "move existing strategy dir {} -> {}",
+                    dest.display(),
+                    old_dir.display()
+                )
+            });
+        }
+    }
+    if let Err(err) = std::fs::rename(tmp_dir, dest) {
+        if had_existing {
+            let _restored = std::fs::rename(old_dir, dest);
+        }
+        let _gone = std::fs::remove_dir_all(tmp_dir);
+        return Err(err).with_context(|| {
+            format!(
+                "swap staged strategy dir {} -> {}",
+                tmp_dir.display(),
+                dest.display()
+            )
+        });
+    }
+    crate::seal_spill::sync_directory(staging_root)
+        .with_context(|| format!("sync {}", staging_root.display()))?;
+    if had_existing {
+        let _gone = std::fs::remove_dir_all(old_dir);
+        let _synced = crate::seal_spill::sync_directory(staging_root);
+    }
+    Ok(())
 }
 
 // O(1) EXEMPT: end
@@ -253,5 +360,123 @@ mod tests {
                 "strategy_recipe_fetch must stay read-only; found {banned}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn test_fetch_strategy_into_preserves_existing_dest_on_partial_failure_and_swaps_atomically()
+     {
+        let root = std::env::temp_dir().join(format!(
+            "tv-recipe-atomic-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let existing = root.join("demo").join("v1");
+        std::fs::create_dir_all(&existing).expect("mkdir existing");
+        std::fs::write(existing.join("recipe.json"), b"old-healthy-v1").expect("seed old");
+
+        let plan = DownloadPlan {
+            version: Some(2),
+            files: vec![
+                (
+                    "strategy-recipes/demo/v2/recipe.json".to_owned(),
+                    PathBuf::from("v2/recipe.json"),
+                    10,
+                ),
+                (
+                    "strategy-recipes/demo/v2/manifest.json".to_owned(),
+                    PathBuf::from("v2/manifest.json"),
+                    10,
+                ),
+            ],
+            total_bytes: 20,
+        };
+
+        // 1. Mid-download failure on key #2 must leave existing healthy `demo/v1/recipe.json` intact.
+        let mut calls = 0usize;
+        let err = fetch_strategy_into(&root, "demo", &plan, |_key, target| {
+            calls += 1;
+            let call = calls;
+            async move {
+                if let Some(p) = target.parent() {
+                    std::fs::create_dir_all(p)?;
+                }
+                if call == 1 {
+                    std::fs::write(&target, b"new-v2")?;
+                    Ok(())
+                } else {
+                    anyhow::bail!("simulated S3 503 on second file")
+                }
+            }
+        })
+        .await
+        .expect_err("mid-download failure must propagate");
+        assert!(err.to_string().contains("503"));
+        assert_eq!(
+            std::fs::read(root.join("demo/v1/recipe.json")).expect("old copy preserved"),
+            b"old-healthy-v1",
+            "failed refresh must never wipe the prior healthy strategy directory"
+        );
+        assert!(
+            !root.join("demo/v2").exists(),
+            "partial download must not appear under dest"
+        );
+
+        // 2. Successful download swaps atomically and removes stale v1 files.
+        let dest = fetch_strategy_into(&root, "demo", &plan, |key, target| async move {
+            if let Some(p) = target.parent() {
+                std::fs::create_dir_all(p)?;
+            }
+            std::fs::write(&target, key.as_bytes())?;
+            Ok(())
+        })
+        .await
+        .expect("complete download swaps into dest");
+        assert_eq!(dest, root.join("demo"));
+        assert!(!dest.join("v1/recipe.json").exists(), "stale v1 removed");
+        assert_eq!(
+            std::fs::read(dest.join("v2/recipe.json")).expect("v2 recipe"),
+            b"strategy-recipes/demo/v2/recipe.json"
+        );
+        assert_eq!(
+            std::fs::read(dest.join("v2/manifest.json")).expect("v2 manifest"),
+            b"strategy-recipes/demo/v2/manifest.json"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_swap_staged_strategy_dir_cleans_tmp_dir_when_backup_rename_fails() {
+        let root = std::env::temp_dir().join(format!(
+            "tv-recipe-swap-cleanup-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let dest = root.join("demo");
+        let tmp_dir = root.join(".demo.tmp-test");
+        // Put old_dir under a non-existent parent so rename(dest, old_dir) fails.
+        let old_dir = root.join("missing-parent").join(".demo.old-test");
+        std::fs::create_dir_all(&dest).expect("mkdir dest");
+        std::fs::write(dest.join("keep.txt"), b"healthy").expect("seed dest");
+        std::fs::create_dir_all(&tmp_dir).expect("mkdir tmp");
+        std::fs::write(tmp_dir.join("new.txt"), b"staged").expect("seed tmp");
+
+        let err = swap_staged_strategy_dir(&root, &dest, &tmp_dir, &old_dir)
+            .expect_err("rename into missing parent must fail");
+        assert!(err.to_string().contains("move existing strategy dir"));
+        assert!(
+            !tmp_dir.exists(),
+            "tmp_dir must be removed when rename(dest, old_dir) fails"
+        );
+        assert_eq!(
+            std::fs::read(dest.join("keep.txt")).expect("dest untouched"),
+            b"healthy"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -1633,4 +1633,24 @@ mod uncounted_dispatch_tests {
             "exactly the three tick arms"
         );
     }
+
+    #[test]
+    fn test_stacked_disconnect_reason_extracts_trailing_code_and_respects_packet_cap() {
+        let mut ticker = vec![0u8; TICKER_PACKET_SIZE];
+        ticker[0] = RESPONSE_CODE_TICKER;
+        ticker[1..3].copy_from_slice(&(TICKER_PACKET_SIZE as u16).to_le_bytes());
+
+        let mut disc = vec![0u8; DISCONNECT_PACKET_SIZE];
+        disc[0] = RESPONSE_CODE_DISCONNECT;
+        disc[1..3].copy_from_slice(&(DISCONNECT_PACKET_SIZE as u16).to_le_bytes());
+        disc[8..10].copy_from_slice(&805_u16.to_le_bytes());
+
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&ticker);
+        frame.extend_from_slice(&disc);
+
+        assert_eq!(stacked_disconnect_reason(&frame, 8), Some(805));
+        assert_eq!(stacked_disconnect_reason(&frame, 1), None);
+        assert_eq!(stacked_disconnect_reason(&ticker, 8), None);
+    }
 }

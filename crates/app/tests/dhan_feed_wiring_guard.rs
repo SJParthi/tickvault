@@ -606,3 +606,42 @@ fn rescue_queue_handle_is_stored_only_after_the_rescue_thread_exists() {
         );
     }
 }
+
+#[test]
+fn test_spawn_offload_writer_spawns_both_writer_and_rescue_before_any_split() {
+    let production_half = STACK_SRC
+        .split_once("#[cfg(test)]")
+        .map_or(STACK_SRC, |(prod, _)| prod);
+    for (label, writer_name, rescue_name) in [
+        (
+            "tick",
+            ".name(\"tv-tick-writer\".to_owned())",
+            ".name(\"tv-tick-rescue\".to_owned())",
+        ),
+        (
+            "depth",
+            ".name(\"tv-depth-writer\".to_owned())",
+            ".name(\"tv-depth-rescue\".to_owned())",
+        ),
+    ] {
+        let writer_pos = production_half
+            .find(writer_name)
+            .unwrap_or_else(|| panic!("{label} writer thread name must exist"));
+        let after_writer = &production_half[writer_pos..];
+        let rescue_rel = after_writer
+            .find(rescue_name)
+            .unwrap_or_else(|| panic!("{label} rescue thread name must follow writer spawn"));
+        let split_rel = after_writer
+            .find("split_for_offload()")
+            .unwrap_or_else(|| panic!("{label} split_for_offload must exist"));
+        let rescue_split_rel = after_writer
+            .find("split_rescue_offload()")
+            .unwrap_or_else(|| panic!("{label} split_rescue_offload must exist"));
+        assert!(
+            rescue_rel < split_rel && split_rel < rescue_split_rel,
+            "for {label}: BOTH writer and rescue threads must be spawned BEFORE \
+             split_for_offload() and split_rescue_offload() mutate self.writer \
+             (rescue_rel={rescue_rel}, split_rel={split_rel}, rescue_split_rel={rescue_split_rel})"
+        );
+    }
+}

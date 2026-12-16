@@ -390,14 +390,52 @@ mod tests {
 
     #[test]
     fn report_ring_residue_handles_all_three_shapes() {
-        report_ring_residue(RingResidue::default());
-        report_ring_residue(RingResidue {
-            backed: 2,
-            unbacked: 0,
-        });
-        report_ring_residue(RingResidue {
-            backed: 1,
-            unbacked: 3,
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        metrics::with_local_recorder(&recorder, || {
+            // Shape 1: empty residue is a silent no-op (no counters registered/incremented).
+            report_ring_residue(RingResidue::default());
+            let after_empty = handle.render();
+            assert!(
+                !after_empty.contains(SHUTDOWN_RING_DEFERRED_COUNTER),
+                "empty residue must not emit deferred counter: {after_empty}"
+            );
+            assert!(
+                !after_empty.contains("tv_ticks_lost_total"),
+                "empty residue must not emit lost counter: {after_empty}"
+            );
+
+            // Shape 2: backed-only residue increments deferred by 2 and leaves lost untouched.
+            report_ring_residue(RingResidue {
+                backed: 2,
+                unbacked: 0,
+            });
+            let after_backed = handle.render();
+            assert!(
+                after_backed.contains(&format!("{SHUTDOWN_RING_DEFERRED_COUNTER} 2")),
+                "expected deferred == 2 after backed-only shape: {after_backed}"
+            );
+            assert!(
+                !after_backed.contains(SHUTDOWN_RING_UNBACKED_SOURCE),
+                "backed-only shape must not emit shutdown_ring_unbacked loss: {after_backed}"
+            );
+
+            // Shape 3: mixed residue adds +1 deferred (total 3) and +3 unbacked loss.
+            report_ring_residue(RingResidue {
+                backed: 1,
+                unbacked: 3,
+            });
+            let after_mixed = handle.render();
+            assert!(
+                after_mixed.contains(&format!("{SHUTDOWN_RING_DEFERRED_COUNTER} 3")),
+                "expected deferred == 3 after mixed shape: {after_mixed}"
+            );
+            assert!(
+                after_mixed.contains(&format!(
+                    "tv_ticks_lost_total{{source=\"{SHUTDOWN_RING_UNBACKED_SOURCE}\"}} 3"
+                )),
+                "expected shutdown_ring_unbacked loss == 3 after mixed shape: {after_mixed}"
+            );
         });
     }
 

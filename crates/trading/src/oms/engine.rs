@@ -1856,7 +1856,6 @@ impl OrderManagementSystem {
                     }
                     continue;
                 }
-                order.status = update.status;
                 // Downward-copy guard (2026-07-18 — direction (a) of the
                 // order-runtime-dryrun.md §3 third landmine, closing the
                 // post-#1562 MANDATORY PRE-LIVE follow-up; mirrors the C2
@@ -1868,32 +1867,41 @@ impl OrderManagementSystem {
                 // (re)delivery of the true cumulative would compute a
                 // positive qty_delta in extract_fill_delta → a SECOND
                 // FillEvent for fills already booked → RiskEngine
-                // double-count. The downward copy is REFUSED on
-                // non-terminal orders: the local (traded_qty,
-                // avg_traded_price) pair stands (guarded together — the
-                // avg belongs to the qty it was recorded with), the
-                // divergence stays flagged (needs_reconciliation = true —
-                // a refused correction is NOT consumed, mirroring the
-                // terminal-arm status_suppressed semantics), and ONE
-                // coded divergence error fires. Upward and equal copies
-                // apply exactly as before. LIVE-mode-only arm by
-                // construction — the dry-run early return at the top of
-                // reconcile() precedes every correction.
+                // double-count. Must run BEFORE any `order.status` mutation so
+                // a stale snapshot cannot regress status or evict a live order
+                // from `OrderBook::active` on `OrderMut::drop`.
                 if update.traded_qty < order.traded_qty {
                     error!(
                         code = ErrorCode::OmsGapReconciliation.code_str(),
                         order_id = %update.order_id,
                         local_qty = order.traded_qty,
                         broker_qty = update.traded_qty,
+                        local_status = ?order.status,
+                        broker_status = ?update.status,
                         "OMS-GAP-02: stale broker snapshot reported traded_qty \
                          below the locally-recorded cumulative — downward copy \
-                         refused on non-terminal order; fill-delta baseline \
-                         preserved (a lowered baseline would double-emit a \
-                         FillEvent on the next WS redelivery)"
+                         refused on non-terminal order; status and fill-delta \
+                         baseline preserved (a lowered baseline would double-emit \
+                         a FillEvent on the next WS redelivery)"
                     );
                     order.needs_reconciliation = true;
                     order.updated_at_us = now_epoch_us();
                     continue;
+                }
+                let status_valid = order.status == update.status
+                    || is_valid_transition(order.status, update.status);
+                if status_valid {
+                    order.status = update.status;
+                } else {
+                    warn!(
+                        code = ErrorCode::OmsGapReconciliation.code_str(),
+                        order_id = %update.order_id,
+                        local_status = ?order.status,
+                        broker_status = ?update.status,
+                        "OMS-GAP-02: reconcile rejected invalid status regression \
+                         on non-terminal order — preserving local status and \
+                         keeping needs_reconciliation=true"
+                    );
                 }
                 order.traded_qty = update.traded_qty;
                 let price_valid = update.avg_traded_price.is_finite()
@@ -1901,7 +1909,7 @@ impl OrderManagementSystem {
                         || (update.traded_qty == 0 && update.avg_traded_price == 0.0));
                 if price_valid {
                     order.avg_traded_price = update.avg_traded_price;
-                    order.needs_reconciliation = false;
+                    order.needs_reconciliation = !status_valid;
                 } else {
                     warn!(
                         code = ErrorCode::OmsGapReconciliation.code_str(),

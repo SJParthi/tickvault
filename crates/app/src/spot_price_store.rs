@@ -1178,4 +1178,29 @@ mod tests {
         assert_eq!(s.latest_exchange_secs(1, NSE_EQ), Some(T0 + 399));
         assert_eq!(s.latest_paise(1, NSE_EQ), Some(400 * 100));
     }
+
+    #[test]
+    fn test_publish_metrics_and_future_time_capped_record_and_render_counts() {
+        let s = store();
+        // Record one tick whose exchange time (IST) is 300s ahead of UTC receipt time -> capped.
+        let receipt_nanos = (i64::from(T0) - IST_UTC_OFFSET_SECONDS_I64) * 1_000_000_000;
+        let outcome = s.record(42, NSE_EQ, 250.5, T0 + 300, receipt_nanos);
+        assert_eq!(outcome, RecordOutcome::Stored);
+        assert_eq!(s.future_time_capped(), 1);
+
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        metrics::with_local_recorder(&recorder, || {
+            s.publish_metrics();
+        });
+        let rendered = handle.render();
+        assert!(
+            rendered.contains(&format!("{TRACKED_GAUGE} 1")),
+            "expected tracked gauge == 1:\n{rendered}"
+        );
+        assert!(
+            rendered.contains(&format!("{FUTURE_TIME_CAPPED_COUNTER} 1")),
+            "expected future_time_capped counter == 1:\n{rendered}"
+        );
+    }
 }

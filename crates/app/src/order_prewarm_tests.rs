@@ -482,3 +482,28 @@ fn test_order_runtime_http_client_choose_order_client_calls_only_the_chosen_buil
     );
     assert!(order_runtime_http_client(false, "https://127.0.0.1/v2", calendar).is_ok());
 }
+
+#[tokio::test]
+async fn test_connect_any_addr_falls_through_refused_addr_to_live_listener() {
+    let live = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind live listener");
+    let live_addr = live.local_addr().expect("live addr");
+    let closed = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind closed listener");
+    let closed_addr = closed.local_addr().expect("closed addr");
+    drop(closed);
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let (stream, tcp_us) = connect_any_addr(&[closed_addr, live_addr], deadline)
+        .await
+        .expect("must fall through dead first address to live second address");
+    assert_eq!(stream.peer_addr().expect("peer addr"), live_addr);
+    assert!(tcp_us >= 0);
+
+    let err = connect_any_addr(&[closed_addr], Instant::now() + Duration::from_secs(2))
+        .await
+        .expect_err("all closed addresses must return connect_failed");
+    assert_eq!(err, "connect_failed");
+}
