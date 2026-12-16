@@ -353,7 +353,10 @@ pub const INDEX_CONSTITUENCY_TS_PIN_MARKER_PATH: &str =
 /// one-shot semantics are unit-testable without live QuestDB.
 #[must_use]
 pub fn index_constituency_migration_should_run(marker_path: &std::path::Path) -> bool {
-    !marker_path.exists()
+    match std::fs::read_to_string(marker_path) {
+        Ok(content) => content.trim().is_empty(),
+        Err(_) => true,
+    }
 }
 
 /// Ordering gate for the one-shot ts-pin TRUNCATE migration (FIX 13a,
@@ -545,7 +548,9 @@ pub async fn migrate_index_constituency_truncate_once_with_gate(
 // TEST-EXEMPT: network I/O orchestration (live QuestDB TRUNCATE) — see the public wrapper above.
 async fn migrate_index_constituency_truncate_once_inner(questdb_config: &QuestDbConfig) {
     let marker_path = std::path::Path::new(INDEX_CONSTITUENCY_TS_PIN_MARKER_PATH);
-    if !index_constituency_migration_should_run(marker_path) {
+    let should_run =
+        crate::off_worker::off_worker(|| index_constituency_migration_should_run(marker_path));
+    if !should_run {
         tracing::debug!(
             marker = INDEX_CONSTITUENCY_TS_PIN_MARKER_PATH,
             "index_constituency ts-pin migration already done on this deployment — skipping"
@@ -611,33 +616,65 @@ async fn migrate_index_constituency_truncate_once_inner(questdb_config: &QuestDb
         }
     }
 
-    // Best-effort marker write so subsequent boots skip the TRUNCATE. If it
-    // can't be written, the migration just repeats next boot (harmless — the
-    // table is immediately rewritten from CSV).
-    if let Some(parent) = marker_path.parent()
-        && let Err(err) = std::fs::create_dir_all(parent)
-    {
-        warn!(
-            ?err,
-            path = %parent.display(),
-            "index_constituency ts-pin migration: failed to create data/state/ dir for marker"
-        );
-        return;
+    // Best-effort durable marker write (off-worker: write_fresh -> rename ->
+    // sync_directory) so subsequent boots skip the TRUNCATE and a host crash
+    // never leaves a 0-byte marker. If it can't be written, the migration just
+    // repeats next boot (harmless — the table is immediately rewritten from CSV).
+    enum MarkerWriteErr {
+        CreateDir(std::io::Error),
+        Write(std::io::Error),
     }
-    if let Err(err) = std::fs::write(
-        marker_path,
-        "index_constituency ts-pin migration — legacy day-floored rows cleared on this deployment.\n",
-    ) {
-        warn!(
-            ?err,
-            path = INDEX_CONSTITUENCY_TS_PIN_MARKER_PATH,
-            "index_constituency ts-pin migration: failed to write marker (will repeat next boot)"
-        );
-    } else {
-        info!(
-            path = INDEX_CONSTITUENCY_TS_PIN_MARKER_PATH,
-            "index_constituency ts-pin migration complete — marker written"
-        );
+    let write_res = crate::off_worker::off_worker(|| -> Result<(), MarkerWriteErr> {
+        if let Some(parent) = marker_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(MarkerWriteErr::CreateDir)?;
+        }
+        let mut tmp_name = marker_path
+            .file_name()
+            .map(std::ffi::OsStr::to_os_string)
+            .unwrap_or_else(|| std::ffi::OsString::from("marker"));
+        tmp_name.push(".tmp");
+        let tmp = marker_path.with_file_name(tmp_name);
+        crate::wal_applied_watermark::write_fresh(
+            &tmp,
+            "index_constituency ts-pin migration — legacy day-floored rows cleared on this deployment.\n".as_bytes(),
+        )
+        .and_then(|()| std::fs::rename(&tmp, marker_path))
+        .and_then(|()| {
+            if let Some(parent) = marker_path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                crate::seal_spill::sync_directory(parent)?;
+            }
+            Ok(())
+        })
+        .map_err(MarkerWriteErr::Write)
+    });
+    match write_res {
+        Ok(()) => {
+            info!(
+                path = INDEX_CONSTITUENCY_TS_PIN_MARKER_PATH,
+                "index_constituency ts-pin migration complete — marker written"
+            );
+        }
+        Err(MarkerWriteErr::CreateDir(err)) => {
+            let parent = marker_path
+                .parent()
+                .unwrap_or_else(|| std::path::Path::new("."));
+            warn!(
+                ?err,
+                path = %parent.display(),
+                "index_constituency ts-pin migration: failed to create data/state/ dir for marker"
+            );
+        }
+        Err(MarkerWriteErr::Write(err)) => {
+            warn!(
+                ?err,
+                path = INDEX_CONSTITUENCY_TS_PIN_MARKER_PATH,
+                "index_constituency ts-pin migration: failed to write marker (will repeat next boot)"
+            );
+        }
     }
 }
 
@@ -991,7 +1028,7 @@ mod tests {
     /// send, so a malformed one (an unbalanced brace, a stale column name)
     /// fails here rather than silently at 08:00 against the real server.
     #[tokio::test]
-    async fn test_ensure_table_degrades_quietly_when_questdb_is_unreachable() {
+    async fn test_ensure_table_degrades_quietly_when_questdb_is_unreachable_without_panic() {
         ensure_index_constituency_table(&unreachable_questdb()).await;
     }
 
@@ -1005,7 +1042,7 @@ mod tests {
     /// on that the log line does not already carry, and a `Result` here would
     /// invite a `?` that aborts the rider.
     #[tokio::test]
-    async fn test_expiry_pass_degrades_quietly_when_questdb_is_unreachable() {
+    async fn test_expiry_pass_degrades_quietly_when_questdb_is_unreachable_without_panic() {
         // Completes rather than panicking or hanging — that IS the assertion.
         mark_missing_index_constituents_expired(
             &unreachable_questdb(),
@@ -1021,7 +1058,7 @@ mod tests {
     /// divergence there would mean the isolation path is exercised only in
     /// production, which is the wrong way round.
     #[tokio::test]
-    async fn test_expiry_pass_degrades_quietly_in_dry_run_mode_too() {
+    async fn test_expiry_pass_degrades_quietly_in_dry_run_mode_too_without_panic() {
         mark_missing_index_constituents_expired(
             &unreachable_questdb(),
             INDEX_CONSTITUENCY_FEED_DHAN,
@@ -1303,7 +1340,19 @@ mod tests {
             "migration must run when marker is absent"
         );
 
-        // Present → should skip.
+        // Crash-truncated 0-byte or whitespace-only marker → must still run.
+        std::fs::write(&marker, b"").expect("write empty marker");
+        assert!(
+            index_constituency_migration_should_run(&marker),
+            "migration must re-run when marker is 0 bytes"
+        );
+        std::fs::write(&marker, b"   \n").expect("write whitespace marker");
+        assert!(
+            index_constituency_migration_should_run(&marker),
+            "migration must re-run when marker is whitespace-only"
+        );
+
+        // Present with non-empty content → should skip.
         std::fs::write(&marker, b"done").expect("write marker");
         assert!(
             !index_constituency_migration_should_run(&marker),

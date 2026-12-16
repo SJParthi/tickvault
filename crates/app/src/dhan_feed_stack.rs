@@ -94,6 +94,7 @@ pub(crate) mod deferred_depth_pass;
 mod unbacked_depth;
 // Plan item J2 (2026-10-26): what the drain and its writer threads still
 // held at shutdown, counted rather than dropped silently.
+mod offload_spawn;
 mod shutdown_residue;
 // Live audit LH-05 (2026-10-29): the worst delivery delay split by segment
 // class (index/cash vs contracts), local /metrics only.
@@ -2437,7 +2438,26 @@ impl LiveIngest {
         &mut self,
         feed_health: Arc<tickvault_common::feed_health::FeedHealthRegistry>,
     ) -> std::io::Result<()> {
-        // SPAWN FIRST, SPLIT SECOND (2026-08-28, round-2 fix).
+        self.spawn_offload_writer_with(feed_health, |name, task| {
+            std::thread::Builder::new().name(name).spawn(task)
+        })
+    }
+
+    fn spawn_offload_writer_with<S>(
+        &mut self,
+        feed_health: Arc<tickvault_common::feed_health::FeedHealthRegistry>,
+        spawn_thread: S,
+    ) -> std::io::Result<()>
+    where
+        S: FnMut(
+            String,
+            Box<dyn FnOnce() + Send + 'static>,
+        ) -> std::io::Result<std::thread::JoinHandle<()>>,
+    {
+        // SPAWN BOTH FIRST, SPLIT SECOND (2026-08-28 round-2 fix; extended
+        // 2026-12-16 to BOTH threads so a failed rescue-thread spawn cannot
+        // leave the primary writer thread running and orphaned with an
+        // already-split `self.writer`).
         //
         // This used to split the writer and THEN spawn, with the `?` on the
         // spawn. A failed spawn — `EAGAIN`, `RLIMIT_NPROC`, a thread-starved
@@ -2449,95 +2469,77 @@ impl LiveIngest {
         // meanwhile logged that the flush "stays ON the frame drain" — the
         // precise opposite of what had happened.
         //
-        // The fix is ordering, not recovery: the thread is created first and
-        // parks on a one-shot, and the writer is split only once the thread
-        // provably exists. There is no window in which a half-split writer can
-        // be reached, so no reversal is needed and none can be forgotten.
+        // The fix is ordering, not recovery: BOTH threads are created first
+        // and park on one-shot `sync_channel(1)` starters, and the writer is
+        // split only once BOTH threads provably exist. If thread #2 fails to
+        // spawn after thread #1 spawned, `sink_tx` is dropped and thread #1
+        // is joined immediately so ZERO mutation reaches `self.writer` and no
+        // background thread is orphaned.
         let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
         let (sink_tx, sink_rx) = std::sync::mpsc::sync_channel::<(
             tickvault_storage::tick_persistence::TickWriterSink,
             shutdown_residue::OffloadQueue<tickvault_storage::tick_persistence::FlushBatch>,
         )>(1);
-        let handle = std::thread::Builder::new()
-            .name("tv-tick-writer".to_owned())
-            .spawn(move || {
-                // Parks until the caller hands over. `Err` means the caller
-                // went away between the spawn and the hand-off, which is not a
-                // failure to report — there is simply nothing to write.
-                let Ok((mut sink, queue)) = sink_rx.recv() else {
-                    return;
-                };
-                // `recv` ends only when every sender is dropped, i.e. when the
-                // drain itself is gone. There is no other exit, deliberately:
-                // a writer that could stop on its own would leave the producer
-                // handing rows to a closed queue.
-                while let Some(mut batch) = queue.next() {
-                    // `tv_task_busy_seconds{task="tick_writer"}` grows while a
-                    // write is stuck on QuestDB; 0 while idle (2026-10-02).
-                    tickvault_storage::hot_path_telemetry::busy_begin_at(
-                        tickvault_storage::hot_path_telemetry::HotTask::TickWriter,
-                        std::time::Instant::now(),
-                    );
-                    let landed = sink.write(&mut batch);
-                    // Landed or rescued: no longer the shutdown's to count.
-                    queue.finished();
-                    tickvault_storage::hot_path_telemetry::busy_end_at(
-                        tickvault_storage::hot_path_telemetry::HotTask::TickWriter,
-                        std::time::Instant::now(),
-                    );
-                    report_tick_persistence(landed > 0);
-                    feed_health.record_ticks(
-                        Feed::Dhan,
-                        landed as u64,
-                        chrono::Utc::now()
-                            .timestamp_nanos_opt()
-                            .unwrap_or(0)
-                            .saturating_add(tickvault_common::constants::IST_UTC_OFFSET_NANOS),
-                    );
-                }
-                info!("tick writer thread exiting — the drain closed its queue");
-                // Last act: tell shutdown the queue is fully drained.
-                //
-                // The result is HANDLED, not discarded, and the crate leaves no
-                // third option — `lib.rs` denies `unused_must_use` AND
-                // `clippy::let_underscore_must_use`, so both `drop(...)` and
-                // `let _ = ...` are rejected here by design. That is the right
-                // rule: a failed send is not nothing, it means the receiver
-                // gave up first.
-                //
-                // Which is worth a line, because it is the one case where the
-                // shutdown's own error over-reports: it will already have said
-                // the writer "did not finish", and this says it did — just too
-                // late. Debug rather than warn, since by then the operator has
-                // the louder message and the spill path has the rows.
-                if done_tx.send(()).is_err() {
-                    tracing::debug!(
-                        "tick writer finished AFTER the shutdown grace expired — \
+        let mut spawner = offload_spawn::OffloadThreadSpawner::new(spawn_thread);
+        let handle = spawner.name("tv-tick-writer".to_owned()).spawn(move || {
+            // Parks until the caller hands over. `Err` means the caller
+            // went away between the spawn and the hand-off (including a
+            // failed rescue-thread spawn), which is not a failure to
+            // report — there is simply nothing to write.
+            let Ok((mut sink, queue)) = sink_rx.recv() else {
+                return;
+            };
+            // `recv` ends only when every sender is dropped, i.e. when the
+            // drain itself is gone. There is no other exit, deliberately:
+            // a writer that could stop on its own would leave the producer
+            // handing rows to a closed queue.
+            while let Some(mut batch) = queue.next() {
+                // `tv_task_busy_seconds{task="tick_writer"}` grows while a
+                // write is stuck on QuestDB; 0 while idle (2026-10-02).
+                tickvault_storage::hot_path_telemetry::busy_begin_at(
+                    tickvault_storage::hot_path_telemetry::HotTask::TickWriter,
+                    std::time::Instant::now(),
+                );
+                let landed = sink.write(&mut batch);
+                // Landed or rescued: no longer the shutdown's to count.
+                queue.finished();
+                tickvault_storage::hot_path_telemetry::busy_end_at(
+                    tickvault_storage::hot_path_telemetry::HotTask::TickWriter,
+                    std::time::Instant::now(),
+                );
+                report_tick_persistence(landed > 0);
+                feed_health.record_ticks(
+                    Feed::Dhan,
+                    landed as u64,
+                    chrono::Utc::now()
+                        .timestamp_nanos_opt()
+                        .unwrap_or(0)
+                        .saturating_add(tickvault_common::constants::IST_UTC_OFFSET_NANOS),
+                );
+            }
+            info!("tick writer thread exiting — the drain closed its queue");
+            // Last act: tell shutdown the queue is fully drained.
+            //
+            // The result is HANDLED, not discarded, and the crate leaves no
+            // third option — `lib.rs` denies `unused_must_use` AND
+            // `clippy::let_underscore_must_use`, so both `drop(...)` and
+            // `let _ = ...` are rejected here by design. That is the right
+            // rule: a failed send is not nothing, it means the receiver
+            // gave up first.
+            //
+            // Which is worth a line, because it is the one case where the
+            // shutdown's own error over-reports: it will already have said
+            // the writer "did not finish", and this says it did — just too
+            // late. Debug rather than warn, since by then the operator has
+            // the louder message and the spill path has the rows.
+            if done_tx.send(()).is_err() {
+                tracing::debug!(
+                    "tick writer finished AFTER the shutdown grace expired — \
                          the timeout already reported; the rows are accounted for"
-                    );
-                }
-            })?;
-        // The thread exists. Splitting is now safe.
-        let placeholder = TickWriter::for_test(Feed::Dhan);
-        let live = std::mem::replace(&mut self.writer, placeholder);
-        let (producer, sink, rx) = live.split_for_offload();
-        self.writer = producer;
-        self.writer_offloaded = true;
-        let queue = shutdown_residue::OffloadQueue::new(rx, |b| {
-            (b.non_cas_rows() as u64, b.has_unbacked_rows())
-        });
-        self.writer_queue = Some(queue.clone());
-        if sink_tx.send((sink, queue)).is_err() {
-            // Unreachable: the thread parks on this receive as its first act
-            // and cannot have exited. Reported rather than ignored, because if
-            // it ever happens the writer is split with no thread — the exact
-            // state this ordering exists to make impossible.
-            error!(
-                code = ErrorCode::HotPath02WriterQueueDrop.code_str(),
-                "the tick writer thread vanished before the hand-off — the writer is split \
-                 with nothing on the other end and every flush will rescue to the spill tier"
-            );
-        }
+                );
+            }
+        })?;
+        let rollback = offload_spawn::ParkedWriterRollback::new(sink_tx, handle, "tick");
 
         // Rescue thread (2026-08-28). Separate from the writer thread above,
         // because it exists for the two cases that thread CANNOT serve: its
@@ -2555,37 +2557,75 @@ impl LiveIngest {
         // calls it only trips after the hand-off queue has been full for
         // several consecutive flushes, i.e. only when the disk is already
         // wedged. It ran on 2026-08-28 and rescued 308,818 rows.
+        let (rescue_start_tx, rescue_start_rx) = std::sync::mpsc::sync_channel::<(
+            tickvault_storage::tick_persistence::TickRescueSink,
+            shutdown_residue::OffloadQueue<tickvault_storage::tick_persistence::RescueBatch>,
+        )>(1);
+        let rescue_handle = spawner.name("tv-tick-rescue".to_owned()).spawn(move || {
+            let Ok((rescue_sink, rescue_queue)) = rescue_start_rx.recv() else {
+                return;
+            };
+            while let Some(batch) = rescue_queue.next() {
+                rescue_sink.rescue(&batch);
+                // Rows are spilled or marked by now: report done before
+                // the housekeeping below, so a shutdown deadline never
+                // counts this batch as abandoned (PF-4 review round 2).
+                rescue_queue.finished();
+                // PF-4 review round 1: the spent batch goes back to the
+                // drain's spare lane, cleared (its name pins dropped)
+                // here, so a stall does not make the drain reserve a
+                // fresh batch for every rescue.
+                rescue_sink.recycle(batch);
+            }
+            info!("tick rescue thread exiting — the drain closed its queue");
+        })?;
+
+        // Both threads exist. Splitting is now safe.
+        let placeholder = TickWriter::for_test(Feed::Dhan);
+        let live = std::mem::replace(&mut self.writer, placeholder);
+        let (producer, sink, rx) = live.split_for_offload();
+        self.writer = producer;
+        self.writer_offloaded = true;
+        let queue = shutdown_residue::OffloadQueue::new(rx, |b| {
+            (b.non_cas_rows() as u64, b.has_unbacked_rows())
+        });
+        self.writer_queue = Some(queue.clone());
+        let (handed_off, handle) = rollback.handoff((sink, queue));
+        if !handed_off {
+            // Unreachable: the thread parks on this receive as its first act
+            // and cannot have exited. Reported rather than ignored, because if
+            // it ever happens the writer is split with no thread — the exact
+            // state this ordering exists to make impossible.
+            error!(
+                code = ErrorCode::HotPath02WriterQueueDrop.code_str(),
+                "the tick writer thread vanished before the hand-off — the writer is split \
+                 with nothing on the other end and every flush will rescue to the spill tier"
+            );
+        }
+
         let (rescue_sink, rescue_rx) = self.writer.split_rescue_offload();
         // `RescueBatch::non_cas_rows` and `has_unbacked_rows` let an abandoned
         // rescue thread be counted in tick rows only (CAS rows stay isolated).
         let rescue_queue = shutdown_residue::OffloadQueue::new(rescue_rx, |b| {
             (b.non_cas_rows() as u64, b.has_unbacked_rows())
         });
-        // Stored only after the thread exists (2026-11-07 review): on a spawn
-        // failure the closure's copy and this local copy are both dropped, the
-        // receiver closes, and the producer's rescue falls back inline instead
-        // of queueing rows nobody will read.
+        // Stored only once hand-off succeeds: if the parked rescue thread
+        // somehow vanished before `recv()`, close rescue offload immediately
+        // so the producer falls back inline instead of queueing rows nobody
+        // will read.
         let rescue_queue_handle = rescue_queue.clone();
-        let rescue_handle = std::thread::Builder::new()
-            .name("tv-tick-rescue".to_owned())
-            .spawn(move || {
-                while let Some(batch) = rescue_queue.next() {
-                    rescue_sink.rescue(&batch);
-                    // Rows are spilled or marked by now: report done before
-                    // the housekeeping below, so a shutdown deadline never
-                    // counts this batch as abandoned (PF-4 review round 2).
-                    rescue_queue.finished();
-                    // PF-4 review round 1: the spent batch goes back to the
-                    // drain's spare lane, cleared (its name pins dropped)
-                    // here, so a stall does not make the drain reserve a
-                    // fresh batch for every rescue.
-                    rescue_sink.recycle(batch);
-                }
-                info!("tick rescue thread exiting — the drain closed its queue");
-            })?;
-        self.rescue_queue = Some(rescue_queue_handle);
+        if rescue_start_tx.send((rescue_sink, rescue_queue)).is_err() {
+            error!(
+                code = ErrorCode::HotPath02WriterQueueDrop.code_str(),
+                "the tick rescue thread vanished before the hand-off — closing rescue offload \
+                 so rescues fall back inline"
+            );
+            self.writer.close_rescue_offload();
+        } else {
+            self.rescue_queue = Some(rescue_queue_handle);
+        }
         self.rescue_thread = Some(rescue_handle);
-        self.writer_thread = Some(handle);
+        self.writer_thread = handle;
         self.writer_done = Some(done_rx);
         Ok(())
     }
@@ -2650,6 +2690,7 @@ impl LiveIngest {
     pub fn close_offload_queues(&mut self) {
         self.writer.close_offload();
         self.writer_offloaded = false;
+        self.pending_rows = 0;
         let dropped = self.writer.discard_pending();
         if dropped > 0 {
             warn!(
@@ -9631,12 +9672,25 @@ impl DepthIngest {
     /// must not silently fall back to the synchronous flush, because that is
     /// the defect this removes.
     pub fn spawn_offload_writer(&mut self) -> std::io::Result<()> {
-        // SPAWN FIRST, SPLIT SECOND — same ordering as the tick writer, and for
-        // the same reason. See `LiveIngest::spawn_offload_writer` for the full
-        // account: a split-then-spawn that fails leaves a producer with no
-        // sender and an open queue with nothing behind it, so every flush
-        // rescues to the spill tier until the cap is reached and rows are then
-        // dropped outright — while the boot handler logs the opposite.
+        self.spawn_offload_writer_with(|name, task| {
+            std::thread::Builder::new().name(name).spawn(task)
+        })
+    }
+
+    fn spawn_offload_writer_with<S>(&mut self, spawn_thread: S) -> std::io::Result<()>
+    where
+        S: FnMut(
+            String,
+            Box<dyn FnOnce() + Send + 'static>,
+        ) -> std::io::Result<std::thread::JoinHandle<()>>,
+    {
+        // SPAWN BOTH FIRST, SPLIT SECOND — same ordering as the tick writer,
+        // and for the same reason. See `LiveIngest::spawn_offload_writer` for
+        // the full account: BOTH `tv-depth-writer` and `tv-depth-rescue` park
+        // on one-shot `sync_channel(1)` starters BEFORE `split_for_offload()`
+        // or `split_rescue_offload()` mutates `self.writer`. A failed spawn of
+        // either thread leaves `self.writer` untouched and joins any already-
+        // parked primary writer thread so ZERO background thread is orphaned.
         //
         // On this path the consequence is worse, because depth is ~24x the tick
         // row volume: the 512 MiB depth spill cap is minutes away at full rate.
@@ -9645,46 +9699,73 @@ impl DepthIngest {
             tickvault_storage::depth_persistence::DepthWriterSink,
             shutdown_residue::OffloadQueue<tickvault_storage::depth_persistence::DepthFlushBatch>,
         )>(1);
-        let handle = std::thread::Builder::new()
-            .name("tv-depth-writer".to_owned())
-            .spawn(move || {
-                let Ok((mut sink, queue)) = sink_rx.recv() else {
-                    return;
-                };
-                // `next` ends only when every sender is dropped, i.e. when the
-                // drain itself is gone. There is no other exit, deliberately: a
-                // writer that could stop on its own would leave the producer
-                // handing rows to a closed queue. The queue records the batch
-                // in flight so an abandoned thread is counted in rows (J2 twin,
-                // 2026-11-07).
-                while let Some(mut batch) = queue.next() {
-                    tickvault_storage::hot_path_telemetry::busy_begin_at(
-                        tickvault_storage::hot_path_telemetry::HotTask::DepthWriter,
-                        std::time::Instant::now(),
-                    );
-                    let _landed = sink.write(&mut batch);
-                    // Landed or rescued: no longer the shutdown's to count.
-                    queue.finished();
-                    tickvault_storage::hot_path_telemetry::busy_end_at(
-                        tickvault_storage::hot_path_telemetry::HotTask::DepthWriter,
-                        std::time::Instant::now(),
-                    );
-                }
-                info!("depth writer thread exiting — the drain closed its queue");
-                if done_tx.send(()).is_err() {
-                    tracing::debug!(
-                        "depth writer finished AFTER the shutdown grace expired — \
+        let mut spawner = offload_spawn::OffloadThreadSpawner::new(spawn_thread);
+        let handle = spawner.name("tv-depth-writer".to_owned()).spawn(move || {
+            let Ok((mut sink, queue)) = sink_rx.recv() else {
+                return;
+            };
+            // `next` ends only when every sender is dropped, i.e. when the
+            // drain itself is gone. There is no other exit, deliberately: a
+            // writer that could stop on its own would leave the producer
+            // handing rows to a closed queue. The queue records the batch
+            // in flight so an abandoned thread is counted in rows (J2 twin,
+            // 2026-11-07).
+            while let Some(mut batch) = queue.next() {
+                tickvault_storage::hot_path_telemetry::busy_begin_at(
+                    tickvault_storage::hot_path_telemetry::HotTask::DepthWriter,
+                    std::time::Instant::now(),
+                );
+                let _landed = sink.write(&mut batch);
+                // Landed or rescued: no longer the shutdown's to count.
+                queue.finished();
+                tickvault_storage::hot_path_telemetry::busy_end_at(
+                    tickvault_storage::hot_path_telemetry::HotTask::DepthWriter,
+                    std::time::Instant::now(),
+                );
+            }
+            info!("depth writer thread exiting — the drain closed its queue");
+            if done_tx.send(()).is_err() {
+                tracing::debug!(
+                    "depth writer finished AFTER the shutdown grace expired — \
                          the timeout already reported; the rows are accounted for"
-                    );
-                }
-            })?;
+                );
+            }
+        })?;
+        let rollback = offload_spawn::ParkedWriterRollback::new(sink_tx, handle, "depth");
+
+        // Rescue thread (2026-08-28) — the depth twin of `tv-tick-rescue`,
+        // on the writer that carries 24x the rows. Same reason it cannot ride
+        // the queue above: it exists for the cases where that queue is full or
+        // its thread is gone.
+        let (rescue_start_tx, rescue_start_rx) = std::sync::mpsc::sync_channel::<(
+            tickvault_storage::depth_persistence::DepthRescueSink,
+            shutdown_residue::OffloadQueue<tickvault_storage::depth_persistence::DepthRescueBatch>,
+        )>(1);
+        let rescue_handle = spawner.name("tv-depth-rescue".to_owned()).spawn(move || {
+            let Ok((rescue_sink, rescue_queue)) = rescue_start_rx.recv() else {
+                return;
+            };
+            while let Some(batch) = rescue_queue.next() {
+                rescue_sink.rescue(&batch);
+                // Spilled or marked by now: done before the housekeeping
+                // below, so a deadline never counts it abandoned.
+                rescue_queue.finished();
+                // PF-4b: the spent staged batch goes back to the drain's
+                // spare lane, cleared (its name pins dropped) here.
+                rescue_sink.recycle(batch);
+            }
+            info!("depth rescue thread exiting — the drain closed its queue");
+        })?;
+
+        // Both threads exist. Splitting is now safe.
         let placeholder = DepthWriter::placeholder_for_offload_swap(Feed::Dhan);
         let live = std::mem::replace(&mut self.writer, placeholder);
         let (producer, sink, rx) = live.split_for_offload();
         self.writer = producer;
         let queue = shutdown_residue::OffloadQueue::new(rx, shutdown_residue::measure_depth_flush);
         self.writer_queue = Some(queue.clone());
-        if sink_tx.send((sink, queue)).is_err() {
+        let (handed_off, handle) = rollback.handoff((sink, queue));
+        if !handed_off {
             error!(
                 code = ErrorCode::HotPath02WriterQueueDrop.code_str(),
                 "the depth writer thread vanished before the hand-off — the writer is split \
@@ -9692,35 +9773,26 @@ impl DepthIngest {
             );
         }
 
-        // Rescue thread (2026-08-28) — the depth twin of `tv-tick-rescue`,
-        // on the writer that carries 24x the rows. Same reason it cannot ride
-        // the queue above: it exists for the cases where that queue is full or
-        // its thread is gone.
         let (rescue_sink, rescue_rx) = self.writer.split_rescue_offload();
         let rescue_queue =
             shutdown_residue::OffloadQueue::new(rescue_rx, shutdown_residue::measure_depth_rescue);
-        // Stored only after the thread exists (2026-11-07 review): on a spawn
-        // failure the closure's copy and this local copy are both dropped, the
-        // receiver closes, and the producer's rescue falls back inline instead
-        // of queueing rows nobody will read.
+        // Stored only once hand-off succeeds: if the parked rescue thread
+        // somehow vanished before `recv()`, close rescue offload immediately
+        // so the producer falls back inline instead of queueing rows nobody
+        // will read.
         let rescue_queue_handle = rescue_queue.clone();
-        let rescue_handle = std::thread::Builder::new()
-            .name("tv-depth-rescue".to_owned())
-            .spawn(move || {
-                while let Some(batch) = rescue_queue.next() {
-                    rescue_sink.rescue(&batch);
-                    // Spilled or marked by now: done before the housekeeping
-                    // below, so a deadline never counts it abandoned.
-                    rescue_queue.finished();
-                    // PF-4b: the spent staged batch goes back to the drain's
-                    // spare lane, cleared (its name pins dropped) here.
-                    rescue_sink.recycle(batch);
-                }
-                info!("depth rescue thread exiting — the drain closed its queue");
-            })?;
-        self.rescue_queue = Some(rescue_queue_handle);
+        if rescue_start_tx.send((rescue_sink, rescue_queue)).is_err() {
+            error!(
+                code = ErrorCode::HotPath02WriterQueueDrop.code_str(),
+                "the depth rescue thread vanished before the hand-off — closing rescue offload \
+                 so rescues fall back inline"
+            );
+            self.writer.close_rescue_offload();
+        } else {
+            self.rescue_queue = Some(rescue_queue_handle);
+        }
         self.rescue_thread = Some(rescue_handle);
-        self.writer_thread = Some(handle);
+        self.writer_thread = handle;
         self.writer_done = Some(done_rx);
         Ok(())
     }
@@ -31965,7 +32037,36 @@ mod late_seed_tests {
     fn report_unfolded_wal_frames_is_silent_on_an_empty_batch() {
         // A boot with nothing to recover is the normal case. Reporting there
         // would make the loss line meaningless by printing it every morning.
-        report_unfolded_wal_frames(&[], "plan_failed");
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let read_dropped = || -> u64 {
+            handle
+                .render()
+                .lines()
+                .find_map(|l| {
+                    l.strip_prefix(
+                        "tv_ws_frame_wal_reinjected_dropped_total{ws_type=\"live_feed\"} ",
+                    )
+                })
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(0)
+        };
+        let before = read_dropped();
+        metrics::with_local_recorder(&recorder, || {
+            report_unfolded_wal_frames(&[], "plan_failed");
+        });
+        let after = read_dropped();
+        assert_eq!(
+            after.saturating_sub(before),
+            0,
+            "an empty unfolded WAL batch must not increment tv_ws_frame_wal_reinjected_dropped_total"
+        );
+        assert!(
+            !handle
+                .render()
+                .contains("tv_ws_frame_wal_reinjected_dropped_total"),
+            "an empty unfolded WAL batch must not register the dropped counter series"
+        );
     }
 
     #[test]
@@ -32386,200 +32487,7 @@ mod depth20_layout_wiring_tests {
 }
 
 #[cfg(test)]
-mod deaf_socket_gauge_scope_tests {
-    use super::{
-        DhanEndpointType, PER_CONN_LAST_TICK_MILLIS, record_connection_tick,
-        session_open_utc_millis, slot_delivery_age_secs, worst_connection_tick_age_secs,
-        worst_connection_tick_age_secs_with,
-    };
-    use std::sync::atomic::Ordering;
-
-    /// `PER_CONN_LAST_TICK_MILLIS` is process-global and every test here seeds
-    /// ALL of it, so running two in parallel makes each stomp the other's
-    /// fixture. Caught on the first run of this module: the depth-200 case
-    /// failed in the suite and passed alone. Serialized behind one lock, the
-    /// same shape `tv_api_token_prod_guard.rs` uses for the env-var races.
-    /// Poisoning is tolerated — a panicking sibling must not cascade.
-    static SLOTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    fn lock_slots() -> std::sync::MutexGuard<'static, ()> {
-        SLOTS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    /// Seeds every slot to `now` so the assertions below are deterministic
-    /// despite `PER_CONN_LAST_TICK_MILLIS` being process-global.
-    fn seed_all_fresh(now_millis: i64) {
-        for slot in &PER_CONN_LAST_TICK_MILLIS {
-            slot.store(now_millis, Ordering::Relaxed);
-        }
-    }
-
-    /// The 2026-09-02 false page, pinned.
-    ///
-    /// A depth-200 socket carries ONE option contract. It went 56 minutes
-    /// without a frame because the strike was quiet, and the alarm called the
-    /// socket deaf — flipping seven times in an hour. Silence on a
-    /// one-instrument socket is not evidence about the socket.
-    #[test]
-    fn a_silent_depth200_socket_does_not_drive_the_worst_age() {
-        let _guard = lock_slots();
-        let now = 1_800_000_000_000_i64;
-        seed_all_fresh(now);
-        let d200 = DhanEndpointType::Depth200.jitter_base();
-        // One hour of silence on a depth-200 slot.
-        record_connection_tick(d200, now - 3_600_000);
-
-        let worst = worst_connection_tick_age_secs(now).expect("some slot has ticked");
-        assert!(
-            worst < 60,
-            "a quiet depth-200 contract must not drive the deaf-socket gauge; got {worst}s"
-        );
-    }
-
-    /// The other half: the gauge must still catch what it exists for. A
-    /// main-feed socket carries thousands of instruments, so silence there is
-    /// genuinely diagnostic and MUST still be reported.
-    #[test]
-    fn a_silent_main_feed_socket_still_drives_the_worst_age() {
-        let _guard = lock_slots();
-        let now = 1_800_000_000_000_i64;
-        seed_all_fresh(now);
-        let main = DhanEndpointType::MainFeed.jitter_base();
-        record_connection_tick(main, now - 3_600_000);
-
-        let worst = worst_connection_tick_age_secs(now).expect("some slot has ticked");
-        assert_eq!(
-            worst, 3_600,
-            "a silent MAIN-FEED socket is the case this gauge exists for"
-        );
-    }
-
-    /// Depth-20 carries up to 50 instruments, so it keeps its place too.
-    #[test]
-    fn a_silent_depth20_socket_still_drives_the_worst_age() {
-        let _guard = lock_slots();
-        let now = 1_800_000_000_000_i64;
-        seed_all_fresh(now);
-        let d20 = DhanEndpointType::Depth20.jitter_base();
-        record_connection_tick(d20, now - 1_800_000);
-
-        let worst = worst_connection_tick_age_secs(now).expect("some slot has ticked");
-        assert_eq!(worst, 1_800, "depth-20 silence stays diagnostic");
-    }
-
-    /// 2026-09-26: the depth account's depth-200 slots (21..26) carry one
-    /// contract each too, so the same exclusion must cover them. Its depth-20
-    /// slots (16..21) stay diagnostic, like the primary account's.
-    #[test]
-    fn the_depth_accounts_slots_follow_the_same_rules() {
-        use tickvault_core::websocket::pool_budget::DhanAccount;
-        let _guard = lock_slots();
-        let now = 1_800_000_000_000_i64;
-
-        seed_all_fresh(now);
-        let depth_d200 = DhanAccount::Depth.jitter_base(DhanEndpointType::Depth200);
-        assert_eq!(depth_d200, 21);
-        record_connection_tick(depth_d200 + 4, now - 3_600_000);
-        let worst = worst_connection_tick_age_secs(now).expect("some slot has ticked");
-        assert!(
-            worst < 60,
-            "a quiet depth-account depth-200 contract must not drive the gauge; got {worst}s"
-        );
-
-        seed_all_fresh(now);
-        let depth_d20 = DhanAccount::Depth.jitter_base(DhanEndpointType::Depth20);
-        assert_eq!(depth_d20, 16);
-        record_connection_tick(depth_d20, now - 1_800_000);
-        let worst = worst_connection_tick_age_secs(now).expect("some slot has ticked");
-        assert_eq!(
-            worst, 1_800,
-            "depth-account depth-20 silence stays diagnostic"
-        );
-    }
-
-    /// 2026-10-12 (a Monday) 10:00:00 IST and 09:15:00 IST, as UTC epoch ms.
-    const TEN_AM_IST_MS: i64 = 1_791_779_400_000;
-    const OPEN_IST_MS: i64 = 1_791_776_700_000;
-
-    #[test]
-    fn test_session_open_utc_millis_is_0915_ist_of_the_same_ist_day() {
-        assert_eq!(session_open_utc_millis(TEN_AM_IST_MS), OPEN_IST_MS);
-        assert_eq!(session_open_utc_millis(OPEN_IST_MS), OPEN_IST_MS);
-        // 23:59 IST the same day still maps to that day's open.
-        let late = OPEN_IST_MS + (14 * 3_600 + 44 * 60) * 1_000;
-        assert_eq!(session_open_utc_millis(late), OPEN_IST_MS);
-        // 00:01 IST the next day maps to the next open.
-        let next = OPEN_IST_MS + (14 * 3_600 + 46 * 60) * 1_000;
-        assert_eq!(session_open_utc_millis(next), OPEN_IST_MS + 86_400_000);
-    }
-
-    #[test]
-    fn test_slot_delivery_age_secs_never_delivering_socket_ages_from_subscribe_or_open() {
-        // Delivered: the last frame wins, as before.
-        assert_eq!(
-            slot_delivery_age_secs(TEN_AM_IST_MS, TEN_AM_IST_MS - 7_000, Some(1)),
-            Some(7)
-        );
-        // Never subscribed: an unused slot is not a fault.
-        assert_eq!(slot_delivery_age_secs(TEN_AM_IST_MS, 0, None), None);
-        // Dialled at 08:30, nothing by 10:00: aged from 09:15, not 08:30.
-        let dialled_0830 = OPEN_IST_MS - 45 * 60 * 1_000;
-        assert_eq!(
-            slot_delivery_age_secs(TEN_AM_IST_MS, 0, Some(dialled_0830)),
-            Some(45 * 60)
-        );
-        // Before 09:15 the pre-open silence is not a fault.
-        assert_eq!(
-            slot_delivery_age_secs(OPEN_IST_MS - 60_000, 0, Some(dialled_0830)),
-            None
-        );
-        // Subscribed mid-session: aged from the subscribe.
-        assert_eq!(
-            slot_delivery_age_secs(TEN_AM_IST_MS, 0, Some(TEN_AM_IST_MS - 600_000)),
-            Some(600)
-        );
-        // A clock stepped back reads 0, never a wrapped huge age.
-        assert_eq!(
-            slot_delivery_age_secs(TEN_AM_IST_MS, TEN_AM_IST_MS + 5_000, None),
-            Some(0)
-        );
-    }
-
-    /// PR54, pinned: a depth-20 socket that subscribed at the morning dial and
-    /// never sent a frame drives the deaf-socket gauge. Before PR54 it was
-    /// skipped as "never ticked" and paged nothing.
-    #[test]
-    fn test_worst_connection_tick_age_secs_with_a_never_delivering_depth20_socket_pages() {
-        let _guard = lock_slots();
-        let now = TEN_AM_IST_MS;
-        let dead_d20 = DhanEndpointType::Depth20.jitter_base() + 1;
-        let quiet_d200 = DhanEndpointType::Depth200.jitter_base() + 1;
-        seed_all_fresh(now);
-        PER_CONN_LAST_TICK_MILLIS[usize::from(dead_d20)].store(0, Ordering::Relaxed);
-        PER_CONN_LAST_TICK_MILLIS[usize::from(quiet_d200)].store(0, Ordering::Relaxed);
-        let dialled_0900 = OPEN_IST_MS - 15 * 60 * 1_000;
-        let subscribed =
-            |slot: u8| (slot == dead_d20 || slot == quiet_d200).then_some(dialled_0900);
-        assert_eq!(
-            worst_connection_tick_age_secs_with(now, subscribed),
-            Some(45 * 60),
-            "the never-delivering depth-20 socket is 45 minutes deaf at 10:00"
-        );
-        // Without its subscribe stamp it is an unused slot, skipped as before.
-        assert_eq!(
-            worst_connection_tick_age_secs_with(now, |_| None),
-            Some(0),
-            "an unused slot never drives the gauge"
-        );
-        // A depth-200 slot stays excluded even when it never delivered.
-        let only_d200 = |slot: u8| (slot == quiet_d200).then_some(dialled_0900);
-        PER_CONN_LAST_TICK_MILLIS[usize::from(dead_d20)].store(now, Ordering::Relaxed);
-        assert_eq!(worst_connection_tick_age_secs_with(now, only_d200), Some(0));
-        seed_all_fresh(now);
-    }
-}
+mod deaf_socket_gauge_scope_tests;
 
 /// The per-connection delivery rows the operator console reads.
 #[cfg(test)]
@@ -33934,3 +33842,6 @@ mod shutdown_before_dial_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod wave31_offload_tests;

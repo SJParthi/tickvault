@@ -104,8 +104,17 @@ fn test_check_order_in_segment_boundary_i32_max_overflow_and_isolation() {
 fn test_record_fill_boundary_extreme_prices_and_lots() {
     let mut engine = RiskEngine::new(2.0, 100, 1_000_000.0);
 
-    // Non-positive, NaN, Inf, and zero-lot fills are rejected/no-op.
-    for bad_price in [0.0, -0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+    // Non-positive, NaN, Inf, > MAX_PLAUSIBLE_MARK_PRICE, and zero-lot fills are rejected/no-op.
+    for bad_price in [
+        0.0,
+        -0.0,
+        -1.0,
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        RiskEngine::MAX_PLAUSIBLE_MARK_PRICE + 1.0,
+        f64::MAX,
+    ] {
         engine.record_fill(1001, 5, bad_price, 25);
     }
     engine.record_fill(1001, 0, 100.0, 25);
@@ -151,10 +160,29 @@ fn test_record_fill_in_segment_boundary_saturation_denominator_and_pnl_overflow_
     );
 
     // BUG-5b part 2: realized P&L overflow must fail CLOSED by latching a halt
-    // while keeping total_realized_pnl finite.
+    // while keeping total_realized_pnl finite. Seed the extreme entry via
+    // restore_safety_state since record_fill_in_segment rejects implausible
+    // fill prices (> MAX_PLAUSIBLE_MARK_PRICE) up front.
     let mut halt_engine = RiskEngine::new(2.0, 100, 1_000_000.0);
     assert!(!halt_engine.is_halted());
-    halt_engine.record_fill_in_segment(601, ExchangeSegment::NseFno, 1, f64::MAX / 2.0, 25);
+    let snap = tickvault_trading::safety_state::RiskSafetySnapshot {
+        total_realized_pnl: 0.0,
+        halted: false,
+        halt_reason: None,
+        positions: vec![tickvault_trading::safety_state::PositionSnapshotEntry {
+            security_id: 601,
+            exchange_segment: ExchangeSegment::NseFno,
+            info: tickvault_trading::risk::PositionInfo {
+                net_lots: 1,
+                avg_entry_price: f64::MAX / 2.0,
+                realized_pnl: 0.0,
+                lot_size: 25,
+            },
+        }],
+    };
+    halt_engine
+        .restore_safety_state(&snap)
+        .expect("finite snapshot restores");
     halt_engine.record_fill_in_segment(601, ExchangeSegment::NseFno, -1, 1.0, 25);
     assert!(
         halt_engine.total_realized_pnl().is_finite(),

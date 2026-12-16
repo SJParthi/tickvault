@@ -183,6 +183,17 @@ pub fn muhurat_phase(now_utc: DateTime<Utc>, schedule: &MuhuratSchedule) -> Muhu
             }
         };
     }
+    if let Some(yesterday) = today.pred_opt()
+        && let Some(session) = schedule.sessions.iter().find(|s| s.date == yesterday)
+    {
+        let (box_start, box_stop) = box_window_utc(session);
+        if now_utc >= box_start && now_utc <= box_stop {
+            return MuhuratPhase::InWindow {
+                box_start,
+                box_stop,
+            };
+        }
+    }
     if schedule.unset_dates.contains(&today) {
         return MuhuratPhase::TimingUnset { date: today };
     }
@@ -410,5 +421,45 @@ mod tests {
             let _ = parse_muhurat_sessions(raw);
             let _ = muhurat_phase(utc(2026, 11, 8, 9, 0), &parse_muhurat_sessions(raw));
         }
+    }
+
+    #[test]
+    fn test_muhurat_phase_midnight_ist_rollover_keeps_post_close_tail_in_window() {
+        // Late evening session ending at 23:00 IST -> +60 min tail runs until 00:00 IST (18:30 UTC),
+        // and ending at 23:15 IST -> +60 min tail runs until 00:15 IST (18:45 UTC).
+        let sched = parse_muhurat_sessions("2026-11-08@22:00-23:15");
+        let expected_start = utc(2026, 11, 8, 15, 30); // 21:00 IST
+        let expected_stop = utc(2026, 11, 8, 18, 45); // 2026-11-09 00:15 IST
+
+        // Exactly 00:00 IST on 2026-11-09 (18:30 UTC on 2026-11-08): still in tail window.
+        let midnight_ist = utc(2026, 11, 8, 18, 30);
+        assert_eq!(
+            muhurat_phase(midnight_ist, &sched),
+            MuhuratPhase::InWindow {
+                box_start: expected_start,
+                box_stop: expected_stop,
+            }
+        );
+        assert!(in_muhurat_up_window(midnight_ist, &sched));
+
+        // Exact inclusive stop edge 00:15 IST (18:45 UTC): still in window.
+        assert_eq!(
+            muhurat_phase(expected_stop, &sched),
+            MuhuratPhase::InWindow {
+                box_start: expected_start,
+                box_stop: expected_stop,
+            }
+        );
+        assert!(in_muhurat_up_window(expected_stop, &sched));
+
+        // 1 minute past tail (00:16 IST / 18:46 UTC): outside window.
+        assert_eq!(
+            muhurat_phase(expected_stop + Duration::minutes(1), &sched),
+            MuhuratPhase::NotToday
+        );
+        assert!(!in_muhurat_up_window(
+            expected_stop + Duration::minutes(1),
+            &sched
+        ));
     }
 }

@@ -1829,4 +1829,135 @@ mod tests {
             "the wall clock reads Unix seconds"
         );
     }
+
+    #[test]
+    fn test_runway_sessions_handles_zero_and_positive_burn() {
+        assert_eq!(runway_sessions(100_000, 0), None);
+        let r = runway_sessions(300_000, 100_000).expect("finite runway");
+        assert!((r - 3.0).abs() < 1e-9);
+        assert_eq!(runway_sessions(0, 100_000), Some(0.0));
+    }
+
+    #[test]
+    fn test_decide_shed_level_with_runway_takes_more_protective_signal() {
+        // Burn=0 -> falls back purely to fraction gate (50% free -> None).
+        assert_eq!(
+            decide_shed_level_with_runway(ShedLevel::None, 0.50, 100, 0, true),
+            ShedLevel::None
+        );
+        // Healthy fraction (50%) but tiny runway (0.5 sessions) -> AllDepth.
+        assert_eq!(
+            decide_shed_level_with_runway(ShedLevel::None, 0.50, 50, 100, false),
+            ShedLevel::AllDepth
+        );
+        // Healthy runway (10 sessions) and healthy fraction -> restores to None.
+        assert_eq!(
+            decide_shed_level_with_runway(ShedLevel::AllDepth, 0.50, 1_000, 100, false),
+            ShedLevel::None
+        );
+    }
+
+    #[test]
+    fn test_seconds_to_disk_full_validates_window_burn_and_bounds() {
+        // Window shorter than MIN_BURN_OBSERVATION_SECS -> None.
+        assert_eq!(
+            seconds_to_disk_full(
+                10_000_000,
+                100,
+                5_000_000,
+                100 + MIN_BURN_OBSERVATION_SECS - 1
+            ),
+            None
+        );
+        // Free space grew or unchanged -> None.
+        assert_eq!(
+            seconds_to_disk_full(10_000_000, 100, 10_000_000, 100 + MIN_BURN_OBSERVATION_SECS),
+            None
+        );
+        assert_eq!(
+            seconds_to_disk_full(10_000_000, 100, 12_000_000, 100 + MIN_BURN_OBSERVATION_SECS),
+            None
+        );
+        // Clock went backwards -> None.
+        assert_eq!(
+            seconds_to_disk_full(10_000_000, 1_000, 5_000_000, 500),
+            None
+        );
+        // Implausibly fast burn (> MAX_PLAUSIBLE_BURN_BYTES_PER_SEC) -> None.
+        let huge = (MAX_PLAUSIBLE_BURN_BYTES_PER_SEC + 10) * MIN_BURN_OBSERVATION_SECS;
+        assert_eq!(
+            seconds_to_disk_full(huge + 1_000, 0, 1_000, MIN_BURN_OBSERVATION_SECS),
+            None
+        );
+        // Valid burn: 1000 B/s over 7200s = 7_200_000 burned, 3_600_000 left -> 3600s to full.
+        assert_eq!(
+            seconds_to_disk_full(10_800_000, 0, 3_600_000, MIN_BURN_OBSERVATION_SECS),
+            Some(3_600)
+        );
+    }
+
+    #[test]
+    fn test_seconds_left_in_capture_window_tracks_ist_cutoff() {
+        let end = crate::constants::TICK_PERSIST_END_SECS_OF_DAY_IST;
+        assert_eq!(seconds_left_in_capture_window(end - 600), Some(600));
+        assert_eq!(seconds_left_in_capture_window(end), Some(0));
+        assert_eq!(seconds_left_in_capture_window(end + 1), None);
+    }
+
+    #[test]
+    fn test_decide_shed_level_by_exhaustion_escalates_and_restores() {
+        // Window closed (0s left) holds current level.
+        assert_eq!(
+            decide_shed_level_by_exhaustion(ShedLevel::InlineDepth, 10, 0),
+            ShedLevel::InlineDepth
+        );
+        // Ratio < 1.0 -> AllDepth.
+        assert_eq!(
+            decide_shed_level_by_exhaustion(ShedLevel::None, 500, 1_000),
+            ShedLevel::AllDepth
+        );
+        // Ratio very large -> None.
+        assert_eq!(
+            decide_shed_level_by_exhaustion(ShedLevel::AllDepth, 10_000, 1_000),
+            ShedLevel::None
+        );
+    }
+
+    #[test]
+    fn test_decide_shed_level_all_signals_combines_wal_lag_and_exhaustion() {
+        let mid_session_ist = 11 * 3_600;
+        // No anchor, healthy disk, but WAL apply lag growing -> InlineDepth.
+        assert_eq!(
+            decide_shed_level_all_signals(
+                ShedLevel::None,
+                0.80,
+                500_000_000_000,
+                0,
+                false,
+                None,
+                10_000,
+                mid_session_ist,
+                3,
+            ),
+            ShedLevel::InlineDepth
+        );
+        // Active self-measured burn leaving only 1000s with >4h left in session -> AllDepth.
+        let burn_per_sec = 10_000_000_u64;
+        let anchor_free = burn_per_sec * (MIN_BURN_OBSERVATION_SECS + 1_000);
+        let free_now = burn_per_sec * 1_000;
+        assert_eq!(
+            decide_shed_level_all_signals(
+                ShedLevel::None,
+                0.80,
+                free_now,
+                0,
+                false,
+                Some((anchor_free, 0)),
+                MIN_BURN_OBSERVATION_SECS,
+                mid_session_ist,
+                0,
+            ),
+            ShedLevel::AllDepth
+        );
+    }
 }

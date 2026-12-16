@@ -20,6 +20,11 @@
 
 #[test]
 fn post_market_pool_halt_suite_retired_with_dhan_live_ws_lane() {
-    // Tombstone: the module-level doc above records why every assertion in
-    // this suite retired.
+    let main_src = include_str!("../src/main.rs");
+    for retired in ["spawn_pool_watchdog_task", "WatchdogVerdict"] {
+        assert!(
+            !main_src.contains(retired),
+            "retired pool watchdog symbol `{retired}` must remain absent from main.rs"
+        );
+    }
 }

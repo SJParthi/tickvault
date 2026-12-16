@@ -122,7 +122,10 @@ fn read_since(path: &Path) -> Option<i64> {
 
 /// Temp file, `sync_all`, rename, folder sync.
 fn write_since(path: &Path, since: i64) -> std::io::Result<()> {
-    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let dir = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
     std::fs::create_dir_all(dir)?;
     let tmp = path.with_extension("tmp");
     {

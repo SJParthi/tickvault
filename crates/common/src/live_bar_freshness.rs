@@ -64,4 +64,12 @@ mod tests {
             prop_assert_eq!(live_bar_is_fresh(bar, now, thr), expected);
         }
     }
+
+    #[test]
+    fn test_live_bar_is_fresh_boundaries_and_clock_skew() {
+        assert!(live_bar_is_fresh(1_000, 1_000, 60));
+        assert!(live_bar_is_fresh(1_000, 1_060, 60));
+        assert!(!live_bar_is_fresh(1_000, 1_061, 60));
+        assert!(live_bar_is_fresh(1_050, 1_000, 0));
+    }
 }

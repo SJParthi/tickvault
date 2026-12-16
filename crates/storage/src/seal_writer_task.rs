@@ -1221,6 +1221,7 @@ pub fn drain_recovered_seals_for_replay<S: SealSink>(
         &boot_drain_probe,
         replay,
         chrono::Utc::now().timestamp(),
+        crate::wal_applied_watermark::mono_nanos() / 1_000_000_000,
     );
     // PR40b-f: the retention sweep may now delete aged unreplayed files here.
     // Whatever the drain found, it has read the folder; a file it left
@@ -1294,6 +1295,7 @@ fn read_boot_probe(
 /// summary of committed copies still on disk). The mid-session replay reads
 /// only spill files, so a dead-letter file taken back by a suspicion waits in
 /// `replaying/` for the next boot: kept, not lost.
+#[allow(clippy::too_many_arguments)] // APPROVED: cold boot-drain helper taking injected probe + wall/monotonic clocks
 fn drain_recovered_seals_once<S: SealSink>(
     writer: &mut S,
     spill_dir: &Path,
@@ -1302,7 +1304,9 @@ fn drain_recovered_seals_once<S: SealSink>(
     probe: &dyn Fn() -> ReplayProbe,
     replay: &mut MidSessionReplay,
     now_unix_secs: i64,
+    mono_secs: u64,
 ) -> BootDrainOutcome {
+    let drain_started = std::time::Instant::now();
     let mut outcome = BootDrainOutcome::default();
     let batch = max_batch.max(1);
 
@@ -1566,7 +1570,7 @@ fn drain_recovered_seals_once<S: SealSink>(
                 unrecovered,
                 after.clean_probes,
                 file_start_episode,
-                now_unix_secs,
+                mono_secs.saturating_add(drain_started.elapsed().as_secs()),
             ) {
                 outcome.files_awaiting_confirm += 1;
                 outcome.seals_awaiting_confirm += committed;
@@ -2057,8 +2061,9 @@ impl ReplayCursor {
 #[derive(Debug)]
 struct ParkedFile {
     cursor: ReplayCursor,
-    /// Wall-clock second from which the replay may resume it.
-    retry_at: i64,
+    /// Monotonic second (`wal_applied_watermark::mono_nanos() / 1_000_000_000`)
+    /// from which the replay may resume it.
+    retry_at: u64,
 }
 
 /// A file read to its end, waiting for the database to confirm it.
@@ -2076,9 +2081,9 @@ struct AwaitingArchive {
     /// Wave-27 (DA-13b): suspicion episode count at finish; any increment
     /// invalidates confirmation even if suspicion cleared before the next check.
     first_episode: u64,
-    /// Wave-27 (DA-13b): wall-clock second at finish; file waits at least
-    /// `WATERMARK_DURABILITY_LAG_SECS` before archival.
-    finished_unix_secs: i64,
+    /// Wave-31 (DA-13b): monotonic second at finish; file waits at least
+    /// `WATERMARK_DURABILITY_LAG_SECS` on monotonic time before archival.
+    finished_mono_secs: u64,
 }
 
 /// Mid-session replay of the seal spill. Owned by the seal writer runner and
@@ -2108,6 +2113,10 @@ pub struct MidSessionReplay {
     distrust_pending: bool,
     /// Wall-clock second of the last directory scan.
     last_scan: Option<i64>,
+    /// Monotonic second (`wal_applied_watermark::mono_nanos() / 1_000_000_000`)
+    /// observed by this replay for `WATERMARK_DURABILITY_LAG_SECS` and
+    /// `SEAL_REPLAY_PARK_SECS` (immune to NTP wall-clock steps).
+    mono_secs: u64,
     cursor: Option<ReplayCursor>,
     /// Files given up on for this process. See [`SEAL_REPLAY_SKIP_LIMIT`].
     skipped: Vec<PathBuf>,
@@ -2242,25 +2251,28 @@ impl MidSessionReplay {
     /// DA-13a/DA-13b: take a file the boot drain flushed while a QuestDB
     /// watcher is expected or running. It waits in the awaiting list until
     /// [`SEAL_REPLAY_ARCHIVE_CONFIRM_PROBES`] clean probes AND
-    /// `WATERMARK_DURABILITY_LAG_SECS` have passed with no suspicion episode.
+    /// `WATERMARK_DURABILITY_LAG_SECS` on monotonic time have passed with no
+    /// suspicion episode.
     fn adopt_boot_flushed(
         &mut self,
         path: PathBuf,
         unrecovered: usize,
         clean_probes_at_finish: u64,
         first_episode: u64,
-        finished_unix_secs: i64,
+        finished_mono_secs: u64,
     ) -> bool {
         if self.awaiting_archive.len() >= SEAL_REPLAY_HELD_LIMIT {
             return false;
         }
+        let mono = self.mono_secs.max(finished_mono_secs);
+        self.mono_secs = mono;
         self.awaiting_archive.push(AwaitingArchive {
             path,
             refused: unrecovered > 0,
             unrecovered,
             clean_probes_at_finish,
             first_episode,
-            finished_unix_secs,
+            finished_mono_secs: mono,
         });
         true
     }
@@ -2301,7 +2313,10 @@ impl MidSessionReplay {
     /// Run one replay step.
     ///
     /// `ring_is_empty` is whether the live drain left the ring empty this
-    /// cycle; a step never runs behind live work.
+    /// cycle; a step never runs behind live work. `WATERMARK_DURABILITY_LAG_SECS`
+    /// archival confirmation and `SEAL_REPLAY_PARK_SECS` park timers are
+    /// evaluated strictly on process monotonic seconds
+    /// (`wal_applied_watermark::mono_nanos() / 1_000_000_000`).
     pub fn step<S: SealSink>(
         &mut self,
         writer: &mut S,
@@ -2310,11 +2325,35 @@ impl MidSessionReplay {
         ring_is_empty: bool,
         now_unix_secs: i64,
     ) -> ReplayOutcome {
+        let mono_secs = crate::wal_applied_watermark::mono_nanos() / 1_000_000_000;
+        self.step_at_mono(
+            writer,
+            spill,
+            spill_dir,
+            ring_is_empty,
+            now_unix_secs,
+            mono_secs,
+        )
+    }
+
+    /// Inner step with explicit monotonic second for deterministic testing of
+    /// `WATERMARK_DURABILITY_LAG_SECS` and `SEAL_REPLAY_PARK_SECS`.
+    fn step_at_mono<S: SealSink>(
+        &mut self,
+        writer: &mut S,
+        spill: &crate::seal_spill::SealSpillWriter,
+        spill_dir: &Path,
+        ring_is_empty: bool,
+        now_unix_secs: i64,
+        mono_secs: u64,
+    ) -> ReplayOutcome {
+        let mono_secs = self.mono_secs.max(mono_secs);
+        self.mono_secs = mono_secs;
         if std::mem::take(&mut self.distrust_pending) {
             spill.distrust_commits();
         }
         let mut outcome = ReplayOutcome::default();
-        self.archive_confirmed(now_unix_secs, &mut outcome);
+        self.archive_confirmed(mono_secs, &mut outcome);
         if !ring_is_empty || !self.is_healthy(now_unix_secs) {
             return outcome;
         }
@@ -2329,7 +2368,7 @@ impl MidSessionReplay {
             }
             self.last_scan = Some(now_unix_secs);
             outcome.files_staged = stage_live_spill_files(spill, spill_dir);
-            let Some(path) = self.next_staged_file(spill_dir, now_unix_secs) else {
+            let Some(path) = self.next_staged_file(spill_dir, mono_secs) else {
                 // Z6: every staged file is consumed. With nothing parked,
                 // waiting for confirmation or given up on, every copy appended
                 // up to the last clean staging has been replayed, so the spill
@@ -2372,19 +2411,22 @@ impl MidSessionReplay {
             };
             self.cursor = Some(cursor);
         }
-        self.advance(writer, spill, now_unix_secs, &mut outcome);
+        self.advance(writer, spill, now_unix_secs, mono_secs, &mut outcome);
         outcome
     }
 
     /// Archive every file the database has confirmed: two clean probes AND
-    /// `WATERMARK_DURABILITY_LAG_SECS` have passed since its last record was
-    /// flushed, with no suspicion episode intervening.
-    fn archive_confirmed(&mut self, now_unix_secs: i64, outcome: &mut ReplayOutcome) {
+    /// `WATERMARK_DURABILITY_LAG_SECS` on monotonic time have passed since its
+    /// last record was flushed, with no suspicion episode intervening.
+    fn archive_confirmed(&mut self, mono_secs: u64, outcome: &mut ReplayOutcome) {
+        let mono_secs = self.mono_secs.max(mono_secs);
+        self.mono_secs = mono_secs;
         if self.probe.suspect || self.awaiting_archive.is_empty() {
             return;
         }
         let clean_probes = self.probe.clean_probes;
         let current_episode = self.probe.suspect_episodes;
+        let lag = crate::wal_applied_watermark::WATERMARK_DURABILITY_LAG_SECS;
         let mut i = 0usize;
         // O(1) EXEMPT: at most SEAL_REPLAY_HELD_LIMIT entries, cold writer cycle
         while i < self.awaiting_archive.len() {
@@ -2393,10 +2435,7 @@ impl MidSessionReplay {
                 >= entry
                     .clean_probes_at_finish
                     .saturating_add(SEAL_REPLAY_ARCHIVE_CONFIRM_PROBES);
-            let lag_ok = now_unix_secs >= entry.finished_unix_secs
-                && now_unix_secs.saturating_sub(entry.finished_unix_secs)
-                    >= i64::try_from(crate::wal_applied_watermark::WATERMARK_DURABILITY_LAG_SECS)
-                        .unwrap_or(i64::MAX);
+            let lag_ok = mono_secs >= entry.finished_mono_secs.saturating_add(lag);
             let episode_ok = current_episode == entry.first_episode;
             if !(probes_ok && lag_ok && episode_ok) {
                 i += 1;
@@ -2422,8 +2461,8 @@ impl MidSessionReplay {
     }
 
     /// Oldest staged spill file not given up on, not waiting for
-    /// confirmation, and not parked (or parked and due).
-    fn next_staged_file(&self, spill_dir: &Path, now_unix_secs: i64) -> Option<PathBuf> {
+    /// confirmation, and not parked (or parked and due on monotonic time).
+    fn next_staged_file(&self, spill_dir: &Path, mono_secs: u64) -> Option<PathBuf> {
         let replaying = spill_dir.join(SEAL_REPLAYING_SUBDIR);
         // O(1) EXEMPT: cold directory listing, at most once per scan interval
         let mut staged: Vec<PathBuf> = std::fs::read_dir(&replaying)
@@ -2438,7 +2477,7 @@ impl MidSessionReplay {
                 self.parked
                     .iter()
                     .find(|parked| &parked.cursor.path == p)
-                    .is_none_or(|parked| now_unix_secs >= parked.retry_at)
+                    .is_none_or(|parked| mono_secs >= parked.retry_at)
             })
             .collect();
         sort_by_write_time(&mut staged);
@@ -2473,6 +2512,7 @@ impl MidSessionReplay {
         writer: &mut S,
         spill: &crate::seal_spill::SealSpillWriter,
         now_unix_secs: i64,
+        mono_secs: u64,
         outcome: &mut ReplayOutcome,
     ) {
         let Some(cursor) = self.cursor.as_ref() else {
@@ -2532,7 +2572,7 @@ impl MidSessionReplay {
             true
         });
         let mut post_flush_clean_delta: u64 = 0;
-        let mut finish_now_secs = now_unix_secs;
+        let mut finish_mono_secs = mono_secs;
         let appended = self.batch.len();
         if appended > 0 {
             let wm = crate::wal_applied_watermark::applied_watermark();
@@ -2547,16 +2587,18 @@ impl MidSessionReplay {
             if let Err(flush_err) = writer.flush() {
                 writer.discard_pending();
                 outcome.flush_failed = true;
-                self.on_replay_flush_failed(&path, offset, &flush_err, now_unix_secs, outcome);
+                self.on_replay_flush_failed(&path, offset, &flush_err, mono_secs, outcome);
                 self.note_failure(now_unix_secs);
                 return;
             }
-            // Wave-28 (DB-H2 + Reviewer 2): advance the injected timestamp only
-            // by flush wall duration and self.probe.clean_probes only by the
-            // delta observed across this flush — never leaking wall clock or
-            // unrelated process-global clean_probes into injected test clocks.
-            let elapsed_secs = i64::try_from(flush_started.elapsed().as_secs()).unwrap_or(0);
-            finish_now_secs = now_unix_secs.saturating_add(elapsed_secs);
+            // Wave-28 / Wave-31: advance monotonic finish timestamp only by
+            // flush elapsed duration and self.probe.clean_probes only by the
+            // delta observed across this flush.
+            let elapsed_u64 = flush_started.elapsed().as_secs();
+            let elapsed_i64 = i64::try_from(elapsed_u64).unwrap_or(0);
+            finish_mono_secs = mono_secs.saturating_add(elapsed_u64);
+            self.mono_secs = self.mono_secs.max(finish_mono_secs);
+            let finish_now_secs = now_unix_secs.saturating_add(elapsed_i64);
             let post = ReplayProbe::current();
             if post.suspect || post.suspect_episodes != pre_ep {
                 outcome.files_rewound += self.observe_probe(post, finish_now_secs);
@@ -2592,14 +2634,14 @@ impl MidSessionReplay {
                     .clean_probes
                     .saturating_add(post_flush_clean_delta);
             }
-            self.finish_file(path, finish_now_secs, outcome);
+            self.finish_file(path, finish_mono_secs, outcome);
         }
     }
 
     /// The file has been read to its end. With a QuestDB watcher running it
-    /// waits for two clean probes + `WATERMARK_DURABILITY_LAG_SECS` behind it;
-    /// without one it is archived now.
-    fn finish_file(&mut self, path: PathBuf, now_unix_secs: i64, outcome: &mut ReplayOutcome) {
+    /// waits for two clean probes + `WATERMARK_DURABILITY_LAG_SECS` on
+    /// monotonic time behind it; without one it is archived now.
+    fn finish_file(&mut self, path: PathBuf, mono_secs: u64, outcome: &mut ReplayOutcome) {
         let refused = self.cursor.as_ref().is_some_and(|cursor| cursor.refused);
         if self.probe.is_running() {
             if self.awaiting_archive.len() >= SEAL_REPLAY_HELD_LIMIT {
@@ -2607,13 +2649,15 @@ impl MidSessionReplay {
                 // the list has drained. Nothing is lost by waiting.
                 return;
             }
+            let mono = self.mono_secs.max(mono_secs);
+            self.mono_secs = mono;
             self.awaiting_archive.push(AwaitingArchive {
                 path,
                 refused,
                 unrecovered: 0,
                 clean_probes_at_finish: self.probe.clean_probes,
                 first_episode: self.probe.suspect_episodes,
-                finished_unix_secs: now_unix_secs,
+                finished_mono_secs: mono,
             });
             self.cursor = None;
             self.last_scan = None;
@@ -2651,7 +2695,7 @@ impl MidSessionReplay {
         path: &Path,
         offset: u64,
         flush_err: &anyhow::Error,
-        now_unix_secs: i64,
+        mono_secs: u64,
         outcome: &mut ReplayOutcome,
     ) {
         let evidence_now = (self.live_ok_flushes, self.probe.clean_probes);
@@ -2734,9 +2778,10 @@ impl MidSessionReplay {
                 "seal replay: a spill file made no progress — parked where it stopped so the \
                  next staged file can go ahead; it resumes at the same record later"
             );
+            let park_secs = u64::try_from(SEAL_REPLAY_PARK_SECS).unwrap_or(600);
             self.parked.push(ParkedFile {
                 cursor,
-                retry_at: now_unix_secs.saturating_add(SEAL_REPLAY_PARK_SECS),
+                retry_at: mono_secs.saturating_add(park_secs),
             });
             note_parked_replay_files(1);
             self.last_scan = None;
@@ -4202,7 +4247,14 @@ mod tests {
         replay.observe(&healthy_drain(), *now);
         for _ in 0..max_steps {
             *now += SEAL_REPLAY_HEALTHY_SECS;
-            let step = replay.step(sink, writer, spill, true, *now);
+            let step = replay.step_at_mono(
+                sink,
+                writer,
+                spill,
+                true,
+                *now,
+                u64::try_from(*now).unwrap_or(0),
+            );
             total.seals_reingested += step.seals_reingested;
             total.records_skipped += step.records_skipped;
             total.files_archived += step.files_archived;
@@ -4485,8 +4537,28 @@ mod tests {
         sink.poison = None;
         replay.observe(&healthy_drain(), now);
         now += SEAL_REPLAY_HEALTHY_SECS;
-        let early = replay.step(&mut sink, &writer, &spill, true, now);
+        let early = replay.step_at_mono(
+            &mut sink,
+            &writer,
+            &spill,
+            true,
+            now,
+            u64::try_from(now).unwrap_or(0),
+        );
         assert_eq!(early.seals_reingested, 0, "parked until its retry time");
+        // Forward NTP wall-clock jump must NOT bypass the monotonic park window.
+        let ntp_forward = replay.step_at_mono(
+            &mut sink,
+            &writer,
+            &spill,
+            true,
+            now + SEAL_REPLAY_PARK_SECS + 3_600,
+            u64::try_from(now).unwrap_or(0),
+        );
+        assert_eq!(
+            ntp_forward.seals_reingested, 0,
+            "forward NTP jump must not unpark before monotonic retry_at"
+        );
 
         now += SEAL_REPLAY_PARK_SECS;
         let total = drive(
@@ -4602,35 +4674,59 @@ mod tests {
         // Advance 1s to discover EOF only if the final batch did not already hit it.
         if replay.awaiting_archive.is_empty() {
             now += 1;
-            let end = replay.step(&mut sink, &writer, &spill, true, now);
+            let end = replay.step_at_mono(
+                &mut sink,
+                &writer,
+                &spill,
+                true,
+                now,
+                u64::try_from(now).unwrap_or(0),
+            );
             assert_eq!(end.files_archived, 0);
         }
         assert_eq!(read.files_archived, 0);
         assert_eq!(replay.awaiting_archive.len(), 1, "read, not yet confirmed");
+        let finished_mono = u64::try_from(now).unwrap_or(0);
 
         probe.clean_probes = 2;
         replay.observe_probe(probe, now);
-        let one = replay.step(&mut sink, &writer, &spill, true, now + 1);
+        let one = replay.step_at_mono(&mut sink, &writer, &spill, true, now + 1, finished_mono + 1);
         assert_eq!(one.files_archived, 0, "one probe may have started earlier");
 
         probe.clean_probes = 3;
         replay.observe_probe(probe, now);
-        let early = replay.step(&mut sink, &writer, &spill, true, now + 2);
+        let early =
+            replay.step_at_mono(&mut sink, &writer, &spill, true, now + 2, finished_mono + 2);
         assert_eq!(
             early.files_archived, 0,
             "two probes inside 60s durability lag must still hold the file"
         );
-        let two = replay.step(
+        // Forward NTP wall-clock jump must NOT bypass 60s monotonic lag.
+        let ntp_forward = replay.step_at_mono(
             &mut sink,
             &writer,
             &spill,
             true,
-            now + i64::try_from(crate::wal_applied_watermark::WATERMARK_DURABILITY_LAG_SECS)
-                .unwrap_or(60),
+            now + 3_600,
+            finished_mono + 2,
+        );
+        assert_eq!(
+            ntp_forward.files_archived, 0,
+            "forward NTP jump must not bypass monotonic durability lag"
+        );
+        // Backward NTP wall-clock jump must NOT freeze confirmation once monotonic lag elapses.
+        let lag = crate::wal_applied_watermark::WATERMARK_DURABILITY_LAG_SECS;
+        let two = replay.step_at_mono(
+            &mut sink,
+            &writer,
+            &spill,
+            true,
+            now - 3_600,
+            finished_mono + lag,
         );
         assert_eq!(
             two.files_archived, 1,
-            "two clean probes + 60s lag confirm the file"
+            "two clean probes + 60s monotonic lag confirm the file even under backward NTP jump"
         );
         assert_eq!(count_bin(&spill.join(SEAL_ARCHIVE_SUBDIR)), 1);
         assert_eq!(sink.committed.len(), 10, "nothing written twice");
@@ -4664,7 +4760,14 @@ mod tests {
             |_, sink| sink.committed.len() == 10,
         );
         now += SEAL_REPLAY_HEALTHY_SECS;
-        replay.step(&mut sink, &writer, &spill, true, now);
+        replay.step_at_mono(
+            &mut sink,
+            &writer,
+            &spill,
+            true,
+            now,
+            u64::try_from(now).unwrap_or(0),
+        );
         assert_eq!(replay.awaiting_archive.len(), 1);
 
         // The table turns suspect: every ack since the last clean probe may
@@ -5545,7 +5648,14 @@ mod tests {
         replay.observe(&healthy_drain(), now);
         for _ in 0..200 {
             now += SEAL_REPLAY_HEALTHY_SECS;
-            let step = replay.step(&mut sink, &writer, &spill, true, now);
+            let step = replay.step_at_mono(
+                &mut sink,
+                &writer,
+                &spill,
+                true,
+                now,
+                u64::try_from(now).unwrap_or(0),
+            );
             if step.flush_failed {
                 replay.observe(&healthy_drain(), now);
             }
@@ -5568,7 +5678,14 @@ mod tests {
         for _ in 0..50 {
             now += SEAL_REPLAY_HEALTHY_SECS;
             archived += replay
-                .step(&mut sink, &writer, &spill, true, now)
+                .step_at_mono(
+                    &mut sink,
+                    &writer,
+                    &spill,
+                    true,
+                    now,
+                    u64::try_from(now).unwrap_or(0),
+                )
                 .files_archived;
             if archived > 0 {
                 break;
@@ -5916,6 +6033,7 @@ mod tests {
         let (spill, dlq) = temp_pair("da13a-suspect-start");
         let writer = crate::seal_spill::SealSpillWriter::with_spill_dir_for_test(spill.clone());
         let t0 = jan1_noon_utc();
+        let m0 = u64::try_from(t0).unwrap_or(0);
         spill_range(&writer, 0, 3, t0);
         spill_range(&writer, 10, 2, t0 + 86_400);
 
@@ -5928,6 +6046,7 @@ mod tests {
             &suspect_probe,
             &mut MidSessionReplay::default(),
             t0,
+            m0,
         );
         assert_eq!(out.files_archived, 0, "nothing archived on a suspect sink");
         assert_eq!(out.files_left_pending, 2);
@@ -5948,6 +6067,7 @@ mod tests {
             &ReplayProbe::default,
             &mut MidSessionReplay::default(),
             t0,
+            m0,
         );
         assert_eq!(out.files_archived, 2);
         assert_eq!(out.files_held_sink_suspect, 0);
@@ -5961,6 +6081,7 @@ mod tests {
         let (spill, dlq) = temp_pair("da13a-suspect-after");
         let writer = crate::seal_spill::SealSpillWriter::with_spill_dir_for_test(spill.clone());
         let t0 = jan1_noon_utc();
+        let m0 = u64::try_from(t0).unwrap_or(0);
         spill_range(&writer, 0, 3, t0);
         spill_range(&writer, 10, 2, t0 + 86_400);
 
@@ -5983,6 +6104,7 @@ mod tests {
             &suspect,
             &mut MidSessionReplay::default(),
             t0,
+            m0,
         );
         assert_eq!(sink.committed, vec![0, 1, 2], "the first file was flushed");
         assert_eq!(
@@ -6094,7 +6216,7 @@ mod tests {
             files_rewound: replay.observe_probe(probe, now),
             ..ReplayOutcome::default()
         };
-        replay.archive_confirmed(now, &mut outcome);
+        replay.archive_confirmed(u64::try_from(now).unwrap_or(0), &mut outcome);
         outcome
     }
 
@@ -6105,6 +6227,7 @@ mod tests {
     #[test]
     fn test_regression_da13a_boot_drain_archives_nothing_before_the_expected_watcher_reports() {
         let (spill, dlq, t0) = da13a_review_fixture("da13a-rv-expected");
+        let m0 = u64::try_from(t0).unwrap_or(0);
         let mut sink = ReplaySink::default();
         let mut replay = MidSessionReplay::default();
         let out = drain_recovered_seals_once(
@@ -6115,6 +6238,7 @@ mod tests {
             &expected_probe,
             &mut replay,
             t0,
+            m0,
         );
         assert_eq!(sink.committed.len(), 6, "every seal was flushed");
         assert_eq!(out.files_archived, 0, "but nothing archived on a bare 2xx");
@@ -6163,6 +6287,7 @@ mod tests {
     fn test_regression_da13a_boot_drain_files_are_taken_back_when_suspicion_comes_before_confirmation()
      {
         let (spill, dlq, t0) = da13a_review_fixture("da13a-rv-late-suspect");
+        let m0 = u64::try_from(t0).unwrap_or(0);
         let mut sink = ReplaySink::default();
         let mut replay = MidSessionReplay::default();
         let out = drain_recovered_seals_once(
@@ -6173,6 +6298,7 @@ mod tests {
             &expected_probe,
             &mut replay,
             t0,
+            m0,
         );
         assert_eq!(out.files_awaiting_confirm, 3);
         assert_eq!(
@@ -6201,16 +6327,17 @@ mod tests {
         assert_eq!(count_bin(&spill.join(SEAL_REPLAYING_SUBDIR)), 2);
         assert_eq!(count_bin(&dlq.join(SEAL_REPLAYING_SUBDIR)), 1);
         let next = replay
-            .next_staged_file(&spill, t0 + 600)
+            .next_staged_file(&spill, m0 + 600)
             .expect("a spill file to re-read");
         assert_eq!(staged_kind(&next), Some(StagedKind::Spill));
-        assert!(replay.next_staged_file(&dlq, t0 + 600).is_none());
+        assert!(replay.next_staged_file(&dlq, m0 + 600).is_none());
         cleanup(&spill, &dlq);
     }
 
     #[test]
     fn test_regression_da13a_boot_drain_takes_back_handed_over_files_when_it_sees_suspicion() {
         let (spill, dlq, t0) = da13a_review_fixture("da13a-rv-drain-suspect");
+        let m0 = u64::try_from(t0).unwrap_or(0);
         // Clean (expected) through the first file, suspect from the second.
         let reads = std::cell::Cell::new(0u32);
         let probe = || {
@@ -6223,7 +6350,8 @@ mod tests {
         };
         let mut sink = ReplaySink::default();
         let mut replay = MidSessionReplay::default();
-        let out = drain_recovered_seals_once(&mut sink, &spill, &dlq, 64, &probe, &mut replay, t0);
+        let out =
+            drain_recovered_seals_once(&mut sink, &spill, &dlq, 64, &probe, &mut replay, t0, m0);
         assert_eq!(
             sink.committed,
             vec![0, 1, 2],
@@ -6250,12 +6378,13 @@ mod tests {
         let (spill, dlq) = temp_pair("da13a-rv-held-limit");
         let writer = crate::seal_spill::SealSpillWriter::with_spill_dir_for_test(spill.clone());
         let t0 = jan1_noon_utc();
+        let m0 = u64::try_from(t0).unwrap_or(0);
         spill_range(&writer, 0, 4, t0);
         let mut replay = MidSessionReplay::default();
         for i in 0..SEAL_REPLAY_HELD_LIMIT {
-            assert!(replay.adopt_boot_flushed(PathBuf::from(format!("x{i}.bin")), 0, 0, 0, t0));
+            assert!(replay.adopt_boot_flushed(PathBuf::from(format!("x{i}.bin")), 0, 0, 0, m0));
         }
-        assert!(!replay.adopt_boot_flushed(PathBuf::from("full.bin"), 0, 0, 0, t0));
+        assert!(!replay.adopt_boot_flushed(PathBuf::from("full.bin"), 0, 0, 0, m0));
         let mut sink = ReplaySink::default();
         let out = drain_recovered_seals_once(
             &mut sink,
@@ -6265,6 +6394,7 @@ mod tests {
             &expected_probe,
             &mut replay,
             t0,
+            m0,
         );
         assert_eq!(out.files_archived, 0);
         assert_eq!(out.files_awaiting_confirm, 0);
@@ -6282,6 +6412,7 @@ mod tests {
     #[test]
     fn test_regression_da13a_a_crash_before_confirmation_leaves_every_file_for_the_next_boot() {
         let (spill, dlq, t0) = da13a_review_fixture("da13a-rv-crash");
+        let m0 = u64::try_from(t0).unwrap_or(0);
         let mut sink = ReplaySink::default();
         let mut replay = MidSessionReplay::default();
         let out = drain_recovered_seals_once(
@@ -6292,6 +6423,7 @@ mod tests {
             &expected_probe,
             &mut replay,
             t0,
+            m0,
         );
         assert_eq!(out.files_awaiting_confirm, 3);
         // The process dies: the awaiting list is gone with it.
@@ -6309,6 +6441,7 @@ mod tests {
             &ReplayProbe::default,
             &mut MidSessionReplay::default(),
             t0 + 86_400,
+            m0 + 86_400,
         );
         assert_eq!(out.files_archived, 3);
         assert_eq!(out.seals_reingested, 6);
@@ -6324,6 +6457,7 @@ mod tests {
     #[test]
     fn test_regression_da13a_boot_drain_with_no_watcher_archives_at_once() {
         let (spill, dlq, t0) = da13a_review_fixture("da13a-rv-no-watcher");
+        let m0 = u64::try_from(t0).unwrap_or(0);
         let mut sink = ReplaySink::default();
         let mut replay = MidSessionReplay::default();
         let out = drain_recovered_seals_once(
@@ -6334,6 +6468,7 @@ mod tests {
             &ReplayProbe::default,
             &mut replay,
             t0,
+            m0,
         );
         assert_eq!(out.files_archived, 3);
         assert_eq!(out.seals_reingested, 6);
@@ -6352,7 +6487,8 @@ mod tests {
         let path = replaying.join(format!("{SEAL_FILE_PREFIX}2026-01-01.bin"));
         std::fs::write(&path, b"").expect("write");
         let t0 = jan1_noon_utc();
-        assert!(replay.adopt_boot_flushed(path, 2, 0, 0, t0));
+        let m0 = u64::try_from(t0).unwrap_or(0);
+        assert!(replay.adopt_boot_flushed(path, 2, 0, 0, m0));
         assert_eq!(archive_now(&mut replay, clean(1), t0).records_skipped, 0);
         let moved = archive_now(&mut replay, clean(2), t0 + 60);
         assert_eq!((moved.files_archived, moved.records_skipped), (1, 2));

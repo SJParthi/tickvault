@@ -180,6 +180,33 @@ pub(crate) async fn drive_tls_handshake(
     }
 }
 
+/// Attempts TCP connect across every resolved `addr` up to `deadline`,
+/// returning the first connected stream and its connect latency in microseconds.
+/// Fixes AAAA-before-A DNS responses on IPv4-only hosts where the first address
+/// fails immediately with `ENETUNREACH` while a subsequent IPv4 address works.
+async fn connect_any_addr(
+    addrs: &[std::net::SocketAddr],
+    deadline: Instant,
+) -> Result<(TcpStream, i64), &'static str> {
+    let mut timed_out = false;
+    for &addr in addrs {
+        let connect_start = Instant::now();
+        match tokio::time::timeout_at(deadline, TcpStream::connect(addr)).await {
+            Ok(Ok(stream)) => return Ok((stream, micros_since(connect_start))),
+            Ok(Err(_)) => {}
+            Err(_) => {
+                timed_out = true;
+                break;
+            }
+        }
+    }
+    if timed_out {
+        Err("connect_timeout")
+    } else {
+        Err("connect_failed")
+    }
+}
+
 /// One attempt to `host:port`: resolve, TCP connect, TLS handshake (with
 /// `tls`, or the step fails as `tls_config_failed` when `None`), then a
 /// `close_notify` and close. Every step shares one `timeout` deadline. No
@@ -198,22 +225,19 @@ pub async fn measure_handshake(
         total_us: micros_since(start),
         error: Some(step),
     };
-    let addr = match tokio::time::timeout_at(deadline, tokio::net::lookup_host((host, port))).await
-    {
-        Err(_) => return fail(None, "dns_timeout"),
-        Ok(Err(_)) => return fail(None, "dns_failed"),
-        Ok(Ok(mut addrs)) => match addrs.next() {
-            Some(a) => a,
-            None => return fail(None, "dns_no_address"),
-        },
+    let addrs: Vec<std::net::SocketAddr> =
+        match tokio::time::timeout_at(deadline, tokio::net::lookup_host((host, port))).await {
+            Err(_) => return fail(None, "dns_timeout"),
+            Ok(Err(_)) => return fail(None, "dns_failed"),
+            Ok(Ok(addrs)) => addrs.collect(),
+        };
+    if addrs.is_empty() {
+        return fail(None, "dns_no_address");
+    }
+    let (mut stream, tcp_us) = match connect_any_addr(&addrs, deadline).await {
+        Ok(connected) => connected,
+        Err(step) => return fail(None, step),
     };
-    let connect_start = Instant::now();
-    let mut stream = match tokio::time::timeout_at(deadline, TcpStream::connect(addr)).await {
-        Err(_) => return fail(None, "connect_timeout"),
-        Ok(Err(_)) => return fail(None, "connect_failed"),
-        Ok(Ok(s)) => s,
-    };
-    let tcp_us = micros_since(connect_start);
     if let Err(err) = stream.set_nodelay(true) {
         debug!(host, %err, "Dhan host handshake timing: TCP_NODELAY not set");
     }
@@ -819,5 +843,31 @@ mod tests {
             assert!(rest.len() >= 5 + len, "a whole TLS record body");
             rest = &rest[5 + len..];
         }
+    }
+
+    #[tokio::test]
+    async fn test_connect_any_addr_falls_through_refused_addr_to_live_listener() {
+        let live = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind live listener");
+        let live_addr = live.local_addr().expect("live addr");
+        // Bind and drop an ephemeral port so connecting to it fails immediately.
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind closed listener");
+        let closed_addr = closed.local_addr().expect("closed addr");
+        drop(closed);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let (stream, tcp_us) = connect_any_addr(&[closed_addr, live_addr], deadline)
+            .await
+            .expect("must fall through dead first address to live second address");
+        assert_eq!(stream.peer_addr().expect("peer addr"), live_addr);
+        assert!(tcp_us >= 0);
+
+        let err = connect_any_addr(&[closed_addr], Instant::now() + Duration::from_secs(2))
+            .await
+            .expect_err("all closed addresses must return connect_failed");
+        assert_eq!(err, "connect_failed");
     }
 }

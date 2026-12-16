@@ -968,4 +968,124 @@ mod cases {
             err_handle.abort();
         });
     }
+
+    // -----------------------------------------------------------------------
+    // Wave-31 Bug A.1: reconcile downward-qty & invalid non-terminal status guards
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_reconcile_part_traded_downward_qty_pending_or_cancelled_keeps_status_and_active_book() {
+        for (order_id, broker_status) in [("PT-PEND", "PENDING"), ("PT-CANC", "CANCELLED")] {
+            block_on_test(async {
+                let body = format!(
+                    r#"[{{"orderId":"{order_id}","orderStatus":"{broker_status}","tradedQuantity":0,"filledQty":0,"averageTradedPrice":0.0}}]"#
+                );
+                let (base_url, handle) = start_oms_mock(200, &body).await;
+                let mut oms = make_live_oms(&base_url);
+                let mut order = make_reconcile_order(order_id, OrderStatus::PartTraded);
+                order.traded_qty = 50;
+                order.avg_traded_price = 245.5;
+                oms.orders.insert(order_id, order);
+                assert_eq!(oms.active_order_count(), 1);
+
+                let report = oms.reconcile().await.unwrap();
+                assert_eq!(report.mismatches_found, 1);
+
+                let after = oms.order(order_id).unwrap();
+                assert_eq!(
+                    after.status,
+                    OrderStatus::PartTraded,
+                    "stale {broker_status} snapshot with traded_qty=0 must not mutate PartTraded status"
+                );
+                assert_eq!(
+                    after.traded_qty, 50,
+                    "stale {broker_status} snapshot must preserve traded_qty=50"
+                );
+                assert!(
+                    after.needs_reconciliation,
+                    "refused downward snapshot must keep needs_reconciliation=true"
+                );
+                assert_eq!(
+                    oms.active_order_count(),
+                    1,
+                    "stale {broker_status} snapshot must not evict PartTraded order from OrderBook::active"
+                );
+                assert!(
+                    oms.active_orders().iter().any(|o| o.order_id == order_id),
+                    "order {order_id} must remain in OrderBook::active"
+                );
+                handle.abort();
+            });
+        }
+    }
+
+    #[test]
+    fn test_reconcile_rejects_invalid_non_terminal_status_regression_without_mutating_status() {
+        block_on_test(async {
+            // Equal traded_qty=50 (passes downward-qty guard) but regresses PartTraded -> Pending.
+            let body = r#"[{"orderId":"PT-REG","orderStatus":"PENDING","tradedQuantity":50,"filledQty":50,"averageTradedPrice":245.5}]"#;
+            let (base_url, handle) = start_oms_mock(200, body).await;
+            let mut oms = make_live_oms(&base_url);
+            let mut order = make_reconcile_order("PT-REG", OrderStatus::PartTraded);
+            order.traded_qty = 50;
+            order.avg_traded_price = 245.5;
+            oms.orders.insert("PT-REG", order);
+
+            let report = oms.reconcile().await.unwrap();
+            assert_eq!(report.mismatches_found, 1);
+
+            let after = oms.order("PT-REG").unwrap();
+            assert_eq!(
+                after.status,
+                OrderStatus::PartTraded,
+                "invalid PartTraded -> Pending transition must be rejected without mutating status"
+            );
+            assert_eq!(after.traded_qty, 50);
+            assert!(
+                after.needs_reconciliation,
+                "rejected status regression must keep needs_reconciliation=true"
+            );
+            assert_eq!(oms.active_order_count(), 1);
+            handle.abort();
+        });
+    }
+
+    // -----------------------------------------------------------------------
+    // Wave-31 Part C: is_dry_run & enable_live_mode coverage
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_is_dry_run_defaults_true_and_tracks_live_transition() {
+        let mut oms = make_dry_oms();
+        assert!(
+            oms.is_dry_run(),
+            "fresh OrderManagementSystem must default to dry-run mode"
+        );
+        oms.enable_live_mode();
+        assert!(
+            !oms.is_dry_run(),
+            "is_dry_run must return false once live mode is enabled"
+        );
+    }
+
+    #[test]
+    fn test_enable_live_mode_disables_dry_run_and_engages_live_readiness_gate() {
+        block_on_test(async {
+            let mut oms = make_dry_oms();
+            assert!(oms.is_dry_run());
+            oms.enable_live_mode();
+            assert!(!oms.is_dry_run());
+            // Idempotent when invoked again.
+            oms.enable_live_mode();
+            assert!(!oms.is_dry_run());
+            // Without OrderReadinessState installed, live mode must fail closed
+            // instead of simulating a PAPER order.
+            let err = oms.place_order(make_place_request()).await.unwrap_err();
+            assert!(
+                matches!(err, OmsError::OrderReadinessRefused { .. }),
+                "live mode without readiness must fail closed with OrderReadinessRefused, got {err:?}"
+            );
+            assert_eq!(oms.total_placed(), 0);
+        });
+    }
 }

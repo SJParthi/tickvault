@@ -1033,6 +1033,37 @@ mod tests {
     }
 
     #[test]
+    fn test_try_swap_replaces_in_place_handles_noop_and_refuses_invalid() {
+        let mut guard = SubscribeGuard::try_new(
+            DhanEndpointType::Depth20,
+            vec![inst(10), inst(20), inst(30)],
+        )
+        .expect("initial set");
+
+        // No-op when old == new and held.
+        let noop = guard.try_swap(inst(20), inst(20)).expect("noop swap");
+        assert_eq!(noop, SubscribeSwap::NO_OP);
+
+        // Valid swap replaces in place without reordering neighbours.
+        let swap = guard.try_swap(inst(20), inst(25)).expect("valid swap");
+        assert_eq!(swap.unsubscribe, Some(inst(20)));
+        assert_eq!(swap.subscribe, Some(inst(25)));
+        assert_eq!(guard.len(), 3);
+        assert!(guard.holds(inst(10)) && guard.holds(inst(25)) && guard.holds(inst(30)));
+        assert!(!guard.holds(inst(20)));
+
+        // Refuses when old is not subscribed or new is already held.
+        assert!(matches!(
+            guard.try_swap(inst(99), inst(40)),
+            Err(SubscribeGuardRefusal::NotSubscribed { .. })
+        ));
+        assert!(matches!(
+            guard.try_swap(inst(10), inst(30)),
+            Err(SubscribeGuardRefusal::AlreadySubscribed { .. })
+        ));
+    }
+
+    #[test]
     fn undo_swap_of_an_instrument_not_held_changes_nothing() {
         let mut guard = SubscribeGuard::try_new(DhanEndpointType::Depth20, vec![inst(1), inst(2)])
             .expect("inside cap");
@@ -1525,5 +1556,34 @@ mod tests {
             .expect("an empty set is always admissible");
         assert!(g.is_empty());
         assert_eq!(g.batch_count(), 0);
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn prop_classify_disconnect_is_total_over_every_u16(raw in proptest::prelude::any::<u16>()) {
+            // Annexure rule: never panic on an unknown code, and every code maps
+            // deterministically to its documented class.
+            let code = DisconnectCode::from_u16(raw);
+            let actual = classify_disconnect(Some(code));
+            let expected = match code {
+                DisconnectCode::ExceededActiveConnections => DisconnectClass::PoolOverflow,
+                DisconnectCode::AccessTokenExpired | DisconnectCode::AccessTokenInvalid => {
+                    DisconnectClass::TokenStale
+                }
+                DisconnectCode::AuthenticationFailed => DisconnectClass::AuthRejected,
+                DisconnectCode::DataApiSubscriptionRequired | DisconnectCode::ClientIdInvalid => {
+                    DisconnectClass::Fatal
+                }
+                DisconnectCode::InstrumentsExceedLimit
+                | DisconnectCode::InvalidExpiryDate
+                | DisconnectCode::InvalidDateFormat
+                | DisconnectCode::InvalidSecurityId
+                | DisconnectCode::InvalidRequest => DisconnectClass::SubscriptionRejected,
+                DisconnectCode::InternalServerError | DisconnectCode::Unknown(_) => {
+                    DisconnectClass::Transient
+                }
+            };
+            proptest::prop_assert_eq!(actual, expected);
+        }
     }
 }

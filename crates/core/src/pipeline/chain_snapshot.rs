@@ -428,4 +428,29 @@ mod tests {
         assert_eq!(ChainUnderlying::from_symbol(""), None);
         assert_eq!(ChainUnderlying::COUNT, ChainUnderlying::ALL.len());
     }
+
+    #[test]
+    fn test_publish_chain_snapshot_and_load_chain_snapshot_updates_slot_atomically() {
+        let first = sample_snapshot(
+            Feed::Truedata,
+            ChainUnderlying::Nifty,
+            1_770_001_000_000_000_000,
+        );
+        publish_chain_snapshot(first.clone());
+        let loaded = load_chain_snapshot(Feed::Truedata, ChainUnderlying::Nifty);
+        assert!(!loaded.is_empty_sentinel());
+        assert_eq!(loaded.feed, Feed::Truedata);
+        assert_eq!(loaded.underlying, ChainUnderlying::Nifty);
+        assert_eq!(loaded.minute_ts_ist_nanos, first.minute_ts_ist_nanos);
+
+        let second = sample_snapshot(
+            Feed::Truedata,
+            ChainUnderlying::Nifty,
+            1_770_001_060_000_000_000,
+        );
+        publish_chain_snapshot(second.clone());
+        let updated = load_chain_snapshot(Feed::Truedata, ChainUnderlying::Nifty);
+        assert_eq!(updated.minute_ts_ist_nanos, second.minute_ts_ist_nanos);
+        assert_eq!(updated.rows.len(), 3);
+    }
 }

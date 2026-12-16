@@ -458,7 +458,12 @@ fn change_against(ltp: f64, prev_close: Option<f64>) -> (Option<f64>, Option<f64
     match prev_close {
         Some(prev) if prev.is_finite() && prev > 0.0 && ltp.is_finite() && ltp > 0.0 => {
             let change = ltp - prev;
-            (Some(change), Some(change / prev * 100.0))
+            let pct = change / prev * 100.0;
+            if change.is_finite() && pct.is_finite() {
+                (Some(change), Some(pct))
+            } else {
+                (None, None)
+            }
         }
         _ => (None, None),
     }
@@ -2060,5 +2065,30 @@ mod tests {
         );
         let parsed_err: Reply = serde_json::from_str(&err_json).expect("valid error JSON");
         assert_eq!(parsed_err, err_reply);
+    }
+
+    #[test]
+    fn test_change_against_extreme_prev_close_does_not_abort_movers() {
+        // Extreme prev_close=1e-308 would overflow `change / prev * 100.0` to +Inf.
+        assert_eq!(change_against(100.0, Some(1e-308)), (None, None));
+        assert_eq!(change_against(110.0, Some(100.0)), (Some(10.0), Some(10.0)));
+
+        // End-to-end: one extreme row must NOT abort the healthy sibling row.
+        let mut extreme = row(1, 100.0, 5);
+        extreme.prev_close = Some(1e-308);
+        let healthy = row(2, 110.0, 5);
+        let mut u = universe(vec![extreme, healthy]);
+        u.fno = Some(vec![listed(1), listed(2)]);
+        let snap = snapshot(select(&u, &Filter::default()));
+        assert_eq!(snap.rows.len(), 2);
+        let row1 = snap.rows.iter().find(|r| r.price.security_id == 1).unwrap();
+        assert_eq!(row1.price.change, None);
+        assert_eq!(row1.price.change_pct, None);
+        let row2 = snap.rows.iter().find(|r| r.price.security_id == 2).unwrap();
+        assert!(
+            row2.price
+                .change_pct
+                .is_some_and(|v| (v - 10.0).abs() < 1e-9)
+        );
     }
 }

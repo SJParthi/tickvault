@@ -194,4 +194,18 @@ mod tests {
             assert_eq!(code.as_u16(), code_val, "roundtrip failed for {code_val}");
         }
     }
+
+    #[test]
+    fn test_parse_disconnect_packet_decodes_known_and_rejects_short_buffer() {
+        let (buf, hdr) = make_disconnect_packet(807);
+        assert_eq!(
+            parse_disconnect_packet(&buf, &hdr).unwrap(),
+            DisconnectCode::AccessTokenExpired
+        );
+        let short = &buf[..buf.len() - 1];
+        assert!(matches!(
+            parse_disconnect_packet(short, &hdr),
+            Err(ParseError::InsufficientBytes { .. })
+        ));
+    }
 }

@@ -5378,10 +5378,17 @@ mod tests {
 
     #[test]
     fn test_pr4_depth_config_structs_removed_marker() {
-        // Placeholder ratchet so the test module is non-empty. The real
-        // guard is the absence of `Depth20RootConfig` / `Depth200RootConfig`
-        // / `DepthDynamicConfig` from the source — if anyone reintroduces
-        // them, `cargo check` fails because no callers exist.
+        let prod = crate::source_scan::production_code_only(include_str!("config.rs"));
+        for removed in [
+            "struct Depth20RootConfig",
+            "struct Depth200RootConfig",
+            "struct DepthDynamicConfig",
+        ] {
+            assert!(
+                !prod.contains(removed),
+                "PR #4 removed `{removed}` from config.rs production code"
+            );
+        }
     }
 
     // `test_default_movers_v2_enabled_is_false_for_safety` removed
@@ -6669,5 +6676,36 @@ mod tests {
                  (dhan={dhan}, truedata={truedata})"
             );
         }
+    }
+
+    #[test]
+    fn test_default_list_contains_canonical_nine_timeframes_without_seconds() {
+        let list = TimeframesConfig::default_list();
+        assert_eq!(
+            list,
+            vec!["1m", "5m", "15m", "30m", "1h", "2h", "3h", "4h", "1d"]
+        );
+        assert!(list.iter().all(|tf| !tf.ends_with('s')));
+    }
+
+    #[test]
+    fn test_is_http_active_true_for_sandbox_and_live_only() {
+        assert!(!TradingMode::Paper.is_http_active());
+        assert!(TradingMode::Sandbox.is_http_active());
+        assert!(TradingMode::Live.is_http_active());
+    }
+
+    #[test]
+    fn test_is_live_matches_only_live_variant() {
+        assert!(!TradingMode::Paper.is_live());
+        assert!(!TradingMode::Sandbox.is_live());
+        assert!(TradingMode::Live.is_live());
+    }
+
+    #[test]
+    fn test_is_sandbox_matches_only_sandbox_variant() {
+        assert!(!TradingMode::Paper.is_sandbox());
+        assert!(TradingMode::Sandbox.is_sandbox());
+        assert!(!TradingMode::Live.is_sandbox());
     }
 }

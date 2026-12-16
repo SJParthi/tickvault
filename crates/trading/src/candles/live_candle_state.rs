@@ -1243,4 +1243,34 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn test_stamp_seal_percentages_computes_all_three_fields_and_zero_guards() {
+        let mut bar = LiveCandleState {
+            bucket_start_ist_secs: 33_300,
+            close: 115.5,
+            prev_day_close: 100.0,
+            session_open: 105.0,
+            ..LiveCandleState::empty()
+        };
+        bar.stamp_seal_percentages();
+        assert!((bar.close_pct_from_prev_day - 15.5).abs() < 1e-9);
+        assert!((bar.open_pct - 10.0).abs() < 1e-9);
+        assert!((bar.open_gap_pct - 5.0).abs() < 1e-9);
+
+        // Zero and non-finite baselines guard against division-by-zero and NaN/Inf.
+        for bad in [0.0, -10.0, f64::NAN, f64::INFINITY] {
+            let mut guarded = LiveCandleState {
+                bucket_start_ist_secs: 33_300,
+                close: 115.5,
+                prev_day_close: bad,
+                session_open: bad,
+                ..LiveCandleState::empty()
+            };
+            guarded.stamp_seal_percentages();
+            assert_eq!(guarded.close_pct_from_prev_day, 0.0);
+            assert_eq!(guarded.open_pct, 0.0);
+            assert_eq!(guarded.open_gap_pct, 0.0);
+        }
+    }
 }

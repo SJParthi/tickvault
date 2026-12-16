@@ -1280,6 +1280,18 @@ mod tests {
         fixture.assert_requests(1, 2, &["/telegram/bot-token", "/telegram/chat-id"]);
     }
 
+    #[tokio::test]
+    async fn test_fetch_sandbox_credentials_returns_error_without_real_ssm() {
+        let fixture = crate::test_support::ssm::FailureFixture::new();
+        let result = fixture.scope(fetch_sandbox_credentials()).await;
+        assert!(matches!(
+            result,
+            Err(ApplicationError::SecretRetrieval { .. })
+        ));
+        // try_join! may cancel sibling requests after the first failure.
+        fixture.assert_requests(1, 2, &["/dhan/sandbox-client-id", "/dhan/sandbox-token"]);
+    }
+
     /// Source-scan ratchet (audit-findings Rule 13):
     /// `main.rs` MUST spawn the two `day_ohlc_orchestrator` tasks at boot.
     /// Without these wires, `DayOhlcTracker::update_tick()` is dead code and

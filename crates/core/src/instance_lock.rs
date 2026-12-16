@@ -1619,35 +1619,6 @@ mod tests {
     }
 
     #[test]
-    fn test_try_acquire_instance_lock_smoke() {
-        let _ = try_acquire_instance_lock;
-    }
-
-    #[test]
-    fn test_renew_instance_lock_smoke() {
-        let _ = renew_instance_lock;
-    }
-
-    #[test]
-    fn test_release_instance_lock_smoke() {
-        let _ = release_instance_lock;
-    }
-
-    #[test]
-    fn test_spawn_instance_lock_heartbeat_smoke() {
-        let _ = spawn_instance_lock_heartbeat;
-    }
-
-    #[test]
-    fn test_force_takeover_instance_lock_smoke() {
-        // Pins the operator escape-hatch symbol (--force-instance-takeover).
-        // End-to-end behaviour is TEST-EXEMPT (real SSM endpoint required);
-        // the payload + path logic it delegates to is covered by the
-        // LockValue / compute_instance_lock_path tests in this module.
-        let _ = force_takeover_instance_lock;
-    }
-
-    #[test]
     fn test_crashed_holder_stale_after_ttl_is_takeover_eligible() {
         // Dual-instance lock hardening 2026-07-04: a holder that hard-crashed
         // (heartbeat stopped, no release) MUST become takeover-eligible once
@@ -3372,7 +3343,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_force_takeover_overwrites_and_names_displaced_holder() {
+    async fn test_force_takeover_instance_lock_overwrites_and_names_displaced_holder() {
         // Displaced holder present: best-effort read for the audit line,
         // then unconditional PutParameter(overwrite=true).
         let displaced = LockValue::new("victim-host", now_unix_secs())
@@ -3432,7 +3403,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_instance_lock_heartbeat_shutdown_releases_and_exits() {
+    async fn test_spawn_instance_lock_heartbeat_shutdown_releases_and_exits() {
         let _guard = SHUTDOWN_LATCH_TEST_LOCK.lock().await;
         RELEASED_AT_SHUTDOWN.store(false, Ordering::Release);
         let _reset = ShutdownLatchResetGuard;

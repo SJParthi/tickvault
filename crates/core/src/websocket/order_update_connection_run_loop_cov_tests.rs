@@ -1188,4 +1188,95 @@ mod tests {
         );
         assert!(!stable);
     }
+
+    #[test]
+    fn test_run_order_update_connection_dials_and_sends_login_frame() {
+        let _guard = lock();
+        install_crypto_provider();
+        install_fresh_global_token_manager();
+        let recorder = CountingRecorder::default();
+        let cal = off_hours_calendar();
+
+        let (logins, accepted_count) = run_paused(&recorder, || async move {
+            let (url, logins, accepted) = spawn_close_server(vec![0]).await;
+            let (audit_tx, mut audit_rx) = mpsc::channel(64);
+            let (order_tx, _order_rx) = broadcast::channel(16);
+            let task = tokio::spawn(run_order_update_connection(
+                url,
+                TEST_CLIENT_ID.to_string(),
+                token_handle(Some(token_state(3_600))),
+                order_tx,
+                cal,
+                None,
+                None,
+                None,
+                Some(NotificationService::disabled()),
+                Some(audit_tx),
+                None,
+            ));
+            let rows = recv_rows(&mut audit_rx, 1).await;
+            assert_order_update_row_shape(&rows[0]);
+            task.abort();
+            let _ = task.await;
+            let captured = logins.lock().expect("logins mutex").clone();
+            (captured, accepted.load(Ordering::SeqCst))
+        });
+
+        assert!(
+            accepted_count >= 1,
+            "run_order_update_connection must connect to the local server"
+        );
+        assert!(
+            !logins.is_empty(),
+            "run_order_update_connection must send the login handshake frame"
+        );
+        assert!(
+            logins[0].contains(TEST_CLIENT_ID),
+            "login frame must carry the configured client id"
+        );
+    }
+
+    #[test]
+    fn test_order_update_post_close_sleep_zero_secs_returns_immediately() {
+        let _guard = lock();
+        let recorder = CountingRecorder::default();
+        let cal = calendar(false);
+        // Wednesday 2026-07-08 11:00:00 IST == 05:30:00 UTC (regular in-session trading day).
+        let in_session_utc = chrono::NaiveDate::from_ymd_opt(2026, 7, 8)
+            .expect("valid date")
+            .and_hms_opt(5, 30, 0)
+            .expect("valid time")
+            .and_utc()
+            .timestamp();
+        assert_eq!(resolve_post_close_sleep_secs(&cal, in_session_utc), 0);
+
+        let (elapsed, received_audit) = run_paused(&recorder, || async move {
+            let (audit_tx, mut audit_rx) = mpsc::channel(8);
+            let started = tokio::time::Instant::now();
+            order_update_post_close_sleep_at(
+                &cal,
+                in_session_utc,
+                1,
+                Some(&NotificationService::disabled()),
+                Some(&audit_tx),
+            )
+            .await;
+            (started.elapsed(), audit_rx.try_recv().ok())
+        });
+
+        assert_eq!(
+            elapsed,
+            Duration::ZERO,
+            "sleep_secs == 0 must return immediately without sleeping"
+        );
+        assert!(
+            received_audit.is_none(),
+            "sleep_secs == 0 must not emit SleepEntered audit rows"
+        );
+        assert_eq!(
+            recorder.get("tv_ws_post_close_sleep_total{feed=order_update}"),
+            0,
+            "sleep_secs == 0 must not increment post-close sleep counter"
+        );
+    }
 }

@@ -3594,4 +3594,24 @@ mod tests {
             total - 1
         );
     }
+
+    #[tokio::test]
+    async fn test_spawn_dhan_universe_rider_exits_immediately_when_disabled() {
+        let mut cfg = DhanUniverseConfig::default();
+        cfg.enabled = false;
+        let qdb = QuestDbConfig {
+            host: "127.0.0.1".to_string(),
+            http_port: 1,
+            pg_port: 1,
+            ilp_port: 1,
+        };
+        let handle = spawn_dhan_universe_rider(cfg, qdb, String::new());
+        let res = tokio::time::timeout(std::time::Duration::from_secs(5), handle)
+            .await
+            .expect("disabled rider must exit promptly");
+        assert!(
+            res.is_ok(),
+            "disabled rider must exit cleanly without panic"
+        );
+    }
 }

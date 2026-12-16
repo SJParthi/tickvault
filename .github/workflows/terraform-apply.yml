@@ -51,12 +51,20 @@ on:
     paths:
       - 'deploy/aws/terraform/**'
       - 'crates/aws-lambdas/**'
+      - 'crates/common/src/operator_movers_universe.rs'
+      - 'crates/common/src/operator_movers_wire.rs'
+      - 'crates/common/src/operator_stock_movers_wire.rs'
+      - 'crates/common/src/mtf_receipt_json.rs'
       - '.github/workflows/terraform-apply.yml'
   push:
     branches: [main]
     paths:
       - 'deploy/aws/terraform/**'
       - 'crates/aws-lambdas/**'
+      - 'crates/common/src/operator_movers_universe.rs'
+      - 'crates/common/src/operator_movers_wire.rs'
+      - 'crates/common/src/operator_stock_movers_wire.rs'
+      - 'crates/common/src/mtf_receipt_json.rs'
       - '.github/workflows/terraform-apply.yml'
   schedule:
     # 10:22 UTC = 15:52 IST Mon–Fri — post-close retry for market-hours-blocked

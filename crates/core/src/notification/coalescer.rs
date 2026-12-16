@@ -219,16 +219,18 @@ pub fn render_digest(
 struct BucketState {
     /// Total events folded into this bucket (all of them, not just retained samples).
     count: u64,
-    /// Wall-clock millisecond timestamp of the first event in this window.
+    /// Wall-clock millisecond timestamp of the first event in this window (display only).
     first_ts_ms: u64,
-    /// Wall-clock millisecond timestamp of the most recent event in this window.
+    /// Wall-clock millisecond timestamp of the most recent event in this window (display only).
     last_ts_ms: u64,
+    /// Monotonic instant when this bucket opened (drives maturity age; immune to NTP steps).
+    opened_at: std::time::Instant,
     /// Up to MAX_SAMPLES_PER_BUCKET retained payload strings (rendered messages).
     samples: ArrayVec<String, MAX_SAMPLES_PER_BUCKET>,
 }
 
 impl BucketState {
-    fn new(now_ms: u64, payload: String) -> Self {
+    fn new(now_ms: u64, now_mono: std::time::Instant, payload: String) -> Self {
         let mut samples = ArrayVec::new();
         // ArrayVec::push panics on overflow; we just constructed it empty.
         samples.push(payload);
@@ -236,6 +238,7 @@ impl BucketState {
             count: 1,
             first_ts_ms: now_ms,
             last_ts_ms: now_ms,
+            opened_at: now_mono,
             samples,
         }
     }
@@ -264,8 +267,8 @@ impl BucketState {
         }
     }
 
-    fn age(&self, now_ms: u64) -> Duration {
-        Duration::from_millis(now_ms.saturating_sub(self.first_ts_ms))
+    fn age(&self, now_mono: std::time::Instant) -> Duration {
+        now_mono.saturating_duration_since(self.opened_at)
     }
 }
 
@@ -412,6 +415,7 @@ impl TelegramCoalescer {
             Severity::Medium | Severity::Low | Severity::Info => {
                 let key = BucketKey { topic, severity };
                 let now_ms = now_ms();
+                let now_mono = std::time::Instant::now();
                 let mut guard = match self.buckets.lock() {
                     Ok(g) => g,
                     Err(poisoned) => {
@@ -438,7 +442,7 @@ impl TelegramCoalescer {
                         }
                     }
                     Entry::Vacant(vacant) => {
-                        vacant.insert(BucketState::new(now_ms, payload()));
+                        vacant.insert(BucketState::new(now_ms, now_mono, payload()));
                     }
                 }
                 CoalesceDecision::Coalesced
@@ -459,7 +463,7 @@ impl TelegramCoalescer {
     /// buckets batch for `market_hours_window` in-market and `window`
     /// (legacy 60s) off-hours.
     pub fn drain_mature_with_window(&self, window: Duration) -> Vec<DrainedSummary> {
-        let now_ms = now_ms();
+        let now_mono = std::time::Instant::now();
         let mut summaries: Vec<DrainedSummary> = Vec::new();
         let mut guard = match self.buckets.lock() {
             Ok(g) => g,
@@ -470,7 +474,7 @@ impl TelegramCoalescer {
         // collect mature keys, then remove + render.
         let mature_keys: Vec<BucketKey> = guard
             .iter()
-            .filter(|(_, state)| state.age(now_ms) >= window)
+            .filter(|(_, state)| state.age(now_mono) >= window)
             .map(|(k, _)| *k)
             .collect();
 
@@ -1082,5 +1086,16 @@ mod tests {
         assert_eq!(c.window, Duration::from_secs(60));
         assert!(c.flush_interval < c.window);
         assert!(c.flush_interval > Duration::ZERO);
+    }
+
+    #[test]
+    fn test_bucket_age_monotonic_immune_to_backward_wall_clock_step() {
+        let opened_mono = std::time::Instant::now();
+        // Wall-clock timestamp stamped far in the future (simulates a backward NTP step afterwards).
+        let future_wall_ms = u64::MAX - 1_000;
+        let state = BucketState::new(future_wall_ms, opened_mono, "event".to_string());
+        let later_mono = opened_mono + Duration::from_secs(65);
+        assert_eq!(state.age(later_mono), Duration::from_secs(65));
+        assert!(state.age(later_mono) >= Duration::from_secs(DEFAULT_WINDOW_SECS));
     }
 }

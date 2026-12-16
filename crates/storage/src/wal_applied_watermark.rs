@@ -435,7 +435,7 @@ impl DurabilityLag {
 /// Monotonic nanoseconds since the first call in this process. The durability
 /// lag measures elapsed time, so a wall-clock step (NTP) can neither release
 /// it early nor hold it forever.
-fn mono_nanos() -> u64 {
+pub(crate) fn mono_nanos() -> u64 {
     static EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
     let epoch = EPOCH.get_or_init(std::time::Instant::now);
     u64::try_from(epoch.elapsed().as_nanos()).unwrap_or(u64::MAX)
@@ -1311,6 +1311,7 @@ pub struct AppliedWatermark {
     episode_start_tag: AtomicU64,
     episode_start_probes: AtomicU64,
     episode_start_secs: AtomicU64,
+    episode_start_mono_secs: AtomicU64,
     /// DA-13a review: set once, before the seal writer starts, by a process
     /// that WILL run the WAL-suspension watcher. Until the watcher's first
     /// verdict (an HTTP round trip after it spawns) `clean_probes` is 0 and
@@ -1662,6 +1663,7 @@ impl AppliedWatermark {
             episode_start_tag: AtomicU64::new(0),
             episode_start_probes: AtomicU64::new(0),
             episode_start_secs: AtomicU64::new(0),
+            episode_start_mono_secs: AtomicU64::new(0),
             probe_expected: AtomicBool::new(false),
             unlanded: AtomicU64::new(0),
             unlanded_depth: AtomicU64::new(0),
@@ -1717,6 +1719,7 @@ impl AppliedWatermark {
             episode_start_tag: AtomicU64::new(0),
             episode_start_probes: AtomicU64::new(0),
             episode_start_secs: AtomicU64::new(0),
+            episode_start_mono_secs: AtomicU64::new(0),
             probe_expected: AtomicBool::new(false),
             unlanded: AtomicU64::new(0),
             unlanded_depth: AtomicU64::new(0),
@@ -2149,6 +2152,8 @@ impl AppliedWatermark {
                 .store(self.clean_probes.load(Ordering::Acquire), Ordering::SeqCst);
             self.episode_start_secs
                 .store(wall_nanos() / 1_000_000_000, Ordering::SeqCst);
+            self.episode_start_mono_secs
+                .store(now / 1_000_000_000, Ordering::SeqCst);
             self.episode_start_tag.store(episode, Ordering::SeqCst);
             self.suspect_episodes.fetch_add(1, Ordering::AcqRel);
             crate::off_worker::off_worker(|| {
@@ -2341,6 +2346,20 @@ impl AppliedWatermark {
         let secs = self.episode_start_secs.load(Ordering::SeqCst);
         let tag_after = self.episode_start_tag.load(Ordering::SeqCst);
         (tag_before != 0 && tag_before == tag_after).then_some((tag_before, probes, secs))
+    }
+
+    /// Same as [`Self::last_episode_start`], also returning monotonic seconds
+    /// (`mono_nanos() / 1_000_000_000`) so DA-13b confirmation evaluates
+    /// `WATERMARK_DURABILITY_LAG_SECS` strictly on monotonic time.
+    #[must_use]
+    pub(crate) fn last_episode_start_mono(&self) -> Option<(u64, u64, u64, u64)> {
+        let tag_before = self.episode_start_tag.load(Ordering::SeqCst);
+        let probes = self.episode_start_probes.load(Ordering::SeqCst);
+        let secs = self.episode_start_secs.load(Ordering::SeqCst);
+        let mono_secs = self.episode_start_mono_secs.load(Ordering::SeqCst);
+        let tag_after = self.episode_start_tag.load(Ordering::SeqCst);
+        (tag_before != 0 && tag_before == tag_after)
+            .then_some((tag_before, probes, secs, mono_secs))
     }
 
     /// DA-13a review: this process will run the QuestDB WAL-suspension
@@ -4851,6 +4870,28 @@ mod tests {
         wm.note_questdb_probe(true);
         wm.note_questdb_probe(false);
         assert_eq!(wm.last_episode_start().map(|s| (s.0, s.1)), Some((2, 4)));
+    }
+
+    #[test]
+    fn test_last_episode_start_mono_records_monotonic_secs() {
+        let wm = AppliedWatermark::new_for_tests();
+        assert_eq!(wm.last_episode_start_mono(), None);
+        wm.note_questdb_probe_at(true, 10 * 1_000_000_000);
+        wm.note_questdb_probe_at(false, 25 * 1_000_000_000);
+        let (ep, probes, _wall, mono) = wm
+            .last_episode_start_mono()
+            .expect("episode start with mono secs");
+        assert_eq!(ep, 1);
+        assert_eq!(probes, 1);
+        assert_eq!(mono, 25);
+    }
+
+    #[test]
+    fn test_is_probe_expected_reflects_mark_probe_expected() {
+        let wm = AppliedWatermark::new_for_tests();
+        assert!(!wm.is_probe_expected());
+        wm.mark_probe_expected();
+        assert!(wm.is_probe_expected());
     }
 
     #[test]

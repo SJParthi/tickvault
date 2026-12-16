@@ -30,8 +30,8 @@ use crate::legacy_compat::{
 };
 use crate::signature::signature_hash;
 use crate::sigv4::{
-    AmzNow, build_cloudwatch_sigv4_request, filter_and_trim_portal_events,
-    parse_cloudwatch_events_value, parse_portal_logs_raw,
+    AmzNow, build_cloudwatch_sigv4_request_paged, filter_and_trim_portal_events,
+    parse_cloudwatch_events_value, parse_portal_logs_raw, tail_limit,
 };
 
 pub const ERRORS_JSONL_PREFIX: &str = "errors.jsonl";
@@ -171,9 +171,11 @@ fn legacy_isoformat(dt: &chrono::DateTime<chrono::FixedOffset>) -> String {
     s
 }
 
-/// legacy truthy env read with `or`-chaining semantics ("" is falsy).
+/// legacy truthy env read with `or`-chaining semantics ("" or whitespace-only is falsy).
 fn env_truthy(env: &dyn Env, key: &str) -> Option<String> {
-    env.get(key).filter(|v| !v.is_empty())
+    env.get(key)
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
 }
 
 // ---------------------------------------------------------------------------
@@ -2360,12 +2362,62 @@ fn aws_region(env: &dyn Env) -> String {
         .unwrap_or_else(|| "ap-south-1".to_string())
 }
 
+const MAX_CW_PAGES: usize = 10;
+const CW_API_PAGE_LIMIT: i64 = 10_000;
+
 fn aws_credentials(env: &dyn Env) -> (String, String, Option<String>) {
     (
-        env.get("AWS_ACCESS_KEY_ID").unwrap_or_default(),
-        env.get("AWS_SECRET_ACCESS_KEY").unwrap_or_default(),
+        env.get("AWS_ACCESS_KEY_ID")
+            .map(|v| v.trim().to_string())
+            .unwrap_or_default(),
+        env.get("AWS_SECRET_ACCESS_KEY")
+            .map(|v| v.trim().to_string())
+            .unwrap_or_default(),
         env_truthy(env, "AWS_SESSION_TOKEN"),
     )
+}
+
+fn is_valid_aws_region(region: &str) -> bool {
+    let bytes = region.as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+    let is_alnum = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+    is_alnum(bytes[0])
+        && is_alnum(bytes[bytes.len() - 1])
+        && bytes.iter().all(|&b| is_alnum(b) || b == b'-')
+        && !region.contains("--")
+}
+
+fn paginate_cloudwatch_pages<F>(limit: i64, mut fetch_page: F) -> Result<(Vec<Value>, bool), Value>
+where
+    F: FnMut(Option<&str>) -> Result<Value, Value>,
+{
+    let mut buffer: Vec<Value> = Vec::new();
+    let mut next_token: Option<String> = None;
+    for _page in 0..MAX_CW_PAGES {
+        let parsed = fetch_page(next_token.as_deref())?;
+        let page_next_token = parsed
+            .get("nextToken")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let page_events = parse_cloudwatch_events_value(parsed, limit);
+        if !page_events.is_empty() {
+            buffer.extend(page_events);
+            buffer.sort_by(|a, b| {
+                let ka = a.get("ts_ms").and_then(Value::as_f64).unwrap_or(0.0);
+                let kb = b.get("ts_ms").and_then(Value::as_f64).unwrap_or(0.0);
+                ka.total_cmp(&kb)
+            });
+            buffer = tail_limit(buffer, limit);
+        }
+        next_token = page_next_token;
+        if next_token.is_none() {
+            break;
+        }
+    }
+    Ok((buffer, next_token.is_some()))
 }
 
 fn portal_url(env: &dyn Env) -> String {
@@ -2390,11 +2442,7 @@ fn cloudwatch_via_sigv4(
 ) -> Value {
     let region = aws_region(env);
     let group = cloudwatch_log_group(env);
-    // legacy: re.fullmatch(r"[a-z0-9-]+", region)
-    let region_ok = !region.is_empty()
-        && region
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+    let region_ok = is_valid_aws_region(&region);
     if !region_ok {
         return json!({
             "ok": false,
@@ -2411,18 +2459,6 @@ fn cloudwatch_via_sigv4(
         .unwrap_or_default()
         .as_secs_f64();
     let start_ms = ((now_unix - (minutes as f64) * 60.0).max(0.0) * 1000.0) as i64;
-    let amz = AmzNow::from_utc(chrono::Utc::now());
-    let (url, body, headers) = build_cloudwatch_sigv4_request(
-        &region,
-        &group,
-        start_ms,
-        limit,
-        filter_pattern,
-        &access_key,
-        &secret_key,
-        session_token.as_deref(),
-        &amz,
-    );
     let client = match http_client(30) {
         Ok(c) => c,
         Err(e) => {
@@ -2435,68 +2471,82 @@ fn cloudwatch_via_sigv4(
             });
         }
     };
-    let mut req = client.post(&url).body(body);
-    for (name, value) in &headers {
-        req = req.header(name, value);
-    }
-    let resp = match req.send() {
-        Ok(r) => r,
-        Err(e) => {
-            // Exception TYPE name differs from the legacy runtime — bounded + masked;
-            // never echoes any header or the secret.
-            let text = e.to_string();
-            return json!({
-                "ok": false,
-                "source": "cloudwatch_sigv4",
-                "log_group": group,
-                "region": region,
-                "error": format!(
-                    "CloudWatch FilterLogEvents failed: reqwest::Error: {}",
-                    legacy_slice_chars(&text, 300)
-                ),
-            });
+    let (events, truncated) = match paginate_cloudwatch_pages(limit, |page_token| {
+        let amz = AmzNow::from_utc(chrono::Utc::now());
+        let (url, body, headers) = build_cloudwatch_sigv4_request_paged(
+            &region,
+            &group,
+            start_ms,
+            CW_API_PAGE_LIMIT,
+            filter_pattern,
+            page_token,
+            &access_key,
+            &secret_key,
+            session_token.as_deref(),
+            &amz,
+        );
+        let mut req = client.post(&url).body(body);
+        for (name, value) in &headers {
+            req = req.header(name, value);
         }
-    };
-    let status = resp.status();
-    if !status.is_success() {
-        let reason = status.canonical_reason().unwrap_or("").to_string();
-        let err_body = read_body_capped(resp, HTTP_REPLY_MAX_BYTES)
-            .map(|(b, _)| legacy_slice_chars(&decode_utf8_replace(&b), 400).to_string())
-            .unwrap_or_default();
-        let detail = if err_body.is_empty() {
-            reason
-        } else {
-            err_body
-        };
-        return json!({
-            "ok": false,
-            "source": "cloudwatch_sigv4",
-            "log_group": group,
-            "region": region,
-            "error": format!("CloudWatch FilterLogEvents HTTP {}: {}", status.as_u16(), detail),
-        });
-    }
-    let payload =
-        match decode_capped_reply(read_body_capped(resp, HTTP_REPLY_MAX_BYTES), "cloudwatch") {
-            Ok(text) => text,
-            Err(error) => {
-                return json!({
+        let resp = match req.send() {
+            Ok(r) => r,
+            Err(e) => {
+                // Exception TYPE name differs from the legacy runtime — bounded + masked;
+                // never echoes any header or the secret.
+                let text = e.to_string();
+                return Err(json!({
                     "ok": false,
                     "source": "cloudwatch_sigv4",
                     "log_group": group,
                     "region": region,
-                    "error": error,
-                });
+                    "error": format!(
+                        "CloudWatch FilterLogEvents failed: reqwest::Error: {}",
+                        legacy_slice_chars(&text, 300)
+                    ),
+                }));
             }
         };
-    // Wave-27: validate JSON object shape before extracting events so HTML
-    // proxy pages or corrupt bodies never report ok: true with 0 events.
-    // Wave-30 [O(1) F13]: reuse the parsed Value to eliminate the double 8 MiB JSON parse.
-    let parsed = match validate_cloudwatch_sigv4_payload(&payload, &group, &region) {
-        Ok(val) => val,
+        let status = resp.status();
+        if !status.is_success() {
+            let reason = status.canonical_reason().unwrap_or("").to_string();
+            let err_body = read_body_capped(resp, HTTP_REPLY_MAX_BYTES)
+                .map(|(b, _)| legacy_slice_chars(&decode_utf8_replace(&b), 400).to_string())
+                .unwrap_or_default();
+            let detail = if err_body.is_empty() {
+                reason
+            } else {
+                err_body
+            };
+            return Err(json!({
+                "ok": false,
+                "source": "cloudwatch_sigv4",
+                "log_group": group,
+                "region": region,
+                "error": format!("CloudWatch FilterLogEvents HTTP {}: {}", status.as_u16(), detail),
+            }));
+        }
+        let payload =
+            match decode_capped_reply(read_body_capped(resp, HTTP_REPLY_MAX_BYTES), "cloudwatch") {
+                Ok(text) => text,
+                Err(error) => {
+                    return Err(json!({
+                        "ok": false,
+                        "source": "cloudwatch_sigv4",
+                        "log_group": group,
+                        "region": region,
+                        "error": error,
+                    }));
+                }
+            };
+        // Wave-27: validate JSON object shape before extracting events so HTML
+        // proxy pages or corrupt bodies never report ok: true with 0 events.
+        // Wave-30 [O(1) F13]: reuse the parsed Value to eliminate the double 8 MiB JSON parse.
+        validate_cloudwatch_sigv4_payload(&payload, &group, &region)
+    }) {
+        Ok(res) => res,
         Err(err_reply) => return err_reply,
     };
-    let events = parse_cloudwatch_events_value(parsed, limit);
     json!({
         "ok": true,
         "source": "cloudwatch_sigv4",
@@ -2505,6 +2555,7 @@ fn cloudwatch_via_sigv4(
         "lookback_minutes": minutes,
         "filter_pattern": filter_pattern.unwrap_or(""),
         "returned": events.len(),
+        "truncated": truncated,
         "events": events,
     })
 }
@@ -2678,18 +2729,26 @@ pub fn tool_cloudwatch_logs(
     filter_pattern: Option<&str>,
     limit: i64,
 ) -> Value {
-    let env = RealEnv;
-    let (access_key, secret_key, _session_token) = aws_credentials(&env);
+    tool_cloudwatch_logs_with_env(&RealEnv, minutes, filter_pattern, limit)
+}
+
+fn tool_cloudwatch_logs_with_env(
+    env: &dyn Env,
+    minutes: i64,
+    filter_pattern: Option<&str>,
+    limit: i64,
+) -> Value {
+    let (access_key, secret_key, _session_token) = aws_credentials(env);
     if !access_key.is_empty() && !secret_key.is_empty() {
-        return cloudwatch_via_sigv4(&env, minutes, filter_pattern, limit);
+        return cloudwatch_via_sigv4(env, minutes, filter_pattern, limit);
     }
-    if !portal_url(&env).is_empty() && !portal_token(&env).is_empty() {
-        return cloudwatch_via_portal(&env, filter_pattern, limit);
+    if !portal_url(env).is_empty() && !portal_token(env).is_empty() {
+        return cloudwatch_via_portal(env, filter_pattern, limit);
     }
     json!({
         "ok": false,
         "error": "no log reader configured — set AWS_ACCESS_KEY_ID + AWS_SECRET_ACCESS_KEY (+ AWS_DEFAULT_REGION) for the direct SigV4 path, OR set TICKVAULT_PORTAL_URL + TICKVAULT_PORTAL_TOKEN to read via the operator dashboard. Neither is present in this session.", // secret-scan-ignore: env-var NAMES, no credential value
-        "log_group": cloudwatch_log_group(&env),
+        "log_group": cloudwatch_log_group(env),
     })
 }
 
@@ -4834,5 +4893,420 @@ mod failure_arm_tests {
         );
 
         drop(std::fs::remove_dir_all(&base));
+    }
+
+    fn fresh_temp_ctx(tag: &str) -> (PathBuf, Ctx) {
+        let base = std::env::temp_dir().join(format!(
+            "tv_mcp_{tag}_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let ctx = Ctx {
+            repo_root: base.clone(),
+            cfg: config::EndpointsConfig::default(),
+        };
+        (base, ctx)
+    }
+
+    #[test]
+    fn test_wave31_cloudwatch_pagination_empty_page1_rolling_buffer_and_truncation() {
+        // 1) Page 1 has 0 matching events + nextToken (e.g., >1 MiB non-matching logs),
+        //    page 2 returns matches + nextToken, page 3 returns newer + older matches.
+        let mut seen_tokens: Vec<Option<String>> = Vec::new();
+        let mut call = 0usize;
+        let (events, truncated) = paginate_cloudwatch_pages(2, |tok| {
+            seen_tokens.push(tok.map(str::to_string));
+            call += 1;
+            match call {
+                1 => Ok(json!({"events": [], "nextToken": "tok-2"})),
+                2 => Ok(json!({
+                    "events": [
+                        {"timestamp": 100, "logStreamName": "s", "message": "old"},
+                        {"timestamp": 300, "logStreamName": "s", "message": "mid"}
+                    ],
+                    "nextToken": "tok-3"
+                })),
+                3 => Ok(json!({
+                    "events": [
+                        {"timestamp": 200, "logStreamName": "s", "message": "older"},
+                        {"timestamp": 400, "logStreamName": "s", "message": "newest"}
+                    ]
+                })),
+                _ => unreachable!("pagination must stop when nextToken is absent"),
+            }
+        })
+        .unwrap();
+        assert_eq!(
+            seen_tokens,
+            vec![None, Some("tok-2".to_string()), Some("tok-3".to_string())]
+        );
+        assert!(!truncated);
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0]["message"], json!("mid"));
+        assert_eq!(events[1]["message"], json!("newest"));
+
+        // 2) Bounded cap at MAX_CW_PAGES = 10 surfaces truncated = true.
+        let mut pages = 0usize;
+        let (capped_events, capped_truncated) = paginate_cloudwatch_pages(3, |_| {
+            pages += 1;
+            Ok(json!({
+                "events": [{"timestamp": (pages * 10) as i64, "logStreamName": "s", "message": format!("p{pages}")}],
+                "nextToken": format!("tok-{}", pages + 1)
+            }))
+        })
+        .unwrap();
+        assert_eq!(pages, MAX_CW_PAGES);
+        assert!(capped_truncated);
+        assert_eq!(capped_events.len(), 3);
+        assert_eq!(capped_events[0]["message"], json!("p8"));
+        assert_eq!(capped_events[2]["message"], json!("p10"));
+
+        // 3) Error on page 2 propagates immediately.
+        let err = paginate_cloudwatch_pages(5, |tok| {
+            if tok.is_none() {
+                Ok(json!({"events": [], "nextToken": "tok-err"}))
+            } else {
+                Err(json!({"ok": false, "error": "boom"}))
+            }
+        })
+        .unwrap_err();
+        assert_eq!(err["ok"], json!(false));
+        assert_eq!(err["error"], json!("boom"));
+    }
+
+    #[test]
+    fn test_wave31_aws_credentials_trimming_and_strict_region_validation() {
+        let (ak, sk, tok) = aws_credentials(&map_env(&[
+            ("AWS_ACCESS_KEY_ID", "  AKIA123\n"),
+            ("AWS_SECRET_ACCESS_KEY", "\tSECRET456 \r\n"),
+            ("AWS_SESSION_TOKEN", "  TOK789\n"),
+        ]));
+        assert_eq!(ak, "AKIA123");
+        assert_eq!(sk, "SECRET456");
+        assert_eq!(tok.as_deref(), Some("TOK789"));
+
+        let (_, _, empty_tok) = aws_credentials(&map_env(&[("AWS_SESSION_TOKEN", " \t\r\n ")]));
+        assert_eq!(empty_tok, None);
+
+        assert!(is_valid_aws_region("ap-south-1"));
+        assert!(is_valid_aws_region("us-gov-west-1"));
+        assert!(is_valid_aws_region("a1"));
+        for bad in [
+            "",
+            "-",
+            "-ap-south-1",
+            "ap-south-1-",
+            "ap--south-1",
+            "AP-SOUTH-1",
+            "ap.south.1",
+        ] {
+            assert!(!is_valid_aws_region(bad), "region `{bad}` must be rejected");
+            let env = map_env(&[
+                ("AWS_REGION", bad),
+                ("AWS_ACCESS_KEY_ID", "AK"),
+                ("AWS_SECRET_ACCESS_KEY", "SK"),
+            ]);
+            if !bad.is_empty() {
+                let out = cloudwatch_via_sigv4(&env, 5, None, 10);
+                assert_eq!(out["ok"], json!(false), "region `{bad}` must fail closed");
+            }
+        }
+    }
+
+    #[test]
+    fn test_tool_tail_errors_filters_by_code_and_caps_limit() {
+        let (base, ctx) = fresh_temp_ctx("tail_errors");
+        let machine = base.join("data").join("logs").join("machine");
+        std::fs::create_dir_all(&machine).unwrap();
+        std::fs::write(
+            machine.join("errors.jsonl"),
+            concat!(
+                "{\"timestamp\":\"2026-12-16T01:00:00Z\",\"level\":\"ERROR\",\"code\":\"DH-904\",\"message\":\"first\"}\n",
+                "{\"timestamp\":\"2026-12-16T01:01:00Z\",\"level\":\"ERROR\",\"code\":\"I-P1-11\",\"message\":\"other\"}\n",
+                "{\"timestamp\":\"2026-12-16T01:02:00Z\",\"level\":\"ERROR\",\"code\":\"DH-904\",\"message\":\"second\"}\n"
+            ),
+        )
+        .unwrap();
+        let res = tool_tail_errors(&ctx, 1, Some("DH-904"));
+        assert_eq!(res["count"], json!(1));
+        assert_eq!(res["events"][0]["message"], json!("second"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_tool_list_novel_signatures_finds_recent_errors() {
+        let (base, ctx) = fresh_temp_ctx("novel_sigs");
+        let machine = base.join("data").join("logs").join("machine");
+        std::fs::create_dir_all(&machine).unwrap();
+        let ts = chrono::Utc::now().to_rfc3339();
+        let line = json!({
+            "timestamp": ts,
+            "level": "ERROR",
+            "code": "WS-GAP-05",
+            "target": "ws",
+            "message": "novel spike"
+        });
+        std::fs::write(machine.join("errors.jsonl"), format!("{line}\n")).unwrap();
+        let res = tool_list_novel_signatures(&ctx, 60).unwrap();
+        assert_eq!(res["novel_count"], json!(1));
+        assert_eq!(res["novel"][0]["code"], json!("WS-GAP-05"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_tool_summary_snapshot_reads_existing_and_reports_missing() {
+        let (base, ctx) = fresh_temp_ctx("summary_snap");
+        let missing = tool_summary_snapshot(&ctx);
+        assert_eq!(missing["exists"], json!(false));
+        let machine = base.join("data").join("logs").join("machine");
+        std::fs::create_dir_all(&machine).unwrap();
+        std::fs::write(machine.join(SUMMARY_FILENAME), "# Summary\nok\n").unwrap();
+        let found = tool_summary_snapshot(&ctx);
+        assert_eq!(found["exists"], json!(true));
+        assert!(found["markdown"].as_str().unwrap().contains("# Summary"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_tool_triage_log_tail_reads_lines_and_handles_missing() {
+        let (base, ctx) = fresh_temp_ctx("triage_tail");
+        let missing = tool_triage_log_tail(&ctx, 10);
+        assert_eq!(missing["exists"], json!(false));
+        let logs = base.join("data").join("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::write(logs.join(AUTO_FIX_LOG), "line1\nline2\nline3\n").unwrap();
+        let out = tool_triage_log_tail(&ctx, 2);
+        assert_eq!(out["exists"], json!(true));
+        assert_eq!(out["lines"], json!(["line2", "line3"]));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_tool_signature_history_matches_target_hash() {
+        let (base, ctx) = fresh_temp_ctx("sig_hist");
+        let machine = base.join("data").join("logs").join("machine");
+        std::fs::create_dir_all(&machine).unwrap();
+        let target_sig = signature_hash(Some("DH-904"), "oms", "rate limit");
+        std::fs::write(
+            machine.join("errors.jsonl"),
+            concat!(
+                "{\"timestamp\":\"2026-12-16T01:00:00Z\",\"code\":\"DH-904\",\"target\":\"oms\",\"message\":\"rate limit\"}\n",
+                "{\"timestamp\":\"2026-12-16T01:01:00Z\",\"code\":\"OTHER\",\"target\":\"oms\",\"message\":\"different\"}\n"
+            ),
+        )
+        .unwrap();
+        let out = tool_signature_history(&ctx, &json!(target_sig), 10);
+        assert_eq!(out["count"], json!(1));
+        assert_eq!(out["events"][0]["code"], json!("DH-904"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_tool_find_runbook_for_code_rejects_empty_and_finds_match() {
+        let (base, ctx) = fresh_temp_ctx("find_runbook");
+        let empty = tool_find_runbook_for_code(&ctx, "   ");
+        assert!(empty["error"].as_str().is_some());
+        let rb = base.join("docs").join("runbooks");
+        std::fs::create_dir_all(&rb).unwrap();
+        std::fs::write(rb.join("dh904.md"), "# DH-904\nBack off requests.\n").unwrap();
+        let found = tool_find_runbook_for_code(&ctx, "DH-904");
+        assert_eq!(found["match_count"], json!(1));
+        assert!(
+            found["matches"][0]["file"]
+                .as_str()
+                .unwrap()
+                .contains("dh904.md")
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_tool_questdb_sql_refuses_mutations_and_queries_mock_server() {
+        let (base, mut ctx) = fresh_temp_ctx("qdb_sql");
+        let refused = tool_questdb_sql(&ctx, "DROP TABLE ticks");
+        assert_eq!(refused["ok"], json!(false));
+        assert_eq!(refused["error"], json!(QUESTDB_READ_ONLY_REFUSAL));
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 512];
+                let _ = stream.read(&mut buf);
+                let body = r#"{"query":"SELECT 1","columns":[{"name":"1","type":"INT"}],"dataset":[[1]],"count":1}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        let mut prof = std::collections::BTreeMap::new();
+        prof.insert(
+            "questdb_url".to_string(),
+            toml::Value::String(format!("http://{addr}")),
+        );
+        ctx.cfg.profiles.insert("local".to_string(), prof);
+        let ok = tool_questdb_sql(&ctx, "SELECT 1");
+        assert_eq!(ok["ok"], json!(true), "{ok}");
+        assert_eq!(ok["response"]["count"], json!(1));
+        let _ = server.join();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_tool_tickvault_api_refuses_base_override_and_queries_mock_server() {
+        let (base, mut ctx) = fresh_temp_ctx("tv_api");
+        let refused = tool_tickvault_api(&ctx, "/health", Some("http://169.254.169.254"));
+        assert_eq!(refused["ok"], json!(false));
+        assert_eq!(refused["error"], json!(API_BASE_OVERRIDE_REFUSAL));
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 512];
+                let _ = stream.read(&mut buf);
+                let body = r#"{"status":"healthy"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        let mut prof = std::collections::BTreeMap::new();
+        prof.insert(
+            "tickvault_api_url".to_string(),
+            toml::Value::String(format!("http://{addr}")),
+        );
+        ctx.cfg.profiles.insert("local".to_string(), prof);
+        let ok = tool_tickvault_api(&ctx, "/health", None);
+        assert_eq!(ok["ok"], json!(true), "{ok}");
+        assert_eq!(ok["json"]["status"], json!("healthy"));
+        let _ = server.join();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_parse_doctor_stdout_counts_statuses() {
+        let (rows, pass, fail) =
+            parse_doctor_stdout("[PASS] questdb\n[WARN] slow\n[FAIL] feed\n[SKIP] optional\n");
+        assert_eq!(rows.len(), 4);
+        assert_eq!(pass, 1);
+        assert_eq!(fail, 1);
+        assert_eq!(rows[0]["status"], json!("PASS"));
+        assert_eq!(rows[2]["detail"], json!("feed"));
+    }
+
+    #[test]
+    fn test_tool_run_doctor_executes_script_and_parses_rows() {
+        let (base, ctx) = fresh_temp_ctx("run_doctor");
+        let scripts = base.join("scripts");
+        std::fs::create_dir_all(&scripts).unwrap();
+        std::fs::write(
+            scripts.join("doctor.sh"),
+            "#!/usr/bin/env bash\necho '[PASS] disk ok'\necho '[WARN] minor'\n",
+        )
+        .unwrap();
+        let out = tool_run_doctor(&ctx);
+        assert_eq!(out["ok"], json!(true), "{out}");
+        assert_eq!(out["pass_count"], json!(1));
+        assert_eq!(out["fail_count"], json!(0));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_parse_git_log_stdout_parses_commits_and_skips_malformed() {
+        let raw =
+            "0123456789abcdef\u{1f}Alice\u{1f}2026-12-16T00:00:00Z\u{1f}feat: test\nbad-line\n";
+        let commits = parse_git_log_stdout(raw);
+        assert_eq!(commits.len(), 1);
+        assert_eq!(commits[0]["sha"], json!("0123456789ab"));
+        assert_eq!(commits[0]["author"], json!("Alice"));
+        assert_eq!(commits[0]["subject"], json!("feat: test"));
+    }
+
+    #[test]
+    fn test_tool_docker_status_reports_missing_compose_file() {
+        let (base, ctx) = fresh_temp_ctx("docker_status");
+        let out = tool_docker_status(&ctx);
+        assert_eq!(out["ok"], json!(false));
+        assert!(
+            out["error"]
+                .as_str()
+                .unwrap()
+                .contains("docker-compose.yml")
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_tool_app_log_tail_reads_explicit_date_lines() {
+        let (base, ctx) = fresh_temp_ctx("app_log_tail");
+        let logs = base.join("data").join("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::write(logs.join("app.2026-12-16.log"), "a\nb\nc\n").unwrap();
+        let out = tool_app_log_tail(&ctx, 2, Some("2026-12-16"));
+        assert_eq!(out["ok"], json!(true), "{out}");
+        assert_eq!(out["lines"], json!(["b", "c"]));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_tool_grep_codebase_finds_pattern_and_respects_glob() {
+        let (base, ctx) = fresh_temp_ctx("grep_cb");
+        let src = base.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("a.rs"), "fn needle_hit() {}\n").unwrap();
+        std::fs::write(src.join("b.txt"), "needle_hit\n").unwrap();
+        let out = tool_grep_codebase(&ctx, "needle_hit", Some("src"), Some("*.rs")).unwrap();
+        assert_eq!(out["ok"], json!(true));
+        assert_eq!(out["match_count"], json!(1));
+        assert_eq!(out["matches"][0]["file"], json!("src/a.rs"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_tool_cloudwatch_logs_returns_structured_json() {
+        let env = MapEnv::default();
+        let out = tool_cloudwatch_logs_with_env(&env, 5, Some("ERROR"), 10);
+        assert_eq!(out["ok"], json!(false), "{out}");
+        assert!(
+            out["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("no log reader configured"),
+            "{out}"
+        );
+        assert_eq!(out["log_group"], json!("/tickvault/prod/app"));
+        assert_eq!(CW_API_PAGE_LIMIT, 10_000);
+    }
+
+    #[test]
+    fn test_tool_descriptions_matches_tool_names_in_order() {
+        let descs = tool_descriptions();
+        assert_eq!(descs.len(), TOOL_NAMES.len());
+        for ((name, desc), expected) in descs.iter().zip(TOOL_NAMES.iter()) {
+            assert_eq!(name, expected);
+            assert!(!desc.is_empty());
+        }
+    }
+
+    #[test]
+    fn test_tools_list_json_contains_all_14_schemas() {
+        let list = tools_list_json();
+        let arr = list.as_array().expect("tools list must be an array");
+        assert_eq!(arr.len(), TOOL_NAMES.len());
+        for (entry, expected) in arr.iter().zip(TOOL_NAMES.iter()) {
+            assert_eq!(entry["name"], json!(expected));
+            assert_eq!(entry["inputSchema"]["type"], json!("object"));
+        }
     }
 }

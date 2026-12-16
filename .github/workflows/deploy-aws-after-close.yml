@@ -197,7 +197,7 @@ jobs:
           # Never push an app deploy (e.g. Quote-66's trimmed cloudwatch-agent.json)
           # ahead of unapplied deploy/aws/terraform/ or crates/aws-lambdas/ changes.
           TF_SHA=""; TF_DATE=""
-          for p in 'deploy/aws/terraform' 'crates/aws-lambdas'; do
+          for p in 'deploy/aws/terraform' 'crates/aws-lambdas' 'crates/common/src/operator_movers_universe.rs' 'crates/common/src/operator_movers_wire.rs' 'crates/common/src/operator_stock_movers_wire.rs' 'crates/common/src/mtf_receipt_json.rs'; do
             line=$(gh api "repos/${{ github.repository }}/commits?sha=main&path=${p}&per_page=1" --template '{{range .}}{{.sha}} {{.commit.committer.date}}{{end}}' 2>/dev/null || echo "")
             sha="${line%% *}"; d="${line#* }"; if [[ "$sha" =~ ^[0-9a-f]{40}$ ]] && [[ "$d" > "$TF_DATE" ]]; then TF_SHA="$sha"; TF_DATE="$d"; fi
           done

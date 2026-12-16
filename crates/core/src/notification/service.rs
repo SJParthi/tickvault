@@ -869,10 +869,17 @@ impl NotificationService {
         let severity = event.severity();
         let attempts_hint = episode_attempts_hint(&event);
         let now_ms = epoch_ms_now();
+        let mono_ms = monotonic_ms_now();
         let cfg = EpisodeConfig::default();
-        let decision = self
-            .episodes
-            .apply_event(key, role, severity, attempts_hint, now_ms, &cfg);
+        let decision = self.episodes.apply_event_with_mono(
+            key,
+            role,
+            severity,
+            attempts_hint,
+            now_ms,
+            mono_ms,
+            &cfg,
+        );
 
         match decision.action {
             EpisodeAction::Ignore => {
@@ -910,7 +917,8 @@ impl NotificationService {
                 )
                 .await;
                 if ok {
-                    self.episodes.record_sent(key, msg_id, now_ms);
+                    self.episodes
+                        .record_sent_with_mono(key, msg_id, now_ms, mono_ms);
                 } else {
                     // Terminal transport failure — identical loudness to
                     // the legacy path. The episode keeps message_id=None so
@@ -998,7 +1006,8 @@ impl NotificationService {
                 .await
                 {
                     EditOutcome::Applied | EditOutcome::NotModifiedNoop => {
-                        self.episodes.record_edit_applied(key, now_ms, hash);
+                        self.episodes
+                            .record_edit_applied_with_mono(key, now_ms, mono_ms, hash);
                         metrics::counter!(
                             "tv_telegram_episode_events_total",
                             "action" => "edit",
@@ -1008,7 +1017,7 @@ impl NotificationService {
                     EditOutcome::Fallback => {
                         // Message gone (>48h, operator-deleted) — fresh
                         // bubble, duplicate-over-drop.
-                        self.episode_fallback_send(key, &text, "not_found", now_ms)
+                        self.episode_fallback_send(key, &text, "not_found", now_ms, mono_ms)
                             .await;
                     }
                     EditOutcome::Transient => {
@@ -1022,8 +1031,14 @@ impl NotificationService {
                         if failures >= EPISODE_EDIT_FAILURES_FALLBACK_THRESHOLD
                             || decision.state.severity_peak >= Severity::High
                         {
-                            self.episode_fallback_send(key, &text, "transient_exhausted", now_ms)
-                                .await;
+                            self.episode_fallback_send(
+                                key,
+                                &text,
+                                "transient_exhausted",
+                                now_ms,
+                                mono_ms,
+                            )
+                            .await;
                         } else {
                             // Sub-threshold transient on a <High episode:
                             // NEVER silent — counted + error!-loud; the
@@ -1069,7 +1084,8 @@ impl NotificationService {
                 )
                 .await;
                 if ok {
-                    self.episodes.record_sent(key, msg_id, now_ms);
+                    self.episodes
+                        .record_sent_with_mono(key, msg_id, now_ms, mono_ms);
                 } else {
                     metrics::counter!(
                         "tv_telegram_dropped_total",
@@ -1141,6 +1157,7 @@ impl NotificationService {
         text: &str,
         reason: &'static str,
         now_ms: u64,
+        mono_ms: u64,
     ) {
         let NotificationMode::Active {
             bot_token,
@@ -1169,7 +1186,8 @@ impl NotificationService {
         )
         .await;
         if ok {
-            self.episodes.replace_message_id(key, msg_id, now_ms);
+            self.episodes
+                .replace_message_id_with_mono(key, msg_id, now_ms, mono_ms);
         } else {
             metrics::counter!(
                 "tv_telegram_dropped_total",
@@ -1193,8 +1211,11 @@ impl NotificationService {
     /// notifier is constructed. No-op when the bubble lane is off.
     pub fn set_boot_expectations(&self, dhan_enabled: bool) {
         if self.episode_mode && self.boot_bubble {
-            self.episodes
-                .set_boot_expectations(dhan_enabled, epoch_ms_now());
+            self.episodes.set_boot_expectations_with_mono(
+                dhan_enabled,
+                epoch_ms_now(),
+                monotonic_ms_now(),
+            );
         }
     }
 
@@ -1256,8 +1277,11 @@ impl NotificationService {
         // Serialize fold → render → send/edit end-to-end (cold path).
         let _serialized = self.boot_dispatch_lock.lock().await;
         let now_ms = epoch_ms_now();
+        let mono_ms = monotonic_ms_now();
         let cfg = episode_config_for(EpisodeFamily::Boot);
-        let (decision, checklist) = self.episodes.apply_boot_milestone(milestone, now_ms, &cfg);
+        let (decision, checklist) = self
+            .episodes
+            .apply_boot_milestone_with_mono(milestone, now_ms, mono_ms, &cfg);
         let ctx = EpisodeRenderCtx { now_ms };
         // EVERY action renders the full checklist (first page, edit and
         // fallback alike) — never the WS steady/first-page renders. The
@@ -1286,9 +1310,14 @@ impl NotificationService {
                 )
                 .await;
                 if ok {
-                    self.episodes.record_sent(key_boot(), msg_id, now_ms);
                     self.episodes
-                        .record_edit_applied(key_boot(), now_ms, fnv1a_hash(&text));
+                        .record_sent_with_mono(key_boot(), msg_id, now_ms, mono_ms);
+                    self.episodes.record_edit_applied_with_mono(
+                        key_boot(),
+                        now_ms,
+                        mono_ms,
+                        fnv1a_hash(&text),
+                    );
                     self.episodes.mark_boot_delivered();
                 } else {
                     // Terminal transport failure — identical loudness to the
@@ -1339,7 +1368,12 @@ impl NotificationService {
                 .await
                 {
                     EditOutcome::Applied | EditOutcome::NotModifiedNoop => {
-                        self.episodes.record_edit_applied(key_boot(), now_ms, hash);
+                        self.episodes.record_edit_applied_with_mono(
+                            key_boot(),
+                            now_ms,
+                            mono_ms,
+                            hash,
+                        );
                         self.episodes.mark_boot_delivered();
                         metrics::counter!(
                             "tv_telegram_episode_events_total",
@@ -1351,7 +1385,7 @@ impl NotificationService {
                         // Bubble gone (>48h / deleted) — fresh full-checklist
                         // bubble; the dirty flag stays and the ticker's
                         // hash-skip self-heals it once the fallback landed.
-                        self.episode_fallback_send(key_boot(), &text, "not_found", now_ms)
+                        self.episode_fallback_send(key_boot(), &text, "not_found", now_ms, mono_ms)
                             .await;
                     }
                     EditOutcome::Transient => {
@@ -1362,6 +1396,7 @@ impl NotificationService {
                                 &text,
                                 "transient_exhausted",
                                 now_ms,
+                                mono_ms,
                             )
                             .await;
                         } else {
@@ -1505,6 +1540,18 @@ fn epoch_ms_now() -> u64 {
         .unwrap_or(0)
 }
 
+/// Strictly monotonic millisecond clock anchored to the process boot epoch.
+///
+/// Advances solely via `std::time::Instant::elapsed()` so backward NTP steps
+/// cannot stall edit throttles, stability promotion, stale-Down expiry,
+/// tombstone GC, boot retirement, or transient-warn rate-limiting.
+fn monotonic_ms_now() -> u64 {
+    static ANCHOR: std::sync::OnceLock<(u64, std::time::Instant)> = std::sync::OnceLock::new();
+    let (boot_wall_ms, boot_instant) =
+        ANCHOR.get_or_init(|| (epoch_ms_now(), std::time::Instant::now()));
+    boot_wall_ms.saturating_add(boot_instant.elapsed().as_millis() as u64)
+}
+
 /// Today's IST calendar date (rehydrate same-day bound).
 fn today_ist_date() -> chrono::NaiveDate {
     let offset = chrono::FixedOffset::east_opt(tickvault_common::constants::IST_UTC_OFFSET_SECONDS);
@@ -1606,10 +1653,11 @@ async fn init_boot_sha_flavor(episodes: &EpisodeRegistry) {
         }
     };
     let new_code = is_new_code_deploy(previous.as_deref(), current);
-    episodes.set_boot_flavor(
+    episodes.set_boot_flavor_with_mono(
         new_code,
         tickvault_common::build_info::build_git_sha_short(),
         epoch_ms_now(),
+        monotonic_ms_now(),
     );
     // Record the current sha for the next boot (best-effort).
     if let Some(parent) = path.parent()
@@ -1649,10 +1697,12 @@ async fn rehydrate_episodes(episodes: &EpisodeRegistry, path: &std::path::Path) 
         );
         return;
     }
-    let entries = episode_snapshot::decode(&json, epoch_ms_now(), today_ist_date());
+    let now_ms = epoch_ms_now();
+    let mono_ms = monotonic_ms_now();
+    let entries = episode_snapshot::decode(&json, now_ms, today_ist_date());
     // R1 (fix round 3): rehydrated entries start unreconfirmed with a
-    // fresh event-less clock — see EpisodeRegistry::rehydrate.
-    episodes.rehydrate(entries, epoch_ms_now());
+    // fresh event-less monotonic clock — see EpisodeRegistry::rehydrate_with_mono.
+    episodes.rehydrate_with_mono(entries, now_ms, mono_ms);
 }
 
 /// The drain-ticker half of the episode machinery: promotes stable
@@ -1670,15 +1720,16 @@ pub(crate) async fn run_episode_tick(
     store_tx: Option<&tokio::sync::mpsc::Sender<String>>,
 ) {
     let now_ms = epoch_ms_now();
+    let mono_ms = monotonic_ms_now();
     // Boot bubble (2026-07-09): re-drive an undelivered checklist render
     // (a failed FINAL edit has no next milestone to carry it) + silent
     // retirement of a completed bubble past its window.
     run_boot_tick(
-        episodes, boot_lock, client, base_url, token, chat_id, now_ms,
+        episodes, boot_lock, client, base_url, token, chat_id, now_ms, mono_ms,
     )
     .await;
     let cfg = EpisodeConfig::default();
-    let outcome = episodes.tick(now_ms, &cfg);
+    let outcome = episodes.tick_with_mono(now_ms, mono_ms, &cfg);
     if outcome.closed.is_empty() && outcome.expired.is_empty() {
         return;
     }
@@ -1759,6 +1810,7 @@ pub(crate) async fn run_episode_tick(
 /// lands within ~one tick (≤10s). Duplicate-over-drop on a dead bubble;
 /// terminal failures keep TELEGRAM-01 loudness and stay dirty for the
 /// next tick (bounded: one attempt per ~10s tick).
+#[allow(clippy::too_many_arguments)] // APPROVED: explicit wall + monotonic clock pair
 async fn run_boot_tick(
     episodes: &EpisodeRegistry,
     boot_lock: &tokio::sync::Mutex<()>,
@@ -1767,11 +1819,12 @@ async fn run_boot_tick(
     token: &SecretString,
     chat_id: &str,
     now_ms: u64,
+    mono_ms: u64,
 ) {
     // Same serialization as the milestone dispatcher — the re-drive can
     // never race a concurrent fold/send into a duplicate first page.
     let _serialized = boot_lock.lock().await;
-    if episodes.retire_boot(now_ms) {
+    if episodes.retire_boot(mono_ms) {
         tracing::debug!("boot bubble retired (complete + delivered + past the retire window)");
     }
     let Some((checklist, message_id)) = episodes.boot_redrive_candidate() else {
@@ -1796,7 +1849,7 @@ async fn run_boot_tick(
                 .await
             {
                 EditOutcome::Applied | EditOutcome::NotModifiedNoop => {
-                    episodes.record_edit_applied(BOOT_EPISODE_KEY, now_ms, hash);
+                    episodes.record_edit_applied_with_mono(BOOT_EPISODE_KEY, now_ms, mono_ms, hash);
                     episodes.mark_boot_delivered();
                     metrics::counter!(
                         "tv_telegram_episode_events_total",
@@ -1846,8 +1899,18 @@ async fn run_boot_tick(
                     )
                     .await;
                     if ok {
-                        episodes.replace_message_id(BOOT_EPISODE_KEY, msg_id, now_ms);
-                        episodes.record_edit_applied(BOOT_EPISODE_KEY, now_ms, hash);
+                        episodes.replace_message_id_with_mono(
+                            BOOT_EPISODE_KEY,
+                            msg_id,
+                            now_ms,
+                            mono_ms,
+                        );
+                        episodes.record_edit_applied_with_mono(
+                            BOOT_EPISODE_KEY,
+                            now_ms,
+                            mono_ms,
+                            hash,
+                        );
                         episodes.mark_boot_delivered();
                     } else {
                         metrics::counter!(
@@ -1872,8 +1935,8 @@ async fn run_boot_tick(
             )
             .await;
             if ok {
-                episodes.record_sent(BOOT_EPISODE_KEY, msg_id, now_ms);
-                episodes.record_edit_applied(BOOT_EPISODE_KEY, now_ms, hash);
+                episodes.record_sent_with_mono(BOOT_EPISODE_KEY, msg_id, now_ms, mono_ms);
+                episodes.record_edit_applied_with_mono(BOOT_EPISODE_KEY, now_ms, mono_ms, hash);
                 episodes.mark_boot_delivered();
             } else {
                 metrics::counter!(
@@ -2207,7 +2270,7 @@ fn transient_warn_should_emit(now_epoch: i64, last_epoch: i64, window_secs: i64)
 /// of WARNs suppressed since the previous one so the operator still sees the
 /// magnitude. Pure log-noise control — never gates alert delivery.
 fn warn_transient_send_throttled(safe_msg: &str) {
-    let now = chrono::Utc::now().timestamp();
+    let now = (monotonic_ms_now() / 1000) as i64;
     let last = LAST_TRANSIENT_WARN_EPOCH.load(Ordering::Relaxed);
     if transient_warn_should_emit(now, last, TRANSIENT_SEND_WARN_WINDOW_SECS)
         && LAST_TRANSIENT_WARN_EPOCH
@@ -3665,7 +3728,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_active_service_notify_all_event_types() {
-        let service = make_active_service();
+        let (base_url, log) = start_recording_telegram_server(200).await;
+        let service = make_scripted_service(base_url);
+        assert!(service.is_active());
 
         service.notify(NotificationEvent::AuthenticationFailed {
             reason: "test failure".to_string(),
@@ -3697,7 +3762,22 @@ mod tests {
         // PR-D (2026-05-26): HistoricalFetchFailed + CandleVerificationFailed
         // notify calls removed alongside the deleted variants.
 
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        for _ in 0..200 {
+            if log.lock().unwrap().len() >= 7 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            log.lock().unwrap().len(),
+            7,
+            "all 7 distinct notification events must reach Telegram transport"
+        );
+        assert_eq!(
+            service.episode_registry().live_count(),
+            1,
+            "WebSocketDisconnected(conn=1) must open one live episode"
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -4218,13 +4298,31 @@ mod tests {
 
     #[tokio::test]
     async fn test_active_service_notify_high_severity_without_sns_client() {
-        // Active service without SNS client — high severity should NOT panic
-        let service = make_active_service();
+        let (base_url, log) = start_recording_telegram_server(200).await;
+        let service = make_scripted_service(base_url);
+        assert!(matches!(
+            &service.mode,
+            NotificationMode::Active {
+                sns_client: None,
+                sns_phone_number: None,
+                ..
+            }
+        ));
         // AuthenticationFailed is Critical severity
         service.notify(NotificationEvent::AuthenticationFailed {
             reason: "test high severity no sns".to_string(),
         });
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        for _ in 0..200 {
+            if !log.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            log.lock().unwrap().iter().filter(|p| *p == "send").count(),
+            1,
+            "high-severity alert must still deliver to Telegram when SNS client is absent"
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -4359,7 +4457,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_active_service_low_severity_events_no_sms() {
-        let service = make_active_service();
+        let (base_url, log) = start_recording_telegram_server(200).await;
+        let service = make_scripted_service(base_url);
         // Low-severity events should NOT trigger SNS SMS path
         service.notify(NotificationEvent::StartupComplete {
             mode: "PAPER",
@@ -4370,7 +4469,17 @@ mod tests {
         });
         service.notify(NotificationEvent::ShutdownComplete);
         service.notify(NotificationEvent::TokenRenewed);
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        for _ in 0..200 {
+            if log.lock().unwrap().len() >= 3 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            log.lock().unwrap().iter().filter(|p| *p == "send").count(),
+            3,
+            "all 3 low-severity events must reach Telegram without SNS"
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -4389,7 +4498,9 @@ mod tests {
         let token = SecretString::from("fake-bot-token".to_string());
 
         // Should log a warning but not panic or return an error.
-        send_telegram_message(&client, &base_url, &token, "999999999", "test 403").await;
+        let outcome =
+            send_telegram_message(&client, &base_url, &token, "999999999", "test 403").await;
+        assert_eq!(outcome, TelegramSendOutcome::Permanent);
     }
 
     // -----------------------------------------------------------------------
@@ -4407,7 +4518,13 @@ mod tests {
 
         let token = SecretString::from("fake-bot-token".to_string());
 
-        send_telegram_message(&client, &base_url, &token, "123", "test 500").await;
+        let outcome = send_telegram_message(&client, &base_url, &token, "123", "test 500").await;
+        assert_eq!(
+            outcome,
+            TelegramSendOutcome::Transient {
+                retry_after_secs: None
+            }
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -4416,17 +4533,39 @@ mod tests {
 
     #[tokio::test]
     async fn test_active_service_notify_connection_refused_logs_warning() {
-        // The active service points to 127.0.0.1:1 (connection refused).
-        // Notify spawns a background task that will fail silently.
-        let service = make_active_service();
+        use std::sync::atomic::AtomicUsize;
+        use tokio::net::TcpListener;
 
+        // Bind a local listener that immediately drops accepted sockets so
+        // reqwest sees a transport failure and drives the retry ladder to completion.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_task = Arc::clone(&attempts);
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                attempts_task.fetch_add(1, Ordering::SeqCst);
+                drop(stream);
+            }
+        });
+
+        let service = make_scripted_service(format!("http://127.0.0.1:{}", addr.port()));
         service.notify(NotificationEvent::Custom {
             message: "test connection refused path".to_string(),
         });
 
-        // Wait for the background task to attempt and fail.
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        // No panic = success. The error is logged as warn.
+        // Wait for the background task to exhaust the 3-attempt retry ladder.
+        for _ in 0..200 {
+            if attempts.load(Ordering::SeqCst) >= TELEGRAM_SEND_MAX_ATTEMPTS as usize {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            TELEGRAM_SEND_MAX_ATTEMPTS as usize,
+            "failed transport must exhaust the Telegram retry ladder without panicking"
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -4463,13 +4602,31 @@ mod tests {
 
     #[tokio::test]
     async fn test_active_service_critical_event_no_sns_does_not_attempt_sms() {
-        let service = make_active_service(); // no sns_client
+        let (base_url, log) = start_recording_telegram_server(200).await;
+        let service = make_scripted_service(base_url); // no sns_client
+        assert!(matches!(
+            &service.mode,
+            NotificationMode::Active {
+                sns_client: None,
+                sns_phone_number: None,
+                ..
+            }
+        ));
         // Critical event — normally would trigger SMS, but no SNS client.
         service.notify(NotificationEvent::AuthenticationFailed {
             reason: "critical without SNS".to_string(),
         });
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        // No panic = success. SMS path is skipped due to None SNS client.
+        for _ in 0..200 {
+            if !log.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            log.lock().unwrap().iter().filter(|p| *p == "send").count(),
+            1,
+            "critical event without SNS client must still deliver Telegram alert"
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -6306,15 +6463,20 @@ mod tests {
     async fn test_spawn_episode_ticker_safe_on_noop_and_active() {
         // NoOp: returns without spawning (no transport).
         let noop = NotificationService::disabled();
+        assert!(!noop.is_active());
         NotificationService::spawn_episode_ticker(&noop);
         // Active without a coalescer: spawns the fallback ticker.
         let service = make_active_service();
+        assert!(service.is_active());
+        assert!(!service.coalescer_enabled());
         NotificationService::spawn_episode_ticker(&service);
         // Active WITH a coalescer: no-op (the drain loop owns the tick).
         let with_coalescer = NotificationService::enable_coalescer(
             make_active_service(),
             CoalescerConfig::default(),
         );
+        assert!(with_coalescer.is_active());
+        assert!(with_coalescer.coalescer_enabled());
         NotificationService::spawn_episode_ticker(&with_coalescer);
         tokio::time::sleep(Duration::from_millis(50)).await;
     }

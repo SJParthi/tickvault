@@ -7,7 +7,6 @@
 //! This eliminates the manual `docker compose up -d` step — just run the
 //! binary (from IntelliJ or CLI) and everything starts automatically.
 
-use std::net::TcpStream;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -24,6 +23,10 @@ use tickvault_core::auth::secret_manager;
 // O(1) EXEMPT: begin — named constants, not hardcoded Duration
 /// TCP probe timeout for infrastructure services.
 const INFRA_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Maximum time to wait for `chronyc tracking` before killing the child and
+/// reporting clock skew as unavailable.
+const CHRONYC_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Maximum wait time for Docker services to become healthy.
 const INFRA_HEALTH_TIMEOUT: Duration = Duration::from_secs(60);
@@ -420,8 +423,8 @@ pub async fn ensure_infra_running(questdb_config: &QuestDbConfig) {
     // QuestDB already serving). Only page
     // CRITICAL when the required service (QuestDB) is ACTUALLY unreachable —
     // otherwise the app can run and the CRITICAL was a false alarm.
-    let questdb_reachable =
-        !compose_succeeded && is_service_reachable(&questdb_config.host, questdb_config.http_port);
+    let questdb_reachable = !compose_succeeded
+        && is_service_reachable(&questdb_config.host, questdb_config.http_port).await;
     match classify_compose_outcome(compose_succeeded, questdb_reachable) {
         ComposeOutcome::Succeeded => {}
         ComposeOutcome::DegradedServiceUp => {
@@ -458,7 +461,7 @@ pub async fn ensure_infra_running(questdb_config: &QuestDbConfig) {
 /// logs a warning and skips it — does not block boot.
 async fn open_all_dashboards() {
     for &(name, url, host, port) in DASHBOARD_SERVICES {
-        if is_service_reachable(host, port) {
+        if is_service_reachable(host, port).await {
             open_in_browser(url).await;
         } else {
             debug!(service = name, "not reachable — skipping browser auto-open");
@@ -553,21 +556,31 @@ impl std::fmt::Display for ClockSkewError {
 
 impl std::error::Error for ClockSkewError {}
 
-/// Reads `chronyc tracking` and parses it with [`parse_chronyc_tracking`].
+/// Reads `chronyc tracking` asynchronously with a 5 s timeout and
+/// `kill_on_drop(true)`, then parses it with [`parse_chronyc_tracking`].
 ///
-/// Security review: `Command::new` + `args(&[...])` with a STATIC slice.
+/// Security review: `Command::new` + `arg("tracking")` with a STATIC literal.
 /// No string interpolation, no shell, no env passthrough — argv cannot
 /// be influenced by external input. The `chronyc` binary itself comes
 /// from the host (Docker bind-mount) and is trusted. On hosts without
-/// chrony installed, this returns `Err` and the caller falls through.
-fn probe_via_chronyc() -> Result<ClockSkewSample, String> {
-    // STATIC argv — argv is a `&[&str; 1]` literal. Security-reviewed:
-    // never mix in user input, never `format!`, never `env` passthrough.
-    let argv: &[&str; 1] = &["tracking"];
-    let output = std::process::Command::new("chronyc")
-        .args(argv.as_slice())
-        .output()
-        .map_err(|e| format!("chronyc spawn failed: {e}"))?;
+/// chrony installed (or if `chronyd` hangs), this returns `Err` cleanly
+/// within [`CHRONYC_PROBE_TIMEOUT`] and reaps the child.
+async fn probe_via_chronyc() -> Result<ClockSkewSample, String> {
+    let output = tokio::time::timeout(
+        CHRONYC_PROBE_TIMEOUT,
+        tokio::process::Command::new("chronyc")
+            .arg("tracking")
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .map_err(|_| {
+        format!(
+            "chronyc tracking timed out after {}s",
+            CHRONYC_PROBE_TIMEOUT.as_secs()
+        )
+    })?
+    .map_err(|e| format!("chronyc spawn failed: {e}"))?;
     if !output.status.success() {
         return Err(format!(
             "chronyc tracking exited non-zero: {}",
@@ -677,26 +690,23 @@ const CLOCK_SKEW_NO_FALLBACK: &str =
 /// `CLOCK_SKEW_HALT_THRESHOLD_SECS`. This split lets unit tests
 /// deterministically drive the threshold logic without a live clock.
 pub async fn probe_clock_skew() -> Result<ClockSkewSample, ClockSkewError> {
-    probe_clock_skew_using(probe_via_chronyc).await
+    probe_clock_skew_using(probe_via_chronyc()).await
 }
 
-/// [`probe_clock_skew`] with the `chronyc` reader injected, so tests can
-/// drive both outcomes without a real chrony.
+/// [`probe_clock_skew`] with the `chronyc` future injected, so tests can
+/// drive all outcomes without a real chrony.
 ///
-/// The reader shells out with the BLOCKING `Command::output()`, which has no
-/// timeout. Called once at boot that is harmless; called on a 30s loop for
-/// the life of the session it would park a tokio worker on every tick and,
-/// if chronyc ever hung, park it permanently. So it runs on the blocking
-/// pool: a stuck probe costs a blocking thread rather than a runtime worker.
-/// `join_error` can only be a panic here (nothing cancels this handle), and
-/// a panicking probe is reported as a probe failure rather than propagated —
-/// the caller's contract is "degrade and proceed", not "take the process
-/// down".
-async fn probe_clock_skew_using<F>(chronyc_reader: F) -> Result<ClockSkewSample, ClockSkewError>
+/// Runs inside `tokio::spawn` so a panicking probe is caught as `JoinError`
+/// and reported as a probe failure rather than taking the process down — the
+/// caller's contract is "degrade and proceed". The production future runs
+/// `tokio::process::Command` with `kill_on_drop(true)` under
+/// [`CHRONYC_PROBE_TIMEOUT`], so a hung `chronyd` never freezes boot or the
+/// 30 s poller.
+async fn probe_clock_skew_using<Fut>(chronyc_fut: Fut) -> Result<ClockSkewSample, ClockSkewError>
 where
-    F: FnOnce() -> Result<ClockSkewSample, String> + Send + 'static,
+    Fut: std::future::Future<Output = Result<ClockSkewSample, String>> + Send + 'static,
 {
-    let chronyc = match tokio::task::spawn_blocking(chronyc_reader).await {
+    let chronyc = match tokio::spawn(chronyc_fut).await {
         Ok(result) => result,
         Err(join_error) => Err(format!("chronyc probe task failed: {join_error}")),
     };
@@ -1437,16 +1447,14 @@ pub async fn open_in_browser(url: &str) {
     }
 }
 
-/// TCP probe — returns true if a TCP connection can be established.
-fn is_service_reachable(host: &str, port: u16) -> bool {
-    let addr = format!("{host}:{port}");
-    TcpStream::connect_timeout(
-        &addr
-            .parse()
-            .unwrap_or_else(|_| std::net::SocketAddr::from(([127, 0, 0, 1], port))),
+/// TCP probe — returns true if a TCP connection can be established to `(host, port)`.
+async fn is_service_reachable(host: &str, port: u16) -> bool {
+    tokio::time::timeout(
         INFRA_PROBE_TIMEOUT,
+        tokio::net::TcpStream::connect((host, port)),
     )
-    .is_ok()
+    .await
+    .is_ok_and(|r| r.is_ok())
 }
 
 /// True when `program args…` exits 0 (stdout/stderr discarded). Used only
@@ -1571,7 +1579,7 @@ async fn wait_for_service_healthy(name: &str, host: &str, port: u16) {
     let start = std::time::Instant::now();
 
     while start.elapsed() < INFRA_HEALTH_TIMEOUT {
-        if is_service_reachable(host, port) {
+        if is_service_reachable(host, port).await {
             info!(service = name, "service is healthy");
             return;
         }
@@ -1746,11 +1754,11 @@ mod tests {
         assert_eq!(names.len(), 2);
     }
 
-    #[test]
-    fn test_unreachable_service_returns_false() {
+    #[tokio::test]
+    async fn test_unreachable_service_returns_false() {
         // Port 1 is almost never open on any machine.
         assert!(
-            !is_service_reachable("127.0.0.1", 1),
+            !is_service_reachable("127.0.0.1", 1).await,
             "port 1 should not be reachable"
         );
     }
@@ -1795,30 +1803,30 @@ mod tests {
     // is_service_reachable — additional tests
     // -----------------------------------------------------------------------
 
-    #[test]
-    fn test_unreachable_service_invalid_host() {
+    #[tokio::test]
+    async fn test_unreachable_service_invalid_host() {
         assert!(
-            !is_service_reachable("unreachable-host-99999.invalid", 9999),
+            !is_service_reachable("unreachable-host-99999.invalid", 9999).await,
             "invalid host should not be reachable"
         );
     }
 
-    #[test]
-    fn test_unreachable_service_port_zero() {
+    #[tokio::test]
+    async fn test_unreachable_service_port_zero() {
         // Port 0 is reserved — should fail
-        assert!(!is_service_reachable("127.0.0.1", 0));
+        assert!(!is_service_reachable("127.0.0.1", 0).await);
     }
 
-    #[test]
-    fn test_service_reachable_loopback_format() {
-        // Exercise the fallback path with a valid numeric address
-        assert!(!is_service_reachable("127.0.0.1", 2));
+    #[tokio::test]
+    async fn test_service_reachable_loopback_format() {
+        // Exercise valid numeric address
+        assert!(!is_service_reachable("127.0.0.1", 2).await);
     }
 
-    #[test]
-    fn test_service_reachable_hostname_fallback() {
-        // Non-numeric hostname exercises the unwrap_or_else fallback
-        assert!(!is_service_reachable("not-a-valid-ip", 12345));
+    #[tokio::test]
+    async fn test_service_reachable_hostname_fallback() {
+        // Non-numeric unresolvable hostname must fail rather than rewrite to 127.0.0.1
+        assert!(!is_service_reachable("not-a-valid-ip", 12345).await);
     }
 
     // -----------------------------------------------------------------------
@@ -1870,44 +1878,44 @@ mod tests {
     // is_service_reachable — additional edge cases
     // -----------------------------------------------------------------------
 
-    #[test]
-    fn test_service_reachable_high_port_unreachable() {
+    #[tokio::test]
+    async fn test_service_reachable_high_port_unreachable() {
         // High port numbers should fail quickly
-        assert!(!is_service_reachable("127.0.0.1", 65534));
+        assert!(!is_service_reachable("127.0.0.1", 65534).await);
     }
 
-    #[test]
-    fn test_service_reachable_empty_host_unreachable() {
-        // Empty host exercises the fallback path
-        assert!(!is_service_reachable("", 9999));
+    #[tokio::test]
+    async fn test_service_reachable_empty_host_unreachable() {
+        // Empty host fails resolution
+        assert!(!is_service_reachable("", 9999).await);
     }
 
-    #[test]
-    fn test_service_reachable_ipv4_loopback_variants() {
+    #[tokio::test]
+    async fn test_service_reachable_ipv4_loopback_variants() {
         // Various loopback addresses — all should fail on unlikely ports
-        assert!(!is_service_reachable("127.0.0.1", 3));
-        assert!(!is_service_reachable("127.0.0.1", 4));
-        assert!(!is_service_reachable("127.0.0.1", 5));
+        assert!(!is_service_reachable("127.0.0.1", 3).await);
+        assert!(!is_service_reachable("127.0.0.1", 4).await);
+        assert!(!is_service_reachable("127.0.0.1", 5).await);
     }
 
-    #[test]
-    fn test_service_reachable_multiple_calls_consistent() {
+    #[tokio::test]
+    async fn test_service_reachable_multiple_calls_consistent() {
         // Same unreachable target should consistently return false
         for _ in 0..3 {
-            assert!(!is_service_reachable("127.0.0.1", 1));
+            assert!(!is_service_reachable("127.0.0.1", 1).await);
         }
     }
 
-    #[test]
-    fn test_service_reachable_hostname_with_numbers() {
+    #[tokio::test]
+    async fn test_service_reachable_hostname_with_numbers() {
         // Hostname that looks numeric but isn't a valid IP.
         // macOS DNS resolver may resolve invalid IPs differently than Linux,
         // so we only assert unreachable on Linux where behavior is deterministic.
         #[cfg(target_os = "linux")]
-        assert!(!is_service_reachable("999.999.999.999", 80));
+        assert!(!is_service_reachable("999.999.999.999", 80).await);
         // On all platforms: at minimum, the function must not panic.
         #[cfg(not(target_os = "linux"))]
-        let _ = is_service_reachable("999.999.999.999", 80);
+        let _ = is_service_reachable("999.999.999.999", 80).await;
     }
 
     // -----------------------------------------------------------------------
@@ -2138,10 +2146,10 @@ mod tests {
     // QuestDbConfig integration — verify host/port used by is_service_reachable
     // -----------------------------------------------------------------------
 
-    #[test]
-    fn test_is_service_reachable_with_questdb_like_config() {
+    #[tokio::test]
+    async fn test_is_service_reachable_with_questdb_like_config() {
         // Simulate checking a QuestDB-like host:port (typical Docker setup).
-        // Docker hostname won't resolve in test env — exercises fallback path.
+        // Docker hostname won't resolve in test env.
         // macOS may resolve Docker hostnames via mDNS when Docker Desktop is
         // running, so we only assert unreachable on Linux.
         let host = "tv-questdb";
@@ -2150,11 +2158,11 @@ mod tests {
         assert!(!addr.is_empty());
         #[cfg(target_os = "linux")]
         assert!(
-            !is_service_reachable(host, port),
+            !is_service_reachable(host, port).await,
             "Docker hostname should not resolve in test env"
         );
         #[cfg(not(target_os = "linux"))]
-        let _ = is_service_reachable(host, port);
+        let _ = is_service_reachable(host, port).await;
     }
 
     // -----------------------------------------------------------------------
@@ -2263,14 +2271,14 @@ mod tests {
     // is_service_reachable — localhost with common ports
     // -----------------------------------------------------------------------
 
-    #[test]
-    fn test_is_service_reachable_various_ports_does_not_panic() {
+    #[tokio::test]
+    async fn test_is_service_reachable_various_ports_does_not_panic() {
         // Exercise is_service_reachable with various port numbers.
         // Most ports should be unreachable in test env.
         let ports = [9000_u16, 9009, 8812, 3000, 16686, 3100, 9090, 8080];
         for port in ports {
             // We don't assert true/false — just exercise the code path.
-            let _ = is_service_reachable("127.0.0.1", port);
+            let _ = is_service_reachable("127.0.0.1", port).await;
         }
     }
 
@@ -2284,26 +2292,18 @@ mod tests {
         assert!(parsed.is_ok(), "valid host:port should parse to SocketAddr");
     }
 
-    #[test]
-    fn test_is_service_reachable_with_hostname_triggers_fallback_addr() {
-        // When a non-IP hostname is used, the parse() fails and the
-        // unwrap_or_else fallback creates a 127.0.0.1:port address.
-        let host = "tv-questdb";
-        let port: u16 = 9000;
-        let addr = format!("{host}:{port}");
-        let parsed: Result<std::net::SocketAddr, _> = addr.parse();
+    #[tokio::test]
+    async fn test_is_service_reachable_with_hostname_triggers_fallback_addr() {
+        // Regression: a non-IP unresolvable hostname must NOT be rewritten to
+        // 127.0.0.1:port even when a real listener is bound on 127.0.0.1:port.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        assert!(is_service_reachable("127.0.0.1", port).await);
         assert!(
-            parsed.is_err(),
-            "hostname should fail to parse as SocketAddr"
+            !is_service_reachable("nonexistent-host-wave31.invalid", port).await,
+            "unresolvable hostname must not silently probe 127.0.0.1"
         );
-        // The function falls back to 127.0.0.1:port
-        let fallback =
-            parsed.unwrap_or_else(|_| std::net::SocketAddr::from(([127, 0, 0, 1], port)));
-        assert_eq!(fallback.port(), port);
-        assert_eq!(
-            fallback.ip(),
-            std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 1))
-        );
+        drop(listener);
     }
 
     // -----------------------------------------------------------------------
@@ -2482,14 +2482,14 @@ mod tests {
     // is_service_reachable — with a real open port
     // -----------------------------------------------------------------------
 
-    #[test]
-    fn test_service_reachable_with_real_listener() {
+    #[tokio::test]
+    async fn test_service_reachable_with_real_listener() {
         // Bind a TCP listener on an ephemeral port, then check reachability.
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
 
         assert!(
-            is_service_reachable("127.0.0.1", port),
+            is_service_reachable("127.0.0.1", port).await,
             "service with active listener should be reachable"
         );
 
@@ -2610,10 +2610,10 @@ mod tests {
     // is_service_reachable — verify it returns quickly for unreachable
     // -----------------------------------------------------------------------
 
-    #[test]
-    fn test_is_service_reachable_completes_within_timeout() {
+    #[tokio::test]
+    async fn test_is_service_reachable_completes_within_timeout() {
         let start = std::time::Instant::now();
-        let _ = is_service_reachable("127.0.0.1", 1);
+        let _ = is_service_reachable("127.0.0.1", 1).await;
         let elapsed = start.elapsed();
         // Should complete within the probe timeout (2s) + some margin
         assert!(
@@ -2623,55 +2623,53 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // Fallback address in is_service_reachable — verify parse + fallback
+    // Fallback address in is_service_reachable — verify IPv6 and edge hosts
     // -----------------------------------------------------------------------
 
-    #[test]
-    fn test_is_service_reachable_ipv6_loopback_unreachable() {
-        // IPv6 loopback as string fails SocketAddr parse, exercises fallback
-        assert!(!is_service_reachable("::1", 1));
+    #[tokio::test]
+    async fn test_is_service_reachable_ipv6_loopback_unreachable() {
+        assert!(!is_service_reachable("::1", 1).await);
     }
 
-    #[test]
-    fn test_is_service_reachable_with_port_in_host_name() {
+    #[tokio::test]
+    async fn test_is_service_reachable_with_port_in_host_name() {
         // Host containing a colon but not a valid SocketAddr.
         // macOS DNS may attempt to resolve colons as valid hostname parts,
         // so we only assert unreachable on Linux.
         #[cfg(target_os = "linux")]
-        assert!(!is_service_reachable("host:with:colons", 80));
+        assert!(!is_service_reachable("host:with:colons", 80).await);
         #[cfg(not(target_os = "linux"))]
-        let _ = is_service_reachable("host:with:colons", 80);
+        let _ = is_service_reachable("host:with:colons", 80).await;
     }
 
     // -----------------------------------------------------------------------
-    // Additional coverage: is_service_reachable fallback addr construction,
+    // Additional coverage: is_service_reachable edge hosts,
     // constant relationship validation, Docker compose path semantics
     // -----------------------------------------------------------------------
 
-    #[test]
-    fn test_is_service_reachable_with_unicode_host() {
-        // Unicode hostname triggers parse fallback.
+    #[tokio::test]
+    async fn test_is_service_reachable_with_unicode_host() {
         // macOS mDNS may resolve `.local` domains, so only assert on Linux.
         #[cfg(target_os = "linux")]
-        assert!(!is_service_reachable("\u{00e9}xample.local", 80));
+        assert!(!is_service_reachable("\u{00e9}xample.local", 80).await);
         #[cfg(not(target_os = "linux"))]
-        let _ = is_service_reachable("\u{00e9}xample.local", 80);
+        let _ = is_service_reachable("\u{00e9}xample.local", 80).await;
     }
 
-    #[test]
-    fn test_is_service_reachable_max_port() {
-        assert!(!is_service_reachable("127.0.0.1", u16::MAX));
+    #[tokio::test]
+    async fn test_is_service_reachable_max_port() {
+        assert!(!is_service_reachable("127.0.0.1", u16::MAX).await);
     }
 
-    #[test]
-    fn test_is_service_reachable_with_listener_then_drop_becomes_unreachable() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    #[tokio::test]
+    async fn test_is_service_reachable_with_listener_then_drop_becomes_unreachable() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        assert!(is_service_reachable("127.0.0.1", port));
+        assert!(is_service_reachable("127.0.0.1", port).await);
         drop(listener);
         // After drop, the port is no longer listening. Due to TIME_WAIT
         // this may or may not fail immediately, so we just verify no panic.
-        let _ = is_service_reachable("127.0.0.1", port);
+        let _ = is_service_reachable("127.0.0.1", port).await;
     }
 
     #[test]
@@ -3146,8 +3144,8 @@ mod tests {
 
     // --- Audit CLOCK-3 (2026-10-11): no QuestDB fallback for clock skew -----
 
-    /// Runs `probe_clock_skew_using(reader)` under a local Prometheus
-    /// recorder and returns the result plus the rendered metrics text.
+    /// Runs `probe_clock_skew_using(async move { reader() })` under a local
+    /// Prometheus recorder and returns the result plus the rendered metrics text.
     fn probe_with_local_recorder<F>(reader: F) -> (Result<ClockSkewSample, ClockSkewError>, String)
     where
         F: FnOnce() -> Result<ClockSkewSample, String> + Send + 'static,
@@ -3159,7 +3157,7 @@ mod tests {
                 .enable_all()
                 .build()
                 .expect("current-thread runtime"); // APPROVED: test
-            rt.block_on(probe_clock_skew_using(reader))
+            rt.block_on(probe_clock_skew_using(async move { reader() }))
         });
         (result, handle.render())
     }

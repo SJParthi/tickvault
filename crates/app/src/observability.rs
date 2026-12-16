@@ -347,10 +347,10 @@ fn install_with_timed_upkeep(builder: PrometheusBuilder) -> Result<()> {
             builder.build()?
         };
         let handle = recorder.handle();
+        metrics::set_global_recorder(recorder)?;
         rt.spawn(exporter);
         spawn_ticks_lost_tally(handle.clone());
         rt.spawn(run_timed_metrics_upkeep(handle));
-        metrics::set_global_recorder(recorder)?;
     } else {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -360,6 +360,7 @@ fn install_with_timed_upkeep(builder: PrometheusBuilder) -> Result<()> {
             builder.build()?
         };
         let handle = recorder.handle();
+        metrics::set_global_recorder(recorder)?;
         spawn_ticks_lost_tally(handle.clone());
         std::thread::Builder::new()
             .name("metrics-exporter-prometheus-http".to_owned())
@@ -369,7 +370,6 @@ fn install_with_timed_upkeep(builder: PrometheusBuilder) -> Result<()> {
                     exporter.await
                 })
             })?;
-        metrics::set_global_recorder(recorder)?;
     }
     Ok(())
 }
@@ -1849,11 +1849,15 @@ mod tests {
             metrics_enabled: true,
             tracing_enabled: false,
         };
-        let result = init_metrics(&config);
-        // First call should succeed — installs the global recorder.
-        // Subsequent calls may fail because the global recorder is already set.
-        // Either outcome is acceptable.
-        let _ = result;
+        // First call installs the global recorder; if another test installed it
+        // first in this process, the only accepted error is already-installed.
+        if let Err(err) = init_metrics(&config) {
+            let chain = format!("{err:#}").to_ascii_lowercase();
+            assert!(
+                chain.contains("already") && chain.contains("recorder"),
+                "expected Ok(()) or already-installed recorder error, got: {err:#}"
+            );
+        }
     }
 
     /// 2026-10-30: the tally sums every `tv_ticks_lost_total` series of the
@@ -1895,9 +1899,10 @@ mod tests {
     #[test]
     fn init_metrics_enabled_second_call_handles_already_installed() {
         // The global metrics recorder can only be installed once.
-        // After the first successful install (in any test), subsequent
-        // installs should return an error (not panic).
-        let config = ObservabilityConfig {
+        // Ensure a global recorder is installed, then verify a second call
+        // returns an error mentioning the already-installed recorder (without
+        // leaking a listener/thread thanks to install-before-spawn).
+        let first_config = ObservabilityConfig {
             metrics_bind_addr:
                 tickvault_common::config::ObservabilityConfig::default_metrics_bind_addr(),
             metrics_port: 19_092,
@@ -1905,9 +1910,29 @@ mod tests {
             metrics_enabled: true,
             tracing_enabled: false,
         };
-        let result = init_metrics(&config);
-        // May succeed or fail — just verify no panic.
-        let _ = result;
+        if let Err(err) = init_metrics(&first_config) {
+            let chain = format!("{err:#}").to_ascii_lowercase();
+            assert!(
+                chain.contains("already") && chain.contains("recorder"),
+                "first init_metrics call failed unexpectedly: {err:#}"
+            );
+        }
+        let second_config = ObservabilityConfig {
+            metrics_bind_addr:
+                tickvault_common::config::ObservabilityConfig::default_metrics_bind_addr(),
+            metrics_port: 19_093,
+            otlp_endpoint: String::new(),
+            metrics_enabled: true,
+            tracing_enabled: false,
+        };
+        let err = init_metrics(&second_config).expect_err(
+            "second init_metrics call must fail when global recorder is already installed",
+        );
+        let chain = format!("{err:#}").to_ascii_lowercase();
+        assert!(
+            chain.contains("already") && chain.contains("recorder"),
+            "second init_metrics error must report already-installed recorder, got: {err:#}"
+        );
     }
 
     #[test]
@@ -2466,5 +2491,57 @@ mod tests {
             out.contains("simulated disk full"),
             "expected error message in output, got: {out}"
         );
+    }
+
+    #[test]
+    fn test_cap_errors_log_size_truncates_only_when_over_limit() {
+        let dir = std::env::temp_dir().join(format!(
+            "tv-cap-errors-log-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        std::fs::create_dir_all(&dir).expect("create tempdir");
+        let path = dir.join("errors.log");
+
+        // Missing file returns Ok(None) and does not create it.
+        assert_eq!(cap_errors_log_size(&path, 64).expect("missing ok"), None);
+        assert!(!path.exists());
+
+        // File at or below limit stays untouched.
+        std::fs::write(&path, vec![b'a'; 64]).expect("write 64 bytes");
+        assert_eq!(cap_errors_log_size(&path, 64).expect("at limit ok"), None);
+        assert_eq!(std::fs::metadata(&path).expect("meta").len(), 64);
+
+        // File above limit truncates to 0 and returns previous size.
+        std::fs::write(&path, vec![b'b'; 100]).expect("write 100 bytes");
+        assert_eq!(
+            cap_errors_log_size(&path, 64).expect("over limit ok"),
+            Some(100)
+        );
+        assert_eq!(std::fs::metadata(&path).expect("meta after cap").len(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_panic_hook_installed() {
+        let dir = std::env::temp_dir().join(format!(
+            "tv-main-panic-line-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        std::fs::create_dir_all(&dir).expect("create tempdir for panic log test");
+        let path = dir.join("errors.jsonl");
+        let marker = "wave31-panic-hook-payload-check";
+        append_panic_line_sync(&path, "crates/app/src/main.rs:1:1", marker);
+        let written = std::fs::read_to_string(&path).expect("panic line file must be created");
+        assert!(
+            written.contains(marker),
+            "written panic line must contain payload '{marker}', got: {written}"
+        );
+        assert!(
+            written.contains("crates/app/src/main.rs:1:1"),
+            "written panic line must contain location, got: {written}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

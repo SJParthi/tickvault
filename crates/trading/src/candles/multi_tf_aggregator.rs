@@ -11403,6 +11403,8 @@ mod tests {
         let t0 = std::time::Instant::now();
         let emitted = agg.catch_up_seal_all(OPEN, ignore_seal);
         let elapsed = t0.elapsed();
+        assert_eq!(slots, cap);
+        assert_eq!(emitted, 0);
         println!(
             "catch_up_seal_all: {slots} slots x {TF_COUNT} TF = {} cells, \
              {emitted} sealed, {elapsed:?} ({:.1} ns/cell)",
@@ -11473,6 +11475,8 @@ mod tests {
             std::hint::black_box(stats);
         }
         let elapsed = t0.elapsed();
+        assert_eq!(slots, cap);
+        assert!(seals > 0);
 
         let ns_per_tick = elapsed.as_nanos() as f64 / TICKS as f64;
         let ticks_per_sec = 1_000_000_000.0 / ns_per_tick;
@@ -12794,6 +12798,33 @@ mod out_of_band_timestamp_tests {
         assert_eq!(
             effective_candle_session_open_secs_with(CANDLE_OPEN + 60, None, true),
             CANDLE_SESSION_OPEN_SECS_OF_DAY_IST
+        );
+    }
+
+    #[test]
+    fn test_seed_watermark_at_least_is_monotonic_and_refuses_prior_trading_day() {
+        let mut agg = MultiTfAggregator::new(FeedStrategy::DEFAULT);
+        assert_eq!(agg.watermark_secs(), 0);
+
+        // Seeding raises watermark monotonically.
+        agg.seed_watermark_at_least(CANDLE_OPEN + 120);
+        assert_eq!(agg.watermark_secs(), CANDLE_OPEN + 120);
+
+        // Lower seed must NOT regress the watermark.
+        agg.seed_watermark_at_least(CANDLE_OPEN);
+        assert_eq!(agg.watermark_secs(), CANDLE_OPEN + 120);
+
+        // Higher seed advances the watermark.
+        agg.seed_watermark_at_least(CANDLE_OPEN + 600);
+        assert_eq!(agg.watermark_secs(), CANDLE_OPEN + 600);
+
+        // A tick from the previous IST day is refused as stale_trading_day.
+        let prev_day_ts = CANDLE_OPEN - SECS_PER_DAY;
+        let stale_tick = tick(13, SEG_IDX, prev_day_ts, 100.0, 10);
+        let stats = agg.consume_tick(Feed::Dhan, &stale_tick, None, ignore_seal);
+        assert!(
+            stats.stale_trading_day,
+            "seeded watermark must refuse prior-day ticks as stale_trading_day"
         );
     }
 }

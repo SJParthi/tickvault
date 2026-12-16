@@ -21,6 +21,9 @@
 
 #[test]
 fn ip_monitor_wiring_suite_retired_with_dhan_live_ws_lane() {
-    // Tombstone: the module-level doc above records why every assertion in
-    // this suite retired and what the re-wire must restore.
+    let main_src = include_str!("../src/main.rs");
+    assert!(
+        !main_src.contains("spawn_ip_monitor("),
+        "retired spawn_ip_monitor( call must remain absent from main.rs"
+    );
 }

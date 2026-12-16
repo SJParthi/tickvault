@@ -77,7 +77,7 @@ mod global_qcfg_tests {
     }
 
     #[test]
-    fn test_global_questdb_config_accessor_returns_option() {
+    fn test_global_questdb_config_accessor_returns_option_no_panic() {
         let _: Option<&'static QuestDbConfig> = global_questdb_config();
     }
 }

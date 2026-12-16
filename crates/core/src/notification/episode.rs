@@ -488,6 +488,12 @@ pub struct EpisodeState {
     /// need no field and back-compat holds by construction (a rehydrated
     /// bubble always starts unconfirmed — the safe direction).
     pub reconfirmed: bool,
+    /// Monotonic ms when the episode opened (immune to backward NTP steps).
+    pub(crate) opened_at_mono_ms: Option<u64>,
+    /// Monotonic ms of the most recent event (drives stability & stale-Down expiry).
+    pub(crate) last_event_mono_ms: Option<u64>,
+    /// Monotonic ms of the last successfully-applied edit (drives edit throttle).
+    pub(crate) last_edit_mono_ms: Option<u64>,
 }
 
 impl EpisodeState {
@@ -508,7 +514,18 @@ impl EpisodeState {
             edit_failures: 0,
             phase: EpisodePhase::Down,
             reconfirmed: true,
+            opened_at_mono_ms: None,
+            last_event_mono_ms: None,
+            last_edit_mono_ms: None,
         }
+    }
+
+    fn last_event_elapsed_anchor(&self) -> u64 {
+        self.last_event_mono_ms.unwrap_or(self.last_event_ms)
+    }
+
+    fn last_edit_elapsed_anchor(&self) -> u64 {
+        self.last_edit_mono_ms.unwrap_or(self.last_edit_ms)
     }
 }
 
@@ -632,8 +649,12 @@ pub struct BootChecklist {
     /// starting"), no "Boot finishing…" footer, and retires on an idle
     /// window instead of requiring `Complete` (which never re-fires).
     pub mini: bool,
-    /// Epoch ms of the most recent fold — drives the mini idle retirement.
+    /// Epoch ms of the most recent fold — drives wall-clock display.
     pub last_fold_ms: u64,
+    /// Monotonic ms of `Complete` (drives retirement window; immune to NTP steps).
+    pub(crate) complete_at_mono_ms: Option<u64>,
+    /// Monotonic ms of the most recent fold (drives mini idle retirement).
+    pub(crate) last_fold_mono_ms: Option<u64>,
 }
 
 impl BootChecklist {
@@ -652,6 +673,10 @@ impl BootChecklist {
     /// Folds one milestone in. Idempotent (re-folding the same milestone
     /// is a no-op beyond `dirty`) and commutative (independent slots).
     pub fn fold(&mut self, milestone: BootMilestone, now_ms: u64) {
+        self.fold_with_mono(milestone, now_ms, None);
+    }
+
+    fn fold_with_mono(&mut self, milestone: BootMilestone, now_ms: u64, mono_ms: Option<u64>) {
         match milestone {
             BootMilestone::Services { healthy, total } => {
                 self.services = Some((healthy, total));
@@ -682,11 +707,18 @@ impl BootChecklist {
                 if self.complete_at_ms.is_none() {
                     self.complete_at_ms = Some(now_ms);
                 }
+                if self.complete_at_mono_ms.is_none() {
+                    self.complete_at_mono_ms = mono_ms;
+                }
                 self.mode.get_or_insert(mode);
             }
         }
         self.dirty = true;
         self.last_fold_ms = self.last_fold_ms.max(now_ms);
+        if let Some(mono) = mono_ms {
+            self.last_fold_mono_ms =
+                Some(self.last_fold_mono_ms.map_or(mono, |prev| prev.max(mono)));
+        }
     }
 
     /// `true` once `Complete` folded in.
@@ -766,7 +798,7 @@ pub fn next_episode_action(
                     // A revert out of Recovering is a phase change the
                     // operator must see — never throttled.
                     if st.phase == EpisodePhase::Down
-                        && now_ms.saturating_sub(st.last_edit_ms) < throttle_ms
+                        && now_ms.saturating_sub(st.last_edit_elapsed_anchor()) < throttle_ms
                     {
                         EpisodeAction::EditThrottled
                     } else {
@@ -902,8 +934,9 @@ impl EpisodeRegistry {
 
     /// Fresh checklist honoring the completed-boot latch: created AFTER a
     /// completed boot bubble retired ⇒ a MINI (feed-update) checklist.
-    fn fresh_boot_checklist(&self, now_ms: u64) -> BootChecklist {
+    fn fresh_boot_checklist(&self, now_ms: u64, mono_ms: Option<u64>) -> BootChecklist {
         let mut cl = BootChecklist::new(now_ms, false, String::new());
+        cl.last_fold_mono_ms = mono_ms;
         cl.mini = self
             .boot_completed_retired
             .load(std::sync::atomic::Ordering::Relaxed);
@@ -913,8 +946,19 @@ impl EpisodeRegistry {
     /// Sets the deploy-flavor fields (creates the checklist when absent so
     /// the flavor is never lost to milestone-vs-init ordering).
     pub fn set_boot_flavor(&self, new_code: bool, build_sha_short: &str, now_ms: u64) {
+        self.set_boot_flavor_with_mono(new_code, build_sha_short, now_ms, now_ms);
+    }
+
+    /// Monotonic-clock companion to [`Self::set_boot_flavor`].
+    pub(crate) fn set_boot_flavor_with_mono(
+        &self,
+        new_code: bool,
+        build_sha_short: &str,
+        wall_ms: u64,
+        mono_ms: u64,
+    ) {
         let mut boot = self.lock_boot();
-        let cl = boot.get_or_insert_with(|| self.fresh_boot_checklist(now_ms));
+        let cl = boot.get_or_insert_with(|| self.fresh_boot_checklist(wall_ms, Some(mono_ms)));
         cl.new_code = new_code;
         cl.build_sha_short = build_sha_short.to_string();
     }
@@ -922,8 +966,13 @@ impl EpisodeRegistry {
     /// Declares which feed lines the checklist shows as ⏳-pending from the
     /// first page (`None` until called → lazy render of data-only lines).
     pub fn set_boot_expectations(&self, dhan: bool, now_ms: u64) {
+        self.set_boot_expectations_with_mono(dhan, now_ms, now_ms);
+    }
+
+    /// Monotonic-clock companion to [`Self::set_boot_expectations`].
+    pub(crate) fn set_boot_expectations_with_mono(&self, dhan: bool, wall_ms: u64, mono_ms: u64) {
         let mut boot = self.lock_boot();
-        let cl = boot.get_or_insert_with(|| self.fresh_boot_checklist(now_ms));
+        let cl = boot.get_or_insert_with(|| self.fresh_boot_checklist(wall_ms, Some(mono_ms)));
         cl.expectations = Some(dhan);
     }
 
@@ -937,18 +986,31 @@ impl EpisodeRegistry {
         now_ms: u64,
         cfg: &EpisodeConfig,
     ) -> (EpisodeDecision, BootChecklist) {
+        self.apply_boot_milestone_with_mono(milestone, now_ms, now_ms, cfg)
+    }
+
+    /// Monotonic-clock companion to [`Self::apply_boot_milestone`].
+    #[must_use]
+    pub(crate) fn apply_boot_milestone_with_mono(
+        &self,
+        milestone: BootMilestone,
+        wall_ms: u64,
+        mono_ms: u64,
+        cfg: &EpisodeConfig,
+    ) -> (EpisodeDecision, BootChecklist) {
         let checklist = {
             let mut boot = self.lock_boot();
-            let cl = boot.get_or_insert_with(|| self.fresh_boot_checklist(now_ms));
-            cl.fold(milestone, now_ms);
+            let cl = boot.get_or_insert_with(|| self.fresh_boot_checklist(wall_ms, Some(mono_ms)));
+            cl.fold_with_mono(milestone, wall_ms, Some(mono_ms));
             cl.clone()
         };
-        let decision = self.apply_event(
+        let decision = self.apply_event_with_mono(
             BOOT_EPISODE_KEY,
             EpisodeRole::Open,
             Severity::Low,
             0,
-            now_ms,
+            wall_ms,
+            mono_ms,
             cfg,
         );
         (decision, checklist)
@@ -1007,9 +1069,12 @@ impl EpisodeRegistry {
             match boot.as_ref() {
                 Some(cl) if !cl.dirty => {
                     let complete_elapsed = cl
-                        .complete_at_ms
+                        .complete_at_mono_ms
+                        .or(cl.complete_at_ms)
                         .is_some_and(|t| now_ms.saturating_sub(t) >= window_ms);
-                    let mini_idle = cl.mini && now_ms.saturating_sub(cl.last_fold_ms) >= window_ms;
+                    let mini_idle = cl.mini
+                        && now_ms.saturating_sub(cl.last_fold_mono_ms.unwrap_or(cl.last_fold_ms))
+                            >= window_ms;
                     (complete_elapsed || mini_idle, cl.is_complete())
                 }
                 _ => (false, false),
@@ -1043,6 +1108,24 @@ impl EpisodeRegistry {
         now_ms: u64,
         cfg: &EpisodeConfig,
     ) -> EpisodeDecision {
+        self.apply_event_with_mono(key, role, severity, attempts_hint, now_ms, now_ms, cfg)
+    }
+
+    /// Monotonic-clock companion to [`Self::apply_event`]: wall-clock `wall_ms`
+    /// populates display/snapshot timestamps while `mono_ms` drives throttle
+    /// and tombstone-reopen comparisons (immune to backward NTP steps).
+    #[must_use]
+    #[allow(clippy::too_many_arguments)] // APPROVED: explicit wall + monotonic clock pair keeps episode core pure
+    pub(crate) fn apply_event_with_mono(
+        &self,
+        key: EpisodeKey,
+        role: EpisodeRole,
+        severity: Severity,
+        attempts_hint: u32,
+        wall_ms: u64,
+        mono_ms: u64,
+        cfg: &EpisodeConfig,
+    ) -> EpisodeDecision {
         let mut inner = self.lock_inner();
         let mut tombstones = self.lock_tombstones();
         let action = next_episode_action(
@@ -1050,7 +1133,7 @@ impl EpisodeRegistry {
             tombstones.get(&key),
             role,
             severity,
-            now_ms,
+            mono_ms,
             cfg,
         );
         // A fresh first page decided WHILE live state exists == the
@@ -1065,7 +1148,8 @@ impl EpisodeRegistry {
                     st.explained = false;
                     st.last_render_hash = 0;
                 }
-                st.last_event_ms = now_ms;
+                st.last_event_ms = wall_ms;
+                st.last_event_mono_ms = Some(mono_ms);
                 // R1: a real event landed in THIS process — the bubble is
                 // reconfirmed (restores the REST stale-expiry exemption
                 // for a rehydrated bubble whose outage is continuing).
@@ -1093,10 +1177,12 @@ impl EpisodeRegistry {
                     // snapshot; the caller renders nothing (Ignore) or
                     // routes the event through the legacy immediate lane
                     // (SendLegacy) without creating episode state.
-                    EpisodeState::open(key, severity, now_ms)
+                    EpisodeState::open(key, severity, wall_ms)
                 }
                 _ => {
-                    let mut st = EpisodeState::open(key, severity, now_ms);
+                    let mut st = EpisodeState::open(key, severity, wall_ms);
+                    st.opened_at_mono_ms = Some(mono_ms);
+                    st.last_event_mono_ms = Some(mono_ms);
                     if let EpisodeAction::Edit { message_id, .. } = action {
                         // Tombstone reopen: same bubble, already explained.
                         st.message_id = Some(message_id);
@@ -1123,22 +1209,46 @@ impl EpisodeRegistry {
     /// Records the Telegram message id captured from a fresh send and marks
     /// the explanation paragraph as delivered.
     pub fn record_sent(&self, key: EpisodeKey, message_id: Option<i64>, now_ms: u64) {
+        self.record_sent_with_mono(key, message_id, now_ms, now_ms);
+    }
+
+    /// Monotonic-clock companion to [`Self::record_sent`].
+    pub(crate) fn record_sent_with_mono(
+        &self,
+        key: EpisodeKey,
+        message_id: Option<i64>,
+        wall_ms: u64,
+        mono_ms: u64,
+    ) {
         let mut inner = self.lock_inner();
         if let Some(st) = inner.get_mut(&key) {
             if message_id.is_some() {
                 st.message_id = message_id;
             }
             st.explained = true;
-            st.last_edit_ms = now_ms;
+            st.last_edit_ms = wall_ms;
+            st.last_edit_mono_ms = Some(mono_ms);
             st.edit_failures = 0;
         }
     }
 
     /// Records a successfully-applied edit (or a benign not-modified noop).
     pub fn record_edit_applied(&self, key: EpisodeKey, now_ms: u64, render_hash: u64) {
+        self.record_edit_applied_with_mono(key, now_ms, now_ms, render_hash);
+    }
+
+    /// Monotonic-clock companion to [`Self::record_edit_applied`].
+    pub(crate) fn record_edit_applied_with_mono(
+        &self,
+        key: EpisodeKey,
+        wall_ms: u64,
+        mono_ms: u64,
+        render_hash: u64,
+    ) {
         let mut inner = self.lock_inner();
         if let Some(st) = inner.get_mut(&key) {
-            st.last_edit_ms = now_ms;
+            st.last_edit_ms = wall_ms;
+            st.last_edit_mono_ms = Some(mono_ms);
             st.last_render_hash = render_hash;
             st.edit_failures = 0;
         }
@@ -1159,10 +1269,22 @@ impl EpisodeRegistry {
 
     /// Replaces the bubble message id after a fallback fresh send.
     pub fn replace_message_id(&self, key: EpisodeKey, message_id: Option<i64>, now_ms: u64) {
+        self.replace_message_id_with_mono(key, message_id, now_ms, now_ms);
+    }
+
+    /// Monotonic-clock companion to [`Self::replace_message_id`].
+    pub(crate) fn replace_message_id_with_mono(
+        &self,
+        key: EpisodeKey,
+        message_id: Option<i64>,
+        wall_ms: u64,
+        mono_ms: u64,
+    ) {
         let mut inner = self.lock_inner();
         if let Some(st) = inner.get_mut(&key) {
             st.message_id = message_id;
-            st.last_edit_ms = now_ms;
+            st.last_edit_ms = wall_ms;
+            st.last_edit_mono_ms = Some(mono_ms);
             st.edit_failures = 0;
         }
     }
@@ -1190,6 +1312,19 @@ impl EpisodeRegistry {
     /// SNS-SMS leg) instead of silently editing an hours-old bubble.
     #[must_use]
     pub fn tick(&self, now_ms: u64, cfg: &EpisodeConfig) -> EpisodeTickOutcome {
+        self.tick_with_mono(now_ms, now_ms, cfg)
+    }
+
+    /// Monotonic-clock companion to [`Self::tick`]: `wall_ms` evaluates
+    /// `in_ist_session` while `mono_ms` drives stability promotion, stale-Down
+    /// expiry, tombstone timestamps, and tombstone GC (immune to NTP steps).
+    #[must_use]
+    pub(crate) fn tick_with_mono(
+        &self,
+        wall_ms: u64,
+        mono_ms: u64,
+        cfg: &EpisodeConfig,
+    ) -> EpisodeTickOutcome {
         let mut inner = self.lock_inner();
         let mut tombstones = self.lock_tombstones();
         let stability_ms = cfg.stability_secs.saturating_mul(MS_PER_SEC);
@@ -1200,7 +1335,7 @@ impl EpisodeRegistry {
                 // checklist's Complete render + silent retire_boot).
                 st.key.family != EpisodeFamily::Boot
                     && st.phase == EpisodePhase::Recovering
-                    && now_ms.saturating_sub(st.last_event_ms) >= stability_ms
+                    && mono_ms.saturating_sub(st.last_event_elapsed_anchor()) >= stability_ms
             })
             .map(|(k, _)| *k)
             .collect();
@@ -1213,7 +1348,7 @@ impl EpisodeRegistry {
                         key,
                         ClosedTombstone {
                             message_id: id,
-                            closed_at_ms: now_ms,
+                            closed_at_ms: mono_ms,
                             severity_peak: st.severity_peak,
                         },
                     );
@@ -1226,8 +1361,8 @@ impl EpisodeRegistry {
         // live incident view (typical cause: restart whose clean first
         // connect emits no recovery event). NO tombstone on purpose.
         let stale_ms = cfg.down_stale_expire_secs.saturating_mul(MS_PER_SEC);
-        // R1 (fix round 3): the session check is per-tick, once.
-        let in_session = in_ist_session(now_ms);
+        // R1 (fix round 3): the session check is per-tick, once (wall clock IST).
+        let in_session = in_ist_session(wall_ms);
         let expired_keys: Vec<EpisodeKey> = inner
             .iter()
             .filter(|(_, st)| {
@@ -1248,7 +1383,7 @@ impl EpisodeRegistry {
                 };
                 !exempt
                     && st.phase == EpisodePhase::Down
-                    && now_ms.saturating_sub(st.last_event_ms) >= stale_ms
+                    && mono_ms.saturating_sub(st.last_event_elapsed_anchor()) >= stale_ms
             })
             .map(|(k, _)| *k)
             .collect();
@@ -1261,7 +1396,7 @@ impl EpisodeRegistry {
 
         // GC stale tombstones past the reopen window.
         let reopen_ms = cfg.reopen_secs.saturating_mul(MS_PER_SEC);
-        tombstones.retain(|_, t| now_ms.saturating_sub(t.closed_at_ms) <= reopen_ms);
+        tombstones.retain(|_, t| mono_ms.saturating_sub(t.closed_at_ms) <= reopen_ms);
         EpisodeTickOutcome { closed, expired }
     }
 
@@ -1282,10 +1417,22 @@ impl EpisodeRegistry {
     /// reconfirm the bubble; a recovered-while-down leg stale-closes
     /// neutrally that long after the restart instead of at the first tick.
     pub fn rehydrate(&self, entries: Vec<EpisodeState>, now_ms: u64) {
+        self.rehydrate_with_mono(entries, now_ms, now_ms);
+    }
+
+    /// Monotonic-clock companion to [`Self::rehydrate`].
+    pub(crate) fn rehydrate_with_mono(
+        &self,
+        entries: Vec<EpisodeState>,
+        wall_ms: u64,
+        mono_ms: u64,
+    ) {
         let mut inner = self.lock_inner();
         for mut st in entries {
             st.reconfirmed = false;
-            st.last_event_ms = now_ms;
+            st.last_event_ms = wall_ms;
+            st.last_event_mono_ms = Some(mono_ms);
+            st.last_edit_mono_ms = None;
             inner.entry(st.key).or_insert(st);
         }
     }
@@ -3640,5 +3787,194 @@ mod tests {
         assert_eq!(cl.instruments, Some(4));
         reg.mark_boot_delivered();
         assert!(reg.boot_redrive_candidate().is_none());
+    }
+
+    #[test]
+    fn test_apply_event_with_mono_and_record_sent_with_mono_ignore_backward_ntp_step() {
+        let reg = EpisodeRegistry::new();
+        let cfg = cfg();
+        let wall0 = NOW;
+        let mono0 = 1_000_000_u64;
+
+        let d1 = reg.apply_event_with_mono(
+            key(),
+            EpisodeRole::Open,
+            Severity::High,
+            0,
+            wall0,
+            mono0,
+            &cfg,
+        );
+        assert_eq!(d1.action, EpisodeAction::SendFirstPage);
+        reg.record_sent_with_mono(key(), Some(42), wall0, mono0);
+
+        // Wall clock steps BACKWARD by 1 hour (NTP adjustment), while monotonic advances 25s
+        // (past the 20s edit throttle). Must edit rather than stall in EditThrottled.
+        let wall_back = wall0 - 3_600_000;
+        let mono_past_throttle = mono0 + EPISODE_EDIT_MIN_INTERVAL_SECS * 1000 + 5_000;
+        let d2 = reg.apply_event_with_mono(
+            key(),
+            EpisodeRole::Progress,
+            Severity::High,
+            0,
+            wall_back,
+            mono_past_throttle,
+            &cfg,
+        );
+        assert_eq!(
+            d2.action,
+            EpisodeAction::Edit {
+                message_id: 42,
+                close: false,
+            },
+            "backward wall-clock step must not stall edit throttle"
+        );
+    }
+
+    #[test]
+    fn test_record_edit_applied_with_mono_and_replace_message_id_with_mono_drive_throttle() {
+        let reg = EpisodeRegistry::new();
+        let cfg = cfg();
+        let wall0 = NOW;
+        let mono0 = 2_000_000_u64;
+
+        let _ = reg.apply_event_with_mono(
+            key(),
+            EpisodeRole::Open,
+            Severity::High,
+            0,
+            wall0,
+            mono0,
+            &cfg,
+        );
+        reg.record_sent_with_mono(key(), Some(10), wall0, mono0);
+        reg.record_edit_applied_with_mono(key(), wall0, mono0 + 5_000, 0xCAFE);
+        assert_eq!(reg.last_render_hash(key()), 0xCAFE);
+
+        // Inside 20s monotonic throttle even if wall clock jumped far forward.
+        let d_throttled = reg.apply_event_with_mono(
+            key(),
+            EpisodeRole::Progress,
+            Severity::High,
+            0,
+            wall0 + 600_000,
+            mono0 + 10_000,
+            &cfg,
+        );
+        assert_eq!(d_throttled.action, EpisodeAction::EditThrottled);
+
+        // Fallback replacement resets throttle anchor to new monotonic timestamp.
+        reg.replace_message_id_with_mono(key(), Some(77), wall0, mono0 + 15_000);
+        let d_after_replace = reg.apply_event_with_mono(
+            key(),
+            EpisodeRole::Progress,
+            Severity::High,
+            0,
+            wall0 - 600_000,
+            mono0 + 15_000 + EPISODE_EDIT_MIN_INTERVAL_SECS * 1000,
+            &cfg,
+        );
+        assert_eq!(
+            d_after_replace.action,
+            EpisodeAction::Edit {
+                message_id: 77,
+                close: false,
+            }
+        );
+    }
+
+    #[test]
+    fn test_tick_with_mono_and_rehydrate_with_mono_ignore_backward_ntp_step() {
+        let reg = EpisodeRegistry::new();
+        let cfg = cfg();
+        let wall0 = NOW;
+        let mono0 = 5_000_000_u64;
+
+        let _ = reg.apply_event_with_mono(
+            key(),
+            EpisodeRole::Open,
+            Severity::High,
+            0,
+            wall0,
+            mono0,
+            &cfg,
+        );
+        reg.record_sent_with_mono(key(), Some(55), wall0, mono0);
+        let _ = reg.apply_event_with_mono(
+            key(),
+            EpisodeRole::Resolve,
+            Severity::Medium,
+            2,
+            wall0 + 1_000,
+            mono0 + 1_000,
+            &cfg,
+        );
+
+        // Wall clock steps backward by 2 hours, while monotonic advances past 60s stability.
+        let outcome = reg.tick_with_mono(
+            wall0 - 7_200_000,
+            mono0 + 1_000 + EPISODE_STABILITY_SECS * 1000,
+            &cfg,
+        );
+        assert_eq!(
+            outcome.closed.len(),
+            1,
+            "backward wall clock must not stall Recovering stability promotion"
+        );
+        assert_eq!(reg.live_count(), 0);
+
+        // Rehydrate an unconfirmed Down bubble and verify monotonic stale-Down expiry works
+        // even under a backward wall-clock jump.
+        let mut stale_entry = EpisodeState::open(key(), Severity::High, wall0);
+        stale_entry.message_id = Some(66);
+        reg.rehydrate_with_mono(vec![stale_entry], wall0, mono0 + 100_000);
+        assert_eq!(reg.live_count(), 1);
+        let not_yet = reg.tick_with_mono(
+            wall0 + 9_999_999,
+            mono0 + 100_000 + EPISODE_DOWN_STALE_EXPIRE_SECS * 1000 - 1,
+            &cfg,
+        );
+        assert!(not_yet.expired.is_empty());
+        let expired = reg.tick_with_mono(
+            wall0 - 9_999_999,
+            mono0 + 100_000 + EPISODE_DOWN_STALE_EXPIRE_SECS * 1000,
+            &cfg,
+        );
+        assert_eq!(
+            expired.expired.len(),
+            1,
+            "monotonic clock must drive stale-Down expiry regardless of wall clock"
+        );
+    }
+
+    #[test]
+    fn test_boot_with_mono_set_boot_flavor_with_mono_set_boot_expectations_with_mono_apply_boot_milestone_with_mono()
+     {
+        let reg = EpisodeRegistry::new();
+        let cfg = episode_config_for(EpisodeFamily::Boot);
+        let wall0 = NOW;
+        let mono0 = 9_000_000_u64;
+
+        reg.set_boot_flavor_with_mono(true, "deadbee", wall0, mono0);
+        reg.set_boot_expectations_with_mono(true, wall0, mono0);
+        let (d1, cl1) = reg.apply_boot_milestone_with_mono(
+            BootMilestone::Complete { mode: "sandbox" },
+            wall0 + 500,
+            mono0 + 500,
+            &cfg,
+        );
+        assert_eq!(d1.action, EpisodeAction::SendFirstPage);
+        assert!(cl1.new_code && cl1.build_sha_short == "deadbee");
+        assert_eq!(cl1.expectations, Some(true));
+        reg.record_sent_with_mono(BOOT_EPISODE_KEY, Some(88), wall0 + 500, mono0 + 500);
+        reg.mark_boot_delivered();
+
+        // Still inside monotonic retire window (even if wall clock is irrelevant).
+        assert!(!reg.retire_boot(mono0 + 500 + BOOT_BUBBLE_RETIRE_SECS * 1000 - 1));
+        assert_eq!(reg.live_count(), 1);
+        // Reaches monotonic retire window -> retires cleanly.
+        assert!(reg.retire_boot(mono0 + 500 + BOOT_BUBBLE_RETIRE_SECS * 1000));
+        assert_eq!(reg.live_count(), 0);
+        assert!(reg.boot_checklist().is_none());
     }
 }

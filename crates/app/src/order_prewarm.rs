@@ -279,6 +279,33 @@ fn discard_plaintext(conn: &mut rustls::ClientConnection) {
     while matches!(conn.reader().read(&mut sink), Ok(n) if n > 0) {}
 }
 
+/// Attempts TCP connect across every resolved `addr` up to `deadline`,
+/// returning the first connected stream and its connect latency in microseconds.
+/// Fixes AAAA-before-A DNS responses on IPv4-only hosts where the first address
+/// fails immediately with `ENETUNREACH` while a subsequent IPv4 address works.
+async fn connect_any_addr(
+    addrs: &[std::net::SocketAddr],
+    deadline: Instant,
+) -> Result<(TcpStream, i64), &'static str> {
+    let mut timed_out = false;
+    for &addr in addrs {
+        let connect_start = Instant::now();
+        match tokio::time::timeout_at(deadline, TcpStream::connect(addr)).await {
+            Ok(Ok(stream)) => return Ok((stream, micros_since(connect_start))),
+            Ok(Err(_)) => {}
+            Err(_) => {
+                timed_out = true;
+                break;
+            }
+        }
+    }
+    if timed_out {
+        Err("connect_timeout")
+    } else {
+        Err("connect_failed")
+    }
+}
+
 /// One pre-warm of `host:port` with `tls` (a clone of the [`OrderTls`]
 /// base): resolve, TCP connect, TLS handshake, wait for a session ticket,
 /// `close_notify`, close. Sends the TLS handshake and `close_notify` only,
@@ -292,22 +319,19 @@ pub async fn prewarm_once(host: &str, port: u16, tls: &OrderTls) -> PrewarmOutco
         tickets_stored: tls.store.tickets_stored().saturating_sub(before),
         error: Some(step),
     };
-    let addr = match tokio::time::timeout_at(deadline, tokio::net::lookup_host((host, port))).await
-    {
-        Err(_) => return fail(None, "dns_timeout"),
-        Ok(Err(_)) => return fail(None, "dns_failed"),
-        Ok(Ok(mut addrs)) => match addrs.next() {
-            Some(a) => a,
-            None => return fail(None, "dns_no_address"),
-        },
+    let addrs: Vec<std::net::SocketAddr> =
+        match tokio::time::timeout_at(deadline, tokio::net::lookup_host((host, port))).await {
+            Err(_) => return fail(None, "dns_timeout"),
+            Ok(Err(_)) => return fail(None, "dns_failed"),
+            Ok(Ok(addrs)) => addrs.collect(),
+        };
+    if addrs.is_empty() {
+        return fail(None, "dns_no_address");
+    }
+    let (mut stream, tcp_us) = match connect_any_addr(&addrs, deadline).await {
+        Ok(connected) => connected,
+        Err(step) => return fail(None, step),
     };
-    let connect_start = Instant::now();
-    let mut stream = match tokio::time::timeout_at(deadline, TcpStream::connect(addr)).await {
-        Err(_) => return fail(None, "connect_timeout"),
-        Ok(Err(_)) => return fail(None, "connect_failed"),
-        Ok(Ok(s)) => s,
-    };
-    let tcp_us = micros_since(connect_start);
     if let Err(err) = stream.set_nodelay(true) {
         debug!(host, %err, "order host pre-warm: TCP_NODELAY not set");
     }

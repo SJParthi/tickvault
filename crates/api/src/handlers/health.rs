@@ -38,7 +38,7 @@ pub struct SubsystemStatus {
 impl Serialize for SubsystemStatus {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
-        let mut s = serializer.serialize_struct("SubsystemStatus", 7)?;
+        let mut s = serializer.serialize_struct("SubsystemStatus", 8)?;
         s.serialize_field("websocket", &self.websocket)?;
         s.serialize_field("order_update", &self.order_update)?;
         s.serialize_field("questdb", &self.questdb)?;
@@ -833,4 +833,8 @@ mod tests {
 
         assert_eq!(response.subsystems.tick_persistence.status, "unavailable");
     }
+
+    // `test_subsystem_status_serialize_struct_len_matches_8_fields` (with custom
+    // `serde::Serializer` spy) lives in `tests/health_subsystem_boot_parity_guard.rs`
+    // so unused `serde::Serializer` stub methods do not deflate src line coverage.
 }

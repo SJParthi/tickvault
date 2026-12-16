@@ -346,6 +346,7 @@ impl TradingCalendar {
     #[must_use]
     pub fn secs_until_next_market_open(&self, from_unix_secs: i64) -> Option<u64> {
         const MARKET_OPEN_SEC_OF_DAY_IST: i64 = 9 * 3600;
+        const MARKET_CLOSE_SEC_OF_DAY_IST: i64 = 16 * 3600;
         const SECONDS_PER_DAY: i64 = 86_400;
 
         let ist_secs = from_unix_secs.saturating_add(i64::from(IST_UTC_OFFSET_SECONDS));
@@ -370,17 +371,24 @@ impl TradingCalendar {
                 return Some(0);
             }
             if ist_secs_of_day < m_start_i
-                && !(ist_secs_of_day < MARKET_OPEN_SEC_OF_DAY_IST && self.is_trading_day(today_ist))
+                && !(ist_secs_of_day < MARKET_CLOSE_SEC_OF_DAY_IST
+                    && self.is_trading_day(today_ist))
             {
                 return u64::try_from(m_start_i - ist_secs_of_day).ok();
             }
         }
 
-        // If still BEFORE 09:00 IST today AND today is a trading day,
-        // sleep until 09:00 IST today.
-        if ist_secs_of_day < MARKET_OPEN_SEC_OF_DAY_IST && self.is_trading_day(today_ist) {
-            let secs = MARKET_OPEN_SEC_OF_DAY_IST - ist_secs_of_day;
-            return u64::try_from(secs).ok();
+        // If today is a regular trading day:
+        // - before 09:00 IST -> sleep until 09:00 IST today,
+        // - within [09:00, 16:00) IST -> market is open right now (return 0; do NOT skip to tomorrow).
+        if self.is_trading_day(today_ist) {
+            if ist_secs_of_day < MARKET_OPEN_SEC_OF_DAY_IST {
+                let secs = MARKET_OPEN_SEC_OF_DAY_IST - ist_secs_of_day;
+                return u64::try_from(secs).ok();
+            }
+            if ist_secs_of_day < MARKET_CLOSE_SEC_OF_DAY_IST {
+                return Some(0);
+            }
         }
 
         // Otherwise, find the earliest regular trading day OR configured Muhurat
@@ -399,7 +407,7 @@ impl TradingCalendar {
             }
             candidate = candidate.succ_opt()?;
         }
-        let (next_day, open_sec_of_day) = chosen.unwrap_or((candidate, MARKET_OPEN_SEC_OF_DAY_IST));
+        let (next_day, open_sec_of_day) = chosen?;
 
         // Compute UNIX seconds at 00:00 IST on next_day, then add open_sec_of_day.
         let days_from_epoch = i64::from(next_day.num_days_from_ce()).checked_sub(719_163)?;
@@ -1708,5 +1716,78 @@ mod tests {
             cal.secs_until_next_market_open(ist_unix(2026, 11, 8, 19, 15, 0)),
             Some(13 * 3_600 + 45 * 60)
         );
+    }
+
+    #[test]
+    fn test_secs_until_next_market_open_in_session_returns_zero() {
+        let config = make_test_config();
+        let cal = TradingCalendar::from_config(&config).unwrap();
+        // 2026-04-06 is Monday (regular trading day).
+        let mon = NaiveDate::from_ymd_opt(2026, 4, 6).unwrap();
+        assert!(cal.is_trading_day(mon));
+        assert_eq!(
+            cal.secs_until_next_market_open(ist_unix(mon, 9, 0, 0)),
+            Some(0),
+            "at exact 09:00 IST open must return 0"
+        );
+        assert_eq!(
+            cal.secs_until_next_market_open(ist_unix(mon, 12, 30, 0)),
+            Some(0),
+            "mid-session must return 0 instead of skipping to tomorrow"
+        );
+        assert_eq!(
+            cal.secs_until_next_market_open(ist_unix(mon, 15, 59, 59)),
+            Some(0),
+            "just before 16:00 IST must return 0"
+        );
+        // At 16:00:00 IST, market is closed -> sleep until Tue 09:00 IST (17h).
+        assert_eq!(
+            cal.secs_until_next_market_open(ist_unix(mon, 16, 0, 0)),
+            Some(17 * 3_600)
+        );
+    }
+
+    #[test]
+    fn test_secs_until_next_market_open_exhausted_lookahead_returns_none() {
+        let start = NaiveDate::from_ymd_opt(2026, 6, 15).unwrap(); // Monday
+        let mut holidays = Vec::new();
+        for i in 0..=15 {
+            let d = start + chrono::Duration::days(i);
+            if d.weekday() != Weekday::Sat && d.weekday() != Weekday::Sun {
+                holidays.push(NseHolidayEntry {
+                    date: d.format("%Y-%m-%d").to_string(),
+                    name: format!("Holiday {i}"),
+                });
+            }
+        }
+        let mut config = make_test_config();
+        config.nse_holidays = holidays;
+        config.muhurat_trading_dates.clear();
+        let cal = TradingCalendar::from_config(&config).unwrap();
+        assert_eq!(
+            cal.secs_until_next_market_open(ist_unix(start, 16, 0, 0)),
+            None,
+            "exhausted 14-day lookahead must return None rather than a non-trading day"
+        );
+    }
+
+    #[test]
+    fn test_is_muhurat_trading_day_matches_configured_dates() {
+        let config = make_test_config();
+        let cal = TradingCalendar::from_config(&config).unwrap();
+        let diwali = NaiveDate::from_ymd_opt(2026, 11, 8).unwrap();
+        let regular = NaiveDate::from_ymd_opt(2026, 4, 6).unwrap();
+        assert!(cal.is_muhurat_trading_day(diwali));
+        assert!(!cal.is_muhurat_trading_day(regular));
+    }
+
+    #[test]
+    fn test_is_mock_trading_day_matches_configured_saturdays() {
+        let config = make_test_config();
+        let cal = TradingCalendar::from_config(&config).unwrap();
+        let mock_sat = NaiveDate::from_ymd_opt(2026, 1, 3).unwrap();
+        let other_sat = NaiveDate::from_ymd_opt(2026, 1, 10).unwrap();
+        assert!(cal.is_mock_trading_day(mock_sat));
+        assert!(!cal.is_mock_trading_day(other_sat));
     }
 }

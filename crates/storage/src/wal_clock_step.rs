@@ -1015,7 +1015,15 @@ impl ClockStepLog {
         }
         let bytes = encode(&self.windows());
         let written = crate::wal_applied_watermark::write_fresh(tmp, &bytes)
-            .and_then(|()| std::fs::rename(tmp, path));
+            .and_then(|()| std::fs::rename(tmp, path))
+            .and_then(|()| {
+                if let Some(parent) = path.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    crate::seal_spill::sync_directory(parent)?;
+                }
+                Ok(())
+            });
         match written {
             Ok(()) => {
                 if self.persist_failing.swap(false, Ordering::AcqRel) {

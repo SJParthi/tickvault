@@ -4127,7 +4127,7 @@ impl TickWriter {
                         feed.as_str(),
                         staged,
                         "spill_on_drain_failed",
-                        false,
+                        true,
                     );
                     if dlq_rescued < cas_rows {
                         error!(

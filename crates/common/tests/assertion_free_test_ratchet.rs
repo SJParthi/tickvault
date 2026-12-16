@@ -53,7 +53,7 @@
 //!    the failure signal.
 use std::path::{Path, PathBuf};
 
-use tickvault_common::source_scan::strip_rust_comments;
+use tickvault_common::source_scan::strip_rust_comments_and_strings;
 
 /// How many assertion-free tests whose name does NOT advertise "did not panic"
 /// may still exist.
@@ -119,7 +119,11 @@ use tickvault_common::source_scan::strip_rust_comments;
 /// 143 -> 106 on 2026-12-15 (Wave-30): measured after strengthening 37
 /// assertion-free tests across common, core, api, trading, storage, and app
 /// with genuine behavioral assertions.
-const ASSERTION_FREE_BUDGET: usize = 106;
+/// 106 -> 3 on 2026-12-16 (Wave-31): measured after strengthening every
+/// touchable assertion-free test workspace-wide (and masking string literals in
+/// `strip_rust_comments_and_strings`). The 3 remaining tests live inside the
+/// frozen §28 `crates/trading/src/{indicator,strategy}/` directory.
+const ASSERTION_FREE_BUDGET: usize = 3;
 
 /// Substrings whose presence means the body asserts something.
 const ASSERTION_MARKERS: [&str; 12] = [
@@ -172,9 +176,13 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
 }
 
 /// Returns `(test_name, is_assertion_free)` for every `#[test]` /
-/// `#[tokio::test]` in `src`, which must already be comment-stripped.
+/// `#[tokio::test]` in `src`. Strips comments and string/char literals
+/// internally so code-shaped fixtures or column-0 `}` lines inside raw /
+/// multiline string literals can never truncate a test body or manufacture
+/// phantom offenders.
 pub(crate) fn classify_tests(src: &str) -> Vec<(String, bool)> {
-    let lines: Vec<&str> = src.lines().collect();
+    let stripped = strip_rust_comments_and_strings(src);
+    let lines: Vec<&str> = stripped.lines().collect();
     let mut out = Vec::new();
 
     for (i, line) in lines.iter().enumerate() {
@@ -294,8 +302,7 @@ fn assertion_free_tests_may_only_shrink() {
     for path in &files {
         let body =
             std::fs::read_to_string(path).unwrap_or_else(|e| panic!("cannot read {path:?}: {e}"));
-        let stripped = strip_rust_comments(&body);
-        for (name, assertion_free) in classify_tests(&stripped) {
+        for (name, assertion_free) in classify_tests(&body) {
             total_tests += 1;
             if assertion_free && !name_advertises_no_panic(&name) {
                 offenders.push(format!("  {}::{name}", path.display()));
@@ -336,8 +343,9 @@ fn assertion_free_tests_may_only_shrink() {
 }
 
 /// Scanner self-test: the classifier must call an asserting test asserting and
-/// an empty one assertion-free, and must not be fooled by a `#[test]` that
-/// appears only inside a comment (comments are stripped before it runs).
+/// an empty one assertion-free, must not be fooled by a `#[test]` inside a
+/// comment or string literal, and must not truncate a test body on a column-0
+/// `}` inside a raw string literal before a real `assert!`.
 #[test]
 fn classifier_self_test() {
     let src = "\
@@ -363,6 +371,19 @@ mod t {
         let _ = f(0);
     }
 }
+
+#[test]
+fn raw_string_with_col0_brace_does_not_truncate() {
+    let _fixture = r#\"
+fn inner() {
+    #[test]
+    fn phantom_inside_string() {
+        let _x = 1;
+    }
+}
+\"#;
+    assert!(true);
+}
 ";
     let got = classify_tests(src);
     assert_eq!(
@@ -372,9 +393,14 @@ mod t {
             ("asserts_nothing".to_string(), true),
             ("unwrap_counts_as_an_assertion".to_string(), false),
             ("should_panic_is_an_assertion".to_string(), false),
+            (
+                "raw_string_with_col0_brace_does_not_truncate".to_string(),
+                false
+            ),
         ],
-        "classifier must distinguish asserting from assertion-free, and must \
-         treat .unwrap() and a #[should_panic] attribute as assertions"
+        "classifier must distinguish asserting from assertion-free, treat \
+         .unwrap() and #[should_panic] as assertions, ignore #[test] inside \
+         string literals, and not truncate on a column-0 `}}` inside r#\"...\"#"
     );
 
     assert!(

@@ -1679,4 +1679,40 @@ mod tests {
             ReconcileVerdict::Reconciled
         );
     }
+
+    #[test]
+    fn test_try_send_order_side_counts_received_and_dropped_on_full_and_closed() {
+        let (tx, rx) = mpsc::channel::<OrderSideMsg>(1);
+        let stats = OrderSideDayStats::default();
+        let row_msg = || OrderSideMsg::Alert(OmsAlert::CircuitBreakerClosed);
+
+        // First send succeeds -> received = 1, dropped = 0.
+        try_send_order_side(&tx, &stats, row_msg());
+        assert_eq!(stats.received.load(Ordering::Relaxed), 1);
+        assert_eq!(stats.dropped.load(Ordering::Relaxed), 0);
+
+        // Second send hits full bounded channel -> received = 2, dropped = 1.
+        try_send_order_side(&tx, &stats, row_msg());
+        assert_eq!(stats.received.load(Ordering::Relaxed), 2);
+        assert_eq!(stats.dropped.load(Ordering::Relaxed), 1);
+
+        // Closed channel -> received = 3, dropped = 2.
+        drop(rx);
+        try_send_order_side(&tx, &stats, row_msg());
+        assert_eq!(stats.received.load(Ordering::Relaxed), 3);
+        assert_eq!(stats.dropped.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn test_run_order_side_consumer_exits_cleanly_when_channel_closes() {
+        let (tx, rx) = mpsc::channel::<OrderSideMsg>(4);
+        let stats = Arc::new(OrderSideDayStats::default());
+        drop(tx);
+        let _serial = SPILL_TESTS.lock().await;
+        let _cleanup = ProcessSpillCleanup;
+        run_order_side_consumer(rx, test_wiring(true, vec![]), Arc::clone(&stats)).await;
+        assert_eq!(stats.received.load(Ordering::Relaxed), 0);
+        assert_eq!(stats.appended.load(Ordering::Relaxed), 0);
+        assert_eq!(stats.dropped.load(Ordering::Relaxed), 0);
+    }
 }

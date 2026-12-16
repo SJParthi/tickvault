@@ -149,3 +149,36 @@ fn the_guard_bites_on_a_bare_call() {
         "a bare probe must not satisfy the wrapped pattern"
     );
 }
+
+#[test]
+fn test_regression_post_close_stamps_heartbeat_and_off_worker_reads_contract_artifact() {
+    let source = workspace_file("crates/app/src/depth_rebalance.rs");
+    let production = source
+        .split_once("\n#[cfg(test)]")
+        .map_or(source.as_str(), |(before, _)| before);
+    let gate = production
+        .find("TOP_VOLUME_CAPTURE_END_SECS_OF_DAY_IST {")
+        .expect("post-close gate");
+    let cont = production[gate..]
+        .find("continue;")
+        .expect("post-close continue");
+    let post_close_block = &production[gate..gate + cont];
+    assert!(
+        post_close_block.contains("heartbeat.store(now_epoch_secs(),"),
+        "post-15:40 IST branch must stamp heartbeat before continue"
+    );
+    let seed_fn = production
+        .find("fn write_tomorrows_seed(")
+        .expect("write_tomorrows_seed");
+    let seed_rest = &production[seed_fn..];
+    let seed_end = seed_rest
+        .find("\n}\n")
+        .expect("write_tomorrows_seed closing brace");
+    let seed_body = collapse(&seed_rest[..seed_end]);
+    assert!(
+        seed_body.contains(&collapse(
+            "off_worker(|| { crate::dhan_contract_universe::read_contract_artifact(date_ist) })"
+        )),
+        "write_tomorrows_seed must wrap read_contract_artifact in off_worker"
+    );
+}

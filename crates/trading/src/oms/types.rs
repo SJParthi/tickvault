@@ -4480,4 +4480,55 @@ mod tests {
             assert_eq!(resolve_order_segment_str(wire, 13), None, "{wire:?}");
         }
     }
+
+    #[test]
+    fn test_is_terminal_classifies_every_order_status() {
+        let make = |status| ManagedOrder {
+            order_id: "ORD-1".to_owned(),
+            correlation_id: "corr-1".to_owned(),
+            security_id: 52432,
+            exchange_segment: ExchangeSegment::NseFno,
+            transaction_type: TransactionType::Buy,
+            order_type: OrderType::Limit,
+            product_type: ProductType::Intraday,
+            validity: OrderValidity::Day,
+            quantity: 50,
+            price: 100.0,
+            trigger_price: 0.0,
+            status,
+            traded_qty: 0,
+            avg_traded_price: 0.0,
+            lot_size: 25,
+            created_at_us: 0,
+            updated_at_us: 0,
+            needs_reconciliation: false,
+            modification_count: 0,
+        };
+
+        for terminal in [
+            OrderStatus::Traded,
+            OrderStatus::Cancelled,
+            OrderStatus::Rejected,
+            OrderStatus::Expired,
+            OrderStatus::Closed,
+        ] {
+            assert!(
+                make(terminal).is_terminal(),
+                "{terminal:?} must be classified as terminal"
+            );
+        }
+
+        for active in [
+            OrderStatus::Transit,
+            OrderStatus::Pending,
+            OrderStatus::Confirmed,
+            OrderStatus::PartTraded,
+            OrderStatus::Triggered,
+        ] {
+            assert!(
+                !make(active).is_terminal(),
+                "{active:?} must be classified as non-terminal"
+            );
+        }
+    }
 }

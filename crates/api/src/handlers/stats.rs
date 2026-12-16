@@ -681,9 +681,31 @@ mod tests {
     // build_stats_client: success path
     // -----------------------------------------------------------------------
 
-    #[test]
-    fn test_build_stats_client_success() {
-        let _client = build_stats_client(3);
+    #[tokio::test]
+    async fn test_build_stats_client_success() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.expect("accept");
+            let mut req_buf = [0u8; 512];
+            let _ = sock.read(&mut req_buf).await;
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await;
+        });
+
+        let client = build_stats_client(3);
+        let resp = client
+            .get(format!("http://{addr}/exec"))
+            .send()
+            .await
+            .expect("stats client must complete loopback GET");
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        assert_eq!(resp.text().await.expect("body"), "ok");
+        server.await.expect("server task");
     }
 
     #[test]
@@ -698,15 +720,39 @@ mod tests {
         assert_eq!(err_response.tables, 0);
     }
 
-    #[test]
-    fn test_build_stats_client_succeeds() {
-        let _client = build_stats_client(3);
-    }
+    #[tokio::test]
+    async fn test_build_stats_client_various_timeouts() {
+        let c0 = build_stats_client(0);
+        let c60 = build_stats_client(60);
+        assert!(
+            c0.get("http://127.0.0.1:9000/exec").build().is_ok(),
+            "zero-timeout client must build valid requests"
+        );
+        assert!(
+            c60.get("http://127.0.0.1:9000/exec").build().is_ok(),
+            "60s-timeout client must build valid requests"
+        );
 
-    #[test]
-    fn test_build_stats_client_various_timeouts() {
-        let _c1 = build_stats_client(0);
-        let _c2 = build_stats_client(60);
+        // Verify the configured timeout actually aborts a stalled server.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind stalled loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let (_sock, _) = listener.accept().await.expect("accept");
+            let _ = done_rx.await;
+        });
+
+        let client = build_stats_client(1);
+        let err = client
+            .get(format!("http://{addr}/exec"))
+            .send()
+            .await
+            .expect_err("stalled connection must time out under 1s timeout");
+        assert!(err.is_timeout(), "expected timeout error, got: {err}");
+        let _ = done_tx.send(());
+        let _ = server.await;
     }
 
     // -----------------------------------------------------------------------

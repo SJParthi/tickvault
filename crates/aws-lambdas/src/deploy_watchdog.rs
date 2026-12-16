@@ -1445,4 +1445,21 @@ mod tests {
             "BUDGET_STOP_PARAM = \"/tickvault-guard/${var.environment}/budget-stop-month\""
         ));
     }
+
+    #[test]
+    fn test_binary_mismatch_value_handles_match_mismatch_and_unknown() {
+        assert_eq!(
+            binary_mismatch_value(Some("abcdef1234"), Some("ABCDEF1999")),
+            Some(0.0)
+        );
+        assert_eq!(
+            binary_mismatch_value(Some("abcdef1"), Some("1234567")),
+            Some(1.0)
+        );
+        assert_eq!(
+            binary_mismatch_value(Some("unknown"), Some("1234567")),
+            None
+        );
+        assert_eq!(binary_mismatch_value(None, Some("1234567")), None);
+    }
 }

@@ -608,4 +608,30 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn test_sebi_master_ilp_http_conf_formats_host_port_and_timeouts() {
+        let cfg = QuestDbConfig {
+            host: "10.0.0.5".to_string(),
+            http_port: 19000,
+            pg_port: 8812,
+            ilp_port: 9009,
+        };
+        let conf = sebi_master_ilp_http_conf(&cfg);
+        assert!(conf.starts_with("http::addr=10.0.0.5:19000;"), "{conf}");
+        assert!(conf.contains("protocol_version=1;"), "{conf}");
+        assert!(
+            conf.contains(&format!(
+                "retry_timeout={SEBI_MASTER_ILP_RETRY_TIMEOUT_MS};"
+            )),
+            "{conf}"
+        );
+        assert!(
+            conf.contains(&format!(
+                "request_timeout={SEBI_MASTER_ILP_REQUEST_TIMEOUT_MS};"
+            )),
+            "{conf}"
+        );
+        assert!(!conf.contains("9009"), "must not use ILP TCP port: {conf}");
+    }
 }

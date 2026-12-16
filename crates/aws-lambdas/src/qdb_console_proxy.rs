@@ -1736,4 +1736,81 @@ mod tests {
             assert_eq!(read_capped(&mut failing), Err(err));
         }
     }
+
+    #[test]
+    fn test_is_word_char_matches_alnum_and_underscore_only() {
+        assert!(is_word_char('a'));
+        assert!(is_word_char('9'));
+        assert!(is_word_char('_'));
+        assert!(!is_word_char('-'));
+        assert!(!is_word_char(' '));
+        assert!(!is_word_char(';'));
+    }
+
+    #[test]
+    fn test_is_safe_sql_allows_readonly_and_blocks_dml_ddl() {
+        assert!(is_safe_sql("SELECT count() FROM ticks"));
+        assert!(is_safe_sql("SHOW TABLES;"));
+        assert!(!is_safe_sql("DROP TABLE ticks"));
+        assert!(!is_safe_sql("SELECT 1; SELECT 2"));
+        assert!(!is_safe_sql("SELECT /* comment */ 1"));
+    }
+
+    #[test]
+    fn test_as_str_returns_path_kind_labels() {
+        assert_eq!(PathKind::Deny.as_str(), "deny");
+        assert_eq!(PathKind::Method.as_str(), "method");
+        assert_eq!(PathKind::Sql.as_str(), "sql");
+        assert_eq!(PathKind::Static.as_str(), "static");
+    }
+
+    #[test]
+    fn test_classify_path_distinguishes_sql_static_method_and_deny() {
+        assert_eq!(classify_path("GET", "/exec"), PathKind::Sql);
+        assert_eq!(classify_path("GET", "/index.html"), PathKind::Static);
+        assert_eq!(classify_path("POST", "/exec"), PathKind::Method);
+        assert_eq!(classify_path("GET", "/imp"), PathKind::Deny);
+    }
+
+    #[test]
+    fn test_query_param_decodes_and_skips_blank_values() {
+        assert_eq!(
+            query_param("query=&query=SELECT+1%2B1&limit=10", "query"),
+            "SELECT 1+1"
+        );
+        assert_eq!(query_param("limit=10", "query"), "");
+    }
+
+    #[test]
+    fn test_handle_core_relays_safe_sql_and_denies_write_sql() {
+        let mut deny_up = FakeUpstream::never_called();
+        let denied = handle_core(
+            &json!({"method": "GET", "path": "/exec", "rawQuery": "query=DROP+TABLE+ticks"}),
+            "http://127.0.0.1:9000",
+            &mut deny_up,
+        );
+        assert_eq!(denied, json!({"err": "denied_sql"}));
+
+        let mut ok_up = FakeUpstream::new(vec![ok_resp(
+            vec![b"{\"count\":1}"],
+            200,
+            vec![("content-type", "application/json")],
+        )]);
+        let allowed = handle_core(
+            &json!({"method": "GET", "path": "/exec", "rawQuery": "query=SELECT+1"}),
+            "http://127.0.0.1:9000",
+            &mut ok_up,
+        );
+        assert_eq!(allowed["status"], json!(200));
+        assert_eq!(ok_up.calls.borrow().len(), 1);
+    }
+
+    #[test]
+    fn test_with_timeouts_constructs_reqwest_upstream() {
+        let up = ReqwestUpstream::with_timeouts(
+            std::time::Duration::from_millis(50),
+            std::time::Duration::from_millis(100),
+        );
+        assert!(up.is_ok());
+    }
 }

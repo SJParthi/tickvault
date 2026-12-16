@@ -252,14 +252,49 @@ pub fn bounded_str(s: &str, max: usize) -> &str {
     &s[..cut]
 }
 
-/// A symbol value: an empty one is written as `-` (an ILP symbol needs a
-/// value), anything else cut to `max` bytes. Pure.
-fn symbol_value(s: &str, max: usize) -> &str {
-    if s.is_empty() {
-        "-"
-    } else {
-        bounded_str(s, max)
+/// A symbol value: sanitized through `sanitize_ilp_symbol`, cut to at most
+/// `max` bytes on a char boundary, with `-` fallback when empty (an ILP symbol
+/// needs a non-empty value). Pure.
+fn symbol_value(s: &str, max: usize) -> std::borrow::Cow<'_, str> {
+    let clean = tickvault_common::sanitize::sanitize_ilp_symbol(s);
+    if clean.is_empty() {
+        return std::borrow::Cow::Borrowed("-");
     }
+    if clean.len() <= max {
+        return clean;
+    }
+    match clean {
+        std::borrow::Cow::Borrowed(b) => std::borrow::Cow::Borrowed(bounded_str(b, max)),
+        std::borrow::Cow::Owned(o) => std::borrow::Cow::Owned(bounded_str(&o, max).to_owned()),
+    }
+}
+
+/// Sanitizes an ILP string column value through `sanitize_ilp_string` and caps
+/// it to at most `max_bytes` on a UTF-8 char boundary. Processes chunks of
+/// `MAX_AUDIT_STR_LEN` when `max_bytes` exceeds it so long `detail` payloads
+/// preserve their configured ceiling while stripping all control/BiDi/BOM chars.
+fn sanitized_string_value(s: &str, max_bytes: usize) -> String {
+    if s.is_empty() || max_bytes == 0 {
+        return String::new();
+    }
+    if max_bytes <= tickvault_common::sanitize::MAX_AUDIT_STR_LEN {
+        let clean = tickvault_common::sanitize::sanitize_ilp_string(s);
+        return bounded_str(&clean, max_bytes).to_owned();
+    }
+    let mut out = String::with_capacity(s.len().min(max_bytes));
+    let mut rest = s;
+    while !rest.is_empty() && out.len() < max_bytes {
+        let chunk = bounded_str(rest, tickvault_common::sanitize::MAX_AUDIT_STR_LEN);
+        let step = chunk.len();
+        let clean = tickvault_common::sanitize::sanitize_ilp_string(chunk);
+        let rem = max_bytes - out.len();
+        out.push_str(bounded_str(&clean, rem));
+        if step == 0 {
+            break;
+        }
+        rest = &rest[step..];
+    }
+    out
 }
 
 /// The writer's ILP conf string for `host:port`. Pure.
@@ -433,24 +468,24 @@ impl DayRepairAuditWriter {
     pub fn append_row(&mut self, r: &DayRepairAuditRow) -> Result<()> {
         self.buffer.set_marker().context("set_marker")?;
         let append_res: Result<()> = (|| {
+            let repair_day = symbol_value(&r.repair_day, 10);
+            let object = symbol_value(&r.object, DAY_REPAIR_OBJECT_MAX_BYTES);
+            let run_id = symbol_value(&r.run_id, 64);
             let mut row = self
                 .buffer
                 .table(DAY_REPAIR_AUDIT_TABLE)
                 .context("table")?
-                .symbol("repair_day", symbol_value(&r.repair_day, 10))
+                .symbol("repair_day", repair_day.as_ref())
                 .context("repair_day")?
                 .symbol("step", r.step.as_str())
                 .context("step")?
-                .symbol(
-                    "object",
-                    symbol_value(&r.object, DAY_REPAIR_OBJECT_MAX_BYTES),
-                )
+                .symbol("object", object.as_ref())
                 .context("object")?
                 .symbol("feed", DAY_REPAIR_FEED_ALL)
                 .context("feed")?
                 .symbol("outcome", r.outcome.as_str())
                 .context("outcome")?
-                .symbol("run_id", symbol_value(&r.run_id, 64))
+                .symbol("run_id", run_id.as_ref())
                 .context("run_id")?;
             if let Some(n) = r.row_count {
                 row = row
@@ -462,18 +497,15 @@ impl DayRepairAuditWriter {
                     .column_i64("byte_count", i64::try_from(n).unwrap_or(i64::MAX))
                     .context("byte_count")?;
             }
+            let sha256 = sanitized_string_value(&r.sha256, 64);
+            let s3_key = sanitized_string_value(&r.s3_key, DAY_REPAIR_S3_KEY_MAX_BYTES);
+            let detail = sanitized_string_value(&r.detail, DAY_REPAIR_DETAIL_MAX_BYTES);
             row = row
-                .column_str("sha256", bounded_str(&r.sha256, 64))
+                .column_str("sha256", &sha256)
                 .context("sha256")?
-                .column_str(
-                    "s3_key",
-                    bounded_str(&r.s3_key, DAY_REPAIR_S3_KEY_MAX_BYTES),
-                )
+                .column_str("s3_key", &s3_key)
                 .context("s3_key")?
-                .column_str(
-                    "detail",
-                    bounded_str(&r.detail, DAY_REPAIR_DETAIL_MAX_BYTES),
-                )
+                .column_str("detail", &detail)
                 .context("detail")?;
             row.at(TimestampNanos::new(r.ts_ist_nanos))
                 .context("designated timestamp")?;

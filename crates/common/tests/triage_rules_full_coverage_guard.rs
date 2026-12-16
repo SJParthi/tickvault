@@ -611,4 +611,9 @@ fn coverage_summary_prints_breakdown() {
          Critical codes:     {critical_count} (all must escalate)\n    \
          All-variant guard:  every_error_code_variant_has_a_triage_rule"
     );
+    assert!(
+        total_variants > 0 && rule_count > 0 && critical_count > 0,
+        "triage coverage summary must observe non-zero variants ({total_variants}), \
+         rules ({rule_count}), and critical codes ({critical_count})"
+    );
 }

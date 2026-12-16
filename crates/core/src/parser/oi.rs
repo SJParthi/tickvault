@@ -148,4 +148,14 @@ mod tests {
         let (buf, hdr) = make_oi_packet(52432, 15_000_000);
         assert_eq!(parse_oi_packet(&buf, &hdr).unwrap(), 15_000_000);
     }
+
+    #[test]
+    fn test_parse_oi_packet_decodes_value_and_rejects_short_slice() {
+        let (buf, hdr) = make_oi_packet(99_001, 42_500);
+        assert_eq!(parse_oi_packet(&buf, &hdr).unwrap(), 42_500);
+        assert!(matches!(
+            parse_oi_packet(&buf[..buf.len() - 1], &hdr),
+            Err(ParseError::InsufficientBytes { .. })
+        ));
+    }
 }

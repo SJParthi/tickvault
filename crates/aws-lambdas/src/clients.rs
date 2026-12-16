@@ -183,4 +183,39 @@ mod tests {
             Some("ap-south-1")
         );
     }
+
+    #[test]
+    fn test_cloudwatch_client_uses_config_region() {
+        let base = retrying_base();
+        let client = cloudwatch(&base);
+        assert_eq!(
+            client.config().region().map(|r| r.as_ref()),
+            Some("ap-south-1")
+        );
+    }
+
+    #[test]
+    fn test_eventbridge_client_uses_config_region() {
+        let base = retrying_base();
+        let client = eventbridge(&base);
+        assert_eq!(
+            client.config().region().map(|r| r.as_ref()),
+            Some("ap-south-1")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_budgets_us_east_1_pins_us_east_1_region() {
+        let client = budgets_us_east_1().await;
+        assert_eq!(
+            client.config().region().map(|r| r.as_ref()),
+            Some("us-east-1")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_sdk_config_loads_default_config() {
+        let cfg = sdk_config().await;
+        assert!(cfg.behavior_version().is_some());
+    }
 }

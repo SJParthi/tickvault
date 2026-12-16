@@ -1614,4 +1614,69 @@ fn test_loader_and_swap_preserve_untouched_engine_and_fail_closed_on_restore_err
         Some(AuditKind::Refused)
     );
 }
+
+#[test]
+fn test_sanity_rejects_nonfinite_or_negative_limit_and_nonfinite_previous_params() {
+    use super::gates::sanity;
+    use super::recipe::{ParamSnapshot, SanityLimits};
+
+    let snap = |pairs: &[(&str, f64)]| ParamSnapshot {
+        date: "2026-12-16".into(),
+        params: pairs.iter().map(|(k, v)| ((*k).to_owned(), *v)).collect(),
+    };
+
+    // NaN, +Inf, -Inf, and negative limits must be rejected both with and without a previous snapshot.
+    for bad_limit in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.01, -100.0] {
+        let lim = SanityLimits {
+            max_param_change_fraction: bad_limit,
+        };
+        assert!(
+            sanity(&snap(&[("k", 1.0)]), None, lim).is_err(),
+            "limit {bad_limit} must be rejected when previous=None"
+        );
+        assert!(
+            sanity(&snap(&[("k", 1.0)]), Some(&snap(&[("k", 1.0)])), lim).is_err(),
+            "limit {bad_limit} must be rejected when previous=Some"
+        );
+    }
+
+    // Zero limit is valid: identical params pass, any movement fails.
+    let zero_lim = SanityLimits {
+        max_param_change_fraction: 0.0,
+    };
+    assert!(sanity(&snap(&[("k", 1.0)]), Some(&snap(&[("k", 1.0)])), zero_lim).is_ok());
+    assert!(sanity(&snap(&[("k", 1.001)]), Some(&snap(&[("k", 1.0)])), zero_lim).is_err());
+
+    // Non-finite previous.params (NaN, +Inf, -Inf) must be rejected instead of producing NaN/0 change.
+    let ok_lim = SanityLimits {
+        max_param_change_fraction: 0.5,
+    };
+    for bad_prev in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let err = sanity(
+            &snap(&[("k", 1.0)]),
+            Some(&snap(&[("k", bad_prev)])),
+            ok_lim,
+        )
+        .expect_err("non-finite previous param must be rejected");
+        assert!(
+            err.to_string()
+                .contains("previous parameter k is not finite"),
+            "unexpected refusal message for previous={bad_prev}: {err}"
+        );
+    }
+
+    // Extreme finite jump whose relative change overflows to +Inf must be rejected.
+    let huge_lim = SanityLimits {
+        max_param_change_fraction: 1.0e100,
+    };
+    assert!(
+        sanity(
+            &snap(&[("k", f64::MAX)]),
+            Some(&snap(&[("k", f64::MIN_POSITIVE)])),
+            huge_lim
+        )
+        .is_err(),
+        "overflowing relative change (+Inf) must be rejected"
+    );
+}
 // O(1) EXEMPT: end

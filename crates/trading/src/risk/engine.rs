@@ -451,19 +451,24 @@ impl RiskEngine {
         fill_price: f64,
         lot_size: u32,
     ) {
-        // S1 (fix-round 2026-07-14): mirror `update_market_price`'s guard —
-        // the fill side was ASYMMETRICALLY unguarded. A non-finite or
-        // non-positive fill price poisons realized P&L / avg_entry with
-        // NaN/±inf, and a NaN `total_pnl` silently BYPASSES the daily-loss
-        // halt comparison (`NaN < 0.0` is false). Reject loudly, never fold.
-        if !fill_price.is_finite() || fill_price <= 0.0 {
+        // S1 (fix-round 2026-07-14) + Wave-31: mirror `update_market_price`'s
+        // full plausibility guard — non-finite, non-positive, or implausibly
+        // high (> MAX_PLAUSIBLE_MARK_PRICE) fill prices poison realized P&L /
+        // avg_entry with NaN/±inf or extreme values, and a NaN `total_pnl`
+        // silently BYPASSES the daily-loss halt comparison (`NaN < 0.0` is
+        // false). Reject loudly, never fold.
+        if !fill_price.is_finite()
+            || fill_price <= 0.0
+            || fill_price > Self::MAX_PLAUSIBLE_MARK_PRICE
+        {
             error!(
                 code = ErrorCode::RiskGapPositionPnl.code_str(),
                 security_id,
                 filled_lots,
                 fill_price,
-                "RISK-GAP-02: fill REJECTED — non-finite or non-positive fill \
-                 price (would poison P&L and silently bypass the daily-loss halt)"
+                max_plausible = Self::MAX_PLAUSIBLE_MARK_PRICE,
+                "RISK-GAP-02: fill REJECTED — non-finite, non-positive, or implausibly \
+                 high fill price (would poison P&L and silently bypass the daily-loss halt)"
             );
             metrics::counter!("tv_risk_fill_rejected_total", "reason" => "invalid_price")
                 .increment(1);
@@ -618,8 +623,11 @@ impl RiskEngine {
     /// running total by the difference (audit PR18).
     ///
     /// The contribution follows the rules the old full walk applied: zero for
-    /// a flat row, for a row with no mark yet (conservative, RISK-GAP-02), and
-    /// for a non-finite product (an absurd but finite price can overflow).
+    /// a flat row or a row with no mark yet (conservative, RISK-GAP-02). When
+    /// a position's unrealized P&L product overflows to non-finite or the
+    /// running-sum recomputation overflows `f64`, the accumulator stays finite
+    /// AND the engine fails CLOSED by latching `MaxDailyLossExceeded` instead
+    /// of silently collapsing an unmeasurable loss to `0.0`.
     /// When no position contributes any more the total is set to exactly 0.0,
     /// so rounding left by earlier adds and subtracts does not outlive the
     /// last open position.
@@ -629,12 +637,25 @@ impl RiskEngine {
     /// remove on `unrealized_by_key`. No allocation once the map holds the key
     /// (it is pre-sized at construction).
     fn refresh_unrealized(&mut self, key: PositionKey) {
+        let mut unrealized_overflowed = false;
         let contribution = match (self.positions.get(&key), self.market_prices.get(&key)) {
             (Some(pos), Some(&mark)) if pos.net_lots != 0 => {
                 let unrealized = pos.unrealized_at(mark);
                 if unrealized.is_finite() {
                     unrealized
                 } else {
+                    error!(
+                        code = ErrorCode::RiskGapPositionPnl.code_str(),
+                        security_id = key.0,
+                        segment = ?key.1,
+                        mark,
+                        avg_entry_price = pos.avg_entry_price,
+                        net_lots = pos.net_lots,
+                        lot_size = pos.lot_size,
+                        "RISK-GAP-02: unrealized P&L overflowed to non-finite — \
+                         failing CLOSED (halting trading; accumulator kept finite)"
+                    );
+                    unrealized_overflowed = true;
                     0.0
                 }
             }
@@ -660,14 +681,30 @@ impl RiskEngine {
                 // Cold-path fallback: only reachable on extreme near-f64::MAX
                 // synthetic positions where intermediate order overflowed.
                 let mut recomputed = 0.0_f64;
+                let mut sum_overflowed = false;
                 for &val in self.unrealized_by_key.values() {
                     let candidate = recomputed + val;
                     if candidate.is_finite() {
                         recomputed = candidate;
+                    } else {
+                        sum_overflowed = true;
                     }
+                }
+                if sum_overflowed {
+                    error!(
+                        code = ErrorCode::RiskGapPositionPnl.code_str(),
+                        security_id = key.0,
+                        segment = ?key.1,
+                        "RISK-GAP-02: unrealized P&L running-sum recomputation overflowed \
+                         to non-finite — failing CLOSED (halting trading; accumulator kept finite)"
+                    );
+                    unrealized_overflowed = true;
                 }
                 self.unrealized_total = recomputed;
             }
+        }
+        if unrealized_overflowed {
+            self.trigger_halt(RiskBreach::MaxDailyLossExceeded);
         }
     }
 
@@ -2096,14 +2133,23 @@ mod tests {
 
     #[test]
     fn test_fill_at_very_large_price() {
+        // Wave-31: fills above `MAX_PLAUSIBLE_MARK_PRICE` are rejected outright
+        // (mirroring `update_market_price`), while fills at the inclusive
+        // plausibility ceiling still book cleanly without overflow.
         let mut engine = make_engine();
-        let large_price = f64::MAX / 2.0;
-        engine.record_fill(1001, 1, large_price, 25);
+        engine.record_fill(1001, 1, f64::MAX / 2.0, 25);
+        assert!(
+            engine.position(1001).is_none(),
+            "implausibly large fill price (f64::MAX / 2.0) must be rejected"
+        );
+        assert!(engine.total_realized_pnl().is_finite());
+
+        let max_plausible = RiskEngine::MAX_PLAUSIBLE_MARK_PRICE;
+        engine.record_fill(1001, 1, max_plausible, 25);
 
         let pos = engine.position(1001).unwrap();
         assert_eq!(pos.net_lots, 1);
-        // Should not overflow — avg_entry_price should be the large price
-        assert!((pos.avg_entry_price - large_price).abs() < 1.0);
+        assert!((pos.avg_entry_price - max_plausible).abs() < 1.0);
         assert!(pos.avg_entry_price.is_finite());
     }
 
@@ -2702,20 +2748,33 @@ mod tests {
     }
 
     /// S1 overflow arm: a realized product that overflows to ±inf is skipped
-    /// loudly — the accumulator the halt comparison reads stays finite.
+    /// loudly — the accumulator the halt comparison reads stays finite, AND
+    /// the engine fails CLOSED with a halt.
     #[test]
     fn test_realized_overflow_skipped_keeps_accumulator_finite() {
         let mut engine = make_engine();
-        let huge = f64::MAX / 2.0;
-        engine.record_fill(1001, 1, huge, 25);
-        // Closing at a tiny price: pnl_per_lot ≈ -huge; × 25 overflows → -inf
-        // → the add is SKIPPED (counted + coded error), accumulator finite.
+        let key = (1001, LEGACY_DEFAULT_SEGMENT);
+        engine.positions.insert(
+            key,
+            PositionInfo {
+                net_lots: 1,
+                avg_entry_price: f64::MAX / 2.0,
+                realized_pnl: 0.0,
+                lot_size: 25,
+            },
+        );
+        engine.non_flat.insert(key);
+        engine.by_sid.insert(1001, 1);
+        // Closing at a plausible tiny price: pnl_per_lot ≈ -f64::MAX/2; × 25 overflows → -inf
+        // → the add is SKIPPED (counted + coded error), accumulator finite, halt latched.
         engine.record_fill(1001, -1, 1.0, 25);
         assert!(
             engine.total_realized_pnl().is_finite(),
             "overflowed realized product must never poison the accumulator"
         );
         assert_eq!(engine.net_lots_for(1001), 0, "position math still applies");
+        assert!(engine.is_halted());
+        assert_eq!(engine.halt_reason(), Some(RiskBreach::MaxDailyLossExceeded));
     }
 
     /// S1 fail-closed arm: a non-finite total P&L HALTS (fail-closed), never
@@ -3015,35 +3074,204 @@ mod tests {
     #[test]
     fn test_extreme_finite_fills_never_poison_realized_or_unrealized_accumulators() {
         let mut engine = RiskEngine::new(2.0, 100, 1_000_000.0);
-        // First close realizes ~+1e308 (finite); second would overflow sum to +Inf.
+        // Seed a near-f64::MAX running total_realized_pnl and a seeded extreme
+        // short position so closing at a plausible price realizes a finite
+        // +1e308 whose sum overflows total_realized_pnl -> accumulator stays
+        // finite AND engine fails closed.
+        let key901 = (901, ExchangeSegment::NseFno);
+        engine.total_realized_pnl = 1.0e308;
+        engine.positions.insert(
+            key901,
+            PositionInfo {
+                net_lots: -1,
+                avg_entry_price: 1.0e308,
+                realized_pnl: 0.0,
+                lot_size: 1,
+            },
+        );
+        engine.non_flat.insert(key901);
+        engine.by_sid.insert(901, -1);
         engine.record_fill_in_segment(901, ExchangeSegment::NseFno, 1, 1.0, 1);
-        engine.record_fill_in_segment(901, ExchangeSegment::NseFno, -1, 1.0e308, 1);
-        assert!(engine.total_realized_pnl().is_finite());
-
-        engine.record_fill_in_segment(901, ExchangeSegment::NseFno, 1, 1.0, 1);
-        engine.record_fill_in_segment(901, ExchangeSegment::NseFno, -1, 1.0e308, 1);
         assert!(
             engine.total_realized_pnl().is_finite(),
             "running total_realized_pnl must never overflow to +Inf"
         );
+        assert!(
+            engine.is_halted(),
+            "running total_realized_pnl overflow must fail closed with halt"
+        );
 
         // Flip an open position's unrealized P&L between -1e308 and +1e308 across
-        // two open positions so unrealized_by_key stays non-empty.
-        engine.record_fill_in_segment(902, ExchangeSegment::NseFno, 1, 1.0e308, 1);
-        engine.record_fill_in_segment(903, ExchangeSegment::NseFno, 1, 100.0, 1);
-        engine.update_market_price_in_segment(903, ExchangeSegment::NseFno, 101.0);
-        engine.update_market_price_in_segment(902, ExchangeSegment::NseFno, 1.0);
-        assert!(engine.total_unrealized_pnl().is_finite());
-        // Now reverse 902 into a +1e308 mark flip (-1e308 -> +1e308: delta would overflow).
-        engine.record_fill_in_segment(902, ExchangeSegment::NseFno, -2, 1.0, 1);
-        engine.update_market_price_in_segment(902, ExchangeSegment::NseFno, 1.0);
-        engine.record_fill_in_segment(902, ExchangeSegment::NseFno, 2, 1.0, 1);
-        engine.update_market_price_in_segment(902, ExchangeSegment::NseFno, 1.0e308);
+        // two open positions so unrealized_by_key stays non-empty and the
+        // `(unrealized_total - previous) + contribution` ordering stays finite.
+        let mut u_engine = RiskEngine::new(2.0, 100, 1_000_000.0);
+        let key902 = (902, ExchangeSegment::NseFno);
+        u_engine.positions.insert(
+            key902,
+            PositionInfo {
+                net_lots: 1,
+                avg_entry_price: 1.0e308,
+                realized_pnl: 0.0,
+                lot_size: 1,
+            },
+        );
+        u_engine.non_flat.insert(key902);
+        u_engine.by_sid.insert(902, 1);
+        u_engine.record_fill_in_segment(903, ExchangeSegment::NseFno, 1, 100.0, 1);
+        u_engine.update_market_price_in_segment(903, ExchangeSegment::NseFno, 101.0);
+        u_engine.update_market_price_in_segment(902, ExchangeSegment::NseFno, 1.0);
+        assert!(u_engine.total_unrealized_pnl().is_finite());
+        // Flip 902 from long (+1 @ 1e308, unrealized -1e308) to short (-1 @ 1e308, unrealized +1e308).
+        u_engine
+            .positions
+            .get_mut(&key902)
+            .expect("902 exists")
+            .net_lots = -1;
+        u_engine.update_market_price_in_segment(902, ExchangeSegment::NseFno, 1.0);
+        assert!(
+            u_engine.total_unrealized_pnl().is_finite(),
+            "unrealized_total must stay finite across extreme sign flip, got {}",
+            u_engine.total_unrealized_pnl()
+        );
+        assert!(
+            !u_engine.is_halted(),
+            "finite sign flip with finite total must not falsely halt"
+        );
+    }
+
+    #[test]
+    fn test_record_fill_in_segment_rejects_implausibly_high_price() {
+        let mut engine = make_engine();
+        for bad in [
+            RiskEngine::MAX_PLAUSIBLE_MARK_PRICE + 0.01,
+            RiskEngine::MAX_PLAUSIBLE_MARK_PRICE * 10.0,
+            1.0e308,
+            f64::MAX,
+        ] {
+            engine.record_fill_in_segment(4001, ExchangeSegment::NseFno, 5, bad, 25);
+            assert!(
+                engine
+                    .position_in_segment(4001, ExchangeSegment::NseFno)
+                    .is_none(),
+                "implausible fill price {bad} must be rejected without creating a position"
+            );
+        }
+        // Exact inclusive boundary is accepted.
+        engine.record_fill_in_segment(
+            4002,
+            ExchangeSegment::NseFno,
+            1,
+            RiskEngine::MAX_PLAUSIBLE_MARK_PRICE,
+            1,
+        );
+        let pos = engine
+            .position_in_segment(4002, ExchangeSegment::NseFno)
+            .expect("exact MAX_PLAUSIBLE_MARK_PRICE fill must be accepted");
+        assert_eq!(pos.net_lots, 1);
+        assert!((pos.avg_entry_price - RiskEngine::MAX_PLAUSIBLE_MARK_PRICE).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_refresh_unrealized_nonfinite_product_fails_closed_with_halt() {
+        let mut engine = make_engine();
+        let key = (5001, ExchangeSegment::NseFno);
+        engine.positions.insert(
+            key,
+            PositionInfo {
+                net_lots: 1,
+                avg_entry_price: f64::MAX / 2.0,
+                realized_pnl: 0.0,
+                lot_size: 25,
+            },
+        );
+        engine.non_flat.insert(key);
+        engine.by_sid.insert(5001, 1);
+        assert!(!engine.is_halted());
+
+        // Plausible mark 1.0 yields (1.0 - f64::MAX/2) * 1 * 25 = -Inf.
+        engine.update_market_price_in_segment(5001, ExchangeSegment::NseFno, 1.0);
         assert!(
             engine.total_unrealized_pnl().is_finite(),
-            "unrealized_total must stay finite across extreme sign flip, got {}",
-            engine.total_unrealized_pnl()
+            "non-finite unrealized product must keep accumulator finite"
         );
+        assert!(
+            engine.is_halted(),
+            "non-finite unrealized P&L must fail CLOSED by halting trading"
+        );
+        assert_eq!(
+            engine.halt_reason(),
+            Some(RiskBreach::MaxDailyLossExceeded),
+            "non-finite unrealized halt must report MaxDailyLossExceeded"
+        );
+    }
+
+    #[test]
+    fn test_refresh_unrealized_running_sum_overflow_fails_closed_with_halt() {
+        let mut engine = make_engine();
+        for sid in [6001_u64, 6002_u64] {
+            let key = (sid, ExchangeSegment::NseFno);
+            engine.positions.insert(
+                key,
+                PositionInfo {
+                    net_lots: 1,
+                    avg_entry_price: 1.0e308,
+                    realized_pnl: 0.0,
+                    lot_size: 1,
+                },
+            );
+            engine.non_flat.insert(key);
+            engine.by_sid.insert(sid, 1);
+        }
+        // First mark produces a single finite contribution of ~-1e308 (not yet overflowed).
+        engine.update_market_price_in_segment(6001, ExchangeSegment::NseFno, 1.0);
+        assert!(!engine.is_halted());
+        assert!(engine.total_unrealized_pnl().is_finite());
+
+        // Second mark adds another ~-1e308: both fast path and recomputation sum overflow to -Inf.
+        engine.update_market_price_in_segment(6002, ExchangeSegment::NseFno, 1.0);
+        assert!(
+            engine.total_unrealized_pnl().is_finite(),
+            "running-sum overflow must keep unrealized_total finite"
+        );
+        assert!(
+            engine.is_halted(),
+            "unrealized running-sum overflow must fail CLOSED by halting trading"
+        );
+        assert_eq!(
+            engine.halt_reason(),
+            Some(RiskBreach::MaxDailyLossExceeded),
+            "running-sum overflow halt must report MaxDailyLossExceeded"
+        );
+    }
+
+    #[test]
+    fn test_is_halted_reflects_manual_daily_loss_corrupt_and_reset_lifecycle() {
+        let mut engine = make_engine();
+        assert!(!engine.is_halted(), "fresh engine must not be halted");
+
+        engine.manual_halt();
+        assert!(engine.is_halted(), "manual_halt must latch is_halted");
+        engine.reset_halt();
+        assert!(!engine.is_halted(), "reset_halt must clear manual halt");
+
+        // Daily loss breach latches is_halted and reset_daily clears it.
+        engine.record_fill_in_segment(7001, ExchangeSegment::NseFno, 10, 500.0, 25);
+        engine.record_fill_in_segment(7001, ExchangeSegment::NseFno, -10, 400.0, 25);
+        assert!(engine.evaluate_daily_loss_halt());
+        assert!(engine.is_halted());
+        engine.reset_daily();
+        assert!(
+            !engine.is_halted(),
+            "reset_daily must clear daily-loss halt"
+        );
+
+        // CorruptSafetyState survives reset_daily and only clears on explicit reset_halt.
+        engine.force_halt_corrupt_state();
+        assert!(engine.is_halted());
+        engine.reset_daily();
+        assert!(engine.is_halted());
+        engine.reset_halt();
+        assert!(!engine.is_halted());
     }
 
     #[test]

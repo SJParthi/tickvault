@@ -620,9 +620,12 @@ mod tests {
     #[test]
     fn test_force_override_resets_cleanly() {
         let _force_guard = ForceHours::set(true);
+        assert!(TEST_FORCE_IN_MARKET_HOURS.load(std::sync::atomic::Ordering::Relaxed));
         set_test_force_in_market_hours(false);
-        // After reset, helper falls through to real wall-clock check;
-        // we only assert no panic and a bool was produced.
+        assert!(
+            !TEST_FORCE_IN_MARKET_HOURS.load(std::sync::atomic::Ordering::Relaxed),
+            "resetting force override must clear TEST_FORCE_IN_MARKET_HOURS"
+        );
         let _ = is_within_market_hours_ist();
     }
 

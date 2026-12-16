@@ -1083,4 +1083,27 @@ mod nine_thirteen_readiness_tests {
     }
 
     const DEPTH_20_SOCKETS_INDEX_INSTRUMENTS: usize = DEPTH_20_INDEX_SOCKETS * DEPTH_20_PER_SOCKET;
+
+    #[test]
+    fn test_instrument_count_sums_across_all_sockets() {
+        let empty = Depth20Layout::default();
+        assert_eq!(empty.instrument_count(), 0);
+        let layout = build_depth20_layout(&preopen_candidates(), &preopen_movers());
+        assert_eq!(layout.instrument_count(), layout.flattened().len());
+        assert!(layout.instrument_count() > 0);
+    }
+
+    #[test]
+    fn test_build_depth20_layout_deduplicates_across_index_and_mover_sockets() {
+        let layout = build_depth20_layout(&preopen_candidates(), &preopen_movers());
+        let flat = layout.flattened();
+        assert_eq!(flat.len(), layout.instrument_count());
+        let mut unique = std::collections::HashSet::new();
+        for inst in &flat {
+            assert!(
+                unique.insert((inst.security_id, inst.segment)),
+                "duplicate instrument {inst:?} in depth20 layout"
+            );
+        }
+    }
 }

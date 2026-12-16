@@ -226,10 +226,10 @@ impl Filter {
             });
         let primary = match column {
             SortColumn::Name => ordered_values(Some(a.2), Some(b.2), order),
-            SortColumn::Ltp => ordered_values(Some(a.3), Some(b.3), order),
-            SortColumn::Change => ordered_values(a.4, b.4, order),
-            SortColumn::ChangePct => ordered_values(a.5, b.5, order),
-            SortColumn::ValueCr => ordered_values(a.6, b.6, order),
+            SortColumn::Ltp => ordered_f64(Some(a.3), Some(b.3), order),
+            SortColumn::Change => ordered_f64(a.4, b.4, order),
+            SortColumn::ChangePct => ordered_f64(a.5, b.5, order),
+            SortColumn::ValueCr => ordered_f64(a.6, b.6, order),
             // Compare u64 directly: f64 would collapse distinct volumes >2^53.
             SortColumn::Volume => ordered_values(a.7, b.7, order),
         };
@@ -254,10 +254,28 @@ fn contains_case_insensitive(haystack: &str, needle: &str) -> bool {
     haystack.to_uppercase().contains(&needle.to_uppercase())
 }
 
-fn ordered_values<T: PartialOrd>(left: Option<T>, right: Option<T>, order: SortOrder) -> Ordering {
+fn ordered_values<T: Ord>(left: Option<T>, right: Option<T>, order: SortOrder) -> Ordering {
     match (left, right) {
         (Some(left), Some(right)) => {
-            let value = left.partial_cmp(&right).unwrap_or(Ordering::Equal);
+            let value = left.cmp(&right);
+            if order == SortOrder::Desc {
+                value.reverse()
+            } else {
+                value
+            }
+        }
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => Ordering::Equal,
+    }
+}
+
+fn ordered_f64(left: Option<f64>, right: Option<f64>, order: SortOrder) -> Ordering {
+    let left = left.filter(|v| v.is_finite());
+    let right = right.filter(|v| v.is_finite());
+    match (left, right) {
+        (Some(left), Some(right)) => {
+            let value = left.total_cmp(&right);
             if order == SortOrder::Desc {
                 value.reverse()
             } else {
@@ -909,6 +927,122 @@ mod tests {
                 ..Filter::default()
             }
             .matches_price(&price)
+        );
+    }
+
+    #[test]
+    fn test_matches_name_and_change_filters_direction_search_and_extreme_openings() {
+        let gainers = Filter {
+            search: "inf".into(),
+            direction: Direction::Gainers,
+            ..Filter::default()
+        };
+        assert!(gainers.matches_name_and_change("INFY", Some(1.5)));
+        assert!(!gainers.matches_name_and_change("INFY", Some(0.0)));
+        assert!(!gainers.matches_name_and_change("INFY", Some(-1.0)));
+        assert!(!gainers.matches_name_and_change("TCS", Some(2.0)));
+
+        let extreme = Filter {
+            direction: Direction::Losers,
+            category: Some(MoversCategory::ExtremeOpenings),
+            ..Filter::default()
+        };
+        assert!(extreme.matches_name_and_change("INFY", Some(0.0)));
+        assert!(extreme.matches_name_and_change("INFY", Some(-0.5)));
+        assert!(!extreme.matches_name_and_change("INFY", Some(0.5)));
+        assert!(!extreme.matches_name_and_change("INFY", None));
+    }
+
+    #[test]
+    fn test_compare_price_fields_orders_non_finite_last_without_panic() {
+        let filter = Filter {
+            sort_by: Some(SortColumn::ChangePct),
+            sort_order: Some(SortOrder::Desc),
+            ..Filter::default()
+        };
+        // Mix NaN, +Inf, -Inf, None, and finite values — Rust driftsort panics if
+        // the comparator is not a strict weak order.
+        let mut items: Vec<PriceCompareFields<'_>> = vec![
+            (
+                1,
+                "NSE_EQ",
+                "A",
+                f64::NAN,
+                None,
+                Some(f64::NAN),
+                None,
+                Some(10),
+            ),
+            (
+                2,
+                "NSE_EQ",
+                "B",
+                100.0,
+                Some(1.0),
+                Some(2.5),
+                Some(1.0),
+                Some(20),
+            ),
+            (
+                3,
+                "NSE_EQ",
+                "C",
+                100.0,
+                Some(1.0),
+                Some(f64::INFINITY),
+                Some(1.0),
+                Some(30),
+            ),
+            (
+                4,
+                "NSE_EQ",
+                "D",
+                100.0,
+                Some(1.0),
+                Some(-1.5),
+                Some(1.0),
+                Some(40),
+            ),
+            (
+                5,
+                "NSE_EQ",
+                "E",
+                100.0,
+                Some(1.0),
+                Some(f64::NEG_INFINITY),
+                Some(1.0),
+                Some(50),
+            ),
+            (
+                6,
+                "NSE_EQ",
+                "F",
+                100.0,
+                Some(1.0),
+                Some(10.0),
+                Some(1.0),
+                Some(60),
+            ),
+            (7, "NSE_EQ", "G", 100.0, None, None, None, None),
+        ];
+        items.sort_by(|a, b| filter.compare_price_fields(*a, *b));
+        let ids: Vec<u64> = items.iter().map(|r| r.0).collect();
+        // Finite values first in descending order: 10.0 (6), 2.5 (2), -1.5 (4),
+        // then non-finite / None deterministically ordered last by identity (1, 3, 5, 7).
+        assert_eq!(ids, vec![6, 2, 4, 1, 3, 5, 7]);
+
+        // Also check Asc on Ltp with NaN last.
+        let ltp_asc = Filter {
+            sort_by: Some(SortColumn::Ltp),
+            sort_order: Some(SortOrder::Asc),
+            ..Filter::default()
+        };
+        assert_eq!(
+            ltp_asc.compare_price_fields(
+                (2, "NSE_EQ", "B", 100.0, None, None, None, None),
+                (1, "NSE_EQ", "A", f64::NAN, None, None, None, None),
+            ),
+            Ordering::Less
         );
     }
 }

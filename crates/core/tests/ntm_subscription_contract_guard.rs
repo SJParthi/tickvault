@@ -14,6 +14,16 @@
 
 #[test]
 fn ntm_subscription_contract_suite_retired_with_the_dhan_instrument_chain() {
-    // Tombstone: the module-level doc above records why every assertion in
-    // this suite retired.
+    // Tombstone: verify the retired Dhan constituent_resolver / daily_universe modules stay deleted.
+    let core_src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    assert!(
+        !core_src
+            .join("instruments/constituent_resolver.rs")
+            .exists(),
+        "retired constituent_resolver.rs must stay deleted"
+    );
+    assert!(
+        !core_src.join("instruments/daily_universe.rs").exists(),
+        "retired daily_universe.rs must stay deleted"
+    );
 }

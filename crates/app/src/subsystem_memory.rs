@@ -763,10 +763,24 @@ mod tests {
     #[test]
     fn test_sampler_sample_once_runs_without_sources_registered() {
         // Sampler must tolerate the boot state where no sources are
-        // wired (this is exactly #504a's shipping configuration).
-        let handles = Arc::new(SubsystemMemoryHandles::register());
-        let sampler = SubsystemMemorySampler::new(handles);
-        sampler.sample_once(1_700_000_000.0, true);
+        // wired (this is exactly #504a's shipping configuration) while
+        // still publishing its heartbeat and market_hours_active gauges.
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        metrics::with_local_recorder(&recorder, || {
+            let handles = Arc::new(SubsystemMemoryHandles::register());
+            let sampler = SubsystemMemorySampler::new(handles);
+            sampler.sample_once(1_700_000_000.0, true);
+        });
+        let rendered = handle.render();
+        assert!(
+            rendered.contains(&format!("{SAMPLER_HEARTBEAT_GAUGE_NAME} 1700000000")),
+            "expected heartbeat == 1_700_000_000.0, got:\n{rendered}"
+        );
+        assert!(
+            rendered.contains(&format!("{MARKET_HOURS_ACTIVE_GAUGE_NAME} 1")),
+            "expected market_hours_active == 1.0, got:\n{rendered}"
+        );
     }
 
     #[tokio::test]

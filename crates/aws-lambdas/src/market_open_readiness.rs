@@ -890,4 +890,34 @@ mod tests {
         assert_eq!(out["skipped"], json!("nse_calendar"));
         assert!(sns.published.borrow().is_empty());
     }
+
+    #[test]
+    fn test_ist_minutes_of_day_converts_utc_offset() {
+        // 03:30 UTC == 09:00 IST == 540 minutes; 18:30 UTC == 00:00 IST == 0 minutes.
+        let open_utc = chrono::TimeZone::with_ymd_and_hms(&Utc, 2026, 7, 1, 3, 30, 0).unwrap();
+        let midnight_ist = chrono::TimeZone::with_ymd_and_hms(&Utc, 2026, 7, 1, 18, 30, 0).unwrap();
+        assert_eq!(ist_minutes_of_day(open_utc), 9 * 60);
+        assert_eq!(ist_minutes_of_day(midnight_ist), 0);
+    }
+
+    #[test]
+    fn test_classify_readiness_covers_probe_error_running_and_stopped() {
+        let now = at_ist(2026, 7, 1, 8, 55);
+        assert_eq!(
+            classify_readiness("running", Some(now), true, true, now),
+            VERIFY_FAILED_PAGE
+        );
+        assert_eq!(
+            classify_readiness("running", Some(now), true, false, now),
+            READY_SILENT
+        );
+        assert_eq!(
+            classify_readiness("running", Some(now), false, false, now),
+            NOT_BOOTED_PAGE
+        );
+        assert_eq!(
+            classify_readiness("stopped", None, false, false, now),
+            NOT_RUNNING_PAGE
+        );
+    }
 }

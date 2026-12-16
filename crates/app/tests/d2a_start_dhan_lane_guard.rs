@@ -45,7 +45,11 @@
 
 #[test]
 fn d2a_start_dhan_lane_suite_retired_with_dhan_live_ws_lane() {
-    // Tombstone: the module-level doc above records why every assertion in
-    // this suite retired, and why the 2026-08-09 revival does NOT re-arm it
-    // (the lane returns under a different shape — see the re-blessing note).
+    let main_src = include_str!("../src/main.rs");
+    for retired in ["fn start_dhan_lane", "start_dhan_lane(", "DhanLaneContext"] {
+        assert!(
+            !main_src.contains(retired),
+            "retired D2a symbol `{retired}` must remain absent from main.rs"
+        );
+    }
 }

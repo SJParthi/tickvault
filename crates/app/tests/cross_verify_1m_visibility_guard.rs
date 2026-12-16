@@ -15,8 +15,11 @@
 
 #[test]
 fn cross_verify_1m_visibility_suite_retired_with_dhan_live_ws() {
-    // Tombstone: the module-level doc above records why every assertion in
-    // this suite retired. Re-introducing a Dhan live-vs-historical candle
-    // cross-verify requires a fresh dated operator quote in
-    // websocket-connection-scope-lock.md FIRST (§D of the amendment).
+    let retired =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/cross_verify_1m_boot.rs");
+    assert!(
+        !retired.exists(),
+        "retired cross_verify_1m_boot.rs must remain deleted: {}",
+        retired.display()
+    );
 }

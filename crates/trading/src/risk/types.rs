@@ -376,4 +376,25 @@ mod tests {
         assert_eq!(pos.net_lots, copied.net_lots);
         assert!((pos.realized_pnl - cloned.realized_pnl).abs() < f64::EPSILON);
     }
+
+    #[test]
+    fn test_is_approved_true_only_for_approved_variant() {
+        assert!(RiskCheck::Approved.is_approved());
+        for breach in [
+            RiskBreach::MaxDailyLossExceeded,
+            RiskBreach::PositionSizeLimitExceeded,
+            RiskBreach::ManualHalt,
+            RiskBreach::PositionCapacityExhausted,
+            RiskBreach::CorruptSafetyState,
+        ] {
+            let rejected = RiskCheck::Rejected {
+                breach,
+                reason: format!("breach {breach:?}"),
+            };
+            assert!(
+                !rejected.is_approved(),
+                "RiskCheck::Rejected({breach:?}) must return false from is_approved"
+            );
+        }
+    }
 }

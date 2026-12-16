@@ -655,4 +655,138 @@ mod tests {
         std::fs::create_dir_all(base.join("machine")).unwrap();
         assert_eq!(machine_logs_dir(&base), base.join("machine"));
     }
+
+    #[test]
+    fn test_load_endpoints_config_valid_and_missing_paths() {
+        let missing = load_endpoints_config(Path::new("/nonexistent/tv-cfg.toml"));
+        assert_eq!(missing.active, "local");
+        assert!(missing.profiles.is_empty());
+        let dir = std::env::temp_dir().join(format!("tv-cfg-load-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("ep.toml");
+        std::fs::write(
+            &file,
+            "active = \"prod\"\n[profiles.prod]\nlogs_source = \"http\"\n",
+        )
+        .unwrap();
+        let loaded = load_endpoints_config(&file);
+        assert_eq!(loaded.active, "prod");
+        assert_eq!(
+            loaded.profiles["prod"]["logs_source"].as_str(),
+            Some("http")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_active_profile_override_vs_config_default() {
+        let cfg = cfg_with_profile("aws-prod", "aws-prod", &[]);
+        assert_eq!(active_profile(&MapEnv::default(), &cfg), "aws-prod");
+        assert_eq!(
+            active_profile(&env(&[("TICKVAULT_MCP_PROFILE", "custom")]), &cfg),
+            "custom"
+        );
+        assert_eq!(
+            active_profile(&env(&[("TICKVAULT_MCP_PROFILE", "${UNRESOLVED}")]), &cfg),
+            "aws-prod"
+        );
+    }
+
+    #[test]
+    fn test_endpoint_url_precedence_and_empty_explicit() {
+        let cfg = cfg_with_profile("local", "local", &[("api", "http://cfg:3001")]);
+        let e = env(&[("TV_API", "http://env:3001")]);
+        assert_eq!(
+            endpoint_url(
+                &e,
+                &cfg,
+                "api",
+                "TV_API",
+                "http://def:3001",
+                Some("http://exp:3001")
+            ),
+            "http://exp:3001"
+        );
+        assert_eq!(
+            endpoint_url(&e, &cfg, "api", "TV_API", "http://def:3001", Some("")),
+            "http://env:3001"
+        );
+        assert_eq!(
+            endpoint_url(
+                &MapEnv::default(),
+                &cfg,
+                "api",
+                "TV_API",
+                "http://def:3001",
+                None
+            ),
+            "http://cfg:3001"
+        );
+        assert_eq!(
+            endpoint_url(
+                &MapEnv::default(),
+                &EndpointsConfig::default(),
+                "api",
+                "TV_API",
+                "http://def:3001",
+                None
+            ),
+            "http://def:3001"
+        );
+    }
+
+    #[test]
+    fn test_logs_source_override_profile_and_invalid_fallback() {
+        let cfg = cfg_with_profile("local", "local", &[("logs_source", "http")]);
+        assert_eq!(logs_source(&MapEnv::default(), &cfg), "http");
+        assert_eq!(
+            logs_source(&env(&[("TICKVAULT_LOGS_SOURCE", "local")]), &cfg),
+            "local"
+        );
+        assert_eq!(
+            logs_source(&env(&[("TICKVAULT_LOGS_SOURCE", "bogus")]), &cfg),
+            "http"
+        );
+    }
+
+    #[test]
+    fn test_machine_logs_dir_free_fn_and_ctx_method() {
+        let base = std::env::temp_dir().join(format!("tv-machine-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let logs = base.join("data").join("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        assert_eq!(machine_logs_dir(&logs), logs);
+        let ctx = Ctx {
+            repo_root: base.clone(),
+            cfg: EndpointsConfig::default(),
+        };
+        assert_eq!(ctx.machine_logs_dir(), logs);
+        std::fs::create_dir_all(logs.join("machine")).unwrap();
+        assert_eq!(machine_logs_dir(&logs), logs.join("machine"));
+        assert_eq!(ctx.machine_logs_dir(), logs.join("machine"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_state_dir_appends_claude_state() {
+        assert_eq!(
+            state_dir(Path::new("/repo/root")),
+            PathBuf::from("/repo/root/.claude/state")
+        );
+    }
+
+    #[test]
+    fn test_resolve_repo_root_uses_env_override_and_ignores_placeholder() {
+        let overridden = resolve_repo_root(&env(&[("TICKVAULT_MCP_REPO_ROOT", "/custom/root")]));
+        assert_eq!(overridden, PathBuf::from("/custom/root"));
+        let placeholder = resolve_repo_root(&env(&[("TICKVAULT_MCP_REPO_ROOT", "${ROOT}")]));
+        assert!(!placeholder.as_os_str().is_empty());
+    }
+
+    #[test]
+    fn test_from_process_env_builds_ctx() {
+        let ctx = Ctx::from_process_env();
+        assert!(!ctx.repo_root.as_os_str().is_empty());
+        assert!(!ctx.cfg.active.is_empty());
+    }
 }

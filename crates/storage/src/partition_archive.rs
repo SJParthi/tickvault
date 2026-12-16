@@ -9730,6 +9730,58 @@ mod archive_backlog_tests {
             "the call sits in the accepted-DROP arm"
         );
     }
+
+    #[test]
+    fn test_hot_window_hours_filters_eligible_tables_and_floor() {
+        assert_eq!(hot_window_hours("ticks", 24), None);
+        assert_eq!(hot_window_hours("market_depth", 0), None);
+        assert_eq!(hot_window_hours("market_depth", 1), Some(MIN_HOT_HOURS));
+        assert_eq!(hot_window_hours("market_depth", 12), Some(12));
+    }
+
+    #[test]
+    fn test_partition_archive_audit_ilp_http_conf_formats_host_and_port() {
+        let cfg = QuestDbConfig {
+            host: "127.0.0.1".to_string(),
+            http_port: 19001,
+            pg_port: 8812,
+            ilp_port: 9009,
+        };
+        let conf = partition_archive_audit_ilp_http_conf(&cfg);
+        assert!(conf.contains("http::addr=127.0.0.1:19001;"), "{conf}");
+        assert!(conf.contains("protocol_version=1;"), "{conf}");
+        assert!(conf.contains("retry_timeout=0;"), "{conf}");
+        assert!(conf.contains("request_timeout=5000;"), "{conf}");
+    }
+
+    #[tokio::test]
+    async fn test_archive_and_drop_old_partitions_skips_when_pass_lock_held() {
+        let _held = ARCHIVE_PASS_LOCK.lock().await;
+        let s3_conf = aws_sdk_s3::config::Builder::new()
+            .behavior_version(aws_sdk_s3::config::BehaviorVersion::latest())
+            .region(aws_sdk_s3::config::Region::new("ap-south-1"))
+            .build();
+        let s3 = aws_sdk_s3::Client::from_conf(s3_conf);
+        let audit = PartitionArchiveAuditWriter::with_conf(
+            "http::addr=127.0.0.1:1;protocol_version=1;retry_timeout=0;request_timeout=1000;",
+        );
+        let mut archiver = PartitionArchiver::from_parts(
+            "http://127.0.0.1:1/exec".to_string(),
+            "http://127.0.0.1:1/exp".to_string(),
+            s3,
+            "tv-test-cold".to_string(),
+            std::env::temp_dir(),
+            PartitionRetentionConfig::default(),
+            audit,
+        )
+        .expect("build test archiver");
+        let summary = archiver.archive_and_drop_old_partitions().await;
+        assert_eq!(summary.tables_scanned, 0);
+        assert_eq!(summary.partitions_considered, 0);
+        assert_eq!(summary.verified, 0);
+        assert_eq!(summary.dropped, 0);
+        assert_eq!(summary.failed, 0);
+    }
 }
 
 // PR AA step 6 (owner Quote 51): the randomized 30-day proof of the archive

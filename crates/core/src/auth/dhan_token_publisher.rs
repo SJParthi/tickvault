@@ -166,14 +166,19 @@ mod tests {
         );
     }
 
-    /// Calling it repeatedly must stay panic-free — renewals republish on every
-    /// cycle, so this runs for the life of the process.
+    /// Calling it repeatedly must stay panic-free and non-blocking — renewals
+    /// republish on every cycle, so this runs for the life of the process.
     #[tokio::test]
     async fn test_spawn_publish_dhan_token_is_safe_to_call_repeatedly() {
         let state = sample_token_state();
+        let started = std::time::Instant::now();
         for _ in 0..3 {
             spawn_publish_dhan_token(&state);
         }
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(500),
+            "repeated spawn_publish_dhan_token calls must remain non-blocking"
+        );
     }
 
     /// The published parameter path must be the one terraform already reserved

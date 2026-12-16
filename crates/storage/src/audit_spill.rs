@@ -712,7 +712,9 @@ const MAX_AUDIT_SPILL_CONFIRM_ENTRIES: usize = 512;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct AuditSpillAckState {
     first_episode: u64,
-    last_ack_secs: u64,
+    /// Monotonic second (`wal_applied_watermark::mono_nanos() / 1_000_000_000`)
+    /// at last ACK so `WATERMARK_DURABILITY_LAG_SECS` is immune to NTP jumps.
+    mono_secs: u64,
     last_ack_probes: u64,
     rejected_rows: u64,
     rows_in_file: u64,
@@ -736,14 +738,14 @@ impl AuditSpillAckState {
         let needed_probes = self
             .last_ack_probes
             .saturating_add(AUDIT_SPILL_CONFIRM_PROBES);
-        let needed_secs = self.last_ack_secs.saturating_add(lag);
+        let needed_mono_secs = self.mono_secs.saturating_add(lag);
         if view.suspect_episodes != self.first_episode {
             let settled_before_episode = view.suspect_episodes
                 == self.first_episode.saturating_add(1)
                 && view.episode_start.is_some_and(|start| {
                     start.episode == view.suspect_episodes
                         && start.clean_probes >= needed_probes
-                        && start.unix_secs >= needed_secs
+                        && start.mono_secs >= needed_mono_secs
                 });
             return if settled_before_episode {
                 Ok(true)
@@ -751,7 +753,7 @@ impl AuditSpillAckState {
                 Err(())
             };
         }
-        Ok(view.clean_probes >= needed_probes && view.now_unix_secs >= needed_secs)
+        Ok(view.clean_probes >= needed_probes && view.mono_secs >= needed_mono_secs)
     }
 }
 
@@ -791,6 +793,91 @@ impl AuditSpillConfirmMap {
             false
         }
     }
+}
+
+/// Bounded per-file high-water byte offset of chunks whose permanently refused
+/// lines have ALREADY been set aside into `quarantine/<file>.rejected-lines`.
+/// Prevents transient failures on Chunk 2 (503 / timeout) from re-appending
+/// Chunk 1's refused lines on retry.
+#[derive(Default)]
+struct AuditRejectedHighWaterStore {
+    map: BTreeMap<PathBuf, usize>,
+    order: std::collections::VecDeque<PathBuf>,
+}
+
+impl AuditRejectedHighWaterStore {
+    fn get(&self, path: &Path) -> usize {
+        self.map.get(path).copied().unwrap_or(0)
+    }
+
+    fn advance(&mut self, path: &Path, end: usize) {
+        if end == 0 {
+            return;
+        }
+        if let Some(prev) = self.map.get_mut(path) {
+            *prev = (*prev).max(end);
+            return;
+        }
+        while self.map.len() >= MAX_AUDIT_SPILL_CONFIRM_ENTRIES {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.map.remove(&oldest);
+        }
+        let owned = path.to_path_buf();
+        self.map.insert(owned.clone(), end);
+        self.order.push_back(owned);
+    }
+
+    fn remove(&mut self, path: &Path) {
+        self.map.remove(path);
+        if self.order.len() > MAX_AUDIT_SPILL_CONFIRM_ENTRIES.saturating_mul(2) {
+            self.order.retain(|p| self.map.contains_key(p));
+        }
+    }
+
+    fn prune_dir_absent(&mut self, dir: &Path, live_files: &[PathBuf]) {
+        if self.map.is_empty() {
+            return;
+        }
+        let live: std::collections::HashSet<&Path> =
+            live_files.iter().map(PathBuf::as_path).collect();
+        self.map
+            .retain(|p, _| p.parent() != Some(dir) || live.contains(p.as_path()));
+        self.order.retain(|p| self.map.contains_key(p));
+    }
+}
+
+static AUDIT_REJECTED_HIGH_WATER: std::sync::LazyLock<
+    std::sync::Mutex<AuditRejectedHighWaterStore>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(AuditRejectedHighWaterStore::default()));
+
+fn audit_rejected_high_water(path: &Path) -> usize {
+    AUDIT_REJECTED_HIGH_WATER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(path)
+}
+
+fn advance_audit_rejected_high_water(path: &Path, end: usize) {
+    AUDIT_REJECTED_HIGH_WATER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .advance(path, end);
+}
+
+fn forget_audit_rejected_high_water(path: &Path) {
+    AUDIT_REJECTED_HIGH_WATER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(path);
+}
+
+fn prune_audit_rejected_high_water(dir: &Path, live_files: &[PathBuf]) {
+    AUDIT_REJECTED_HIGH_WATER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .prune_dir_absent(dir, live_files);
 }
 
 /// Reads a bracketed [`SpillSinkView`] snapshot (live via `SpillSinkView::current()`
@@ -883,6 +970,7 @@ async fn finalize_accepted_file(
         outcome.failed = true;
         return Err(());
     }
+    forget_audit_rejected_high_water(path);
     if rejected_rows > 0 {
         outcome.rows_isolated = outcome.rows_isolated.saturating_add(rejected_rows);
         metrics::counter!("tv_audit_spill_quarantined_rows_total", "table" => name)
@@ -938,6 +1026,7 @@ async fn drain_with_streak_and_view(
     let dir_tmp = dir.to_path_buf();
     crate::off_worker::off_worker(move || quarantine_stale_tmp_files(&dir_tmp, table));
     let files = crate::off_worker::off_worker(|| list_spill_files(dir));
+    prune_audit_rejected_high_water(dir, &files);
     if let Some(map) = confirm.as_deref_mut() {
         map.prune_absent(&files);
     }
@@ -972,6 +1061,7 @@ async fn drain_with_streak_and_view(
                         match crate::off_worker::off_worker(|| quarantine(dir, &path)) {
                             Ok(target) => {
                                 map.remove(&path);
+                                forget_audit_rejected_high_water(&path);
                                 let landed = ack.accepted_rows.min(ack.rows_in_file);
                                 if landed > 0 {
                                     outcome.rows_replayed =
@@ -1112,7 +1202,10 @@ async fn drain_with_streak_and_view(
             outcome.failed = true;
             break;
         }
-        match post_file(&payload, url, client, dir, &path).await {
+        let mut chunk_hw = audit_rejected_high_water(&path);
+        let verdict = post_file(&payload, url, client, dir, &path, &mut chunk_hw).await;
+        advance_audit_rejected_high_water(&path, chunk_hw);
+        match verdict {
             PostVerdict::Accepted { rejected_rows } => {
                 streak.reset();
                 if probed_past_head {
@@ -1129,7 +1222,7 @@ async fn drain_with_streak_and_view(
                     }
                     let ack = AuditSpillAckState {
                         first_episode: pre_ep,
-                        last_ack_secs: post.now_unix_secs,
+                        mono_secs: post.mono_secs,
                         last_ack_probes: post.clean_probes,
                         rejected_rows,
                         rows_in_file: rows,
@@ -1198,7 +1291,7 @@ async fn drain_with_streak_and_view(
                     if let Some(map) = confirm.as_deref_mut() {
                         let ack = AuditSpillAckState {
                             first_episode: pre_ep,
-                            last_ack_secs: post.now_unix_secs,
+                            mono_secs: post.mono_secs,
                             last_ack_probes: post.clean_probes,
                             rejected_rows: 0,
                             rows_in_file: rows,
@@ -1215,6 +1308,7 @@ async fn drain_with_streak_and_view(
                 }
                 match crate::off_worker::off_worker(|| quarantine(dir, &path)) {
                     Ok(target) => {
+                        forget_audit_rejected_high_water(&path);
                         // Rows of earlier chunks of the same file already landed;
                         // credit them as replayed and count only the rest as lost.
                         let landed = accepted_rows.min(rows);
@@ -1325,10 +1419,12 @@ async fn post_file(
     client: &Client,
     dir: &Path,
     path: &Path,
+    rejected_high_water: &mut usize,
 ) -> PostVerdict {
     let mut accepted_rows = 0_u64;
     let mut rejected_rows = 0_u64;
     for range in ilp_chunk_ranges(payload, REPLAY_MAX_CHUNK_BYTES) {
+        let chunk_end = range.end;
         let chunk = bytes::Bytes::copy_from_slice(&payload[range]);
         match client.post(url).body(chunk.clone()).send().await {
             Ok(response) if response.status().is_success() => {
@@ -1343,12 +1439,13 @@ async fn post_file(
                 // the whole file aside for one bad row.
                 match isolate_refused_lines(client, url, &chunk, accepted_rows > 0).await {
                     LineIsolation::Isolated(ranges) => {
-                        if !ranges.is_empty()
-                            && let Err(err) = crate::off_worker::off_worker(|| {
+                        if !ranges.is_empty() && chunk_end > *rejected_high_water {
+                            if let Err(err) = crate::off_worker::off_worker(|| {
                                 set_aside_rejected_lines(dir, path, &chunk, &ranges)
-                            })
-                        {
-                            return PostVerdict::SetAsideFailed(err);
+                            }) {
+                                return PostVerdict::SetAsideFailed(err);
+                            }
+                            *rejected_high_water = (*rejected_high_water).max(chunk_end);
                         }
                         // O(1) EXEMPT: cold, at most the isolation's line cap.
                         let lost: u64 = ranges
@@ -1388,6 +1485,8 @@ fn quarantine(dir: &Path, path: &Path) -> std::io::Result<PathBuf> {
         .unwrap_or_else(|| std::ffi::OsStr::new("unnamed.ilp")); // APPROVED: infallible fallback, no panic on a pathological path
     let target = target_dir.join(file_name);
     std::fs::rename(path, &target)?;
+    crate::seal_spill::sync_directory(&target_dir)?;
+    crate::seal_spill::sync_directory(dir)?;
     Ok(target)
 }
 
@@ -2308,6 +2407,7 @@ mod tests {
             suspect_episodes: 0,
             episode_start: None,
             now_unix_secs: 1_000,
+            mono_secs: 1_000,
             live: false,
             market_data_floor_unix_nanos: None,
             ensured_tables: crate::ilp_table_gate::EnsuredTables::ALL,
@@ -2350,6 +2450,7 @@ mod tests {
         let wait_view = SpillSinkView {
             clean_probes: 11,
             now_unix_secs: 1_030,
+            mono_secs: 1_030,
             ..base_view
         };
         let out_wait = drain_with_streak_and_view(
@@ -2371,6 +2472,7 @@ mod tests {
             suspect_episodes: 1,
             clean_probes: 11,
             now_unix_secs: 1_040,
+            mono_secs: 1_040,
             ..base_view
         };
         let out_rewind = drain_with_streak_and_view(
@@ -2393,6 +2495,7 @@ mod tests {
             suspect_episodes: 1,
             clean_probes: 13,
             now_unix_secs: 1_040 + crate::wal_applied_watermark::WATERMARK_DURABILITY_LAG_SECS,
+            mono_secs: 1_040 + crate::wal_applied_watermark::WATERMARK_DURABILITY_LAG_SECS,
             ..base_view
         };
         let out_done = drain_with_streak_and_view(
@@ -2464,7 +2567,7 @@ mod tests {
         assert!(!tracker.is_full());
         let ack = AuditSpillAckState {
             first_episode: 0,
-            last_ack_secs: 1_000,
+            mono_secs: 1_000,
             last_ack_probes: 10,
             rejected_rows: 0,
             rows_in_file: 2,
@@ -2546,7 +2649,7 @@ mod tests {
         let lag = crate::wal_applied_watermark::WATERMARK_DURABILITY_LAG_SECS;
         let ack = AuditSpillAckState {
             first_episode: 5,
-            last_ack_secs: 1_000,
+            mono_secs: 1_000,
             last_ack_probes: 10,
             rejected_rows: 0,
             rows_in_file: 2,
@@ -2560,8 +2663,10 @@ mod tests {
                 episode: 6,
                 clean_probes: 10 + AUDIT_SPILL_CONFIRM_PROBES,
                 unix_secs: 1_000 + lag,
+                mono_secs: 1_000 + lag,
             }),
             now_unix_secs: 1_000 + lag + 10,
+            mono_secs: 1_000 + lag + 10,
             live: false,
             market_data_floor_unix_nanos: None,
             ensured_tables: crate::ilp_table_gate::EnsuredTables::ALL,
@@ -2572,10 +2677,29 @@ mod tests {
                 episode: 6,
                 clean_probes: 10,
                 unix_secs: 1_000,
+                mono_secs: 1_000,
             }),
             ..settled_view
         };
         assert_eq!(ack.confirm_status(&unsettled_view), Err(()));
+        // Forward NTP wall jump without monotonic lag must NOT confirm;
+        // backward NTP wall jump with monotonic lag MUST confirm.
+        let ntp_fwd = SpillSinkView {
+            suspect_episodes: 5,
+            episode_start: None,
+            now_unix_secs: 9_999_999,
+            mono_secs: 1_000 + lag - 1,
+            ..settled_view
+        };
+        assert_eq!(ack.confirm_status(&ntp_fwd), Ok(false));
+        let ntp_back = SpillSinkView {
+            suspect_episodes: 5,
+            episode_start: None,
+            now_unix_secs: 0,
+            mono_secs: 1_000 + lag,
+            ..settled_view
+        };
+        assert_eq!(ack.confirm_status(&ntp_back), Ok(true));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2664,6 +2788,7 @@ mod tests {
             suspect_episodes: 0,
             episode_start: None,
             now_unix_secs: 1_000,
+            mono_secs: 1_000,
             live: false,
             market_data_floor_unix_nanos: None,
             ensured_tables: crate::ilp_table_gate::EnsuredTables::ALL,
@@ -2708,6 +2833,7 @@ mod tests {
         let v_confirmed = SpillSinkView {
             clean_probes: v0.clean_probes + AUDIT_SPILL_CONFIRM_PROBES,
             now_unix_secs: v0.now_unix_secs + lag,
+            mono_secs: v0.mono_secs + lag,
             ..v0
         };
         let r2 = drain_with_streak_and_view(

@@ -201,21 +201,52 @@ pub fn reserve_new_file(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Unzips `src` into a NEW file `dst` (refused when it exists). O(bytes);
+/// Unzips `src` into a NEW file `dst` (refused when it exists) via a unique
+/// sibling temp file that is flushed, fsynced, atomically published via
+/// [`std::fs::hard_link`] into `dst` (failing without overwriting if `dst`
+/// exists), unlinked, and followed by a parent directory sync. O(bytes);
 /// refuses more than [`MAX_UNZIPPED_SEGMENT_BYTES`]. Returns the bytes
 /// written.
 ///
 /// # Errors
 /// An I/O error, a corrupt gzip stream, `dst` exists, or the output is too
-/// large (the partial file is removed).
+/// large (the partial temp file is removed).
 pub fn gunzip_to(src: &Path, dst: &Path) -> Result<u64> {
+    if std::fs::symlink_metadata(dst).is_ok() {
+        bail!("create {} (already exists)", dst.display());
+    }
     let input = std::fs::File::open(src).with_context(|| format!("open {}", src.display()))?;
     let mut dec = flate2::read::MultiGzDecoder::new(std::io::BufReader::new(input));
-    let mut out = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(dst)
-        .with_context(|| format!("create {}", dst.display()))?;
+    let base_name = dst
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("segment.wal");
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let pid = std::process::id();
+    let mut tmp_and_file = None;
+    for attempt in 0..64u32 {
+        let candidate = dst.with_file_name(format!("{base_name}.tmp-{pid}-{stamp}-{attempt}"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => {
+                tmp_and_file = Some((candidate, file));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e).with_context(|| format!("create {}", candidate.display())),
+        }
+    }
+    let (tmp, mut out) = tmp_and_file.ok_or_else(|| {
+        anyhow::anyhow!(
+            "create temp file for {} (exhausted attempts)",
+            dst.display()
+        )
+    })?;
     let mut buf = vec![0u8; 64 * 1024];
     let mut written: u64 = 0;
     let result = loop {
@@ -235,11 +266,45 @@ pub fn gunzip_to(src: &Path, dst: &Path) -> Result<u64> {
             break Err(anyhow::Error::new(e).context("write"));
         }
     };
-    if result.is_err() {
-        drop(out);
-        let _gone = std::fs::remove_file(dst);
+    let result = match result {
+        Ok(bytes) => out
+            .flush()
+            .with_context(|| format!("flush {}", tmp.display()))
+            .and_then(|()| {
+                out.sync_all()
+                    .with_context(|| format!("fsync {}", tmp.display()))
+            })
+            .map(|()| bytes),
+        Err(err) => Err(err),
+    };
+    drop(out);
+    match result {
+        Ok(bytes) => {
+            if let Err(err) = std::fs::hard_link(&tmp, dst) {
+                let _gone = std::fs::remove_file(&tmp);
+                if err.kind() == std::io::ErrorKind::AlreadyExists {
+                    bail!("create {} (already exists)", dst.display());
+                }
+                return Err(err)
+                    .with_context(|| format!("link {} -> {}", tmp.display(), dst.display()));
+            }
+            if let Err(err) = std::fs::remove_file(&tmp) {
+                return Err(err).with_context(|| format!("remove temp {}", tmp.display()));
+            }
+            if let Some(parent) = dst.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::File::open(parent)
+                    .and_then(|dir| dir.sync_all())
+                    .with_context(|| format!("sync parent dir {}", parent.display()))?;
+            }
+            Ok(bytes)
+        }
+        Err(err) => {
+            let _gone = std::fs::remove_file(&tmp);
+            Err(err)
+        }
     }
-    result
 }
 
 /// SHA-256 of a file as lower-case hex (the replay's output summary). O(bytes).
@@ -469,5 +534,38 @@ mod tests {
             }
             let _gone = std::fs::remove_dir_all(&dir);
         });
+    }
+
+    #[test]
+    fn test_gunzip_to_refuses_existing_dst_and_cleans_temp_on_corrupt_input() {
+        let dir = std::env::temp_dir().join(format!(
+            "tv-raw-frame-fetch-gunzip-err-{}",
+            std::process::id()
+        ));
+        let _gone = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create dir");
+        let src = dir.join("bad.wal.gz");
+        let dst = dir.join("out.wal");
+        std::fs::write(&src, b"not a valid gzip stream").expect("write bad gz");
+
+        assert!(
+            gunzip_to(&src, &dst).is_err(),
+            "corrupt gzip must fail and remove sibling temp file"
+        );
+        assert!(!dst.exists(), "dst must not be created on corrupt gzip");
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .expect("read dir")
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "no temp file may leak: {leftovers:?}");
+
+        std::fs::write(&dst, b"existing").expect("seed dst");
+        assert!(
+            gunzip_to(&src, &dst).is_err(),
+            "existing dst must be refused"
+        );
+        assert_eq!(std::fs::read(&dst).expect("read dst"), b"existing");
+        let _gone = std::fs::remove_dir_all(&dir);
     }
 }

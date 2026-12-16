@@ -565,4 +565,14 @@ mod tests {
     // atomic advance/CAS path). The watcher loops around `next_lane_state`,
     // so every legal + illegal transition is pinned here.
     // ---------------------------------------------------------------------
+
+    #[test]
+    fn test_is_dhan_lane_running_reflects_lane_state_transitions() {
+        let state = FeedRuntimeState::default();
+        assert!(!state.is_dhan_lane_running());
+        state.set_dhan_lane_running(true);
+        assert!(state.is_dhan_lane_running());
+        state.set_dhan_lane_running(false);
+        assert!(!state.is_dhan_lane_running());
+    }
 }

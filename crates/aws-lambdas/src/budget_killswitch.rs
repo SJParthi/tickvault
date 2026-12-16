@@ -538,4 +538,35 @@ mod tests {
             json!("stopping")
         );
     }
+
+    #[test]
+    fn test_extract_budget_message_handles_missing_and_truncation() {
+        assert_eq!(extract_budget_message(&json!({})), "<no SNS Records>");
+        let ev = json!({"Records": [{"Sns": {"Subject": "Subj", "Message": "Body"}}]});
+        assert_eq!(extract_budget_message(&ev), "Subject: Subj\nBody");
+        let long = json!({"Records": [{"Sns": {"Subject": "S", "Message": "x".repeat(1200)}}]});
+        let out = extract_budget_message(&long);
+        assert!(out.ends_with(" …(truncated)"));
+    }
+
+    #[test]
+    fn test_format_alert_payload_includes_instance_transitions_and_context() {
+        let p = format_alert_payload("i-1234", &one_transition("i-1234"), "threshold hit");
+        assert_eq!(p.subject, "BUDGET KILL-SWITCH ACTIVATED");
+        assert!(p.message.contains("i-1234: running -> stopping"));
+        assert!(p.message.contains("threshold hit"));
+    }
+
+    #[test]
+    fn test_guard_config_validates_instance_and_topic_in_order() {
+        assert!(guard_config("i-1", "arn:aws:sns:ap-south-1:1:t").is_ok());
+        assert_eq!(
+            guard_config("", "").unwrap_err()["reason"],
+            json!("missing EC2_INSTANCE_ID")
+        );
+        assert_eq!(
+            guard_config("i-1", "").unwrap_err()["reason"],
+            json!("missing ALERTS_TOPIC_ARN")
+        );
+    }
 }

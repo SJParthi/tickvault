@@ -149,7 +149,7 @@ cat > /opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.json <<CWCFG
   "agent": { "metrics_collection_interval": 60 },
   "metrics": {
     "metrics_collected": {
-      "disk": { "measurement": ["used_percent"], "resources": ["/"] }
+      "disk": { "measurement": ["used_percent"], "resources": ["/"], "drop_device": true }
     },
     "append_dimensions": { "InstanceId": "\$${aws:InstanceId}" }
   },
@@ -159,8 +159,8 @@ cat > /opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.json <<CWCFG
         "collect_list": [
           {
             "file_path": "/var/log/messages",
-            "log_group_name": "/tickvault/$${ENVIRONMENT}/system",
-            "log_stream_name": "{instance_id}"
+            "log_group_name": "/tickvault/$${ENVIRONMENT}/app",
+            "log_stream_name": "{instance_id}/system"
           }
         ]
       }

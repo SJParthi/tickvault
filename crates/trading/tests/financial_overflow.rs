@@ -91,8 +91,14 @@ fn overflow_zero_lots_always_approved() {
 #[test]
 fn overflow_record_fill_max_f64_price() {
     let mut engine = make_engine();
-    // Fill with extreme price — should not panic
+    // Wave-31: `record_fill` rejects implausibly high (> MAX_PLAUSIBLE_MARK_PRICE)
+    // prices loudly instead of folding overflow-prone values into the book.
     engine.record_fill(1001, 1, f64::MAX, 25);
+    assert!(engine.position(1001).is_none());
+    assert!(engine.total_realized_pnl().is_finite());
+
+    // Exact inclusive plausibility boundary is accepted without panic or overflow.
+    engine.record_fill(1001, 1, RiskEngine::MAX_PLAUSIBLE_MARK_PRICE, 25);
     let pos = engine.position(1001);
     assert!(pos.is_some());
 }

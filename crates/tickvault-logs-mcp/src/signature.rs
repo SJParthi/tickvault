@@ -86,4 +86,17 @@ mod tests {
             signature_hash(Some("C"), "t", &exact)
         );
     }
+
+    #[test]
+    fn test_signature_hash_distinguishes_fields_and_length() {
+        let h1 = signature_hash(Some("DH-904"), "mod_a", "rate limited");
+        let h2 = signature_hash(Some("DH-904"), "mod_b", "rate limited");
+        assert_eq!(h1.len(), 16);
+        assert!(
+            h1.chars()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+        );
+        assert_ne!(h1, h2);
+        assert_eq!(h1, signature_hash(Some("DH-904"), "mod_a", "rate limited"));
+    }
 }

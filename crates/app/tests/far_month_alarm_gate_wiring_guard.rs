@@ -27,6 +27,14 @@
 
 #[test]
 fn far_month_alarm_gate_suite_retired_with_dhan_live_ws_lane() {
-    // Tombstone: the module-level doc above records why every assertion in
-    // this suite retired.
+    let main_src = include_str!("../src/main.rs");
+    for retired in [
+        "store_far_month_future_exclusions",
+        "seed_tick_gap_detector_from_plan",
+    ] {
+        assert!(
+            !main_src.contains(retired),
+            "retired far-month symbol `{retired}` must remain absent from main.rs"
+        );
+    }
 }

@@ -304,4 +304,27 @@ mod tests {
             "boot-heartbeat window opened (08:50 IST)"
         );
     }
+
+    #[test]
+    fn test_from_event_parses_open_and_defaults_to_close() {
+        assert_eq!(
+            GateMode::from_event(&json!({"mode": "open"})),
+            GateMode::Open
+        );
+        assert_eq!(
+            GateMode::from_event(&json!({"mode": "close"})),
+            GateMode::Close
+        );
+        assert_eq!(
+            GateMode::from_event(&json!({"mode": "other"})),
+            GateMode::Close
+        );
+        assert_eq!(GateMode::from_event(&json!({})), GateMode::Close);
+    }
+
+    #[test]
+    fn test_as_str_returns_canonical_mode_names() {
+        assert_eq!(GateMode::Open.as_str(), "open");
+        assert_eq!(GateMode::Close.as_str(), "close");
+    }
 }

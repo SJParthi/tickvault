@@ -55,8 +55,19 @@ fn load_config() -> (String, EndpointsConfig) {
 
 #[test]
 fn config_file_exists_and_parses() {
-    // Just calling load_config performs both checks; panics carry context.
-    let _ = load_config();
+    let (raw, cfg) = load_config();
+    assert!(
+        !raw.is_empty(),
+        "config/claude-mcp-endpoints.toml must not be empty"
+    );
+    assert!(
+        !cfg.active.is_empty(),
+        "active profile name must not be empty"
+    );
+    assert!(
+        !cfg.profiles.is_empty(),
+        "at least one profile must be configured"
+    );
 }
 
 #[test]

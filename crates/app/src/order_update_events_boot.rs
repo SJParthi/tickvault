@@ -620,4 +620,21 @@ mod tests {
             "failed 1-row flushes must log discarded = 1 (not 0) for both order and position channels"
         );
     }
+
+    #[tokio::test]
+    async fn test_spawn_order_update_events_capture_respects_enabled_flag() {
+        let qdb = offline_questdb();
+        let (ord_off, pos_off) = spawn_order_update_events_capture(&test_config(false), &qdb);
+        assert!(ord_off.is_none());
+        assert!(pos_off.is_none());
+
+        let (ord_on, pos_on) = spawn_order_update_events_capture(&test_config(true), &qdb);
+        let ord_tx = ord_on.expect("enabled capture must return order sender");
+        let pos_tx = pos_on.expect("enabled capture must return position sender");
+        assert!(!ord_tx.is_closed());
+        assert!(!pos_tx.is_closed());
+        // Dropping both senders lets the spawned consumer exit cleanly.
+        drop(ord_tx);
+        drop(pos_tx);
+    }
 }

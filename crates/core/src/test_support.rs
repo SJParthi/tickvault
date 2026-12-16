@@ -132,9 +132,11 @@ mod tests {
 
     #[test]
     fn test_has_aws_credentials_returns_bool() {
-        // Just verify the function runs without panic and returns a bool.
-        let result = has_aws_credentials();
-        let _ = result; // suppress unused warning
+        let _guard = CredsEnvGuard::acquire();
+        // Verify deterministic bool result without mutating process env.
+        let first = has_aws_credentials();
+        let second = has_aws_credentials();
+        assert_eq!(first, second, "has_aws_credentials must be deterministic");
     }
 
     #[test]

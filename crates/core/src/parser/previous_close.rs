@@ -193,4 +193,16 @@ mod tests {
             panic!("wrong error: {err:?}")
         };
     }
+
+    #[test]
+    fn test_parse_previous_close_packet_decodes_fields_and_rejects_short_slice() {
+        let (buf, hdr) = make_prev_close_packet(2885, 2450.25, 120_000);
+        let data = parse_previous_close_packet(&buf, &hdr).unwrap();
+        assert!((data.previous_close - 2450.25).abs() < 0.01);
+        assert_eq!(data.previous_oi, 120_000);
+        assert!(matches!(
+            parse_previous_close_packet(&buf[..buf.len() - 1], &hdr),
+            Err(ParseError::InsufficientBytes { .. })
+        ));
+    }
 }

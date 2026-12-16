@@ -15,8 +15,16 @@
 
 #[test]
 fn ws_rate_limit_cooldown_suite_retired_with_dhan_live_ws_lane() {
-    // Tombstone: the module-level doc above records why every assertion in
-    // this suite retired. Re-introducing a Dhan market-data WS requires a
-    // fresh dated operator quote in websocket-connection-scope-lock.md
-    // FIRST (§D of the amendment).
+    let retired = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../core/src/websocket/rate_limit_cooldown.rs");
+    assert!(
+        !retired.exists(),
+        "retired rate_limit_cooldown.rs must remain deleted: {}",
+        retired.display()
+    );
+    let main_src = include_str!("../src/main.rs");
+    assert!(
+        !main_src.contains("wait_out_persisted_ws_rate_limit_cooldown"),
+        "retired wait_out_persisted_ws_rate_limit_cooldown call must remain absent from main.rs"
+    );
 }

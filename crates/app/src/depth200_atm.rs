@@ -1813,4 +1813,99 @@ mod seeded_tests {
         assert_eq!(socket.observe(None), Err(NoTopMoverSwitch::NoMover));
         assert_eq!(socket.subscribed(), Some(instrument(601)));
     }
+
+    #[test]
+    fn test_tracked_underlying_index_matches_case_insensitively_and_rejects_unknown() {
+        assert_eq!(tracked_underlying_index("NIFTY"), Some(0));
+        assert_eq!(tracked_underlying_index(" nifty "), Some(0));
+        assert_eq!(tracked_underlying_index("BANKNIFTY"), Some(1));
+        assert_eq!(tracked_underlying_index("UNKNOWN_STOCK"), None);
+    }
+
+    #[test]
+    fn test_tracked_len_counts_distinct_observed_underlyings() {
+        let mut tracker = Depth200AtmTracker::new(Depth200AtmConfig::default());
+        assert_eq!(tracker.tracked_len(), 0);
+        let pairs = [
+            StrikePair {
+                strike_paise: 2_400_000,
+                ce_security_id: 101,
+                pe_security_id: 102,
+            },
+            StrikePair {
+                strike_paise: 2_405_000,
+                ce_security_id: 103,
+                pe_security_id: 104,
+            },
+        ];
+        let nifty_min = ChainMinute {
+            underlying: "NIFTY",
+            spot: 24_000.0,
+            pairs: &pairs,
+        };
+        assert!(tracker.observe(&nifty_min).is_ok());
+        assert_eq!(tracker.tracked_len(), 1);
+        let bank_min = ChainMinute {
+            underlying: "BANKNIFTY",
+            spot: 24_000.0,
+            pairs: &pairs,
+        };
+        assert!(tracker.observe(&bank_min).is_ok());
+        assert_eq!(tracker.tracked_len(), 2);
+    }
+
+    #[test]
+    fn test_plan_swaps_emits_call_and_put_swaps_on_atm_shift() {
+        let mut tracker = Depth200AtmTracker::new(Depth200AtmConfig {
+            confirm_observations: 1,
+            switch_margin_fraction: 0.0,
+        });
+        let pairs = [
+            StrikePair {
+                strike_paise: 2_400_000,
+                ce_security_id: 201,
+                pe_security_id: 202,
+            },
+            StrikePair {
+                strike_paise: 2_405_000,
+                ce_security_id: 203,
+                pe_security_id: 204,
+            },
+        ];
+        let held = vec![
+            SubscribeInstrument {
+                security_id: 201,
+                segment: ExchangeSegment::NseFno,
+            },
+            SubscribeInstrument {
+                security_id: 202,
+                segment: ExchangeSegment::NseFno,
+            },
+        ];
+        let first = [ChainMinute {
+            underlying: "NIFTY",
+            spot: 24_000.0,
+            pairs: &pairs,
+        }];
+        let swaps0 = plan_swaps(&mut tracker, &first, &held, |_| {
+            Some(ExchangeSegment::NseFno)
+        });
+        assert!(swaps0.is_empty(), "already holding initial ATM pair");
+
+        let moved = [ChainMinute {
+            underlying: "NIFTY",
+            spot: 24_050.0,
+            pairs: &pairs,
+        }];
+        let swaps1 = plan_swaps(&mut tracker, &moved, &held, |_| {
+            Some(ExchangeSegment::NseFno)
+        });
+        assert_eq!(swaps1.len(), 2);
+        assert_eq!(swaps1[0].socket_index, 0);
+        assert_eq!(swaps1[0].old.security_id, 201);
+        assert_eq!(swaps1[0].new.security_id, 203);
+        assert_eq!(swaps1[1].socket_index, 1);
+        assert_eq!(swaps1[1].old.security_id, 202);
+        assert_eq!(swaps1[1].new.security_id, 204);
+    }
 }

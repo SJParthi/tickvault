@@ -219,6 +219,24 @@ pub fn strip_rust_comments(src: &str) -> String {
     out
 }
 
+/// Returns `src` with every COMMENT and STRING/CHAR-LITERAL byte replaced by
+/// a space — newlines preserved — so line-based syntax scanners (such as the
+/// assertion-free test ratchet) cannot mistake a column-0 `}` or `#[test]`
+/// inside a raw or multiline string literal for real Rust syntax.
+#[must_use]
+pub fn strip_rust_comments_and_strings(src: &str) -> String {
+    let classes = classify_bytes(src);
+    let mut out = String::with_capacity(src.len());
+    for (idx, ch) in src.char_indices() {
+        if matches!(classes.get(idx), Some(ByteClass::Comment | ByteClass::Str)) && ch != '\n' {
+            out.push(' ');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 /// Bind an outer cfg attribute to this module, never to an earlier item or
 /// a nearby comment. Only the uninterrupted attribute cluster may gate it.
 fn has_test_module_attribute(src: &str, classes: &[ByteClass], mod_offset: usize) -> bool {
@@ -691,5 +709,18 @@ fn prod_after_tests() {
         assert!(stripped.contains("'₹'"));
         assert!(stripped.contains("'—'"));
         assert!(!stripped.contains("comment"));
+    }
+
+    #[test]
+    fn test_strip_rust_comments_and_strings_masks_comments_and_raw_strings() {
+        let src = "fn demo() {\n    // comment #[test]\n    let s = r#\"\n}\n#[test]\nfn fake() {}\n\"#;\n    assert_eq!(1, 1);\n}\n";
+        let masked = strip_rust_comments_and_strings(src);
+        assert!(masked.contains("fn demo() {"));
+        assert!(masked.contains("assert_eq!(1, 1);"));
+        assert!(!masked.contains("#[test]"));
+        assert!(!masked.contains("fn fake()"));
+        // Newlines are preserved, and the column-0 `}` inside the raw string is blanked.
+        assert_eq!(masked.lines().count(), src.lines().count());
+        assert_eq!(masked.lines().nth(3), Some(" "));
     }
 }

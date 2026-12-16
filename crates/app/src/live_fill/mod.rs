@@ -245,7 +245,7 @@ pub fn boot(config: &ApplicationConfig) -> BootOutcome {
         crate::trade_safety::ist_day_now(),
     );
     let engine = select_engine();
-    let outcome = boot_decision(
+    let mut outcome = boot_decision(
         config.live_fill.enabled,
         config.order_runtime.enabled,
         engine.is_some(),
@@ -278,12 +278,15 @@ pub fn boot(config: &ApplicationConfig) -> BootOutcome {
                     let wall = wall_ist_ns();
                     match start_chain(engine, setup, &config.live_fill, events_tx, wall) {
                         Ok(()) => metrics::gauge!(ENGINE_CONFIGURED_GAUGE).set(1.0),
-                        Err(e) => error!(
-                            code = ErrorCode::OrderReady01GateRefused.code_str(),
-                            source = "live_fill_chain_refused",
-                            error = %e,
-                            "live paper fill chain: could not start; it stays OFF this process"
-                        ),
+                        Err(e) => {
+                            error!(
+                                code = ErrorCode::OrderReady01GateRefused.code_str(),
+                                source = "live_fill_chain_refused",
+                                error = %e,
+                                "live paper fill chain: could not start; it stays OFF this process"
+                            );
+                            outcome = BootOutcome::Off;
+                        }
                     }
                 }
             }
@@ -335,8 +338,8 @@ pub fn last_boot_outcome() -> Option<BootOutcome> {
     boot_outcome_of_code(LIVE_FILL_BOOT.load(std::sync::atomic::Ordering::Relaxed))
 }
 
-/// Builds the chain, puts the tap sender and the runtime link in their slots,
-/// and spawns `tv-live-fill`. Cold.
+/// Builds the chain, spawns `tv-live-fill`, and publishes the tap sender and
+/// runtime link in their slots only after the thread spawn succeeds. Cold.
 ///
 /// # Errors
 /// The chain refused its setup, or the thread could not be spawned.
@@ -358,16 +361,16 @@ pub fn start_chain<E: StrategyEngine + Send + 'static>(
     let (pos_tx, pos_rx) =
         frame_ring::<PositionReport>(position_ring_capacity(config.event_channel_capacity));
     pos_rx.set_busy_polling(true);
-    *TAP_SLOT.lock().unwrap_or_else(PoisonError::into_inner) = Some(TapLink {
+    let tap_link = TapLink {
         tx: tap_tx,
         loss: Arc::clone(&tap_loss),
         wake: Arc::clone(&wake),
-    });
-    *PAPER_SLOT.lock().unwrap_or_else(PoisonError::into_inner) = Some(PaperLink {
+    };
+    let paper_link = PaperLink {
         cmds: cmd_rx,
         events: events_tx.clone(),
         positions: pos_tx,
-    });
+    };
     std::thread::Builder::new()
         .name("tv-live-fill".to_owned())
         .spawn(move || {
@@ -379,6 +382,8 @@ pub fn start_chain<E: StrategyEngine + Send + 'static>(
             };
             run_live_fill_thread(chain, ends, &tap_loss, wake);
         })?;
+    *TAP_SLOT.lock().unwrap_or_else(PoisonError::into_inner) = Some(tap_link);
+    *PAPER_SLOT.lock().unwrap_or_else(PoisonError::into_inner) = Some(paper_link);
     Ok(())
 }
 

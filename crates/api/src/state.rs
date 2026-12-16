@@ -1229,4 +1229,88 @@ mod tests {
         health.set_tick_persistence_connected(false);
         assert!(!health.tick_persistence_connected());
     }
+
+    #[test]
+    fn test_set_websocket_connections_updates_count_and_reported_flag() {
+        let health = SystemHealthStatus::new();
+        assert!(!health.websocket_reported());
+        assert_eq!(health.websocket_connections(), 0);
+        health.set_websocket_connections(4);
+        assert!(health.websocket_reported());
+        assert_eq!(health.websocket_connections(), 4);
+        health.set_websocket_connections(0);
+        assert!(health.websocket_reported());
+        assert_eq!(health.websocket_connections(), 0);
+    }
+
+    #[test]
+    fn test_set_pipeline_active_toggles_flag_and_marks_reported() {
+        let health = SystemHealthStatus::new();
+        assert!(!health.pipeline_reported());
+        assert!(!health.pipeline_active());
+        health.set_pipeline_active(true);
+        assert!(health.pipeline_reported());
+        assert!(health.pipeline_active());
+        health.set_pipeline_active(false);
+        assert!(!health.pipeline_active());
+    }
+
+    #[test]
+    fn test_set_questdb_reachable_toggles_reachability() {
+        let health = SystemHealthStatus::new();
+        assert!(!health.questdb_reachable());
+        health.set_questdb_reachable(true);
+        assert!(health.questdb_reachable());
+        health.set_questdb_reachable(false);
+        assert!(!health.questdb_reachable());
+    }
+
+    #[test]
+    fn test_set_token_valid_and_token_valid_round_trip() {
+        let health = SystemHealthStatus::new();
+        assert!(!health.token_valid());
+        health.set_token_valid(true);
+        assert!(health.token_valid());
+        health.set_token_valid(false);
+        assert!(!health.token_valid());
+    }
+
+    #[test]
+    fn test_token_valid_defaults_false_and_reflects_updates() {
+        let health = SystemHealthStatus::new();
+        assert!(!health.token_valid());
+        health.set_token_valid(true);
+        assert!(health.token_valid());
+    }
+
+    #[test]
+    fn test_boot_epoch_secs_defaults_zero_and_updates_on_set() {
+        let health = SystemHealthStatus::new();
+        assert_eq!(health.boot_epoch_secs(), 0);
+        health
+            .boot_epoch_secs
+            .store(1_760_000_000, Ordering::Relaxed);
+        assert_eq!(health.boot_epoch_secs(), 1_760_000_000);
+    }
+
+    #[test]
+    fn test_questdb_http_client_builds_valid_exec_request() {
+        let state = SharedAppState::new(
+            QuestDbConfig {
+                host: "127.0.0.1".to_string(),
+                http_port: 9000,
+                pg_port: 8812,
+                ilp_port: 9009,
+            },
+            test_dhan_config(),
+            test_instrument_config(),
+            test_health_status(),
+        );
+        let req = state
+            .questdb_http_client()
+            .get("http://127.0.0.1:9000/exec")
+            .build()
+            .expect("shared questdb http client must build valid GET requests");
+        assert_eq!(req.url().as_str(), "http://127.0.0.1:9000/exec");
+    }
 }

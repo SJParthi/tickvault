@@ -6520,17 +6520,11 @@ mod tests {
 
     #[test]
     fn test_boot_helper_functions_callable() {
-        let _ = compute_market_close_sleep("15:30:00");
-    }
-
-    #[test]
-    fn test_panic_hook_installed() {
-        let original = std::panic::take_hook();
-        std::panic::set_hook(Box::new(move |info| {
-            let _location = info.location();
-            original(info);
-        }));
-        let _ = std::panic::take_hook();
+        assert!(compute_market_close_sleep("15:30:00") <= std::time::Duration::from_secs(86_400));
+        assert_eq!(
+            compute_market_close_sleep("not-a-time"),
+            std::time::Duration::ZERO
+        );
     }
 
     #[test]

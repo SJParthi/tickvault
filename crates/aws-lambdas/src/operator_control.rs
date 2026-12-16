@@ -1697,9 +1697,13 @@ pub trait OpsShell {
         &self,
         command_id: &str,
     ) -> Result<(String, String, String), String>;
-    /// legacy `describe_alarms(StateValue="ALARM", MaxRecords=20)` → alarm
-    /// names; None on failure (fail-soft — the UI shows null).
+    /// `describe_alarms(StateValue="ALARM", MaxRecords=100)` paginated up to
+    /// `MAX_ALARM_PAGES` → alarm names; None on failure (fail-soft — the UI shows null).
     async fn firing_alarms(&self) -> Option<Vec<String>>;
+    /// Paginated alarm names plus a `truncated` flag when pages remain past the cap.
+    async fn firing_alarms_paged(&self) -> Option<(Vec<String>, bool)> {
+        self.firing_alarms().await.map(|names| (names, false))
+    }
     /// legacy `_month_to_date_cost()` — "" on any failure.
     async fn month_to_date_cost(&self) -> String;
     /// legacy `_binary_sha()` — fail-soft to "unknown".
@@ -2510,9 +2514,14 @@ pub async fn route<S: OpsShell>(event: &Value, shell: &S) -> Value {
         "aws_status" => {
             // Each read is independently fail-soft so a throttle on one
             // doesn't 500 the whole tab.
-            let firing = match shell.firing_alarms().await {
-                Some(names) => json!(names),
-                None => Value::Null,
+            let (firing, alarms_truncated) = match shell.firing_alarms_paged().await {
+                Some((mut names, truncated)) => {
+                    if truncated {
+                        names.push(ALARMS_TRUNCATED_SENTINEL.to_string());
+                    }
+                    (json!(names), truncated)
+                }
+                None => (Value::Null, false),
             };
             let cmds: Vec<String> = crate::operator_control_commands::STORAGE_COMMANDS
                 .iter()
@@ -2526,6 +2535,7 @@ pub async fn route<S: OpsShell>(event: &Value, shell: &S) -> Value {
                         "ok": true,
                         "action": action,
                         "alarms_firing": firing,
+                        "alarms_firing_truncated": alarms_truncated,
                         "cost_mtd_usd": shell.month_to_date_cost().await,
                     }),
                     &storage,
@@ -2746,6 +2756,34 @@ impl AwsShell {
     }
 }
 
+const MAX_ALARM_PAGES: usize = 5;
+const ALARM_PAGE_MAX_RECORDS: i32 = 100;
+const ALARMS_TRUNCATED_SENTINEL: &str = "... (truncated: more firing alarms exist)";
+
+async fn paginate_firing_alarms<F, Fut>(mut fetch_page: F) -> Option<(Vec<String>, bool)>
+where
+    F: FnMut(Option<String>) -> Fut,
+    Fut: std::future::Future<Output = Result<(Vec<String>, Option<String>), String>>,
+{
+    let mut names = Vec::new();
+    let mut next_token: Option<String> = None;
+    for _ in 0..MAX_ALARM_PAGES {
+        let (page_names, page_next) = match fetch_page(next_token).await {
+            Ok(page) => page,
+            Err(exc) => {
+                tracing::warn!(exc = %exc, "operator-portal describe_alarms failed");
+                return None;
+            }
+        };
+        names.extend(page_names);
+        next_token = page_next.filter(|t| !t.is_empty());
+        if next_token.is_none() {
+            break;
+        }
+    }
+    Some((names, next_token.is_some()))
+}
+
 impl OpsShell for AwsShell {
     fn stock_movers_cache(&self) -> Option<&crate::operator_stock_movers::MoversCache> {
         Some(&self.stock_movers_cache)
@@ -2950,25 +2988,44 @@ impl OpsShell for AwsShell {
     }
 
     async fn firing_alarms(&self) -> Option<Vec<String>> {
-        match self
-            .cloudwatch
-            .describe_alarms()
-            .state_value(aws_sdk_cloudwatch::types::StateValue::Alarm)
-            .max_records(20)
-            .send()
+        self.firing_alarms_paged()
             .await
-        {
-            Ok(out) => Some(
-                out.metric_alarms()
-                    .iter()
-                    .filter_map(|a| a.alarm_name().map(ToString::to_string))
-                    .collect(),
-            ),
-            Err(exc) => {
-                tracing::warn!(exc = ?exc, "operator-portal describe_alarms failed");
-                None
+            .map(|(mut names, truncated)| {
+                if truncated {
+                    names.push(ALARMS_TRUNCATED_SENTINEL.to_string());
+                }
+                names
+            })
+    }
+
+    async fn firing_alarms_paged(&self) -> Option<(Vec<String>, bool)> {
+        let cw = &self.cloudwatch;
+        let res = paginate_firing_alarms(|token| async move {
+            let mut req = cw
+                .describe_alarms()
+                .state_value(aws_sdk_cloudwatch::types::StateValue::Alarm)
+                .max_records(ALARM_PAGE_MAX_RECORDS);
+            if let Some(tok) = token {
+                req = req.next_token(tok);
             }
+            let out = req.send().await.map_err(|exc| format!("{exc:?}"))?;
+            let page_names = out
+                .metric_alarms()
+                .iter()
+                .filter_map(|a| a.alarm_name().map(ToString::to_string))
+                .collect();
+            let next = out.next_token().map(ToString::to_string);
+            Ok((page_names, next))
+        })
+        .await;
+        if let Some((ref names, true)) = res {
+            tracing::warn!(
+                count = names.len(),
+                max_pages = MAX_ALARM_PAGES,
+                "operator-portal describe_alarms truncated at page cap"
+            );
         }
+        res
     }
 
     async fn month_to_date_cost(&self) -> String {
@@ -8884,6 +8941,161 @@ data-pull phase, so the system is never blinded mid-trade";
         assert_eq!(
             cap_sql_rows_with("SELECT 1 LIMIT 5 -- trailing comment", 10),
             "SELECT 1 LIMIT 5 -- trailing comment LIMIT 10"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_wave31_paginate_firing_alarms_paginates_caps_and_fails_soft() {
+        // 1) Multi-page pagination gathers all pages and sets truncated = false.
+        let mut seen_tokens: Vec<Option<String>> = Vec::new();
+        let mut page = 0usize;
+        let (names, truncated) = paginate_firing_alarms(|tok| {
+            seen_tokens.push(tok);
+            page += 1;
+            let p = page;
+            async move {
+                match p {
+                    1 => Ok((
+                        vec!["a1".to_string(), "a2".to_string()],
+                        Some("t2".to_string()),
+                    )),
+                    2 => Ok((vec!["a3".to_string()], None)),
+                    _ => unreachable!("stops when next_token is None"),
+                }
+            }
+        })
+        .await
+        .expect("pagination succeeds");
+        assert_eq!(seen_tokens, vec![None, Some("t2".to_string())]);
+        assert_eq!(names, vec!["a1", "a2", "a3"]);
+        assert!(!truncated);
+
+        // 2) Hits MAX_ALARM_PAGES = 5 cap and surfaces truncated = true.
+        let mut calls = 0usize;
+        let (capped, is_truncated) = paginate_firing_alarms(|_| {
+            calls += 1;
+            let c = calls;
+            async move { Ok((vec![format!("alarm-{c}")], Some(format!("next-{c}")))) }
+        })
+        .await
+        .expect("capped pagination succeeds");
+        assert_eq!(calls, MAX_ALARM_PAGES);
+        assert_eq!(capped.len(), MAX_ALARM_PAGES);
+        assert!(is_truncated);
+
+        // 3) Error on page 2 fails soft to None.
+        let failed = paginate_firing_alarms(|tok| async move {
+            if tok.is_none() {
+                Ok((vec!["a1".to_string()], Some("t2".to_string())))
+            } else {
+                Err("throttled".to_string())
+            }
+        })
+        .await;
+        assert!(failed.is_none());
+    }
+
+    #[test]
+    fn test_http_method_extracts_v2_and_v1_uppercase() {
+        assert_eq!(
+            http_method(&json!({"requestContext": {"http": {"method": "post"}}})),
+            "POST"
+        );
+        assert_eq!(http_method(&json!({"httpMethod": "get"})), "GET");
+        // Fail closed: missing/malformed method defaults to POST (auth required).
+        assert_eq!(http_method(&json!({})), "POST");
+    }
+
+    #[test]
+    fn test_is_safe_sql_allows_select_and_blocks_mutations() {
+        assert!(is_safe_sql("SELECT count() FROM ticks"));
+        assert!(!is_safe_sql("DELETE FROM ticks"));
+        assert!(!is_safe_sql("SELECT 1; DROP TABLE ticks"));
+    }
+
+    #[test]
+    fn test_mint_qdb_link_token_default_ttl_verifies_within_ttl() {
+        let now = 1_700_000_000i64;
+        let tok = mint_qdb_link_token_default_ttl("secret-key", now);
+        let (exp_s, sig) = tok.split_once('.').expect("dotted token");
+        let exp: i64 = exp_s.parse().expect("numeric exp");
+        assert_eq!(exp, now + QDB_LINK_TTL_SECS);
+        assert_eq!(sig.len(), 64);
+    }
+
+    #[test]
+    fn test_sum_counts_sums_numeric_values_and_handles_empty() {
+        assert_eq!(sum_counts(&["10", " 25 ", "bad", "5"]), "40");
+        assert_eq!(sum_counts(&["bad", ""]), "");
+    }
+
+    #[test]
+    fn test_parse_storage_extracts_key_values() {
+        let out = parse_storage("DISK_PCT=42%\nDISK_USED=10G\nDISK_FREE=40G\nDB_SIZE=2G\n");
+        assert_eq!(out["disk_pct"], json!("42%"));
+        assert_eq!(out["disk_used_gb"], json!("10"));
+        assert_eq!(out["disk_free_gb"], json!("40"));
+        assert_eq!(out["db_size_gb"], json!("2"));
+    }
+
+    #[test]
+    fn test_extract_marked_json_parses_between_markers() {
+        let (val, err) = extract_marked_json(
+            "prefix\nBEGIN_M\n{\"ok\":true}\nEND_M\nsuffix",
+            "BEGIN_M",
+            "END_M",
+        );
+        assert_eq!(val["ok"], json!(true));
+        assert!(err.is_empty(), "valid JSON must return empty error: {err}");
+        let (empty, missing_err) = extract_marked_json("no markers", "BEGIN_M", "END_M");
+        assert!(empty.is_null());
+        assert_eq!(missing_err, FEED_API_UNREACHABLE);
+        let (bad_val, bad_err) =
+            extract_marked_json("BEGIN_M\n{not json}\nEND_M", "BEGIN_M", "END_M");
+        assert!(bad_val.is_null());
+        assert_eq!(bad_err, "app API returned invalid JSON");
+    }
+
+    #[test]
+    fn test_validate_feed_toggle_and_feed_toggle_commands() {
+        assert!(validate_feed_toggle(&json!("dhan"), &json!(true)).is_empty());
+        assert!(!validate_feed_toggle(&json!("BAD!"), &json!(true)).is_empty());
+        assert!(!validate_feed_toggle(&json!("dhan"), &json!("yes")).is_empty());
+        let cmds = feed_toggle_commands("dhan", false);
+        assert!(!cmds.is_empty());
+        assert!(cmds.iter().any(|c| c.contains("/api/feeds/dhan")));
+        assert!(cmds.iter().any(|c| c.contains("\"enabled\": false")));
+    }
+
+    #[test]
+    fn test_main_sha_cache_fresh_and_resolve_main_sha_after_failed_fetch() {
+        assert!(main_sha_cache_fresh("abc1234", 10.0));
+        assert!(!main_sha_cache_fresh("", 10.0));
+        assert!(!main_sha_cache_fresh("abc1234", MAIN_SHA_TTL_SECS + 1.0));
+        assert_eq!(
+            resolve_main_sha_after_failed_fetch("abc1234", 100.0),
+            "abc1234"
+        );
+        assert_eq!(
+            resolve_main_sha_after_failed_fetch("abc1234", MAIN_SHA_MAX_AGE_SECS + 1.0),
+            "unknown"
+        );
+        assert_eq!(resolve_main_sha_after_failed_fetch("", 10.0), "unknown");
+    }
+
+    #[test]
+    fn test_html_resp_embeds_footer_and_sets_html_content_type() {
+        let r = html_resp("<footer>v-test</footer>");
+        assert_eq!(r["statusCode"], json!(200));
+        assert_eq!(
+            r["headers"]["content-type"],
+            json!("text/html; charset=utf-8")
+        );
+        assert!(
+            r["body"]
+                .as_str()
+                .unwrap_or("")
+                .contains("<footer>v-test</footer>")
         );
     }
 }

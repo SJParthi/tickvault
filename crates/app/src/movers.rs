@@ -551,4 +551,28 @@ mod tests {
             assert!(keys.insert(m.key()));
         }
     }
+
+    #[test]
+    fn test_rank_movers_filters_non_finite_flat_duplicates_and_orders_sides() {
+        let moves = vec![
+            mv(1, 5.0),
+            mv(1, 9.0), // duplicate security_id -> dropped
+            mv(2, f64::NAN),
+            mv(3, f64::INFINITY),
+            mv(4, 0.0), // flat -> skipped
+            mv(5, -4.0),
+            mv(6, 2.0),
+            mv(7, -8.0),
+        ];
+        let out = rank_movers(&moves);
+        assert_eq!(out.dropped_duplicates, 1);
+        assert_eq!(out.refused_non_finite, 2);
+        assert_eq!(out.skipped_flat, 1);
+        assert_eq!(out.gainers.len(), 2);
+        assert_eq!(out.losers.len(), 2);
+        assert_eq!(out.gainers[0].security_id, 1);
+        assert_eq!(out.gainers[1].security_id, 6);
+        assert_eq!(out.losers[0].security_id, 7);
+        assert_eq!(out.losers[1].security_id, 5);
+    }
 }

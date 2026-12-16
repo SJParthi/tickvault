@@ -18,6 +18,9 @@
 
 #[test]
 fn premarket_halt_auto_diagnostic_suite_retired_with_dhan_live_ws_lane() {
-    // Tombstone: the module-level doc above records why every assertion in
-    // this suite retired.
+    let main_src = include_str!("../src/main.rs");
+    assert!(
+        !main_src.contains("build_pre_market_diagnostics"),
+        "retired build_pre_market_diagnostics helper must remain absent from main.rs"
+    );
 }

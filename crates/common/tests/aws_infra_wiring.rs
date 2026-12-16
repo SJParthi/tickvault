@@ -23,7 +23,7 @@ fn workspace_root() -> std::path::PathBuf {
         .expect("workspace root must exist above crates/common") // APPROVED: test
 }
 
-fn require_file_exists(rel_path: &str, reason: &str) {
+fn assert_file_exists(rel_path: &str, reason: &str) {
     let abs = workspace_root().join(rel_path);
     assert!(
         abs.exists(),
@@ -73,7 +73,7 @@ fn test_terraform_stack_files_exist() {
             "Operator quick-start for first apply",
         ),
     ] {
-        require_file_exists(file, reason);
+        assert_file_exists(file, reason);
     }
 }
 
@@ -608,11 +608,11 @@ fn test_terraform_alarms_publish_to_sns() {
 
 #[test]
 fn test_github_actions_workflows_exist() {
-    require_file_exists(
+    assert_file_exists(
         ".github/workflows/deploy-aws.yml",
         "Manual + tag-triggered AWS deploy workflow",
     );
-    require_file_exists(
+    assert_file_exists(
         ".github/workflows/dep-freshness-nightly.yml",
         "Nightly 02:00 IST dep-drift scan",
     );
@@ -801,11 +801,11 @@ fn test_aws_autopilot_selfheal_workflow_exists() {
     // script self-check the running deployment every 15 min and auto-heal
     // (start stopped box in market hours, re-associate EIP, restart app,
     // bring QuestDB up), Telegram-alerting only what needs human eyes.
-    require_file_exists(
+    assert_file_exists(
         ".github/workflows/aws-autopilot.yml",
         "AWS self-check + auto-heal workflow (operator demand 2026-05-31)",
     );
-    require_file_exists("scripts/aws-autopilot.sh", "AWS autopilot self-heal script");
+    assert_file_exists("scripts/aws-autopilot.sh", "AWS autopilot self-heal script");
     let wf = std::fs::read_to_string(workspace_root().join(".github/workflows/aws-autopilot.yml"))
         .expect("aws-autopilot.yml must be readable"); // APPROVED: test
     // Runs on a schedule (every 15 min during the box's up-window) — not
@@ -955,7 +955,7 @@ fn test_deploy_aws_after_close_workflow_fires_in_premarket_and_postmarket_only()
     // Operator lock 2026-06-03 + Wave-19A SEBI CAS 2.0 (2026-12-08):
     // no-deploy band is 09:00-15:52 IST; post-market cron = 10:23 UTC = 15:53 IST.
     let path = ".github/workflows/deploy-aws-after-close.yml";
-    require_file_exists(
+    assert_file_exists(
         path,
         "auto-deploy at 08:30 instance-start + outside the 09:00-15:52 IST band \
          (operator lock 2026-06-03 + Wave-19A)",
@@ -1080,11 +1080,11 @@ fn test_makefile_aws_apply_requires_tf_vars() {
 
 #[test]
 fn test_runbooks_exist() {
-    require_file_exists(
+    assert_file_exists(
         "docs/runbooks/aws-deploy.md",
         "First-time AWS setup runbook",
     );
-    require_file_exists(
+    assert_file_exists(
         "docs/runbooks/aws-disaster-recovery.md",
         "Incident DR runbook",
     );
@@ -1110,7 +1110,7 @@ fn test_dr_runbook_has_11_sections() {
 
 #[test]
 fn test_systemd_unit_exists() {
-    require_file_exists(
+    assert_file_exists(
         "deploy/systemd/tickvault.service",
         "systemd unit for auto-restart and sd_notify watchdog",
     );
@@ -1145,15 +1145,15 @@ fn test_start_watchdog_lambda_monitors_the_morning_start() {
     // Rust-only phase 2b-2 wave 2 (2026-07-18): the legacy handler.py was
     // ported to crates/aws-lambdas (lib start_watchdog.rs + thin bin) and
     // deleted with the terraform runtime swap to provided.al2023/bootstrap.
-    require_file_exists(
+    assert_file_exists(
         "crates/aws-lambdas/src/start_watchdog.rs",
         "start-watchdog Lambda handler (Rust port — ping + check)",
     );
-    require_file_exists(
+    assert_file_exists(
         "crates/aws-lambdas/src/bin/start_watchdog.rs",
         "start-watchdog Lambda thin bootstrap bin",
     );
-    require_file_exists(
+    assert_file_exists(
         "deploy/aws/terraform/start-watchdog-lambda.tf",
         "start-watchdog Lambda terraform (IAM + 2 EventBridge schedules)",
     );
@@ -1199,13 +1199,13 @@ fn test_start_watchdog_lambda_monitors_the_morning_start() {
 
 #[test]
 fn test_deploy_watchdog_lambda_is_wired() {
-    require_file_exists(
+    assert_file_exists(
         "deploy/aws/terraform/deploy-watchdog-lambda.tf",
         "Deploy-watchdog Lambda terraform (EventBridge + IAM + function)",
     );
     // Rust-only phase 2b-2 wave 1 (2026-07-18): the handler is the Rust
     // module (the legacy handler.py was ported 1:1 and deleted).
-    require_file_exists(
+    assert_file_exists(
         "crates/aws-lambdas/src/deploy_watchdog.rs",
         "Deploy-watchdog Lambda handler (Rust module)",
     );

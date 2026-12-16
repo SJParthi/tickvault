@@ -371,10 +371,10 @@ pub trait SsmApi {
 /// The guard NEVER stops the box during the window on schedule grounds —
 /// only a budget breach may stop it in-window.
 pub fn in_up_window(now_utc: DateTime<Utc>) -> bool {
-    let ist_now = now_utc.with_timezone(&ist());
-    if ist_now.weekday().num_days_from_monday() >= 5 {
+    if !crate::nse_calendar::is_nse_trading_day_at(now_utc) {
         return false;
     }
+    let ist_now = now_utc.with_timezone(&ist());
     let hhmm = ist_now.hour() * 100 + ist_now.minute();
     (830..=UP_WINDOW_CLOSE_IST_HHMM).contains(&hhmm)
 }
@@ -1152,6 +1152,11 @@ pub async fn run_guard<E: Ec2Api, N: SnsApi, V: EventsApi, B: BudgetsApi, P: Ssm
                 .await?;
             // Save only when something was said — a silent hour by
             // construction leaves the state semantically unchanged.
+            state_saved = save_ping_state(ssm, &env.ping_state_param, &new_state).await;
+        } else if prev.as_ref().and_then(|p| p.get("line")) != new_state.get("line") {
+            // Persist mid-month budget ceiling revisions (e.g. Quote 66 $62 -> $54)
+            // even when the spend bucket stayed the same, preventing false pings on
+            // subsequent 1-bucket downward revisions.
             state_saved = save_ping_state(ssm, &env.ping_state_param, &new_state).await;
         }
         let bucket = new_state.get("bucket").and_then(Value::as_i64).unwrap_or(0);
@@ -2468,8 +2473,8 @@ aws events enable-rule --name tv-prod-daily-start\n"
     /// paged; the 08:30 window opens ten minutes later.
     #[tokio::test]
     async fn test_pre_open_slot_leaves_an_early_started_box_alone() {
-        let now = utc(2026, 11, 10, 2, 50); // Tue 08:20 IST
-        let launched = utc(2026, 11, 10, 1, 40); // Tue 07:10 IST
+        let now = utc(2026, 11, 12, 2, 50); // Thu 08:20 IST (trading day)
+        let launched = utc(2026, 11, 12, 1, 40); // Thu 07:10 IST
         let (ec2, sns, events) = (
             FakeEc2::launched_at("running", launched),
             FakeSns::default(),
@@ -2497,8 +2502,8 @@ aws events enable-rule --name tv-prod-daily-start\n"
     /// 08:20 IST run still takes the breach stop.
     #[tokio::test]
     async fn test_pre_open_slot_still_takes_a_budget_breach_stop() {
-        let now = utc(2026, 11, 10, 2, 50);
-        let launched = utc(2026, 11, 10, 1, 40);
+        let now = utc(2026, 11, 12, 2, 50); // Thu 08:20 IST (trading day)
+        let launched = utc(2026, 11, 12, 1, 40); // Thu 07:10 IST
         let (ec2, sns, events) = (
             FakeEc2::launched_at("running", launched),
             FakeSns::default(),
@@ -2524,8 +2529,8 @@ aws events enable-rule --name tv-prod-daily-start\n"
     /// weekday still stops a box past its launch grace.
     #[tokio::test]
     async fn test_before_the_curfew_open_still_stops() {
-        let now = utc(2026, 11, 10, 2, 20); // Tue 07:50 IST
-        let launched = utc(2026, 11, 10, 1, 0);
+        let now = utc(2026, 11, 12, 2, 20); // Thu 07:50 IST (trading day)
+        let launched = utc(2026, 11, 12, 1, 0);
         let (ec2, sns, events) = (
             FakeEc2::launched_at("running", launched),
             FakeSns::default(),
@@ -2554,9 +2559,9 @@ aws events enable-rule --name tv-prod-daily-start\n"
     /// session.
     #[tokio::test]
     async fn test_regression_pre_open_slot_stops_a_box_held_up_from_yesterday() {
-        let now = utc(2026, 11, 10, 2, 50); // Tue 08:20 IST
-        let launched = utc(2026, 11, 9, 3, 0); // Mon 08:30 IST
-        let hold_until = utc(2026, 11, 10, 1, 59); // Tue 07:29 IST
+        let now = utc(2026, 11, 12, 2, 50); // Thu 08:20 IST (trading day)
+        let launched = utc(2026, 11, 11, 3, 0); // Wed 08:30 IST (trading day)
+        let hold_until = utc(2026, 11, 12, 1, 59); // Thu 07:29 IST
         let (ec2, sns, events) = (
             FakeEc2::launched_at("running", launched),
             FakeSns::default(),
@@ -4125,6 +4130,132 @@ aws events enable-rule --name tv-prod-daily-start\n"
                 assert_eq!(seen[0], seen[1], "amount={amount:?}");
             }
         }
+    }
+
+    #[test]
+    fn test_in_up_window_rejects_weekday_nse_holidays() {
+        // Fri 2026-12-25 (Christmas) is a listed NSE holiday: 11:00 IST (05:30 UTC)
+        // must be outside operating hours so manual/deploy boots are stopped.
+        assert!(!in_up_window(utc(2026, 12, 25, 5, 30)));
+        assert!(!in_up_window(utc(2026, 11, 10, 5, 30)));
+        // Thu 2026-12-24 11:00 IST (05:30 UTC) is a normal trading day.
+        assert!(in_up_window(utc(2026, 12, 24, 5, 30)));
+    }
+
+    #[test]
+    fn test_classify_in_window_action_handles_non_finite_and_breach() {
+        assert_eq!(classify_in_window_action(None, 54.0), "cost_unknown");
+        assert_eq!(
+            classify_in_window_action(Some(f64::NAN), 54.0),
+            "cost_unknown"
+        );
+        assert_eq!(classify_in_window_action(Some(20.0), 54.0), "below_budget");
+        assert_eq!(classify_in_window_action(Some(54.0), 54.0), "breach_stop");
+        assert_eq!(classify_in_window_action(Some(0.0), 0.0), "breach_stop");
+    }
+
+    #[test]
+    fn test_render_running_ping_formats_subject_and_message() {
+        let (subj, msg) =
+            render_running_ping("ping_bucket_changed", Some(27.0), 5, 54.0, 2.5, "i-tv");
+        assert!(!subj.is_empty());
+        assert!(msg.contains("i-tv"));
+        assert!(msg.contains("54"));
+    }
+
+    #[tokio::test]
+    async fn test_load_ping_state_and_save_ping_state_round_trip() {
+        let ssm = FakeSsm::empty();
+        assert_eq!(load_ping_state(&ssm, DEFAULT_PING_STATE_PARAM).await, None);
+        let state =
+            json!({"month": "2026-12", "bucket": 3, "outcome": "below_budget", "line": 54.0});
+        assert!(save_ping_state(&ssm, DEFAULT_PING_STATE_PARAM, &state).await);
+        let written = ssm.writes.borrow().last().cloned().expect("state written");
+        let ssm_loaded = FakeSsm::empty().set(DEFAULT_PING_STATE_PARAM, &written);
+        assert_eq!(
+            load_ping_state(&ssm_loaded, DEFAULT_PING_STATE_PARAM).await,
+            Some(state)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_run_guard_persists_line_on_silent_revision_and_stops_on_weekday_holiday() {
+        // 1) Mid-month ceiling cut ($62 -> $54) where spend ($20) stays in bucket 3
+        //    (32% of $62 -> bucket 3; 37% of $54 -> bucket 3): decision is "silent",
+        //    yet run_guard MUST persist the new `line: 54.0` to SSM so a later
+        //    1-bucket downward revision ($15 -> bucket 2) stays silent (hysteresis)
+        //    instead of firing a false `ping_bucket_changed`.
+        let now = utc(2026, 12, 24, 5, 30); // Thu 2026-12-24 11:00 IST (trading day)
+        let ec2 = FakeEc2::launched_at("running", utc(2026, 12, 24, 3, 0));
+        let sns = FakeSns::default();
+        let events = FakeEvents::new();
+        let budgets = FakeBudgets { amount: Some(20.0) };
+        let prev_old_line = json!({
+            "month": "2026-12",
+            "bucket": 3,
+            "outcome": "below_budget",
+            "line": 62.0
+        })
+        .to_string();
+        let ssm = FakeSsm::empty().set(DEFAULT_PING_STATE_PARAM, &prev_old_line);
+        let out = run_guard(&test_env(), &ec2, &sns, &events, &budgets, &ssm, now)
+            .await
+            .expect("run_guard ok");
+        assert_eq!(out["ping_reason"], json!("silent"));
+        assert_eq!(out["state_saved"], json!(true));
+        assert!(
+            sns.published.borrow().is_empty(),
+            "silent hour must not page"
+        );
+        assert_eq!(
+            ssm.writes.borrow().len(),
+            1,
+            "changed line must persist on silent hour"
+        );
+        let persisted: Value =
+            serde_json::from_str(&ssm.writes.borrow()[0]).expect("persisted JSON");
+        assert_eq!(persisted["line"], json!(54.0));
+
+        // Next hour: spend revises 1 bucket down ($15 = 27.7% -> bucket 2).
+        // With `line: 54.0` persisted, hysteresis keeps it silent!
+        let ssm_next = FakeSsm::empty().set(DEFAULT_PING_STATE_PARAM, &ssm.writes.borrow()[0]);
+        let budgets_dip = FakeBudgets { amount: Some(15.0) };
+        let sns_next = FakeSns::default();
+        let out_next = run_guard(
+            &test_env(),
+            &ec2,
+            &sns_next,
+            &FakeEvents::new(),
+            &budgets_dip,
+            &ssm_next,
+            utc(2026, 12, 24, 6, 30),
+        )
+        .await
+        .expect("run_guard dip ok");
+        assert_eq!(out_next["ping_reason"], json!("silent"));
+        assert!(sns_next.published.borrow().is_empty());
+        assert!(ssm_next.writes.borrow().is_empty());
+
+        // 2) Running on weekday NSE holiday (Fri 2026-12-25 11:00 IST) after grace
+        //    period is outside operating hours and gets stopped.
+        let holiday_now = utc(2026, 12, 25, 5, 30);
+        let holiday_ec2 = FakeEc2::launched_at("running", utc(2026, 12, 25, 3, 0));
+        let holiday_sns = FakeSns::default();
+        let holiday_out = run_guard(
+            &test_env(),
+            &holiday_ec2,
+            &holiday_sns,
+            &FakeEvents::new(),
+            &FakeBudgets { amount: Some(10.0) },
+            &FakeSsm::empty(),
+            holiday_now,
+        )
+        .await
+        .expect("holiday run_guard ok");
+        assert_eq!(holiday_out["ok"], json!(true));
+        assert_eq!(holiday_out["noop"], json!(false));
+        assert_eq!(holiday_out["was_state"], json!("running"));
+        assert_eq!(holiday_ec2.stopped.borrow().len(), 1);
     }
 }
 

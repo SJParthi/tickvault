@@ -229,6 +229,10 @@ fn test_indicator_engine_states_field_unchanged_since_2026_05_27() {
 #[test]
 #[ignore = "re-bless helper: prints the manifest, enforces nothing"]
 fn bless_indicator_strategy_boundary_manifest() {
+    assert!(
+        !FROZEN_DIRS.is_empty(),
+        "FROZEN_DIRS must cover at least one frozen directory"
+    );
     eprintln!("// re-blessed manifest — paste over BOUNDARY_FILES:");
     for dir in FROZEN_DIRS {
         for rel in frozen_files_on_disk().iter().filter(|r| r.starts_with(dir)) {

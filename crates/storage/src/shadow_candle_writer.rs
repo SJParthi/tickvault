@@ -746,9 +746,11 @@ impl ShadowCandleWriter {
             (COL_LOW, row.low),
             (COL_CLOSE, row.close),
         ] {
-            buffer
-                .column_f64(name, value)
-                .with_context(|| format!("candle append: column_f64({name}) failed"))?;
+            if value.is_finite() {
+                buffer
+                    .column_f64(name, value)
+                    .with_context(|| format!("candle append: column_f64({name}) failed"))?;
+            }
         }
         for (name, value) in [
             (COL_VOLUME, row.volume),
@@ -763,9 +765,11 @@ impl ShadowCandleWriter {
             (COL_PERCENTAGE_CHANGE, row.change_pct),
             (COL_OPEN_PERCENTAGE_CHANGE, row.open_pct),
         ] {
-            buffer
-                .column_f64(name, value)
-                .with_context(|| format!("candle append: column_f64({name}) failed"))?;
+            if value.is_finite() {
+                buffer
+                    .column_f64(name, value)
+                    .with_context(|| format!("candle append: column_f64({name}) failed"))?;
+            }
         }
         for (name, value) in [
             (COL_TOTAL_BUY_QTY, row.total_buy_qty),
@@ -1136,38 +1140,50 @@ mod tests {
         if nonfinite > 0 {
             metrics::counter!(CANDLE_NONFINITE_COLUMNS_COUNTER).increment(nonfinite);
         }
-        let buf = buf
+        let mut buf = buf
             .column_i64("security_id", row.security_id)
-            .with_context(|| "candle append: column_i64(security_id) failed")?
-            .column_f64("open", row.open)
-            .with_context(|| "candle append: column_f64(open) failed")?
-            .column_f64("high", row.high)
-            .with_context(|| "candle append: column_f64(high) failed")?
-            .column_f64("low", row.low)
-            .with_context(|| "candle append: column_f64(low) failed")?
-            .column_f64("close", row.close)
-            .with_context(|| "candle append: column_f64(close) failed")?
+            .with_context(|| "candle append: column_i64(security_id) failed")?;
+        for (name, value) in [
+            ("open", row.open),
+            ("high", row.high),
+            ("low", row.low),
+            ("close", row.close),
+        ] {
+            if value.is_finite() {
+                buf = buf
+                    .column_f64(name, value)
+                    .with_context(|| format!("candle append: column_f64({name}) failed"))?;
+            }
+        }
+        buf = buf
             .column_i64("volume", row.volume)
             .with_context(|| "candle append: column_i64(volume) failed")?
             .column_i64("oi", row.oi)
             .with_context(|| "candle append: column_i64(oi) failed")?
             .column_i64("tick_count", row.tick_count)
-            .with_context(|| "candle append: column_i64(tick_count) failed")?
-            // The bar's headline move: close vs YESTERDAY's close. Renamed
-            // from `change_pct` 2026-09-19. Its byte-identical twin
-            // `close_pct_from_prev_day` is GONE — both were filled from the
-            // same `state.close_pct_from_prev_day`, so one name survives and
-            // the struct field keeps its original name.
-            .column_f64("percentage_change", row.change_pct)
-            .with_context(|| "candle append: column_f64(percentage_change) failed")?
-            // Close vs TODAY's 09:15 session open. Renamed from `open_pct`.
-            .column_f64("open_percentage_change", row.open_pct)
-            .with_context(|| "candle append: column_f64(open_percentage_change) failed")?
-            // The vendor's PENDING order-book totals at this bar's last
-            // observed packet — resting orders, NOT executed volume. Written
-            // unconditionally, `0` included: the fold has already applied the
-            // last-non-zero rule, so a `0` here means the whole bar saw no
-            // book, which is a fact worth storing rather than a gap.
+            .with_context(|| "candle append: column_i64(tick_count) failed")?;
+        // The bar's headline move: close vs YESTERDAY's close. Renamed
+        // from `change_pct` 2026-09-19. Its byte-identical twin
+        // `close_pct_from_prev_day` is GONE — both were filled from the
+        // same `state.close_pct_from_prev_day`, so one name survives and
+        // the struct field keeps its original name.
+        if row.change_pct.is_finite() {
+            buf = buf
+                .column_f64("percentage_change", row.change_pct)
+                .with_context(|| "candle append: column_f64(percentage_change) failed")?;
+        }
+        // Close vs TODAY's 09:15 session open. Renamed from `open_pct`.
+        if row.open_pct.is_finite() {
+            buf = buf
+                .column_f64("open_percentage_change", row.open_pct)
+                .with_context(|| "candle append: column_f64(open_percentage_change) failed")?;
+        }
+        // The vendor's PENDING order-book totals at this bar's last
+        // observed packet — resting orders, NOT executed volume. Written
+        // unconditionally, `0` included: the fold has already applied the
+        // last-non-zero rule, so a `0` here means the whole bar saw no
+        // book, which is a fact worth storing rather than a gap.
+        let buf = buf
             .column_i64("total_buy_qty", row.total_buy_qty)
             .with_context(|| "candle append: column_i64(total_buy_qty) failed")?
             .column_i64("total_sell_qty", row.total_sell_qty)

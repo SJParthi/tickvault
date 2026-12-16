@@ -406,6 +406,7 @@ fn quiet_view() -> SpillSinkView {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0),
+        mono_secs: 0,
         live: false,
         market_data_floor_unix_nanos: None,
         // This test runs no boot ensures; it tests the burst, not the

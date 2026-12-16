@@ -888,26 +888,34 @@ pub async fn drop_legacy_candle_objects(questdb_config: &QuestDbConfig) {
     // last swept — re-run exactly once and rewrite the marker at the new
     // version. Deleting the file still forces a manual re-run.
     let marker_path = std::path::Path::new(LEGACY_DROP_MARKER_PATH);
-    if marker_path.exists() {
-        // The exists() check is the fast-path short-circuit the PR #798
-        // ratchet (crates/common/tests/legacy_drop_marker_gate_guard.rs)
-        // pins; the version compare inside decides whether the existing
-        // marker still covers the CURRENT drop list.
-        if let Ok(content) = std::fs::read_to_string(marker_path)
-            && marker_records_current_version(&content)
-        {
-            tracing::debug!(
-                marker = LEGACY_DROP_MARKER_PATH,
-                version = LEGACY_DROP_SWEEP_VERSION,
-                "legacy candle cleanup already done at the current sweep version — skipping (PR #798)"
-            );
-            return;
+    let legacy_already_done = crate::off_worker::off_worker(|| {
+        if marker_path.exists() {
+            // The exists() check is the fast-path short-circuit the PR #798
+            // ratchet (crates/common/tests/legacy_drop_marker_gate_guard.rs)
+            // pins; the version compare inside decides whether the existing
+            // marker still covers the CURRENT drop list (rejecting 0-byte or
+            // stale markers).
+            if let Ok(content) = std::fs::read_to_string(marker_path)
+                && !content.trim().is_empty()
+                && marker_records_current_version(&content)
+            {
+                return true;
+            }
         }
-        // Marker exists but records an OLDER version (or is unreadable /
-        // garbage): the drop list was extended since that deployment last
-        // swept — fall through, re-run exactly once, and rewrite the
-        // marker at the current version below.
+        false
+    });
+    if legacy_already_done {
+        tracing::debug!(
+            marker = LEGACY_DROP_MARKER_PATH,
+            version = LEGACY_DROP_SWEEP_VERSION,
+            "legacy candle cleanup already done at the current sweep version — skipping (PR #798)"
+        );
+        return;
     }
+    // Marker absent, empty, or records an OLDER version (or is unreadable /
+    // garbage): the drop list was extended since that deployment last swept —
+    // fall through, re-run exactly once, and rewrite the marker at the
+    // current version below.
 
     let base_url = format!(
         "http://{}:{}/exec",
@@ -1026,33 +1034,77 @@ pub async fn drop_legacy_candle_objects(questdb_config: &QuestDbConfig) {
         return;
     }
 
-    // PR #798 (operator-locked 2026-05-25) — write one-shot marker so
-    // subsequent boots skip the entire cleanup loop. Best-effort: if
-    // the marker can't be written (disk full, perms), the cleanup just
-    // repeats on next boot — same as before this PR. No data corruption
-    // risk because every DROP is `IF EXISTS`.
-    if let Some(parent) = marker_path.parent()
-        && let Err(err) = std::fs::create_dir_all(parent)
+    // PR #798 (operator-locked 2026-05-25) — durably write one-shot marker off
+    // worker (write_fresh -> rename -> sync_directory) so subsequent boots skip
+    // the entire cleanup loop and a crash cannot leave a 0-byte marker.
+    // Best-effort: if the marker can't be written (disk full, perms), the
+    // cleanup just repeats on next boot — same as before this PR. No data
+    // corruption risk because every DROP is `IF EXISTS`.
+    let content = legacy_drop_marker_content();
+    match crate::off_worker::off_worker(|| persist_marker_durable(marker_path, content.as_bytes()))
     {
-        tracing::warn!(
-            ?err,
-            path = %parent.display(),
-            "PR #798: failed to create data/state/ dir for legacy-drop marker"
-        );
-        return;
+        Ok(()) => {
+            tracing::info!(
+                path = LEGACY_DROP_MARKER_PATH,
+                "PR #798: legacy candle cleanup complete — marker written"
+            );
+        }
+        Err(MarkerPersistErr::CreateDir(err)) => {
+            let parent = marker_path
+                .parent()
+                .unwrap_or_else(|| std::path::Path::new("."));
+            tracing::warn!(
+                ?err,
+                path = %parent.display(),
+                "PR #798: failed to create data/state/ dir for legacy-drop marker"
+            );
+        }
+        Err(MarkerPersistErr::Write(err)) => {
+            tracing::warn!(
+                ?err,
+                path = LEGACY_DROP_MARKER_PATH,
+                "PR #798: failed to write legacy-drop marker (cleanup will repeat next boot)"
+            );
+        }
     }
-    if let Err(err) = std::fs::write(marker_path, legacy_drop_marker_content()) {
-        tracing::warn!(
-            ?err,
-            path = LEGACY_DROP_MARKER_PATH,
-            "PR #798: failed to write legacy-drop marker (cleanup will repeat next boot)"
-        );
-    } else {
-        tracing::info!(
-            path = LEGACY_DROP_MARKER_PATH,
-            "PR #798: legacy candle cleanup complete — marker written"
-        );
+}
+
+/// Error phases for [`persist_marker_durable`] so callers preserve their
+/// distinct directory-creation vs write warning messages.
+#[derive(Debug)]
+enum MarkerPersistErr {
+    CreateDir(std::io::Error),
+    Write(std::io::Error),
+}
+
+/// Atomically and durably persists a one-shot migration marker file via
+/// `write_fresh(&tmp, bytes)` + `rename(&tmp, marker_path)` + `sync_directory`.
+fn persist_marker_durable(
+    marker_path: &std::path::Path,
+    bytes: &[u8],
+) -> Result<(), MarkerPersistErr> {
+    if let Some(parent) = marker_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(MarkerPersistErr::CreateDir)?;
     }
+    let mut tmp_name = marker_path
+        .file_name()
+        .map(std::ffi::OsStr::to_os_string)
+        .unwrap_or_else(|| std::ffi::OsString::from("marker"));
+    tmp_name.push(".tmp");
+    let tmp = marker_path.with_file_name(tmp_name);
+    crate::wal_applied_watermark::write_fresh(&tmp, bytes)
+        .and_then(|()| std::fs::rename(&tmp, marker_path))
+        .and_then(|()| {
+            if let Some(parent) = marker_path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                crate::seal_spill::sync_directory(parent)?;
+            }
+            Ok(())
+        })
+        .map_err(MarkerPersistErr::Write)
 }
 
 /// PR #798 — one-shot marker file path. After the legacy candle DROP
@@ -1127,10 +1179,17 @@ fn retired_candle_marker_is_current(content: &str) -> bool {
 // TEST-EXEMPT: requires a running QuestDB; the name set and the marker gate are unit-tested, the DDL round-trip is boot-integration + `make doctor`. WIRING-EXEMPT: boot wiring lives in crates/app/src/candle_ddl_boot.rs, pinned by crates/app/tests/ensure_ddl_boot_wiring_guard.rs.
 pub async fn drop_retired_candle_tables(questdb_config: &QuestDbConfig) {
     let marker_path = std::path::Path::new(RETIRED_CANDLE_DROP_MARKER_PATH);
-    if marker_path.exists()
-        && let Ok(content) = std::fs::read_to_string(marker_path)
-        && retired_candle_marker_is_current(&content)
-    {
+    let retired_already_done = crate::off_worker::off_worker(|| {
+        if marker_path.exists()
+            && let Ok(content) = std::fs::read_to_string(marker_path)
+            && !content.trim().is_empty()
+            && retired_candle_marker_is_current(&content)
+        {
+            return true;
+        }
+        false
+    });
+    if retired_already_done {
         tracing::debug!(
             marker = RETIRED_CANDLE_DROP_MARKER_PATH,
             version = RETIRED_CANDLE_DROP_SWEEP_VERSION,
@@ -1187,28 +1246,33 @@ pub async fn drop_retired_candle_tables(questdb_config: &QuestDbConfig) {
         return;
     }
 
-    if let Some(parent) = marker_path.parent()
-        && let Err(err) = std::fs::create_dir_all(parent)
+    let content = retired_candle_marker_content();
+    match crate::off_worker::off_worker(|| persist_marker_durable(marker_path, content.as_bytes()))
     {
-        tracing::warn!(
-            ?err,
-            path = %parent.display(),
-            "failed to create data/state/ dir for the retired-candle marker"
-        );
-        return;
-    }
-    if let Err(err) = std::fs::write(marker_path, retired_candle_marker_content()) {
-        tracing::warn!(
-            ?err,
-            path = RETIRED_CANDLE_DROP_MARKER_PATH,
-            "failed to write the retired-candle marker (sweep repeats next boot)"
-        );
-    } else {
-        tracing::info!(
-            dropped = retired.len(),
-            path = RETIRED_CANDLE_DROP_MARKER_PATH,
-            "retired candle tables swept — marker written"
-        );
+        Ok(()) => {
+            tracing::info!(
+                dropped = retired.len(),
+                path = RETIRED_CANDLE_DROP_MARKER_PATH,
+                "retired candle tables swept — marker written"
+            );
+        }
+        Err(MarkerPersistErr::CreateDir(err)) => {
+            let parent = marker_path
+                .parent()
+                .unwrap_or_else(|| std::path::Path::new("."));
+            tracing::warn!(
+                ?err,
+                path = %parent.display(),
+                "failed to create data/state/ dir for the retired-candle marker"
+            );
+        }
+        Err(MarkerPersistErr::Write(err)) => {
+            tracing::warn!(
+                ?err,
+                path = RETIRED_CANDLE_DROP_MARKER_PATH,
+                "failed to write the retired-candle marker (sweep repeats next boot)"
+            );
+        }
     }
 }
 
@@ -2056,5 +2120,36 @@ mod tests {
         for failed in [500, 502, 503, 504, 599] {
             assert!(!drop_status_counts_as_answered(Some(failed)), "{failed}");
         }
+    }
+
+    #[test]
+    fn test_persist_marker_durable_replaces_empty_marker_and_rejects_zero_byte_content() {
+        let dir = std::env::temp_dir().join(format!(
+            "tv-shadow-marker-durable-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let marker_path = dir.join("legacy_candle_objects_dropped.marker");
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        // Simulate a crash-truncated 0-byte marker on disk: must NOT be treated as current.
+        std::fs::write(&marker_path, b"").expect("seed empty marker");
+        let empty = std::fs::read_to_string(&marker_path).expect("read empty");
+        assert!(empty.trim().is_empty());
+        assert!(!marker_records_current_version(&empty));
+
+        let payload = legacy_drop_marker_content();
+        persist_marker_durable(&marker_path, payload.as_bytes())
+            .expect("durable marker persist succeeds");
+        let stored = std::fs::read_to_string(&marker_path).expect("read persisted");
+        assert!(marker_records_current_version(&stored));
+        assert!(
+            !marker_path
+                .with_file_name("legacy_candle_objects_dropped.marker.tmp")
+                .exists(),
+            "temp file must be renamed away cleanly"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

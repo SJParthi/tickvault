@@ -613,7 +613,7 @@ mod tests {
     /// test the helper in isolation here to avoid races with the other
     /// paused-clock tests that set the test-force override.
     #[test]
-    fn test_is_within_market_hours_ist_returns_bool() {
+    fn test_is_within_market_hours_ist_returns_bool_no_panic() {
         let _ = super::is_within_trading_session_ist();
     }
 

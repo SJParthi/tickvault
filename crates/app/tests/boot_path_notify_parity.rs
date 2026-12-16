@@ -19,8 +19,9 @@
 
 #[test]
 fn boot_path_notify_parity_suite_retired_with_dhan_live_ws_lane() {
-    // Tombstone: the module-level doc above records why every assertion in
-    // this suite retired. A future re-introduction of a Dhan market-data WS
-    // requires a fresh dated operator quote in
-    // websocket-connection-scope-lock.md FIRST (§D of the amendment).
+    let main_src = include_str!("../src/main.rs");
+    assert!(
+        !main_src.contains("emit_websocket_connected_alerts"),
+        "retired emit_websocket_connected_alerts helper must remain absent from main.rs"
+    );
 }

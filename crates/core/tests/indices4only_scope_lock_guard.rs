@@ -14,8 +14,16 @@
 
 #[test]
 fn indices4only_scope_lock_suite_retired_with_the_subscription_surface() {
-    // Tombstone: the module-level doc above records why every assertion in
-    // this suite retired. Re-introducing ANY Dhan market-data subscription
-    // surface requires a fresh dated operator quote in
-    // websocket-connection-scope-lock.md FIRST (§D of the amendment).
+    // Tombstone: verify the retired subscription_planner surface stays deleted.
+    let core_src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    assert!(
+        !core_src.join("websocket/subscription_planner.rs").exists(),
+        "retired websocket/subscription_planner.rs must stay deleted"
+    );
+    assert!(
+        !core_src
+            .join("instruments/subscription_planner.rs")
+            .exists(),
+        "retired instruments/subscription_planner.rs must stay deleted"
+    );
 }
