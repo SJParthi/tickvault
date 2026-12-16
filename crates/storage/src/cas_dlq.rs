@@ -273,6 +273,24 @@ fn set_cas_dlq_resume_state(path: &Path, state: CasDlqResumeState) {
         .set(path, state);
 }
 
+fn rewind_cas_dlq_resume_state(path: &Path, had_malformed: bool, view: SpillSinkView) {
+    set_cas_dlq_resume_state(
+        path,
+        CasDlqResumeState {
+            offset: 0,
+            had_malformed,
+            acked_eof: false,
+            refused_status: None,
+            first_episode: view.suspect_episodes,
+            mono_secs: view.mono_secs,
+            last_ack_probes: view.clean_probes,
+            pending_stock: 0,
+            pending_idx_id: 0,
+            pending_idx_name: 0,
+        },
+    );
+}
+
 fn forget_cas_dlq_resume_offset(path: &Path) {
     CAS_DLQ_RESUME_STATE
         .lock()
@@ -1802,21 +1820,7 @@ pub(crate) async fn replay_cas_dlq_dir(
                         rows = file_replayed,
                         "QuestDB became suspect before intermediate Tier-3 CAS DLQ chunk; rewinding file to byte 0"
                     );
-                    set_cas_dlq_resume_state(
-                        &path,
-                        CasDlqResumeState {
-                            offset: 0,
-                            had_malformed,
-                            acked_eof: false,
-                            refused_status: None,
-                            first_episode: pre.suspect_episodes,
-                            mono_secs: pre.mono_secs,
-                            last_ack_probes: pre.clean_probes,
-                            pending_stock: 0,
-                            pending_idx_id: 0,
-                            pending_idx_name: 0,
-                        },
-                    );
+                    rewind_cas_dlq_resume_state(&path, had_malformed, pre);
                     suspect_aborted = true;
                     break;
                 }
@@ -1855,21 +1859,7 @@ pub(crate) async fn replay_cas_dlq_dir(
                                 rows = file_replayed,
                                 "QuestDB became suspect during intermediate Tier-3 CAS DLQ chunk; rewinding file to byte 0 and stopping round"
                             );
-                            set_cas_dlq_resume_state(
-                                &path,
-                                CasDlqResumeState {
-                                    offset: 0,
-                                    had_malformed,
-                                    acked_eof: false,
-                                    refused_status: None,
-                                    first_episode: post.suspect_episodes,
-                                    mono_secs: post.mono_secs,
-                                    last_ack_probes: post.clean_probes,
-                                    pending_stock: 0,
-                                    pending_idx_id: 0,
-                                    pending_idx_name: 0,
-                                },
-                            );
+                            rewind_cas_dlq_resume_state(&path, had_malformed, post);
                             suspect_aborted = true;
                             break;
                         }
@@ -1924,21 +1914,7 @@ pub(crate) async fn replay_cas_dlq_dir(
                         rows = file_replayed,
                         "QuestDB became suspect during partial Tier-3 CAS DLQ replay; rewinding file to byte 0"
                     );
-                    set_cas_dlq_resume_state(
-                        &path,
-                        CasDlqResumeState {
-                            offset: 0,
-                            had_malformed,
-                            acked_eof: false,
-                            refused_status: None,
-                            first_episode: post.suspect_episodes,
-                            mono_secs: post.mono_secs,
-                            last_ack_probes: post.clean_probes,
-                            pending_stock: 0,
-                            pending_idx_id: 0,
-                            pending_idx_name: 0,
-                        },
-                    );
+                    rewind_cas_dlq_resume_state(&path, had_malformed, post);
                 }
             }
             total_replayed = total_replayed.saturating_add(file_replayed);
@@ -1953,21 +1929,7 @@ pub(crate) async fn replay_cas_dlq_dir(
                     rows = file_replayed,
                     "QuestDB became suspect before final Tier-3 CAS DLQ chunk; rewinding file to byte 0"
                 );
-                set_cas_dlq_resume_state(
-                    &path,
-                    CasDlqResumeState {
-                        offset: 0,
-                        had_malformed,
-                        acked_eof: false,
-                        refused_status: None,
-                        first_episode: pre.suspect_episodes,
-                        mono_secs: pre.mono_secs,
-                        last_ack_probes: pre.clean_probes,
-                        pending_stock: 0,
-                        pending_idx_id: 0,
-                        pending_idx_name: 0,
-                    },
-                );
+                rewind_cas_dlq_resume_state(&path, had_malformed, pre);
                 total_replayed = total_replayed.saturating_add(file_replayed);
                 break;
             }
@@ -2033,21 +1995,7 @@ pub(crate) async fn replay_cas_dlq_dir(
                                 rows = file_replayed,
                                 "QuestDB became suspect during final-chunk Tier-3 CAS DLQ failure; rewinding file to byte 0"
                             );
-                            set_cas_dlq_resume_state(
-                                &path,
-                                CasDlqResumeState {
-                                    offset: 0,
-                                    had_malformed,
-                                    acked_eof: false,
-                                    refused_status: None,
-                                    first_episode: post.suspect_episodes,
-                                    mono_secs: post.mono_secs,
-                                    last_ack_probes: post.clean_probes,
-                                    pending_stock: 0,
-                                    pending_idx_id: 0,
-                                    pending_idx_name: 0,
-                                },
-                            );
+                            rewind_cas_dlq_resume_state(&path, had_malformed, post);
                         }
                     }
                     total_replayed = total_replayed.saturating_add(file_replayed);
@@ -2070,21 +2018,7 @@ pub(crate) async fn replay_cas_dlq_dir(
                 if file_replayed > 0 || start_offset > 0 {
                     let post = fresh_sink_view(view);
                     if post.suspect || post.suspect_episodes != earliest_episode {
-                        set_cas_dlq_resume_state(
-                            &path,
-                            CasDlqResumeState {
-                                offset: 0,
-                                had_malformed,
-                                acked_eof: false,
-                                refused_status: None,
-                                first_episode: post.suspect_episodes,
-                                mono_secs: post.mono_secs,
-                                last_ack_probes: post.clean_probes,
-                                pending_stock: 0,
-                                pending_idx_id: 0,
-                                pending_idx_name: 0,
-                            },
-                        );
+                        rewind_cas_dlq_resume_state(&path, had_malformed, post);
                     }
                 }
                 if !probed_past_head {
@@ -2121,21 +2055,7 @@ pub(crate) async fn replay_cas_dlq_dir(
                         rows = file_replayed,
                         "QuestDB turned suspect before CAS DLQ refusal on partially-accepted file; rewinding to byte 0 instead of quarantining"
                     );
-                    set_cas_dlq_resume_state(
-                        &path,
-                        CasDlqResumeState {
-                            offset: 0,
-                            had_malformed,
-                            acked_eof: false,
-                            refused_status: None,
-                            first_episode: post.suspect_episodes,
-                            mono_secs: post.mono_secs,
-                            last_ack_probes: post.clean_probes,
-                            pending_stock: 0,
-                            pending_idx_id: 0,
-                            pending_idx_name: 0,
-                        },
-                    );
+                    rewind_cas_dlq_resume_state(&path, had_malformed, post);
                     break;
                 }
                 set_cas_dlq_resume_state(
@@ -2217,21 +2137,7 @@ pub(crate) async fn replay_cas_dlq_dir(
                 rows = file_replayed,
                 "QuestDB became suspect during Tier-3 CAS DLQ replay; rewinding file to byte 0"
             );
-            set_cas_dlq_resume_state(
-                &path,
-                CasDlqResumeState {
-                    offset: 0,
-                    had_malformed,
-                    acked_eof: false,
-                    refused_status: None,
-                    first_episode: post.suspect_episodes,
-                    mono_secs: post.mono_secs,
-                    last_ack_probes: post.clean_probes,
-                    pending_stock: 0,
-                    pending_idx_id: 0,
-                    pending_idx_name: 0,
-                },
-            );
+            rewind_cas_dlq_resume_state(&path, had_malformed, post);
             break;
         }
 
@@ -3282,5 +3188,65 @@ mod tests {
             MAX_CAS_DLQ_RESUME_ENTRIES as u64,
             "newly inserted Q_256 must be tracked"
         );
+    }
+
+    #[test]
+    fn test_rewind_cas_dlq_resume_state_and_below_floor_flush_batching() {
+        let dir =
+            std::env::temp_dir().join(format!("tv-cas-dlq-rewind-flush-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("cas-dlq-rewind.ndjson");
+        set_cas_dlq_resume_state(
+            &path,
+            CasDlqResumeState {
+                offset: 512,
+                had_malformed: true,
+                acked_eof: true,
+                refused_status: Some(400),
+                first_episode: 1,
+                mono_secs: 50,
+                last_ack_probes: 3,
+                pending_stock: 10,
+                pending_idx_id: 2,
+                pending_idx_name: 1,
+            },
+        );
+        let view = SpillSinkView {
+            suspect: true,
+            clean_probes: 9,
+            suspect_episodes: 4,
+            episode_start: None,
+            now_unix_secs: 0,
+            mono_secs: 999,
+            live: false,
+            market_data_floor_unix_nanos: None,
+            ensured_tables: crate::ilp_table_gate::EnsuredTables::ALL,
+        };
+        rewind_cas_dlq_resume_state(&path, true, view);
+        let rewound = cas_dlq_resume_state(&path);
+        assert_eq!(rewound.offset, 0);
+        assert!(rewound.had_malformed);
+        assert!(!rewound.acked_eof);
+        assert_eq!(rewound.refused_status, None);
+        assert_eq!(rewound.first_episode, 4);
+        assert_eq!(rewound.mono_secs, 999);
+        assert_eq!(rewound.last_ack_probes, 9);
+        assert_eq!(rewound.pending_stock, 0);
+        assert_eq!(rewound.pending_idx_id, 0);
+        assert_eq!(rewound.pending_idx_name, 0);
+        forget_cas_dlq_resume_offset(&path);
+
+        let mut buf = Vec::new();
+        assert!(flush_below_floor_cas_dlq_buf(&dir, &path, &mut buf));
+        buf.extend_from_slice(b"{\"line\":1}\n{\"line\":2}\n");
+        assert!(flush_below_floor_cas_dlq_buf(&dir, &path, &mut buf));
+        assert!(buf.is_empty(), "successful flush clears below-floor buffer");
+        let qpath = dir
+            .join(CAS_DLQ_QUARANTINE_SUBDIR)
+            .join("cas-dlq-rewind.ndjson.below-floor-lines");
+        let persisted = fs::read_to_string(&qpath).expect("below-floor quarantine file written");
+        assert_eq!(persisted, "{\"line\":1}\n{\"line\":2}\n");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

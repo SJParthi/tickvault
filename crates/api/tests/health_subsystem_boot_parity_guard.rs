@@ -508,3 +508,233 @@ fn runtime_array_is_present_in_serialized_health_json() {
         );
     }
 }
+
+#[test]
+fn test_subsystem_status_serialize_struct_len_matches_8_fields() {
+    use serde::Serialize;
+    use tickvault_api::handlers::health::{SubsystemInfo, SubsystemStatus};
+
+    #[derive(Debug)]
+    struct SpyError(String);
+
+    impl std::fmt::Display for SpyError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(&self.0)
+        }
+    }
+
+    impl std::error::Error for SpyError {}
+
+    impl serde::ser::Error for SpyError {
+        fn custom<T: std::fmt::Display>(msg: T) -> Self {
+            Self(msg.to_string())
+        }
+    }
+
+    #[derive(Default)]
+    struct StructLenSpy {
+        struct_name: Option<&'static str>,
+        declared_len: Option<usize>,
+        field_count: usize,
+    }
+
+    impl serde::ser::SerializeStruct for &mut StructLenSpy {
+        type Ok = ();
+        type Error = SpyError;
+
+        fn serialize_field<T: ?Sized + Serialize>(
+            &mut self,
+            _key: &'static str,
+            value: &T,
+        ) -> Result<(), Self::Error> {
+            serde_json::to_value(value).map_err(|e| SpyError(e.to_string()))?;
+            self.field_count += 1;
+            Ok(())
+        }
+
+        fn end(self) -> Result<Self::Ok, Self::Error> {
+            Ok(())
+        }
+    }
+
+    impl serde::Serializer for &mut StructLenSpy {
+        type Ok = ();
+        type Error = SpyError;
+        type SerializeSeq = serde::ser::Impossible<(), SpyError>;
+        type SerializeTuple = serde::ser::Impossible<(), SpyError>;
+        type SerializeTupleStruct = serde::ser::Impossible<(), SpyError>;
+        type SerializeTupleVariant = serde::ser::Impossible<(), SpyError>;
+        type SerializeMap = serde::ser::Impossible<(), SpyError>;
+        type SerializeStruct = Self;
+        type SerializeStructVariant = serde::ser::Impossible<(), SpyError>;
+
+        fn serialize_struct(
+            self,
+            name: &'static str,
+            len: usize,
+        ) -> Result<Self::SerializeStruct, Self::Error> {
+            self.struct_name = Some(name);
+            self.declared_len = Some(len);
+            Ok(self)
+        }
+
+        fn serialize_bool(self, _: bool) -> Result<(), SpyError> {
+            Err(SpyError("unexpected non-struct".into()))
+        }
+        fn serialize_i8(self, _: i8) -> Result<(), SpyError> {
+            Err(SpyError("unexpected non-struct".into()))
+        }
+        fn serialize_i16(self, _: i16) -> Result<(), SpyError> {
+            Err(SpyError("unexpected non-struct".into()))
+        }
+        fn serialize_i32(self, _: i32) -> Result<(), SpyError> {
+            Err(SpyError("unexpected non-struct".into()))
+        }
+        fn serialize_i64(self, _: i64) -> Result<(), SpyError> {
+            Err(SpyError("unexpected non-struct".into()))
+        }
+        fn serialize_u8(self, _: u8) -> Result<(), SpyError> {
+            Err(SpyError("unexpected non-struct".into()))
+        }
+        fn serialize_u16(self, _: u16) -> Result<(), SpyError> {
+            Err(SpyError("unexpected non-struct".into()))
+        }
+        fn serialize_u32(self, _: u32) -> Result<(), SpyError> {
+            Err(SpyError("unexpected non-struct".into()))
+        }
+        fn serialize_u64(self, _: u64) -> Result<(), SpyError> {
+            Err(SpyError("unexpected non-struct".into()))
+        }
+        fn serialize_f32(self, _: f32) -> Result<(), SpyError> {
+            Err(SpyError("unexpected non-struct".into()))
+        }
+        fn serialize_f64(self, _: f64) -> Result<(), SpyError> {
+            Err(SpyError("unexpected non-struct".into()))
+        }
+        fn serialize_char(self, _: char) -> Result<(), SpyError> {
+            Err(SpyError("unexpected non-struct".into()))
+        }
+        fn serialize_str(self, _: &str) -> Result<(), SpyError> {
+            Err(SpyError("unexpected non-struct".into()))
+        }
+        fn serialize_bytes(self, _: &[u8]) -> Result<(), SpyError> {
+            Err(SpyError("unexpected non-struct".into()))
+        }
+        fn serialize_none(self) -> Result<(), SpyError> {
+            Err(SpyError("unexpected non-struct".into()))
+        }
+        fn serialize_some<T: ?Sized + Serialize>(self, _: &T) -> Result<(), SpyError> {
+            Err(SpyError("unexpected non-struct".into()))
+        }
+        fn serialize_unit(self) -> Result<(), SpyError> {
+            Err(SpyError("unexpected non-struct".into()))
+        }
+        fn serialize_unit_struct(self, _: &'static str) -> Result<(), SpyError> {
+            Err(SpyError("unexpected non-struct".into()))
+        }
+        fn serialize_unit_variant(
+            self,
+            _: &'static str,
+            _: u32,
+            _: &'static str,
+        ) -> Result<(), SpyError> {
+            Err(SpyError("unexpected non-struct".into()))
+        }
+        fn serialize_newtype_struct<T: ?Sized + Serialize>(
+            self,
+            _: &'static str,
+            _: &T,
+        ) -> Result<(), SpyError> {
+            Err(SpyError("unexpected non-struct".into()))
+        }
+        fn serialize_newtype_variant<T: ?Sized + Serialize>(
+            self,
+            _: &'static str,
+            _: u32,
+            _: &'static str,
+            _: &T,
+        ) -> Result<(), SpyError> {
+            Err(SpyError("unexpected non-struct".into()))
+        }
+        fn serialize_seq(self, _: Option<usize>) -> Result<Self::SerializeSeq, SpyError> {
+            Err(SpyError("unexpected non-struct".into()))
+        }
+        fn serialize_tuple(self, _: usize) -> Result<Self::SerializeTuple, SpyError> {
+            Err(SpyError("unexpected non-struct".into()))
+        }
+        fn serialize_tuple_struct(
+            self,
+            _: &'static str,
+            _: usize,
+        ) -> Result<Self::SerializeTupleStruct, SpyError> {
+            Err(SpyError("unexpected non-struct".into()))
+        }
+        fn serialize_tuple_variant(
+            self,
+            _: &'static str,
+            _: u32,
+            _: &'static str,
+            _: usize,
+        ) -> Result<Self::SerializeTupleVariant, SpyError> {
+            Err(SpyError("unexpected non-struct".into()))
+        }
+        fn serialize_map(self, _: Option<usize>) -> Result<Self::SerializeMap, SpyError> {
+            Err(SpyError("unexpected non-struct".into()))
+        }
+        fn serialize_struct_variant(
+            self,
+            _: &'static str,
+            _: u32,
+            _: &'static str,
+            _: usize,
+        ) -> Result<Self::SerializeStructVariant, SpyError> {
+            Err(SpyError("unexpected non-struct".into()))
+        }
+    }
+
+    let subsystems = SubsystemStatus {
+        websocket: SubsystemInfo {
+            status: "connected",
+            detail: Some("1".into()),
+        },
+        order_update: SubsystemInfo {
+            status: "connected",
+            detail: None,
+        },
+        questdb: SubsystemInfo {
+            status: "connected",
+            detail: None,
+        },
+        token: SubsystemInfo {
+            status: "valid",
+            detail: None,
+        },
+        pipeline: SubsystemInfo {
+            status: "active",
+            detail: None,
+        },
+        tick_persistence: SubsystemInfo {
+            status: "connected",
+            detail: None,
+        },
+    };
+    let mut spy = StructLenSpy::default();
+    subsystems
+        .serialize(&mut spy)
+        .expect("SubsystemStatus serializes via struct spy");
+    assert_eq!(spy.struct_name, Some("SubsystemStatus"));
+    assert_eq!(
+        spy.declared_len,
+        Some(8),
+        "serialize_struct must declare exactly 8 fields"
+    );
+    assert_eq!(
+        spy.field_count, 8,
+        "SubsystemStatus must emit exactly 8 serialize_field calls"
+    );
+    assert_eq!(
+        spy.declared_len,
+        Some(spy.field_count),
+        "declared serialize_struct len must equal emitted field count"
+    );
+}

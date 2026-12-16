@@ -535,4 +535,37 @@ mod tests {
             let _gone = std::fs::remove_dir_all(&dir);
         });
     }
+
+    #[test]
+    fn test_gunzip_to_refuses_existing_dst_and_cleans_temp_on_corrupt_input() {
+        let dir = std::env::temp_dir().join(format!(
+            "tv-raw-frame-fetch-gunzip-err-{}",
+            std::process::id()
+        ));
+        let _gone = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create dir");
+        let src = dir.join("bad.wal.gz");
+        let dst = dir.join("out.wal");
+        std::fs::write(&src, b"not a valid gzip stream").expect("write bad gz");
+
+        assert!(
+            gunzip_to(&src, &dst).is_err(),
+            "corrupt gzip must fail and remove sibling temp file"
+        );
+        assert!(!dst.exists(), "dst must not be created on corrupt gzip");
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .expect("read dir")
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "no temp file may leak: {leftovers:?}");
+
+        std::fs::write(&dst, b"existing").expect("seed dst");
+        assert!(
+            gunzip_to(&src, &dst).is_err(),
+            "existing dst must be refused"
+        );
+        assert_eq!(std::fs::read(&dst).expect("read dst"), b"existing");
+        let _gone = std::fs::remove_dir_all(&dir);
+    }
 }

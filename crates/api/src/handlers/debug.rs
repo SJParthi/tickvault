@@ -2338,4 +2338,26 @@ mod tests {
             "cross_verify_latest must offload CSV line counting, summary parse, and JSON serialization to on_blocking_pool"
         );
     }
+
+    #[tokio::test]
+    async fn test_read_text_file_and_errors_jsonl_filename_edge_branches() {
+        assert!(is_valid_errors_jsonl_filename(ERRORS_JSONL_PREFIX));
+        assert!(!is_valid_errors_jsonl_filename("errors.jsonl.tmp"));
+
+        let tmp = mktemp("read-text-edge");
+        // Sparse file strictly larger than MAX_CROSS_VERIFY_CSV_BYTES -> 413 PAYLOAD_TOO_LARGE.
+        let huge = tmp.path().join("huge.csv");
+        let f = std::fs::File::create(&huge).expect("create sparse file");
+        f.set_len(MAX_CROSS_VERIFY_CSV_BYTES + 1)
+            .expect("set sparse len");
+        drop(f);
+        let (status, _, body) = read_text_file(&huge, "text/csv").await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(body.contains("exceeds max size"), "body={body}");
+
+        // Reading a directory as a file returns an Io error -> 503 SERVICE_UNAVAILABLE.
+        let (dir_status, _, dir_body) = read_text_file(tmp.path(), "text/csv").await;
+        assert_eq!(dir_status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(dir_body.contains("file read failed"), "body={dir_body}");
+    }
 }
