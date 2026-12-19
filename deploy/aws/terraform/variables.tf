@@ -305,8 +305,7 @@ variable "muhurat_sessions" {
     condition = alltrue([
       for s in var.muhurat_sessions :
       s.session_start_ist == "" || try(
-        (tonumber(substr(s.session_end_ist, 0, 2)) * 60 + tonumber(substr(s.session_end_ist, 3, 2)))
-        - (tonumber(substr(s.session_start_ist, 0, 2)) * 60 + tonumber(substr(s.session_start_ist, 3, 2))) > 20,
+        (tonumber(substr(s.session_end_ist, 0, 2)) * 60 + tonumber(substr(s.session_end_ist, 3, 2))) - (tonumber(substr(s.session_start_ist, 0, 2)) * 60 + tonumber(substr(s.session_start_ist, 3, 2))) > 20,
         false
       )
     ])
