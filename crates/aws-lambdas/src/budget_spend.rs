@@ -289,6 +289,7 @@ fn updated_utc_month(last_updated_unix_secs: Option<f64>) -> Option<(i32, u32)> 
     if floored < (i64::MIN as f64) || floored >= (i64::MAX as f64) {
         return None;
     }
+    // APPROVED: bounds-checked finite floored seconds.
     #[allow(clippy::cast_possible_truncation)]
     let updated_utc = Utc.timestamp_opt(floored as i64, 0).single()?;
     Some((updated_utc.year(), updated_utc.month()))

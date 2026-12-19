@@ -370,11 +370,19 @@ where
 /// when QuestDB is still booting or briefly unavailable (Wave-32 F-5).
 pub const PROCESS_DOWN_WRITE_MAX_ATTEMPTS: usize = 6;
 
+/// Initial backoff seconds before retrying a failed boot crash-gap write.
+const PROCESS_DOWN_WRITE_BASE_DELAY_SECS: u64 = 2;
+
+/// Maximum backoff seconds between boot crash-gap write retries.
+const PROCESS_DOWN_WRITE_MAX_DELAY_SECS: u64 = 30;
+
 /// Initial backoff delay before retrying a failed boot crash-gap write.
-pub const PROCESS_DOWN_WRITE_BASE_DELAY: Duration = Duration::from_secs(2);
+pub const PROCESS_DOWN_WRITE_BASE_DELAY: Duration =
+    Duration::from_secs(PROCESS_DOWN_WRITE_BASE_DELAY_SECS);
 
 /// Maximum backoff delay between boot crash-gap write retries.
-pub const PROCESS_DOWN_WRITE_MAX_DELAY: Duration = Duration::from_secs(30);
+pub const PROCESS_DOWN_WRITE_MAX_DELAY: Duration =
+    Duration::from_secs(PROCESS_DOWN_WRITE_MAX_DELAY_SECS);
 
 /// Computes bounded exponential backoff delay for retry `retry_index` (0-based):
 /// `min(base_delay * 2^retry_index, max_delay)`. Pure, O(1), overflow-safe.

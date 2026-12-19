@@ -2041,9 +2041,9 @@ impl AppliedWatermark {
             // Lock hierarchy across the file is a strict DAG:
             //   `ack_gate -> ranges` and `persist_lock -> ranges` (never both).
             // All disk I/O stays outside `ack_gate` inside `off_worker`.
-            let (exited, held_unsafe, need_persist) = crate::off_worker::off_worker(|| {
+            let (exited, held_unacked, need_persist) = crate::off_worker::off_worker(|| {
                 let mut exited = false;
-                let mut held_unsafe = false;
+                let mut held_unacked = false;
                 let mut need_persist = false;
                 let _gate = self.lock_ack_gate();
                 if self.sink_suspect.load(Ordering::Acquire) {
@@ -2092,7 +2092,7 @@ impl AppliedWatermark {
                                 contaminated: false,
                             });
                         if !lag_only {
-                            held_unsafe = true;
+                            held_unacked = true;
                         }
                         // An empty pair (lo > hi) is skipped by
                         // `install_exit_ranges_locked`.
@@ -2120,12 +2120,12 @@ impl AppliedWatermark {
                 } else {
                     self.clean_probes.fetch_add(1, Ordering::AcqRel);
                 }
-                (exited, held_unsafe, need_persist)
+                (exited, held_unacked, need_persist)
             });
             if exited {
                 self.account_suspect_time_at(now);
             }
-            if held_unsafe {
+            if held_unacked {
                 metrics::counter!(WAL_PARKED_CONFIRM_COUNTER, "outcome" => "held_unsafe")
                     .increment(1);
             }

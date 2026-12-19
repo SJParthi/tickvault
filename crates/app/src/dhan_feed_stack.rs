@@ -18348,9 +18348,9 @@ async fn run_dhan_feed_stack(mut params: DhanFeedStackParams) {
             std::path::Path::new("/proc/meminfo"),
         )
         .bytes();
-        while seal_writer_ready
-            && rounds < WAL_CATCHUP_MAX_ROUNDS
+        while rounds < WAL_CATCHUP_MAX_ROUNDS
             && tokio::time::Instant::now() < catchup_deadline
+            && seal_writer_ready
         {
             // APPLY-LAG PACING (45c) — checked BEFORE the round. While the
             // watcher reports QuestDB apply lag growing, wait in short steps

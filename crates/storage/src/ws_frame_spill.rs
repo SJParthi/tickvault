@@ -4198,7 +4198,7 @@ fn open_new_segment(wal_dir: &Path) -> anyhow::Result<BufWriter<File>> {
     let path = wal_dir.join(format!("ws-frames-{:020}.wal", nanos)); // APPROVED: segment rotation on the background writer thread, not the per-frame append
     let mut opts = OpenOptions::new();
     opts.create(true).append(true);
-    let open_path = path.clone();
+    let open_path = path.clone(); // APPROVED: cold segment rotation on background writer thread, not per-frame append
     set_open_segment(path);
     let f = opts.open(&open_path).map_err(|e| {
         clear_open_segment_under(wal_dir);
