@@ -176,7 +176,7 @@ fn first_token(q: &str) -> &str {
 /// Bare-call match per legacy `re.match(r"\s*([a-z_]+)\s*\(", q)` — returns
 /// the function name when `q` opens with optional whitespace, a non-empty
 /// `[a-z_]+` run, optional whitespace, then `(`.
-fn leading_func_name(q: &str) -> Option<&str> {
+pub(crate) fn leading_func_name(q: &str) -> Option<&str> {
     let after_ws = q.trim_start();
     let name_end = after_ws
         .char_indices()
@@ -193,17 +193,108 @@ fn leading_func_name(q: &str) -> Option<&str> {
     }
 }
 
-/// Read-only gate (hardened 2026-07-02; introspection superset 2026-07-03).
+/// True when `tail` (already lowercased and trimmed) is strictly a single
+/// `LIMIT lo[, hi]` clause with no trailing tokens.
+fn is_limit_clause_only(tail: &str) -> bool {
+    let Some(rest) = tail.strip_prefix("limit") else {
+        return false;
+    };
+    let after_kw = rest.trim_start();
+    if after_kw.len() == rest.len() {
+        return false; // missing whitespace after LIMIT
+    }
+    fn parse_signed_int(s: &str) -> Option<&str> {
+        let s = s.strip_prefix('-').unwrap_or(s);
+        let digits = s.bytes().take_while(u8::is_ascii_digit).count();
+        if digits == 0 {
+            None
+        } else {
+            Some(&s[digits..])
+        }
+    }
+    let Some(rem) = parse_signed_int(after_kw) else {
+        return false;
+    };
+    let rem = rem.trim_start();
+    if rem.is_empty() {
+        return true;
+    }
+    let Some(after_comma) = rem.strip_prefix(',') else {
+        return false;
+    };
+    let Some(end) = parse_signed_int(after_comma.trim_start()) else {
+        return false;
+    };
+    end.trim().is_empty()
+}
+
+/// True when an already-lowercased, comment-free, semicolon-free query `q` is
+/// a standalone call to one of [`SQL_ALLOWED_FUNCS`] (no nested subqueries,
+/// no `UNION` / `JOIN` / comma-join clauses), optionally followed only by a
+/// single trailing `LIMIT` clause (matching `cap_sql_rows` output).
+fn is_standalone_allowed_func_call(q: &str) -> bool {
+    let after_ws = q.trim_start();
+    let Some(name) = leading_func_name(after_ws) else {
+        return false;
+    };
+    if !SQL_ALLOWED_FUNCS.contains(&name) {
+        return false;
+    }
+    let rest = after_ws[name.len()..].trim_start();
+    let Some(args_and_tail) = rest.strip_prefix('(') else {
+        return false;
+    };
+    let mut in_single_quote = false;
+    let mut chars = args_and_tail.char_indices().peekable();
+    let mut close_idx: Option<usize> = None;
+    while let Some((idx, ch)) = chars.next() {
+        if in_single_quote {
+            if ch == '\'' {
+                if matches!(chars.peek(), Some(&(_, '\''))) {
+                    chars.next();
+                } else {
+                    in_single_quote = false;
+                }
+            }
+            continue;
+        }
+        match ch {
+            '\'' => in_single_quote = true,
+            '(' => return false, // reject nested calls / subqueries inside bare func args
+            ')' => {
+                close_idx = Some(idx);
+                break;
+            }
+            c if c.is_whitespace()
+                || c.is_ascii_alphanumeric()
+                || matches!(c, '_' | ',' | '.' | '-' | '+') => {}
+            _ => return false,
+        }
+    }
+    if in_single_quote {
+        return false;
+    }
+    let Some(idx) = close_idx else {
+        return false;
+    };
+    let tail = args_and_tail[idx + 1..].trim();
+    tail.is_empty() || is_limit_clause_only(tail)
+}
+
+/// Read-only gate (hardened 2026-07-02; introspection superset 2026-07-03;
+/// Wave-32 W32-A5-02 bare-func suffix hardening).
 /// Rules, all fail-closed — legacy `_is_safe_sql` parity:
 /// 1. SINGLE STATEMENT: one trailing ';' is stripped; ANY remaining ';'
 ///    rejects (closes the "select 1; <unlisted mutator>" chaining gap).
 /// 2. NO SQL COMMENTS ('--' or '/*'): keeps the banned-word scan honest —
 ///    comments could otherwise hide/split keywords.
 /// 3. First TOKEN must be an allowed read-only keyword (select/show/explain/
-///    with) OR a bare call to a read-only introspection function in
-///    [`SQL_ALLOWED_FUNCS`] (e.g. `tables()`), so the QuestDB console's own
-///    introspection works. "explainx ..." / "selector ..." are still
-///    rejected.
+///    with) OR a standalone bare call to a read-only introspection function in
+///    [`SQL_ALLOWED_FUNCS`] (e.g. `tables()`, `table_partitions('ticks')`,
+///    optionally with a trailing `LIMIT`), so the QuestDB console's own
+///    introspection works while `tables() UNION ALL SELECT * FROM ticks` /
+///    `JOIN` / comma-join bypasses are rejected. "explainx ..." / "selector ..."
+///    are still rejected.
 /// 4. No mutating keyword (whole-word) anywhere — incl. QuestDB mutators
 ///    (BACKUP/CHECKPOINT/SNAPSHOT/...). False-positive rejects on string
 ///    literals are accepted (fail-closed).
@@ -226,15 +317,9 @@ pub fn is_safe_sql(query: &str) -> bool {
     if q.contains("--") || q.contains("/*") {
         return false;
     }
-    // Rule 3 — allowed first token: keyword OR read-only introspection func.
+    // Rule 3 — allowed first token: keyword OR standalone read-only introspection func.
     let first = first_token(q);
-    let mut allowed_first = SQL_ALLOWED_PREFIXES.contains(&first);
-    if !allowed_first
-        && let Some(name) = leading_func_name(q)
-        && SQL_ALLOWED_FUNCS.contains(&name)
-    {
-        allowed_first = true;
-    }
+    let allowed_first = SQL_ALLOWED_PREFIXES.contains(&first) || is_standalone_allowed_func_call(q);
     if !allowed_first {
         return false;
     }
@@ -1812,5 +1897,78 @@ mod tests {
             std::time::Duration::from_millis(100),
         );
         assert!(up.is_ok());
+    }
+
+    #[test]
+    fn test_w32_a5_02_bare_allowed_funcs_allow_valid_calls_and_reject_compound_bypasses() {
+        // Legitimate QuestDB console SPA bare introspection calls (with/without trailing LIMIT or ';').
+        for ok in [
+            "tables()",
+            "TABLES()",
+            "  tables()  ",
+            "tables();",
+            "wal_tables()",
+            "table_partitions('ticks')",
+            "columns('ticks')",
+            "table_columns('ticks')",
+            "table_columns('a''b')",
+            "table_columns('a)b')",
+            "tables() LIMIT 1000",
+            "tables() limit 0, 1000",
+            "tables() limit -10",
+            "table_partitions('ticks') LIMIT 500;",
+            "SELECT * FROM tables() UNION ALL SELECT * FROM ticks",
+        ] {
+            assert!(is_safe_sql(ok), "expected safe SQL for {ok:?}");
+        }
+
+        // Bypass attacks attempting to smuggle unbounded table scans behind bare SQL_ALLOWED_FUNCS.
+        for bad in [
+            "tables() UNION ALL SELECT * FROM ticks",
+            "tables() UNION SELECT * FROM ticks",
+            "tables() UNION ALL SELECT * FROM ticks LIMIT 10",
+            "wal_tables() JOIN ticks ON true",
+            "table_partitions('ticks') CROSS JOIN ticks",
+            "tables(), ticks",
+            "tables() EXCEPT SELECT * FROM ticks",
+            "tables() INTERSECT SELECT * FROM ticks",
+            "tables() WHERE 1=1",
+            "tables() LIMIT 10 UNION ALL SELECT * FROM ticks",
+            "tables() LIMIT",
+            "tables() LIMIT 10,",
+            "columns((SELECT * FROM ticks))",
+            "columns('unclosed)",
+            "tables() extra_garbage",
+        ] {
+            assert!(!is_safe_sql(bad), "bypass must be rejected: {bad:?}");
+            let mut up = FakeUpstream::never_called();
+            let raw_q = form_urlencoded::Serializer::new(String::new())
+                .append_pair("query", bad)
+                .finish();
+            let resp = handle_core(&event("GET", "/exec", &raw_q), FAKE_BASE, &mut up);
+            assert_eq!(
+                resp,
+                json!({"err": "denied_sql"}),
+                "VPC proxy must reject {bad:?}"
+            );
+            assert!(up.calls.borrow().is_empty());
+        }
+    }
+
+    #[test]
+    fn test_leading_func_name_boundary_and_whitespace_cases() {
+        assert_eq!(leading_func_name("tables()"), Some("tables"));
+        assert_eq!(
+            leading_func_name("  \t\ntable_partitions ( 'ticks' )"),
+            Some("table_partitions")
+        );
+        assert_eq!(leading_func_name("columns('ticks')"), Some("columns"));
+        assert_eq!(leading_func_name(""), None);
+        assert_eq!(leading_func_name("   "), None);
+        assert_eq!(leading_func_name("()"), None);
+        assert_eq!(leading_func_name("tables"), None);
+        assert_eq!(leading_func_name("TABLES()"), None);
+        assert_eq!(leading_func_name("123func()"), None);
+        assert_eq!(leading_func_name("select * from ticks"), None);
     }
 }

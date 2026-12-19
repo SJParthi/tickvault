@@ -43,6 +43,15 @@ fn envelope_error(id: &Value, code: i64, message: &str) -> Value {
 
 /// Handle one parsed request. `None` = notification (no response line).
 pub fn handle_request(ctx: &Ctx, req: &Value) -> Option<Value> {
+    // JSON-RPC 2.0 §4.1: a request object with no `"id"` member is a
+    // Notification and must NOT elicit a response (whereas an explicit
+    // `"id": null` or non-null `"id"` is a Request and still receives
+    // `-32601`). Non-object values (e.g. `5`) keep the documented `-32601`
+    // deviation rather than being silently treated as notifications.
+    let is_notification = req.is_object() && req.get("id").is_none();
+    if is_notification {
+        return None;
+    }
     // legacy: req_id = req.get("id") — missing id serializes as null.
     let id = req.get("id").cloned().unwrap_or(Value::Null);
     // legacy: method = req.get("method", "") — string compare below, so a
@@ -112,7 +121,6 @@ pub fn handle_request(ctx: &Ctx, req: &Value) -> Option<Value> {
                 )),
             }
         }
-        "notifications/initialized" => None,
         _ => Some(envelope_error(
             &id,
             -32601,
@@ -529,5 +537,82 @@ mod tests {
         assert_eq!(r1["id"], 1);
         assert_eq!(r2["id"], 2);
         assert_eq!(r2["result"]["tools"].as_array().unwrap().len(), 14);
+    }
+
+    #[test]
+    fn test_w32_a5_07_jsonrpc_notifications_return_none_while_explicit_ids_return_32601() {
+        let ctx = test_ctx();
+        // JSON-RPC 2.0 §4.1: any request object without `"id"` is a notification and gets NO response.
+        for notif in [
+            json!({"jsonrpc": "2.0", "method": "initialize"}),
+            json!({"jsonrpc": "2.0", "method": "tools/list"}),
+            json!({"jsonrpc": "2.0", "method": "tools/call", "params": {"name": "nope"}}),
+            json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+            json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 7}}),
+            json!({"jsonrpc": "2.0", "method": "notifications/progress", "params": {"progress": 1}}),
+            json!({"jsonrpc": "2.0", "method": "notifications/roots/list_changed"}),
+            json!({"jsonrpc": "2.0", "method": "unknown/method"}),
+            json!({"method": "bogus/event", "params": {}}),
+            json!({"jsonrpc": "2.0"}),
+        ] {
+            assert!(
+                handle_request(&ctx, &notif).is_none(),
+                "notification without id must return None: {notif}"
+            );
+        }
+
+        // Explicit `"id": null` is a Request, NOT a notification -> must still return -32601.
+        for req_with_id in [
+            json!({"jsonrpc": "2.0", "id": null, "method": "unknown/method"}),
+            json!({"jsonrpc": "2.0", "id": null, "method": "notifications/initialized"}),
+            json!({"jsonrpc": "2.0", "id": null, "method": "notifications/cancelled"}),
+            json!({"jsonrpc": "2.0", "id": 0, "method": "notifications/cancelled"}),
+            json!({"jsonrpc": "2.0", "id": "req-99", "method": "unknown/method"}),
+            json!({"jsonrpc": "2.0", "id": null}),
+        ] {
+            let resp = handle_request(&ctx, &req_with_id)
+                .unwrap_or_else(|| panic!("request with explicit id must respond: {req_with_id}"));
+            assert_eq!(resp["id"], req_with_id["id"]);
+            assert_eq!(resp["error"]["code"], -32601);
+            assert!(
+                resp["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("method not found:")
+            );
+        }
+
+        // Non-object JSON values retain the documented -32601 error response.
+        for non_obj in [
+            json!(5),
+            json!([]),
+            json!("hello"),
+            json!(true),
+            json!(null),
+        ] {
+            let resp = handle_request(&ctx, &non_obj)
+                .unwrap_or_else(|| panic!("non-object value must still return -32601: {non_obj}"));
+            assert_eq!(resp["id"], Value::Null);
+            assert_eq!(resp["error"]["code"], -32601);
+        }
+
+        // End-to-end stdio stream: interleaved notifications produce ZERO response lines.
+        let stream = concat!(
+            "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":1}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"bogus/null-id\"}\n",
+            "{\"jsonrpc\":\"2.0\",\"method\":\"bogus/no-id\"}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"initialize\"}\n"
+        );
+        let mut out = Vec::new();
+        run_loop(&ctx, std::io::Cursor::new(stream.as_bytes()), &mut out);
+        let text = String::from_utf8(out).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2, "only requests with id respond: {text}");
+        let r0: Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(r0["id"], Value::Null);
+        assert_eq!(r0["error"]["code"], -32601);
+        let r1: Value = serde_json::from_str(lines[1]).unwrap();
+        assert_eq!(r1["id"], 10);
+        assert_eq!(r1["result"]["serverInfo"]["name"], "tickvault-logs");
     }
 }

@@ -104,6 +104,7 @@ scan_secret() {
       | grep -v -E '^[0-9]+:[[:space:]]*/// ' \
       | grep -v -E '^[0-9]+:[[:space:]]*#\[doc' \
       | grep -v -E '^[0-9]+:[[:space:]]*#\[cfg\(test\)\]' \
+      | sed -E 's@([^:])//.*$@\1@; s@[[:space:]]+#.*$@@' \
       | grep -v 'ssm_parameter' \
       | grep -v 'Parameter' \
       | grep -v 'secret_manager' \
@@ -114,7 +115,6 @@ scan_secret() {
       | grep -v 'fetch_ssm_secret' \
       | grep -v 'rotate_secret' \
       | grep -v '_SECRET: &str' \
-      | sed -E 's@([^:])//.*$@\1@; s@[[:space:]]+#.*$@@' \
       | grep -v 'REDACTED' \
       | grep -v 'placeholder' \
       | grep -v 'example' \

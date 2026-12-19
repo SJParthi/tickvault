@@ -58,6 +58,7 @@ fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.len() != 5 || args[0] != "--bench" || args[1] != "--noplot" { exit(5); }
     if env::var("BENCH_TAIL_GATE_DEFER").as_deref() != Ok("1") { exit(11); }
+    if env::var("BENCH_TAIL_GATE_SKIP").as_deref() != Ok("1") { exit(12); }
     let home = env::var("CRITERION_HOME").unwrap_or_else(|_| exit(4));
     let (mode, name, filter) = (&args[2], &args[3], &args[4]);
     let me = env::current_exe().unwrap();
@@ -67,7 +68,17 @@ fn main() {
     if let Some(secs) = env::var(format!("FAKE_SLEEP_SECS_{folder}_{target}")).ok().and_then(|v| v.parse::<u64>().ok()) {
         std::thread::sleep(std::time::Duration::from_secs(secs));
     }
-    let mean: f64 = env::var(format!("FAKE_MEAN_NS_{folder}_{target}")).ok().and_then(|v| v.parse().ok()).unwrap_or_else(|| exit(7));
+    let sched_key = format!("FAKE_SCHEDULE_FILE_{target}");
+    let mean: f64 = if let Ok(sched_path) = env::var(&sched_key) {
+        let text = fs::read_to_string(&sched_path).unwrap_or_else(|_| exit(13));
+        let mut lines = text.lines();
+        let v: f64 = lines.next().and_then(|s| s.trim().parse().ok()).unwrap_or_else(|| exit(14));
+        let rest: Vec<&str> = lines.collect();
+        fs::write(&sched_path, rest.join("\n")).unwrap();
+        v
+    } else {
+        env::var(format!("FAKE_MEAN_NS_{folder}_{target}")).ok().and_then(|v| v.parse().ok()).unwrap_or_else(|| exit(7))
+    };
     let inner = filter.strip_prefix("^(?:").and_then(|f| f.strip_suffix(")$")).unwrap_or_else(|| exit(6));
     let ids: Vec<String> = inner.split('|').map(|s| s.replace('\\', "")).collect();
     let mut dirs = Vec::new();
@@ -150,7 +161,7 @@ fn place_fake(at: &Path) {
 /// (Criterion id, new median ns, change point, change lower bound)
 const FLAGGED: &[(&str, f64, f64, f64)] = &[
     ("pipeline/batch_100_mixed", 1200.0, 0.544, 0.435),
-    ("pipeline/burst_100_ticker", 900.0, 0.661, 0.534),
+    ("pipeline/burst_100_ticker", 960.0, 0.661, 0.534),
     ("seal_path/take_submit", 400.0, 0.132, 0.109),
 ];
 
@@ -312,15 +323,14 @@ fn the_2026_11_07_fixture_fails_the_gate_before_any_re_measure() {
 fn same_commit_runner_swing_passes_after_a_same_runner_re_measure() {
     let fx = Fixture::new(400.0, false);
     assert_eq!(fx.first_gate().0, 2);
-    // Same commit, no saved binary: the head binary plays both parts. Same
-    // code, same runner, same speed.
-    let (rc, out) = fx.recheck(
-        HEAD_SHA,
-        &[("deps_pipeline", 1200.0), ("deps_seal_path", 400.0)],
-    );
+    // Same commit: Wave-32 B-01(a) short-circuits relative regression without
+    // spawning any bench binary (passing empty `means` would exit 7 if any
+    // child binary were spawned), while keeping `new/estimates.json` intact.
+    let (rc, out) = fx.recheck(HEAD_SHA, &[]);
     assert_eq!(rc, 0, "{out}");
-    assert!(out.contains("3 flagged benchmark(s) re-measured"), "{out}");
-    assert!(out.contains("the head binary on both sides"), "{out}");
+    assert!(out.contains("3 flagged benchmark(s) evaluated"), "{out}");
+    assert!(out.contains("SAME-COMMIT:"), "{out}");
+    assert!(out.contains("relative regression short-circuited"), "{out}");
     let (rc, gate) = fx.gate();
     assert_eq!(rc, 0, "the runner swing must not fail the gate: {gate}");
     assert!(gate.contains("All benchmarks within budget."), "{gate}");
@@ -338,25 +348,15 @@ fn same_commit_runner_swing_passes_after_a_same_runner_re_measure() {
 #[test]
 fn same_commit_with_a_saved_binary_still_runs_the_head_build_on_both_sides() {
     // Regression 2026-11-14: nightly run 43536429172 against baseline run
-    // 43476616865, both on commit e9b812d. The baseline run saved its own
-    // build of the SAME commit; that build measures 20% faster here (code
-    // layout differs between two builds), so pitting it against the head
-    // build failed the 5% gate on unchanged code.
+    // 43476616865, both on commit e9b812d. Even when a saved binary exists for
+    // the SAME commit, Wave-32 B-01(a) never pits two builds of one commit
+    // against each other and short-circuits relative regression cleanly.
     let fx = Fixture::new(400.0, true);
     assert_eq!(fx.first_gate().0, 2);
-    let (rc, out) = fx.recheck(
-        HEAD_SHA,
-        &[
-            ("tv_ab_bins_pipeline", 1000.0),
-            ("deps_pipeline", 1200.0),
-            ("tv_ab_bins_seal_path", 330.0),
-            ("deps_seal_path", 400.0),
-        ],
-    );
+    let (rc, out) = fx.recheck(HEAD_SHA, &[]);
     assert_eq!(rc, 0, "{out}");
     assert!(out.contains("BASELINE: the head commit"), "{out}");
-    assert!(out.contains("SAME-COMMIT"), "{out}");
-    assert!(out.contains("the head binary on both sides"), "{out}");
+    assert!(out.contains("SAME-COMMIT:"), "{out}");
     assert!(!out.contains("the baseline run's saved binary"), "{out}");
     let (rc, gate) = fx.gate();
     assert_eq!(
@@ -388,7 +388,8 @@ fn a_runner_swing_between_commits_passes_against_the_saved_baseline_binary() {
 fn a_real_slowdown_between_commits_still_fails_on_the_same_runner() {
     let fx = Fixture::new(400.0, true);
     assert_eq!(fx.first_gate().0, 2);
-    // Same runner: the pipeline code really is 50% slower; seal_path is not.
+    // Same runner: the pipeline code really is 50% slower in BOTH A->B and
+    // B->A orders (ABBA CONFIRMED); seal_path is not.
     let (rc, out) = fx.recheck(
         OTHER_SHA,
         &[
@@ -399,6 +400,7 @@ fn a_real_slowdown_between_commits_still_fails_on_the_same_runner() {
         ],
     );
     assert_eq!(rc, 0, "{out}");
+    assert!(out.contains("ABBA CONFIRMED:"), "{out}");
     let (rc, gate) = fx.gate();
     assert_eq!(rc, 2, "a real regression must still fail: {gate}");
     assert!(
@@ -413,16 +415,35 @@ fn a_real_slowdown_between_commits_still_fails_on_the_same_runner() {
 }
 
 #[test]
+fn abba_clears_single_direction_flake_between_commits_and_passes_second_gate() {
+    let fx = Fixture::new(400.0, true);
+    assert_eq!(fx.first_gate().0, 2);
+    // Pipeline suffers a single-direction VM-steal burst during A->B
+    // (baseline=1000, head=1400 -> +40%), then runs flat during reversed B->A
+    // (head=1000, baseline=1000 -> 0%). ABBA clears the flake and the second
+    // gate passes.
+    let sched_path = fx.ws.0.join("pipeline_abba_schedule.txt");
+    std::fs::write(&sched_path, "1000\n1400\n1000\n1000\n").expect("write schedule"); // APPROVED: test
+    let sched_str = sched_path.to_string_lossy().to_string();
+    let (rc, out) = fx.recheck_with(
+        OTHER_SHA,
+        &[("tv_ab_bins_seal_path", 400.0), ("deps_seal_path", 400.0)],
+        &[("FAKE_SCHEDULE_FILE_pipeline", sched_str.as_str())],
+    );
+    assert_eq!(rc, 0, "{out}");
+    assert!(out.contains("ABBA CLEARED:"), "{out}");
+    let (rc, gate) = fx.gate();
+    assert_eq!(rc, 0, "single-direction ABBA flake must clear: {gate}");
+}
+
+#[test]
 fn an_absolute_breach_on_a_flagged_bench_survives_the_re_measure() {
     // seal_path at 3,000 ns is over its 1,000 ns x 2.5 budget.
     let fx = Fixture::new(3000.0, false);
     let (rc, out) = fx.first_gate();
     assert_eq!(rc, 2, "{out}");
-    // The re-measure sees a fast seal_path (400 ns) and no regression...
-    let (rc, out) = fx.recheck(
-        HEAD_SHA,
-        &[("deps_pipeline", 1200.0), ("deps_seal_path", 400.0)],
-    );
+    // Same-commit short-circuit clears only relative regression...
+    let (rc, out) = fx.recheck(HEAD_SHA, &[]);
     assert_eq!(rc, 0, "{out}");
     // ...but the gate still judges the first measurement against the budget.
     let (rc, gate) = fx.gate();
@@ -460,10 +481,13 @@ fn no_saved_binary_and_another_commit_is_not_re_measured() {
 
 #[test]
 fn a_failing_bench_binary_keeps_the_verdict_and_restores_new() {
-    let fx = Fixture::new(400.0, false);
+    let fx = Fixture::new(400.0, true);
     assert_eq!(fx.first_gate().0, 2);
-    // No mean for seal_path: the stand-in exits non-zero, as a crashed bench would.
-    let (rc, out) = fx.recheck(HEAD_SHA, &[("deps_pipeline", 1200.0)]);
+    // Cross-commit with no mean for seal_path: the stand-in exits non-zero, as a crashed bench would.
+    let (rc, out) = fx.recheck(
+        OTHER_SHA,
+        &[("tv_ab_bins_pipeline", 1200.0), ("deps_pipeline", 1200.0)],
+    );
     assert_eq!(rc, 1, "{out}");
     assert_eq!(
         fx.read("seal_path/take_submit/new/estimates.json"),
@@ -506,14 +530,19 @@ fn a_binary_outside_the_two_folders_is_never_started() {
 
 #[test]
 fn a_hung_bench_binary_is_killed_at_its_deadline_and_the_red_stands() {
-    let fx = Fixture::new(400.0, false);
+    let fx = Fixture::new(400.0, true);
     assert_eq!(fx.first_gate().0, 2);
     let before = fx.read("pipeline/batch_100_mixed/new/estimates.json");
     let started = std::time::Instant::now();
-    // The head pipeline binary hangs for 60 s; the per-run deadline is 1 s.
+    // Cross-commit: the head pipeline binary hangs for 60 s; the per-run deadline is 1 s.
     let (rc, out) = fx.recheck_with(
-        HEAD_SHA,
-        &[("deps_pipeline", 1200.0), ("deps_seal_path", 400.0)],
+        OTHER_SHA,
+        &[
+            ("tv_ab_bins_pipeline", 1200.0),
+            ("deps_pipeline", 1200.0),
+            ("tv_ab_bins_seal_path", 400.0),
+            ("deps_seal_path", 400.0),
+        ],
         &[
             ("FAKE_SLEEP_SECS_deps_pipeline", "60"),
             ("BENCH_AB_RUN_TIMEOUT_SECS", "1"),
@@ -534,11 +563,16 @@ fn a_hung_bench_binary_is_killed_at_its_deadline_and_the_red_stands() {
 
 #[test]
 fn the_overall_deadline_stops_the_re_measure() {
-    let fx = Fixture::new(400.0, false);
+    let fx = Fixture::new(400.0, true);
     assert_eq!(fx.first_gate().0, 2);
     let (rc, out) = fx.recheck_with(
-        HEAD_SHA,
-        &[("deps_pipeline", 1200.0), ("deps_seal_path", 400.0)],
+        OTHER_SHA,
+        &[
+            ("tv_ab_bins_pipeline", 1200.0),
+            ("deps_pipeline", 1200.0),
+            ("tv_ab_bins_seal_path", 400.0),
+            ("deps_seal_path", 400.0),
+        ],
         &[("BENCH_AB_TOTAL_TIMEOUT_SECS", "0")],
     );
     assert_eq!(rc, 1, "{out}");

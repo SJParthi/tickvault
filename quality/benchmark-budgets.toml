@@ -12,10 +12,11 @@
 # Maximum allowed regression percentage from baseline
 max_regression_pct = 5.0
 
-# A relative regression whose confident size (median x CI lower bound / (1 + lb))
-# is under this many ns is reported as NOISE, not a regression (2026-10-11:
-# 3-7ns benches failed on 0.3-0.5ns of runner noise). Absolute budgets still gate.
-min_regression_delta_ns = 1.0
+# A relative regression whose confident per-element size (per_elem_ns x CI lower bound / (1 + lb))
+# is under this many ns is reported as NOISE, not a regression (2026-10-11: 3-7ns benches failed on
+# 0.3-0.5ns noise; Wave-32 B-06: raised 1.0 -> 3.0ns to filter 1.9ns shared-VM noise on 12-19ns
+# benches with 25x-40x headroom while catching any real >=3ns slowdown). Absolute budgets still gate.
+min_regression_delta_ns = 3.0
 
 [budgets]
 # Core crate — hot path

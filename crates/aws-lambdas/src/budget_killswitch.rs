@@ -126,7 +126,7 @@ pub fn format_alert_payload(
          \x20    while the stop holds): `aws events enable-rule --name tv-<env>-daily-start`,\n\
          \x20    then restart via AWS Console or `aws ec2 start-instances`.\n\
          \x20 4. Charter aws-budget.md §6: EIP + EBS continue to accrue at\n\
-         \x20    ~Rs 0.51/hour while stopped (vs Rs 1.90/hour running)."
+         \x20    ~Rs 2.6/hour while stopped (vs ~Rs 9.0/hour running)."
     );
     AlertPayload {
         subject: "BUDGET KILL-SWITCH ACTIVATED".to_string(),
@@ -567,6 +567,22 @@ mod tests {
         assert_eq!(
             guard_config("i-1", "").unwrap_err()["reason"],
             json!("missing ALERTS_TOPIC_ARN")
+        );
+    }
+
+    #[test]
+    fn test_w32_a5_08_payload_reports_r8g_large_mumbai_rates_not_stale_t4g_medium() {
+        let out = format_alert_payload("i-r8g", &one_transition("i-r8g"), "ctx");
+        assert!(
+            out.message
+                .contains("~Rs 2.6/hour while stopped (vs ~Rs 9.0/hour running)"),
+            "expected updated r8g.large Mumbai rates in message:\n{}",
+            out.message
+        );
+        assert!(
+            !out.message.contains("0.51") && !out.message.contains("1.90"),
+            "stale t4g.medium rates must not appear:\n{}",
+            out.message
         );
     }
 }

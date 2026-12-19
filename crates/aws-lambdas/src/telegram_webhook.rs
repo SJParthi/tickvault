@@ -1314,7 +1314,8 @@ async fn fetch_ssm_secret(parameter_name: &str) -> Result<String, Error> {
         .await?;
     resp.parameter()
         .and_then(|p| p.value())
-        .map(str::to_string)
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
         .ok_or_else(|| Error::from("SSM parameter has no value"))
 }
 

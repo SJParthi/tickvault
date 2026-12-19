@@ -72,6 +72,7 @@ jobs:
   careful:
     name: "cargo-careful test"
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
       CARGO_UNSTABLE_FEATURE_UNIFICATION: "true"
@@ -302,6 +303,7 @@ jobs:
   sanitizer-asan:
     name: "AddressSanitizer"
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
       CARGO_UNSTABLE_FEATURE_UNIFICATION: "true"
@@ -575,6 +577,7 @@ jobs:
   sanitizer-tsan:
     name: "ThreadSanitizer"
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
       CARGO_UNSTABLE_FEATURE_UNIFICATION: "true"

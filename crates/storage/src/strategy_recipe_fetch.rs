@@ -56,7 +56,12 @@ pub fn plan_download(
     strategy: &str,
     trading_day: &str,
 ) -> Result<DownloadPlan> {
-    if strategy.is_empty() || strategy.contains('/') || strategy.contains("..") {
+    if strategy.is_empty()
+        || strategy == "."
+        || strategy.contains('/')
+        || strategy.contains('\\')
+        || strategy.contains("..")
+    {
         bail!("bad strategy name {strategy:?}");
     }
     let prefix = format!("{RECIPE_ROOT_PREFIX}{strategy}/");
@@ -153,7 +158,9 @@ pub async fn fetch_strategy(
         .await?;
     let plan = plan_download(&listing, strategy, trading_day)?;
     let dest = fetch_strategy_into(staging_root, strategy, &plan, |key, target| async move {
-        s3.get_to_path(&key, &target).await.map(|_| ())
+        s3.get_to_path_capped(&key, &target, MAX_RECIPE_FILE_BYTES)
+            .await
+            .map(|_| ())
     })
     .await?;
     Ok((dest, plan))

@@ -282,33 +282,40 @@ impl TfRing {
         if bars.is_empty() {
             return out;
         }
-        let all_older_than_front = match (self.bars.front(), bars.last()) {
-            (Some(front), Some(last)) => last.bucket_start_ist_secs < front.bucket_start_ist_secs,
-            _ => false,
-        };
-        if self.bars.is_empty() {
-            // Empty-ring overflow keeps the NEWEST `capacity` bars and
-            // drops the OLDEST prefix (PR-2 round-1 LOW fix): eviction
-            // direction must match the ring's front-eviction semantics —
-            // stale history never displaces newer bars.
-            let skip = bars.len().saturating_sub(self.capacity);
-            out.dropped_over_window = skip;
-            for bar in &bars[skip..] {
-                self.bars.push_back(*bar);
-                out.recorded += 1;
-            }
-            return out;
-        }
-        if all_older_than_front {
-            for bar in bars.iter().rev() {
-                if self.bars.len() == self.capacity {
-                    out.dropped_over_window = bars.len() - out.recorded;
-                    return out;
+        let strictly_ascending = bars
+            .windows(2)
+            .all(|w| w[0].bucket_start_ist_secs < w[1].bucket_start_ist_secs);
+        if strictly_ascending {
+            let all_older_than_front = match (self.bars.front(), bars.last()) {
+                (Some(front), Some(last)) => {
+                    last.bucket_start_ist_secs < front.bucket_start_ist_secs
                 }
-                self.bars.push_front(*bar);
-                out.recorded += 1;
+                _ => false,
+            };
+            if self.bars.is_empty() {
+                // Empty-ring overflow keeps the NEWEST `capacity` bars and
+                // drops the OLDEST prefix (PR-2 round-1 LOW fix): eviction
+                // direction must match the ring's front-eviction semantics —
+                // stale history never displaces newer bars.
+                let skip = bars.len().saturating_sub(self.capacity);
+                out.dropped_over_window = skip;
+                for bar in &bars[skip..] {
+                    self.bars.push_back(*bar);
+                    out.recorded += 1;
+                }
+                return out;
             }
-            return out;
+            if all_older_than_front {
+                for bar in bars.iter().rev() {
+                    if self.bars.len() == self.capacity {
+                        out.dropped_over_window = bars.len() - out.recorded;
+                        return out;
+                    }
+                    self.bars.push_front(*bar);
+                    out.recorded += 1;
+                }
+                return out;
+            }
         }
         for bar in bars {
             match self.upsert(*bar) {

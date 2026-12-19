@@ -132,6 +132,12 @@ pub struct NotificationService {
     /// (message id still unknown) would otherwise open duplicate bubbles.
     /// Cold path — once per milestone / per 10s tick.
     boot_dispatch_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Serializes non-boot episode fold→render→send/edit/close bodies (shared
+    /// with `run_episode_tick`'s close/expire edits) so concurrent
+    /// disconnect/reconnect flaps can never race an in-flight first send into
+    /// duplicate bubbles or overwrite newer state out-of-order (Wave-32 RT1-04).
+    /// Cold path — once per episode event / per 10s tick.
+    episode_dispatch_lock: Arc<tokio::sync::Mutex<()>>,
     /// Bounded concurrency semaphore for fire-and-forget SNS SMS spawns so a
     /// stalled or flooded SNS endpoint cannot grow spawned tasks unboundedly.
     sns_permits: Arc<tokio::sync::Semaphore>,
@@ -177,6 +183,7 @@ impl NotificationService {
             episode_store_tx: None,
             boot_bubble: true,
             boot_dispatch_lock: Arc::new(tokio::sync::Mutex::new(())),
+            episode_dispatch_lock: Arc::new(tokio::sync::Mutex::new(())),
             sns_permits: Arc::new(tokio::sync::Semaphore::new(SNS_SMS_MAX_INFLIGHT)),
         }
     }
@@ -643,6 +650,7 @@ impl NotificationService {
                     let store_tx = owned.episode_store_tx.clone();
                     let episode_mode = owned.episode_mode;
                     let boot_lock = Arc::clone(&owned.boot_dispatch_lock);
+                    let episode_lock = Arc::clone(&owned.episode_dispatch_lock);
 
                     tokio::spawn(async move {
                         let mut ticker = tokio::time::interval(interval);
@@ -658,6 +666,7 @@ impl NotificationService {
                                 run_episode_tick(
                                     &episodes,
                                     &boot_lock,
+                                    &episode_lock,
                                     &client,
                                     &base_url,
                                     &token,
@@ -748,6 +757,7 @@ impl NotificationService {
         };
         let episodes = Arc::clone(&service.episodes);
         let boot_lock = Arc::clone(&service.boot_dispatch_lock);
+        let episode_lock = Arc::clone(&service.episode_dispatch_lock);
         let store_tx = service.episode_store_tx.clone();
         let token = bot_token.clone();
         let chat_id = chat_id.clone();
@@ -764,6 +774,7 @@ impl NotificationService {
                 run_episode_tick(
                     &episodes,
                     &boot_lock,
+                    &episode_lock,
                     &client,
                     &base_url,
                     &token,
@@ -865,6 +876,11 @@ impl NotificationService {
         if key.family == EpisodeFamily::Boot {
             return self.dispatch_boot_episode_event(event).await;
         }
+        // Serialize non-boot episode fold → render → send/edit end-to-end so
+        // concurrent disconnect/reconnect flaps can never race an in-flight
+        // first send into duplicate bubbles or overwrite newer state edits
+        // out-of-order (Wave-32 RT1-04).
+        let _serialized = self.episode_dispatch_lock.lock().await;
         let role = event.episode_role();
         let severity = event.severity();
         let attempts_hint = episode_attempts_hint(&event);
@@ -936,6 +952,12 @@ impl NotificationService {
                         "TELEGRAM-01: episode first page delivery failed — operator alerts MAY be missed"
                     );
                 }
+                self.persist_episodes();
+                // Wave-32 Hostile Review #5: release `episode_dispatch_lock`
+                // once Telegram delivery + episode state persistence finish so
+                // a slow SNS publish (up to 10s) never head-of-line blocks
+                // unrelated episode alerts or `run_episode_tick`.
+                drop(_serialized);
                 // SNS-SMS leg rides the FIRST page exactly once per episode
                 // open (severity routing contract unchanged; Wave-28 CHAOS-E1:
                 // also gated by `sns_permits` so stalled SNS cannot pile up).
@@ -955,7 +977,6 @@ impl NotificationService {
                         }
                     }
                 }
-                self.persist_episodes();
             }
             EpisodeAction::EditThrottled => {
                 // Counters folded — the next eligible edit carries them.
@@ -1710,24 +1731,39 @@ async fn rehydrate_episodes(episodes: &EpisodeRegistry, path: &std::path::Path) 
 /// on each closed bubble. Close-edit failures fall back to a fresh green
 /// line (duplicate-over-drop) and terminal failures keep TELEGRAM-01
 /// loudness.
+#[allow(clippy::too_many_arguments)] // APPROVED: explicit boot + episode serialization locks matching run_boot_tick
 pub(crate) async fn run_episode_tick(
     episodes: &EpisodeRegistry,
     boot_lock: &tokio::sync::Mutex<()>,
+    episode_lock: &tokio::sync::Mutex<()>,
     client: &reqwest::Client,
     base_url: &str,
     token: &SecretString,
     chat_id: &str,
     store_tx: Option<&tokio::sync::mpsc::Sender<String>>,
 ) {
-    let now_ms = epoch_ms_now();
-    let mono_ms = monotonic_ms_now();
+    let boot_now_ms = epoch_ms_now();
+    let boot_mono_ms = monotonic_ms_now();
     // Boot bubble (2026-07-09): re-drive an undelivered checklist render
     // (a failed FINAL edit has no next milestone to carry it) + silent
     // retirement of a completed bubble past its window.
     run_boot_tick(
-        episodes, boot_lock, client, base_url, token, chat_id, now_ms, mono_ms,
+        episodes,
+        boot_lock,
+        client,
+        base_url,
+        token,
+        chat_id,
+        boot_now_ms,
+        boot_mono_ms,
     )
     .await;
+    // Wave-32 RT1-04: acquire `episode_lock` AFTER `boot_lock` is released so
+    // close/expire promotion + Telegram edits never race concurrent non-boot
+    // `dispatch_episode_event` sends/edits (and the two locks never nest).
+    let _episode_serialized = episode_lock.lock().await;
+    let now_ms = epoch_ms_now();
+    let mono_ms = monotonic_ms_now();
     let cfg = EpisodeConfig::default();
     let outcome = episodes.tick_with_mono(now_ms, mono_ms, &cfg);
     if outcome.closed.is_empty() && outcome.expired.is_empty() {
@@ -5276,7 +5312,8 @@ mod tests {
         let token = SecretString::from("test-bot-token".to_string());
         run_episode_tick(
             &service.episodes,
-            &tokio::sync::Mutex::new(()),
+            &service.boot_dispatch_lock,
+            &service.episode_dispatch_lock,
             &client,
             &base_url,
             &token,
@@ -5322,7 +5359,8 @@ mod tests {
         let token = SecretString::from("test-bot-token".to_string());
         run_episode_tick(
             &service.episodes,
-            &tokio::sync::Mutex::new(()),
+            &service.boot_dispatch_lock,
+            &service.episode_dispatch_lock,
             &client,
             &base_url,
             &token,
@@ -6640,7 +6678,8 @@ mod tests {
         let token = SecretString::from("test-bot-token".to_string());
         run_episode_tick(
             &service.episodes,
-            &tokio::sync::Mutex::new(()),
+            &service.boot_dispatch_lock,
+            &service.episode_dispatch_lock,
             &client,
             &base_url,
             &token,
@@ -6663,7 +6702,8 @@ mod tests {
         // no candidate) — no duplicate bubbles.
         run_episode_tick(
             &service.episodes,
-            &tokio::sync::Mutex::new(()),
+            &service.boot_dispatch_lock,
+            &service.episode_dispatch_lock,
             &client,
             &base_url,
             &token,
@@ -6740,6 +6780,259 @@ mod tests {
             service.episodes.live_count(),
             0,
             "episode_mode=false must never touch the registry"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Wave-32 RT1-04 — episode_dispatch_lock serializes non-boot flaps & tick
+    // -----------------------------------------------------------------------
+
+    /// Delayed recording Telegram stub that tracks peak concurrent in-flight
+    /// requests and records each `(kind, raw_request)` in arrival order.
+    async fn start_delayed_concurrency_telegram_server(
+        per_request_delay: Duration,
+    ) -> (
+        String,
+        Arc<std::sync::Mutex<Vec<(String, String)>>>,
+        Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://127.0.0.1:{}", addr.port());
+        let log = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+        let inflight = Arc::new(AtomicUsize::new(0));
+        let max_inflight = Arc::new(AtomicUsize::new(0));
+        let log_task = Arc::clone(&log);
+        let inflight_task = Arc::clone(&inflight);
+        let max_task = Arc::clone(&max_inflight);
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let log_conn = Arc::clone(&log_task);
+                let cur_conn = Arc::clone(&inflight_task);
+                let max_conn = Arc::clone(&max_task);
+                tokio::spawn(async move {
+                    let cur = cur_conn.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_conn.fetch_max(cur, Ordering::SeqCst);
+                    let mut buf = vec![0u8; 16_384];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    let kind = if request.contains("/editMessageText") {
+                        "edit"
+                    } else {
+                        "send"
+                    };
+                    log_conn.lock().unwrap().push((kind.to_string(), request));
+                    tokio::time::sleep(per_request_delay).await;
+                    let body = r#"{"ok":true,"result":{"message_id":777}}"#;
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                    cur_conn.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+        });
+
+        (base_url, log, max_inflight)
+    }
+
+    #[tokio::test]
+    async fn test_episode_dispatch_lock_serializes_concurrent_flaps_single_bubble() {
+        // Concurrent disconnect/reconnect storm hitting a slow first send
+        // (60ms): without `episode_dispatch_lock`, concurrent tasks see
+        // `message_id == None` and open duplicate bubbles or overlap edits.
+        let (base_url, log, max_inflight) =
+            start_delayed_concurrency_telegram_server(Duration::from_millis(60)).await;
+        let service = make_scripted_service(base_url);
+
+        let events = vec![
+            NotificationEvent::WebSocketDisconnected {
+                connection_index: 0,
+                reason: "reset-1".to_string(),
+            },
+            NotificationEvent::WebSocketReconnected {
+                connection_index: 0,
+                reason: Some("reset-1".to_string()),
+                attempts: 1,
+                down_secs: 1,
+            },
+            NotificationEvent::WebSocketDisconnected {
+                connection_index: 0,
+                reason: "reset-2".to_string(),
+            },
+            NotificationEvent::WebSocketReconnected {
+                connection_index: 0,
+                reason: Some("reset-2".to_string()),
+                attempts: 2,
+                down_secs: 2,
+            },
+            NotificationEvent::WebSocketDisconnected {
+                connection_index: 0,
+                reason: "reset-3".to_string(),
+            },
+        ];
+
+        // Spawn all 5 concurrently so task 2..5 arrive while task 1's send is
+        // still in flight.
+        let mut iter = events.into_iter();
+        let first_ev = iter.next().expect("first event");
+        let first = Arc::clone(&service);
+        let h0 = tokio::spawn(async move {
+            first.dispatch_episode_event(first_ev).await;
+        });
+        // Give task 0 a brief head-start to enter the first send before spawning
+        // the racing storm (still well inside its 60ms HTTP delay).
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let mut handles = vec![h0];
+        for ev in iter {
+            let svc = Arc::clone(&service);
+            handles.push(tokio::spawn(async move {
+                svc.dispatch_episode_event(ev).await;
+            }));
+        }
+        for h in handles {
+            h.await.expect("dispatch task must not panic");
+        }
+
+        assert_eq!(
+            max_inflight.load(Ordering::SeqCst),
+            1,
+            "episode_dispatch_lock must strictly serialize non-boot Telegram sends/edits"
+        );
+        let entries = log.lock().unwrap();
+        let sends = entries.iter().filter(|(k, _)| k == "send").count();
+        assert_eq!(
+            sends, 1,
+            "concurrent disconnect/reconnect flap storm must open EXACTLY ONE bubble, got {sends}"
+        );
+        assert_eq!(service.episodes.live_count(), 1);
+        let snap = service.episodes.snapshot();
+        assert_eq!(snap[0].message_id, Some(777));
+    }
+
+    #[tokio::test]
+    async fn test_episode_dispatch_lock_serializes_run_episode_tick_close_against_reopen() {
+        // Race `run_episode_tick` closing a stable `Recovering` episode (60ms
+        // HTTP edit delay) against a concurrent `WebSocketDisconnected` reopen.
+        // Because both share `episode_dispatch_lock`, peak concurrency stays 1
+        // and the close edit MUST finish before the reopen edit is sent.
+        let (base_url, log, max_inflight) =
+            start_delayed_concurrency_telegram_server(Duration::from_millis(60)).await;
+        let service = make_scripted_service(base_url.clone());
+        let key = main_feed_key();
+        let cfg = EpisodeConfig::default();
+        let long_ago = epoch_ms_now().saturating_sub(10 * 60_000);
+        let _ =
+            service
+                .episodes
+                .apply_event(key, EpisodeRole::Open, Severity::High, 0, long_ago, &cfg);
+        service.episodes.record_sent(key, Some(777), long_ago);
+        let _ = service.episodes.apply_event(
+            key,
+            EpisodeRole::Resolve,
+            Severity::Medium,
+            2,
+            long_ago.saturating_add(1_000),
+            &cfg,
+        );
+
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap();
+        let token = SecretString::from("test-bot-token".to_string());
+
+        let svc_tick = Arc::clone(&service);
+        let base_tick = base_url.clone();
+        let tick_handle = tokio::spawn(async move {
+            run_episode_tick(
+                &svc_tick.episodes,
+                &svc_tick.boot_dispatch_lock,
+                &svc_tick.episode_dispatch_lock,
+                &client,
+                &base_tick,
+                &token,
+                "123",
+                None,
+            )
+            .await;
+        });
+
+        // Let the tick acquire `episode_dispatch_lock` and start its 60ms close edit.
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        let svc_reopen = Arc::clone(&service);
+        let reopen_handle = tokio::spawn(async move {
+            svc_reopen
+                .dispatch_episode_event(NotificationEvent::WebSocketDisconnected {
+                    connection_index: 0,
+                    reason: "flap-during-close".to_string(),
+                })
+                .await;
+        });
+
+        tick_handle.await.expect("tick must not panic");
+        reopen_handle.await.expect("reopen must not panic");
+
+        assert_eq!(
+            max_inflight.load(Ordering::SeqCst),
+            1,
+            "run_episode_tick close edit and concurrent dispatch_episode_event must never overlap"
+        );
+        let entries = log.lock().unwrap();
+        assert_eq!(
+            entries.len(),
+            2,
+            "expected close edit followed by reopen edit, got {}",
+            entries.len()
+        );
+        assert_eq!(
+            entries[0].0, "edit",
+            "first call must be the green close edit"
+        );
+        assert_eq!(
+            entries[1].0, "edit",
+            "second call must reopen the SAME bubble"
+        );
+        // Final state in registry is live Down (reopened after clean close).
+        assert_eq!(service.episodes.live_count(), 1);
+    }
+
+    #[test]
+    fn test_episode_dispatch_lock_wiring_in_dispatch_and_tick() {
+        let src = include_str!("service.rs");
+        let prod = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let dispatch_start = prod
+            .find("async fn dispatch_episode_event")
+            .expect("dispatch_episode_event");
+        let dispatch_end = prod[dispatch_start..]
+            .find("async fn episode_fallback_send")
+            .map(|i| dispatch_start + i)
+            .expect("episode_fallback_send");
+        assert!(
+            prod[dispatch_start..dispatch_end].contains("episode_dispatch_lock.lock().await"),
+            "dispatch_episode_event must acquire episode_dispatch_lock"
+        );
+        let tick_start = prod
+            .find("pub(crate) async fn run_episode_tick")
+            .expect("run_episode_tick");
+        let tick_end = prod[tick_start..]
+            .find("async fn run_boot_tick")
+            .map(|i| tick_start + i)
+            .expect("run_boot_tick");
+        assert!(
+            prod[tick_start..tick_end].contains("episode_lock.lock().await"),
+            "run_episode_tick must acquire episode_lock around close/expire edits"
         );
     }
 }

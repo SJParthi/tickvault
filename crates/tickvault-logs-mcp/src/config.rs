@@ -52,24 +52,21 @@ impl Default for EndpointsConfig {
     }
 }
 
-/// legacy `_is_resolved`: set AND not a literal `${...}` placeholder.
+/// legacy `_is_resolved`: set (non-blank after trim) AND not a literal `${...}` placeholder.
 pub fn is_resolved(value: Option<&str>) -> bool {
     let Some(value) = value else { return false };
-    if value.is_empty() {
-        return false;
-    }
     let stripped = value.trim();
-    !(stripped.starts_with("${") && stripped.ends_with('}'))
+    let is_placeholder = stripped.starts_with("${") && stripped.ends_with('}');
+    !stripped.is_empty() && !is_placeholder
 }
 
-/// legacy `_endpoints_config_path`: env override wins iff set and not a
-/// placeholder; else `<repo_root>/config/claude-mcp-endpoints.toml`.
+/// legacy `_endpoints_config_path`: env override wins iff set, non-blank, and
+/// not a placeholder; else `<repo_root>/config/claude-mcp-endpoints.toml`.
 pub fn endpoints_config_path(env: &dyn Env, repo_root: &Path) -> PathBuf {
     if let Some(override_path) = env.get("TICKVAULT_MCP_ENDPOINTS_CONFIG") {
         let stripped = override_path.trim();
-        let placeholder = stripped.starts_with("${") && stripped.ends_with('}');
-        if !override_path.is_empty() && !placeholder {
-            return PathBuf::from(override_path);
+        if is_resolved(Some(stripped)) {
+            return PathBuf::from(stripped);
         }
     }
     repo_root.join("config").join("claude-mcp-endpoints.toml")
@@ -788,5 +785,84 @@ mod tests {
         let ctx = Ctx::from_process_env();
         assert!(!ctx.repo_root.as_os_str().is_empty());
         assert!(!ctx.cfg.active.is_empty());
+    }
+
+    #[test]
+    fn test_w32_a5_01_is_resolved_and_endpoints_config_path_whitespace_and_placeholder_permutations()
+     {
+        for unresolved in [
+            None,
+            Some(""),
+            Some(" "),
+            Some("\t\r\n  "),
+            Some("${}"),
+            Some("${FOO}"),
+            Some("  ${FOO}  "),
+            Some("\t${TICKVAULT_MCP_ENDPOINTS_CONFIG}\n"),
+        ] {
+            assert!(
+                !is_resolved(unresolved),
+                "expected unresolved for {unresolved:?}"
+            );
+        }
+        for resolved in [
+            Some("a"),
+            Some("  /custom/path.toml  "),
+            Some("${UNCLOSED"),
+            Some("PREFIX_${FOO}"),
+            Some("${FOO}_SUFFIX"),
+            Some("http://127.0.0.1:9000"),
+        ] {
+            assert!(is_resolved(resolved), "expected resolved for {resolved:?}");
+        }
+
+        let default_path = PathBuf::from("/repo/config/claude-mcp-endpoints.toml");
+        for blank_or_placeholder in ["", "   ", "\t\n", "${X}", "  ${TICKVAULT_CFG} \n"] {
+            let e = env(&[("TICKVAULT_MCP_ENDPOINTS_CONFIG", blank_or_placeholder)]);
+            assert_eq!(
+                endpoints_config_path(&e, Path::new("/repo")),
+                default_path,
+                "input={blank_or_placeholder:?}"
+            );
+        }
+        let padded = env(&[("TICKVAULT_MCP_ENDPOINTS_CONFIG", "  /opt/custom.toml \n")]);
+        assert_eq!(
+            endpoints_config_path(&padded, Path::new("/repo")),
+            PathBuf::from("/opt/custom.toml")
+        );
+
+        // Whitespace-only env vars must also fall through in active_profile / endpoint_url / logs_dir / logs_source / resolve_repo_root.
+        let ws_env = env(&[
+            ("TICKVAULT_MCP_PROFILE", "   \t "),
+            ("TICKVAULT_QUESTDB_URL", " \n "),
+            ("TICKVAULT_LOGS_DIR", "   "),
+            ("TICKVAULT_LOGS_SOURCE", " \t "),
+        ]);
+        let cfg = cfg_with_profile(
+            "aws-prod",
+            "aws-prod",
+            &[
+                ("questdb_url", "http://cfg:9000"),
+                ("logs_dir_local", "data/logs"),
+                ("logs_source", "http"),
+            ],
+        );
+        assert_eq!(active_profile(&ws_env, &cfg), "aws-prod");
+        assert_eq!(
+            endpoint_url(
+                &ws_env,
+                &cfg,
+                "questdb_url",
+                "TICKVAULT_QUESTDB_URL",
+                "http://default:9000",
+                None
+            ),
+            "http://cfg:9000"
+        );
+        assert_eq!(
+            logs_dir(&ws_env, &cfg, Path::new("/repo")),
+            PathBuf::from("/repo/data/logs")
+        );
+        assert_eq!(logs_source(&ws_env, &cfg), "http");
     }
 }

@@ -113,7 +113,15 @@ fn view() -> SpillSinkView {
 /// dropped (the first asserts).
 #[tokio::test]
 async fn test_regression_replay_keeps_a_muhurat_evening_row_on_a_later_day() {
-    let calendar = TradingCalendar::from_config(&shipped_trading_config()).expect("calendar");
+    let mut cfg = shipped_trading_config();
+    cfg.muhurat_trading_dates
+        .push(tickvault_common::config::MuhuratTradingEntry {
+            date: "2026-11-15".to_owned(),
+            name: "Synthetic Evening Muhurat".to_owned(),
+            session_start_ist: "18:00".to_owned(),
+            session_end_ist: "19:30".to_owned(),
+        });
+    let calendar = TradingCalendar::from_config(&cfg).expect("calendar");
     assert!(
         calendar.is_muhurat_trading_day(chrono::NaiveDate::from_ymd_opt(2026, 11, 8).expect("d")),
         "the shipped calendar must name 2026-11-08 a Muhurat date for this test"
@@ -138,7 +146,7 @@ async fn test_regression_replay_keeps_a_muhurat_evening_row_on_a_later_day() {
         std::fs::create_dir_all(&dir).expect("dir");
         let muhurat_line = format!(
             "{measurement},segment=NSE_EQ,feed=dhan security_id=1i,ltp=1.0 {}\n",
-            evening(2026, 11, 8)
+            evening(2026, 11, 15)
         );
         let ordinary_line = format!(
             "{measurement},segment=NSE_EQ,feed=dhan security_id=2i,ltp=2.0 {}\n",

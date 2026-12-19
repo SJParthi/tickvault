@@ -637,6 +637,11 @@ async fn publish<N: SnsApi>(
 /// own rules then apply).
 pub const MUHURAT_OWN_START_SLACK_MINUTES: i64 = 15;
 
+/// First-attempt start-failure page window for `muhurat_check` (Wave-32
+/// W32-A5-04: widened from 15m to 17m to absorb EventBridge cron jitter at
+/// 15-minute slot boundaries).
+pub const MUHURAT_FIRST_FAILURE_PAGE_WINDOW_MINUTES: i64 = 17;
+
 /// What `muhurat_check` does with a box after the Muhurat window, given what
 /// it read. Pure, so every branch is tested without fakes.
 #[must_use]
@@ -734,20 +739,55 @@ async fn run_muhurat_check<E: Ec2Api, S: SsmApi, N: SnsApi>(
             }
             let attempt = try_self_start(ec2, &env.instance_id).await;
             let started = attempt.started();
+            let capacity_refused =
+                attempt == StartAttempt::Failed(StartFailureKind::CapacityRefusal);
             if started {
                 info!(%box_start, "muhurat_check — box start issued for today's Muhurat session");
-            } else if now - box_start < Duration::minutes(15) {
-                // One page, at the first attempt only: later 15-minute
-                // retries log (LAMBDA-START-02) without paging again.
-                publish(
-                    sns,
-                    env,
-                    "Muhurat auto-start FAILED — box did not start",
-                    "🆘 Today is an NSE Muhurat trading day and the box did NOT start \
+            } else if now - box_start < Duration::minutes(MUHURAT_FIRST_FAILURE_PAGE_WINDOW_MINUTES)
+            {
+                // One page at the first attempt only (17-minute window absorbs
+                // up to 2 minutes of EventBridge cron jitter past a 15-minute
+                // slot): later retries log (LAMBDA-START-02) without re-paging.
+                if capacity_refused {
+                    publish(
+                        sns,
+                        env,
+                        "Muhurat auto-start REFUSED — AWS has no machines free in our zone",
+                        &format!(
+                            "🆘 Today is an NSE Muhurat trading day and the box did NOT start, \
+and this one is NOT fixable by pressing 'Start instance' or waiting for retries — \
+those will fail the same way. Amazon currently has no machine of our size free \
+in the zone our box lives in, and a stopped box can only restart in its own zone.\n\n\
+What actually fixes it: move the box to another zone (we already have space \
+reserved in all three). Be aware this REPLACES the machine and the disk does NOT \
+move with it — take a snapshot first.\n\n\
+Box: {}. Retrying is not the answer.",
+                            env.instance_id
+                        ),
+                    )
+                    .await?;
+                } else {
+                    publish(
+                        sns,
+                        env,
+                        "Muhurat auto-start FAILED — box did not start",
+                        "🆘 Today is an NSE Muhurat trading day and the box did NOT start \
 for the special session. I will retry every 15 minutes until the session \
 ends. If it keeps failing, press 'Start instance' on the portal.",
-                )
-                .await?;
+                    )
+                    .await?;
+                }
+            }
+            if capacity_refused {
+                return Ok(json!({
+                    "mode": "muhurat_check",
+                    "phase": "in_window",
+                    "state": state,
+                    "started": false,
+                    "action": "start_refused_no_capacity",
+                    "instance": env.instance_id,
+                    "remedy": "move_availability_zone",
+                }));
             }
             Ok(json!({
                 "mode": "muhurat_check", "phase": "in_window", "state": state,
@@ -3546,6 +3586,113 @@ mod tests {
         .await
         .expect("run_watchdog");
         assert_eq!(out["stopped"], json!(true));
+    }
+
+    #[tokio::test]
+    async fn test_w32_a5_04_muhurat_check_17m_jitter_window_and_capacity_refusal_alert() {
+        // MUHURAT = "2026-11-08@14:05-15:30" -> box_start = 07:35 UTC.
+        let box_start = utc(2026, 11, 8, 7, 35);
+
+        // 1) Boundary cron jitter: +15m and +16m59s MUST still page (was missed under 15m).
+        for offset in [
+            Duration::minutes(15),
+            Duration::minutes(16) + Duration::seconds(59),
+        ] {
+            let ec2 = FakeEc2::new(Some("stopped")).start_raises();
+            let sns = FakeSns::default();
+            let out = run_muhurat(MUHURAT, &ec2, &FakeSsm::empty(), &sns, box_start + offset).await;
+            assert_eq!(out["started"], json!(false));
+            assert_eq!(
+                sns.published.borrow().len(),
+                1,
+                "offset {offset:?} must page within 17m window"
+            );
+            assert!(sns.published.borrow()[0].subject.contains("Muhurat"));
+        }
+
+        // 2) Exact 17m edge and beyond: logs without paging again.
+        for offset in [Duration::minutes(17), Duration::minutes(30)] {
+            let ec2 = FakeEc2::new(Some("stopped")).start_raises();
+            let sns = FakeSns::default();
+            run_muhurat(MUHURAT, &ec2, &FakeSsm::empty(), &sns, box_start + offset).await;
+            assert!(
+                sns.published.borrow().is_empty(),
+                "offset {offset:?} must not re-page"
+            );
+        }
+
+        // 3) CapacityRefusal inside 17m window pages zone-move alert (NOT retry advice).
+        let cap_ec2 = FakeEc2::new(Some("stopped")).start_raises_with(
+            "InsufficientInstanceCapacity: no r8g.large capacity in ap-south-1b",
+        );
+        let sns = FakeSns::default();
+        let out = run_muhurat(
+            MUHURAT,
+            &cap_ec2,
+            &FakeSsm::empty(),
+            &sns,
+            box_start + Duration::minutes(16),
+        )
+        .await;
+        assert_eq!(out["mode"], json!("muhurat_check"));
+        assert_eq!(out["phase"], json!("in_window"));
+        assert_eq!(out["started"], json!(false));
+        assert_eq!(out["action"], json!("start_refused_no_capacity"));
+        assert_eq!(out["remedy"], json!("move_availability_zone"));
+        assert_eq!(sns.published.borrow().len(), 1);
+        {
+            let published = sns.published.borrow();
+            let page = &published[0];
+            assert!(page.subject.contains("Muhurat"), "{}", page.subject);
+            assert!(
+                page.subject.contains("no machines free"),
+                "{}",
+                page.subject
+            );
+            assert!(page.message.contains("zone"), "{}", page.message);
+            assert!(page.message.contains("snapshot"), "{}", page.message);
+            assert!(
+                page.message.contains("Retrying is not the answer"),
+                "{}",
+                page.message
+            );
+            assert!(
+                !page.message.contains("I will retry every 15 minutes"),
+                "capacity refusal must not promise futile retries: {}",
+                page.message
+            );
+        }
+
+        // 4) CapacityRefusal past 17m still returns typed action/remedy without duplicate page.
+        let cap_ec2_late = FakeEc2::new(Some("stopped"))
+            .start_raises_with("InsufficientInstanceCapacity: still empty");
+        let sns_late = FakeSns::default();
+        let out_late = run_muhurat(
+            MUHURAT,
+            &cap_ec2_late,
+            &FakeSsm::empty(),
+            &sns_late,
+            box_start + Duration::minutes(30),
+        )
+        .await;
+        assert_eq!(out_late["action"], json!("start_refused_no_capacity"));
+        assert_eq!(out_late["remedy"], json!("move_availability_zone"));
+        assert!(sns_late.published.borrow().is_empty());
+
+        // 5) Late evening session rolling past IST midnight: yesterday AfterWindow stops the box.
+        let late_raw = "2026-11-08@21:00-22:45"; // box_start 14:30 UTC, box_stop 18:15 UTC (23:45 IST)
+        let ec2_late = FakeEc2::new(Some("running")).launch(utc(2026, 11, 8, 14, 31));
+        let out_stop = run_muhurat(
+            late_raw,
+            &ec2_late,
+            &FakeSsm::empty(),
+            &FakeSns::default(),
+            utc(2026, 11, 8, 18, 30), // 2026-11-09 00:00 IST (15m after box_stop)
+        )
+        .await;
+        assert_eq!(out_stop["phase"], json!("after"));
+        assert_eq!(out_stop["stopped"], json!(true));
+        assert_eq!(*ec2_late.stop_calls.borrow(), vec!["i-0test".to_string()]);
     }
 
     #[test]

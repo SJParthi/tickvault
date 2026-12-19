@@ -227,11 +227,28 @@ impl CasDlqResumeStore {
         }
     }
 
+    fn is_full_for(&self, path: &Path) -> bool {
+        self.map.len() >= MAX_CAS_DLQ_RESUME_ENTRIES && !self.map.contains_key(path)
+    }
+
     fn retain_live(&mut self, live: &HashSet<&Path>) {
         if self.map.is_empty() {
             return;
         }
         self.map.retain(|p, _| live.contains(p.as_path()));
+        self.order
+            .retain(|(queued_gen, p)| self.map.get(p).is_some_and(|(g, _)| *g == *queued_gen));
+    }
+
+    fn clear_stopped_refused(&mut self, prev_streak: QuarantineStreak) {
+        if self.map.is_empty() {
+            return;
+        }
+        self.map.retain(|_, (_, state)| {
+            !state
+                .refused_status
+                .is_some_and(|st| prev_streak.stopped_for(st))
+        });
         self.order
             .retain(|(queued_gen, p)| self.map.get(p).is_some_and(|(g, _)| *g == *queued_gen));
     }
@@ -264,6 +281,13 @@ fn cas_dlq_resume_state(path: &Path) -> CasDlqResumeState {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get(path)
+}
+
+fn cas_dlq_resume_is_full_for(path: &Path) -> bool {
+    CAS_DLQ_RESUME_STATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .is_full_for(path)
 }
 
 fn set_cas_dlq_resume_state(path: &Path, state: CasDlqResumeState) {
@@ -315,10 +339,20 @@ fn cas_dlq_record_quarantine_streak(status: u16) -> (bool, u32) {
 }
 
 fn cas_dlq_reset_quarantine_streak() {
-    CAS_DLQ_QUARANTINE_STREAK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .reset();
+    let prev = {
+        let mut guard = CAS_DLQ_QUARANTINE_STREAK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let prev = *guard;
+        guard.reset();
+        prev
+    };
+    if prev.count() >= crate::tick_spill_replay::REPLAY_QUARANTINE_STREAK_STOP {
+        CAS_DLQ_RESUME_STATE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear_stopped_refused(prev);
+    }
 }
 
 fn cas_dlq_quarantine_streak_stopped_for(status: u16) -> bool {
@@ -1503,25 +1537,39 @@ pub(crate) async fn replay_cas_dlq_dir(
             match prev_state.confirm_status(&check_view) {
                 Ok(true) => {
                     if let Some(status) = prev_state.refused_status {
-                        if quarantine_cas_dlq_file(&cas_dlq_dir, &path, "refused").is_err() {
-                            break;
-                        }
-                        record_cas_dlq_rows_replayed(
-                            prev_state.pending_stock,
-                            prev_state.pending_idx_id,
-                            prev_state.pending_idx_name,
-                        );
-                        let (stopped, files_in_a_row) = cas_dlq_record_quarantine_streak(status);
-                        if stopped {
-                            error!(
-                                code = ErrorCode::CasCapture01Anomaly.code_str(),
-                                severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
-                                stage = "cas_dlq_replay_stopped",
-                                status,
-                                files_in_a_row,
-                                "CAS-CAPTURE-01: stopped Tier-3 CAS DLQ replay after consecutive permanent refusals"
+                        // Wave-32 F13 + Hostile Review #2: when the refusal streak is
+                        // already stopped and earlier chunks are DA-13b confirmed, clear
+                        // the confirmed entry and fall through to re-POST `path` from byte 0
+                        // (idempotent DEDUP UPSERT) as a live canary probe. While QuestDB
+                        // still returns `status`, the downstream streak-stopped arm keeps
+                        // `path` staged without quarantining and probes 1 file past head;
+                        // once QuestDB recovers, 204 resets the streak and drains the backlog.
+                        if cas_dlq_quarantine_streak_stopped_for(status) {
+                            forget_cas_dlq_resume_offset(&path);
+                            prev_state = CasDlqResumeState::default();
+                        } else {
+                            if quarantine_cas_dlq_file(&cas_dlq_dir, &path, "refused").is_err() {
+                                break;
+                            }
+                            record_cas_dlq_rows_replayed(
+                                prev_state.pending_stock,
+                                prev_state.pending_idx_id,
+                                prev_state.pending_idx_name,
                             );
-                            break;
+                            let (stopped, files_in_a_row) =
+                                cas_dlq_record_quarantine_streak(status);
+                            if stopped {
+                                error!(
+                                    code = ErrorCode::CasCapture01Anomaly.code_str(),
+                                    severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
+                                    stage = "cas_dlq_replay_stopped",
+                                    status,
+                                    files_in_a_row,
+                                    "CAS-CAPTURE-01: stopped Tier-3 CAS DLQ replay after consecutive permanent refusals"
+                                );
+                                break;
+                            }
+                            continue;
                         }
                     } else if prev_state.had_malformed {
                         if quarantine_cas_dlq_file(&cas_dlq_dir, &path, "corrupt").is_err() {
@@ -1532,6 +1580,7 @@ pub(crate) async fn replay_cas_dlq_dir(
                             prev_state.pending_idx_id,
                             prev_state.pending_idx_name,
                         );
+                        continue;
                     } else if let Err(err) = fs::remove_file(&path) {
                         error!(
                             code = ErrorCode::CasCapture01Anomaly.code_str(),
@@ -1541,6 +1590,7 @@ pub(crate) async fn replay_cas_dlq_dir(
                             path = %path.display(),
                             "CAS-CAPTURE-01: confirmed Tier-3 CAS DLQ file could not be unlinked"
                         );
+                        continue;
                     } else {
                         forget_cas_dlq_resume_offset(&path);
                         record_cas_dlq_rows_replayed(
@@ -1552,8 +1602,8 @@ pub(crate) async fn replay_cas_dlq_dir(
                             path = %path.display(),
                             "confirmed and removed Tier-3 CAS DLQ file after DA-13b durability lag"
                         );
+                        continue;
                     }
-                    continue;
                 }
                 Ok(false) => {
                     // Still awaiting DA-13b probes/lag; keep file intact without re-POSTing.
@@ -1594,6 +1644,14 @@ pub(crate) async fn replay_cas_dlq_dir(
                 }
                 Ok(false) => {}
             }
+        }
+
+        // Wave-32 F02: when the 256-entry resume map is full, skip untracked
+        // files (`continue`, never `break`) so already-tracked files confirm
+        // and drain instead of FIFO-evicting earlier `acked_eof` entries into
+        // an infinite re-POST livelock (mirrors `audit_spill.rs`).
+        if cas_dlq_resume_is_full_for(&path) {
+            continue;
         }
 
         let start_view = fresh_sink_view(view);
@@ -3248,5 +3306,275 @@ mod tests {
         let persisted = fs::read_to_string(&qpath).expect("below-floor quarantine file written");
         assert_eq!(persisted, "{\"line\":1}\n{\"line\":2}\n");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Wave-32 F02: with >256 (270) CAS DLQ files staged at once, the 256-entry
+    /// resume map gate (`cas_dlq_resume_is_full_for`) skips untracked files
+    /// instead of FIFO-evicting earlier `acked_eof` entries into an infinite
+    /// re-POST livelock, and drains all 270 files cleanly in 2 confirmation
+    /// waves with zero duplicate POSTs.
+    #[tokio::test]
+    async fn test_wave32_f02_over_256_cas_dlq_files_never_livelock_and_drain_cleanly() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let _streak_guard = CAS_DLQ_STREAK_TEST_LOCK.lock().await;
+        cas_dlq_reset_quarantine_streak();
+        CAS_DLQ_RESUME_STATE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .map
+            .clear();
+        CAS_DLQ_RESUME_STATE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .order
+            .clear();
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "tv-cas-dlq-w32-f02-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let spill_ticks = tmp_dir.join("spill").join("ticks");
+        let replaying_dir = dlq_root_from_spill_dir(&spill_ticks)
+            .join(CAS_DLQ_SUBDIR)
+            .join(CAS_DLQ_REPLAYING_SUBDIR);
+        fs::create_dir_all(&spill_ticks).expect("spill ticks");
+        fs::create_dir_all(&replaying_dir).expect("replaying dir");
+
+        let stock = CasStockRow::from_wire(
+            1333,
+            1,
+            1_795_447_800_000_000_000,
+            101,
+            817.80,
+            100,
+            200,
+            -100,
+            817.60,
+            true,
+            [MarketDepthLevel::default(); 5],
+        )
+        .expect("stock");
+        let mut seed_batch = StagedBatch::new();
+        seed_batch.push_extra(ExtraRow::CasStock(stock), 0);
+        assert_eq!(
+            rescue_staged_cas_to_dlq(&spill_ticks, "dhan", &seed_batch, "wave32_f02_seed", true),
+            1
+        );
+        let seed_file = cas_dlq_path_for_date(
+            &tmp_dir.join("dlq"),
+            &ist_date_from_ts_nanos(stock.ts_ist_nanos),
+        );
+        let line = fs::read(&seed_file).expect("read seeded ndjson");
+        fs::remove_file(&seed_file).expect("remove seed file");
+
+        let total_files = MAX_CAS_DLQ_RESUME_ENTRIES + 14; // 270 files
+        for i in 0..total_files {
+            let p = replaying_dir.join(format!("cas_v1-20261219-{i:04}.ndjson"));
+            fs::write(&p, &line).expect("seed cas dlq file");
+        }
+
+        let posts = Arc::new(AtomicUsize::new(0));
+        let posts_srv = Arc::clone(&posts);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let srv = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let posts_srv = Arc::clone(&posts_srv);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let _ = stream.read(&mut buf).await;
+                    posts_srv.fetch_add(1, Ordering::Relaxed);
+                    let resp =
+                        "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        let url = format!("http://{addr}/write");
+        let client = crate::http_client::build_probe_client(10).expect("client");
+        let lag = crate::wal_applied_watermark::WATERMARK_DURABILITY_LAG_SECS;
+
+        // Round 1: posts at most 256 files and skips files 257..270 without FIFO-evicting.
+        let v1 = test_view(EnsuredTables::ALL, false);
+        let _ = replay_cas_dlq_dir(&spill_ticks, &url, &client, &v1).await;
+        assert_eq!(
+            posts.load(Ordering::Relaxed),
+            MAX_CAS_DLQ_RESUME_ENTRIES,
+            "F02: must cap tracked in-flight files at 256 and skip untracked files"
+        );
+
+        // Round 2 (before confirmation): ZERO new POSTs — no livelock or eviction!
+        let _ = replay_cas_dlq_dir(&spill_ticks, &url, &client, &v1).await;
+        assert_eq!(
+            posts.load(Ordering::Relaxed),
+            MAX_CAS_DLQ_RESUME_ENTRIES,
+            "F02: unconfirmed wave must produce zero re-POSTs (no FIFO eviction livelock)"
+        );
+
+        // Round 3 (confirmed wave 1): first 256 unlink, freeing slots for the remaining 14!
+        let v2 = SpillSinkView {
+            clean_probes: v1.clean_probes + CAS_DLQ_CONFIRM_PROBES,
+            mono_secs: v1.mono_secs + lag,
+            ..v1
+        };
+        let _ = replay_cas_dlq_dir(&spill_ticks, &url, &client, &v2).await;
+        assert_eq!(
+            posts.load(Ordering::Relaxed),
+            total_files,
+            "remaining 14 files must be POSTed once first 256 confirm and free slots"
+        );
+
+        // Round 4 (confirmed wave 2): remaining 14 confirm and unlink!
+        let v3 = SpillSinkView {
+            clean_probes: v2.clean_probes + CAS_DLQ_CONFIRM_PROBES,
+            mono_secs: v2.mono_secs + lag,
+            ..v2
+        };
+        let _ = replay_cas_dlq_dir(&spill_ticks, &url, &client, &v3).await;
+        assert_eq!(
+            posts.load(Ordering::Relaxed),
+            total_files,
+            "zero duplicate POSTs across all 270 files"
+        );
+        let remaining = fs::read_dir(&replaying_dir)
+            .expect("read replaying")
+            .flatten()
+            .count();
+        assert_eq!(remaining, 0, "all 270 CAS DLQ files must be drained");
+
+        srv.abort();
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    /// Wave-32 F13: in the confirmed `refused_status` arm, files beyond the
+    /// 3-file consecutive refusal streak cap must NOT be quarantined.
+    #[tokio::test]
+    async fn test_wave32_f13_confirmed_refused_status_honors_quarantine_streak_stop() {
+        let _streak_guard = CAS_DLQ_STREAK_TEST_LOCK.lock().await;
+        cas_dlq_reset_quarantine_streak();
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "tv-cas-dlq-w32-f13-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let spill_ticks = tmp_dir.join("spill").join("ticks");
+        let cas_dir = dlq_root_from_spill_dir(&spill_ticks).join(CAS_DLQ_SUBDIR);
+        let replaying_dir = cas_dir.join(CAS_DLQ_REPLAYING_SUBDIR);
+        fs::create_dir_all(&spill_ticks).expect("spill ticks");
+        fs::create_dir_all(&replaying_dir).expect("replaying dir");
+
+        let stock = CasStockRow::from_wire(
+            1333,
+            1,
+            1_795_447_800_000_000_000,
+            101,
+            817.80,
+            100,
+            200,
+            -100,
+            817.60,
+            true,
+            [MarketDepthLevel::default(); 5],
+        )
+        .expect("stock");
+        let mut seed_batch = StagedBatch::new();
+        seed_batch.push_extra(ExtraRow::CasStock(stock), 0);
+        assert_eq!(
+            rescue_staged_cas_to_dlq(&spill_ticks, "dhan", &seed_batch, "wave32_f13_seed", true),
+            1
+        );
+        let seed_file = cas_dlq_path_for_date(
+            &tmp_dir.join("dlq"),
+            &ist_date_from_ts_nanos(stock.ts_ist_nanos),
+        );
+        let valid_line = fs::read(&seed_file).expect("read seeded ndjson");
+        fs::remove_file(&seed_file).expect("remove seed file");
+
+        let v0 = test_view(EnsuredTables::ALL, false);
+        let mut seeded = Vec::new();
+        for i in 0..5usize {
+            let p = replaying_dir.join(format!("cas_v1-20261219-{i:04}.ndjson"));
+            fs::write(&p, &valid_line).expect("seed");
+            set_cas_dlq_resume_state(
+                &p,
+                CasDlqResumeState {
+                    offset: valid_line.len() as u64,
+                    had_malformed: false,
+                    acked_eof: true,
+                    refused_status: Some(400),
+                    first_episode: v0.suspect_episodes,
+                    mono_secs: v0.mono_secs,
+                    last_ack_probes: v0.clean_probes,
+                    pending_stock: 1,
+                    pending_idx_id: 0,
+                    pending_idx_name: 0,
+                },
+            );
+            seeded.push(p);
+        }
+
+        let url = spawn_mock_write_server("HTTP/1.1 400 Bad Request").await;
+        let client = crate::http_client::build_probe_client(10).expect("client");
+        let confirmed = SpillSinkView {
+            clean_probes: v0.clean_probes + CAS_DLQ_CONFIRM_PROBES,
+            mono_secs: v0.mono_secs + crate::wal_applied_watermark::WATERMARK_DURABILITY_LAG_SECS,
+            ..v0
+        };
+
+        // Round 1: first 3 files confirm and quarantine, tripping the 3-file streak cap.
+        let _ = replay_cas_dlq_dir(&spill_ticks, &url, &client, &confirmed).await;
+        assert!(cas_dlq_quarantine_streak_stopped_for(400));
+        assert!(
+            seeded[3].exists(),
+            "file #4 must stay staged after streak cap"
+        );
+        assert!(
+            seeded[4].exists(),
+            "file #5 must stay staged after streak cap"
+        );
+
+        // Round 2: F13 check MUST prevent files #4 and #5 from quarantining while 400 persists!
+        let _ = replay_cas_dlq_dir(&spill_ticks, &url, &client, &confirmed).await;
+        assert!(
+            seeded[3].exists(),
+            "F13: file #4 must NOT be quarantined when streak is already stopped"
+        );
+        assert!(
+            seeded[4].exists(),
+            "F13: file #5 must NOT be quarantined when streak is already stopped"
+        );
+
+        // Round 3 (Wave-32 Hostile Review #2): once QuestDB recovers (204),
+        // the canary re-POST succeeds, resets the refusal streak, clears stale
+        // `refused_status` on file #5, and replays BOTH files #4 and #5!
+        let ok_url = spawn_mock_write_server("HTTP/1.1 204 No Content").await;
+        let replayed = replay_cas_dlq_dir(&spill_ticks, &ok_url, &client, &confirmed).await;
+        assert_eq!(
+            replayed, 2,
+            "recovered server must replay BOTH staged CAS DLQ files (#4 and #5)"
+        );
+        assert!(
+            !cas_dlq_quarantine_streak_stopped_for(400),
+            "recovery 204 must reset CAS DLQ quarantine streak"
+        );
+        assert!(
+            seeded[3].exists() && seeded[4].exists(),
+            "files #4 and #5 await DA-13b confirmation rather than being quarantined"
+        );
+
+        for p in &seeded {
+            forget_cas_dlq_resume_offset(p);
+        }
+        cas_dlq_reset_quarantine_streak();
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

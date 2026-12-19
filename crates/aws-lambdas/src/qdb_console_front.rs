@@ -330,7 +330,10 @@ pub fn cap_sql_rows(query: &str) -> String {
         return q;
     }
     let first = first_token_lower(&q);
-    if first == "select" || first == "with" {
+    let lowered = q.to_lowercase();
+    let is_bare_allowed_func = back_gate::leading_func_name(&lowered)
+        .is_some_and(|name| back_gate::SQL_ALLOWED_FUNCS.contains(&name));
+    if first == "select" || first == "with" || is_bare_allowed_func {
         format!("{q} LIMIT {cap}")
     } else {
         q
@@ -668,8 +671,8 @@ pub fn build_sql_raw_query(
             fwd.push((k.to_string(), s));
         }
     }
-    if path == "/exp" && !fwd.iter().any(|(k, _)| k == "limit") {
-        // Same belt-and-braces operator-control uses.
+    if (path == "/exec" || path == "/exp") && !fwd.iter().any(|(k, _)| k == "limit") {
+        // Belt-and-braces row cap on both /exec and /exp when caller omitted `limit`.
         fwd.push(("limit".to_string(), SQL_MAX_ROWS.to_string()));
     }
     Ok((capped, legacy_urlencode(&fwd)))
@@ -1111,8 +1114,8 @@ impl LiveDeps {
             Ok(out) => out
                 .parameter()
                 .and_then(|p| p.value())
-                .unwrap_or_default()
-                .to_string(),
+                .map(|v| v.trim().to_string())
+                .unwrap_or_default(),
             Err(_) => String::new(),
         }
     }
@@ -2123,10 +2126,14 @@ mod tests {
             "select * from ticks LIMIT 1000".to_string()
         )));
         assert!(fwd.contains(&("count".to_string(), "true".to_string())));
+        assert!(fwd.contains(&("limit".to_string(), SQL_MAX_ROWS.to_string())));
         assert!(!fwd.iter().any(|(k, _)| k == "evil"));
-        // Oracle byte-vector (w3-oracle.json `build_sql.exec_count` — the
-        // Legacy quote_plus wire form, '*' percent-encoded).
-        assert_eq!(raw, "query=select+%2A+from+ticks+LIMIT+1000&count=true");
+        // Wave-32 W32-A5-02: /exec without an explicit limit injects &limit=1000
+        // alongside the SQL LIMIT clause for belt-and-braces row capping.
+        assert_eq!(
+            raw,
+            "query=select+%2A+from+ticks+LIMIT+1000&count=true&limit=1000"
+        );
     }
 
     #[tokio::test]
@@ -2563,8 +2570,8 @@ mod tests {
             "unknown param must be dropped: {raw}"
         );
         assert!(
-            !raw.contains("&limit="),
-            "/exec without limit param must not inject one: {raw}"
+            raw.ends_with(&format!("&limit={SQL_MAX_ROWS}")),
+            "/exec without limit param must append limit={SQL_MAX_ROWS}: {raw}"
         );
 
         // 2) Missing limit param on /exp injects limit=SQL_MAX_ROWS.
@@ -2696,5 +2703,59 @@ mod tests {
         let root = event_full("GET", "/", None, None, None, None, false);
         let r_login = handle_core(&root, 1_700_000_000, &mut deps).await;
         assert_eq!(r_login["statusCode"], json!(401));
+    }
+
+    #[test]
+    fn test_w32_a5_02_exec_default_limit_and_bare_func_row_cap_close_bypass() {
+        // 1) cap_sql_rows caps bare SQL_ALLOWED_FUNCS when no LIMIT is present and clamps oversized LIMITs.
+        assert_eq!(cap_sql_rows("tables()"), "tables() LIMIT 1000");
+        assert_eq!(cap_sql_rows("TABLES();"), "TABLES() LIMIT 1000");
+        assert_eq!(cap_sql_rows("wal_tables()"), "wal_tables() LIMIT 1000");
+        assert_eq!(
+            cap_sql_rows("table_partitions('ticks')"),
+            "table_partitions('ticks') LIMIT 1000"
+        );
+        assert_eq!(cap_sql_rows("tables() LIMIT 5000"), "tables() LIMIT 1000");
+        assert_eq!(cap_sql_rows("tables() LIMIT 25"), "tables() LIMIT 25");
+
+        // 2) Valid bare introspection funcs build capped /exec and /exp queries that pass the VPC back gate.
+        for path in ["/exec", "/exp"] {
+            for q in ["tables()", "wal_tables()", "table_partitions('ticks')"] {
+                let mut params = Map::new();
+                params.insert("query".to_string(), json!(q));
+                let (capped, raw) = build_sql_raw_query(path, &params)
+                    .unwrap_or_else(|e| panic!("valid bare func {q} on {path} rejected: {e}"));
+                assert_eq!(capped, format!("{q} LIMIT {SQL_MAX_ROWS}"));
+                assert!(
+                    raw.ends_with(&format!("&limit={SQL_MAX_ROWS}")),
+                    "{path} {q}: missing default limit in {raw}"
+                );
+                assert_eq!(
+                    back_gate::gate("GET", path, &raw),
+                    None,
+                    "front-capped query for {q} must pass back proxy gate: {raw}"
+                );
+            }
+        }
+
+        // 3) Compound table expressions riding on bare SQL_ALLOWED_FUNCS are rejected on /exec and /exp.
+        for path in ["/exec", "/exp"] {
+            for bypass in [
+                "tables() UNION ALL SELECT * FROM ticks",
+                "tables() UNION SELECT * FROM ticks",
+                "wal_tables() JOIN ticks ON true",
+                "table_partitions('ticks') CROSS JOIN ticks",
+                "tables(), ticks",
+                "tables() EXCEPT SELECT * FROM ticks",
+                "tables() INTERSECT SELECT * FROM ticks",
+                "columns((SELECT * FROM ticks))",
+            ] {
+                let mut params = Map::new();
+                params.insert("query".to_string(), json!(bypass));
+                let err = build_sql_raw_query(path, &params)
+                    .expect_err(&format!("bypass {bypass:?} on {path} must be rejected"));
+                assert_eq!(err["statusCode"], json!(400), "{bypass}");
+            }
+        }
     }
 }

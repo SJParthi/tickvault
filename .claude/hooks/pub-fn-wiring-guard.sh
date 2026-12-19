@@ -43,7 +43,7 @@ cd "$REPO_ROOT" || { echo "FATAL: cannot cd to $REPO_ROOT — refusing to pass v
 # before calling this.
 SCOPE_FILES=""
 if [ -n "${GITHUB_BASE_REF:-}" ] && git rev-parse --verify "origin/${GITHUB_BASE_REF}" >/dev/null 2>&1; then
-  SCOPE_FILES=$(git diff --name-only "origin/${GITHUB_BASE_REF}...HEAD" -- 'crates/**/*.rs' 2>/dev/null || true)
+  SCOPE_FILES=$(git diff --name-only "origin/${GITHUB_BASE_REF}...HEAD" -- 'crates/**/*.rs') || { echo "FATAL: git diff origin/${GITHUB_BASE_REF}...HEAD failed (missing merge base?)" >&2; exit 1; }
 elif git rev-parse --verify HEAD >/dev/null 2>&1; then
   if [ -n "$(git diff --cached --name-only -- 'crates/**/*.rs' 2>/dev/null || true)" ]; then
     SCOPE_FILES=$(git diff --cached --name-only -- 'crates/**/*.rs' 2>/dev/null || true)

@@ -132,10 +132,46 @@ impl OrderCircuitBreaker {
     /// # Errors
     /// `OmsError::CircuitBreakerOpen` if the circuit is open.
     pub fn check(&self) -> Result<(), OmsError> {
+        self.check_inner().map(|_| ())
+    }
+
+    /// Cancel-safe version of [`Self::check`]: returns a [`HalfOpenProbeGuard`]
+    /// that automatically releases the `HalfOpen` probe on `Drop` if dropped
+    /// mid-`.await` without calling [`HalfOpenProbeGuard::record_success`],
+    /// [`HalfOpenProbeGuard::record_failure`], [`HalfOpenProbeGuard::release_probe`],
+    /// or [`HalfOpenProbeGuard::disarm`].
+    ///
+    /// When the breaker is `Closed`, the returned guard is disarmed so dropping
+    /// it is a no-op and can never clear another caller's `HalfOpen` probe.
+    pub fn check_guard(&self) -> Result<HalfOpenProbeGuard<'_>, OmsError> {
+        let armed = self.check_inner()?;
+        Ok(HalfOpenProbeGuard {
+            breaker: self,
+            armed,
+        })
+    }
+
+    /// Owned RAII counterpart to [`Self::check_guard`] for `&mut self` async
+    /// OMS methods where borrowing `&self.circuit_breaker` across `.await`
+    /// would conflict with `&mut self` calls.
+    pub(crate) fn check_owned_guard(
+        self: &std::sync::Arc<Self>,
+    ) -> Result<OwnedHalfOpenProbeGuard, OmsError> {
+        let armed = self.check_inner()?;
+        Ok(OwnedHalfOpenProbeGuard {
+            breaker: std::sync::Arc::clone(self),
+            armed,
+        })
+    }
+
+    /// Core check returning `Ok(true)` when this call acquired the single
+    /// `HalfOpen` probe, `Ok(false)` when admitted in `Closed` state, or
+    /// `Err(OmsError::CircuitBreakerOpen)` when rejected.
+    fn check_inner(&self) -> Result<bool, OmsError> {
         match self.state() {
             CircuitState::Closed => {
                 self.state_gauge().set(0.0_f64);
-                Ok(())
+                Ok(false)
             }
             CircuitState::HalfOpen => {
                 self.state_gauge().set(2.0_f64);
@@ -157,7 +193,7 @@ impl OrderCircuitBreaker {
                         return Err(OmsError::CircuitBreakerOpen);
                     }
                     info!("circuit breaker HALF-OPEN — allowing one probe request");
-                    Ok(())
+                    Ok(true)
                 } else {
                     warn!("circuit breaker HALF-OPEN — probe already in flight, rejecting");
                     Err(OmsError::CircuitBreakerOpen)
@@ -297,6 +333,87 @@ impl OrderCircuitBreaker {
         self.half_open_probe_sent.store(false, Ordering::Relaxed);
         self.state_gauge().set(0.0_f64);
         info!("circuit breaker manually reset to CLOSED");
+    }
+}
+
+/// Cancel-safe RAII guard for a `HalfOpen` probe acquired via
+/// [`OrderCircuitBreaker::check_guard`].
+///
+/// Automatically calls [`OrderCircuitBreaker::release_probe`] on `Drop` if the
+/// guard was armed (acquired in `HalfOpen` state) and not settled via
+/// [`Self::record_success`], [`Self::record_failure`], [`Self::release_probe`],
+/// or [`Self::disarm`]. Dropping an in-flight async future holding this guard
+/// therefore NEVER deadlocks the circuit breaker in `HalfOpen`.
+#[must_use = "dropping HalfOpenProbeGuard immediately releases the HalfOpen probe"]
+pub struct HalfOpenProbeGuard<'a> {
+    breaker: &'a OrderCircuitBreaker,
+    armed: bool,
+}
+
+impl HalfOpenProbeGuard<'_> {
+    /// Returns `true` if this guard currently owns an unsettled `HalfOpen` probe.
+    #[must_use]
+    pub fn is_armed(&self) -> bool {
+        self.armed
+    }
+
+    /// Disarms the guard without calling `release_probe()` on drop (used when
+    /// the caller settles the breaker directly via `record_success`/`record_failure`).
+    pub fn disarm(&mut self) {
+        self.armed = false;
+    }
+
+    /// Records a successful API call and disarms the guard.
+    pub fn record_success(mut self) {
+        self.armed = false;
+        self.breaker.record_success();
+    }
+
+    /// Records a failed API call and disarms the guard.
+    pub fn record_failure(mut self) {
+        self.armed = false;
+        self.breaker.record_failure();
+    }
+
+    /// Explicitly releases the `HalfOpen` probe (if armed) and disarms the guard.
+    pub fn release_probe(mut self) {
+        if self.armed {
+            self.armed = false;
+            self.breaker.release_probe();
+        }
+    }
+}
+
+impl Drop for HalfOpenProbeGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.breaker.release_probe();
+        }
+    }
+}
+
+/// Owned RAII guard for `&mut self` async OMS methods holding an
+/// `Arc<OrderCircuitBreaker>`. Releases the `HalfOpen` probe on `Drop` if
+/// dropped mid-`.await` without calling [`Self::disarm`].
+#[must_use = "dropping OwnedHalfOpenProbeGuard immediately releases the HalfOpen probe"]
+pub(crate) struct OwnedHalfOpenProbeGuard {
+    breaker: std::sync::Arc<OrderCircuitBreaker>,
+    armed: bool,
+}
+
+impl OwnedHalfOpenProbeGuard {
+    /// Disarms the guard once the caller has settled the probe outcome
+    /// (`record_success`, `record_failure`, or `release_probe`).
+    pub(crate) fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for OwnedHalfOpenProbeGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.breaker.release_probe();
+        }
     }
 }
 
@@ -935,5 +1052,85 @@ mod tests {
         assert_eq!(cb.failure_count(), 0);
         // Cached gauge handle stays bound across every state transition.
         assert!(cb.state_gauge.get().is_some());
+    }
+
+    #[test]
+    fn test_check_guard_is_armed_and_drop_releases_probe() {
+        let cb = OrderCircuitBreaker::new();
+
+        // 1. Closed state: check_guard returns disarmed guard; dropping is a no-op.
+        let closed_guard = cb.check_guard().expect("closed admits");
+        assert!(!closed_guard.is_armed());
+        drop(closed_guard);
+        assert_eq!(cb.state(), CircuitState::Closed);
+
+        // 2. HalfOpen state: check_guard acquires single probe; second check fails while held;
+        //    dropping the guard without settling automatically releases the probe!
+        cb.force_half_open_for_test();
+        {
+            let guard = cb.check_guard().expect("first HalfOpen probe admitted");
+            assert!(guard.is_armed());
+            assert!(
+                matches!(cb.check_guard(), Err(OmsError::CircuitBreakerOpen)),
+                "second probe must be rejected while first guard is held"
+            );
+            // Drop `guard` without calling record_success/record_failure/release_probe/disarm
+        }
+        // Probe must now be released, allowing a fresh probe!
+        let guard2 = cb
+            .check_guard()
+            .expect("probe must be released after prior guard dropped");
+        assert!(guard2.is_armed());
+        guard2.release_probe();
+        assert_eq!(cb.state(), CircuitState::HalfOpen);
+
+        // 3. Explicit record_failure re-arms open window and frees probe flag.
+        let guard3 = cb.check_guard().expect("probe after explicit release");
+        guard3.record_failure();
+        assert_eq!(cb.state(), CircuitState::Open);
+
+        // 4. Explicit disarm prevents Drop from clearing another probe.
+        cb.force_half_open_for_test();
+        let mut guard4 = cb.check_guard().expect("probe for disarm test");
+        assert!(guard4.is_armed());
+        guard4.disarm();
+        assert!(!guard4.is_armed());
+        drop(guard4);
+        assert!(
+            matches!(cb.check_guard(), Err(OmsError::CircuitBreakerOpen)),
+            "disarmed guard drop must NOT release the probe flag"
+        );
+        cb.release_probe();
+
+        // 5. Explicit record_success closes the breaker cleanly.
+        let guard5 = cb.check_guard().expect("probe for recovery");
+        guard5.record_success();
+        assert_eq!(cb.state(), CircuitState::Closed);
+        assert_eq!(cb.failure_count(), 0);
+    }
+
+    #[test]
+    fn test_check_owned_guard_drop_and_disarm() {
+        let cb = std::sync::Arc::new(OrderCircuitBreaker::new());
+        cb.force_half_open_for_test();
+
+        // Dropping an armed OwnedHalfOpenProbeGuard releases the probe.
+        {
+            let _guard = cb.check_owned_guard().expect("owned HalfOpen probe");
+            assert!(matches!(
+                cb.check_owned_guard(),
+                Err(OmsError::CircuitBreakerOpen)
+            ));
+        }
+        // Subsequent probe succeeds immediately.
+        let mut guard = cb
+            .check_owned_guard()
+            .expect("probe released on owned guard drop");
+        guard.disarm();
+        drop(guard);
+        // Disarmed drop did not clear the flag; explicit record_success recovers.
+        assert!(matches!(cb.check(), Err(OmsError::CircuitBreakerOpen)));
+        cb.record_success();
+        assert_eq!(cb.state(), CircuitState::Closed);
     }
 }

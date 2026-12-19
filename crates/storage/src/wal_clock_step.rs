@@ -223,7 +223,7 @@
 //! lock, only when a write is due.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
 use tracing::{info, warn};
@@ -601,8 +601,13 @@ struct LogState {
 #[derive(Debug)]
 pub(crate) struct ClockStepLog {
     state: Mutex<LogState>,
-    /// The windows changed since the last write of the file.
-    dirty: AtomicBool,
+    /// Monotonic generation bumped (under `state` lock) on every mutation that
+    /// needs persistence (Wave-32 F04).
+    mutation_gen: AtomicU64,
+    /// Highest `mutation_gen` durably written, renamed, AND directory-synced
+    /// under `persist_lock` (Wave-32 F04). Fast-path `persist_if_dirty()` skips
+    /// ONLY when `persisted_gen >= mutation_gen`.
+    persisted_gen: AtomicU64,
     /// `(file, temp file)` once bound to a WAL directory.
     paths: OnceLock<(PathBuf, PathBuf)>,
     /// A write is failing (one warning per episode).
@@ -610,7 +615,8 @@ pub(crate) struct ClockStepLog {
     /// Serializes [`Self::persist_if_dirty`] (2026-11-23, PR24a review):
     /// the tick writer, a segment rotation (WAL writer thread) and the
     /// archive verdict can each write, and two writers of the one temp file
-    /// would refuse each other. Never held with `state`'s lock.
+    /// would refuse each other. Lock order: `persist_lock -> state` (`state`
+    /// never acquires `persist_lock`).
     persist_lock: Mutex<()>,
     /// A window is recorded (kept with `state` under its lock), so the tick
     /// writer reads the clock and the frame counter only while one exists.
@@ -632,13 +638,30 @@ impl ClockStepLog {
                 follow_hi: 0,
                 lead_logged_since: 0,
             }),
-            dirty: AtomicBool::new(false),
+            mutation_gen: AtomicU64::new(0),
+            persisted_gen: AtomicU64::new(0),
             paths: OnceLock::new(),
             persist_failing: AtomicBool::new(false),
             persist_lock: Mutex::new(()),
             active: AtomicBool::new(false),
             following: AtomicBool::new(false),
         }
+    }
+
+    #[inline]
+    fn bump_mutation_gen(&self) {
+        self.mutation_gen.fetch_add(1, Ordering::AcqRel);
+    }
+
+    #[cfg(test)]
+    fn is_dirty(&self) -> bool {
+        self.persisted_gen.load(Ordering::Acquire) < self.mutation_gen.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    fn mark_clean_for_test(&self) {
+        let g = self.mutation_gen.load(Ordering::Acquire);
+        self.persisted_gen.store(g, Ordering::Release);
     }
 
     /// The recorded windows. A window is never dropped on a timer, only once
@@ -656,8 +679,19 @@ impl ClockStepLog {
     fn widen(&self, add: (u64, u64)) -> (u64, u64) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if state.windows.insert(add) {
-            self.dirty.store(true, Ordering::Release);
+            self.bump_mutation_gen();
         }
+        self.active.store(true, Ordering::Release);
+        state.windows.containing(add.1).unwrap_or(add)
+    }
+
+    /// Like [`Self::widen`] but ALWAYS bumps `mutation_gen` under `state` lock
+    /// so a rejected or boot-belt file is rewritten even if RAM already covered
+    /// `add`.
+    fn widen_force_dirty(&self, add: (u64, u64)) -> (u64, u64) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.windows.insert(add);
+        self.bump_mutation_gen();
         self.active.store(true, Ordering::Release);
         state.windows.containing(add.1).unwrap_or(add)
     }
@@ -722,7 +756,7 @@ impl ClockStepLog {
         let add = (now_nanos.min(state.follow_hi), top);
         state.windows.insert(add);
         state.follow_hi = state.windows.containing(top).map_or(top, |(_, hi)| hi);
-        self.dirty.store(true, Ordering::Release);
+        self.bump_mutation_gen();
     }
 
     /// Records the frame-counter lead episode that began at `since_nanos`
@@ -767,7 +801,7 @@ impl ClockStepLog {
                 None
             } else {
                 if state.windows.insert(window) {
-                    self.dirty.store(true, Ordering::Release);
+                    self.bump_mutation_gen();
                 }
                 self.active.store(true, Ordering::Release);
                 let holding = state.windows.containing(window.1).unwrap_or(window);
@@ -835,8 +869,7 @@ impl ClockStepLog {
             lo.min(seq.saturating_sub(CLOCK_STEP_MARGIN_NANOS)),
             hi.max(seq.saturating_add(CLOCK_STEP_MARGIN_NANOS)),
         );
-        self.widen(window);
-        self.dirty.store(true, Ordering::Release);
+        self.widen_force_dirty(window);
         warn!(
             code = tickvault_common::error_code::ErrorCode::WsSpill01WriterRespawn.code_str(),
             source = "clock_step_boot_counter_lead",
@@ -884,7 +917,7 @@ impl ClockStepLog {
         let (windows, holding) = {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             if state.windows.insert((lo, hi)) {
-                self.dirty.store(true, Ordering::Release);
+                self.bump_mutation_gen();
             }
             self.active.store(true, Ordering::Release);
             let holding = state.windows.containing(hi).unwrap_or((lo, hi));
@@ -918,7 +951,7 @@ impl ClockStepLog {
         if seen.0 <= state.follow_hi && state.follow_hi <= seen.1 {
             self.following.store(false, Ordering::Release);
         }
-        self.dirty.store(true, Ordering::Release);
+        self.bump_mutation_gen();
         self.active
             .store(state.windows.is_recorded(), Ordering::Release);
         let left = state.windows.len();
@@ -968,8 +1001,7 @@ impl ClockStepLog {
             StepFile::Rejected => {
                 let last_receipt = newest.and_then(|(_, nanos)| u64::try_from(nanos).ok());
                 let window = rejected_file_window(now_nanos, last_receipt);
-                self.widen(window);
-                self.dirty.store(true, Ordering::Release);
+                self.widen_force_dirty(window);
                 warn!(
                     code = tickvault_common::error_code::ErrorCode::WsSpill01WriterRespawn
                         .code_str(),
@@ -992,8 +1024,15 @@ impl ClockStepLog {
     }
 
     /// Writes the windows when they changed since the last write. Unbound or
-    /// unchanged: one load and nothing else. A failed write keeps it dirty
-    /// and warns once per episode. Cold (tick writer thread, once a batch).
+    /// unchanged: two atomic loads and nothing else. A failed write leaves
+    /// `persisted_gen < mutation_gen` and warns once per episode. Cold (tick
+    /// writer thread, once a batch).
+    ///
+    /// Wave-32 F04: uses monotonic `mutation_gen` / `persisted_gen` instead of
+    /// a `dirty` bool cleared before I/O, so a concurrent caller can NEVER
+    /// observe a false-clean fast path while an earlier persist is still in
+    /// flight or failing; `persisted_gen` advances ONLY after `write_fresh`,
+    /// `rename`, AND `sync_directory` all succeed under `persist_lock`.
     ///
     /// Returns `false` only when a write was needed and failed (2026-11-23,
     /// PR24a review: [`Self::record_and_persist_pending_lead`] keeps a lead
@@ -1003,17 +1042,21 @@ impl ClockStepLog {
         let Some((path, tmp)) = self.paths.get() else {
             return true;
         };
-        if !self.dirty.load(Ordering::Acquire) {
+        if self.persisted_gen.load(Ordering::Acquire) >= self.mutation_gen.load(Ordering::Acquire) {
             return true;
         }
         let _writing = self
             .persist_lock
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if !self.dirty.swap(false, Ordering::AcqRel) {
+        let (windows, target_gen) = {
+            let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            (state.windows, self.mutation_gen.load(Ordering::Acquire))
+        };
+        if self.persisted_gen.load(Ordering::Acquire) >= target_gen {
             return true;
         }
-        let bytes = encode(&self.windows());
+        let bytes = encode(&windows);
         let written = crate::wal_applied_watermark::write_fresh(tmp, &bytes)
             .and_then(|()| std::fs::rename(tmp, path))
             .and_then(|()| {
@@ -1026,13 +1069,13 @@ impl ClockStepLog {
             });
         match written {
             Ok(()) => {
+                self.persisted_gen.store(target_gen, Ordering::Release);
                 if self.persist_failing.swap(false, Ordering::AcqRel) {
                     info!(path = %path.display(), "wall clock step window is persisting again");
                 }
                 true
             }
             Err(err) => {
-                self.dirty.store(true, Ordering::Release);
                 if !self.persist_failing.swap(true, Ordering::AcqRel) {
                     warn!(
                         code = tickvault_common::error_code::ErrorCode::WsSpill01WriterRespawn
@@ -1446,19 +1489,16 @@ mod tests {
         assert!(!window_overlaps(one(&log), row_seq, row_seq));
         // Counter not ahead (within 1 s of the wall), or ahead but well under
         // the top: unchanged and not rewritten.
-        log.dirty.store(false, Ordering::Release);
+        log.mark_clean_for_test();
         log.follow_counter_lead(hms(11, 59, 50), hms(11, 59, 50) + SEC);
         log.follow_counter_lead(hms(11, 59, 50), top - 2 * CLOCK_STEP_MARGIN_NANOS);
         assert_eq!(one(&log), Some((lo, top)));
-        assert!(!log.dirty.load(Ordering::Acquire));
+        assert!(!log.is_dirty());
         // The counter comes within one margin of the top: raised over it.
         let seen = top - CLOCK_STEP_MARGIN_NANOS + SEC;
         log.follow_counter_lead(hms(11, 59, 55), seen);
         assert_eq!(one(&log), Some((lo, seen + 2 * CLOCK_STEP_MARGIN_NANOS)));
-        assert!(
-            log.dirty.load(Ordering::Acquire),
-            "the new top is persisted"
-        );
+        assert!(log.is_dirty(), "the new top is persisted");
         // Every sequence the counter reached by that batch, plus one margin
         // of later advance, is inside.
         assert!(window_overlaps(
@@ -1840,7 +1880,7 @@ mod tests {
         let log = ClockStepLog::new();
         log.note(1_000 * SEC, 1_000 * SEC, 600 * SEC);
         log.persist_if_dirty();
-        assert!(log.dirty.load(Ordering::Acquire), "kept until bound");
+        assert!(log.is_dirty(), "kept until bound");
         let dir = temp_dir("clean");
         let clean = ClockStepLog::new();
         clean.bind(&dir, 0);
@@ -1882,7 +1922,7 @@ mod tests {
         let log = ClockStepLog::new();
         assert!(!log.record_pending_lead(since, wall, seq), "still ahead");
         assert_eq!(one(&log), Some(lead_window(since, wall, seq)));
-        assert!(log.dirty.load(Ordering::Acquire));
+        assert!(log.is_dirty());
         assert!(log.active.load(Ordering::Acquire));
         assert!(log.following.load(Ordering::Acquire));
     }
@@ -1902,9 +1942,9 @@ mod tests {
         );
         let first = one(&log).expect("recorded");
         // Covered: no rewrite, no new window.
-        log.dirty.store(false, Ordering::Release);
+        log.mark_clean_for_test();
         assert!(!log.record_pending_lead(wall, wall + SEC, wall + SEC + 1));
-        assert!(!log.dirty.load(Ordering::Acquire), "already covered");
+        assert!(!log.is_dirty(), "already covered");
         assert_eq!(one(&log), Some(first));
         // The counter climbs past the top less one margin: widened.
         let high = first.1 - CLOCK_STEP_MARGIN_NANOS + SEC;
@@ -1958,7 +1998,7 @@ mod tests {
                 far + CLOCK_STEP_MARGIN_NANOS
             ))
         );
-        assert!(ahead.dirty.load(Ordering::Acquire));
+        assert!(ahead.is_dirty());
         // Below the receipt: up to 1 s is a refused anchor rewind, nothing;
         // past it, an unnoted backward step, held the same way.
         let below = ClockStepLog::new();
@@ -2063,10 +2103,7 @@ mod tests {
         std::fs::create_dir_all(failing_dir.join(CLOCK_STEP_TMP)).expect("blocker");
         std::fs::write(failing_dir.join(CLOCK_STEP_TMP).join("x"), b"x").expect("blocker");
         assert!(!failing.record_and_persist_pending_lead(since, now + 5 * SEC, now + 4 * SEC));
-        assert!(
-            failing.dirty.load(Ordering::Acquire),
-            "kept dirty for a retry"
-        );
+        assert!(failing.is_dirty(), "kept dirty for a retry");
         std::fs::remove_dir_all(failing_dir.join(CLOCK_STEP_TMP)).expect("unblock");
         assert!(failing.record_and_persist_pending_lead(since, now + 5 * SEC, now + 4 * SEC));
         let _ = std::fs::remove_dir_all(&dir);
@@ -2130,5 +2167,85 @@ mod tests {
         for d in [&dir, &first_src, &second_src] {
             let _ = std::fs::remove_dir_all(d);
         }
+    }
+
+    /// Wave-32 F04: concurrent mutators and persisters using monotonic
+    /// `mutation_gen` / `persisted_gen` never take a false-clean fast path
+    /// while a write is in flight or failing, and `persisted_gen` only reaches
+    /// `mutation_gen` once `write_fresh + rename + sync_directory` all succeed.
+    #[test]
+    fn test_wave32_f04_monotonic_gen_concurrent_persist_and_failure_retention() {
+        use std::sync::Arc;
+        let dir = temp_dir("f04-concurrent");
+        let log = Arc::new(ClockStepLog::new());
+        let base = 800_000 * SEC;
+        log.bind(&dir, base);
+
+        let mut handles = Vec::new();
+        for tid in 0..4u64 {
+            let l = Arc::clone(&log);
+            handles.push(std::thread::spawn(move || {
+                for step in 1..=30u64 {
+                    let at = base + (tid * 100 + step) * 300 * SEC;
+                    l.note_from("test", at, at, 5 * SEC);
+                    let _ = l.persist_if_dirty();
+                }
+            }));
+        }
+        for _ in 0..4 {
+            let l = Arc::clone(&log);
+            handles.push(std::thread::spawn(move || {
+                for _ in 0..40 {
+                    assert!(l.persist_if_dirty());
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("thread must not panic");
+        }
+        assert!(log.persist_if_dirty());
+        assert!(
+            !log.is_dirty(),
+            "persisted_gen must match mutation_gen after final persist"
+        );
+        assert_eq!(
+            log.persisted_gen.load(Ordering::Acquire),
+            log.mutation_gen.load(Ordering::Acquire)
+        );
+        let reloaded = ClockStepLog::new();
+        reloaded.bind(&dir, base);
+        assert_eq!(
+            list(&reloaded.windows()),
+            list(&log.windows()),
+            "disk file must match in-RAM windows exactly after concurrent stress"
+        );
+
+        // Failure path: blocking CLOCK_STEP_TMP prevents rename; persisted_gen
+        // must NOT advance even across repeated persist_if_dirty() calls.
+        let blocker = dir.join(CLOCK_STEP_TMP);
+        std::fs::create_dir_all(&blocker).expect("mkdir blocker");
+        std::fs::write(blocker.join("keep"), b"x").expect("seed blocker");
+        let gen_before = log.persisted_gen.load(Ordering::Acquire);
+        let extra = base + 999_999 * SEC;
+        log.note_from("test", extra, extra, 10 * SEC);
+        assert!(log.is_dirty());
+        assert!(!log.persist_if_dirty());
+        assert!(
+            !log.persist_if_dirty(),
+            "must NOT take false-clean fast path after failure"
+        );
+        assert_eq!(
+            log.persisted_gen.load(Ordering::Acquire),
+            gen_before,
+            "persisted_gen must NOT advance on persist error"
+        );
+        std::fs::remove_dir_all(&blocker).expect("remove blocker");
+        assert!(log.persist_if_dirty());
+        assert!(!log.is_dirty());
+        assert_eq!(
+            log.persisted_gen.load(Ordering::Acquire),
+            log.mutation_gen.load(Ordering::Acquire)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

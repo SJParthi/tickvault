@@ -640,6 +640,7 @@ fn stage_pending_files(dir: &Path) -> Vec<PathBuf> {
 
     // Move live files into staging. `rename` within one directory tree is
     // atomic, so a crash leaves the file in exactly one of the two places.
+    let mut any_moved = false;
     if let Ok(entries) = std::fs::read_dir(dir) {
         for entry in entries.flatten() {
             let path = entry.path();
@@ -663,12 +664,34 @@ fn stage_pending_files(dir: &Path) -> Vec<PathBuf> {
                 };
                 if let Err(err) = std::fs::rename(&path, &target) {
                     warn!(?path, ?err, "cannot stage seal file — retried next boot");
+                } else {
+                    any_moved = true;
                 }
                 continue;
             }
             if let Err(err) = std::fs::rename(&path, &target) {
                 warn!(?path, ?err, "cannot stage seal file — retried next boot");
+            } else {
+                any_moved = true;
             }
+        }
+    }
+    if any_moved {
+        if let Err(err) = crate::seal_spill::sync_directory(&replaying) {
+            error!(
+                code = ErrorCode::AggregatorSeal01IlpFailed.code_str(),
+                ?replaying,
+                ?err,
+                "seal replay: failed syncing replaying directory after boot staging rename"
+            );
+        }
+        if let Err(err) = crate::seal_spill::sync_directory(dir) {
+            error!(
+                code = ErrorCode::AggregatorSeal01IlpFailed.code_str(),
+                ?dir,
+                ?err,
+                "seal replay: failed syncing source directory after boot staging rename"
+            );
         }
     }
 
@@ -985,7 +1008,10 @@ fn archive_staged(path: &Path, refused: bool) -> std::io::Result<()> {
             format!("no free archive name for {path:?}"),
         ));
     };
-    std::fs::rename(path, target)
+    std::fs::rename(path, target)?;
+    crate::seal_spill::sync_directory(&archive)?;
+    crate::seal_spill::sync_directory(replaying_dir)?;
+    Ok(())
 }
 
 /// The narrow slice of [`ShadowCandleWriter`] the recovery drain needs.
@@ -1261,8 +1287,12 @@ fn read_boot_probe(
     outcome: &mut BootDrainOutcome,
 ) -> ReplayProbe {
     let reading = probe();
-    replay.observe_probe(reading, now_unix_secs);
-    if reading.suspect && outcome.files_awaiting_confirm > 0 {
+    // Wave-32 F08: a suspicion episode that started AND ended between two
+    // probe reads reports `reading.suspect == false` while incrementing
+    // `suspect_episodes`, so `observe_probe` rewinds the awaiting list and
+    // returns `rewound > 0`. Roll back boot-drain accounting on EITHER.
+    let rewound = replay.observe_probe(reading, now_unix_secs);
+    if (reading.suspect || rewound > 0) && outcome.files_awaiting_confirm > 0 {
         outcome.files_left_pending += outcome.files_awaiting_confirm;
         outcome.files_held_sink_suspect += outcome.files_awaiting_confirm;
         outcome.seals_left_pending += outcome.seals_awaiting_confirm;
@@ -2515,6 +2545,27 @@ impl MidSessionReplay {
         mono_secs: u64,
         outcome: &mut ReplayOutcome,
     ) {
+        self.advance_with_probe(
+            writer,
+            spill,
+            now_unix_secs,
+            mono_secs,
+            outcome,
+            &ReplayProbe::current,
+        );
+    }
+
+    /// Inner step engine parameterized by probe reader so unit tests can drive
+    /// pre/post flush probe transitions without mutating process-global state.
+    fn advance_with_probe<S: SealSink, F: Fn() -> ReplayProbe>(
+        &mut self,
+        writer: &mut S,
+        spill: &crate::seal_spill::SealSpillWriter,
+        now_unix_secs: i64,
+        mono_secs: u64,
+        outcome: &mut ReplayOutcome,
+        probe_fn: &F,
+    ) {
         let Some(cursor) = self.cursor.as_ref() else {
             return;
         };
@@ -2571,16 +2622,14 @@ impl MidSessionReplay {
             }
             true
         });
-        let mut post_flush_clean_delta: u64 = 0;
+        let mut post_flush_clean_probes: Option<(u64, u64)> = None;
         let mut finish_mono_secs = mono_secs;
         let appended = self.batch.len();
         if appended > 0 {
-            let wm = crate::wal_applied_watermark::applied_watermark();
-            let pre_ep = wm.suspect_episode_count();
-            let pre_clean = wm.clean_probe_count();
-            if wm.is_sink_suspect() {
+            let pre = probe_fn();
+            if pre.suspect {
                 writer.discard_pending();
-                outcome.files_rewound += self.observe_probe(ReplayProbe::current(), now_unix_secs);
+                outcome.files_rewound += self.observe_probe(pre, now_unix_secs);
                 return;
             }
             let flush_started = std::time::Instant::now();
@@ -2591,20 +2640,20 @@ impl MidSessionReplay {
                 self.note_failure(now_unix_secs);
                 return;
             }
-            // Wave-28 / Wave-31: advance monotonic finish timestamp only by
-            // flush elapsed duration and self.probe.clean_probes only by the
-            // delta observed across this flush.
+            // Wave-28 / Wave-32 F11: advance monotonic finish timestamp by
+            // flush elapsed duration and capture `post.clean_probes` for
+            // non-additive `.max(post.clean_probes)` baseline update.
             let elapsed_u64 = flush_started.elapsed().as_secs();
             let elapsed_i64 = i64::try_from(elapsed_u64).unwrap_or(0);
             finish_mono_secs = mono_secs.saturating_add(elapsed_u64);
             self.mono_secs = self.mono_secs.max(finish_mono_secs);
             let finish_now_secs = now_unix_secs.saturating_add(elapsed_i64);
-            let post = ReplayProbe::current();
-            if post.suspect || post.suspect_episodes != pre_ep {
+            let post = probe_fn();
+            if post.suspect || post.suspect_episodes != pre.suspect_episodes {
                 outcome.files_rewound += self.observe_probe(post, finish_now_secs);
                 return;
             }
-            post_flush_clean_delta = post.clean_probes.saturating_sub(pre_clean);
+            post_flush_clean_probes = Some((pre.clean_probes, post.clean_probes));
             outcome.seals_reingested += appended;
             spill.note_replay_commits(&self.batch);
         }
@@ -2628,11 +2677,14 @@ impl MidSessionReplay {
                 .min(SEAL_REPLAY_SEALS_PER_CYCLE);
         }
         if at_eof {
-            if post_flush_clean_delta > 0 {
-                self.probe.clean_probes = self
-                    .probe
-                    .clean_probes
-                    .saturating_add(post_flush_clean_delta);
+            // Wave-32 F11: replace additive clean_probes delta with monotonic
+            // `.max(post.clean_probes)` when a watcher is active (or advanced
+            // during this flush), preventing both stale under-baselining and
+            // synthetic over-inflation past real watcher counts.
+            if let Some((pre_clean, post_clean)) = post_flush_clean_probes
+                && (self.probe.is_running() || post_clean > pre_clean)
+            {
+                self.probe.clean_probes = self.probe.clean_probes.max(post_clean);
             }
             self.finish_file(path, finish_mono_secs, outcome);
         }
@@ -2903,7 +2955,7 @@ fn stage_live_spill_files(spill: &crate::seal_spill::SealSpillWriter, spill_dir:
         );
         return 0;
     }
-    spill.with_appends_paused(|| {
+    let moved = spill.with_appends_paused(|| {
         let mut moved = 0usize;
         let mut every_rename_ok = true;
         for path in &live {
@@ -2931,7 +2983,26 @@ fn stage_live_spill_files(spill: &crate::seal_spill::SealSpillWriter, spill_dir:
         // listing per staging, at most once per scan interval.
         let moved_every_live_file = every_rename_ok && !has_any_live_spill_file(spill_dir);
         (moved, moved_every_live_file)
-    })
+    });
+    if moved > 0 {
+        if let Err(err) = crate::seal_spill::sync_directory(&replaying) {
+            error!(
+                code = ErrorCode::AggregatorSeal01IlpFailed.code_str(),
+                ?replaying,
+                ?err,
+                "seal replay: failed syncing replaying directory after mid-session staging rename"
+            );
+        }
+        if let Err(err) = crate::seal_spill::sync_directory(spill_dir) {
+            error!(
+                code = ErrorCode::AggregatorSeal01IlpFailed.code_str(),
+                ?spill_dir,
+                ?err,
+                "seal replay: failed syncing source directory after mid-session staging rename"
+            );
+        }
+    }
+    moved
 }
 
 /// Short-circuit check used under the append lock (stops on the first match
@@ -6724,5 +6795,164 @@ mod tests {
         let _ = std::fs::remove_file(&blocked_spill);
         let _ = std::fs::remove_file(&blocked_dlq);
         cleanup(&spill, &dlq);
+    }
+
+    /// Wave-32 F08: a suspicion episode that started AND ended between two
+    /// boot-probe reads reports `suspect == false` while bumping
+    /// `suspect_episodes`, so `observe_probe` rewinds the awaiting list
+    /// (`rewound > 0`). `read_boot_probe` MUST roll back `files_awaiting_confirm`
+    /// and `seals_awaiting_confirm` into `files_left_pending`,
+    /// `files_held_sink_suspect`, and `seals_left_pending`.
+    #[test]
+    fn test_wave32_f08_read_boot_probe_rolls_back_on_closed_episode_rewind() {
+        let mut replay = MidSessionReplay::default();
+        let initial = ReplayProbe {
+            clean_probes: 5,
+            suspect: false,
+            expected: true,
+            suspect_episodes: 1,
+        };
+        assert_eq!(replay.observe_probe(initial, 100), 0);
+        replay.awaiting_archive.push(AwaitingArchive {
+            path: PathBuf::from("seals_v4-f08-a.bin"),
+            refused: false,
+            unrecovered: 0,
+            clean_probes_at_finish: 5,
+            first_episode: 1,
+            finished_mono_secs: 100,
+        });
+        replay.awaiting_archive.push(AwaitingArchive {
+            path: PathBuf::from("seals_v4-f08-b.bin"),
+            refused: false,
+            unrecovered: 0,
+            clean_probes_at_finish: 5,
+            first_episode: 1,
+            finished_mono_secs: 100,
+        });
+
+        let mut outcome = BootDrainOutcome {
+            files_awaiting_confirm: 2,
+            seals_awaiting_confirm: 7,
+            ..BootDrainOutcome::default()
+        };
+        // Transient episode opened AND closed: `suspect == false`, `suspect_episodes == 2`.
+        let post_closed_ep = ReplayProbe {
+            clean_probes: 6,
+            suspect: false,
+            expected: true,
+            suspect_episodes: 2,
+        };
+        let got = read_boot_probe(&|| post_closed_ep, &mut replay, 120, &mut outcome);
+        assert_eq!(got, post_closed_ep);
+        assert!(
+            replay.awaiting_archive.is_empty(),
+            "observe_probe must clear awaiting_archive on episode bump"
+        );
+        assert_eq!(outcome.files_awaiting_confirm, 0);
+        assert_eq!(outcome.seals_awaiting_confirm, 0);
+        assert_eq!(outcome.files_left_pending, 2);
+        assert_eq!(outcome.files_held_sink_suspect, 2);
+        assert_eq!(outcome.seals_left_pending, 7);
+    }
+
+    /// Wave-32 F11: `MidSessionReplay::advance` updates `self.probe.clean_probes`
+    /// via `.max(post.clean_probes)` rather than additive delta, so a running
+    /// replay whose probe is behind catches up to `post.clean_probes` AND a
+    /// replay already above `post.clean_probes` is never synthetically inflated.
+    #[test]
+    fn test_wave32_f11_advance_uses_max_clean_probes_not_additive_delta() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        struct BumpProbeOnFlushSink {
+            probes: Arc<AtomicU64>,
+        }
+        impl SealSink for BumpProbeOnFlushSink {
+            fn append_seal(&mut self, _seal: &BufferedSeal) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn flush(&mut self) -> anyhow::Result<()> {
+                // Simulate a clean probe arriving during flush!
+                self.probes.fetch_add(1, Ordering::AcqRel);
+                Ok(())
+            }
+            fn discard_pending(&mut self) {}
+        }
+
+        let (spill_dir, dlq_dir) = temp_pair("wave32-f11");
+        let spill = crate::seal_spill::SealSpillWriter::with_spill_dir_for_test(spill_dir.clone());
+        let replaying = spill_dir.join(SEAL_REPLAYING_SUBDIR);
+        std::fs::create_dir_all(&replaying).expect("mkdir replaying");
+
+        let probes = Arc::new(AtomicU64::new(10));
+        let probe_reader = {
+            let probes = Arc::clone(&probes);
+            move || ReplayProbe {
+                clean_probes: probes.load(Ordering::Acquire),
+                suspect: false,
+                expected: true,
+                suspect_episodes: 0,
+            }
+        };
+
+        // Case 1: `self.probe.clean_probes` starts at 1 (stale below global 10);
+        // flush advances watcher to 11 -> `.max(11)` catches up to 11 (NOT 1 + 1 = 2!).
+        let seal = SerializedSeal::from(&mk_seal(11, 0, TfIndex::M1, 1_716_023_700, 100.0));
+        assert!(spill.append_seal(&seal, 1_716_023_700).is_ok());
+        let staged_path = stage_pending_files(&spill_dir)
+            .pop()
+            .expect("staged file 1");
+
+        let mut replay = MidSessionReplay::default();
+        replay.observe_probe(
+            ReplayProbe {
+                clean_probes: 1,
+                suspect: false,
+                expected: true,
+                suspect_episodes: 0,
+            },
+            1_716_023_700,
+        );
+        replay.cursor = Some(ReplayCursor::new(staged_path));
+        let mut sink = BumpProbeOnFlushSink {
+            probes: Arc::clone(&probes),
+        };
+        let mut out = ReplayOutcome::default();
+        replay.advance_with_probe(
+            &mut sink,
+            &spill,
+            1_716_023_700,
+            500,
+            &mut out,
+            &probe_reader,
+        );
+        assert_eq!(
+            replay.probe.clean_probes, 11,
+            "F11: stale clean_probes must catch up via max(post.clean_probes)"
+        );
+
+        // Case 2: `self.probe.clean_probes` is already ahead at 50 while watcher
+        // moves 11 -> 12 -> `.max(12)` MUST keep 50 (NOT add +1 to become 51!).
+        let seal2 = SerializedSeal::from(&mk_seal(12, 0, TfIndex::M1, 1_716_023_760, 101.0));
+        assert!(spill.append_seal(&seal2, 1_716_023_760 + 86_400).is_ok());
+        let staged_path2 = stage_pending_files(&spill_dir)
+            .into_iter()
+            .find(|p| p != &replay.awaiting_archive[0].path)
+            .expect("staged file 2");
+        replay.probe.clean_probes = 50;
+        replay.cursor = Some(ReplayCursor::new(staged_path2));
+        replay.advance_with_probe(
+            &mut sink,
+            &spill,
+            1_716_023_760,
+            501,
+            &mut out,
+            &probe_reader,
+        );
+        assert_eq!(
+            replay.probe.clean_probes, 50,
+            "F11: max(post.clean_probes) must NEVER add a delta above an already-higher baseline"
+        );
+        cleanup(&spill_dir, &dlq_dir);
     }
 }

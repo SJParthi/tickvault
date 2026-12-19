@@ -57,36 +57,67 @@ fn ist_nanos(y: i32, mo: u32, d: u32, h: u32, m: u32) -> i64 {
 
 #[test]
 fn test_regression_row_day_had_muhurat_keeps_a_muhurat_evening_row_for_a_later_process() {
-    let calendar = TradingCalendar::from_config(&shipped_trading_config()).expect("calendar");
-    let muhurat_day = chrono::NaiveDate::from_ymd_opt(2026, 11, 8).expect("date");
+    let mut cfg = shipped_trading_config();
+    // Wave-32 [RT1-03]: `session_window` now honours each Muhurat date's own
+    // configured `(start, end)` instead of hardcoding `[18:00, 19:30)`. Add a
+    // synthetic evening Muhurat date (2026-11-15, 18:00-19:30) alongside the
+    // shipped afternoon 2026-11-08 (14:05-15:40) so we prove BOTH:
+    //  1) a later ordinary-day process keeps an evening-configured Muhurat row,
+    //  2) an afternoon-configured Muhurat date (2026-11-08) no longer spuriously
+    //     opens [18:00, 19:30) after close.
+    cfg.muhurat_trading_dates
+        .push(tickvault_common::config::MuhuratTradingEntry {
+            date: "2026-11-15".to_owned(),
+            name: "Synthetic Evening Muhurat".to_owned(),
+            session_start_ist: "18:00".to_owned(),
+            session_end_ist: "19:30".to_owned(),
+        });
+    let calendar = TradingCalendar::from_config(&cfg).expect("calendar");
+    let afternoon_muhurat_day = chrono::NaiveDate::from_ymd_opt(2026, 11, 8).expect("date");
+    let evening_muhurat_day = chrono::NaiveDate::from_ymd_opt(2026, 11, 15).expect("date");
     assert!(
-        calendar.is_muhurat_trading_day(muhurat_day),
+        calendar.is_muhurat_trading_day(afternoon_muhurat_day),
         "the shipped calendar must name 2026-11-08 a Muhurat date for this test"
     );
+    assert!(calendar.is_muhurat_trading_day(evening_muhurat_day));
     assert!(tickvault_common::market_hours::set_market_calendar_for_session(Arc::new(calendar)));
     assert!(
         !tickvault_common::muhurat::current(),
         "this process plays a replaying boot on an ordinary day"
     );
 
-    let muhurat_evening = ist_nanos(2026, 11, 8, 18, 30);
+    let muhurat_evening = ist_nanos(2026, 11, 15, 18, 30);
+    let afternoon_muhurat_late_evening = ist_nanos(2026, 11, 8, 18, 30);
     let ordinary_evening = ist_nanos(2026, 11, 9, 18, 30);
     assert!(row_day_had_muhurat(muhurat_evening));
+    assert!(row_day_had_muhurat(afternoon_muhurat_late_evening));
     assert!(!row_day_had_muhurat(ordinary_evening));
 
-    // The tick writer's gate: kept in `ticks` on its own day's flag.
+    // The tick writer's gate: kept in `ticks` on its own day's configured window.
     assert_eq!(
         verdict(muhurat_evening, Some(muhurat_evening)),
         WindowVerdict::InWindow
+    );
+    assert_eq!(
+        verdict(
+            afternoon_muhurat_late_evening,
+            Some(afternoon_muhurat_late_evening)
+        ),
+        WindowVerdict::TsOutOfWindow,
+        "2026-11-08 is configured 14:05-15:40 so 18:30 must stay closed"
     );
     assert_eq!(
         verdict(ordinary_evening, Some(ordinary_evening)),
         WindowVerdict::TsOutOfWindow
     );
     assert!(row_is_in_an_open_window(muhurat_evening));
+    assert!(!row_is_in_an_open_window(afternoon_muhurat_late_evening));
     assert!(!row_is_in_an_open_window(ordinary_evening));
     // The depth writer's arrival-clocked gate.
     assert!(arrival_row_is_in_an_open_window(muhurat_evening));
+    assert!(!arrival_row_is_in_an_open_window(
+        afternoon_muhurat_late_evening
+    ));
     assert!(!arrival_row_is_in_an_open_window(ordinary_evening));
     // The regular session is unchanged on either day.
     assert!(row_is_in_an_open_window(ist_nanos(2026, 11, 9, 10, 0)));

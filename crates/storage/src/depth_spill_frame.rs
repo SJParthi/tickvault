@@ -841,16 +841,21 @@ async fn walk_file(
                     None if live => return Walk::WaitForWriter,
                     None => (file_len, "torn_tail"),
                 };
-                if *offset < resend_through {
-                    // A rewound re-send (audit DA-13b review): these bytes
-                    // were set aside and counted on the first pass. Safe to
-                    // skip, unlike a refusal: whether bytes form a record
-                    // depends only on the bytes on disk, which a rewind does
-                    // not change.
+                if to <= resend_through {
+                    // A rewound re-send (audit DA-13b review): the entire
+                    // damaged stretch was already set aside and counted on the
+                    // first pass. Safe to skip, unlike a refusal: whether bytes
+                    // form a record depends only on the bytes on disk, which a
+                    // rewind does not change.
                     *offset = to;
                     continue;
                 }
-                match set_aside_region(dir, path, file, *offset, to) {
+                // Wave-32 F12: skip ONLY `[*offset .. to.min(resend_through)]`
+                // and quarantine/count/log `[(*offset).max(resend_through) .. to]`
+                // whenever `to > resend_through` so newly visible torn/corrupt
+                // bytes past `resend_through` are never silently dropped.
+                let fresh_from = (*offset).max(resend_through);
+                match set_aside_region(dir, path, file, fresh_from, to) {
                     Ok(bytes) => {
                         metrics::counter!(FRAMED_SET_ASIDE_COUNTER, "reason" => reason)
                             .increment(1);
@@ -863,7 +868,7 @@ async fn walk_file(
                         error!(
                             code = ErrorCode::TickSpill01FileQuarantined.code_str(),
                             path = %path.display(),
-                            offset = *offset,
+                            offset = fresh_from,
                             bytes,
                             reason,
                             "bytes in a framed depth spill file did not form a valid record (a \

@@ -3197,6 +3197,14 @@ impl MultiTfAggregator {
             // become its capture start and withhold its first bars (review
             // round 20).
             slot.replay_next_partial = 0;
+            slot.replay_open_partial = REPLAY_ALL_TF_MASK;
+            slot.replay_sealed_partial = 0;
+            slot.replay_gap_rebase_pending = false;
+            slot.replay_taint_open = 0;
+            slot.replay_taint_sealed = 0;
+            slot.replay_handover_kept = 0;
+            slot.replay_settling = false;
+            slot.replay_gap_frontier = 0;
             slot.handover_listen_pending = false;
             slot.handover_listen_secs = 0;
             slot.prev_price_untrusted = false;

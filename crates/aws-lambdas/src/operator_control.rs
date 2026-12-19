@@ -265,17 +265,37 @@ pub fn http_method(event: &Value) -> String {
     }
 }
 
+/// Case-insensitive lookup for the `Authorization` header in an event's
+/// `headers` JSON object (`authorization`, `Authorization`, `AUTHORIZATION`,
+/// etc.). Fails closed on duplicate case-variant keys by returning
+/// `Some(&Value::Null)` so neither bearer verification nor the Mini App
+/// unauthenticated exchange guard can be bypassed via header smuggling.
+pub(crate) fn authorization_header(headers: &Value) -> Option<&Value> {
+    const DUPLICATE_HEADER_SENTINEL: Value = Value::Null;
+    let obj = headers.as_object()?;
+    let mut matched: Option<&Value> = None;
+    for (k, v) in obj {
+        if k.eq_ignore_ascii_case("authorization") {
+            if matched.is_some() {
+                return Some(&DUPLICATE_HEADER_SENTINEL);
+            }
+            matched = Some(v);
+        }
+    }
+    matched
+}
+
 /// legacy: `_authorized` (handler.py:209-216) — constant-time bearer check.
-/// Header keys are lowercased by the Function URL. The legacy oracle read
-/// the secret via `_control_secret()` inside the fn (monkeypatched in
-/// tests); the Rust core takes it as a parameter and the shell passes the
-/// SSM-cached value.
+/// Header keys are matched ASCII case-insensitively so direct invokes or
+/// proxies sending `Authorization` resolve identically to API Gateway v2 /
+/// Function URLs. The legacy oracle read the secret via `_control_secret()`
+/// inside the fn (monkeypatched in tests); the Rust core takes it as a
+/// parameter and the shell passes the SSM-cached value.
 pub fn authorized(headers: &Value, secret: &str) -> bool {
     if secret.is_empty() {
         return false;
     }
-    let auth = headers
-        .get("authorization")
+    let auth = authorization_header(headers)
         .and_then(Value::as_str)
         .unwrap_or("");
     let Some(presented) = auth.strip_prefix("Bearer ") else {
@@ -1938,7 +1958,7 @@ pub async fn route<S: OpsShell>(event: &Value, shell: &S) -> Value {
     }
     let scoped = session_expiry.is_some_and(|exp| telegram_session::active(exp, now));
     if !admin && !scoped {
-        if headers.get("authorization").is_none()
+        if authorization_header(&headers).is_none()
             && let Some(raw) = telegram_session::exchange_input(event)
             && let Some(response) = telegram_session::exchange(&raw, &secret, now, shell).await
         {
@@ -2691,7 +2711,11 @@ impl AwsShell {
             .send()
             .await
         {
-            Ok(out) => out.parameter.and_then(|p| p.value).unwrap_or_default(),
+            Ok(out) => out
+                .parameter
+                .and_then(|p| p.value)
+                .map(|v| v.trim().to_string())
+                .unwrap_or_default(),
             Err(err) => {
                 tracing::warn!(param, %err, "SSM get_parameter failed; failing closed with empty value");
                 String::new()

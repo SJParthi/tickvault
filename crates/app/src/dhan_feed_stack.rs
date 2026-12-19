@@ -85,6 +85,7 @@ use std::sync::{Arc, OnceLock};
 
 pub mod cas;
 mod catchup_stop;
+pub use catchup_stop::{boot_replay_intent_for_dir, should_enter_wal_replay_or_catchup};
 // M2 (2026-10-26): a catch-up round settled segment by segment.
 mod replay_chunks;
 // Item 45a (2026-09-29): the after-close pass that writes back order-book rows
@@ -3849,6 +3850,7 @@ impl LiveIngest {
         // allocated Vec/HashMap capacity so multi-day runs never hit AGGREGATOR_MAX_SLOTS.
         self.aggregator.clear_slots_for_new_day();
         self.reset_ranking_daily();
+        self.backup.reset_daily();
         self.abandon_silence_sweep();
         let now_millis =
             u64::try_from(chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0).max(0) / 1_000_000)
@@ -14371,10 +14373,10 @@ async fn attach_depth_when_available(
                             );
                         }
                         // Keeps `remaining_main_feed_capacity` honest for the
-                        // depth half and any later reader. Without it the
-                        // used-count still describes boot-only occupancy.
+                        // depth half and any later reader. `planned`, not
+                        // `dialed` (Wave-32 F-6): `admit` spent the slots at plan time.
                         main_feed_connections_used =
-                            main_feed_connections_used.saturating_add(dialed);
+                            main_feed_connections_used.saturating_add(planned);
                         info!(
                             dialed,
                             planned,
@@ -17434,7 +17436,7 @@ pub fn refold_wal_frames(
 pub fn boot_replay_intent<T>(
     staged_frames: &[T],
 ) -> Option<tickvault_storage::archive_quiesce::ReplayIntent<'static>> {
-    (!staged_frames.is_empty()).then(tickvault_storage::archive_quiesce::intend_old_hour_replay)
+    boot_replay_intent_for_dir(staged_frames, &crate::boot_helpers::ws_wal_dir())
 }
 
 /// How long the lane keeps the boot's early replay registration while it
@@ -17929,7 +17931,15 @@ async fn run_dhan_feed_stack(mut params: DhanFeedStackParams) {
     // Whether the boot pass archived its segments. If not, they stay staged
     // and catch-up round 0 reads the same frames again (review round 7).
     let mut boot_refold_confirmed = false;
-    if !params.wal_replay_live_feed.is_empty() {
+    let has_boot_frames = !params.wal_replay_live_feed.is_empty();
+    let backlog_segments = (!has_boot_frames)
+        .then(|| {
+            tickvault_storage::wal_unapplied_ranges::backlog_segments(
+                &crate::boot_helpers::ws_wal_dir(),
+            )
+        })
+        .flatten();
+    if should_enter_wal_replay_or_catchup(has_boot_frames, backlog_segments) {
         // PR AA review (owner Quote 51): register this replay with the
         // archive quiesce lock for the boot refold AND the catch-up drain
         // below. The archiver finishes the partition it may already hold and
@@ -18014,27 +18024,33 @@ async fn run_dhan_feed_stack(mut params: DhanFeedStackParams) {
         // them. 09:00 to 15:40 IST it only tries (the morning boot never
         // waits on an archive); outside it waits at most 60 s. Released
         // right after the refold's flush and ack (`drop` below the chain).
-        let boot_quiesce = if seal_writer_ready && !shutdown_requested() && boot_tables_keyed {
-            tickvault_storage::archive_quiesce::archive_quiesce_for_replay(
-                now_ist_secs_of_day(),
-                tickvault_storage::archive_quiesce::QuiesceWriter::BootRefold,
-            )
-            .await
-        } else {
-            None
-        };
+        let boot_quiesce =
+            if has_boot_frames && seal_writer_ready && !shutdown_requested() && boot_tables_keyed {
+                tickvault_storage::archive_quiesce::archive_quiesce_for_replay(
+                    now_ist_secs_of_day(),
+                    tickvault_storage::archive_quiesce::QuiesceWriter::BootRefold,
+                )
+                .await
+            } else {
+                None
+            };
         if !seal_writer_ready {
             error!(
                 code = ErrorCode::WsGapConnectionState.code_str(),
                 source = "refold_no_seal_writer",
                 frames = params.wal_replay_live_feed.len(),
+                backlog_segments = ?backlog_segments,
                 waited_ms = SEAL_WRITER_WAIT_ATTEMPTS * SEAL_WRITER_WAIT_INTERVAL_MS,
                 "the seal writer is not installed, so any candle this refold sealed would \
                  be dropped with nothing to absorb it. REFUSING to fold. The WAL segments \
                  stay unconfirmed and the next boot will re-stage them — the frames are \
                  not lost, the recovery is deferred."
             );
-            report_unfolded_wal_frames(&params.wal_replay_live_feed, "seal_writer_missing");
+            if has_boot_frames {
+                report_unfolded_wal_frames(&params.wal_replay_live_feed, "seal_writer_missing");
+            }
+        } else if !has_boot_frames {
+            // Backlog-only entry (Wave-32 F-4): seal writer is installed; proceed to catch-up drain.
         } else if shutdown_requested() {
             // A stop before the boot refold (2026-10-10): fold nothing. The
             // staged segments are not confirmed, so they stay in the replay
@@ -18332,7 +18348,10 @@ async fn run_dhan_feed_stack(mut params: DhanFeedStackParams) {
             std::path::Path::new("/proc/meminfo"),
         )
         .bytes();
-        while rounds < WAL_CATCHUP_MAX_ROUNDS && tokio::time::Instant::now() < catchup_deadline {
+        while seal_writer_ready
+            && rounds < WAL_CATCHUP_MAX_ROUNDS
+            && tokio::time::Instant::now() < catchup_deadline
+        {
             // APPLY-LAG PACING (45c) — checked BEFORE the round. While the
             // watcher reports QuestDB apply lag growing, wait in short steps
             // instead of adding another 512 MiB of replay to its backlog. The

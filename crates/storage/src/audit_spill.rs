@@ -781,6 +781,10 @@ impl AuditSpillConfirmMap {
         self.entries.remove(path);
     }
 
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
     fn is_full(&self) -> bool {
         self.entries.len() >= MAX_AUDIT_SPILL_CONFIRM_ENTRIES
     }
@@ -792,6 +796,18 @@ impl AuditSpillConfirmMap {
         } else {
             false
         }
+    }
+
+    fn clear_stopped_refused(&mut self, prev_streak: QuarantineStreak) {
+        self.entries.retain(|path, ack| {
+            let stale = ack
+                .refused_status
+                .is_some_and(|st| streak_already_stopped_for(prev_streak, st));
+            if stale {
+                forget_audit_rejected_high_water(path);
+            }
+            !stale
+        });
     }
 }
 
@@ -1037,6 +1053,11 @@ async fn drain_with_streak_and_view(
         if !files.is_empty() {
             outcome.failed = true;
         }
+        // Wave-32 F15: preserve awaiting-confirm count during an active outage
+        // so `tv_audit_spill_awaiting_confirm_files` never drops to 0.
+        if let Some(map) = confirm.as_deref() {
+            outcome.files_awaiting_confirm = map.len() as u64;
+        }
         return outcome;
     }
     // B1 review 2: whether this round already kept a refused head file in
@@ -1058,85 +1079,98 @@ async fn drain_with_streak_and_view(
             match ack.confirm_status(v) {
                 Ok(true) => {
                     if let Some(status) = ack.refused_status {
-                        match crate::off_worker::off_worker(|| quarantine(dir, &path)) {
-                            Ok(target) => {
-                                map.remove(&path);
-                                forget_audit_rejected_high_water(&path);
-                                let landed = ack.accepted_rows.min(ack.rows_in_file);
-                                if landed > 0 {
-                                    outcome.rows_replayed =
-                                        outcome.rows_replayed.saturating_add(landed);
+                        // Wave-32 F13 + Hostile Review #2: when the refusal streak is
+                        // already stopped and earlier chunks are DA-13b confirmed, clear
+                        // the confirmed entry and fall through to re-POST `path` as a
+                        // live canary probe: while QuestDB still refuses with `status`,
+                        // the downstream `streak_already_stopped_for` arm keeps `path`
+                        // staged without quarantining and probes 1 file past head; once
+                        // QuestDB recovers, 204 resets the streak and drains the backlog.
+                        if streak_already_stopped_for(*streak, status) {
+                            map.remove(&path);
+                            forget_audit_rejected_high_water(&path);
+                        } else {
+                            match crate::off_worker::off_worker(|| quarantine(dir, &path)) {
+                                Ok(target) => {
+                                    map.remove(&path);
+                                    forget_audit_rejected_high_water(&path);
+                                    let landed = ack.accepted_rows.min(ack.rows_in_file);
+                                    if landed > 0 {
+                                        outcome.rows_replayed =
+                                            outcome.rows_replayed.saturating_add(landed);
+                                        metrics::counter!(
+                                            "tv_audit_spill_replayed_rows_total",
+                                            "table" => name
+                                        )
+                                        .increment(landed);
+                                    }
+                                    let lost_rows = ack.rows_in_file.saturating_sub(landed);
+                                    outcome.files_quarantined =
+                                        outcome.files_quarantined.saturating_add(1);
                                     metrics::counter!(
-                                        "tv_audit_spill_replayed_rows_total",
+                                        "tv_audit_spill_quarantined_rows_total",
                                         "table" => name
                                     )
-                                    .increment(landed);
-                                }
-                                let lost_rows = ack.rows_in_file.saturating_sub(landed);
-                                outcome.files_quarantined =
-                                    outcome.files_quarantined.saturating_add(1);
-                                metrics::counter!(
-                                    "tv_audit_spill_quarantined_rows_total",
-                                    "table" => name
-                                )
-                                .increment(lost_rows);
-                                if table.counts_as_order_chain_loss() {
-                                    metrics::counter!(
-                                        CHAIN_LOST_COUNTER,
-                                        "source" => table.lost_source()
-                                    )
                                     .increment(lost_rows);
-                                }
-                                error!(
-                                    code = code,
-                                    table = name,
-                                    status,
-                                    rows = lost_rows,
-                                    accepted_rows = landed,
-                                    path = %target.display(),
-                                    "{code}: DA-13b confirmed earlier chunks; quarantined permanently refused audit spill file ({lost_rows} row(s) set aside, not deleted)"
-                                );
-                                if streak.record(status) {
-                                    outcome.stopped_on_refusal_streak = true;
-                                    outcome.failed = true;
+                                    if table.counts_as_order_chain_loss() {
+                                        metrics::counter!(
+                                            CHAIN_LOST_COUNTER,
+                                            "source" => table.lost_source()
+                                        )
+                                        .increment(lost_rows);
+                                    }
                                     error!(
                                         code = code,
                                         table = name,
                                         status,
-                                        "{code}: QuestDB refused several {name} spill files in a row the same way; the round stops and the rest of the backlog waits on disk for a fix instead of being set aside"
+                                        rows = lost_rows,
+                                        accepted_rows = landed,
+                                        path = %target.display(),
+                                        "{code}: DA-13b confirmed earlier chunks; quarantined permanently refused audit spill file ({lost_rows} row(s) set aside, not deleted)"
                                     );
+                                    if streak.record(status) {
+                                        outcome.stopped_on_refusal_streak = true;
+                                        outcome.failed = true;
+                                        error!(
+                                            code = code,
+                                            table = name,
+                                            status,
+                                            "{code}: QuestDB refused several {name} spill files in a row the same way; the round stops and the rest of the backlog waits on disk for a fix instead of being set aside"
+                                        );
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                Err(err) => {
+                                    error!(
+                                        code = code,
+                                        table = name,
+                                        status,
+                                        path = %path.display(),
+                                        %err,
+                                        "{code}: confirmed partially-accepted refused audit spill file could not be set aside — stopping round"
+                                    );
+                                    outcome.failed = true;
                                     break;
                                 }
-                                continue;
-                            }
-                            Err(err) => {
-                                error!(
-                                    code = code,
-                                    table = name,
-                                    status,
-                                    path = %path.display(),
-                                    %err,
-                                    "{code}: confirmed partially-accepted refused audit spill file could not be set aside — stopping round"
-                                );
-                                outcome.failed = true;
-                                break;
                             }
                         }
+                    } else {
+                        if finalize_accepted_file(
+                            &path,
+                            table,
+                            ack.rows_in_file,
+                            ack.rejected_rows,
+                            &mut outcome,
+                        )
+                        .await
+                        .is_err()
+                        {
+                            break;
+                        }
+                        map.remove(&path);
+                        continue;
                     }
-                    if finalize_accepted_file(
-                        &path,
-                        table,
-                        ack.rows_in_file,
-                        ack.rejected_rows,
-                        &mut outcome,
-                    )
-                    .await
-                    .is_err()
-                    {
-                        break;
-                    }
-                    map.remove(&path);
-                    continue;
                 }
                 Ok(false) => {
                     outcome.files_awaiting_confirm =
@@ -1150,6 +1184,9 @@ async fn drain_with_streak_and_view(
                         "QuestDB suspicion episode began before audit spill ACK was confirmed; re-POSTing file (DEDUP UPSERT idempotent)"
                     );
                     map.remove(&path);
+                    // Wave-32 F06: clear rejected high-water on suspicion rewind so
+                    // rows returning 400 after rewind are never silently dropped.
+                    forget_audit_rejected_high_water(&path);
                 }
             }
         }
@@ -1207,7 +1244,11 @@ async fn drain_with_streak_and_view(
         advance_audit_rejected_high_water(&path, chunk_hw);
         match verdict {
             PostVerdict::Accepted { rejected_rows } => {
+                let prev_streak = *streak;
                 streak.reset();
+                if let Some(map) = confirm.as_deref_mut() {
+                    map.clear_stopped_refused(prev_streak);
+                }
                 if probed_past_head {
                     // The probe landed: this round did not stop on the streak.
                     outcome.stopped_on_refusal_streak = false;
@@ -1217,6 +1258,8 @@ async fn drain_with_streak_and_view(
                     let post = fresh_sink_view(v);
                     let pre_ep = pre_post.map_or(post.suspect_episodes, |p| p.suspect_episodes);
                     if post.suspect || post.suspect_episodes != pre_ep {
+                        // Wave-32 F06: clear rejected high-water on suspicion rewind.
+                        forget_audit_rejected_high_water(&path);
                         outcome.failed = true;
                         break;
                     }
@@ -1285,6 +1328,8 @@ async fn drain_with_streak_and_view(
                             path = %path.display(),
                             "QuestDB turned suspect before audit spill refusal on partially-accepted file; keeping file staged instead of quarantining"
                         );
+                        // Wave-32 F06: clear rejected high-water on suspicion rewind.
+                        forget_audit_rejected_high_water(&path);
                         outcome.failed = true;
                         break;
                     }
@@ -1381,6 +1426,11 @@ async fn drain_with_streak_and_view(
                 break;
             }
         }
+    }
+    // Wave-32 F15: preserve accurate awaiting-confirm count even when the loop
+    // broke early (transient failure, suspicion flip, or refusal streak stop).
+    if let Some(map) = confirm.as_deref() {
+        outcome.files_awaiting_confirm = outcome.files_awaiting_confirm.max(map.len() as u64);
     }
     outcome
 }
@@ -1655,7 +1705,8 @@ async fn run_drain_loop(dir: PathBuf, table: AuditSpillTable, url: String, quest
     loop {
         // Directory scans run off the shared worker (sweep S5): a slow disk
         // must not hold the worker the frame drain and the readers use.
-        if crate::off_worker::off_worker(|| list_spill_files(&dir)).is_empty() {
+        let listed = crate::off_worker::off_worker(|| list_spill_files(&dir));
+        if listed.is_empty() {
             ensured = false;
             confirm.entries.clear();
             record_audit_spill_awaiting_confirm(table, 0);
@@ -1684,8 +1735,12 @@ async fn run_drain_loop(dir: PathBuf, table: AuditSpillTable, url: String, quest
                 )
                 .await
             } else {
+                // Wave-32 F15: preserve the accurate awaiting-confirm count
+                // while table ensure is failing during an outage.
+                confirm.prune_absent(&listed);
                 AuditDrainOutcome {
                     failed: true,
+                    files_awaiting_confirm: confirm.len() as u64,
                     ..AuditDrainOutcome::default()
                 }
             };
@@ -2856,6 +2911,321 @@ mod tests {
         assert!(list_spill_files(tmp.path()).is_empty());
 
         srv.abort();
+    }
+
+    /// Wave-32 F06: DA-13b suspicion rewind MUST clear
+    /// `audit_rejected_high_water(&path)` so rows that return 400 after rewind
+    /// are isolated and written to `.rejected-lines` instead of being silently
+    /// dropped as `<= chunk_hw`.
+    #[tokio::test]
+    async fn test_wave32_f06_suspicion_rewind_forgets_rejected_high_water() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let tmp = TestDir::new();
+        let spill = AuditSpill::in_dir(AuditSpillTable::OrderAudit, tmp.path().to_path_buf());
+        let payload = b"order_audit,tag=ok a=0i 50\norder_audit,tag=good a=1i 100\norder_audit,tag=bad a=2i 200\n";
+        assert!(spill.spill(payload, 3).is_ok());
+
+        let reject_good_too = Arc::new(AtomicBool::new(false));
+        let reject_good_srv = Arc::clone(&reject_good_too);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let reject_good_srv = Arc::clone(&reject_good_srv);
+                tokio::spawn(async move {
+                    let mut req = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    let mut header_end = None;
+                    let mut content_len = 0usize;
+                    while let Ok(n) = sock.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        req.extend_from_slice(&buf[..n]);
+                        if header_end.is_none()
+                            && let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n")
+                        {
+                            header_end = Some(pos + 4);
+                            let hdr = String::from_utf8_lossy(&req[..pos]);
+                            for line in hdr.lines() {
+                                if let Some(v) =
+                                    line.to_ascii_lowercase().strip_prefix("content-length:")
+                                {
+                                    content_len = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                        if let Some(end) = header_end
+                            && req.len() >= end + content_len
+                        {
+                            break;
+                        }
+                    }
+                    let body = header_end.map_or(&[][..], |e| &req[e..]);
+                    let bad = body.windows(7).any(|w| w == b"tag=bad")
+                        || (reject_good_srv.load(Ordering::Acquire)
+                            && body.windows(8).any(|w| w == b"tag=good"));
+                    let resp = if bad {
+                        "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    } else {
+                        "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        let url = format!("http://{addr}/write?precision=n");
+        let client = Client::builder()
+            .timeout(std::time::Duration::from_secs(10))
+            .build()
+            .unwrap();
+        let lag = crate::wal_applied_watermark::WATERMARK_DURABILITY_LAG_SECS;
+        let v0 = SpillSinkView {
+            suspect: false,
+            clean_probes: 10,
+            suspect_episodes: 0,
+            episode_start: None,
+            now_unix_secs: 1_000,
+            mono_secs: 1_000,
+            live: false,
+            market_data_floor_unix_nanos: None,
+            ensured_tables: crate::ilp_table_gate::EnsuredTables::ALL,
+        };
+        let mut streak = QuarantineStreak::default();
+        let mut confirm = AuditSpillConfirmMap::default();
+        let file = list_spill_files(tmp.path()).pop().unwrap();
+
+        // Round 1: isolates `tag=bad` -> advances `audit_rejected_high_water(&file)` to payload.len().
+        let r1 = drain_with_streak_and_view(
+            tmp.path(),
+            AuditSpillTable::OrderAudit,
+            &url,
+            &client,
+            &mut streak,
+            Some(&v0),
+            Some(&mut confirm),
+        )
+        .await;
+        assert_eq!(r1.files_awaiting_confirm, 1);
+        assert_eq!(audit_rejected_high_water(&file), payload.len());
+
+        // Clear the `.rejected-lines` file and make `tag=good` (at offset < old_hw!)
+        // ALSO return 400 after the suspicion rewind — proving F06 resets high-water
+        // so rows returning 400 after rewind are NEVER silently dropped!
+        let rej = tmp.path().join(QUARANTINE_DIR).join(format!(
+            "{}{}",
+            file.file_name().unwrap().to_str().unwrap(),
+            crate::tick_spill_replay::REJECTED_LINES_SUFFIX
+        ));
+        let _ = std::fs::remove_file(&rej);
+        reject_good_too.store(true, Ordering::Release);
+
+        // Round 2: suspicion episode fires before confirmation -> rewinds AND clears high-water.
+        let v_rewind = SpillSinkView {
+            suspect_episodes: v0.suspect_episodes + 1,
+            ..v0
+        };
+        let r2 = drain_with_streak_and_view(
+            tmp.path(),
+            AuditSpillTable::OrderAudit,
+            &url,
+            &client,
+            &mut streak,
+            Some(&v_rewind),
+            Some(&mut confirm),
+        )
+        .await;
+        assert_eq!(r2.files_awaiting_confirm, 1);
+        assert!(
+            rej.exists(),
+            "F06: after suspicion rewind, 400 rows MUST be written to .rejected-lines (not silently skipped by stale chunk_hw)"
+        );
+        let rej_text = std::fs::read_to_string(&rej).expect("read rejected-lines");
+        assert!(
+            rej_text.contains("tag=good"),
+            "missing tag=good: {rej_text}"
+        );
+        assert!(rej_text.contains("tag=bad"), "missing tag=bad: {rej_text}");
+
+        // Round 3: confirm and clean up.
+        let v_ok = SpillSinkView {
+            clean_probes: v_rewind.clean_probes + AUDIT_SPILL_CONFIRM_PROBES,
+            mono_secs: v_rewind.mono_secs + lag,
+            now_unix_secs: v_rewind.now_unix_secs + lag,
+            ..v_rewind
+        };
+        let r3 = drain_with_streak_and_view(
+            tmp.path(),
+            AuditSpillTable::OrderAudit,
+            &url,
+            &client,
+            &mut streak,
+            Some(&v_ok),
+            Some(&mut confirm),
+        )
+        .await;
+        assert_eq!(r3.files_replayed, 1);
+        assert_eq!(r3.rows_isolated, 2);
+        srv.abort();
+    }
+
+    /// Wave-32 F13 + F15: confirmed `refused_status` honors refusal streak stop,
+    /// and early returns (`view.suspect` / early loop break) preserve the
+    /// tracker's accurate `files_awaiting_confirm` count instead of dropping to 0.
+    #[tokio::test]
+    async fn test_wave32_f13_and_f15_confirmed_refused_streak_stop_and_suspect_awaiting_count() {
+        let tmp = TestDir::new();
+        let spill = AuditSpill::in_dir(AuditSpillTable::OrderAudit, tmp.path().to_path_buf());
+        for i in 0..4u64 {
+            assert!(
+                spill
+                    .spill(format!("order_audit a={i}i {i}\n").as_bytes(), 1)
+                    .is_ok()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let files = list_spill_files(tmp.path());
+        assert_eq!(files.len(), 4);
+
+        let lag = crate::wal_applied_watermark::WATERMARK_DURABILITY_LAG_SECS;
+        let v0 = SpillSinkView {
+            suspect: false,
+            clean_probes: 10,
+            suspect_episodes: 0,
+            episode_start: None,
+            now_unix_secs: 1_000,
+            mono_secs: 1_000,
+            live: false,
+            market_data_floor_unix_nanos: None,
+            ensured_tables: crate::ilp_table_gate::EnsuredTables::ALL,
+        };
+        let mut confirm = AuditSpillConfirmMap::default();
+        for f in &files {
+            assert!(confirm.insert_bounded(
+                f.clone(),
+                AuditSpillAckState {
+                    first_episode: v0.suspect_episodes,
+                    mono_secs: v0.mono_secs,
+                    last_ack_probes: v0.clean_probes,
+                    rejected_rows: 0,
+                    rows_in_file: 1,
+                    refused_status: Some(400),
+                    accepted_rows: 1,
+                },
+            ));
+        }
+        let client = Client::builder()
+            .timeout(std::time::Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let mut streak = QuarantineStreak::default();
+
+        // F15: during active outage (`view.suspect == true`), early return MUST
+        // preserve `files_awaiting_confirm == 4` (never drop to 0!).
+        let v_suspect = SpillSinkView {
+            suspect: true,
+            ..v0
+        };
+        let out_suspect = drain_with_streak_and_view(
+            tmp.path(),
+            AuditSpillTable::OrderAudit,
+            "http://127.0.0.1:1/write",
+            &client,
+            &mut streak,
+            Some(&v_suspect),
+            Some(&mut confirm),
+        )
+        .await;
+        assert!(out_suspect.failed);
+        assert_eq!(
+            out_suspect.files_awaiting_confirm, 4,
+            "F15: active suspicion outage must NOT drop files_awaiting_confirm to 0"
+        );
+
+        // F13: pre-trip streak to 3 with status 400, then run confirmed view
+        // against a server still returning 400 -> NONE of the 4 confirmed
+        // refused files may be quarantined (canary re-POST hits 400 and stays
+        // staged), AND `files_awaiting_confirm` reports the untouched remaining files!
+        let status_code = std::sync::Arc::new(std::sync::atomic::AtomicU16::new(400));
+        let status_for_srv = std::sync::Arc::clone(&status_code);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let _srv = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            while let Ok((mut s, _)) = listener.accept().await {
+                let st = status_for_srv.load(std::sync::atomic::Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = s.read(&mut buf).await;
+                    let resp = if st == 204 {
+                        "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    } else {
+                        "HTTP/1.1 400 Bad Request\r\nContent-Length: 10\r\nConnection: close\r\n\r\nbad schema"
+                    };
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        let srv_url = format!("http://{addr}/write");
+        assert!(!streak.record(400));
+        assert!(!streak.record(400));
+        assert!(streak.record(400));
+        let v_confirmed = SpillSinkView {
+            clean_probes: v0.clean_probes + AUDIT_SPILL_CONFIRM_PROBES,
+            mono_secs: v0.mono_secs + lag,
+            now_unix_secs: v0.now_unix_secs + lag,
+            ..v0
+        };
+        let out_stopped = drain_with_streak_and_view(
+            tmp.path(),
+            AuditSpillTable::OrderAudit,
+            &srv_url,
+            &client,
+            &mut streak,
+            Some(&v_confirmed),
+            Some(&mut confirm),
+        )
+        .await;
+        assert_eq!(
+            out_stopped.files_quarantined, 0,
+            "F13: confirmed refused_status files must NOT quarantine when streak is already stopped"
+        );
+        assert!(out_stopped.stopped_on_refusal_streak);
+        assert_eq!(list_spill_files(tmp.path()).len(), 4);
+
+        // Wave-32 Hostile Review #2: once QuestDB recovers (204), the next
+        // drain round MUST re-POST the staged files, reset the streak, and
+        // drain the backlog (never permanently wedged with zero HTTP traffic).
+        status_code.store(204, std::sync::atomic::Ordering::SeqCst);
+        let out_recovered = drain_with_streak_and_view(
+            tmp.path(),
+            AuditSpillTable::OrderAudit,
+            &srv_url,
+            &client,
+            &mut streak,
+            Some(&v_confirmed),
+            Some(&mut confirm),
+        )
+        .await;
+        assert!(
+            !out_recovered.stopped_on_refusal_streak,
+            "recovery 204 must clear refusal streak"
+        );
+        assert!(
+            !streak_already_stopped_for(streak, 400),
+            "streak counter must reset on recovery 204"
+        );
+        assert_eq!(
+            out_recovered.files_awaiting_confirm, 4,
+            "all 4 recovered files must enter confirmation map"
+        );
     }
 }
 

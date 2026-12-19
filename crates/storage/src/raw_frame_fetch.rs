@@ -216,6 +216,13 @@ pub fn gunzip_to(src: &Path, dst: &Path) -> Result<u64> {
         bail!("create {} (already exists)", dst.display());
     }
     let input = std::fs::File::open(src).with_context(|| format!("open {}", src.display()))?;
+    let src_len = input
+        .metadata()
+        .with_context(|| format!("stat {}", src.display()))?
+        .len();
+    if src_len == 0 {
+        bail!("refusing 0-byte gzip input {}", src.display());
+    }
     let mut dec = flate2::read::MultiGzDecoder::new(std::io::BufReader::new(input));
     let base_name = dst
         .file_name()

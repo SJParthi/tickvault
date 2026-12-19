@@ -176,9 +176,21 @@ impl ClosePlan {
         }
         if let [a, b] = &mut plan.sessions
             && plan.len == 2
-            && b.0 < a.0
         {
-            std::mem::swap(a, b);
+            if b.0 < a.0 {
+                std::mem::swap(a, b);
+            }
+            // Wave-32 Hostile Review #2: a configured Muhurat session that
+            // overlaps or abuts `[09:00, 15:45)` (e.g. `(09:00, 16:00)` or
+            // `(08:00, 18:00)`) forms ONE continuous trading session. Merging
+            // in place keeps `plan.sessions` strictly disjoint so
+            // `close_seal_cutoff` never force-seals live Muhurat bars at
+            // `15:45 + delay` and never drops the true end-of-session close.
+            if b.0 <= a.1 {
+                a.1 = a.1.max(b.1);
+                *b = (0, 0);
+                plan.len = 1;
+            }
         }
         plan
     }

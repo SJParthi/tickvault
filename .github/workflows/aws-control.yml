@@ -72,6 +72,7 @@ jobs:
   preflight:
     name: Check creds present
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     outputs:
       ready: ${{ steps.c.outputs.ready }}
     steps:
@@ -90,6 +91,7 @@ jobs:
   control:
     name: ${{ github.event.inputs.action }}
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     needs: preflight
     if: needs.preflight.outputs.ready == 'true'
     steps:
@@ -224,7 +226,7 @@ jobs:
               "echo ===ROWS===",
               "for t in ticks candles_1m market_depth cas_snapshots cas_session_audit instrument_lifecycle;do c=$(curl -s \"localhost:9000/exec?query=select%20count()%20from%20$t\"|sed -nE \"s/.*\\[\\[([0-9]+).*/\\1/p\"|head -1);echo $t=${c:-NA};done",
               "echo ===FEED_SPLIT===",
-              "fs=$(curl -s \"localhost:9000/exec?query=select%20feed,count(*)%20from%20ticks%20group%20by%20feed\"|grep -oE \"\\[\\\"[^\\\"]+\\\",[0-9]+\\]\"|sed -E \"s/\\[\\\"([^\\\"]+)\\\",([0-9]+)\\]/\\1=\\2/\");echo \"${fs:-no-feed-rows}\"",
+              "fs=$(curl -s \"localhost:9000/exec?query=select%20feed,count(*)%20from%20ticks%20group%20by%20feed\"|tr -d \"\\042\"|grep -oE \"\\[[^][{:},]+,[0-9]+\\]\"|sed -E \"s/\\[([^,]+),([0-9]+)\\]/\\1=\\2/\");echo \"${fs:-no-feed-rows}\"",
               "echo ===LOGS===",
               "journalctl -u tickvault -n 12 --no-pager 2>/dev/null||echo no-logs",
               "echo ===ERRORS===",

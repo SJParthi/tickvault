@@ -136,7 +136,7 @@ if [ -n "$TOML_STAGED" ]; then
     local_toml="$PROJECT_DIR/$toml_file"
     [ ! -f "$local_toml" ] && continue
 
-    pin_matches=$(grep -n -E 'version\s*=\s*"[\^~*>]' "$local_toml" 2>/dev/null | grep -v '^[[:space:]]*#' || true)
+    pin_matches=$(grep -n -E 'version\s*=\s*"[\^~*>]' "$local_toml" 2>/dev/null | grep -vE '^[0-9]+:[[:space:]]*#' || true)
     if [ -n "$pin_matches" ]; then
       echo "  FAIL: Unpinned versions in $toml_file:" >&2
       echo "$pin_matches" >&2

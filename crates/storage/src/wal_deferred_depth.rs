@@ -887,7 +887,7 @@ impl DeferredDepth {
         {
             return false;
         }
-        self.persist_now();
+        let _written = self.persist_locked(false);
         true
     }
 
@@ -896,10 +896,12 @@ impl DeferredDepth {
         self.persist_if_due(wall_nanos())
     }
 
-    /// Writes the current state to the bound file (tmp + rename). Unbound →
-    /// nothing. A failure is counted and warned, never propagated.
+    /// Writes the current state to the bound file (tmp + rename), waiting for
+    /// any concurrent persist instead of dropping the final write on
+    /// `WouldBlock` (Wave-32 F05). Unbound → nothing. A failure is counted and
+    /// warned, never propagated.
     pub fn persist_now(&self) {
-        let _written = self.persist_locked(false);
+        let _written = self.persist_locked(true);
     }
 
     /// [`Self::persist_now`] that WAITS for a persist already in flight

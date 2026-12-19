@@ -155,7 +155,7 @@ run_check "flatten_event(true) on errors.jsonl layer" \
 run_check "schema self-heal ALTER TABLE pattern" \
     grep -rq "ADD COLUMN IF NOT EXISTS" crates/storage/src/
 run_check "must-use deny in every crate" \
-    bash -c 'for c in common storage core trading api app; do \
+    bash -c 'for c in common storage core trading api app aws-lambdas tickvault-logs-mcp; do \
         grep -q "deny(unused_must_use)" crates/$c/src/lib.rs || exit 1; \
     done'
 

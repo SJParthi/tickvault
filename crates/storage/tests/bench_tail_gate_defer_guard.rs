@@ -240,3 +240,22 @@ fn bench_yml_defers_and_fails_after_the_baseline_save() {
         "bench.yml: the marker is printed on stderr, so the log must capture it"
     );
 }
+
+#[test]
+fn every_tail_gate_bench_and_shared_helper_honors_skip_env() {
+    for rel in BENCHES {
+        let src = read(rel);
+        let main = main_body(&src);
+        assert!(
+            main.contains("BENCH_TAIL_GATE_SKIP"),
+            "{rel}: bespoke tail-gate bench must honor BENCH_TAIL_GATE_SKIP=1 during ABBA rechecks"
+        );
+    }
+    for shared in [SHARED_GATE, SHARED_BATCHED_GATE] {
+        let src = read(shared);
+        assert!(
+            src.contains("BENCH_TAIL_GATE_SKIP"),
+            "{shared}: shared tail-gate helper must honor BENCH_TAIL_GATE_SKIP=1 during ABBA rechecks"
+        );
+    }
+}

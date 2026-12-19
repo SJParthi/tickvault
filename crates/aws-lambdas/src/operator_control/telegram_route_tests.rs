@@ -419,3 +419,117 @@ fn telegram_real_shell_reads_both_secure_parameters_and_fails_closed_if_either_i
             }
         });
 }
+
+#[test]
+fn test_w32_a5_05_aws_shell_load_param_trims_whitespace_and_blank_fails_closed() {
+    use crate::test_support::{EnvVarGuard, Fleet, aws_env_guards, env_lock, start_fleet};
+    let _lock = env_lock();
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let mut fleet = Fleet::default();
+            fleet
+                .ssm
+                .insert("/local/secret".into(), "  my-secret-key \r\n".into());
+            fleet
+                .ssm
+                .insert("/local/bot".into(), "\tbot-token-trimmed\n".into());
+            fleet.ssm.insert("/local/chat".into(), " 1234 \n".into());
+            fleet.ssm.insert("/local/blank".into(), "  \t\r\n ".into());
+            let (endpoint, _) = start_fleet(fleet).await;
+            let _aws = aws_env_guards(&endpoint);
+            let _sec = EnvVarGuard::set("OPERATOR_CONTROL_SECRET_PARAM", Some("/local/secret"));
+            let _bot = EnvVarGuard::set("TELEGRAM_BOT_TOKEN_SSM_PARAM", Some("/local/bot"));
+            let _chat = EnvVarGuard::set("TELEGRAM_CHAT_ID_SSM_PARAM", Some("/local/chat"));
+            let shell = AwsShell::new().await;
+
+            assert_eq!(shell.control_secret().await, "my-secret-key");
+            assert_eq!(
+                shell.telegram_identity_parameters().await,
+                Some(("bot-token-trimmed".to_owned(), "1234".to_owned()))
+            );
+            assert_eq!(shell.load_param("/local/blank").await, "");
+        });
+}
+
+#[tokio::test]
+async fn test_w32_a5_06_authorization_header_lookup_is_case_insensitive_and_smuggling_safe() {
+    // 1) Admin bearer accepted under any ASCII casing of `Authorization`.
+    for header_name in [
+        "authorization",
+        "Authorization",
+        "AUTHORIZATION",
+        "AuThOrIzAtIoN",
+    ] {
+        let headers = json!({ header_name: format!("Bearer {AUTH_SECRET}") });
+        assert!(
+            authorized(&headers, AUTH_SECRET),
+            "expected authorized for {header_name}"
+        );
+        let event = json!({
+            "requestContext": {"http": {"method": "POST", "sourceIp": "198.51.100.7"}},
+            "headers": headers,
+            "body": json!({"action": "status"}).to_string(),
+        });
+        assert_eq!(
+            status_of(&route(&event, &telegram_mock()).await),
+            200,
+            "route must accept {header_name}"
+        );
+    }
+
+    // 2) Duplicate case-variant Authorization headers fail closed on authorized, signed_expiry, and route.
+    let smuggled = json!({
+        "authorization": format!("Bearer {AUTH_SECRET}"),
+        "Authorization": "Bearer wrong",
+    });
+    assert!(!authorized(&smuggled, AUTH_SECRET));
+
+    // 3) Telegram Mini App session token accepted under any casing in signed_expiry and route.
+    let shell = telegram_mock();
+    let minted = route(&exchange_event(TG_LAUNCH), &shell).await;
+    assert_eq!(status_of(&minted), 200);
+    let token = body_of(&minted)["session_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    for header_name in ["authorization", "Authorization", "AUTHORIZATION"] {
+        let headers = json!({ header_name: format!("Bearer {token}") });
+        assert!(
+            telegram_session::signed_expiry(&headers, AUTH_SECRET).is_some(),
+            "signed_expiry must accept {header_name}"
+        );
+        let view_ev = json!({
+            "requestContext": {"http": {"method": "POST", "sourceIp": "198.51.100.8"}},
+            "headers": headers,
+            "body": json!({"action": "view"}).to_string(),
+        });
+        assert_eq!(
+            status_of(&route(&view_ev, &shell).await),
+            200,
+            "route must accept Telegram session under {header_name}"
+        );
+    }
+
+    // Duplicate case-variant headers fail closed in signed_expiry too.
+    let smuggled_tg = json!({
+        "authorization": format!("Bearer {token}"),
+        "Authorization": "Bearer garbage",
+    });
+    assert!(telegram_session::signed_expiry(&smuggled_tg, AUTH_SECRET).is_none());
+
+    // 4) Mini App exchange guard must NOT fall through when a mixed-case `Authorization` header is present!
+    for header_name in ["Authorization", "AUTHORIZATION", "AuThOrIzAtIoN"] {
+        let mut ev = exchange_event(TG_LAUNCH);
+        ev["headers"] = json!({ header_name: "Bearer incorrect" });
+        let reply = route(&ev, &telegram_mock()).await;
+        assert_eq!(
+            status_of(&reply),
+            401,
+            "mixed-case {header_name} must block Mini App unauthenticated exchange fallthrough"
+        );
+        assert!(body_of(&reply)["session_token"].is_null());
+    }
+}

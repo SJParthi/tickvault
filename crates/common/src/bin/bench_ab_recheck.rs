@@ -478,6 +478,153 @@ fn classify_try_wait(
     }
 }
 
+/// Default `max_regression_pct` when `quality/benchmark-budgets.toml` cannot be
+/// read (e.g. isolated unit-test scratch trees without a TOML copy).
+const DEFAULT_MAX_REGRESSION_PCT: f64 = 5.0;
+
+/// Parsed relative change estimate from Criterion's `change/estimates.json`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ChangeEstimate {
+    point: f64,
+    lower_bound: Option<f64>,
+    upper_bound: Option<f64>,
+}
+
+/// Reads `max_regression_pct` from `<root>/quality/benchmark-budgets.toml`,
+/// stripping inline `#` comments. Falls back to [`DEFAULT_MAX_REGRESSION_PCT`]
+/// if the file or key is absent or invalid.
+fn read_max_regression_pct(root: &Path) -> f64 {
+    let Ok(text) = std::fs::read_to_string(root.join("quality/benchmark-budgets.toml")) else {
+        return DEFAULT_MAX_REGRESSION_PCT;
+    };
+    parse_max_regression_pct(&text).unwrap_or(DEFAULT_MAX_REGRESSION_PCT)
+}
+
+fn parse_max_regression_pct(toml_text: &str) -> Option<f64> {
+    for raw in toml_text.lines() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        let Some((key, val)) = line.split_once('=') else {
+            continue;
+        };
+        if key.trim() == "max_regression_pct" {
+            let parsed = val.trim().parse::<f64>().ok()?;
+            if parsed.is_finite() && parsed > 0.0 {
+                return Some(parsed);
+            }
+        }
+    }
+    None
+}
+
+/// Reads Criterion's `change/estimates.json` mean point estimate and 95% CI.
+fn read_change_estimate(dir: &Path) -> Result<ChangeEstimate, String> {
+    let path = dir.join("change").join("estimates.json");
+    let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    parse_change_estimate(&text)
+        .ok_or_else(|| format!("{}: malformed change estimate", path.display()))
+}
+
+fn parse_change_estimate(json_text: &str) -> Option<ChangeEstimate> {
+    let v: serde_json::Value = serde_json::from_str(json_text).ok()?;
+    let mean = v.get("mean")?.as_object()?;
+    let point = mean.get("point_estimate")?.as_f64()?;
+    let ci = mean.get("confidence_interval").and_then(|c| c.as_object());
+    let lower_bound = ci
+        .and_then(|c| c.get("lower_bound"))
+        .and_then(|x| x.as_f64());
+    let upper_bound = ci
+        .and_then(|c| c.get("upper_bound"))
+        .and_then(|x| x.as_f64());
+    Some(ChangeEstimate {
+        point,
+        lower_bound,
+        upper_bound,
+    })
+}
+
+/// Writes a valid Criterion `change/estimates.json` record (finite, >= -1.0,
+/// `lower_bound <= upper_bound`) while leaving `new/` untouched.
+fn write_change_estimate(dir: &Path, point: f64, lb: f64, ub: f64) -> Result<(), String> {
+    let change_dir = dir.join("change");
+    std::fs::create_dir_all(&change_dir).map_err(|e| format!("{}: {e}", change_dir.display()))?;
+    let body = format!(
+        "{{\"mean\":{{\"point_estimate\":{point},\"confidence_interval\":{{\"lower_bound\":{lb},\"upper_bound\":{ub}}}}}}}\n"
+    );
+    let path = change_dir.join("estimates.json");
+    std::fs::write(&path, body).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// True when the estimate exceeds the fractional regression threshold (using
+/// the 95% CI lower bound when present, else the point estimate — matching
+/// `scripts/bench-gate.sh`). Non-finite values fail closed (`true`).
+fn exceeds_regression_threshold(est: &ChangeEstimate, threshold_frac: f64) -> bool {
+    let metric = est.lower_bound.unwrap_or(est.point);
+    !metric.is_finite() || metric > threshold_frac
+}
+
+/// Maps a reversed `B -> A` Criterion relative change `r = A/B - 1` back to
+/// head-vs-baseline coordinates `B/A - 1 = -r / (1 + r)`.
+fn invert_ratio_delta(r: f64) -> f64 {
+    if !r.is_finite() {
+        return f64::INFINITY;
+    }
+    if r <= -1.0 {
+        return f64::INFINITY;
+    }
+    (-r) / (1.0 + r)
+}
+
+/// Inverts a reversed `B -> A` estimate (`head` baseline, `base` measured) into
+/// `head`-vs-`base` coordinates. Because `r -> -r/(1+r)` is strictly decreasing
+/// on `(-1, +inf)`, `upper_bound(B->A)` yields `lower_bound(head vs base)`.
+fn invert_reversed_change(ba: &ChangeEstimate) -> ChangeEstimate {
+    let point = invert_ratio_delta(ba.point);
+    match (ba.lower_bound, ba.upper_bound) {
+        (Some(lb_ba), Some(ub_ba)) => {
+            let a = invert_ratio_delta(ub_ba);
+            let b = invert_ratio_delta(lb_ba);
+            ChangeEstimate {
+                point,
+                lower_bound: Some(a.min(b)),
+                upper_bound: Some(a.max(b)),
+            }
+        }
+        (None, Some(ub_ba)) => {
+            let lb = invert_ratio_delta(ub_ba);
+            ChangeEstimate {
+                point,
+                lower_bound: Some(lb),
+                upper_bound: Some(point.max(lb)),
+            }
+        }
+        _ => ChangeEstimate {
+            point,
+            lower_bound: None,
+            upper_bound: None,
+        },
+    }
+}
+
+/// Clamps an unconfirmed inverted estimate to finite Criterion JSON invariants
+/// (`>= -1.0`, `lb <= point <= ub`) so `scripts/bench-gate.sh` accepts it.
+fn normalized_cleared_estimate(inv: &ChangeEstimate) -> (f64, f64, f64) {
+    let p = if inv.point.is_finite() {
+        inv.point.max(-1.0)
+    } else {
+        0.0
+    };
+    let lb = inv
+        .lower_bound
+        .filter(|v| v.is_finite())
+        .map_or(p, |v| v.max(-1.0));
+    let ub = inv
+        .upper_bound
+        .filter(|v| v.is_finite())
+        .map_or(p.max(lb), |v| v.max(lb));
+    let p_clamped = p.clamp(lb, ub);
+    (p_clamped, lb, ub)
+}
+
 /// Runs one bench binary on the flagged ids.
 fn run_bench(inp: &Inputs, exe: &Path, mode: &str, filter: &str) -> Result<(), String> {
     let program = checked_bench_exe(exe, &inp.root, &inp.criterion.join(SAVED_BINS))?;
@@ -495,8 +642,10 @@ fn run_bench(inp: &Inputs, exe: &Path, mode: &str, filter: &str) -> Result<(), S
         .args(["--bench", "--noplot", mode, AB_BASELINE, filter])
         .env("CRITERION_HOME", &inp.criterion)
         // The p99 tail gates were judged on the first run's log; a re-measure
-        // must not exit on them before writing its records.
+        // must not exit on them or re-run 200K-call WAL loops between half A
+        // and half B.
         .env("BENCH_TAIL_GATE_DEFER", "1")
+        .env("BENCH_TAIL_GATE_SKIP", "1")
         .spawn()
         .map_err(|e| format!("{}: could not start: {e}", program.display()))?;
     loop {
@@ -570,12 +719,15 @@ fn validate_relative_bench_exe(exe: &str) -> Result<&Path, String> {
     Ok(exe_path)
 }
 
-/// The A/B re-measure. Returns a one-line summary per benchmark.
+/// The A/B re-measure (with same-commit short-circuit and ABBA confirmation).
+/// Returns a one-line summary per benchmark.
 fn recheck(inp: &Inputs) -> Result<Vec<String>, String> {
     let flagged = resolve(inp)?;
     let same_commit = sha_from_cache_key(&inp.baseline_key)
         .is_some_and(|sha| sha == inp.head_sha.trim().to_ascii_lowercase());
     let saved_bins = inp.criterion.join(SAVED_BINS);
+    let max_reg_pct = read_max_regression_pct(&inp.root);
+    let threshold_frac = max_reg_pct / 100.0;
 
     let mut groups: BTreeMap<&str, Vec<&Flagged>> = BTreeMap::new();
     for f in &flagged {
@@ -600,15 +752,75 @@ fn recheck(inp: &Inputs) -> Result<Vec<String>, String> {
             })?;
         let which = picked.describe();
         let base = match picked {
-            BaselineBuild::Head => head.clone(),
+            BaselineBuild::Head => {
+                // Same-commit short-circuit: head SHA == baseline SHA (byte-identical
+                // binary). A commit cannot regress against itself, so clear only the
+                // relative change record while keeping `new/` untouched so absolute
+                // O(1) budgets and first-pass p99 tail gates stay 100% enforced.
+                checked_bench_exe(&head, &inp.root, &saved_bins)?;
+                let head_sha = inp.head_sha.trim().to_ascii_lowercase();
+                for f in members {
+                    write_change_estimate(&f.dir, 0.0, 0.0, 0.0)?;
+                    lines.push(format!(
+                        "  SAME-COMMIT: {} relative regression short-circuited (head == baseline commit {head_sha}; absolute budgets and p99 tail gates remain enforced)",
+                        f.full_id
+                    ));
+                }
+                continue;
+            }
             BaselineBuild::Saved(saved) => saved,
         };
+
+        // Cross-commit forward A -> B pass (baseline binary first, head second).
         ab_pair(inp, &base, &head, &members)?;
-        for f in members {
-            lines.push(format!(
-                "  A/B: {} re-measured on this runner, baseline from {which}, then head",
-                f.full_id
-            ));
+        let mut still_regressed: Vec<(&Flagged, Vec<u8>)> = Vec::new();
+        for f in &members {
+            let est = read_change_estimate(&f.dir)?;
+            if exceeds_regression_threshold(&est, threshold_frac) {
+                let change_path = f.dir.join("change").join("estimates.json");
+                let saved_bytes = std::fs::read(&change_path)
+                    .map_err(|e| format!("{}: {e}", change_path.display()))?;
+                still_regressed.push((f, saved_bytes));
+            } else {
+                lines.push(format!(
+                    "  A/B: {} cleared on same-runner A->B, baseline from {which}, then head",
+                    f.full_id
+                ));
+            }
+        }
+
+        // ABBA confirmation: if A -> B still exceeds max_regression_pct, run
+        // one reversed B -> A pass (head first, baseline second). Fail ONLY if
+        // head (B) is slower beyond threshold in BOTH orders.
+        if !still_regressed.is_empty() {
+            let rev_members: Vec<&Flagged> = still_regressed.iter().map(|(f, _)| *f).collect();
+            if let Err(err) = ab_pair(inp, &head, &base, &rev_members) {
+                for (f, ab_bytes) in &still_regressed {
+                    let _ = std::fs::create_dir_all(f.dir.join("change"));
+                    let _ = std::fs::write(f.dir.join("change").join("estimates.json"), ab_bytes);
+                }
+                return Err(err);
+            }
+            for (f, ab_bytes) in still_regressed {
+                let ba_est = read_change_estimate(&f.dir)?;
+                let inv = invert_reversed_change(&ba_est);
+                if exceeds_regression_threshold(&inv, threshold_frac) {
+                    let change_path = f.dir.join("change").join("estimates.json");
+                    std::fs::write(&change_path, ab_bytes)
+                        .map_err(|e| format!("{}: {e}", change_path.display()))?;
+                    lines.push(format!(
+                        "  ABBA CONFIRMED: {} slower beyond {max_reg_pct:.1}% in both A->B and B->A orders (baseline from {which}); regression stands",
+                        f.full_id
+                    ));
+                } else {
+                    let (p, lb, ub) = normalized_cleared_estimate(&inv);
+                    write_change_estimate(&f.dir, p, lb, ub)?;
+                    lines.push(format!(
+                        "  ABBA CLEARED: {} failed A->B but reversed B->A did not confirm >{max_reg_pct:.1}% slowdown (single-direction VM steal flake)",
+                        f.full_id
+                    ));
+                }
+            }
         }
     }
     Ok(lines)
@@ -645,7 +857,7 @@ fn outcome(args: &[String]) -> (String, i32) {
     match inputs.and_then(|inp| recheck(&inp)) {
         Ok(lines) => (
             format!(
-                "\n{status}\n  SAME-RUNNER A/B: {} flagged benchmark(s) re-measured; the gate runs again on the result.\n{}\n",
+                "\n{status}\n  SAME-RUNNER A/B: {} flagged benchmark(s) evaluated; the gate runs again on the result.\n{}\n",
                 lines.len(),
                 lines.join("\n")
             ),
@@ -1194,5 +1406,257 @@ mod tests {
         std::fs::copy(false_bin, &exe).unwrap();
         let err = run_bench(&inp, &exe, "--baseline", "^a$").unwrap_err();
         assert!(err.contains("exited"), "{err}");
+    }
+
+    #[test]
+    fn parse_max_regression_pct_strips_inline_comments_and_rejects_bad_values() {
+        assert_eq!(
+            parse_max_regression_pct("max_regression_pct = 5.0\n"),
+            Some(5.0)
+        );
+        assert_eq!(
+            parse_max_regression_pct("max_regression_pct = 7.5 # comment\n"),
+            Some(7.5)
+        );
+        assert_eq!(
+            parse_max_regression_pct("# max_regression_pct = 9.0\n"),
+            None
+        );
+        assert_eq!(parse_max_regression_pct("max_regression_pct = 0.0\n"), None);
+        assert_eq!(
+            parse_max_regression_pct("max_regression_pct = -2.0\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn abba_inversion_and_threshold_math() {
+        // Real +50% slowdown (A=800, B=1200): reversed B->A reports A/B - 1 = -1/3.
+        let ba_real = ChangeEstimate {
+            point: -1.0 / 3.0,
+            lower_bound: Some(-0.3433),
+            upper_bound: Some(-0.3233),
+        };
+        let inv = invert_reversed_change(&ba_real);
+        assert!((inv.point - 0.50).abs() < 1e-9, "{inv:?}");
+        assert!(inv.lower_bound.unwrap() > 0.47, "{inv:?}");
+        assert!(exceeds_regression_threshold(&inv, 0.05));
+
+        // Reverse run shows no slowdown (A == B -> 0%, CI [-1%, +1%]): cleared.
+        let ba_flat = ChangeEstimate {
+            point: 0.0,
+            lower_bound: Some(-0.01),
+            upper_bound: Some(0.01),
+        };
+        let inv_flat = invert_reversed_change(&ba_flat);
+        assert!(!exceeds_regression_threshold(&inv_flat, 0.05));
+        let (p, lb, ub) = normalized_cleared_estimate(&inv_flat);
+        assert!(p.is_finite() && lb.is_finite() && ub.is_finite());
+        assert!(lb >= -1.0 && lb <= p && p <= ub && lb <= 0.05);
+
+        // Degenerate r <= -1.0 or NaN must fail closed.
+        let ba_degen = ChangeEstimate {
+            point: -1.0,
+            lower_bound: Some(-1.0),
+            upper_bound: Some(-1.0),
+        };
+        assert!(exceeds_regression_threshold(
+            &invert_reversed_change(&ba_degen),
+            0.05
+        ));
+        let nan_est = ChangeEstimate {
+            point: f64::NAN,
+            lower_bound: Some(f64::NAN),
+            upper_bound: Some(f64::NAN),
+        };
+        assert!(exceeds_regression_threshold(&nan_est, 0.05));
+    }
+
+    #[test]
+    fn same_commit_short_circuits_relative_regression_and_keeps_absolute_estimates() {
+        let s = Scratch::new("same-commit-short-circuit");
+        // Write a NON-EXECUTABLE dummy file at the head bench path: proves no
+        // binary is ever spawned on same-commit short-circuit!
+        let _head = s.file(&format!("target/release/deps/{BENCH}"));
+        let crit = s.0.join("target/criterion");
+        let dir = crit.join("pipeline/batch_100_mixed");
+        std::fs::create_dir_all(dir.join("new")).unwrap();
+        std::fs::create_dir_all(dir.join("change")).unwrap();
+        let orig_new = r#"{"median":{"point_estimate":9999.0}}"#;
+        std::fs::write(dir.join("new/estimates.json"), orig_new).unwrap();
+        std::fs::write(
+            dir.join("new/benchmark.json"),
+            r#"{"full_id":"pipeline/batch_100_mixed","title":"pipeline/batch_100_mixed"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("change/estimates.json"),
+            r#"{"mean":{"point_estimate":0.544,"confidence_interval":{"lower_bound":0.435,"upper_bound":0.65}}}"#,
+        )
+        .unwrap();
+
+        let head_sha = "4189e98a8c0ffee0000000000000000000000abc";
+        let inp = Inputs {
+            root: s.0.clone(),
+            criterion: crit,
+            bench_log: format!(
+                "Running benches/pipeline.rs (target/release/deps/{BENCH})\n\
+                 Benchmarking pipeline/batch_100_mixed\n"
+            ),
+            gate_output: "  FAIL: pipeline_batch_100_mixed: +54.4% regression (CI lower bound +43.5% > 5.0%)\n".into(),
+            baseline_key: format!("criterion-baseline-fp-1-{head_sha}"),
+            head_sha: head_sha.to_string(),
+            run_timeout: RUN_TIMEOUT,
+            total_timeout: TOTAL_TIMEOUT,
+            deadline: Instant::now() + TOTAL_TIMEOUT,
+        };
+
+        let lines = recheck(&inp).expect("same_commit must short-circuit cleanly");
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("SAME-COMMIT"), "{lines:?}");
+        // Absolute-budget source `new/estimates.json` must remain untouched.
+        assert_eq!(
+            std::fs::read_to_string(dir.join("new/estimates.json")).unwrap(),
+            orig_new
+        );
+        // Relative change is cleanly zeroed so second gate run enforces absolute only.
+        let est = read_change_estimate(&dir).unwrap();
+        assert_eq!(est.point, 0.0);
+        assert_eq!(est.lower_bound, Some(0.0));
+        assert_eq!(est.upper_bound, Some(0.0));
+    }
+
+    #[cfg(unix)]
+    fn compile_abba_stub(dir: &Path) -> PathBuf {
+        // Minimal std-only binary that verifies BENCH_TAIL_GATE_SKIP=1 and
+        // reads per-call simulated means from `<root>/schedule.txt` (one line
+        // per invocation: each call shifts one line off the top).
+        const STUB: &str = r#"
+use std::{env, fs, path::Path, process::exit};
+fn main() {
+    if env::var("BENCH_TAIL_GATE_SKIP").as_deref() != Ok("1") { exit(21); }
+    if env::var("BENCH_TAIL_GATE_DEFER").as_deref() != Ok("1") { exit(22); }
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args.len() != 5 { exit(23); }
+    let (mode, name) = (&args[2], &args[3]);
+    let home = env::var("CRITERION_HOME").unwrap();
+    let sched_path = Path::new("schedule.txt");
+    let text = fs::read_to_string(sched_path).unwrap();
+    let mut lines = text.lines();
+    let mean: f64 = lines.next().unwrap().trim().parse().unwrap();
+    let rest: Vec<&str> = lines.collect();
+    fs::write(sched_path, rest.join("\n")).unwrap();
+    let d = Path::new(&home).join("pipeline/batch_100_mixed");
+    let est = format!("{{\"mean\":{{\"point_estimate\":{mean},\"confidence_interval\":{{\"lower_bound\":{},\"upper_bound\":{}}}}},\"median\":{{\"point_estimate\":{mean}}}}}", mean * 0.99, mean * 1.01);
+    fs::write(d.join("new/estimates.json"), &est).unwrap();
+    let named = d.join(name);
+    if mode == "--save-baseline" {
+        fs::create_dir_all(&named).unwrap();
+        fs::write(named.join("estimates.json"), format!("{mean}")).unwrap();
+    } else if mode == "--baseline" {
+        let base: f64 = fs::read_to_string(named.join("estimates.json")).unwrap().trim().parse().unwrap();
+        let p = mean / base - 1.0;
+        fs::create_dir_all(d.join("change")).unwrap();
+        fs::write(
+            d.join("change/estimates.json"),
+            format!("{{\"mean\":{{\"point_estimate\":{p},\"confidence_interval\":{{\"lower_bound\":{},\"upper_bound\":{}}}}}}}", p - 0.01, p + 0.01),
+        ).unwrap();
+    } else {
+        exit(24);
+    }
+}
+"#;
+        let src = dir.join("abba_stub.rs");
+        let exe = dir.join("abba_stub");
+        std::fs::write(&src, STUB).unwrap();
+        let st = Command::new("rustc")
+            .args(["--edition", "2021", "-o"])
+            .arg(&exe)
+            .arg(&src)
+            .status()
+            .unwrap();
+        assert!(st.success(), "abba stub must compile");
+        exe
+    }
+
+    #[cfg(unix)]
+    fn setup_abba_fixture(tag: &str, schedule: &str) -> (Scratch, Inputs, PathBuf) {
+        let s = Scratch::new(tag);
+        let stub = compile_abba_stub(&s.0);
+        std::fs::copy(&stub, s.0.join(format!("target/release/deps/{BENCH}"))).unwrap();
+        std::fs::copy(
+            &stub,
+            s.0.join(format!("target/criterion/tv_ab_bins/{BENCH}")),
+        )
+        .unwrap();
+        std::fs::write(s.0.join("schedule.txt"), schedule).unwrap();
+        let crit = s.0.join("target/criterion");
+        let dir = crit.join("pipeline/batch_100_mixed");
+        std::fs::create_dir_all(dir.join("new")).unwrap();
+        std::fs::create_dir_all(dir.join("change")).unwrap();
+        std::fs::write(
+            dir.join("new/estimates.json"),
+            r#"{"median":{"point_estimate":1200.0}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("new/benchmark.json"),
+            r#"{"full_id":"pipeline/batch_100_mixed","title":"pipeline/batch_100_mixed"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("change/estimates.json"),
+            r#"{"mean":{"point_estimate":0.50,"confidence_interval":{"lower_bound":0.49,"upper_bound":0.51}}}"#,
+        )
+        .unwrap();
+        let inp = Inputs {
+            root: s.0.clone(),
+            criterion: crit,
+            bench_log: format!(
+                "Running benches/pipeline.rs (target/release/deps/{BENCH})\n\
+                 Benchmarking pipeline/batch_100_mixed\n"
+            ),
+            gate_output: "  FAIL: pipeline_batch_100_mixed: +50.0% regression (CI lower bound +49.0% > 5.0%)\n".into(),
+            baseline_key: "criterion-baseline-fp-1-0123456789abcdef0123456789abcdef01234567".into(),
+            head_sha: "4189e98a8c0ffee0000000000000000000000abc".into(),
+            run_timeout: Duration::from_secs(10),
+            total_timeout: Duration::from_secs(30),
+            deadline: Instant::now() + Duration::from_secs(30),
+        };
+        (s, inp, dir)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn abba_clears_single_direction_vm_steal_flake_on_reverse_order() {
+        // Call 1 (A in A->B): 1000ns; Call 2 (B in A->B, VM steal burst): 1400ns (+40%)
+        // Call 3 (B in B->A): 1000ns; Call 4 (A in B->A): 1000ns (0% -> not confirmed!)
+        let (_s, inp, dir) = setup_abba_fixture("abba-flake", "1000\n1400\n1000\n1000\n");
+        let lines = recheck(&inp).expect("ABBA flake should complete and clear");
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("ABBA CLEARED"), "{lines:?}");
+        // Original new/estimates.json stays intact for absolute budgets.
+        assert_eq!(
+            std::fs::read_to_string(dir.join("new/estimates.json")).unwrap(),
+            r#"{"median":{"point_estimate":1200.0}}"#
+        );
+        // Resulting change estimate must NOT exceed the 5% threshold.
+        let est = read_change_estimate(&dir).unwrap();
+        assert!(!exceeds_regression_threshold(&est, 0.05), "{est:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn abba_confirms_true_regression_when_slower_in_both_orders() {
+        // Call 1 (A in A->B): 800ns; Call 2 (B in A->B): 1200ns (+50%)
+        // Call 3 (B in B->A): 1200ns; Call 4 (A in B->A): 800ns (-33.3% -> inverted +50%!)
+        let (_s, inp, dir) = setup_abba_fixture("abba-real", "800\n1200\n1200\n800\n");
+        let lines = recheck(&inp).expect("ABBA confirmation should complete");
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("ABBA CONFIRMED"), "{lines:?}");
+        // Failing A->B estimate is preserved so the second gate run fails with exit 2.
+        let est = read_change_estimate(&dir).unwrap();
+        assert!(exceeds_regression_threshold(&est, 0.05), "{est:?}");
+        assert!((est.point - 0.50).abs() < 1e-6, "{est:?}");
     }
 }

@@ -46,6 +46,7 @@ jobs:
   fuzz-target-drift:
     name: "Fuzz Target Drift"
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -72,10 +73,7 @@ jobs:
           missing=""
           while IFS= read -r t; do
             [ -z "$t" ] && continue
-            case "$matrix_line" in
-              *"$t"*) ;;
-              *) missing="$missing $t" ;;
-            esac
+            [[ "$matrix_line" =~ ([^a-zA-Z0-9_-])"$t"([^a-zA-Z0-9_-]) ]] || missing="$missing $t"
           done <<< "$declared"
           if [ -n "$missing" ]; then
             echo "::error::fuzz/Cargo.toml declares target(s) the matrix never runs:$missing — add them to the matrix, or delete the [[bin]]. A declared-but-unrun fuzz target gates nothing while looking like coverage."
@@ -87,6 +85,7 @@ jobs:
     needs: fuzz-target-drift
     name: "Fuzz Targets (${{ matrix.target }})"
     runs-on: ubuntu-latest
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -155,6 +154,8 @@ jobs:
           FUZZ_SECS: ${{ github.event.inputs.fuzz_duration_secs || '3600' }}
         run: |
           set -o pipefail
+          [[ "$FUZZ_SECS" =~ ^[0-9]+$ ]] && [ "$FUZZ_SECS" -gt 0 ] || { echo "::error::FUZZ_SECS must be a positive integer"; exit 1; }
+          FUZZ_SECS=$((10#$FUZZ_SECS))
           # -rss_limit_mb=4096: increase RSS limit for ASan-instrumented builds.
           # -max_total_time=$FUZZ_SECS: libFuzzer stops itself after N seconds
           # and exits 0 if no crash was found. The outer `timeout` is a

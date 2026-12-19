@@ -1047,7 +1047,9 @@ const TAIL_GATE_FAILED_MARKER: &str = "BENCH-TAIL-GATE-FAILED";
 fn main() {
     benches();
     Criterion::default().configure_from_args().final_summary();
-    if std::env::args().any(|a| a == "--bench") {
+    if std::env::args().any(|a| a == "--bench")
+        && std::env::var("BENCH_TAIL_GATE_SKIP").as_deref() != Ok("1")
+    {
         // Evaluate every drain tail gate before deciding exit, so one failure
         // cannot hide any sibling path's p99 measurement.
         let results = [

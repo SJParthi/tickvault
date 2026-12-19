@@ -239,7 +239,7 @@ FILENAME == budgets_file {
   if (line ~ /^(max_regression_pct|min_regression_delta_ns)/) {
     eq = index(line, "=")
     if (eq == 0) { print "ERROR: malformed knob line in " budgets_file ": " line > "/dev/stderr"; died = 1; exit 1 }
-    raw = trim(substr(line, eq + 1))
+    raw = substr(line, eq + 1); sub(/#.*$/, "", raw); raw = trim(raw)
     if (raw !~ /^[0-9]+(\.[0-9]+)?$/) {
       print "ERROR: knob is not a plain decimal: " line > "/dev/stderr"; died = 1; exit 1
     }
@@ -284,7 +284,6 @@ $1 == "N" {
   gsub(/\//, "_", bench)
   bench = tolower(bench)
   median_ns = $3 + 0
-  med[bench] = median_ns          # for the regression noise floor
 
   # Per-element normalization: budgets are PER-ELEMENT; batch benches divide
   # the batch median by their [elements] count (default 1). First TOML-order
@@ -297,6 +296,7 @@ $1 == "N" {
     }
   }
   per_elem_ns = median_ns / n_elements
+  med[bench] = per_elem_ns        # for the regression noise floor (per-element)
 
   budget_found = 0
   for (j = 1; j <= nb; j++) {

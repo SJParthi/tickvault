@@ -52,6 +52,7 @@ jobs:
   preflight:
     name: Preflight — bootstrap secrets present?
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     outputs:
       ready: ${{ steps.check.outputs.ready }}
     steps:
@@ -77,6 +78,7 @@ jobs:
   autopilot:
     name: Self-check + auto-heal
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     needs: preflight
     if: needs.preflight.outputs.ready == 'true'
     steps:

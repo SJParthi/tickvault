@@ -171,11 +171,12 @@ fn legacy_isoformat(dt: &chrono::DateTime<chrono::FixedOffset>) -> String {
     s
 }
 
-/// legacy truthy env read with `or`-chaining semantics ("" or whitespace-only is falsy).
-fn env_truthy(env: &dyn Env, key: &str) -> Option<String> {
+/// Resolved, trimmed env-var read: returns `None` when unset, empty/whitespace,
+/// or an unresolved `.mcp.json` `${...}` placeholder.
+fn env_resolved(env: &dyn Env, key: &str) -> Option<String> {
     env.get(key)
+        .filter(|v| config::is_resolved(Some(v)))
         .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty())
 }
 
 // ---------------------------------------------------------------------------
@@ -1259,12 +1260,20 @@ pub fn same_origin(a: &str, b: &str) -> bool {
 /// reach QuestDB's `/exec` around the read-only SQL gate and the bearer
 /// token only ever goes to the configured API.
 pub fn tool_tickvault_api(ctx: &Ctx, path: &str, base_url: Option<&str>) -> Value {
+    tool_tickvault_api_with_env(ctx, &RealEnv, path, base_url)
+}
+
+fn tool_tickvault_api_with_env(
+    ctx: &Ctx,
+    env: &dyn Env,
+    path: &str,
+    base_url: Option<&str>,
+) -> Value {
     if base_url.is_some_and(|b| !b.is_empty()) {
         return json!({"ok": false, "error": API_BASE_OVERRIDE_REFUSAL});
     }
-    let env = RealEnv;
     let api_url = config::endpoint_url(
-        &env,
+        env,
         &ctx.cfg,
         "tickvault_api_url",
         "TICKVAULT_API_URL",
@@ -1281,7 +1290,7 @@ pub fn tool_tickvault_api(ctx: &Ctx, path: &str, base_url: Option<&str>) -> Valu
         return json!({"ok": false, "error": API_PATH_REFUSAL, "path": path});
     }
     let qdb_url = config::endpoint_url(
-        &env,
+        env,
         &ctx.cfg,
         "questdb_url",
         "TICKVAULT_QUESTDB_URL",
@@ -1293,11 +1302,7 @@ pub fn tool_tickvault_api(ctx: &Ctx, path: &str, base_url: Option<&str>) -> Valu
     }
     let full = format!("{api_url}{path}");
     let safe_url = redact_url_userinfo(&full);
-    let bearer = env
-        .get("TICKVAULT_API_BEARER_TOKEN")
-        .unwrap_or_default()
-        .trim()
-        .to_string();
+    let bearer = env_resolved(env, "TICKVAULT_API_BEARER_TOKEN").unwrap_or_default();
     let mut req_builder = match http_client(10) {
         Ok(c) => c.get(&full),
         Err(e) => return json!({"ok": false, "error": e, "url": safe_url}),
@@ -2352,13 +2357,13 @@ pub fn tool_grep_codebase(
 // ---------------------------------------------------------------------------
 
 fn cloudwatch_log_group(env: &dyn Env) -> String {
-    env.get("TICKVAULT_CLOUDWATCH_LOG_GROUP")
+    env_resolved(env, "TICKVAULT_CLOUDWATCH_LOG_GROUP")
         .unwrap_or_else(|| "/tickvault/prod/app".to_string())
 }
 
 fn aws_region(env: &dyn Env) -> String {
-    env_truthy(env, "AWS_REGION")
-        .or_else(|| env_truthy(env, "AWS_DEFAULT_REGION"))
+    env_resolved(env, "AWS_REGION")
+        .or_else(|| env_resolved(env, "AWS_DEFAULT_REGION"))
         .unwrap_or_else(|| "ap-south-1".to_string())
 }
 
@@ -2367,13 +2372,9 @@ const CW_API_PAGE_LIMIT: i64 = 10_000;
 
 fn aws_credentials(env: &dyn Env) -> (String, String, Option<String>) {
     (
-        env.get("AWS_ACCESS_KEY_ID")
-            .map(|v| v.trim().to_string())
-            .unwrap_or_default(),
-        env.get("AWS_SECRET_ACCESS_KEY")
-            .map(|v| v.trim().to_string())
-            .unwrap_or_default(),
-        env_truthy(env, "AWS_SESSION_TOKEN"),
+        env_resolved(env, "AWS_ACCESS_KEY_ID").unwrap_or_default(),
+        env_resolved(env, "AWS_SECRET_ACCESS_KEY").unwrap_or_default(),
+        env_resolved(env, "AWS_SESSION_TOKEN"),
     )
 }
 
@@ -2421,17 +2422,13 @@ where
 }
 
 fn portal_url(env: &dyn Env) -> String {
-    env.get("TICKVAULT_PORTAL_URL")
+    env_resolved(env, "TICKVAULT_PORTAL_URL")
+        .map(|v| v.trim_end_matches('/').to_string())
         .unwrap_or_default()
-        .trim_end_matches('/')
-        .to_string()
 }
 
 fn portal_token(env: &dyn Env) -> String {
-    env.get("TICKVAULT_PORTAL_TOKEN")
-        .unwrap_or_default()
-        .trim()
-        .to_string()
+    env_resolved(env, "TICKVAULT_PORTAL_TOKEN").unwrap_or_default()
 }
 
 fn cloudwatch_via_sigv4(
@@ -5308,5 +5305,147 @@ mod failure_arm_tests {
             assert_eq!(entry["name"], json!(expected));
             assert_eq!(entry["inputSchema"]["type"], json!("object"));
         }
+    }
+
+    #[test]
+    fn test_w32_a5_01_placeholders_never_poison_sigv4_portal_or_api_bearer() {
+        // 1) All unresolved `.mcp.json` `${...}` placeholders (and padded/whitespace forms)
+        //    must resolve cleanly to defaults / None / empty.
+        let placeholder_env = map_env(&[
+            ("AWS_ACCESS_KEY_ID", "${AWS_ACCESS_KEY_ID}"),
+            ("AWS_SECRET_ACCESS_KEY", "  ${AWS_SECRET_ACCESS_KEY}  "),
+            ("AWS_SESSION_TOKEN", "\t${AWS_SESSION_TOKEN}\n"),
+            ("AWS_REGION", "${AWS_REGION}"),
+            ("AWS_DEFAULT_REGION", "  ${AWS_DEFAULT_REGION} "),
+            (
+                "TICKVAULT_CLOUDWATCH_LOG_GROUP",
+                "${TICKVAULT_CLOUDWATCH_LOG_GROUP}",
+            ),
+            ("TICKVAULT_PORTAL_URL", "${TICKVAULT_PORTAL_URL}"),
+            ("TICKVAULT_PORTAL_TOKEN", " ${TICKVAULT_PORTAL_TOKEN} "),
+            (
+                "TICKVAULT_API_BEARER_TOKEN",
+                "${TICKVAULT_API_BEARER_TOKEN}",
+            ),
+        ]);
+        assert_eq!(
+            aws_credentials(&placeholder_env),
+            (String::new(), String::new(), None)
+        );
+        assert_eq!(aws_region(&placeholder_env), "ap-south-1");
+        assert_eq!(
+            cloudwatch_log_group(&placeholder_env),
+            "/tickvault/prod/app"
+        );
+        assert_eq!(portal_url(&placeholder_env), "");
+        assert_eq!(portal_token(&placeholder_env), "");
+        assert_eq!(
+            env_resolved(&placeholder_env, "TICKVAULT_API_BEARER_TOKEN"),
+            None
+        );
+
+        // Unconfigured error when all placeholders are unresolved (never attempts SigV4 or portal).
+        let unconfigured = tool_cloudwatch_logs_with_env(&placeholder_env, 5, None, 10);
+        assert_eq!(unconfigured["ok"], json!(false));
+        assert!(
+            unconfigured["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("no log reader configured"),
+            "{unconfigured}"
+        );
+
+        // 2) Real AWS keys + placeholder AWS_SESSION_TOKEN must produce session_token = None
+        //    so SigV4 never sends `X-Amz-Security-Token: ${AWS_SESSION_TOKEN}`!
+        let mixed_aws = map_env(&[
+            ("AWS_ACCESS_KEY_ID", "  AKIAEXAMPLE  "),
+            ("AWS_SECRET_ACCESS_KEY", "  SECRETEXAMPLE\n"),
+            ("AWS_SESSION_TOKEN", "${AWS_SESSION_TOKEN}"),
+            ("AWS_REGION", "${AWS_REGION}"),
+            ("AWS_DEFAULT_REGION", "  eu-west-1 \n"),
+            ("TICKVAULT_CLOUDWATCH_LOG_GROUP", "  /custom/log-group  "),
+        ]);
+        assert_eq!(
+            aws_credentials(&mixed_aws),
+            ("AKIAEXAMPLE".to_string(), "SECRETEXAMPLE".to_string(), None)
+        );
+        assert_eq!(aws_region(&mixed_aws), "eu-west-1");
+        assert_eq!(cloudwatch_log_group(&mixed_aws), "/custom/log-group");
+
+        // 3) Unresolved AWS placeholders must NOT hijack portal fallback (plaintext portal
+        //    rejection proves dispatch reached portal_logs instead of trying SigV4).
+        let fallback_env = map_env(&[
+            ("AWS_ACCESS_KEY_ID", "${AWS_ACCESS_KEY_ID}"),
+            ("AWS_SECRET_ACCESS_KEY", "${AWS_SECRET_ACCESS_KEY}"),
+            ("TICKVAULT_PORTAL_URL", "  http://portal.example/  "),
+            ("TICKVAULT_PORTAL_TOKEN", "  real-portal-tok\n"),
+        ]);
+        assert_eq!(portal_url(&fallback_env), "http://portal.example");
+        assert_eq!(portal_token(&fallback_env), "real-portal-tok");
+        let portal_out = tool_cloudwatch_logs_with_env(&fallback_env, 5, None, 10);
+        assert_eq!(portal_out["source"], json!("portal"));
+        assert!(
+            portal_out["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("https://"),
+            "{portal_out}"
+        );
+
+        // 4) TICKVAULT_API_BEARER_TOKEN placeholder over non-localhost http:// must NOT trigger
+        //    plaintext-bearer refusal (whereas a real resolved token DOES trigger it).
+        let (base, ctx) = fresh_temp_ctx("w32_bearer");
+        let non_local_with_placeholder = map_env(&[
+            ("TICKVAULT_API_URL", "http://198.51.100.1:1"),
+            (
+                "TICKVAULT_API_BEARER_TOKEN",
+                "  ${TICKVAULT_API_BEARER_TOKEN}  ",
+            ),
+        ]);
+        let res_placeholder =
+            tool_tickvault_api_with_env(&ctx, &non_local_with_placeholder, "/health", None);
+        assert!(
+            !res_placeholder["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("refusing to send TICKVAULT_API_BEARER_TOKEN"),
+            "placeholder token must be ignored, not treated as a real bearer: {res_placeholder}"
+        );
+
+        let non_local_with_real = map_env(&[
+            ("TICKVAULT_API_URL", "http://198.51.100.1:1"),
+            ("TICKVAULT_API_BEARER_TOKEN", "  real-secret-token \n"),
+        ]);
+        let res_real = tool_tickvault_api_with_env(&ctx, &non_local_with_real, "/health", None);
+        assert!(
+            res_real["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("refusing to send TICKVAULT_API_BEARER_TOKEN"),
+            "real token over non-localhost http must still be refused: {res_real}"
+        );
+
+        // 5) Whitespace-only values behave identically to unset across all helpers.
+        let ws_env = map_env(&[
+            ("AWS_ACCESS_KEY_ID", "   "),
+            ("AWS_SECRET_ACCESS_KEY", "\t\n"),
+            ("AWS_SESSION_TOKEN", " \r\n "),
+            ("AWS_REGION", "  "),
+            ("AWS_DEFAULT_REGION", "\t"),
+            ("TICKVAULT_CLOUDWATCH_LOG_GROUP", "   "),
+            ("TICKVAULT_PORTAL_URL", "   "),
+            ("TICKVAULT_PORTAL_TOKEN", " \n "),
+            ("TICKVAULT_API_BEARER_TOKEN", "  \t "),
+        ]);
+        assert_eq!(
+            aws_credentials(&ws_env),
+            (String::new(), String::new(), None)
+        );
+        assert_eq!(aws_region(&ws_env), "ap-south-1");
+        assert_eq!(cloudwatch_log_group(&ws_env), "/tickvault/prod/app");
+        assert_eq!(portal_url(&ws_env), "");
+        assert_eq!(portal_token(&ws_env), "");
+        assert_eq!(env_resolved(&ws_env, "TICKVAULT_API_BEARER_TOKEN"), None);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -735,16 +735,22 @@ fn production_gate_wiring_problems(ci_yml: &str) -> Vec<String> {
     {
         problems.push("the production-coverage step has continue-on-error".to_string());
     }
-    // B3 review (2026-11-13): a step `if:` other than `always()` can skip the
-    // step on PRs (or always), and a skipped step leaves the job green.
-    if let Some(cond) = step.iter().find_map(|l| l.trim_start().strip_prefix("if:"))
-        && cond.trim() != "always()"
-    {
-        problems.push(format!(
-            "the production-coverage step has `if: {}`; only `always()` (or no `if:`) \
-             keeps it running on every PR",
-            cond.trim()
-        ));
+    // B3 review (2026-11-13) + Wave-32 [G-07]: allow bare `always()` or the
+    // cancellation/prerequisite-guarded `always() && !cancelled() &&
+    // steps.coverage.outcome == 'success'` form so the step runs on every PR
+    // whose coverage JSON was produced without wasting work on cancelled/failed
+    // prerequisite steps; any event/branch filter or `false` must still fail.
+    if let Some(cond) = step.iter().find_map(|l| l.trim_start().strip_prefix("if:")) {
+        let trimmed = cond.trim();
+        let allowed_if = trimmed == "always()"
+            || trimmed == "always() && !cancelled() && steps.coverage.outcome == 'success'";
+        if !allowed_if {
+            problems.push(format!(
+                "the production-coverage step has `if: {trimmed}`; only `always()` \
+                 (or the cancellation/coverage-success guard, or no `if:`) keeps it \
+                 running on every PR"
+            ));
+        }
     }
     let run = step.iter().find(|l| l.trim_start().starts_with("run:"));
     match run {
@@ -847,16 +853,21 @@ fn production_gate_wiring_checker_bites_on_each_way_to_turn_it_off() {
             "`{swallow}` after the report must be flagged"
         );
     }
+    let current_if_line = ci
+        .split_once(step)
+        .and_then(|(_, rest)| rest.lines().next())
+        .expect("if line immediately follows the step header");
+    assert!(
+        current_if_line.trim_start().starts_with("if:"),
+        "expected an `if:` line right after step header, got: {current_if_line}"
+    );
     for skip in ["github.event_name == 'push'", "false"] {
         let skipped = ci.replacen(
-            &format!("{step}        if: always()\n"),
+            &format!("{step}{current_if_line}\n"),
             &format!("{step}        if: {skip}\n"),
             1,
         );
-        assert_ne!(
-            skipped, ci,
-            "the step's `if: always()` is where the plant goes"
-        );
+        assert_ne!(skipped, ci, "the step's `if:` line is where the plant goes");
         assert!(
             production_gate_wiring_problems(&skipped)
                 .iter()

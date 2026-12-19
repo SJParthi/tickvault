@@ -97,15 +97,15 @@ done
 expect "3/31 regressing +30% -> still FAILS (guarantee intact)" 2 "$B"
 
 # --- Case C: high share but WIDE spread -------------------------------------
-# All 8 regress, but from +6% to +80% (spread 74 pts) -> not a uniform shift.
+# All 8 regress, but from +6% to +76% (spread 70 pts) -> not a uniform shift.
 C="$TMP/c"
 i=0
 for name in registry/get_hit registry/get_miss oms/state_transition \
             calendar/is_trading_day obi_compute_20_levels obi_compute_empty_book \
             token_handle_load moneyness_classify ; do
-  frac="0.$((60 + i * 100))"
-  lower="0.$((55 + i * 100))"
-  mk_bench "$C" "$name" 10 "$frac" "$lower"
+  printf -v frac '0.%03d' "$((60 + i * 100))"
+  printf -v lower '0.%03d' "$((55 + i * 100))"
+  mk_bench "$C" "$name" 60 "$frac" "$lower"
   i=$((i + 1))
 done
 expect "8/8 regressing but spread ~74 pts -> still FAILS (not uniform)" 2 "$C"
@@ -114,7 +114,7 @@ expect "8/8 regressing but spread ~74 pts -> still FAILS (not uniform)" 2 "$C"
 # 4 benches all +29% (below HARDWARE_DRIFT_MIN_COUNT=5) -> not enough evidence.
 D="$TMP/d"
 for name in registry/get_hit registry/get_miss oms/state_transition calendar/is_trading_day ; do
-  mk_bench "$D" "$name" 10 "0.290" "0.285"
+  mk_bench "$D" "$name" 30 "0.290" "0.285"
 done
 expect "4/4 uniform +29% but below min-count 5 -> still FAILS (fail-safe)" 2 "$D"
 
@@ -151,7 +151,7 @@ expect "no regressions, budgets OK -> PASS" 0 "$F"
 # declared and the run went RED with every absolute budget passing. Under the
 # IQR the tails are ignored and the shape is correctly suppressed.
 # This case FAILS (exit 2) against the pre-IQR gate and PASSES against it.
-G="$TMP/g"
+G="$TMP/g"; i=0
 for spec in ws_reader_dispatch_ticker:27 $SPECS30 ; do
   name="${spec%%:*}"; median="${spec##*:}"
   if [ "$i" -eq 0 ]; then

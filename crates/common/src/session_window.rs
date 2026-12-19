@@ -211,7 +211,12 @@ pub fn nanos_in_any_open_window(ist_nanos: i64, muhurat_active: bool) -> bool {
 /// had accepted it on its own day. Live on a Muhurat day both answers agree.
 #[must_use]
 pub fn row_is_in_an_open_window(ist_nanos: i64) -> bool {
-    open_on_row_day(ist_nanos, nanos_in_any_open_window, row_day_had_muhurat)
+    open_on_row_day_with_grace(
+        ist_nanos,
+        0,
+        row_day_muhurat_session_secs,
+        row_day_had_muhurat,
+    )
 }
 
 /// Days from 0001-01-01 (day 1 of the common era) to 1970-01-01.
@@ -231,6 +236,14 @@ fn row_date_ist(ist_nanos: i64) -> Option<chrono::NaiveDate> {
     chrono::NaiveDate::from_num_days_from_ce_opt(days)
 }
 
+/// Configured Muhurat session `[start, end)` in IST seconds of day for the
+/// row's own IST date from the installed trading calendar (`None` when no
+/// calendar is installed, negative stamp, non-Muhurat date, or unpublished
+/// times). O(1), zero allocation.
+fn row_day_muhurat_session_secs(ist_nanos: i64) -> Option<(u32, u32)> {
+    row_date_ist(ist_nanos).and_then(crate::market_hours::installed_muhurat_session_secs)
+}
+
 /// Whether the IST date of the row stamped `ist_nanos` had a Muhurat session:
 /// the installed trading calendar's answer for THAT date, else (no calendar
 /// installed, or a negative stamp) the process flag ([`crate::muhurat::current`]),
@@ -244,16 +257,40 @@ pub fn row_day_had_muhurat(ist_nanos: i64) -> bool {
         .unwrap_or_else(crate::muhurat::current)
 }
 
-/// `open(ist_nanos, muhurat)` with `muhurat` the row day's flag, asked only
-/// when the regular window alone says no (every `open` here only widens with
-/// the flag, so this equals `open(ist_nanos, muhurat_on(ist_nanos))`). Pure
-/// apart from `muhurat_on`. O(1).
-fn open_on_row_day(
+/// Evaluates whether `ist_nanos` falls inside an open persistence window on
+/// the row's own IST date with optional trailing `grace_secs` (Wave-32 RT1-03):
+///
+/// 1. Regular hours `[09:00, 15:45 + grace)` fast path (never queries calendar).
+/// 2. Published Muhurat session `muhurat_window_on(ist_nanos)`: if
+///    `Some((start, end))`, tests `[start, end + grace)` half-open.
+/// 3. Fallback `[18:00, 19:30 + grace)` ONLY when `muhurat_window_on` returns
+///    `None` AND `muhurat_flag_on(ist_nanos)` is `true`.
+///
+/// Pure apart from the injected callbacks. O(1), zero allocation.
+fn open_on_row_day_with_grace(
     ist_nanos: i64,
-    open: fn(i64, bool) -> bool,
-    muhurat_on: impl Fn(i64) -> bool,
+    grace_secs: u32,
+    muhurat_window_on: impl Fn(i64) -> Option<(u32, u32)>,
+    muhurat_flag_on: impl Fn(i64) -> bool,
 ) -> bool {
-    open(ist_nanos, false) || (open(ist_nanos, true) && muhurat_on(ist_nanos))
+    let Some(s) = secs_of_day(ist_nanos) else {
+        return false;
+    };
+    let grace = i64::from(grace_secs);
+    if s >= i64::from(TICK_PERSIST_START_SECS_OF_DAY_IST)
+        && s < i64::from(TICK_PERSIST_END_SECS_OF_DAY_IST) + grace
+    {
+        return true;
+    }
+    if let Some((start, end)) = muhurat_window_on(ist_nanos) {
+        return s >= i64::from(start) && s < i64::from(end) + grace;
+    }
+    if s >= i64::from(MUHURAT_PERSIST_START_SECS_OF_DAY_IST)
+        && s < i64::from(MUHURAT_PERSIST_END_SECS_OF_DAY_IST) + grace
+    {
+        return muhurat_flag_on(ist_nanos);
+    }
+    false
 }
 
 /// True when an ARRIVAL-clocked stamp falls inside an open window, allowing a
@@ -312,7 +349,9 @@ pub fn nanos_in_any_open_window_with_arrival_grace(ist_nanos: i64, muhurat_activ
 }
 
 /// The window predicate an ARRIVAL-CLOCKED writer should call — the graced form
-/// of [`row_is_in_an_open_window`], reading the boot-installed Muhurat flag.
+/// of [`row_is_in_an_open_window`], consulting the row day's configured
+/// Muhurat session window (with [`ARRIVAL_GRACE_TAIL_SECS`] tail) before
+/// falling back to the historical `[18:00, 19:30 + grace)` Muhurat window.
 ///
 /// `market_depth` is the caller today. A future writer whose only timestamp is
 /// a receipt should call THIS one; a writer with a real exchange stamp must
@@ -320,10 +359,10 @@ pub fn nanos_in_any_open_window_with_arrival_grace(ist_nanos: i64, muhurat_activ
 /// admits genuinely out-of-session events.
 #[must_use]
 pub fn arrival_row_is_in_an_open_window(ist_nanos: i64) -> bool {
-    // B1 review: the row day's Muhurat flag (see `row_is_in_an_open_window`).
-    open_on_row_day(
+    open_on_row_day_with_grace(
         ist_nanos,
-        nanos_in_any_open_window_with_arrival_grace,
+        ARRIVAL_GRACE_TAIL_SECS,
+        row_day_muhurat_session_secs,
         row_day_had_muhurat,
     )
 }
@@ -344,26 +383,32 @@ pub fn arrival_row_is_in_an_open_window(ist_nanos: i64) -> bool {
 /// this to a refusal later without losing the ability to find them.
 #[must_use]
 ///
-/// B1 review (2026-11-13): each stamp is judged with the Muhurat flag of its
-/// own IST date ([`row_day_had_muhurat`]), so a replay on a later day keeps a
-/// Muhurat evening tick in `ticks` instead of moving it to `feed_aux_packets`.
+/// B1 review (2026-11-13) + Wave-32 RT1-03: each stamp is judged with the
+/// configured Muhurat session window (or fallback flag) of its own IST date,
+/// so a replay on a later day keeps a Muhurat tick in `ticks` instead of
+/// moving it to `feed_aux_packets`.
 pub fn verdict(ts_ist_nanos: i64, received_at_ist_nanos: Option<i64>) -> WindowVerdict {
-    verdict_by_row_day(ts_ist_nanos, received_at_ist_nanos, row_day_had_muhurat)
+    verdict_by_row_day_with_window(
+        ts_ist_nanos,
+        received_at_ist_nanos,
+        row_day_muhurat_session_secs,
+        row_day_had_muhurat,
+    )
 }
 
-/// [`verdict`] with the per-date Muhurat answer injected. Pure apart from
-/// `muhurat_on`; on a single date it equals [`verdict_in`] with that date's
-/// flag. O(1).
-fn verdict_by_row_day(
+/// [`verdict`] with the per-date Muhurat session window and fallback flag
+/// injected. Pure apart from the callbacks. O(1).
+fn verdict_by_row_day_with_window(
     ts_ist_nanos: i64,
     received_at_ist_nanos: Option<i64>,
-    muhurat_on: impl Fn(i64) -> bool,
+    muhurat_window_on: impl Fn(i64) -> Option<(u32, u32)>,
+    muhurat_flag_on: impl Fn(i64) -> bool,
 ) -> WindowVerdict {
-    if !open_on_row_day(ts_ist_nanos, nanos_in_any_open_window, &muhurat_on) {
+    if !open_on_row_day_with_grace(ts_ist_nanos, 0, &muhurat_window_on, &muhurat_flag_on) {
         return WindowVerdict::TsOutOfWindow;
     }
     match received_at_ist_nanos {
-        Some(r) if !open_on_row_day(r, nanos_in_any_open_window, &muhurat_on) => {
+        Some(r) if !open_on_row_day_with_grace(r, 0, &muhurat_window_on, &muhurat_flag_on) => {
             WindowVerdict::ReceivedAtOutOfWindow
         }
         _ => WindowVerdict::InWindow,
@@ -883,45 +928,237 @@ mod tests {
     #[test]
     fn test_verdict_by_row_day_reads_each_stamps_own_date() {
         let day_secs = i64::from(SECONDS_PER_DAY) * NANOS_PER_SECOND;
+        let no_window = |_: i64| -> Option<(u32, u32)> { None };
         let muhurat_on = |n: i64| n / day_secs == 20_000;
         let evening = 18 * 3600 + 30 * 60;
         let muhurat_row = at(evening);
         let ordinary_row = at(evening) + day_secs;
         assert_eq!(
-            verdict_by_row_day(muhurat_row, Some(muhurat_row), muhurat_on),
+            verdict_by_row_day_with_window(muhurat_row, Some(muhurat_row), no_window, muhurat_on),
             WindowVerdict::InWindow
         );
         assert_eq!(
-            verdict_by_row_day(ordinary_row, Some(ordinary_row), muhurat_on),
+            verdict_by_row_day_with_window(ordinary_row, Some(ordinary_row), no_window, muhurat_on),
             WindowVerdict::TsOutOfWindow
         );
         // A Muhurat-day ts received the next evening: the receipt is judged
         // on its own (ordinary) date.
         assert_eq!(
-            verdict_by_row_day(muhurat_row, Some(ordinary_row), muhurat_on),
+            verdict_by_row_day_with_window(muhurat_row, Some(ordinary_row), no_window, muhurat_on),
             WindowVerdict::ReceivedAtOutOfWindow
         );
         // A session row never asks the calendar.
-        let never = |_: i64| -> bool { panic!("a session row must not ask") };
+        let never_window = |_: i64| -> Option<(u32, u32)> { panic!("a session row must not ask") };
+        let never_flag = |_: i64| -> bool { panic!("a session row must not ask") };
         assert_eq!(
-            verdict_by_row_day(at(10 * 3600), None, never),
+            verdict_by_row_day_with_window(at(10 * 3600), None, never_window, never_flag),
             WindowVerdict::InWindow
         );
-        assert!(open_on_row_day(
+        assert!(open_on_row_day_with_grace(
             at(10 * 3600),
-            nanos_in_any_open_window,
-            never
+            0,
+            never_window,
+            never_flag
         ));
         // The arrival-graced form widens the same way.
-        assert!(open_on_row_day(
+        assert!(open_on_row_day_with_grace(
             muhurat_row,
-            nanos_in_any_open_window_with_arrival_grace,
+            ARRIVAL_GRACE_TAIL_SECS,
+            no_window,
             muhurat_on
         ));
-        assert!(!open_on_row_day(
+        assert!(!open_on_row_day_with_grace(
             ordinary_row,
-            nanos_in_any_open_window_with_arrival_grace,
+            ARRIVAL_GRACE_TAIL_SECS,
+            no_window,
             muhurat_on
+        ));
+    }
+
+    /// Wave-32 RT1-03: published per-date Muhurat session windows govern over
+    /// the legacy `[18:00, 19:30)` fallback on event-clock, arrival-grace, and
+    /// verdict paths; fallback fires ONLY when no published window exists and
+    /// `row_day_had_muhurat` is `true`.
+    #[test]
+    fn test_configured_muhurat_window_overrides_fixed_evening_fallback() {
+        let day_secs = i64::from(SECONDS_PER_DAY) * NANOS_PER_SECOND;
+        let grace = i64::from(ARRIVAL_GRACE_TAIL_SECS);
+        // Day 20,000 has published Muhurat [17:00, 18:15);
+        // Day 20,001 has published late Muhurat [19:30, 20:30);
+        // Day 20,002 is a Muhurat date with unpublished times (None -> fallback);
+        // Day 20,003 is an ordinary non-Muhurat date.
+        let window_on = |n: i64| -> Option<(u32, u32)> {
+            match n / day_secs {
+                20_000 => Some((17 * 3600, 18 * 3600 + 15 * 60)),
+                20_001 => Some((19 * 3600 + 30 * 60, 20 * 3600 + 30 * 60)),
+                _ => None,
+            }
+        };
+        let flag_on = |n: i64| matches!(n / day_secs, 20_000..=20_002);
+        let on_day = |offset_days: i64, sod: i64| at(sod) + offset_days * day_secs;
+
+        // 1. Day 20,000 published [17:00, 18:15) — event clock (grace = 0):
+        assert!(!open_on_row_day_with_grace(
+            on_day(0, 17 * 3600 - 1),
+            0,
+            window_on,
+            flag_on
+        ));
+        assert!(open_on_row_day_with_grace(
+            on_day(0, 17 * 3600),
+            0,
+            window_on,
+            flag_on
+        ));
+        assert!(open_on_row_day_with_grace(
+            on_day(0, 18 * 3600 + 15 * 60 - 1),
+            0,
+            window_on,
+            flag_on
+        ));
+        assert!(!open_on_row_day_with_grace(
+            on_day(0, 18 * 3600 + 15 * 60),
+            0,
+            window_on,
+            flag_on
+        ));
+        // 18:30 is inside legacy [18:00, 19:30), but MUST be refused when
+        // published times are [17:00, 18:15).
+        assert!(!open_on_row_day_with_grace(
+            on_day(0, 18 * 3600 + 30 * 60),
+            0,
+            window_on,
+            flag_on
+        ));
+
+        // 2. Day 20,000 published [17:00, 18:15) — arrival grace:
+        //    Start is NOT graced; end IS graced by ARRIVAL_GRACE_TAIL_SECS.
+        let end_0 = 18 * 3600 + 15 * 60;
+        assert!(!open_on_row_day_with_grace(
+            on_day(0, 17 * 3600 - 1),
+            ARRIVAL_GRACE_TAIL_SECS,
+            window_on,
+            flag_on
+        ));
+        assert!(open_on_row_day_with_grace(
+            on_day(0, end_0),
+            ARRIVAL_GRACE_TAIL_SECS,
+            window_on,
+            flag_on
+        ));
+        assert!(open_on_row_day_with_grace(
+            on_day(0, end_0 + grace - 1),
+            ARRIVAL_GRACE_TAIL_SECS,
+            window_on,
+            flag_on
+        ));
+        assert!(!open_on_row_day_with_grace(
+            on_day(0, end_0 + grace),
+            ARRIVAL_GRACE_TAIL_SECS,
+            window_on,
+            flag_on
+        ));
+        assert!(!open_on_row_day_with_grace(
+            on_day(0, 18 * 3600 + 30 * 60),
+            ARRIVAL_GRACE_TAIL_SECS,
+            window_on,
+            flag_on
+        ));
+
+        // 3. Verdict on published [17:00, 18:15):
+        assert_eq!(
+            verdict_by_row_day_with_window(
+                on_day(0, 17 * 3600 + 30 * 60),
+                Some(on_day(0, 17 * 3600 + 31 * 60)),
+                window_on,
+                flag_on
+            ),
+            WindowVerdict::InWindow
+        );
+        assert_eq!(
+            verdict_by_row_day_with_window(
+                on_day(0, 17 * 3600 + 30 * 60),
+                Some(on_day(0, 18 * 3600 + 16 * 60)),
+                window_on,
+                flag_on
+            ),
+            WindowVerdict::ReceivedAtOutOfWindow
+        );
+        assert_eq!(
+            verdict_by_row_day_with_window(
+                on_day(0, 18 * 3600 + 30 * 60),
+                Some(on_day(0, 18 * 3600 + 30 * 60)),
+                window_on,
+                flag_on
+            ),
+            WindowVerdict::TsOutOfWindow
+        );
+
+        // 4. Day 20,001 published late [19:30, 20:30) — accepted even though
+        //    outside legacy [18:00, 19:30), while 18:30 is refused.
+        assert!(open_on_row_day_with_grace(
+            on_day(1, 20 * 3600),
+            0,
+            window_on,
+            flag_on
+        ));
+        assert!(open_on_row_day_with_grace(
+            on_day(1, 20 * 3600 + 30 * 60 + grace - 1),
+            ARRIVAL_GRACE_TAIL_SECS,
+            window_on,
+            flag_on
+        ));
+        assert!(!open_on_row_day_with_grace(
+            on_day(1, 18 * 3600 + 30 * 60),
+            0,
+            window_on,
+            flag_on
+        ));
+
+        // 5. Day 20,002 unpublished times (window_on == None, flag_on == true)
+        //    -> falls back to legacy [18:00, 19:30) (+ grace on arrival path).
+        assert!(open_on_row_day_with_grace(
+            on_day(2, 18 * 3600 + 30 * 60),
+            0,
+            window_on,
+            flag_on
+        ));
+        assert!(!open_on_row_day_with_grace(
+            on_day(2, 19 * 3600 + 30 * 60),
+            0,
+            window_on,
+            flag_on
+        ));
+        assert!(open_on_row_day_with_grace(
+            on_day(2, 19 * 3600 + 30 * 60 + grace - 1),
+            ARRIVAL_GRACE_TAIL_SECS,
+            window_on,
+            flag_on
+        ));
+        assert!(!open_on_row_day_with_grace(
+            on_day(2, 19 * 3600 + 30 * 60 + grace),
+            ARRIVAL_GRACE_TAIL_SECS,
+            window_on,
+            flag_on
+        ));
+
+        // 6. Day 20,003 ordinary day (None, false) -> 18:30 refused, regular
+        //    hours accepted without querying callbacks.
+        assert!(!open_on_row_day_with_grace(
+            on_day(3, 18 * 3600 + 30 * 60),
+            0,
+            window_on,
+            flag_on
+        ));
+        // Negative stamps always refused before querying callbacks.
+        let never_w = |_: i64| -> Option<(u32, u32)> { panic!("negative must not query") };
+        let never_f = |_: i64| -> bool { panic!("negative must not query") };
+        assert!(!open_on_row_day_with_grace(-1, 0, never_w, never_f));
+        assert!(!open_on_row_day_with_grace(
+            i64::MIN,
+            ARRIVAL_GRACE_TAIL_SECS,
+            never_w,
+            never_f
         ));
     }
 

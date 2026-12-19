@@ -3764,14 +3764,15 @@ mod tests {
         let body = &src[start..];
         let end = body.find("\n    \u{7d}\n").unwrap_or(body.len());
         let body = &body[..end];
-        // Round 4: the calls must sit INSIDE the closures, not merely be
-        // counted; moving one add out of its closure kept both counts.
+        // Round 4 + Wave-32 F01: every disk-writing range add (`add_unapplied_range`)
+        // and every `persist_now()` sits inside an `off_worker` closure; suspicion-exit
+        // installs ranges purely in RAM via `install_exit_ranges_locked` under
+        // `ack_gate -> lock_ranges()` BEFORE `sink_suspect` flips, and only the
+        // `persist_now()` disk I/O runs in the exit `off_worker` closure.
         assert_eq!(
             off_worker_nesting(body),
-            // W4 (2026-10-30): the exit adds its ranges through one
-            // `add_exit_ranges` call (both sinks, one sidecar write).
-            Some((3, 3, 2)),
-            "every range add and a persist inside one of the two off_worker closures"
+            Some((2, 2, 2)),
+            "every disk-writing range add and both persists sit inside off_worker closures"
         );
         let bitten = "pub fn note_questdb_probe(&self) {\n    self.add_unapplied_range(a, b);\n    \
                       crate::off_worker::off_worker(|| {\n        self.add_unapplied_range(c, d);\n        \
@@ -3808,8 +3809,7 @@ mod tests {
             }
             let close = close?;
             let closure = &rest[open..=close];
-            inside += closure.matches("add_unapplied_range(").count()
-                + closure.matches("add_exit_ranges(").count();
+            inside += closure.matches("add_unapplied_range(").count();
             if closure.contains("persist_now()") {
                 persisting += 1;
             }
@@ -3817,7 +3817,7 @@ mod tests {
         }
         Some((
             inside,
-            body.matches("add_unapplied_range(").count() + body.matches("add_exit_ranges(").count(),
+            body.matches("add_unapplied_range(").count(),
             persisting,
         ))
     }

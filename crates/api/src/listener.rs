@@ -81,6 +81,16 @@ pub struct HeaderTimeoutStream {
     seen_non_crlf: bool,
     leading_crlf_bytes: u8,
     header_tail: u32,
+    /// First 13 bytes of the current outgoing HTTP response status line
+    /// (`HTTP/1.x 1dd ` / `HTTP/1.x 1dd\r`), captured in O(1) stack storage so
+    /// split writes and `1xx` interim responses are classified identically to
+    /// single-buffer writes (Wave-32 RT1-05).
+    resp_prefix: [u8; 13],
+    resp_prefix_len: u8,
+    /// 4-byte sliding suffix used ONLY while scanning a `1xx` interim header
+    /// block for `\r\n\r\n` so a coalesced final response resets the prefix.
+    resp_header_tail: u32,
+    interim_header_ended: bool,
 }
 
 impl HeaderTimeoutStream {
@@ -99,6 +109,10 @@ impl HeaderTimeoutStream {
             seen_non_crlf: false,
             leading_crlf_bytes: 0,
             header_tail: 0,
+            resp_prefix: [0u8; 13],
+            resp_prefix_len: 0,
+            resp_header_tail: 0,
+            interim_header_ended: false,
         }
     }
 
@@ -108,9 +122,78 @@ impl HeaderTimeoutStream {
         self.headers_done
     }
 
+    /// Returns `true` when the captured status-line prefix is an HTTP/1.x `1xx`
+    /// interim response (`HTTP/1.x 1dd ` or `HTTP/1.x 1dd\r`). Pure, O(1).
+    #[must_use]
+    fn is_interim_1xx_prefix(prefix: &[u8; 13], len: u8) -> bool {
+        len == 13
+            && &prefix[..7] == b"HTTP/1."
+            && prefix[7].is_ascii_digit()
+            && prefix[8] == b' '
+            && prefix[9] == b'1'
+            && prefix[10].is_ascii_digit()
+            && prefix[11].is_ascii_digit()
+            && (prefix[12] == b' ' || prefix[12] == b'\r')
+    }
+
+    fn reset_response_tracker(&mut self) {
+        self.resp_prefix_len = 0;
+        self.resp_header_tail = 0;
+        self.interim_header_ended = false;
+    }
+
+    /// Observes written response bytes in O(1) for non-`1xx` responses (copies
+    /// at most 13 bytes per response). For `1xx` interim responses, scans for
+    /// `\r\n\r\n` so a subsequent response coalesced in the same write buffer
+    /// resets and classifies the final response properly.
+    fn observe_written_response(&mut self, written: &[u8]) {
+        let mut idx = 0;
+        while idx < written.len() {
+            if self.interim_header_ended {
+                self.reset_response_tracker();
+            }
+            let cur_len = usize::from(self.resp_prefix_len);
+            if cur_len < self.resp_prefix.len() {
+                let take = (self.resp_prefix.len() - cur_len).min(written.len() - idx);
+                self.resp_prefix[cur_len..cur_len + take]
+                    .copy_from_slice(&written[idx..idx + take]);
+                for &b in &written[idx..idx + take] {
+                    self.resp_header_tail = (self.resp_header_tail << 8) | u32::from(b);
+                }
+                self.resp_prefix_len = self
+                    .resp_prefix_len
+                    .saturating_add(u8::try_from(take).unwrap_or(0));
+                idx += take;
+                continue;
+            }
+            if !Self::is_interim_1xx_prefix(&self.resp_prefix, self.resp_prefix_len) {
+                return;
+            }
+            while idx < written.len() {
+                self.resp_header_tail = (self.resp_header_tail << 8) | u32::from(written[idx]);
+                idx += 1;
+                if self.resp_header_tail == HEADER_TERMINATOR_BE {
+                    self.interim_header_ended = true;
+                    break;
+                }
+            }
+        }
+    }
+
     fn arm_keepalive_idle(&mut self, cx: &mut Context<'_>) {
         if self.headers_done && self.wrote_response_bytes {
+            let is_interim = Self::is_interim_1xx_prefix(&self.resp_prefix, self.resp_prefix_len);
             self.wrote_response_bytes = false;
+            self.reset_response_tracker();
+            if is_interim {
+                // Wave-32 RT1-05 + Hostile Review #4: 1xx interim responses
+                // (e.g. `100 Continue`, `103 Early Hints`) precede the request
+                // body upload or final response — clear any stale keep-alive
+                // deadline from a pipelined previous request and do NOT arm
+                // idle/CRLF scanning across the request body upload.
+                self.deadline = None;
+                return;
+            }
             let mut dl = Box::pin(sleep(self.idle_timeout));
             // Immediately register the timer waker on the current task so an
             // already-armed idle keep-alive deadline always wakes the reader.
@@ -175,6 +258,7 @@ impl AsyncRead for HeaderTimeoutStream {
                             self.deadline = None;
                             self.write_deadline = None;
                             self.wrote_response_bytes = false;
+                            self.reset_response_tracker();
                             break;
                         }
                     }
@@ -195,8 +279,8 @@ impl AsyncWrite for HeaderTimeoutStream {
     ) -> Poll<io::Result<usize>> {
         // Wave-28 (API-H1): enforce a cumulative per-response write deadline so
         // a slow reader draining 1 byte every (write_timeout - 1s) cannot reset
-        // the timer indefinitely; cleared only when the next request's headers
-        // arrive, on `poll_shutdown`, or on I/O error.
+        // the timer indefinitely; cleared on successful `poll_flush`, when the
+        // next request's headers arrive, on `poll_shutdown`, or on I/O error.
         if let Poll::Ready(Err(err)) = self.poll_write_stall(cx) {
             self.write_deadline = None;
             return Poll::Ready(Err(err));
@@ -205,6 +289,7 @@ impl AsyncWrite for HeaderTimeoutStream {
             Poll::Ready(Ok(n)) => {
                 if n > 0 {
                     self.wrote_response_bytes = true;
+                    self.observe_written_response(&buf[..n]);
                 }
                 Poll::Ready(Ok(n))
             }
@@ -223,12 +308,25 @@ impl AsyncWrite for HeaderTimeoutStream {
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if let Poll::Ready(Err(err)) = self.poll_write_stall(cx) {
+        // Wave-32 Hostile Review #3: only check an ALREADY-armed write deadline
+        // before calling `inner.poll_flush` so ready no-op flushes from hyper's
+        // poll loop never allocate/register/drop a `Box<Sleep>` per poll.
+        if let Some(dl) = self.write_deadline.as_mut()
+            && dl.as_mut().poll(cx).is_ready()
+        {
             self.write_deadline = None;
-            return Poll::Ready(Err(err));
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "HTTP response write timed out",
+            )));
         }
         match Pin::new(&mut self.inner).poll_flush(cx) {
             Poll::Ready(Ok(())) => {
+                // Wave-32 RT1-05: clear the cumulative write deadline once the
+                // flush completes cleanly so subsequent writes (e.g. final 200
+                // OK after 100 Continue or pipelined responses) get a fresh
+                // write budget.
+                self.write_deadline = None;
                 self.arm_keepalive_idle(cx);
                 Poll::Ready(Ok(()))
             }
@@ -236,7 +334,13 @@ impl AsyncWrite for HeaderTimeoutStream {
                 self.write_deadline = None;
                 Poll::Ready(Err(err))
             }
-            Poll::Pending => self.poll_write_stall(cx),
+            Poll::Pending => match self.poll_write_stall(cx) {
+                Poll::Ready(Err(err)) => {
+                    self.write_deadline = None;
+                    Poll::Ready(Err(err))
+                }
+                _ => Poll::Pending,
+            },
         }
     }
 
@@ -603,5 +707,208 @@ mod tests {
         wrapped.shutdown().await.expect("shutdown succeeds");
         drop(wrapped);
         assert_eq!(permits.available_permits(), 2);
+    }
+
+    // -----------------------------------------------------------------------
+    // Wave-32 RT1-05 — poll_flush clears write_deadline + 1xx interim detection
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn is_interim_1xx_prefix_classifies_all_permutations() {
+        let check = |s: &[u8]| -> bool {
+            let mut buf = [0u8; 13];
+            let len = s.len().min(13);
+            buf[..len].copy_from_slice(&s[..len]);
+            HeaderTimeoutStream::is_interim_1xx_prefix(&buf, len as u8)
+        };
+        // Valid HTTP/1.x 1xx interim responses (100..=199 with space or CR).
+        assert!(check(b"HTTP/1.1 100 Continue\r\n\r\n"));
+        assert!(check(b"HTTP/1.1 100\r\n\r\n"));
+        assert!(check(b"HTTP/1.1 101 Switching Protocols\r\n"));
+        assert!(check(b"HTTP/1.1 102 Processing\r\n"));
+        assert!(check(b"HTTP/1.1 103 Early Hints\r\n"));
+        assert!(check(b"HTTP/1.1 199 Custom\r\n"));
+        assert!(check(b"HTTP/1.0 100 Continue\r\n"));
+
+        // Non-1xx responses & malformed prefixes must return false.
+        assert!(!check(b"HTTP/1.1 200 OK\r\n"));
+        assert!(!check(b"HTTP/1.1 204 No Content\r\n"));
+        assert!(!check(b"HTTP/1.1 301 Moved\r\n"));
+        assert!(!check(b"HTTP/1.1 400 Bad Request\r\n"));
+        assert!(!check(b"HTTP/1.1 500 Internal\r\n"));
+        assert!(!check(b"HTTP/2.0 100 Continue\r\n"));
+        assert!(!check(b"HTTP/1.1 1000 Bad\r\n"));
+        assert!(!check(b"HTTP/1.1 10a Bad\r\n"));
+        assert!(!check(b"HTTP/1.1 100")); // only 12 bytes (incomplete)
+        assert!(!check(b"hello"));
+        assert!(!check(b""));
+    }
+
+    #[tokio::test]
+    async fn header_timeout_stream_100_continue_does_not_arm_idle_or_crlf_scan_and_clears_write_deadline()
+     {
+        use tokio::io::AsyncReadExt;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let mut client = TcpStream::connect(addr).await.expect("connect");
+        let (server, _) = listener.accept().await.expect("accept");
+        let permits = Arc::new(Semaphore::new(1));
+        let permit = Arc::clone(&permits).acquire_owned().await.expect("permit");
+        // header_timeout = 20ms => write_timeout = 60ms, idle_timeout = 120ms.
+        let mut wrapped = HeaderTimeoutStream::new(server, permit, Duration::from_millis(20));
+
+        // 1. Client sends POST with Expect: 100-continue.
+        client
+            .write_all(
+                b"POST /upload HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Length: 20\r\n\r\n",
+            )
+            .await
+            .expect("send headers");
+        let mut buf = [0u8; 256];
+        let _ = wrapped.read(&mut buf).await.expect("read headers");
+        assert!(wrapped.headers_received());
+
+        // 2. Server writes `100 Continue` split across tiny chunks (extreme
+        //    permutation: byte-by-byte / split write!) and flushes.
+        for chunk in [b"HTTP/1." as &[u8], b"1 100 ", b"Continue\r\n\r\n"] {
+            wrapped.write_all(chunk).await.expect("write 100 chunk");
+        }
+        wrapped.flush().await.expect("flush 100 Continue");
+        let mut interim = [0u8; 25];
+        client
+            .read_exact(&mut interim)
+            .await
+            .expect("client read 100 Continue");
+        assert_eq!(&interim, b"HTTP/1.1 100 Continue\r\n\r\n");
+
+        // 3. Sleep 150ms (> write_timeout=60ms AND > idle_timeout=120ms!) while
+        //    client prepares upload. Neither keep-alive idle nor stale
+        //    write_deadline may fire!
+        tokio::time::sleep(Duration::from_millis(150)).await;
+
+        // 4. Client uploads a CRLF-heavy POST body (> MAX_LEADING_CRLF_BYTES).
+        //    Must NOT fail with InvalidData or TimedOut.
+        let body = b"\r\n\r\n\r\n\r\n\r\n\r\nbody!!\r\n";
+        client.write_all(body).await.expect("send body");
+        let mut got = vec![0u8; body.len()];
+        wrapped
+            .read_exact(&mut got)
+            .await
+            .expect("100 Continue body upload must not trigger idle timeout or CRLF scan");
+        assert_eq!(got, body);
+
+        // 5. Server now writes final `200 OK` and flushes — must succeed
+        //    because `100 Continue`'s flush cleared `write_deadline`!
+        let final_resp = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+        wrapped
+            .write_all(final_resp)
+            .await
+            .expect("200 OK write must succeed with fresh write_deadline");
+        wrapped.flush().await.expect("200 OK flush");
+        let mut got_resp = vec![0u8; final_resp.len()];
+        client
+            .read_exact(&mut got_resp)
+            .await
+            .expect("client read 200 OK");
+        assert_eq!(got_resp, final_resp);
+
+        // 6. After final `200 OK` flush, keep-alive idle MUST be armed again:
+        //    a stalled Request 2 must time out.
+        client.write_all(b"GET /next ").await.expect("req2 partial");
+        let _ = wrapped.read(&mut buf).await.expect("read partial req2");
+        let err = wrapped
+            .read(&mut buf)
+            .await
+            .expect_err("stalled Request 2 after final 200 OK must time out");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[tokio::test]
+    async fn header_timeout_stream_multiple_1xx_and_coalesced_103_plus_200_behave_correctly() {
+        use tokio::io::AsyncReadExt;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let mut client = TcpStream::connect(addr).await.expect("connect");
+        let (server, _) = listener.accept().await.expect("accept");
+        let permits = Arc::new(Semaphore::new(1));
+        let permit = Arc::clone(&permits).acquire_owned().await.expect("permit");
+        // header_timeout = 20ms => write_timeout = 60ms, idle_timeout = 120ms.
+        let mut wrapped = HeaderTimeoutStream::new(server, permit, Duration::from_millis(20));
+
+        // Request 1 headers arrive.
+        client
+            .write_all(b"GET /early HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .expect("req1");
+        let mut buf = [0u8; 128];
+        let _ = wrapped.read(&mut buf).await.expect("read req1");
+
+        // Flush a standalone `103 Early Hints` -> must NOT arm idle.
+        let early = b"HTTP/1.1 103 Early Hints\r\nLink: </app.js>; rel=preload\r\n\r\n";
+        wrapped.write_all(early).await.expect("write 103");
+        wrapped.flush().await.expect("flush 103");
+        let mut cbuf = vec![0u8; early.len()];
+        client.read_exact(&mut cbuf).await.expect("read 103");
+        assert!(
+            wrapped.deadline.is_none(),
+            "103 Early Hints flush must not arm keep-alive idle"
+        );
+        assert!(
+            wrapped.write_deadline.is_none(),
+            "poll_flush Ready(Ok(())) must clear write_deadline"
+        );
+
+        // Coalesced `103 Early Hints` + `200 OK` in a SINGLE write buffer + flush
+        // -> MUST recognize the final `200 OK` and arm keep-alive idle!
+        let coalesced = b"HTTP/1.1 103 Early Hints\r\nLink: </b.css>; rel=preload\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+        wrapped.write_all(coalesced).await.expect("write coalesced");
+        wrapped.flush().await.expect("flush coalesced");
+        let mut cbuf2 = vec![0u8; coalesced.len()];
+        client.read_exact(&mut cbuf2).await.expect("read coalesced");
+        assert!(
+            wrapped.deadline.is_some(),
+            "coalesced 103 + 200 OK flush must arm keep-alive idle for Request 2"
+        );
+        assert!(
+            wrapped.write_deadline.is_none(),
+            "poll_flush Ready(Ok(())) must clear write_deadline after 200 OK"
+        );
+    }
+
+    #[tokio::test]
+    async fn header_timeout_stream_flush_clears_write_deadline_between_pipelined_responses() {
+        use tokio::io::AsyncReadExt;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let mut client = TcpStream::connect(addr).await.expect("connect");
+        let (server, _) = listener.accept().await.expect("accept");
+        let permits = Arc::new(Semaphore::new(1));
+        let permit = Arc::clone(&permits).acquire_owned().await.expect("permit");
+        // header_timeout = 20ms => write_timeout = 60ms.
+        let mut wrapped = HeaderTimeoutStream::new(server, permit, Duration::from_millis(20));
+
+        // Write & flush response 1.
+        let r1 = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nr1";
+        wrapped.write_all(r1).await.expect("write r1");
+        wrapped.flush().await.expect("flush r1");
+        let mut got1 = vec![0u8; r1.len()];
+        client.read_exact(&mut got1).await.expect("read r1");
+
+        // Pause 90ms (> write_timeout=60ms) before writing response 2 (e.g.
+        // pipelined response whose handler took 90ms). Because r1's flush cleared
+        // `write_deadline`, r2 must succeed with a fresh write budget.
+        tokio::time::sleep(Duration::from_millis(90)).await;
+        let r2 = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nr2";
+        wrapped
+            .write_all(r2)
+            .await
+            .expect("write r2 must get fresh write_deadline after r1 flush");
+        wrapped.flush().await.expect("flush r2");
+        let mut got2 = vec![0u8; r2.len()];
+        client.read_exact(&mut got2).await.expect("read r2");
+        assert_eq!(got2, r2);
     }
 }

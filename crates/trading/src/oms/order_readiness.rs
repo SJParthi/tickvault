@@ -27,9 +27,11 @@ use tokio::task::{JoinError, JoinHandle};
 use tracing::{error, info, warn};
 
 use tickvault_common::constants::{
-    ORDER_READINESS_MAX_AGE_SECS, ORDER_READINESS_PREMARKET_TRIGGER_SECS_OF_DAY_IST,
-    ORDER_READINESS_REFRESH_INTERVAL_SECS, ORDER_READINESS_REFRESHER_RESPAWN_BACKOFF_SECS,
-    ORDER_TOKEN_HEADROOM_MIN_SECS, SECONDS_PER_DAY, TICK_PERSIST_END_SECS_OF_DAY_IST,
+    IST_UTC_OFFSET_SECONDS, MUHURAT_PERSIST_END_SECS_OF_DAY_IST,
+    MUHURAT_PERSIST_START_SECS_OF_DAY_IST, ORDER_READINESS_MAX_AGE_SECS,
+    ORDER_READINESS_PREMARKET_TRIGGER_SECS_OF_DAY_IST, ORDER_READINESS_REFRESH_INTERVAL_SECS,
+    ORDER_READINESS_REFRESHER_RESPAWN_BACKOFF_SECS, ORDER_TOKEN_HEADROOM_MIN_SECS, SECONDS_PER_DAY,
+    TICK_PERSIST_END_SECS_OF_DAY_IST,
 };
 use tickvault_common::error_code::ErrorCode;
 
@@ -324,12 +326,27 @@ pub async fn refresh_order_readiness(
     now_ready
 }
 
-/// PURE schedule decision (unit-tested boundaries). Seconds to wait before the
-/// next probe: before 08:45 IST → sleep to 08:45; in `[08:45, 15:30)` → 0
-/// (probe now); after close → sleep to the next day's 08:45. Uses secs-of-day
-/// comparison, never `is_within_market_hours*(now())` (banned Cat-11).
+/// Pre-market warmup lead time (30 minutes) before a Muhurat session open,
+/// matching the regular 08:45 vs 09:15 IST warmup window.
+const MUHURAT_READINESS_WARMUP_LEAD_SECS: u32 = 1_800;
+
+/// PURE schedule decision (unit-tested boundaries) with optional Muhurat
+/// trading session window `Some((start_ist_secs, end_ist_secs))`.
+///
+/// Active probe windows:
+/// - Regular session: `[ORDER_READINESS_PREMARKET_TRIGGER_SECS_OF_DAY_IST, TICK_PERSIST_END_SECS_OF_DAY_IST)`
+/// - Muhurat session (when `Some((start, end))` with `start < end`):
+///   `[start.saturating_sub(1800), end.min(SECONDS_PER_DAY))`
+///
+/// Returns `0` when `now_ist_secs_of_day` lies inside either active window;
+/// otherwise returns the seconds until the earliest upcoming trigger (today's
+/// regular trigger, today's Muhurat trigger `start - 1800`, or tomorrow's
+/// regular trigger after all active windows for today have passed).
 #[must_use]
-pub fn next_readiness_probe_wait_secs(now_ist_secs_of_day: u32) -> u64 {
+pub fn next_readiness_probe_wait_secs_with_muhurat(
+    now_ist_secs_of_day: u32,
+    muhurat_window: Option<(u32, u32)>,
+) -> u64 {
     let trigger = ORDER_READINESS_PREMARKET_TRIGGER_SECS_OF_DAY_IST;
     // Reuse the persist-window close — the same wall-clock instant, whatever
     // it is. That constant moved 15:30 -> 15:40 on 2026-08-07 with the NSE
@@ -339,13 +356,71 @@ pub fn next_readiness_probe_wait_secs(now_ist_secs_of_day: u32) -> u64 {
     // cannot drift from the real close, while a restated hour has nothing
     // holding it true and is what the next reader trusts instead of the code.
     let close = TICK_PERSIST_END_SECS_OF_DAY_IST;
-    if now_ist_secs_of_day < trigger {
+
+    if now_ist_secs_of_day >= trigger && now_ist_secs_of_day < close {
+        return 0;
+    }
+
+    let valid_muhurat = muhurat_window.and_then(|(start, end)| {
+        let clamped_end = end.min(SECONDS_PER_DAY);
+        (start < clamped_end).then(|| {
+            (
+                start.saturating_sub(MUHURAT_READINESS_WARMUP_LEAD_SECS),
+                clamped_end,
+            )
+        })
+    });
+
+    if let Some((m_trigger, m_end)) = valid_muhurat
+        && now_ist_secs_of_day >= m_trigger
+        && now_ist_secs_of_day < m_end
+    {
+        return 0;
+    }
+
+    let wait_regular = if now_ist_secs_of_day < trigger {
         u64::from(trigger - now_ist_secs_of_day)
-    } else if now_ist_secs_of_day < close {
-        0
     } else {
         u64::from(SECONDS_PER_DAY.saturating_sub(now_ist_secs_of_day)) + u64::from(trigger)
+    };
+
+    match valid_muhurat {
+        Some((m_trigger, _)) if now_ist_secs_of_day < m_trigger => {
+            wait_regular.min(u64::from(m_trigger - now_ist_secs_of_day))
+        }
+        _ => wait_regular,
     }
+}
+
+/// PURE schedule decision (unit-tested boundaries). Seconds to wait before the
+/// next probe: before 08:45 IST → sleep to 08:45; in `[08:45, close)` → 0
+/// (probe now); after close → sleep to the next day's 08:45. Uses secs-of-day
+/// comparison, never `is_within_market_hours*(now())` (banned Cat-11).
+#[must_use]
+pub fn next_readiness_probe_wait_secs(now_ist_secs_of_day: u32) -> u64 {
+    next_readiness_probe_wait_secs_with_muhurat(now_ist_secs_of_day, None)
+}
+
+/// Resolves today's Muhurat probe window from the installed calendar (exact
+/// configured session times) or falls back to the default evening
+/// `MUHURAT_PERSIST_*` window when the boot Muhurat flag is active.
+fn resolve_muhurat_window(installed: Option<(u32, u32)>, muhurat_flag: bool) -> Option<(u32, u32)> {
+    installed.or_else(|| {
+        muhurat_flag.then_some((
+            MUHURAT_PERSIST_START_SECS_OF_DAY_IST,
+            MUHURAT_PERSIST_END_SECS_OF_DAY_IST,
+        ))
+    })
+}
+
+fn today_muhurat_window() -> Option<(u32, u32)> {
+    let ist_today = (chrono::Utc::now()
+        + chrono::Duration::seconds(i64::from(IST_UTC_OFFSET_SECONDS)))
+    .date_naive();
+    resolve_muhurat_window(
+        tickvault_common::market_hours::installed_muhurat_session_secs(ist_today),
+        tickvault_common::muhurat::current(),
+    )
 }
 
 /// Classify how the inner probe-loop task resolved (mirror of the house
@@ -361,16 +436,19 @@ fn classify_refresher_exit(res: &Result<(), JoinError>) -> &'static str {
     }
 }
 
-/// The inner probe loop: schedule-gated 08:45 IST + 900s cadence. A panicking
-/// app-supplied `probe.probe()` propagates out of this task and is caught by
-/// the supervisor (`supervise_order_readiness_refresher`).
+/// The inner probe loop: schedule-gated 08:45 IST (plus Muhurat pre-open
+/// warmup when applicable) + 900s cadence. A panicking app-supplied
+/// `probe.probe()` propagates out of this task and is caught by the supervisor
+/// (`supervise_order_readiness_refresher`).
 async fn run_order_readiness_refresher_loop(
     probe: Arc<dyn ReadinessProbe>,
     state: Arc<OrderReadinessState>,
 ) {
     loop {
-        let wait =
-            next_readiness_probe_wait_secs(tickvault_common::market_hours::now_ist_secs_of_day());
+        let wait = next_readiness_probe_wait_secs_with_muhurat(
+            tickvault_common::market_hours::now_ist_secs_of_day(),
+            today_muhurat_window(),
+        );
         if wait > 0 {
             tokio::time::sleep(Duration::from_secs(wait)).await;
             continue;
@@ -1001,5 +1079,46 @@ mod tests {
             // Must never panic for any arithmetic combination.
             let _ = evaluate_order_readiness(&state, now);
         }
+    }
+
+    #[test]
+    fn test_resolve_muhurat_window_prefers_installed_then_flag_fallback() {
+        assert_eq!(
+            resolve_muhurat_window(Some((65_100, 68_700)), false),
+            Some((65_100, 68_700))
+        );
+        assert_eq!(
+            resolve_muhurat_window(Some((65_100, 68_700)), true),
+            Some((65_100, 68_700))
+        );
+        assert_eq!(
+            resolve_muhurat_window(None, true),
+            Some((
+                MUHURAT_PERSIST_START_SECS_OF_DAY_IST,
+                MUHURAT_PERSIST_END_SECS_OF_DAY_IST,
+            ))
+        );
+        assert_eq!(resolve_muhurat_window(None, false), None);
+    }
+
+    #[test]
+    fn test_next_readiness_probe_wait_secs_with_muhurat_wakes_30m_before_evening_session() {
+        // Evening Muhurat 18:00–19:30 IST -> active probe window [17:30, 19:30) = [63_000, 70_200).
+        let w = Some((64_800, 70_200));
+        // After regular close (16:00 = 57_600): sleeps 5_400s to 17:30, NOT overnight to 08:45!
+        assert_eq!(
+            next_readiness_probe_wait_secs_with_muhurat(57_600, w),
+            5_400
+        );
+        // At 17:30 warmup boundary and during Muhurat: 0 wait (probe now).
+        assert_eq!(next_readiness_probe_wait_secs_with_muhurat(63_000, w), 0);
+        assert_eq!(next_readiness_probe_wait_secs_with_muhurat(66_000, w), 0);
+        assert_eq!(next_readiness_probe_wait_secs_with_muhurat(70_199, w), 0);
+        // At Muhurat close (19:30 = 70_200): sleeps to next day's 08:45.
+        assert_eq!(
+            next_readiness_probe_wait_secs_with_muhurat(70_200, w),
+            u64::from(SECONDS_PER_DAY - 70_200)
+                + u64::from(ORDER_READINESS_PREMARKET_TRIGGER_SECS_OF_DAY_IST)
+        );
     }
 }
