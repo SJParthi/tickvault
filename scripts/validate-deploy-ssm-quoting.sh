@@ -21,21 +21,24 @@ FILES=(
   "$ROOT/.github/workflows/deploy-aws.yml"
   "$ROOT/.github/workflows/deploy-aws-after-close.yml"
   "$ROOT/.github/workflows/downsize-instance.yml"
+  "$ROOT/.github/workflows/aws-control.yml"
+  "$ROOT/.github/workflows/grow-ebs-volume.yml"
 )
 
 rc=0
 for f in "${FILES[@]}"; do
   [ -f "$f" ] || continue
-  # awk: track whether we are inside a MULTI-LINE `commands=[ ... ]` block.
-  # A single-line `commands=["..."]'` opener (close `]'` on the same physical
-  # line) is parsed atomically by the runner and is NOT entered as a block.
-  # Inside a multi-line block, flag any interior line carrying an apostrophe.
+  # Flag any quote-breaking apostrophe inside multi-line OR single-line
+  # `--parameters 'commands=[...]'` blocks.
   bad=$(awk '
-    # multi-line opener: has commands=[ but NO closing ]'\'' on the same line
+    /--parameters '\''commands=\[/ && /\]'\''/ {
+      s = $0; sub(/^.*--parameters '\''commands=\[/, "", s)
+      if (match(s, /^.*\]'\''/)) s = substr(s, 1, RLENGTH - 2)
+      if (s ~ /'\''/) print FILENAME ":" NR ": " $0
+      next
+    }
     /--parameters '\''commands=\[/ && $0 !~ /\]'\''/ { inblock=1; next }
-    # closer of a multi-line block
     inblock && /^[[:space:]]*\]'\''/ { inblock=0; next }
-    # interior line of a multi-line block with a quote-breaking apostrophe
     inblock && /'\''/ { print FILENAME ":" NR ": " $0 }
   ' "$f" || true)
   if [ -n "$bad" ]; then
@@ -45,23 +48,13 @@ for f in "${FILES[@]}"; do
     rc=2
   fi
 
-  # 2026-08-20 INCIDENT CHECK — over-escaped box-side quotes.
-  #
-  # The deploy of f697016 FAILED on the box with:
-  #     awk: cmd. line:1: "/^MemTotal:/
-  #     awk: cmd. line:1:      ^ unterminated string
-  # and its failure path then STOPPED the app mid-session. The cause was not
-  # an apostrophe (the check above) but the ESCAPING LEVEL: the questdb-mem
-  # block added 2026-08-15 wrote \\\" (three backslashes + quote) where every
-  # working line in the same array writes \" (one backslash + quote). The
-  # extra pair survives into the JSON as a LITERAL backslash-quote, so the
-  # box-side program receives a stray " and dies.
-  #
-  # This is the same family as the 2026-07-02 rc=127 apostrophe bug the check
-  # above exists for — a quoting level that is wrong only on the box, so it is
-  # invisible until a real deploy runs. Every deploy silently failed and
-  # auto-stopped the app, which is why prod sat on a launch-time binary.
+  # 2026-08-20 INCIDENT CHECK — over-escaped box-side quotes (\\\" instead of \")
+  # inside multi-line OR single-line SSM commands=[...] blocks.
   bad_esc=$(awk '
+    /--parameters '\''commands=\[/ && /\]'\''/ {
+      if ($0 ~ /\\\\\\"/) print FILENAME ":" NR ": " $0
+      next
+    }
     /--parameters '\''commands=\[/ && $0 !~ /\]'\''/ { inblock=1; next }
     inblock && /^[[:space:]]*\]'\''/ { inblock=0; next }
     inblock && /\\\\\\"/ { print FILENAME ":" NR ": " $0 }

@@ -2033,62 +2033,69 @@ impl AppliedWatermark {
     /// asks [`Self::confirm_parked_if_due`] whether they may be confirmed.
     fn note_questdb_probe_full(&self, verdict: ProbeVerdict, basis: Option<(u64, u64)>, now: u64) {
         if verdict == ProbeVerdict::Clean {
-            let clean_count = self
-                .clean_probes
-                .fetch_add(1, Ordering::AcqRel)
-                .saturating_add(1);
-            // Round 6: the flip and the reads under the ack gate, so an ack
-            // either parked before it (and is read here) or raises the
-            // watermark after it; none can park into the drained slot.
-            let exited = {
+            // Wave-32 F01 + Hostile Review #4: hold `ack_gate` (and `ranges` when
+            // exit ranges must be installed) inside `off_worker` so exit ranges +
+            // `parked_confirm` are visible in RAM BEFORE `sink_suspect` flips to
+            // `false` and `clean_probes` increments, without ever stalling a Tokio
+            // worker thread if a concurrent sidecar write briefly holds `ranges`.
+            // Lock hierarchy across the file is a strict DAG:
+            //   `ack_gate -> ranges` and `persist_lock -> ranges` (never both).
+            // All disk I/O stays outside `ack_gate` inside `off_worker`.
+            let (exited, held_unacked, need_persist) = crate::off_worker::off_worker(|| {
+                let mut exited = false;
+                let mut held_unacked = false;
+                let mut need_persist = false;
                 let _gate = self.lock_ack_gate();
-                self.sink_suspect.swap(false, Ordering::AcqRel).then(|| {
-                    (
-                        self.suspect_max_ticks.swap(0, Ordering::AcqRel),
-                        self.suspect_max_depth.swap(0, Ordering::AcqRel),
-                        self.hwm_ticks.load(Ordering::Acquire),
-                        self.hwm_depth.load(Ordering::Acquire),
-                    )
-                })
-            };
-            if let Some((parked_ticks, parked_depth, hwm_ticks, hwm_depth)) = exited {
-                self.account_suspect_time_at(now);
-                let lag_only = self.episode_lag_only.swap(false, Ordering::AcqRel);
-                if parked_ticks > hwm_ticks || parked_depth > hwm_depth {
-                    // The top carries one reorder slack too (PR W review
-                    // round 3), mirroring the start-of-episode mark: a frame
-                    // acked under suspicion can sit in a segment whose first
-                    // record is above `parked`, and only a range reaching
-                    // that first record keeps the segment.
-                    let pending = lag_only
-                        .then(|| {
-                            parked_confirm_span(hwm_ticks, hwm_depth, parked_ticks, parked_depth)
-                        })
-                        .flatten()
-                        .map(|(lo, hi)| ParkedConfirm {
-                            lo,
-                            hi,
-                            parked_ticks: if parked_ticks > hwm_ticks {
-                                parked_ticks
-                            } else {
-                                0
-                            },
-                            parked_depth: if parked_depth > hwm_depth {
-                                parked_depth
-                            } else {
-                                0
-                            },
-                            ready_mono: now.saturating_add(WATERMARK_DURABILITY_LAG_NANOS),
-                            probes_needed: clean_count.saturating_add(PARKED_CONFIRM_CLEAN_PROBES),
-                            episodes_at: self.suspect_episodes.load(Ordering::Acquire),
-                            contaminated: false,
-                        });
-                    if !lag_only {
-                        metrics::counter!(WAL_PARKED_CONFIRM_COUNTER, "outcome" => "held_unsafe")
-                            .increment(1);
-                    }
-                    crate::off_worker::off_worker(|| {
-                        // An empty pair (lo > hi) is skipped by `add_exit_ranges`.
+                if self.sink_suspect.load(Ordering::Acquire) {
+                    exited = true;
+                    let parked_ticks = self.suspect_max_ticks.swap(0, Ordering::AcqRel);
+                    let parked_depth = self.suspect_max_depth.swap(0, Ordering::AcqRel);
+                    let hwm_ticks = self.hwm_ticks.load(Ordering::Acquire);
+                    let hwm_depth = self.hwm_depth.load(Ordering::Acquire);
+                    let lag_only = self.episode_lag_only.swap(false, Ordering::AcqRel);
+                    if parked_ticks > hwm_ticks || parked_depth > hwm_depth {
+                        need_persist = true;
+                        let clean_count =
+                            self.clean_probes.load(Ordering::Acquire).saturating_add(1);
+                        // The top carries one reorder slack too (PR W review
+                        // round 3), mirroring the start-of-episode mark: a
+                        // frame acked under suspicion can sit in a segment
+                        // whose first record is above `parked`, and only a
+                        // range reaching that first record keeps the segment.
+                        let pending = lag_only
+                            .then(|| {
+                                parked_confirm_span(
+                                    hwm_ticks,
+                                    hwm_depth,
+                                    parked_ticks,
+                                    parked_depth,
+                                )
+                            })
+                            .flatten()
+                            .map(|(lo, hi)| ParkedConfirm {
+                                lo,
+                                hi,
+                                parked_ticks: if parked_ticks > hwm_ticks {
+                                    parked_ticks
+                                } else {
+                                    0
+                                },
+                                parked_depth: if parked_depth > hwm_depth {
+                                    parked_depth
+                                } else {
+                                    0
+                                },
+                                ready_mono: now.saturating_add(WATERMARK_DURABILITY_LAG_NANOS),
+                                probes_needed: clean_count
+                                    .saturating_add(PARKED_CONFIRM_CLEAN_PROBES),
+                                episodes_at: self.suspect_episodes.load(Ordering::Acquire),
+                                contaminated: false,
+                            });
+                        if !lag_only {
+                            held_unacked = true;
+                        }
+                        // An empty pair (lo > hi) is skipped by
+                        // `install_exit_ranges_locked`.
                         let mut ranges = [(1u64, 0u64); 2];
                         if parked_ticks > hwm_ticks {
                             ranges[0] = (
@@ -2102,10 +2109,30 @@ impl AppliedWatermark {
                                 parked_depth.saturating_add(REPLAY_REORDER_SLACK_SEQ),
                             );
                         }
-                        self.add_exit_ranges(&ranges, pending);
-                        self.persist_now();
-                    });
+                        let mut state = self.lock_ranges();
+                        Self::install_exit_ranges_locked(&mut state, &ranges, pending);
+                        self.sink_suspect.swap(false, Ordering::AcqRel);
+                        self.clean_probes.fetch_add(1, Ordering::AcqRel);
+                    } else {
+                        self.sink_suspect.swap(false, Ordering::AcqRel);
+                        self.clean_probes.fetch_add(1, Ordering::AcqRel);
+                    }
+                } else {
+                    self.clean_probes.fetch_add(1, Ordering::AcqRel);
                 }
+                (exited, held_unacked, need_persist)
+            });
+            if exited {
+                self.account_suspect_time_at(now);
+            }
+            if held_unacked {
+                metrics::counter!(WAL_PARKED_CONFIRM_COUNTER, "outcome" => "held_unsafe")
+                    .increment(1);
+            }
+            if need_persist {
+                crate::off_worker::off_worker(|| {
+                    self.persist_now();
+                });
             }
             // The marks the reply vouches for: those when the query was sent
             // (never above the marks now, which only rise).
@@ -2173,15 +2200,18 @@ impl AppliedWatermark {
         }
     }
 
-    /// Adds an episode's exit ranges and records `pending` (plan item W4)
-    /// under one ranges lock, then writes the sidecar once. The pending
-    /// record starts contaminated when another range already covers part of
-    /// its span: that part was marked for some other reason, which a trim
-    /// would erase. O(32 × ranges), cold: once per episode exit, on the
-    /// watcher task.
-    fn add_exit_ranges(&self, ranges: &[(u64, u64)], pending: Option<ParkedConfirm>) {
-        let mut state = self.lock_ranges();
-        let mut pending = pending;
+    /// Pure-RAM installation of an episode's exit ranges and `pending`
+    /// (`ParkedConfirm`, plan item W4) under the caller's `ack_gate -> ranges`
+    /// lock pair (Wave-32 F01). Marks `pending` contaminated when another range
+    /// already intersects its span, and clears `durable_gen` when coverage
+    /// changed so the subsequent `persist_now()` (outside both locks, inside
+    /// `off_worker`) writes the refreshed sidecar before `applied.tvaw`.
+    /// O(32 × ranges), zero disk I/O, zero allocation.
+    fn install_exit_ranges_locked(
+        state: &mut RangesState,
+        ranges: &[(u64, u64)],
+        mut pending: Option<ParkedConfirm>,
+    ) {
         if let Some(p) = pending.as_mut()
             && state.ranges.intersects(p.lo, p.hi)
         {
@@ -2196,7 +2226,7 @@ impl AppliedWatermark {
         }
         state.parked_confirm = pending;
         if changed {
-            self.write_ranges_locked(&mut state);
+            state.durable_gen = 0;
         }
     }
 
@@ -3385,27 +3415,31 @@ impl AppliedWatermark {
                 Err(std::sync::TryLockError::WouldBlock) => return,
             }
         };
-        let mut state = if wait {
-            self.ranges
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-        } else {
-            match self.ranges.try_lock() {
-                Ok(guard) => guard,
-                Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
-                Err(std::sync::TryLockError::WouldBlock) => return,
+        let bytes = {
+            let mut state = if wait {
+                self.ranges
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+            } else {
+                match self.ranges.try_lock() {
+                    Ok(guard) => guard,
+                    Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+                    Err(std::sync::TryLockError::WouldBlock) => return,
+                }
+            };
+            let bounded = self.bound_known_overflow_locked(&mut state);
+            if bounded || (state.durable_gen == 0 && !state.ranges.is_empty()) {
+                self.write_ranges_locked(&mut state);
             }
+            let effective_now = mono_now.unwrap_or_else(mono_nanos);
+            let mut snap = self.durable_view(&mut lag, effective_now, &state);
+            snap.persisted_at_nanos = wall_nanos();
+            snap.to_bytes()
         };
-        let bounded = self.bound_known_overflow_locked(&mut state);
-        if bounded || (state.durable_gen == 0 && !state.ranges.is_empty()) {
-            self.write_ranges_locked(&mut state);
-        }
-        // The lock stays held through the write: two persists racing on the
-        // same tmp path would refuse each other at `create_new`.
-        let effective_now = mono_now.unwrap_or_else(mono_nanos);
-        let mut snap = self.durable_view(&mut lag, effective_now, &state);
-        snap.persisted_at_nanos = wall_nanos();
-        let bytes = snap.to_bytes();
+        // `self.persist_lock` (`lag`) stays held through the file write and
+        // dir sync so two persists never race on `tmp`, while `self.ranges` is
+        // already released so hot `snapshot()` and suspicion-exit range installs
+        // never block on `applied.tvaw` fsyncs (Wave-32 Hostile Review #4).
         let written = write_fresh(tmp, &bytes).and_then(|()| std::fs::rename(tmp, path));
         if let Err(err) = written {
             metrics::counter!(APPLIED_PERSIST_FAILED_COUNTER).increment(1);
@@ -5828,11 +5862,32 @@ mod tests {
                 "{flip}: the flip sits inside the gated block"
             );
         }
+        // Wave-32 F01: parked acks MUST be drained and exit ranges + parked_confirm
+        // installed under `ack_gate -> lock_ranges()` BEFORE `sink_suspect` flips
+        // to `false` or `clean_probes` increments.
+        let exit_gate = body.find("self.lock_ack_gate()").expect("exit gate");
+        let exit_ranges_lock = body.find("self.lock_ranges()").expect("exit ranges lock");
+        let exit_install = body
+            .find("install_exit_ranges_locked(")
+            .expect("exit ranges install");
+        let exit_flip = body.find("sink_suspect.swap(false").expect("exit flip");
+        let exit_clean = body[exit_flip..]
+            .find("clean_probes.fetch_add(1")
+            .map(|rel| exit_flip + rel)
+            .expect("exit clean bump");
+        assert!(
+            exit_gate < exit_ranges_lock
+                && exit_ranges_lock < exit_install
+                && exit_install < exit_flip
+                && exit_flip < exit_clean,
+            "Wave-32 F01: exit must lock ack_gate -> ranges and install exit ranges before flipping sink_suspect and bumping clean_probes"
+        );
         for read in ["suspect_max_ticks.swap(0", "suspect_max_depth.swap(0"] {
             let at = body.find(read).expect("parked read");
-            let flip = body.find("sink_suspect.swap(false").expect("exit flip");
-            let block_end = flip + body[flip..].find("};").expect("gated block end");
-            assert!(flip < at && at < block_end, "{read} under the exit gate");
+            assert!(
+                exit_gate < at && at < exit_flip,
+                "{read} must be drained under ack_gate before sink_suspect flips false"
+            );
         }
     }
 

@@ -57,6 +57,12 @@ pub(crate) type OrderMap = HashMap<Arc<str>, ManagedOrder, ahash::RandomState>;
 pub(crate) struct OrderBook {
     map: OrderMap,
     active: HashSet<Arc<str>, ahash::RandomState>,
+    /// Sparse booked-fill baseline `(booked_qty, booked_avg_price)` populated
+    /// ONLY when an order holds an unbooked sub-lot remainder (`traded_qty % lot_size != 0`),
+    /// so `extract_fill_delta` / `extract_verify_fill_event` subtract the exact
+    /// booked notional rather than `old_booked_qty * wire_vwap_over_old_qty`.
+    /// Zero allocation on normal lot-aligned fills.
+    booked_baselines: HashMap<Arc<str>, (i64, f64), ahash::RandomState>,
 }
 
 impl OrderBook {
@@ -65,6 +71,7 @@ impl OrderBook {
         Self {
             map: HashMap::with_capacity_and_hasher(capacity, ahash::RandomState::new()),
             active: HashSet::with_capacity_and_hasher(capacity, ahash::RandomState::new()),
+            booked_baselines: HashMap::with_capacity_and_hasher(0, ahash::RandomState::new()),
         }
     }
 
@@ -136,6 +143,7 @@ impl OrderBook {
         order: ManagedOrder,
     ) -> Option<ManagedOrder> {
         let key: Arc<str> = key.into();
+        self.booked_baselines.remove(&key);
         if order.is_terminal() {
             self.active.remove(&key);
         } else {
@@ -148,16 +156,22 @@ impl OrderBook {
     pub(crate) fn clear(&mut self) {
         self.map.clear();
         self.active.clear();
+        self.booked_baselines.clear();
     }
 
     /// A mutable handle to the order under `key`. The active set is corrected
     /// when the handle is dropped, whatever the caller changed.
     pub(crate) fn get_mut<'a, 'k>(&'a mut self, key: &'k str) -> Option<OrderMut<'a, 'k>> {
-        let Self { map, active } = self;
+        let Self {
+            map,
+            active,
+            booked_baselines,
+        } = self;
         map.get_mut(key).map(|order| OrderMut {
             was_active: !order.is_terminal(),
             order,
             active,
+            booked_baselines,
             key,
         })
     }
@@ -184,8 +198,69 @@ impl OrderBook {
 pub(crate) struct OrderMut<'a, 'k> {
     order: &'a mut ManagedOrder,
     active: &'a mut HashSet<Arc<str>, ahash::RandomState>,
+    booked_baselines: &'a mut HashMap<Arc<str>, (i64, f64), ahash::RandomState>,
     key: &'k str,
     was_active: bool,
+}
+
+impl OrderMut<'_, '_> {
+    /// Returns `(old_booked_qty, old_booked_avg_price)` for this order. O(1).
+    /// When the order has a carried sub-lot remainder, returns the saved exact
+    /// booked baseline; otherwise falls back to `(old_booked_qty, order.avg_traded_price)`.
+    pub(crate) fn booked_baseline(&self) -> (i64, f64) {
+        let lot_i64 = i64::from(self.order.lot_size.max(1));
+        let old_qty = self.order.traded_qty.max(0);
+        let old_booked_qty = (old_qty / lot_i64).saturating_mul(lot_i64);
+        if let Some(&(saved_qty, saved_avg)) = self.booked_baselines.get(self.key)
+            && saved_qty == old_booked_qty
+        {
+            return (saved_qty, saved_avg);
+        }
+        (old_booked_qty, self.order.avg_traded_price)
+    }
+
+    /// Updates or clears the sparse booked-fill baseline after `order.traded_qty`
+    /// advances. Zero heap allocations on lot-aligned fills.
+    pub(crate) fn record_booked_baseline(
+        &mut self,
+        fill: Option<&super::FillEvent>,
+        prev_booked: (i64, f64),
+    ) {
+        let new_traded_qty = self.order.traded_qty;
+        let lot_i64 = i64::from(self.order.lot_size.max(1));
+        if new_traded_qty <= 0 || new_traded_qty % lot_i64 == 0 {
+            self.booked_baselines.remove(self.key);
+            return;
+        }
+        let (prev_qty, prev_avg) = prev_booked;
+        let (next_qty, next_avg) = if let Some(fill) = fill
+            && fill.fill_lots != 0
+        {
+            let delta_qty = i64::from(fill.fill_lots.unsigned_abs()).saturating_mul(lot_i64);
+            let next_qty = prev_qty.saturating_add(delta_qty);
+            let next_notional = (prev_qty as f64) * prev_avg + (delta_qty as f64) * fill.avg_price;
+            let next_avg = if next_qty > 0 && next_notional.is_finite() {
+                next_notional / (next_qty as f64)
+            } else {
+                prev_avg
+            };
+            (next_qty, next_avg)
+        } else {
+            (prev_qty, prev_avg)
+        };
+        if let Some(entry) = self.booked_baselines.get_mut(self.key) {
+            *entry = (next_qty, next_avg);
+        } else {
+            self.booked_baselines
+                .insert(Arc::from(self.key), (next_qty, next_avg));
+        }
+    }
+
+    /// Clears any sparse sub-lot booked baseline (called after REST reconcile
+    /// overwrites `traded_qty` / `avg_traded_price`). O(1).
+    pub(crate) fn clear_booked_baseline(&mut self) {
+        self.booked_baselines.remove(self.key);
+    }
 }
 
 impl Deref for OrderMut<'_, '_> {
@@ -427,5 +502,75 @@ mod tests {
                 prop_assert_eq!(indexed, scanned);
             }
         }
+    }
+
+    #[test]
+    fn test_booked_baseline_returns_exact_saved_notional_across_sublot_carry() {
+        let mut book = OrderBook::with_capacity(2);
+        let mut o = order("b1", OrderStatus::PartTraded);
+        o.lot_size = 50;
+        o.traded_qty = 50;
+        o.avg_traded_price = 100.0;
+        book.insert("b1", o);
+
+        let mut g = book.get_mut("b1").expect("order exists");
+        let prev = g.booked_baseline();
+        assert_eq!(prev, (50, 100.0));
+        // Sub-lot carry (50 -> 80 @ 137.5) must preserve (50, 100.0).
+        g.traded_qty = 80;
+        g.avg_traded_price = 137.5;
+        g.record_booked_baseline(None, prev);
+        assert_eq!(g.booked_baseline(), (50, 100.0));
+    }
+
+    #[test]
+    fn test_record_booked_baseline_updates_and_clears_on_whole_lot_alignment() {
+        let mut book = OrderBook::with_capacity(2);
+        let mut o = order("b2", OrderStatus::PartTraded);
+        o.lot_size = 50;
+        book.insert("b2", o);
+
+        let mut g = book.get_mut("b2").expect("order exists");
+        let prev0 = g.booked_baseline();
+        assert_eq!(prev0, (0, 0.0));
+        g.traded_qty = 80;
+        g.avg_traded_price = 137.5;
+        let fill1 = crate::oms::FillEvent {
+            security_id: 1,
+            segment_code: 2,
+            fill_lots: 1,
+            avg_price: 137.5,
+            lot_size: 50,
+            order_id: "b2".to_owned(),
+        };
+        g.record_booked_baseline(Some(&fill1), prev0);
+        assert_eq!(g.booked_baseline(), (50, 137.5));
+
+        // Returning to a whole-lot multiple clears the sparse entry.
+        let prev1 = g.booked_baseline();
+        g.traded_qty = 100;
+        g.avg_traded_price = 150.0;
+        g.record_booked_baseline(Some(&fill1), prev1);
+        assert_eq!(g.booked_baseline(), (100, 150.0));
+    }
+
+    #[test]
+    fn test_clear_booked_baseline_resets_sparse_entry_after_reconcile() {
+        let mut book = OrderBook::with_capacity(2);
+        let mut o = order("b3", OrderStatus::PartTraded);
+        o.lot_size = 50;
+        o.traded_qty = 50;
+        o.avg_traded_price = 100.0;
+        book.insert("b3", o);
+
+        let mut g = book.get_mut("b3").expect("order exists");
+        let prev = g.booked_baseline();
+        g.traded_qty = 80;
+        g.avg_traded_price = 137.5;
+        g.record_booked_baseline(None, prev);
+        assert_eq!(g.booked_baseline(), (50, 100.0));
+
+        g.clear_booked_baseline();
+        assert_eq!(g.booked_baseline(), (50, 137.5));
     }
 }

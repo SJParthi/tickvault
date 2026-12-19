@@ -181,11 +181,17 @@ where
                 // (`filled_qty`), whereas `tradedQuantity` (`traded_quantity`)
                 // may default to 0; mirror `oms/engine.rs` by taking the max.
                 let dhan_traded_qty = dhan_order.filled_qty.max(dhan_order.traded_quantity);
+                let dhan_avg_price = if dhan_order.average_traded_price.is_finite()
+                    && dhan_order.average_traded_price > 0.0
+                {
+                    dhan_order.average_traded_price
+                } else if dhan_order.traded_price.is_finite() && dhan_order.traded_price > 0.0 {
+                    dhan_order.traded_price
+                } else {
+                    dhan_order.average_traded_price
+                };
                 let fill_mismatch = oms_order.traded_qty != dhan_traded_qty
-                    || !prices_equal_within_paise(
-                        oms_order.avg_traded_price,
-                        dhan_order.average_traded_price,
-                    );
+                    || !prices_equal_within_paise(oms_order.avg_traded_price, dhan_avg_price);
 
                 if status_mismatch {
                     // OMS-GAP-02: order book divergence between local + Dhan.
@@ -209,7 +215,7 @@ where
                         order_id: canonical_id.to_owned(),
                         status: dhan_status,
                         traded_qty: dhan_traded_qty,
-                        avg_traded_price: dhan_order.average_traded_price,
+                        avg_traded_price: dhan_avg_price,
                     });
                 }
             }

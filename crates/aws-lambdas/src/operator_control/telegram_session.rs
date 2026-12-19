@@ -180,8 +180,7 @@ fn mint(secret: &str, now: i64) -> Option<(String, i64)> {
 /// Only authenticated expirations get the friendly retry response. An attacker
 /// cannot escape the source rate limit with an unsigned, expired-looking token.
 pub(super) fn signed_expiry(headers: &Value, secret: &str) -> Option<i64> {
-    let raw = headers
-        .get("authorization")?
+    let raw = super::authorization_header(headers)?
         .as_str()?
         .strip_prefix("Bearer ")?;
     if secret.is_empty() || raw.len() > 100 {

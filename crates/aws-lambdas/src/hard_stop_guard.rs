@@ -487,6 +487,7 @@ pub async fn mtd_reading<B: BudgetsApi>(
             "AWS Budgets month-to-date spend is over 48 hours old; the stop decision uses it as is (estimate logged, not acted on)"
         );
     }
+    let last_updated_unix_secs = raw.as_ref().ok().and_then(|r| r.last_updated_unix_secs);
     let reading = match raw.map(|r| r.actual_usd) {
         Ok(v) if !v.is_finite() => {
             error!(
@@ -507,7 +508,12 @@ pub async fn mtd_reading<B: BudgetsApi>(
         }
     };
     (
-        crate::budget_spend::trusted_spend_for_line(reading, line_usd, now_utc),
+        crate::budget_spend::trusted_spend_for_line(
+            reading,
+            last_updated_unix_secs,
+            line_usd,
+            now_utc,
+        ),
         freshness,
     )
 }
@@ -4020,18 +4026,39 @@ aws events enable-rule --name tv-prod-daily-start\n"
             assert!(out["estimated_spend_now_usd"].as_f64().is_some(), "{out}");
         }
 
-        /// The stop decision before 2026-11-16, re-derived from first
-        /// principles: refuse non-finite and negative readings, distrust a
-        /// reading at or above the line on UTC days 1 and 2, then compare.
-        fn decision_before(amount: Option<f64>, line: f64, now: DateTime<Utc>) -> &'static str {
+        /// The stop decision rule: refuse non-finite and negative readings,
+        /// distrust a reading stamped in an earlier UTC billing month (Wave-32
+        /// W32-A5-03) or at/above the line on UTC days 1 and 2, then compare.
+        fn decision_before(
+            amount: Option<f64>,
+            last_updated: Option<f64>,
+            line: f64,
+            now: DateTime<Utc>,
+        ) -> &'static str {
             let reading = amount.filter(|v| v.is_finite() && *v >= 0.0);
-            let trusted = crate::budget_spend::trusted_spend_for_line(reading, line, now);
+            let trusted =
+                crate::budget_spend::trusted_spend_for_line(reading, last_updated, line, now);
             classify_in_window_action(trusted, line)
         }
 
+        fn is_prior_utc_month(stamp: Option<f64>, now: DateTime<Utc>) -> bool {
+            let Some(secs) = stamp.filter(|v| v.is_finite()) else {
+                return false;
+            };
+            #[allow(clippy::cast_possible_truncation)]
+            let Some(dt) = Utc.timestamp_opt(secs.floor() as i64, 0).single() else {
+                return false;
+            };
+            (dt.year(), dt.month()) < (now.year(), now.month())
+        }
+
         /// Exhaustive sweep (no proptest dependency in this crate): spend ×
-        /// line × stamp × day. The decision with any stamp equals the
-        /// decision with none, and both equal the pre-2026-11-16 rule.
+        /// line × stamp × day. Every same-month / unstamped / future / NaN
+        /// stamp yields the exact same decision as `stamp = None` (the
+        /// freshness fields `age_secs` / `estimated_spend_now_usd` never alter
+        /// the stop decision), while any stamp strictly from an earlier UTC
+        /// billing month yields `"cost_unknown"` (Wave-32 W32-A5-03: never
+        /// false-stops on UTC day 3+ when AWS Budgets lags >48h).
         #[tokio::test]
         async fn test_mtd_reading_stop_decision_is_unchanged_by_the_freshness_fields() {
             let spends = [
@@ -4075,8 +4102,20 @@ aws events enable-rule --name tv-prod-daily-start\n"
                 ];
                 for &line in &lines {
                     for &amount in &spends {
-                        let want = decision_before(amount, line, now);
+                        let unstamped_want = decision_before(amount, None, line, now);
                         for &stamp in &stamps {
+                            let want = decision_before(amount, stamp, line, now);
+                            if is_prior_utc_month(stamp, now) {
+                                assert_eq!(
+                                    want, "cost_unknown",
+                                    "prior-month stamp must resolve to cost_unknown"
+                                );
+                            } else {
+                                assert_eq!(
+                                    want, unstamped_want,
+                                    "same-month freshness must not alter stop decision"
+                                );
+                            }
                             let budgets = FakeStampedBudgets {
                                 amount,
                                 last_updated: stamp,
@@ -4094,7 +4133,7 @@ aws events enable-rule --name tv-prod-daily-start\n"
             }
             assert_eq!(cases, 5 * 4 * 15 * 8);
             // End to end through run_guard (in-window, effective line 55): the
-            // breach stop fires on the same spends with and without a stamp.
+            // breach stop fires on the same spends with and without a same-month stamp.
             for &amount in &spends {
                 let mut seen = Vec::new();
                 for stamp in [None, Some(stamp_14_nov())] {
@@ -4129,6 +4168,49 @@ aws events enable-rule --name tv-prod-daily-start\n"
                 }
                 assert_eq!(seen[0], seen[1], "amount={amount:?}");
             }
+        }
+
+        #[tokio::test]
+        async fn test_w32_a5_03_run_guard_day_three_with_prior_month_stamp_never_stops_or_latches()
+        {
+            // Tue 2026-11-03 10:00 IST (04:30 UTC) — in-window, UTC day 3.
+            // AWS Budgets lags >48h and still reports October's $160 spend stamped Oct 31 23:00 UTC.
+            let nov_3 = utc(2026, 11, 3, 4, 30);
+            #[allow(clippy::cast_precision_loss)]
+            let oct_31_stamp = utc(2026, 10, 31, 23, 0).timestamp() as f64;
+            let budgets = FakeStampedBudgets {
+                amount: Some(160.0),
+                last_updated: Some(oct_31_stamp),
+            };
+            let (ec2, sns, events, ssm) = (
+                FakeEc2::new("running"),
+                FakeSns::default(),
+                FakeEvents::new(),
+                FakeSsm::empty(),
+            );
+            let out = run_guard(&test_env(), &ec2, &sns, &events, &budgets, &ssm, nov_3)
+                .await
+                .expect("run_guard ok");
+            assert_eq!(out["budget_action"], json!("cost_unknown"), "{out}");
+            assert!(
+                ec2.stopped.borrow().is_empty(),
+                "must NOT stop box on prior-month Budgets lag"
+            );
+            assert!(
+                events.disabled.borrow().is_empty(),
+                "must NOT disable daily-start on prior-month Budgets lag"
+            );
+            assert!(
+                !ssm.values
+                    .borrow()
+                    .contains_key(&test_env().budget_stop_param),
+                "must NOT write budget-stop latch on prior-month Budgets lag"
+            );
+            assert_eq!(
+                sns.published.borrow().len(),
+                1,
+                "must page cost_unknown fail-safe"
+            );
         }
     }
 

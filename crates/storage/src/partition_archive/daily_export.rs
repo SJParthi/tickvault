@@ -1837,11 +1837,13 @@ impl DailyExporter {
     /// partitions an archive pass may already have dropped). An absent
     /// audit table is none.
     async fn archived_rows(&self, day: NaiveDate) -> Result<Vec<ArchivedRow>> {
+        let day_name = day.format("%Y-%m-%d").to_string();
         let sql = format!(
             "SELECT table_name, partition_name, s3_key, rows_archived, gzip_bytes, gzip_sha256, \
              ts FROM {PARTITION_ARCHIVE_AUDIT_TABLE} WHERE outcome = 'verified' \
-             AND ts >= '{}T00:00:00.000000Z' ORDER BY ts",
-            day.format("%Y-%m-%d")
+             AND ts >= '{day_name}T00:00:00.000000Z' \
+             AND (partition_name = '{day_name}' OR partition_name LIKE '{day_name}T%') \
+             ORDER BY ts"
         );
         let response = self
             .archiver
@@ -1860,7 +1862,6 @@ impl DailyExporter {
         }
         anyhow::ensure!(status.is_success(), "archive audit query returned {status}");
         let rows = parse_archived_rows(&body).context("archive audit rows unreadable")?;
-        let day_name = day.format("%Y-%m-%d").to_string();
         Ok(rows
             .into_iter()
             .filter(|r| {
@@ -3396,5 +3397,154 @@ mod tests {
                 "the export must never use `{banned}`"
             );
         }
+    }
+
+    /// Wave-32 F09: `list_eligible_partitions` MUST fail closed with `Err(...)`
+    /// on invalid JSON, QuestDB 200 `"error"` envelopes, missing required
+    /// columns, or malformed rows so `tables_list_failed` increments instead of
+    /// mistaking a broken response for an empty table.
+    #[tokio::test]
+    async fn test_wave32_f09_list_eligible_partitions_fails_closed_on_malformed_or_error_json() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let cases = [
+            r#"{"query":"SELECT ...","error":"table busy","position":0}"#,
+            "{{{not-valid-json",
+            r#"{"columns":[{"name":"name","type":"VARCHAR"}],"dataset":[["2026-11-01"]]}"#,
+            r#"{"columns":[{"name":"name","type":"VARCHAR"},{"name":"active","type":"BOOLEAN"}],"dataset":[["2026-11-01"],["2026-11-02",false]]}"#,
+        ];
+
+        for body_str in cases {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let body_owned = body_str.to_string();
+            let srv = tokio::spawn(async move {
+                if let Ok((mut sock, _)) = listener.accept().await {
+                    let mut req = [0u8; 4096];
+                    let _ = sock.read(&mut req).await;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body_owned.len(),
+                        body_owned
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                }
+            });
+
+            let s3_conf = aws_sdk_s3::config::Builder::new()
+                .behavior_version(aws_sdk_s3::config::BehaviorVersion::latest())
+                .region(aws_sdk_s3::config::Region::new("ap-south-1"))
+                .build();
+            let s3 = aws_sdk_s3::Client::from_conf(s3_conf);
+            let audit = crate::partition_archive::PartitionArchiveAuditWriter::with_conf(
+                "http::addr=127.0.0.1:1;protocol_version=1;retry_timeout=0;request_timeout=1000;",
+            );
+            let archiver = crate::partition_archive::PartitionArchiver::from_parts(
+                format!("http://{addr}/exec"),
+                format!("http://{addr}/exp"),
+                s3,
+                "tv-test-cold".to_string(),
+                std::env::temp_dir(),
+                tickvault_common::config::PartitionRetentionConfig::default(),
+                audit,
+            )
+            .expect("build archiver");
+
+            let res = archiver
+                .list_eligible_partitions(
+                    "ticks",
+                    crate::partition_archive::HourWindowDecision::Hours(24),
+                    7,
+                )
+                .await;
+            srv.abort();
+            assert!(
+                res.is_err(),
+                "F09: list_eligible_partitions must fail closed on {body_str:?}, got {res:?}"
+            );
+        }
+    }
+
+    /// Wave-32 F10: `DailyExporter::archived_rows(day)` MUST push
+    /// `AND (partition_name = '{day}' OR partition_name LIKE '{day}T%')` into
+    /// SQL so backfilling an old day never overflows the 4 MiB body cap.
+    #[tokio::test]
+    async fn test_wave32_f10_archived_rows_pushes_single_day_partition_filter_into_sql() {
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let captured_req = Arc::new(Mutex::new(String::new()));
+        let captured_srv = Arc::clone(&captured_req);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut req = vec![0u8; 8192];
+                let n = sock.read(&mut req).await.unwrap_or(0);
+                *captured_srv.lock().expect("lock") =
+                    String::from_utf8_lossy(&req[..n]).to_string();
+                let body = r#"{"columns":[{"name":"table_name","type":"SYMBOL"},{"name":"partition_name","type":"VARCHAR"},{"name":"s3_key","type":"VARCHAR"},{"name":"rows_archived","type":"LONG"},{"name":"gzip_bytes","type":"LONG"},{"name":"gzip_sha256","type":"VARCHAR"},{"name":"ts","type":"TIMESTAMP"}],"dataset":[["ticks","2026-11-15T09","archive/ticks/2026-11-15T09.csv.gz",100,50,"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","2026-11-16T00:00:00.000000Z"]],"count":1}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let s3_conf = aws_sdk_s3::config::Builder::new()
+            .behavior_version(aws_sdk_s3::config::BehaviorVersion::latest())
+            .region(aws_sdk_s3::config::Region::new("ap-south-1"))
+            .build();
+        let s3 = aws_sdk_s3::Client::from_conf(s3_conf);
+        let audit = crate::partition_archive::PartitionArchiveAuditWriter::with_conf(
+            "http::addr=127.0.0.1:1;protocol_version=1;retry_timeout=0;request_timeout=1000;",
+        );
+        let archiver = crate::partition_archive::PartitionArchiver::from_parts(
+            format!("http://{addr}/exec"),
+            format!("http://{addr}/exp"),
+            s3,
+            "tv-test-cold".to_string(),
+            std::env::temp_dir(),
+            tickvault_common::config::PartitionRetentionConfig::default(),
+            audit,
+        )
+        .expect("build archiver");
+        let exporter = DailyExporter::from_archiver(archiver);
+        let target_day = NaiveDate::from_ymd_opt(2026, 11, 15).expect("day");
+        let rows = exporter
+            .archived_rows(target_day)
+            .await
+            .expect("archived_rows succeeds");
+        srv.abort();
+
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].partition, "2026-11-15T09");
+
+        let raw_http = captured_req.lock().expect("lock").clone();
+        let request_line = raw_http.lines().next().unwrap_or("");
+        // Decode percent-encoding in the query string (`+` or `%20`, `%27`, `%28`, `%29`, `%25`, `%3D`).
+        let decoded = request_line
+            .replace('+', " ")
+            .replace("%20", " ")
+            .replace("%27", "'")
+            .replace("%28", "(")
+            .replace("%29", ")")
+            .replace("%25", "%")
+            .replace("%3D", "=")
+            .replace("%3E", ">");
+        assert!(
+            decoded.contains(
+                "AND (partition_name = '2026-11-15' OR partition_name LIKE '2026-11-15T%')"
+            ),
+            "F10: SQL must push single-day partition_name predicate into QuestDB query; got: {decoded}"
+        );
     }
 }

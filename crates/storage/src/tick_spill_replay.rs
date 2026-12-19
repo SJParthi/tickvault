@@ -385,10 +385,26 @@ fn record_cas_held_quarantine_streak(status: u16) -> (bool, u32) {
 }
 
 fn reset_cas_held_quarantine_streak() {
-    CAS_HELD_QUARANTINE_STREAK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .reset();
+    let prev = {
+        let mut guard = CAS_HELD_QUARANTINE_STREAK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let prev = *guard;
+        guard.reset();
+        prev
+    };
+    if prev.count() >= REPLAY_QUARANTINE_STREAK_STOP
+        && let Ok(mut m) = ack_stamps().lock()
+    {
+        for state in m.values_mut() {
+            if let Some(pq) = state.pending_quarantine
+                && let DeferredQuarantineReason::Refused { status } = pq.reason
+                && prev.stopped_for(status)
+            {
+                state.pending_quarantine = None;
+            }
+        }
+    }
 }
 
 fn cas_held_quarantine_streak_stopped_for(status: u16) -> bool {
@@ -1133,6 +1149,26 @@ impl PendingAcks {
     }
 }
 
+/// Why a whole-file quarantine was deferred pending DA-13b confirmation
+/// (Wave-32 F07).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeferredQuarantineReason {
+    Refused { status: u16 },
+    OverLongLine,
+}
+
+/// Whole-file quarantine deferred while earlier chunks of the same file still
+/// have unconfirmed QuestDB acks (Wave-32 F07). Cleared on suspicion rewind so
+/// the file replays from `confirmed_through` instead of losing Chunk 1.
+#[derive(Debug, Clone, Copy)]
+struct PendingQuarantine {
+    reason: DeferredQuarantineReason,
+    resume_from: u64,
+    accepted_this_round: u64,
+    landed_this_round: u64,
+    file_len_at_start: u64,
+}
+
 /// Per-file ack bookkeeping beside the resume offset.
 #[derive(Debug, Clone, Copy, Default)]
 struct FileAckState {
@@ -1147,6 +1183,9 @@ struct FileAckState {
     /// the first pass may have had a 2xx for it from a suspended table, so
     /// the re-send is its only chance to be kept.
     resend_through: u64,
+    /// Wave-32 F07: deferred whole-file quarantine waiting for prior acks to
+    /// settle across 2 clean probes + durability lag.
+    pending_quarantine: Option<PendingQuarantine>,
 }
 
 impl FileAckState {
@@ -1179,6 +1218,51 @@ static ACK_STAMPS: std::sync::OnceLock<
 fn ack_stamps()
 -> &'static std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, FileAckState>> {
     ACK_STAMPS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Records a deferred whole-file quarantine for `path` (Wave-32 F07).
+fn set_pending_quarantine(path: &Path, pq: PendingQuarantine) {
+    if let Ok(mut m) = ack_stamps().lock() {
+        m.entry(path.to_path_buf()).or_default().pending_quarantine = Some(pq);
+    }
+}
+
+/// Reads any deferred whole-file quarantine recorded for `path` (Wave-32 F07).
+fn pending_quarantine_for(path: &Path) -> Option<PendingQuarantine> {
+    ack_stamps()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(path).and_then(|s| s.pending_quarantine))
+}
+
+/// Clears any deferred whole-file quarantine for `path` without altering its
+/// resume offset (Wave-32 Hostile Review #2: lets a streak-stopped confirmed
+/// CAS file fall through to re-POST its refused chunk as a recovery canary).
+fn clear_pending_quarantine(path: &Path) {
+    if let Ok(mut m) = ack_stamps().lock()
+        && let Some(state) = m.get_mut(path)
+    {
+        state.pending_quarantine = None;
+    }
+}
+
+/// Rewinds `path` back to `confirmed_through` and clears any pending acks /
+/// deferred quarantine when QuestDB turns suspect mid-round (Wave-32 F07).
+fn rewind_unconfirmed_to(
+    path: &Path,
+    confirmed_through: u64,
+    drained_to: u64,
+    dir_label: &'static str,
+) {
+    rewind_resume_offset(path, confirmed_through);
+    if let Ok(mut m) = ack_stamps().lock()
+        && let Some(state) = m.get_mut(path)
+    {
+        state.pending = None;
+        state.pending_quarantine = None;
+        state.resend_through = state.resend_through.max(drained_to);
+    }
+    metrics::counter!(SPILL_REPLAY_REWOUND_COUNTER, "dir" => dir_label).increment(1);
 }
 
 /// Records that QuestDB acknowledged the bytes of `path` between resume
@@ -1270,6 +1354,7 @@ pub(crate) fn rewind_after_suspicion(
         && let Some(state) = m.get_mut(path)
     {
         state.pending = None;
+        state.pending_quarantine = None;
         state.resend_through = state.resend_through.max(drained_to);
     }
     metrics::counter!(SPILL_REPLAY_REWOUND_COUNTER, "dir" => dir_label).increment(1);
@@ -2406,6 +2491,189 @@ pub(crate) async fn replay_spill_dir_quiesced(
         // A suspicion episode before this file's latest acks were confirmed:
         // they may be lies, so send their bytes again (audit DA-13b).
         rewind_after_suspicion(&path, view, label);
+        // Wave-32 F07: if an earlier round deferred whole-file quarantine while
+        // prior chunks awaited DA-13b confirmation, either wait until 2 clean
+        // probes + durability lag settle them, or execute the quarantine now
+        // that they are confirmed (suspicion rewind above already cleared
+        // `pending_quarantine` and rewound the resume offset to
+        // `confirmed_through`).
+        if let Some(pq) = pending_quarantine_for(&path) {
+            if view.suspect || has_unconfirmed_ack_at(&path, view) {
+                outcome.files_awaiting_confirm = outcome.files_awaiting_confirm.saturating_add(1);
+                continue;
+            }
+            let drained = pq.resume_from.saturating_add(pq.accepted_this_round);
+            match pq.reason {
+                DeferredQuarantineReason::Refused { status } => {
+                    if is_held_cas_file && cas_held_quarantine_streak_stopped_for(status) {
+                        // Wave-32 Hostile Review #2: earlier chunks are DA-13b confirmed
+                        // (resume_offset already sits at `drained`, the start of the refused
+                        // chunk). Clear pending_quarantine and fall through to re-POST the
+                        // refused chunk as a live recovery canary; downstream line 3316 keeps
+                        // it staged without quarantining if QuestDB still refuses, and 204
+                        // resets the streak and drains the remaining CAS backlog.
+                        clear_pending_quarantine(&path);
+                    } else {
+                        let report = quarantine_report(
+                            &path,
+                            view,
+                            drained,
+                            0,
+                            pq.file_len_at_start.max(file_len),
+                        );
+                        match quarantine_spill_file(dir, &path) {
+                            Ok(moved) => {
+                                outcome.bytes_replayed =
+                                    outcome.bytes_replayed.saturating_add(pq.landed_this_round);
+                                metrics::counter!("tv_tick_spill_replayed_bytes_total")
+                                    .increment(pq.landed_this_round);
+                                if is_held_cas_file {
+                                    error!(
+                                        code = ErrorCode::CasCapture01Anomaly.code_str(),
+                                        severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
+                                        stage = "cas_held_spill_quarantined",
+                                        path = %moved.display(),
+                                        status,
+                                        bytes = report.len_now,
+                                        confirmed_through = report.confirmed_through,
+                                        acked_through = report.acked_through,
+                                        unreplayed_bytes = report.unreplayed_bytes(),
+                                        "CAS-CAPTURE-01: DA-13b confirmed prior chunks; held cas_snapshots spill file permanently refused by QuestDB and moved to quarantine"
+                                    );
+                                    let (tripped, count) =
+                                        record_cas_held_quarantine_streak(status);
+                                    if tripped {
+                                        error!(
+                                            code = ErrorCode::CasCapture01Anomaly.code_str(),
+                                            severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
+                                            stage = "cas_held_spill_replay_stopped",
+                                            dir = %dir.display(),
+                                            status,
+                                            files_in_a_row = count,
+                                            "CAS-CAPTURE-01: paused held cas_snapshots spill replay after consecutive refusals while allowing sibling spill files to continue"
+                                        );
+                                        cas_streak_stopped = true;
+                                    }
+                                } else {
+                                    metrics::counter!(REPLAY_QUARANTINED_COUNTER).increment(1);
+                                    outcome.files_quarantined =
+                                        outcome.files_quarantined.saturating_add(1);
+                                    error!(
+                                        code = ErrorCode::TickSpill01FileQuarantined.code_str(),
+                                        path = %moved.display(),
+                                        status,
+                                        bytes = report.len_now,
+                                        confirmed_through = report.confirmed_through,
+                                        acked_through = report.acked_through,
+                                        unreplayed_bytes = report.unreplayed_bytes(),
+                                        "tick spill file PERMANENTLY refused by QuestDB and moved to \
+                                         quarantine after DA-13b confirmation of earlier chunks"
+                                    );
+                                    if streak.record(status) {
+                                        error!(
+                                            code = ErrorCode::TickSpill01FileQuarantined.code_str(),
+                                            dir = %dir.display(),
+                                            status,
+                                            files_in_a_row = streak.count(),
+                                            "spill replay STOPPED: consecutive files were all refused by QuestDB with the same status"
+                                        );
+                                        outcome.files_failed =
+                                            outcome.files_failed.saturating_add(1);
+                                        metrics::counter!("tv_tick_spill_replay_failed_total")
+                                            .increment(1);
+                                        return outcome;
+                                    }
+                                }
+                                continue;
+                            }
+                            Err(err) => {
+                                error!(
+                                    code = ErrorCode::TickSpill01FileQuarantined.code_str(),
+                                    path = %path.display(),
+                                    status,
+                                    %err,
+                                    "confirmed refused tick spill file could not be moved to quarantine — stopping round"
+                                );
+                                outcome.files_failed = outcome.files_failed.saturating_add(1);
+                                metrics::counter!("tv_tick_spill_replay_failed_total").increment(1);
+                                return outcome;
+                            }
+                        }
+                    }
+                }
+                DeferredQuarantineReason::OverLongLine => {
+                    let report = quarantine_report(
+                        &path,
+                        view,
+                        drained,
+                        0,
+                        pq.file_len_at_start.max(file_len),
+                    );
+                    match quarantine_spill_file(dir, &path) {
+                        Ok(moved) => {
+                            outcome.bytes_replayed =
+                                outcome.bytes_replayed.saturating_add(pq.landed_this_round);
+                            metrics::counter!("tv_tick_spill_replayed_bytes_total")
+                                .increment(pq.landed_this_round);
+                            if is_held_cas_file {
+                                error!(
+                                    code = ErrorCode::CasCapture01Anomaly.code_str(),
+                                    severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
+                                    stage = "cas_held_spill_over_long_line",
+                                    path = %moved.display(),
+                                    bytes = report.len_now,
+                                    confirmed_through = report.confirmed_through,
+                                    acked_through = report.acked_through,
+                                    unreplayed_bytes = report.unreplayed_bytes(),
+                                    window = REPLAY_STREAM_BUFFER_BYTES,
+                                    "CAS-CAPTURE-01: DA-13b confirmed prior chunks; held cas_snapshots spill file contains an over-long line; moved to quarantine"
+                                );
+                            } else {
+                                metrics::counter!(REPLAY_QUARANTINED_COUNTER).increment(1);
+                                outcome.files_quarantined =
+                                    outcome.files_quarantined.saturating_add(1);
+                                error!(
+                                    code = ErrorCode::TickSpill01FileQuarantined.code_str(),
+                                    path = %moved.display(),
+                                    bytes = report.len_now,
+                                    confirmed_through = report.confirmed_through,
+                                    acked_through = report.acked_through,
+                                    unreplayed_bytes = report.unreplayed_bytes(),
+                                    window = REPLAY_STREAM_BUFFER_BYTES,
+                                    "tick spill file contains an over-long line and was moved to \
+                                     quarantine after DA-13b confirmation of earlier chunks"
+                                );
+                                streak.reset();
+                            }
+                            continue;
+                        }
+                        Err(err) => {
+                            if is_held_cas_file {
+                                error!(
+                                    code = ErrorCode::CasCapture01Anomaly.code_str(),
+                                    severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
+                                    stage = "cas_held_spill_quarantine_failed",
+                                    path = %path.display(),
+                                    %err,
+                                    "CAS-CAPTURE-01: corrupt held cas_snapshots spill file could not be moved aside; skipping remaining CAS files this round"
+                                );
+                                cas_streak_stopped = true;
+                                continue;
+                            }
+                            error!(
+                                code = ErrorCode::TickSpill01FileQuarantined.code_str(),
+                                path = %path.display(),
+                                %err,
+                                "a corrupt tick spill file could not be moved aside — stopping the round"
+                            );
+                            outcome.files_failed = outcome.files_failed.saturating_add(1);
+                            metrics::counter!("tv_tick_spill_replay_failed_total").increment(1);
+                            return outcome;
+                        }
+                    }
+                }
+            }
+        }
         // Start where the last round finished, not at 0. See RESUME_OFFSETS:
         // this is what makes a growing file converge WITHOUT moving bytes or
         // truncating a file the writer still holds open.
@@ -2486,6 +2754,7 @@ pub(crate) async fn replay_spill_dir_quiesced(
         let mut quarantined = false;
         // The HTTP status a whole-file quarantine carried (audit K1).
         let mut quarantined_status: Option<u16> = None;
+        let mut deferred_quarantine: Option<DeferredQuarantineReason> = None;
         let mut over_long_line = false;
         // The gated table that held this file (2026-11-07, `ilp_table_gate`).
         let mut held_table: Option<crate::ilp_table_gate::GatedTable> = None;
@@ -2567,12 +2836,20 @@ pub(crate) async fn replay_spill_dir_quiesced(
                 // completed, the row is in neither, which is why it is paged.
                 None if eof => {
                     let len = filled as u64;
-                    if window_at >= resend_through {
+                    let to = window_at.saturating_add(len);
+                    // Wave-32 F12: skip ONLY `[window_at .. to.min(resend_through)]`
+                    // and quarantine/count/log `[window_at.max(resend_through) .. to]`
+                    // whenever `to > resend_through`.
+                    if to > resend_through {
+                        let fresh_from = window_at.max(resend_through);
+                        let skip_bytes =
+                            usize::try_from(fresh_from.saturating_sub(window_at)).unwrap_or(filled);
+                        let fresh_len = to.saturating_sub(fresh_from);
                         match set_aside_rejected_lines(
                             dir,
                             &path,
                             &buf[..filled],
-                            std::slice::from_ref(&(0..filled)),
+                            std::slice::from_ref(&(skip_bytes..filled)),
                         ) {
                             Ok(_) => {
                                 if is_held_cas_file {
@@ -2581,8 +2858,8 @@ pub(crate) async fn replay_spill_dir_quiesced(
                                         severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
                                         stage = "cas_held_spill_torn_tail",
                                         path = %path.display(),
-                                        offset = window_at,
-                                        bytes = len,
+                                        offset = fresh_from,
+                                        bytes = fresh_len,
                                         "CAS-CAPTURE-01: set aside torn last line of held cas_snapshots spill file into quarantine without paging tick-spill alarms"
                                     );
                                 } else {
@@ -2602,8 +2879,8 @@ pub(crate) async fn replay_spill_dir_quiesced(
                                         code = ErrorCode::TickSpill01FileQuarantined.code_str(),
                                         source = "spill_torn_tail",
                                         path = %path.display(),
-                                        offset = window_at,
-                                        bytes = len,
+                                        offset = fresh_from,
+                                        bytes = fresh_len,
                                         "the last line of a closed spill file is cut short (a crash \
                                          or a full disk during the append). It is NOT sent, because \
                                          QuestDB would store a cut row at its own time; it is kept \
@@ -3075,6 +3352,16 @@ pub(crate) async fn replay_spill_dir_quiesced(
                                 );
                                 break 'file;
                             }
+                            // Wave-32 F07: defer whole-file quarantine whenever earlier
+                            // chunks were accepted this round or remain unconfirmed,
+                            // so a suspicion episode before 2 clean probes + durability
+                            // lag rewinds to `confirmed_through` instead of quarantining
+                            // the only copy of unconfirmed chunks.
+                            if accepted > 0 || has_unconfirmed_ack_at(&path, view) {
+                                deferred_quarantine =
+                                    Some(DeferredQuarantineReason::Refused { status });
+                                break 'file;
+                            }
                             match quarantine_spill_file(dir, &path) {
                                 Ok(moved) => {
                                     outcome.bytes_replayed =
@@ -3186,6 +3473,49 @@ pub(crate) async fn replay_spill_dir_quiesced(
                  byte for byte, in quarantine as <file>.below-floor-lines, so a wipe is not \
                  undone by an old spill file."
             );
+        }
+
+        if over_long_line && (accepted > 0 || has_unconfirmed_ack_at(&path, view)) {
+            deferred_quarantine = Some(DeferredQuarantineReason::OverLongLine);
+        }
+
+        if let Some(reason) = deferred_quarantine {
+            let drained_to = resume_from.saturating_add(accepted);
+            let landed_this_round = accepted.saturating_sub(refused_bytes);
+            let post_view = if view.live {
+                SpillSinkView::current()
+            } else {
+                *view
+            };
+            if post_view.suspect || post_view.suspect_episodes != view.suspect_episodes {
+                let confirmed = confirmed_through_for(&path, &post_view, resume_from);
+                rewind_unconfirmed_to(&path, confirmed, drained_to, label);
+                warn!(
+                    path = %path.display(),
+                    confirmed_through = confirmed,
+                    drained_to,
+                    "QuestDB turned suspect before deferred whole-file quarantine could settle; rewinding to confirmed_through"
+                );
+                outcome.files_failed = outcome.files_failed.saturating_add(1);
+                metrics::counter!("tv_tick_spill_replay_failed_total").increment(1);
+                return outcome;
+            }
+            if accepted > 0 {
+                note_spill_ack(&path, view, resume_from, drained_to);
+                record_resume_offset(&path, drained_to);
+            }
+            set_pending_quarantine(
+                &path,
+                PendingQuarantine {
+                    reason,
+                    resume_from,
+                    accepted_this_round: accepted,
+                    landed_this_round,
+                    file_len_at_start: file_len,
+                },
+            );
+            outcome.files_awaiting_confirm = outcome.files_awaiting_confirm.saturating_add(1);
+            continue;
         }
 
         if over_long_line {
@@ -6527,12 +6857,25 @@ ticks,segment=NSE_EQ,feed=dhan security_id=4i 4\n";
         std::fs::write(&path, &body).expect("write"); // APPROVED: test
         let (url, server) = spawn_full_body_server(false).await;
         let client = crate::http_client::build_probe_client(30).expect("client"); // APPROVED: test
-        let out = replay_spill_dir(&dir, &url, &client, &test_spill_view()).await;
+        let view1 = test_spill_view();
+        let out1 = replay_spill_dir(&dir, &url, &client, &view1).await;
+        // Wave-32 F07: whole-file quarantine is deferred while the accepted
+        // first chunk awaits DA-13b confirmation (2 clean probes + lag).
+        assert_eq!(out1.files_quarantined, 0);
+        assert_eq!(out1.files_awaiting_confirm, 1);
+        assert!(path.exists(), "file must remain staged until confirmed");
+        let confirmed = SpillSinkView {
+            clean_probes: view1.clean_probes + SPILL_EMPTY_CONFIRM_PROBES,
+            mono_secs: view1.mono_secs
+                + crate::wal_applied_watermark::WATERMARK_DURABILITY_LAG_SECS,
+            ..view1
+        };
+        let out2 = replay_spill_dir(&dir, &url, &client, &confirmed).await;
         server.abort();
-        assert_eq!(out.files_quarantined, 1);
+        assert_eq!(out2.files_quarantined, 1);
         assert_eq!(
-            out.bytes_replayed, good,
-            "the accepted first chunk is in the database and is counted"
+            out2.bytes_replayed, good,
+            "the accepted first chunk is in the database and is counted on confirmation"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -6714,10 +7057,21 @@ ticks,segment=NSE_EQ,feed=dhan security_id=4i 4\n";
         drop(body);
         let (url, server) = spawn_selective_server().await;
         let client = crate::http_client::build_probe_client(5).expect("client"); // APPROVED: test
-        let out = replay_spill_dir(&dir, &url, &client, &test_spill_view()).await;
+        let view1 = test_spill_view();
+        let out1 = replay_spill_dir(&dir, &url, &client, &view1).await;
+        assert_eq!(out1.files_quarantined, 0);
+        assert_eq!(out1.files_awaiting_confirm, 1);
+        assert!(path.exists(), "file must remain staged until confirmed");
+        let confirmed = SpillSinkView {
+            clean_probes: view1.clean_probes + SPILL_EMPTY_CONFIRM_PROBES,
+            mono_secs: view1.mono_secs
+                + crate::wal_applied_watermark::WATERMARK_DURABILITY_LAG_SECS,
+            ..view1
+        };
+        let out2 = replay_spill_dir(&dir, &url, &client, &confirmed).await;
         server.abort();
-        assert_eq!(out.files_quarantined, 1);
-        assert_eq!(out.bytes_replayed, 2 * GOOD_LINE.len() as u64);
+        assert_eq!(out2.files_quarantined, 1);
+        assert_eq!(out2.bytes_replayed, 2 * GOOD_LINE.len() as u64);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -8308,5 +8662,81 @@ ticks,segment=NSE_EQ,feed=dhan security_id=4i 4\n";
             "torn tail must receive a separating newline before appending"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_wave32_cas_held_quarantine_streak_and_recovery_clears_stale_pending() {
+        reset_cas_held_quarantine_streak();
+        assert!(!cas_held_quarantine_streak_stopped_for(400));
+
+        // Drive the process-wide CAS held streak to REPLAY_QUARANTINE_STREAK_STOP.
+        let mut last_tripped = false;
+        let mut last_count = 0;
+        for _ in 0..REPLAY_QUARANTINE_STREAK_STOP {
+            let (tripped, count) = record_cas_held_quarantine_streak(400);
+            last_tripped = tripped;
+            last_count = count;
+        }
+        assert!(last_tripped);
+        assert!(last_count >= REPLAY_QUARANTINE_STREAK_STOP);
+        assert!(cas_held_quarantine_streak_stopped_for(400));
+        assert!(!cas_held_quarantine_streak_stopped_for(422));
+
+        // Seed ack_stamps() with one stale pending_quarantine matching 400 and one for 422.
+        let k400 = std::path::PathBuf::from("/tmp/wave32-cas-held-400.ilp");
+        let k422 = std::path::PathBuf::from("/tmp/wave32-cas-held-422.ilp");
+        {
+            let mut m = ack_stamps()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            m.insert(
+                k400.clone(),
+                FileAckState {
+                    pending: None,
+                    resend_through: 0,
+                    pending_quarantine: Some(PendingQuarantine {
+                        reason: DeferredQuarantineReason::Refused { status: 400 },
+                        resume_from: 0,
+                        accepted_this_round: 0,
+                        landed_this_round: 0,
+                        file_len_at_start: 128,
+                    }),
+                },
+            );
+            m.insert(
+                k422.clone(),
+                FileAckState {
+                    pending: None,
+                    resend_through: 0,
+                    pending_quarantine: Some(PendingQuarantine {
+                        reason: DeferredQuarantineReason::Refused { status: 422 },
+                        resume_from: 0,
+                        accepted_this_round: 0,
+                        landed_this_round: 0,
+                        file_len_at_start: 128,
+                    }),
+                },
+            );
+        }
+
+        // Recovery reset clears the 400 streak AND strips stale 400 pending_quarantine entries,
+        // while preserving unrelated 422 entries.
+        reset_cas_held_quarantine_streak();
+        assert!(!cas_held_quarantine_streak_stopped_for(400));
+        {
+            let mut m = ack_stamps()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert!(
+                m.get(&k400).and_then(|s| s.pending_quarantine).is_none(),
+                "stale 400 pending_quarantine must be cleared on recovery reset"
+            );
+            assert!(
+                m.get(&k422).and_then(|s| s.pending_quarantine).is_some(),
+                "unrelated 422 pending_quarantine must stay intact"
+            );
+            m.remove(&k400);
+            m.remove(&k422);
+        }
     }
 }

@@ -538,7 +538,22 @@ async fn try_acquire_lock_at_path(
     host_id: &str,
     settle: Duration,
 ) -> Result<AcquireOutcome> {
-    let now = now_unix_secs();
+    try_acquire_lock_at_path_with_clock(ssm, path, host_id, settle, now_unix_secs).await
+}
+
+/// Clock-injectable acquire body so unit tests can simulate wall-clock
+/// advancement across slow SSM round-trips without sleeping in real time.
+async fn try_acquire_lock_at_path_with_clock<F>(
+    ssm: &SsmClient,
+    path: &str,
+    host_id: &str,
+    settle: Duration,
+    now_fn: F,
+) -> Result<AcquireOutcome>
+where
+    F: Fn() -> u64,
+{
+    let now = now_fn();
     let value = LockValue::new(host_id, now);
     let payload = value.to_json()?;
 
@@ -595,9 +610,13 @@ async fn try_acquire_lock_at_path(
 
     // Step 3 — evaluate freshness (SKEW-AWARE since 2026-08-09). If stale
     // AND the two clocks plausibly agree, take over via overwrite=true.
+    // Re-read wall clock AFTER `get_parameter_versioned` (Wave-32 RT1-01) so
+    // a slow SSM round-trip (>5s) comparing a newly refreshed holder heartbeat
+    // against our pre-Put timestamp never triggers a false `ClockSkewFuture`.
+    let eval_now = now_fn();
     let parsed = LockValue::from_json(&raw).map(|existing| {
         let verdict = existing.freshness(
-            now,
+            eval_now,
             INSTANCE_LOCK_TTL_SECS,
             INSTANCE_LOCK_MAX_CLOCK_SKEW_SECS,
         );
@@ -627,7 +646,7 @@ async fn try_acquire_lock_at_path(
                 path = %path,
                 prior_holder = %existing.host_id,
                 prior_heartbeat_unix = existing.last_heartbeat_unix,
-                our_now_unix = now,
+                our_now_unix = eval_now,
                 skew_secs,
                 max_skew_secs = INSTANCE_LOCK_MAX_CLOCK_SKEW_SECS,
                 verdict = LockFreshness::ClockSkewFuture { skew_secs }.as_str(),
@@ -653,7 +672,7 @@ async fn try_acquire_lock_at_path(
                 path = %path,
                 prior_holder = %existing.host_id,
                 prior_heartbeat_unix = existing.last_heartbeat_unix,
-                our_now_unix = now,
+                our_now_unix = eval_now,
                 age_secs,
                 ttl_secs = INSTANCE_LOCK_TTL_SECS,
                 verdict = LockFreshness::Stale { age_secs }.as_str(),
@@ -662,8 +681,17 @@ async fn try_acquire_lock_at_path(
                  verify time sync (the lock has no fencing token, so a forward step \
                  is observable here but not preventable)"
             );
-            let outcome =
-                write_and_verify(ssm, path, &payload, host_id, read_v, read_at, settle).await?;
+            let takeover_payload = LockValue::new(host_id, eval_now).to_json()?;
+            let outcome = write_and_verify(
+                ssm,
+                path,
+                &takeover_payload,
+                host_id,
+                read_v,
+                read_at,
+                settle,
+            )
+            .await?;
             if outcome == AcquireOutcome::Acquired {
                 info!(
                     target: "tickvault::instance_lock",
@@ -687,7 +715,17 @@ async fn try_acquire_lock_at_path(
                 host_id = %host_id,
                 "instance lock holds this process's own earlier write — re-verifying"
             );
-            write_and_verify(ssm, path, &payload, host_id, read_v, read_at, settle).await
+            let refresh_payload = LockValue::new(host_id, eval_now).to_json()?;
+            write_and_verify(
+                ssm,
+                path,
+                &refresh_payload,
+                host_id,
+                read_v,
+                read_at,
+                settle,
+            )
+            .await
         }
         Ok((existing, LockFreshness::Fresh { .. })) => Ok(AcquireOutcome::AlreadyHeld {
             holder: existing.host_id,
@@ -1159,6 +1197,26 @@ impl RenewFailureTracker {
         false
     }
 
+    /// Monotonic deadline when the lock TTL elapses from `last_success`, or
+    /// `None` when no prior success has been recorded.
+    fn ttl_deadline(&self) -> Option<tokio::time::Instant> {
+        self.last_success
+            .map(|last| last + Duration::from_secs(INSTANCE_LOCK_TTL_SECS))
+    }
+
+    /// Time remaining until the lock TTL elapses from `now`, or `None` when
+    /// no prior success has been recorded. Saturates to `Duration::ZERO` once
+    /// `now` reaches or passes the TTL deadline.
+    fn remaining_until_ttl(&self, now: tokio::time::Instant) -> Option<Duration> {
+        self.ttl_deadline()
+            .map(|deadline| deadline.saturating_duration_since(now))
+    }
+
+    /// `true` once `now` has reached or passed `ttl_deadline`.
+    fn is_past_ttl(&self, now: tokio::time::Instant) -> bool {
+        self.ttl_deadline().is_some_and(|deadline| now >= deadline)
+    }
+
     /// Records one successful renewal that started at `started`. Returns the
     /// failure count it ends, if any, and re-arms both latches.
     fn on_success(&mut self, started: tokio::time::Instant) -> Option<u32> {
@@ -1179,8 +1237,9 @@ enum HeartbeatStep {
 }
 
 /// One heartbeat tick: runs `renew` under
-/// [`INSTANCE_LOCK_RENEW_TIMEOUT_SECS`] and acts on the verdict
-/// (2026-10-11, audit SUP-9).
+/// [`INSTANCE_LOCK_RENEW_TIMEOUT_SECS`] (capped to the time remaining until
+/// `last_success + INSTANCE_LOCK_TTL_SECS`, Wave-32 RT1-01) and acts on the
+/// verdict (2026-10-11, audit SUP-9).
 ///
 /// - `Ok(true)`: renewed. Logs once at INFO when it ends a failure run.
 /// - `Ok(false)`: lost. Clears `held_flag` first (the RESILIENCE-03 mint
@@ -1217,8 +1276,17 @@ where
     Fut: Future<Output = Result<bool>>,
 {
     let started = tokio::time::Instant::now();
-    let outcome =
-        tokio::time::timeout(Duration::from_secs(INSTANCE_LOCK_RENEW_TIMEOUT_SECS), renew).await;
+    // Wave-32 RT1-01: cap the local renewal bound to the remaining TTL window
+    // so a slow/hung renewal never overshoots t=+90s while a booting peer is
+    // settling a takeover. When `remaining == 0`, `timeout(Duration::ZERO, ...)`
+    // cuts off any pending future immediately at 0ns while still letting a
+    // synchronously-ready mock future (such as the existing re-arm unit test)
+    // settle in place.
+    let renew_timeout = tracker.remaining_until_ttl(started).map_or(
+        Duration::from_secs(INSTANCE_LOCK_RENEW_TIMEOUT_SECS),
+        |remaining| Duration::from_secs(INSTANCE_LOCK_RENEW_TIMEOUT_SECS).min(remaining),
+    );
+    let outcome = tokio::time::timeout(renew_timeout, renew).await;
     let (reason, err) = match outcome {
         Ok(Ok(true)) => {
             if let Some(failed_attempts) = tracker.on_success(started) {
@@ -1256,7 +1324,11 @@ where
         Ok(Err(err)) => ("error", err),
         Err(_elapsed) => (
             "timeout",
-            anyhow!("renewal did not finish within {INSTANCE_LOCK_RENEW_TIMEOUT_SECS}s"),
+            anyhow!(
+                "renewal did not finish within {}s (cap={}s)",
+                renew_timeout.as_secs(),
+                INSTANCE_LOCK_RENEW_TIMEOUT_SECS
+            ),
         ),
     };
     metrics::counter!("tv_instance_lock_renew_failed_total", "reason" => reason).increment(1);
@@ -1301,7 +1373,8 @@ where
             "instance-lock renewal failed; will retry on next heartbeat tick"
         );
     }
-    if let Some(secs_since_renewal) = tracker.lapse_edge(tokio::time::Instant::now()) {
+    let now = tokio::time::Instant::now();
+    if let Some(secs_since_renewal) = tracker.lapse_edge(now) {
         // Wave-12 CRIT-07 self-fence: once renewal has failed across the full
         // TTL, a booting peer can legally take over the SSM parameter. Clear
         // `held_flag` BEFORE logging (arming the RESILIENCE-03 mint tripwire
@@ -1326,6 +1399,10 @@ where
              lock over — self-fencing (held_flag=false, exiting heartbeat to trigger \
              graceful shutdown)"
         );
+        return HeartbeatStep::Exit;
+    }
+    if tracker.is_past_ttl(now) {
+        held_flag.store(false, std::sync::atomic::Ordering::Release);
         return HeartbeatStep::Exit;
     }
     HeartbeatStep::Continue
@@ -1452,7 +1529,11 @@ pub fn spawn_instance_lock_heartbeat(
         metrics::counter!("tv_instance_lock_renew_failed_total", "reason" => "timeout")
             .increment(0);
         loop {
+            let ttl_deadline = tracker.ttl_deadline().unwrap_or_else(|| {
+                tokio::time::Instant::now() + Duration::from_secs(INSTANCE_LOCK_TTL_SECS)
+            });
             tokio::select! {
+                biased;
                 () = shutdown.notified() => {
                     info!(
                         target: "tickvault::instance_lock",
@@ -1487,6 +1568,34 @@ pub fn spawn_instance_lock_heartbeat(
                             HeartbeatExit::ReleaseFailed
                         }
                     };
+                }
+                () = tokio::time::sleep_until(ttl_deadline) => {
+                    // Wave-32 RT1-01: strict self-fence at t=+90s TTL boundary
+                    // BEFORE any booting peer can finish Fischer settle. Flip
+                    // `held_flag` first so RESILIENCE-03 mint & WS dial guards
+                    // observe the fence immediately.
+                    held_flag.store(false, std::sync::atomic::Ordering::Release);
+                    let secs_since_renewal = tracker
+                        .lapse_edge(tokio::time::Instant::now())
+                        .unwrap_or(INSTANCE_LOCK_TTL_SECS);
+                    error!(
+                        target: "tickvault::instance_lock",
+                        code = ErrorCode::Resilience01DualInstanceDetected.code_str(),
+                        severity = Severity::High.as_str(),
+                        stage = "renew_lapsed",
+                        env = %env,
+                        host_id = %host_id,
+                        consecutive = tracker.consecutive,
+                        secs_since_renewal,
+                        ttl_secs = INSTANCE_LOCK_TTL_SECS,
+                        "instance-lock TTL deadline reached ({secs_since_renewal}s >= \
+                         {INSTANCE_LOCK_TTL_SECS}s) without a successful renewal: \
+                         a booting peer may now take the lock over — self-fencing \
+                         strictly at TTL (held_flag=false, exiting heartbeat to \
+                         trigger graceful shutdown)"
+                    );
+                    OWNERSHIP_LOST.notify_one();
+                    return HeartbeatExit::LostOwnership;
                 }
                 _ = ticker.tick() => {
                     // A successful renewal is silent (SELFTEST-01 gives the
@@ -3792,5 +3901,334 @@ mod tests {
             .expect("3s get latency must skip delete safely");
         assert_eq!(found_3s, ReleaseFound::SkippedUnsafe);
         assert_eq!(hits_3s.load(Ordering::SeqCst), 1);
+    }
+
+    // -----------------------------------------------------------------------
+    // Wave-32 RT1-01 — strict TTL deadline self-fence, capped renew timeout,
+    // and post-GetParameter wall-clock re-read
+    // -----------------------------------------------------------------------
+
+    #[tokio::test(start_paused = true)]
+    async fn test_heartbeat_tick_caps_timeout_to_remaining_ttl_and_exits_at_zero() {
+        // Case 1: 5s remaining until TTL (< 20s cap) -> hung renewal times out
+        // strictly at +5s (t = +90s), self-fences held_flag, logs renew_lapsed,
+        // and exits without overshooting TTL.
+        let sink = HeartbeatLogSink::default();
+        let _log_guard = sink.install();
+        let start = tokio::time::Instant::now();
+        let mut tracker = RenewFailureTracker::starting_at(start);
+        let held = AtomicBool::new(true);
+
+        tokio::time::advance(Duration::from_secs(INSTANCE_LOCK_TTL_SECS - 5)).await;
+        let tick_start = tokio::time::Instant::now();
+        let step = heartbeat_tick(
+            std::future::pending::<Result<bool>>(),
+            &mut tracker,
+            &held,
+            "prod",
+            "host-a",
+        )
+        .await;
+        assert_eq!(step, HeartbeatStep::Exit);
+        assert!(!held.load(Ordering::Acquire));
+        assert_eq!(
+            tick_start.elapsed(),
+            Duration::from_secs(5),
+            "renewal timeout must be capped to remaining_until_ttl (5s), not 20s"
+        );
+        assert_eq!(
+            start.elapsed(),
+            Duration::from_secs(INSTANCE_LOCK_TTL_SECS),
+            "self-fence must land strictly at the 90s TTL boundary"
+        );
+        let out = sink.text();
+        assert!(
+            out.contains("renew_lapsed"),
+            "expected renew_lapsed:\n{out}"
+        );
+
+        // Case 2: remaining == 0 -> pending renewal exits IMMEDIATELY in 0ns
+        // (even on a fresh tracker already at TTL).
+        let mut tracker_zero = RenewFailureTracker::starting_at(tokio::time::Instant::now());
+        let held_zero = AtomicBool::new(true);
+        tokio::time::advance(Duration::from_secs(INSTANCE_LOCK_TTL_SECS)).await;
+        let zero_start = tokio::time::Instant::now();
+        let step_zero = heartbeat_tick(
+            std::future::pending::<Result<bool>>(),
+            &mut tracker_zero,
+            &held_zero,
+            "prod",
+            "host-a",
+        )
+        .await;
+        assert_eq!(step_zero, HeartbeatStep::Exit);
+        assert!(!held_zero.load(Ordering::Acquire));
+        assert_eq!(
+            zero_start.elapsed(),
+            Duration::ZERO,
+            "remaining == 0 must time out pending renewal immediately (0ns)"
+        );
+
+        // Case 3: repeated failing call AFTER tracker.lapsed is already true
+        // still exits immediately instead of returning Continue.
+        let held_repeat = AtomicBool::new(true);
+        let repeat_step = heartbeat_tick(
+            std::future::pending::<Result<bool>>(),
+            &mut tracker_zero,
+            &held_repeat,
+            "prod",
+            "host-a",
+        )
+        .await;
+        assert_eq!(repeat_step, HeartbeatStep::Exit);
+        assert!(!held_repeat.load(Ordering::Acquire));
+
+        // Case 4: 15s remaining and renewal succeeds in 10s -> succeeds and
+        // advances ttl_deadline by 90s from the renewal start instant.
+        let t4 = tokio::time::Instant::now();
+        let mut tracker_ok = RenewFailureTracker::starting_at(t4);
+        let held_ok = AtomicBool::new(true);
+        tokio::time::advance(Duration::from_secs(INSTANCE_LOCK_TTL_SECS - 15)).await;
+        let renew_start = tokio::time::Instant::now();
+        let step_ok = heartbeat_tick(
+            async {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                Ok(true)
+            },
+            &mut tracker_ok,
+            &held_ok,
+            "prod",
+            "host-a",
+        )
+        .await;
+        assert_eq!(step_ok, HeartbeatStep::Continue);
+        assert!(held_ok.load(Ordering::Acquire));
+        assert_eq!(
+            tracker_ok.ttl_deadline(),
+            Some(renew_start + Duration::from_secs(INSTANCE_LOCK_TTL_SECS))
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_spawn_instance_lock_heartbeat_self_fences_strictly_at_ttl_deadline() {
+        let _guard = OWNERSHIP_LOST_TEST_LOCK.lock().await;
+        let sink = HeartbeatLogSink::default();
+        let _log_guard = sink.install();
+
+        // Every SSM renewal call returns 500 InternalFailure. With the
+        // biased sleep_until(ttl_deadline) arm in select!, the heartbeat MUST
+        // self-fence at EXACTLY t = +90s (never overshooting into a 3rd 20s
+        // renewal attempt at t = +90s..+110s).
+        let (url, _stub) = start_ssm_stub(vec![
+            (500, r#"{"__type":"InternalServerError"}"#.to_string()),
+            (500, r#"{"__type":"InternalServerError"}"#.to_string()),
+            (500, r#"{"__type":"InternalServerError"}"#.to_string()),
+            (500, r#"{"__type":"InternalServerError"}"#.to_string()),
+        ])
+        .await;
+        let ssm = Arc::new(stub_ssm_client(&url));
+        let shutdown = Arc::new(Notify::new());
+        let held = Arc::new(AtomicBool::new(true));
+        let start = tokio::time::Instant::now();
+        let handle = spawn_instance_lock_heartbeat(
+            ssm,
+            "testenv".to_string(),
+            "host-a".to_string(),
+            Arc::clone(&shutdown),
+            Arc::clone(&held),
+        );
+        let exit = tokio::time::timeout(Duration::from_secs(300), handle)
+            .await
+            .expect("heartbeat must exit at TTL deadline")
+            .expect("heartbeat must not panic");
+        let elapsed = start.elapsed();
+        assert_eq!(exit, HeartbeatExit::LostOwnership);
+        assert!(!held.load(Ordering::Acquire), "held_flag must clear at TTL");
+        assert_eq!(
+            elapsed,
+            Duration::from_secs(INSTANCE_LOCK_TTL_SECS),
+            "self-fence must trigger strictly at t=+90s, got {elapsed:?}"
+        );
+        tokio::time::timeout(Duration::from_secs(1), ownership_lost())
+            .await
+            .expect("OWNERSHIP_LOST must be notified on TTL lapse");
+        let out = sink.text();
+        assert!(
+            out.contains("renew_lapsed"),
+            "TTL lapse arm must log stage=\"renew_lapsed\":\n{out}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_spawn_instance_lock_heartbeat_slides_ttl_deadline_after_success_then_fences() {
+        let _guard = OWNERSHIP_LOST_TEST_LOCK.lock().await;
+        // Renewal #1 at t=+30s succeeds (10s Fischer settle -> finishes at
+        // t=+40s, shifting last_success to t=+30s and ttl_deadline to t=+120s).
+        // Subsequent renewals at t=+60s and t=+90s fail (500). Self-fence MUST
+        // land strictly at t=+120s (90s after last_success), neither prematurely
+        // at t=+90s nor late at t=+140s.
+        let ours = lock_json("host-a", now_unix_secs());
+        let (url, _stub) = start_ssm_stub(vec![
+            get_v(&ours, 5),
+            put_ok_v(6),
+            get_v(&ours, 6),
+            (500, r#"{"__type":"InternalServerError"}"#.to_string()),
+            (500, r#"{"__type":"InternalServerError"}"#.to_string()),
+            (500, r#"{"__type":"InternalServerError"}"#.to_string()),
+        ])
+        .await;
+        let ssm = Arc::new(stub_ssm_client(&url));
+        let shutdown = Arc::new(Notify::new());
+        let held = Arc::new(AtomicBool::new(true));
+        let start = tokio::time::Instant::now();
+        let handle = spawn_instance_lock_heartbeat(
+            ssm,
+            "testenv".to_string(),
+            "host-a".to_string(),
+            Arc::clone(&shutdown),
+            Arc::clone(&held),
+        );
+        let exit = tokio::time::timeout(Duration::from_secs(300), handle)
+            .await
+            .expect("heartbeat must exit at shifted TTL deadline")
+            .expect("heartbeat must not panic");
+        let elapsed = start.elapsed();
+        assert_eq!(exit, HeartbeatExit::LostOwnership);
+        assert!(!held.load(Ordering::Acquire));
+        assert_eq!(
+            elapsed,
+            Duration::from_secs(INSTANCE_LOCK_HEARTBEAT_INTERVAL_SECS + INSTANCE_LOCK_TTL_SECS),
+            "shifted TTL self-fence must trigger strictly at t=+120s, got {elapsed:?}"
+        );
+        tokio::time::timeout(Duration::from_secs(1), ownership_lost())
+            .await
+            .expect("OWNERSHIP_LOST must be notified on shifted TTL lapse");
+    }
+
+    #[tokio::test]
+    async fn test_try_acquire_lock_at_path_rereads_clock_after_get_avoids_false_clock_skew() {
+        use std::sync::atomic::AtomicU64;
+
+        let path = "/tickvault/testenv/instance-lock";
+
+        // 1. Slow round-trip (+7s > INSTANCE_LOCK_MAX_CLOCK_SKEW_SECS=5s):
+        //    Call 1 (pre-Put) returns base=1_700_000_000; during slow SSM
+        //    round-trip the live holder refreshes its heartbeat to base+7;
+        //    Call 2 (post-Get) returns base+7. Must classify Fresh -> AlreadyHeld
+        //    WITHOUT emitting a false ClockSkewFuture error log!
+        let base: u64 = 1_700_000_000;
+        let peer_refreshed = lock_json("live-peer", base + 7);
+        let calls = Arc::new(AtomicU64::new(0));
+        let calls_ref = Arc::clone(&calls);
+        let sink_fresh = HeartbeatLogSink::default();
+        let outcome_fresh = {
+            let _log_guard = sink_fresh.install();
+            let (url, _stub) = start_ssm_stub(vec![
+                parameter_already_exists_response(),
+                get_v(&peer_refreshed, 10),
+            ])
+            .await;
+            try_acquire_lock_at_path_with_clock(
+                &stub_ssm_client(&url),
+                path,
+                "host-a",
+                Duration::ZERO,
+                move || {
+                    if calls_ref.fetch_add(1, Ordering::SeqCst) == 0 {
+                        base
+                    } else {
+                        base + 7
+                    }
+                },
+            )
+            .await
+            .expect("fresh peer after slow round-trip")
+        };
+        assert_eq!(
+            outcome_fresh,
+            AcquireOutcome::AlreadyHeld {
+                holder: "live-peer".to_string()
+            }
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "clock must be read pre-Put and post-Get"
+        );
+        let fresh_logs = sink_fresh.text();
+        assert!(
+            !fresh_logs.contains("CLOCK SKEW") && !fresh_logs.contains("clock_skew_future"),
+            "slow SSM round-trip must NOT trigger false ClockSkewFuture:\n{fresh_logs}"
+        );
+
+        // 2. Genuine future clock skew even AFTER re-read (holder is +8s ahead
+        //    of post-Get eval_now) MUST still refuse loudly with CLOCK SKEW.
+        let skewed_peer = lock_json("ahead-peer", base + 15);
+        let sink_skew = HeartbeatLogSink::default();
+        let outcome_skew = {
+            let _log_guard = sink_skew.install();
+            let (url, _stub) = start_ssm_stub(vec![
+                parameter_already_exists_response(),
+                get_v(&skewed_peer, 10),
+            ])
+            .await;
+            let c2 = AtomicU64::new(0);
+            try_acquire_lock_at_path_with_clock(
+                &stub_ssm_client(&url),
+                path,
+                "host-a",
+                Duration::ZERO,
+                move || {
+                    if c2.fetch_add(1, Ordering::SeqCst) == 0 {
+                        base
+                    } else {
+                        base + 7
+                    }
+                },
+            )
+            .await
+            .expect("genuine skew refuses cleanly")
+        };
+        assert_eq!(
+            outcome_skew,
+            AcquireOutcome::AlreadyHeld {
+                holder: "ahead-peer".to_string()
+            }
+        );
+        let skew_logs = sink_skew.text();
+        assert!(
+            skew_logs.contains("CLOCK SKEW") && skew_logs.contains("clock_skew_future"),
+            "genuine holder-ahead skew must still emit ClockSkewFuture:\n{skew_logs}"
+        );
+
+        // 3. Slow round-trip across TTL boundary: at pre-Put `base` the holder's
+        //    heartbeat (base - 86) was Fresh (age 86 <= 90), but after a 7s slow
+        //    Get at `base + 7` age is 93 > 90 -> Stale -> takeover succeeds.
+        let borderline_stale = lock_json("dead-peer", base - 86);
+        let ours_after = lock_json("host-a", base + 7);
+        let (url_stale, _stub_stale) = start_ssm_stub(vec![
+            parameter_already_exists_response(),
+            get_v(&borderline_stale, 3),
+            put_ok_v(4),
+            get_v(&ours_after, 4),
+        ])
+        .await;
+        let c3 = AtomicU64::new(0);
+        let outcome_stale = try_acquire_lock_at_path_with_clock(
+            &stub_ssm_client(&url_stale),
+            path,
+            "host-a",
+            Duration::ZERO,
+            move || {
+                if c3.fetch_add(1, Ordering::SeqCst) == 0 {
+                    base
+                } else {
+                    base + 7
+                }
+            },
+        )
+        .await
+        .expect("stale takeover after slow get");
+        assert_eq!(outcome_stale, AcquireOutcome::Acquired);
     }
 }

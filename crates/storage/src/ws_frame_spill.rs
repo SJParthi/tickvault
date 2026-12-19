@@ -4196,15 +4196,17 @@ fn open_new_segment(wal_dir: &Path) -> anyhow::Result<BufWriter<File>> {
         );
     }
     let path = wal_dir.join(format!("ws-frames-{:020}.wal", nanos)); // APPROVED: segment rotation on the background writer thread, not the per-frame append
-    let f = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-        .map_err(|e| anyhow::anyhow!("open WAL segment {:?}: {e}", path))?;
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    let open_path = path.clone(); // APPROVED: cold segment rotation on background writer thread, not per-frame append
+    set_open_segment(path);
+    let f = opts.open(&open_path).map_err(|e| {
+        clear_open_segment_under(wal_dir);
+        anyhow::anyhow!("open WAL segment {:?}: {e}", open_path)
+    })?;
     if let Ok(d) = File::open(wal_dir) {
         let _dir_synced = d.sync_all();
     }
-    set_open_segment(path);
     Ok(BufWriter::with_capacity(WAL_WRITER_BUFFER, f))
 }
 

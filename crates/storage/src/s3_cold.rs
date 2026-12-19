@@ -386,27 +386,58 @@ impl S3Cold {
         }))
     }
 
-    /// GetObject streamed into a new local file. The file is written to
-    /// `path`, `flush`ed, and `sync_all`ed; returns the bytes written. Removes
-    /// any partial file at `path` if streaming, writing, flushing, or syncing
-    /// fails. Cold path: the read-only brutex strategy download
-    /// (`strategy_recipe_fetch`), once before the open or in the dry-run CLI.
-    /// (Written for the one-off 2026-10-22 rebuild restore; kept when that tool
-    /// was deleted 2026-10-29 because the strategy download reads the bucket
-    /// the same way.)
-    // TEST-EXEMPT: one AWS SDK call; the download plan around it is tested in strategy_recipe_fetch
+    /// Default streamed download cap for [`Self::get_to_path`] (2 GiB).
+    /// Callers with tighter limits use [`Self::get_to_path_capped`].
+    pub(crate) const DEFAULT_MAX_GET_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+    /// GetObject streamed into a new local file with `ChecksumMode::Enabled`,
+    /// `content_length` verification, SHA-256 verification (when returned by S3),
+    /// unique PID+nanos temp staging, and a streamed byte cap (Wave-32 F14).
+    /// Removes any partial temp file if streaming, verification, flushing, or
+    /// syncing fails.
+    // TEST-EXEMPT: one AWS SDK call; the download plan and chunk verification around it are tested
     pub(crate) async fn get_to_path(&self, key: &str, path: &Path) -> Result<u64> {
+        self.get_to_path_capped(key, path, Self::DEFAULT_MAX_GET_BYTES)
+            .await
+    }
+
+    /// [`Self::get_to_path`] with an explicit streamed byte cap `max_bytes`.
+    // TEST-EXEMPT: one AWS SDK call; the download plan and chunk verification around it are tested
+    pub(crate) async fn get_to_path_capped(
+        &self,
+        key: &str,
+        path: &Path,
+        max_bytes: u64,
+    ) -> Result<u64> {
         let resp = self
             .s3
             .get_object()
             .bucket(&self.bucket)
             .key(key)
+            .checksum_mode(aws_sdk_s3::types::ChecksumMode::Enabled)
             .send()
             .await
             .map_err(|e| anyhow::anyhow!("{}", aws_sdk_s3::error::DisplayErrorContext(&e)))
             .with_context(|| format!("S3 GetObject {key}"))?;
+        let expected_len = resp.content_length().and_then(|n| u64::try_from(n).ok());
+        if let Some(len) = expected_len
+            && len > max_bytes
+        {
+            anyhow::bail!("S3 GetObject {key} content_length {len} exceeds byte cap {max_bytes}");
+        }
+        let is_composite =
+            resp.checksum_type() == Some(&aws_sdk_s3::types::ChecksumType::Composite);
+        let expected_sha256_b64 = resolve_full_object_sha256(is_composite, resp.checksum_sha256());
         let mut body = resp.body;
-        write_chunks_to_path(key, path, &mut body).await
+        write_chunks_to_path_verified(
+            key,
+            path,
+            &mut body,
+            expected_len,
+            expected_sha256_b64.as_deref(),
+            max_bytes,
+        )
+        .await
     }
 
     /// Every key under `prefix` with its size (ListObjectsV2, all pages).
@@ -487,22 +518,66 @@ impl DurableFile for tokio::fs::File {
     }
 }
 
+/// Returns the trimmed full-object SHA-256 base64 digest for `GetObject`
+/// verification, or `None` when S3 returned a composite multipart checksum
+/// (`ChecksumType::Composite` or `<base64>-<part_count>`, Wave-32 Hostile Review #3).
+/// Standard RFC 4648 base64 never contains `'-'`, while composite multipart
+/// checksums always carry `-<part_count>`.
+fn resolve_full_object_sha256(is_composite: bool, raw: Option<&str>) -> Option<String> {
+    if is_composite {
+        return None;
+    }
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty() && !s.contains('-'))
+        .map(ToString::to_string)
+}
+
 async fn write_chunks_into_file<S: ByteChunkSource, F: DurableFile>(
     key: &str,
     path: &Path,
     mut file: F,
     source: &mut S,
+    expected_len: Option<u64>,
+    expected_sha256_b64: Option<&str>,
+    max_bytes: u64,
 ) -> Result<u64> {
+    use sha2::Digest as _;
+    let mut hasher = sha2::Sha256::new();
     let mut written: u64 = 0;
     while let Some(chunk) = source
         .next_chunk()
         .await
         .with_context(|| format!("S3 GetObject body {key}"))?
     {
+        let next_written = written
+            .checked_add(chunk.len() as u64)
+            .ok_or_else(|| anyhow::anyhow!("S3 GetObject {key} byte count overflow"))?;
+        if next_written > max_bytes {
+            anyhow::bail!(
+                "S3 GetObject {key} streamed bytes {next_written} exceed byte cap {max_bytes}"
+            );
+        }
+        hasher.update(&chunk);
         file.write_all(&chunk)
             .await
             .with_context(|| format!("write {}", path.display()))?;
-        written = written.saturating_add(chunk.len() as u64);
+        written = next_written;
+    }
+    if let Some(expected) = expected_len
+        && written != expected
+    {
+        anyhow::bail!(
+            "S3 GetObject {key} length mismatch: wrote {written} bytes, expected content_length {expected}"
+        );
+    }
+    if let Some(expected_b64) = expected_sha256_b64 {
+        let digest: [u8; 32] = hasher.finalize().into();
+        let actual_b64 = base64_encode(&digest);
+        if actual_b64 != expected_b64 {
+            anyhow::bail!(
+                "S3 GetObject {key} SHA-256 checksum mismatch: got {actual_b64}, expected {expected_b64}"
+            );
+        }
     }
     file.flush()
         .await
@@ -518,8 +593,20 @@ async fn write_chunks_to_path_with<S: ByteChunkSource, F: DurableFile>(
     path: &Path,
     file: F,
     source: &mut S,
+    expected_len: Option<u64>,
+    expected_sha256_b64: Option<&str>,
+    max_bytes: u64,
 ) -> Result<u64> {
-    let result = write_chunks_into_file(key, path, file, source).await;
+    let result = write_chunks_into_file(
+        key,
+        path,
+        file,
+        source,
+        expected_len,
+        expected_sha256_b64,
+        max_bytes,
+    )
+    .await;
     if result.is_err()
         && let Err(rm_err) = tokio::fs::remove_file(path).await
         && rm_err.kind() != std::io::ErrorKind::NotFound
@@ -533,11 +620,25 @@ async fn write_chunks_to_path_with<S: ByteChunkSource, F: DurableFile>(
     result
 }
 
+#[cfg(test)]
 async fn write_chunks_to_path<S: ByteChunkSource>(
     key: &str,
     path: &Path,
     source: &mut S,
 ) -> Result<u64> {
+    write_chunks_to_path_verified(key, path, source, None, None, S3Cold::DEFAULT_MAX_GET_BYTES)
+        .await
+}
+
+async fn write_chunks_to_path_verified<S: ByteChunkSource>(
+    key: &str,
+    path: &Path,
+    source: &mut S,
+    expected_len: Option<u64>,
+    expected_sha256_b64: Option<&str>,
+    max_bytes: u64,
+) -> Result<u64> {
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -545,26 +646,52 @@ async fn write_chunks_to_path<S: ByteChunkSource>(
             .await
             .with_context(|| format!("create {}", parent.display()))?;
     }
-    let mut tmp_name = path
+    let base_name = path
         .file_name()
         .map(std::ffi::OsStr::to_os_string)
         .unwrap_or_else(|| std::ffi::OsString::from("download"));
-    tmp_name.push(".tmp");
-    let tmp = path.with_file_name(tmp_name);
-    match tokio::fs::remove_file(&tmp).await {
-        Ok(()) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => {
-            return Err(err).with_context(|| format!("remove stale {}", tmp.display()));
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let mut opened = None;
+    for _ in 0..64u32 {
+        let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut tmp_name = base_name.clone();
+        tmp_name.push(format!(".tmp-{pid}-{nanos}-{seq}"));
+        let candidate = path.with_file_name(tmp_name);
+        match tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+            .await
+        {
+            Ok(file) => {
+                opened = Some((candidate, file));
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(err).with_context(|| format!("create {}", candidate.display()));
+            }
         }
     }
-    let file = tokio::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp)
-        .await
-        .with_context(|| format!("create {}", tmp.display()))?;
-    let written = write_chunks_to_path_with(key, &tmp, file, source).await?;
+    let (tmp, file) = opened.ok_or_else(|| {
+        anyhow::anyhow!(
+            "create unique temp file for {} (exhausted attempts)",
+            path.display()
+        )
+    })?;
+    let written = write_chunks_to_path_with(
+        key,
+        &tmp,
+        file,
+        source,
+        expected_len,
+        expected_sha256_b64,
+        max_bytes,
+    )
+    .await?;
     if let Err(err) = tokio::fs::rename(&tmp, path).await {
         let _gone = tokio::fs::remove_file(&tmp).await;
         return Err(err).with_context(|| format!("rename {} -> {}", tmp.display(), path.display()));
@@ -853,6 +980,9 @@ mod tests {
                 fail_flush: false,
             },
             &mut ok_src,
+            None,
+            None,
+            S3Cold::DEFAULT_MAX_GET_BYTES,
         )
         .await
         .expect("ordered write succeeds");
@@ -883,6 +1013,9 @@ mod tests {
                 fail_flush: true,
             },
             &mut enospc_src,
+            None,
+            None,
+            S3Cold::DEFAULT_MAX_GET_BYTES,
         )
         .await
         .expect_err("flush ENOSPC must propagate instead of being swallowed");
@@ -901,5 +1034,185 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_wave32_f14_verified_download_length_sha256_cap_and_unique_tmp() {
+        use sha2::Digest as _;
+        let dir = temp_s3_dir("wave32-f14");
+        let payload = b"verified-cold-object-payload-bytes";
+        let digest: [u8; 32] = sha2::Sha256::digest(payload).into();
+        let good_sha = base64_encode(&digest);
+
+        // 1. Happy path: exact content_length + exact SHA-256 + within byte cap.
+        let ok_path = dir.join("ok.bin");
+        let mut ok_src = ScriptedChunkSource {
+            items: std::collections::VecDeque::from([
+                Ok(bytes::Bytes::from_static(&payload[..10])),
+                Ok(bytes::Bytes::from_static(&payload[10..])),
+            ]),
+        };
+        let n = write_chunks_to_path_verified(
+            "k-good",
+            &ok_path,
+            &mut ok_src,
+            Some(payload.len() as u64),
+            Some(&good_sha),
+            payload.len() as u64,
+        )
+        .await
+        .expect("matching length + SHA-256 + cap succeeds");
+        assert_eq!(n, payload.len() as u64);
+        assert_eq!(std::fs::read(&ok_path).expect("read ok"), payload);
+
+        // 2. Truncated stream (`written < expected_len`) fails closed and leaves no output/tmp.
+        let trunc_path = dir.join("trunc.bin");
+        let mut trunc_src = ScriptedChunkSource {
+            items: std::collections::VecDeque::from([Ok(bytes::Bytes::from_static(&payload[..8]))]),
+        };
+        let err = write_chunks_to_path_verified(
+            "k-trunc",
+            &trunc_path,
+            &mut trunc_src,
+            Some(payload.len() as u64),
+            Some(&good_sha),
+            1024,
+        )
+        .await
+        .expect_err("truncated stream must fail");
+        assert!(err.to_string().contains("length mismatch"), "{err}");
+        assert!(!trunc_path.exists());
+
+        // 3. Corrupted byte (`actual_sha256 != expected_sha256_b64`) fails closed.
+        let bad_sha_path = dir.join("bad-sha.bin");
+        let mut flipped = payload.to_vec();
+        flipped[0] ^= 0xFF;
+        let mut bad_sha_src = ScriptedChunkSource {
+            items: std::collections::VecDeque::from([Ok(bytes::Bytes::from(flipped))]),
+        };
+        let err = write_chunks_to_path_verified(
+            "k-bad-sha",
+            &bad_sha_path,
+            &mut bad_sha_src,
+            Some(payload.len() as u64),
+            Some(&good_sha),
+            1024,
+        )
+        .await
+        .expect_err("SHA-256 mismatch must fail");
+        assert!(
+            err.to_string().contains("SHA-256 checksum mismatch"),
+            "{err}"
+        );
+        assert!(!bad_sha_path.exists());
+
+        // 4. Streamed byte cap exceeded rejects mid-stream and cleans up unique .tmp.
+        let cap_path = dir.join("over-cap.bin");
+        let mut cap_src = ScriptedChunkSource {
+            items: std::collections::VecDeque::from([
+                Ok(bytes::Bytes::from_static(&payload[..10])),
+                Ok(bytes::Bytes::from_static(&payload[10..])),
+            ]),
+        };
+        let err =
+            write_chunks_to_path_verified("k-over-cap", &cap_path, &mut cap_src, None, None, 15)
+                .await
+                .expect_err("stream exceeding byte cap must fail");
+        assert!(err.to_string().contains("exceed byte cap"), "{err}");
+        assert!(!cap_path.exists());
+
+        // 5. Concurrent downloads into the SAME target path use unique PID+nanos+seq
+        //    temp files and both succeed without clobbering each other's .tmp.
+        let shared_path = dir.join("concurrent.bin");
+        let p1 = shared_path.clone();
+        let p2 = shared_path.clone();
+        let sha1 = good_sha.clone();
+        let sha2 = good_sha.clone();
+        let (r1, r2) = tokio::join!(
+            async move {
+                let mut s = ScriptedChunkSource {
+                    items: std::collections::VecDeque::from([Ok(bytes::Bytes::from_static(
+                        payload,
+                    ))]),
+                };
+                write_chunks_to_path_verified(
+                    "k-c1",
+                    &p1,
+                    &mut s,
+                    Some(payload.len() as u64),
+                    Some(&sha1),
+                    1024,
+                )
+                .await
+            },
+            async move {
+                let mut s = ScriptedChunkSource {
+                    items: std::collections::VecDeque::from([Ok(bytes::Bytes::from_static(
+                        payload,
+                    ))]),
+                };
+                write_chunks_to_path_verified(
+                    "k-c2",
+                    &p2,
+                    &mut s,
+                    Some(payload.len() as u64),
+                    Some(&sha2),
+                    1024,
+                )
+                .await
+            }
+        );
+        assert_eq!(r1.expect("concurrent writer 1"), payload.len() as u64);
+        assert_eq!(r2.expect("concurrent writer 2"), payload.len() as u64);
+        assert_eq!(std::fs::read(&shared_path).expect("read shared"), payload);
+
+        // Zero leftover .tmp-* files in dir.
+        let tmps: Vec<_> = std::fs::read_dir(&dir)
+            .expect("read dir")
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp"))
+            .collect();
+        assert!(tmps.is_empty(), "leftover tmp files: {tmps:?}");
+
+        // Source-level proof that get_to_path_capped enables ChecksumMode::Enabled.
+        let src = include_str!("s3_cold.rs");
+        let prod = src.split("#[cfg(test)]").next().unwrap_or("");
+        let get_body = prod
+            .split("fn get_to_path_capped(")
+            .nth(1)
+            .expect("get_to_path_capped present");
+        assert!(
+            get_body.contains(".checksum_mode(aws_sdk_s3::types::ChecksumMode::Enabled)"),
+            "F14: get_to_path_capped must enable ChecksumMode::Enabled"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_resolve_full_object_sha256_skips_composite_multipart_checksums() {
+        // Full-object digest passes through trimmed.
+        assert_eq!(
+            resolve_full_object_sha256(
+                false,
+                Some("  47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU= ")
+            ),
+            Some("47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=".to_string())
+        );
+        // Composite ChecksumType::Composite is skipped even without `-N` suffix.
+        assert_eq!(
+            resolve_full_object_sha256(true, Some("47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=")),
+            None
+        );
+        // Multipart `-<part_count>` suffix is skipped even if checksum_type was absent.
+        assert_eq!(
+            resolve_full_object_sha256(
+                false,
+                Some("47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=-4")
+            ),
+            None
+        );
+        assert_eq!(resolve_full_object_sha256(false, Some("   ")), None);
+        assert_eq!(resolve_full_object_sha256(false, None), None);
     }
 }

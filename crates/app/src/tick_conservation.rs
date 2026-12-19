@@ -366,38 +366,144 @@ where
     })
 }
 
+/// Maximum attempts for persisting the boot crash-gap row to `feed_gap_audit`
+/// when QuestDB is still booting or briefly unavailable (Wave-32 F-5).
+pub const PROCESS_DOWN_WRITE_MAX_ATTEMPTS: usize = 6;
+
+/// Initial backoff seconds before retrying a failed boot crash-gap write.
+const PROCESS_DOWN_WRITE_BASE_DELAY_SECS: u64 = 2;
+
+/// Maximum backoff seconds between boot crash-gap write retries.
+const PROCESS_DOWN_WRITE_MAX_DELAY_SECS: u64 = 30;
+
+/// Initial backoff delay before retrying a failed boot crash-gap write.
+pub const PROCESS_DOWN_WRITE_BASE_DELAY: Duration =
+    Duration::from_secs(PROCESS_DOWN_WRITE_BASE_DELAY_SECS);
+
+/// Maximum backoff delay between boot crash-gap write retries.
+pub const PROCESS_DOWN_WRITE_MAX_DELAY: Duration =
+    Duration::from_secs(PROCESS_DOWN_WRITE_MAX_DELAY_SECS);
+
+/// Computes bounded exponential backoff delay for retry `retry_index` (0-based):
+/// `min(base_delay * 2^retry_index, max_delay)`. Pure, O(1), overflow-safe.
+#[must_use]
+pub fn process_down_retry_delay(
+    retry_index: usize,
+    base_delay: Duration,
+    max_delay: Duration,
+) -> Duration {
+    let shift = u32::try_from(retry_index.min(30)).unwrap_or(30);
+    let factor = 1_u32.checked_shl(shift).unwrap_or(u32::MAX);
+    base_delay.saturating_mul(factor).min(max_delay)
+}
+
+/// Runs `attempt` up to `max_attempts.max(1)` times with bounded exponential
+/// backoff (`base_delay` doubling up to `max_delay`) so a transient QuestDB
+/// boot outage never drops a crash-downtime `feed_gap_audit` row (Wave-32 F-5).
+/// Returns `Ok(attempts_used)` on success or `Err((attempts_used, last_err))`
+/// once retries are exhausted.
+pub async fn retry_process_down_write<F, Fut>(
+    max_attempts: usize,
+    base_delay: Duration,
+    max_delay: Duration,
+    mut attempt: F,
+) -> Result<usize, (usize, anyhow::Error)>
+where
+    F: FnMut(usize) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<()>>,
+{
+    let total = max_attempts.max(1);
+    let mut last_err: Option<anyhow::Error> = None;
+    for idx in 0..total {
+        let attempt_num = idx + 1;
+        match attempt(attempt_num).await {
+            Ok(()) => return Ok(attempt_num),
+            Err(err) => {
+                last_err = Some(err);
+                if attempt_num < total {
+                    let delay = process_down_retry_delay(idx, base_delay, max_delay);
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
+                    }
+                }
+            }
+        }
+    }
+    Err((
+        total,
+        last_err.unwrap_or_else(|| anyhow::anyhow!("process_down write failed without error")),
+    ))
+}
+
+/// Writes one `FeedGapRow` to QuestDB `feed_gap_audit` with bounded retry and
+/// fresh table-ensure + writer creation on each attempt (Wave-32 F-5).
+pub async fn write_process_down_row_with_retry(
+    questdb: &QuestDbConfig,
+    row: &FeedGapRow,
+    max_attempts: usize,
+    base_delay: Duration,
+    max_delay: Duration,
+) -> Result<usize, (usize, anyhow::Error)> {
+    use tickvault_storage::feed_gap_audit_persistence::{
+        FeedGapAuditWriter, ensure_feed_gap_audit_table,
+    };
+    let total = max_attempts.max(1);
+    retry_process_down_write(total, base_delay, max_delay, |attempt| async move {
+        ensure_feed_gap_audit_table(questdb).await;
+        let mut writer = FeedGapAuditWriter::new(questdb);
+        let res = writer
+            .append_row(row)
+            .and_then(|()| crate::order_observability::blocking_flush(|| writer.flush()));
+        if let Err(ref err) = res
+            && attempt < total
+        {
+            warn!(
+                attempt,
+                max_attempts = total,
+                down_secs = row.down_secs(),
+                ?err,
+                "feed_gap_audit: transient failure writing boot downtime row; retrying"
+            );
+        }
+        res
+    })
+    .await
+}
+
 async fn write_process_down_row(
     questdb: &QuestDbConfig,
     calendar: &TradingCalendar,
     previous_receipt_utc_nanos: Option<i64>,
     now_utc_nanos: &impl Fn() -> i64,
 ) {
-    use tickvault_storage::feed_gap_audit_persistence::{
-        FeedGapAuditWriter, ensure_feed_gap_audit_table,
-    };
     let now = now_utc_nanos();
     let today = ist_date_of(now.saturating_add(IST_UTC_OFFSET_NANOS));
     let session = today.and_then(|d| session_window_nanos(calendar, d));
     let Some(row) = process_down_gap_row(previous_receipt_utc_nanos, now, session) else {
         return;
     };
-    ensure_feed_gap_audit_table(questdb).await;
-    let mut writer = FeedGapAuditWriter::new(questdb);
-    let written = writer
-        .append_row(&row)
-        .and_then(|()| crate::order_observability::blocking_flush(|| writer.flush()));
-    match written {
-        Ok(()) => info!(
+    match write_process_down_row_with_retry(
+        questdb,
+        &row,
+        PROCESS_DOWN_WRITE_MAX_ATTEMPTS,
+        PROCESS_DOWN_WRITE_BASE_DELAY,
+        PROCESS_DOWN_WRITE_MAX_DELAY,
+    )
+    .await
+    {
+        Ok(attempts) => info!(
+            attempts,
             down_secs = row.down_secs(),
             reason = PROCESS_DOWN_REASON,
             "feed_gap_audit: the downtime before this mid-session boot was recorded"
         ),
-        Err(err) => error!(
+        Err((attempts, err)) => error!(
             code = ErrorCode::StorageGap03AuditWriteFailed.code_str(),
             stage = "process_down_gap_row",
+            attempts,
             down_secs = row.down_secs(),
             ?err,
-            "feed_gap_audit: the downtime row for this mid-session boot was not written"
+            "feed_gap_audit: the downtime row for this mid-session boot was not written after retries"
         ),
     }
 }

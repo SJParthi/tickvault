@@ -94,23 +94,33 @@ pub fn apply_with_engine<E: super::engine::StrategyEngine + ?Sized>(
     if events
         .last()
         .is_some_and(|e| e.kind == super::audit::AuditKind::SwapRefused)
-        && let Some(ref active) = live
-        && let Err(err) = engine.configure(
-            &active.recipe,
-            active.params.as_ref().map(|(_, s)| s),
-            &active.instruments,
-        )
     {
-        events.push(super::audit::AuditEvent {
-            at_ist: at_ist.to_owned(),
-            kind: super::audit::AuditKind::Refused,
-            strategy: active.strategy.clone(),
-            version: Some(active.version),
-            params_date: active.params.as_ref().map(|(d, _)| d.clone()),
-            universe_date: active.universe_date.clone(),
-            detail: format!("engine reconcile after swap decision failed: {err}"),
-        });
-        return (None, events);
+        match live {
+            Some(ref active) => {
+                if let Err(err) = engine.configure(
+                    &active.recipe,
+                    active.params.as_ref().map(|(_, s)| s),
+                    &active.instruments,
+                ) {
+                    engine.reset();
+                    events.push(super::audit::AuditEvent {
+                        at_ist: at_ist.to_owned(),
+                        kind: super::audit::AuditKind::Refused,
+                        strategy: active.strategy.clone(),
+                        version: Some(active.version),
+                        params_date: active.params.as_ref().map(|(d, _)| d.clone()),
+                        universe_date: active.universe_date.clone(),
+                        detail: format!("engine reconcile after swap decision failed: {err}"),
+                    });
+                    return (None, events);
+                }
+            }
+            None => {
+                // No previous live version to restore: clear/disarm the engine so
+                // the refused candidate that `load` configured can never stay active.
+                engine.reset();
+            }
+        }
     }
     (live, events)
 }

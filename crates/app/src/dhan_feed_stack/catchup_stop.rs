@@ -366,6 +366,33 @@ pub(super) fn quiesce_stop_needs_own_line(rounds: u32, early_stop: &str) -> bool
     rounds == 0 && early_stop == STOP_ARCHIVE_QUIESCE
 }
 
+/// Whether the lane must enter the boot WAL replay + catch-up drain block
+/// (Wave-32 F-4): either STAGE-C handed live-feed frames directly, OR unapplied
+/// WAL backlog segments remain on disk (e.g., STAGE-C's first batch held only
+/// non-live-feed frames or was deferred/refused). Pure, O(1).
+#[must_use]
+pub const fn should_enter_wal_replay_or_catchup(
+    has_boot_live_feed_frames: bool,
+    backlog_segments: Option<u64>,
+) -> bool {
+    has_boot_live_feed_frames || !matches!(backlog_segments, Some(0))
+}
+
+/// Acquires an old-hour replay intent when either `staged_frames` is non-empty
+/// OR `wal_dir` holds unapplied WAL backlog segments (Wave-32 F-4). Cold.
+#[must_use]
+pub fn boot_replay_intent_for_dir<T>(
+    staged_frames: &[T],
+    wal_dir: &std::path::Path,
+) -> Option<tickvault_storage::archive_quiesce::ReplayIntent<'static>> {
+    let has_boot = !staged_frames.is_empty();
+    let backlog = (!has_boot)
+        .then(|| tickvault_storage::wal_unapplied_ranges::backlog_segments(wal_dir))
+        .flatten();
+    should_enter_wal_replay_or_catchup(has_boot, backlog)
+        .then(tickvault_storage::archive_quiesce::intend_old_hour_replay)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

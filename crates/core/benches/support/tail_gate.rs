@@ -163,6 +163,12 @@ impl Gate {
     }
 }
 
+/// Set to `1` by `bench_ab_recheck`: the first-pass `cargo bench` run already
+/// judged the p99 tail gates, so a same-runner A/B re-measure skips re-running
+/// the tail-gate loop (preventing extra WAL writes from thrashing `/tmp`
+/// between half A and half B).
+const TAIL_GATE_SKIP_ENV: &str = "BENCH_TAIL_GATE_SKIP";
+
 /// Set to `1` by `bench.yml`: a p99 miss prints [`TAIL_GATE_FAILED_MARKER`]
 /// and exits 0, so the median gate and the Criterion baseline save still run;
 /// a step after the save fails the job on the marker. Unset (a local
@@ -172,9 +178,13 @@ const TAIL_GATE_DEFER_ENV: &str = "BENCH_TAIL_GATE_DEFER";
 /// The line `bench.yml` greps for after the baseline save.
 const TAIL_GATE_FAILED_MARKER: &str = "BENCH-TAIL-GATE-FAILED";
 
-/// Runs `gate` only under `cargo bench` (`--bench`). On failure it prints
-/// the marker, then exits 1 unless `BENCH_TAIL_GATE_DEFER=1`.
+/// Runs `gate` only under `cargo bench` (`--bench`), unless skipped by
+/// `BENCH_TAIL_GATE_SKIP=1` during same-runner A/B re-measurement. On failure
+/// it prints the marker, then exits 1 unless `BENCH_TAIL_GATE_DEFER=1`.
 pub fn run_under_bench(name: &str, gate: impl FnOnce() -> Result<(), String>) {
+    if std::env::var(TAIL_GATE_SKIP_ENV).as_deref() == Ok("1") {
+        return;
+    }
     if std::env::args().any(|a| a == "--bench")
         && let Err(why) = gate()
     {

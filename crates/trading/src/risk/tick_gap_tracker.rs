@@ -23,8 +23,13 @@ use tracing::{error, warn};
 /// Per-security feed health state.
 #[derive(Debug, Clone)]
 struct SecurityFeedState {
-    /// Last exchange timestamp seen (epoch seconds).
+    /// Last exchange timestamp seen by `record_tick` (epoch seconds, monotonic).
     last_exchange_timestamp: u32,
+    /// Last exchange timestamp seen by `detect_timestamp_backwards_jump`
+    /// (epoch seconds, monotonic). Kept separate from `last_exchange_timestamp`
+    /// so backwards-jump detection never advances `record_tick`'s baseline and
+    /// blinds forward-gap detection. `None` until backwards-jump detection runs.
+    last_backwards_check_ts: Option<u32>,
     /// Total ticks received for this security (used for warmup gate).
     tick_count: u32,
     /// Wall-clock instant of the last tick received (for stale LTP detection).
@@ -297,6 +302,7 @@ impl TickGapTracker {
 
         let state = self.states.entry(key).or_insert(SecurityFeedState {
             last_exchange_timestamp: exchange_timestamp,
+            last_backwards_check_ts: None,
             tick_count: 0,
             last_wall_clock: now,
             stale_alerted: false,
@@ -309,15 +315,20 @@ impl TickGapTracker {
 
         // Don't check gaps during warmup phase.
         if state.tick_count <= TICK_GAP_MIN_TICKS_BEFORE_ACTIVE {
-            state.last_exchange_timestamp = exchange_timestamp;
+            state.last_exchange_timestamp = state.last_exchange_timestamp.max(exchange_timestamp);
             return TickGapResult::Ok;
         }
 
-        // Compute gap (handle out-of-order timestamps gracefully).
-        let gap_secs = exchange_timestamp.saturating_sub(state.last_exchange_timestamp);
+        // Compute gap (handle backwards/stale snapshots monotonically).
         let prev_ts = state.last_exchange_timestamp;
+        let gap_secs = exchange_timestamp.saturating_sub(prev_ts);
 
-        let result = if gap_secs >= TICK_GAP_ERROR_THRESHOLD_SECS {
+        let result = if exchange_timestamp <= prev_ts {
+            // Backwards or repeat snapshot: keep `last_exchange_timestamp`
+            // monotonic and do NOT clear `error_gap_alerted` (a stale frame is
+            // not forward recovery).
+            TickGapResult::Ok
+        } else if gap_secs >= TICK_GAP_ERROR_THRESHOLD_SECS {
             // ERROR: possible disconnection — edge-triggered per instrument and
             // storm-capped per 30s window to avoid alert floods on reconnect.
             self.total_errors = self.total_errors.saturating_add(1);
@@ -346,13 +357,13 @@ impl TickGapTracker {
             self.total_warnings = self.total_warnings.saturating_add(1);
             TickGapResult::Warning { gap_secs }
         } else {
-            // Recovered — tick arrived within normal band. Clear error
+            // Recovered — forward tick arrived within normal band. Clear error
             // edge-trigger so the next ERROR-level gap fires afresh.
             state.error_gap_alerted = false;
             TickGapResult::Ok
         };
 
-        state.last_exchange_timestamp = exchange_timestamp;
+        state.last_exchange_timestamp = prev_ts.max(exchange_timestamp);
 
         // Flush aggregated warning summary every LOG_SUMMARY_INTERVAL_SECS.
         if !self.pending_warn_summary.is_empty()
@@ -516,6 +527,7 @@ impl TickGapTracker {
         self.states.clear();
         self.total_warnings = 0;
         self.total_errors = 0;
+        self.refused_instruments = 0;
         self.total_stale_alerts = 0;
         self.pending_warn_summary.clear();
         self.suppressed_error_gaps.clear();
@@ -713,7 +725,8 @@ impl TickGapTracker {
                     return BackwardsJumpResult::FirstSeen;
                 }
                 v.insert(SecurityFeedState {
-                    last_exchange_timestamp: exchange_timestamp,
+                    last_exchange_timestamp: 0,
+                    last_backwards_check_ts: Some(exchange_timestamp),
                     tick_count: 0,
                     last_wall_clock: Instant::now(),
                     stale_alerted: false,
@@ -722,11 +735,17 @@ impl TickGapTracker {
                 BackwardsJumpResult::FirstSeen
             }
             Entry::Occupied(mut o) => {
-                let last_seen = o.get().last_exchange_timestamp;
+                let last_seen = o
+                    .get()
+                    .last_backwards_check_ts
+                    .unwrap_or(o.get().last_exchange_timestamp);
                 if exchange_timestamp >= last_seen {
-                    o.get_mut().last_exchange_timestamp = exchange_timestamp;
+                    o.get_mut().last_backwards_check_ts = Some(exchange_timestamp);
                     BackwardsJumpResult::Normal
                 } else {
+                    if o.get().last_backwards_check_ts.is_none() {
+                        o.get_mut().last_backwards_check_ts = Some(last_seen);
+                    }
                     let delta_secs = last_seen.saturating_sub(exchange_timestamp);
 
                     // RISK-GAP-03: coarse &'static str bucket keeps label
@@ -1956,27 +1975,28 @@ mod tests {
     fn tick_at_exactly_threshold_age_still_checks_gap() {
         let mut tracker = TickGapTracker::new(10);
         let now: u64 = 1_776_000_000;
-        let base_ts = now as u32;
-        for i in 0..=TICK_GAP_MIN_TICKS_BEFORE_ACTIVE {
-            tracker.record_tick_with_now_ist(1001, 0, base_ts + i, now);
-        }
-        // Age exactly == THRESHOLD. Not filtered (filter uses `>`).
         let boundary_age: u64 = u64::from(BACKLOG_TICK_AGE_THRESHOLD_SECS);
         let boundary_ts: u32 = (now - boundary_age) as u32;
-        // This tick creates a BACKWARDS gap relative to the post-warmup
-        // state (last was ~base_ts + 5), which saturating_sub resolves
-        // to 0 — hence Ok. The point of this test is just to prove
-        // the filter did NOT short-circuit at the boundary.
-        let _ = tracker.record_tick_with_now_ist(1001, 0, boundary_ts, now);
-        // If the filter had incorrectly caught this tick, total_errors
-        // would stay 0, same as the backlog case. To distinguish, we
-        // drive a real gap from the boundary tick forward.
-        let live_follow_up = boundary_ts + TICK_GAP_ERROR_THRESHOLD_SECS + 10;
-        let follow_up_result =
-            tracker.record_tick_with_now_ist(1001, 0, live_follow_up, u64::from(live_follow_up));
+        // Warm up BEFORE `boundary_ts` (with fresh `now_ist` during warmup)
+        // so `boundary_ts` arrives as a forward gap of `ERROR + 10` seconds
+        // with age == BACKLOG_TICK_AGE_THRESHOLD_SECS (NOT filtered because
+        // the backlog filter uses strict `>`).
+        let warmup_end = boundary_ts - TICK_GAP_ERROR_THRESHOLD_SECS - 10;
+        let warmup_start = warmup_end - TICK_GAP_MIN_TICKS_BEFORE_ACTIVE;
+        for i in 0..=TICK_GAP_MIN_TICKS_BEFORE_ACTIVE {
+            let ts = warmup_start + i;
+            tracker.record_tick_with_now_ist(1001, 0, ts, u64::from(ts));
+        }
+        // Age == THRESHOLD + 1 IS filtered (returns Ok and does not mutate state).
+        let filtered_result = tracker.record_tick_with_now_ist(1001, 0, boundary_ts - 1, now);
+        assert_eq!(filtered_result, TickGapResult::Ok);
+        assert_eq!(tracker.total_errors(), 0);
+
+        // Age == THRESHOLD is NOT filtered: fires the real forward ERROR gap.
+        let boundary_result = tracker.record_tick_with_now_ist(1001, 0, boundary_ts, now);
         assert!(
-            matches!(follow_up_result, TickGapResult::Error { .. }),
-            "gap from non-filtered boundary tick must fire ERROR (got {follow_up_result:?})"
+            matches!(boundary_result, TickGapResult::Error { .. }),
+            "gap from non-filtered boundary tick must fire ERROR (got {boundary_result:?})"
         );
     }
 
@@ -2043,6 +2063,7 @@ mod tests {
                 (next, 0),
                 SecurityFeedState {
                     last_exchange_timestamp: base,
+                    last_backwards_check_ts: None,
                     tick_count: 1,
                     last_wall_clock: Instant::now(),
                     stale_alerted: false,
@@ -2189,6 +2210,7 @@ mod tests {
                     (sid, 1),
                     SecurityFeedState {
                         last_exchange_timestamp: 1_700_000_000,
+                        last_backwards_check_ts: None,
                         tick_count: TICK_GAP_MIN_TICKS_BEFORE_ACTIVE + 1,
                         last_wall_clock: now,
                         stale_alerted: false,
@@ -2285,6 +2307,7 @@ mod tests {
                 (sid, 1),
                 SecurityFeedState {
                     last_exchange_timestamp: base,
+                    last_backwards_check_ts: None,
                     tick_count: 1,
                     last_wall_clock: now,
                     stale_alerted: false,
@@ -2432,6 +2455,7 @@ mod tests {
             (301, 1),
             SecurityFeedState {
                 last_exchange_timestamp: 1_700_000_000,
+                last_backwards_check_ts: None,
                 tick_count: TICK_GAP_MIN_TICKS_BEFORE_ACTIVE,
                 last_wall_clock: now,
                 stale_alerted: false,
@@ -2443,6 +2467,7 @@ mod tests {
             (302, 1),
             SecurityFeedState {
                 last_exchange_timestamp: 1_700_000_000,
+                last_backwards_check_ts: None,
                 tick_count: TICK_GAP_MIN_TICKS_BEFORE_ACTIVE + 1,
                 last_wall_clock: now,
                 stale_alerted: false,
@@ -2474,5 +2499,82 @@ mod tests {
         let mut tracker = TickGapTracker::new(4);
         assert_eq!(tracker.detect_stale_instruments_at(Instant::now()), 0);
         assert_eq!(tracker.total_stale_alerts(), 0);
+    }
+
+    #[test]
+    fn test_wave32_backwards_and_stale_ticks_stay_monotonic_preserve_alert_and_reset_refused() {
+        let mut tracker = TickGapTracker::new(8);
+        let base: u32 = 1_750_000_000;
+        let now_ist: u64 = u64::from(base) + 1_000;
+
+        // Warmup with interleaved detect_timestamp_backwards_jump -> record_tick.
+        for i in 0..=TICK_GAP_MIN_TICKS_BEFORE_ACTIVE {
+            let ts = base + i;
+            let _ = tracker.detect_timestamp_backwards_jump(777, 1, ts);
+            assert_eq!(
+                tracker.record_tick_with_now_ist(777, 1, ts, u64::from(ts)),
+                TickGapResult::Ok
+            );
+        }
+
+        // Real forward ERROR gap: calling detect_timestamp_backwards_jump FIRST
+        // must NOT advance last_exchange_timestamp or blind record_tick!
+        let gap_ts = base + TICK_GAP_MIN_TICKS_BEFORE_ACTIVE + TICK_GAP_ERROR_THRESHOLD_SECS + 5;
+        assert_eq!(
+            tracker.detect_timestamp_backwards_jump(777, 1, gap_ts),
+            BackwardsJumpResult::Normal
+        );
+        assert_eq!(
+            tracker.record_tick_with_now_ist(777, 1, gap_ts, u64::from(gap_ts)),
+            TickGapResult::Error {
+                gap_secs: TICK_GAP_ERROR_THRESHOLD_SECS + 5
+            }
+        );
+        assert!(tracker.states.get(&(777, 1)).unwrap().error_gap_alerted);
+
+        // Backwards snapshot (< prev_ts) and repeat snapshot (== prev_ts):
+        // must keep last_exchange_timestamp monotonic and NOT clear error_gap_alerted.
+        assert_eq!(
+            tracker.record_tick_with_now_ist(777, 1, gap_ts - 50, u64::from(gap_ts)),
+            TickGapResult::Ok
+        );
+        assert_eq!(
+            tracker
+                .states
+                .get(&(777, 1))
+                .unwrap()
+                .last_exchange_timestamp,
+            gap_ts
+        );
+        assert!(tracker.states.get(&(777, 1)).unwrap().error_gap_alerted);
+
+        assert_eq!(
+            tracker.record_tick_with_now_ist(777, 1, gap_ts, u64::from(gap_ts)),
+            TickGapResult::Ok
+        );
+        assert!(tracker.states.get(&(777, 1)).unwrap().error_gap_alerted);
+
+        // Next forward tick (+1s) must NOT synthesize a false 51s gap, and DOES clear alert.
+        assert_eq!(
+            tracker.record_tick_with_now_ist(777, 1, gap_ts + 1, u64::from(gap_ts + 1)),
+            TickGapResult::Ok
+        );
+        assert!(!tracker.states.get(&(777, 1)).unwrap().error_gap_alerted);
+        assert_eq!(
+            tracker
+                .states
+                .get(&(777, 1))
+                .unwrap()
+                .last_exchange_timestamp,
+            gap_ts + 1
+        );
+
+        // reset() must also zero refused_instruments.
+        tracker.refused_instruments = 42;
+        assert_eq!(tracker.refused_instruments(), 42);
+        let _ = now_ist;
+        tracker.reset();
+        assert_eq!(tracker.refused_instruments(), 0);
+        assert_eq!(tracker.tracked_securities(), 0);
     }
 }

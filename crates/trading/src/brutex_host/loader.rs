@@ -117,6 +117,7 @@ pub fn load<E: StrategyEngine + ?Sized>(
                         &p.instruments,
                     )
                 {
+                    engine.reset();
                     let restore_reason = restore_err.to_string();
                     events.push(ev(
                         AuditKind::Refused,
@@ -139,6 +140,8 @@ pub fn load<E: StrategyEngine + ?Sized>(
                     p.universe_date.clone(),
                     "previous version and snapshots stay live".to_owned(),
                 ));
+            } else if engine_touched {
+                engine.reset();
             }
             LoadOutcome {
                 live: previous.cloned(),
@@ -368,6 +371,17 @@ fn try_load<E: StrategyEngine + ?Sized>(
         }
         (None, None, recipe.instruments.clone(), None)
     };
+
+    if let Some(prev) = previous
+        && prev.strategy == strategy
+        && prev.version == version
+        && prev.recipe == recipe
+        && prev.params == params
+        && prev.universe_date == universe_date
+        && prev.instruments == instruments
+    {
+        return Ok((prev.clone(), note));
+    }
 
     // Now replay the approved method (and parameter snapshot for dynamic).
     // Any failure from here on causes `load` to restore `engine` back to `previous`.

@@ -78,7 +78,15 @@ fn evening_bar(d: u32, security_id: i64) -> ShadowSealRow {
 /// (the first assert).
 #[test]
 fn test_regression_candle_writer_keeps_a_muhurat_evening_bar_on_a_later_day() {
-    let calendar = TradingCalendar::from_config(&shipped_trading_config()).expect("calendar");
+    let mut cfg = shipped_trading_config();
+    cfg.muhurat_trading_dates
+        .push(tickvault_common::config::MuhuratTradingEntry {
+            date: "2026-11-15".to_owned(),
+            name: "Synthetic Evening Muhurat".to_owned(),
+            session_start_ist: "18:00".to_owned(),
+            session_end_ist: "19:30".to_owned(),
+        });
+    let calendar = TradingCalendar::from_config(&cfg).expect("calendar");
     assert!(
         calendar.is_muhurat_trading_day(chrono::NaiveDate::from_ymd_opt(2026, 11, 8).expect("d")),
         "the shipped calendar must name 2026-11-08 a Muhurat date for this test"
@@ -91,12 +99,20 @@ fn test_regression_candle_writer_keeps_a_muhurat_evening_bar_on_a_later_day() {
 
     let mut writer = ShadowCandleWriter::for_test();
     writer
-        .append_row(&evening_bar(8, 4242))
+        .append_row(&evening_bar(15, 4242))
         .expect("a refusal or an append is Ok");
     assert_eq!(
         writer.buffer_row_count(),
         1,
-        "a Muhurat-date evening bar is kept"
+        "an evening-configured Muhurat-date evening bar is kept"
+    );
+    writer
+        .append_row(&evening_bar(8, 4243))
+        .expect("a refusal or an append is Ok");
+    assert_eq!(
+        writer.buffer_row_count(),
+        1,
+        "afternoon-configured 2026-11-08 (14:05-15:40) refuses 18:30 bars"
     );
     writer
         .append_row(&evening_bar(9, 4343))
@@ -108,5 +124,6 @@ fn test_regression_candle_writer_keeps_a_muhurat_evening_bar_on_a_later_day() {
     );
     let text = std::str::from_utf8(writer.buffer_bytes()).expect("utf8");
     assert!(text.contains("security_id=4242i"), "{text}");
+    assert!(!text.contains("security_id=4243i"), "{text}");
     assert!(!text.contains("security_id=4343i"), "{text}");
 }

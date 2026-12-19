@@ -89,6 +89,9 @@ pub fn set_market_calendar_for_session(calendar: Arc<TradingCalendar>) -> bool {
 #[must_use]
 #[inline]
 pub fn is_trading_session_now() -> bool {
+    if test_force_outside_market_hours() {
+        return false;
+    }
     let cal = SESSION_CALENDAR.get().map(Arc::as_ref);
     let calendar_trading_day_today = cal.map(TradingCalendar::is_trading_day_today);
     combine_trading_session(is_within_trading_session_ist(), calendar_trading_day_today)
@@ -547,6 +550,68 @@ pub fn now_ist_secs_of_day() -> u32 {
 // TEST-EXEMPT: covered by secs_until_next_open_returns_zero_during_market_hours, secs_until_next_open_bounded_below_one_day, secs_until_next_open_positive_when_off_hours and the fixed-input secs_until_market_open_from_* tests below
 pub fn secs_until_next_market_open_ist() -> u64 {
     secs_until_market_open_from(now_ist_secs_of_day())
+}
+
+/// Pure calendar-aware seconds until the next NSE trading session open
+/// (regular weekday 09:00 IST skipping weekends & NSE holidays, or a
+/// configured Muhurat session open), falling back to the time-of-day helper
+/// when no calendar is available or its lookahead returns `None`. O(1).
+#[must_use]
+fn secs_until_next_trading_session_open_with(
+    calendar: Option<&TradingCalendar>,
+    utc_secs: i64,
+) -> u64 {
+    if let Some(cal) = calendar
+        && let Some(secs) = cal.secs_until_next_market_open(utc_secs)
+    {
+        let ist_secs = ist_secs_of_day_at(utc_secs);
+        if secs > 0 || in_market_hours_at(ist_secs) || in_muhurat_session_at(Some(cal), utc_secs) {
+            return secs;
+        }
+        // Wave-32 Hostile Review #1: `TradingCalendar::secs_until_next_market_open`
+        // closes regular weekdays at 16:00 IST (57_600s), while `is_trading_session_now`
+        // closes at `TICK_PERSIST_END_SECS_OF_DAY_IST` (15:45 IST, 56_700s). Inside
+        // `[15:45, 16:00)` IST on a regular trading day, advance to 16:00 IST and add
+        // the shift so callers sleep until the real next session open (or same-day
+        // evening Muhurat) instead of receiving 0s and dialing post-market.
+        const CALENDAR_REGULAR_CLOSE_SECS: u32 = 16 * 3600;
+        if ist_secs < CALENDAR_REGULAR_CLOSE_SECS {
+            let delta = CALENDAR_REGULAR_CLOSE_SECS - ist_secs;
+            if let Some(after_close) =
+                cal.secs_until_next_market_open(utc_secs.saturating_add(i64::from(delta)))
+            {
+                return after_close.saturating_add(u64::from(delta));
+            }
+        }
+    }
+    secs_until_market_open_from(ist_secs_of_day_at(utc_secs))
+}
+
+/// Returns the number of seconds until the next NSE trading session open
+/// (regular weekday 09:00 IST skipping weekends & NSE holidays, or a
+/// configured Muhurat session open) by consulting the process-wide calendar
+/// installed via [`set_market_calendar_for_session`].
+///
+/// Falls back to [`secs_until_next_market_open_ist`] when no calendar is
+/// installed or when the calendar's lookahead returns `None`.
+///
+/// # Test overrides
+/// - Honours `TEST_FORCE_OUTSIDE_MARKET_HOURS` (test builds only), returning
+///   `TICK_PERSIST_START_SECS_OF_DAY_IST` (`32_400` s) so off-hours defer
+///   tests always sleep deterministically regardless of wall clock or
+///   installed calendar.
+/// - When no calendar is installed and `TEST_FORCE_IN_MARKET_HOURS` is set,
+///   the fallback [`secs_until_next_market_open_ist`] returns `0`.
+#[must_use]
+pub fn secs_until_next_trading_session_open_ist() -> u64 {
+    if test_force_outside_market_hours() {
+        return u64::from(TICK_PERSIST_START_SECS_OF_DAY_IST);
+    }
+    let cal = SESSION_CALENDAR.get().map(Arc::as_ref);
+    if cal.is_none() && TEST_FORCE_IN_MARKET_HOURS.load(std::sync::atomic::Ordering::Relaxed) {
+        return 0;
+    }
+    secs_until_next_trading_session_open_with(cal, chrono::Utc::now().timestamp())
 }
 #[cfg(test)]
 mod tests {
@@ -1245,6 +1310,192 @@ mod tests {
             proptest::prop_assert!(wait > 0 && wait <= u64::from(SECONDS_PER_DAY));
             proptest::prop_assert_eq!((u64::from(sec_of_day) + wait) % u64::from(SECONDS_PER_DAY), 0);
         }
+    }
+
+    // ----- Wave-32 RT1-02: secs_until_next_trading_session_open_ist ----------
+
+    #[test]
+    fn test_secs_until_next_trading_session_open_with_weekends_holidays_muhurat_and_fallbacks() {
+        use crate::config::{MuhuratTradingEntry, NseHolidayEntry, TradingConfig};
+
+        let cfg = TradingConfig {
+            market_open_time: "09:00:00".to_string(),
+            market_close_time: "15:30:00".to_string(),
+            order_cutoff_time: "15:29:00".to_string(),
+            data_collection_start: "09:00:00".to_string(),
+            data_collection_end: "15:30:00".to_string(),
+            timezone: "Asia/Kolkata".to_string(),
+            max_orders_per_second: 10,
+            nse_holidays: vec![
+                // Monday 2026-01-26 Republic Day (creates 3-day Sat/Sun/Mon weekend)
+                NseHolidayEntry {
+                    date: "2026-01-26".to_string(),
+                    name: "Republic Day".to_string(),
+                },
+                // Mid-week Wednesday 2026-03-04 holiday
+                NseHolidayEntry {
+                    date: "2026-03-04".to_string(),
+                    name: "Holi".to_string(),
+                },
+            ],
+            muhurat_trading_dates: vec![MuhuratTradingEntry {
+                date: "2026-11-08".to_string(),
+                name: "Diwali 2026".to_string(),
+                session_start_ist: "18:00".to_string(),
+                session_end_ist: "19:15".to_string(),
+            }],
+            nse_mock_trading_dates: vec![],
+        };
+        let cal = TradingCalendar::from_config(&cfg).expect("calendar");
+
+        // 1. Regular weekday pre-open (Tue 2026-01-27 08:00 IST) -> 3,600s.
+        assert_eq!(
+            secs_until_next_trading_session_open_with(
+                Some(&cal),
+                ist_instant(2026, 1, 27, 8, 0, 0)
+            ),
+            3_600
+        );
+        // 2. Regular weekday in-session (Tue 2026-01-27 11:00 IST) -> 0s.
+        assert_eq!(
+            secs_until_next_trading_session_open_with(
+                Some(&cal),
+                ist_instant(2026, 1, 27, 11, 0, 0)
+            ),
+            0
+        );
+        // 2b. Wave-32 Hostile Review #1: regular close boundary at 15:45:00 IST
+        //     must match `is_trading_session_now()` (15:44:59 -> 0s; 15:45:00 and
+        //     15:59:59 -> full sleep until next trading session open, never 0s).
+        assert_eq!(
+            secs_until_next_trading_session_open_with(
+                Some(&cal),
+                ist_instant(2026, 1, 23, 15, 44, 59)
+            ),
+            0
+        );
+        assert_eq!(
+            secs_until_next_trading_session_open_with(
+                Some(&cal),
+                ist_instant(2026, 1, 23, 15, 45, 0)
+            ),
+            89 * 3_600 + 15 * 60
+        );
+        assert_eq!(
+            secs_until_next_trading_session_open_with(
+                Some(&cal),
+                ist_instant(2026, 1, 23, 15, 59, 59)
+            ),
+            89 * 3_600 + 1
+        );
+        // 3. Friday post-close before a 3-day holiday weekend (Fri 2026-01-23 16:00 IST)
+        //    must skip Sat 24, Sun 25, Mon 26 (Republic Day) -> Tue 27 09:00 IST
+        //    = 8h (Fri) + 3*24h (Sat/Sun/Mon) + 9h (Tue) = 89h = 320,400s.
+        assert_eq!(
+            secs_until_next_trading_session_open_with(
+                Some(&cal),
+                ist_instant(2026, 1, 23, 16, 0, 0)
+            ),
+            89 * 3_600
+        );
+        // 4. Saturday 09:00 IST (same 3-day holiday weekend) -> Tue 27 09:00 IST = 72h.
+        assert_eq!(
+            secs_until_next_trading_session_open_with(
+                Some(&cal),
+                ist_instant(2026, 1, 24, 9, 0, 0)
+            ),
+            72 * 3_600
+        );
+        // 5. NSE weekday holiday at 10:00 IST (Wed 2026-03-04 Holi) must NOT
+        //    return 0; must sleep 23h until Thu 2026-03-05 09:00 IST.
+        assert_eq!(
+            secs_until_next_trading_session_open_with(
+                Some(&cal),
+                ist_instant(2026, 3, 4, 10, 0, 0)
+            ),
+            23 * 3_600
+        );
+        // 6. Muhurat Sunday (2026-11-08 17:00 IST) wakes at 18:00 IST (3,600s),
+        //    inside Muhurat (18:30 IST) returns 0s, and after Muhurat (19:15 IST)
+        //    sleeps until Mon 2026-11-09 09:00 IST (13h45m = 49,500s).
+        assert_eq!(
+            secs_until_next_trading_session_open_with(
+                Some(&cal),
+                ist_instant(2026, 11, 8, 17, 0, 0)
+            ),
+            3_600
+        );
+        assert_eq!(
+            secs_until_next_trading_session_open_with(
+                Some(&cal),
+                ist_instant(2026, 11, 8, 18, 30, 0)
+            ),
+            0
+        );
+        assert_eq!(
+            secs_until_next_trading_session_open_with(
+                Some(&cal),
+                ist_instant(2026, 11, 8, 19, 15, 0)
+            ),
+            13 * 3_600 + 45 * 60
+        );
+        // 7. No calendar -> falls back to time-of-day helper (`secs_until_market_open_from`).
+        for probe in [
+            ist_instant(2026, 1, 24, 8, 0, 0),
+            ist_instant(2026, 1, 24, 11, 0, 0),
+            ist_instant(2026, 1, 24, 16, 0, 0),
+        ] {
+            assert_eq!(
+                secs_until_next_trading_session_open_with(None, probe),
+                secs_until_market_open_from(ist_secs_of_day_at(probe))
+            );
+        }
+        // 8. Calendar lookahead returns None (extreme timestamp i64::MAX) -> falls
+        //    back safely to time-of-day helper without panicking.
+        assert_eq!(
+            secs_until_next_trading_session_open_with(Some(&cal), i64::MAX),
+            secs_until_market_open_from(ist_secs_of_day_at(i64::MAX))
+        );
+    }
+
+    #[test]
+    fn test_secs_until_next_trading_session_open_ist_honors_overrides_and_calendar() {
+        struct ResetOutside;
+        impl Drop for ResetOutside {
+            fn drop(&mut self) {
+                set_test_force_outside_market_hours(false);
+            }
+        }
+
+        // 1. Thread-local outside-hours override always wins (even when global
+        //    in-hours override is set or a calendar is installed).
+        let _force_in = ForceHours::set(true);
+        let _reset_outside = ResetOutside;
+        set_test_force_outside_market_hours(true);
+        assert!(!is_trading_session_now());
+        assert_eq!(
+            secs_until_next_trading_session_open_ist(),
+            u64::from(TICK_PERSIST_START_SECS_OF_DAY_IST)
+        );
+        set_test_force_outside_market_hours(false);
+
+        // 2. With no outside-hours override and ForceHours::set(true):
+        //    if no calendar is installed -> 0; if installed -> matches calendar.
+        let got_forced = secs_until_next_trading_session_open_ist();
+        if SESSION_CALENDAR.get().is_none() {
+            assert_eq!(got_forced, 0);
+        } else {
+            assert!(got_forced <= 15 * u64::from(SECONDS_PER_DAY));
+        }
+
+        // 3. Real clock path (ForceHours::set(false)) returns bounded result.
+        drop(_force_in);
+        let _force_off = ForceHours::set(false);
+        let real_wait = secs_until_next_trading_session_open_ist();
+        assert!(
+            real_wait <= 15 * u64::from(SECONDS_PER_DAY),
+            "wait {real_wait}s must stay within calendar lookahead bound"
+        );
     }
 }
 

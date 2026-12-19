@@ -177,6 +177,7 @@ jobs:
   preflight:
     name: Preflight — check bootstrap secrets
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     outputs:
       bootstrap_ready: ${{ steps.check.outputs.bootstrap_ready }}
     steps:
@@ -212,6 +213,7 @@ jobs:
   terraform-plan:
     name: Terraform plan
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     needs: preflight
     if: needs.preflight.outputs.bootstrap_ready == 'true'
     outputs:
@@ -495,6 +497,7 @@ jobs:
   guard-market-hours:
     name: Market-hours guard
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     needs: [preflight, terraform-plan]
     if: needs.preflight.outputs.bootstrap_ready == 'true' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule')
     steps:
@@ -541,6 +544,7 @@ jobs:
   terraform-apply:
     name: Terraform apply
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     needs: [preflight, terraform-plan, guard-market-hours]
     if: |
       needs.preflight.outputs.bootstrap_ready == 'true' && (
@@ -843,6 +847,7 @@ jobs:
   no-drift:
     name: Post-close retry — no drift
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     needs: [preflight, terraform-plan]
     if: |
       github.event_name == 'schedule' &&
@@ -864,6 +869,7 @@ jobs:
   notify:
     name: Notify Telegram via SNS
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     needs: [preflight, terraform-plan, terraform-apply]
     if: |
       always() && needs.preflight.outputs.bootstrap_ready == 'true' && (

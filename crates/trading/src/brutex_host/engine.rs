@@ -124,6 +124,13 @@ pub trait StrategyEngine {
     /// The values after the latest bar of `(key, timeframe)`; returns false if
     /// that instrument has had no bar.
     fn bar_values(&self, key: InstrumentKey, timeframe: u8, out: &mut [f64]) -> bool;
+    /// Clears all loaded configuration and state so a refused or failed load
+    /// never leaves an unaccepted candidate active on the engine.
+    ///
+    /// Default implementation is a no-op for legacy test doubles; real engines
+    /// and [`ReferenceDouble`] clear their active state and stop emitting
+    /// intents until the next [`Self::configure`] succeeds.
+    fn reset(&mut self) {}
 }
 
 /// TEST DOUBLE. Toy rule, documented so fixtures can be written by hand:
@@ -135,6 +142,7 @@ pub struct ReferenceDouble {
     columns: Vec<String>,
     slots: std::collections::HashMap<(InstrumentKey, u8), (f64, f64)>,
     next_id: u64,
+    disarmed: bool,
 }
 
 impl ReferenceDouble {
@@ -144,6 +152,7 @@ impl ReferenceDouble {
             columns: vec!["close".to_owned(), "prev_close".to_owned()],
             slots: std::collections::HashMap::with_capacity(64),
             next_id: 1,
+            disarmed: false,
         }
     }
 }
@@ -161,12 +170,16 @@ impl StrategyEngine for ReferenceDouble {
         self.slots.clear();
         self.slots.reserve(universe.len() * recipe.timeframes.len());
         self.next_id = 1;
+        self.disarmed = false;
         Ok(())
     }
 
     fn on_tick(&mut self, _tick: &TickInput, _out: &mut IntentSink) {}
 
     fn on_bar(&mut self, bar: &BarInput, out: &mut IntentSink) {
+        if self.disarmed {
+            return;
+        }
         let slot = self
             .slots
             .entry((bar.key, bar.timeframe))
@@ -204,6 +217,9 @@ impl StrategyEngine for ReferenceDouble {
     }
 
     fn bar_values(&self, key: InstrumentKey, timeframe: u8, out: &mut [f64]) -> bool {
+        if self.disarmed {
+            return false;
+        }
         match self.slots.get(&(key, timeframe)) {
             Some(&(close, prev)) if out.len() >= 2 => {
                 out[0] = close;
@@ -212,6 +228,12 @@ impl StrategyEngine for ReferenceDouble {
             }
             _ => false,
         }
+    }
+
+    fn reset(&mut self) {
+        self.slots.clear();
+        self.next_id = 1;
+        self.disarmed = true;
     }
 }
 // O(1) EXEMPT: end

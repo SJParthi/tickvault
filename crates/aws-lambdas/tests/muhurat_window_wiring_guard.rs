@@ -382,3 +382,49 @@ fn each_muhurat_date_arms_and_disarms_the_liveness_gate() {
         "the gate's open arm must apply the event's skip list"
     );
 }
+
+/// Wave-32 W32-A5-04: pin the tightened `variables.tf` Muhurat validation
+/// bounds (`07:00..=22:45 IST` so `[start-60m, end+60m]` stays on one date,
+/// and `end_min - start_min > 20` so `muhurat_open (start+20m)` is strictly
+/// before `muhurat_close (end)`), and verify every configured session in
+/// `config/base.toml` satisfies both bounds.
+#[test]
+fn variables_tf_tightens_muhurat_time_range_and_minimum_duration() {
+    let tf = code_only(&read("deploy/aws/terraform/variables.tf"));
+    let start = tf
+        .find("variable \"muhurat_sessions\" {")
+        .expect("variables.tf muhurat_sessions");
+    let block = &tf[start..];
+    let end = block[1..]
+        .find("\nvariable ")
+        .map_or(block.len(), |i| i + 1);
+    let block = &block[..end];
+
+    assert!(
+        block.contains(">= 700") && block.contains("<= 2245"),
+        "variables.tf muhurat_sessions must restrict times to 07:00..=22:45 IST"
+    );
+    assert!(
+        block.contains("> 20"),
+        "variables.tf muhurat_sessions must require end_min - start_min > 20"
+    );
+    for (date, start_ist, end_ist) in config_muhurat_sessions() {
+        if start_ist.is_empty() && end_ist.is_empty() {
+            continue;
+        }
+        let parse_min = |hhmm: &str| -> u32 {
+            let (h, m) = hhmm.split_once(':').expect("HH:MM");
+            h.parse::<u32>().expect("hour") * 60 + m.parse::<u32>().expect("min")
+        };
+        let s_min = parse_min(&start_ist);
+        let e_min = parse_min(&end_ist);
+        assert!(
+            s_min >= 7 * 60 && e_min <= 22 * 60 + 45,
+            "configured Muhurat session {date} ({start_ist}-{end_ist}) violates 07:00..=22:45 IST"
+        );
+        assert!(
+            e_min > s_min + 20,
+            "configured Muhurat session {date} ({start_ist}-{end_ist}) violates >20m duration"
+        );
+    }
+}

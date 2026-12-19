@@ -135,7 +135,8 @@ mod cases {
 
         // Below threshold: success fires NO recovery alert.
         oms.circuit_breaker.record_failure();
-        oms.record_api_success_and_alert_recovery();
+        let mut probe1 = oms.circuit_breaker.check_owned_guard().expect("closed");
+        oms.record_api_success_and_alert_recovery(&mut probe1);
         assert!(
             captured
                 .lock()
@@ -147,7 +148,9 @@ mod cases {
         for _ in 0..tickvault_common::constants::OMS_CIRCUIT_BREAKER_FAILURE_THRESHOLD {
             oms.circuit_breaker.record_failure();
         }
-        oms.record_api_success_and_alert_recovery();
+        oms.circuit_breaker.force_half_open_for_test();
+        let mut probe2 = oms.circuit_breaker.check_owned_guard().expect("half-open");
+        oms.record_api_success_and_alert_recovery(&mut probe2);
         assert_eq!(
             captured
                 .lock()
@@ -609,5 +612,30 @@ mod cases {
         );
 
         handle.abort();
+    }
+
+    /// L1: a structurally-unknown id never consumes a shared GCRA cell —
+    /// the existence check runs BEFORE the rate limiter.
+    #[tokio::test]
+    async fn test_verify_unknown_order_does_not_consume_gcra() {
+        let api_client = OrderApiClient::new(
+            reqwest::Client::new(),
+            "https://api.dhan.co/v2".to_owned(),
+            "100".to_owned(),
+        );
+        let mut oms = OrderManagementSystem::new(
+            api_client,
+            OrderRateLimiter::new(1),
+            Box::new(TestTokenProvider),
+            "100".to_owned(),
+        );
+        // Burn ZERO cells on unknown ids...
+        for _ in 0..5 {
+            let result = oms.verify_order_execution("NOPE", 1, 30).await;
+            assert!(matches!(result, Err(OmsError::OrderNotFound { .. })));
+        }
+        // ...so the single burst cell is still available for a real order.
+        let order_id = oms.place_order(make_place_request()).await.unwrap();
+        assert!(oms.order(&order_id).is_some());
     }
 }

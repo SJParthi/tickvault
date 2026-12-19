@@ -447,6 +447,7 @@ fn main() {
     benches();
     Criterion::default().configure_from_args().final_summary();
     if std::env::args().any(|a| a == "--bench")
+        && std::env::var("BENCH_TAIL_GATE_SKIP").as_deref() != Ok("1")
         && let Err(why) = fold_tail_gate()
     {
         eprintln!("{TAIL_GATE_FAILED_MARKER} candle fold p99 gate: {why}");

@@ -92,8 +92,8 @@ jobs:
           # than for the PR in general.
           # ---------------------------------------------------------------
           head_sha=$(gh api "repos/${REPO}/pulls/${PR_NUMBER}" --jq '.head.sha')
-          all_green=$(gh api "repos/${REPO}/commits/${head_sha}/check-runs" \
-            --jq '[.check_runs[] | select(.name == "All Green")]
+          all_green=$(gh api "repos/${REPO}/commits/${head_sha}/check-runs?check_name=All%20Green&per_page=100" \
+            --jq '[.check_runs[] | select(.name == "All Green" and .app.slug == "github-actions")]
                   | sort_by(.completed_at) | last | .conclusion // "missing"')
           if [ "$all_green" != "success" ]; then
             echo "::error::All Green is '${all_green}' on head ${head_sha} for PR #${PR_NUMBER} — refusing to arm auto-merge. Nothing merges without All Green (merge-gate-lock 2026-07-04 §2)."
@@ -101,4 +101,4 @@ jobs:
           fi
           echo "All Green verified success on head ${head_sha} — arming auto-merge."
 
-          gh pr merge --auto --squash "https://github.com/${REPO}/pull/${PR_NUMBER}"
+          gh pr merge --auto --squash --match-head-commit "$head_sha" "https://github.com/${REPO}/pull/${PR_NUMBER}"

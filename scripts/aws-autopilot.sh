@@ -133,15 +133,6 @@ ssm_run() {
     --query 'StandardOutputContent' --output text 2>/dev/null
 }
 
-# --- market-hours (IST) helper: is now within 09:00-15:45 IST Mon-Fri? -------
-is_market_window() {
-  local h m dow t
-  h=$(TZ='Asia/Kolkata' date +%H); m=$(TZ='Asia/Kolkata' date +%M)
-  dow=$(TZ='Asia/Kolkata' date +%u)   # 1=Mon..7=Sun
-  t=$((10#$h * 100 + 10#$m))
-  [ "$dow" -le 5 ] && [ "$t" -ge 900 ] && [ "$t" -le 1545 ]
-}
-
 # --- up-window (IST) helper: is now within 08:00-17:00 IST Mon-Fri? ----------
 # This is the EventBridge START/STOP schedule window — the box is SUPPOSED to
 # be running for the WHOLE of it, not just market hours (09:15-15:30). The
@@ -331,7 +322,7 @@ if [ "$STATE" = "running" ]; then
       ENABLED=$(ssm_run "systemctl is-enabled tickvault 2>/dev/null || echo disabled" | tr -d '[:space:]')
       if [ "$ENABLED" = "disabled" ]; then
         note_ok "app (tickvault) intentionally stopped (kill-switch — unit disabled); not auto-restarting (re-enable via AWS Control deploy/start when ready)"
-      else
+      elif [ "$ENABLED" = "enabled" ] && [ -n "$APP" ]; then
         # BP-09: a bare `systemctl restart` is a NO-OP on a StartLimit-`failed`
         # unit. tickvault.service sets StartLimitBurst=8 / StartLimitIntervalSec=600,
         # so after > 8 restarts in 10 min systemd flips the unit to `failed` and
@@ -356,6 +347,9 @@ if [ "$STATE" = "running" ]; then
         else
           note_issue "app (tickvault) not active after restart ($APP2) — check journalctl"
         fi
+      else
+        echo "  WARNING: SSM returned indeterminate app state (active='${APP:-empty}', enabled='${ENABLED:-empty}') — failing closed, refusing auto-restart"
+        note_issue "app (tickvault) state indeterminate via SSM (active='${APP:-empty}', enabled='${ENABLED:-empty}') — refused auto-restart (fail-closed)"
       fi
     fi
 

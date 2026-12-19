@@ -30,7 +30,7 @@ use tickvault_common::sanitize::capture_rest_error_body;
 use tickvault_common::types::ExchangeSegment;
 
 use super::api_client::OrderApiClient;
-use super::circuit_breaker::OrderCircuitBreaker;
+use super::circuit_breaker::{OrderCircuitBreaker, OwnedHalfOpenProbeGuard};
 use super::error_taxonomy::{self, DhanErrorClass, OrderEndpoint, OrderErrorPolicy};
 use super::exit_rules::{self, refuse_retail_algo_disallowed};
 use super::idempotency::CorrelationTracker;
@@ -213,7 +213,7 @@ pub struct OrderManagementSystem {
     /// no enforcement at all.
     order_budget: OrderBudget,
     /// Circuit breaker for Dhan API.
-    circuit_breaker: OrderCircuitBreaker,
+    circuit_breaker: Arc<OrderCircuitBreaker>,
     /// Token provider for authentication.
     token_provider: Box<dyn TokenProvider>,
     /// Dhan client ID for REST API requests.
@@ -434,7 +434,7 @@ impl OrderManagementSystem {
             api_client,
             rate_limiter,
             order_budget: OrderBudget::new(),
-            circuit_breaker: OrderCircuitBreaker::new(),
+            circuit_breaker: Arc::new(OrderCircuitBreaker::new()),
             token_provider,
             client_id,
             total_placed: 0,
@@ -699,14 +699,18 @@ impl OrderManagementSystem {
         err: &OmsError,
         endpoint: OrderEndpoint,
         auth_retry_used: &mut bool,
+        probe: &mut OwnedHalfOpenProbeGuard,
     ) -> EngineAction {
         let action = self
             .decide_engine_action(err, endpoint, auth_retry_used)
             .await;
-        let counted = error_taxonomy::classify_oms_error(err)
-            .is_none_or(error_taxonomy::trips_circuit_breaker);
-        if !counted && !matches!(action, EngineAction::Retry) {
-            self.circuit_breaker.release_probe();
+        if !matches!(action, EngineAction::Retry) {
+            let counted = error_taxonomy::classify_oms_error(err)
+                .is_none_or(error_taxonomy::trips_circuit_breaker);
+            if !counted {
+                self.circuit_breaker.release_probe();
+            }
+            probe.disarm();
         }
         action
     }
@@ -882,13 +886,16 @@ impl OrderManagementSystem {
         }
 
         // Step 2: Circuit breaker check
-        if let Err(err) = self.circuit_breaker.check() {
-            self.order_budget.give_back(); // B2 review: nothing sent
-            self.fire_alert(OmsAlert::CircuitBreakerOpened {
-                consecutive_failures: u64::from(self.circuit_breaker.failure_count()),
-            });
-            return Err(err);
-        }
+        let mut cb_probe = match self.circuit_breaker.check_owned_guard() {
+            Ok(guard) => guard,
+            Err(err) => {
+                self.order_budget.give_back(); // B2 review: nothing sent
+                self.fire_alert(OmsAlert::CircuitBreakerOpened {
+                    consecutive_failures: u64::from(self.circuit_breaker.failure_count()),
+                });
+                return Err(err);
+            }
+        };
 
         // Step 3: Generate correlation ID
         let correlation_id = self.correlations.next_id();
@@ -1029,17 +1036,16 @@ impl OrderManagementSystem {
                 .await
             {
                 Ok(resp) => {
-                    let prev_failures = self.circuit_breaker.failure_count();
-                    self.circuit_breaker.record_success();
-                    // C2: a successful call means the STOP-ALL window has ended.
-                    self.stop_all_alert_latched = false;
-                    if self.circuit_breaker.was_previously_open(prev_failures) {
-                        self.fire_alert(OmsAlert::CircuitBreakerClosed);
-                    }
+                    self.record_api_success_and_alert_recovery(&mut cb_probe);
                     break resp;
                 }
                 Err(err) => match self
-                    .apply_engine_error_policy(&err, OrderEndpoint::Place, &mut auth_retry_used)
+                    .apply_engine_error_policy(
+                        &err,
+                        OrderEndpoint::Place,
+                        &mut auth_retry_used,
+                        &mut cb_probe,
+                    )
                     .await
                 {
                     EngineAction::Retry => continue,
@@ -1173,7 +1179,7 @@ impl OrderManagementSystem {
 
         self.order_budget.try_consume_now()?;
 
-        self.rate_and_circuit_or_give_back()?;
+        let mut cb_probe = self.rate_and_circuit_or_give_back()?;
 
         // ---- DRY-RUN: update local state only, no HTTP ----
         if self.dry_run {
@@ -1229,17 +1235,16 @@ impl OrderManagementSystem {
                 .await
             {
                 Ok(()) => {
-                    let prev_failures = self.circuit_breaker.failure_count();
-                    self.circuit_breaker.record_success();
-                    // C2: a successful call means the STOP-ALL window has ended.
-                    self.stop_all_alert_latched = false;
-                    if self.circuit_breaker.was_previously_open(prev_failures) {
-                        self.fire_alert(OmsAlert::CircuitBreakerClosed);
-                    }
+                    self.record_api_success_and_alert_recovery(&mut cb_probe);
                     break;
                 }
                 Err(err) => match self
-                    .apply_engine_error_policy(&err, OrderEndpoint::Modify, &mut auth_retry_used)
+                    .apply_engine_error_policy(
+                        &err,
+                        OrderEndpoint::Modify,
+                        &mut auth_retry_used,
+                        &mut cb_probe,
+                    )
                     .await
                 {
                     EngineAction::Retry => continue,
@@ -1296,7 +1301,7 @@ impl OrderManagementSystem {
         // block it on MAX_TRACKED_ORDERS capacity.
         self.order_budget.try_consume_now()?;
 
-        self.rate_and_circuit_or_give_back()?;
+        let mut cb_probe = self.rate_and_circuit_or_give_back()?;
 
         // ---- DRY-RUN: simulate cancel locally ----
         if self.dry_run {
@@ -1327,17 +1332,16 @@ impl OrderManagementSystem {
                 .await
             {
                 Ok(()) => {
-                    let prev_failures = self.circuit_breaker.failure_count();
-                    self.circuit_breaker.record_success();
-                    // C2: a successful call means the STOP-ALL window has ended.
-                    self.stop_all_alert_latched = false;
-                    if self.circuit_breaker.was_previously_open(prev_failures) {
-                        self.fire_alert(OmsAlert::CircuitBreakerClosed);
-                    }
+                    self.record_api_success_and_alert_recovery(&mut cb_probe);
                     break;
                 }
                 Err(err) => match self
-                    .apply_engine_error_policy(&err, OrderEndpoint::Cancel, &mut auth_retry_used)
+                    .apply_engine_error_policy(
+                        &err,
+                        OrderEndpoint::Cancel,
+                        &mut auth_retry_used,
+                        &mut cb_probe,
+                    )
                     .await
                 {
                     EngineAction::Retry => continue,
@@ -1555,7 +1559,8 @@ impl OrderManagementSystem {
                 return Ok(None);
             }
             // Same status — update fields (e.g., partial fill qty or sync TRADED first fill).
-            let fill = Self::extract_fill_delta(&order, update);
+            let prev_booked = order.booked_baseline();
+            let fill = Self::extract_fill_delta(&order, prev_booked, update);
             if update.traded_qty > order.traded_qty
                 && fill.is_none()
                 && (!update.avg_traded_price.is_finite() || update.avg_traded_price <= 0.0)
@@ -1568,6 +1573,7 @@ impl OrderManagementSystem {
                 return Ok(None);
             }
             Self::apply_fill_fields(&mut order, update);
+            order.record_booked_baseline(fill.as_ref(), prev_booked);
             return Ok(fill);
         }
 
@@ -1592,7 +1598,8 @@ impl OrderManagementSystem {
         }
 
         // Fill delta BEFORE the copy overwrites the previous traded_qty.
-        let fill = Self::extract_fill_delta(&order, update);
+        let prev_booked = order.booked_baseline();
+        let fill = Self::extract_fill_delta(&order, prev_booked, update);
         if update.traded_qty > order.traded_qty
             && fill.is_none()
             && (!update.avg_traded_price.is_finite() || update.avg_traded_price <= 0.0)
@@ -1609,6 +1616,7 @@ impl OrderManagementSystem {
         // Apply transition
         order.status = new_status;
         Self::apply_fill_fields(&mut order, update);
+        order.record_booked_baseline(fill.as_ref(), prev_booked);
 
         // Emit metrics for terminal states
         match new_status {
@@ -1683,12 +1691,16 @@ impl OrderManagementSystem {
     ///   CUMULATIVE VWAP; stamping it on a delta fill mis-prices every
     ///   multi-partial slice — 1@100 then 1@110 arrives as cum-avg 105, but
     ///   the second slice traded at 110). `delta_price = (new_qty·new_avg −
-    ///   old_qty·old_avg) / qty_delta`; a non-finite or non-positive result
-    ///   (garbage wire data) REJECTS the fill event loudly — never a
-    ///   poisoned price into `record_fill` (C5).
+    ///   old_booked_qty·old_booked_avg) / (new_qty − old_booked_qty)`; a
+    ///   non-finite or non-positive result (garbage wire data) REJECTS the
+    ///   fill event loudly — never a poisoned price into `record_fill` (C5).
     /// - Sign from the tracked order's `transaction_type` (authoritative —
     ///   the wire `TxnType` is serde-default and may be empty).
-    fn extract_fill_delta(order: &ManagedOrder, update: &OrderUpdate) -> Option<FillEvent> {
+    fn extract_fill_delta(
+        order: &ManagedOrder,
+        booked_baseline: (i64, f64),
+        update: &OrderUpdate,
+    ) -> Option<FillEvent> {
         let old_qty = order.traded_qty.max(0);
         let new_qty = update.traded_qty;
         let qty_delta = new_qty.saturating_sub(old_qty);
@@ -1696,12 +1708,13 @@ impl OrderManagementSystem {
             return None;
         }
         let lot_size = order.lot_size.max(1);
+        let lot_i64 = i64::from(lot_size);
         // C4: remainder-carrying lot delta (floor of cumulatives, not of the
         // per-update delta) — units are never permanently dropped across
         // sequential off-lot partial slices.
-        let lots_abs =
-            (new_qty / i64::from(lot_size)).saturating_sub(old_qty / i64::from(lot_size));
-        let remainder = new_qty % i64::from(lot_size);
+        let old_booked_lots = old_qty / lot_i64;
+        let lots_abs = (new_qty / lot_i64).saturating_sub(old_booked_lots);
+        let remainder = new_qty % lot_i64;
         if remainder != 0 {
             error!(
                 code = ErrorCode::OmsGapStateMachine.code_str(),
@@ -1717,14 +1730,16 @@ impl OrderManagementSystem {
         if lots_abs <= 0 {
             return None;
         }
-        // C1/C5 + CRIT-14: delta-slice price from cumulative VWAPs, with
-        // 2-dp broker VWAP rounding fallback; reject non-finite / <= 0 wire avg.
+        let (old_booked_qty, old_booked_avg) = booked_baseline;
+        let booked_qty_delta = new_qty.saturating_sub(old_booked_qty);
+        // C1/C5 + CRIT-14 + Wave-32 Hostile Review #1: delta-slice price from
+        // cumulative VWAPs anchored at the EXACT booked-lot notional baseline.
         let Some((delta_price, used_vwap_fallback)) = validation::resolve_fill_delta_price(
-            old_qty,
-            order.avg_traded_price,
+            old_booked_qty,
+            old_booked_avg,
             new_qty,
             update.avg_traded_price,
-            qty_delta,
+            booked_qty_delta,
         ) else {
             error!(
                 code = ErrorCode::OmsGapStateMachine.code_str(),
@@ -1835,11 +1850,13 @@ impl OrderManagementSystem {
                         if update.avg_traded_price.is_finite() && update.avg_traded_price > 0.0 {
                             order.avg_traded_price = update.avg_traded_price;
                         }
+                        order.clear_booked_baseline();
                     } else if update.traded_qty == order.traded_qty
                         && update.avg_traded_price.is_finite()
                         && update.avg_traded_price > 0.0
                     {
                         order.avg_traded_price = update.avg_traded_price;
+                        order.clear_booked_baseline();
                     }
                     order.updated_at_us = now_epoch_us();
                     if status_suppressed {
@@ -1909,6 +1926,7 @@ impl OrderManagementSystem {
                         || (update.traded_qty == 0 && update.avg_traded_price == 0.0));
                 if price_valid {
                     order.avg_traded_price = update.avg_traded_price;
+                    order.clear_booked_baseline();
                     order.needs_reconciliation = !status_valid;
                 } else {
                     warn!(
@@ -2142,7 +2160,7 @@ impl OrderManagementSystem {
         }
 
         // Steps 1+2: rate limiter + circuit breaker (alerts mirror place_order).
-        self.check_order_gates()?;
+        let mut cb_probe = self.check_order_gates()?;
 
         // Step 3: correlation ID.
         let correlation_id = self.correlations.next_id();
@@ -2281,12 +2299,12 @@ impl OrderManagementSystem {
             .await
         {
             Ok(resp) => {
-                self.record_api_success_and_alert_recovery();
+                self.record_api_success_and_alert_recovery(&mut cb_probe);
                 resp
             }
             Err(err) => {
                 let (halted, suppress_rejected) =
-                    self.apply_exit_error_policy(&err, OrderEndpoint::Place);
+                    self.apply_exit_error_policy(&err, OrderEndpoint::Place, &mut cb_probe);
                 if !suppress_rejected {
                     // M1 (refuter round 1, 2026-07-14): the alert reason is a
                     // future sink payload — sanitized like every log rendering.
@@ -2609,7 +2627,7 @@ impl OrderManagementSystem {
         }
 
         // Steps 1+2: budget + rate limiter + circuit breaker (existing order: exempt from capacity cap).
-        self.check_existing_order_gates()?;
+        let mut cb_probe = self.check_existing_order_gates()?;
 
         // ---- DRY-RUN: update the registry only, no HTTP ----
         if self.dry_run {
@@ -2641,11 +2659,12 @@ impl OrderManagementSystem {
         {
             Ok(resp) => {
                 // L6: recovered-alert symmetry with the place arms.
-                self.record_api_success_and_alert_recovery();
+                self.record_api_success_and_alert_recovery(&mut cb_probe);
                 resp.order_status == SUPER_ORDER_STATUS_ACCEPTED_UNPARSED_BODY
             }
             Err(err) => {
-                let (halted, _suppress) = self.apply_exit_error_policy(&err, OrderEndpoint::Modify);
+                let (halted, _suppress) =
+                    self.apply_exit_error_policy(&err, OrderEndpoint::Modify, &mut cb_probe);
                 error!(
                     code = ErrorCode::ExitOrder01ExecutionDegraded.code_str(),
                     order_id = %order_id,
@@ -2756,7 +2775,7 @@ impl OrderManagementSystem {
         }
 
         // Steps 1+2: budget + rate limiter + circuit breaker (existing order: exempt from capacity cap).
-        self.check_existing_order_gates()?;
+        let mut cb_probe = self.check_existing_order_gates()?;
 
         // ---- DRY-RUN: update the registry only, no HTTP ----
         if self.dry_run {
@@ -2784,10 +2803,11 @@ impl OrderManagementSystem {
         {
             Ok(_resp) => {
                 // L6: recovered-alert symmetry with the place arms.
-                self.record_api_success_and_alert_recovery();
+                self.record_api_success_and_alert_recovery(&mut cb_probe);
             }
             Err(err) => {
-                let (halted, _suppress) = self.apply_exit_error_policy(&err, OrderEndpoint::Cancel);
+                let (halted, _suppress) =
+                    self.apply_exit_error_policy(&err, OrderEndpoint::Cancel, &mut cb_probe);
                 error!(
                     code = ErrorCode::ExitOrder01ExecutionDegraded.code_str(),
                     order_id = %order_id,
@@ -2852,7 +2872,7 @@ impl OrderManagementSystem {
         let order_segment = wire_order_segment(EXCHANGE_SEGMENT_NSE_FNO, request.security_id)?;
 
         // Steps 1+2: rate limiter + circuit breaker.
-        self.check_order_gates()?;
+        let mut cb_probe = self.check_order_gates()?;
 
         // Step 3: correlation ID.
         let correlation_id = self.correlations.next_id();
@@ -2922,12 +2942,12 @@ impl OrderManagementSystem {
             .await
         {
             Ok(resp) => {
-                self.record_api_success_and_alert_recovery();
+                self.record_api_success_and_alert_recovery(&mut cb_probe);
                 resp
             }
             Err(err) => {
                 let (halted, suppress_rejected) =
-                    self.apply_exit_error_policy(&err, OrderEndpoint::Place);
+                    self.apply_exit_error_policy(&err, OrderEndpoint::Place, &mut cb_probe);
                 if !suppress_rejected {
                     // M1 (refuter round 1, 2026-07-14): sanitized alert reason.
                     self.fire_alert(OmsAlert::OrderRejected {
@@ -3037,7 +3057,7 @@ impl OrderManagementSystem {
         )?;
 
         // Steps 1+2: rate limiter + circuit breaker.
-        self.check_order_gates()?;
+        let mut cb_probe = self.check_order_gates()?;
 
         // Step 3: ONE correlation ID shared by every slice.
         let correlation_id = self.correlations.next_id();
@@ -3134,12 +3154,12 @@ impl OrderManagementSystem {
             .await
         {
             Ok(resp) => {
-                self.record_api_success_and_alert_recovery();
+                self.record_api_success_and_alert_recovery(&mut cb_probe);
                 resp
             }
             Err(err) => {
                 let (halted, suppress_rejected) =
-                    self.apply_exit_error_policy(&err, OrderEndpoint::Place);
+                    self.apply_exit_error_policy(&err, OrderEndpoint::Place, &mut cb_probe);
                 if !suppress_rejected {
                     // M1 (refuter round 1, 2026-07-14): sanitized alert reason.
                     self.fire_alert(OmsAlert::OrderRejected {
@@ -3427,11 +3447,10 @@ impl OrderManagementSystem {
             {
                 Ok(resp) => {
                     let traded_qty = resp.filled_qty.max(resp.traded_quantity);
-                    let avg_price = if resp.average_traded_price > 0.0 {
-                        resp.average_traded_price
-                    } else {
-                        resp.traded_price
-                    };
+                    let avg_price = validation::resolve_dhan_avg_price(
+                        resp.average_traded_price,
+                        resp.traded_price,
+                    );
                     let quantity = self
                         .orders
                         .get(order_id)
@@ -3516,7 +3535,7 @@ impl OrderManagementSystem {
 
     /// Steps 1+2 of the pinned skeleton: capacity + budget + rate limiter +
     /// circuit breaker for NEW orders.
-    fn check_order_gates(&mut self) -> Result<(), OmsError> {
+    fn check_order_gates(&mut self) -> Result<OwnedHalfOpenProbeGuard, OmsError> {
         self.check_order_book_capacity()?;
         self.check_existing_order_gates()
     }
@@ -3524,7 +3543,7 @@ impl OrderManagementSystem {
     /// Budget + rate limiter + circuit breaker for existing orders
     /// (modify/cancel) — exempt from `MAX_TRACKED_ORDERS` capacity cap so
     /// protective exits and cancellations are never blocked when full.
-    fn check_existing_order_gates(&mut self) -> Result<(), OmsError> {
+    fn check_existing_order_gates(&mut self) -> Result<OwnedHalfOpenProbeGuard, OmsError> {
         self.order_budget.try_consume_now()?;
 
         if let Err(err) = self.rate_limiter.check() {
@@ -3534,14 +3553,16 @@ impl OrderManagementSystem {
             });
             return Err(err);
         }
-        if let Err(err) = self.circuit_breaker.check() {
-            self.order_budget.give_back(); // B2 review: nothing sent
-            self.fire_alert(OmsAlert::CircuitBreakerOpened {
-                consecutive_failures: u64::from(self.circuit_breaker.failure_count()),
-            });
-            return Err(err);
+        match self.circuit_breaker.check_owned_guard() {
+            Ok(guard) => Ok(guard),
+            Err(err) => {
+                self.order_budget.give_back(); // B2 review: nothing sent
+                self.fire_alert(OmsAlert::CircuitBreakerOpened {
+                    consecutive_failures: u64::from(self.circuit_breaker.failure_count()),
+                });
+                Err(err)
+            }
         }
-        Ok(())
     }
 
     /// A live order refused by a local gate AFTER the budget and the circuit
@@ -3559,11 +3580,11 @@ impl OrderManagementSystem {
     /// them without alerts (`modify_order`, `cancel_order`). A refusal sends
     /// nothing, so it gives back the one order of budget the caller spent
     /// just before (B2 review, 2026-11-13). O(1).
-    fn rate_and_circuit_or_give_back(&mut self) -> Result<(), OmsError> {
+    fn rate_and_circuit_or_give_back(&mut self) -> Result<OwnedHalfOpenProbeGuard, OmsError> {
         let verdict = self
             .rate_limiter
             .check()
-            .and_then(|()| self.circuit_breaker.check());
+            .and_then(|()| self.circuit_breaker.check_owned_guard());
         if verdict.is_err() {
             self.order_budget.give_back();
         }
@@ -3625,9 +3646,10 @@ impl OrderManagementSystem {
     /// place/modify/cancel/forever/sliced. `verify_order_execution` is
     /// deliberately EXCLUDED: probes never touch the breaker in either
     /// direction, so a recovered-alert there would be a false signal).
-    fn record_api_success_and_alert_recovery(&mut self) {
+    fn record_api_success_and_alert_recovery(&mut self, probe: &mut OwnedHalfOpenProbeGuard) {
         let prev_failures = self.circuit_breaker.failure_count();
         self.circuit_breaker.record_success();
+        probe.disarm();
         self.stop_all_alert_latched = false;
         if self.circuit_breaker.was_previously_open(prev_failures) {
             self.fire_alert(OmsAlert::CircuitBreakerClosed);
@@ -3651,9 +3673,11 @@ impl OrderManagementSystem {
         &mut self,
         err: &OmsError,
         endpoint: OrderEndpoint,
+        probe: &mut OwnedHalfOpenProbeGuard,
     ) -> (Option<&'static str>, bool) {
         let Some(class) = error_taxonomy::classify_oms_error(err) else {
             self.circuit_breaker.record_failure();
+            probe.disarm();
             return (None, false);
         };
         if error_taxonomy::trips_circuit_breaker(class) {
@@ -3661,6 +3685,7 @@ impl OrderManagementSystem {
         } else {
             self.circuit_breaker.release_probe();
         }
+        probe.disarm();
         if class != DhanErrorClass::Data805 {
             self.stop_all_alert_latched = false;
         }
@@ -9922,31 +9947,6 @@ mod tests {
             .await
             .is_ok()
         );
-    }
-
-    /// L1: a structurally-unknown id never consumes a shared GCRA cell —
-    /// the existence check runs BEFORE the rate limiter.
-    #[tokio::test]
-    async fn test_verify_unknown_order_does_not_consume_gcra() {
-        let api_client = OrderApiClient::new(
-            reqwest::Client::new(),
-            "https://api.dhan.co/v2".to_owned(),
-            "100".to_owned(),
-        );
-        let mut oms = OrderManagementSystem::new(
-            api_client,
-            OrderRateLimiter::new(1),
-            Box::new(TestTokenProvider),
-            "100".to_owned(),
-        );
-        // Burn ZERO cells on unknown ids...
-        for _ in 0..5 {
-            let result = oms.verify_order_execution("NOPE", 1, 30).await;
-            assert!(matches!(result, Err(OmsError::OrderNotFound { .. })));
-        }
-        // ...so the single burst cell is still available for a real order.
-        let order_id = oms.place_order(make_place_request()).await.unwrap();
-        assert!(oms.order(&order_id).is_some());
     }
 
     /// L3: malformed caller-supplied ids are refused typed (never

@@ -88,15 +88,14 @@ fn test_regression_is_mid_session_exit_at_1845_on_a_muhurat_date_withholds() {
     );
     assert_eq!(
         muhurat_exit_window(ist(2026, 11, 8, 18, 45, 0)),
-        Some((18 * 3_600, 19 * 3_600 + 30 * 60))
+        Some((18 * 3_600, 19 * 3_600))
     );
     assert_eq!(muhurat_exit_window(ist(2026, 11, 9, 18, 45, 0)), None);
 }
 
-/// Audit round 2 (2026-11-14): the fold admits Muhurat trades over the fixed
-/// `[18:00, 19:30)` window whatever the configured times, so an exit after
-/// an 18:00 to 19:00 session withholds until 19:30, as an exit at 15:32
-/// withholds on a regular day; from 19:30 it force-seals.
+/// Wave-32 F-3: configured Muhurat session times align 1:1 with
+/// `MultiTfAggregator`, `ClosePlan`, and `brutex_export_boot`: an 18:00-19:00
+/// session withholds across `[18:00, 19:00)` and force-seals from `19:00:00`.
 #[test]
 fn test_muhurat_exit_window_ends_where_the_fold_stops_admitting() {
     install_calendar();
@@ -104,14 +103,11 @@ fn test_muhurat_exit_window_ends_where_the_fold_stops_admitting() {
     assert!(is_mid_session_exit_at(ist(2026, 11, 8, 18, 0, 0)));
     assert!(is_mid_session_exit_at(ist(2026, 11, 8, 18, 59, 59)));
     assert!(
-        is_mid_session_exit_at(ist(2026, 11, 8, 19, 2, 0)),
-        "19:02 after a 19:00 close: the fold still takes the session's trades"
+        !is_mid_session_exit_at(ist(2026, 11, 8, 19, 0, 0)),
+        "from the configured 19:00 end an exit force-seals"
     );
-    assert!(is_mid_session_exit_at(ist(2026, 11, 8, 19, 29, 59)));
-    assert!(
-        !is_mid_session_exit_at(ist(2026, 11, 8, 19, 30, 0)),
-        "from the fold's 19:30 end an exit force-seals"
-    );
+    assert!(!is_mid_session_exit_at(ist(2026, 11, 8, 19, 2, 0)));
+    assert!(!is_mid_session_exit_at(ist(2026, 11, 8, 19, 30, 0)));
 }
 
 /// A Muhurat session inside the regular day is not widened to the evening:
@@ -150,40 +146,42 @@ fn test_the_regular_window_is_unchanged_on_every_kind_of_date() {
     }
 }
 
-/// Audit round 4 (2026-11-14): the exit window is where the fold admits,
-/// never the configured times. An 18:15 to 19:45 session withholds from the
-/// fold's 18:00 open (the pre-open packets fold from there, so an exit at
-/// 18:10 must not force-seal buckets missing the session) and force-seals
-/// from its 19:30 close (an exit at 19:35 must not withhold buckets nothing
-/// can complete).
+/// Wave-32 F-3: an 18:15 to 19:45 configured Muhurat session aligns 1:1 with
+/// `MultiTfAggregator`: force-seals before 18:15, withholds through 19:44:59
+/// (including 19:35, never truncating live candles at 19:30), and force-seals
+/// at 19:45:00.
 #[test]
 fn test_regression_a_muhurat_session_past_the_fold_is_cut_to_the_fold() {
     install_calendar();
     assert_eq!(
         muhurat_exit_window(ist(2026, 11, 15, 18, 45, 0)),
-        Some((18 * 3_600, 19 * 3_600 + 30 * 60))
+        Some((18 * 3_600 + 15 * 60, 19 * 3_600 + 45 * 60))
     );
     assert!(!is_mid_session_exit_at(ist(2026, 11, 15, 17, 59, 59)));
-    assert!(
-        is_mid_session_exit_at(ist(2026, 11, 15, 18, 10, 0)),
-        "18:10 before an 18:15 start: the fold opened buckets at 18:00"
-    );
+    assert!(!is_mid_session_exit_at(ist(2026, 11, 15, 18, 10, 0)));
+    assert!(is_mid_session_exit_at(ist(2026, 11, 15, 18, 15, 0)));
     assert!(is_mid_session_exit_at(ist(2026, 11, 15, 19, 29, 59)));
     assert!(
-        !is_mid_session_exit_at(ist(2026, 11, 15, 19, 35, 0)),
-        "19:35 before a 19:45 end: the fold closed at 19:30, force-seal"
+        is_mid_session_exit_at(ist(2026, 11, 15, 19, 35, 0)),
+        "19:35 inside configured 18:15-19:45 session: withhold"
     );
+    assert!(!is_mid_session_exit_at(ist(2026, 11, 15, 19, 45, 0)));
 }
 
-/// A daytime session running past 15:45 adds nothing after the fold's 15:45
-/// close: an exit at 15:45 force-seals.
+/// Wave-32 F-3: a configured 14:30 to 16:00 Muhurat session extends past the
+/// 15:45 regular persist close, so `[14:30, 16:00)` is preserved: exits from
+/// 15:45 to 15:59:59 withhold, and 16:00:00 force-seals.
 #[test]
 fn test_regression_a_daytime_muhurat_session_past_1540_force_seals_after_1540() {
     install_calendar();
-    assert_eq!(muhurat_exit_window(ist(2026, 11, 22, 15, 45, 0)), None);
+    assert_eq!(
+        muhurat_exit_window(ist(2026, 11, 22, 15, 45, 0)),
+        Some((14 * 3_600 + 30 * 60, 16 * 3_600))
+    );
     assert!(is_mid_session_exit_at(ist(2026, 11, 22, 15, 44, 59)));
-    assert!(!is_mid_session_exit_at(ist(2026, 11, 22, 15, 45, 0)));
-    assert!(!is_mid_session_exit_at(ist(2026, 11, 22, 15, 59, 59)));
+    assert!(is_mid_session_exit_at(ist(2026, 11, 22, 15, 45, 0)));
+    assert!(is_mid_session_exit_at(ist(2026, 11, 22, 15, 59, 59)));
+    assert!(!is_mid_session_exit_at(ist(2026, 11, 22, 16, 0, 0)));
 }
 
 /// IST day number (IST epoch seconds / 86,400) of `y-mo-d`.
@@ -221,10 +219,11 @@ fn exit_at_1542_still_force_seals() {
     );
 }
 
-/// Plan item PR23: on a trading day with a Muhurat evening, the 15:49 close
-/// seal never reaches an evening bucket; the evening's own term starts at
-/// the fold's evening end (19:30) plus the delay. A weekend Muhurat date keeps
-/// the regular term too (the fold admits 09:00-15:45 by time of day).
+/// Plan item PR23 + Wave-32 F-3: on a trading day with a configured 18:00-19:00
+/// Muhurat evening, the 15:49 close seal never reaches an evening bucket; the
+/// evening's own term starts at the configured 19:00 end plus the 245s delay
+/// (19:04:05 -> cutoff 20:00:00). A weekend Muhurat date keeps the regular
+/// term too (the fold admits 09:00-15:45 by time of day).
 #[test]
 fn muhurat_evening_bucket_not_sealed_at_1544() {
     install_calendar();
@@ -244,14 +243,14 @@ fn muhurat_evening_bucket_not_sealed_at_1544() {
         let end = tf.bucket_end(tf.bucket_start(evening_open));
         assert!(end > cutoff, "{tf:?} evening bucket must stay open");
     }
-    // During the evening, before its end + delay: still the regular term.
+    // During the evening, before configured end (19:00) + 245s delay: still regular term.
     assert_eq!(
-        plan.cutoff(secs(2026, 11, 11, 19, 34, 4), secs(2026, 11, 11, 19, 29, 0)),
+        plan.cutoff(secs(2026, 11, 11, 19, 4, 4), secs(2026, 11, 11, 18, 59, 0)),
         cutoff
     );
     assert_eq!(
-        plan.cutoff(secs(2026, 11, 11, 19, 34, 5), secs(2026, 11, 11, 19, 29, 0)),
-        secs(2026, 11, 11, 20, 30, 0)
+        plan.cutoff(secs(2026, 11, 11, 19, 4, 5), secs(2026, 11, 11, 18, 59, 0)),
+        secs(2026, 11, 11, 20, 0, 0)
     );
     // A weekend Muhurat date with an evening session (Sunday 2026-11-08,
     // synthetic 18:00-19:00): the fold still admits 09:00-15:45 by time of
@@ -264,36 +263,64 @@ fn muhurat_evening_bucket_not_sealed_at_1544() {
         secs(2026, 11, 8, 16, 45, 0)
     );
     assert_eq!(
-        sunday.cutoff(secs(2026, 11, 8, 19, 34, 5), secs(2026, 11, 8, 18, 30, 0)),
-        secs(2026, 11, 8, 20, 30, 0)
+        sunday.cutoff(secs(2026, 11, 8, 19, 4, 5), secs(2026, 11, 8, 18, 30, 0)),
+        secs(2026, 11, 8, 20, 0, 0)
     );
 }
 
-/// PR23 review (2026-11-22): the shipped 2026 shape, a DAYTIME Muhurat on a
-/// non-trading date (Sunday, 14:05-15:40), gets the close seal at 15:49:05.
-/// Before, the plan held the regular session only on a trading day and the
-/// daytime session gives no evening window, so the plan was empty and that
-/// day's last bars waited for the shutdown seal.
+/// PR23 review (2026-11-22) + Wave-32 F-3: the shipped 2026 shape, a DAYTIME
+/// Muhurat on a non-trading date (Sunday 2026-11-29, 14:05-15:40, wholly inside
+/// 09:00-15:45), gets the regular close seal at 15:49:05; a daytime Muhurat
+/// extending past 15:45 (2026-11-22, 14:30-16:00) keeps its configured window
+/// and seals at 16:04:05 without prematurely sealing `[14:30, 16:00)` buckets.
 #[test]
 fn test_regression_weekend_daytime_muhurat_gets_the_close_seal() {
     install_calendar();
-    for (d, h, m) in [(29, 14, 20), (22, 14, 35)] {
-        let (plan, missing) = ClosePlan::for_installed_calendar(ist_day(2026, 11, d));
-        assert!(!missing);
-        assert_eq!(plan.sessions().len(), 1, "2026-11-{d}: the regular session");
-        let watermark = secs(2026, 11, d, 15, 39, 50);
-        assert_eq!(plan.cutoff(secs(2026, 11, d, 15, 49, 4), watermark), 0);
-        assert_eq!(
-            plan.cutoff(secs(2026, 11, d, 15, 49, 5), watermark),
-            secs(2026, 11, d, 16, 45, 0),
-            "2026-11-{d}: the close seal runs on a weekend daytime Muhurat"
-        );
-        // A trade early in the session is enough.
-        assert_eq!(
-            plan.cutoff(secs(2026, 11, d, 15, 50, 0), secs(2026, 11, d, h, m, 0)),
-            secs(2026, 11, d, 16, 45, 0)
-        );
-    }
+    let (plan, missing) = ClosePlan::for_installed_calendar(ist_day(2026, 11, 29));
+    assert!(!missing);
+    assert_eq!(plan.sessions().len(), 1, "2026-11-29: the regular session");
+    let watermark = secs(2026, 11, 29, 15, 39, 50);
+    assert_eq!(plan.cutoff(secs(2026, 11, 29, 15, 49, 4), watermark), 0);
+    assert_eq!(
+        plan.cutoff(secs(2026, 11, 29, 15, 49, 5), watermark),
+        secs(2026, 11, 29, 16, 45, 0),
+        "2026-11-29: the close seal runs on a weekend daytime Muhurat"
+    );
+    assert_eq!(
+        plan.cutoff(secs(2026, 11, 29, 15, 50, 0), secs(2026, 11, 29, 14, 20, 0)),
+        secs(2026, 11, 29, 16, 45, 0)
+    );
+
+    // Extended daytime Muhurat (14:30-16:00) overlaps [09:00, 15:45): merged
+    // in place into one continuous [09:00, 16:00) session (no premature seal at
+    // 15:49:05; closes cleanly at 16:04:05 -> 17:00:00).
+    let (ext, missing) = ClosePlan::for_installed_calendar(ist_day(2026, 11, 22));
+    assert!(!missing);
+    assert_eq!(ext.sessions().len(), 1);
+    assert_eq!(
+        ext.sessions()[0],
+        (secs(2026, 11, 22, 9, 0, 0), secs(2026, 11, 22, 16, 0, 0)),
+        "overlapping [09:00, 15:45) + [14:30, 16:00) merge into [09:00, 16:00)"
+    );
+    assert_eq!(
+        ext.cutoff(
+            secs(2026, 11, 22, 15, 49, 5),
+            secs(2026, 11, 22, 15, 39, 50)
+        ),
+        0,
+        "merged [09:00, 16:00) session must not prematurely seal at 15:49:05"
+    );
+    assert_eq!(
+        ext.cutoff(secs(2026, 11, 22, 16, 4, 4), secs(2026, 11, 22, 15, 55, 0)),
+        0,
+        "one second before 16:04:05 close-seal delay must stay open"
+    );
+    assert_eq!(
+        ext.cutoff(secs(2026, 11, 22, 16, 4, 5), secs(2026, 11, 22, 15, 55, 0)),
+        secs(2026, 11, 22, 17, 0, 0),
+        "merged [09:00, 16:00) session close-seals cleanly at 16:04:05"
+    );
+
     // A plain Saturday (a mock trading day folds trades the same way): the
     // term runs only once a trade of the day was folded.
     let (saturday, _) = ClosePlan::for_installed_calendar(ist_day(2026, 11, 14));

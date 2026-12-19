@@ -50,7 +50,7 @@ for scan_path in $FINANCIAL_PATHS; do
     # Find financial pub fn declarations (with exemption check)
     financial_fns=$(awk '
       /^[[:space:]]*\/\/ FINANCIAL-TEST-EXEMPT:/ { exempt=1; next }
-      /^[[:space:]]*(pub|pub\(crate\)) (async )?fn / {
+      /^[[:space:]]*(pub|pub\(crate\)) (async |const |unsafe )*fn / {
         if (exempt) { exempt=0; next }
         print NR": "$0
         exempt=0
@@ -72,7 +72,7 @@ for scan_path in $FINANCIAL_PATHS; do
       TOTAL_FINANCIAL_FNS=$((TOTAL_FINANCIAL_FNS + 1))
 
       # Check 1: Has at least one standard test
-      has_test=$(grep -r "#\[test\]" "$PROJECT_DIR/$crate_dir" --include='*.rs' -l 2>/dev/null | \
+      has_test=$(grep -rE "#\[(tokio::)?test\]" "$PROJECT_DIR/$crate_dir" --include='*.rs' -l 2>/dev/null | \
         xargs grep -l "fn test_.*${fn_name}\|test.*${fn_name}" 2>/dev/null || true)
 
       if [ -z "$has_test" ]; then
@@ -81,10 +81,10 @@ for scan_path in $FINANCIAL_PATHS; do
       fi
 
       # Check 2: Has property-based OR boundary test
-      has_proptest=$(grep -r "proptest!\|#\[proptest\]\|quickcheck\|#\[quickcheck\]" "$PROJECT_DIR/$crate_dir" --include='*.rs' 2>/dev/null | \
-        grep -i "$fn_name" || true)
+      has_proptest=$(grep -rl "proptest!\|#\[proptest\]\|quickcheck!\|#\[quickcheck\]" "$PROJECT_DIR/$crate_dir" --include='*.rs' 2>/dev/null | \
+        xargs -r sed -s -n '/proptest!\|#\[proptest\]\|quickcheck!\|#\[quickcheck\]/,$p' 2>/dev/null | grep -i "$fn_name" | head -n1 || true)
 
-      has_boundary=$(grep -r "#\[test\]" "$PROJECT_DIR/$crate_dir" --include='*.rs' -A1 2>/dev/null | \
+      has_boundary=$(grep -rE "#\[(tokio::)?test\]" "$PROJECT_DIR/$crate_dir" --include='*.rs' -A1 2>/dev/null | \
         grep -iE "fn test_.*${fn_name}.*(boundary|edge|limit|overflow|underflow|min_val|max_val|zero|negative|saturat|extreme|f32_max|f64_max|i32_max|u32_max|huge|tiny)" || true)
 
       if [ -z "$has_proptest" ] && [ -z "$has_boundary" ]; then

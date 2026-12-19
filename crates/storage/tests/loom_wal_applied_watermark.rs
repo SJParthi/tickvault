@@ -140,6 +140,130 @@ mod loom_tests {
             "loom must explore ack-after-suspicion-entry"
         );
     }
+
+    /// Wave-32 F01: proves that exiting suspicion via `note_questdb_probe(true)`
+    /// NEVER opens a visibility window where `is_sink_suspect() == false` or
+    /// `clean_probe_count()` incremented while the exit range covering parked
+    /// acks is missing from `snapshot()`.
+    #[test]
+    fn loom_suspicion_exit_installs_ranges_before_clearing_suspect_and_bumping_clean_probes() {
+        static EXECUTIONS: AtomicUsize = AtomicUsize::new(0);
+        static SAW_PRE_EXIT: AtomicUsize = AtomicUsize::new(0);
+        static SAW_POST_EXIT: AtomicUsize = AtomicUsize::new(0);
+
+        loom::model(|| {
+            EXECUTIONS.fetch_add(1, Ordering::Relaxed);
+            let wm = Arc::new(AppliedWatermark::new());
+            let base = 10 * REPLAY_REORDER_SLACK_SEQ;
+            let parked_seq = 20 * REPLAY_REORDER_SLACK_SEQ;
+            wm.note_ticks_acked(base);
+            wm.note_questdb_probe(true);
+            wm.note_questdb_probe(false);
+            wm.note_ticks_acked(parked_seq);
+            let clean_before = wm.clean_probe_count();
+
+            let t_exit = Arc::clone(&wm);
+            let exit_handle = thread::spawn(move || {
+                t_exit.note_questdb_probe(true);
+            });
+
+            let t_reader = Arc::clone(&wm);
+            let reader_handle = thread::spawn(move || {
+                let suspect = t_reader.is_sink_suspect();
+                let clean_now = t_reader.clean_probe_count();
+                let snap = t_reader.snapshot();
+                if !suspect || clean_now > clean_before {
+                    SAW_POST_EXIT.fetch_add(1, Ordering::Relaxed);
+                    assert!(
+                        snap.range_has_unapplied(parked_seq, parked_seq),
+                        "Wave-32 F01 violation: observed post-exit state (suspect={suspect}, clean={clean_now}>{clean_before}) without parked exit range: {snap:?}"
+                    );
+                } else {
+                    SAW_PRE_EXIT.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+
+            exit_handle.join().expect("exit thread");
+            reader_handle.join().expect("reader thread");
+
+            let final_snap = wm.snapshot();
+            assert!(
+                final_snap.range_has_unapplied(parked_seq, parked_seq),
+                "parked ack must remain covered after exit: {final_snap:?}"
+            );
+        });
+
+        assert!(
+            EXECUTIONS.load(Ordering::Relaxed) > 1,
+            "loom must explore multiple suspicion-exit interleavings"
+        );
+        assert!(
+            SAW_PRE_EXIT.load(Ordering::Relaxed) > 0,
+            "loom must observe pre-exit state on the reader thread"
+        );
+        assert!(
+            SAW_POST_EXIT.load(Ordering::Relaxed) > 0,
+            "loom must observe post-exit state on the reader thread"
+        );
+    }
+
+    /// Wave-32 F01: proves that a concurrent `note_ticks_acked` racing
+    /// `note_questdb_probe(true)` (suspicion exit under `ack_gate -> ranges`)
+    /// never deadlocks and ALWAYS preserves coverage of both parked and racing acks.
+    #[test]
+    fn loom_suspicion_exit_racing_ack_never_deadlocks_or_loses_coverage() {
+        static ACK_BEFORE_EXIT: AtomicUsize = AtomicUsize::new(0);
+        static ACK_AFTER_EXIT: AtomicUsize = AtomicUsize::new(0);
+
+        loom::model(|| {
+            let wm = Arc::new(AppliedWatermark::new());
+            let base = 10 * REPLAY_REORDER_SLACK_SEQ;
+            let parked_seq = 20 * REPLAY_REORDER_SLACK_SEQ;
+            let post_seq = 30 * REPLAY_REORDER_SLACK_SEQ;
+            wm.note_ticks_acked(base);
+            wm.note_questdb_probe(true);
+            wm.note_questdb_probe(false);
+            wm.note_ticks_acked(parked_seq);
+
+            let t_exit = Arc::clone(&wm);
+            let exit_handle = thread::spawn(move || {
+                t_exit.note_questdb_probe(true);
+            });
+
+            let t_ack = Arc::clone(&wm);
+            let ack_handle = thread::spawn(move || {
+                t_ack.note_ticks_acked(post_seq);
+            });
+
+            exit_handle.join().expect("exit thread");
+            ack_handle.join().expect("ack thread");
+
+            let final_snap = wm.snapshot();
+            assert!(
+                final_snap.range_has_unapplied(parked_seq, parked_seq),
+                "parked ack must stay covered after exit + racing ack: {final_snap:?}"
+            );
+            if final_snap.hwm_ticks >= post_seq {
+                ACK_AFTER_EXIT.fetch_add(1, Ordering::Relaxed);
+            } else {
+                ACK_BEFORE_EXIT.fetch_add(1, Ordering::Relaxed);
+                assert_eq!(final_snap.hwm_ticks, base);
+                assert!(
+                    final_snap.range_has_unapplied(post_seq, post_seq),
+                    "ack that parked before exit must be covered by the exit range: {final_snap:?}"
+                );
+            }
+        });
+
+        assert!(
+            ACK_BEFORE_EXIT.load(Ordering::Relaxed) > 0,
+            "loom must explore ack-before-exit"
+        );
+        assert!(
+            ACK_AFTER_EXIT.load(Ordering::Relaxed) > 0,
+            "loom must explore ack-after-exit"
+        );
+    }
 }
 
 #[cfg(not(feature = "loom"))]

@@ -972,4 +972,18 @@ mod tests {
         assert!(ordered_export_slices("2026-99-99").is_none());
         assert!(ordered_export_slices("2026-11-15T25").is_none());
     }
+
+    #[test]
+    fn test_order_key_leads_with_ts_boundary_empty_prefix_and_comma() {
+        assert!(order_key_leads_with_ts("ts"));
+        assert!(order_key_leads_with_ts("ts, security_id"));
+        assert!(order_key_leads_with_ts("ts,"));
+        assert!(!order_key_leads_with_ts(""));
+        assert!(!order_key_leads_with_ts("t"));
+        assert!(!order_key_leads_with_ts("ts_ns"));
+        assert!(!order_key_leads_with_ts("ts desc"));
+        assert!(!order_key_leads_with_ts("TS"));
+        assert!(!order_key_leads_with_ts(" ts"));
+        assert!(!order_key_leads_with_ts("security_id, ts"));
+    }
 }

@@ -7787,15 +7787,7 @@ fn try_emit_subscription_audit(
     tx: &tokio::sync::mpsc::Sender<WsSubscriptionAuditEvent>,
     event: WsSubscriptionAuditEvent,
 ) -> bool {
-    if tx.try_send(event).is_ok() {
-        return true;
-    }
-    metrics::counter!(
-        "tv_ws_event_audit_dropped_total",
-        "reason" => SUBSCRIPTION_AUDIT_DROP_REASON
-    )
-    .increment(1);
-    false
+    super::audit_drop_latch::try_send_subscription_audit(tx, event)
 }
 
 /// A [`SubscribeInstrument`] as the audit row's composite instrument key.
@@ -8572,10 +8564,7 @@ impl FrameSink for WalRingSink {
         // and must never stall a socket. The drop is COUNTED rather than
         // swallowed — a silently lost audit row is the same false-OK the
         // whole table exists to prevent.
-        if tx.try_send(event).is_err() {
-            metrics::counter!("tv_ws_event_audit_dropped_total", "reason" => "live_feed_lifecycle")
-                .increment(1);
-        }
+        let _ = super::audit_drop_latch::try_send_lifecycle_audit(tx, event);
     }
 
     fn accept(&self, frame: Bytes) -> FrameSinkOutcome {

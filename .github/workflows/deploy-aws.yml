@@ -97,6 +97,7 @@ jobs:
   preflight:
     name: Preflight — check bootstrap secrets
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     # Read-only API access for the two checks below (audit PR36b). This job
     # assumes no AWS role, so it needs no id-token.
     permissions:
@@ -222,6 +223,7 @@ jobs:
     # compile complexity for native deps (aws-lc-rs, ring, jemalloc).
     name: Build release binary (ARM64)
     runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
     needs: preflight
     if: needs.preflight.outputs.bootstrap_ready == 'true'
     outputs:
@@ -420,6 +422,7 @@ jobs:
   guard_market_hours:
     name: Market-hours guard
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     needs: [preflight, build]
     if: needs.preflight.outputs.bootstrap_ready == 'true'
     outputs:
@@ -507,6 +510,7 @@ jobs:
   deploy:
     name: Deploy to EC2
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     needs: [preflight, build, guard_market_hours]
     # deploy_allowed gate (2026-07-17): on an in-window MAIN-BRANCH push run
     # the guard now exits GREEN with deploy_allowed=false (deferred no-op)

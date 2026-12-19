@@ -395,11 +395,26 @@ fn ring_covers(slot: &Slot, cum: u32, ltt: u32, conn: u8) -> bool {
     if conn == u8::MAX {
         return false;
     }
+    let ltt_day = (ltt > 0).then(|| crate::spot_price_store::ist_day_of(ltt));
     (0..FINGERPRINT_RING).any(|i| {
+        if slot.fp_filled & (1u32 << i) == 0 {
+            return false;
+        }
         let other = slot.fp_conn[i] != conn && slot.fp_conn[i] != u8::MAX;
-        let step = cum.wrapping_sub(slot.fp_cum[i]) as i32;
-        let packet_is_newer = step > 0 || (step == 0 && ltt > slot.fp_ltt[i]);
-        slot.fp_filled & (1u32 << i) != 0 && other && packet_is_newer
+        if !other {
+            return false;
+        }
+        let fp_ltt = slot.fp_ltt[i];
+        match (
+            ltt_day,
+            (fp_ltt > 0).then(|| crate::spot_price_store::ist_day_of(fp_ltt)),
+        ) {
+            (Some(d_pkt), Some(d_fp)) if d_pkt != d_fp => d_pkt > d_fp,
+            _ => {
+                let step = cum.wrapping_sub(slot.fp_cum[i]) as i32;
+                step > 0 || (step == 0 && ltt > fp_ltt)
+            }
+        }
     })
 }
 
@@ -570,6 +585,17 @@ impl BackupDedup {
         self.instruments.set(self.slots.len() as f64);
     }
 
+    /// Clears per-contract dedup state back to `Slot::fresh()` at an IST
+    /// midnight rollover while retaining the active backup table and slot
+    /// allocation (Wave-32 F-1).
+    ///
+    /// # Complexity
+    /// O(backup set), once per midnight rollover, zero allocation.
+    pub fn reset_daily(&mut self) {
+        self.slots.fill(Slot::fresh());
+        self.last_frame_millis = [0; TRACKED_CONNECTIONS];
+    }
+
     /// Switches to a new publication's table and state; with `carry`, the
     /// state of every contract in both sets is carried over (callers pass it
     /// only between publications of one IST day, and the replay only within
@@ -692,49 +718,80 @@ impl BackupDedup {
             let cum = tick.volume;
             let ltt = tick.exchange_timestamp;
             if slot.has_newest {
-                // Serial-number compare, so a u32 wrap of the vendor's
-                // cumulative reads as newer, not as a huge step back.
-                let step = cum.wrapping_sub(slot.newest_cum) as i32;
-                // Audit M2 (2026-10-04): older than the newest accepted, and
-                // not a copy of anything in the ring from the other socket. It
-                // is kept when `ring_covers` shows that socket never sent it
-                // (the fold refuses its stale cumulative for volume and keeps
-                // its price), else dropped as older.
-                let late = step < 0 || (step == 0 && ltt < slot.newest_ltt);
-                if late {
-                    // Its own ring, never the main one: a late packet evicting
-                    // a recent entry would let that entry's second copy
-                    // through as a duplicate (found by
-                    // `proptest_two_socket_interleave_never_double_counts`).
-                    if let Some(i) = second_copy_of(
-                        &slot.late,
-                        &slot.late_conn,
-                        slot.late_paired,
-                        fp,
-                        connection_index,
-                    ) {
-                        slot.late_paired |= 1u32 << i;
-                        self.dropped_identical.increment(1);
-                        return BackupVerdict::DropIdentical;
+                // `ParsedTick::exchange_timestamp` is IST epoch seconds (same
+                // domain as `spot_price_store::ist_day_of`). Compare IST days
+                // before cumulative volume so a new trading day resets high-
+                // water instead of dropping as `DropOlder`, and a prior-day
+                // connect snapshot never poisons today's high-water (Wave-32 F-1).
+                let day_cmp = if ltt > 0 && slot.newest_ltt > 0 {
+                    crate::spot_price_store::ist_day_of(ltt)
+                        .cmp(&crate::spot_price_store::ist_day_of(slot.newest_ltt))
+                } else {
+                    std::cmp::Ordering::Equal
+                };
+                match day_cmp {
+                    std::cmp::Ordering::Greater => {
+                        // Newer IST trading day: reset per-day high-water and
+                        // advance without dropping as DropOlder; retain `fps`
+                        // so a peer's in-flight identical twin of the prior
+                        // packet still counts as DropIdentical.
+                        slot.newest_cum = cum;
+                        slot.newest_ltt = ltt;
                     }
-                    if !ring_covers(slot, cum, ltt, connection_index) {
+                    std::cmp::Ordering::Less => {
+                        // Prior-day connect snapshot on a contract that already
+                        // saw today's ticks: never overwrite today's high-water
+                        // or pollute today's rings.
                         self.dropped_older.increment(1);
                         return BackupVerdict::DropOlder;
                     }
-                    let i = usize::from(slot.late_next) % LATE_FINGERPRINT_RING;
-                    slot.late[i] = fp;
-                    slot.late_conn[i] = connection_index;
-                    slot.late_paired &= !(1u32 << i);
-                    slot.late_next = ((i + 1) % LATE_FINGERPRINT_RING) as u8;
-                    slot.learn(connection_index);
-                    self.late_accepted.increment(1);
-                    return BackupVerdict::AcceptLate;
+                    std::cmp::Ordering::Equal => {
+                        // Serial-number compare, so a u32 wrap of the vendor's
+                        // cumulative reads as newer, not as a huge step back.
+                        let step = cum.wrapping_sub(slot.newest_cum) as i32;
+                        // Audit M2 (2026-10-04): older than the newest accepted,
+                        // and not a copy of anything in the ring from the other
+                        // socket. It is kept when `ring_covers` shows that
+                        // socket never sent it (the fold refuses its stale
+                        // cumulative for volume and keeps its price), else
+                        // dropped as older.
+                        let late = step < 0 || (step == 0 && ltt < slot.newest_ltt);
+                        if late {
+                            // Its own ring, never the main one: a late packet
+                            // evicting a recent entry would let that entry's
+                            // second copy through as a duplicate (found by
+                            // `proptest_two_socket_interleave_never_double_counts`).
+                            if let Some(i) = second_copy_of(
+                                &slot.late,
+                                &slot.late_conn,
+                                slot.late_paired,
+                                fp,
+                                connection_index,
+                            ) {
+                                slot.late_paired |= 1u32 << i;
+                                self.dropped_identical.increment(1);
+                                return BackupVerdict::DropIdentical;
+                            }
+                            if !ring_covers(slot, cum, ltt, connection_index) {
+                                self.dropped_older.increment(1);
+                                return BackupVerdict::DropOlder;
+                            }
+                            let i = usize::from(slot.late_next) % LATE_FINGERPRINT_RING;
+                            slot.late[i] = fp;
+                            slot.late_conn[i] = connection_index;
+                            slot.late_paired &= !(1u32 << i);
+                            slot.late_next = ((i + 1) % LATE_FINGERPRINT_RING) as u8;
+                            slot.learn(connection_index);
+                            self.late_accepted.increment(1);
+                            return BackupVerdict::AcceptLate;
+                        }
+                        if step > 0 {
+                            slot.newest_cum = cum;
+                        }
+                        // The newest trade time never goes backwards.
+                        slot.newest_ltt = slot.newest_ltt.max(ltt);
+                    }
                 }
-                if step > 0 {
-                    slot.newest_cum = cum;
-                }
-                // The newest trade time never goes backwards.
-                slot.newest_ltt = slot.newest_ltt.max(ltt);
             } else {
                 slot.has_newest = true;
                 slot.newest_cum = cum;

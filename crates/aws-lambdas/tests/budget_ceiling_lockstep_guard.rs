@@ -4,8 +4,8 @@
 //! `budget.tf limit_amount`, the one native action stops the prod box; the
 //! hard-stop-guard Lambda additionally disables the morning start cron.
 //! The native line must equal the EFFECTIVE guard/digest line of the current
-//! UTC month: $140 in November 2026 only (Quote 52, raised by Quote 59), $62 from December
-//! (Quote 54, 2026-11-11; it was $75 under Quote 37).
+//! UTC month: $140 in November 2026 only (Quote 52, raised by Quote 59), $54 from December
+//! (Quote 66, 2026-12-14, strictly <= ₹5,000/mo at ₹92.19/USD; was $62 under Quote 54 and $75 under Quote 37).
 //! Their configured $185 values preserve the October-only allowance and are
 //! clamped by UTC billing month. Four places encode these two roles:
 //!
@@ -31,13 +31,13 @@
 //! cannot catch that. This test can.
 //!
 //! Authority: `docs/claude-rules-full/project/daily-universe-scope-expansion-2026-05-27.md`
-//! §0 Quotes 13, 37, 45, 52 and 54 + §7; `.claude/rules/project/aws-budget.md`.
+//! §0 Quotes 13, 37, 45, 52, 54, 59 and 66 + §7; `.claude/rules/project/aws-budget.md`.
 
 #![cfg(test)]
 
 use std::path::{Path, PathBuf};
 
-use tickvault_aws_lambdas::budget_digest::BUDGET_USD;
+use tickvault_aws_lambdas::budget_digest::{BUDGET_USD, INR_PER_USD};
 use tickvault_aws_lambdas::hard_stop_guard::{
     DEFAULT_BUDGET_KILL_USD, NOVEMBER_2026_ALLOWANCE, NOVEMBER_2026_KILL_USD,
     OCTOBER_2026_ALLOWANCE, OCTOBER_2026_KILL_USD, SEPTEMBER_2026_ALLOWANCE,
@@ -94,14 +94,14 @@ fn hcl_quoted_number(body: &str, key: &str) -> f64 {
 
 /// Whether the native `limit_amount` in `budget.tf` is allowed in the UTC
 /// month `now_month`: from November 2026 exactly the line the hourly guard uses
-/// that month ($140 in November 2026 only, Quote 52/59; $62 from December, Quote 54). The refusal names the one-line fix and
+/// that month ($140 in November 2026 only, Quote 52/59; $54 from December, Quote 66). The refusal names the one-line fix and
 /// says the apply is still needed (2026-11-11 review 2: from 1 December every
 /// PR's All Green fails here until the follow-up lands, so the message must
 /// say exactly what to do). Pure.
 fn native_limit_verdict(tf_limit: f64, now_month: (i32, u32)) -> Result<(), String> {
     // Before November 2026 (CI never runs then again) only the two lines this
     // guard knows are accepted. From November 2026 the native line must EQUAL
-    // the line the hourly guard uses this month, so an early move to 62 in
+    // the line the hourly guard uses this month, so an early move to $54 in
     // November is refused as firmly as a late one in December (PR 2221 review).
     let expected = if now_month >= NOVEMBER_2026_ALLOWANCE {
         effective_budget_kill_usd(DEFAULT_BUDGET_KILL_USD, now_month.0, now_month.1)
@@ -123,14 +123,14 @@ fn native_limit_verdict(tf_limit: f64, now_month: (i32, u32)) -> Result<(), Stri
     }
     Err(format!(
         "the native limit (${tf_limit}) must be the standing ${expected}, or $140 only until \
-         the end of November 2026 (now {now_month:?}). Fix (Quote 52/54 follow-up, its own \
+         the end of November 2026 (now {now_month:?}). Fix (Quote 52/66 follow-up, its own \
          PR): set `limit_amount = \"{expected}\"` in deploy/aws/terraform/budget.tf, then run \
          the terraform apply; until the apply runs the native AWS stop stays at $140 and only \
          the Lambda's code clamp enforces ${expected}."
     ))
 }
 
-/// Native $62 from December 2026 (Quote 54; $140 during November 2026 only, Quote 52/59) must match the
+/// Native $54 from December 2026 (Quote 66; $140 during November 2026 only, Quote 52/59) must match the
 /// effective lines, while the three configured values retain the explicitly historical October allowance.
 #[test]
 fn budget_ceiling_agrees_across_all_four_sites() {
@@ -143,7 +143,7 @@ fn budget_ceiling_agrees_across_all_four_sites() {
         &read(&root.join("deploy/aws/terraform/budget-guards.tf")),
         "BUDGET_KILL_USD",
     );
-    // The native line is the standing $62 (Quote 54), or November 2026's $140 (Quote 52/59)
+    // The native line is the standing $54 (Quote 66), or November 2026's $140 (Quote 52/59)
     // while the current UTC month is no later than November 2026. This reads
     // the wall clock on purpose: from 1 December 2026 a native "140" fails the
     // build, so the one-month raise cannot quietly become the new normal.
@@ -381,4 +381,22 @@ fn native_limit_verdict_names_the_fix_from_december() {
     let early = native_limit_verdict(STANDING_BUDGET_KILL_USD, (2026, 11))
         .expect_err("$54 is refused in November 2026");
     assert!(early.contains("limit_amount = \"140\""), "{early}");
+}
+
+/// Wave-32 W32-A5-08 / Quote 66 hard invariant: the standing USD kill line
+/// multiplied by `budget_digest::INR_PER_USD` (92.19) must stay at or below
+/// ₹5,000/mo, and raising it by even $1 would breach ₹5,000/mo.
+#[test]
+fn standing_budget_kill_usd_stays_within_quote66_5000_inr_cap() {
+    let monthly_inr = STANDING_BUDGET_KILL_USD * INR_PER_USD;
+    assert!(
+        monthly_inr <= 5000.0,
+        "Quote 66 hard invariant violated: STANDING_BUDGET_KILL_USD (${STANDING_BUDGET_KILL_USD}) \
+         * INR_PER_USD ({INR_PER_USD}) = ₹{monthly_inr:.2} > ₹5,000.00/mo"
+    );
+    let next_usd_inr = (STANDING_BUDGET_KILL_USD + 1.0) * INR_PER_USD;
+    assert!(
+        next_usd_inr > 5000.0,
+        "sanity check: $54 is the maximal integer USD ceiling under ₹5,000 at ₹{INR_PER_USD}/USD"
+    );
 }

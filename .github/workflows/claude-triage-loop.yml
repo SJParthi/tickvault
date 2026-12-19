@@ -29,7 +29,7 @@ on:
       force_full_pass:
         description: 'Force a full triage pass (ignore dedup state)'
         required: false
-        default: 'false'
+        default: false
         type: boolean
 
 concurrency:
@@ -109,7 +109,7 @@ jobs:
             This is scheduled pass ${{ github.run_id }} at
             ${{ steps.keycheck.outputs.timestamp }}.
 
-            ${{ inputs.force_full_pass == 'true' && 'OVERRIDE: ignore dedup state for this pass.' || '' }}
+            ${{ inputs.force_full_pass && 'OVERRIDE: ignore dedup state for this pass.' || '' }}
 
             Absolute rules (enforced by runbook but stated here for clarity):
             - NEVER push to main. Fixes land in a branch + draft PR.

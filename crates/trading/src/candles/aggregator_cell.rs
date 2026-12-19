@@ -797,6 +797,23 @@ impl AggregatorCell {
             ..SessionExtremeDelta::default()
         };
 
+        // A packet claiming a session high BELOW its own session low is
+        // internally impossible, so it is evidence the frame is corrupt.
+        // Reject it BEFORE advancing `last_observed_ts` or the monotone marks:
+        // on a fresh cell (marks == 0.0), falling through would poison
+        // `last_seen_day_high` / `last_seen_day_low` with the inverted values,
+        // and on a seeded cell an inverted high above `last_seen_day_high`
+        // would emit a bogus widening delta.
+        if usable_exchange_price(tick.day_high)
+            && usable_exchange_price(tick.day_low)
+            && tick.day_high < tick.day_low
+        {
+            crate::candles::fold_counters::fold_counters()
+                .session_extremes_inverted
+                .increment(1);
+            return delta;
+        }
+
         // The interval's left endpoint may only be moved by a packet that
         // actually REPORTED a session extreme. Advancing it unconditionally
         // was a real defect (found by permutation sweep 2026-08-25): a Ticker
@@ -840,23 +857,6 @@ impl AggregatorCell {
             // it through says it is not one. Both halves are worth keeping,
             // because the next reader will have the same suspicion.
             self.last_observed_ts = fold_secs;
-        }
-
-        // A packet claiming a session high BELOW its own session low is
-        // internally impossible, so it is evidence the frame is corrupt. The
-        // monotone marks below already make it harmless — neither value can
-        // win its comparison against a mark on the correct side — but harmless
-        // is not the same as seen. Without this the only self-contradictory
-        // signal the feed can produce leaves no trace anywhere, and a rising
-        // rate of it (a decode drift, a vendor change) would be invisible
-        // until something downstream broke for a reason nobody could name.
-        if usable_exchange_price(tick.day_high)
-            && usable_exchange_price(tick.day_low)
-            && tick.day_high < tick.day_low
-        {
-            crate::candles::fold_counters::fold_counters()
-                .session_extremes_inverted
-                .increment(1);
         }
 
         if usable_exchange_price(tick.day_high) {
@@ -1857,6 +1857,7 @@ impl AggregatorCell {
     pub fn force_seal(&mut self, tf: TfIndex) -> Option<LiveCandleState> {
         let ord = tf.as_ordinal();
         self.armed_for_day_open[ord] = true;
+        self.chain_broken[ord] = false;
         // TAKEN, not read-then-cleared. The clear below is deliberate (a
         // stray late tick must never UPSERT a previous-day bar) but the
         // drained-slot amend arm further down needs the bar that was there,
@@ -2419,6 +2420,9 @@ fn net_volume_baseline(last_sealed: &LiveCandleState, bucket_start: u32) -> f64 
 /// O(1) — two compares, no conversion, no allocation.
 #[inline]
 fn adopt_exchange_day_extremes(state: &mut LiveCandleState, prices: &TickPrices) {
+    if matches!((prices.day_high, prices.day_low), (Some(dh), Some(dl)) if dh < dl) {
+        return;
+    }
     // `prices.day_high` is `Some(f32_to_f64_clean(day_high))` exactly when
     // `usable_exchange_price(day_high)`, the test this read before 2026-10-30
     // (plan ITEM DT); taking it from `prices` widens it once per tick instead
@@ -5863,8 +5867,8 @@ mod open_bucket_ordering_tests {
     #[test]
     fn a_self_contradictory_session_range_is_counted_rather_than_ignored() {
         // A packet whose session high sits BELOW its own session low is
-        // internally impossible. The monotone marks make it harmless, but
-        // harmless is not the same as seen.
+        // internally impossible: it must be counted AND rejected before
+        // advancing `last_observed_ts` or poisoning the monotone marks / open bar.
         let mut cell = AggregatorCell::empty();
 
         let mut inverted = tick_at(OPEN + 10, 100.0, 10);
@@ -5875,6 +5879,41 @@ mod open_bucket_ordering_tests {
         assert!(
             delta.is_empty(),
             "an inverted pair must never produce a widening"
+        );
+        assert_eq!(
+            cell.last_observed_ts, 0,
+            "inverted frame must not advance last_observed_ts"
+        );
+        assert_eq!(
+            cell.last_seen_day_high, 0.0,
+            "inverted frame must not poison last_seen_day_high"
+        );
+        assert_eq!(
+            cell.last_seen_day_low, 0.0,
+            "inverted frame must not poison last_seen_day_low"
+        );
+
+        // Opening bucket adoption must also ignore an inverted day_high < day_low pair.
+        let _ = cell.consume_tick(TfIndex::M1, &inverted, 0, FeedStrategy::DEFAULT, 10);
+        let snap = cell.snapshot(TfIndex::M1);
+        assert_eq!(snap.high, f32_to_f64_clean(100.0));
+        assert_eq!(snap.low, f32_to_f64_clean(100.0));
+
+        // Subsequent valid frame must seed marks cleanly without bogus delta from corrupt frame.
+        let mut valid = tick_at(OPEN + 20, 102.0, 20);
+        valid.day_high = 105.0;
+        valid.day_low = 98.0;
+        let delta_seed =
+            cell.observe_session_extremes(&valid, fold_clock_ist_secs(valid.exchange_timestamp));
+        assert!(
+            delta_seed.is_empty(),
+            "first valid observation after an inverted frame seeds marks with no spurious delta"
+        );
+        assert_eq!(cell.last_seen_day_high, 105.0);
+        assert_eq!(cell.last_seen_day_low, 98.0);
+        assert_eq!(
+            cell.last_observed_ts,
+            fold_clock_ist_secs(valid.exchange_timestamp)
         );
     }
     // ------------------------------------------------------------------

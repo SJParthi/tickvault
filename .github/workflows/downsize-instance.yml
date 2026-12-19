@@ -190,6 +190,7 @@ jobs:
   downsize:
     name: Snapshot + downsize + QDB retune (one-shot, guarded)
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     environment: prod
     steps:
       # Pre-credential SHAPE check only. The identity check ("is this the LIVE

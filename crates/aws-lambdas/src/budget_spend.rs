@@ -279,26 +279,65 @@ pub fn in_unstamped_month_start(now_utc: DateTime<Utc>) -> bool {
     (UNSTAMPED_FIRST_DAY_OF_MONTH..=UNSTAMPED_LAST_DAY_OF_MONTH).contains(&now_utc.day())
 }
 
-/// The spend a stop decision may use. During UTC days 1 and 2 a reading at or above
-/// `line_usd` is treated as unknown (`None`: page, never stop), because it may
-/// be last month's total. Every other reading passes through unchanged.
+/// Resolve a finite `LastUpdatedTime` Unix timestamp to its UTC `(year, month)`.
+fn updated_utc_month(last_updated_unix_secs: Option<f64>) -> Option<(i32, u32)> {
+    let updated = last_updated_unix_secs.filter(|v| v.is_finite())?;
+    let floored = updated.floor();
+    // Guard i64 conversion range before truncating cast.
+    // APPROVED: bounds-checked finite floored seconds.
+    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+    if floored < (i64::MIN as f64) || floored >= (i64::MAX as f64) {
+        return None;
+    }
+    // APPROVED: bounds-checked finite floored seconds.
+    #[allow(clippy::cast_possible_truncation)]
+    let updated_utc = Utc.timestamp_opt(floored as i64, 0).single()?;
+    Some((updated_utc.year(), updated_utc.month()))
+}
+
+/// The spend a stop decision may use.
+///
+/// Treated as unknown (`None`: page, never stop/latch) when:
+/// - `last_updated_unix_secs` resolves to a UTC `(year, month)` strictly
+///   earlier than `(now_utc.year(), now_utc.month())` (AWS Budgets lagged past
+///   the month boundary, e.g. >48 h lag onto UTC day 3+, regardless of
+///   day-of-month or spend magnitude), OR
+/// - during UTC days 1 and 2, a reading at or above `line_usd` (an unstamped
+///   or early-month reply may still hold last month's total).
+///
+/// Every other reading passes through unchanged.
 pub fn trusted_spend_for_line(
     spend: Option<f64>,
+    last_updated_unix_secs: Option<f64>,
     line_usd: f64,
     now_utc: DateTime<Utc>,
 ) -> Option<f64> {
-    match spend {
-        Some(v) if in_unstamped_month_start(now_utc) && v >= line_usd => {
-            warn!(
-                spend_usd = v,
-                line_usd,
-                source = SPEND_SOURCE,
-                "first 48 h (UTC) of the month: a Budgets reading at or above the line may be last month's; treated as unknown"
-            );
-            None
-        }
-        other => other,
+    let v = spend?;
+    if let Some((updated_year, updated_month)) = updated_utc_month(last_updated_unix_secs)
+        && (updated_year, updated_month) < (now_utc.year(), now_utc.month())
+    {
+        warn!(
+            spend_usd = v,
+            line_usd,
+            updated_year,
+            updated_month,
+            now_year = now_utc.year(),
+            now_month = now_utc.month(),
+            source = SPEND_SOURCE,
+            "Budgets LastUpdatedTime is from an earlier UTC billing month; treated as unknown"
+        );
+        return None;
     }
+    if in_unstamped_month_start(now_utc) && v >= line_usd {
+        warn!(
+            spend_usd = v,
+            line_usd,
+            source = SPEND_SOURCE,
+            "first 48 h (UTC) of the month: a Budgets reading at or above the line may be last month's; treated as unknown"
+        );
+        return None;
+    }
+    Some(v)
 }
 
 // TEST-EXEMPT: live AWS call; its decision points are actual_spend_of + parse_spend_amount, both tested.
@@ -589,14 +628,20 @@ mod tests {
     #[test]
     fn test_trusted_spend_for_line_day_one_at_or_above_line_is_unknown() {
         let day1 = utc(2026, 11, 1, 4);
-        assert_eq!(trusted_spend_for_line(Some(75.0), 75.0, day1), None);
-        assert_eq!(trusted_spend_for_line(Some(160.0), 75.0, day1), None);
+        assert_eq!(trusted_spend_for_line(Some(75.0), None, 75.0, day1), None);
+        assert_eq!(trusted_spend_for_line(Some(160.0), None, 75.0, day1), None);
         // Below the line on day 1 passes through: it can never stop the box.
-        assert_eq!(trusted_spend_for_line(Some(3.0), 75.0, day1), Some(3.0));
-        assert_eq!(trusted_spend_for_line(None, 75.0, day1), None);
-        // From day 3 a breach reading is trusted.
+        assert_eq!(
+            trusted_spend_for_line(Some(3.0), None, 75.0, day1),
+            Some(3.0)
+        );
+        assert_eq!(trusted_spend_for_line(None, None, 75.0, day1), None);
+        // From day 3 a breach reading is trusted when unstamped or same-month.
         let day3 = utc(2026, 11, 3, 0);
-        assert_eq!(trusted_spend_for_line(Some(80.0), 75.0, day3), Some(80.0));
+        assert_eq!(
+            trusted_spend_for_line(Some(80.0), None, 75.0, day3),
+            Some(80.0)
+        );
     }
 
     // Regression: 2026-10-26 (audit PR L4) — only UTC day 1 was distrusted, so
@@ -605,9 +650,78 @@ mod tests {
     #[test]
     fn test_regression_day_two_reading_at_or_above_line_is_unknown() {
         let day2 = utc(2026, 11, 2, 4);
-        assert_eq!(trusted_spend_for_line(Some(160.0), 75.0, day2), None);
-        assert_eq!(trusted_spend_for_line(Some(75.0), 75.0, day2), None);
-        assert_eq!(trusted_spend_for_line(Some(3.0), 75.0, day2), Some(3.0));
+        assert_eq!(trusted_spend_for_line(Some(160.0), None, 75.0, day2), None);
+        assert_eq!(trusted_spend_for_line(Some(75.0), None, 75.0, day2), None);
+        assert_eq!(
+            trusted_spend_for_line(Some(3.0), None, 75.0, day2),
+            Some(3.0)
+        );
+    }
+
+    #[test]
+    fn test_w32_a5_03_prior_utc_month_last_updated_is_always_unknown_on_any_day() {
+        // UTC day 3 (Nov 3 04:00) with LastUpdatedTime on Oct 31 23:59 -> prior month => None!
+        let nov_3 = utc(2026, 11, 3, 4);
+        #[allow(clippy::cast_precision_loss)]
+        let oct_31_end = Utc
+            .with_ymd_and_hms(2026, 10, 31, 23, 59, 59)
+            .single()
+            .unwrap()
+            .timestamp() as f64;
+        assert_eq!(
+            trusted_spend_for_line(Some(160.0), Some(oct_31_end), 54.0, nov_3),
+            None
+        );
+        // Even below-line prior-month spend is treated as unknown (not this month's figure).
+        assert_eq!(
+            trusted_spend_for_line(Some(3.0), Some(oct_31_end), 54.0, nov_3),
+            None
+        );
+
+        // Year rollover: Jan 5 2027 with LastUpdatedTime on Dec 31 2026 -> (2026, 12) < (2027, 1) => None!
+        let jan_5_2027 = utc(2027, 1, 5, 10);
+        #[allow(clippy::cast_precision_loss)]
+        let dec_31_2026 = utc(2026, 12, 31, 23).timestamp() as f64;
+        assert_eq!(
+            trusted_spend_for_line(Some(60.0), Some(dec_31_2026), 54.0, jan_5_2027),
+            None
+        );
+
+        // Exact UTC month boundary: Nov 1 00:00:00 is same month (still subject to day 1-2 guard on breach,
+        // and trusted on day 3+ even if >48h stale within the same month!).
+        #[allow(clippy::cast_precision_loss)]
+        let nov_1_start = utc(2026, 11, 1, 0).timestamp() as f64;
+        assert_eq!(
+            trusted_spend_for_line(Some(60.0), Some(nov_1_start), 54.0, nov_3),
+            Some(60.0)
+        );
+        // Same-month >48h stale on Nov 17 (Nov 14 stamp) stays trusted!
+        let nov_17 = utc(2026, 11, 17, 6);
+        #[allow(clippy::cast_precision_loss)]
+        let nov_14 = utc(2026, 11, 14, 6).timestamp() as f64;
+        assert_eq!(
+            trusted_spend_for_line(Some(60.0), Some(nov_14), 54.0, nov_17),
+            Some(60.0)
+        );
+
+        // Non-finite, out-of-range, or future stamps do NOT trip prior-month distrust.
+        #[allow(clippy::cast_precision_loss)]
+        let dec_1 = utc(2026, 12, 1, 0).timestamp() as f64;
+        for stamp in [
+            None,
+            Some(f64::NAN),
+            Some(f64::INFINITY),
+            Some(f64::NEG_INFINITY),
+            Some(1e30),
+            Some(-1e30),
+            Some(dec_1),
+        ] {
+            assert_eq!(
+                trusted_spend_for_line(Some(60.0), stamp, 54.0, nov_3),
+                Some(60.0),
+                "stamp={stamp:?}"
+            );
+        }
     }
 }
 

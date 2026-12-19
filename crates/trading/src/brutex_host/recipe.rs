@@ -109,10 +109,39 @@ pub fn parse_recipe(
     if r.name.is_empty() || r.timeframes.is_empty() {
         return Err(Refusal::BadRecipe("empty name or timeframes".to_owned()));
     }
-    if !r.dynamic && r.instruments.is_empty() {
-        return Err(Refusal::BadRecipe(
-            "a fixed strategy lists no instruments".to_owned(),
-        ));
+    if r.timeframes.len() > usize::from(u8::MAX) {
+        return Err(Refusal::BadRecipe(format!(
+            "too many timeframes: {} exceeds u8::MAX ({})",
+            r.timeframes.len(),
+            u8::MAX
+        )));
+    }
+    {
+        let mut seen_tfs = std::collections::BTreeSet::new();
+        for tf in &r.timeframes {
+            if tf.trim().is_empty() {
+                return Err(Refusal::BadRecipe("empty timeframe entry".to_owned()));
+            }
+            if !seen_tfs.insert(tf.as_str()) {
+                return Err(Refusal::BadRecipe(format!("duplicate timeframe {tf:?}")));
+            }
+        }
+    }
+    if !r.dynamic {
+        if r.instruments.is_empty() {
+            return Err(Refusal::BadRecipe(
+                "a fixed strategy lists no instruments".to_owned(),
+            ));
+        }
+        let mut seen_keys = std::collections::BTreeSet::new();
+        for key in &r.instruments {
+            if !seen_keys.insert(*key) {
+                return Err(Refusal::BadRecipe(format!(
+                    "duplicate instrument {}/{}",
+                    key.security_id, key.exchange_segment
+                )));
+            }
+        }
     }
     let f = r.sanity_limits.max_param_change_fraction;
     if !f.is_finite() || f < 0.0 {

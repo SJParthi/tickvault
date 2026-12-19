@@ -221,7 +221,7 @@ jobs:
             2>&1 | tee /tmp/musl-test.log
 
       - name: Loom models (native aarch64)
-        if: always()
+        if: always() && !cancelled() && (steps.musl_test.outcome == 'success' || steps.musl_test.outcome == 'failure')
         shell: bash
         run: |
           set -euo pipefail

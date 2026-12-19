@@ -117,26 +117,31 @@ pub(super) fn resolve_sliced_order_qty(
 /// never misses fills detected via REST verification.
 pub(super) fn extract_verify_fill_event(
     order: &super::ManagedOrder,
+    booked_baseline: (i64, f64),
     new_traded_qty: i64,
     wire_avg_price: f64,
 ) -> Option<super::FillEvent> {
-    let qty_delta = new_traded_qty.saturating_sub(order.traded_qty);
-    if qty_delta <= 0 {
+    let old_qty = order.traded_qty.max(0);
+    if new_traded_qty.saturating_sub(old_qty) <= 0 {
         return None;
     }
-    let (delta_price, _) = resolve_fill_delta_price(
-        order.traded_qty,
-        order.avg_traded_price,
-        new_traded_qty,
-        wire_avg_price,
-        qty_delta,
-    )?;
     let lot_size = order.lot_size.max(1);
     let lot_i64 = i64::from(lot_size);
-    let lots_abs = (new_traded_qty / lot_i64).saturating_sub(order.traded_qty / lot_i64);
+    let old_booked_lots = old_qty / lot_i64;
+    let new_booked_lots = new_traded_qty / lot_i64;
+    let lots_abs = new_booked_lots.saturating_sub(old_booked_lots);
     if lots_abs <= 0 {
         return None;
     }
+    let (old_booked_qty, old_booked_avg) = booked_baseline;
+    let booked_qty_delta = new_traded_qty.saturating_sub(old_booked_qty);
+    let (delta_price, _) = resolve_fill_delta_price(
+        old_booked_qty,
+        old_booked_avg,
+        new_traded_qty,
+        wire_avg_price,
+        booked_qty_delta,
+    )?;
     let lots = i32::try_from(lots_abs).unwrap_or(i32::MAX);
     let fill_lots = match order.transaction_type {
         tickvault_common::order_types::TransactionType::Buy => lots,
@@ -162,7 +167,7 @@ pub(super) fn extract_verify_fill_event(
 /// `flagged_reconcile` is `true` if this call rejected the fill and flagged
 /// `order.needs_reconciliation`.
 pub(super) fn apply_verify_fill_mutation(
-    order: &mut super::ManagedOrder,
+    order: &mut super::order_book::OrderMut<'_, '_>,
     verdict: &super::ExecutionVerdict,
     probe_avg_price: Option<f64>,
     pending_fills: &mut Vec<super::FillEvent>,
@@ -181,7 +186,10 @@ pub(super) fn apply_verify_fill_mutation(
                 return (false, true);
             }
             if *traded_qty > order.traded_qty {
-                let Some(fill) = extract_verify_fill_event(order, *traded_qty, *avg_price) else {
+                let prev_booked = order.booked_baseline();
+                let Some(fill) =
+                    extract_verify_fill_event(order, prev_booked, *traded_qty, *avg_price)
+                else {
                     error!(
                         code = ErrorCode::OmsGapReconciliation.code_str(),
                         order_id = %order.order_id,
@@ -192,9 +200,10 @@ pub(super) fn apply_verify_fill_mutation(
                     order.needs_reconciliation = true;
                     return (false, true);
                 };
-                pending_fills.push(fill);
                 order.traded_qty = *traded_qty;
                 order.avg_traded_price = *avg_price;
+                order.record_booked_baseline(Some(&fill), prev_booked);
+                pending_fills.push(fill);
                 (true, false)
             } else if *avg_price > 0.0 && (order.avg_traded_price - *avg_price).abs() > f64::EPSILON
             {
@@ -206,14 +215,17 @@ pub(super) fn apply_verify_fill_mutation(
         }
         super::ExecutionVerdict::PartiallyFilled { traded_qty, .. } => {
             if *traded_qty > order.traded_qty {
+                let prev_booked = order.booked_baseline();
                 let valid_price = probe_avg_price.filter(|p| p.is_finite() && *p > 0.0);
                 if let Some(p) = valid_price
                     && verify_fill_is_sane(order.traded_qty, *traded_qty, Some(p))
-                    && let Some(fill) = extract_verify_fill_event(order, *traded_qty, p)
+                    && let Some(fill) =
+                        extract_verify_fill_event(order, prev_booked, *traded_qty, p)
                 {
-                    pending_fills.push(fill);
                     order.traded_qty = *traded_qty;
                     order.avg_traded_price = p;
+                    order.record_booked_baseline(Some(&fill), prev_booked);
+                    pending_fills.push(fill);
                     return (true, false);
                 }
                 // Missing or invalid avg price on a partial probe: keep
@@ -267,6 +279,19 @@ pub(super) fn resolve_fill_delta_price(
         Some((wire_avg_price, true))
     } else {
         None
+    }
+}
+
+/// Resolves the effective average fill price from a Dhan REST order payload,
+/// falling back to finite positive `traded_price` when `average_traded_price`
+/// is non-finite or `<= 0.0`.
+pub(super) fn resolve_dhan_avg_price(average_traded_price: f64, traded_price: f64) -> f64 {
+    if average_traded_price.is_finite() && average_traded_price > 0.0 {
+        average_traded_price
+    } else if traded_price.is_finite() && traded_price > 0.0 {
+        traded_price
+    } else {
+        average_traded_price
     }
 }
 

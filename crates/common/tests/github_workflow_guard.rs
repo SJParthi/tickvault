@@ -1559,3 +1559,108 @@ fn published_secret_alias_guard_retains_legacy_key_and_link_rejections() {
         assert_eq!(published_message_key_leaks(body).len(), 1);
     }
 }
+
+/// Returns `(total_jobs, missing)` where each entry in `missing` is
+/// `<path>:<line> (<job>)` for any top-level job under `jobs:` that lacks a
+/// non-empty `timeout-minutes:` key.
+fn workflow_jobs_missing_timeout(files: &[(String, String)]) -> (usize, Vec<String>) {
+    let mut total_jobs = 0usize;
+    let mut missing = Vec::new();
+    for (path, text) in files {
+        let mut in_jobs = false;
+        let mut current: Option<(usize, String)> = None;
+        let mut has_timeout = false;
+        let flush = |total: &mut usize,
+                     miss: &mut Vec<String>,
+                     cur: &mut Option<(usize, String)>,
+                     ok: bool| {
+            if let Some((line_no, job)) = cur.take() {
+                *total += 1;
+                if !ok {
+                    miss.push(format!("{path}:{line_no} ({job})"));
+                }
+            }
+        };
+        for (idx, line) in text.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            if !line.starts_with(char::is_whitespace) {
+                flush(&mut total_jobs, &mut missing, &mut current, has_timeout);
+                in_jobs = trimmed == "jobs:" || trimmed.starts_with("jobs: #");
+                continue;
+            }
+            if !in_jobs {
+                continue;
+            }
+            let indent = line.len() - line.trim_start().len();
+            if indent == 2 {
+                let head = trimmed.split('#').next().unwrap_or("").trim();
+                if let Some(job) = head.strip_suffix(':')
+                    && !job.is_empty()
+                    && job
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                {
+                    flush(&mut total_jobs, &mut missing, &mut current, has_timeout);
+                    current = Some((idx + 1, job.to_string()));
+                    has_timeout = false;
+                }
+            } else if indent == 4
+                && current.is_some()
+                && let Some(val) = trimmed.strip_prefix("timeout-minutes:")
+                && !val.split('#').next().unwrap_or("").trim().is_empty()
+            {
+                has_timeout = true;
+            }
+        }
+        flush(&mut total_jobs, &mut missing, &mut current, has_timeout);
+    }
+    (total_jobs, missing)
+}
+
+// Regression (Wave-32 G-06): 22 workflow jobs omitted `timeout-minutes:`,
+// inheriting GitHub Actions' 360-minute (6h) default so a hung SSM poll,
+// Terraform lock wait, or sanitizer run could stall a runner for 6 hours.
+#[test]
+fn every_workflow_job_sets_timeout_minutes() {
+    let files = workflow_files();
+    let (total_jobs, missing) = workflow_jobs_missing_timeout(&files);
+    assert!(
+        total_jobs >= 40,
+        "expected at least 40 workflow jobs, scanned only {total_jobs}; parser may be broken"
+    );
+    assert!(
+        missing.is_empty(),
+        "workflow job(s) missing explicit `timeout-minutes:` (inherits 360m default):\n  {}",
+        missing.join("\n  ")
+    );
+}
+
+#[test]
+fn workflow_timeout_guard_bites() {
+    let sample = vec![(
+        "sample.yml".to_string(),
+        concat!(
+            "name: Sample\n",
+            "jobs:\n",
+            "  good:\n",
+            "    runs-on: ubuntu-latest\n",
+            "    timeout-minutes: 15\n",
+            "    steps:\n",
+            "      - run: echo ok\n",
+            "  expr-good:\n",
+            "    runs-on: ubuntu-latest\n",
+            "    timeout-minutes: ${{ github.event_name == 'push' && 15 || 60 }}\n",
+            "  missing:\n",
+            "    runs-on: ubuntu-latest\n",
+            "    steps:\n",
+            "      - run: echo hung\n",
+        )
+        .to_string(),
+    )];
+    let (total, missing) = workflow_jobs_missing_timeout(&sample);
+    assert_eq!(total, 3);
+    assert_eq!(missing, vec!["sample.yml:11 (missing)"]);
+}

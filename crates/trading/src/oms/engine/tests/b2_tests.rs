@@ -792,11 +792,13 @@ mod cases {
         let (mut oms, _calls, rot) = make_live_oms_counting("http://127.0.0.1:1");
         install_ready(&mut oms);
 
+        let mut probe = oms.circuit_breaker.check_owned_guard().expect("closed");
         let (halted, suppress) = oms.apply_exit_error_policy(
             &OmsError::OrderNotFound {
                 order_id: "X".to_owned(),
             },
             OrderEndpoint::Place,
+            &mut probe,
         );
         assert!(halted.is_none() && !suppress);
         assert_eq!(oms.circuit_breaker.failure_count(), 1);
@@ -807,7 +809,8 @@ mod cases {
                 r#"{"errorType":"DATA_ERROR","errorCode":"806","errorMessage":"not subscribed"}"#
                     .to_owned(),
         };
-        let (halted806, suppress806) = oms.apply_exit_error_policy(&err806, OrderEndpoint::Place);
+        let (halted806, suppress806) =
+            oms.apply_exit_error_policy(&err806, OrderEndpoint::Place, &mut probe);
         assert!(halted806.is_none() && !suppress806);
 
         let err805 = OmsError::DhanApiError {
@@ -815,7 +818,8 @@ mod cases {
             message: r#"{"errorType":"DATA_ERROR","errorCode":"805","errorMessage":"too many"}"#
                 .to_owned(),
         };
-        let (halted805, suppress805) = oms.apply_exit_error_policy(&err805, OrderEndpoint::Place);
+        let (halted805, suppress805) =
+            oms.apply_exit_error_policy(&err805, OrderEndpoint::Place, &mut probe);
         assert!(halted805.is_none() && suppress805);
 
         let err807 = OmsError::DhanApiError {
@@ -823,7 +827,8 @@ mod cases {
             message: r#"{"errorType":"DATA_ERROR","errorCode":"807","errorMessage":"expired"}"#
                 .to_owned(),
         };
-        let (halted807, suppress807) = oms.apply_exit_error_policy(&err807, OrderEndpoint::Place);
+        let (halted807, suppress807) =
+            oms.apply_exit_error_policy(&err807, OrderEndpoint::Place, &mut probe);
         assert!(halted807.is_none() && !suppress807);
         assert!(!oms.is_order_halted());
         assert_eq!(rot.load(std::sync::atomic::Ordering::Relaxed), 1);
@@ -833,7 +838,8 @@ mod cases {
             message: r#"{"errorType":"AUTH","errorCode":"DH-901","errorMessage":"invalid"}"#
                 .to_owned(),
         };
-        let (halted901, suppress901) = oms.apply_exit_error_policy(&err901, OrderEndpoint::Place);
+        let (halted901, suppress901) =
+            oms.apply_exit_error_policy(&err901, OrderEndpoint::Place, &mut probe);
         assert_eq!(halted901, Some("DH-901"));
         assert!(suppress901);
         assert!(oms.is_order_halted());
@@ -986,5 +992,289 @@ mod cases {
             oms.super_orders_for_security(49081, ExchangeSegment::NseEquity)
                 .is_empty()
         );
+    }
+
+    /// Starts a local TCP listener that accepts connections and holds them open
+    /// without responding until dropped, forcing live async OMS calls to suspend
+    /// mid-`.await` so we can test future cancellation safety.
+    async fn start_stalling_oms_mock() -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind stalling mock");
+        let addr = listener.local_addr().expect("local addr");
+        let handle = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                held.push(stream);
+            }
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    /// Wave-32 `[OMS-1]`: dropping an in-flight future mid-`.await` on ANY of
+    /// the 8 live async OMS methods while the circuit breaker is `HalfOpen` MUST
+    /// release the probe via RAII `Drop` and NEVER deadlock subsequent calls.
+    #[tokio::test]
+    async fn test_wave32_half_open_probe_cancel_safe_across_all_8_live_oms_methods() {
+        use std::time::Duration;
+        let (base_url, handle) = start_stalling_oms_mock().await;
+        let mut oms = make_live_oms(&base_url);
+        install_ready(&mut oms);
+        insert_tracked_order(&mut oms, "ORD-1", OrderStatus::Pending, 50);
+        insert_tracked_order(&mut oms, "SO-1", OrderStatus::Pending, 75);
+        insert_tracked_super(&mut oms, "SO-1", "PENDING", 75);
+
+        let timeout = Duration::from_millis(60);
+
+        // 1. place_order
+        oms.circuit_breaker.force_half_open_for_test();
+        let r = tokio::time::timeout(timeout, oms.place_order(make_place_request())).await;
+        assert!(
+            r.is_err(),
+            "place_order must time out against stalling server"
+        );
+        assert!(
+            oms.circuit_breaker.check().is_ok(),
+            "dropping place_order mid-.await must release HalfOpen probe"
+        );
+        oms.circuit_breaker.release_probe();
+
+        // 2. modify_order
+        oms.circuit_breaker.force_half_open_for_test();
+        let modify_req = ModifyOrderRequest {
+            order_type: OrderType::Limit,
+            quantity: 50,
+            price: 101.0,
+            trigger_price: 0.0,
+            validity: OrderValidity::Day,
+            disclosed_quantity: 0,
+        };
+        let r = tokio::time::timeout(timeout, oms.modify_order("ORD-1", modify_req)).await;
+        assert!(
+            r.is_err(),
+            "modify_order must time out against stalling server"
+        );
+        assert!(
+            oms.circuit_breaker.check().is_ok(),
+            "dropping modify_order mid-.await must release HalfOpen probe"
+        );
+        oms.circuit_breaker.release_probe();
+
+        // 3. cancel_order
+        oms.circuit_breaker.force_half_open_for_test();
+        let r = tokio::time::timeout(timeout, oms.cancel_order("ORD-1")).await;
+        assert!(
+            r.is_err(),
+            "cancel_order must time out against stalling server"
+        );
+        assert!(
+            oms.circuit_breaker.check().is_ok(),
+            "dropping cancel_order mid-.await must release HalfOpen probe"
+        );
+        oms.circuit_breaker.release_probe();
+
+        // 4. place_super_order
+        oms.circuit_breaker.force_half_open_for_test();
+        let r =
+            tokio::time::timeout(timeout, oms.place_super_order(make_super_request(), 1_800)).await;
+        assert!(
+            r.is_err(),
+            "place_super_order must time out against stalling server"
+        );
+        assert!(
+            oms.circuit_breaker.check().is_ok(),
+            "dropping place_super_order mid-.await must release HalfOpen probe"
+        );
+        oms.circuit_breaker.release_probe();
+
+        // 5. modify_super_order_leg
+        oms.circuit_breaker.force_half_open_for_test();
+        let r = tokio::time::timeout(
+            timeout,
+            oms.modify_super_order_leg(
+                "SO-1",
+                ModifySuperOrderLeg::Target {
+                    target_price: 115.0,
+                },
+            ),
+        )
+        .await;
+        assert!(
+            r.is_err(),
+            "modify_super_order_leg must time out against stalling server"
+        );
+        assert!(
+            oms.circuit_breaker.check().is_ok(),
+            "dropping modify_super_order_leg mid-.await must release HalfOpen probe"
+        );
+        oms.circuit_breaker.release_probe();
+
+        // 6. cancel_super_order_leg
+        oms.circuit_breaker.force_half_open_for_test();
+        let r = tokio::time::timeout(
+            timeout,
+            oms.cancel_super_order_leg("SO-1", OrderLeg::TargetLeg),
+        )
+        .await;
+        assert!(
+            r.is_err(),
+            "cancel_super_order_leg must time out against stalling server"
+        );
+        assert!(
+            oms.circuit_breaker.check().is_ok(),
+            "dropping cancel_super_order_leg mid-.await must release HalfOpen probe"
+        );
+        oms.circuit_breaker.release_probe();
+
+        // 7. place_forever_oco
+        oms.circuit_breaker.force_half_open_for_test();
+        let r = tokio::time::timeout(timeout, oms.place_forever_oco(make_forever_request())).await;
+        assert!(
+            r.is_err(),
+            "place_forever_oco must time out against stalling server"
+        );
+        assert!(
+            oms.circuit_breaker.check().is_ok(),
+            "dropping place_forever_oco mid-.await must release HalfOpen probe"
+        );
+        oms.circuit_breaker.release_probe();
+
+        // 8. place_order_sliced (oversize > freeze_limit)
+        oms.circuit_breaker.force_half_open_for_test();
+        let mut sliced_req = make_place_request();
+        sliced_req.quantity = 250;
+        let r = tokio::time::timeout(timeout, oms.place_order_sliced(sliced_req, 100)).await;
+        assert!(
+            r.is_err(),
+            "place_order_sliced must time out against stalling server"
+        );
+        assert!(
+            oms.circuit_breaker.check().is_ok(),
+            "dropping place_order_sliced mid-.await must release HalfOpen probe"
+        );
+        oms.circuit_breaker.record_success();
+        assert_eq!(
+            oms.circuit_breaker.state(),
+            crate::oms::circuit_breaker::CircuitState::Closed
+        );
+        handle.abort();
+    }
+
+    /// Wave-32 `[OMS-3]`: when carried sub-lot partial fills complete a whole lot,
+    /// both `extract_fill_delta` (WS) and `extract_verify_fill_event` (REST verify)
+    /// must compute `FillEvent.avg_price` from the booked-lot boundary
+    /// (`old_booked_qty = (old_qty / lot) * lot`) instead of subtracting unbooked
+    /// sub-lot notional.
+    #[test]
+    fn test_wave32_sublot_completion_uses_booked_lot_boundary_pricing() {
+        let mut oms = make_dry_oms();
+        insert_tracked_order(&mut oms, "SUB-1", OrderStatus::Pending, 150);
+        oms.orders.get_mut("SUB-1").unwrap().lot_size = 75;
+
+        // Slice 1 (sub-lot): 25 of 75 @ 100.0 -> 0 whole lots booked yet.
+        let mut u1 = make_order_update("SUB-1", "PART_TRADED");
+        u1.traded_qty = 25;
+        u1.avg_traded_price = 100.0;
+        let f1 = oms.handle_order_update(&u1).expect("ok");
+        assert!(f1.is_none(), "25/75 floors to 0 lots");
+
+        // Slice 2 completes lot 1: remaining 50 @ 130.0 -> cumulative 75 @ 120.0.
+        // Old buggy math subtracted 25*100 and divided by 50 => 130.0 (over-pricing all 75 units!).
+        // Booked-lot boundary math anchors at old_booked_qty=0 => exact 120.0.
+        let mut u2 = make_order_update("SUB-1", "PART_TRADED");
+        u2.traded_qty = 75;
+        u2.avg_traded_price = 120.0;
+        let f2 = oms
+            .handle_order_update(&u2)
+            .expect("ok")
+            .expect("completing 75/75 emits 1 lot");
+        assert_eq!(f2.fill_lots, 1);
+        assert!(
+            (f2.avg_price - 120.0).abs() < 1e-9,
+            "expected exact lot-1 VWAP 120.0, got {}",
+            f2.avg_price
+        );
+
+        // Verify parity for REST `extract_verify_fill_event`:
+        // Order sitting at sub-lot 25 @ 100.0 (0 booked lots -> baseline (0, 0.0)),
+        // REST verify observes full 75 @ 120.0.
+        let mut order = oms.order("SUB-1").unwrap().clone();
+        order.traded_qty = 25;
+        order.avg_traded_price = 100.0;
+        let vf = validation::extract_verify_fill_event(&order, (0, 0.0), 75, 120.0)
+            .expect("verify fill event on lot completion");
+        assert_eq!(vf.fill_lots, 1);
+        assert!(
+            (vf.avg_price - 120.0).abs() < 1e-9,
+            "verify fill must also anchor at booked-lot boundary (120.0), got {}",
+            vf.avg_price
+        );
+
+        // Also test multi-lot jump from carried sub-lot: 25 @ 100 -> 150 @ 140 (2 lots from 0 booked).
+        let vf2 = validation::extract_verify_fill_event(&order, (0, 0.0), 150, 140.0)
+            .expect("2-lot jump from sub-lot");
+        assert_eq!(vf2.fill_lots, 2);
+        assert!((vf2.avg_price - 140.0).abs() < 1e-9);
+
+        // Non-zero booked baseline parity: lot_size=50, 1 lot booked at 100.0,
+        // carried at 80 @ 137.5, REST verify sees 100 @ 150.0 => Lot 2 must be 200.0.
+        let mut order2 = order.clone();
+        order2.lot_size = 50;
+        order2.traded_qty = 80;
+        order2.avg_traded_price = 137.5;
+        let vf3 = validation::extract_verify_fill_event(&order2, (50, 100.0), 100, 150.0)
+            .expect("verify fill event for lot 2 from carried sub-lot");
+        assert_eq!(vf3.fill_lots, 1);
+        assert!(
+            (vf3.avg_price - 200.0).abs() < 1e-9,
+            "expected lot-2 price 200.0, got {}",
+            vf3.avg_price
+        );
+    }
+
+    /// Wave-32 `[OMS-4]`: `resolve_dhan_avg_price` and `verify_order_execution`
+    /// fall back to finite positive `traded_price` when `average_traded_price`
+    /// is non-finite (`NaN`/`+Inf`) or `<= 0.0`.
+    #[tokio::test]
+    async fn test_wave32_verify_order_execution_traded_price_fallback_and_finite_guard() {
+        // Direct helper matrix:
+        assert_eq!(validation::resolve_dhan_avg_price(105.5, 99.0), 105.5);
+        assert_eq!(validation::resolve_dhan_avg_price(0.0, 102.25), 102.25);
+        assert_eq!(validation::resolve_dhan_avg_price(-10.0, 102.25), 102.25);
+        assert_eq!(validation::resolve_dhan_avg_price(f64::NAN, 102.25), 102.25);
+        assert_eq!(
+            validation::resolve_dhan_avg_price(f64::INFINITY, 102.25),
+            102.25
+        );
+        assert_eq!(
+            validation::resolve_dhan_avg_price(f64::NEG_INFINITY, 102.25),
+            102.25
+        );
+        assert!(validation::resolve_dhan_avg_price(f64::NAN, 0.0).is_nan());
+        assert!(validation::resolve_dhan_avg_price(f64::INFINITY, -1.0).is_infinite());
+        assert_eq!(validation::resolve_dhan_avg_price(0.0, f64::NAN), 0.0);
+
+        // Live verify_order_execution with averageTradedPrice=0.0, tradedPrice=212.5
+        let body = r#"{"orderId":"ORD-TP-1","orderStatus":"TRADED","filledQty":50,"quantity":50,"averageTradedPrice":0.0,"tradedPrice":212.5}"#;
+        let (base_url, handle) = start_oms_mock(200, body).await;
+        let mut oms = make_live_oms(&base_url);
+        install_ready(&mut oms);
+        insert_tracked_order(&mut oms, "ORD-TP-1", OrderStatus::Pending, 50);
+
+        let verdict = oms
+            .verify_order_execution("ORD-TP-1", 1, 30)
+            .await
+            .expect("verify ok");
+        assert_eq!(
+            verdict,
+            ExecutionVerdict::Filled {
+                traded_qty: 50,
+                avg_price: 212.5,
+            }
+        );
+        let fills = oms.drain_verify_fills();
+        assert_eq!(fills.len(), 1);
+        assert!((fills[0].avg_price - 212.5).abs() < 1e-9);
+        handle.abort();
     }
 }

@@ -162,6 +162,12 @@ pub fn box_window_utc(session: &MuhuratSession) -> (DateTime<Utc>, DateTime<Utc>
     )
 }
 
+/// Post-window stop horizon carried across IST midnight for a late Muhurat
+/// session whose `box_stop` fell near or past 00:00 IST (`box_stop < now <=
+/// box_stop + 60m` still reports `AfterWindow` so `muhurat_check` stops the
+/// box it started instead of returning `NotToday`).
+pub const MUHURAT_YESTERDAY_AFTER_WINDOW_MINUTES: i64 = 60;
+
 /// Classify `now` against the schedule. A valid session for today wins over
 /// an unset or malformed entry, so one bad line cannot block a good one.
 #[must_use]
@@ -189,6 +195,14 @@ pub fn muhurat_phase(now_utc: DateTime<Utc>, schedule: &MuhuratSchedule) -> Muhu
         let (box_start, box_stop) = box_window_utc(session);
         if now_utc >= box_start && now_utc <= box_stop {
             return MuhuratPhase::InWindow {
+                box_start,
+                box_stop,
+            };
+        }
+        if now_utc > box_stop
+            && now_utc <= box_stop + Duration::minutes(MUHURAT_YESTERDAY_AFTER_WINDOW_MINUTES)
+        {
+            return MuhuratPhase::AfterWindow {
                 box_start,
                 box_stop,
             };
@@ -452,14 +466,43 @@ mod tests {
         );
         assert!(in_muhurat_up_window(expected_stop, &sched));
 
-        // 1 minute past tail (00:16 IST / 18:46 UTC): outside window.
+        // Wave-32 W32-A5-04: 1 minute..=60 minutes past tail across IST midnight
+        // returns AfterWindow (so muhurat_check stops the box it started) while
+        // still returning false for in_muhurat_up_window.
+        for mins in [1_i64, 15, 60] {
+            let t = expected_stop + Duration::minutes(mins);
+            assert_eq!(
+                muhurat_phase(t, &sched),
+                MuhuratPhase::AfterWindow {
+                    box_start: expected_start,
+                    box_stop: expected_stop,
+                },
+                "expected AfterWindow at +{mins}m"
+            );
+            assert!(!in_muhurat_up_window(t, &sched));
+        }
+
+        // 61 minutes past tail (01:16 IST / 19:46 UTC): beyond bounded horizon -> NotToday.
+        let past_horizon =
+            expected_stop + Duration::minutes(MUHURAT_YESTERDAY_AFTER_WINDOW_MINUTES + 1);
+        assert_eq!(muhurat_phase(past_horizon, &sched), MuhuratPhase::NotToday);
+        assert!(!in_muhurat_up_window(past_horizon, &sched));
+
+        // Session ending at 22:45 IST (box_stop = 23:45 IST): at 00:00 IST next day
+        // (15 min past box_stop), yesterday's AfterWindow still catches it!
+        let late_valid = parse_muhurat_sessions("2026-11-08@21:00-22:45");
+        let late_start = utc(2026, 11, 8, 14, 30); // 20:00 IST
+        let late_stop = utc(2026, 11, 8, 18, 15); // 23:45 IST
         assert_eq!(
-            muhurat_phase(expected_stop + Duration::minutes(1), &sched),
+            muhurat_phase(utc(2026, 11, 8, 18, 30), &late_valid), // 2026-11-09 00:00 IST
+            MuhuratPhase::AfterWindow {
+                box_start: late_start,
+                box_stop: late_stop,
+            }
+        );
+        assert_eq!(
+            muhurat_phase(late_stop + Duration::minutes(61), &late_valid),
             MuhuratPhase::NotToday
         );
-        assert!(!in_muhurat_up_window(
-            expected_stop + Duration::minutes(1),
-            &sched
-        ));
     }
 }

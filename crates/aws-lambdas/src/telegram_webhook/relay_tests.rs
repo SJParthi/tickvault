@@ -18,6 +18,13 @@ fn relay_credential_reads_request_decryption_and_propagate_missing_or_denied_val
                     Some("/fixture/relay/value") => {
                         LoopbackResponse::json(200, r#"{"Parameter":{"Value":"test-only"}}"#)
                     }
+                    Some("/fixture/relay/padded") => LoopbackResponse::json(
+                        200,
+                        r#"{"Parameter":{"Value":"  123456:ABC-token \r\n"}}"#,
+                    ),
+                    Some("/fixture/relay/blank") => {
+                        LoopbackResponse::json(200, r#"{"Parameter":{"Value":" \t\n "}}"#)
+                    }
                     Some("/fixture/relay/no-value") => {
                         LoopbackResponse::json(200, r#"{"Parameter":{}}"#)
                     }
@@ -27,13 +34,19 @@ fn relay_credential_reads_request_decryption_and_propagate_missing_or_denied_val
             .await;
             let _env = aws_env_guards(&endpoint);
             assert!(fetch_ssm_secret("/fixture/relay/value").await.unwrap() == "test-only");
+            assert_eq!(
+                fetch_ssm_secret("/fixture/relay/padded").await.unwrap(),
+                "123456:ABC-token"
+            );
+            let blank = fetch_ssm_secret("/fixture/relay/blank").await.unwrap_err();
+            assert_eq!(blank.to_string(), "SSM parameter has no value");
             let empty = fetch_ssm_secret("/fixture/relay/no-value")
                 .await
                 .unwrap_err();
             assert_eq!(empty.to_string(), "SSM parameter has no value");
             assert!(fetch_ssm_secret("/fixture/relay/denied").await.is_err());
             let reads = recorded(&requests);
-            assert_eq!(reads.len(), 3);
+            assert_eq!(reads.len(), 5);
             for request in reads {
                 assert_eq!(request.target, "AmazonSSM.GetParameter");
                 let body: Value = serde_json::from_str(&request.body).unwrap();

@@ -296,36 +296,35 @@ variable "muhurat_sessions" {
     error_message = "muhurat_sessions: date must be YYYY-MM-DD, times HH:MM (IST, 00:00-23:59), and the two times are either both set or both empty."
   }
 
-  # 2026-10-26 (audit PR L4): the hour was [0-2][0-9], which accepted 24:00 to
-  # 29:59, and nothing checked start < end; either shape reaches the start
-  # watchdog as an unreadable session. HCL's || does not short-circuit before
-  # Terraform 1.12, so the compare sits inside try() and an empty pair passes
-  # on its own arm.
+  # 2026-10-26 (audit PR L4) + Wave-32 (W32-A5-04): enforce start < end AND
+  # end_min - start_min > 20 so muhurat_open (start + 20 min) is strictly
+  # before muhurat_close (end) in market-hours-liveness-alarm.tf. HCL's || does
+  # not short-circuit before Terraform 1.12, so the compare sits inside try()
+  # and an empty pair passes on its own arm.
   validation {
     condition = alltrue([
       for s in var.muhurat_sessions :
       s.session_start_ist == "" || try(
-        tonumber(replace(s.session_start_ist, ":", "")) < tonumber(replace(s.session_end_ist, ":", "")),
+        (tonumber(substr(s.session_end_ist, 0, 2)) * 60 + tonumber(substr(s.session_end_ist, 3, 2))) - (tonumber(substr(s.session_start_ist, 0, 2)) * 60 + tonumber(substr(s.session_start_ist, 3, 2))) > 20,
         false
       )
     ])
-    error_message = "muhurat_sessions: session_start_ist must be earlier than session_end_ist."
+    error_message = "muhurat_sessions: session_end_ist must be more than 20 minutes after session_start_ist so muhurat_open (start+20m) is strictly before muhurat_close (end)."
   }
 
-  # 2026-10-30: the dated Muhurat liveness rules convert IST to UTC on the same
-  # date (open = start + 20 min, close = end), so a session must sit inside
-  # 06:00-23:00 IST. HCL compares numbers only, so HH:MM becomes HHMM (the
-  # same shape as the start < end rule above, inside try()).
+  # 2026-10-30 + Wave-32 (W32-A5-04): tighten to 07:00-22:45 IST so both the
+  # dated liveness rules (start+20m..end) and the box window [start-60m,
+  # end+60m] stay cleanly on one UTC and IST date within cron(0/15 0-18 ...).
   validation {
     condition = alltrue([
       for s in var.muhurat_sessions :
       s.session_start_ist == "" || try(
-        tonumber(replace(s.session_start_ist, ":", "")) >= 600
-        && tonumber(replace(s.session_end_ist, ":", "")) <= 2300,
+        tonumber(replace(s.session_start_ist, ":", "")) >= 700
+        && tonumber(replace(s.session_end_ist, ":", "")) <= 2245,
         false
       )
     ])
-    error_message = "muhurat_sessions: times must sit inside 06:00-23:00 IST so every dated rule stays on its UTC date."
+    error_message = "muhurat_sessions: times must sit inside 07:00-22:45 IST so [start-60m, end+60m] and every dated rule stay cleanly on one date."
   }
 }
 

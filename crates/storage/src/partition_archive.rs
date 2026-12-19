@@ -4070,7 +4070,12 @@ impl PartitionArchiver {
             // versions; classify it the same way.
             return Ok(PartitionListing::TableAbsent);
         }
-        let rows = parse_partition_rows(&body);
+        let rows = parse_partition_rows(&body).ok_or_else(|| {
+            anyhow::anyhow!(
+                "partition list response unreadable or error envelope: {}",
+                capture_rest_error_body(&body)
+            )
+        })?;
         Ok(PartitionListing::Eligible(select_partitions_to_detach(
             &rows,
         )))

@@ -628,7 +628,9 @@ impl PartitionManager {
             .await
             .context("failed to read partition list response")?;
 
-        let rows = parse_partition_rows(&body);
+        let rows = parse_partition_rows(&body).ok_or_else(|| {
+            anyhow::anyhow!("malformed or error partition list response for table {table}")
+        })?;
         // Fix (2026-07-09): detach the aged-out INACTIVE partitions, NEVER the
         // active one. The previous predicate selected only `active = true`,
         // which is contradictory with the cutoff filter (the active partition
@@ -847,21 +849,19 @@ pub(crate) fn select_partitions_to_detach(rows: &[PartitionRow]) -> Vec<String> 
 /// Expected format:
 /// `{"columns":[{"name":"name",...},{"name":"active",...}],"dataset":[["2026-04-01",false],...],...}`
 ///
-/// Columns are located BY NAME (robust to projection reordering). A row missing
-/// the `name` or `active` field is skipped (fail-closed — never selected for
-/// detach), so a malformed response can never panic or detach the wrong set.
-pub(crate) fn parse_partition_rows(json: &str) -> Vec<PartitionRow> {
+/// Columns are located BY NAME (robust to projection reordering). Fails CLOSED
+/// (Wave-32 F09): returns `None` on invalid JSON, an `"error"` envelope,
+/// missing `columns`/`dataset`/`name`/`active`, or ANY malformed row so
+/// callers never mistake a broken response for an empty table.
+pub(crate) fn parse_partition_rows(json: &str) -> Option<Vec<PartitionRow>> {
     // O(1) EXEMPT: begin — JSON parsing for DDL response (cold path, not hot)
-    let parsed: serde_json::Value = match serde_json::from_str(json) {
-        Ok(v) => v,
-        Err(_) => return Vec::new(),
-    };
+    let parsed: serde_json::Value = serde_json::from_str(json).ok()?;
+    if parsed.get("error").is_some() {
+        return None;
+    }
 
     // Map column name -> index so we do not rely on projection order.
-    let columns = match parsed.get("columns").and_then(|c| c.as_array()) {
-        Some(arr) => arr,
-        None => return Vec::new(),
-    };
+    let columns = parsed.get("columns")?.as_array()?;
     let mut name_idx: Option<usize> = None;
     let mut active_idx: Option<usize> = None;
     for (idx, col) in columns.iter().enumerate() {
@@ -871,25 +871,17 @@ pub(crate) fn parse_partition_rows(json: &str) -> Vec<PartitionRow> {
             _ => {}
         }
     }
-    let (name_idx, active_idx) = match (name_idx, active_idx) {
-        (Some(n), Some(a)) => (n, a),
-        _ => return Vec::new(),
-    };
+    let (name_idx, active_idx) = (name_idx?, active_idx?);
 
-    let dataset = match parsed.get("dataset").and_then(|d| d.as_array()) {
-        Some(arr) => arr,
-        None => return Vec::new(),
-    };
-
-    dataset
-        .iter()
-        .filter_map(|row| {
-            let cols = row.as_array()?;
-            let name = cols.get(name_idx)?.as_str()?.to_string();
-            let active = cols.get(active_idx)?.as_bool()?;
-            Some(PartitionRow { name, active })
-        })
-        .collect()
+    let dataset = parsed.get("dataset")?.as_array()?;
+    let mut rows = Vec::with_capacity(dataset.len());
+    for row in dataset {
+        let cols = row.as_array()?;
+        let name = cols.get(name_idx)?.as_str()?.to_string();
+        let active = cols.get(active_idx)?.as_bool()?;
+        rows.push(PartitionRow { name, active });
+    }
+    Some(rows)
     // O(1) EXEMPT: end
 }
 
@@ -1323,7 +1315,7 @@ mod tests {
     #[test]
     fn test_parse_partition_rows_valid() {
         let json = r#"{"columns":[{"name":"name","type":"VARCHAR"},{"name":"active","type":"BOOLEAN"}],"dataset":[["2026-04-01",false],["2026-04-02",true]],"count":2}"#;
-        let rows = parse_partition_rows(json);
+        let rows = parse_partition_rows(json).expect("valid JSON must parse");
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0], row("2026-04-01", false));
         assert_eq!(rows[1], row("2026-04-02", true));
@@ -1333,51 +1325,52 @@ mod tests {
     fn test_parse_partition_rows_column_order_independent() {
         // active projected BEFORE name — parser locates columns by name.
         let json = r#"{"columns":[{"name":"active","type":"BOOLEAN"},{"name":"name","type":"VARCHAR"}],"dataset":[[false,"2026-04-01"]],"count":1}"#;
-        let rows = parse_partition_rows(json);
+        let rows = parse_partition_rows(json).expect("reordered columns must parse");
         assert_eq!(rows, vec![row("2026-04-01", false)]);
     }
 
     #[test]
     fn test_parse_partition_rows_empty_dataset() {
         let json = r#"{"columns":[{"name":"name","type":"VARCHAR"},{"name":"active","type":"BOOLEAN"}],"dataset":[],"count":0}"#;
-        assert!(parse_partition_rows(json).is_empty());
+        assert_eq!(parse_partition_rows(json), Some(Vec::new()));
     }
 
     #[test]
     fn test_parse_partition_rows_invalid_json() {
-        assert!(parse_partition_rows("not json").is_empty());
+        assert_eq!(parse_partition_rows("not json"), None);
     }
 
     #[test]
     fn test_parse_partition_rows_missing_dataset() {
         let json =
             r#"{"columns":[{"name":"name","type":"VARCHAR"},{"name":"active","type":"BOOLEAN"}]}"#;
-        assert!(parse_partition_rows(json).is_empty());
+        assert_eq!(parse_partition_rows(json), None);
     }
 
     #[test]
     fn test_parse_partition_rows_missing_active_column() {
-        // Without an `active` column we cannot safely decide — return nothing.
+        // Without an `active` column we cannot safely decide — fail closed.
         let json = r#"{"columns":[{"name":"name","type":"VARCHAR"}],"dataset":[["2026-04-01"]],"count":1}"#;
-        assert!(parse_partition_rows(json).is_empty());
+        assert_eq!(parse_partition_rows(json), None);
     }
 
     #[test]
     fn test_parse_partition_rows_hour_format() {
         let json = r#"{"columns":[{"name":"name","type":"VARCHAR"},{"name":"active","type":"BOOLEAN"}],"dataset":[["2026-04-01T09",false],["2026-04-01T10",true]],"count":2}"#;
-        let rows = parse_partition_rows(json);
+        let rows = parse_partition_rows(json).expect("hour format must parse");
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0], row("2026-04-01T09", false));
     }
 
     #[test]
     fn test_parse_partition_rows_panic_safety_malformed_row() {
-        // A row missing the active value (wrong-typed / short) is skipped, not
-        // panicked over, and never selected for detach.
+        // Wave-32 F09: any malformed row fails closed with None instead of
+        // silently dropping rows or pretending the table is empty.
         let json = r#"{"columns":[{"name":"name","type":"VARCHAR"},{"name":"active","type":"BOOLEAN"}],"dataset":[["2026-04-01"],["2026-04-02",false]],"count":2}"#;
-        let rows = parse_partition_rows(json);
-        assert_eq!(rows, vec![row("2026-04-02", false)]);
-        assert!(select_partitions_to_detach(&rows).contains(&"2026-04-02".to_string()));
+        assert_eq!(parse_partition_rows(json), None);
+        // QuestDB 200 error envelope must also fail closed with None.
+        let err_env = r#"{"query":"SELECT ...","error":"unexpected error","position":0}"#;
+        assert_eq!(parse_partition_rows(err_env), None);
     }
 
     // (removed test_obi_in_hour_partitioned_tables — `obi_snapshots` is a
@@ -1551,5 +1544,80 @@ mod tests {
             "saturates, never wraps"
         );
         assert_eq!(sum_partition_bytes_on_day(&[], day), 0);
+    }
+
+    #[tokio::test]
+    async fn test_wave32_partition_manager_detach_old_partitions_mock_http() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let req_count = Arc::new(AtomicUsize::new(0));
+        let req_count_srv = Arc::clone(&req_count);
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let counter = Arc::clone(&req_count_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let seq = counter.fetch_add(1, Ordering::Relaxed);
+                    let (status, body) = if req.contains("DETACH") {
+                        if seq.is_multiple_of(2) {
+                            ("200 OK", r#"{"ddl":"OK"}"#)
+                        } else {
+                            ("500 Internal Server Error", r#"{"error":"detach refused"}"#)
+                        }
+                    } else {
+                        match seq % 4 {
+                            0 => (
+                                "200 OK",
+                                r#"{"columns":[{"name":"name"},{"name":"active"}],"dataset":[["2026-01-01",false],["2026-01-02",false],["2026-12-19",true]]}"#,
+                            ),
+                            1 => ("400 Bad Request", r#"{"error":"table does not exist"}"#),
+                            2 => ("200 OK", r#"{"error":"malformed sql"}"#),
+                            _ => (
+                                "200 OK",
+                                r#"{"columns":[{"name":"name"},{"name":"active"}],"dataset":[["2026-12-19",true]]}"#,
+                            ),
+                        }
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let cfg = QuestDbConfig {
+            host: "127.0.0.1".to_string(),
+            http_port: addr.port(),
+            pg_port: 8812,
+            ilp_port: 9009,
+        };
+
+        // retention_days = 0 short-circuits without hitting QuestDB.
+        let disabled = PartitionManager::new(&cfg, 0).expect("new disabled");
+        assert_eq!(
+            disabled.detach_old_partitions().await.expect("disabled ok"),
+            0
+        );
+        assert_eq!(req_count.load(Ordering::Relaxed), 0);
+
+        // retention_days = 7 sweeps HOUR, DAY, and candle tables across ok/400/err/empty/detach arms.
+        let pm = PartitionManager::new(&cfg, 7).expect("new active");
+        let detached = pm.detach_old_partitions().await.expect("detach sweep ok");
+        assert!(detached >= 1, "at least one inactive partition must detach");
+        assert!(req_count.load(Ordering::Relaxed) > 4);
+        srv.abort();
     }
 }
