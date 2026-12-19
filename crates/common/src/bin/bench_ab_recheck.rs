@@ -1525,4 +1525,83 @@ mod tests {
         assert_eq!(est.lower_bound, Some(0.0));
         assert_eq!(est.upper_bound, Some(0.0));
     }
+
+    #[test]
+    fn test_wave32_abba_helpers_and_budget_reader_edge_cases() {
+        // read_max_regression_pct: missing file -> default; valid -> parsed; invalid -> default.
+        let s = Scratch::new("budget-reader");
+        assert!(
+            (read_max_regression_pct(&s.0) - DEFAULT_MAX_REGRESSION_PCT).abs() < 1e-12,
+            "missing budgets file falls back to default"
+        );
+        let q = s.0.join("quality");
+        std::fs::create_dir_all(&q).unwrap();
+        std::fs::write(
+            q.join("benchmark-budgets.toml"),
+            "# header\nmax_regression_pct = 7.5 # inline comment\n",
+        )
+        .unwrap();
+        assert!((read_max_regression_pct(&s.0) - 7.5).abs() < 1e-12);
+        std::fs::write(
+            q.join("benchmark-budgets.toml"),
+            "other = 1\nmax_regression_pct = -2.0\n",
+        )
+        .unwrap();
+        assert!((read_max_regression_pct(&s.0) - DEFAULT_MAX_REGRESSION_PCT).abs() < 1e-12);
+        assert_eq!(parse_max_regression_pct("max_regression_pct = 0.0\n"), None);
+
+        // invert_ratio_delta: non-finite & <= -1.0 -> +INFINITY, finite > -1.0 -> -r/(1+r).
+        assert!(invert_ratio_delta(f64::NAN).is_infinite());
+        assert!(invert_ratio_delta(f64::INFINITY).is_infinite());
+        assert!(invert_ratio_delta(-1.0).is_infinite());
+        assert!(invert_ratio_delta(-2.5).is_infinite());
+        assert!((invert_ratio_delta(0.25) - (-0.2)).abs() < 1e-12);
+
+        // invert_reversed_change: all 3 match arms: (Some, Some), (None, Some), and fallback.
+        let half = invert_reversed_change(&ChangeEstimate {
+            point: -0.2,
+            lower_bound: None,
+            upper_bound: Some(-0.1),
+        });
+        assert!((half.point - 0.25).abs() < 1e-12);
+        assert!(half.lower_bound.is_some());
+        assert!(half.upper_bound.is_some());
+
+        let bare = invert_reversed_change(&ChangeEstimate {
+            point: 0.25,
+            lower_bound: None,
+            upper_bound: None,
+        });
+        assert!((bare.point - (-0.2)).abs() < 1e-12);
+        assert_eq!(bare.lower_bound, None);
+        assert_eq!(bare.upper_bound, None);
+
+        // normalized_cleared_estimate: non-finite point + below -1.0 lb + infinite ub.
+        let (p, lb, ub) = normalized_cleared_estimate(&ChangeEstimate {
+            point: f64::NAN,
+            lower_bound: Some(-2.0),
+            upper_bound: Some(f64::INFINITY),
+        });
+        assert_eq!(lb, -1.0);
+        assert!(p >= lb && p <= ub);
+
+        // exceeds_regression_threshold: non-finite metric fails closed (true).
+        assert!(exceeds_regression_threshold(
+            &ChangeEstimate {
+                point: f64::NAN,
+                lower_bound: None,
+                upper_bound: None,
+            },
+            0.05
+        ));
+
+        // exe_for_title: Running line without parens does not overwrite current exe.
+        let log = "Running benches/pipeline.rs (target/release/deps/pipe-1)\n\
+                   Running unittests without parens\n\
+                   Benchmarking pipeline/batch_100_mixed: Collecting\n";
+        assert_eq!(
+            exe_for_title(log, "pipeline/batch_100_mixed").as_deref(),
+            Some("target/release/deps/pipe-1")
+        );
+    }
 }

@@ -8663,4 +8663,80 @@ ticks,segment=NSE_EQ,feed=dhan security_id=4i 4\n";
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn test_wave32_cas_held_quarantine_streak_and_recovery_clears_stale_pending() {
+        reset_cas_held_quarantine_streak();
+        assert!(!cas_held_quarantine_streak_stopped_for(400));
+
+        // Drive the process-wide CAS held streak to REPLAY_QUARANTINE_STREAK_STOP.
+        let mut last_tripped = false;
+        let mut last_count = 0;
+        for _ in 0..REPLAY_QUARANTINE_STREAK_STOP {
+            let (tripped, count) = record_cas_held_quarantine_streak(400);
+            last_tripped = tripped;
+            last_count = count;
+        }
+        assert!(last_tripped);
+        assert!(last_count >= REPLAY_QUARANTINE_STREAK_STOP);
+        assert!(cas_held_quarantine_streak_stopped_for(400));
+        assert!(!cas_held_quarantine_streak_stopped_for(422));
+
+        // Seed ack_stamps() with one stale pending_quarantine matching 400 and one for 422.
+        let k400 = std::path::PathBuf::from("/tmp/wave32-cas-held-400.ilp");
+        let k422 = std::path::PathBuf::from("/tmp/wave32-cas-held-422.ilp");
+        {
+            let mut m = ack_stamps()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            m.insert(
+                k400.clone(),
+                FileAckState {
+                    pending: None,
+                    resend_through: 0,
+                    pending_quarantine: Some(PendingQuarantine {
+                        reason: DeferredQuarantineReason::Refused { status: 400 },
+                        resume_from: 0,
+                        accepted_this_round: 0,
+                        landed_this_round: 0,
+                        file_len_at_start: 128,
+                    }),
+                },
+            );
+            m.insert(
+                k422.clone(),
+                FileAckState {
+                    pending: None,
+                    resend_through: 0,
+                    pending_quarantine: Some(PendingQuarantine {
+                        reason: DeferredQuarantineReason::Refused { status: 422 },
+                        resume_from: 0,
+                        accepted_this_round: 0,
+                        landed_this_round: 0,
+                        file_len_at_start: 128,
+                    }),
+                },
+            );
+        }
+
+        // Recovery reset clears the 400 streak AND strips stale 400 pending_quarantine entries,
+        // while preserving unrelated 422 entries.
+        reset_cas_held_quarantine_streak();
+        assert!(!cas_held_quarantine_streak_stopped_for(400));
+        {
+            let mut m = ack_stamps()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert!(
+                m.get(&k400).and_then(|s| s.pending_quarantine).is_none(),
+                "stale 400 pending_quarantine must be cleared on recovery reset"
+            );
+            assert!(
+                m.get(&k422).and_then(|s| s.pending_quarantine).is_some(),
+                "unrelated 422 pending_quarantine must stay intact"
+            );
+            m.remove(&k400);
+            m.remove(&k422);
+        }
+    }
 }

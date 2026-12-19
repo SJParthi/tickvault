@@ -1545,4 +1545,79 @@ mod tests {
         );
         assert_eq!(sum_partition_bytes_on_day(&[], day), 0);
     }
+
+    #[tokio::test]
+    async fn test_wave32_partition_manager_detach_old_partitions_mock_http() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let req_count = Arc::new(AtomicUsize::new(0));
+        let req_count_srv = Arc::clone(&req_count);
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let counter = Arc::clone(&req_count_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let seq = counter.fetch_add(1, Ordering::Relaxed);
+                    let (status, body) = if req.contains("DETACH") {
+                        if seq.is_multiple_of(2) {
+                            ("200 OK", r#"{"ddl":"OK"}"#)
+                        } else {
+                            ("500 Internal Server Error", r#"{"error":"detach refused"}"#)
+                        }
+                    } else {
+                        match seq % 4 {
+                            0 => (
+                                "200 OK",
+                                r#"{"columns":[{"name":"name"},{"name":"active"}],"dataset":[["2026-01-01",false],["2026-01-02",false],["2026-12-19",true]]}"#,
+                            ),
+                            1 => ("400 Bad Request", r#"{"error":"table does not exist"}"#),
+                            2 => ("200 OK", r#"{"error":"malformed sql"}"#),
+                            _ => (
+                                "200 OK",
+                                r#"{"columns":[{"name":"name"},{"name":"active"}],"dataset":[["2026-12-19",true]]}"#,
+                            ),
+                        }
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let cfg = QuestDbConfig {
+            host: "127.0.0.1".to_string(),
+            http_port: addr.port(),
+            pg_port: 8812,
+            ilp_port: 9009,
+        };
+
+        // retention_days = 0 short-circuits without hitting QuestDB.
+        let disabled = PartitionManager::new(&cfg, 0).expect("new disabled");
+        assert_eq!(
+            disabled.detach_old_partitions().await.expect("disabled ok"),
+            0
+        );
+        assert_eq!(req_count.load(Ordering::Relaxed), 0);
+
+        // retention_days = 7 sweeps HOUR, DAY, and candle tables across ok/400/err/empty/detach arms.
+        let pm = PartitionManager::new(&cfg, 7).expect("new active");
+        let detached = pm.detach_old_partitions().await.expect("detach sweep ok");
+        assert!(detached >= 1, "at least one inactive partition must detach");
+        assert!(req_count.load(Ordering::Relaxed) > 4);
+        srv.abort();
+    }
 }

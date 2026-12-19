@@ -437,6 +437,34 @@ fn abba_clears_single_direction_flake_between_commits_and_passes_second_gate() {
 }
 
 #[test]
+fn abba_reversed_pass_failure_restores_ab_estimate_and_fails_closed() {
+    let fx = Fixture::new(400.0, true);
+    assert_eq!(fx.first_gate().0, 2);
+    // Provide only 2 schedule entries so A->B succeeds with +40% regression,
+    // then the reversed B->A pass fails on empty schedule; recheck must
+    // restore the A->B change/estimates.json and return exit 1 (fail-closed).
+    let sched_path = fx.ws.0.join("pipeline_abba_short.txt");
+    std::fs::write(&sched_path, "1000\n1400\n").expect("write schedule"); // APPROVED: test
+    let sched_str = sched_path.to_string_lossy().to_string();
+    let (rc, out) = fx.recheck_with(
+        OTHER_SHA,
+        &[("tv_ab_bins_seal_path", 400.0), ("deps_seal_path", 400.0)],
+        &[("FAKE_SCHEDULE_FILE_pipeline", sched_str.as_str())],
+    );
+    assert_eq!(rc, 1, "reversed pass crash must fail closed: {out}");
+    let restored = fx.read("pipeline/batch_100_mixed/change/estimates.json");
+    assert!(
+        restored.contains("0.4"),
+        "A->B +40% estimate must be restored after B->A failure: {restored}"
+    );
+    assert_eq!(
+        fx.gate().0,
+        2,
+        "second gate run must still see the +40% regression"
+    );
+}
+
+#[test]
 fn an_absolute_breach_on_a_flagged_bench_survives_the_re_measure() {
     // seal_path at 3,000 ns is over its 1,000 ns x 2.5 budget.
     let fx = Fixture::new(3000.0, false);
