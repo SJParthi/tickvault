@@ -125,6 +125,14 @@ pub const ALARM_REPEAT_COALESCE_SECS: f64 = 600.0;
 /// storage dependency between an emergency and the operator's phone.
 pub type AlertCache = std::collections::HashMap<String, (String, f64, u32)>;
 
+/// Maximum Unicode characters per Telegram `sendMessage` payload (strictly
+/// under Telegram's hard 4096-char HTTP 400 cap, leaving room for framing).
+pub const TELEGRAM_MAX_MESSAGE_CHARS: usize = 3800;
+
+/// Hard upper bound on warm-container `LAST_SENT` entries so long-lived Lambda
+/// containers stay O(1) bounded in memory even under arbitrary alarm names.
+pub const MAX_LAST_SENT_ENTRIES: usize = 512;
+
 pub const GENERIC_SAFE_LINE: &str = "🔔 Alert received — details are in the server log";
 
 /// Known alarm → auto-driver plain English (charter §D: no library names,
@@ -645,6 +653,126 @@ pub fn recovered_line(phrases: &[String], ist_time: &str) -> String {
     format!("✅ Recovered: {} — {ist_time} IST", phrases.join("; "))
 }
 
+/// Evict the oldest entries by recorded timestamp (`entry.1`) so the
+/// warm-container `LAST_SENT` cache stays bounded at `max_entries`.
+pub fn prune_alert_cache(cache: &mut AlertCache, max_entries: usize) {
+    if cache.len() <= max_entries {
+        return;
+    }
+    let overflow = cache.len() - max_entries;
+    let mut by_age: Vec<(String, f64)> = cache
+        .iter()
+        .map(|(k, (_, ts, _))| (k.clone(), *ts))
+        .collect();
+    // Sort oldest first with deterministic key tie-break; NaN sorts first so
+    // corrupted timestamps are evicted ahead of valid ones.
+    by_age.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+    for (key, _) in by_age.into_iter().take(overflow) {
+        cache.remove(&key);
+    }
+}
+
+/// Split an oversized Telegram message into chunks each `<= max_chars` Unicode
+/// scalar characters (strictly under Telegram's 4096-char HTTP 400 cap),
+/// preferring clean `\n` line boundaries, then `"; "` phrase boundaries, then
+/// space boundaries, before hard-splitting on a char boundary.
+pub fn chunk_telegram_message(text: &str, max_chars: usize) -> Vec<String> {
+    let cap = max_chars.max(1);
+    if text.chars().count() <= cap {
+        return vec![text.to_string()];
+    }
+    let mut chunks = Vec::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        if rest.chars().count() <= cap {
+            chunks.push(rest.to_string());
+            break;
+        }
+        let hard_byte = rest
+            .char_indices()
+            .nth(cap)
+            .map_or(rest.len(), |(idx, _)| idx);
+        let window = &rest[..hard_byte];
+        let (split_at, skip_len) = if let Some(nl) = window.rfind('\n') {
+            if nl > 0 {
+                (nl, 1)
+            } else {
+                rest = &rest[1..];
+                continue;
+            }
+        } else if let Some(semi) = window.rfind("; ") {
+            if semi > 0 { (semi, 2) } else { (hard_byte, 0) }
+        } else if let Some(sp) = window.rfind(' ') {
+            if sp > 0 { (sp, 1) } else { (hard_byte, 0) }
+        } else {
+            (hard_byte, 0)
+        };
+        let piece = rest[..split_at].trim_end();
+        if !piece.is_empty() {
+            chunks.push(piece.to_string());
+        }
+        let next = &rest[split_at + skip_len..];
+        rest = if skip_len > 0 {
+            next.trim_start_matches('\n')
+        } else {
+            next
+        };
+    }
+    if chunks.is_empty() {
+        chunks.push(String::new());
+    }
+    chunks
+}
+
+/// Pack lone-OK recovery phrases into complete `"✅ Recovered: ... — {ist_time} IST"`
+/// messages each `<= max_chars` (unless a single phrase itself exceeds `max_chars`,
+/// in which case `chunk_telegram_message` splits it afterward). Each batch keeps
+/// ONLY the alarm names it actually carries so per-2xx cache commits stay exact.
+fn pack_recovered_batches(
+    entries: &[(String, String)],
+    ist_time: &str,
+    max_chars: usize,
+) -> Vec<(String, Vec<String>)> {
+    if entries.is_empty() {
+        return Vec::new();
+    }
+    let cap = max_chars.max(1);
+    let overhead = "✅ Recovered: ".chars().count()
+        + " — ".chars().count()
+        + ist_time.chars().count()
+        + " IST".chars().count();
+    let mut batches: Vec<(String, Vec<String>)> = Vec::new();
+    let mut cur_phrases: Vec<String> = Vec::new();
+    let mut cur_names: Vec<String> = Vec::new();
+    let mut cur_phrases_chars: usize = 0;
+    for (name, phrase) in entries {
+        let p_len = phrase.chars().count();
+        let sep = if cur_phrases.is_empty() { 0 } else { 2 }; // "; "
+        let next_total = overhead
+            .saturating_add(cur_phrases_chars)
+            .saturating_add(sep)
+            .saturating_add(p_len);
+        if !cur_phrases.is_empty() && next_total > cap {
+            batches.push((
+                recovered_line(&cur_phrases, ist_time),
+                std::mem::take(&mut cur_names),
+            ));
+            cur_phrases.clear();
+            cur_phrases_chars = 0;
+        }
+        if !cur_phrases.is_empty() {
+            cur_phrases_chars = cur_phrases_chars.saturating_add(2);
+        }
+        cur_phrases_chars = cur_phrases_chars.saturating_add(p_len);
+        cur_phrases.push(phrase.clone());
+        cur_names.push(name.clone());
+    }
+    if !cur_phrases.is_empty() {
+        batches.push((recovered_line(&cur_phrases, ist_time), cur_names));
+    }
+    batches
+}
+
 /// Return the CloudWatch alarm object if `message` is an alarm JSON
 /// string, else None. Legacy parity: `_parse_alarm`.
 pub fn parse_alarm(message: &Value) -> Option<Value> {
@@ -869,22 +997,18 @@ enum OperatorNotice {
     MorningNotice { sns_message_id: Option<String> },
 }
 
+type CacheUpdate = (String, (String, f64, u32));
+
 #[derive(Clone)]
 struct Delivery {
     text: String,
     operator_notice: Option<OperatorNotice>,
     button_requested: bool,
+    group_id: usize,
+    cache_updates: Vec<CacheUpdate>,
 }
 
 impl Delivery {
-    fn plain(text: String) -> Self {
-        Self {
-            text,
-            operator_notice: None,
-            button_requested: false,
-        }
-    }
-
     fn prepare(&self, chat_id: &str, configured_url: Option<&str>) -> (String, bool) {
         let markup = if self.button_requested {
             operator_button(chat_id, configured_url)
@@ -916,6 +1040,54 @@ impl Delivery {
         }
         Ok((status, response))
     }
+}
+
+fn push_chunked_delivery(
+    out: &mut Vec<Delivery>,
+    next_group_id: &mut usize,
+    text: String,
+    operator_notice: Option<OperatorNotice>,
+    button_requested: bool,
+    cache_updates: Vec<CacheUpdate>,
+) {
+    let group_id = *next_group_id;
+    *next_group_id = next_group_id.saturating_add(1);
+    let chunks = chunk_telegram_message(&text, TELEGRAM_MAX_MESSAGE_CHARS);
+    let last_idx = chunks.len().saturating_sub(1);
+    let mut notice = operator_notice;
+    let mut updates = Some(cache_updates);
+    for (idx, chunk) in chunks.into_iter().enumerate() {
+        let is_last = idx == last_idx;
+        out.push(Delivery {
+            text: chunk,
+            operator_notice: if is_last { notice.take() } else { None },
+            button_requested: is_last && button_requested,
+            group_id,
+            cache_updates: if is_last {
+                updates.take().unwrap_or_default()
+            } else {
+                Vec::new()
+            },
+        });
+    }
+}
+
+fn commit_confirmed_deliveries(deliveries: &[Delivery], outcomes: &[bool], cache: &mut AlertCache) {
+    let mut group_ok: HashMap<usize, bool> = HashMap::new();
+    for (delivery, &ok) in deliveries.iter().zip(outcomes.iter()) {
+        group_ok
+            .entry(delivery.group_id)
+            .and_modify(|all_ok| *all_ok = *all_ok && ok)
+            .or_insert(ok);
+    }
+    for delivery in deliveries {
+        if group_ok.get(&delivery.group_id).copied().unwrap_or(false) {
+            for (name, entry) in &delivery.cache_updates {
+                cache.insert(name.clone(), entry.clone());
+            }
+        }
+    }
+    prune_alert_cache(cache, MAX_LAST_SENT_ENTRIES);
 }
 
 fn record_morning_relay_result(
@@ -964,9 +1136,13 @@ fn telegram_accepted_message(status: u16, response: &str) -> bool {
             .is_ok_and(|reply| reply.ok && reply.result.message_id > 0)
 }
 
-fn fold_for_delivery(records: &[Value], now_epoch: f64, cache: &mut AlertCache) -> Vec<Delivery> {
+fn fold_for_delivery_staged(
+    records: &[Value],
+    now_epoch: f64,
+    cache_snapshot: &AlertCache,
+) -> Vec<Delivery> {
     let now = now_epoch;
-    let mut plain_texts = Vec::new();
+    let mut plain_specs: Vec<(String, Option<OperatorNotice>, bool)> = Vec::new();
     // Per alarm name (first-appearance order): the LAST record wins,
     // remembering whether an ALARM was seen anywhere in the batch.
     let mut name_order: Vec<String> = Vec::new();
@@ -984,13 +1160,13 @@ fn fold_for_delivery(records: &[Value], now_epoch: f64, cache: &mut AlertCache) 
                 Some(Value::Object(sns)) => Some(sns),
                 Some(_) => {
                     warn!("Malformed SNS record — sending safe generic line");
-                    plain_texts.push(Delivery::plain(GENERIC_SAFE_LINE.to_string()));
+                    plain_specs.push((GENERIC_SAFE_LINE.to_string(), None, false));
                     continue;
                 }
             },
             _ => {
                 warn!("Malformed SNS record — sending safe generic line");
-                plain_texts.push(Delivery::plain(GENERIC_SAFE_LINE.to_string()));
+                plain_specs.push((GENERIC_SAFE_LINE.to_string(), None, false));
                 continue;
             }
         };
@@ -1037,16 +1213,17 @@ fn fold_for_delivery(records: &[Value], now_epoch: f64, cache: &mut AlertCache) 
                 && marker.is_some_and(|attr| {
                     attr["Type"] == "String" && attr["Value"] == PORTAL_MARKER_VALUE
                 });
-            plain_texts.push(Delivery {
-                text: format_plain_sns(subject, message),
+            plain_specs.push((
+                format_plain_sns(subject, message),
                 operator_notice,
                 button_requested,
-            });
+            ));
         }
     }
 
-    let mut out: Vec<String> = Vec::new();
-    let mut lone_ok_phrases: Vec<String> = Vec::new();
+    let mut out: Vec<Delivery> = Vec::new();
+    let mut next_group_id: usize = 0;
+    let mut lone_ok_entries: Vec<(String, String)> = Vec::new();
     let mut lone_ok_ist: Option<String> = None;
 
     // (the legacy runtime wrapped this loop in a per-record fail-open `except` —
@@ -1059,21 +1236,26 @@ fn fold_for_delivery(records: &[Value], now_epoch: f64, cache: &mut AlertCache) 
 
         if final_state == "OK" && saw_alarm.get(name).copied().unwrap_or(false) {
             // ALARM→OK inside one batch: ONLY the recovered line.
-            out.push(house_line(alarm));
-            cache.insert(name.clone(), ("OK".to_string(), now, 0));
+            push_chunked_delivery(
+                &mut out,
+                &mut next_group_id,
+                house_line(alarm),
+                None,
+                false,
+                vec![(name.clone(), ("OK".to_string(), now, 0))],
+            );
             continue;
         }
 
         if final_state == "OK" {
-            // Lone OK flip — warm-cache dedupe, then fold into ONE line.
-            if should_suppress_ok(name, now, cache) {
+            // Lone OK flip — warm-cache dedupe, then pack into <= 3800-char lines.
+            if should_suppress_ok(name, now, cache_snapshot) {
                 info!("ok-repeat-suppressed name={name}");
                 continue;
             }
-            lone_ok_phrases.push(alarm_phrase(name));
+            lone_ok_entries.push((name.clone(), alarm_phrase(name)));
             let when = value_str_or(alarm.get("StateChangeTime"), "");
             lone_ok_ist = Some(ist_12h(&when));
-            cache.insert(name.clone(), ("OK".to_string(), now, 0));
             continue;
         }
 
@@ -1087,28 +1269,65 @@ fn fold_for_delivery(records: &[Value], now_epoch: f64, cache: &mut AlertCache) 
         // a different state and always starts a fresh, full page, so a
         // flapping-to-unknown alarm can never quietly ride an ALARM streak.
         let streak = if final_state == "ALARM" {
-            alarm_repeat_streak(name, now, cache)
+            alarm_repeat_streak(name, now, cache_snapshot)
         } else {
             1
         };
-        if streak > 1 {
+        let rendered = if streak > 1 {
             info!("alarm-repeat-coalesced name={name} page={streak}");
-            out.push(repeat_alarm_line(alarm, streak));
+            repeat_alarm_line(alarm, streak)
         } else {
-            out.push(house_line(alarm));
-        }
-        cache.insert(name.clone(), (final_state, now, streak));
+            house_line(alarm)
+        };
+        push_chunked_delivery(
+            &mut out,
+            &mut next_group_id,
+            rendered,
+            None,
+            false,
+            vec![(name.clone(), (final_state, now, streak))],
+        );
     }
 
-    if !lone_ok_phrases.is_empty() {
+    if !lone_ok_entries.is_empty() {
         let ist_time = lone_ok_ist.unwrap_or_else(|| ist_12h(""));
-        out.push(recovered_line(&lone_ok_phrases, &ist_time));
+        for (batch_text, batch_names) in
+            pack_recovered_batches(&lone_ok_entries, &ist_time, TELEGRAM_MAX_MESSAGE_CHARS)
+        {
+            let updates: Vec<CacheUpdate> = batch_names
+                .into_iter()
+                .map(|alarm_name| (alarm_name, ("OK".to_string(), now, 0)))
+                .collect();
+            push_chunked_delivery(
+                &mut out,
+                &mut next_group_id,
+                batch_text,
+                None,
+                false,
+                updates,
+            );
+        }
     }
 
-    out.into_iter()
-        .map(Delivery::plain)
-        .chain(plain_texts)
-        .collect()
+    for (text, operator_notice, button_requested) in plain_specs {
+        push_chunked_delivery(
+            &mut out,
+            &mut next_group_id,
+            text,
+            operator_notice,
+            button_requested,
+            Vec::new(),
+        );
+    }
+
+    out
+}
+
+fn fold_for_delivery(records: &[Value], now_epoch: f64, cache: &mut AlertCache) -> Vec<Delivery> {
+    let deliveries = fold_for_delivery_staged(records, now_epoch, cache);
+    let all_ok = vec![true; deliveries.len()];
+    commit_confirmed_deliveries(&deliveries, &all_ok, cache);
+    deliveries
 }
 
 /// The exact Telegram sendMessage form pairs. Plain-text mode is
@@ -1229,18 +1448,18 @@ async fn post_telegram_body(
     Ok((status, body_text))
 }
 
-/// Send every folded text into the Telegram POST — the single delivery
-/// choke point (no filtering between the fold and the POST). Legacy
-/// parity: the `for text in texts:` loop of `lambda_handler`. `post` is
-/// the injected transport so tests exercise the full never-drop boundary
-/// without HTTP (the Rust analog of the legacy runtime's `mock.patch`).
-pub async fn send_texts<T: Clone, F, Fut>(texts: &[T], records_len: usize, mut post: F) -> Value
+async fn send_texts_with_outcomes<T: Clone, F, Fut>(
+    texts: &[T],
+    records_len: usize,
+    mut post: F,
+) -> (Value, Vec<bool>)
 where
     F: FnMut(T) -> Fut,
     Fut: Future<Output = Result<(u16, String), String>>,
 {
     let mut sent: u64 = 0;
     let mut failures: Vec<String> = Vec::new();
+    let mut outcomes: Vec<bool> = Vec::with_capacity(texts.len());
     for text in texts {
         match post(text.clone()).await {
             Ok((status, body)) => {
@@ -1248,13 +1467,16 @@ where
                     let head: String = body.chars().take(200).collect();
                     failures.push(format!("http {status}: {head}"));
                     error!(code = "LAMBDA-NOTIFY-01", status, body = %head, "Telegram POST returned an error status");
+                    outcomes.push(false);
                 } else {
                     sent += 1;
+                    outcomes.push(true);
                 }
             }
             Err(err) => {
                 failures.push(err.clone());
                 error!(code = "LAMBDA-NOTIFY-01", error = %err, "Failed to relay one message to Telegram");
+                outcomes.push(false);
             }
         }
         // Cheap rate-limit cushion. Telegram allows ~30 msg/sec per bot;
@@ -1262,7 +1484,23 @@ where
         // with their throttle. Legacy parity: `time.sleep(0.05)`.
         tokio::time::sleep(Duration::from_millis(50)).await; // APPROVED: legacy-parity throttle cushion (time.sleep(0.05)) — cold Lambda path, not the tick hot path
     }
-    json!({"sent": sent, "failures": failures, "records": records_len})
+    (
+        json!({"sent": sent, "failures": failures, "records": records_len}),
+        outcomes,
+    )
+}
+
+/// Send every folded text into the Telegram POST — the single delivery
+/// choke point (no filtering between the fold and the POST). Legacy
+/// parity: the `for text in texts:` loop of `lambda_handler`. `post` is
+/// the injected transport so tests exercise the full never-drop boundary
+/// without HTTP (the Rust analog of the legacy runtime's `mock.patch`).
+pub async fn send_texts<T: Clone, F, Fut>(texts: &[T], records_len: usize, post: F) -> Value
+where
+    F: FnMut(T) -> Fut,
+    Fut: Future<Output = Result<(u16, String), String>>,
+{
+    send_texts_with_outcomes(texts, records_len, post).await.0
 }
 
 /// True when the batch had messages to send and NOT ONE reached Telegram.
@@ -1289,18 +1527,25 @@ pub fn nothing_was_delivered(result: &Value) -> bool {
 /// Fold + send composed — the testable end-to-end delivery seam the
 /// LambdaHandlerDelivery tests drive (the legacy runtime patched `lambda_handler`'s
 /// collaborators; the Rust seam injects the cache + transport instead).
+///
+/// Wave-33 H6: stages against `cache` read-only and commits ONLY entries whose
+/// delivery (and every chunk of it) returned HTTP 2xx, then prunes to
+/// `MAX_LAST_SENT_ENTRIES`.
 pub async fn deliver<F, Fut>(
     records: &[Value],
     now_epoch: f64,
     cache: &mut AlertCache,
-    post: F,
+    mut post: F,
 ) -> Value
 where
     F: FnMut(String) -> Fut,
     Fut: Future<Output = Result<(u16, String), String>>,
 {
-    let texts = fold_records(records, now_epoch, cache);
-    send_texts(&texts, records.len(), post).await
+    let deliveries = fold_for_delivery_staged(records, now_epoch, cache);
+    let (result, outcomes) =
+        send_texts_with_outcomes(&deliveries, records.len(), |delivery| post(delivery.text)).await;
+    commit_confirmed_deliveries(&deliveries, &outcomes, cache);
+    result
 }
 
 async fn fetch_ssm_secret(parameter_name: &str) -> Result<String, Error> {
@@ -1375,23 +1620,21 @@ pub async fn handle(event: Value) -> Result<Value, Error> {
         .map(|d| d.as_secs_f64())
         .unwrap_or(0.0);
 
-    // Stage warm-cache updates against a snapshot and commit to LAST_SENT ONLY
-    // after Telegram accepts at least one message — never held across an await,
-    // and a failed batch (SNS retry on the same warm container) will not drop
-    // lone OKs or downgrade ALARM #1 to "still down (page 2)".
-    let (texts, staged_cache) = {
+    // Wave-33 H6: stage deliveries against a read-only snapshot (never holding
+    // LAST_SENT across an await) and commit ONLY per-2xx confirmed deliveries,
+    // pruning LAST_SENT to MAX_LAST_SENT_ENTRIES (512). A failed message in a
+    // partial or total batch failure is never recorded as sent.
+    let deliveries = {
         let mut guard = LAST_SENT.lock().unwrap_or_else(|e| e.into_inner());
-        let mut staged = guard.get_or_insert_with(HashMap::new).clone();
-        let cache = &mut staged;
-        let texts = fold_for_delivery(&records, now, cache);
-        (texts, staged)
+        let snapshot = guard.get_or_insert_with(HashMap::new);
+        fold_for_delivery_staged(&records, now, snapshot)
     };
     // (legacy backstopped a fold crash with one generic line per record;
     //  the Rust fold has no panicking path — ledger.)
 
     let configured_url = std::env::var("OPERATOR_PORTAL_URL").ok();
     let send_url = format!("{TELEGRAM_API_BASE}/bot{token}/sendMessage");
-    let result = send_texts(&texts, records.len(), |delivery| {
+    let (result, outcomes) = send_texts_with_outcomes(&deliveries, records.len(), |delivery| {
         delivery.post(&client, &send_url, &chat_id, configured_url.as_deref())
     })
     .await;
@@ -1411,7 +1654,8 @@ pub async fn handle(event: Value) -> Result<Value, Error> {
 
     {
         let mut guard = LAST_SENT.lock().unwrap_or_else(|e| e.into_inner());
-        *guard = Some(staged_cache);
+        let live_cache = guard.get_or_insert_with(HashMap::new);
+        commit_confirmed_deliveries(&deliveries, &outcomes, live_cache);
     }
 
     Ok(result)

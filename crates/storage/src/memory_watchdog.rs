@@ -576,14 +576,6 @@ fn report_level_change(decision: &Decision, bp: Option<u64>, mode: MemoryWatchdo
     }
 }
 
-/// Seconds of the IST day now, for the session gate.
-fn ist_secs_of_day_now() -> u32 {
-    let now_ist = chrono::Utc::now().timestamp().saturating_add(i64::from(
-        tickvault_common::constants::IST_UTC_OFFSET_SECONDS,
-    ));
-    u32::try_from(now_ist.rem_euclid(86_400)).unwrap_or(0)
-}
-
 /// Starts the `tv-task-watch` thread: every second it publishes the
 /// background-task heartbeats; every [`MEMORY_POLL_EVERY_SECS`] it runs the
 /// memory ladder, unless `cfg.mode` is `off`.
@@ -633,8 +625,11 @@ pub fn spawn_watch_thread(
                     && now_secs >= next_memory_poll
                 {
                     next_memory_poll = now_secs.saturating_add(MEMORY_POLL_EVERY_SECS);
-                    let in_session =
-                        crate::hot_path_telemetry::is_in_session_secs_of_day(ist_secs_of_day_now());
+                    // Wave-33 Attacker 3 H5: calendar-aware session check so
+                    // Muhurat evenings count as in-session (never stall live
+                    // Muhurat traffic with `malloc_trim`), while NSE holidays
+                    // and weekends count as out-of-session.
+                    let in_session = crate::hot_path_telemetry::is_in_session_now_calendar_aware();
                     let _ = dog.step(read_vmrss_bytes(status), now_secs, in_session);
                 }
                 // APPROVED-BLOCKING: this is the watch thread's own dedicated OS thread; sleeping here blocks nothing else, and it is why the watch survives a wedged tokio runtime.
@@ -916,7 +911,36 @@ mod tests {
     }
 
     #[test]
-    fn ist_secs_of_day_is_inside_a_day() {
-        assert!(ist_secs_of_day_now() < 86_400);
+    fn calendar_aware_session_check_covers_muhurat_and_skips_holidays() {
+        use tickvault_common::config::{MuhuratTradingEntry, TradingConfig};
+        use tickvault_common::trading_calendar::TradingCalendar;
+
+        let cfg = TradingConfig {
+            market_open_time: "09:00:00".to_owned(),
+            market_close_time: "15:30:00".to_owned(),
+            order_cutoff_time: "15:29:00".to_owned(),
+            data_collection_start: "09:00:00".to_owned(),
+            data_collection_end: "16:00:00".to_owned(),
+            timezone: "Asia/Kolkata".to_owned(),
+            max_orders_per_second: 10,
+            nse_holidays: vec![],
+            nse_mock_trading_dates: vec![],
+            muhurat_trading_dates: vec![MuhuratTradingEntry {
+                date: "2026-11-08".to_owned(),
+                name: "Diwali Muhurat".to_owned(),
+                session_start_ist: "18:00".to_owned(),
+                session_end_ist: "19:00".to_owned(),
+            }],
+        };
+        let cal = TradingCalendar::from_config(&cfg).expect("valid test calendar");
+        // 2026-11-08 18:30 IST = 2026-11-08 13:00 UTC.
+        let muhurat_unix = chrono::DateTime::parse_from_rfc3339("2026-11-08T13:00:00Z")
+            .expect("valid timestamp")
+            .timestamp();
+        assert!(crate::hot_path_telemetry::is_in_session_at_with_calendar(
+            &cal,
+            muhurat_unix,
+        ));
+        let _now_in_session = crate::hot_path_telemetry::is_in_session_now_calendar_aware();
     }
 }

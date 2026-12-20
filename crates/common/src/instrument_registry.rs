@@ -331,12 +331,23 @@ impl InstrumentRegistry {
         // entry (distinct `underlying_symbol`) still registers its price feed
         // correctly regardless of insertion order.
         // Only indices and equities serve as price feeds for F&O underlyings.
-        let mut underlying_symbol_to_security_id = HashMap::new();
+        // Wave-33: deterministic O(1) tie-breaking on duplicate `underlying_symbol`
+        // across segments/records — always retain the minimum `security_id` so the
+        // reverse lookup never depends on `HashMap` iteration order.
+        let mut underlying_symbol_to_security_id: HashMap<String, SecurityId> = HashMap::new();
         for instrument in by_composite.values() {
             match instrument.category {
                 SubscriptionCategory::MajorIndexValue | SubscriptionCategory::StockEquity => {
-                    underlying_symbol_to_security_id
-                        .insert(instrument.underlying_symbol.clone(), instrument.security_id);
+                    if let Some(existing_id) =
+                        underlying_symbol_to_security_id.get_mut(&instrument.underlying_symbol)
+                    {
+                        if instrument.security_id < *existing_id {
+                            *existing_id = instrument.security_id;
+                        }
+                    } else {
+                        underlying_symbol_to_security_id
+                            .insert(instrument.underlying_symbol.clone(), instrument.security_id);
+                    }
                 }
                 _ => {}
             }
@@ -556,6 +567,13 @@ pub fn make_stock_equity_instrument(
     }
 }
 
+/// Accepts strictly positive finite option strikes; maps futures (`0.0`),
+/// negative values, `NaN`, and `±inf` to `None`.
+#[inline]
+fn sanitize_strike_price(strike: f64) -> Option<f64> {
+    (strike.is_finite() && strike > 0.0).then_some(strike)
+}
+
 /// Creates a `SubscribedInstrument` from a derivative contract.
 pub fn make_derivative_instrument(
     contract: &DerivativeContract,
@@ -570,11 +588,7 @@ pub fn make_derivative_instrument(
         underlying_symbol: contract.underlying_symbol.clone(),
         instrument_kind: Some(contract.instrument_kind),
         expiry_date: Some(contract.expiry_date),
-        strike_price: if contract.strike_price > 0.0 {
-            Some(contract.strike_price)
-        } else {
-            None
-        },
+        strike_price: sanitize_strike_price(contract.strike_price),
         option_type: contract.option_type,
         feed_mode,
     }
@@ -618,7 +632,7 @@ pub fn make_derivative_instrument_from_archived(
         underlying_symbol: contract.underlying_symbol.as_str().to_owned(),
         instrument_kind: Some(DhanInstrumentKind::from(&contract.instrument_kind)),
         expiry_date: naive_date_from_archived_i32(&contract.expiry_date),
-        strike_price: if strike > 0.0 { Some(strike) } else { None },
+        strike_price: sanitize_strike_price(strike),
         option_type: contract.option_type.as_ref().map(OptionType::from),
         feed_mode,
     }
@@ -1790,5 +1804,104 @@ mod tests {
         assert_eq!(inst.strike_price, Some(51000.0));
         assert_eq!(inst.option_type, Some(OptionType::Put));
         assert_eq!(inst.feed_mode, FeedMode::Quote);
+    }
+
+    #[test]
+    fn test_underlying_reverse_lookup_tie_breaking_is_deterministic_min_security_id() {
+        let mut nse = sample_instrument(2885, SubscriptionCategory::StockEquity);
+        nse.exchange_segment = ExchangeSegment::NseEquity;
+        nse.underlying_symbol = "RELIANCE".to_string();
+
+        let mut bse = sample_instrument(500_325, SubscriptionCategory::StockEquity);
+        bse.exchange_segment = ExchangeSegment::BseEquity;
+        bse.underlying_symbol = "RELIANCE".to_string();
+
+        let mut idx_low = sample_instrument(99, SubscriptionCategory::MajorIndexValue);
+        idx_low.exchange_segment = ExchangeSegment::IdxI;
+        idx_low.underlying_symbol = "RELIANCE".to_string();
+
+        // Regardless of insertion order (and HashMap seed randomization), the
+        // minimum security_id always wins deterministically.
+        for order in [
+            vec![nse.clone(), bse.clone(), idx_low.clone()],
+            vec![bse.clone(), nse.clone(), idx_low.clone()],
+            vec![idx_low.clone(), bse.clone(), nse.clone()],
+            vec![bse, idx_low, nse],
+        ] {
+            let registry = InstrumentRegistry::from_instruments(order);
+            assert_eq!(registry.get_underlying_security_id("RELIANCE"), Some(99));
+        }
+    }
+
+    #[test]
+    fn test_make_derivative_instrument_rejects_non_finite_and_non_positive_strikes() {
+        let base_contract = |strike_price: f64| DerivativeContract {
+            security_id: 77_001,
+            underlying_symbol: "NIFTY".to_string(),
+            instrument_kind: DhanInstrumentKind::OptionIndex,
+            exchange_segment: ExchangeSegment::NseFno,
+            expiry_date: NaiveDate::from_ymd_opt(2026, 4, 30).unwrap(),
+            strike_price,
+            option_type: Some(OptionType::Call),
+            lot_size: 75,
+            tick_size: 0.05,
+            symbol_name: "NIFTY-BAD".to_string(),
+            display_name: "NIFTY BAD".to_string(),
+        };
+
+        for bad_strike in [
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            -25_000.0,
+            -f64::MIN_POSITIVE,
+            -0.0,
+            0.0,
+        ] {
+            let contract = base_contract(bad_strike);
+            let live = make_derivative_instrument(
+                &contract,
+                SubscriptionCategory::IndexDerivative,
+                FeedMode::Quote,
+            );
+            assert!(
+                live.strike_price.is_none(),
+                "live builder must reject strike {bad_strike:?}"
+            );
+
+            let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&contract).unwrap();
+            let archived =
+                rkyv::access::<ArchivedDerivativeContract, rkyv::rancor::Error>(&bytes).unwrap();
+            let from_archived = make_derivative_instrument_from_archived(
+                archived,
+                SubscriptionCategory::IndexDerivative,
+                FeedMode::Quote,
+            );
+            assert!(
+                from_archived.strike_price.is_none(),
+                "archived builder must reject strike {bad_strike:?}"
+            );
+        }
+
+        // Valid positive finite strikes are accepted identically on both paths.
+        for good_strike in [f64::MIN_POSITIVE, 0.05, 24_500.5] {
+            let contract = base_contract(good_strike);
+            let live = make_derivative_instrument(
+                &contract,
+                SubscriptionCategory::IndexDerivative,
+                FeedMode::Quote,
+            );
+            assert_eq!(live.strike_price, Some(good_strike));
+
+            let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&contract).unwrap();
+            let archived =
+                rkyv::access::<ArchivedDerivativeContract, rkyv::rancor::Error>(&bytes).unwrap();
+            let from_archived = make_derivative_instrument_from_archived(
+                archived,
+                SubscriptionCategory::IndexDerivative,
+                FeedMode::Quote,
+            );
+            assert_eq!(from_archived.strike_price, Some(good_strike));
+        }
     }
 }

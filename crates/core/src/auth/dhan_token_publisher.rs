@@ -48,13 +48,27 @@
 //!
 //! Ratchet: `crates/core/tests/dhan_token_publish_guard.rs`.
 
+use std::future::Future;
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use aws_sdk_ssm::types::ParameterType;
 use secrecy::ExposeSecret;
 use tickvault_common::constants::{DHAN_ACCESS_TOKEN_SECRET, SSM_DHAN_SERVICE};
 use tracing::{debug, error};
+use zeroize::Zeroizing;
 
 use super::secret_manager::{build_ssm_path, create_ssm_client_public, resolve_environment};
 use super::types::TokenState;
+
+/// Serializes SSM `PutParameter` writes so concurrent token refreshes cannot
+/// overlap in flight or race to overwrite a newer JWT with an older dead one
+/// (Wave-33).
+static PUBLISH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Monotonic publish sequence assigned synchronously inside
+/// [`spawn_publish_dhan_token`]. Under [`PUBLISH_LOCK`], any queued publish
+/// whose sequence is strictly older than this counter is skipped as superseded.
+static LATEST_PUBLISH_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Spawns a best-effort publish of the current Dhan access token to SSM.
 ///
@@ -62,22 +76,67 @@ use super::types::TokenState;
 /// mint path is never blocked. Call this directly after a successful mint or
 /// renewal, alongside the existing crash-cache save.
 ///
+/// Concurrent spawns are serialized behind [`PUBLISH_LOCK`] and ordered by
+/// [`LATEST_PUBLISH_SEQ`] so an older refresh task can never overwrite a newer
+/// JWT in SSM. The token payload is held in [`Zeroizing<String>`] so memory is
+/// scrubbed on drop.
+///
 /// A failure is logged and counted; it is deliberately NOT propagated, because
 /// tickvault's own auth does not depend on the published copy.
 pub fn spawn_publish_dhan_token(token_state: &TokenState) {
-    // Copy the value out synchronously so the spawned task owns it and we never
-    // hold a lock/guard across an await point.
-    let token = token_state.access_token().expose_secret().to_owned();
+    // Copy the value out synchronously into a Zeroizing<String> so the spawned
+    // task owns it, memory is zeroed on drop, and we never hold a lock/guard
+    // across an await point on the caller's path.
+    let token = Zeroizing::new(token_state.access_token().expose_secret().to_owned());
+    let seq = LATEST_PUBLISH_SEQ
+        .fetch_add(1, Ordering::AcqRel)
+        .saturating_add(1);
 
     tokio::spawn(async move {
-        publish_dhan_token(token).await;
+        let _ = publish_serialized_with(
+            &PUBLISH_LOCK,
+            &LATEST_PUBLISH_SEQ,
+            seq,
+            token,
+            publish_dhan_token,
+        )
+        .await;
     });
+}
+
+/// Pure serialization core behind [`spawn_publish_dhan_token`]: acquires `lock`,
+/// skips superseded publishes (`seq < latest_seq`), and invokes `publish_fn`
+/// with the [`Zeroizing<String>`] payload. Returns `true` if `publish_fn` ran,
+/// `false` if skipped as superseded.
+#[doc(hidden)]
+pub async fn publish_serialized_with<F, Fut>(
+    lock: &tokio::sync::Mutex<()>,
+    latest_seq: &AtomicU64,
+    seq: u64,
+    token: Zeroizing<String>,
+    publish_fn: F,
+) -> bool
+where
+    F: FnOnce(Zeroizing<String>) -> Fut,
+    Fut: Future<Output = ()>,
+{
+    let _guard = lock.lock().await;
+    if seq < latest_seq.load(Ordering::Acquire) {
+        debug!(
+            seq,
+            "Dhan token publish skipped: superseded by a newer minted token"
+        );
+        metrics::counter!("tv_dhan_token_publish_total", "outcome" => "superseded").increment(1);
+        return false;
+    }
+    publish_fn(token).await;
+    true
 }
 
 /// Performs the SSM `PutParameter` write. Never panics; never propagates.
 ///
 /// Separated from the spawn wrapper so it is directly unit-testable.
-async fn publish_dhan_token(token: String) {
+async fn publish_dhan_token(token: Zeroizing<String>) {
     let environment = match resolve_environment() {
         Ok(env) => env,
         Err(e) => {
@@ -101,7 +160,7 @@ async fn publish_dhan_token(token: String) {
     let result = client
         .put_parameter()
         .name(&path)
-        .value(token)
+        .value(token.as_str())
         .r#type(ParameterType::SecureString)
         .overwrite(true)
         .send()

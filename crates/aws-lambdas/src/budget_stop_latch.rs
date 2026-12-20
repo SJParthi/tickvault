@@ -82,8 +82,13 @@ pub fn latch_names_an_earlier_month(raw_param: Option<&str>, now_utc: DateTime<U
             .iter()
             .enumerate()
             .all(|(i, b)| i == 4 || b.is_ascii_digit());
+    let valid_month = well_formed
+        && raw
+            .get(5..7)
+            .and_then(|m| m.parse::<u32>().ok())
+            .is_some_and(|m| (1..=12).contains(&m));
     // Fixed-width `YYYY-MM` compares correctly as a string.
-    well_formed && raw < billing_month_utc(now_utc).as_str()
+    valid_month && raw < billing_month_utc(now_utc).as_str()
 }
 
 /// `true` when the stored latch names the CURRENT UTC billing month.
@@ -151,6 +156,10 @@ mod tests {
         assert!(!latch_names_an_earlier_month(Some("released-2026-09"), now));
         assert!(!latch_names_an_earlier_month(Some("2026-9"), now));
         assert!(!latch_names_an_earlier_month(Some("20a6-09"), now));
+        assert!(!latch_names_an_earlier_month(Some("2025-99"), now));
+        assert!(!latch_names_an_earlier_month(Some("2026-00"), now));
+        assert!(!latch_names_an_earlier_month(Some("2025-00"), now));
+        assert!(!latch_names_an_earlier_month(Some("2025-13"), now));
         assert!(!latch_names_an_earlier_month(Some(""), now));
         assert!(!latch_names_an_earlier_month(None, now));
     }

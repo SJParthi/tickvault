@@ -90,15 +90,23 @@ mod tests {
         }
         hand_over.sort_unstable();
         bare.sort_unstable();
+        assert_eq!(hand_over.len(), ROUNDS);
+        assert_eq!(bare.len(), ROUNDS);
         let pct = |v: &[u128], p: usize| v[(v.len() * p / 100).min(v.len() - 1)];
+        let hand_over_p50 = pct(&hand_over, 50);
+        let hand_over_p99 = pct(&hand_over, 99);
+        let bare_p50 = pct(&bare, 50);
+        let bare_p99 = pct(&bare, 99);
+        assert!(hand_over_p50 <= hand_over_p99);
+        assert!(bare_p50 <= bare_p99);
         use std::io::Write as _;
         let _ = writeln!(
             std::io::stderr(),
             "block_in_place: p50 {} ns, p99 {} ns; bare call: p50 {} ns, p99 {} ns",
-            pct(&hand_over, 50),
-            pct(&hand_over, 99),
-            pct(&bare, 50),
-            pct(&bare, 99),
+            hand_over_p50,
+            hand_over_p99,
+            bare_p50,
+            bare_p99,
         );
     }
 

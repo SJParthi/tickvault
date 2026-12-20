@@ -477,13 +477,6 @@ impl NotificationService {
                 // Parthiban workflow: any [HIGH] / [CRITICAL] message goes
                 // straight to Claude Code for debugging.
                 let topic = event.topic();
-                // Render the body WITHOUT the severity tag — the prefix is
-                // added exactly once by either (a) `deliver_summaries` on
-                // drain (coalesced path) or (b) the bypass branch below.
-                // Storing the prefixed string in the coalescer caused the
-                // duplicate `✅ [LOW] ✅ [LOW]` Telegram bug observed by
-                // Parthiban on 2026-05-03 (drain re-prepended the tag).
-                let body = event.to_message();
 
                 // 2026-07-07 UX overhaul: the lane decision is the pure
                 // `classify_dispatch` — DispatchPolicy::Immediate always
@@ -502,7 +495,13 @@ impl NotificationService {
                 if matches!(lane, DispatchLane::Digest | DispatchLane::Coalesce60)
                     && let Some(coalescer) = self.coalescer.as_ref()
                 {
-                    let decision = coalescer.observe(topic, severity, || body.clone());
+                    // Render lazily inside `observe` (Wave-33): when a bucket
+                    // is full or drops/merges an event, `event.to_message()`
+                    // is never called and no extra String clone occurs.
+                    // The body is rendered WITHOUT the severity tag — the
+                    // prefix is added once by `deliver_summaries` on drain
+                    // (preventing duplicate `✅ [LOW] ✅ [LOW]` tags).
+                    let decision = coalescer.observe(topic, severity, || event.to_message());
                     if matches!(decision, CoalesceDecision::Coalesced) {
                         metrics::counter!(
                             "tv_telegram_dispatched_total",
@@ -522,10 +521,12 @@ impl NotificationService {
                 )
                 .increment(1);
 
-                // Bypass path: prefix the body with the severity tag + the
-                // runtime source badge once. (The coalesced path applies the
-                // same prefix in `deliver_summaries` on drain — both sites
-                // go through the single `telegram_message_prefix` helper.)
+                // Bypass path: render the body WITHOUT the severity tag, then
+                // prefix once with the severity tag + runtime source badge.
+                // (The coalesced path applies the same prefix in
+                // `deliver_summaries` on drain — both sites go through the
+                // single `telegram_message_prefix` helper.)
+                let body = event.to_message();
                 let message = format!("{} {}", telegram_message_prefix(severity), body);
 
                 // Always: Telegram. Messages > 4000 chars get split into
@@ -2366,11 +2367,10 @@ async fn send_telegram_message(
             outcome
         }
         Err(err) => {
-            // SECURITY: reqwest::Error Display may include the request URL,
-            // which contains the bot token in the path. Redact before logging.
-            let safe_msg = err
-                .to_string()
-                .replace(bot_token.expose_secret(), "[REDACTED]");
+            // SECURITY (Wave-33): strip the entire request URL (which carries
+            // the bot token in the path, raw or percent-encoded) via
+            // `without_url()` and sanitize before logging.
+            let safe_msg = sanitize_telegram_reqwest_error(err);
             // Rate-limited: during a network/DNS outage this path fires
             // dozens of times/min. Throttle the LOG line only — the send,
             // retry, and the "report incomplete" ERROR are untouched, so no
@@ -2385,9 +2385,46 @@ async fn send_telegram_message(
     }
 }
 
-/// For a 429, reads the response body and fills in Telegram's requested
-/// `retry_after`. Every other outcome is returned unchanged and the body is
-/// left unread. Cold path: one body read per rate-limited attempt.
+/// Hard upper bound on any Telegram Bot API HTTP response body read (64 KiB).
+/// Prevents an oversized or malformed upstream/proxy body from allocating
+/// unbounded memory via `response.text().await` (Wave-33).
+pub const MAX_TELEGRAM_RESPONSE_BYTES: usize = 64 * 1024;
+
+/// Reads a Telegram HTTP response body in bounded chunks, stopping as soon as
+/// [`MAX_TELEGRAM_RESPONSE_BYTES`] bytes are collected.
+pub async fn read_telegram_response_bounded(
+    mut response: reqwest::Response,
+) -> std::result::Result<String, reqwest::Error> {
+    let mut buf: Vec<u8> = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        let remaining = MAX_TELEGRAM_RESPONSE_BYTES.saturating_sub(buf.len());
+        if remaining == 0 {
+            break;
+        }
+        let take = chunk.len().min(remaining);
+        buf.extend_from_slice(&chunk[..take]);
+        if buf.len() >= MAX_TELEGRAM_RESPONSE_BYTES {
+            break;
+        }
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+/// Strips the request URL (which contains the Telegram bot token) via
+/// [`reqwest::Error::without_url`] and runs the remaining error text through
+/// [`tickvault_common::sanitize::redact_url_params`] and
+/// [`tickvault_common::sanitize::sanitize_audit_string`].
+#[must_use]
+pub fn sanitize_telegram_reqwest_error(err: reqwest::Error) -> String {
+    let stripped = err.without_url().to_string();
+    let redacted = tickvault_common::sanitize::redact_url_params(&stripped);
+    tickvault_common::sanitize::sanitize_audit_string(&redacted)
+}
+
+/// For a 429, reads the response body (bounded to [`MAX_TELEGRAM_RESPONSE_BYTES`])
+/// and fills in Telegram's requested `retry_after`. Every other outcome is
+/// returned unchanged and the body is left unread. Cold path: one bounded body
+/// read per rate-limited attempt.
 async fn with_retry_after(
     outcome: TelegramSendOutcome,
     response: reqwest::Response,
@@ -2395,7 +2432,7 @@ async fn with_retry_after(
     if response.status().as_u16() != 429 {
         return outcome;
     }
-    let retry_after_secs = match response.text().await {
+    let retry_after_secs = match read_telegram_response_bounded(response).await {
         Ok(body) => parse_retry_after_secs(&body),
         Err(_) => None,
     };
@@ -2474,17 +2511,15 @@ async fn send_telegram_message_capture(
             if !matches!(outcome, TelegramSendOutcome::Success) {
                 return (with_retry_after(outcome, response).await, None);
             }
-            let message_id = match response.text().await {
+            let message_id = match read_telegram_response_bounded(response).await {
                 Ok(text) => parse_send_message_id(&text),
                 Err(_) => None,
             };
             (outcome, message_id)
         }
         Err(err) => {
-            // SECURITY: redact the bot token (reqwest errors may embed the URL).
-            let safe_msg = err
-                .to_string()
-                .replace(bot_token.expose_secret(), "[REDACTED]");
+            // SECURITY (Wave-33): strip URL via `without_url()` and sanitize.
+            let safe_msg = sanitize_telegram_reqwest_error(err);
             warn_transient_send_throttled(&safe_msg);
             (
                 TelegramSendOutcome::Transient {
@@ -2587,16 +2622,16 @@ pub(crate) async fn edit_telegram_message_with_retry(
         last = match client.post(&url).json(&body).send().await {
             Ok(response) => {
                 let status = response.status().as_u16();
-                let response_body = response.text().await.unwrap_or_default();
+                let response_body = read_telegram_response_bounded(response)
+                    .await
+                    .unwrap_or_default();
                 if status == 429 {
                     retry_after_secs = parse_retry_after_secs(&response_body);
                 }
                 classify_edit_body(status, &response_body)
             }
             Err(err) => {
-                let safe_msg = err
-                    .to_string()
-                    .replace(bot_token.expose_secret(), "[REDACTED]");
+                let safe_msg = sanitize_telegram_reqwest_error(err);
                 warn_transient_send_throttled(&safe_msg);
                 EditOutcome::Transient
             }

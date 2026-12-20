@@ -14,9 +14,10 @@ max_regression_pct = 5.0
 
 # A relative regression whose confident per-element size (per_elem_ns x CI lower bound / (1 + lb))
 # is under this many ns is reported as NOISE, not a regression (2026-10-11: 3-7ns benches failed on
-# 0.3-0.5ns noise; Wave-32 B-06: raised 1.0 -> 3.0ns to filter 1.9ns shared-VM noise on 12-19ns
-# benches with 25x-40x headroom while catching any real >=3ns slowdown). Absolute budgets still gate.
-min_regression_delta_ns = 3.0
+# 0.3-0.5ns noise; Wave-32 B-06 temporarily raised 1.0 -> 3.0ns, which hid the real +18.6% (+2.77ns)
+# tick_quotes_row regression; Wave-33 restored 1.0ns because ABBA recheck already filters runner
+# noise without blinding real 1-3ns per-row slowdowns). Absolute budgets still gate.
+min_regression_delta_ns = 1.0
 
 [budgets]
 # Core crate — hot path
@@ -210,8 +211,7 @@ cas_ilp_encode           = 1000         # <1us per row — matches cas_ilp_encod
 pipeline_batch_100_mixed  = 100   # 100 mixed packets per iter
 pipeline_burst_100_ticker = 100   # 100 ticker packets per iter
 feed_drain_main_feed_frame_4_quotes = 4    # 4 Quote packets per frame (audit PROOF-9)
-feed_drain_main_feed_full_frame_4   = 4    # 4 Full packets per frame (ITEM DT step 0, 2026-10-29; renamed from main_feed_frame_4_full 2026-11-06)
-feed_drain_main_feed_full_frame_4_own = 4  # identical four-Full frame, existing Own tick encoder comparison
+feed_drain_main_feed_full_frame_4   = 4    # 4 Full packets per frame (ITEM DT step 0, 2026-10-29; also matches _own and _own_nodepth by first-match substring)
 feed_drain_main_feed_frame_4_wrong_day = 4 # 4 previous-day Ticker packets per frame, both cases (2026-11-16)
 feed_drain_depth20_frame_4x20       = 80   # 4 packets x 20 levels per frame
 feed_drain_depth200_packet          = 200  # 200 levels per packet
@@ -222,3 +222,5 @@ depth_row_append                    = 1000 # 1,000 rows per iteration (one fresh
 order_path_risk_record_fill_held    = 2    # 2 fills per iter (add then reduce: net lots return each iter; avg price and realized P&L drift, bounded)
 live_candles_on_tick_500x3          = 500  # 500 ticks per iter (one on_clock call included), plan item LF-1
 live_fill_chain_on_tap              = 500  # 500 ticks per iter (one pass included), plan item LF-6b
+oms_state_transition                = 19   # 19 VALID_TRANSITIONS per iter (crates/trading/benches/oms.rs)
+oms_invalid_transition              = 4    # 4 terminal-state transitions per iter (crates/trading/benches/oms.rs)

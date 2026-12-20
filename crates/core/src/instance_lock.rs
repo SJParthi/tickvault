@@ -139,6 +139,12 @@ pub const INSTANCE_LOCK_RENEW_FAILURES_BEFORE_ERROR: u32 = 2;
 /// settle, and read-back while staying strictly inside `BOOT_TIMEOUT_SECS`.
 pub const INSTANCE_LOCK_ACQUIRE_TIMEOUT_SECS: u64 = 30;
 
+/// Fast-retry cadence, in seconds, used when `tracker.consecutive > 0`
+/// (Wave-33): two transient 50 ms network blips retry within seconds instead
+/// of waiting another full 30 s heartbeat interval and marching into the 90 s
+/// self-fence.
+pub const INSTANCE_LOCK_FAST_RETRY_SECS: u64 = 5;
+
 /// Freshness margin subtracted from [`INSTANCE_LOCK_TTL_SECS`] during
 /// shutdown release so we never issue an unconditional `DeleteParameter` on a
 /// lock that is already close enough to expiry for a booting peer to be
@@ -156,6 +162,8 @@ const INSTANCE_LOCK_RELEASE_MAX_GET_SECS: u64 = 2;
 // The renewal bound must leave the next tick free, accommodate Fischer's
 // `max_window + settle` timing with read-back headroom, and ensure escalation
 // lands before a peer can judge the lock stale.
+const _: () = assert!(INSTANCE_LOCK_FAST_RETRY_SECS > 0);
+const _: () = assert!(INSTANCE_LOCK_FAST_RETRY_SECS < INSTANCE_LOCK_HEARTBEAT_INTERVAL_SECS);
 const _: () = assert!(INSTANCE_LOCK_RENEW_TIMEOUT_SECS < INSTANCE_LOCK_HEARTBEAT_INTERVAL_SECS);
 const _: () = assert!(
     INSTANCE_LOCK_TAKEOVER_MAX_WINDOW_SECS + INSTANCE_LOCK_TAKEOVER_SETTLE_SECS
@@ -541,6 +549,57 @@ async fn try_acquire_lock_at_path(
     try_acquire_lock_at_path_with_clock(ssm, path, host_id, settle, now_unix_secs).await
 }
 
+/// Pre-write monotonic acquire timestamp captured inside
+/// [`try_acquire_lock_at_path_with_clock`] BEFORE `eval_now` / `PutParameter`
+/// + 10 s Fischer settle + `GetParameter`, consumed once by
+/// [`spawn_instance_lock_heartbeat`] on the same runtime/path/host_id so
+/// [`RenewFailureTracker`] has zero 10–30 s split-brain TTL skew (Wave-33).
+struct AcquiredStamp {
+    runtime_id: Option<tokio::runtime::Id>,
+    path: String,
+    host_id: String,
+    acquired_mono: tokio::time::Instant,
+}
+
+const MAX_ACQUIRED_STAMPS: usize = 32;
+
+static LAST_ACQUIRED_STAMP: std::sync::Mutex<Vec<AcquiredStamp>> =
+    std::sync::Mutex::new(Vec::new());
+
+fn record_acquired_mono(path: &str, host_id: &str, acquired_mono: tokio::time::Instant) {
+    let runtime_id = tokio::runtime::Handle::try_current().ok().map(|h| h.id());
+    let mut guard = LAST_ACQUIRED_STAMP
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(existing) = guard
+        .iter_mut()
+        .find(|s| s.runtime_id == runtime_id && s.path == path && s.host_id == host_id)
+    {
+        existing.acquired_mono = acquired_mono;
+        return;
+    }
+    if guard.len() >= MAX_ACQUIRED_STAMPS {
+        guard.remove(0);
+    }
+    guard.push(AcquiredStamp {
+        runtime_id,
+        path: path.to_owned(),
+        host_id: host_id.to_owned(),
+        acquired_mono,
+    });
+}
+
+fn take_acquired_mono(path: &str, host_id: &str) -> Option<tokio::time::Instant> {
+    let runtime_id = tokio::runtime::Handle::try_current().ok().map(|h| h.id());
+    let mut guard = LAST_ACQUIRED_STAMP
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let idx = guard
+        .iter()
+        .position(|s| s.runtime_id == runtime_id && s.path == path && s.host_id == host_id)?;
+    Some(guard.swap_remove(idx).acquired_mono)
+}
+
 /// Clock-injectable acquire body so unit tests can simulate wall-clock
 /// advancement across slow SSM round-trips without sleeping in real time.
 async fn try_acquire_lock_at_path_with_clock<F>(
@@ -553,6 +612,9 @@ async fn try_acquire_lock_at_path_with_clock<F>(
 where
     F: Fn() -> u64,
 {
+    // Wave-33: capture monotonic instant BEFORE `now_fn()` and `PutParameter`
+    // so `RenewFailureTracker` errs conservatively early (zero RTT TTL skew).
+    let claim_mono = tokio::time::Instant::now();
     let now = now_fn();
     let value = LockValue::new(host_id, now);
     let payload = value.to_json()?;
@@ -562,6 +624,7 @@ where
     // SET NX.
     match put_parameter(ssm, path, &payload, false).await {
         Ok(_) => {
+            record_acquired_mono(path, host_id, claim_mono);
             info!(
                 target: "tickvault::instance_lock",
                 path = %path,
@@ -613,6 +676,10 @@ where
     // Re-read wall clock AFTER `get_parameter_versioned` (Wave-32 RT1-01) so
     // a slow SSM round-trip (>5s) comparing a newly refreshed holder heartbeat
     // against our pre-Put timestamp never triggers a false `ClockSkewFuture`.
+    // Wave-33: capture `eval_mono` BEFORE `eval_now` / `PutParameter` + 10 s
+    // Fischer settle + `GetParameter` read-back so `RenewFailureTracker` never
+    // loses 10–30 s of TTL headroom across the takeover settle.
+    let eval_mono = tokio::time::Instant::now();
     let eval_now = now_fn();
     let parsed = LockValue::from_json(&raw).map(|existing| {
         let verdict = existing.freshness(
@@ -693,6 +760,7 @@ where
             )
             .await?;
             if outcome == AcquireOutcome::Acquired {
+                record_acquired_mono(path, host_id, eval_mono);
                 info!(
                     target: "tickvault::instance_lock",
                     path = %path,
@@ -716,7 +784,7 @@ where
                 "instance lock holds this process's own earlier write — re-verifying"
             );
             let refresh_payload = LockValue::new(host_id, eval_now).to_json()?;
-            write_and_verify(
+            let outcome = write_and_verify(
                 ssm,
                 path,
                 &refresh_payload,
@@ -725,7 +793,11 @@ where
                 read_at,
                 settle,
             )
-            .await
+            .await?;
+            if outcome == AcquireOutcome::Acquired {
+                record_acquired_mono(path, host_id, eval_mono);
+            }
+            Ok(outcome)
         }
         Ok((existing, LockFreshness::Fresh { .. })) => Ok(AcquireOutcome::AlreadyHeld {
             holder: existing.host_id,
@@ -1217,6 +1289,24 @@ impl RenewFailureTracker {
         self.ttl_deadline().is_some_and(|deadline| now >= deadline)
     }
 
+    /// Monotonic deadline for the next renewal attempt from `now` (Wave-33).
+    ///
+    /// - Healthy (`consecutive == 0`): waits until
+    ///   `last_success + INSTANCE_LOCK_HEARTBEAT_INTERVAL_SECS` (floored to
+    ///   `now` so a slow acquire/settle never pushes the first renewal late).
+    /// - Failing (`consecutive > 0`): fast-retries every
+    ///   [`INSTANCE_LOCK_FAST_RETRY_SECS`] from `now` so two transient 50 ms
+    ///   network blips recover cleanly instead of marching into the 90 s fence.
+    fn next_renew_deadline(&self, now: tokio::time::Instant) -> tokio::time::Instant {
+        if self.consecutive > 0 {
+            now + Duration::from_secs(INSTANCE_LOCK_FAST_RETRY_SECS)
+        } else {
+            let interval = Duration::from_secs(INSTANCE_LOCK_HEARTBEAT_INTERVAL_SECS);
+            self.last_success
+                .map_or(now + interval, |last| (last + interval).max(now))
+        }
+    }
+
     /// Records one successful renewal that started at `started`. Returns the
     /// failure count it ends, if any, and re-arms both latches.
     fn on_success(&mut self, started: tokio::time::Instant) -> Option<u32> {
@@ -1505,33 +1595,48 @@ pub fn spawn_instance_lock_heartbeat(
     shutdown: Arc<Notify>,
     held_flag: Arc<std::sync::atomic::AtomicBool>,
 ) -> JoinHandle<HeartbeatExit> {
-    let interval = Duration::from_secs(INSTANCE_LOCK_HEARTBEAT_INTERVAL_SECS);
+    let path = compute_instance_lock_path(&env);
+    // Wave-33: seed `RenewFailureTracker` from the pre-Put/pre-eval monotonic
+    // timestamp captured during `try_acquire_instance_lock` (when present for
+    // this runtime/path/host_id) so a 10–30 s settle/RTT never skews the 90 s
+    // TTL fence. Falls back to `Instant::now()` for direct callers/tests.
+    let acquired_mono =
+        take_acquired_mono(&path, &host_id).unwrap_or_else(tokio::time::Instant::now);
+    spawn_instance_lock_heartbeat_from(ssm, env, host_id, shutdown, held_flag, acquired_mono)
+}
+
+/// Like [`spawn_instance_lock_heartbeat`], with an explicit monotonic acquire
+/// instant (`acquired_mono`) captured before the lock's SSM write (Wave-33).
+pub fn spawn_instance_lock_heartbeat_from(
+    ssm: Arc<SsmClient>,
+    env: String,
+    host_id: String,
+    shutdown: Arc<Notify>,
+    held_flag: Arc<std::sync::atomic::AtomicBool>,
+    acquired_mono: tokio::time::Instant,
+) -> JoinHandle<HeartbeatExit> {
     tokio::spawn(async move {
         info!(
             target: "tickvault::instance_lock",
             env = %env,
             host_id = %host_id,
             interval_secs = INSTANCE_LOCK_HEARTBEAT_INTERVAL_SECS,
+            fast_retry_secs = INSTANCE_LOCK_FAST_RETRY_SECS,
             ttl_secs = INSTANCE_LOCK_TTL_SECS,
             "instance-lock heartbeat task started (SSM backend)"
         );
-        let mut ticker = tokio::time::interval(interval);
-        // First tick fires immediately — skip it so we don't redundantly
-        // re-write the parameter that try_acquire just put.
-        ticker.tick().await;
-        // Seeded with the spawn instant: the lock was acquired just before
-        // the heartbeat is spawned. If boot spawned it later, the first
-        // `renew_lapsed` is judged late by that gap.
-        let mut tracker = RenewFailureTracker::starting_at(tokio::time::Instant::now());
+        let mut tracker = RenewFailureTracker::starting_at(acquired_mono);
         // First-sample baseline: both series exist at 0 before any failure.
         metrics::gauge!("tv_instance_lock_renew_consecutive_failures").set(0.0);
         metrics::counter!("tv_instance_lock_renew_failed_total", "reason" => "error").increment(0);
         metrics::counter!("tv_instance_lock_renew_failed_total", "reason" => "timeout")
             .increment(0);
         loop {
-            let ttl_deadline = tracker.ttl_deadline().unwrap_or_else(|| {
-                tokio::time::Instant::now() + Duration::from_secs(INSTANCE_LOCK_TTL_SECS)
-            });
+            let now = tokio::time::Instant::now();
+            let ttl_deadline = tracker
+                .ttl_deadline()
+                .unwrap_or_else(|| now + Duration::from_secs(INSTANCE_LOCK_TTL_SECS));
+            let next_renew = tracker.next_renew_deadline(now);
             tokio::select! {
                 biased;
                 () = shutdown.notified() => {
@@ -1597,10 +1702,10 @@ pub fn spawn_instance_lock_heartbeat(
                     OWNERSHIP_LOST.notify_one();
                     return HeartbeatExit::LostOwnership;
                 }
-                _ = ticker.tick() => {
+                () = tokio::time::sleep_until(next_renew) => {
                     // A successful renewal is silent (SELFTEST-01 gives the
                     // daily positive ping); a lost lock exits; a failure or
-                    // a renewal past its timeout is counted and retried.
+                    // a renewal past its timeout is counted and fast-retried.
                     let step = heartbeat_tick(
                         renew_instance_lock(&ssm, &env, &host_id),
                         &mut tracker,
@@ -4230,5 +4335,236 @@ mod tests {
         .await
         .expect("stale takeover after slow get");
         assert_eq!(outcome_stale, AcquireOutcome::Acquired);
+    }
+
+    // -----------------------------------------------------------------------
+    // Wave-33 — pre-Put acquired_mono (zero settle TTL skew) & fast-retry
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_renew_failure_tracker_next_renew_deadline_switches_to_fast_retry() {
+        let base = tokio::time::Instant::now();
+        let mut tracker = RenewFailureTracker::starting_at(base);
+
+        // Healthy: next renewal is last_success + 30s (clamped to >= now).
+        assert_eq!(
+            tracker.next_renew_deadline(base),
+            base + Duration::from_secs(INSTANCE_LOCK_HEARTBEAT_INTERVAL_SECS)
+        );
+        let after_settle = base + Duration::from_secs(INSTANCE_LOCK_TAKEOVER_SETTLE_SECS);
+        assert_eq!(
+            tracker.next_renew_deadline(after_settle),
+            base + Duration::from_secs(INSTANCE_LOCK_HEARTBEAT_INTERVAL_SECS),
+            "10s acquire settle must shorten wait until first renewal to 20s"
+        );
+        let after_slow_acquire =
+            base + Duration::from_secs(INSTANCE_LOCK_HEARTBEAT_INTERVAL_SECS + 5);
+        assert_eq!(
+            tracker.next_renew_deadline(after_slow_acquire),
+            after_slow_acquire,
+            "acquire slower than 30s must trigger immediate renewal"
+        );
+
+        // Consecutive failure > 0: fast-retry cadence (INSTANCE_LOCK_FAST_RETRY_SECS).
+        let fail_at = base + Duration::from_secs(INSTANCE_LOCK_HEARTBEAT_INTERVAL_SECS);
+        let _ = tracker.on_failure();
+        assert_eq!(
+            tracker.next_renew_deadline(fail_at),
+            fail_at + Duration::from_secs(INSTANCE_LOCK_FAST_RETRY_SECS),
+            "failing heartbeat must switch to fast-retry cadence"
+        );
+
+        // Recovery resets back to regular 30s cadence anchored at renewal start.
+        let recover_start = fail_at + Duration::from_secs(INSTANCE_LOCK_FAST_RETRY_SECS);
+        let ended = tracker.on_success(recover_start);
+        assert_eq!(ended, Some(1));
+        assert_eq!(
+            tracker.next_renew_deadline(recover_start + Duration::from_secs(10)),
+            recover_start + Duration::from_secs(INSTANCE_LOCK_HEARTBEAT_INTERVAL_SECS)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_try_acquire_stale_takeover_seeds_pre_put_acquired_mono_zero_ttl_skew() {
+        let _guard = OWNERSHIP_LOST_TEST_LOCK.lock().await;
+        // Stale takeover spends 10s in Fischer settle before returning Acquired.
+        // Because `acquired_mono` is captured BEFORE `eval_now` / PutParameter +
+        // 10s settle + GetParameter, `spawn_instance_lock_heartbeat` MUST
+        // self-fence at t0 + 90s (80s after acquire returns), NOT t0 + 100s.
+        let now_u64 = now_unix_secs();
+        let stale_peer = lock_json("dead-peer", now_u64.saturating_sub(200));
+        let ours = lock_json("host-w33-preput", now_u64);
+        let (url, _stub) = start_ssm_stub(vec![
+            parameter_already_exists_response(),
+            get_v(&stale_peer, 1),
+            put_ok_v(2),
+            get_v(&ours, 2),
+            // Subsequent renewal calls fail until TTL fence fires.
+            (500, r#"{"__type":"InternalServerError"}"#.to_string()),
+            (500, r#"{"__type":"InternalServerError"}"#.to_string()),
+        ])
+        .await;
+        let ssm = Arc::new(stub_ssm_client(&url));
+        let t0 = tokio::time::Instant::now();
+        let acquired = try_acquire_instance_lock(&ssm, "w33-preput", "host-w33-preput")
+            .await
+            .expect("stale takeover must succeed");
+        assert_eq!(acquired, AcquireOutcome::Acquired);
+        let acquire_elapsed = t0.elapsed();
+        assert_eq!(
+            acquire_elapsed,
+            Duration::from_secs(INSTANCE_LOCK_TAKEOVER_SETTLE_SECS),
+            "stale takeover must include the 10s Fischer settle"
+        );
+
+        let shutdown = Arc::new(Notify::new());
+        let held = Arc::new(AtomicBool::new(true));
+        let hb_start = tokio::time::Instant::now();
+        let handle = spawn_instance_lock_heartbeat(
+            ssm,
+            "w33-preput".to_string(),
+            "host-w33-preput".to_string(),
+            Arc::clone(&shutdown),
+            Arc::clone(&held),
+        );
+        let exit = tokio::time::timeout(Duration::from_secs(300), handle)
+            .await
+            .expect("heartbeat must fence at pre-put TTL")
+            .expect("heartbeat must not panic");
+        assert_eq!(exit, HeartbeatExit::LostOwnership);
+        assert!(!held.load(Ordering::Acquire));
+        assert_eq!(
+            t0.elapsed(),
+            Duration::from_secs(INSTANCE_LOCK_TTL_SECS),
+            "self-fence must land strictly at t0 + 90s (zero 10s settle skew)"
+        );
+        assert_eq!(
+            hb_start.elapsed(),
+            Duration::from_secs(INSTANCE_LOCK_TTL_SECS - INSTANCE_LOCK_TAKEOVER_SETTLE_SECS),
+            "heartbeat lifetime must be 80s after 10s takeover settle, not 90s"
+        );
+        tokio::time::timeout(Duration::from_secs(1), ownership_lost())
+            .await
+            .expect("OWNERSHIP_LOST notified on TTL lapse");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_heartbeat_fast_retry_recovers_after_two_transient_blips_without_fencing() {
+        let _guard = SHUTDOWN_LATCH_TEST_LOCK.lock().await;
+        RELEASED_AT_SHUTDOWN.store(false, Ordering::Release);
+        let _reset = ShutdownLatchResetGuard;
+        let sink = HeartbeatLogSink::default();
+        let _log_guard = sink.install();
+
+        // Two 50ms transient SSM 500 blips starting at t=30s and fast-retrying
+        // at t=35.05s, followed by a clean renewal on fast-retry #2 at t=40.1s
+        // (finishing at t=50.1s after the 10s settle). Without fast-retry the
+        // 3rd attempt would have stalled until t=90s (the fence boundary).
+        let ours = lock_json("host-w33-fast", now_unix_secs());
+        let (url, hits, _stub) = start_ssm_stub_with_delays(vec![
+            (
+                Duration::from_millis(50),
+                (500, r#"{"__type":"InternalServerError"}"#.to_string()),
+            ),
+            (
+                Duration::from_millis(50),
+                (500, r#"{"__type":"InternalServerError"}"#.to_string()),
+            ),
+            (Duration::ZERO, get_v(&ours, 10)),
+            (Duration::ZERO, put_ok_v(11)),
+            (Duration::ZERO, get_v(&ours, 11)),
+            // Clean shutdown release calls:
+            (Duration::ZERO, get_v(&ours, 11)),
+            (Duration::ZERO, (200, "{}".to_string())),
+        ])
+        .await;
+        let ssm = Arc::new(stub_ssm_client(&url));
+        let shutdown = Arc::new(Notify::new());
+        let held = Arc::new(AtomicBool::new(true));
+        let t0 = tokio::time::Instant::now();
+        let handle = spawn_instance_lock_heartbeat_from(
+            ssm,
+            "w33-fast".to_string(),
+            "host-w33-fast".to_string(),
+            Arc::clone(&shutdown),
+            Arc::clone(&held),
+            t0,
+        );
+
+        // Advance to t=55s: both 50ms blips (30s, 35.05s) and recovery renewal
+        // (40.1s..50.1s) must have completed well before t=60s while held=true.
+        tokio::time::sleep(Duration::from_secs(55)).await;
+        assert!(
+            held.load(Ordering::Acquire),
+            "held_flag must stay true after fast-retry recovery"
+        );
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            5,
+            "expected 2 failed blips + 3 calls of successful fast-retry renewal by t=55s"
+        );
+        let logs = sink.text();
+        assert!(
+            logs.contains("renew_recovered"),
+            "expected renew_recovered log after fast-retry recovery:\n{logs}"
+        );
+
+        shutdown.notify_one();
+        let exit = tokio::time::timeout(Duration::from_secs(30), handle)
+            .await
+            .expect("heartbeat must exit cleanly on shutdown")
+            .expect("heartbeat must not panic");
+        assert_eq!(exit, HeartbeatExit::Released);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_record_acquired_mono_bounded_multi_entry_isolation_and_cap() {
+        let _guard = OWNERSHIP_LOST_TEST_LOCK.lock().await;
+        let t1 = tokio::time::Instant::now();
+        let t2 = t1 + Duration::from_secs(5);
+        let t3 = t1 + Duration::from_secs(10);
+
+        // Distinct (path, host_id) entries must not clobber one another.
+        record_acquired_mono("/w33/cap/a", "host-a", t1);
+        record_acquired_mono("/w33/cap/b", "host-b", t2);
+        assert_eq!(take_acquired_mono("/w33/cap/a", "host-a"), Some(t1));
+        assert_eq!(take_acquired_mono("/w33/cap/a", "host-a"), None);
+        assert_eq!(take_acquired_mono("/w33/cap/b", "host-b"), Some(t2));
+
+        // Upsert updates an existing key in place without duplicating it.
+        record_acquired_mono("/w33/cap/upsert", "host-u", t1);
+        record_acquired_mono("/w33/cap/upsert", "host-u", t3);
+        assert_eq!(take_acquired_mono("/w33/cap/upsert", "host-u"), Some(t3));
+        assert_eq!(take_acquired_mono("/w33/cap/upsert", "host-u"), None);
+
+        // Exceeding MAX_ACQUIRED_STAMPS keeps the table bounded and evicts oldest.
+        let total = MAX_ACQUIRED_STAMPS + 4;
+        for idx in 0..total {
+            record_acquired_mono(
+                &format!("/w33/cap/overflow-{idx}"),
+                "host-cap",
+                t1 + Duration::from_secs(u64::try_from(idx).unwrap_or(0)),
+            );
+        }
+        {
+            let guard = LAST_ACQUIRED_STAMP
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert!(
+                guard.len() <= MAX_ACQUIRED_STAMPS,
+                "LAST_ACQUIRED_STAMP exceeded cap: {}",
+                guard.len()
+            );
+        }
+        assert_eq!(take_acquired_mono("/w33/cap/overflow-0", "host-cap"), None);
+        let newest_idx = total - 1;
+        assert_eq!(
+            take_acquired_mono(&format!("/w33/cap/overflow-{newest_idx}"), "host-cap"),
+            Some(t1 + Duration::from_secs(u64::try_from(newest_idx).unwrap_or(0)))
+        );
+        // Clean up remaining test entries.
+        for idx in 1..newest_idx {
+            let _ = take_acquired_mono(&format!("/w33/cap/overflow-{idx}"), "host-cap");
+        }
     }
 }

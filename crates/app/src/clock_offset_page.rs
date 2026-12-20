@@ -138,13 +138,29 @@ impl ClockOffsetEpisode {
         ist_secs_of_day: u32,
         sample: ClockOffsetSample,
     ) -> ClockOffsetVerdict {
+        self.observe_in_session(
+            unix_minute,
+            is_in_session_secs_of_day(ist_secs_of_day),
+            sample,
+        )
+    }
+
+    /// Feeds one minute sample with an explicit calendar-aware `in_session`
+    /// gate (regular trading day `[09:00, 15:40)` IST OR configured Muhurat
+    /// evening session; `false` on weekends and NSE holidays). O(1), pure.
+    pub fn observe_in_session(
+        &mut self,
+        unix_minute: i64,
+        in_session: bool,
+        sample: ClockOffsetSample,
+    ) -> ClockOffsetVerdict {
         if self.last_minute == Some(unix_minute) {
             return ClockOffsetVerdict::SameMinute;
         }
         self.last_minute = Some(unix_minute);
-        if !is_in_session_secs_of_day(ist_secs_of_day) {
-            // Outside the window nothing pages, and the session end closes
-            // any episode silently.
+        if !in_session {
+            // Outside the session window nothing pages, and the session end
+            // closes any episode silently.
             self.over_minutes = 0;
             self.latched = false;
             self.failures = 0;
@@ -178,17 +194,75 @@ impl ClockOffsetEpisode {
     }
 }
 
+/// Whether `now_unix_secs` falls inside an active NSE trading session for the
+/// clock-offset page, evaluated against an explicit [`TradingCalendar`].
+///
+/// - Regular trading days (weekdays excluding NSE holidays when `calendar` is
+///   `Some`, or weekdays when `None`): `[09:00, 15:40)` IST (exact parity with
+///   [`is_in_session_secs_of_day`]).
+/// - Muhurat trading sessions configured on `calendar`: active during the
+///   published `[session_start_ist, session_end_ist)` evening window so clock
+///   skew during Muhurat still pages.
+/// - Weekends (unless configured as a Muhurat evening window) and NSE weekday
+///   holidays return `false`, eliminating off-session false pages.
+///
+/// Fails closed (`false`) on out-of-range timestamps. Pure, O(1).
+#[must_use]
+pub fn is_clock_offset_session_at(
+    calendar: Option<&tickvault_common::trading_calendar::TradingCalendar>,
+    now_unix_secs: i64,
+) -> bool {
+    let Some(ist) = now_unix_secs
+        .checked_add(i64::from(
+            tickvault_common::constants::IST_UTC_OFFSET_SECONDS,
+        ))
+        .and_then(|ist_secs| chrono::DateTime::from_timestamp(ist_secs, 0))
+    else {
+        return false;
+    };
+    let date = ist.date_naive();
+    let secs = ist_secs_of_day(now_unix_secs);
+    let in_regular_window = is_in_session_secs_of_day(secs);
+    let regular_day_open = match calendar {
+        Some(cal) => cal.is_trading_day(date),
+        None => !matches!(
+            chrono::Datelike::weekday(&date),
+            chrono::Weekday::Sat | chrono::Weekday::Sun
+        ),
+    };
+    let in_muhurat = tickvault_common::market_hours::in_muhurat_session_at(calendar, now_unix_secs);
+    (in_regular_window && regular_day_open) || in_muhurat
+}
+
+/// Feeds the probe taken at `now_unix_secs` to `episode` using an explicit
+/// [`TradingCalendar`] (covering regular trading sessions and Muhurat
+/// evenings while suppressing weekends and NSE holidays). Pure, O(1).
+pub fn feed_clock_offset_episode_with_calendar(
+    episode: &mut ClockOffsetEpisode,
+    calendar: Option<&tickvault_common::trading_calendar::TradingCalendar>,
+    now_unix_secs: i64,
+    sample: ClockOffsetSample,
+) -> ClockOffsetVerdict {
+    episode.observe_in_session(
+        now_unix_secs.div_euclid(60),
+        is_clock_offset_session_at(calendar, now_unix_secs),
+        sample,
+    )
+}
+
 /// Feeds the probe taken at `now_unix_secs` to `episode`: works out its
-/// minute and IST second of day with the repo helpers, then
-/// [`ClockOffsetEpisode::observe`]. O(1), pure.
+/// minute and calendar-aware session gate via the installed
+/// [`tickvault_common::trading_calendar::TradingCalendar`] (covering regular
+/// NSE sessions and Muhurat evenings while suppressing weekends and NSE
+/// holidays), then calls [`ClockOffsetEpisode::observe_in_session`]. O(1).
 pub fn feed_clock_offset_episode(
     episode: &mut ClockOffsetEpisode,
     now_unix_secs: i64,
     sample: ClockOffsetSample,
 ) -> ClockOffsetVerdict {
-    episode.observe(
+    episode.observe_in_session(
         now_unix_secs.div_euclid(60),
-        ist_secs_of_day(now_unix_secs),
+        tickvault_common::market_hours::is_trading_session_at(now_unix_secs),
         sample,
     )
 }

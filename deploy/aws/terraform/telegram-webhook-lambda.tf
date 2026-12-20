@@ -193,7 +193,10 @@ resource "aws_cloudwatch_metric_alarm" "telegram_webhook_errors" {
   }
 
   alarm_actions = [aws_sns_topic.tv_alerts.arn]
-  ok_actions    = [aws_sns_topic.tv_alerts.arn]
+  # Wave-33 H2: no ok_actions — notBreaching over 5-min Sum(Errors) would
+  # otherwise auto-clear to OK after 5 quiet minutes and fire a false recovery
+  # page (or loop ALARM<->OK whenever the webhook itself is broken).
+  ok_actions = []
 }
 
 # ---------------------------------------------------------------------------

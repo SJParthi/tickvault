@@ -52,27 +52,31 @@
 /// caller, under its own dated authorization) — never the query alone.
 pub const VIEW_COMMANDS: [&str; 10] = [
     r"set +e",
-    r#"echo "APP=$(systemctl is-active tickvault 2>/dev/null || echo inactive)""#,
-    r"Q='http://127.0.0.1:9000/exp?query=';C='curl -fsS --max-time 1';D='WHERE%20ts%3E%3Ddate_trunc(%27day%27%2Cdateadd(%27m%27%2C330%2Cnow()))';q(){ $C $Q$1 2>/dev/null|tail -1;}",
+    r#"echo "APP=$(systemctl is-active tickvault 2>/dev/null||echo inactive)""#,
+    r#"Q='http://127.0.0.1:9000/exp?query=';C='curl -fsS --max-time 1';D='WHERE%20ts%3E%3Ddate_trunc(%27day%27%2Cdateadd(%27m%27%2C330%2Cnow()))';q(){ $C "$Q$1" 2>/dev/null|tail -1;}"#,
     r#"echo "TICKS_TODAY=$(q "SELECT%20count()%20FROM%20ticks%20$D")""#,
     r#"echo "DEPTH_TODAY=$(q "SELECT%20count()%20FROM%20market_depth%20$D")""#,
-    r#"echo "TICKS_BY_FEED=$($C "${Q}SELECT%20feed%2Ccount()%20FROM%20ticks%20${D}%20GROUP%20BY%20feed" 2>/dev/null|tail -n +2|tr '\n' ';')""#,
+    r#"echo "TICKS_BY_FEED=$($C "${Q}SELECT%20feed%2Ccount()%20FROM%20ticks%20$D%20GROUP%20BY%20feed" 2>/dev/null|tail -n +2|tr '\n' ';')""#,
     r#"echo "DEDUP_KEYS=$(q "SELECT%20count()%20FROM%20table_columns(%27ticks%27)%20WHERE%20upsertKey%3Dtrue")""#,
-    r#"echo "ERRORS_BEGIN""#,
-    r"journalctl -u tickvault -p err -n 5 --no-pager 2>/dev/null | tail -5 || true",
-    r#"echo "ERRORS_END""#,
+    r"echo ERRORS_BEGIN",
+    // Wave-33 C1 + Reviewer 4 #9: config/base.toml sets log_to_stdout = false,
+    // so journalctl sees zero app tracing logs. Tail newest rotated
+    // errors.jsonl.2* (then bare errors.jsonl) AND always append journalctl -p err
+    // so a stale 48h errors.jsonl never masks a fresh OOM/crash.
+    r#"L=/opt/tickvault/data/logs/machine/errors.jsonl;for p in $(ls -t $L.2* $L 2>/dev/null);do [ -s "$p" ]&&tail -5 "$p"&&break;done;journalctl -u tickvault -p err -n 5 -q --no-pager 2>/dev/null||true"#,
+    r"echo ERRORS_END",
 ];
 
 /// legacy: `_LATENCY_COMMANDS = _latency_commands()` (handler.py:461-483).
 pub const LATENCY_COMMANDS: [&str; 7] = [
-    r"set +e",
-    r#"echo "METRICS_BEGIN""#,
-    r"curl -fsS --max-time 3 http://127.0.0.1:9091/metrics 2>/dev/null | grep -E '^tv_order_placement_duration_ns' || echo none",
-    r#"echo "METRICS_END""#,
+    r"set +e;M=http://127.0.0.1:9091/metrics",
+    r"echo METRICS_BEGIN",
+    r"curl -fsS --max-time 3 $M 2>/dev/null|grep -E '^tv_order_placement_duration_ns'||echo none",
+    r"echo METRICS_END",
     // A failed curl also emits time_total. Only forward completed HTTP requests,
     // and keep the SQL result so the reader can verify what the server returned.
-    r#"if qdb=$(curl -fsS --max-time 3 -w '\nQDB=%{time_total}' 'http://127.0.0.1:9000/exec?query=SELECT%201' 2>/dev/null); then printf 'QDB_PROBE=%s\n' "$qdb"; fi"#,
-    r#"echo "SKEW=$(chronyc tracking 2>/dev/null | awk '/Last offset/{print $4}')""#,
+    r#"if qdb=$(curl -fsS --max-time 3 -w '\nQDB=%{time_total}' 'http://127.0.0.1:9000/exec?query=SELECT%201' 2>/dev/null);then printf 'QDB_PROBE=%s\n' "$qdb";fi"#,
+    r#"echo "SKEW=$(chronyc tracking 2>/dev/null|awk '/Last offset/{print $4}')""#,
     // 2026-09-17: the `RESTLAT_ROW=` curl is REMOVED (8 -> 7).
     //
     // It aggregated p50/p99 of `close_to_data_ms` from `rest_fetch_audit` --
@@ -111,25 +115,25 @@ pub const LATENCY_COMMANDS: [&str; 7] = [
     // held on the wire, data-bearing frames, and seconds since the last one —
     // so the console can show all sixteen sockets, not only the ones whose
     // lag histogram happened to have samples.
-    r"curl -fsS --max-time 3 http://127.0.0.1:9091/metrics 2>/dev/null | grep -E '^tv_dhan_ws_(lag_ms_(bucket|count|sum)|conn_[a-z_]+|receive_buffer_bytes)' | sed 's/^/WSLAT_RAW=/' || true",
+    r"curl -fsS --max-time 3 $M 2>/dev/null|grep -E '^tv_dhan_ws_(lag_ms_(bucket|count|sum)|conn_[a-z_]+|receive_buffer_bytes)'|sed 's/^/WSLAT_RAW=/'||true",
 ];
 
 /// legacy: `_STORAGE_COMMANDS` (handler.py:591-595).
 pub const STORAGE_COMMANDS: [&str; 3] = [
     r"set +e",
-    r#"df -BG / | tail -1 | awk '{print "DISK_USED="$3"\nDISK_FREE="$4"\nDISK_PCT="$5}'"#,
-    r#"echo "DB_SIZE=$(du -sBG /var/lib/docker/volumes/tv-questdb-data/_data 2>/dev/null | cut -f1)""#,
+    r#"df -BG /|tail -1|awk '{print "DISK_USED="$3"\nDISK_FREE="$4"\nDISK_PCT="$5}'"#,
+    r#"echo "DB_SIZE=$(du -sBG /var/lib/docker/volumes/tv-questdb-data/_data 2>/dev/null|cut -f1)""#,
 ];
 
 /// legacy: `_FEEDS_VIEW_COMMANDS` (handler.py:641-683).
 pub const FEEDS_VIEW_COMMANDS: [&str; 7] = [
-    r"set +e",
-    r#"echo "FEEDS_BEGIN""#,
-    r"curl -fsS --max-time 8 http://127.0.0.1:3001/api/feeds 2>/dev/null || echo TV_CURL_FAILED; echo",
-    r#"echo "FEEDS_END""#,
-    r#"echo "FEEDS_HEALTH_BEGIN""#,
-    r"curl -fsS --max-time 8 http://127.0.0.1:3001/api/feeds/health 2>/dev/null || echo TV_CURL_FAILED; echo",
-    r#"echo "FEEDS_HEALTH_END""#,
+    r"set +e;U=http://127.0.0.1:3001/api/feeds",
+    r"echo FEEDS_BEGIN",
+    r"curl -fsS --max-time 8 $U 2>/dev/null||echo TV_CURL_FAILED;echo",
+    r"echo FEEDS_END",
+    r"echo FEEDS_HEALTH_BEGIN",
+    r"curl -fsS --max-time 8 $U/health 2>/dev/null||echo TV_CURL_FAILED;echo",
+    r"echo FEEDS_HEALTH_END",
     // 2026-09-17: the `REST_AUDIT` and `REST_LAT_HOUR` lines are REMOVED.
     // Both queried `rest_fetch_audit`, whose writer went with the per-minute
     // REST legs under the operator's SOCKETS-ONLY narrowing

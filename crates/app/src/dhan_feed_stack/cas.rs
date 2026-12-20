@@ -133,10 +133,95 @@ const CAS_SHUTDOWN_POLL: Duration = Duration::from_millis(CAS_SHUTDOWN_POLL_MS);
 
 /// Tight QuestDB write timeout during shutdown inside `persist_daily_cas_audit_with_verdict`
 /// so a hung QuestDB falls back immediately to `AuditSpillTable::CasSessionAudit`
-/// well inside `CAS_SHUTDOWN_JOIN_TIMEOUT` (5s) (Wave-32 F-2).
-pub const CAS_AUDIT_SHUTDOWN_WRITE_TIMEOUT_SECS: u64 = 2;
+/// well inside `CAS_SHUTDOWN_JOIN_TIMEOUT` (5s) (Wave-32 F-2 / Wave-33 C2).
+pub const CAS_SHUTDOWN_AUDIT_TIMEOUT_SECS: u64 = 2;
+/// Alias retained for existing Wave-32 guard tests.
+pub const CAS_AUDIT_SHUTDOWN_WRITE_TIMEOUT_SECS: u64 = CAS_SHUTDOWN_AUDIT_TIMEOUT_SECS;
 const CAS_AUDIT_SHUTDOWN_WRITE_TIMEOUT: Duration =
-    Duration::from_secs(CAS_AUDIT_SHUTDOWN_WRITE_TIMEOUT_SECS);
+    Duration::from_secs(CAS_SHUTDOWN_AUDIT_TIMEOUT_SECS);
+
+/// Process-wide shutdown wake for the CAS scheduler so mid-command `send`/`ack`,
+/// `probe_db_rows`, and `write_row` awaits wake in 0ms when `stop_feed_sockets`
+/// or `shutdown_cas_scheduler` initiates shutdown (Wave-33 C2).
+static CAS_SHUTDOWN_NOTIFY: LazyLock<tokio::sync::Notify> = LazyLock::new(tokio::sync::Notify::new);
+
+/// Latched when [`notify_cas_shutdown`] fires so `drain_done` shutdowns (where
+/// `SOCKET_STOP` was not set) and pre-registration wakeups are never lost.
+static CAS_SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+#[inline]
+fn cas_shutdown_requested() -> bool {
+    shutdown_requested() || CAS_SHUTDOWN_REQUESTED.load(Ordering::Acquire)
+}
+
+/// Wakes any in-flight CAS wait immediately on planned or drain-exit shutdown. O(1).
+pub fn notify_cas_shutdown() {
+    CAS_SHUTDOWN_REQUESTED.store(true, Ordering::Release);
+    CAS_SHUTDOWN_NOTIFY.notify_waiters();
+}
+
+/// Resolves as soon as planned or CAS shutdown has been requested (waking
+/// immediately via [`notify_cas_shutdown`] with pinned+enabled registration,
+/// or within [`CAS_SHUTDOWN_POLL`] if `SOCKET_STOP` was set directly).
+async fn wait_for_cas_shutdown() {
+    if cas_shutdown_requested() {
+        return;
+    }
+    loop {
+        let notified = CAS_SHUTDOWN_NOTIFY.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if cas_shutdown_requested() {
+            return;
+        }
+        tokio::select! {
+            biased;
+            () = &mut notified => {
+                if cas_shutdown_requested() {
+                    return;
+                }
+            }
+            () = tokio::time::sleep(CAS_SHUTDOWN_POLL) => {
+                if cas_shutdown_requested() {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Outcome of awaiting a bounded CAS channel operation raced against shutdown.
+#[derive(Debug, PartialEq, Eq)]
+pub enum CasWaitOutcome<T> {
+    /// The operation finished before both the timeout and shutdown.
+    Completed(T),
+    /// The operation's per-command timeout elapsed first.
+    TimedOut,
+    /// Shutdown fired while the operation was still pending.
+    Shutdown,
+}
+
+/// Awaits `fut` up to `timeout`, racing against `shutdown_signal` (biased
+/// toward shutdown) so a stopping process never stalls on a 10s/20s Socket 0
+/// send/ack wait before persisting `cas_session_audit` (Wave-33 C2).
+pub async fn await_cas_op_or_shutdown<T, F, S>(
+    timeout: Duration,
+    fut: F,
+    shutdown_signal: S,
+) -> CasWaitOutcome<T>
+where
+    F: std::future::Future<Output = T>,
+    S: std::future::Future<Output = ()>,
+{
+    tokio::select! {
+        biased;
+        () = shutdown_signal => CasWaitOutcome::Shutdown,
+        res = tokio::time::timeout(timeout, fut) => match res {
+            Ok(v) => CasWaitOutcome::Completed(v),
+            Err(_) => CasWaitOutcome::TimedOut,
+        },
+    }
+}
 
 /// Process-wide enable flag populated from `[dhan_universe] cas_feed_enabled`.
 static CAS_FEED_ENABLED: AtomicBool = AtomicBool::new(false);
@@ -711,15 +796,37 @@ impl Drop for CasWindowDropGuard {
     }
 }
 
-/// Wave-28 (WS-H2): wait up to [`CAS_SHUTDOWN_JOIN_TIMEOUT`] for the CAS
-/// scheduler to observe `tx.closed()` and flush its SEBI audit receipt before
-/// aborting.
+/// Wave-28 (WS-H2) / Wave-33 (C2): wake any in-flight CAS wait immediately,
+/// then wait up to [`CAS_SHUTDOWN_JOIN_TIMEOUT`] for the CAS scheduler to
+/// persist its SEBI audit receipt before aborting.
 pub(super) async fn shutdown_cas_scheduler(mut task: tokio::task::JoinHandle<()>) {
+    notify_cas_shutdown();
     if tokio::time::timeout(CAS_SHUTDOWN_JOIN_TIMEOUT, &mut task)
         .await
         .is_err()
     {
         task.abort();
+    }
+}
+
+/// Runs alongside `drain.join()` for the lifetime of the lane (Wave-33 H7):
+/// idles until planned shutdown fires, `drain_done` signals that the drain
+/// exited, or `task` completes on its own, then runs [`shutdown_cas_scheduler`]
+/// concurrently with the drain's own shutdown flush rather than sequentially
+/// after it.
+pub(super) async fn shutdown_cas_scheduler_on_stop(
+    mut task: tokio::task::JoinHandle<()>,
+    mut drain_done: tokio::sync::oneshot::Receiver<()>,
+) {
+    tokio::select! {
+        biased;
+        () = wait_for_cas_shutdown() => {
+            shutdown_cas_scheduler(task).await;
+        }
+        _ = &mut drain_done => {
+            shutdown_cas_scheduler(task).await;
+        }
+        _ = &mut task => {}
     }
 }
 
@@ -736,6 +843,7 @@ pub fn spawn_cas_scheduler(
     main_feed_instruments: &[SubscribeInstrument],
     questdb: QuestDbConfig,
 ) -> tokio::task::JoinHandle<()> {
+    CAS_SHUTDOWN_REQUESTED.store(false, Ordering::Release);
     prewarm_cas_counters();
     // Wave-23: unconditionally arm the `cas_session_audit` spill drain on every
     // boot (even if `cas_feed_enabled=false` today) so any SEBI receipt spilled
@@ -782,7 +890,7 @@ async fn sleep_until_window_end_or_closed(
     unsubscribe_sod: u32,
 ) -> bool {
     loop {
-        if tx.is_closed() || shutdown_requested() {
+        if tx.is_closed() || cas_shutdown_requested() {
             return false;
         }
         let (cur_date, cur_sod) = current_ist_date_and_sod();
@@ -825,9 +933,13 @@ pub async fn sleep_or_closed_with_shutdown<F>(
     }
 }
 
-/// Sleeps for `dur` OR wakes promptly on Socket 0 channel close or planned shutdown.
+/// Sleeps for `dur` OR wakes immediately on Socket 0 channel close or planned shutdown.
 async fn sleep_or_closed(tx: &mpsc::Sender<LiveSubscriptionCommand>, dur: Duration) {
-    sleep_or_closed_with_shutdown(tx, dur, shutdown_requested).await;
+    tokio::select! {
+        biased;
+        () = wait_for_cas_shutdown() => {}
+        () = sleep_or_closed_with_shutdown(tx, dur, cas_shutdown_requested) => {}
+    }
 }
 
 async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>, questdb: QuestDbConfig) {
@@ -862,7 +974,7 @@ async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>, questdb: Q
         if let Some((_, p_day, _, _, _, _)) = pending_skip_day.as_ref() {
             let expired = *p_day != today_yyyymmdd
                 || tx.is_closed()
-                || shutdown_requested()
+                || cas_shutdown_requested()
                 || sched_opt.is_none_or(|s| now_sod >= s.unsubscribe_sod);
             if expired
                 && completed_session_day_ist != *p_day
@@ -885,7 +997,7 @@ async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>, questdb: Q
             }
         }
 
-        if tx.is_closed() || shutdown_requested() {
+        if tx.is_closed() || cas_shutdown_requested() {
             set_cas_window_state(false, 0, 0);
             return;
         }
@@ -921,7 +1033,7 @@ async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>, questdb: Q
         // accurately before computing headroom and building the CAS cohort.
         let wait_deadline = tokio::time::Instant::now() + CAS_MID_BOOT_WAIT_MAX;
         while subscribed_wall_ms(0).is_none() && tokio::time::Instant::now() < wait_deadline {
-            if tx.is_closed() || shutdown_requested() {
+            if tx.is_closed() || cas_shutdown_requested() {
                 set_cas_window_state(false, 0, sched.session_day_ist);
                 let empty_sel = CasCohortSelection {
                     instruments: Vec::new(),
@@ -1125,11 +1237,23 @@ async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>, questdb: Q
             };
             cohort = Vec::new();
 
-            match tokio::time::timeout(CAS_CMD_SEND_TIMEOUT, tx.send(cmd)).await {
-                Ok(Ok(())) => {
+            match await_cas_op_or_shutdown(
+                CAS_CMD_SEND_TIMEOUT,
+                tx.send(cmd),
+                wait_for_cas_shutdown(),
+            )
+            .await
+            {
+                CasWaitOutcome::Completed(Ok(())) => {
                     sent_subscribe = true;
-                    match tokio::time::timeout(CAS_CMD_ACK_TIMEOUT, &mut ack_rx).await {
-                        Ok(Ok(outcome)) => {
+                    match await_cas_op_or_shutdown(
+                        CAS_CMD_ACK_TIMEOUT,
+                        &mut ack_rx,
+                        wait_for_cas_shutdown(),
+                    )
+                    .await
+                    {
+                        CasWaitOutcome::Completed(Ok(outcome)) => {
                             let (aborted_now, _) = cas_abort_state();
                             if aborted_now != 0 {
                                 record_cas_breaker_804_day(aborted_now);
@@ -1232,7 +1356,7 @@ async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>, questdb: Q
                                 );
                             }
                         }
-                        Ok(Err(_)) => {
+                        CasWaitOutcome::Completed(Err(_)) => {
                             set_cas_window_state(false, 0, sched.session_day_ist);
                             error!(
                                 code = ErrorCode::CasCapture01Anomaly.code_str(),
@@ -1241,7 +1365,7 @@ async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>, questdb: Q
                                 "CAS-CAPTURE-01: Socket 0 dropped CAS subscribe ack channel"
                             );
                         }
-                        Err(_) => {
+                        CasWaitOutcome::TimedOut => {
                             // Keep watching `ack_rx` inside the wait loop: if Socket 0 was
                             // mid-reconnect and applies CasSubscribe seconds later, we promote
                             // `applied_subscribed` and `window_active` immediately instead of
@@ -1255,17 +1379,46 @@ async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>, questdb: Q
                                 "CAS-CAPTURE-01: timed out waiting 20s for Socket 0 CAS subscribe ack; continuing to monitor late ack"
                             );
                         }
+                        CasWaitOutcome::Shutdown => {
+                            set_cas_window_state(false, 0, sched.session_day_ist);
+                            let live_len = usize::try_from(cas_overlay_live_len()).unwrap_or(0);
+                            let sub_count = applied_subscribed.max(live_len);
+                            let delta = compute_cas_session_delta(start_snap, cas_live_snapshot());
+                            let (ab_day, ab_code) = cas_abort_state();
+                            let ab_today = ab_day == sched.session_day_ist;
+                            let ab_code_today =
+                                mask_session_abort_code(ab_day, ab_code, sched.session_day_ist);
+                            let override_v = (!ab_today)
+                                .then_some(("socket_closed", "planned_shutdown_at_subscribe_ack"));
+                            let _ = persist_daily_cas_audit_with_verdict(
+                                &questdb,
+                                (today, &ist_date_str),
+                                &selection,
+                                sub_count,
+                                (ab_today, ab_code_today),
+                                delta,
+                                override_v,
+                            )
+                            .await;
+                            return;
+                        }
                     }
                 }
-                Ok(Err(_)) => {
+                CasWaitOutcome::Completed(Err(_)) | CasWaitOutcome::Shutdown => {
                     set_cas_window_state(false, 0, sched.session_day_ist);
                     let delta = compute_cas_session_delta(start_snap, cas_live_snapshot());
                     let (ab_day, ab_code) = cas_abort_state();
                     let ab_today = ab_day == sched.session_day_ist;
                     let ab_code_today =
                         mask_session_abort_code(ab_day, ab_code, sched.session_day_ist);
-                    let override_v =
-                        (!ab_today).then_some(("socket_closed", "channel_closed_at_subscribe"));
+                    let override_v = (!ab_today).then_some((
+                        "socket_closed",
+                        if shutdown_requested() {
+                            "planned_shutdown_at_subscribe"
+                        } else {
+                            "channel_closed_at_subscribe"
+                        },
+                    ));
                     if !shutdown_requested() {
                         error!(
                             code = ErrorCode::CasCapture01Anomaly.code_str(),
@@ -1288,7 +1441,7 @@ async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>, questdb: Q
                     .await;
                     return;
                 }
-                Err(_) => {
+                CasWaitOutcome::TimedOut => {
                     set_cas_window_state(false, 0, sched.session_day_ist);
                     error!(
                         code = ErrorCode::CasCapture01Anomaly.code_str(),
@@ -1349,23 +1502,27 @@ async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>, questdb: Q
                                         expires_at,
                                         ack: Some(retry_tx),
                                     };
-                                    if matches!(
-                                        tokio::time::timeout(
-                                            CAS_CMD_SEND_TIMEOUT,
-                                            tx.send(retry_cmd),
-                                        )
-                                        .await,
-                                        Ok(Ok(()))
-                                    ) {
-                                        sent_subscribe = true;
-                                        pending_ack = Some(retry_rx);
-                                        warn!(
-                                            session_day_ist = sched.session_day_ist,
-                                            socket0_continuous = refreshed_cont,
-                                            refreshed_budget,
-                                            "CAS late above_cap ack arrived after reconnect; sent single trimmed retry"
-                                        );
-                                        continue;
+                                    match await_cas_op_or_shutdown(
+                                        CAS_CMD_SEND_TIMEOUT,
+                                        tx.send(retry_cmd),
+                                        wait_for_cas_shutdown(),
+                                    )
+                                    .await
+                                    {
+                                        CasWaitOutcome::Completed(Ok(())) => {
+                                            sent_subscribe = true;
+                                            pending_ack = Some(retry_rx);
+                                            warn!(
+                                                session_day_ist = sched.session_day_ist,
+                                                socket0_continuous = refreshed_cont,
+                                                refreshed_budget,
+                                                "CAS late above_cap ack arrived after reconnect; sent single trimmed retry"
+                                            );
+                                            continue;
+                                        }
+                                        CasWaitOutcome::Completed(Err(_))
+                                        | CasWaitOutcome::TimedOut
+                                        | CasWaitOutcome::Shutdown => {}
                                     }
                                 }
                             }
@@ -1436,7 +1593,7 @@ async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>, questdb: Q
                     Some(start_snap.total_packets()),
                 );
             }
-            if tx.is_closed() || shutdown_requested() {
+            if tx.is_closed() || cas_shutdown_requested() {
                 set_cas_window_state(false, 0, sched.session_day_ist);
                 let abort_code_today =
                     mask_session_abort_code(aborted_now, abort_code_now, sched.session_day_ist);
@@ -1496,9 +1653,21 @@ async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>, questdb: Q
                 session_day_ist: sched.session_day_ist,
                 ack: Some(unsub_tx),
             };
-            match tokio::time::timeout(CAS_CMD_SEND_TIMEOUT, tx.send(unsub_cmd)).await {
-                Ok(Ok(())) => match tokio::time::timeout(CAS_CMD_ACK_TIMEOUT, unsub_rx).await {
-                    Ok(Ok(CasOutcome::Unsubscribed {
+            match await_cas_op_or_shutdown(
+                CAS_CMD_SEND_TIMEOUT,
+                tx.send(unsub_cmd),
+                wait_for_cas_shutdown(),
+            )
+            .await
+            {
+                CasWaitOutcome::Completed(Ok(())) => match await_cas_op_or_shutdown(
+                    CAS_CMD_ACK_TIMEOUT,
+                    unsub_rx,
+                    wait_for_cas_shutdown(),
+                )
+                .await
+                {
+                    CasWaitOutcome::Completed(Ok(CasOutcome::Unsubscribed {
                         removed,
                         idx_restored,
                     })) => {
@@ -1509,7 +1678,7 @@ async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>, questdb: Q
                             "CAS overlay unsubscribed on Socket 0 (RequestCode 24 + IDX_I 18->17 restore)"
                         );
                     }
-                    Ok(Ok(other)) => {
+                    CasWaitOutcome::Completed(Ok(other)) => {
                         error!(
                             code = ErrorCode::CasCapture01Anomaly.code_str(),
                             severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
@@ -1519,7 +1688,7 @@ async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>, questdb: Q
                             "CAS-CAPTURE-01: Socket 0 CAS unsubscribe did not complete cleanly"
                         );
                     }
-                    Ok(Err(_)) | Err(_) => {
+                    CasWaitOutcome::Completed(Err(_)) | CasWaitOutcome::TimedOut => {
                         error!(
                             code = ErrorCode::CasCapture01Anomaly.code_str(),
                             severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
@@ -1528,8 +1697,14 @@ async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>, questdb: Q
                             "CAS-CAPTURE-01: timed out waiting for Socket 0 CAS unsubscribe ack"
                         );
                     }
+                    CasWaitOutcome::Shutdown => {
+                        info!(
+                            session_day_ist = sched.session_day_ist,
+                            "CAS scheduler stopping during planned shutdown while awaiting unsubscribe ack; persisting daily SEBI audit"
+                        );
+                    }
                 },
-                Ok(Err(_)) => {
+                CasWaitOutcome::Completed(Err(_)) | CasWaitOutcome::Shutdown => {
                     channel_closed_at_unsub = true;
                     if !shutdown_requested() {
                         error!(
@@ -1541,7 +1716,7 @@ async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>, questdb: Q
                         );
                     }
                 }
-                Err(_) => {
+                CasWaitOutcome::TimedOut => {
                     error!(
                         code = ErrorCode::CasCapture01Anomaly.code_str(),
                         severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
@@ -1654,7 +1829,7 @@ async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>, questdb: Q
 
         // Latch completed day so a backward NTP step cannot re-enter today.
         completed_session_day_ist = sched.session_day_ist;
-        if channel_closed_at_unsub || shutdown_requested() {
+        if channel_closed_at_unsub || cas_shutdown_requested() {
             return;
         }
         if aborted_mid_window
@@ -1663,6 +1838,77 @@ async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>, questdb: Q
             return;
         }
     }
+}
+
+/// Executes the CAS daily audit probe + write sequence with mid-flight
+/// shutdown-notify racing (Wave-33 C2):
+/// - If `shutting_down` is `true` OR `shutdown_signal` resolves during
+///   `probe_db_rows()`: immediately abandons the 10s QuestDB count query
+///   (`db_cas_rows = -1`), runs `write_row(row)` bounded by
+///   `shutdown_write_timeout` (2s), and on timeout/failure invokes `spill_row(row)`.
+/// - If `shutdown_signal` resolves while `write_row(row)` is already in flight:
+///   bounds the SAME in-flight write future to `shutdown_write_timeout` (2s)
+///   and immediately invokes `spill_row(row)` on timeout/failure so the SEBI
+///   5-year `cas_session_audit` receipt hits durable `AuditSpill` before
+///   `shutdown_cas_scheduler`'s 5s abort fires.
+pub async fn persist_cas_audit_with_shutdown_notify<FSig, FP, FutP, FW, FutW, FS, FutS>(
+    shutting_down: bool,
+    shutdown_write_timeout: Duration,
+    shutdown_signal: FSig,
+    probe_db_rows: FP,
+    build_row: impl FnOnce(i64) -> CasSessionAuditRow,
+    write_row: FW,
+    spill_row: FS,
+) -> (i64, CasSessionAuditWriteOutcome)
+where
+    FSig: std::future::Future<Output = ()>,
+    FP: FnOnce() -> FutP,
+    FutP: std::future::Future<Output = Option<i64>>,
+    FW: FnOnce(CasSessionAuditRow) -> FutW,
+    FutW: std::future::Future<Output = CasSessionAuditWriteOutcome>,
+    FS: FnOnce(CasSessionAuditRow) -> FutS,
+    FutS: std::future::Future<Output = CasSessionAuditWriteOutcome>,
+{
+    let mut shutdown_sig = std::pin::pin!(shutdown_signal);
+    let mut triggered = shutting_down;
+    let db_cas_rows = if triggered {
+        -1
+    } else {
+        tokio::select! {
+            biased;
+            () = &mut shutdown_sig => {
+                triggered = true;
+                -1
+            }
+            res = probe_db_rows() => res.unwrap_or(-1),
+        }
+    };
+    let row = build_row(db_cas_rows);
+    let outcome = if triggered {
+        match tokio::time::timeout(shutdown_write_timeout, write_row(row)).await {
+            Ok(CasSessionAuditWriteOutcome::Persisted) => CasSessionAuditWriteOutcome::Persisted,
+            Ok(CasSessionAuditWriteOutcome::Spilled) => CasSessionAuditWriteOutcome::Spilled,
+            Ok(CasSessionAuditWriteOutcome::Failed) | Err(_) => spill_row(row).await,
+        }
+    } else {
+        let mut write_fut = std::pin::pin!(write_row(row));
+        tokio::select! {
+            biased;
+            () = &mut shutdown_sig => {
+                match tokio::time::timeout(shutdown_write_timeout, &mut write_fut).await {
+                    Ok(CasSessionAuditWriteOutcome::Persisted) => {
+                        CasSessionAuditWriteOutcome::Persisted
+                    }
+                    Ok(CasSessionAuditWriteOutcome::Spilled) => {
+                        CasSessionAuditWriteOutcome::Spilled
+                    }
+                    Ok(CasSessionAuditWriteOutcome::Failed) | Err(_) => spill_row(row).await,
+                }
+            }
+            res = &mut write_fut => res,
+        }
+    };
+    (db_cas_rows, outcome)
 }
 
 /// Executes the CAS daily audit probe + write sequence with shutdown-aware
@@ -1690,22 +1936,16 @@ where
     FS: FnOnce(CasSessionAuditRow) -> FutS,
     FutS: std::future::Future<Output = CasSessionAuditWriteOutcome>,
 {
-    let db_cas_rows = if shutting_down {
-        -1
-    } else {
-        probe_db_rows().await.unwrap_or(-1)
-    };
-    let row = build_row(db_cas_rows);
-    let outcome = if shutting_down {
-        match tokio::time::timeout(shutdown_write_timeout, write_row(row)).await {
-            Ok(CasSessionAuditWriteOutcome::Persisted) => CasSessionAuditWriteOutcome::Persisted,
-            Ok(CasSessionAuditWriteOutcome::Spilled) => CasSessionAuditWriteOutcome::Spilled,
-            Ok(CasSessionAuditWriteOutcome::Failed) | Err(_) => spill_row(row).await,
-        }
-    } else {
-        write_row(row).await
-    };
-    (db_cas_rows, outcome)
+    persist_cas_audit_with_shutdown_notify(
+        shutting_down,
+        shutdown_write_timeout,
+        std::future::pending(),
+        probe_db_rows,
+        build_row,
+        write_row,
+        spill_row,
+    )
+    .await
 }
 
 async fn spill_cas_session_audit_row_now(
@@ -1780,12 +2020,13 @@ async fn persist_daily_cas_audit_with_verdict(
     delta: CasSessionDelta,
     override_verdict: Option<(&'static str, &'static str)>,
 ) -> i64 {
-    let shutting_down = shutdown_requested();
+    let shutting_down = cas_shutdown_requested();
     let mut chosen_verdict = "";
     let mut chosen_reason = "";
-    let (db_cas_rows, outcome) = persist_cas_audit_with_shutdown_policy(
+    let (db_cas_rows, outcome) = persist_cas_audit_with_shutdown_notify(
         shutting_down,
         CAS_AUDIT_SHUTDOWN_WRITE_TIMEOUT,
+        wait_for_cas_shutdown(),
         || query_db_cas_rows_for_day(questdb, ist_date_str),
         |db_cas_rows| {
             let now_ist_nanos =

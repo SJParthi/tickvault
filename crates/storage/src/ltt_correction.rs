@@ -1439,33 +1439,92 @@ fn in_guard_window(receipt_nanos: i64) -> bool {
     let Some(date) = ist_day_date(secs.div_euclid(SECS_PER_DAY)) else {
         return false;
     };
-    muhurat_guard_contains(
-        sod,
+    muhurat_guard_contains_ist_secs(
+        secs,
         tickvault_common::market_hours::installed_muhurat_session_secs(date),
         || tickvault_common::market_hours::installed_calendar_says_muhurat(date),
+        || {
+            date.pred_opt()
+                .and_then(tickvault_common::market_hours::installed_muhurat_session_secs)
+        },
+        || {
+            date.succ_opt()
+                .and_then(tickvault_common::market_hours::installed_muhurat_session_secs)
+        },
     )
 }
 
-/// The Muhurat half of [`in_guard_window`], pure: `published` is the date's
-/// published session (IST seconds of day, end exclusive), `says_muhurat`
-/// asks whether the date is a Muhurat date at all (only asked when no session
-/// is published; `None` = no calendar, which watches nothing extra). O(1).
+/// Checks whether `rel_secs` (signed seconds relative to an anchor day's
+/// 00:00:00 IST) falls in `[start - 900s, end + 600s)`.
+///
+/// Comparing day-relative signed seconds directly against `sod` avoids
+/// multiplying `day_start`, making overflow impossible across the entire
+/// `i64::MIN..=i64::MAX` range (Wave-33 Reviewer 3 #7). Pure, O(1).
+#[must_use]
+fn window_contains_rel(rel_secs: i64, start: u32, end: u32) -> bool {
+    let lo = i64::from(start) - i64::from(MUHURAT_GUARD_LEAD_SECS);
+    let hi = i64::from(end) + i64::from(MUHURAT_GUARD_TAIL_SECS);
+    rel_secs >= lo && rel_secs < hi
+}
+
+/// Midnight-wrap-aware Muhurat guard check (Wave-33 Attacker 5 M6 / Reviewer 3 #7).
+///
+/// Evaluates `ist_secs` against `today_published` (or fallback 18:00–19:30 when
+/// `today_says_muhurat() == Some(true)`), AND against:
+/// - `prev_published()` when `sod < MUHURAT_GUARD_TAIL_SECS` (late-evening
+///   Muhurat session ending near 24:00 IST whose `+600s` tail crosses midnight);
+/// - `next_published()` when `sod >= 86_400 - MUHURAT_GUARD_LEAD_SECS` (early
+///   Muhurat session near 00:00 IST whose `-900s` lead begins before midnight).
+/// Pure, O(1).
+#[must_use]
+pub fn muhurat_guard_contains_ist_secs(
+    ist_secs: i64,
+    today_published: Option<(u32, u32)>,
+    today_says_muhurat: impl FnOnce() -> Option<bool>,
+    prev_published: impl FnOnce() -> Option<(u32, u32)>,
+    next_published: impl FnOnce() -> Option<(u32, u32)>,
+) -> bool {
+    let sod = ist_secs.rem_euclid(SECS_PER_DAY) as u32;
+    let sod_i64 = i64::from(sod);
+    let today_match = match today_published {
+        Some((start, end)) => window_contains_rel(sod_i64, start, end),
+        None => {
+            (MUHURAT_PERSIST_START_SECS_OF_DAY_IST..MUHURAT_PERSIST_END_SECS_OF_DAY_IST)
+                .contains(&sod)
+                && today_says_muhurat() == Some(true)
+        }
+    };
+    if today_match {
+        return true;
+    }
+    if sod < MUHURAT_GUARD_TAIL_SECS
+        && let Some((p_start, p_end)) = prev_published()
+        && window_contains_rel(sod_i64 + SECS_PER_DAY, p_start, p_end)
+    {
+        return true;
+    }
+    let day_u32 = SECS_PER_DAY as u32;
+    if sod >= day_u32.saturating_sub(MUHURAT_GUARD_LEAD_SECS)
+        && let Some((n_start, n_end)) = next_published()
+        && window_contains_rel(sod_i64 - SECS_PER_DAY, n_start, n_end)
+    {
+        return true;
+    }
+    false
+}
+
+/// Same-day Muhurat half of [`in_guard_window`], kept for unit tests: `published`
+/// is the date's published session (IST seconds of day, end exclusive),
+/// `says_muhurat` asks whether the date is a Muhurat date at all (only asked when
+/// no session is published; `None` = no calendar, which watches nothing extra). O(1).
+#[cfg(test)]
 #[must_use]
 fn muhurat_guard_contains(
     sod: u32,
     published: Option<(u32, u32)>,
     says_muhurat: impl FnOnce() -> Option<bool>,
 ) -> bool {
-    match published {
-        Some((start, end)) => (start.saturating_sub(MUHURAT_GUARD_LEAD_SECS)
-            ..end.saturating_add(MUHURAT_GUARD_TAIL_SECS))
-            .contains(&sod),
-        None => {
-            (MUHURAT_PERSIST_START_SECS_OF_DAY_IST..MUHURAT_PERSIST_END_SECS_OF_DAY_IST)
-                .contains(&sod)
-                && says_muhurat() == Some(true)
-        }
-    }
+    muhurat_guard_contains_ist_secs(i64::from(sod), published, says_muhurat, || None, || None)
 }
 
 /// The live drain's reversion guard (scope lock 2026-11-21, noise lock

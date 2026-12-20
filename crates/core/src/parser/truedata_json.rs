@@ -211,6 +211,11 @@ pub struct JsonArrayIter<'a> {
     pos: usize,
     malformed: bool,
     finished: bool,
+    /// `true` after yielding an element: the next non-whitespace byte must be
+    /// `,` (followed by another element) or `]`. `false` at array start so
+    /// leading commas (`[,1]` / `[,,,,]`) are marked malformed instead of
+    /// silently skipped and shifting columns left (Wave-33).
+    expect_comma_or_end: bool,
 }
 
 impl<'a> JsonArrayIter<'a> {
@@ -263,6 +268,7 @@ impl<'a> JsonArrayIter<'a> {
             pos: start.saturating_add(1),
             malformed: false,
             finished: false,
+            expect_comma_or_end: false,
         })
     }
 
@@ -300,20 +306,14 @@ impl<'a> Iterator for JsonArrayIter<'a> {
     type Item = &'a str;
 
     fn next(&mut self) -> Option<Self::Item> {
-        // Skip separators and whitespace to the start of the next element.
-        while self.pos < self.raw.len() {
-            match self.raw[self.pos] {
-                b',' | b' ' | b'\t' | b'\n' | b'\r' => {
-                    self.pos = self.pos.saturating_add(1);
-                }
-                b']' => {
-                    // The ONLY clean end of the array.
-                    self.pos = self.pos.saturating_add(1);
-                    self.finished = true;
-                    return None;
-                }
-                _ => break,
-            }
+        if self.finished || self.malformed {
+            return None;
+        }
+        // Skip ASCII JSON whitespace only — commas are syntax, never whitespace.
+        while self.pos < self.raw.len()
+            && matches!(self.raw[self.pos], b' ' | b'\t' | b'\n' | b'\r')
+        {
+            self.pos = self.pos.saturating_add(1);
         }
         if self.pos >= self.raw.len() {
             // Ran off the end without ever seeing `]` — unterminated, not
@@ -321,17 +321,66 @@ impl<'a> Iterator for JsonArrayIter<'a> {
             self.malformed = true;
             return None;
         }
-
-        if self.raw[self.pos] == b'"' {
-            return self.next_quoted();
+        if self.expect_comma_or_end {
+            match self.raw[self.pos] {
+                b']' => {
+                    // The ONLY clean end of the array.
+                    self.pos = self.pos.saturating_add(1);
+                    self.finished = true;
+                    return None;
+                }
+                b',' => {
+                    self.pos = self.pos.saturating_add(1);
+                    while self.pos < self.raw.len()
+                        && matches!(self.raw[self.pos], b' ' | b'\t' | b'\n' | b'\r')
+                    {
+                        self.pos = self.pos.saturating_add(1);
+                    }
+                    if self.pos >= self.raw.len() || matches!(self.raw[self.pos], b',' | b']') {
+                        // Consecutive comma `[a,,b]`, trailing comma `[a,]`, or
+                        // unterminated after comma `[a,`.
+                        self.malformed = true;
+                        return None;
+                    }
+                }
+                _ => {
+                    // Two adjacent elements with no separating comma.
+                    self.malformed = true;
+                    return None;
+                }
+            }
+        } else {
+            match self.raw[self.pos] {
+                b']' => {
+                    // Clean empty array `[]`.
+                    self.pos = self.pos.saturating_add(1);
+                    self.finished = true;
+                    return None;
+                }
+                b',' => {
+                    // Leading comma `[,a]` or `[,,,,]` is malformed.
+                    self.malformed = true;
+                    return None;
+                }
+                _ => {}
+            }
         }
-        // An UNQUOTED token: a bare number, `null`, `true`, `false`. The
-        // documented samples quote every value, but a vendor change to bare
-        // numbers must not make elements INVISIBLE — skipping them would
-        // shift every later field left and silently mis-assign prices to
-        // quantities. So they are yielded verbatim and the caller's own
-        // parse decides whether the content is acceptable.
-        self.next_unquoted()
+
+        let item = if self.raw[self.pos] == b'"' {
+            self.next_quoted()
+        } else {
+            // An UNQUOTED token: a bare number, `null`, `true`, `false`. The
+            // documented samples quote every value, but a vendor change to bare
+            // numbers must not make elements INVISIBLE — skipping them would
+            // shift every later field left and silently mis-assign prices to
+            // quantities. So they are yielded verbatim and the caller's own
+            // parse decides whether the content is acceptable.
+            self.next_unquoted()
+        };
+        if item.is_some() {
+            self.expect_comma_or_end = true;
+        }
+        item
     }
 }
 
@@ -1664,17 +1713,20 @@ pub fn decode_touchline_row(row: &[u8]) -> Result<TruedataTouchline<'_>, Truedat
         msg_code: b'L',
         len: n,
     };
-    let iter = JsonArrayIter::new(row).ok_or_else(|| bad(0))?;
+    let mut iter = JsonArrayIter::new(row).ok_or_else(|| bad(0))?;
     // Collect into a fixed-capacity stack array — no heap allocation.
     const MAX: usize = TD_TOUCHLINE_FIELDS_PROSE;
     let mut fields: [&str; MAX] = [""; MAX];
     let mut n = 0usize;
-    for item in iter {
+    for item in iter.by_ref() {
         if n >= MAX {
             return Err(bad(n.saturating_add(1)));
         }
         fields[n] = item;
         n = n.saturating_add(1);
+    }
+    if iter.is_malformed() || !iter.is_finished() {
+        return Err(bad(n));
     }
     if n != TD_TOUCHLINE_FIELDS_SAMPLE && n != TD_TOUCHLINE_FIELDS_PROSE {
         return Err(bad(n));

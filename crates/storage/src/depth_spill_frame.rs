@@ -108,6 +108,43 @@ pub const CORRUPT_BYTES_SUFFIX: &str = ".corrupt-bytes";
 /// Held only across the writes, never across the sync.
 static FRAMED_APPEND_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// Persistent consecutive permanent-refusal streak across replay rounds for
+/// framed depth spill files (Wave-33 Reviewer 3 #4), mirroring
+/// `CAS_DLQ_QUARANTINE_STREAK` so a table-wide schema/endpoint refusal stops at
+/// 3 records total across rounds instead of quarantining 3 records per round.
+static DEPTH_FRAMED_QUARANTINE_STREAK: std::sync::LazyLock<
+    std::sync::Mutex<crate::tick_spill_replay::QuarantineStreak>,
+> = std::sync::LazyLock::new(|| {
+    std::sync::Mutex::new(crate::tick_spill_replay::QuarantineStreak::default())
+});
+
+fn depth_framed_quarantine_streak_stopped_for(status: u16) -> bool {
+    DEPTH_FRAMED_QUARANTINE_STREAK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .stopped_for(status)
+}
+
+fn depth_framed_record_quarantine_streak(status: u16) -> (bool, u32) {
+    let mut guard = DEPTH_FRAMED_QUARANTINE_STREAK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let stopped = guard.record(status);
+    (stopped, guard.count())
+}
+
+fn depth_framed_reset_quarantine_streak() {
+    DEPTH_FRAMED_QUARANTINE_STREAK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .reset();
+}
+
+#[cfg(test)]
+pub(crate) fn reset_depth_framed_quarantine_streak_for_test() {
+    depth_framed_reset_quarantine_streak();
+}
+
 /// CRC-32 (IEEE) of the header fields after the magic and the payload.
 fn record_crc(header_fields: &[u8], payload: &[u8]) -> u32 {
     crate::ws_frame_spill::crc32_ieee_of(&[header_fields, payload])
@@ -669,6 +706,7 @@ pub(crate) async fn replay_framed_spill_dir_quiesced(
             resend_through,
             client,
             url,
+            view,
             &mut offset,
             &mut sent_bytes,
             &mut outcome,
@@ -801,13 +839,17 @@ async fn walk_file(
     resend_through: u64,
     client: &Client,
     url: &str,
+    view: &SpillSinkView,
     offset: &mut u64,
     sent_bytes: &mut u64,
     outcome: &mut SpillReplayOutcome,
     scratch: &mut Vec<u8>,
     ensured: crate::ilp_table_gate::EnsuredTables,
 ) -> Walk {
-    let mut accepted_in_file = *offset > 0;
+    // Wave-33 Reviewer 3 #4: initialize false (never infer acceptance from
+    // `*offset > 0`, which may only reflect prior quarantines/resyncs) and
+    // flip to `true` ONLY when QuestDB actually accepts at least one row.
+    let mut accepted_in_file = false;
     while *offset < file_len {
         let verdict = match read_record_at(file, *offset, file_len, scratch) {
             Ok(v) => v,
@@ -901,14 +943,34 @@ async fn walk_file(
             return Walk::HeldTableNotEnsured(table);
         }
         let body = bytes::Bytes::copy_from_slice(scratch);
+        let pre_ep = crate::tick_spill_replay::fresh_sink_view(view).suspect_episodes;
         match client.post(url).body(body.clone()).send().await {
             Ok(resp) if resp.status().is_success() => {
                 *sent_bytes = sent_bytes.saturating_add(body.len() as u64);
                 accepted_in_file = true;
                 *offset = next;
+                let post = crate::tick_spill_replay::fresh_sink_view(view);
+                if !post.suspect && post.suspect_episodes == pre_ep {
+                    depth_framed_reset_quarantine_streak();
+                }
             }
             Ok(resp) if is_permanent_refusal(resp.status().as_u16()) => {
                 let status = resp.status().as_u16();
+                // Wave-33 Reviewer 3 #4: if the process-wide refusal streak has
+                // already tripped for `status`, stop immediately BEFORE
+                // quarantining and WITHOUT advancing `*offset` so subsequent
+                // rounds never drain additional records into quarantine.
+                if depth_framed_quarantine_streak_stopped_for(status) {
+                    warn!(
+                        code = ErrorCode::TickSpill01FileQuarantined.code_str(),
+                        path = %path.display(),
+                        status,
+                        offset = *offset,
+                        "framed depth spill replay STOPPED before quarantine: refusal streak for \
+                         this HTTP status already tripped — leaving record untouched for next round"
+                    );
+                    return Walk::Failed;
+                }
                 match set_aside_refused(
                     dir,
                     path,
@@ -923,11 +985,41 @@ async fn walk_file(
                 )
                 .await
                 {
-                    Some(true) => {
+                    RefusalOutcome::LinesIsolated { accepted_any: true } => {
                         accepted_in_file = true;
                         *offset = next;
+                        let post = crate::tick_spill_replay::fresh_sink_view(view);
+                        if !post.suspect && post.suspect_episodes == pre_ep {
+                            depth_framed_reset_quarantine_streak();
+                        }
                     }
-                    Some(false) => {
+                    RefusalOutcome::LinesIsolated {
+                        accepted_any: false,
+                    }
+                    | RefusalOutcome::WholeRecordQuarantined => {
+                        *offset = next;
+                        // Wave-33 Attacker 2 H3 / Reviewer 3 #4: cap consecutive
+                        // zero-acceptance permanent refusals (whole-record OR
+                        // all-lines-rejected ILP v1) of the same HTTP status (3)
+                        // across rounds, so a table-wide schema/endpoint breakage
+                        // leaves remaining records and files untouched on disk
+                        // instead of quarantining the entire depth backlog.
+                        let (tripped, records_in_a_row) =
+                            depth_framed_record_quarantine_streak(status);
+                        if tripped {
+                            error!(
+                                code = ErrorCode::TickSpill01FileQuarantined.code_str(),
+                                path = %path.display(),
+                                status,
+                                records_in_a_row,
+                                "framed depth spill replay STOPPED: consecutive records were \
+                                 permanently refused by QuestDB with the same status. Remaining \
+                                 records and files are left untouched and retried next round."
+                            );
+                            return Walk::Failed;
+                        }
+                    }
+                    RefusalOutcome::WriteFailed => {
                         warn!(
                             path = %path.display(),
                             status,
@@ -936,7 +1028,7 @@ async fn walk_file(
                         );
                         return Walk::Failed;
                     }
-                    None => return Walk::Failed,
+                    RefusalOutcome::Transient => return Walk::Failed,
                 }
             }
             Ok(resp) => {
@@ -962,9 +1054,23 @@ async fn walk_file(
     Walk::Done
 }
 
-/// Deals with a record QuestDB permanently refused. `Some(true)`: set aside
-/// (in part or whole) and the walk moves on; `Some(false)`: the quarantine
-/// write failed; `None`: QuestDB stopped answering during line isolation.
+/// Outcome of handling a permanently refused framed depth record.
+enum RefusalOutcome {
+    /// Specific ILP v1 lines were isolated into `.rejected-lines`; `accepted_any`
+    /// is true when at least one good line from the record was accepted.
+    LinesIsolated { accepted_any: bool },
+    /// The whole record was permanently refused and set aside in `.rejected-records`.
+    WholeRecordQuarantined,
+    /// Writing to quarantine failed; leave file intact and stop the round.
+    WriteFailed,
+    /// QuestDB stopped answering transiently during line isolation; leave file intact.
+    Transient,
+}
+
+/// Deals with a record QuestDB permanently refused, distinguishing partial
+/// ILP v1 line isolation from whole-record quarantine so [`walk_file`] can
+/// enforce [`crate::tick_spill_replay::QuarantineStreak`] on consecutive
+/// whole-record permanent refusals (Wave-33 Attacker 2 H3).
 ///
 /// `repeat` (the record lies below the file's `resend_through`, a re-send
 /// after a rewind) no longer skips anything (2026-10-13 (DA-13b review)): the
@@ -987,15 +1093,15 @@ async fn set_aside_refused(
     url: &str,
     outcome: &mut SpillReplayOutcome,
     sent_bytes: &mut u64,
-) -> Option<bool> {
+) -> RefusalOutcome {
     if version == ILP_VERSION_1 {
         match isolate_refused_lines(client, url, body, others_accepted).await {
             LineIsolation::Isolated(rejected) => {
-                return Some(match set_aside_rejected_lines(dir, path, body, &rejected) {
+                return match set_aside_rejected_lines(dir, path, body, &rejected) {
                     Ok(bytes) => {
                         let rejected_bytes: u64 = rejected.iter().map(|r| r.len() as u64).sum();
-                        *sent_bytes = sent_bytes
-                            .saturating_add((body.len() as u64).saturating_sub(rejected_bytes));
+                        let accepted_bytes = (body.len() as u64).saturating_sub(rejected_bytes);
+                        *sent_bytes = sent_bytes.saturating_add(accepted_bytes);
                         let lines = rejected.len() as u64;
                         metrics::counter!(REPLAY_LINES_REJECTED_COUNTER, "dir" => "depth")
                             .increment(lines);
@@ -1012,53 +1118,68 @@ async fn set_aside_refused(
                              resent=true: sent again after a QuestDB suspicion episode, so a \
                              row may be kept twice."
                         );
-                        true
+                        RefusalOutcome::LinesIsolated {
+                            accepted_any: accepted_bytes > 0,
+                        }
                     }
-                    Err(_) => false,
-                });
+                    Err(_) => RefusalOutcome::WriteFailed,
+                };
             }
-            LineIsolation::Transient => return None,
+            LineIsolation::Transient => return RefusalOutcome::Transient,
             LineIsolation::WholeFile => {}
         }
     }
     let Ok(header) = encode_header(version, body) else {
-        return Some(false);
+        return RefusalOutcome::WriteFailed;
     };
     let mut framed = Vec::with_capacity(FRAME_HEADER_BYTES + body.len()); // APPROVED: cold path, after a permanent refusal
     framed.extend_from_slice(&header);
     framed.extend_from_slice(body);
-    Some(
-        match set_aside(dir, path, REJECTED_RECORDS_SUFFIX, &framed) {
-            Ok(()) => {
-                metrics::counter!(FRAMED_SET_ASIDE_COUNTER, "reason" => "refused").increment(1);
-                // Audit K1: also on the PAGED rejected-lines counter, one per
-                // record, like the torn-region branch above. Before, a whole
-                // refused record moved only the local framed counter, so its
-                // rows left the database with no page.
-                metrics::counter!(REPLAY_LINES_REJECTED_COUNTER, "dir" => "depth").increment(1);
-                outcome.files_quarantined = outcome.files_quarantined.saturating_add(1);
-                error!(
-                    code = ErrorCode::TickSpill01FileQuarantined.code_str(),
-                    path = %path.display(),
-                    bytes = body.len(),
-                    version,
-                    resent = repeat,
-                    "QuestDB permanently refused a whole framed depth spill record. It is kept, \
-                     framed, in quarantine as <file>.rejected-records and is NOT in the database; \
-                     the replay carries on with the next record. resent=true: sent again after a \
-                     QuestDB suspicion episode, so the record may be kept twice."
-                );
-                true
-            }
-            Err(_) => false,
-        },
-    )
+    match set_aside(dir, path, REJECTED_RECORDS_SUFFIX, &framed) {
+        Ok(()) => {
+            metrics::counter!(FRAMED_SET_ASIDE_COUNTER, "reason" => "refused").increment(1);
+            // Audit K1: also on the PAGED rejected-lines counter, one per
+            // record, like the torn-region branch above. Before, a whole
+            // refused record moved only the local framed counter, so its
+            // rows left the database with no page.
+            metrics::counter!(REPLAY_LINES_REJECTED_COUNTER, "dir" => "depth").increment(1);
+            outcome.files_quarantined = outcome.files_quarantined.saturating_add(1);
+            error!(
+                code = ErrorCode::TickSpill01FileQuarantined.code_str(),
+                path = %path.display(),
+                bytes = body.len(),
+                version,
+                resent = repeat,
+                "QuestDB permanently refused a whole framed depth spill record. It is kept, \
+                 framed, in quarantine as <file>.rejected-records and is NOT in the database; \
+                 the replay carries on with the next record. resent=true: sent again after a \
+                 QuestDB suspicion episode, so the record may be kept twice."
+            );
+            RefusalOutcome::WholeRecordQuarantined
+        }
+        Err(_) => RefusalOutcome::WriteFailed,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
+
+    static DEPTH_FRAMED_STREAK_TEST_LOCK: tokio::sync::Mutex<()> =
+        tokio::sync::Mutex::const_new(());
+
+    async fn lock_depth_streak() -> tokio::sync::MutexGuard<'static, ()> {
+        let guard = DEPTH_FRAMED_STREAK_TEST_LOCK.lock().await;
+        reset_depth_framed_quarantine_streak_for_test();
+        guard
+    }
+
+    fn lock_depth_streak_blocking() -> tokio::sync::MutexGuard<'static, ()> {
+        let guard = DEPTH_FRAMED_STREAK_TEST_LOCK.blocking_lock();
+        reset_depth_framed_quarantine_streak_for_test();
+        guard
+    }
 
     fn temp_dir(tag: &str) -> PathBuf {
         let nanos = std::time::SystemTime::now()
@@ -1272,6 +1393,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_replay_posts_each_record_whole_and_truncates_a_closed_file() {
+        let _streak_guard = lock_depth_streak().await;
         let dir = temp_dir("replay");
         let view = crate::tick_spill_replay::tests::test_spill_view();
         let closed = dir.join("depth-dhan-1.dspl");
@@ -1336,6 +1458,7 @@ mod tests {
     /// ends (counted, not failed); once released, the same record is posted.
     #[tokio::test]
     async fn test_framed_spill_round_ends_when_quiesce_busy_files_kept() {
+        let _streak_guard = lock_depth_streak().await;
         let dir = temp_dir("quiesce-held");
         let view = crate::tick_spill_replay::tests::test_spill_view();
         let closed = dir.join("depth-dhan-1.dspl");
@@ -1387,6 +1510,7 @@ mod tests {
     /// (first assert).
     #[tokio::test]
     async fn test_regression_a_book_record_is_held_until_its_table_is_ensured() {
+        let _streak_guard = lock_depth_streak().await;
         use crate::ilp_table_gate::{EnsuredTables, GatedTable};
         let dir = temp_dir("book-held");
         let book = dir.join("depth-dhan-1.dspl");
@@ -1435,6 +1559,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_a_torn_tail_on_the_live_file_waits_for_the_writer() {
+        let _streak_guard = lock_depth_streak().await;
         let dir = temp_dir("live-torn");
         // PR DP-8: the live file carries the view's current hour.
         let live = dir.join(format!(
@@ -1495,6 +1620,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_replay_framed_spill_dir_sets_aside_corrupt_bytes_and_resyncs() {
+        let _streak_guard = lock_depth_streak().await;
         let dir = temp_dir("resync");
         let closed = dir.join("depth-dhan-1.dspl");
         write_records(&closed, &[(b"market_depth,a=1 b=1i 1\n", 1)]);
@@ -1546,6 +1672,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_a_torn_tail_on_a_closed_file_is_kept_in_quarantine() {
+        let _streak_guard = lock_depth_streak().await;
         let dir = temp_dir("closed-torn");
         let closed = dir.join("depth-dhan-1.dspl");
         write_records(&closed, &[(b"market_depth,a=1 b=1i 1\n", 1)]);
@@ -1586,6 +1713,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_a_refused_v2_record_is_kept_whole_and_a_busy_one_stops_the_round() {
+        let _streak_guard = lock_depth_streak().await;
         let dir = temp_dir("refused");
         let closed = dir.join("depth-dhan-1.dspl");
         let v2_poison: &[u8] = b"bin poison \n\x00";
@@ -1636,6 +1764,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_isolate_refused_lines_and_set_aside_rejected_lines_keep_a_refused_v1_line() {
+        let _streak_guard = lock_depth_streak().await;
         let dir = temp_dir("v1-line");
         let closed = dir.join("depth-dhan-1.dspl");
         write_records(
@@ -1782,6 +1911,7 @@ mod tests {
     /// and round 2 keeps nothing.
     #[tokio::test]
     async fn test_regression_da13b_a_rewound_depth_file_keeps_a_refused_line_again() {
+        let _streak_guard = lock_depth_streak().await;
         let dir = temp_dir("da13b-depth-rewind");
         let closed = dir.join("depth-dhan-1.dspl");
         write_records(
@@ -1837,6 +1967,7 @@ mod tests {
     /// keeps nothing for that record.
     #[tokio::test]
     async fn test_regression_da13b_depth_repeat_refusal_is_set_aside() {
+        let _streak_guard = lock_depth_streak().await;
         let dir = temp_dir("da13b-c1-depth");
         let closed = dir.join("depth-dhan-1.dspl");
         let flip_line: &[u8] = b"market_depth,flip=1 b=2i 2\n";
@@ -1900,6 +2031,7 @@ mod tests {
     /// Bite: count `files_replayed` without `sent_bytes > 0` and it reads 1.
     #[tokio::test]
     async fn test_regression_da13b_depth_set_aside_only_round_is_not_a_recovery() {
+        let _streak_guard = lock_depth_streak().await;
         let dir = temp_dir("da13b-c6-depth");
         let closed = dir.join("depth-dhan-1.dspl");
         write_torn_only(&closed);
@@ -1921,6 +2053,7 @@ mod tests {
     /// `torn_tail` set-aside and the count reads 0.
     #[test]
     fn test_regression_da13b_depth_torn_tail_is_paged() {
+        let _streak_guard = lock_depth_streak_blocking();
         let dir = temp_dir("da13b-c7-depth");
         let closed = dir.join("depth-dhan-1.dspl");
         write_torn_only(&closed);
@@ -1947,6 +2080,7 @@ mod tests {
     /// `set_aside_refused`'s whole-record arm and the count reads 0.
     #[test]
     fn test_regression_k1_a_whole_refused_depth_record_is_paged() {
+        let _streak_guard = lock_depth_streak_blocking();
         let dir = temp_dir("k1-whole-record");
         let closed = dir.join("depth-dhan-1.dspl");
         let v2_poison: &[u8] = b"bin poison \n\x00";
@@ -2006,6 +2140,7 @@ mod tests {
     /// quarantine whole and NOT posted.
     #[tokio::test]
     async fn test_regression_a_framed_file_below_the_floor_is_quarantined_not_posted() {
+        let _streak_guard = lock_depth_streak().await;
         let dir = temp_dir("floor-replay");
         let old = dir.join("depth-dhan-1.dspl");
         write_records(&old, &[(b"market_depth,a=1 b=1i 1\n", 1)]);
@@ -2039,5 +2174,282 @@ mod tests {
         assert_eq!(out.files_below_floor, 0);
         forget_resume_offset(&again);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Wave-33 Attacker 2 H3 / Reviewer 3 #4: 3 consecutive whole-record
+    /// permanent refusals of the same HTTP status trip the persistent
+    /// `DEPTH_FRAMED_QUARANTINE_STREAK`, failing round 1 AND stopping round 2
+    /// before quarantining or advancing resume offset while 400 persists;
+    /// recovery to 2xx resets the streak and drains all remaining records.
+    #[tokio::test]
+    async fn test_wave33_h3_quarantine_streak_trips_after_three_refused_records_and_recovers() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let _streak_guard = lock_depth_streak().await;
+        let dir = temp_dir("wave33-h3-streak");
+        let f1 = dir.join("depth-dhan-1.dspl");
+        let f2 = dir.join("depth-dhan-2.dspl");
+        write_records(
+            &f1,
+            &[
+                (b"bin-rec-1\x00", 2),
+                (b"bin-rec-2\x00", 2),
+                (b"bin-rec-3\x00", 2),
+                (b"bin-rec-4\x00", 2),
+                (b"bin-rec-5\x00", 2),
+            ],
+        );
+        write_records(&f2, &[(b"bin-file-2\x00", 2)]);
+
+        let status = Arc::new(std::sync::atomic::AtomicU16::new(400));
+        let accepted = Arc::new(std::sync::Mutex::new(Vec::<Vec<u8>>::new()));
+        let status_srv = Arc::clone(&status);
+        let accepted_srv = Arc::clone(&accepted);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let srv = tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let st = status_srv.load(std::sync::atomic::Ordering::SeqCst);
+                let acc = Arc::clone(&accepted_srv);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let resp = if st == 204 {
+                        if let Some(pos) = buf[..n].windows(4).position(|w| w == b"\r\n\r\n") {
+                            acc.lock().expect("lock").push(buf[pos + 4..n].to_vec());
+                        }
+                        "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    } else {
+                        "HTTP/1.1 400 Bad Request\r\nContent-Length: 10\r\nConnection: close\r\n\r\nbad schema"
+                    };
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        let url = format!("http://{addr}/write");
+        let view = crate::tick_spill_replay::tests::test_spill_view();
+
+        let out1 = replay_framed_spill_dir(&dir, &url, &client(), &view).await;
+        assert_eq!(
+            out1.files_failed, 1,
+            "H3: 3 consecutive whole-record 400s must trip QuarantineStreak and fail the round"
+        );
+        assert_eq!(out1.files_quarantined, 3);
+        let resume_after_r1 = resume_offset_for(&f1);
+        assert!(resume_after_r1 > 0);
+        assert!(
+            f1.exists(),
+            "file 1 must remain on disk with records #4/#5 untouched"
+        );
+        assert!(
+            f2.exists(),
+            "file 2 must remain untouched after streak trip"
+        );
+
+        // Round 2 while QuestDB STILL returns 400: persistent streak must stop
+        // immediately BEFORE quarantining record #4 or advancing resume offset!
+        let out_still_400 = replay_framed_spill_dir(&dir, &url, &client(), &view).await;
+        assert_eq!(out_still_400.files_failed, 1);
+        assert_eq!(
+            out_still_400.files_quarantined, 0,
+            "R3 #4: tripped streak must persist across rounds and quarantine ZERO additional records"
+        );
+        assert_eq!(
+            resume_offset_for(&f1),
+            resume_after_r1,
+            "R3 #4: stopped round must NOT advance resume offset past untouched record #4"
+        );
+
+        // Recover QuestDB to 204 -> remaining records (#4, #5 in f1 + record in f2)
+        // must replay cleanly!
+        status.store(204, std::sync::atomic::Ordering::SeqCst);
+        let out2 = replay_framed_spill_dir(&dir, &url, &client(), &view).await;
+        srv.abort();
+        assert_eq!(out2.files_failed, 0);
+        assert!(out2.bytes_replayed > 0);
+        let got = accepted.lock().expect("lock").clone();
+        assert!(
+            got.iter().any(|b| b == b"bin-rec-4\x00"),
+            "record #4 must replay after recovery: {got:?}"
+        );
+        assert!(
+            got.iter().any(|b| b == b"bin-rec-5\x00"),
+            "record #5 must replay after recovery: {got:?}"
+        );
+        assert!(
+            got.iter().any(|b| b == b"bin-file-2\x00"),
+            "file #2 must replay after recovery: {got:?}"
+        );
+
+        forget_resume_offset(&f1);
+        forget_resume_offset(&f2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Wave-33 Reviewer 3 #4: ILP v1 table-wide 400s MUST trip the cap-3
+    /// stopper in round 1 both (a) from byte 0 (without falsely setting
+    /// `accepted_in_file = true` on `WholeRecordQuarantined`) and (b) after an
+    /// earlier accepted record in the same file (`LinesIsolated { accepted_any: false }`),
+    /// persist across rounds without quarantining or advancing resume offset,
+    /// and recover cleanly when QuestDB returns 204.
+    #[tokio::test]
+    async fn test_wave33_r3_ilp_v1_table_wide_400_trips_streak_and_persists_across_rounds() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let _streak_guard = lock_depth_streak().await;
+        let fail_mode = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let accept_good_prefix = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let accepted = Arc::new(std::sync::Mutex::new(Vec::<Vec<u8>>::new()));
+
+        let fail_srv = Arc::clone(&fail_mode);
+        let good_srv = Arc::clone(&accept_good_prefix);
+        let acc_srv = Arc::clone(&accepted);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let fail = Arc::clone(&fail_srv);
+                let good = Arc::clone(&good_srv);
+                let acc = Arc::clone(&acc_srv);
+                tokio::spawn(async move {
+                    let mut req: Vec<u8> = Vec::new();
+                    let mut buf = vec![0_u8; 8192];
+                    let mut body_start = None;
+                    let mut content_len = 0_usize;
+                    loop {
+                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        req.extend_from_slice(&buf[..n]);
+                        if body_start.is_none()
+                            && let Some(i) = req.windows(4).position(|w| w == b"\r\n\r\n")
+                        {
+                            body_start = Some(i + 4);
+                            let head = String::from_utf8_lossy(&req[..i]).to_ascii_lowercase();
+                            content_len = head
+                                .lines()
+                                .find_map(|l| l.strip_prefix("content-length:"))
+                                .and_then(|v| v.trim().parse().ok())
+                                .unwrap_or(0);
+                        }
+                        if let Some(start) = body_start
+                            && req.len() >= start + content_len
+                        {
+                            break;
+                        }
+                    }
+                    let body = req[body_start.unwrap_or(req.len()).min(req.len())..].to_vec();
+                    let allow_good = good.load(std::sync::atomic::Ordering::SeqCst)
+                        && body.windows(b"good=0".len()).any(|w| w == b"good=0");
+                    let resp = if !fail.load(std::sync::atomic::Ordering::SeqCst) || allow_good {
+                        acc.lock().expect("lock").push(body);
+                        "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    } else {
+                        "HTTP/1.1 400 Bad Request\r\nContent-Length: 10\r\nConnection: close\r\n\r\nbad schema"
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        let url = format!("http://{addr}/write");
+        let view = crate::tick_spill_replay::tests::test_spill_view();
+
+        // Case A: ILP v1 table-wide 400 from offset 0 (no prior accepted record).
+        let dir_a = temp_dir("wave33-r3-v1-from-zero");
+        let fa = dir_a.join("depth-dhan-1.dspl");
+        let r4_a: &[u8] = b"market_depth,a=6 b=6i 6\n";
+        let r5_a: &[u8] = b"market_depth,a=7 b=7i 7\n";
+        write_records(
+            &fa,
+            &[
+                (b"market_depth,a=1 b=1i 1\nmarket_depth,a=2 b=2i 2\n", 1),
+                (b"market_depth,a=3 b=3i 3\n", 1),
+                (b"market_depth,a=4 b=4i 4\nmarket_depth,a=5 b=5i 5\n", 1),
+                (r4_a, 1),
+                (r5_a, 1),
+            ],
+        );
+
+        let out_a1 = replay_framed_spill_dir(&dir_a, &url, &client(), &view).await;
+        assert_eq!(out_a1.files_failed, 1);
+        assert_eq!(
+            out_a1.files_quarantined, 3,
+            "R3 #4: ILP v1 table-wide 400 from offset 0 must trip cap-3 whole-record quarantine"
+        );
+        assert_eq!(out_a1.lines_set_aside, 0);
+        let resume_a = resume_offset_for(&fa);
+        assert!(resume_a > 0);
+
+        let out_a2 = replay_framed_spill_dir(&dir_a, &url, &client(), &view).await;
+        assert_eq!(out_a2.files_failed, 1);
+        assert_eq!(out_a2.files_quarantined, 0);
+        assert_eq!(out_a2.lines_set_aside, 0);
+        assert_eq!(resume_offset_for(&fa), resume_a);
+
+        fail_mode.store(false, std::sync::atomic::Ordering::SeqCst);
+        let out_a3 = replay_framed_spill_dir(&dir_a, &url, &client(), &view).await;
+        assert_eq!(out_a3.files_failed, 0);
+        {
+            let got = accepted.lock().expect("lock").clone();
+            assert!(got.iter().any(|b| b.as_slice() == r4_a));
+            assert!(got.iter().any(|b| b.as_slice() == r5_a));
+        }
+        forget_resume_offset(&fa);
+        let _ = std::fs::remove_dir_all(&dir_a);
+
+        // Case B: 1 accepted ILP v1 record sets `accepted_in_file = true`, then
+        // table-wide 400 hits (`LinesIsolated { accepted_any: false }`) -> MUST
+        // STILL trip cap-3 stopper in round 1 and persist across round 2!
+        reset_depth_framed_quarantine_streak_for_test();
+        accepted.lock().expect("lock").clear();
+        fail_mode.store(true, std::sync::atomic::Ordering::SeqCst);
+        accept_good_prefix.store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let dir_b = temp_dir("wave33-r3-v1-after-accepted");
+        let fb = dir_b.join("depth-dhan-1.dspl");
+        let r4_b: &[u8] = b"market_depth,a=5 b=5i 6\n";
+        let r5_b: &[u8] = b"market_depth,a=6 b=6i 7\n";
+        write_records(
+            &fb,
+            &[
+                (b"market_depth,good=0 b=0i 1\n", 1),
+                (b"market_depth,a=1 b=1i 2\n", 1),
+                (b"market_depth,a=2 b=2i 3\nmarket_depth,a=3 b=3i 4\n", 1),
+                (b"market_depth,a=4 b=4i 5\n", 1),
+                (r4_b, 1),
+                (r5_b, 1),
+            ],
+        );
+
+        let out_b1 = replay_framed_spill_dir(&dir_b, &url, &client(), &view).await;
+        assert_eq!(
+            out_b1.files_failed, 1,
+            "R3 #4: 3 consecutive LinesIsolated{{accepted_any: false}} must trip cap-3 in round 1"
+        );
+        assert_eq!(out_b1.lines_set_aside, 4);
+        let resume_b = resume_offset_for(&fb);
+        assert!(resume_b > 0);
+
+        let out_b2 = replay_framed_spill_dir(&dir_b, &url, &client(), &view).await;
+        assert_eq!(out_b2.files_failed, 1);
+        assert_eq!(out_b2.lines_set_aside, 0);
+        assert_eq!(out_b2.files_quarantined, 0);
+        assert_eq!(resume_offset_for(&fb), resume_b);
+
+        fail_mode.store(false, std::sync::atomic::Ordering::SeqCst);
+        let out_b3 = replay_framed_spill_dir(&dir_b, &url, &client(), &view).await;
+        srv.abort();
+        assert_eq!(out_b3.files_failed, 0);
+        let got_b = accepted.lock().expect("lock").clone();
+        assert!(got_b.iter().any(|b| b.as_slice() == r4_b));
+        assert!(got_b.iter().any(|b| b.as_slice() == r5_b));
+
+        forget_resume_offset(&fb);
+        let _ = std::fs::remove_dir_all(&dir_b);
     }
 }

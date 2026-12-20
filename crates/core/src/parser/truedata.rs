@@ -683,6 +683,9 @@ pub enum SeqCheck {
     Reseed,
     /// Same sequence number twice — a duplicate delivery.
     Duplicate,
+    /// Negative sequence number — corrupt/invalid wire value, never a valid
+    /// baseline or vendor reseed (Wave-33).
+    Invalid,
 }
 
 /// Threshold below which a backwards sequence jump is read as a reseed
@@ -698,6 +701,9 @@ pub const TD_SEQ_RESEED_CEILING: i32 = 16;
 /// O(1), allocation-free, total. `previous` is `None` on the first frame.
 #[must_use]
 pub fn check_seq(previous: Option<i32>, current: i32) -> SeqCheck {
+    if current < 0 {
+        return SeqCheck::Invalid;
+    }
     let Some(prev) = previous else {
         return SeqCheck::FirstSeen;
     };
@@ -705,22 +711,24 @@ pub fn check_seq(previous: Option<i32>, current: i32) -> SeqCheck {
         return SeqCheck::Duplicate;
     }
     if current < prev {
-        // Backwards: a reseed starts near zero; anything else is a
-        // reorder/duplicate, reported (never silently dropped).
+        // Backwards: a reseed starts near zero (`0..=TD_SEQ_RESEED_CEILING`);
+        // anything else is a reorder/duplicate, reported (never silently dropped).
         return if current <= TD_SEQ_RESEED_CEILING {
             SeqCheck::Reseed
         } else {
             SeqCheck::Duplicate
         };
     }
-    // Forward. Contiguous iff exactly +1; otherwise a genuine gap.
-    let delta = current.saturating_sub(prev);
+    // Forward. Compute delta in `i64` so cross-zero gaps (e.g. a legacy/corrupt
+    // negative `prev` -> positive `current`) never saturate `i32`. The maximum
+    // `i32` span is `i32::MAX - i32::MIN = u32::MAX`, so `delta - 1` always
+    // fits in `u32` without saturation.
+    let delta = i64::from(current).saturating_sub(i64::from(prev));
     if delta == 1 {
         SeqCheck::Contiguous
     } else {
-        // delta >= 2 here, so `delta - 1 >= 1` cannot underflow.
         SeqCheck::Gap {
-            missing: delta.saturating_sub(1).unsigned_abs(),
+            missing: u32::try_from(delta.saturating_sub(1)).unwrap_or(u32::MAX),
         }
     }
 }
@@ -1856,5 +1864,50 @@ mod control_frame_tests {
         ] {
             assert_eq!(TradeSanity::check(&bad), TradeSanity::NegativePrice);
         }
+    }
+
+    #[test]
+    fn test_check_seq_rejects_negative_seq_no_instead_of_reseed_and_uses_i64_delta() {
+        // Negative seq_no must ALWAYS classify as Invalid (never Reseed or FirstSeen).
+        assert_eq!(check_seq(None, -1), SeqCheck::Invalid);
+        assert_eq!(check_seq(None, i32::MIN), SeqCheck::Invalid);
+        assert_eq!(check_seq(Some(100), -1), SeqCheck::Invalid);
+        assert_eq!(check_seq(Some(100), i32::MIN), SeqCheck::Invalid);
+        assert_eq!(check_seq(Some(i32::MAX), i32::MIN), SeqCheck::Invalid);
+        assert_eq!(check_seq(Some(-5), -5), SeqCheck::Invalid);
+
+        // Zero and low non-negative backwards jumps remain legitimate reseeds.
+        assert_eq!(check_seq(Some(100), 0), SeqCheck::Reseed);
+        assert_eq!(check_seq(Some(100), 1), SeqCheck::Reseed);
+        assert_eq!(
+            check_seq(Some(100), TD_SEQ_RESEED_CEILING),
+            SeqCheck::Reseed
+        );
+        assert_eq!(
+            check_seq(Some(100), TD_SEQ_RESEED_CEILING.saturating_add(1)),
+            SeqCheck::Duplicate
+        );
+
+        // Cross-zero forward delta from a legacy/corrupt negative `previous`
+        // computed in i64: no i32 overflow or premature i32::MAX saturation.
+        assert_eq!(check_seq(Some(-1), 0), SeqCheck::Contiguous);
+        assert_eq!(check_seq(Some(-5), 5), SeqCheck::Gap { missing: 9 });
+        assert_eq!(
+            check_seq(Some(i32::MIN), i32::MAX),
+            SeqCheck::Gap {
+                missing: u32::MAX.saturating_sub(1)
+            }
+        );
+        assert_eq!(
+            check_seq(Some(-10), i32::MAX),
+            SeqCheck::Gap {
+                missing: u32::try_from(
+                    i64::from(i32::MAX)
+                        .saturating_sub(-10_i64)
+                        .saturating_sub(1)
+                )
+                .unwrap_or(0)
+            }
+        );
     }
 }

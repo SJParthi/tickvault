@@ -663,8 +663,11 @@ mod cases {
         assert_eq!(rep.total_checked, 0);
         assert!(updates.is_empty());
 
-        // BUG-2 regression: oms.reconcile() must NOT overwrite a valid local
-        // avg_traded_price with 0.0 when update.traded_qty > 0.
+        // BUG-2 + Wave-33 Fix-1 regression: oms.reconcile() must validate
+        // avg_traded_price BEFORE mutating status/traded_qty — when broker
+        // reports avg_traded_price=0.0 with a positive fill delta (25 -> 50),
+        // it must refuse advancing traded_qty, refuse latching terminal Traded,
+        // preserve local avg_traded_price, and keep needs_reconciliation=true.
         block_on_test(async {
             let body = r#"[{"orderId":"R-1","orderStatus":"TRADED","tradedQuantity":50,"filledQty":50,"averageTradedPrice":0.0}]"#;
             let (base_url, handle) = start_oms_mock(200, body).await;
@@ -676,7 +679,15 @@ mod cases {
 
             let _ = oms.reconcile().await.unwrap();
             let after = oms.order("R-1").unwrap();
-            assert_eq!(after.traded_qty, 50);
+            assert_eq!(
+                after.traded_qty, 25,
+                "invalid broker avg_traded_price with positive fill delta must refuse advancing traded_qty"
+            );
+            assert_eq!(
+                after.status,
+                OrderStatus::PartTraded,
+                "invalid broker avg_traded_price with positive fill delta must refuse latching terminal Traded"
+            );
             assert!(
                 (after.avg_traded_price - 245.5).abs() < f64::EPSILON,
                 "zero avg_traded_price with traded_qty > 0 must NOT wipe local avg_traded_price, got {}",
@@ -1086,6 +1097,302 @@ mod cases {
                 "live mode without readiness must fail closed with OrderReadinessRefused, got {err:?}"
             );
             assert_eq!(oms.total_placed(), 0);
+        });
+    }
+
+    // -----------------------------------------------------------------------
+    // Wave-33: Live OMS reconcile price-before-mutation, Terminal partial fill
+    // booking, 5-site super-order alias resolution, and sticky invalid status
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_wave33_reconcile_invalid_price_refuses_terminal_latch_and_prevents_2x_vwap() {
+        // Pending order (qty=0) receives broker TRADED qty=50 with avg=0.0 (and -5.0):
+        // must refuse traded_qty advance AND refuse latching Traded terminal,
+        // keeping order active so a later valid WS fill computes exact 1x VWAP.
+        for bad_price in ["0.0", "-5.0"] {
+            block_on_test(async {
+                let body = format!(
+                    r#"[{{"orderId":"R-BADP","orderStatus":"TRADED","tradedQuantity":50,"filledQty":50,"averageTradedPrice":{bad_price},"tradedPrice":{bad_price}}}]"#
+                );
+                let (base_url, handle) = start_oms_mock(200, &body).await;
+                let mut oms = make_live_oms(&base_url);
+                oms.orders.insert(
+                    "R-BADP",
+                    make_reconcile_order("R-BADP", OrderStatus::Pending),
+                );
+
+                let _ = oms.reconcile().await.unwrap();
+                let ord = oms.order("R-BADP").unwrap();
+                assert_eq!(ord.status, OrderStatus::Pending);
+                assert_eq!(ord.traded_qty, 0);
+                assert!(ord.needs_reconciliation);
+                assert_eq!(oms.active_order_count(), 1);
+
+                // Later valid WS fill arrives at 250.0 -> emits full 2 lots @ 250.0 (no 2x VWAP).
+                let mut ws = make_order_update("R-BADP", "TRADED");
+                ws.traded_qty = 50;
+                ws.avg_traded_price = 250.0;
+                ws.exchange = "NSE".to_owned();
+                ws.segment = "D".to_owned();
+                let fill = oms
+                    .handle_order_update(&ws)
+                    .expect("non-terminal order accepts WS fill")
+                    .expect("full 2-lot fill must not be swallowed");
+                assert_eq!(fill.fill_lots, 2);
+                assert!((fill.avg_price - 250.0).abs() < 1e-9);
+                handle.abort();
+            });
+        }
+
+        // Terminal order upward fill with invalid avg_traded_price=0.0 must also
+        // refuse advancing traded_qty and keep needs_reconciliation=true.
+        block_on_test(async {
+            let body = r#"[{"orderId":"R-TERM-BAD","orderStatus":"CANCELLED","tradedQuantity":25,"filledQty":25,"averageTradedPrice":0.0,"tradedPrice":0.0}]"#;
+            let (base_url, handle) = start_oms_mock(200, body).await;
+            let mut oms = make_live_oms(&base_url);
+            oms.orders.insert(
+                "R-TERM-BAD",
+                make_reconcile_order("R-TERM-BAD", OrderStatus::Cancelled),
+            );
+
+            let _ = oms.reconcile().await.unwrap();
+            let ord = oms.order("R-TERM-BAD").unwrap();
+            assert_eq!(ord.status, OrderStatus::Cancelled);
+            assert_eq!(ord.traded_qty, 0);
+            assert!(ord.needs_reconciliation);
+            handle.abort();
+        });
+    }
+
+    #[test]
+    fn test_wave33_verify_terminal_books_partial_fill_before_sealing_and_refuses_bad_price() {
+        // (a) Cancelled / Expired with valid avg price books FillEvent BEFORE sealing terminal.
+        for (raw_status, expected_status) in [
+            ("CANCELLED", OrderStatus::Cancelled),
+            ("EXPIRED", OrderStatus::Expired),
+        ] {
+            block_on_test(async {
+                let body = format!(
+                    r#"{{"orderId":"V-TERM-OK","orderStatus":"{raw_status}","filledQty":25,"averageTradedPrice":142.5}}"#
+                );
+                let (base_url, handle) = start_oms_mock(200, &body).await;
+                let mut oms = make_live_oms(&base_url);
+                install_ready(&mut oms);
+                insert_tracked_order(&mut oms, "V-TERM-OK", OrderStatus::Pending, 50);
+
+                let verdict = oms
+                    .verify_order_execution("V-TERM-OK", 5, 30)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    verdict,
+                    ExecutionVerdict::Terminal {
+                        status: expected_status
+                    }
+                );
+                let ord = oms.order("V-TERM-OK").unwrap();
+                assert_eq!(ord.status, expected_status);
+                assert_eq!(ord.traded_qty, 25);
+                assert!((ord.avg_traded_price - 142.5).abs() < 1e-9);
+                assert!(!ord.needs_reconciliation);
+
+                let fills = oms.drain_verify_fills();
+                assert_eq!(
+                    fills.len(),
+                    1,
+                    "partial fill on {raw_status} must not be swallowed"
+                );
+                assert_eq!(fills[0].fill_lots, 1);
+                assert!((fills[0].avg_price - 142.5).abs() < 1e-9);
+                handle.abort();
+            });
+        }
+
+        // (b) Cancelled / Expired / Closed with probe_traded_qty > order.traded_qty
+        //     and missing/0.0 price MUST refuse sealing terminal and set needs_reconciliation=true.
+        for raw_status in ["CANCELLED", "EXPIRED", "CLOSED"] {
+            block_on_test(async {
+                let body = format!(
+                    r#"{{"orderId":"V-TERM-BAD","orderStatus":"{raw_status}","filledQty":25,"averageTradedPrice":0.0}}"#
+                );
+                let (base_url, handle) = start_oms_mock(200, &body).await;
+                let mut oms = make_live_oms(&base_url);
+                install_ready(&mut oms);
+                insert_tracked_order(&mut oms, "V-TERM-BAD", OrderStatus::Pending, 50);
+
+                let _ = oms
+                    .verify_order_execution("V-TERM-BAD", 5, 30)
+                    .await
+                    .unwrap();
+                let ord = oms.order("V-TERM-BAD").unwrap();
+                assert_eq!(
+                    ord.status,
+                    OrderStatus::Pending,
+                    "Terminal {raw_status} with unpriced fill delta must refuse terminal latch"
+                );
+                assert_eq!(ord.traded_qty, 0);
+                assert!(ord.needs_reconciliation);
+                assert!(oms.drain_verify_fills().is_empty());
+                handle.abort();
+            });
+        }
+
+        // (c) Super-order CLOSED probe carrying an unbooked partial fill books
+        //     the FillEvent cleanly before sealing Closed.
+        block_on_test(async {
+            let body = r#"[{"orderId":"SO-CLOSE-FILL","orderStatus":"CLOSED","filledQty":50,"averageTradedPrice":115.0,"legDetails":[]}]"#;
+            let (base_url, handle) = start_oms_mock(200, body).await;
+            let mut oms = make_live_oms(&base_url);
+            install_ready(&mut oms);
+            insert_tracked_super(&mut oms, "SO-CLOSE-FILL", "PENDING", 75);
+            insert_tracked_order(&mut oms, "SO-CLOSE-FILL", OrderStatus::Pending, 75);
+
+            let verdict = oms
+                .verify_order_execution("SO-CLOSE-FILL", 5, 30)
+                .await
+                .unwrap();
+            assert_eq!(
+                verdict,
+                ExecutionVerdict::Terminal {
+                    status: OrderStatus::Closed
+                }
+            );
+            assert_eq!(
+                oms.order("SO-CLOSE-FILL").unwrap().status,
+                OrderStatus::Closed
+            );
+            assert_eq!(oms.order("SO-CLOSE-FILL").unwrap().traded_qty, 50);
+            let fills = oms.drain_verify_fills();
+            assert_eq!(fills.len(), 1);
+            assert_eq!(fills[0].fill_lots, 2);
+            assert!((fills[0].avg_price - 115.0).abs() < 1e-9);
+            handle.abort();
+        });
+    }
+
+    #[test]
+    fn test_wave33_super_order_all_5_operations_resolve_order_no_aliases() {
+        block_on_test(async {
+            // Mock serves:
+            // 1. PUT /super/orders/{id} (modify_super_order_leg via alias)
+            // 2. GET /super/orders (verify_order_execution + refresh_super_registry returning broker alias)
+            // 3. DELETE /super/orders/{id}/TARGET_LEG (cancel_super_order_leg via alias)
+            let modify_ok = r#"{"orderId":"SO-CANON","orderStatus":"PENDING"}"#.to_owned();
+            let list_with_alias = r#"[{"orderId":"BROKER-SUPER-ALIAS","orderStatus":"TRADED","filledQty":75,"averageTradedPrice":103.5,"legDetails":[{"orderId":"SO-T","legName":"TARGET_LEG","orderStatus":"PENDING","price":118.0}]}]"#.to_owned();
+            let cancel_ok = r#"{"orderId":"SO-CANON","orderStatus":"CANCELLED"}"#.to_owned();
+            let (base_url, handle) = start_multi_mock(vec![
+                (200, modify_ok),
+                (200, list_with_alias),
+                (200, cancel_ok),
+            ])
+            .await;
+
+            let mut oms = make_live_oms(&base_url);
+            install_ready(&mut oms);
+            insert_tracked_super(&mut oms, "SO-CANON", "PENDING", 75);
+            insert_tracked_order(&mut oms, "SO-CANON", OrderStatus::Pending, 75);
+            oms.order_no_aliases
+                .insert("BROKER-SUPER-ALIAS".to_owned(), "SO-CANON".to_owned());
+
+            // 1. super_order() lookup via broker alias resolves canonical ManagedSuperOrder.
+            assert_eq!(
+                oms.super_order("BROKER-SUPER-ALIAS")
+                    .expect("alias must resolve super_order")
+                    .entry_order_id,
+                "SO-CANON"
+            );
+
+            // 2. modify_super_order_leg() via broker alias succeeds and mutates canonical record.
+            oms.modify_super_order_leg(
+                "BROKER-SUPER-ALIAS",
+                ModifySuperOrderLeg::Target {
+                    target_price: 118.0,
+                },
+            )
+            .await
+            .expect("modify via alias must succeed");
+            assert!((oms.super_order("SO-CANON").unwrap().target.price - 118.0).abs() < 1e-9);
+
+            // 3 + 4. verify_order_execution() super arm + refresh_super_registry() resolve alias
+            //        (broker list carries BROKER-SUPER-ALIAS; must NOT return NOT_IN_SUPER_LIST).
+            let verdict = oms
+                .verify_order_execution("BROKER-SUPER-ALIAS", 2, 30)
+                .await
+                .expect("verify via alias must succeed");
+            assert_eq!(
+                verdict,
+                ExecutionVerdict::Filled {
+                    traded_qty: 75,
+                    avg_price: 103.5
+                }
+            );
+            assert_eq!(
+                oms.super_order("SO-CANON").unwrap().entry_status_raw,
+                "TRADED"
+            );
+            assert_eq!(oms.order("SO-CANON").unwrap().status, OrderStatus::Traded);
+            assert_eq!(oms.drain_verify_fills().len(), 1);
+
+            // 5. cancel_super_order_leg() via broker alias succeeds on TARGET_LEG.
+            oms.cancel_super_order_leg("BROKER-SUPER-ALIAS", OrderLeg::TargetLeg)
+                .await
+                .expect("cancel via alias must succeed");
+            assert_eq!(
+                oms.super_order("SO-CANON").unwrap().target.status_raw,
+                "CANCELLED"
+            );
+            handle.abort();
+        });
+    }
+
+    #[test]
+    fn test_wave33_reconcile_sticky_needs_reconciliation_on_conflicting_duplicate_and_unknown_status()
+     {
+        // Duplicate rows resolving to the same canonical order where row 1 is an
+        // invalid status regression (PENDING on local Confirmed) and row 2 matches
+        // local Confirmed via alias: needs_reconciliation MUST stay sticky true!
+        block_on_test(async {
+            let body = r#"[
+                {"orderId":"STK-1","orderStatus":"PENDING","tradedQuantity":0,"filledQty":0,"averageTradedPrice":0.0},
+                {"orderId":"STK-ALIAS","orderStatus":"CONFIRMED","tradedQuantity":0,"filledQty":0,"averageTradedPrice":0.0}
+            ]"#;
+            let (base_url, handle) = start_oms_mock(200, body).await;
+            let mut oms = make_live_oms(&base_url);
+            let mut order = make_reconcile_order("STK-1", OrderStatus::Confirmed);
+            order.needs_reconciliation = false;
+            oms.orders.insert("STK-1", order);
+            oms.order_no_aliases
+                .insert("STK-ALIAS".to_owned(), "STK-1".to_owned());
+
+            let report = oms.reconcile().await.unwrap();
+            assert_eq!(
+                report.total_checked, 1,
+                "duplicate rows must deduplicate to 1"
+            );
+            let after = oms.order("STK-1").unwrap();
+            assert_eq!(after.status, OrderStatus::Confirmed);
+            assert!(
+                after.needs_reconciliation,
+                "invalid broker status regression in duplicate row must leave needs_reconciliation sticky true"
+            );
+            handle.abort();
+        });
+
+        // Unknown/unparsable broker status row for a tracked order must also set
+        // needs_reconciliation=true even though reconciliation skips unknown statuses.
+        block_on_test(async {
+            let body = r#"[{"orderId":"UNK-1","orderStatus":"MYSTERY_STATE","tradedQuantity":0,"filledQty":0,"averageTradedPrice":0.0}]"#;
+            let (base_url, handle) = start_oms_mock(200, body).await;
+            let mut oms = make_live_oms(&base_url);
+            let mut order = make_reconcile_order("UNK-1", OrderStatus::Pending);
+            order.needs_reconciliation = false;
+            oms.orders.insert("UNK-1", order);
+
+            let report = oms.reconcile().await.unwrap();
+            assert_eq!(report.total_checked, 0);
+            assert!(oms.order("UNK-1").unwrap().needs_reconciliation);
+            handle.abort();
         });
     }
 }

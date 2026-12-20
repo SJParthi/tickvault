@@ -51,12 +51,13 @@
 //!    passes through a sanitizer, assert the VALUE (`> 0.0`, `== 104.0`), not
 //!    its finiteness — `0.0` is what a sanitized NaN looks like, so zero is
 //!    the failure signal.
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use tickvault_common::source_scan::strip_rust_comments_and_strings;
 
-/// How many assertion-free tests whose name does NOT advertise "did not panic"
-/// may still exist.
+/// How many assertion-free tests outside the §28 frozen boundary whose name
+/// does NOT advertise "did not panic" may still exist.
 ///
 /// MEASURED 2026-09-05 by this scanner on the tree it shipped with. It moves
 /// DOWN as the backlog is worked and never up: raising it is how a ratchet
@@ -123,7 +124,37 @@ use tickvault_common::source_scan::strip_rust_comments_and_strings;
 /// touchable assertion-free test workspace-wide (and masking string literals in
 /// `strip_rust_comments_and_strings`). The 3 remaining tests live inside the
 /// frozen §28 `crates/trading/src/{indicator,strategy}/` directory.
-const ASSERTION_FREE_BUDGET: usize = 3;
+/// 3 -> 0 (outside §28) on 2026-12-20 (Wave-33): widened attribute detection to
+/// all parameterized/multiline `#[tokio::test(...)]` tests (~410 async tests
+/// previously unseen), pinned ONLY the 3 §28-frozen items explicitly by
+/// `(path, fn_name)` below, and ratcheted the outside-§28 budget strictly to 0.
+const ASSERTION_FREE_BUDGET: usize = 0;
+
+/// Exact pin of the 3 legacy assertion-free tests inside the §28 frozen
+/// `crates/trading/src/{indicator,strategy}/` directories.
+///
+/// Keyed by `(repo-relative path, fn name)` so no outside-§28 test can borrow a
+/// slot, and lifting §28 to strengthen any of these forces its entry to be
+/// removed in the same PR (shrink-only).
+const SECTION_28_FROZEN_ASSERTION_FREE_TESTS: &[(&str, &str)] = &[
+    (
+        "crates/trading/src/indicator/types.rs",
+        "test_sanitize_nan_inf_smoke_pin",
+    ),
+    (
+        "crates/trading/src/strategy/evaluator.rs",
+        "test_reset_state_out_of_bounds_noop",
+    ),
+    (
+        "crates/trading/src/strategy/hot_reload.rs",
+        "handle_file_change_dropped_receiver_with_subscriber",
+    ),
+];
+
+fn is_section_28_frozen_path(rel: &str) -> bool {
+    rel.starts_with("crates/trading/src/indicator/")
+        || rel.starts_with("crates/trading/src/strategy/")
+}
 
 /// Substrings whose presence means the body asserts something.
 const ASSERTION_MARKERS: [&str; 12] = [
@@ -175,11 +206,19 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// True when a trimmed, comment/string-stripped line opens a `#[test]` or
+/// `#[tokio::test]` / `#[tokio::test(...)]` attribute (including whitespace-
+/// padded and multiline parameterized forms).
+fn is_test_attribute_start(trimmed: &str) -> bool {
+    let compact: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
+    compact == "#[test]" || compact == "#[tokio::test]" || compact.starts_with("#[tokio::test(")
+}
+
 /// Returns `(test_name, is_assertion_free)` for every `#[test]` /
-/// `#[tokio::test]` in `src`. Strips comments and string/char literals
-/// internally so code-shaped fixtures or column-0 `}` lines inside raw /
-/// multiline string literals can never truncate a test body or manufacture
-/// phantom offenders.
+/// `#[tokio::test]` / `#[tokio::test(...)]` in `src`. Strips comments and
+/// string/char literals internally so code-shaped fixtures or column-0 `}`
+/// lines inside raw / multiline string literals can never truncate a test body
+/// or manufacture phantom offenders.
 pub(crate) fn classify_tests(src: &str) -> Vec<(String, bool)> {
     let stripped = strip_rust_comments_and_strings(src);
     let lines: Vec<&str> = stripped.lines().collect();
@@ -187,10 +226,12 @@ pub(crate) fn classify_tests(src: &str) -> Vec<(String, bool)> {
 
     for (i, line) in lines.iter().enumerate() {
         let t = line.trim();
-        if t != "#[test]" && t != "#[tokio::test]" {
+        if !is_test_attribute_start(t) {
             continue;
         }
-        // Walk forward to the `fn` line, tolerating further attributes.
+        // Walk forward past any remaining lines of this attribute (multiline
+        // `#[tokio::test(...)]`) and any following attributes to the `fn` line.
+        let mut attr_depth: i32 = t.matches('[').count() as i32 - t.matches(']').count() as i32;
         let mut j = i + 1;
         let mut fn_line = None;
         // A `#[should_panic]` sits BETWEEN `#[test]` and `fn`, so it never
@@ -199,16 +240,23 @@ pub(crate) fn classify_tests(src: &str) -> Vec<(String, bool)> {
         // counted such a test as assertion-free would open with a false
         // positive, which is how a guard gets allowlisted instead of obeyed.
         let mut should_panic = false;
-        while j < lines.len() && j <= i + 15 {
+        while j < lines.len() && j <= i + 20 {
             let ft = lines[j].trim();
+            if attr_depth > 0 {
+                attr_depth += ft.matches('[').count() as i32 - ft.matches(']').count() as i32;
+                j += 1;
+                continue;
+            }
             if ft.starts_with("fn ") || ft.starts_with("async fn ") {
                 fn_line = Some(j);
                 break;
             }
-            if ft.starts_with("#") && ft.contains("should_panic") {
-                should_panic = true;
-            }
-            if !ft.starts_with('#') && !ft.is_empty() {
+            if ft.starts_with('#') {
+                if ft.contains("should_panic") {
+                    should_panic = true;
+                }
+                attr_depth = ft.matches('[').count() as i32 - ft.matches(']').count() as i32;
+            } else if !ft.is_empty() {
                 break;
             }
             j += 1;
@@ -263,6 +311,14 @@ fn name_advertises_no_panic(name: &str) -> bool {
 
 #[test]
 fn assertion_free_tests_may_only_shrink() {
+    for &(rel, name) in SECTION_28_FROZEN_ASSERTION_FREE_TESTS {
+        assert!(
+            is_section_28_frozen_path(rel),
+            "SECTION_28_FROZEN_ASSERTION_FREE_TESTS may only pin tests inside \
+             the §28 frozen indicator/strategy dirs; `{rel}::{name}` is outside §28"
+        );
+    }
+
     let root = repo_root();
     let crates_dir = root.join("crates");
     let mut dirs: Vec<PathBuf> = Vec::new();
@@ -299,13 +355,23 @@ fn assertion_free_tests_may_only_shrink() {
 
     let mut total_tests = 0usize;
     let mut offenders: Vec<String> = Vec::new();
+    let mut seen_frozen: BTreeSet<(String, String)> = BTreeSet::new();
     for path in &files {
+        let rel = path
+            .strip_prefix(&root)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/");
         let body =
             std::fs::read_to_string(path).unwrap_or_else(|e| panic!("cannot read {path:?}: {e}"));
         for (name, assertion_free) in classify_tests(&body) {
             total_tests += 1;
             if assertion_free && !name_advertises_no_panic(&name) {
-                offenders.push(format!("  {}::{name}", path.display()));
+                if SECTION_28_FROZEN_ASSERTION_FREE_TESTS.contains(&(rel.as_str(), name.as_str())) {
+                    seen_frozen.insert((rel.clone(), name));
+                } else {
+                    offenders.push(format!("  {rel}::{name}"));
+                }
             }
         }
     }
@@ -315,35 +381,48 @@ fn assertion_free_tests_may_only_shrink() {
         "found only {total_tests} tests — the classifier stopped matching"
     );
 
+    let stale_frozen: Vec<String> = SECTION_28_FROZEN_ASSERTION_FREE_TESTS
+        .iter()
+        .filter(|&&(rel, name)| !seen_frozen.contains(&(rel.to_string(), name.to_string())))
+        .map(|&(rel, name)| format!("  {rel}::{name}"))
+        .collect();
+    assert!(
+        stale_frozen.is_empty(),
+        "stale §28 frozen assertion-free pin(s) no longer match — remove them from \
+         SECTION_28_FROZEN_ASSERTION_FREE_TESTS in this same change:\n{}",
+        stale_frozen.join("\n")
+    );
+
     let count = offenders.len();
     offenders.sort();
 
-    assert!(
-        count <= ASSERTION_FREE_BUDGET,
-        "{count} test(s) assert NOTHING and their names do not say so, over \
-         the budget of {ASSERTION_FREE_BUDGET}.\n\n\
-         A test with no assertion proves only that the code did not panic. \
-         Where that IS the property, say so in the name (`..._no_panic`, \
-         `..._never_panics`, `..._degrades_without_panic`) and this ratchet \
-         will not count it. Where it is not, the test occupies the slot a real \
-         check would fill while reporting green — four tests named \
-         `..._rejects_zero/negative/nan/infinity` passed with the guard they \
-         protect DELETED.\n\n\
-         Do NOT raise the budget.\n\nTests:\n{}",
-        offenders.join("\n")
-    );
-
-    assert_eq!(
-        count, ASSERTION_FREE_BUDGET,
-        "the budget is {ASSERTION_FREE_BUDGET} but only {count} assertion-free \
-         test(s) remain. Lower it to {count} in this same change — a ratchet \
-         allowed to sit above the truth is a ceiling somebody padded once, and \
-         it stops ratcheting the moment it does."
-    );
+    match count.cmp(&ASSERTION_FREE_BUDGET) {
+        std::cmp::Ordering::Greater => panic!(
+            "{count} outside-§28 test(s) assert NOTHING and their names do not say so, \
+             over the budget of {ASSERTION_FREE_BUDGET}.\n\n\
+             A test with no assertion proves only that the code did not panic. \
+             Where that IS the property, say so in the name (`..._no_panic`, \
+             `..._never_panics`, `..._degrades_without_panic`) and this ratchet \
+             will not count it. Where it is not, the test occupies the slot a real \
+             check would fill while reporting green — four tests named \
+             `..._rejects_zero/negative/nan/infinity` passed with the guard they \
+             protect DELETED.\n\n\
+             Do NOT raise the budget.\n\nTests:\n{}",
+            offenders.join("\n")
+        ),
+        std::cmp::Ordering::Less => panic!(
+            "the outside-§28 budget is {ASSERTION_FREE_BUDGET} but only {count} \
+             assertion-free test(s) remain. Lower it to {count} in this same change — \
+             a ratchet allowed to sit above the truth is a ceiling somebody padded \
+             once, and it stops ratcheting the moment it does."
+        ),
+        std::cmp::Ordering::Equal => {}
+    }
 }
 
 /// Scanner self-test: the classifier must call an asserting test asserting and
-/// an empty one assertion-free, must not be fooled by a `#[test]` inside a
+/// an empty one assertion-free, cover parameterized and multiline
+/// `#[tokio::test(...)]` attributes, must not be fooled by a `#[test]` inside a
 /// comment or string literal, and must not truncate a test body on a column-0
 /// `}` inside a raw string literal before a real `assert!`.
 #[test]
@@ -363,6 +442,29 @@ mod t {
     #[tokio::test]
     async fn unwrap_counts_as_an_assertion() {
         f().await.unwrap();
+    }
+
+    #[tokio::test(flavor = \"multi_thread\", worker_threads = 2)]
+    async fn parameterized_tokio_asserts_nothing() {
+        let _x = f().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn paused_tokio_asserts_something() {
+        assert_eq!(f().await, 1);
+    }
+
+    #[tokio::test(
+        flavor = \"multi_thread\",
+        worker_threads = 2
+    )]
+    async fn multiline_tokio_asserts_nothing() {
+        let _x = f().await;
+    }
+
+    #[ test ]
+    fn spaced_test_asserts_nothing() {
+        let _x = f();
     }
 
     #[test]
@@ -392,15 +494,21 @@ fn inner() {
             ("asserts_something".to_string(), false),
             ("asserts_nothing".to_string(), true),
             ("unwrap_counts_as_an_assertion".to_string(), false),
+            ("parameterized_tokio_asserts_nothing".to_string(), true),
+            ("paused_tokio_asserts_something".to_string(), false),
+            ("multiline_tokio_asserts_nothing".to_string(), true),
+            ("spaced_test_asserts_nothing".to_string(), true),
             ("should_panic_is_an_assertion".to_string(), false),
             (
                 "raw_string_with_col0_brace_does_not_truncate".to_string(),
                 false
             ),
         ],
-        "classifier must distinguish asserting from assertion-free, treat \
-         .unwrap() and #[should_panic] as assertions, ignore #[test] inside \
-         string literals, and not truncate on a column-0 `}}` inside r#\"...\"#"
+        "classifier must distinguish asserting from assertion-free across #[test], \
+         #[tokio::test], parameterized/multiline #[tokio::test(...)], and spaced \
+         attributes, treat .unwrap() and #[should_panic] as assertions, ignore \
+         #[test] inside string literals, and not truncate on a column-0 `}}` \
+         inside r#\"...\"#"
     );
 
     assert!(

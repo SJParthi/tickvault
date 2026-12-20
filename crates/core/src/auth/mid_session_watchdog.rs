@@ -69,7 +69,7 @@ use std::time::{Duration, Instant};
 
 use tickvault_common::constants::DHAN_TOKEN_GENERATION_COOLDOWN_SECS;
 use tickvault_common::error_code::ErrorCode;
-use tickvault_common::market_hours::is_within_market_hours_ist;
+use tickvault_common::market_hours::is_trading_session_now;
 use tracing::{error, info, warn};
 
 // AG5-R2-1 (2026-07-06): the classification wrappers are SHARED constants
@@ -196,7 +196,10 @@ async fn run_watchdog_loop(
     let mut last_remint_at: Option<Instant> = None;
     loop {
         interval.tick().await;
-        if !is_within_market_hours_ist() {
+        // Wave-33: calendar-aware trading session gate (upgraded from raw
+        // wall-clock is_within_market_hours_ist() so Muhurat evenings are
+        // monitored and NSE holidays/weekends do not false-trigger).
+        if !is_trading_session_now() {
             // Off-hours: skip the check entirely. Do NOT touch state —
             // if we were alerting at 15:30 market close, the next
             // market open (09:15 tomorrow) should fire fresh if the

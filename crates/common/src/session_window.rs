@@ -136,6 +136,7 @@ impl WindowVerdict {
 /// accepted instant is 15:39:59.999999999. Do not "fix" 56_400 to 56_340
 /// thinking it reads 15:39 — that would discard the entire 15:39 minute,
 /// including the closing-auction prints.
+#[inline]
 #[must_use]
 pub fn nanos_in_session_window(ist_nanos: i64) -> bool {
     if ist_nanos < 0 {
@@ -154,6 +155,7 @@ pub fn nanos_in_session_window(ist_nanos: i64) -> bool {
 /// A negative IST stamp is a pre-1970 clock or a corrupt widening. It is
 /// rejected here rather than left to a modulo, which on a negative input would
 /// produce a plausible-looking seconds-of-day and let a corrupt row through.
+#[inline]
 fn secs_of_day(ist_nanos: i64) -> Option<i64> {
     if ist_nanos < 0 {
         return None;
@@ -169,6 +171,7 @@ fn secs_of_day(ist_nanos: i64) -> Option<i64> {
 /// [`crate::muhurat::init_muhurat_session`] — so without this the whole session
 /// would connect, receive, and persist nothing: a live connection storing zero
 /// data, which is the false-OK class the charter forbids.
+#[inline]
 #[must_use]
 pub fn nanos_in_muhurat_window(ist_nanos: i64) -> bool {
     match secs_of_day(ist_nanos) {
@@ -188,6 +191,7 @@ pub fn nanos_in_muhurat_window(ist_nanos: i64) -> bool {
 /// another test in the same process setting the boot `OnceLock`. The global is
 /// read exactly once, in [`row_is_in_an_open_window`], which is what the
 /// writers call.
+#[inline]
 #[must_use]
 pub fn nanos_in_any_open_window(ist_nanos: i64, muhurat_active: bool) -> bool {
     nanos_in_session_window(ist_nanos) || (muhurat_active && nanos_in_muhurat_window(ist_nanos))
@@ -209,14 +213,10 @@ pub fn nanos_in_any_open_window(ist_nanos: i64, muhurat_active: bool) -> bool {
 /// replayed by a later process (the next boot's WAL refold or catch-up) read
 /// the replaying process's flag (false) and was refused although the writer
 /// had accepted it on its own day. Live on a Muhurat day both answers agree.
+#[inline]
 #[must_use]
 pub fn row_is_in_an_open_window(ist_nanos: i64) -> bool {
-    open_on_row_day_with_grace(
-        ist_nanos,
-        0,
-        row_day_muhurat_session_secs,
-        row_day_had_muhurat,
-    )
+    open_on_row_day_prod::<0>(ist_nanos)
 }
 
 /// Days from 0001-01-01 (day 1 of the common era) to 1970-01-01.
@@ -236,14 +236,6 @@ fn row_date_ist(ist_nanos: i64) -> Option<chrono::NaiveDate> {
     chrono::NaiveDate::from_num_days_from_ce_opt(days)
 }
 
-/// Configured Muhurat session `[start, end)` in IST seconds of day for the
-/// row's own IST date from the installed trading calendar (`None` when no
-/// calendar is installed, negative stamp, non-Muhurat date, or unpublished
-/// times). O(1), zero allocation.
-fn row_day_muhurat_session_secs(ist_nanos: i64) -> Option<(u32, u32)> {
-    row_date_ist(ist_nanos).and_then(crate::market_hours::installed_muhurat_session_secs)
-}
-
 /// Whether the IST date of the row stamped `ist_nanos` had a Muhurat session:
 /// the installed trading calendar's answer for THAT date, else (no calendar
 /// installed, or a negative stamp) the process flag ([`crate::muhurat::current`]),
@@ -257,38 +249,105 @@ pub fn row_day_had_muhurat(ist_nanos: i64) -> bool {
         .unwrap_or_else(crate::muhurat::current)
 }
 
-/// Evaluates whether `ist_nanos` falls inside an open persistence window on
-/// the row's own IST date with optional trailing `grace_secs` (Wave-32 RT1-03):
+/// Hot-path persistence window check for regular hours `[09:00, 15:45 + GRACE_SECS)`
+/// with a cold out-of-line Muhurat fallback (Wave-33 perf fix).
 ///
-/// 1. Regular hours `[09:00, 15:45 + grace)` fast path (never queries calendar).
-/// 2. Published Muhurat session `muhurat_window_on(ist_nanos)`: if
-///    `Some((start, end))`, tests `[start, end + grace)` half-open.
-/// 3. Fallback `[18:00, 19:30 + grace)` ONLY when `muhurat_window_on` returns
-///    `None` AND `muhurat_flag_on(ist_nanos)` is `true`.
+/// Keeping the regular-hours check as a const-folded unsigned range test
+/// `(s as u32).wrapping_sub(START) < span` and outlining the calendar/Muhurat
+/// probe into [`open_on_row_day_muhurat_cold`] lets ThinLTO inline [`verdict`]
+/// into `tick_persistence.rs` with zero callee-saved spills and full CSE of
+/// `ts_ist_nanos / 1_000_000_000`.
+#[inline]
+fn open_on_row_day_prod<const GRACE_SECS: u32>(ist_nanos: i64) -> bool {
+    if ist_nanos < 0 {
+        return false;
+    }
+    const START: u32 = TICK_PERSIST_START_SECS_OF_DAY_IST;
+    let span = (TICK_PERSIST_END_SECS_OF_DAY_IST - START) + GRACE_SECS;
+    // APPROVED: ist_nanos >= 0 checked above and rem_euclid(SECONDS_PER_DAY) is in 0..86_400, fitting u32
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let s = ((ist_nanos / NANOS_PER_SECOND).rem_euclid(i64::from(SECONDS_PER_DAY))) as u32;
+    if s.wrapping_sub(START) < span {
+        return true;
+    }
+    open_on_row_day_muhurat_cold(ist_nanos, GRACE_SECS)
+}
+
+/// Cold out-of-line Muhurat window check reached ONLY when a non-negative
+/// timestamp falls outside the regular `[09:00, 15:45 + grace_secs)` window.
 ///
-/// Pure apart from the injected callbacks. O(1), zero allocation.
-fn open_on_row_day_with_grace(
+/// Checks `SESSION_CALENDAR.get()` FIRST before computing [`row_date_ist`] so
+/// zero date arithmetic runs when no calendar is installed (or on calendars
+/// without Muhurat dates). O(1), zero allocation.
+#[cold]
+#[inline(never)]
+fn open_on_row_day_muhurat_cold(ist_nanos: i64, grace_secs: u32) -> bool {
+    let cal = crate::market_hours::installed_session_calendar();
+    open_on_row_day_muhurat_with_calendar(
+        ist_nanos,
+        grace_secs,
+        cal,
+        cal.is_none() && crate::muhurat::current(),
+    )
+}
+
+/// Pure Muhurat window evaluation for an out-of-regular-hours timestamp against
+/// an explicit optional calendar and process-flag fallback:
+///
+/// 1. When `calendar` is `None`: checks `fallback_muhurat_active` and the
+///    legacy `[18:00, 19:30 + grace)` window (zero `NaiveDate` computation).
+/// 2. When `calendar` has zero Muhurat dates: returns `false` immediately.
+/// 3. Checks the row's own IST date's configured Muhurat window `[start, end + grace)`,
+///    or falls back to `[18:00, 19:30 + grace)` ONLY when the date is listed as
+///    a Muhurat day without published times.
+/// 4. Midnight-wrap arrival-grace spillover (Wave-33): when `grace_secs > 0`
+///    and `s < grace`, checks the previous calendar day's configured Muhurat
+///    window for a spillover tail `[0, (prev_end + grace) - 86_400)`.
+///
+/// Pure, O(1), zero allocation.
+fn open_on_row_day_muhurat_with_calendar(
     ist_nanos: i64,
     grace_secs: u32,
-    muhurat_window_on: impl Fn(i64) -> Option<(u32, u32)>,
-    muhurat_flag_on: impl Fn(i64) -> bool,
+    calendar: Option<&crate::trading_calendar::TradingCalendar>,
+    fallback_muhurat_active: bool,
 ) -> bool {
-    let Some(s) = secs_of_day(ist_nanos) else {
+    let grace = i64::from(grace_secs);
+    let Some(cal) = calendar else {
+        if !fallback_muhurat_active {
+            return false;
+        }
+        let Some(s) = secs_of_day(ist_nanos) else {
+            return false;
+        };
+        return s >= i64::from(MUHURAT_PERSIST_START_SECS_OF_DAY_IST)
+            && s < i64::from(MUHURAT_PERSIST_END_SECS_OF_DAY_IST) + grace;
+    };
+    if cal.muhurat_count() == 0 {
+        return false;
+    }
+    let Some(date) = row_date_ist(ist_nanos) else {
         return false;
     };
-    let grace = i64::from(grace_secs);
-    if s >= i64::from(TICK_PERSIST_START_SECS_OF_DAY_IST)
-        && s < i64::from(TICK_PERSIST_END_SECS_OF_DAY_IST) + grace
+    let s = (ist_nanos / NANOS_PER_SECOND).rem_euclid(i64::from(SECONDS_PER_DAY));
+    if let Some((start, end)) = cal.muhurat_session_secs(date) {
+        if s >= i64::from(start) && s < i64::from(end) + grace {
+            return true;
+        }
+    } else if cal.is_muhurat_trading_day(date)
+        && s >= i64::from(MUHURAT_PERSIST_START_SECS_OF_DAY_IST)
+        && s < i64::from(MUHURAT_PERSIST_END_SECS_OF_DAY_IST) + grace
     {
         return true;
     }
-    if let Some((start, end)) = muhurat_window_on(ist_nanos) {
-        return s >= i64::from(start) && s < i64::from(end) + grace;
-    }
-    if s >= i64::from(MUHURAT_PERSIST_START_SECS_OF_DAY_IST)
-        && s < i64::from(MUHURAT_PERSIST_END_SECS_OF_DAY_IST) + grace
+    if grace_secs > 0
+        && s < grace
+        && let Some((_, prev_end)) = date
+            .pred_opt()
+            .and_then(|prev| cal.muhurat_session_secs(prev))
     {
-        return muhurat_flag_on(ist_nanos);
+        let day_secs = i64::from(SECONDS_PER_DAY);
+        let prev_end_with_grace = i64::from(prev_end) + grace;
+        return prev_end_with_grace > day_secs && s < prev_end_with_grace - day_secs;
     }
     false
 }
@@ -357,15 +416,12 @@ pub fn nanos_in_any_open_window_with_arrival_grace(ist_nanos: i64, muhurat_activ
 /// a receipt should call THIS one; a writer with a real exchange stamp must
 /// keep calling [`row_is_in_an_open_window`], because grace on an event clock
 /// admits genuinely out-of-session events.
+#[inline]
 #[must_use]
 pub fn arrival_row_is_in_an_open_window(ist_nanos: i64) -> bool {
-    open_on_row_day_with_grace(
-        ist_nanos,
-        ARRIVAL_GRACE_TAIL_SECS,
-        row_day_muhurat_session_secs,
-        row_day_had_muhurat,
-    )
+    open_on_row_day_prod::<ARRIVAL_GRACE_TAIL_SECS>(ist_nanos)
 }
+
 /// The window verdict for a row carrying a designated timestamp and an
 /// OPTIONAL receipt timestamp, both IST epoch nanoseconds.
 ///
@@ -381,36 +437,19 @@ pub fn arrival_row_is_in_an_open_window(ist_nanos: i64) -> bool {
 /// certain data loss for a hypothetical. The rows are still distinguishable
 /// afterwards — `received_at` is NULL in the table — so the operator can tighten
 /// this to a refusal later without losing the ability to find them.
-#[must_use]
 ///
 /// B1 review (2026-11-13) + Wave-32 RT1-03: each stamp is judged with the
 /// configured Muhurat session window (or fallback flag) of its own IST date,
 /// so a replay on a later day keeps a Muhurat tick in `ticks` instead of
 /// moving it to `feed_aux_packets`.
+#[inline]
+#[must_use]
 pub fn verdict(ts_ist_nanos: i64, received_at_ist_nanos: Option<i64>) -> WindowVerdict {
-    verdict_by_row_day_with_window(
-        ts_ist_nanos,
-        received_at_ist_nanos,
-        row_day_muhurat_session_secs,
-        row_day_had_muhurat,
-    )
-}
-
-/// [`verdict`] with the per-date Muhurat session window and fallback flag
-/// injected. Pure apart from the callbacks. O(1).
-fn verdict_by_row_day_with_window(
-    ts_ist_nanos: i64,
-    received_at_ist_nanos: Option<i64>,
-    muhurat_window_on: impl Fn(i64) -> Option<(u32, u32)>,
-    muhurat_flag_on: impl Fn(i64) -> bool,
-) -> WindowVerdict {
-    if !open_on_row_day_with_grace(ts_ist_nanos, 0, &muhurat_window_on, &muhurat_flag_on) {
+    if !open_on_row_day_prod::<0>(ts_ist_nanos) {
         return WindowVerdict::TsOutOfWindow;
     }
     match received_at_ist_nanos {
-        Some(r) if !open_on_row_day_with_grace(r, 0, &muhurat_window_on, &muhurat_flag_on) => {
-            WindowVerdict::ReceivedAtOutOfWindow
-        }
+        Some(r) if !open_on_row_day_prod::<0>(r) => WindowVerdict::ReceivedAtOutOfWindow,
         _ => WindowVerdict::InWindow,
     }
 }
@@ -441,6 +480,65 @@ pub fn verdict_in(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Pure callback-injected window evaluator used by unit tests to isolate
+    /// per-date Muhurat semantics without touching process-wide `OnceLock` state.
+    fn open_on_row_day_with_grace(
+        ist_nanos: i64,
+        grace_secs: u32,
+        muhurat_window_on: impl Fn(i64) -> Option<(u32, u32)>,
+        muhurat_flag_on: impl Fn(i64) -> bool,
+    ) -> bool {
+        let Some(s) = secs_of_day(ist_nanos) else {
+            return false;
+        };
+        let grace = i64::from(grace_secs);
+        if s >= i64::from(TICK_PERSIST_START_SECS_OF_DAY_IST)
+            && s < i64::from(TICK_PERSIST_END_SECS_OF_DAY_IST) + grace
+        {
+            return true;
+        }
+        if let Some((start, end)) = muhurat_window_on(ist_nanos) {
+            if s >= i64::from(start) && s < i64::from(end) + grace {
+                return true;
+            }
+        } else if s >= i64::from(MUHURAT_PERSIST_START_SECS_OF_DAY_IST)
+            && s < i64::from(MUHURAT_PERSIST_END_SECS_OF_DAY_IST) + grace
+            && muhurat_flag_on(ist_nanos)
+        {
+            return true;
+        }
+        if grace_secs > 0 && s < grace {
+            let day_secs = i64::from(SECONDS_PER_DAY);
+            let day_nanos = day_secs * NANOS_PER_SECOND;
+            if let Some(prev_nanos) = ist_nanos.checked_sub(day_nanos)
+                && prev_nanos >= 0
+                && let Some((_, prev_end)) = muhurat_window_on(prev_nanos)
+            {
+                let prev_end_with_grace = i64::from(prev_end) + grace;
+                return prev_end_with_grace > day_secs && s < prev_end_with_grace - day_secs;
+            }
+        }
+        false
+    }
+
+    /// [`verdict`] with per-date Muhurat callbacks injected for unit tests.
+    fn verdict_by_row_day_with_window(
+        ts_ist_nanos: i64,
+        received_at_ist_nanos: Option<i64>,
+        muhurat_window_on: impl Fn(i64) -> Option<(u32, u32)>,
+        muhurat_flag_on: impl Fn(i64) -> bool,
+    ) -> WindowVerdict {
+        if !open_on_row_day_with_grace(ts_ist_nanos, 0, &muhurat_window_on, &muhurat_flag_on) {
+            return WindowVerdict::TsOutOfWindow;
+        }
+        match received_at_ist_nanos {
+            Some(r) if !open_on_row_day_with_grace(r, 0, &muhurat_window_on, &muhurat_flag_on) => {
+                WindowVerdict::ReceivedAtOutOfWindow
+            }
+            _ => WindowVerdict::InWindow,
+        }
+    }
 
     /// Every test below asks the window question on a NON-Muhurat day, which
     /// is 364 days of the year and the only shape whose expectations are
@@ -1174,5 +1272,199 @@ mod tests {
         assert_eq!(row_date_ist(nanos), Some(d));
         assert_eq!(row_date_ist(0), chrono::NaiveDate::from_ymd_opt(1970, 1, 1));
         assert_eq!(row_date_ist(-1), None);
+    }
+
+    #[test]
+    fn test_open_on_row_day_muhurat_with_calendar_all_branches_and_midnight_wrap() {
+        use crate::config::{MuhuratTradingEntry, TradingConfig};
+        use crate::trading_calendar::TradingCalendar;
+
+        let ist_ns = |y, mo, d, h, m, s| {
+            chrono::NaiveDate::from_ymd_opt(y, mo, d)
+                .and_then(|day| day.and_hms_opt(h, m, s))
+                .map(|t| t.and_utc().timestamp())
+                .expect("valid IST time")
+                * NANOS_PER_SECOND
+        };
+
+        // 1. Calendar = None: respects fallback_muhurat_active without date work,
+        //    and refuses negative timestamps even when fallback is true.
+        assert!(!open_on_row_day_muhurat_with_calendar(
+            ist_ns(2026, 11, 8, 18, 30, 0),
+            0,
+            None,
+            false
+        ));
+        assert!(!open_on_row_day_muhurat_with_calendar(-1, 0, None, true));
+        assert!(open_on_row_day_muhurat_with_calendar(
+            ist_ns(2026, 11, 8, 18, 30, 0),
+            0,
+            None,
+            true
+        ));
+        assert!(open_on_row_day_muhurat_with_calendar(
+            ist_ns(2026, 11, 8, 19, 33, 59),
+            ARRIVAL_GRACE_TAIL_SECS,
+            None,
+            true
+        ));
+        assert!(!open_on_row_day_muhurat_with_calendar(
+            ist_ns(2026, 11, 8, 19, 34, 0),
+            ARRIVAL_GRACE_TAIL_SECS,
+            None,
+            true
+        ));
+
+        // 2. Installed calendar with zero Muhurat dates short-circuits before date math.
+        let empty_cfg = TradingConfig {
+            market_open_time: "09:00:00".to_string(),
+            market_close_time: "15:30:00".to_string(),
+            order_cutoff_time: "15:29:00".to_string(),
+            data_collection_start: "09:00:00".to_string(),
+            data_collection_end: "15:30:00".to_string(),
+            timezone: "Asia/Kolkata".to_string(),
+            max_orders_per_second: 10,
+            nse_holidays: vec![],
+            muhurat_trading_dates: vec![],
+            nse_mock_trading_dates: vec![],
+        };
+        let empty_cal = TradingCalendar::from_config(&empty_cfg).expect("empty cal");
+        assert!(!open_on_row_day_muhurat_with_calendar(
+            ist_ns(2026, 11, 8, 18, 30, 0),
+            ARRIVAL_GRACE_TAIL_SECS,
+            Some(&empty_cal),
+            true
+        ));
+
+        // 3. Calendar with midnight-wrapping Muhurat, exact-midnight-boundary Muhurat,
+        //    early evening Muhurat, and unpublished Muhurat.
+        let mut cfg = empty_cfg;
+        cfg.muhurat_trading_dates = vec![
+            // 23:58 + 240s = 24:02 -> 120s spillover [00:00:00, 00:02:00) on 2026-11-09.
+            MuhuratTradingEntry {
+                date: "2026-11-08".to_string(),
+                name: "Late Midnight-Wrap Muhurat".to_string(),
+                session_start_ist: "23:00".to_string(),
+                session_end_ist: "23:58".to_string(),
+            },
+            // 23:56 + 240s = 24:00 -> exact midnight, zero spillover on 2026-11-16.
+            MuhuratTradingEntry {
+                date: "2026-11-15".to_string(),
+                name: "Exact Midnight-Boundary Muhurat".to_string(),
+                session_start_ist: "22:00".to_string(),
+                session_end_ist: "23:56".to_string(),
+            },
+            // Unpublished times -> legacy [18:00, 19:30 + grace).
+            MuhuratTradingEntry {
+                date: "2026-11-22".to_string(),
+                name: "Unpublished Muhurat".to_string(),
+                ..Default::default()
+            },
+        ];
+        let cal = TradingCalendar::from_config(&cfg).expect("cal");
+
+        // Negative stamp with populated calendar -> false.
+        assert!(!open_on_row_day_muhurat_with_calendar(
+            -1,
+            ARRIVAL_GRACE_TAIL_SECS,
+            Some(&cal),
+            false
+        ));
+
+        // 2026-11-08 [23:00, 23:58) on same day:
+        assert!(open_on_row_day_muhurat_with_calendar(
+            ist_ns(2026, 11, 8, 23, 30, 0),
+            0,
+            Some(&cal),
+            false
+        ));
+        assert!(!open_on_row_day_muhurat_with_calendar(
+            ist_ns(2026, 11, 8, 23, 58, 0),
+            0,
+            Some(&cal),
+            false
+        ));
+        assert!(open_on_row_day_muhurat_with_calendar(
+            ist_ns(2026, 11, 8, 23, 59, 59),
+            ARRIVAL_GRACE_TAIL_SECS,
+            Some(&cal),
+            false
+        ));
+        // 2026-11-09 midnight spillover [00:00:00, 00:02:00) on arrival-grace ONLY:
+        assert!(!open_on_row_day_muhurat_with_calendar(
+            ist_ns(2026, 11, 9, 0, 0, 0),
+            0,
+            Some(&cal),
+            false
+        ));
+        assert!(open_on_row_day_muhurat_with_calendar(
+            ist_ns(2026, 11, 9, 0, 0, 0),
+            ARRIVAL_GRACE_TAIL_SECS,
+            Some(&cal),
+            false
+        ));
+        assert!(open_on_row_day_muhurat_with_calendar(
+            ist_ns(2026, 11, 9, 0, 1, 59),
+            ARRIVAL_GRACE_TAIL_SECS,
+            Some(&cal),
+            false
+        ));
+        assert!(!open_on_row_day_muhurat_with_calendar(
+            ist_ns(2026, 11, 9, 0, 2, 0),
+            ARRIVAL_GRACE_TAIL_SECS,
+            Some(&cal),
+            false
+        ));
+        // Exact midnight boundary (2026-11-15 ends 23:56; +240s == 86_400): zero spillover on 2026-11-16.
+        assert!(!open_on_row_day_muhurat_with_calendar(
+            ist_ns(2026, 11, 16, 0, 0, 0),
+            ARRIVAL_GRACE_TAIL_SECS,
+            Some(&cal),
+            false
+        ));
+        // Unpublished Muhurat 2026-11-22 -> legacy [18:00, 19:30 + grace).
+        assert!(open_on_row_day_muhurat_with_calendar(
+            ist_ns(2026, 11, 22, 18, 30, 0),
+            0,
+            Some(&cal),
+            false
+        ));
+        assert!(!open_on_row_day_muhurat_with_calendar(
+            ist_ns(2026, 11, 22, 20, 0, 0),
+            0,
+            Some(&cal),
+            false
+        ));
+        // Ordinary day 2026-11-10 at 00:00:30 (prev day 2026-11-09 had no Muhurat) -> false.
+        assert!(!open_on_row_day_muhurat_with_calendar(
+            ist_ns(2026, 11, 10, 0, 0, 30),
+            ARRIVAL_GRACE_TAIL_SECS,
+            Some(&cal),
+            false
+        ));
+
+        // 4. Prod hot path rejects negative timestamps and preserves exact regular edges.
+        assert!(!open_on_row_day_prod::<0>(-1));
+        assert!(!open_on_row_day_prod::<0>(i64::MIN));
+        assert!(!open_on_row_day_prod::<ARRIVAL_GRACE_TAIL_SECS>(-1));
+        assert!(open_on_row_day_prod::<0>(at(9 * 3600)));
+        assert!(open_on_row_day_prod::<0>(at(15 * 3600 + 44 * 60 + 59)));
+        assert!(open_on_row_day_prod::<ARRIVAL_GRACE_TAIL_SECS>(at(15
+            * 3600
+            + 48 * 60
+            + 59)));
+        assert_eq!(
+            super::verdict(at(10 * 3600), Some(at(10 * 3600))),
+            WindowVerdict::InWindow
+        );
+        assert_eq!(super::verdict(at(10 * 3600), None), WindowVerdict::InWindow);
+        assert_eq!(
+            super::verdict(-1, Some(at(10 * 3600))),
+            WindowVerdict::TsOutOfWindow
+        );
+        assert_eq!(
+            super::verdict(at(10 * 3600), Some(-1)),
+            WindowVerdict::ReceivedAtOutOfWindow
+        );
     }
 }

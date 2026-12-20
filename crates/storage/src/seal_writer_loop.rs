@@ -1382,11 +1382,13 @@ pub async fn run_seal_writer_loop(
     // once, so a crash during the boot drain is not reported twice.
     let mut mark = UnwrittenSealMark::in_dir(runner.spill_dir());
     let boot_now = utc_now_secs();
-    let _ = report_previous_unwritten(mark.read_previous(), boot_now);
-    let _ = mark.sample(runner.unwritten_seals(), boot_now);
+    let prev_unwritten = crate::off_worker::off_worker(|| mark.read_previous());
+    let _ = report_previous_unwritten(prev_unwritten, boot_now);
+    let unwritten_now = runner.unwritten_seals();
+    let _ = crate::off_worker::off_worker(|| mark.sample(unwritten_now, boot_now));
     let unwritten_gauge = metrics::gauge!(SEAL_UNWRITTEN_GAUGE);
 
-    let boot = runner.boot_drain();
+    let boot = crate::off_worker::off_worker(|| runner.boot_drain());
     record_boot_drain_observability(&boot);
     if !boot.is_clean() {
         info!(

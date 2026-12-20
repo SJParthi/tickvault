@@ -78,6 +78,8 @@
 #[global_allocator]
 static ALLOC: dhat::Alloc = dhat::Alloc;
 
+mod dhat_support;
+
 use tickvault_app::dhan_feed_stack::LiveIngest;
 use tickvault_common::feed::Feed;
 use tickvault_common::tick_types::ParsedTick;
@@ -325,6 +327,15 @@ fn out_of_window_refusal_does_not_allocate_per_tick() {
     use tickvault_core::websocket::pool_budget::DhanEndpointType;
     use tickvault_core::websocket::pool_supervisor::CapturedFrame;
 
+    tickvault_core::parser::prewarm_dispatcher_counters();
+
+    // 08:30:00 IST on the SAME IST trading day as `SESSION_EPOCH_SECS` (before
+    // the 09:00 IST session window, same day so the aggregator does NOT short-
+    // circuit on `RefusedWrongDay` before reaching `TickWriter`'s
+    // `session_window::verdict` / `out_of_window` refusal path!).
+    const PRE_OPEN_EPOCH_SECS: u32 = (SESSION_EPOCH_SECS / 86_400) * 86_400 + 8 * 3_600 + 30 * 60;
+    const PRE_OPEN_RECEIPT_NANOS: i64 = (PRE_OPEN_EPOCH_SECS as i64 - 19_800) * 1_000_000_000;
+
     fn quote_packet(security_id: u32, ltp: f32, ltt: u32) -> Vec<u8> {
         let mut buf = vec![0u8; 50];
         buf[0] = 4;
@@ -341,48 +352,74 @@ fn out_of_window_refusal_does_not_allocate_per_tick() {
             bytes.extend_from_slice(&quote_packet(
                 13 + i,
                 100.0 + (n % 97) as f32 * 0.05,
-                SESSION_EPOCH_SECS + (n % 600) as u32,
+                PRE_OPEN_EPOCH_SECS + (n % 600) as u32,
             ));
         }
+        let receipt_nanos = PRE_OPEN_RECEIPT_NANOS + (n % 600) as i64 * 1_000_000_000;
         CapturedFrame {
             seq,
             endpoint: DhanEndpointType::MainFeed,
             connection_index: (n % 4) as u8,
             received_at: std::time::Instant::now(),
-            received_at_nanos: tickvault_storage::ws_frame_spill::receipt_nanos_from(
-                std::time::Instant::now(),
-            ),
+            received_at_nanos: receipt_nanos,
             wal_backed: true,
             bytes: bytes.into(),
         }
     }
 
-    // 1_000_000 ns is January 1970, which after the IST offset reads as
-    // 05:30:00 IST -- deliberately out of window, so every row is refused.
-    const PRE_OPEN_RECEIPT_NANOS: i64 = 1_000_000;
-
     let mut ingest = LiveIngest::new(TickWriter::for_test(Feed::Dhan), 8);
     let c = counters();
     for n in 0..4u64 {
-        let _ = drain_main_feed_frame(&mut ingest, &frame(n, n), PRE_OPEN_RECEIPT_NANOS, 1_000, c);
+        let f = frame(n, n);
+        let _ = drain_main_feed_frame(&mut ingest, &f, f.received_at_nanos, 1_000, c);
     }
 
     const FRAMES: u64 = 2_500;
     let frames: Vec<CapturedFrame> = (0..FRAMES).map(|n| frame(1_000 + n, n)).collect();
+    let refusals_before = ingest.refusals();
+    let pending_before = ingest.pending_rows();
+    let mut attempts = 0_u64;
 
     let profiler = dhat::Profiler::builder().testing().build();
-    for (n, f) in frames.iter().enumerate() {
-        let _ = drain_main_feed_frame(&mut ingest, f, PRE_OPEN_RECEIPT_NANOS, 1_000 + n as u64, c);
-    }
-    let stats = dhat::HeapStats::get();
+    let (bytes, blocks) = dhat_support::measure_with_phantom_retry(
+        0,
+        0,
+        || {},
+        || {
+            attempts += 1;
+            for (n, f) in frames.iter().enumerate() {
+                let _ =
+                    drain_main_feed_frame(&mut ingest, f, f.received_at_nanos, 1_000 + n as u64, c);
+            }
+        },
+    );
     drop(profiler);
 
-    assert!(
-        stats.total_blocks <= 500,
-        "the REFUSAL path allocated {} blocks over {} ticks (ceiling 500). \
-         Outside 09:00-15:39 IST every tick takes this path, so a per-tick \
-         allocation here is a per-tick allocation through the whole pre-open.",
-        stats.total_blocks,
+    let refusals_after = ingest.refusals();
+    let out_of_window_delta = refusals_after.3.saturating_sub(refusals_before.3);
+    let stale_day_delta = refusals_after.4.saturating_sub(refusals_before.4);
+    let future_day_delta = refusals_after.6.saturating_sub(refusals_before.6);
+    assert_eq!(
+        stale_day_delta + future_day_delta,
+        0,
+        "pre-open ticks must share the receipt's IST day (not take wrong-day early exit)"
+    );
+    assert_eq!(
+        out_of_window_delta,
+        FRAMES * 4 * attempts,
+        "every pre-open tick must exercise the out-of-window refusal path"
+    );
+    assert_eq!(
+        ingest.pending_rows().saturating_sub(pending_before),
+        FRAMES * 4 * attempts,
+        "every out-of-window tick must stage a feed_aux_packets refusal row via TickWriter"
+    );
+    assert_eq!(
+        blocks,
+        0,
+        "the out-of-window REFUSAL path allocated {blocks} blocks ({bytes} bytes) over {} ticks \
+         (budget: exact 0 blocks). Outside 09:00-15:39 IST every tick takes this path, \
+         so any allocation here scales across the entire pre-open burst.",
         FRAMES * 4
     );
 }
@@ -1222,36 +1259,42 @@ fn test_dhat_cas_frame_ingest_stock_and_index_zero_alloc() {
         let _ = drain_main_feed_frame(&mut ingest, f, f.received_at_nanos, 1_000, c);
     }
     let before_snap = tickvault_storage::cas_persistence::cas_live_snapshot();
+    let mut attempts = 0_u64;
 
     let profiler = dhat::Profiler::builder().testing().build();
-    for f in &all_frames[WARMUP as usize..] {
-        let _ = drain_main_feed_frame(&mut ingest, f, f.received_at_nanos, 1_000, c);
-    }
-    let stats = dhat::HeapStats::get();
+    let (bytes, blocks) = dhat_support::measure_with_phantom_retry(
+        0,
+        0,
+        || {},
+        || {
+            attempts += 1;
+            for f in &all_frames[WARMUP as usize..] {
+                let _ = drain_main_feed_frame(&mut ingest, f, f.received_at_nanos, 1_000, c);
+            }
+        },
+    );
     drop(profiler);
 
     let after_snap = tickvault_storage::cas_persistence::cas_live_snapshot();
     assert_eq!(
         after_snap.stock_packets - before_snap.stock_packets,
-        MEASURED,
+        MEASURED * attempts,
         "every Code 9 CAS stock packet must flow through cas::ingest_stock"
     );
     assert_eq!(
         after_snap.index_id_packets - before_snap.index_id_packets,
-        MEASURED,
+        MEASURED * attempts,
         "every Code 10 CAS index-by-ID packet must flow through cas::ingest_index"
     );
     assert_eq!(
         after_snap.index_name_packets - before_snap.index_name_packets,
-        MEASURED,
+        MEASURED * attempts,
         "every Code 11 CAS index-by-name packet must flow through cas::ingest_index"
     );
-    assert!(
-        stats.total_blocks <= MAX_BLOCKS,
+    assert_eq!(
+        blocks, 0,
         "PER-PACKET ALLOCATION ON THE LIVE CAS INGEST SEAM.\n\n\
-         {MEASURED} CAS frames x 3 packets (Code 9/10/11) allocated {} blocks ({} bytes); \
-         budget is {MAX_BLOCKS} blocks.",
-        stats.total_blocks,
-        stats.total_bytes
+         {MEASURED} CAS frames x 3 packets (Code 9/10/11) allocated {blocks} blocks ({bytes} bytes); \
+         budget is exact 0 blocks."
     );
 }

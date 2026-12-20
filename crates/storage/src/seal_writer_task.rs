@@ -1292,7 +1292,9 @@ fn read_boot_probe(
     // `suspect_episodes`, so `observe_probe` rewinds the awaiting list and
     // returns `rewound > 0`. Roll back boot-drain accounting on EITHER.
     let rewound = replay.observe_probe(reading, now_unix_secs);
-    if (reading.suspect || rewound > 0) && outcome.files_awaiting_confirm > 0 {
+    if (reading.suspect || rewound > 0)
+        && (outcome.files_awaiting_confirm > 0 || outcome.seals_awaiting_confirm > 0)
+    {
         outcome.files_left_pending += outcome.files_awaiting_confirm;
         outcome.files_held_sink_suspect += outcome.files_awaiting_confirm;
         outcome.seals_left_pending += outcome.seals_awaiting_confirm;
@@ -1300,6 +1302,33 @@ fn read_boot_probe(
         outcome.seals_awaiting_confirm = 0;
     }
     reading
+}
+
+/// Wave-33 Reviewer 3 #5: tracks `suspect_episodes` across files in
+/// [`drain_recovered_seals_once`]. Whenever any probe reports a different
+/// `suspect_episodes` than the previous probe (including a closed inter-file
+/// suspicion episode where `reading.suspect == false` and
+/// `replay.awaiting_archive` is empty), rolls back any remaining unconfirmed
+/// awaiting counts into pending and clears unconfirmed bars from `written`.
+fn observe_boot_episode(
+    reading: ReplayProbe,
+    last_seen_episode: &mut Option<u64>,
+    written: &mut BootWritten,
+    outcome: &mut BootDrainOutcome,
+) -> bool {
+    let episode_changed = last_seen_episode.is_some_and(|prev| reading.suspect_episodes != prev);
+    *last_seen_episode = Some(reading.suspect_episodes);
+    if episode_changed {
+        if outcome.files_awaiting_confirm > 0 || outcome.seals_awaiting_confirm > 0 {
+            outcome.files_left_pending += outcome.files_awaiting_confirm;
+            outcome.files_held_sink_suspect += outcome.files_awaiting_confirm;
+            outcome.seals_left_pending += outcome.seals_awaiting_confirm;
+            outcome.files_awaiting_confirm = 0;
+            outcome.seals_awaiting_confirm = 0;
+        }
+        written.rollback_unconfirmed();
+    }
+    episode_changed
 }
 
 /// One boot drain; see [`drain_recovered_seals_for_replay`].
@@ -1372,10 +1401,26 @@ fn drain_recovered_seals_once<S: SealSink>(
     // DA-13a: set once the database reads suspect; every later file stays
     // staged and is counted as held for that reason.
     let mut held_suspect = false;
+    let mut last_seen_episode: Option<u64> = None;
     for path in &staged {
         let mut file_start_episode = 0_u64;
         if !halted && !held_suspect {
+            let awaiting_before = outcome
+                .files_awaiting_confirm
+                .saturating_add(outcome.seals_awaiting_confirm);
             let start_probe = read_boot_probe(probe, replay, now_unix_secs, &mut outcome);
+            let episode_changed = observe_boot_episode(
+                start_probe,
+                &mut last_seen_episode,
+                &mut written,
+                &mut outcome,
+            );
+            let awaiting_after = outcome
+                .files_awaiting_confirm
+                .saturating_add(outcome.seals_awaiting_confirm);
+            if !episode_changed && (start_probe.suspect || awaiting_after < awaiting_before) {
+                written.rollback_unconfirmed();
+            }
             file_start_episode = start_probe.suspect_episodes;
             if start_probe.suspect {
                 // The database is suspect, so a flush would be acked without
@@ -1514,17 +1559,39 @@ fn drain_recovered_seals_once<S: SealSink>(
             match writer.flush() {
                 Ok(()) => {
                     // Read after every flush BEFORE committing into the boot
-                    // summary (Reviewer 2 MEDIUM #9), so a suspicion episode
-                    // cannot promote unapplied bars into `written.committed`.
+                    // summary (Reviewer 2 MEDIUM #9 / Wave-33 H6), so a
+                    // suspicion episode cannot promote unapplied bars into
+                    // `written.committed`, and while a watcher is running bare
+                    // 2xx acks are never persisted into `boot-committed.summary`.
+                    let awaiting_before = outcome
+                        .files_awaiting_confirm
+                        .saturating_add(outcome.seals_awaiting_confirm);
                     let reading = read_boot_probe(probe, replay, now_unix_secs, &mut outcome);
+                    let episode_changed = observe_boot_episode(
+                        reading,
+                        &mut last_seen_episode,
+                        &mut written,
+                        &mut outcome,
+                    );
+                    let awaiting_after = outcome
+                        .files_awaiting_confirm
+                        .saturating_add(outcome.seals_awaiting_confirm);
                     last_read = Some(reading);
-                    if reading.suspect || reading.suspect_episodes != file_start_episode {
-                        written.discard_pending();
+                    if reading.suspect
+                        || reading.suspect_episodes != file_start_episode
+                        || episode_changed
+                        || awaiting_after < awaiting_before
+                    {
+                        written.rollback_unconfirmed();
                         suspect_mid_file = true;
                         break;
                     }
                     committed += appended;
-                    written.commit_pending();
+                    if reading.is_running() {
+                        written.stage_pending_unconfirmed();
+                    } else {
+                        written.commit_pending();
+                    }
                 }
                 Err(flush_err) => {
                     error!(
@@ -1552,7 +1619,25 @@ fn drain_recovered_seals_once<S: SealSink>(
             // Taken after the last flush already, unless the file had none.
             match last_read {
                 Some(reading) => reading,
-                None => read_boot_probe(probe, replay, now_unix_secs, &mut outcome),
+                None => {
+                    let awaiting_before = outcome
+                        .files_awaiting_confirm
+                        .saturating_add(outcome.seals_awaiting_confirm);
+                    let reading = read_boot_probe(probe, replay, now_unix_secs, &mut outcome);
+                    let episode_changed = observe_boot_episode(
+                        reading,
+                        &mut last_seen_episode,
+                        &mut written,
+                        &mut outcome,
+                    );
+                    let awaiting_after = outcome
+                        .files_awaiting_confirm
+                        .saturating_add(outcome.seals_awaiting_confirm);
+                    if !episode_changed && (reading.suspect || awaiting_after < awaiting_before) {
+                        written.rollback_unconfirmed();
+                    }
+                    reading
+                }
             }
         } else {
             ReplayProbe::default()
@@ -1560,6 +1645,7 @@ fn drain_recovered_seals_once<S: SealSink>(
         if file_ok
             && (suspect_mid_file || after.suspect || after.suspect_episodes != file_start_episode)
         {
+            written.rollback_unconfirmed();
             outcome.files_left_pending += 1;
             outcome.files_held_sink_suspect += 1;
             outcome.seals_left_pending += records.len();
@@ -1575,7 +1661,14 @@ fn drain_recovered_seals_once<S: SealSink>(
             // are still worth trying: no `halted`. Re-reading this file on the
             // next boot re-sends the seals that did land, and the DEDUP key
             // collapses them.
-            outcome.seals_reingested += committed;
+            // Wave-33 Attacker 2 H6: when a watcher is running/expected, bare
+            // ILP 2xx acks are unconfirmed — credit `committed` to
+            // `seals_awaiting_confirm` rather than `seals_reingested`.
+            if after.is_running() {
+                outcome.seals_awaiting_confirm += committed;
+            } else {
+                outcome.seals_reingested += committed;
+            }
             outcome.files_left_pending += 1;
             outcome.seals_left_pending += append_failed;
         } else if file_ok && after.is_running() {
@@ -1647,7 +1740,15 @@ fn drain_recovered_seals_once<S: SealSink>(
                 }
             }
         } else {
-            outcome.seals_reingested += committed;
+            // Wave-33 Reviewer 3 #5: when a watcher is running/expected,
+            // earlier chunks flushed before this `flush_err` received only
+            // unconfirmed bare 2xx acks and must NOT be credited as
+            // `seals_reingested`.
+            if last_read.is_some_and(ReplayProbe::is_running) {
+                outcome.seals_awaiting_confirm += committed;
+            } else {
+                outcome.seals_reingested += committed;
+            }
             outcome.files_left_pending += 1;
             outcome.seals_left_pending += records.len().saturating_sub(committed);
             halted = true;
@@ -6320,9 +6421,13 @@ mod tests {
         assert_eq!(replay.awaiting_archive.len(), 3);
         assert_eq!(count_bin(&spill.join(SEAL_REPLAYING_SUBDIR)), 2);
         assert_eq!(count_bin(&dlq.join(SEAL_REPLAYING_SUBDIR)), 1);
+        // Wave-33 Attacker 2 H6: bars flushed while a watcher is running/expected
+        // are unconfirmed and MUST NOT be persisted into `boot-committed.summary`
+        // (an unconfirmed summary could suppress older copies on the next boot
+        // after a silent WAL suspension).
         assert!(
-            spill.join(SEAL_BOOT_SUMMARY_FILE).exists(),
-            "files still on disk keep the summary of committed copies"
+            !spill.join(SEAL_BOOT_SUMMARY_FILE).exists(),
+            "unconfirmed watcher-gated flushes must not persist into boot-committed.summary"
         );
 
         // The watcher is expected but never reports: nothing is archived.
@@ -6476,7 +6581,9 @@ mod tests {
             1,
             "kept staged"
         );
-        assert!(spill.join(SEAL_BOOT_SUMMARY_FILE).exists());
+        // Wave-33 H6: watcher-gated flushes are unconfirmed and must not persist
+        // into boot-committed.summary.
+        assert!(!spill.join(SEAL_BOOT_SUMMARY_FILE).exists());
         cleanup(&spill, &dlq);
     }
 
@@ -6501,7 +6608,9 @@ mod tests {
         drop(replay);
         assert_eq!(count_bin(&spill.join(SEAL_REPLAYING_SUBDIR)), 2);
         assert_eq!(count_bin(&dlq.join(SEAL_REPLAYING_SUBDIR)), 1);
-        assert!(spill.join(SEAL_BOOT_SUMMARY_FILE).exists());
+        // Wave-33 H6: crash before watcher confirmation must NOT leave
+        // unconfirmed bars in boot-committed.summary.
+        assert!(!spill.join(SEAL_BOOT_SUMMARY_FILE).exists());
         // The next boot (no watcher here) reads every file again and archives.
         let mut next = ReplaySink::default();
         let out = drain_recovered_seals_once(
@@ -6954,5 +7063,263 @@ mod tests {
             "F11: max(post.clean_probes) must NEVER add a delta above an already-higher baseline"
         );
         cleanup(&spill_dir, &dlq_dir);
+    }
+
+    #[test]
+    fn test_wave33_h6_partial_flush_credits_seals_awaiting_confirm_and_never_persists_unconfirmed_summary()
+     {
+        struct PartialAppendFailSink {
+            reject_bucket: u32,
+            pending: Vec<u32>,
+            committed: Vec<u32>,
+        }
+        impl SealSink for PartialAppendFailSink {
+            fn append_seal(&mut self, seal: &BufferedSeal) -> anyhow::Result<()> {
+                if seal.state.bucket_start_ist_secs == self.reject_bucket {
+                    anyhow::bail!("injected append_seal refusal");
+                }
+                self.pending.push(seal.state.bucket_start_ist_secs);
+                Ok(())
+            }
+            fn flush(&mut self) -> anyhow::Result<()> {
+                self.committed.append(&mut self.pending);
+                Ok(())
+            }
+            fn discard_pending(&mut self) {
+                self.pending.clear();
+            }
+        }
+
+        let (spill, dlq) = temp_pair("wave33-h6-partial");
+        let writer = crate::seal_spill::SealSpillWriter::with_spill_dir_for_test(spill.clone());
+        let t0 = jan1_noon_utc();
+        let m0 = u64::try_from(t0).unwrap_or(0);
+        // Write 3 bars: buckets 0, 1, 2; reject bucket 2 on append_seal.
+        spill_range(&writer, 0, 3, t0);
+        let mut sink = PartialAppendFailSink {
+            reject_bucket: 2,
+            pending: Vec::new(),
+            committed: Vec::new(),
+        };
+        let mut replay = MidSessionReplay::default();
+        let out = drain_recovered_seals_once(
+            &mut sink,
+            &spill,
+            &dlq,
+            64,
+            &expected_probe,
+            &mut replay,
+            t0,
+            m0,
+        );
+        assert_eq!(sink.committed, vec![0, 1]);
+        assert_eq!(
+            out.seals_awaiting_confirm, 2,
+            "H6: committed bars under a running watcher must credit seals_awaiting_confirm"
+        );
+        assert_eq!(
+            out.seals_reingested, 0,
+            "H6: unconfirmed bars under a running watcher must NOT credit seals_reingested"
+        );
+        assert_eq!(out.seals_append_failed, 1);
+        assert_eq!(out.files_left_pending, 1);
+        assert!(
+            !spill.join(SEAL_BOOT_SUMMARY_FILE).exists(),
+            "H6: unconfirmed watcher-gated bars must NEVER persist into boot-committed.summary"
+        );
+        cleanup(&spill, &dlq);
+    }
+
+    /// Wave-33 Reviewer 3 #5 (part 1): a suspicion episode that opens AND closes
+    /// between File 1 (whose unconfirmed seals were NOT adopted into
+    /// `replay.awaiting_archive`, e.g., partial `append_failed`) and File 2
+    /// MUST still roll back `outcome.seals_awaiting_confirm` into
+    /// `outcome.seals_left_pending` and roll back `written`'s unconfirmed bars
+    /// so File 2 is not suppressed as `seals_superseded`.
+    #[test]
+    fn test_wave33_r3_inter_file_closed_suspicion_episode_rolls_back_awaiting_seals_and_written() {
+        struct PartialAppendFailSink {
+            reject_bucket: u32,
+            pending: Vec<u32>,
+            committed: Vec<u32>,
+        }
+        impl SealSink for PartialAppendFailSink {
+            fn append_seal(&mut self, seal: &BufferedSeal) -> anyhow::Result<()> {
+                if seal.state.bucket_start_ist_secs == self.reject_bucket {
+                    anyhow::bail!("injected append_seal refusal");
+                }
+                self.pending.push(seal.state.bucket_start_ist_secs);
+                Ok(())
+            }
+            fn flush(&mut self) -> anyhow::Result<()> {
+                self.committed.append(&mut self.pending);
+                Ok(())
+            }
+            fn discard_pending(&mut self) {
+                self.pending.clear();
+            }
+        }
+
+        let (spill, dlq) = temp_pair("wave33-r3-inter-file-ep");
+        let writer = crate::seal_spill::SealSpillWriter::with_spill_dir_for_test(spill.clone());
+        let t0 = jan1_noon_utc();
+        let m0 = u64::try_from(t0).unwrap_or(0);
+
+        // File 1 (day 1): fuller bar for bucket 0 (10 ticks, vol 2000), bucket 1,
+        // and bucket 2 (rejected by append_seal so File 1 is NOT adopted into
+        // `replay.awaiting_archive`, leaving `files_awaiting_confirm == 0` while
+        // `seals_awaiting_confirm == 2`).
+        let mut fuller_b0 = mk_seal(13, 0, TfIndex::M1, 0, 101.5);
+        fuller_b0.state.tick_count = 10;
+        fuller_b0.state.volume = 2_000;
+        writer
+            .append_seal(&SerializedSeal::from(&fuller_b0), t0)
+            .expect("append fuller b0");
+        writer
+            .append_seal(
+                &SerializedSeal::from(&mk_seal(13, 0, TfIndex::M1, 1, 101.5)),
+                t0,
+            )
+            .expect("append b1");
+        writer
+            .append_seal(
+                &SerializedSeal::from(&mk_seal(13, 0, TfIndex::M1, 2, 101.5)),
+                t0,
+            )
+            .expect("append b2");
+
+        // File 2 (day 2, written by an independent writer instance so File 1's
+        // in-memory ledger does not suppress writing the older bar to disk):
+        // older copy of bucket 0 (5 ticks, vol 1000). If File 1's unconfirmed
+        // bar is NOT rolled back on the inter-file episode bump, `written.is_older`
+        // would falsely suppress File 2's bar!
+        let writer_day2 =
+            crate::seal_spill::SealSpillWriter::with_spill_dir_for_test(spill.clone());
+        let mut older_b0 = mk_seal(13, 0, TfIndex::M1, 0, 101.5);
+        older_b0.state.tick_count = 5;
+        older_b0.state.volume = 1_000;
+        writer_day2
+            .append_seal(&SerializedSeal::from(&older_b0), t0 + 86_400)
+            .expect("append older b0");
+
+        // Probe calls 1..=2 (File 1 start & post-flush): episode 1, clean.
+        // Probe calls 3+ (File 2 start & post-flush): episode 2, clean (closed
+        // suspicion episode between File 1 and File 2).
+        let reads = std::cell::Cell::new(0u32);
+        let probe = || {
+            let n = reads.get() + 1;
+            reads.set(n);
+            if n <= 2 {
+                ReplayProbe {
+                    clean_probes: 1,
+                    suspect: false,
+                    expected: true,
+                    suspect_episodes: 1,
+                }
+            } else {
+                ReplayProbe {
+                    clean_probes: 2,
+                    suspect: false,
+                    expected: true,
+                    suspect_episodes: 2,
+                }
+            }
+        };
+
+        let mut sink = PartialAppendFailSink {
+            reject_bucket: 2,
+            pending: Vec::new(),
+            committed: Vec::new(),
+        };
+        let mut replay = MidSessionReplay::default();
+        let out =
+            drain_recovered_seals_once(&mut sink, &spill, &dlq, 64, &probe, &mut replay, t0, m0);
+        assert_eq!(
+            out.seals_superseded, 0,
+            "R3 #5: inter-file episode bump must roll back written.unconfirmed so File 2 is not suppressed"
+        );
+        assert_eq!(sink.committed, vec![0, 1, 0]);
+        assert_eq!(out.files_awaiting_confirm, 1, "only File 2 awaits confirm");
+        assert_eq!(
+            out.seals_awaiting_confirm, 1,
+            "R3 #5: File 1's 2 awaiting seals must roll back; only File 2's 1 seal awaits confirm"
+        );
+        assert_eq!(
+            out.seals_left_pending, 3,
+            "R3 #5: File 1's 1 append_failed + 2 rolled-back seals must be counted pending"
+        );
+        assert_eq!(out.seals_reingested, 0);
+        assert!(!spill.join(SEAL_BOOT_SUMMARY_FILE).exists());
+        cleanup(&spill, &dlq);
+    }
+
+    /// Wave-33 Reviewer 3 #5 (part 2): when chunk 1 flushes OK under a running
+    /// watcher and chunk 2 fails with `flush_err`, chunk 1's unconfirmed bare
+    /// 2xx acks MUST credit `outcome.seals_awaiting_confirm` rather than
+    /// `outcome.seals_reingested`.
+    #[test]
+    fn test_wave33_r3_partial_flush_err_under_watcher_credits_seals_awaiting_confirm_not_reingested()
+     {
+        struct FailSecondFlushSink {
+            flushes: usize,
+            pending: Vec<u32>,
+            committed: Vec<u32>,
+        }
+        impl SealSink for FailSecondFlushSink {
+            fn append_seal(&mut self, seal: &BufferedSeal) -> anyhow::Result<()> {
+                self.pending.push(seal.state.bucket_start_ist_secs);
+                Ok(())
+            }
+            fn flush(&mut self) -> anyhow::Result<()> {
+                self.flushes += 1;
+                if self.flushes >= 2 {
+                    anyhow::bail!("injected chunk-2 flush failure");
+                }
+                self.committed.append(&mut self.pending);
+                Ok(())
+            }
+            fn discard_pending(&mut self) {
+                self.pending.clear();
+            }
+        }
+
+        let (spill, dlq) = temp_pair("wave33-r3-partial-flush-err");
+        let writer = crate::seal_spill::SealSpillWriter::with_spill_dir_for_test(spill.clone());
+        let t0 = jan1_noon_utc();
+        let m0 = u64::try_from(t0).unwrap_or(0);
+        spill_range(&writer, 0, 4, t0);
+
+        let mut sink = FailSecondFlushSink {
+            flushes: 0,
+            pending: Vec::new(),
+            committed: Vec::new(),
+        };
+        let mut replay = MidSessionReplay::default();
+        let out = drain_recovered_seals_once(
+            &mut sink,
+            &spill,
+            &dlq,
+            2,
+            &expected_probe,
+            &mut replay,
+            t0,
+            m0,
+        );
+        assert_eq!(sink.committed, vec![0, 1]);
+        assert_eq!(
+            out.seals_reingested, 0,
+            "R3 #5: partial flush_err under watcher must NEVER credit seals_reingested"
+        );
+        assert_eq!(
+            out.seals_awaiting_confirm, 2,
+            "R3 #5: chunk-1 committed seals under watcher must credit seals_awaiting_confirm"
+        );
+        assert_eq!(out.seals_left_pending, 2);
+        assert_eq!(out.files_left_pending, 1);
+        assert!(
+            !spill.join(SEAL_BOOT_SUMMARY_FILE).exists(),
+            "unconfirmed bars must not persist into boot-committed.summary"
+        );
+        cleanup(&spill, &dlq);
     }
 }

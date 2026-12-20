@@ -812,26 +812,36 @@ impl AuditSpillConfirmMap {
 }
 
 /// Bounded per-file high-water byte offset of chunks whose permanently refused
-/// lines have ALREADY been set aside into `quarantine/<file>.rejected-lines`.
-/// Prevents transient failures on Chunk 2 (503 / timeout) from re-appending
-/// Chunk 1's refused lines on retry.
+/// lines have ALREADY been set aside into `quarantine/<file>.rejected-lines`,
+/// tagged with the QuestDB suspicion `episode` in which it was recorded
+/// (Wave-33 Attacker 2 H4). Mismatched episodes read as `0` so a suspicion
+/// transition can never hide newly refused lines behind stale high-water state.
 #[derive(Default)]
 struct AuditRejectedHighWaterStore {
-    map: BTreeMap<PathBuf, usize>,
+    map: BTreeMap<PathBuf, (u64, usize)>,
     order: std::collections::VecDeque<PathBuf>,
 }
 
 impl AuditRejectedHighWaterStore {
-    fn get(&self, path: &Path) -> usize {
-        self.map.get(path).copied().unwrap_or(0)
+    fn get(&self, path: &Path, episode: u64) -> usize {
+        self.map
+            .get(path)
+            .copied()
+            .filter(|&(ep, _)| ep == episode)
+            .map_or(0, |(_, hw)| hw)
     }
 
-    fn advance(&mut self, path: &Path, end: usize) {
+    fn advance(&mut self, path: &Path, episode: u64, end: usize) {
         if end == 0 {
             return;
         }
-        if let Some(prev) = self.map.get_mut(path) {
-            *prev = (*prev).max(end);
+        if let Some((ep, prev)) = self.map.get_mut(path) {
+            if *ep == episode {
+                *prev = (*prev).max(end);
+            } else {
+                *ep = episode;
+                *prev = end;
+            }
             return;
         }
         while self.map.len() >= MAX_AUDIT_SPILL_CONFIRM_ENTRIES {
@@ -841,7 +851,7 @@ impl AuditRejectedHighWaterStore {
             self.map.remove(&oldest);
         }
         let owned = path.to_path_buf();
-        self.map.insert(owned.clone(), end);
+        self.map.insert(owned.clone(), (episode, end));
         self.order.push_back(owned);
     }
 
@@ -868,18 +878,18 @@ static AUDIT_REJECTED_HIGH_WATER: std::sync::LazyLock<
     std::sync::Mutex<AuditRejectedHighWaterStore>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(AuditRejectedHighWaterStore::default()));
 
-fn audit_rejected_high_water(path: &Path) -> usize {
+fn audit_rejected_high_water(path: &Path, episode: u64) -> usize {
     AUDIT_REJECTED_HIGH_WATER
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(path)
+        .get(path, episode)
 }
 
-fn advance_audit_rejected_high_water(path: &Path, end: usize) {
+fn advance_audit_rejected_high_water(path: &Path, episode: u64, end: usize) {
     AUDIT_REJECTED_HIGH_WATER
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .advance(path, end);
+        .advance(path, episode, end);
 }
 
 fn forget_audit_rejected_high_water(path: &Path) {
@@ -1190,14 +1200,16 @@ async fn drain_with_streak_and_view(
                 }
             }
         }
-        // Wave-26: if the confirmation map is at cap, do not read/POST new files
-        // (avoids repeated POST + duplicate `.rejected-lines` amplification on
-        // file #513), while continuing the loop so already-ACKed files confirm.
+        // Wave-26 / Wave-33 M10: if the confirmation map is at cap, do not
+        // read/POST new files (avoids repeated POST + duplicate
+        // `.rejected-lines` amplification on file #513), while continuing the
+        // loop so already-ACKed files confirm. Do NOT prematurely increment
+        // `outcome.files_awaiting_confirm` here; the exact `map.len()` is
+        // published at the end of the round.
         if confirm
             .as_deref()
             .is_some_and(AuditSpillConfirmMap::is_full)
         {
-            outcome.files_awaiting_confirm = outcome.files_awaiting_confirm.saturating_add(1);
             continue;
         }
         let payload = match tokio::fs::read(&path).await {
@@ -1239,11 +1251,24 @@ async fn drain_with_streak_and_view(
             outcome.failed = true;
             break;
         }
-        let mut chunk_hw = audit_rejected_high_water(&path);
+        let pre_ep = pre_post.map_or(0, |p| p.suspect_episodes);
+        let mut chunk_hw = audit_rejected_high_water(&path, pre_ep);
         let verdict = post_file(&payload, url, client, dir, &path, &mut chunk_hw).await;
-        advance_audit_rejected_high_water(&path, chunk_hw);
         match verdict {
             PostVerdict::Accepted { rejected_rows } => {
+                // Wave-33 H2 + H4: check post-POST suspicion BEFORE advancing
+                // rejected high-water or resetting the refusal streak so a fake
+                // 2xx into a WAL-suspended table can never wipe streak state or
+                // poison high-water across an episode transition.
+                let post_view = view.map(fresh_sink_view);
+                if let Some(post) = post_view
+                    && (post.suspect || post.suspect_episodes != pre_ep)
+                {
+                    forget_audit_rejected_high_water(&path);
+                    outcome.failed = true;
+                    break;
+                }
+                advance_audit_rejected_high_water(&path, pre_ep, chunk_hw);
                 let prev_streak = *streak;
                 streak.reset();
                 if let Some(map) = confirm.as_deref_mut() {
@@ -1254,15 +1279,7 @@ async fn drain_with_streak_and_view(
                     outcome.stopped_on_refusal_streak = false;
                     outcome.failed = false;
                 }
-                if let (Some(v), Some(map)) = (view, confirm.as_deref_mut()) {
-                    let post = fresh_sink_view(v);
-                    let pre_ep = pre_post.map_or(post.suspect_episodes, |p| p.suspect_episodes);
-                    if post.suspect || post.suspect_episodes != pre_ep {
-                        // Wave-32 F06: clear rejected high-water on suspicion rewind.
-                        forget_audit_rejected_high_water(&path);
-                        outcome.failed = true;
-                        break;
-                    }
+                if let (Some(post), Some(map)) = (post_view, confirm.as_deref_mut()) {
                     let ack = AuditSpillAckState {
                         first_episode: pre_ep,
                         mono_secs: post.mono_secs,
@@ -1272,12 +1289,7 @@ async fn drain_with_streak_and_view(
                         refused_status: None,
                         accepted_rows: 0,
                     };
-                    if map.insert_bounded(path.clone(), ack) {
-                        outcome.files_awaiting_confirm =
-                            outcome.files_awaiting_confirm.saturating_add(1);
-                    } else {
-                        outcome.files_awaiting_confirm =
-                            outcome.files_awaiting_confirm.saturating_add(1);
+                    if !map.insert_bounded(path.clone(), ack) {
                         break;
                     }
                 } else if finalize_accepted_file(&path, table, rows, rejected_rows, &mut outcome)
@@ -1291,11 +1303,17 @@ async fn drain_with_streak_and_view(
                 // B1 review: the table is still refused the same way as when
                 // the streak stopped an earlier round; keep this file where
                 // it is (re-probed once a round) instead of setting it aside.
+                let post_view = view.map(fresh_sink_view);
+                if post_view.is_some_and(|p| p.suspect || p.suspect_episodes != pre_ep) {
+                    forget_audit_rejected_high_water(&path);
+                } else {
+                    advance_audit_rejected_high_water(&path, pre_ep, chunk_hw);
+                }
                 outcome.stopped_on_refusal_streak = true;
                 outcome.failed = true;
                 // B1 review 2: one file past it is probed once a round. If it
                 // lands, the refusals were per file, not the table: the streak
-                // resets (below), the good files behind drain now, and the
+                // resets (above), the good files behind drain now, and the
                 // kept file is judged anew (and set aside) next round. Before,
                 // four bad files in a row blocked every later file for good.
                 if !probed_past_head {
@@ -1318,7 +1336,6 @@ async fn drain_with_streak_and_view(
                     && let Some(v) = view
                 {
                     let post = fresh_sink_view(v);
-                    let pre_ep = pre_post.map_or(post.suspect_episodes, |p| p.suspect_episodes);
                     if post.suspect || post.suspect_episodes != pre_ep {
                         warn!(
                             code = code,
@@ -1328,11 +1345,12 @@ async fn drain_with_streak_and_view(
                             path = %path.display(),
                             "QuestDB turned suspect before audit spill refusal on partially-accepted file; keeping file staged instead of quarantining"
                         );
-                        // Wave-32 F06: clear rejected high-water on suspicion rewind.
+                        // Wave-32 F06 / Wave-33 H4: clear rejected high-water on suspicion rewind.
                         forget_audit_rejected_high_water(&path);
                         outcome.failed = true;
                         break;
                     }
+                    advance_audit_rejected_high_water(&path, pre_ep, chunk_hw);
                     if let Some(map) = confirm.as_deref_mut() {
                         let ack = AuditSpillAckState {
                             first_episode: pre_ep,
@@ -1343,8 +1361,6 @@ async fn drain_with_streak_and_view(
                             refused_status: Some(status),
                             accepted_rows,
                         };
-                        outcome.files_awaiting_confirm =
-                            outcome.files_awaiting_confirm.saturating_add(1);
                         if !map.insert_bounded(path.clone(), ack) {
                             break;
                         }
@@ -1410,10 +1426,25 @@ async fn drain_with_streak_and_view(
                 }
             }
             PostVerdict::Transient => {
+                // Wave-33 H4: only advance rejected high-water across transient
+                // failures when post-POST confirms the sink stayed clean in the
+                // same suspicion episode.
+                let post_view = view.map(fresh_sink_view);
+                if post_view.is_some_and(|p| p.suspect || p.suspect_episodes != pre_ep) {
+                    forget_audit_rejected_high_water(&path);
+                } else {
+                    advance_audit_rejected_high_water(&path, pre_ep, chunk_hw);
+                }
                 outcome.failed = true;
                 break;
             }
             PostVerdict::SetAsideFailed(err) => {
+                let post_view = view.map(fresh_sink_view);
+                if post_view.is_some_and(|p| p.suspect || p.suspect_episodes != pre_ep) {
+                    forget_audit_rejected_high_water(&path);
+                } else {
+                    advance_audit_rejected_high_water(&path, pre_ep, chunk_hw);
+                }
                 error!(
                     code = code,
                     table = name,
@@ -1427,10 +1458,11 @@ async fn drain_with_streak_and_view(
             }
         }
     }
-    // Wave-32 F15: preserve accurate awaiting-confirm count even when the loop
-    // broke early (transient failure, suspicion flip, or refusal streak stop).
+    // Wave-32 F15 / Wave-33 M10: publish exact awaiting-confirm count from the
+    // confirmation map (never inflated by skipped files past cap 512, and never
+    // dropped to 0 on early loop exit).
     if let Some(map) = confirm.as_deref() {
-        outcome.files_awaiting_confirm = outcome.files_awaiting_confirm.max(map.len() as u64);
+        outcome.files_awaiting_confirm = map.len() as u64;
     }
     outcome
 }
@@ -3012,7 +3044,15 @@ mod tests {
         )
         .await;
         assert_eq!(r1.files_awaiting_confirm, 1);
-        assert_eq!(audit_rejected_high_water(&file), payload.len());
+        assert_eq!(
+            audit_rejected_high_water(&file, v0.suspect_episodes),
+            payload.len()
+        );
+        assert_eq!(
+            audit_rejected_high_water(&file, v0.suspect_episodes + 1),
+            0,
+            "Wave-33 H4: mismatched suspicion episode must treat high-water as 0"
+        );
 
         // Clear the `.rejected-lines` file and make `tag=good` (at offset < old_hw!)
         // ALSO return 400 after the suspicion rewind — proving F06 resets high-water
@@ -3226,6 +3266,76 @@ mod tests {
             out_recovered.files_awaiting_confirm, 4,
             "all 4 recovered files must enter confirmation map"
         );
+    }
+
+    #[tokio::test]
+    async fn test_wave33_m10_cap_512_awaiting_confirm_exact_and_h4_episode_tagged_high_water() {
+        let tmp = TestDir::new();
+        let client = crate::http_client::build_probe_client(5).expect("client");
+        let mut confirm = AuditSpillConfirmMap::default();
+        let mut streak = QuarantineStreak::default();
+        let v0 = SpillSinkView {
+            ensured_tables: crate::ilp_table_gate::EnsuredTables::ALL,
+            suspect: false,
+            live: false,
+            clean_probes: 10,
+            suspect_episodes: 5,
+            episode_start: None,
+            now_unix_secs: 1_796_900_000,
+            mono_secs: 1_000,
+            market_data_floor_unix_nanos: None,
+        };
+        let total_files = MAX_AUDIT_SPILL_CONFIRM_ENTRIES + 3;
+        for i in 0..total_files {
+            let p = tmp.path().join(format!("order_audit-{i:04}.ilp"));
+            std::fs::write(&p, b"order_audit,ok=1 v=1i 1\n").expect("write");
+            if i < MAX_AUDIT_SPILL_CONFIRM_ENTRIES {
+                let inserted = confirm.insert_bounded(
+                    p,
+                    AuditSpillAckState {
+                        first_episode: v0.suspect_episodes,
+                        mono_secs: v0.mono_secs,
+                        last_ack_probes: v0.clean_probes,
+                        rejected_rows: 0,
+                        rows_in_file: 1,
+                        refused_status: None,
+                        accepted_rows: 1,
+                    },
+                );
+                assert!(inserted);
+            }
+        }
+        assert!(confirm.is_full());
+        assert_eq!(confirm.len(), MAX_AUDIT_SPILL_CONFIRM_ENTRIES);
+
+        // Drain with unconfirmed v0: files #512..#514 hit the cap-512 skip arm
+        // and MUST NOT inflate `files_awaiting_confirm` above `confirm.len()` (512).
+        let out = drain_with_streak_and_view(
+            tmp.path(),
+            AuditSpillTable::OrderAudit,
+            "http://127.0.0.1:9/write",
+            &client,
+            &mut streak,
+            Some(&v0),
+            Some(&mut confirm),
+        )
+        .await;
+        assert_eq!(
+            out.files_awaiting_confirm, MAX_AUDIT_SPILL_CONFIRM_ENTRIES as u64,
+            "M10: files_awaiting_confirm must equal confirm.len() (512), never include skipped overflow files"
+        );
+
+        // H4: episode-tagged rejected high-water returns 0 on mismatched episode.
+        let p = tmp.path().join("order_audit-0000.ilp");
+        advance_audit_rejected_high_water(&p, 5, 256);
+        assert_eq!(audit_rejected_high_water(&p, 5), 256);
+        assert_eq!(
+            audit_rejected_high_water(&p, 6),
+            0,
+            "H4: mismatched episode must treat stale rejected high-water as 0"
+        );
+        forget_audit_rejected_high_water(&p);
+        assert_eq!(audit_rejected_high_water(&p, 5), 0);
     }
 }
 

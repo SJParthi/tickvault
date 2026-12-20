@@ -474,12 +474,16 @@ pub const DOCKER_NUKE_BARE_COMMANDS: [&str; 13] = [
 ];
 
 /// legacy: `lambda_handler logs cmds` (handler.py:1414-1424) — captured from the RUNNING oracle.
+/// Wave-33 C1: config/base.toml sets `log_to_stdout = false`, so journalctl alone sees
+/// zero app tracing logs. Tail newest `machine/errors.jsonl.2*` (then bare `errors.jsonl`,
+/// then `journalctl -u tickvault -p err` for crash/OOM) and newest `machine/app.2*` (with
+/// `journalctl -u tickvault` fallback).
 pub const LOGS_COMMANDS: [&str; 7] = [
     r#"set +e"#,
     r#"echo ERR_BEGIN"#,
-    r#"journalctl -u tickvault -p err -n 40 --no-pager 2>/dev/null | tail -40 || true"#,
+    r#"L=/opt/tickvault/data/logs/machine/errors.jsonl; for p in $(ls -t "$L".2* "$L" 2>/dev/null); do [ -s "$p" ] && tail -40 "$p" && break; done; journalctl -u tickvault -p err -n 40 -q --no-pager 2>/dev/null | tail -40 || true"#,
     r#"echo ERR_END"#,
     r#"echo APP_BEGIN"#,
-    r#"journalctl -u tickvault -n 40 --no-pager 2>/dev/null | tail -40 || true"#,
+    r#"L=/opt/tickvault/data/logs/machine/app; for p in $(ls -t "$L".2* "$L".log 2>/dev/null); do [ -s "$p" ] && tail -40 "$p" && break; done | grep . || journalctl -u tickvault -n 40 -q --no-pager 2>/dev/null | tail -40 || true"#,
     r#"echo APP_END"#,
 ];

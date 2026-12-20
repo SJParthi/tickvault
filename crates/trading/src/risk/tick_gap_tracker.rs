@@ -163,6 +163,9 @@ pub struct TickGapTracker {
     refused_instruments: u64,
     /// Total stale LTP alerts emitted (for metrics/alerting).
     total_stale_alerts: u64,
+    /// Current count of active stale instruments (`stale_alerted == true`),
+    /// kept in sync on stale detection, tick recovery, security drop, and reset.
+    active_stale_instruments: u32,
     /// O(1) fixed-size incremental aggregator for WARN-level gaps since the
     /// last periodic summary flush (zero heap alloc, zero sort).
     pending_warn_summary: Top3GapSummary,
@@ -207,6 +210,7 @@ impl TickGapTracker {
             total_errors: 0,
             refused_instruments: 0,
             total_stale_alerts: 0,
+            active_stale_instruments: 0,
             pending_warn_summary: Top3GapSummary::default(),
             last_summary_log: now,
             error_logs_in_window: 0,
@@ -311,7 +315,12 @@ impl TickGapTracker {
 
         state.tick_count = state.tick_count.saturating_add(1);
         state.last_wall_clock = now;
-        state.stale_alerted = false; // Reset stale flag on any new tick.
+        if state.stale_alerted {
+            state.stale_alerted = false; // Reset stale flag on any new tick.
+            self.active_stale_instruments = self.active_stale_instruments.saturating_sub(1);
+            metrics::gauge!("tv_stale_ltp_instruments")
+                .set(f64::from(self.active_stale_instruments));
+        }
 
         // Don't check gaps during warmup phase.
         if state.tick_count <= TICK_GAP_MIN_TICKS_BEFORE_ACTIVE {
@@ -444,6 +453,12 @@ impl TickGapTracker {
         self.total_stale_alerts
     }
 
+    /// Returns the current number of active stale instruments (`stale_alerted == true`).
+    #[must_use]
+    pub fn active_stale_instruments(&self) -> u32 {
+        self.active_stale_instruments
+    }
+
     /// Scans all tracked instruments for stale LTP (frozen >10 min wall-clock).
     ///
     /// Called periodically from the cold path (watchdog/heartbeat, NOT hot loop).
@@ -466,11 +481,15 @@ impl TickGapTracker {
     pub(crate) fn detect_stale_instruments_at(&mut self, now: Instant) -> u32 {
         let threshold = std::time::Duration::from_secs(STALE_LTP_THRESHOLD_SECS);
         let mut newly_stale: u32 = 0;
+        let mut active_stale: u32 = 0;
         let mut stale_summary = Top3GapSummary::default();
 
         for (&security_id, state) in &mut self.states {
             // Only check instruments that have passed warmup.
             if state.tick_count <= TICK_GAP_MIN_TICKS_BEFORE_ACTIVE {
+                if state.stale_alerted {
+                    active_stale = active_stale.saturating_add(1);
+                }
                 continue;
             }
 
@@ -495,6 +514,9 @@ impl TickGapTracker {
                 self.total_stale_alerts = self.total_stale_alerts.saturating_add(1);
                 newly_stale = newly_stale.saturating_add(1);
             }
+            if state.stale_alerted {
+                active_stale = active_stale.saturating_add(1);
+            }
         }
 
         if newly_stale > MAX_INDIVIDUAL_ERROR_LOGS {
@@ -512,9 +534,10 @@ impl TickGapTracker {
             );
         }
 
-        if newly_stale > 0 {
-            metrics::gauge!("tv_stale_ltp_instruments").set(f64::from(newly_stale));
-        }
+        // Publish the true active stale count unconditionally (including 0.0
+        // after recovery) rather than only the `newly_stale` delta.
+        self.active_stale_instruments = active_stale;
+        metrics::gauge!("tv_stale_ltp_instruments").set(f64::from(active_stale));
 
         newly_stale
     }
@@ -529,6 +552,8 @@ impl TickGapTracker {
         self.total_errors = 0;
         self.refused_instruments = 0;
         self.total_stale_alerts = 0;
+        self.active_stale_instruments = 0;
+        metrics::gauge!("tv_stale_ltp_instruments").set(0.0);
         self.pending_warn_summary.clear();
         self.suppressed_error_gaps.clear();
         self.error_logs_in_window = 0;
@@ -555,16 +580,35 @@ impl TickGapTracker {
         if ids.is_empty() {
             return;
         }
+        let mut removed_stale: u32 = 0;
         // O(1) EXEMPT: cold path, once per dispatch, never per tick
         if ids.len() <= 16 {
-            self.states.retain(|(sid, _seg), _| !ids.contains(sid));
+            self.states.retain(|(sid, _seg), state| {
+                let keep = !ids.contains(sid);
+                if !keep && state.stale_alerted {
+                    removed_stale = removed_stale.saturating_add(1);
+                }
+                keep
+            });
         } else {
             let mut drop_set = std::collections::HashSet::with_capacity_and_hasher(
                 ids.len(),
                 ahash::RandomState::new(),
             );
             drop_set.extend(ids.iter().copied());
-            self.states.retain(|(sid, _seg), _| !drop_set.contains(sid));
+            self.states.retain(|(sid, _seg), state| {
+                let keep = !drop_set.contains(sid);
+                if !keep && state.stale_alerted {
+                    removed_stale = removed_stale.saturating_add(1);
+                }
+                keep
+            });
+        }
+        if removed_stale > 0 {
+            self.active_stale_instruments =
+                self.active_stale_instruments.saturating_sub(removed_stale);
+            metrics::gauge!("tv_stale_ltp_instruments")
+                .set(f64::from(self.active_stale_instruments));
         }
     }
 
@@ -748,23 +792,34 @@ impl TickGapTracker {
                     }
                     let delta_secs = last_seen.saturating_sub(exchange_timestamp);
 
-                    // RISK-GAP-03: coarse &'static str bucket keeps label
-                    // cardinality at 4 and avoids allocation on the
-                    // (rare but still per-tick-gated) backwards path.
-                    let bucket: &'static str = if security_id < 10_000 {
-                        "0-9999"
+                    // RISK-GAP-03: 4 static-literal arms keep label cardinality
+                    // at 4 and hit the zero-allocation &'static [Label]
+                    // expansion of `metrics::counter!` on the backwards path.
+                    if security_id < 10_000 {
+                        metrics::counter!(
+                            "tv_tick_backwards_jump_total",
+                            "security_id_bucket" => "0-9999",
+                        )
+                        .increment(1);
                     } else if security_id < 100_000 {
-                        "10000-99999"
+                        metrics::counter!(
+                            "tv_tick_backwards_jump_total",
+                            "security_id_bucket" => "10000-99999",
+                        )
+                        .increment(1);
                     } else if security_id < 1_000_000 {
-                        "100000-999999"
+                        metrics::counter!(
+                            "tv_tick_backwards_jump_total",
+                            "security_id_bucket" => "100000-999999",
+                        )
+                        .increment(1);
                     } else {
-                        "1000000+"
-                    };
-                    metrics::counter!(
-                        "tv_tick_backwards_jump_total",
-                        "security_id_bucket" => bucket,
-                    )
-                    .increment(1);
+                        metrics::counter!(
+                            "tv_tick_backwards_jump_total",
+                            "security_id_bucket" => "1000000+",
+                        )
+                        .increment(1);
+                    }
 
                     if delta_secs >= TICK_GAP_ERROR_THRESHOLD_SECS {
                         // RISK-GAP-03: Telegram-routed ERROR on large backward jump.
@@ -2569,12 +2624,73 @@ mod tests {
             gap_ts + 1
         );
 
-        // reset() must also zero refused_instruments.
+        // reset() must also zero refused_instruments and active_stale_instruments.
         tracker.refused_instruments = 42;
         assert_eq!(tracker.refused_instruments(), 42);
         let _ = now_ist;
         tracker.reset();
         assert_eq!(tracker.refused_instruments(), 0);
+        assert_eq!(tracker.active_stale_instruments(), 0);
         assert_eq!(tracker.tracked_securities(), 0);
+    }
+
+    #[test]
+    fn test_active_stale_instruments_boundary_recovery_drop_and_reset() {
+        let mut tracker = TickGapTracker::new(16);
+        assert_eq!(tracker.active_stale_instruments(), 0);
+
+        let base_ts = 1_750_000_000_u32;
+        // Warm up 3 instruments past TICK_GAP_MIN_TICKS_BEFORE_ACTIVE.
+        for sid in [101_u64, 102, 103] {
+            for i in 0..=TICK_GAP_MIN_TICKS_BEFORE_ACTIVE {
+                let ts = base_ts + i;
+                let _ = tracker.record_tick_with_now_ist(sid, 0, ts, u64::from(ts));
+            }
+        }
+        let stale_t1 =
+            Instant::now() + std::time::Duration::from_secs(STALE_LTP_THRESHOLD_SECS + 10);
+        // Batch 1: 3 instruments go stale -> active_stale = 3.
+        assert_eq!(tracker.detect_stale_instruments_at(stale_t1), 3);
+        assert_eq!(tracker.active_stale_instruments(), 3);
+
+        // Warm up a 4th instrument AFTER stale_t1-based wait; simulate it also going stale later.
+        for i in 0..=TICK_GAP_MIN_TICKS_BEFORE_ACTIVE {
+            let ts = base_ts + 100 + i;
+            let _ = tracker.record_tick_with_now_ist(104, 0, ts, u64::from(ts));
+        }
+        let stale_t2 =
+            Instant::now() + std::time::Duration::from_secs(STALE_LTP_THRESHOLD_SECS + 30);
+        // Batch 2: only 1 newly stale (104), while 101/102/103 remain stale -> active_stale = 4!
+        assert_eq!(tracker.detect_stale_instruments_at(stale_t2), 1);
+        assert_eq!(
+            tracker.active_stale_instruments(),
+            4,
+            "active stale count must reflect total stale instruments (4), not newly_stale delta (1)"
+        );
+
+        // Recovery on 101 and 102 drops active_stale from 4 -> 3 -> 2 immediately.
+        let rec_ts = base_ts + 200;
+        let _ = tracker.record_tick_with_now_ist(101, 0, rec_ts, u64::from(rec_ts));
+        assert_eq!(tracker.active_stale_instruments(), 3);
+        let _ = tracker.record_tick_with_now_ist(102, 0, rec_ts, u64::from(rec_ts));
+        assert_eq!(tracker.active_stale_instruments(), 2);
+
+        // Dropping stale SID 103 via reset_for_securities decrements active_stale to 1.
+        tracker.reset_for_securities(&[103]);
+        assert_eq!(tracker.active_stale_instruments(), 1);
+
+        // Recovery on final stale SID 104 drops active_stale all the way to 0.
+        let _ = tracker.record_tick_with_now_ist(104, 0, rec_ts, u64::from(rec_ts));
+        assert_eq!(tracker.active_stale_instruments(), 0);
+        assert_eq!(tracker.detect_stale_instruments_at(Instant::now()), 0);
+        assert_eq!(tracker.active_stale_instruments(), 0);
+
+        // Re-stale then reset() must zero active_stale_instruments.
+        let stale_t3 =
+            Instant::now() + std::time::Duration::from_secs(STALE_LTP_THRESHOLD_SECS + 60);
+        assert_eq!(tracker.detect_stale_instruments_at(stale_t3), 3);
+        assert_eq!(tracker.active_stale_instruments(), 3);
+        tracker.reset();
+        assert_eq!(tracker.active_stale_instruments(), 0);
     }
 }

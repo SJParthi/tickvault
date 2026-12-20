@@ -68,7 +68,8 @@
 // Modules are declared in lib.rs for coverage instrumentation.
 use tickvault_app::boot_helpers::{
     CONFIG_BASE_PATH, IstTimer, check_clock_drift, compute_market_close_sleep,
-    create_error_log_writer, format_bind_addr, should_emit_post_market_alert,
+    create_error_log_writer_result, format_bind_addr, log_deferred_log_appender_init_failures,
+    should_emit_post_market_alert,
 };
 use tickvault_app::holiday_gate::trading_day_gate_exit_code;
 use tickvault_app::movers_universe_publisher;
@@ -2107,6 +2108,7 @@ async fn async_main() -> Result<()> {
     // ergonomics. Hourly chunks bound any single file to ~5–10 MB.
     // The retention sweeper (below the subscriber init) deletes files
     // older than `APP_LOG_RETENTION_HOURS` to bound disk use.
+    let mut deferred_log_init_errs: Vec<String> = Vec::new();
     let file_log_layer: Option<Box<dyn tracing_subscriber::Layer<_> + Send + Sync + 'static>> =
         match observability::init_app_log_appender(observability::ERRORS_JSONL_DIR) {
             Ok((writer, guard)) => {
@@ -2142,11 +2144,7 @@ async fn async_main() -> Result<()> {
                 Some(Box::new(file_fmt))
             }
             Err(err) => {
-                // Tracing isn't initialized yet, so a warn here would
-                // route nowhere visible. Stay silent and continue —
-                // boot proceeds without the rolling app log layer
-                // (stdout + errors.log + errors.jsonl still work).
-                let _ = err;
+                deferred_log_init_errs.push(format!("app_log: {err}"));
                 None
             }
         };
@@ -2154,8 +2152,8 @@ async fn async_main() -> Result<()> {
     // Error-only file layer: data/logs/machine/errors.log (WARN + ERROR only).
     // Small, grep-friendly file containing ONLY problems for fast debugging.
     let error_log_layer: Option<Box<dyn tracing_subscriber::Layer<_> + Send + Sync + 'static>> =
-        match create_error_log_writer() {
-            Some(file) => {
+        match create_error_log_writer_result() {
+            Ok(file) => {
                 use tracing_subscriber::Layer as _;
                 // Non-blocking since 2026-09-26 (audit fix PR1). Until then
                 // this was `std::sync::Mutex::new(file)`: a blocking write
@@ -2176,7 +2174,10 @@ async fn async_main() -> Result<()> {
                     .with_filter(tracing_subscriber::filter::LevelFilter::WARN);
                 Some(Box::new(error_fmt))
             }
-            None => None,
+            Err(err) => {
+                deferred_log_init_errs.push(format!("errors_log: {err}"));
+                None
+            }
         };
 
     // Phase 2 of active-plan: ERROR-only JSONL stream at
@@ -2265,9 +2266,7 @@ async fn async_main() -> Result<()> {
                     layers.push(Box::new(cat_fmt));
                 }
                 Err(err) => {
-                    let _ = err;
-                    // Tracing not initialized yet — silent fallback.
-                    // The general app.log layer still captures these logs.
+                    deferred_log_init_errs.push(format!("category({}): {err}", cat.prefix()));
                 }
             }
         }
@@ -2284,6 +2283,7 @@ async fn async_main() -> Result<()> {
         .with(otel_layer)
         .init();
     observability::log_deferred_errors_jsonl_init_err(errors_jsonl_init_err);
+    let _ = log_deferred_log_appender_init_failures(&deferred_log_init_errs);
     // PR W review round 6: the WAL boot fold ran before this subscriber
     // existed; write what it recorded (and any failed fold persist) now.
     let _boot_fold_logged = tickvault_storage::wal_unapplied_ranges::log_boot_fold_summary();
@@ -5395,17 +5395,18 @@ const SHUTDOWN_GRACE_MARGIN_SECS: u64 =
 const _: () = assert!(
     tickvault_app_shutdown_grace() + SHUTDOWN_GRACE_MARGIN_SECS
         <= DHAN_LANE_SHUTDOWN_FLUSH_BUDGET_SECS,
-    "OFFLOAD_SHUTDOWN_GRACE_SECS + margin must fit inside \
+    "OFFLOAD_SHUTDOWN_GRACE_SECS + ring-tail + margin must fit inside \
      DHAN_LANE_SHUTDOWN_FLUSH_BUDGET_SECS, or the offload join is abandoned \
      mid-flight and the tick tail is lost silently. Lower the grace or raise \
      the lane budget — and if you raise the lane budget, re-check it against \
      the systemd stop timeout."
 );
 
-/// Indirection so the assert above reads the live value from the lane module
-/// rather than a copy. A copy is what rots.
+/// Indirection so the assert above reads the live values from the lane module
+/// rather than copies. Copies are what rot.
 const fn tickvault_app_shutdown_grace() -> u64 {
     tickvault_app::dhan_feed_stack::OFFLOAD_SHUTDOWN_GRACE_SECS
+        + tickvault_app::dhan_feed_stack::SHUTDOWN_RING_TAIL_BUDGET_SECS
 }
 
 async fn run_process_runloop(
@@ -5730,6 +5731,7 @@ async fn run_process_runloop(
     // dual-instance lock is kept at 5b-4. True when no lane ran.
     let mut lane_stopped_cleanly = true;
     if let Some(handle) = dhan_feed_stack_monitor {
+        let abort_handle = handle.abort_handle();
         match tokio::time::timeout(DHAN_LANE_SHUTDOWN_FLUSH_BUDGET, handle).await {
             Ok(Ok(())) => info!("Dhan live feed: sealed and flushed cleanly on shutdown"),
             Ok(Err(err)) => {
@@ -5745,14 +5747,15 @@ async fn run_process_runloop(
             // The budget is read from the constant — this line said "within 20s"
             // for a month after the budget was raised to 30 (2026-08-28).
             Err(_) => {
+                abort_handle.abort(); // Wave-33 C1: never detach expired lane across 5b-2/5b-3
                 seal_tail_complete = false;
                 lane_stopped_cleanly = false;
                 error!(
                     code = tickvault_common::error_code::ErrorCode::WsGapConnectionState.code_str(),
                     budget_secs = DHAN_LANE_SHUTDOWN_FLUSH_BUDGET_SECS,
                     "Dhan live feed: the shutdown seal+flush did NOT finish within \
-                     {DHAN_LANE_SHUTDOWN_FLUSH_BUDGET_SECS}s — exiting anyway so systemd does not \
-                     SIGKILL us, but the day's tail may be incomplete"
+                     {DHAN_LANE_SHUTDOWN_FLUSH_BUDGET_SECS}s — aborted lane task so systemd does \
+                     not SIGKILL us, but the day's tail may be incomplete"
                 );
             }
         }

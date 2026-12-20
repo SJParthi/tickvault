@@ -3665,26 +3665,58 @@ impl PartitionArchiver {
         remove_temp_file(&exported.path);
         summary.verified = summary.verified.saturating_add(1);
         metrics::counter!("tv_partition_archive_verified_total").increment(1);
+        // Wave-33 Attacker 2 C1: verified-audit and Brutex amend records are
+        // emitted in `ArchiveIo::commit_verified_records` AFTER `recheck_and_drop`
+        // proves the partition unchanged, so a recount mismatch can safely delete
+        // this run's stale upload before any durable record references its key.
+        Some(CopiedPartition {
+            proof,
+            s3_key,
+            uploaded_this_run,
+            verified_tally,
+        })
+    }
 
-        // Owner Quote 60 (2026-11-14 reviews): EVERY verified copy of an
-        // export-table partition gets its amend record BEFORE the audit row
-        // and the drop, whatever the day's DONE state, a reuse of the
-        // canonical object included: an hour an earlier export attempt
-        // placed and this pass reused and drops is in no manifest when the
-        // next attempt cannot yet read this pass's audit row. Not written:
-        // the drop is withheld and the partition retried next pass. With the
-        // export switched off it is still written for a day that has a DONE
-        // (2026-11-14 third review: the rollback must not hide later copies
-        // of sealed days from Brutex).
+    /// Step 4 (Wave-33 Attacker 2 C1): emits the verified-audit row (ACK-flushed)
+    /// and then the Brutex amend record AFTER the pre-drop recount succeeds and
+    /// BEFORE `DROP PARTITION`. Never emits an amend record before verified-audit
+    /// succeeds, and never deletes an S3 object once any record references it.
+    async fn commit_verified_records_for_drop(
+        &mut self,
+        table: &str,
+        partition: &str,
+        copied: &CopiedPartition,
+        summary: &mut ArchiveRunSummary,
+    ) -> bool {
+        // 4a. Audit-GATED (F2): the `verified` row must be ACK-flushed
+        //     (ILP-over-HTTP) BEFORE the amend record and the drop — a failed
+        //     flush WITHHOLDS both (the partition is kept; retried next run).
+        if let Err(err) =
+            self.append_verified_audit_gated(table, partition, &copied.proof, &copied.s3_key)
+        {
+            self.record_failure(
+                table,
+                partition,
+                ArchiveOutcome::AuditFailed,
+                &format!("verified-audit flush not ACKed — drop withheld: {err:#}"),
+                summary,
+            );
+            return false;
+        }
+        // 4b. Owner Quote 60 (2026-11-14 reviews): EVERY verified copy of an
+        //     export-table partition gets its amend record BEFORE the drop,
+        //     whatever the day's DONE state, a reuse of the canonical object
+        //     included. Emitted AFTER pre-drop recount and verified-audit ACK
+        //     so neither can reference a deleted or un-audited S3 key.
         if let Err(err) = daily_export::note_archived_copy(
             &self.cold,
             self.cfg.brutex_export_enabled,
             table,
             partition,
-            &s3_key,
-            proof.rows,
-            proof.gzip_bytes,
-            &proof.gzip_sha256_hex,
+            &copied.s3_key,
+            copied.proof.rows,
+            copied.proof.gzip_bytes,
+            &copied.proof.gzip_sha256_hex,
         )
         .await
         {
@@ -3695,28 +3727,9 @@ impl PartitionArchiver {
                 &format!("brutex amend record not written — drop withheld: {err:#}"),
                 summary,
             );
-            return None;
+            return false;
         }
-
-        // 4. Audit-GATED (F2): the `verified` row must be ACK-flushed
-        //    (ILP-over-HTTP) BEFORE the drop — a failed flush WITHHOLDS the
-        //    drop (the partition is kept; retried next run).
-        if let Err(err) = self.append_verified_audit_gated(table, partition, &proof, &s3_key) {
-            self.record_failure(
-                table,
-                partition,
-                ArchiveOutcome::AuditFailed,
-                &format!("verified-audit flush not ACKed — drop withheld: {err:#}"),
-                summary,
-            );
-            return None;
-        }
-        Some(CopiedPartition {
-            proof,
-            s3_key,
-            uploaded_this_run,
-            verified_tally,
-        })
+        true
     }
 
     /// Step 5 — the DROP, the ONLY destructive step, gated on the type-state
@@ -4522,6 +4535,17 @@ impl ArchiveIo for PartitionArchiver {
         summary: &mut ArchiveRunSummary,
     ) {
         self.record_failure(table, partition, outcome, detail, summary);
+    }
+
+    async fn commit_verified_records(
+        &mut self,
+        table: &str,
+        partition: &str,
+        copied: &CopiedPartition,
+        summary: &mut ArchiveRunSummary,
+    ) -> bool {
+        self.commit_verified_records_for_drop(table, partition, copied, summary)
+            .await
     }
 
     async fn drop_verified(&mut self, copied: CopiedPartition, summary: &mut ArchiveRunSummary) {
@@ -8731,14 +8755,18 @@ mod stub_integration_tests {
         assert_eq!(probes.len(), 3, "run start + pre-export + pre-drop");
         assert_eq!(exports.len(), 1);
         assert_eq!(drops.len(), 1);
-        assert_eq!(counts.len(), 2, "verify recount + pre-drop re-read");
+        assert_eq!(
+            counts.len(),
+            3,
+            "verify recount + pre-commit recount + post-commit pre-drop re-read"
+        );
         assert!(
             probes[1] < exports[0],
             "the pre-export gate precedes the export"
         );
         assert!(
-            probes[2] < counts[1] && counts[1] < drops[0],
-            "the pre-drop gate precedes the pre-drop re-read, which precedes the DROP"
+            probes[2] < counts[1] && counts[1] < counts[2] && counts[2] < drops[0],
+            "the pre-drop gate precedes both recounts, and the post-commit recount precedes the DROP"
         );
     }
 

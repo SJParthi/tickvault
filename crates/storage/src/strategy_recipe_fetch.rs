@@ -48,6 +48,23 @@ fn safe_relative(rest: &str) -> Option<PathBuf> {
     Some(parts.iter().collect())
 }
 
+/// Validates a strategy directory name before any S3 listing or local path join
+/// (Wave-33 Attacker 2 M1). Rejects empty names, path traversal (`..`, `/`, `\`),
+/// hidden dot names (`.` or leading `.`), and control characters. Pure, O(len).
+pub fn validate_strategy_name(strategy: &str) -> Result<()> {
+    if strategy.is_empty()
+        || strategy == "."
+        || strategy.starts_with('.')
+        || strategy.contains('/')
+        || strategy.contains('\\')
+        || strategy.contains("..")
+        || strategy.bytes().any(|b| b.is_ascii_control())
+    {
+        bail!("bad strategy name {strategy:?}");
+    }
+    Ok(())
+}
+
 /// Chooses the keys to fetch from a listing of `strategy-recipes/<name>/`.
 /// Pure. Keys outside the strategy's prefix, with `..` or empty segments, or
 /// over the size limits are refused rather than skipped silently.
@@ -56,14 +73,7 @@ pub fn plan_download(
     strategy: &str,
     trading_day: &str,
 ) -> Result<DownloadPlan> {
-    if strategy.is_empty()
-        || strategy == "."
-        || strategy.contains('/')
-        || strategy.contains('\\')
-        || strategy.contains("..")
-    {
-        bail!("bad strategy name {strategy:?}");
-    }
+    validate_strategy_name(strategy)?;
     let prefix = format!("{RECIPE_ROOT_PREFIX}{strategy}/");
     let mut rel: Vec<(&str, &str, u64)> = Vec::new(); // (key, rest, size)
     for (key, size) in listing {
@@ -153,15 +163,18 @@ pub async fn fetch_strategy(
     trading_day: &str,
     staging_root: &Path,
 ) -> Result<(PathBuf, DownloadPlan)> {
+    // Wave-33 M1: validate `strategy` strictly BEFORE issuing any S3 ListObjectsV2.
+    validate_strategy_name(strategy)?;
     let listing = s3
         .list_keys(&format!("{RECIPE_ROOT_PREFIX}{strategy}/"))
         .await?;
     let plan = plan_download(&listing, strategy, trading_day)?;
-    let dest = fetch_strategy_into(staging_root, strategy, &plan, |key, target| async move {
-        s3.get_to_path_capped(&key, &target, MAX_RECIPE_FILE_BYTES)
-            .await
-            .map(|_| ())
-    })
+    let dest = fetch_strategy_into(
+        staging_root,
+        strategy,
+        &plan,
+        |key, target, file_cap| async move { s3.get_to_path_capped(&key, &target, file_cap).await },
+    )
     .await?;
     Ok((dest, plan))
 }
@@ -174,12 +187,43 @@ async fn fetch_strategy_into<F, Fut>(
     staging_root: &Path,
     strategy: &str,
     plan: &DownloadPlan,
+    fetch_file: F,
+) -> Result<PathBuf>
+where
+    F: FnMut(String, PathBuf, u64) -> Fut,
+    Fut: std::future::Future<Output = Result<u64>>,
+{
+    fetch_strategy_into_with_cap(
+        staging_root,
+        strategy,
+        plan,
+        MAX_RECIPE_TOTAL_BYTES,
+        fetch_file,
+    )
+    .await
+}
+
+async fn fetch_strategy_into_with_cap<F, Fut>(
+    staging_root: &Path,
+    strategy: &str,
+    plan: &DownloadPlan,
+    max_total_bytes: u64,
     mut fetch_file: F,
 ) -> Result<PathBuf>
 where
-    F: FnMut(String, PathBuf) -> Fut,
-    Fut: std::future::Future<Output = Result<()>>,
+    F: FnMut(String, PathBuf, u64) -> Fut,
+    Fut: std::future::Future<Output = Result<u64>>,
 {
+    validate_strategy_name(strategy)?;
+    // Wave-33 M1 / Reviewer 3 #6: never perform a destructive empty-directory
+    // swap over a previously healthy local strategy copy when the listing has
+    // no version or selects zero files (e.g. only future-dated or stray keys).
+    if plan.version.is_none() || plan.files.is_empty() {
+        bail!(
+            "refusing destructive empty-dir swap for strategy {strategy:?}: \
+             no version or empty file list in plan"
+        );
+    }
     static STAGE_NONCE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let dest = staging_root.join(strategy);
     let nonce = std::time::SystemTime::now()
@@ -204,14 +248,30 @@ where
         Ok(())
     })?;
 
+    let mut streamed_total: u64 = 0;
     for (key, local, _) in &plan.files {
+        let remaining = max_total_bytes.saturating_sub(streamed_total);
+        let file_cap = remaining.min(MAX_RECIPE_FILE_BYTES);
         let target = tmp_dir.join(local);
-        if let Err(err) = fetch_file(key.clone(), target).await {
+        let written = match fetch_file(key.clone(), target, file_cap).await {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                let cleanup_tmp = tmp_dir.clone();
+                crate::off_worker::off_worker(move || {
+                    let _gone = std::fs::remove_dir_all(&cleanup_tmp);
+                });
+                return Err(err);
+            }
+        };
+        streamed_total = streamed_total.saturating_add(written);
+        if written > file_cap || streamed_total > max_total_bytes {
             let cleanup_tmp = tmp_dir.clone();
             crate::off_worker::off_worker(move || {
                 let _gone = std::fs::remove_dir_all(&cleanup_tmp);
             });
-            return Err(err);
+            bail!(
+                "refusing the download for {strategy:?}: streamed {streamed_total} bytes exceeds total cap {max_total_bytes}"
+            );
         }
     }
 
@@ -403,7 +463,7 @@ mod tests {
 
         // 1. Mid-download failure on key #2 must leave existing healthy `demo/v1/recipe.json` intact.
         let mut calls = 0usize;
-        let err = fetch_strategy_into(&root, "demo", &plan, |_key, target| {
+        let err = fetch_strategy_into(&root, "demo", &plan, |_key, target, _cap| {
             calls += 1;
             let call = calls;
             async move {
@@ -411,8 +471,9 @@ mod tests {
                     std::fs::create_dir_all(p)?;
                 }
                 if call == 1 {
-                    std::fs::write(&target, b"new-v2")?;
-                    Ok(())
+                    let bytes = b"new-v2";
+                    std::fs::write(&target, bytes)?;
+                    Ok(bytes.len() as u64)
                 } else {
                     anyhow::bail!("simulated S3 503 on second file")
                 }
@@ -432,12 +493,13 @@ mod tests {
         );
 
         // 2. Successful download swaps atomically and removes stale v1 files.
-        let dest = fetch_strategy_into(&root, "demo", &plan, |key, target| async move {
+        let dest = fetch_strategy_into(&root, "demo", &plan, |key, target, _cap| async move {
             if let Some(p) = target.parent() {
                 std::fs::create_dir_all(p)?;
             }
-            std::fs::write(&target, key.as_bytes())?;
-            Ok(())
+            let bytes = key.as_bytes();
+            std::fs::write(&target, bytes)?;
+            Ok(bytes.len() as u64)
         })
         .await
         .expect("complete download swaps into dest");
@@ -450,6 +512,106 @@ mod tests {
         assert_eq!(
             std::fs::read(dest.join("v2/manifest.json")).expect("v2 manifest"),
             b"strategy-recipes/demo/v2/manifest.json"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn test_wave33_m1_validate_strategy_name_empty_version_and_cumulative_cap() {
+        for bad in ["", ".", "..", ".hidden", "../escape", "a/b", "a\\b", "a\0b"] {
+            assert!(validate_strategy_name(bad).is_err(), "must reject {bad:?}");
+        }
+        assert!(validate_strategy_name("demo_strat-1").is_ok());
+
+        let root = std::env::temp_dir().join(format!(
+            "tv-recipe-m1-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let existing = root.join("demo").join("v1");
+        std::fs::create_dir_all(&existing).expect("mkdir existing");
+        std::fs::write(existing.join("recipe.json"), b"keep-me").expect("seed");
+
+        // 1. plan.version == None MUST refuse destructive empty-dir swap.
+        let empty_plan = DownloadPlan {
+            version: None,
+            files: Vec::new(),
+            total_bytes: 0,
+        };
+        let err = fetch_strategy_into(&root, "demo", &empty_plan, |_k, _t, _c| async { Ok(0) })
+            .await
+            .expect_err("no-version plan must refuse destructive swap");
+        assert!(err.to_string().contains("no version"));
+        assert_eq!(
+            std::fs::read(existing.join("recipe.json")).expect("existing preserved"),
+            b"keep-me"
+        );
+
+        // 1b. Wave-33 Reviewer 3 #6: plan.version.is_some() && plan.files.is_empty()
+        //     (e.g., listing contains only future-dated params or stray keys under v2)
+        //     MUST ALSO refuse destructive empty-dir swap and preserve existing dest!
+        let future_only_plan = plan_download(
+            &[
+                k("v2/params/2099-01-01/params.json", 10),
+                k("v2/nested/stray.txt", 5),
+            ],
+            "demo",
+            "2026-10-30",
+        )
+        .expect("plan builds");
+        assert_eq!(future_only_plan.version, Some(2));
+        assert!(future_only_plan.files.is_empty());
+        let err_empty_files =
+            fetch_strategy_into(&root, "demo", &future_only_plan, |_k, _t, _c| async {
+                Ok(0)
+            })
+            .await
+            .expect_err("version-present empty-files plan must refuse destructive swap");
+        assert!(err_empty_files.to_string().contains("empty file list"));
+        assert_eq!(
+            std::fs::read(existing.join("recipe.json")).expect("existing still preserved"),
+            b"keep-me"
+        );
+
+        // 2. Cumulative streamed bytes exceeding total cap must abort and preserve dest.
+        let plan = DownloadPlan {
+            version: Some(2),
+            files: vec![
+                (
+                    "strategy-recipes/demo/v2/a.bin".to_owned(),
+                    PathBuf::from("v2/a.bin"),
+                    4,
+                ),
+                (
+                    "strategy-recipes/demo/v2/b.bin".to_owned(),
+                    PathBuf::from("v2/b.bin"),
+                    4,
+                ),
+            ],
+            total_bytes: 8,
+        };
+        let mut seen_caps = Vec::new();
+        let err = fetch_strategy_into_with_cap(&root, "demo", &plan, 10, |_k, target, cap| {
+            seen_caps.push(cap);
+            async move {
+                if let Some(p) = target.parent() {
+                    std::fs::create_dir_all(p)?;
+                }
+                let payload = [b'x'; 6];
+                std::fs::write(&target, payload)?;
+                Ok(payload.len() as u64)
+            }
+        })
+        .await
+        .expect_err("streamed total > cap must fail");
+        assert!(err.to_string().contains("exceeds total cap"));
+        assert_eq!(seen_caps, vec![10, 4], "second file receives remaining cap");
+        assert_eq!(
+            std::fs::read(existing.join("recipe.json")).expect("existing still preserved"),
+            b"keep-me"
         );
         let _ = std::fs::remove_dir_all(&root);
     }

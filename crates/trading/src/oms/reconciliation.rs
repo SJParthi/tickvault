@@ -105,6 +105,52 @@ where
     )
 }
 
+fn resolve_canonical_id<'a, K, S, A>(
+    raw_id: &'a str,
+    oms_orders: &HashMap<K, ManagedOrder, S>,
+    order_no_aliases: &'a HashMap<String, String, A>,
+) -> &'a str
+where
+    K: std::borrow::Borrow<str> + std::hash::Hash + Eq,
+    S: std::hash::BuildHasher,
+    A: std::hash::BuildHasher,
+{
+    let mut current = raw_id;
+    for _ in 0..4 {
+        if oms_orders.contains_key(current) {
+            return current;
+        }
+        match order_no_aliases.get(current) {
+            Some(next) if next.as_str() != current => current = next.as_str(),
+            _ => return current,
+        }
+    }
+    current
+}
+
+const fn status_progress_rank(status: OrderStatus) -> u8 {
+    match status {
+        OrderStatus::Transit => 0,
+        OrderStatus::Pending => 1,
+        OrderStatus::Confirmed => 2,
+        OrderStatus::Triggered => 3,
+        OrderStatus::PartTraded => 4,
+        OrderStatus::Rejected | OrderStatus::Cancelled | OrderStatus::Expired => 5,
+        OrderStatus::Traded => 6,
+        OrderStatus::Closed => 7,
+    }
+}
+
+fn resolve_broker_avg_price(dhan_order: &DhanOrderResponse) -> f64 {
+    if dhan_order.average_traded_price.is_finite() && dhan_order.average_traded_price > 0.0 {
+        dhan_order.average_traded_price
+    } else if dhan_order.traded_price.is_finite() && dhan_order.traded_price > 0.0 {
+        dhan_order.traded_price
+    } else {
+        dhan_order.average_traded_price
+    }
+}
+
 /// Reconciles OMS orders against Dhan REST orders using a pre-indexed
 /// active-order iterator for the reverse ghost-order check: O(B + A) instead
 /// of O(B + N), avoiding full-book scans across accumulated terminal day orders.
@@ -125,14 +171,22 @@ where
     let mut dhan_canonical_ids: std::collections::HashSet<&str> =
         std::collections::HashSet::with_capacity(dhan_orders.len());
 
+    // Deduplicate broker rows by `canonical_id` (resolving aliases cleanly)
+    // so duplicate or aliased rows for the same order are counted once in the
+    // report and never emit conflicting duplicate updates.
+    struct DedupRow<'d> {
+        canonical_id: &'d str,
+        raw_order_id: &'d str,
+        status: OrderStatus,
+        traded_qty: i64,
+        avg_price: f64,
+    }
+    let mut deduped: Vec<DedupRow<'_>> = Vec::with_capacity(dhan_orders.len());
+    let mut index_by_canonical: HashMap<&str, usize> = HashMap::with_capacity(dhan_orders.len());
+
     for dhan_order in dhan_orders {
-        let canonical_id = if oms_orders.contains_key(dhan_order.order_id.as_str()) {
-            dhan_order.order_id.as_str()
-        } else if let Some(mapped) = order_no_aliases.get(dhan_order.order_id.as_str()) {
-            mapped.as_str()
-        } else {
-            dhan_order.order_id.as_str()
-        };
+        let canonical_id =
+            resolve_canonical_id(dhan_order.order_id.as_str(), oms_orders, order_no_aliases);
         dhan_canonical_ids.insert(canonical_id);
 
         let dhan_status = match parse_order_status(&dhan_order.order_status) {
@@ -160,38 +214,69 @@ where
             }
         };
 
+        // Dhan's `GET /v2/orders` REST payload populates `filledQty`
+        // (`filled_qty`), whereas `tradedQuantity` (`traded_quantity`) may
+        // default to 0; mirror `oms/engine.rs` by taking the max.
+        let dhan_traded_qty = dhan_order.filled_qty.max(dhan_order.traded_quantity);
+        let dhan_avg_price = resolve_broker_avg_price(dhan_order);
+
+        if let Some(&idx) = index_by_canonical.get(canonical_id) {
+            let existing = &mut deduped[idx];
+            warn!(
+                code = tickvault_common::error_code::ErrorCode::OmsGapReconciliation.code_str(),
+                canonical_id = %canonical_id,
+                raw_order_id = %dhan_order.order_id,
+                existing_status = %existing.status.as_str(),
+                incoming_status = %dhan_status.as_str(),
+                existing_qty = existing.traded_qty,
+                incoming_qty = dhan_traded_qty,
+                "duplicate broker rows resolved to the same canonical order ID — deduplicating"
+            );
+            let existing_rank = status_progress_rank(existing.status);
+            let incoming_rank = status_progress_rank(dhan_status);
+            let incoming_price_ok = dhan_avg_price.is_finite()
+                && (dhan_avg_price > 0.0 || (dhan_traded_qty == 0 && dhan_avg_price == 0.0));
+            let existing_price_ok = existing.avg_price.is_finite()
+                && (existing.avg_price > 0.0
+                    || (existing.traded_qty == 0 && existing.avg_price == 0.0));
+            let take_incoming = if dhan_traded_qty != existing.traded_qty {
+                dhan_traded_qty > existing.traded_qty
+            } else if incoming_rank != existing_rank {
+                incoming_rank > existing_rank
+            } else if incoming_price_ok != existing_price_ok {
+                incoming_price_ok
+            } else {
+                true
+            };
+            if take_incoming {
+                existing.raw_order_id = dhan_order.order_id.as_str();
+                existing.status = dhan_status;
+                existing.traded_qty = dhan_traded_qty;
+                existing.avg_price = dhan_avg_price;
+            }
+        } else {
+            let idx = deduped.len();
+            index_by_canonical.insert(canonical_id, idx);
+            deduped.push(DedupRow {
+                canonical_id,
+                raw_order_id: dhan_order.order_id.as_str(),
+                status: dhan_status,
+                traded_qty: dhan_traded_qty,
+                avg_price: dhan_avg_price,
+            });
+        }
+    }
+
+    for row in deduped {
         report.total_checked = report.total_checked.saturating_add(1);
 
-        match oms_orders.get(canonical_id) {
+        match oms_orders.get(row.canonical_id) {
             Some(oms_order) => {
-                let status_mismatch = oms_order.status != dhan_status;
-                // 2026-08-07 (red-team finding #6): this compared prices with
-                // ABSOLUTE `f64::EPSILON` (2.2e-16). For a ~100.0 price the ULP
-                // is ~1.4e-14 — 64x larger — so `> f64::EPSILON` was BITWISE
-                // INEQUALITY wearing a tolerance's clothes: any decimal-parse
-                // difference between our f64 and the broker's emitted a
-                // spurious fill update. A price tolerance must be RELATIVE to
-                // the magnitude being compared (or, here, expressed in the
-                // currency's own smallest unit).
-                //
-                // Paise are the natural unit: NSE ticks are 0.05, so half a
-                // paise is far below any real price difference and far above
-                // float-representation noise on any price we will ever see.
-                // Dhan's `GET /v2/orders` REST payload populates `filledQty`
-                // (`filled_qty`), whereas `tradedQuantity` (`traded_quantity`)
-                // may default to 0; mirror `oms/engine.rs` by taking the max.
-                let dhan_traded_qty = dhan_order.filled_qty.max(dhan_order.traded_quantity);
-                let dhan_avg_price = if dhan_order.average_traded_price.is_finite()
-                    && dhan_order.average_traded_price > 0.0
-                {
-                    dhan_order.average_traded_price
-                } else if dhan_order.traded_price.is_finite() && dhan_order.traded_price > 0.0 {
-                    dhan_order.traded_price
-                } else {
-                    dhan_order.average_traded_price
-                };
-                let fill_mismatch = oms_order.traded_qty != dhan_traded_qty
-                    || !prices_equal_within_paise(oms_order.avg_traded_price, dhan_avg_price);
+                let status_mismatch = oms_order.status != row.status;
+                // 2026-08-07 (red-team finding #6): compare prices in paise
+                // rather than absolute `f64::EPSILON`.
+                let fill_mismatch = oms_order.traded_qty != row.traded_qty
+                    || !prices_equal_within_paise(oms_order.avg_traded_price, row.avg_price);
 
                 if status_mismatch {
                     // OMS-GAP-02: order book divergence between local + Dhan.
@@ -201,21 +286,23 @@ where
                         severity = tickvault_common::error_code::ErrorCode::OmsGapReconciliation
                             .severity()
                             .as_str(),
-                        order_id = %canonical_id,
+                        order_id = %row.canonical_id,
                         oms_status = %oms_order.status.as_str(),
-                        dhan_status = %dhan_status.as_str(),
+                        dhan_status = %row.status.as_str(),
                         "RECONCILIATION MISMATCH — OMS and Dhan disagree on order status"
                     );
                     report.mismatches_found = report.mismatches_found.saturating_add(1);
-                    report.mismatched_order_ids.push(canonical_id.to_owned());
+                    report
+                        .mismatched_order_ids
+                        .push(row.canonical_id.to_owned());
                 }
 
                 if status_mismatch || fill_mismatch {
                     updates.push(ReconciliationUpdate {
-                        order_id: canonical_id.to_owned(),
-                        status: dhan_status,
-                        traded_qty: dhan_traded_qty,
-                        avg_traded_price: dhan_avg_price,
+                        order_id: row.canonical_id.to_owned(),
+                        status: row.status,
+                        traded_qty: row.traded_qty,
+                        avg_traded_price: row.avg_price,
                     });
                 }
             }
@@ -223,8 +310,8 @@ where
                 // Order exists on Dhan but not in OMS — may have been placed
                 // before this OMS instance started, or missed during a gap.
                 warn!(
-                    order_id = %dhan_order.order_id,
-                    status = %dhan_status.as_str(),
+                    order_id = %row.raw_order_id,
+                    status = %row.status.as_str(),
                     "order found on Dhan but missing from OMS"
                 );
                 report.missing_from_oms = report.missing_from_oms.saturating_add(1);
@@ -234,10 +321,15 @@ where
 
     // Reverse check: walk ONLY the active (non-terminal) orders — O(A) instead
     // of scanning accumulated terminal day orders.
+    let mut seen_active: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for (order_id, oms_order) in active_orders {
-        if !oms_order.is_terminal() && !dhan_canonical_ids.contains(order_id) {
+        let canonical_active = resolve_canonical_id(order_id, oms_orders, order_no_aliases);
+        if !seen_active.insert(canonical_active) {
+            continue;
+        }
+        if !oms_order.is_terminal() && !dhan_canonical_ids.contains(canonical_active) {
             warn!(
-                order_id = %order_id,
+                order_id = %canonical_active,
                 oms_status = %oms_order.status.as_str(),
                 "GHOST ORDER — OMS has non-terminal order not found on Dhan"
             );

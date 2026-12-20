@@ -199,7 +199,7 @@ pub fn replay<E: StrategyEngine + ?Sized>(
                 format!("{} {}", s.ts_ist, s.timeframe),
             ));
         }
-        compare_signal(s, sink.intents())?;
+        compare_signal(s, tf, open_ist_secs, sink.intents())?;
         report.signals_checked += 1;
     }
     if values.rows.len() != n {
@@ -229,7 +229,12 @@ pub fn replay<E: StrategyEngine + ?Sized>(
     Ok(report)
 }
 
-fn compare_signal(s: &SignalRow, got: &[super::engine::OrderIntent]) -> Result<(), Refusal> {
+fn compare_signal(
+    s: &SignalRow,
+    tf: u8,
+    open_ist_secs: i64,
+    got: &[super::engine::OrderIntent],
+) -> Result<(), Refusal> {
     let file = CHECK_SIGNALS;
     let k = Some(s.key);
     match (s.signal, got) {
@@ -254,6 +259,31 @@ fn compare_signal(s: &SignalRow, got: &[super::engine::OrderIntent]) -> Result<(
         )),
         (_, [_, _, ..]) => Err(mm(file, s.row, &s.ts_ist, k, "signal count", 1, got.len())),
         (want, [g]) => {
+            if g.key != s.key {
+                return Err(mm(
+                    file,
+                    s.row,
+                    &s.ts_ist,
+                    k,
+                    "key",
+                    format!("{}/{}", s.key.security_id, s.key.exchange_segment),
+                    format!("{}/{}", g.key.security_id, g.key.exchange_segment),
+                ));
+            }
+            if g.timeframe != tf {
+                return Err(mm(file, s.row, &s.ts_ist, k, "timeframe", tf, g.timeframe));
+            }
+            if g.at_ist_secs != open_ist_secs {
+                return Err(mm(
+                    file,
+                    s.row,
+                    &s.ts_ist,
+                    k,
+                    "at_ist_secs",
+                    open_ist_secs,
+                    g.at_ist_secs,
+                ));
+            }
             let want_kind = if want == SignalKind::Entry {
                 IntentKind::Entry
             } else {

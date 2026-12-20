@@ -401,10 +401,22 @@ impl SpotPriceStore {
         }
     }
 
+    /// Smallest positive rupee price that still rounds to at least 1 paisa
+    /// (`>= 0.005` rupees). Below this, `price_to_paise` returns `None`, so
+    /// accepting the tick would degrade an existing valid slot's `latest_paise()`
+    /// to `None`.
+    pub const MIN_RECORDABLE_PRICE_RUPEES: f32 = 0.005_f32;
+
+    /// Largest rupee price whose `* 100.0` paise conversion fits exact IEEE-754
+    /// `f64` integer range (`<= 2^53 - 1` paise, i.e. `90_071_992_547_409.0`
+    /// rupees; the next `f32` ULP exceeds `MAX_SAFE_PAISE` and degrades
+    /// `latest_paise()` to `None`).
+    pub const MAX_RECORDABLE_PRICE_RUPEES: f32 = 90_071_992_547_409.0_f32;
+
     /// The IST day number ticks must belong to.
     #[must_use]
     pub fn trading_day(&self) -> i64 {
-        self.trading_day.load(Ordering::Relaxed)
+        self.trading_day.load(Ordering::Acquire)
     }
 
     /// Records the tick's last traded price, or says why it would not.
@@ -427,15 +439,19 @@ impl SpotPriceStore {
     ) -> RecordOutcome {
         // Cheap f32 compares first, before the day arithmetic or the probe.
         // `is_finite()` FIRST: it refuses NaN and both infinities, which is
-        // what lets the `<= 0.0` after it be an ordinary comparison — NaN
-        // never reaches it. (`!(x > 0.0)` would also refuse NaN, but clippy
-        // reads a negated partial-order compare as a refactor hazard.)
-        if !last_price.is_finite() || last_price <= 0.0 {
+        // what lets the range checks after it be ordinary comparisons — NaN
+        // never reaches them. Refusing sub-half-paisa (< 0.005) and oversized
+        // (> 90_071_992_547_409.0) ticks BEFORE writing ensures a corrupt tick
+        // can never overwrite a valid slot and degrade `latest_paise()` to None.
+        if !last_price.is_finite()
+            || !(Self::MIN_RECORDABLE_PRICE_RUPEES..=Self::MAX_RECORDABLE_PRICE_RUPEES)
+                .contains(&last_price)
+        {
             self.rejected_value.fetch_add(1, Ordering::Relaxed);
             return RecordOutcome::RejectedValue;
         }
         let tick_day = ist_day_of(exchange_secs);
-        let trading_day = self.trading_day.load(Ordering::Relaxed);
+        let trading_day = self.trading_day.load(Ordering::Acquire);
         if tick_day < trading_day {
             self.stale_day.fetch_add(1, Ordering::Relaxed);
             return RecordOutcome::StaleTradingDay;
@@ -667,8 +683,12 @@ impl SpotPriceStore {
 
     /// [`Self::reset_daily`] with an explicit day, for tests.
     pub fn reset_for_trading_day(&self, ist_day: i64) {
+        // Advance the day gate FIRST with Release ordering so concurrent
+        // `record()` calls (Acquire load) immediately refuse yesterday's ticks
+        // instead of racing back into the map between `clear()` and the day
+        // store and leaving stale-day prices behind.
+        self.trading_day.store(ist_day, Ordering::Release);
         self.prices.pin().clear();
-        self.trading_day.store(ist_day, Ordering::Relaxed);
     }
 }
 

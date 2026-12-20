@@ -515,160 +515,203 @@ pub fn spawn_resource_monitor(paths: ResourceMonitorPaths) -> tokio::task::JoinH
                 continue;
             };
 
-            // RESOURCE-01 — open fd count vs LimitNOFILE.
-            match (readings.fds, readings.fd_limit) {
-                (Some(fds), limit_opt) => {
-                    m_fds.set(fds as f64);
-                    if let Some(limit) = limit_opt
-                        && is_at_or_above_pct(fds, limit, FD_HIGH_PCT_THRESHOLD)
-                    {
-                        error!(
-                            code = tickvault_common::error_code::ErrorCode::Resource01FdCountHigh
+            let _ = evaluate_probe_readings(
+                &paths.spill_dir,
+                readings,
+                &m_fds,
+                &m_rss,
+                &m_spill_free_pct,
+                &m_probe_failed,
+                &mut ceiling_unreadable_streak,
+            );
+        }
+    })
+}
+
+/// Evaluates one cycle's raw readings, publishing gauges/counters/logs and
+/// returning the number of failed probes observed during the cycle.
+fn evaluate_probe_readings(
+    spill_dir: &Path,
+    readings: ProbeReadings,
+    m_fds: &metrics::Gauge,
+    m_rss: &metrics::Gauge,
+    m_spill_free_pct: &metrics::Gauge,
+    m_probe_failed: &metrics::Counter,
+    ceiling_unreadable_streak: &mut u64,
+) -> u64 {
+    let mut probe_failures = 0_u64;
+
+    // RESOURCE-01 — open fd count vs LimitNOFILE.
+    match (readings.fds, readings.fd_limit) {
+        (Some(fds), Some(limit)) => {
+            m_fds.set(fds as f64);
+            if is_at_or_above_pct(fds, limit, FD_HIGH_PCT_THRESHOLD) {
+                error!(
+                    code =
+                        tickvault_common::error_code::ErrorCode::Resource01FdCountHigh.code_str(),
+                    open_fds = fds,
+                    limit,
+                    pct_threshold = FD_HIGH_PCT_THRESHOLD,
+                    "RESOURCE-01: open file-descriptor count at/above \
+                     {FD_HIGH_PCT_THRESHOLD}% of LimitNOFILE — inspect \
+                     /proc/self/fd for a socket leak before connect() fails"
+                );
+            } else {
+                debug!(open_fds = fds, limit, "resource monitor: fd count ok");
+            }
+        }
+        // Wave-33 Attacker 3 H4: when `/proc/self/limits` cannot be read,
+        // never fall through to a silent "fd count ok" — count the failed
+        // probe and warn loudly because RESOURCE-01 is structurally blind.
+        (Some(fds), None) => {
+            m_fds.set(fds as f64);
+            m_probe_failed.increment(1);
+            probe_failures = probe_failures.saturating_add(1);
+            warn!(
+                open_fds = fds,
+                "resource monitor: fd LimitNOFILE probe FAILED -- open-fd count was \
+                 read but LimitNOFILE is UNKNOWN this cycle, not known-good. \
+                 RESOURCE-01 cannot evaluate headroom until /proc/self/limits is readable."
+            );
+        }
+        (None, _) => {
+            m_probe_failed.increment(1);
+            probe_failures = probe_failures.saturating_add(1);
+            // A blind probe must not read like a healthy one. Until
+            // 2026-08-12 these three arms incremented a counter that
+            // was in no EMF selector and had no log, so an fd probe
+            // that could not read /proc looked exactly like an fd
+            // count comfortably under budget -- the monitor reported
+            // nothing and the operator concluded nothing was wrong.
+            // Sibling arms in this same match already log; only the
+            // failure arms were mute.
+            warn!(
+                "resource monitor: fd probe FAILED -- open-fd count is \
+                 UNKNOWN this cycle, not known-good. A socket leak \
+                 would be invisible until connect() starts failing."
+            );
+        }
+    }
+
+    // RESOURCE-02 — VmRSS vs cgroup memory.max.
+    match readings.rss {
+        Some(rss) => {
+            m_rss.set(rss as f64);
+            // Ceiling, not "cgroup limit": with no cgroup limit the
+            // MACHINE's RAM is what the OOM killer enforces, so that
+            // is what RSS is measured against. Gating on the cgroup
+            // alone made this whole arm inert on the production box
+            // and then logged "RSS ok" — see `resolve_memory_ceiling`.
+            let ceiling = readings.ceiling;
+            match ceiling.bytes() {
+                Some(limit) if is_at_or_above_pct(rss, limit, RSS_HIGH_PCT_THRESHOLD) => {
+                    *ceiling_unreadable_streak = 0;
+                    error!(
+                        code =
+                            tickvault_common::error_code::ErrorCode::Resource02ResidentMemoryHigh
                                 .code_str(),
-                            open_fds = fds,
-                            limit,
-                            pct_threshold = FD_HIGH_PCT_THRESHOLD,
-                            "RESOURCE-01: open file-descriptor count at/above \
-                             {FD_HIGH_PCT_THRESHOLD}% of LimitNOFILE — inspect \
-                             /proc/self/fd for a socket leak before connect() fails"
-                        );
-                    } else {
-                        debug!(open_fds = fds, "resource monitor: fd count ok");
-                    }
-                }
-                (None, _) => {
-                    m_probe_failed.increment(1);
-                    // A blind probe must not read like a healthy one. Until
-                    // 2026-08-12 these three arms incremented a counter that
-                    // was in no EMF selector and had no log, so an fd probe
-                    // that could not read /proc looked exactly like an fd
-                    // count comfortably under budget -- the monitor reported
-                    // nothing and the operator concluded nothing was wrong.
-                    // Sibling arms in this same match already log; only the
-                    // failure arms were mute.
-                    warn!(
-                        "resource monitor: fd probe FAILED -- open-fd count is \
-                         UNKNOWN this cycle, not known-good. A socket leak \
-                         would be invisible until connect() starts failing."
+                        rss_bytes = rss,
+                        limit_bytes = limit,
+                        ceiling_source = ceiling.source(),
+                        pct_threshold = RSS_HIGH_PCT_THRESHOLD,
+                        "RESOURCE-02: process resident memory at/above \
+                         {RSS_HIGH_PCT_THRESHOLD}% of the {} ceiling — the OOM \
+                         killer (PROC-01) is imminent; right-size the workload",
+                        ceiling.source()
                     );
                 }
-            }
-
-            // RESOURCE-02 — VmRSS vs cgroup memory.max.
-            match readings.rss {
-                Some(rss) => {
-                    m_rss.set(rss as f64);
-                    // Ceiling, not "cgroup limit": with no cgroup limit the
-                    // MACHINE's RAM is what the OOM killer enforces, so that
-                    // is what RSS is measured against. Gating on the cgroup
-                    // alone made this whole arm inert on the production box
-                    // and then logged "RSS ok" — see `resolve_memory_ceiling`.
-                    let ceiling = readings.ceiling;
-                    match ceiling.bytes() {
-                        Some(limit) if is_at_or_above_pct(rss, limit, RSS_HIGH_PCT_THRESHOLD) => {
-                            error!(
-                                code =
-                                    tickvault_common::error_code::ErrorCode::Resource02ResidentMemoryHigh
-                                        .code_str(),
-                                rss_bytes = rss,
-                                limit_bytes = limit,
-                                ceiling_source = ceiling.source(),
-                                pct_threshold = RSS_HIGH_PCT_THRESHOLD,
-                                "RESOURCE-02: process resident memory at/above \
-                                 {RSS_HIGH_PCT_THRESHOLD}% of the {} ceiling — the OOM \
-                                 killer (PROC-01) is imminent; right-size the workload",
-                                ceiling.source()
-                            );
-                        }
-                        Some(_) => {
-                            ceiling_unreadable_streak = 0;
-                            debug!(rss_bytes = rss, ceiling = ceiling.source(), "RSS ok");
-                        }
-                        // NOT "RSS ok". Nothing was compared, so nothing is
-                        // known — saying otherwise is the false-OK this arm
-                        // was just repaired for. Counted like every other
-                        // failed probe in this monitor.
-                        None => {
-                            m_probe_failed.increment(1);
-                            ceiling_unreadable_streak = ceiling_unreadable_streak.saturating_add(1);
-                            // WARN, not DEBUG (2026-09-01, adversarial review).
-                            //
-                            // The arm below — an unreadable RSS — already warns,
-                            // and this is the same class: nothing was compared,
-                            // so the RSS alarm is not merely quiet, it is
-                            // STRUCTURALLY unable to fire. At `debug!` that state
-                            // was honest in the code and invisible in production,
-                            // which is most of the way back to the false-OK this
-                            // arm was repaired for. The counter it increments has
-                            // no alarm either, so the log line is the only
-                            // operator-reachable signal that exists.
-                            if ceiling_unreadable_streak.is_power_of_two() {
-                                warn!(
-                                    rss_bytes = rss,
-                                    consecutive_cycles = ceiling_unreadable_streak,
-                                    "resource monitor: no memory ceiling readable — RSS \
-                                     recorded but UNCHECKED, so the RSS threshold cannot \
-                                     fire at all (throttled to powers of two)"
-                                );
-                            }
-                        }
-                    }
+                Some(_) => {
+                    *ceiling_unreadable_streak = 0;
+                    debug!(rss_bytes = rss, ceiling = ceiling.source(), "RSS ok");
                 }
+                // NOT "RSS ok". Nothing was compared, so nothing is
+                // known — saying otherwise is the false-OK this arm
+                // was just repaired for. Counted like every other
+                // failed probe in this monitor.
                 None => {
                     m_probe_failed.increment(1);
-                    // Same class as the fd arm above: an unreadable RSS is
-                    // UNKNOWN, not fine. Silence here would hide a memory
-                    // climb on a host whose whole sizing argument is memory.
-                    warn!(
-                        "resource monitor: RSS probe FAILED -- process memory is \
-                         UNKNOWN this cycle, not known-good."
-                    );
-                }
-            }
-
-            // RESOURCE-03 — spill-dir free percent (reuse the disk-health probe).
-            match readings.spill {
-                DiskHealthOutcome::Ok {
-                    free_bytes,
-                    total_bytes,
-                } => {
-                    let free_pct = if total_bytes == 0 {
-                        0.0
-                    } else {
-                        (free_bytes as f64 / total_bytes as f64) * 100.0
-                    };
-                    m_spill_free_pct.set(free_pct);
-                    if is_free_below_pct(free_bytes, total_bytes, SPILL_FREE_LOW_PCT_THRESHOLD) {
-                        error!(
-                            code = tickvault_common::error_code::ErrorCode::Resource03SpillFreeLow
-                                .code_str(),
-                            free_bytes,
-                            total_bytes,
-                            free_pct,
-                            pct_threshold = SPILL_FREE_LOW_PCT_THRESHOLD,
-                            path = %paths.spill_dir.display(),
-                            "RESOURCE-03: spill-dir free space below \
-                             {SPILL_FREE_LOW_PCT_THRESHOLD}% — the zero-loss chain is at \
-                             risk if QuestDB stays down; free disk / restore the drain"
+                    probe_failures = probe_failures.saturating_add(1);
+                    *ceiling_unreadable_streak = ceiling_unreadable_streak.saturating_add(1);
+                    // WARN, not DEBUG (2026-09-01, adversarial review).
+                    //
+                    // The arm below — an unreadable RSS — already warns,
+                    // and this is the same class: nothing was compared,
+                    // so the RSS alarm is not merely quiet, it is
+                    // STRUCTURALLY unable to fire. At `debug!` that state
+                    // was honest in the code and invisible in production,
+                    // which is most of the way back to the false-OK this
+                    // arm was repaired for. The counter it increments has
+                    // no alarm either, so the log line is the only
+                    // operator-reachable signal that exists.
+                    if ceiling_unreadable_streak.is_power_of_two() {
+                        warn!(
+                            rss_bytes = rss,
+                            consecutive_cycles = *ceiling_unreadable_streak,
+                            "resource monitor: no memory ceiling readable — RSS \
+                             recorded but UNCHECKED, so the RSS threshold cannot \
+                             fire at all (throttled to powers of two)"
                         );
-                    } else {
-                        debug!(free_pct, "resource monitor: spill free ok");
                     }
-                }
-                DiskHealthOutcome::ProbeFailed { .. } => {
-                    m_probe_failed.increment(1);
-                    // Same class again. A spill directory whose free space
-                    // cannot be read is the one place silence is least
-                    // affordable: the spill tier IS the durability floor when
-                    // QuestDB is unreachable.
-                    warn!(
-                        "resource monitor: spill-dir free-space probe FAILED -- \
-                         spill headroom is UNKNOWN this cycle, not known-good."
-                    );
                 }
             }
         }
-    })
+        None => {
+            m_probe_failed.increment(1);
+            probe_failures = probe_failures.saturating_add(1);
+            // Same class as the fd arm above: an unreadable RSS is
+            // UNKNOWN, not fine. Silence here would hide a memory
+            // climb on a host whose whole sizing argument is memory.
+            warn!(
+                "resource monitor: RSS probe FAILED -- process memory is \
+                 UNKNOWN this cycle, not known-good."
+            );
+        }
+    }
+
+    // RESOURCE-03 — spill-dir free percent (reuse the disk-health probe).
+    match readings.spill {
+        DiskHealthOutcome::Ok {
+            free_bytes,
+            total_bytes,
+        } => {
+            let free_pct = if total_bytes == 0 {
+                0.0
+            } else {
+                (free_bytes as f64 / total_bytes as f64) * 100.0
+            };
+            m_spill_free_pct.set(free_pct);
+            if is_free_below_pct(free_bytes, total_bytes, SPILL_FREE_LOW_PCT_THRESHOLD) {
+                error!(
+                    code = tickvault_common::error_code::ErrorCode::Resource03SpillFreeLow
+                        .code_str(),
+                    free_bytes,
+                    total_bytes,
+                    free_pct,
+                    pct_threshold = SPILL_FREE_LOW_PCT_THRESHOLD,
+                    path = %spill_dir.display(),
+                    "RESOURCE-03: spill-dir free space below \
+                     {SPILL_FREE_LOW_PCT_THRESHOLD}% — the zero-loss chain is at \
+                     risk if QuestDB stays down; free disk / restore the drain"
+                );
+            } else {
+                debug!(free_pct, "resource monitor: spill free ok");
+            }
+        }
+        DiskHealthOutcome::ProbeFailed { .. } => {
+            m_probe_failed.increment(1);
+            probe_failures = probe_failures.saturating_add(1);
+            // Same class again. A spill directory whose free space
+            // cannot be read is the one place silence is least
+            // affordable: the spill tier IS the durability floor when
+            // QuestDB is unreachable.
+            warn!(
+                "resource monitor: spill-dir free-space probe FAILED -- \
+                 spill headroom is UNKNOWN this cycle, not known-good."
+            );
+        }
+    }
+
+    probe_failures
 }
 
 /// One cycle's raw readings, gathered on the blocking pool.
@@ -1102,7 +1145,8 @@ mod tests {
 #[cfg(test)]
 mod ceiling_order_tests {
     use super::{
-        DEFAULT_CGROUP_V2_MEMORY_MAX_PATH, MemoryCeiling, cgroup_memory_max_path_from_proc_cgroup,
+        DEFAULT_CGROUP_V2_MEMORY_MAX_PATH, DiskHealthOutcome, MemoryCeiling, ProbeReadings,
+        cgroup_memory_max_path_from_proc_cgroup, evaluate_probe_readings,
         memory_ceiling_from_bodies, memory_high_path_beside, resolve_cgroup_memory_max_path,
         resolve_memory_ceiling,
     };
@@ -1209,5 +1253,109 @@ mod ceiling_order_tests {
                 .and_then(|f| f.to_str()),
             Some("memory.max")
         );
+    }
+
+    /// Wave-33 Attacker 3 H4: `(Some(fds), None)` MUST count as a probe failure
+    /// (never silent OK), AND entering the high-RSS `Some(limit)` arm MUST
+    /// reset `ceiling_unreadable_streak` to `0`.
+    #[test]
+    fn test_wave33_h4_fd_limit_none_increments_probe_failed_and_high_rss_resets_ceiling_streak() {
+        let m_fds = metrics::gauge!("tv_open_fds");
+        let m_rss = metrics::gauge!("tv_process_rss_bytes");
+        let m_spill_free_pct = metrics::gauge!("tv_spill_free_pct");
+        let m_probe_failed = metrics::counter!("tv_resource_monitor_probe_failed_total");
+        let spill = Path::new("/tmp");
+
+        let mut streak = 0_u64;
+        // Cycle 1: readable open fds + missing fd_limit (`None`) + unknown ceiling
+        // must count BOTH failed probes (2) and increment ceiling streak to 1.
+        let failures = evaluate_probe_readings(
+            spill,
+            ProbeReadings {
+                fds: Some(128),
+                fd_limit: None,
+                rss: Some(500_000_000),
+                ceiling: MemoryCeiling::Unknown,
+                spill: DiskHealthOutcome::Ok {
+                    free_bytes: 500,
+                    total_bytes: 1_000,
+                },
+            },
+            &m_fds,
+            &m_rss,
+            &m_spill_free_pct,
+            &m_probe_failed,
+            &mut streak,
+        );
+        assert_eq!(
+            failures, 2,
+            "H4: missing fd_limit and missing memory ceiling must both increment probe_failed"
+        );
+        assert_eq!(streak, 1);
+
+        // Cycle 2: another unreadable ceiling pushes streak to 2.
+        let failures_2 = evaluate_probe_readings(
+            spill,
+            ProbeReadings {
+                fds: Some(128),
+                fd_limit: Some(65_536),
+                rss: Some(500_000_000),
+                ceiling: MemoryCeiling::Unknown,
+                spill: DiskHealthOutcome::Ok {
+                    free_bytes: 500,
+                    total_bytes: 1_000,
+                },
+            },
+            &m_fds,
+            &m_rss,
+            &m_spill_free_pct,
+            &m_probe_failed,
+            &mut streak,
+        );
+        assert_eq!(failures_2, 1);
+        assert_eq!(streak, 2);
+
+        // Cycle 3: readable ceiling AND high RSS (>= 80%) must reset streak to 0!
+        let failures_3 = evaluate_probe_readings(
+            spill,
+            ProbeReadings {
+                fds: Some(60_000),
+                fd_limit: Some(65_536),
+                rss: Some(900_000_000),
+                ceiling: MemoryCeiling::Cgroup(1_000_000_000),
+                spill: DiskHealthOutcome::Ok {
+                    free_bytes: 100,
+                    total_bytes: 1_000,
+                },
+            },
+            &m_fds,
+            &m_rss,
+            &m_spill_free_pct,
+            &m_probe_failed,
+            &mut streak,
+        );
+        assert_eq!(failures_3, 0);
+        assert_eq!(
+            streak, 0,
+            "H4: high-RSS arm must reset ceiling_unreadable_streak to 0"
+        );
+
+        // Cycle 4: all three probes failing increments failures by 3.
+        let failures_4 = evaluate_probe_readings(
+            spill,
+            ProbeReadings {
+                fds: None,
+                fd_limit: None,
+                rss: None,
+                ceiling: MemoryCeiling::Unknown,
+                spill: DiskHealthOutcome::ProbeFailed { reason: "test" },
+            },
+            &m_fds,
+            &m_rss,
+            &m_spill_free_pct,
+            &m_probe_failed,
+            &mut streak,
+        );
+        assert_eq!(failures_4, 3);
     }
 }

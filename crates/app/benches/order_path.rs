@@ -87,12 +87,9 @@ impl TokenProvider for BenchTokenProvider {
     }
 }
 
-fn make_oms() -> OrderManagementSystem {
-    make_oms_with(reqwest::Client::new())
-}
-
-/// A paper book over a shared HTTP client (a clone is an `Arc` bump), so the
-/// p99 gate can build its thousand books without a thousand TLS setups.
+/// A paper book over a shared HTTP client (a clone is an `Arc` bump), so
+/// Criterion chunks and the p99 gate build fresh books without redundant TLS
+/// setups.
 fn make_oms_with(http: reqwest::Client) -> OrderManagementSystem {
     let api_client =
         OrderApiClient::new(http, "https://api.dhan.co/v2".to_owned(), "100".to_owned());
@@ -327,6 +324,10 @@ const PLACEMENTS_PER_BOOK: u64 = 200;
 
 fn bench_oms_engine(c: &mut Criterion) {
     install_production_recorder();
+    // Build ONE reqwest::Client per bench group (clone is an `Arc` bump) so
+    // rebuilding fresh books every 200 iterations never pays redundant TLS
+    // root-store initialization.
+    let http = reqwest::Client::new();
 
     // Paper placement: every gate above, the correlation id, the order record.
     // A fresh book per chunk (built outside the timing) keeps every placement
@@ -337,7 +338,7 @@ fn bench_oms_engine(c: &mut Criterion) {
             let mut done = 0_u64;
             while done < iters {
                 let chunk = (iters - done).min(PLACEMENTS_PER_BOOK);
-                let mut oms = make_oms();
+                let mut oms = make_oms_with(http.clone());
                 let start = Instant::now();
                 for _ in 0..chunk {
                     black_box(poll_ready(oms.place_order(paper_request(13))).is_ok());
@@ -356,7 +357,7 @@ fn bench_oms_engine(c: &mut Criterion) {
             let mut done = 0_u64;
             while done < iters {
                 let chunk = (iters - done).min(PLACEMENTS_PER_BOOK);
-                let mut oms = make_oms();
+                let mut oms = make_oms_with(http.clone());
                 let updates: Vec<OrderUpdate> = (0..chunk)
                     .map(|_| match poll_ready(oms.place_order(paper_request(13))) {
                         Ok(order_id) => traded_update(&order_id, 1),
@@ -375,7 +376,7 @@ fn bench_oms_engine(c: &mut Criterion) {
     });
 
     // An update for an order this book never placed (the ignore path).
-    let mut oms = make_oms();
+    let mut oms = make_oms_with(http.clone());
     let unknown = traded_update("UNKNOWN-1", 1);
     // The same placement with production's log shape: a JSON subscriber at
     // INFO writing to a sink, set for this thread only. Covers the
@@ -392,7 +393,7 @@ fn bench_oms_engine(c: &mut Criterion) {
                 let mut done = 0_u64;
                 while done < iters {
                     let chunk = (iters - done).min(PLACEMENTS_PER_BOOK);
-                    let mut oms = make_oms();
+                    let mut oms = make_oms_with(http.clone());
                     let start = Instant::now();
                     for _ in 0..chunk {
                         black_box(poll_ready(oms.place_order(paper_request(13))).is_ok());

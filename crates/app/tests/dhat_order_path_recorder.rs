@@ -28,7 +28,9 @@ use std::pin::pin;
 use std::task::{Context, Poll, Waker};
 
 use metrics_exporter_prometheus::{Matcher, PrometheusBuilder};
-use tickvault_common::order_types::{OrderType, OrderValidity, ProductType, TransactionType};
+use tickvault_common::order_types::{
+    OrderType, OrderUpdate, OrderValidity, ProductType, TransactionType,
+};
 use tickvault_common::types::ExchangeSegment;
 use tickvault_trading::oms::circuit_breaker::OrderCircuitBreaker;
 use tickvault_trading::oms::engine::OrderManagementSystem;
@@ -51,6 +53,15 @@ const PLACEMENT_BLOCKS_PER_ORDER: u64 = 5;
 /// Allocated once per book on its first placements, whatever their number
 /// (measured 2026-10-30: +3 at 64, 130 and 200 placements alike).
 const PLACEMENT_BLOCKS_PER_BOOK: u64 = 3;
+/// `handle_order_update` on a tracked `TRADED` fill clones `order_id` three
+/// times (book-key resolution, `FillEvent::order_id`, and the booked-baseline
+/// VWAP map entry); the Prometheus recorder (`tv_orders_filled_total`) must
+/// add exact 0 blocks (measured: 600 blocks / 9,784 B across 200 fills).
+const FILL_UPDATE_BLOCKS_PER_ORDER: u64 = 3;
+/// `handle_order_update` on a tracked `CANCELLED` update (`Confirmed -> Cancelled`)
+/// clones `order_id` once to resolve the book key; the Prometheus recorder must
+/// add exact 0 blocks.
+const CANCEL_UPDATE_BLOCKS_PER_ORDER: u64 = 1;
 /// Below the broker's 250-per-minute tier, so no placement is refused.
 const PLACEMENTS: u64 = 200;
 
@@ -78,17 +89,26 @@ impl TokenProvider for DhatTokenProvider {
     }
 }
 
-fn make_oms() -> OrderManagementSystem {
+fn make_oms_with(http: reqwest::Client) -> OrderManagementSystem {
     OrderManagementSystem::new(
-        OrderApiClient::new(
-            reqwest::Client::new(),
-            "https://api.dhan.co/v2".to_owned(),
-            "100".to_owned(),
-        ),
+        OrderApiClient::new(http, "https://api.dhan.co/v2".to_owned(), "100".to_owned()),
         OrderRateLimiter::new(u32::MAX),
         Box::new(DhatTokenProvider),
         "100".to_owned(),
     )
+}
+
+fn status_update(order_no: &str, status: &str, traded_qty: i64) -> OrderUpdate {
+    let mut update: OrderUpdate =
+        serde_json::from_str("{}").expect("OrderUpdate fields are serde-default"); // APPROVED: test
+    update.exchange = "NSE".to_owned();
+    update.segment = "D".to_owned();
+    update.order_no = order_no.to_owned();
+    update.status = status.to_owned();
+    update.traded_qty = traded_qty;
+    update.avg_traded_price = 100.0;
+    update.source = "P".to_owned();
+    update
 }
 
 fn paper_request() -> PlaceOrderRequest {
@@ -146,7 +166,9 @@ fn dhat_order_path_with_the_production_recorder() {
     metrics::set_global_recorder(recorder).expect("no recorder installed yet"); // APPROVED: test
 
     // Warm-up outside every window: each handle resolves once, the paper-trade
-    // queue and its helper thread start once (in `OrderManagementSystem::new`).
+    // queue and its helper thread start once (in `OrderManagementSystem::new`),
+    // and fill/reject terminal counters register on `warm`.
+    let http = reqwest::Client::new();
     let latency = PlacementLatency::new();
     latency.record_ns(650);
     latency.publish();
@@ -155,8 +177,18 @@ fn dhat_order_path_with_the_production_recorder() {
     let breaker = OrderCircuitBreaker::new();
     let _ = breaker.check();
     let fresh_budget = OrderBudget::new();
-    let mut warm = make_oms();
-    let _ = poll_ready(warm.place_order(paper_request()));
+    let mut warm = make_oms_with(http.clone());
+    let warm_fill_id = poll_ready(warm.place_order(paper_request())).expect("warm fill placement"); // APPROVED: test
+    let _ = warm
+        .handle_order_update(&status_update(&warm_fill_id, "TRADED", 1))
+        .expect("warm fill update"); // APPROVED: test
+    let warm_cancel_id =
+        poll_ready(warm.place_order(paper_request())).expect("warm cancel placement"); // APPROVED: test
+    let _ = warm
+        .handle_order_update(&status_update(&warm_cancel_id, "CANCELLED", 0))
+        .expect("warm cancel update"); // APPROVED: test
+    let unknown_update = status_update("UNKNOWN-DHAT-1", "TRADED", 1);
+    let _ = warm.handle_order_update(&unknown_update);
     flush_paper_trade_log();
 
     let _profiler = dhat::Profiler::builder().testing().build();
@@ -219,6 +251,27 @@ fn dhat_order_path_with_the_production_recorder() {
         BUDGET_BLOCKS,
     );
 
+    // Wave-33 H5: exact 0-alloc gate for `handle_order_update` (unknown order
+    // path) with the production Prometheus recorder installed.
+    let mut unknown_oms = make_oms_with(http.clone());
+    let (bytes, blocks) = dhat_support::measure_with_phantom_retry(
+        0,
+        0,
+        || {},
+        || {
+            for _ in 0..10_000 {
+                let res = unknown_oms.handle_order_update(std::hint::black_box(&unknown_update));
+                assert!(matches!(res, Ok(None)));
+            }
+        },
+    );
+    assert_eq!(
+        (bytes, blocks),
+        (0, 0),
+        "handle_order_update(unknown) allocated {bytes} B / {blocks} blocks WITH the production \
+         recorder over 10,000 calls (budget: exact 0 B / 0 blocks)"
+    );
+
     let (bytes, blocks) = dhat_support::measure_with_phantom_retry(
         BUDGET_BYTES,
         BUDGET_BLOCKS,
@@ -240,7 +293,8 @@ fn dhat_order_path_with_the_production_recorder() {
 
     // One fresh book per attempt (built here, outside every window), so a
     // retry after a cross-thread phantom places into an empty book again.
-    let mut books: Vec<OrderManagementSystem> = (0..3).map(|_| make_oms()).collect();
+    let mut books: Vec<OrderManagementSystem> =
+        (0..3).map(|_| make_oms_with(http.clone())).collect();
     let mut placed_books = Vec::with_capacity(3);
     let max_blocks = PLACEMENTS * PLACEMENT_BLOCKS_PER_ORDER + PLACEMENT_BLOCKS_PER_BOOK;
     let (_, blocks) = dhat_support::measure_with_phantom_retry(
@@ -270,6 +324,90 @@ fn dhat_order_path_with_the_production_recorder() {
         blocks >= PLACEMENTS * PLACEMENT_BLOCKS_PER_ORDER,
         "{blocks} blocks is below the {PLACEMENT_BLOCKS_PER_ORDER} Strings each placement \
          must allocate: the measurement did not see the placements"
+    );
+    flush_paper_trade_log();
+
+    // Wave-33 H5: exact-block (0 recorder alloc) gate for `handle_order_update`
+    // on tracked `TRADED` fills (emits `tv_orders_filled_total`) and tracked
+    // `REJECTED` updates (emits `tv_orders_rejected_total`) with the production
+    // Prometheus recorder installed.
+    let mut fill_cases: Vec<(OrderManagementSystem, Vec<OrderUpdate>)> = (0..3)
+        .map(|_| {
+            let mut oms = make_oms_with(http.clone());
+            let updates = (0..PLACEMENTS)
+                .map(|_| {
+                    let id = poll_ready(oms.place_order(paper_request())).expect("fill book place"); // APPROVED: test
+                    status_update(&id, "TRADED", 1)
+                })
+                .collect();
+            (oms, updates)
+        })
+        .collect();
+    flush_paper_trade_log();
+    let mut used_fill_cases = Vec::with_capacity(3);
+    let expected_fill_blocks = PLACEMENTS * FILL_UPDATE_BLOCKS_PER_ORDER;
+    let (_, fill_blocks) = dhat_support::measure_with_phantom_retry(
+        u64::MAX,
+        expected_fill_blocks,
+        || {},
+        || {
+            if let Some((mut oms, updates)) = fill_cases.pop() {
+                for update in &updates {
+                    let res = oms.handle_order_update(std::hint::black_box(update));
+                    assert!(
+                        matches!(res, Ok(Some(_))),
+                        "tracked TRADED update must fill"
+                    );
+                }
+                used_fill_cases.push((oms, updates));
+            }
+        },
+    );
+    assert_eq!(
+        fill_blocks, expected_fill_blocks,
+        "{PLACEMENTS} handle_order_update(TRADED) fills allocated {fill_blocks} blocks WITH \
+         the production recorder; expected exact {expected_fill_blocks} = \
+         {FILL_UPDATE_BLOCKS_PER_ORDER} order_id Strings per fill + 0 recorder allocations"
+    );
+
+    let mut cancel_cases: Vec<(OrderManagementSystem, Vec<OrderUpdate>)> = (0..3)
+        .map(|_| {
+            let mut oms = make_oms_with(http.clone());
+            let updates = (0..PLACEMENTS)
+                .map(|_| {
+                    let id =
+                        poll_ready(oms.place_order(paper_request())).expect("cancel book place"); // APPROVED: test
+                    status_update(&id, "CANCELLED", 0)
+                })
+                .collect();
+            (oms, updates)
+        })
+        .collect();
+    flush_paper_trade_log();
+    let mut used_cancel_cases = Vec::with_capacity(3);
+    let expected_cancel_blocks = PLACEMENTS * CANCEL_UPDATE_BLOCKS_PER_ORDER;
+    let (_, cancel_blocks) = dhat_support::measure_with_phantom_retry(
+        u64::MAX,
+        expected_cancel_blocks,
+        || {},
+        || {
+            if let Some((mut oms, updates)) = cancel_cases.pop() {
+                for update in &updates {
+                    let res = oms.handle_order_update(std::hint::black_box(update));
+                    assert!(
+                        matches!(res, Ok(None)),
+                        "tracked CANCELLED update returns Ok(None)"
+                    );
+                }
+                used_cancel_cases.push((oms, updates));
+            }
+        },
+    );
+    assert_eq!(
+        cancel_blocks, expected_cancel_blocks,
+        "{PLACEMENTS} handle_order_update(CANCELLED) updates allocated {cancel_blocks} blocks \
+         WITH the production recorder; expected exact {expected_cancel_blocks} = \
+         {CANCEL_UPDATE_BLOCKS_PER_ORDER} order_id String per cancel + 0 recorder allocations"
     );
     flush_paper_trade_log();
 }

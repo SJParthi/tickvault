@@ -20,30 +20,27 @@ use tickvault_core::auth::secret_manager;
 // Constants
 // ---------------------------------------------------------------------------
 
-// O(1) EXEMPT: begin — named constants, not hardcoded Duration
 /// TCP probe timeout for infrastructure services.
-const INFRA_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const INFRA_PROBE_TIMEOUT: Duration = Duration::from_secs(2); // APPROVED: named constant, not hardcoded Duration
 
 /// Maximum time to wait for `chronyc tracking` before killing the child and
 /// reporting clock skew as unavailable.
-const CHRONYC_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const CHRONYC_PROBE_TIMEOUT: Duration = Duration::from_secs(5); // APPROVED: named constant, not hardcoded Duration
 
 /// Maximum wait time for Docker services to become healthy.
-const INFRA_HEALTH_TIMEOUT: Duration = Duration::from_secs(60);
+const INFRA_HEALTH_TIMEOUT: Duration = Duration::from_secs(60); // APPROVED: named constant, not hardcoded Duration
 
 /// Maximum retries for `docker compose up -d` during startup.
 const COMPOSE_UP_MAX_RETRIES: u32 = 5;
 
 /// Initial delay between `docker compose up -d` retries.
-const COMPOSE_UP_RETRY_DELAY: Duration = Duration::from_secs(10);
+const COMPOSE_UP_RETRY_DELAY: Duration = Duration::from_secs(10); // APPROVED: named constant, not hardcoded Duration
 
 /// Maximum wait time for Docker daemon to start after launching Docker Desktop.
-const DOCKER_DAEMON_TIMEOUT: Duration = Duration::from_secs(90);
+const DOCKER_DAEMON_TIMEOUT: Duration = Duration::from_secs(90); // APPROVED: named constant, not hardcoded Duration
 
 /// Polling interval when waiting for services to become healthy.
-const INFRA_HEALTH_POLL_INTERVAL: Duration = Duration::from_secs(2);
-
-// O(1) EXEMPT: end
+const INFRA_HEALTH_POLL_INTERVAL: Duration = Duration::from_secs(2); // APPROVED: named constant, not hardcoded Duration
 
 /// Path to docker-compose file relative to project root.
 const DOCKER_COMPOSE_PATH: &str = "deploy/docker/docker-compose.yml";
@@ -124,7 +121,7 @@ pub(crate) const COMPOSE_PLUGIN_SYSTEM_PATHS: [&str; 3] = [
 const DOCKER_DESKTOP_APP_NAME: &str = "Docker";
 
 /// Host used for all local TCP reachability probes.
-// O(1) EXEMPT: localhost probe for local Docker infrastructure
+// APPROVED: localhost probe for local Docker infrastructure
 const LOCAL_HOST: &str = "127.0.0.1";
 
 /// Dashboard URLs and ports — auto-opened in browser after infrastructure starts.

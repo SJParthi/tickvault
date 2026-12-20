@@ -1446,6 +1446,8 @@ pub fn spawn_publisher(
             let mut sched = crate::hot_thread_sched::SchedPublisher::new();
             let mut minute = crate::hot_path_latency_minute::MinuteAccumulator::new();
             let mut host = crate::host_capacity_minute::HostSampler::new();
+            // APPROVED: Arc::clone once at thread spawn, cold path
+            let session_calendar = std::sync::Arc::clone(&calendar);
             let mut day = crate::host_capacity_minute::DayVerdict::with_calendar(calendar);
             loop {
                 let now = Instant::now();
@@ -1470,7 +1472,10 @@ pub fn spawn_publisher(
                 // /proc, on this thread only (cold, once a second).
                 let _published = sched.publish();
                 host.absorb_second(&sched);
-                let in_session = in_session_now() && !is_shutting_down();
+                let in_session = is_in_session_at_with_calendar(
+                    &session_calendar,
+                    chrono::Utc::now().timestamp(),
+                ) && !is_shutting_down();
                 if let Some(line) = alarm.observe(now, in_session, &readings) {
                     report_stall(&line);
                 }
@@ -1668,12 +1673,73 @@ pub fn is_in_session_secs_of_day(secs_of_day: u32) -> bool {
         .contains(&secs_of_day)
 }
 
-fn in_session_now() -> bool {
-    let now_ist = chrono::Utc::now().timestamp().saturating_add(i64::from(
-        tickvault_common::constants::IST_UTC_OFFSET_SECONDS,
-    ));
-    let secs = now_ist.rem_euclid(i64::from(tickvault_common::constants::SECONDS_PER_DAY));
-    u32::try_from(secs).is_ok_and(is_in_session_secs_of_day)
+/// Calendar-aware session check at Unix `utc_secs` (Wave-33 Attacker 3 H5):
+/// returns `true` during `[09:00, 15:40)` IST on NSE trading days (excluding
+/// weekends and NSE holidays), OR during a configured Muhurat trading session
+/// (published `session_start_ist..session_end_ist`, or fallback
+/// `[MUHURAT_PERSIST_START, MUHURAT_PERSIST_END)` when a Muhurat date has no
+/// published times). Pure, O(1).
+#[must_use]
+pub fn is_in_session_at_with_calendar(
+    calendar: &tickvault_common::trading_calendar::TradingCalendar,
+    utc_secs: i64,
+) -> bool {
+    let Some(ist) = utc_secs
+        .checked_add(i64::from(
+            tickvault_common::constants::IST_UTC_OFFSET_SECONDS,
+        ))
+        .and_then(|s| chrono::DateTime::from_timestamp(s, 0))
+    else {
+        return false;
+    };
+    let date = ist.date_naive();
+    let sod = u32::try_from(
+        ist.timestamp()
+            .rem_euclid(i64::from(tickvault_common::constants::SECONDS_PER_DAY)),
+    )
+    .unwrap_or(0);
+    if calendar.is_trading_day(date) && is_in_session_secs_of_day(sod) {
+        return true;
+    }
+    if let Some((start, end)) = calendar.muhurat_session_secs(date) {
+        return (start..end).contains(&sod);
+    }
+    calendar.is_muhurat_trading_day(date)
+        && (tickvault_common::constants::MUHURAT_PERSIST_START_SECS_OF_DAY_IST
+            ..tickvault_common::constants::MUHURAT_PERSIST_END_SECS_OF_DAY_IST)
+            .contains(&sod)
+}
+
+/// Process-wide calendar-aware session check at the current wall clock
+/// (Wave-33 Attacker 3 H5): delegates to `market_hours::is_trading_session_now()`
+/// (which consults the installed `TradingCalendar` for holidays, weekends, and
+/// published Muhurat windows) plus the fallback `[18:00, 19:30)` IST window for
+/// a Muhurat date without published times. O(1).
+#[must_use]
+pub fn is_in_session_now_calendar_aware() -> bool {
+    if tickvault_common::market_hours::is_trading_session_now() {
+        return true;
+    }
+    let Some(ist) = chrono::Utc::now()
+        .timestamp()
+        .checked_add(i64::from(
+            tickvault_common::constants::IST_UTC_OFFSET_SECONDS,
+        ))
+        .and_then(|s| chrono::DateTime::from_timestamp(s, 0))
+    else {
+        return false;
+    };
+    let date = ist.date_naive();
+    let sod = u32::try_from(
+        ist.timestamp()
+            .rem_euclid(i64::from(tickvault_common::constants::SECONDS_PER_DAY)),
+    )
+    .unwrap_or(0);
+    tickvault_common::market_hours::installed_muhurat_session_secs(date).is_none()
+        && tickvault_common::market_hours::installed_calendar_says_muhurat(date) == Some(true)
+        && (tickvault_common::constants::MUHURAT_PERSIST_START_SECS_OF_DAY_IST
+            ..tickvault_common::constants::MUHURAT_PERSIST_END_SECS_OF_DAY_IST)
+            .contains(&sod)
 }
 
 /// Writes the `HOT-PATH-STALL-01` line (paged via CloudWatch → Telegram).

@@ -744,6 +744,24 @@ pub(crate) trait ArchiveIo {
         summary: &mut ArchiveRunSummary,
     );
 
+    /// Commits the durable `verified` audit row and (when applicable) the
+    /// Brutex amend record AFTER the pre-drop recount proves the partition
+    /// unchanged and BEFORE `drop_verified` (Wave-33 Attacker 2 C1).
+    ///
+    /// Returning `false` means commit failed (and the implementation already
+    /// recorded the failure); the caller MUST withhold the drop and MUST NOT
+    /// delete the S3 object (an already-emitted audit or amend record may
+    /// reference its key).
+    fn commit_verified_records(
+        &mut self,
+        _table: &str,
+        _partition: &str,
+        _copied: &CopiedPartition,
+        _summary: &mut ArchiveRunSummary,
+    ) -> impl Future<Output = bool> + Send {
+        async { true }
+    }
+
     /// The DROP, with its audit row and counters.
     fn drop_verified(
         &mut self,
@@ -905,7 +923,8 @@ pub(crate) async fn archive_with_snapshot_gate<I: ArchiveIo>(
         note_in_flight(table, partition, "pre_drop", in_flight, summary);
         return PartitionStep::Done;
     }
-    let step = recheck_and_drop(io, table, partition, &start, &end, copied, summary).await;
+    let step =
+        recheck_and_drop_inner(io, table, partition, &start, &end, copied, summary, false).await;
     drop(hold);
     step
 }
@@ -921,14 +940,11 @@ const fn snapshot_polls_or_one(gate: SnapshotGate) -> u32 {
     }
 }
 
-/// The last-moment recount and the DROP, shared by both gates.
-///
-/// The re-read compares `count()` AND `max(ts)` with the values taken right
-/// after the export; any difference (or no answer) keeps the partition. When
-/// THIS run uploaded the object it is removed, so the next run's export (of
-/// the changed partition) is not refused as an S3 conflict forever; an object
-/// an earlier run wrote is left alone (it may be the only copy of data
-/// already dropped).
+/// The last-moment recount and the DROP for UNQUIESCED callers (`process_one`,
+/// `quarantine_copy`): runs a pre-commit recount (deleting own upload on
+/// mismatch before audit/amend), commits verified audit & Brutex amend records,
+/// then runs a second post-commit recount immediately before DROP (withholding
+/// DROP WITHOUT deleting the already-referenced S3 upload on mismatch).
 // TEST-EXEMPT: covered by test_pre_drop_recount_mismatch_keeps_and_deletes_own_upload
 pub(crate) async fn recheck_and_drop<I: ArchiveIo>(
     io: &mut I,
@@ -938,6 +954,20 @@ pub(crate) async fn recheck_and_drop<I: ArchiveIo>(
     end: &str,
     copied: CopiedPartition,
     summary: &mut ArchiveRunSummary,
+) -> PartitionStep {
+    recheck_and_drop_inner(io, table, partition, start, end, copied, summary, true).await
+}
+
+#[allow(clippy::too_many_arguments)] // APPROVED: cold archive-drop helper sharing pre-commit + optional post-commit recount across quiesced/unquiesced gates
+async fn recheck_and_drop_inner<I: ArchiveIo>(
+    io: &mut I,
+    table: &str,
+    partition: &str,
+    start: &str,
+    end: &str,
+    copied: CopiedPartition,
+    summary: &mut ArchiveRunSummary,
+    recheck_after_commit: bool,
 ) -> PartitionStep {
     // Review of the finding-11 fix (2026-11-09): the drop-tally size listing
     // runs HERE, before the recount, so the recount stays the last query
@@ -993,6 +1023,67 @@ pub(crate) async fn recheck_and_drop<I: ArchiveIo>(
                 summary,
             );
             return PartitionStep::Done;
+        }
+    }
+    // Wave-33 Attacker 2 C1: commit verified audit row and Brutex amend record
+    // ONLY AFTER the pre-drop recount proves the partition unchanged (and while
+    // the quiesce lock is held on snapshot-gate tables), and BEFORE DROP. If
+    // commit fails, withhold the drop and NEVER call `delete_own_upload`: once
+    // an audit or amend record may reference `copied.s3_key`, the object must
+    // remain durable in S3.
+    if !io
+        .commit_verified_records(table, partition, &copied, summary)
+        .await
+    {
+        metrics::counter!("tv_partition_drop_withheld_total").increment(1);
+        return PartitionStep::Done;
+    }
+    if recheck_after_commit {
+        // Wave-33 Reviewer 3 #3: for unquiesced tables (`process_one`), re-verify
+        // `count()` and `max(ts)` immediately AFTER `commit_verified_records` and
+        // BEFORE `drop_verified` so an unquiesced write landing during audit/amend
+        // commit cannot be silently dropped. Because an audit or amend record now
+        // references `copied.s3_key`, a mismatch or unavailable recount here
+        // withholds DROP and MUST NOT call `io.delete_own_upload(...)` (C1).
+        let post_commit_recheck = io.recount_range(table, start, end).await;
+        match post_commit_recheck {
+            Some(ref now)
+                if Some(now) == copied.verified_tally.as_ref() && now.rows == copied.proof.rows => {
+            }
+            other => {
+                let verified_max = copied
+                    .verified_tally
+                    .as_ref()
+                    .and_then(|t| t.max_ts.clone())
+                    .unwrap_or_default();
+                let detail = match other {
+                    Some(now) => format!(
+                        "partition CHANGED during verified-record commit (before drop): verified {} \
+                         rows (max ts '{verified_max}'), now {} rows (max ts '{}') — a writer \
+                         touched this partition while audit/amend records were committing. The \
+                         partition is KEPT, the already-referenced S3 object is preserved, and it \
+                         is re-exported next run",
+                        copied.proof.rows,
+                        now.rows,
+                        now.max_ts.unwrap_or_default()
+                    ),
+                    None => format!(
+                        "post-commit pre-drop recount UNAVAILABLE (verified {} rows) — cannot prove \
+                         the partition stayed unchanged during audit/amend commit, so the drop is \
+                         withheld, the S3 object is preserved, and it is retried next run",
+                        copied.proof.rows
+                    ),
+                };
+                metrics::counter!("tv_partition_drop_withheld_total").increment(1);
+                io.note_failure(
+                    table,
+                    partition,
+                    ArchiveOutcome::CountMismatch,
+                    &detail,
+                    summary,
+                );
+                return PartitionStep::Done;
+            }
         }
     }
     io.drop_verified(copied, summary).await;
@@ -2747,6 +2838,7 @@ mod tests {
             max_target_after_hold: i64,
         },
         Recount,
+        CommitVerified,
         Delete(String),
         Failure(ArchiveOutcome),
         Drop {
@@ -2767,10 +2859,13 @@ mod tests {
         hold_available: bool,
         in_flight: Vec<InFlightVerdict>,
         recount_rows: Option<u64>,
+        post_commit_recount: Option<Option<RangeTally>>,
         uploaded_this_run: bool,
         probe_fails: bool,
         audit_suspended: bool,
         suspend_audit_after_copy: bool,
+        commit_verified_fails: bool,
+        committed_verified: bool,
         held: bool,
         max_target_after_hold: i64,
         events: Vec<Event>,
@@ -2788,10 +2883,13 @@ mod tests {
                 hold_available: true,
                 in_flight: Vec::new(),
                 recount_rows: Some(3),
+                post_commit_recount: None,
                 uploaded_this_run: true,
                 probe_fails: false,
                 audit_suspended: false,
                 suspend_audit_after_copy: false,
+                commit_verified_fails: false,
+                committed_verified: false,
                 held: false,
                 max_target_after_hold: 0,
                 events: Vec::new(),
@@ -2895,6 +2993,11 @@ mod tests {
 
         async fn recount_range(&mut self, _t: &str, _s: &str, _e: &str) -> Option<RangeTally> {
             self.events.push(Event::Recount);
+            if self.committed_verified
+                && let Some(ref override_tally) = self.post_commit_recount
+            {
+                return override_tally.clone();
+            }
             self.recount_rows.map(tally)
         }
 
@@ -2913,6 +3016,28 @@ mod tests {
         ) {
             summary.failed += 1;
             self.events.push(Event::Failure(outcome));
+        }
+
+        async fn commit_verified_records(
+            &mut self,
+            table: &str,
+            partition: &str,
+            _copied: &CopiedPartition,
+            summary: &mut ArchiveRunSummary,
+        ) -> bool {
+            self.events.push(Event::CommitVerified);
+            if self.commit_verified_fails {
+                self.note_failure(
+                    table,
+                    partition,
+                    ArchiveOutcome::AuditFailed,
+                    "simulated audit/amend failure",
+                    summary,
+                );
+                return false;
+            }
+            self.committed_verified = true;
+            true
         }
 
         async fn drop_verified(
@@ -3218,6 +3343,185 @@ mod tests {
         assert_eq!(summary_pre.dropped, 0);
         assert_eq!(io_pre.count(|e| matches!(e, Event::Copy { .. })), 0);
         assert_eq!(io_pre.count(|e| matches!(e, Event::Drop { .. })), 0);
+    }
+
+    /// Wave-33 Attacker 2 C1: pre-drop recount runs BEFORE `commit_verified_records`
+    /// (verified audit + Brutex amend), and `delete_own_upload` ONLY runs when
+    /// recount fails BEFORE any audit/amend record references the S3 key. Once
+    /// `commit_verified_records` is entered, failure withholds DROP and NEVER
+    /// deletes the S3 object.
+    #[tokio::test]
+    async fn test_wave33_c1_recount_precedes_audit_amend_and_commit_failure_never_deletes() {
+        // 1. Happy path: Copy < Recount(pre-commit) < CommitVerified < Recount(pre-drop) < Drop.
+        let mut io = FakeIo::new();
+        let (step, summary) = run(&mut io, 5).await;
+        assert_eq!(step, PartitionStep::Done);
+        assert_eq!(summary.dropped, 1);
+        let copy = io
+            .events
+            .iter()
+            .position(|e| matches!(e, Event::Copy { .. }));
+        let recounts: Vec<usize> = io
+            .events
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, e)| (*e == Event::Recount).then_some(idx))
+            .collect();
+        assert_eq!(
+            recounts.len(),
+            1,
+            "quiesced snapshot gate runs one pre-commit recount under the held lock: {:?}",
+            io.events
+        );
+        let recount_before_commit = Some(recounts[0]);
+        let commit = io.events.iter().position(|e| *e == Event::CommitVerified);
+        let drop_pos = io
+            .events
+            .iter()
+            .position(|e| matches!(e, Event::Drop { .. }));
+        assert!(
+            copy < recount_before_commit && recount_before_commit < commit && commit < drop_pos,
+            "expected Copy < Recount < CommitVerified < Drop, got {:?}",
+            io.events
+        );
+
+        // 2. Recount mismatch: Delete runs, CommitVerified NEVER runs.
+        let mut io_mismatch = FakeIo::new();
+        io_mismatch.recount_rows = Some(99);
+        let (step_m, summary_m) = run(&mut io_mismatch, 5).await;
+        assert_eq!(step_m, PartitionStep::Done);
+        assert_eq!(summary_m.dropped, 0);
+        assert_eq!(summary_m.failed, 1);
+        assert!(
+            !io_mismatch.events.contains(&Event::CommitVerified),
+            "recount failure must abort BEFORE audit/amend emission: {:?}",
+            io_mismatch.events
+        );
+        assert!(
+            io_mismatch
+                .events
+                .contains(&Event::Delete("cold/key".to_string())),
+            "stale upload may be deleted because no audit/amend referenced it"
+        );
+
+        // 3. CommitVerified failure: Drop withheld AND Delete NEVER runs even
+        //    when this run uploaded the S3 object.
+        let mut io_fail = FakeIo::new();
+        io_fail.commit_verified_fails = true;
+        io_fail.uploaded_this_run = true;
+        let (step_f, summary_f) = run(&mut io_fail, 5).await;
+        assert_eq!(step_f, PartitionStep::Done);
+        assert_eq!(summary_f.dropped, 0);
+        assert_eq!(summary_f.failed, 1);
+        assert!(io_fail.events.contains(&Event::CommitVerified));
+        assert_eq!(
+            io_fail.count(|e| matches!(e, Event::Delete(_))),
+            0,
+            "S3 key must NEVER be deleted once commit_verified_records ran"
+        );
+        assert_eq!(io_fail.count(|e| matches!(e, Event::Drop { .. })), 0);
+    }
+
+    /// Wave-33 Reviewer 3 #3: on unquiesced tables (`recheck_and_drop` called
+    /// by `process_one`), a late write landing during `commit_verified_records`
+    /// (row count change, `max(ts)` change, or unavailable post-commit recount)
+    /// MUST withhold DROP with `ArchiveOutcome::CountMismatch` AND MUST NOT
+    /// delete the already-referenced S3 upload.
+    #[tokio::test]
+    async fn test_wave33_r3_post_commit_recount_mismatch_withholds_drop_without_deleting_upload() {
+        // First prove the happy path runs BOTH recounts in strict order:
+        // Recount(pre-commit) < CommitVerified < Recount(post-commit) < Drop.
+        {
+            let mut io = FakeIo::new();
+            io.uploaded_this_run = true;
+            let mut summary = ArchiveRunSummary::default();
+            let copied = io
+                .copy_and_verify("ticks", "2026-11-07", "", "", &mut summary)
+                .await
+                .expect("copied");
+            let step =
+                recheck_and_drop(&mut io, "ticks", "2026-11-07", "", "", copied, &mut summary)
+                    .await;
+            assert_eq!(step, PartitionStep::Done);
+            assert_eq!(summary.dropped, 1);
+            let recounts: Vec<usize> = io
+                .events
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, e)| (*e == Event::Recount).then_some(idx))
+                .collect();
+            let commit = io.events.iter().position(|e| *e == Event::CommitVerified);
+            let drop_pos = io
+                .events
+                .iter()
+                .position(|e| matches!(e, Event::Drop { .. }));
+            assert_eq!(
+                recounts.len(),
+                2,
+                "unquiesced path runs 2 recounts: {:?}",
+                io.events
+            );
+            assert!(
+                Some(recounts[0]) < commit
+                    && commit < Some(recounts[1])
+                    && Some(recounts[1]) < drop_pos,
+                "expected Recount(pre) < CommitVerified < Recount(post) < Drop, got {:?}",
+                io.events
+            );
+        }
+
+        for (label, post_tally) in [
+            ("row count grew during commit", Some(tally(4))),
+            (
+                "max_ts advanced during commit",
+                Some(RangeTally {
+                    rows: 3,
+                    max_ts: Some("2026-11-07T10:59:59.500000Z".to_string()),
+                }),
+            ),
+            ("post-commit recount unavailable", None),
+        ] {
+            let mut io = FakeIo::new();
+            io.uploaded_this_run = true;
+            io.post_commit_recount = Some(post_tally);
+            let mut summary = ArchiveRunSummary::default();
+            let copied = io
+                .copy_and_verify("ticks", "2026-11-07", "", "", &mut summary)
+                .await
+                .expect("copied");
+            let step =
+                recheck_and_drop(&mut io, "ticks", "2026-11-07", "", "", copied, &mut summary)
+                    .await;
+            assert_eq!(step, PartitionStep::Done, "{label}");
+            assert_eq!(summary.dropped, 0, "{label}: drop must be withheld");
+            assert_eq!(summary.failed, 1, "{label}: failure must be recorded");
+            assert_eq!(
+                io.count(|e| *e == Event::Recount),
+                2,
+                "{label}: both pre-commit and post-commit recounts must run: {:?}",
+                io.events
+            );
+            assert!(
+                io.events.contains(&Event::CommitVerified),
+                "{label}: commit ran before the second recount"
+            );
+            assert!(
+                io.events
+                    .contains(&Event::Failure(ArchiveOutcome::CountMismatch)),
+                "{label}: must record ArchiveOutcome::CountMismatch: {:?}",
+                io.events
+            );
+            assert_eq!(
+                io.count(|e| matches!(e, Event::Drop { .. })),
+                0,
+                "{label}: DROP must never execute on post-commit mismatch"
+            );
+            assert_eq!(
+                io.count(|e| matches!(e, Event::Delete(_))),
+                0,
+                "{label}: S3 upload referenced by committed audit/amend must NEVER be deleted"
+            );
+        }
     }
 }
 

@@ -23,7 +23,7 @@
 //! single-`$` USD renders, and the `{'ok': True, 'mtd_usd': .., 'pct': ..}`
 //! return shape (plus `source`).
 
-use chrono::{Datelike, Duration, NaiveDate, Utc};
+use chrono::{DateTime, Datelike, Duration, NaiveDate, Utc};
 use lambda_runtime::Error;
 use serde_json::{Value, json};
 use tracing::info;
@@ -175,6 +175,45 @@ pub fn render_digest(today_utc: NaiveDate, mtd_usd: f64) -> (String, f64) {
     (lines.join("\n"), pct)
 }
 
+/// Shown instead of bogus `🔴 100%` / `10×` EOM projections when AWS Budgets
+/// `LastUpdatedTime` still points at an earlier UTC billing month (e.g. >48 h
+/// lag extending onto UTC day 3+).
+pub const PRIOR_MONTH_LAG_NOTE: &str = "_Note_: AWS Budgets has not refreshed for this UTC billing month yet; MTD and EOM forecast are pending";
+
+/// Render the Telegram digest body + `% of budget` from a full
+/// [`crate::budget_spend::SpendReading`].
+///
+/// When `reading.last_updated_unix_secs` proves the figure still belongs to an
+/// earlier UTC billing month ([`crate::budget_spend::is_from_earlier_utc_month`]),
+/// renders a neutral pending notice instead of mislabeling last month's final
+/// total as this month's MTD spend (which would otherwise emit bogus
+/// `🔴 100%` / `10×` EOM forecasts on UTC day 3+ during AWS Budgets lag).
+pub fn render_digest_for_reading(
+    now_utc: DateTime<Utc>,
+    reading: crate::budget_spend::SpendReading,
+) -> (String, f64) {
+    let today_utc = now_utc.date_naive();
+    if crate::budget_spend::is_from_earlier_utc_month(reading.last_updated_unix_secs, now_utc) {
+        let ceiling = crate::hard_stop_guard::effective_budget_kill_usd(
+            BUDGET_USD,
+            today_utc.year(),
+            today_utc.month(),
+        );
+        let m = month_math(today_utc, 0.0);
+        let lines = [
+            "⏳ *AWS Cost — tickvault*".to_string(),
+            "_This month_:  pending (AWS Budgets still showing prior UTC month)".to_string(),
+            format!("_Of ${ceiling:.0} stop-budget_: pending"),
+            "_Forecast EOM_: pending".to_string(),
+            format!("_Days left_:   {}", m.days_remaining),
+            format!("Rupee estimates use ₹{INR_PER_USD}/USD. AWS budget totals include tax."),
+            PRIOR_MONTH_LAG_NOTE.to_string(),
+        ];
+        return (lines.join("\n"), 0.0);
+    }
+    render_digest(today_utc, reading.actual_usd)
+}
+
 /// The success return — legacy parity: `{'ok': True, 'mtd_usd': .., 'pct': ..}`,
 /// plus the spend source (`budgets`).
 pub fn success_result(mtd_usd: f64, pct: f64) -> Value {
@@ -197,13 +236,15 @@ pub async fn handle(_event: Value) -> Result<Value, Error> {
         .map_err(|_| Error::from("ALERTS_TOPIC_ARN env var is missing"))?;
     let coords = crate::budget_spend::budget_coordinates_from_env().map_err(Error::from)?;
 
-    let today_utc = Utc::now().date_naive();
+    let now_utc = Utc::now();
     let budgets = crate::clients::budgets_us_east_1().await;
-    let mtd_usd = crate::budget_spend::describe_actual_spend(&budgets, &coords)
+    let reading = crate::budget_spend::describe_spend_reading(&budgets, &coords)
         .await
         .map_err(Error::from)?;
+    let stale_prior_month =
+        crate::budget_spend::is_from_earlier_utc_month(reading.last_updated_unix_secs, now_utc);
 
-    let (message, pct) = render_digest(today_utc, mtd_usd);
+    let (message, pct) = render_digest_for_reading(now_utc, reading);
 
     let config = crate::clients::sdk_config().await;
     let sns = crate::clients::sns(&config);
@@ -214,13 +255,24 @@ pub async fn handle(_event: Value) -> Result<Value, Error> {
         .send()
         .await?;
     info!(
-        mtd_usd,
+        mtd_usd = reading.actual_usd,
         pct,
+        stale_prior_month,
         source = crate::budget_spend::SPEND_SOURCE,
         "daily budget digest published"
     );
 
-    Ok(success_result(mtd_usd, pct))
+    if stale_prior_month {
+        Ok(json!({
+            "ok": true,
+            "mtd_usd": Value::Null,
+            "pct": pct,
+            "stale_prior_month": true,
+            "source": crate::budget_spend::SPEND_SOURCE,
+        }))
+    } else {
+        Ok(success_result(reading.actual_usd, pct))
+    }
 }
 
 #[cfg(test)]
@@ -388,5 +440,49 @@ mod tests {
         assert_eq!(emoji_for_pct(50.0), "🟡");
         assert_eq!(emoji_for_pct(80.0), "🟠");
         assert_eq!(emoji_for_pct(100.0), "🔴");
+    }
+
+    #[test]
+    fn test_render_digest_for_reading_suppresses_prior_month_lag_on_day_3_plus() {
+        use chrono::TimeZone;
+        let jan_3 = Utc.with_ymd_and_hms(2027, 1, 3, 4, 0, 0).single().unwrap();
+        // APPROVED: exact test epoch timestamp in f64.
+        #[allow(clippy::cast_precision_loss)]
+        let dec_31_stamp = Utc
+            .with_ymd_and_hms(2026, 12, 31, 23, 30, 0)
+            .single()
+            .unwrap()
+            .timestamp() as f64;
+        let reading = crate::budget_spend::SpendReading {
+            actual_usd: 54.0,
+            last_updated_unix_secs: Some(dec_31_stamp),
+        };
+        let (msg, pct) = render_digest_for_reading(jan_3, reading);
+        assert_eq!(pct, 0.0);
+        assert!(msg.starts_with("⏳ *AWS Cost — tickvault*"), "{msg}");
+        assert!(!msg.contains("🔴"), "must not emit bogus red alert: {msg}");
+        assert!(!msg.contains("100%"), "must not emit bogus 100%: {msg}");
+        assert!(msg.contains(PRIOR_MONTH_LAG_NOTE), "{msg}");
+        assert!(msg.contains("_Forecast EOM_: pending"), "{msg}");
+
+        // Current-month timestamp renders normally.
+        // APPROVED: exact test epoch timestamp in f64.
+        #[allow(clippy::cast_precision_loss)]
+        let jan_3_stamp = Utc
+            .with_ymd_and_hms(2027, 1, 3, 2, 0, 0)
+            .single()
+            .unwrap()
+            .timestamp() as f64;
+        let current = crate::budget_spend::SpendReading {
+            actual_usd: 5.4,
+            last_updated_unix_secs: Some(jan_3_stamp),
+        };
+        let (msg_cur, pct_cur) = render_digest_for_reading(jan_3, current);
+        assert!(
+            msg_cur.starts_with("🟢 *AWS Cost — tickvault*"),
+            "{msg_cur}"
+        );
+        assert!((pct_cur - 10.0).abs() < 1e-9);
+        assert!(!msg_cur.contains(PRIOR_MONTH_LAG_NOTE), "{msg_cur}");
     }
 }

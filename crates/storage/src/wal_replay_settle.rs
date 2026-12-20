@@ -535,11 +535,18 @@ impl SettleState {
             wm.add_unapplied_range(lo, hi);
         }
         wm.persist_now();
-        let marked_on_disk = AppliedSnapshot::load(wal_dir).is_none_or(|snap| {
-            ranges
+        let marked_on_disk = match AppliedSnapshot::load_quiet(wal_dir) {
+            // ENOENT: no watermark file on disk, so replay reads every segment in full.
+            Ok(None) => true,
+            // Watermark file exists: EVERY recovered segment's FULL sequence range
+            // must be durably covered as unapplied on disk (never mere overlap).
+            Ok(Some(snap)) => ranges
                 .iter()
-                .all(|&(lo, hi)| snap.range_has_unapplied(lo, hi))
-        });
+                .all(|&(lo, hi)| snap.range_is_fully_unapplied(lo, hi)),
+            // EIO / unreadable / corrupt watermark read: fail closed and keep
+            // segments in settling/ so a later readable boot cannot skip them.
+            Err(_) => false,
+        };
         if !marked_on_disk {
             self.hold(leftovers.len() as u64, "recovery_marks_not_persisted");
             return 0;
@@ -1828,5 +1835,34 @@ mod tests {
             }
             drop(std::fs::remove_dir_all(&dir));
         }
+    }
+
+    /// Wave-33 Attacker 2 C2: when `applied.tvaw` cannot be read (EISDIR/EIO)
+    /// during `SettleState::recover`, recover MUST fail closed and hold the
+    /// leftovers in `settling/` rather than treating the read failure as ENOENT.
+    #[test]
+    fn test_wave33_c2_recover_fails_closed_when_watermark_unreadable() {
+        let dir = tmp("wave33-c2-eisdir");
+        let settling = dir.join(SETTLING_SUBDIR);
+        std::fs::create_dir_all(&settling).expect("mkdir settling"); // APPROVED: test-only
+        segment(&settling, 0, 5);
+        // Make `applied.tvaw` a directory so both persist_now() and load_quiet()
+        // fail with EISDIR (non-NotFound I/O error).
+        std::fs::create_dir_all(dir.join(crate::wal_applied_watermark::APPLIED_WATERMARK_FILE))
+            .expect("mkdir blocker"); // APPROVED: test-only
+
+        let wm = AppliedWatermark::new_for_tests();
+        let mut st = SettleState::new();
+        assert_eq!(
+            st.recover(&dir, &wm),
+            0,
+            "C2: non-NotFound error reading applied.tvaw must fail closed and recover 0 segments"
+        );
+        assert!(
+            st.held,
+            "C2: unreadable applied.tvaw must hold SettleState so leftovers stay in settling/"
+        );
+        assert_eq!(names(&settling), 1);
+        drop(std::fs::remove_dir_all(&dir));
     }
 }

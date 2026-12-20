@@ -591,6 +591,16 @@ impl UnappliedRanges {
         lo <= hi && self.as_slice().iter().any(|&(a, b)| a <= hi && lo <= b)
     }
 
+    /// `true` when one held range completely covers `[lo, hi]` (`a <= lo && hi <= b`).
+    /// Because held ranges are normalized (sorted, disjoint, and non-adjacent),
+    /// `[lo, hi]` is fully covered by the union of held ranges if and only if a
+    /// single slot spans `[lo, hi]`. O(32), no allocation.
+    #[must_use]
+    pub fn covers_range(&self, lo: u64, hi: u64) -> bool {
+        // O(1) EXEMPT: bounded by UNAPPLIED_RANGE_SLOTS (32), boot-time settle recovery
+        lo <= hi && self.as_slice().iter().any(|&(a, b)| a <= lo && hi <= b)
+    }
+
     /// Removes every sequence below `seq`: a range wholly below it goes, a
     /// range straddling it starts at `seq`. Returns whether coverage changed.
     /// O(32), no allocation.

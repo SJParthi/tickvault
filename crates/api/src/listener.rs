@@ -56,10 +56,122 @@ const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(ACCEPT_ERROR_BACKOF
 /// HTTP header terminator `\r\n\r\n` packed big-endian for O(1) matching.
 const HEADER_TERMINATOR_BE: u32 = u32::from_be_bytes(*b"\r\n\r\n");
 
+/// Bare-LF HTTP header terminator `\n\n` (matched by `hyper 1.8.1` / `httparse`).
+const BARE_LF_TERMINATOR_MASK: u32 = 0x0000_FFFF;
+const BARE_LF_TERMINATOR_BE: u32 = ((b'\n' as u32) << 8) | (b'\n' as u32);
+
+/// Mixed LF + CRLF HTTP header terminator `\n\r\n` (accepted by `httparse`).
+const LF_CRLF_TERMINATOR_MASK: u32 = 0x00FF_FFFF;
+const LF_CRLF_TERMINATOR_BE: u32 = ((b'\n' as u32) << 16) | ((b'\r' as u32) << 8) | (b'\n' as u32);
+
 /// Maximum leading empty CRLF bytes tolerated before the HTTP request-line
 /// (RFC 9112 §2.2 permits at most one empty line; 8 bytes covers two CRLF
 /// pairs while rejecting CRLF-flood probes in O(1)).
 const MAX_LEADING_CRLF_BYTES: u8 = 8;
+
+/// Length of the fixed stack buffer used to classify an HTTP request method
+/// prefix (`GET `, `HEAD `, `DELETE `, `OPTIONS ` — longest is 8 bytes).
+const REQ_METHOD_PREFIX_LEN: usize = 8;
+
+/// Byte-by-byte O(1), zero-allocation header line state machine detecting
+/// whether the current HTTP/1.x request declares a request body via a non-zero
+/// `Content-Length` (`'1'..='9'`) or any `Transfer-Encoding` header
+/// (Wave-33 Reviewer 4 #4 — closes the 256-permit Slowloris DoS bypass).
+#[derive(Clone, Copy, Default)]
+enum BodyHeaderScanState {
+    /// Still on the request line or skipping an unrelated header line.
+    #[default]
+    SkipToLf,
+    /// At column 0 of a header line (immediately after `\n`).
+    LineStart,
+    /// Matching lowercase ASCII `content-length:` at byte index `pos`.
+    MatchCl(u8),
+    /// Scanning a `content-length:` value until `\n` for any non-zero digit.
+    ClValue,
+    /// Matching lowercase ASCII `transfer-encoding:` at byte index `pos`.
+    MatchTe(u8),
+}
+
+#[derive(Clone, Copy, Default)]
+struct HeaderBodyScanner {
+    state: BodyHeaderScanState,
+    has_body: bool,
+}
+
+impl HeaderBodyScanner {
+    const CL_PREFIX: &'static [u8] = b"content-length:";
+    const TE_PREFIX: &'static [u8] = b"transfer-encoding:";
+
+    #[inline]
+    fn reset(&mut self) {
+        self.state = BodyHeaderScanState::SkipToLf;
+        self.has_body = false;
+    }
+
+    #[inline]
+    const fn has_body(self) -> bool {
+        self.has_body
+    }
+
+    #[inline]
+    fn push(&mut self, byte: u8) {
+        if self.has_body {
+            return;
+        }
+        if byte == b'\n' {
+            self.state = BodyHeaderScanState::LineStart;
+            return;
+        }
+        match self.state {
+            BodyHeaderScanState::SkipToLf => {}
+            BodyHeaderScanState::LineStart => {
+                let lc = byte.to_ascii_lowercase();
+                if lc == b'c' {
+                    self.state = BodyHeaderScanState::MatchCl(1);
+                } else if lc == b't' {
+                    self.state = BodyHeaderScanState::MatchTe(1);
+                } else {
+                    self.state = BodyHeaderScanState::SkipToLf;
+                }
+            }
+            BodyHeaderScanState::MatchCl(pos) => {
+                if Self::CL_PREFIX
+                    .get(usize::from(pos))
+                    .is_some_and(|&expected| byte.to_ascii_lowercase() == expected)
+                {
+                    let next = pos.saturating_add(1);
+                    self.state = if usize::from(next) == Self::CL_PREFIX.len() {
+                        BodyHeaderScanState::ClValue
+                    } else {
+                        BodyHeaderScanState::MatchCl(next)
+                    };
+                } else {
+                    self.state = BodyHeaderScanState::SkipToLf;
+                }
+            }
+            BodyHeaderScanState::ClValue => {
+                if matches!(byte, b'1'..=b'9') {
+                    self.has_body = true;
+                }
+            }
+            BodyHeaderScanState::MatchTe(pos) => {
+                if Self::TE_PREFIX
+                    .get(usize::from(pos))
+                    .is_some_and(|&expected| byte.to_ascii_lowercase() == expected)
+                {
+                    let next = pos.saturating_add(1);
+                    if usize::from(next) == Self::TE_PREFIX.len() {
+                        self.has_body = true;
+                    } else {
+                        self.state = BodyHeaderScanState::MatchTe(next);
+                    }
+                } else {
+                    self.state = BodyHeaderScanState::SkipToLf;
+                }
+            }
+        }
+    }
+}
 
 /// A [`TcpStream`] guarded by an [`OwnedSemaphorePermit`], an initial HTTP
 /// header read deadline, a bounded keep-alive idle deadline between requests,
@@ -67,8 +179,10 @@ const MAX_LEADING_CRLF_BYTES: u8 = 8;
 ///
 /// The permit is automatically returned to the listener semaphore on `Drop`.
 /// The deadline clears only after at least one non-CRLF request-line byte AND
-/// `\r\n\r\n` have been observed (Wave-28 API-C1), and re-arms to a bounded
-/// idle timeout once the response writes/flushes.
+/// a header terminator (`\r\n\r\n`, `\n\n`, or `\n\r\n`) have been observed
+/// (Wave-28 API-C1 / Wave-33 M8), and re-arms to a bounded idle timeout once
+/// the response writes/flushes unless a pipelined request's headers already
+/// arrived on the stream.
 pub struct HeaderTimeoutStream {
     inner: TcpStream,
     _permit: OwnedSemaphorePermit,
@@ -81,6 +195,28 @@ pub struct HeaderTimeoutStream {
     seen_non_crlf: bool,
     leading_crlf_bytes: u8,
     header_tail: u32,
+    /// First 8 non-leading-CRLF bytes of the current HTTP request line
+    /// (O(1) stack storage) to identify bodyless methods (`GET `, `HEAD `,
+    /// `DELETE `, `OPTIONS `) that may be followed immediately by pipelined
+    /// request headers on the same TCP read (Wave-33 M8).
+    req_method: [u8; REQ_METHOD_PREFIX_LEN],
+    req_method_len: u8,
+    /// O(1) tracker for non-zero `Content-Length` or `Transfer-Encoding` in
+    /// the current request's header block (reset when header block completes).
+    req_body_scanner: HeaderBodyScanner,
+    /// Number of complete pipelined request header blocks already read from
+    /// TCP while earlier responses were still being written.
+    pipelined_complete: u16,
+    /// Whether bytes arriving after the current headers are scanned as
+    /// pipelined HTTP request headers (true only after a bodyless request with
+    /// no non-zero `Content-Length` and no `Transfer-Encoding`).
+    pipe_scanning: bool,
+    pipe_seen_non_crlf: bool,
+    pipe_leading_crlf_bytes: u8,
+    pipe_header_tail: u32,
+    pipe_method: [u8; REQ_METHOD_PREFIX_LEN],
+    pipe_method_len: u8,
+    pipe_body_scanner: HeaderBodyScanner,
     /// First 13 bytes of the current outgoing HTTP response status line
     /// (`HTTP/1.x 1dd ` / `HTTP/1.x 1dd\r`), captured in O(1) stack storage so
     /// split writes and `1xx` interim responses are classified identically to
@@ -109,6 +245,17 @@ impl HeaderTimeoutStream {
             seen_non_crlf: false,
             leading_crlf_bytes: 0,
             header_tail: 0,
+            req_method: [0u8; REQ_METHOD_PREFIX_LEN],
+            req_method_len: 0,
+            req_body_scanner: HeaderBodyScanner::default(),
+            pipelined_complete: 0,
+            pipe_scanning: false,
+            pipe_seen_non_crlf: false,
+            pipe_leading_crlf_bytes: 0,
+            pipe_header_tail: 0,
+            pipe_method: [0u8; REQ_METHOD_PREFIX_LEN],
+            pipe_method_len: 0,
+            pipe_body_scanner: HeaderBodyScanner::default(),
             resp_prefix: [0u8; 13],
             resp_prefix_len: 0,
             resp_header_tail: 0,
@@ -116,10 +263,108 @@ impl HeaderTimeoutStream {
         }
     }
 
-    /// Returns `true` once the initial `\r\n\r\n` header terminator has arrived.
+    /// Returns `true` once the initial HTTP header terminator has arrived.
     #[must_use]
     pub fn headers_received(&self) -> bool {
         self.headers_done
+    }
+
+    /// Returns `true` when the sliding 4-byte header tail ends with a valid
+    /// HTTP/1.x header terminator accepted by `hyper` / `httparse`:
+    /// `\r\n\r\n`, bare-LF `\n\n` (covers `\r\n\n`), or mixed `\n\r\n`. O(1).
+    #[inline]
+    #[must_use]
+    const fn is_header_terminator(tail: u32) -> bool {
+        tail == HEADER_TERMINATOR_BE
+            || (tail & BARE_LF_TERMINATOR_MASK) == BARE_LF_TERMINATOR_BE
+            || (tail & LF_CRLF_TERMINATOR_MASK) == LF_CRLF_TERMINATOR_BE
+    }
+
+    /// Returns `true` when the captured request-line prefix starts with a
+    /// bodyless HTTP method (`GET `, `HEAD `, `DELETE `, `OPTIONS `), meaning
+    /// bytes immediately following its header terminator belong to pipelined
+    /// request headers rather than a request body (when no non-zero
+    /// `Content-Length` or `Transfer-Encoding` header was declared). Pure, O(1).
+    #[inline]
+    #[must_use]
+    fn is_bodyless_method(prefix: &[u8; REQ_METHOD_PREFIX_LEN], len: u8) -> bool {
+        let slice = &prefix[..usize::from(len).min(REQ_METHOD_PREFIX_LEN)];
+        slice.starts_with(b"GET ")
+            || slice.starts_with(b"HEAD ")
+            || slice.starts_with(b"DELETE ")
+            || slice.starts_with(b"OPTIONS ")
+    }
+
+    /// Returns `true` when the captured request-line prefix starts with a known
+    /// HTTP method token (`GET `, `POST `, `PUT `, `DELETE `, `HEAD `,
+    /// `OPTIONS `, `PATCH `). Pure, O(1).
+    #[inline]
+    #[must_use]
+    fn is_known_http_method(prefix: &[u8; REQ_METHOD_PREFIX_LEN], len: u8) -> bool {
+        let slice = &prefix[..usize::from(len).min(REQ_METHOD_PREFIX_LEN)];
+        slice.starts_with(b"GET ")
+            || slice.starts_with(b"POST ")
+            || slice.starts_with(b"PUT ")
+            || slice.starts_with(b"DELETE ")
+            || slice.starts_with(b"HEAD ")
+            || slice.starts_with(b"OPTIONS ")
+            || slice.starts_with(b"PATCH ")
+    }
+
+    /// Scans trailing bytes after a bodyless request's headers for pipelined
+    /// HTTP requests so their headers are accounted for before Response 1
+    /// flushes and a pipelined `POST` body starting with whitespace/CRLF is
+    /// never misclassified as a leading-CRLF flood (Wave-33 M8). O(len), zero alloc.
+    fn scan_pipelined_bytes(&mut self, bytes: &[u8]) -> io::Result<()> {
+        for &byte in bytes {
+            if !self.pipe_scanning {
+                return Ok(());
+            }
+            if !self.pipe_seen_non_crlf {
+                if byte == b'\r' || byte == b'\n' {
+                    self.pipe_leading_crlf_bytes = self.pipe_leading_crlf_bytes.saturating_add(1);
+                    if self.pipe_leading_crlf_bytes > MAX_LEADING_CRLF_BYTES {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "excessive leading CRLF before HTTP request line",
+                        ));
+                    }
+                    continue;
+                }
+                self.pipe_seen_non_crlf = true;
+            }
+            let mlen = usize::from(self.pipe_method_len);
+            if mlen < REQ_METHOD_PREFIX_LEN {
+                self.pipe_method[mlen] = byte;
+                self.pipe_method_len = self.pipe_method_len.saturating_add(1);
+            }
+            self.pipe_body_scanner.push(byte);
+            self.pipe_header_tail = (self.pipe_header_tail << 8) | u32::from(byte);
+            if Self::is_header_terminator(self.pipe_header_tail) {
+                let known_method =
+                    Self::is_known_http_method(&self.pipe_method, self.pipe_method_len);
+                let bodyless = known_method
+                    && Self::is_bodyless_method(&self.pipe_method, self.pipe_method_len)
+                    && !self.pipe_body_scanner.has_body();
+                if known_method {
+                    self.pipelined_complete = self.pipelined_complete.saturating_add(1);
+                }
+                self.pipe_seen_non_crlf = false;
+                self.pipe_leading_crlf_bytes = 0;
+                self.pipe_header_tail = 0;
+                self.pipe_method = [0u8; REQ_METHOD_PREFIX_LEN];
+                self.pipe_method_len = 0;
+                self.pipe_body_scanner.reset();
+                if !bodyless {
+                    // Any bytes following a pipelined POST/PUT/PATCH, a
+                    // body-bearing request, or non-HTTP bytes are not another
+                    // pipelined header block.
+                    self.pipe_scanning = false;
+                    return Ok(());
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Returns `true` when the captured status-line prefix is an HTTP/1.x `1xx`
@@ -194,14 +439,45 @@ impl HeaderTimeoutStream {
                 self.deadline = None;
                 return;
             }
+            if self.pipelined_complete > 0 {
+                // Wave-33 M8: the next pipelined request's headers were already
+                // completely received from TCP — do NOT arm idle/leading-CRLF
+                // scanning across its request body!
+                self.pipelined_complete -= 1;
+                self.deadline = None;
+                return;
+            }
             let mut dl = Box::pin(sleep(self.idle_timeout));
             // Immediately register the timer waker on the current task so an
             // already-armed idle keep-alive deadline always wakes the reader.
             let _registered = dl.as_mut().poll(cx);
             self.deadline = Some(dl);
-            self.seen_non_crlf = false;
-            self.leading_crlf_bytes = 0;
-            self.header_tail = 0;
+            if self.pipe_scanning && (self.pipe_seen_non_crlf || self.pipe_leading_crlf_bytes > 0) {
+                // Transfer partial pipelined request header state into the
+                // active header scanner so completion bytes (e.g. final `\n\n`
+                // or `\r\n\r\n`) disarm cleanly while a stalled partial header
+                // still times out.
+                self.seen_non_crlf = self.pipe_seen_non_crlf;
+                self.leading_crlf_bytes = self.pipe_leading_crlf_bytes;
+                self.header_tail = self.pipe_header_tail;
+                self.req_method = self.pipe_method;
+                self.req_method_len = self.pipe_method_len;
+                self.req_body_scanner = self.pipe_body_scanner;
+            } else {
+                self.seen_non_crlf = false;
+                self.leading_crlf_bytes = 0;
+                self.header_tail = 0;
+                self.req_method = [0u8; REQ_METHOD_PREFIX_LEN];
+                self.req_method_len = 0;
+                self.req_body_scanner.reset();
+            }
+            self.pipe_scanning = false;
+            self.pipe_seen_non_crlf = false;
+            self.pipe_leading_crlf_bytes = 0;
+            self.pipe_header_tail = 0;
+            self.pipe_method = [0u8; REQ_METHOD_PREFIX_LEN];
+            self.pipe_method_len = 0;
+            self.pipe_body_scanner.reset();
         }
     }
 
@@ -238,7 +514,8 @@ impl AsyncRead for HeaderTimeoutStream {
             Poll::Ready(Ok(())) => {
                 let filled = &buf.filled()[before..];
                 if self.deadline.is_some() {
-                    for &byte in filled {
+                    let mut trailing_start: Option<usize> = None;
+                    for (idx, &byte) in filled.iter().enumerate() {
                         if !self.seen_non_crlf {
                             if byte == b'\r' || byte == b'\n' {
                                 self.leading_crlf_bytes = self.leading_crlf_bytes.saturating_add(1);
@@ -252,16 +529,45 @@ impl AsyncRead for HeaderTimeoutStream {
                             }
                             self.seen_non_crlf = true;
                         }
+                        let mlen = usize::from(self.req_method_len);
+                        if mlen < REQ_METHOD_PREFIX_LEN {
+                            self.req_method[mlen] = byte;
+                            self.req_method_len = self.req_method_len.saturating_add(1);
+                        }
+                        self.req_body_scanner.push(byte);
                         self.header_tail = (self.header_tail << 8) | u32::from(byte);
-                        if self.header_tail == HEADER_TERMINATOR_BE {
+                        if Self::is_header_terminator(self.header_tail) {
                             self.headers_done = true;
                             self.deadline = None;
                             self.write_deadline = None;
                             self.wrote_response_bytes = false;
                             self.reset_response_tracker();
+                            self.pipe_scanning =
+                                Self::is_bodyless_method(&self.req_method, self.req_method_len)
+                                    && !self.req_body_scanner.has_body();
+                            self.req_body_scanner.reset();
+                            self.pipe_seen_non_crlf = false;
+                            self.pipe_leading_crlf_bytes = 0;
+                            self.pipe_header_tail = 0;
+                            self.pipe_method = [0u8; REQ_METHOD_PREFIX_LEN];
+                            self.pipe_method_len = 0;
+                            self.pipe_body_scanner.reset();
+                            trailing_start = Some(idx + 1);
                             break;
                         }
                     }
+                    if let Some(start) = trailing_start
+                        && self.pipe_scanning
+                        && start < filled.len()
+                        && let Err(err) = self.scan_pipelined_bytes(&filled[start..])
+                    {
+                        return Poll::Ready(Err(err));
+                    }
+                } else if self.pipe_scanning
+                    && !filled.is_empty()
+                    && let Err(err) = self.scan_pipelined_bytes(filled)
+                {
+                    return Poll::Ready(Err(err));
                 }
                 Poll::Ready(Ok(()))
             }

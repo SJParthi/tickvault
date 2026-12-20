@@ -396,7 +396,14 @@ fn reset_cas_held_quarantine_streak() {
     if prev.count() >= REPLAY_QUARANTINE_STREAK_STOP
         && let Ok(mut m) = ack_stamps().lock()
     {
-        for state in m.values_mut() {
+        for (path, state) in m.iter_mut() {
+            let is_held_cas = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|n| n.starts_with("held-cas_snapshots-"));
+            if !is_held_cas {
+                continue;
+            }
             if let Some(pq) = state.pending_quarantine
                 && let DeferredQuarantineReason::Refused { status } = pq.reason
                 && prev.stopped_for(status)
@@ -1087,6 +1094,16 @@ impl SpillSinkView {
                 crate::market_data_floor::installed_market_data_floor_unix_nanos(),
             ensured_tables: crate::ilp_table_gate::EnsuredTables::current(),
         }
+    }
+}
+
+/// Reads a bracketed [`SpillSinkView`] snapshot (live via [`SpillSinkView::current`]
+/// when `view.live` is true, or the injected test `view` otherwise). O(1).
+pub(crate) fn fresh_sink_view(view: &SpillSinkView) -> SpillSinkView {
+    if view.live {
+        SpillSinkView::current()
+    } else {
+        *view
     }
 }
 
@@ -2442,6 +2459,7 @@ pub(crate) async fn replay_spill_dir_quiesced(
         if is_held_cas_file && cas_streak_stopped {
             continue;
         }
+        let file_pre_ep = fresh_sink_view(view).suspect_episodes;
         // Size from METADATA, never from a materialised read. This is the
         // 2026-09-03 fix: `std::fs::read` here held a 21 GB file in RAM.
         let meta = match std::fs::metadata(&path) {
@@ -3173,6 +3191,7 @@ pub(crate) async fn replay_spill_dir_quiesced(
                 // same chunk without copying it (a refcount clone, O(1)).
                 let chunk = bytes::Bytes::from(chunk);
                 let sent = chunk.clone();
+                let pre_ep = fresh_sink_view(view).suspect_episodes;
                 match client.post(url).body(chunk).send().await {
                     Ok(resp) if resp.status().is_success() => {
                         if let Err(err) =
@@ -3188,7 +3207,10 @@ pub(crate) async fn replay_spill_dir_quiesced(
                         accepted = accepted.saturating_add(len);
                         acked = true;
                         if is_held_cas_file {
-                            reset_cas_held_quarantine_streak();
+                            let post = fresh_sink_view(view);
+                            if !post.suspect && post.suspect_episodes == pre_ep {
+                                reset_cas_held_quarantine_streak();
+                            }
                         }
                     }
                     Ok(resp) => {
@@ -3276,7 +3298,11 @@ pub(crate) async fn replay_spill_dir_quiesced(
                                             accepted = accepted.saturating_add(len);
                                             acked = true;
                                             if is_held_cas_file && len > rejected_bytes {
-                                                reset_cas_held_quarantine_streak();
+                                                let post = fresh_sink_view(view);
+                                                if !post.suspect && post.suspect_episodes == pre_ep
+                                                {
+                                                    reset_cas_held_quarantine_streak();
+                                                }
                                             }
                                             continue;
                                         }
@@ -3655,12 +3681,15 @@ pub(crate) async fn replay_spill_dir_quiesced(
             // file is usually intact and just needs to be attempted.
             continue;
         }
-        if is_held_cas_file {
-            if acked {
-                reset_cas_held_quarantine_streak();
+        let post = fresh_sink_view(view);
+        if !post.suspect && post.suspect_episodes == file_pre_ep {
+            if is_held_cas_file {
+                if acked {
+                    reset_cas_held_quarantine_streak();
+                }
+            } else {
+                streak.reset();
             }
-        } else {
-            streak.reset();
         }
 
         // Audit DA-13b: stamp the acks of this file so its empty-out waits
@@ -8682,9 +8711,11 @@ ticks,segment=NSE_EQ,feed=dhan security_id=4i 4\n";
         assert!(cas_held_quarantine_streak_stopped_for(400));
         assert!(!cas_held_quarantine_streak_stopped_for(422));
 
-        // Seed ack_stamps() with one stale pending_quarantine matching 400 and one for 422.
-        let k400 = std::path::PathBuf::from("/tmp/wave32-cas-held-400.ilp");
-        let k422 = std::path::PathBuf::from("/tmp/wave32-cas-held-422.ilp");
+        // Seed ack_stamps() with one stale CAS held pending_quarantine matching 400,
+        // one CAS held for 422, and one NON-CAS tick spill file matching 400.
+        let k400 = std::path::PathBuf::from("/tmp/held-cas_snapshots-wave32-400.ilp");
+        let k422 = std::path::PathBuf::from("/tmp/held-cas_snapshots-wave32-422.ilp");
+        let k_non_cas = std::path::PathBuf::from("/tmp/ticks-dhan-wave33-400.ilp");
         {
             let mut m = ack_stamps()
                 .lock()
@@ -8717,10 +8748,24 @@ ticks,segment=NSE_EQ,feed=dhan security_id=4i 4\n";
                     }),
                 },
             );
+            m.insert(
+                k_non_cas.clone(),
+                FileAckState {
+                    pending: None,
+                    resend_through: 0,
+                    pending_quarantine: Some(PendingQuarantine {
+                        reason: DeferredQuarantineReason::Refused { status: 400 },
+                        resume_from: 0,
+                        accepted_this_round: 0,
+                        landed_this_round: 0,
+                        file_len_at_start: 128,
+                    }),
+                },
+            );
         }
 
-        // Recovery reset clears the 400 streak AND strips stale 400 pending_quarantine entries,
-        // while preserving unrelated 422 entries.
+        // Recovery reset clears the 400 streak AND strips stale 400 pending_quarantine entries
+        // ONLY for `held-cas_snapshots-*`, preserving unrelated 422 entries AND non-CAS tick files.
         reset_cas_held_quarantine_streak();
         assert!(!cas_held_quarantine_streak_stopped_for(400));
         {
@@ -8729,14 +8774,52 @@ ticks,segment=NSE_EQ,feed=dhan security_id=4i 4\n";
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             assert!(
                 m.get(&k400).and_then(|s| s.pending_quarantine).is_none(),
-                "stale 400 pending_quarantine must be cleared on recovery reset"
+                "stale 400 CAS held pending_quarantine must be cleared on recovery reset"
             );
             assert!(
                 m.get(&k422).and_then(|s| s.pending_quarantine).is_some(),
-                "unrelated 422 pending_quarantine must stay intact"
+                "unrelated 422 CAS held pending_quarantine must stay intact"
+            );
+            assert!(
+                m.get(&k_non_cas)
+                    .and_then(|s| s.pending_quarantine)
+                    .is_some(),
+                "Wave-33 H2: non-CAS tick spill pending_quarantine must NEVER be wiped by CAS streak reset"
             );
             m.remove(&k400);
             m.remove(&k422);
+            m.remove(&k_non_cas);
         }
+    }
+
+    #[test]
+    fn test_wave33_fresh_sink_view_returns_frozen_when_not_live_and_reads_live_when_live() {
+        let frozen = SpillSinkView {
+            ensured_tables: crate::ilp_table_gate::EnsuredTables::ALL,
+            suspect: false,
+            live: false,
+            clean_probes: 77,
+            suspect_episodes: 3,
+            episode_start: None,
+            now_unix_secs: 1_796_900_000,
+            mono_secs: 555,
+            market_data_floor_unix_nanos: None,
+        };
+        let got_frozen = fresh_sink_view(&frozen);
+        assert_eq!(got_frozen.clean_probes, 77);
+        assert_eq!(got_frozen.suspect_episodes, 3);
+        assert_eq!(got_frozen.mono_secs, 555);
+        assert!(!got_frozen.live);
+
+        let live_view = SpillSinkView {
+            live: true,
+            ..frozen
+        };
+        let got_live = fresh_sink_view(&live_view);
+        assert!(got_live.live);
+        assert_eq!(
+            got_live.ensured_tables,
+            SpillSinkView::current().ensured_tables
+        );
     }
 }
