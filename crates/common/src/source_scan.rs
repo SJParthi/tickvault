@@ -723,4 +723,31 @@ fn prod_after_tests() {
         assert_eq!(masked.lines().count(), src.lines().count());
         assert_eq!(masked.lines().nth(3), Some(" "));
     }
+
+    #[test]
+    fn test_wave33_source_scan_nested_attrs_pub_vis_and_unclosed_blocks() {
+        // Unmatched `]` at byte 0 hits cursor == 0 guard in has_test_module_attribute.
+        assert_eq!(
+            production_region("]\nmod tests {\n    fn a() {}\n}\n"),
+            None
+        );
+        // Nested brackets inside a preceding attribute before #[cfg(test)].
+        let nested_attr = "fn live() {}\n#[cfg(test)]\n#[doc = \"x\"]\n#[cfg_attr(all(), allow(dead_code))]\n#[foo([bar])]\nmod tests {\n    fn secret() {}\n}\n";
+        let region = production_region(nested_attr).expect("must match cfg(test) across attrs");
+        assert!(region.contains("fn live()"));
+        assert!(!region.contains("fn secret()"));
+        // Unclosed `mod tests {` returns None cleanly.
+        assert_eq!(
+            production_region("fn live() {}\n#[cfg(test)]\nmod tests {\n    fn unclosed() {}"),
+            None
+        );
+        // Nested parentheses & whitespace in `pub (in (crate)) mod hidden { ... }`
+        // plus out-of-line `#[cfg(test)] mod external;` declaration.
+        let vis_src = "fn before() {}\n#[cfg(test)]\npub (in (crate)) mod hidden {\n    fn test_only() {}\n}\n#[cfg(test)]\nmod external;\nfn after() {}\n";
+        let prod = production_code_only(vis_src);
+        assert!(prod.contains("fn before()"));
+        assert!(prod.contains("fn after()"));
+        assert!(prod.contains("mod external;"));
+        assert!(!prod.contains("fn test_only()"));
+    }
 }
