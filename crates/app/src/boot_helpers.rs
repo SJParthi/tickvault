@@ -294,8 +294,7 @@ pub fn create_log_file_writer_at(log_file_path: &str) -> Option<std::fs::File> {
 /// Creates (or opens) the error-only log file, returning the failure reason
 /// when directory creation or file open fails so boot can log `AUDIT-04` once
 /// tracing is active.
-// TEST-EXEMPT: cold-path boot wrapper — delegates to `create_log_file_writer_result_at`
-// which is fully tested.
+// TEST-EXEMPT: cold-path boot wrapper delegating to `create_log_file_writer_result_at` (tested)
 pub fn create_error_log_writer_result() -> Result<std::fs::File, String> {
     create_log_file_writer_result_at(ERROR_LOG_FILE_PATH)
 }
@@ -310,12 +309,12 @@ pub fn create_error_log_writer() -> Option<std::fs::File> {
     create_error_log_writer_result().ok()
 }
 
-/// Emits structured `AUDIT-04` warnings for any log appender (`app_log`,
+/// Emits structured `AUDIT-04` errors for any log appender (`app_log`,
 /// `errors_log`, or per-category appenders) that failed to initialize before
 /// the tracing subscriber was installed. Returns the count emitted.
 pub fn log_deferred_log_appender_init_failures(failures: &[String]) -> usize {
     for failure in failures {
-        tracing::warn!(
+        tracing::error!(
             code = tickvault_common::error_code::ErrorCode::Audit04BootWriteFailed.code_str(),
             source = "log_appender_init",
             detail = %failure,

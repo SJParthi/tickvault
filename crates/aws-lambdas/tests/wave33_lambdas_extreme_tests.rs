@@ -175,7 +175,7 @@ fn prop_budget_stop_latch_5000_valid_invalid_months() {
 }
 
 #[test]
-fn prop_telegram_chunking_and_oversized_recovered_batches_5000_cases() {
+fn test_chunk_telegram_message_and_oversized_recovered_batches_5000_cases() {
     let mut rng = SplitMix64::new(0x0033_CAFE_2002_BEEF);
     let fragments = [
         "token ",
@@ -273,7 +273,7 @@ fn prop_telegram_chunking_and_oversized_recovered_batches_5000_cases() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn prop_telegram_deliver_partial_2xx_commit_and_512_cache_cap_chaos() {
+async fn test_prune_alert_cache_and_telegram_deliver_partial_2xx_commit_512_cap_chaos() {
     let mut rng = SplitMix64::new(0x0033_DEAD_3003_FACE);
     let mut cache: AlertCache = HashMap::new();
 
@@ -419,7 +419,7 @@ async fn prop_telegram_deliver_partial_2xx_commit_and_512_cache_cap_chaos() {
 }
 
 #[test]
-fn prop_budget_spend_digest_and_portal_utc_month_lag_5000_cases() {
+fn test_is_from_earlier_utc_month_budget_spend_digest_and_portal_5000_cases() {
     let mut rng = SplitMix64::new(0x0033_FEED_4004_D00D);
     let mut lagged_count = 0usize;
     let mut current_count = 0usize;

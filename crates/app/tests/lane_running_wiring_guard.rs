@@ -132,7 +132,7 @@ fn the_up_gauge_is_cleared_outside_the_error_arm() {
     // same day it was written — a guard that cannot fail is worse than none,
     // because it advertises coverage it does not provide.
     let await_idx = text
-        .find("let drain_outcome = drain.join().await;")
+        .find("let (drain_outcome, (), ()) = tokio::join!(")
         .expect("the drain await is missing — this guard needs updating");
     let err_arm_idx = text
         .find("if let Err(err) = drain_outcome")
@@ -143,6 +143,10 @@ fn the_up_gauge_is_cleared_outside_the_error_arm() {
     );
 
     let between = &text[await_idx..err_arm_idx];
+    assert!(
+        between.contains("drain.join().await"),
+        "guard assumption broken: tokio::join! must await drain.join().await"
+    );
     assert!(
         between.contains("FEED_STACK_UP_GAUGE).set(0.0)"),
         "`tv_dhan_feed_stack_up` is not cleared between awaiting the drain and inspecting \

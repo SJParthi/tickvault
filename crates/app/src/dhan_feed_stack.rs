@@ -18767,11 +18767,8 @@ async fn run_dhan_feed_stack(mut params: DhanFeedStackParams) {
                     // timeout ends the drain rather than re-offering the
                     // segment to a sink that is not answering.
                     if !replay_rows_landed(&mut ingest, "catchup", unlanded_before) {
-                        if shutdown_requested() {
-                            catchup_shutdown_stopped = true;
-                        } else {
-                            round_landed = false;
-                        }
+                        round_landed = false;
+                        catchup_shutdown_stopped |= shutdown_requested();
                         break;
                     }
                 }

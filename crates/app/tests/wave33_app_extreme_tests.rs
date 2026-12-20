@@ -185,21 +185,22 @@ proptest! {
         };
         let mut tracker = ProgressTracker::default();
         prop_assert!(!tracker.observe(&stuck, 0, t0));
+        // Extreme backward timestamps including i64::MIN must never overflow,
+        // panic, or move the anchor backward.
+        prop_assert!(!tracker.observe(&stuck, 0, i64::MIN));
         let mut now = t0;
-        let mut baseline = t0;
         for delta in steps {
             now = now.saturating_add(delta);
             let stalled = tracker.observe(&stuck, 0, now);
-            if now < baseline {
+            if now < t0 {
                 prop_assert!(
                     !stalled,
-                    "backward NTP jump (now={now} < baseline={baseline}) must never stall prematurely"
+                    "backward NTP jump (now={now} < t0={t0}) must never stall prematurely"
                 );
-                baseline = now;
             } else {
                 prop_assert_eq!(
                     stalled,
-                    now.saturating_sub(baseline) >= DRAIN_HOLD_STALL_SECS
+                    now.saturating_sub(t0) >= DRAIN_HOLD_STALL_SECS
                 );
             }
         }
@@ -982,4 +983,135 @@ fn test_wave33_lane5_structural_invariants() {
         !bh_prod.contains("eprintln!("),
         "boot_helpers.rs production code must not use eprintln!"
     );
+}
+
+#[test]
+fn test_observe_in_session_pages_once_and_clears_latch_out_of_session() {
+    let mut ep = ClockOffsetEpisode::new();
+    let high = ClockOffsetSample::Offset(2_000_000);
+    // Out-of-session samples stay quiet and never latch.
+    assert_eq!(
+        ep.observe_in_session(100, false, high),
+        ClockOffsetVerdict::Quiet
+    );
+    assert!(!ep.is_latched());
+    // Same minute deduplicates cleanly.
+    assert_eq!(
+        ep.observe_in_session(100, true, high),
+        ClockOffsetVerdict::SameMinute
+    );
+    // 5 consecutive in-session minutes above threshold trigger exactly one Page.
+    let mut pages = 0usize;
+    for minute in 101..=106 {
+        if matches!(
+            ep.observe_in_session(minute, true, high),
+            ClockOffsetVerdict::Page { .. }
+        ) {
+            pages += 1;
+        }
+    }
+    assert_eq!(pages, 1);
+    assert!(ep.is_latched());
+    // Leaving session resets latch cleanly.
+    assert_eq!(
+        ep.observe_in_session(107, false, high),
+        ClockOffsetVerdict::Quiet
+    );
+    assert!(!ep.is_latched());
+}
+
+#[test]
+fn test_is_clock_offset_session_at_boundaries() {
+    let cal = calendar_with_holiday_and_muhurat();
+    assert!(is_clock_offset_session_at(
+        Some(&cal),
+        ist_to_utc_secs(2026, 11, 12, 9, 0, 0)
+    ));
+    assert!(!is_clock_offset_session_at(
+        Some(&cal),
+        ist_to_utc_secs(2026, 11, 11, 10, 0, 0)
+    ));
+    assert!(is_clock_offset_session_at(
+        Some(&cal),
+        ist_to_utc_secs(2026, 11, 8, 18, 30, 0)
+    ));
+    assert!(!is_clock_offset_session_at(Some(&cal), i64::MAX));
+}
+
+#[test]
+fn test_feed_clock_offset_episode_with_calendar_holiday_quiet() {
+    let cal = calendar_with_holiday_and_muhurat();
+    let mut ep = ClockOffsetEpisode::new();
+    let hol = ist_to_utc_secs(2026, 11, 11, 11, 0, 0);
+    for m in 0..6_i64 {
+        assert_eq!(
+            feed_clock_offset_episode_with_calendar(
+                &mut ep,
+                Some(&cal),
+                hol + m * 60,
+                ClockOffsetSample::Offset(3_000_000)
+            ),
+            ClockOffsetVerdict::Quiet
+        );
+    }
+    assert!(!ep.is_latched());
+}
+
+#[test]
+fn test_in_after_close_window_on_and_in_after_close_window_installed_boundaries() {
+    let cal = calendar_with_holiday_and_muhurat();
+    let muhurat_date = NaiveDate::from_ymd_opt(2026, 11, 8).expect("date");
+    let regular_date = NaiveDate::from_ymd_opt(2026, 11, 12).expect("date");
+    assert!(!in_after_close_window_on(
+        Some(&cal),
+        muhurat_date,
+        18 * 3_600 + 30 * 60
+    ));
+    assert!(in_after_close_window_on(
+        Some(&cal),
+        regular_date,
+        AFTER_CLOSE_DEPTH_START_SECS_IST
+    ));
+    assert!(in_after_close_window_installed(
+        regular_date,
+        AFTER_CLOSE_DEPTH_STOP_SECS_IST - 1
+    ));
+    assert!(!in_after_close_window_installed(regular_date, 12 * 3_600));
+}
+
+#[test]
+fn test_secs_until_window_installed_and_after_close_step_on_boundaries() {
+    let cal = calendar_with_holiday_and_muhurat();
+    let regular_date = NaiveDate::from_ymd_opt(2026, 11, 12).expect("date");
+    let wait = secs_until_window_installed(regular_date, 12 * 3_600);
+    assert!(wait > 0 && wait <= 86_400);
+    assert_eq!(
+        secs_until_window_installed(regular_date, AFTER_CLOSE_DEPTH_STOP_SECS_IST - 1),
+        0
+    );
+    assert_eq!(
+        after_close_step_on(
+            Some(&cal),
+            regular_date,
+            12 * 3_600,
+            0,
+            Some(0),
+            false,
+            false,
+            false
+        ),
+        PassStep::Stop(PassStop::BeforeWindow)
+    );
+}
+
+#[test]
+fn test_create_log_file_writer_result_at_and_log_deferred_log_appender_init_failures() {
+    let dir = temp_dir("pubfn-boot-log");
+    let path = dir.join("app.log");
+    assert!(create_log_file_writer_result_at(path.to_str().expect("utf8")).is_ok());
+    assert_eq!(
+        log_deferred_log_appender_init_failures(&["errors_log: eperm".to_string()]),
+        1
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }

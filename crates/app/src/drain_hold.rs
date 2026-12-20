@@ -591,14 +591,10 @@ impl ProgressTracker {
             self.last_progress_unix = Some(now_unix);
             return false;
         }
-        // Wave-33: guard against backward NTP wall-clock steps. If the clock
-        // stepped backward below `last`, rebase the baseline to `now_unix` and
-        // never let a negative/wrapped elapsed duration falsely stall or freeze
-        // the stall horizon mid-drain.
-        if now_unix < last {
-            self.last_progress_unix = Some(now_unix);
-            return false;
-        }
+        // Wave-33: use `saturating_sub` so an extreme backward clock glitch
+        // (including `i64::MIN`) never overflows or panics, while preserving
+        // `last` so transient backward readings cannot trigger a premature
+        // stall once the wall clock resumes (pinned by `cov_drain_hold`).
         now_unix.saturating_sub(last) >= DRAIN_HOLD_STALL_SECS
     }
 }

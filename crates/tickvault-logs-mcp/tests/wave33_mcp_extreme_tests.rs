@@ -175,7 +175,7 @@ fn test_app_log_tail_crosses_overnight_0830_ist_missing_hour_gap() {
 }
 
 #[test]
-fn prop_paginate_cloudwatch_pages_5000_cases_breaks_on_repeated_and_cyclic_tokens() {
+fn test_paginate_cloudwatch_pages_5000_cases_breaks_on_repeated_and_cyclic_tokens() {
     let mut rng = SplitMix64::new(0x0033_C10D_5005_A00A);
     let mut immediate_repeats = 0usize;
     let mut cyclic_repeats = 0usize;

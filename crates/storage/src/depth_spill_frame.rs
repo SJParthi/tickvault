@@ -141,7 +141,7 @@ fn depth_framed_reset_quarantine_streak() {
 }
 
 #[cfg(test)]
-pub(crate) fn reset_depth_framed_quarantine_streak_for_test() {
+fn reset_depth_framed_quarantine_streak_for_test() {
     depth_framed_reset_quarantine_streak();
 }
 
