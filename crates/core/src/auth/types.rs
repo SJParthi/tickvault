@@ -200,19 +200,58 @@ impl TokenState {
         }
     }
 
+    /// Default token validity in hours when Dhan omits, returns an unparseable,
+    /// or returns an out-of-bounds `expiryTime` (Dhan standard JWT lifetime).
+    pub const DEFAULT_TOKEN_VALIDITY_HOURS: i64 = 24;
+
+    /// Upper bound on accepted `expiryTime` from Dhan `generateAccessToken`
+    /// responses (48 hours). Parsed timestamps `<= now_ist` (already expired)
+    /// or `> now_ist + 48h` (absurdly distant / unit-mismatched timestamps that
+    /// would stall renewal indefinitely) are rejected in favour of the 24h
+    /// default (Wave-33).
+    pub const MAX_ACCEPTED_TOKEN_EXPIRY_HOURS: i64 = 48;
+
+    /// Validates that a parsed `expiryTime` sits strictly inside
+    /// `(now_ist, now_ist + MAX_ACCEPTED_TOKEN_EXPIRY_HOURS]`.
+    #[must_use]
+    pub fn validate_expiry_time(
+        parsed: DateTime<FixedOffset>,
+        now_ist: DateTime<FixedOffset>,
+    ) -> Option<DateTime<FixedOffset>> {
+        let max_expiry =
+            now_ist.checked_add_signed(Duration::hours(Self::MAX_ACCEPTED_TOKEN_EXPIRY_HOURS))?;
+        (parsed > now_ist && parsed <= max_expiry).then_some(parsed)
+    }
+
     /// Creates a new `TokenState` from the Dhan generateAccessToken response.
     ///
-    /// Handles `expiryTime` as either epoch milliseconds (number) or ISO string.
-    /// Falls back to 24-hour default validity if parsing fails.
+    /// Handles `expiryTime` as either epoch milliseconds (number) or ISO string,
+    /// validating that the parsed timestamp sits within `(now_ist, now_ist + 48h]`.
+    /// Falls back to 24-hour default validity if parsing fails or the timestamp
+    /// is already expired / absurdly distant.
     pub fn from_generate_response(response: &DhanGenerateTokenResponse) -> Self {
         let now_ist = Utc::now().with_timezone(&ist_offset());
+        let fallback_expiry = now_ist
+            .checked_add_signed(Duration::hours(Self::DEFAULT_TOKEN_VALIDITY_HOURS))
+            .unwrap_or(now_ist);
 
-        let expires_at = parse_expiry_time(&response.expiry_time).unwrap_or_else(|| {
-            // Default: 24 hours from now (Dhan standard token validity)
-            now_ist
-                .checked_add_signed(Duration::hours(24))
-                .unwrap_or(now_ist)
-        });
+        let expires_at = match parse_expiry_time(&response.expiry_time) {
+            Some(parsed) => match Self::validate_expiry_time(parsed, now_ist) {
+                Some(valid) => valid,
+                None => {
+                    tracing::warn!(
+                        parsed_expiry = %parsed,
+                        now_ist = %now_ist,
+                        max_hours = Self::MAX_ACCEPTED_TOKEN_EXPIRY_HOURS,
+                        fallback_hours = Self::DEFAULT_TOKEN_VALIDITY_HOURS,
+                        "Dhan generateAccessToken expiryTime outside (now, now+48h] — \
+                         falling back to 24h default"
+                    );
+                    fallback_expiry
+                }
+            },
+            None => fallback_expiry,
+        };
 
         Self {
             access_token: SecretString::from(response.access_token.clone()),
@@ -1169,8 +1208,8 @@ mod tests {
 
     #[test]
     fn test_from_generate_response_with_epoch_millis_expiry() {
-        // Dynamic future timestamp (+30d) so is_valid() holds regardless of calendar year
-        let future_ms = (chrono::Utc::now() + chrono::Duration::days(30)).timestamp_millis();
+        // Dynamic future timestamp (+12h, strictly within (now, now + 48h]).
+        let future_ms = (chrono::Utc::now() + chrono::Duration::hours(12)).timestamp_millis();
         let response = DhanGenerateTokenResponse {
             dhan_client_id: "test-client".to_string(),
             access_token: "test-jwt".to_string(),
@@ -1179,6 +1218,37 @@ mod tests {
         let state = TokenState::from_generate_response(&response);
         assert_eq!(state.access_token().expose_secret(), "test-jwt");
         assert!(state.is_valid());
+        let hours = (state.expires_at() - state.issued_at()).num_hours();
+        assert!((11..=12).contains(&hours), "Expected ~12h, got {hours}h");
+    }
+
+    #[test]
+    fn test_from_generate_response_rejects_expired_and_far_future_expiry_with_24h_fallback() {
+        let past_ms = (chrono::Utc::now() - chrono::Duration::hours(2)).timestamp_millis();
+        let past = TokenState::from_generate_response(&DhanGenerateTokenResponse {
+            dhan_client_id: "test-client".to_string(),
+            access_token: "test-jwt".to_string(),
+            expiry_time: serde_json::json!(past_ms),
+        });
+        assert!(past.is_valid(), "expired expiryTime must fall back to 24h");
+        let past_hours = (past.expires_at() - past.issued_at()).num_hours();
+        assert!(
+            (23..=25).contains(&past_hours),
+            "Expected ~24h fallback, got {past_hours}h"
+        );
+
+        let distant_ms = (chrono::Utc::now() + chrono::Duration::days(30)).timestamp_millis();
+        let distant = TokenState::from_generate_response(&DhanGenerateTokenResponse {
+            dhan_client_id: "test-client".to_string(),
+            access_token: "test-jwt".to_string(),
+            expiry_time: serde_json::json!(distant_ms),
+        });
+        assert!(distant.is_valid());
+        let distant_hours = (distant.expires_at() - distant.issued_at()).num_hours();
+        assert!(
+            (23..=25).contains(&distant_hours),
+            "far-future (+30d) expiryTime must fall back to 24h, got {distant_hours}h"
+        );
     }
 
     #[test]

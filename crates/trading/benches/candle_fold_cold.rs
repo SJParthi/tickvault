@@ -298,20 +298,29 @@ fn bench_cold(c: &mut Criterion) {
         ("consume_tick_hit_25k", Shape::Hit),
         ("consume_tick_roll_25k", Shape::Roll),
     ] {
-        let mut run = ColdRun::new(COLD_TABLES, shape);
-        // Untimed: settle into the steady state before Criterion samples, and
-        // prove the run is the shape its name says before timing it.
-        let mut settle = ShapeCount::default();
-        for _ in 0..REPORT_WARMUP_TICKS {
-            settle.note(&run.fold_one());
-        }
-        if let Err(why) = settle.check(shape) {
-            panic!("candles_cold/{name}: untimed pass is the wrong shape: {why}");
-        }
+        // Lazily initialize the ~0.9 GB ColdRun inside `b.iter_custom`
+        // (outside timed measurement) so single-bench filtered runs (e.g.
+        // ABBA) neither eagerly allocate skipped shapes nor panic when
+        // `timed_count.ticks == 0`.
+        let mut run: Option<ColdRun> = None;
         // The timed ticks are checked too: counting happens after `elapsed`.
         let mut timed_count = ShapeCount::default();
         group.bench_function(name, |b| {
             b.iter_custom(|iters| {
+                let run = run.get_or_insert_with(|| {
+                    let mut r = ColdRun::new(COLD_TABLES, shape);
+                    // Untimed: settle into the steady state before Criterion
+                    // samples, and prove the run is the shape its name says
+                    // before timing it.
+                    let mut settle = ShapeCount::default();
+                    for _ in 0..REPORT_WARMUP_TICKS {
+                        settle.note(&r.fold_one());
+                    }
+                    if let Err(why) = settle.check(shape) {
+                        panic!("candles_cold/{name}: untimed pass is the wrong shape: {why}");
+                    }
+                    r
+                });
                 let mut timed = Duration::ZERO;
                 for _ in 0..iters {
                     let (table, t) = run.next();
@@ -326,7 +335,9 @@ fn bench_cold(c: &mut Criterion) {
                 timed
             });
         });
-        if let Err(why) = timed_count.check(shape) {
+        if timed_count.ticks > 0
+            && let Err(why) = timed_count.check(shape)
+        {
             panic!("candles_cold/{name}: timed ticks were the wrong shape: {why}");
         }
     }

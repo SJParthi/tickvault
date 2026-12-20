@@ -182,6 +182,14 @@ resource "aws_iam_role_policy" "github_deploy" {
         ]
       },
       {
+        # Wave-33 H3: metadata-only SSM parameter existence checks (used by
+        # deploy-aws.yml and aws-autopilot.sh; DescribeParameters does not
+        # support resource-level ARN scoping in IAM and never returns values).
+        Effect   = "Allow"
+        Action   = ["ssm:DescribeParameters"]
+        Resource = "*"
+      },
+      {
         # LOG-INGESTION-SMOKE (deploy-aws.yml): after the verified swap, the
         # workflow polls filter-log-events on the app log group to prove the
         # CloudWatch agent is actually shipping fresh log events (incident

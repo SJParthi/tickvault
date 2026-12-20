@@ -637,6 +637,27 @@ impl AppliedSnapshot {
         self.unapplied_in(lo, hi, lo, hi)
     }
 
+    /// `true` when EVERY sequence in `[lo, hi]` is covered as unapplied on
+    /// disk — either because an active overflow covers all sequences through
+    /// `hi`, or because a normalized bounded range in [`Self::ranges`] covers
+    /// `[lo, hi]` in full.
+    ///
+    /// Stricter than [`Self::range_has_unapplied`] (which checks intersection):
+    /// `SettleState::recover` requires full-range coverage before moving
+    /// leftover segments out of `settling/`. O(32), no allocation.
+    #[must_use]
+    pub fn range_is_fully_unapplied(&self, lo: u64, hi: u64) -> bool {
+        if lo > hi {
+            return false;
+        }
+        let height = if self.overflow_high_seq == 0 {
+            u64::MAX
+        } else {
+            self.overflow_high_seq
+        };
+        (self.overflowed && hi <= height) || self.ranges.covers_range(lo, hi)
+    }
+
     /// [`Self::range_has_unapplied`] with the bucket-table half (the
     /// per-frame bucket marks and the in-RAM overflow height) read over
     /// `[bucket_lo, bucket_hi]` instead of `[lo, hi]`, and the bounded ranges
@@ -1040,13 +1061,17 @@ impl AppliedSnapshot {
             .map_or(0, |snap| snap.hwm_ticks.max(snap.hwm_depth))
     }
 
-    /// [`Self::load`] without the report. `Ok(None)` when absent, `Err(len)`
-    /// when present but rejected.
+    /// [`Self::load`] without the report. `Ok(None)` when absent (`NotFound`),
+    /// `Err(len)` when present but rejected or unreadable (`len == 0` on I/O
+    /// error such as EIO/EACCES, so callers like `SettleState::recover` fail
+    /// closed rather than treating an unreadable watermark as absent).
     pub(crate) fn load_quiet(wal_dir: &Path) -> Result<Option<Self>, usize> {
         let path = wal_dir.join(APPLIED_WATERMARK_FILE);
         // APPROVED: boot-time load, cold path
-        let Ok(bytes) = std::fs::read(&path) else {
-            return Ok(None);
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(0),
         };
         let expected_tag = dir_tag_of(wal_dir);
         match Self::from_bytes(&bytes, wall_nanos()) {

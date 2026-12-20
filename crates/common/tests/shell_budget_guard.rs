@@ -186,20 +186,20 @@ const SHELL_OPS_FILES: &[(&str, usize)] = &[
 /// the pin in the same PR. Raising a pin needs a dated operator quote in the
 /// rust-only lock first, as for `SHELL_OPS_FILES`.
 const WORKFLOW_RUN_HOOK_LINES: &[(&str, usize)] = &[
-    (".claude/hooks/banned-pattern-scanner.sh", 930),
+    (".claude/hooks/banned-pattern-scanner.sh", 926),
     (".claude/hooks/boot-symmetry-guard.sh", 116),
     (".claude/hooks/data-integrity-guard.sh", 263),
     (".claude/hooks/dedup-latency-scanner.sh", 230),
     (".claude/hooks/dep-freshness-scanner.sh", 7),
     (".claude/hooks/financial-test-guard.sh", 138),
     (".claude/hooks/hot-path-scanner-selftest.sh", 272),
-    (".claude/hooks/plan-gate.sh", 217),
+    (".claude/hooks/plan-gate.sh", 211),
     (".claude/hooks/plan-verify.selftest.sh", 105),
     // Not named by a workflow: `plan-verify.selftest.sh` runs it (line 11).
     (".claude/hooks/plan-verify.sh", 244),
     (".claude/hooks/pub-fn-test-guard.sh", 269),
     (".claude/hooks/pub-fn-wiring-guard.sh", 177),
-    (".claude/hooks/secret-scanner.sh", 185),
+    (".claude/hooks/secret-scanner.sh", 153),
     (".claude/hooks/test-count-guard.sh", 101),
 ];
 
@@ -217,15 +217,36 @@ const SHELL_RUNTIMES: &[&str] = &["bash", "sh", "dash", "zsh", "ksh"];
 
 // ============================ PURE CORE ============================
 
+/// True iff the basename of `path` ends with `suffix` (ASCII case-insensitive),
+/// preventing `.SH` / `.AWK` / `.JQ` one-keystroke evasion while ensuring
+/// directory names like `dir.sh/file.rs` never match.
+fn has_suffix_ci(path: &str, suffix: &str) -> bool {
+    let base = path.rsplit('/').next().unwrap_or(path);
+    base.len() >= suffix.len()
+        && base.as_bytes()[base.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
+}
+
 /// The runtime a shebang names: `#!/bin/bash` -> `bash`,
-/// `#!/usr/bin/env -S bash -e` -> `bash`. `None` when line 1 is not a shebang.
+/// `#!/usr/bin/env -S FOO=1 bash -e` -> `bash`. `None` when line 1 is not a shebang.
 fn shebang_runtime(content: &str) -> Option<String> {
+    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
     let rest = content.lines().next()?.strip_prefix("#!")?;
     let mut parts = rest.split_whitespace();
     let mut current = parts.next()?;
+    let mut saw_env = false;
     loop {
         let base = current.rsplit('/').next().unwrap_or(current);
-        if base == "env" || base.starts_with('-') {
+        if base == "env" {
+            saw_env = true;
+            current = parts.next()?;
+            continue;
+        }
+        if saw_env && matches!(current, "-u" | "--unset" | "-C" | "--chdir") {
+            let _arg = parts.next()?;
+            current = parts.next()?;
+            continue;
+        }
+        if base.starts_with('-') || (saw_env && current.contains('=')) {
             current = parts.next()?;
             continue;
         }
@@ -235,7 +256,7 @@ fn shebang_runtime(content: &str) -> Option<String> {
 
 /// True when `path` / `content` is a shell script by name or by shebang.
 fn is_shell_file(path: &str, content: &str) -> bool {
-    if path.ends_with(".sh") || path.ends_with(".sh.tftpl") {
+    if has_suffix_ci(path, ".sh") || has_suffix_ci(path, ".sh.tftpl") {
         return true;
     }
     shebang_runtime(content).is_some_and(|r| SHELL_RUNTIMES.contains(&r.as_str()))
@@ -287,14 +308,23 @@ fn exec_line_runs_shell(line: &str) -> bool {
         return false;
     };
     let base = program.rsplit('/').next().unwrap_or(program);
-    if SHELL_RUNTIMES.contains(&base) || program.ends_with(".sh") {
+    if SHELL_RUNTIMES.contains(&base) || has_suffix_ci(program, ".sh") {
         return true;
     }
-    // `/usr/bin/env bash …`
+    // `/usr/bin/env [-S] [KEY=VAL ...] bash …`
     if base == "env" {
-        return words
-            .find(|w| !w.starts_with('-'))
-            .is_some_and(|w| SHELL_RUNTIMES.contains(&w.rsplit('/').next().unwrap_or(w)));
+        while let Some(w) = words.next() {
+            if matches!(w, "-u" | "--unset" | "-C" | "--chdir") {
+                let _ = words.next();
+                continue;
+            }
+            if w.starts_with('-') || w.contains('=') {
+                continue;
+            }
+            return SHELL_RUNTIMES.contains(&w.rsplit('/').next().unwrap_or(w))
+                || has_suffix_ci(w, ".sh");
+        }
+        return false;
     }
     false
 }
@@ -620,20 +650,22 @@ fn off_pin(lines: &[(String, usize)], pins: &[(&str, usize)]) -> Vec<(String, us
         .collect()
 }
 
-/// True for a top-level hook, `.claude/hooks/<name>.sh`.
+/// True for a top-level hook, `.claude/hooks/<name>.sh` (case-insensitive).
 fn is_top_level_hook(path: &str) -> bool {
     path.strip_prefix(HOOKS_DIR)
-        .is_some_and(|rest| rest.ends_with(".sh") && !rest.contains('/'))
+        .is_some_and(|rest| has_suffix_ci(rest, ".sh") && !rest.contains('/'))
 }
 
 /// True for a file GitHub Actions reads as CI steps: a workflow
 /// (`.github/workflows/*.yml|yaml`) or a local composite action
 /// (`.github/actions/**/action.yml|yaml`).
 fn is_ci_definition(path: &str) -> bool {
-    let yaml = path.ends_with(".yml") || path.ends_with(".yaml");
+    let yaml = has_suffix_ci(path, ".yml") || has_suffix_ci(path, ".yaml");
     let workflow = path.starts_with(".github/workflows/");
     let action = path.starts_with(".github/actions/")
-        && matches!(path.rsplit('/').next(), Some("action.yml" | "action.yaml"));
+        && path.rsplit('/').next().is_some_and(|b| {
+            b.eq_ignore_ascii_case("action.yml") || b.eq_ignore_ascii_case("action.yaml")
+        });
     yaml && (workflow || action)
 }
 
@@ -1176,16 +1208,252 @@ const ALL_GREEN_JQ_PROGRAM_LINES: usize = 21;
 /// The awk/jq words counted.
 const AWK_JQ_WORDS: &[&str] = &["awk", "gawk", "mawk", "jq"];
 
-/// Only the region before the first `#[cfg(test)]` line is production code.
-fn production_region(src: &str) -> &str {
-    let mut offset = 0usize;
-    for line in src.split_inclusive('\n') {
-        if line.trim() == "#[cfg(test)]" {
-            return &src[..offset];
+/// Classifies every byte of Rust source `src` as code (0), comment (1), or
+/// string/char literal (2), handling line comments, nested block comments,
+/// raw/byte strings, and char literals without mistaking lifetimes for chars.
+fn classify_rust_bytes(src: &str) -> Vec<u8> {
+    let b = src.as_bytes();
+    let n = b.len();
+    let mut cls = vec![0u8; n];
+    let mut i = 0usize;
+    while i < n {
+        let ch = b[i];
+        if ch == b'/' && b.get(i + 1) == Some(&b'/') {
+            while i < n && b[i] != b'\n' {
+                cls[i] = 1;
+                i += 1;
+            }
+            continue;
         }
-        offset += line.len();
+        if ch == b'/' && b.get(i + 1) == Some(&b'*') {
+            let mut depth = 0usize;
+            while i < n {
+                if b[i] == b'/' && b.get(i + 1) == Some(&b'*') {
+                    depth += 1;
+                    cls[i] = 1;
+                    cls[i + 1] = 1;
+                    i += 2;
+                    continue;
+                }
+                if b[i] == b'*' && b.get(i + 1) == Some(&b'/') {
+                    depth = depth.saturating_sub(1);
+                    cls[i] = 1;
+                    cls[i + 1] = 1;
+                    i += 2;
+                    if depth == 0 {
+                        break;
+                    }
+                    continue;
+                }
+                cls[i] = 1;
+                i += 1;
+            }
+            continue;
+        }
+        let prev_ident = i > 0 && (b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_');
+        if !prev_ident && (ch == b'r' || (ch == b'b' && b.get(i + 1) == Some(&b'r'))) {
+            let r_at = if ch == b'b' { i + 1 } else { i };
+            let mut j = r_at + 1;
+            while j < n && b[j] == b'#' {
+                j += 1;
+            }
+            if b.get(j) == Some(&b'"') {
+                let hashes = j - r_at - 1;
+                j += 1;
+                let mut end = n;
+                while j < n {
+                    if b[j] == b'"' && (1..=hashes).all(|h| b.get(j + h) == Some(&b'#')) {
+                        end = j + 1 + hashes;
+                        break;
+                    }
+                    j += 1;
+                }
+                for slot in cls.iter_mut().take(end).skip(i) {
+                    *slot = 2;
+                }
+                i = end;
+                continue;
+            }
+        }
+        if ch == b'"' || (!prev_ident && ch == b'b' && b.get(i + 1) == Some(&b'"')) {
+            let start = i;
+            i += if ch == b'b' { 2 } else { 1 };
+            while i < n {
+                if b[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if b[i] == b'"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            let end = i.min(n);
+            for slot in cls.iter_mut().take(end).skip(start) {
+                *slot = 2;
+            }
+            continue;
+        }
+        if ch == b'\'' {
+            let is_char = if b.get(i + 1) == Some(&b'\\') {
+                true
+            } else if let Some(c) = src[i + 1..].chars().next() {
+                let close = i + 1 + c.len_utf8();
+                b.get(close) == Some(&b'\'')
+            } else {
+                false
+            };
+            if is_char {
+                let start = i;
+                i += 1;
+                while i < n {
+                    if b[i] == b'\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if b[i] == b'\'' {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                let end = i.min(n);
+                for slot in cls.iter_mut().take(end).skip(start) {
+                    *slot = 2;
+                }
+                continue;
+            }
+        }
+        i += 1;
     }
-    src
+    cls
+}
+
+/// Strips whole-file `#![cfg(test)]` and every `#[cfg(test)]`-gated Rust item
+/// or block using brace/paren/bracket-balanced lexing over code tokens only, so
+/// production code appearing AFTER an inline `#[cfg(test)]` block or helper is
+/// STILL budgeted.
+fn strip_cfg_test_blocks(src: &str) -> String {
+    let b = src.as_bytes();
+    let n = b.len();
+    let cls = classify_rust_bytes(src);
+    let skip_trivia = |mut idx: usize| -> usize {
+        while idx < n && (cls[idx] == 1 || (cls[idx] == 0 && b[idx].is_ascii_whitespace())) {
+            idx += 1;
+        }
+        idx
+    };
+    let read_bracket_attr = |start: usize, bang: bool| -> Option<(usize, Vec<u8>)> {
+        let mut p = start + 1;
+        if bang {
+            if b.get(p) != Some(&b'!') || cls[p] != 0 {
+                return None;
+            }
+            p += 1;
+        }
+        p = skip_trivia(p);
+        if p >= n || cls[p] != 0 || b[p] != b'[' {
+            return None;
+        }
+        let mut depth = 1usize;
+        let mut q = p + 1;
+        while q < n && depth > 0 {
+            if cls[q] == 0 {
+                if b[q] == b'[' {
+                    depth += 1;
+                } else if b[q] == b']' {
+                    depth -= 1;
+                }
+            }
+            q += 1;
+        }
+        let compact: Vec<u8> = (start..q)
+            .filter(|&k| cls[k] == 0 && !b[k].is_ascii_whitespace())
+            .map(|k| b[k])
+            .collect();
+        Some((q, compact))
+    };
+
+    // File-level inner `#![cfg(test)]` marks the whole file as test-only, even
+    // when preceded by other inner attributes such as `#![allow(...)]`.
+    let mut inner = skip_trivia(0);
+    while inner < n && cls[inner] == 0 && b[inner] == b'#' {
+        let Some((next_inner, compact)) = read_bracket_attr(inner, true) else {
+            break;
+        };
+        if compact == b"#![cfg(test)]" {
+            return String::new();
+        }
+        inner = skip_trivia(next_inner);
+    }
+
+    let mut out = Vec::with_capacity(n);
+    let mut i = 0usize;
+    while i < n {
+        if cls[i] == 0
+            && b[i] == b'#'
+            && let Some((q, compact)) = read_bracket_attr(i, false)
+            && compact == b"#[cfg(test)]"
+        {
+            // Skip chained outer attributes on the same gated item.
+            let mut cur = skip_trivia(q);
+            while cur < n && cls[cur] == 0 && b[cur] == b'#' {
+                if let Some((next_q, _)) = read_bracket_attr(cur, false) {
+                    cur = skip_trivia(next_q);
+                } else {
+                    break;
+                }
+            }
+            // Consume the gated item (brace-balanced block or `;`-terminated item).
+            let mut brace_d = 0usize;
+            let mut paren_d = 0usize;
+            let mut brack_d = 0usize;
+            let mut saw_brace = false;
+            while cur < n {
+                if cls[cur] == 0 {
+                    match b[cur] {
+                        b'{' => {
+                            brace_d += 1;
+                            saw_brace = true;
+                        }
+                        b'}' => {
+                            brace_d = brace_d.saturating_sub(1);
+                            if saw_brace && brace_d == 0 && paren_d == 0 && brack_d == 0 {
+                                cur += 1;
+                                let nxt = skip_trivia(cur);
+                                if nxt < n && cls[nxt] == 0 && b[nxt] == b';' {
+                                    cur = nxt + 1;
+                                }
+                                break;
+                            }
+                        }
+                        b'(' => paren_d += 1,
+                        b')' => paren_d = paren_d.saturating_sub(1),
+                        b'[' => brack_d += 1,
+                        b']' => brack_d = brack_d.saturating_sub(1),
+                        b';' if brace_d == 0 && paren_d == 0 && brack_d == 0 => {
+                            cur += 1;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                cur += 1;
+            }
+            i = cur;
+            continue;
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8(out).expect("stripped Rust source remains valid UTF-8")
+}
+
+/// Production code of a Rust source file: all `#[cfg(test)]` items/blocks
+/// stripped via brace-balanced lexing, preserving production code after them.
+fn production_region(src: &str) -> String {
+    strip_cfg_test_blocks(src)
 }
 
 /// The contents of every string literal in Rust source (plain, raw, byte),
@@ -1472,7 +1740,8 @@ fn count_awk_jq_text(text: &str) -> usize {
 
 /// awk/jq occurrences inside string literals of a production Rust region.
 fn count_awk_jq_rust(src: &str) -> Option<usize> {
-    let lits = rust_string_literals(production_region(src))?;
+    let prod = production_region(src);
+    let lits = rust_string_literals(&prod)?;
     Some(
         lits.iter()
             .flat_map(|s| s.lines())
@@ -1522,9 +1791,13 @@ fn stale_budget_rows(measured: &[(String, usize)], budget: &[(&str, usize)]) -> 
 }
 
 fn is_production_rust(p: &str) -> bool {
-    p.starts_with("crates/")
-        && p.ends_with(".rs")
-        && (p.contains("/src/") || p.ends_with("/build.rs"))
+    if !has_suffix_ci(p, ".rs") {
+        return false;
+    }
+    if p == "build.rs" || p.ends_with("/build.rs") {
+        return !p.contains("/tests/");
+    }
+    (p.starts_with("crates/") || p.starts_with("scripts/dep-freshness/")) && p.contains("/src/")
 }
 
 #[test]
@@ -1541,7 +1814,8 @@ fn console_embedded_shell_never_grows() {
     for (path, max_lines, max_bytes) in CONSOLE_SHELL_SOURCES {
         let src = read_text(path)
             .unwrap_or_else(|| panic!("console shell source `{path}` is gone: remove its row"));
-        let lits = rust_string_literals(production_region(&src))
+        let prod = production_region(&src);
+        let lits = rust_string_literals(&prod)
             .unwrap_or_else(|| panic!("`{path}`: unterminated literal or comment"));
         let (lines, bytes) = literal_lines_and_bytes(&lits);
         // Anti-vacuity: every listed file carries shell today.
@@ -1719,15 +1993,25 @@ fn ssm_sender_discovery_self_test() {
     assert!(!is_production_rust("crates/app/tests/x.rs"));
 }
 
+/// True for any workflow or composite action YAML under `.github/workflows/` or
+/// `.github/actions/` (ASCII case-insensitive `.yml` / `.yaml`).
+fn is_workflow_or_action_yaml(p: &str) -> bool {
+    (p.starts_with(".github/workflows/") || p.starts_with(".github/actions/"))
+        && (has_suffix_ci(p, ".yml") || has_suffix_ci(p, ".yaml"))
+}
+
+/// True for a standalone `.awk` or `.jq` program file (ASCII case-insensitive).
+fn is_awk_or_jq_program_file(p: &str) -> bool {
+    has_suffix_ci(p, ".awk") || has_suffix_ci(p, ".jq")
+}
+
 #[test]
 fn ssm_workflow_shell_never_grows() {
     let names: Vec<&str> = SSM_WORKFLOW_SHELL_BUDGET.iter().map(|r| r.0).collect();
     assert_sorted_unique(&names, "SSM_WORKFLOW_SHELL_BUDGET");
     let workflows: Vec<String> = all_files()
         .into_iter()
-        .filter(|p| {
-            p.starts_with(".github/workflows/") && (p.ends_with(".yml") || p.ends_with(".yaml"))
-        })
+        .filter(|p| is_workflow_or_action_yaml(p))
         .collect();
     assert!(
         workflows.len() > 5,
@@ -1788,10 +2072,10 @@ fn awk_jq_usage_never_grows() {
     let mut measured: Vec<(String, usize)> = Vec::new();
     let mut program_files = Vec::new();
     for p in all_files() {
-        if p.ends_with(".awk") || p.ends_with(".jq") {
+        if is_awk_or_jq_program_file(&p) {
             program_files.push(p.clone());
         }
-        if p.ends_with(".md") || p.starts_with("docs/") {
+        if has_suffix_ci(&p, ".md") || p.starts_with("docs/") {
             continue;
         }
         let full = repo_root().join(&p);
@@ -1804,7 +2088,7 @@ fn awk_jq_usage_never_grows() {
             continue;
         }
         let text = String::from_utf8_lossy(&bytes);
-        let n = if p.ends_with(".rs") {
+        let n = if has_suffix_ci(&p, ".rs") {
             if !is_production_rust(&p) {
                 continue;
             }
@@ -2149,9 +2433,10 @@ fn workflow_run_lines_never_grow() {
     let names: Vec<&str> = WORKFLOW_RUN_LINE_BUDGET.iter().map(|r| r.0).collect();
     assert_sorted_unique(&names, "WORKFLOW_RUN_LINE_BUDGET");
     let mut measured: Vec<(String, usize)> = Vec::new();
-    for wf in all_files().into_iter().filter(|p| {
-        p.starts_with(".github/workflows/") && (p.ends_with(".yml") || p.ends_with(".yaml"))
-    }) {
+    for wf in all_files()
+        .into_iter()
+        .filter(|p| is_workflow_or_action_yaml(p))
+    {
         let n = count_workflow_run_lines(&read_listed(&wf));
         if n > 0 {
             measured.push((wf, n));
@@ -2876,4 +3161,101 @@ fn nextest_flaky_self_test() {
     assert_eq!(parse_version("0.9.131"), Some((0, 9, 131)));
     assert_eq!(parse_version("0.9"), None);
     assert_eq!(parse_version("0.9.1.2"), None);
+}
+
+#[test]
+fn shell_budget_evasion_detector_bites() {
+    // 1. `env -S KEY=VAL ...` shebangs & systemd `ExecStart=` lines.
+    assert_eq!(
+        shebang_runtime("#!/usr/bin/env -S FOO=1 BAR=baz bash -e\n"),
+        Some("bash".to_string())
+    );
+    assert_eq!(
+        shebang_runtime("\u{feff}#!/usr/bin/env -S -u PATH FOO=1 sh\n"),
+        Some("sh".to_string())
+    );
+    assert_eq!(
+        shebang_runtime("#!/usr/bin/env -S KEY=VAL /usr/local/bin/dash\n"),
+        Some("dash".to_string())
+    );
+    assert_eq!(shebang_runtime("# not a shebang\n"), None);
+    assert!(is_shell_file("tools/run", "#!/usr/bin/env -S FOO=1 sh\n"));
+    assert!(!is_shell_file(
+        "tools/run",
+        "#!/usr/bin/env -S FOO=1 env_app\n"
+    ));
+    assert!(exec_line_runs_shell(
+        "ExecStart=/usr/bin/env -S FOO=1 bash -c true"
+    ));
+    assert!(exec_line_runs_shell(
+        "ExecStart=/usr/bin/env -u X FOO=1 /opt/task.SH"
+    ));
+    assert!(!exec_line_runs_shell(
+        "ExecStart=/usr/bin/env FOO=1 /usr/local/bin/tickvault"
+    ));
+
+    // 2. Case-insensitive `.sh`, `.sh.tftpl`, `.awk`, `.jq`, and CI YAML paths.
+    assert!(is_shell_file("scripts/run.SH", ""));
+    assert!(is_shell_file("deploy/user-data.SH.TFTPL", ""));
+    assert!(!is_shell_file("dir.sh/readme.txt", ""));
+    assert!(is_awk_or_jq_program_file("tools/filter.AWK"));
+    assert!(is_awk_or_jq_program_file("tools/filter.JQ"));
+    assert!(!is_awk_or_jq_program_file("dir.jq/main.rs"));
+    assert!(is_workflow_or_action_yaml(
+        ".github/actions/setup/action.yml"
+    ));
+    assert!(is_workflow_or_action_yaml(
+        ".github/actions/setup/action.YAML"
+    ));
+    assert!(!is_workflow_or_action_yaml(".github/dependabot.yml"));
+
+    // 3. Production Rust scope includes root `build.rs` and `scripts/dep-freshness/`.
+    assert!(is_production_rust("build.rs"));
+    assert!(is_production_rust("crates/common/build.rs"));
+    assert!(is_production_rust("scripts/dep-freshness/src/main.rs"));
+    assert!(is_production_rust("scripts/dep-freshness/build.rs"));
+    assert!(!is_production_rust("scripts/dep-freshness/tests/t.rs"));
+    assert!(!is_production_rust("crates/app/tests/foo/build.rs"));
+
+    // 4. Brace-balanced `strip_cfg_test_blocks` preserves production code AFTER
+    //    inline `#[cfg(test)]` blocks, functions, and items, while stripping
+    //    whole-file `#![cfg(test)]` (even after `#![allow(...)]`).
+    let trailing_after_mod = concat!(
+        "const BEFORE: &str = \"ok\";\n",
+        "#[cfg(test)]\n",
+        "mod tests {\n",
+        "    const FAKE: &str = \"jq } // unbalanced brace inside string\";\n",
+        "    fn t() { let _ = \"awk\"; }\n",
+        "}\n",
+        "const AFTER_MOD: &str = \"x | jq -r .\";\n",
+    );
+    assert_eq!(
+        count_awk_jq_rust(trailing_after_mod),
+        Some(1),
+        "production code AFTER inline `#[cfg(test)] mod tests` must still be budgeted"
+    );
+
+    let trailing_after_fn_and_const = concat!(
+        "#[cfg(test)]\n",
+        "const TEST_CMD: &str = \"awk 1\";\n",
+        "#[ cfg ( test ) ]\n",
+        "fn test_helper() { let _ = \"jq .\"; }\n",
+        "const REAL_PROD: &str = \"awk '{print $1}' | jq .\";\n",
+    );
+    assert_eq!(
+        count_awk_jq_rust(trailing_after_fn_and_const),
+        Some(2),
+        "production code AFTER inline `#[cfg(test)]` const/fn must still be budgeted"
+    );
+
+    let inner_test_only = concat!(
+        "#![allow(dead_code)]\n",
+        "#![cfg(test)]\n",
+        "const ONLY_TEST: &str = \"awk 1 | jq .\";\n",
+    );
+    assert_eq!(
+        count_awk_jq_rust(inner_test_only),
+        Some(0),
+        "whole-file `#![cfg(test)]` after `#![allow(...)]` must yield zero production code"
+    );
 }

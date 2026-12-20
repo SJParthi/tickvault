@@ -1045,4 +1045,37 @@ mod tests {
             Ordering::Less
         );
     }
+
+    #[test]
+    fn test_wave33_filter_hex_errors_segment_tiebreak_and_empty_search() {
+        // Invalid filter (sort_by without sort_order) refuses hex encoding.
+        let invalid = Filter {
+            sort_by: Some(SortColumn::Ltp),
+            sort_order: None,
+            ..Filter::default()
+        };
+        assert_eq!(invalid.to_hex(), None);
+
+        // Non-hex digits fail decoding cleanly.
+        assert_eq!(Filter::from_hex("zz"), None);
+        assert_eq!(Filter::from_hex("0g"), None);
+
+        // Identical primary value & security_id break ties by exchange segment.
+        let tie_filter = Filter {
+            sort_by: Some(SortColumn::Ltp),
+            sort_order: Some(SortOrder::Asc),
+            ..Filter::default()
+        };
+        assert_eq!(
+            tie_filter.compare_price_fields(
+                (42, "BSE_EQ", "SAME", 100.0, None, None, None, None),
+                (42, "NSE_EQ", "SAME", 100.0, None, None, None, None),
+            ),
+            Ordering::Less
+        );
+
+        // Empty needle always matches case-insensitively.
+        assert!(contains_case_insensitive("RELIANCE", ""));
+        assert!(contains_case_insensitive("", ""));
+    }
 }

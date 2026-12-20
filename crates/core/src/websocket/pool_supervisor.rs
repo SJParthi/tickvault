@@ -1075,49 +1075,60 @@ pub enum FrameSilenceGate {
 }
 
 impl FrameSilenceGate {
-    /// Whether frame silence counts right now.
-    ///
-    /// The IST arm reads the wall clock ONCE per call — on the 1 s idle poll,
-    /// never per frame — through [`super::silence_calendar::session_secs_of_day_now`]
-    /// (shut all day on a non-trading day, 2026-10-20).
+    /// Whether frame silence counts right now (reads wall clock + silence
+    /// calendar once per 1 s idle poll; active in Muhurat evening windows).
     #[must_use]
     pub fn is_open(self) -> bool {
-        match self {
-            Self::AlwaysOn => true,
-            Self::Off => false,
-            Self::ContinuousSessionIst => {
-                self.is_open_at(super::silence_calendar::session_secs_of_day_now())
-            }
-        }
+        let c = self.clock_now();
+        self.in_window(
+            c.secs_of_day,
+            CONTINUOUS_SESSION_CLOSE_SECS_OF_DAY_IST,
+            c.muhurat_window,
+        )
     }
 
     /// The pure half of [`Self::is_open`]: is `secs_of_day_ist` inside the
     /// continuous session? `AlwaysOn` says yes for every second, `Off` no.
     #[must_use]
     pub const fn is_open_at(self, secs_of_day_ist: u32) -> bool {
-        match self {
-            Self::AlwaysOn => true,
-            Self::Off => false,
-            Self::ContinuousSessionIst => {
-                secs_of_day_ist >= CONTINUOUS_SESSION_OPEN_SECS_OF_DAY_IST
-                    && secs_of_day_ist < CONTINUOUS_SESSION_CLOSE_SECS_OF_DAY_IST
-            }
-        }
+        self.in_window(
+            secs_of_day_ist,
+            CONTINUOUS_SESSION_CLOSE_SECS_OF_DAY_IST,
+            None,
+        )
     }
 
     /// Whether the sibling-confirmed fast path may act at `secs_of_day_ist`:
-    /// the continuous session up to [`CONFIRMED_SILENCE_CLOSE_SECS_OF_DAY_IST`]
-    /// (15:15). The closing-auction minutes stay on the time fallback.
-    /// `AlwaysOn` says yes and `Off` no, so tests model both without a clock.
+    /// continuous session up to [`CONFIRMED_SILENCE_CLOSE_SECS_OF_DAY_IST`]
+    /// (15:15). `AlwaysOn` says yes and `Off` no.
     #[must_use]
     pub const fn confirmed_window_open_at(self, secs_of_day_ist: u32) -> bool {
+        self.in_window(
+            secs_of_day_ist,
+            CONFIRMED_SILENCE_CLOSE_SECS_OF_DAY_IST,
+            None,
+        )
+    }
+
+    /// Pure window check shared by continuous, confirmed, and Muhurat paths.
+    #[must_use]
+    pub const fn in_window(self, secs: u32, close: u32, muhurat: Option<(u32, u32)>) -> bool {
         match self {
             Self::AlwaysOn => true,
             Self::Off => false,
-            Self::ContinuousSessionIst => {
-                secs_of_day_ist >= CONTINUOUS_SESSION_OPEN_SECS_OF_DAY_IST
-                    && secs_of_day_ist < CONFIRMED_SILENCE_CLOSE_SECS_OF_DAY_IST
-            }
+            Self::ContinuousSessionIst => super::silence_calendar::in_session_or_muhurat(
+                secs,
+                CONTINUOUS_SESSION_OPEN_SECS_OF_DAY_IST,
+                close,
+                muhurat,
+            ),
+        }
+    }
+
+    fn clock_now(self) -> super::silence_calendar::SessionClock {
+        match self {
+            Self::ContinuousSessionIst => super::silence_calendar::session_clock_now(),
+            Self::AlwaysOn | Self::Off => super::silence_calendar::SessionClock::ZERO,
         }
     }
 }
@@ -5520,17 +5531,13 @@ impl ConnectionSupervisor {
         if self.watchdog.is_expired(now) {
             return self.on_event(ConnEvent::IdleElapsed, now);
         }
-        // The wall-clock reads, only for the IST gate. 2026-10-20: two, and
-        // midnight (shut) all day on a non-trading day (silence_calendar).
-        let secs_of_day = match self.frame_silence_gate {
-            FrameSilenceGate::ContinuousSessionIst => {
-                super::silence_calendar::session_secs_of_day_now()
-            }
-            FrameSilenceGate::AlwaysOn | FrameSilenceGate::Off => 0,
-        };
-        let confirmed_open = self
-            .frame_silence_gate
-            .confirmed_window_open_at(secs_of_day);
+        // The wall-clock reads, only for the IST gate (silence_calendar + Muhurat).
+        let clock = self.frame_silence_gate.clock_now();
+        let confirmed_open = self.frame_silence_gate.in_window(
+            clock.secs_of_day,
+            CONFIRMED_SILENCE_CLOSE_SECS_OF_DAY_IST,
+            clock.muhurat_window,
+        );
         if confirmed_open && !self.gap_window_open {
             // The window just opened: a fresh day's gap peak.
             self.gap_peak_ms = 0;
@@ -5548,7 +5555,11 @@ impl ConnectionSupervisor {
             self.silence_strikes = 0;
             self.last_silence_redial_at = None;
         }
-        if !self.frame_silence_gate.is_open_at(secs_of_day) {
+        if !self.frame_silence_gate.in_window(
+            clock.secs_of_day,
+            CONTINUOUS_SESSION_CLOSE_SECS_OF_DAY_IST,
+            clock.muhurat_window,
+        ) {
             // Outside the gate the silence clock is HELD, not paused: the
             // window starts counting at the open, so a socket dialed at
             // 09:00 is not torn down at 09:15 for the pre-open quiet.
@@ -11994,9 +12005,9 @@ where
             }, if pending_ping.is_some() => {
                 pending_ping = None;
             }
-            event = socket.recv() => {
-                action = handle_socket_event(event, supervisor, sink, throttle);
-            }
+            // Wave-33: poll the 1 s `MissedTickBehavior::Delay` ticker BEFORE
+            // `socket.recv()` so sustained 09:15 tick bursts can never starve
+            // keepalives, frame-silence watchdogs, ghost-unsub, or 805 probes.
             _ = ticker.tick() => {
                 // Client-originated keepalive, for the endpoints Dhan does not
                 // ping (measured: depth-200 receives zero server control
@@ -12104,6 +12115,9 @@ where
                 if action == SupervisorAction::Continue {
                     action = overflow_probe_tick(supervisor, sink);
                 }
+            }
+            event = socket.recv() => {
+                action = handle_socket_event(event, supervisor, sink, throttle);
             }
         }
     }

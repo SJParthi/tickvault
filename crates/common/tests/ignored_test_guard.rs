@@ -428,18 +428,142 @@ const ALLOWED_IGNORED: &[(&str, &str)] = &[
     ),
 ];
 
+use tickvault_common::source_scan::{strip_rust_comments, strip_rust_comments_and_strings};
+
 struct Ignored {
     file: String,
     func: String,
     has_reason: bool,
 }
 
+/// Returns `true` iff `s` begins with a non-empty (non-whitespace) Rust plain
+/// or raw string literal (`"why"`, `r"why"`, `r#"why"#`).
+fn has_non_empty_string_literal(s: &str) -> bool {
+    let s = s.trim_start();
+    if let Some(after) = s.strip_prefix('"') {
+        let mut escaped = false;
+        for (idx, ch) in after.char_indices() {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                return !after[..idx].trim().is_empty();
+            }
+        }
+        return false;
+    }
+    if let Some(after_r) = s.strip_prefix('r') {
+        let hashes = after_r.bytes().take_while(|&b| b == b'#').count();
+        let after_hashes = &after_r[hashes..];
+        if let Some(inner_start) = after_hashes.strip_prefix('"') {
+            let closer = format!("\"{}", "#".repeat(hashes));
+            if let Some(end) = inner_start.find(&closer) {
+                return !inner_start[..end].trim().is_empty();
+            }
+        }
+    }
+    false
+}
+
+/// Parses a complete `# [ ... ]` attribute (already stripped of comments).
+///
+/// Returns:
+/// - `None` if this is not an `ignore` attribute;
+/// - `Some(true)` if it is an `ignore` attribute with a non-empty reason string;
+/// - `Some(false)` if bare (`#[ignore]`, `#[ ignore ]`) or carrying an empty /
+///   whitespace-only reason (`#[ignore = ""]`, `#[ignore = "   "]`,
+///   `#[ignore("")]`, `#[ignore()]`).
+fn parse_ignore_attribute(attr: &str) -> Option<bool> {
+    let after_hash = attr.trim_start().strip_prefix('#')?.trim_start();
+    let after_open = after_hash.strip_prefix('[')?.trim_start();
+    let after_ident = after_open.strip_prefix("ignore")?;
+    if after_ident
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return None;
+    }
+    let rest = after_ident.trim_start();
+    if rest.starts_with(']') {
+        return Some(false);
+    }
+    if let Some(after_eq) = rest.strip_prefix('=') {
+        return Some(has_non_empty_string_literal(after_eq));
+    }
+    if let Some(after_paren) = rest.strip_prefix('(') {
+        let inside = after_paren.split(')').next().unwrap_or("");
+        return Some(has_non_empty_string_literal(inside));
+    }
+    // Unrecognized form of #[ignore ...] fails closed as missing a reason.
+    Some(false)
+}
+
+/// Pure source scanner for `#[ignore]` attributes in one `.rs` file.
+///
+/// Uses `strip_rust_comments_and_strings` to prove `#` is real code (never
+/// inside a comment or raw-string fixture) while reading the reason string
+/// from `strip_rust_comments` so comments inside or around the attribute never
+/// bypass detection.
+fn scan_ignored_in_source(rel: &str, body: &str) -> Vec<Ignored> {
+    let decommented = strip_rust_comments(body);
+    let code_only = strip_rust_comments_and_strings(body);
+    let dec_lines: Vec<&str> = decommented.lines().collect();
+    let code_lines: Vec<&str> = code_only.lines().collect();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < code_lines.len() {
+        let ct = code_lines[i].trim_start();
+        if !ct.starts_with('#') || ct.starts_with("#!") {
+            i += 1;
+            continue;
+        }
+        // Gather the full attribute across lines until brackets balance.
+        let mut attr = String::from(dec_lines.get(i).copied().unwrap_or(""));
+        let mut depth: i32 = ct.matches('[').count() as i32 - ct.matches(']').count() as i32;
+        let mut end = i;
+        while depth > 0 && end + 1 < code_lines.len() && end < i + 6 {
+            end += 1;
+            attr.push(' ');
+            attr.push_str(dec_lines.get(end).copied().unwrap_or(""));
+            let cl = code_lines[end];
+            depth += cl.matches('[').count() as i32 - cl.matches(']').count() as i32;
+        }
+        if let Some(has_reason) = parse_ignore_attribute(&attr) {
+            // The test fn is the next `fn` line, skipping further attributes.
+            let func = code_lines[end + 1..]
+                .iter()
+                .take(8)
+                .find_map(|l| {
+                    let l = l.trim();
+                    let rest = l
+                        .strip_prefix("fn ")
+                        .or_else(|| l.strip_prefix("async fn "))
+                        .or_else(|| l.strip_prefix("pub fn "))
+                        .or_else(|| l.strip_prefix("pub async fn "))?;
+                    Some(rest.split('(').next()?.trim().to_string())
+                })
+                .unwrap_or_else(|| format!("<unparsed at {rel}:{}>", i + 1));
+            out.push(Ignored {
+                file: rel.to_string(),
+                func,
+                has_reason,
+            });
+            i = end + 1;
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
 /// Find every `#[ignore]` ATTRIBUTE and the test it sits on.
 ///
-/// Comment lines are skipped. That is not a nicety: this workspace has nine
-/// prose mentions of `#[ignore]` in doc comments explaining why things are NOT
-/// ignored, and a naive scan reports them as bare ignores — which is exactly
-/// what the first pass of this audit did.
+/// Comment lines and string-literal fixtures are skipped. That is not a nicety:
+/// this workspace has nine prose mentions of `#[ignore]` in doc comments
+/// explaining why things are NOT ignored, and a naive scan reports them as bare
+/// ignores — which is exactly what the first pass of this audit did.
 fn scan_ignored() -> Vec<Ignored> {
     let root = repo_root();
     let mut out = Vec::new();
@@ -468,32 +592,7 @@ fn scan_ignored() -> Vec<Ignored> {
                 .unwrap_or(&p)
                 .to_string_lossy()
                 .replace('\\', "/");
-            let lines: Vec<&str> = body.lines().collect();
-            for (i, line) in lines.iter().enumerate() {
-                let t = line.trim();
-                if t.starts_with("//") || !t.starts_with("#[ignore") {
-                    continue;
-                }
-                let has_reason = t.starts_with("#[ignore =") || t.starts_with("#[ignore(");
-                // The test fn is the next `fn` line, skipping further attributes.
-                let func = lines[i + 1..]
-                    .iter()
-                    .take(6)
-                    .find_map(|l| {
-                        let l = l.trim();
-                        let rest = l.strip_prefix("fn ").or_else(|| {
-                            l.strip_prefix("async fn ")
-                                .or_else(|| l.strip_prefix("pub fn "))
-                        })?;
-                        Some(rest.split('(').next()?.trim().to_string())
-                    })
-                    .unwrap_or_else(|| format!("<unparsed at {rel}:{}>", i + 1));
-                out.push(Ignored {
-                    file: rel.clone(),
-                    func,
-                    has_reason,
-                });
-            }
+            out.extend(scan_ignored_in_source(&rel, &body));
         }
     }
     out
@@ -592,5 +691,51 @@ fn guard_self_test() {
         "an #[ignore] was found with no test function under it — either the \
          scanner is matching prose, or an attribute is orphaned: {:?}",
         found.iter().map(|i| &i.func).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn ignored_attribute_detector_bites() {
+    let fixture = concat!(
+        "#[test]\n#[ignore]\nfn bare_ignore() {}\n",
+        "#[test]\n#[ ignore ]\nfn padded_ignore() {}\n",
+        "#[test]\n# [  ignore  ]\nasync fn spaced_hash_ignore() {}\n",
+        "#[test]\n#[ignore = \"\"]\nfn empty_reason_ignore() {}\n",
+        "#[test]\n#[ignore = \"   \"]\nfn whitespace_reason_ignore() {}\n",
+        "#[test]\n#[ ignore = \"\" ]\nfn padded_empty_reason_ignore() {}\n",
+        "#[test]\n#[ignore = r#\"  \"#]\nfn raw_empty_reason_ignore() {}\n",
+        "#[test]\n#[ignore()]\nfn empty_paren_ignore() {}\n",
+        "#[test]\n#[ignore(\"\")]\nfn empty_paren_str_ignore() {}\n",
+        "#[test]\n#[ignore = \"wall-clock harness\"]\nfn reasoned_ignore() {}\n",
+        "#[test]\n#[ ignore = \"requires Docker\" ]\nfn padded_reasoned_ignore() {}\n",
+        "#[test]\n#[ignore = r\"raw reason\"]\nfn raw_reasoned_ignore() {}\n",
+        "// #[ignore]\nfn commented_out() {}\n",
+        "/* #[ ignore ] */\nfn block_commented_out() {}\n",
+        "#[test]\nfn string_fixture() {\n    let _s = r#\"\n#[ignore]\nfn phantom() {}\n\"#;\n}\n",
+    );
+
+    let got: Vec<(String, bool)> = scan_ignored_in_source("crates/fake/src/lib.rs", fixture)
+        .into_iter()
+        .map(|i| (i.func, i.has_reason))
+        .collect();
+
+    assert_eq!(
+        got,
+        vec![
+            ("bare_ignore".to_string(), false),
+            ("padded_ignore".to_string(), false),
+            ("spaced_hash_ignore".to_string(), false),
+            ("empty_reason_ignore".to_string(), false),
+            ("whitespace_reason_ignore".to_string(), false),
+            ("padded_empty_reason_ignore".to_string(), false),
+            ("raw_empty_reason_ignore".to_string(), false),
+            ("empty_paren_ignore".to_string(), false),
+            ("empty_paren_str_ignore".to_string(), false),
+            ("reasoned_ignore".to_string(), true),
+            ("padded_reasoned_ignore".to_string(), true),
+            ("raw_reasoned_ignore".to_string(), true),
+        ],
+        "scanner must catch bare, whitespace-padded, and empty-reason #[ignore] \
+         attributes while accepting non-empty reasons and ignoring comments/strings"
     );
 }

@@ -492,6 +492,11 @@ pub struct DeferredDepth {
     slots: [AtomicU64; DEFERRED_BUCKETS],
     overflowed: AtomicBool,
     overflow_high_seq: AtomicU64,
+    /// Monotonic generation bumped on every overflow event (`note_overflow`,
+    /// `seed` when overflowed, `adopt_rejected_file`) so
+    /// [`Self::clear_overflow_through_gen`] never clears an overflow raised for
+    /// an older bucket (`<= covered_seq`) during a concurrent sweep (Wave-33 H1).
+    overflow_gen: AtomicU64,
     /// Sheds of a frame with no sequence (a v1-era record). Nothing can be
     /// kept for it by sequence; counted so the gap is visible.
     unrecordable: AtomicU64,
@@ -576,6 +581,7 @@ impl DeferredDepth {
             slots: [const { AtomicU64::new(0) }; DEFERRED_BUCKETS],
             overflowed: AtomicBool::new(false),
             overflow_high_seq: AtomicU64::new(0),
+            overflow_gen: AtomicU64::new(0),
             unrecordable: AtomicU64::new(0),
             last_persist_nanos: AtomicU64::new(0),
             paths: OnceLock::new(),
@@ -592,6 +598,7 @@ impl DeferredDepth {
             slots: std::array::from_fn(|_| AtomicU64::new(0)),
             overflowed: AtomicBool::new(false),
             overflow_high_seq: AtomicU64::new(0),
+            overflow_gen: AtomicU64::new(0),
             unrecordable: AtomicU64::new(0),
             last_persist_nanos: AtomicU64::new(0),
             paths: OnceLock::new(),
@@ -641,8 +648,9 @@ impl DeferredDepth {
         }
         let high = crate::ws_frame_spill::highest_frame_seq_on_disk(wal_dir);
         self.overflow_high_seq
-            .fetch_max(if high == 0 { u64::MAX } else { high }, Ordering::AcqRel);
-        self.overflowed.store(true, Ordering::Release);
+            .fetch_max(if high == 0 { u64::MAX } else { high }, Ordering::SeqCst);
+        self.overflow_gen.fetch_add(1, Ordering::SeqCst);
+        self.overflowed.swap(true, Ordering::SeqCst);
         self.dirty.swap(true, Ordering::SeqCst);
         error!(
             code = tickvault_common::error_code::ErrorCode::WsSpill01WriterRespawn.code_str(),
@@ -661,14 +669,16 @@ impl DeferredDepth {
         if snap.overflowed {
             // An unknown height (0 included) is seeded as `u64::MAX`, so a
             // stale known height already in RAM cannot narrow it. The height
-            // is raised BEFORE the flag is set, as in `note_overflow`.
+            // and generation are raised BEFORE the flag is set, as in
+            // `note_overflow`.
             let height = if is_unknown_height(snap.overflow_high_seq) {
                 u64::MAX
             } else {
                 snap.overflow_high_seq
             };
-            self.overflow_high_seq.fetch_max(height, Ordering::AcqRel);
-            self.overflowed.store(true, Ordering::Release);
+            self.overflow_high_seq.fetch_max(height, Ordering::SeqCst);
+            self.overflow_gen.fetch_add(1, Ordering::SeqCst);
+            self.overflowed.swap(true, Ordering::SeqCst);
         }
         // O(1) EXEMPT: fixed DEFERRED_BUCKETS iterations, boot-time seed
         for &(id, kinds) in &snap.slots {
@@ -752,6 +762,7 @@ impl DeferredDepth {
     fn note_overflow(&self, id: u64) {
         self.overflow_high_seq
             .fetch_max(bucket_top(id), Ordering::SeqCst);
+        self.overflow_gen.fetch_add(1, Ordering::SeqCst);
         self.overflowed.swap(true, Ordering::SeqCst);
         self.dirty.swap(true, Ordering::SeqCst);
     }
@@ -829,6 +840,46 @@ impl DeferredDepth {
                 Err(observed) => cur = observed,
             }
         }
+    }
+
+    /// Current monotonic overflow generation counter (Wave-33 Attacker 2 H1).
+    /// Incremented with `SeqCst` on every overflow event (`note_overflow`,
+    /// overflowed `seed`, `adopt_rejected_file`). Callers snapshot this BEFORE
+    /// sweeping and pass it to [`Self::clear_overflow_through_gen`].
+    #[must_use]
+    pub fn overflow_gen(&self) -> u64 {
+        self.overflow_gen.load(Ordering::SeqCst)
+    }
+
+    /// Clears the overflow flag ONLY when no new overflow occurred since
+    /// `expected_gen` AND `overflow_high_seq <= covered_seq` (Wave-33 Attacker 2
+    /// H1). Returns `true` iff overflow stays cleared; returns `false` (re-arming
+    /// `overflowed` with `SeqCst` if a concurrent overflow arrived) otherwise.
+    ///
+    /// Closes the older-bucket overflow race where `note_overflow(older_bucket)`
+    /// does not raise `overflow_high_seq` above `covered_seq` yet still dropped
+    /// a mark that the completed sweep did not see.
+    pub fn clear_overflow_through_gen(&self, covered_seq: u64, expected_gen: u64) -> bool {
+        if self.overflow_gen.load(Ordering::SeqCst) != expected_gen
+            || self.overflow_high_seq.load(Ordering::SeqCst) > covered_seq
+        {
+            return false;
+        }
+        self.overflowed.swap(false, Ordering::SeqCst);
+        // Dekker SeqCst re-check paired with `note_overflow` (`fetch_max` ->
+        // `overflow_gen.fetch_add(1)` -> `overflowed.swap(true)`): if our
+        // `swap(false)` ordered after `note_overflow`'s `swap(true)`, then
+        // `overflow_gen` (and `overflow_high_seq`) happened-before this load
+        // and we are guaranteed to re-arm `overflowed`.
+        if self.overflow_gen.load(Ordering::SeqCst) != expected_gen
+            || self.overflow_high_seq.load(Ordering::SeqCst) > covered_seq
+        {
+            self.overflowed.store(true, Ordering::SeqCst);
+            self.dirty.swap(true, Ordering::SeqCst);
+            return false;
+        }
+        self.dirty.swap(true, Ordering::SeqCst);
+        true
     }
 
     /// Clears the overflow flag. Only the after-close pass calls this, after

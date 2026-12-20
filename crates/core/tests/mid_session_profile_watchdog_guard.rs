@@ -27,6 +27,68 @@ fn read(rel: &str) -> String {
     fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
 }
 
+fn production_code_without_comments(src: &str) -> String {
+    let production = src
+        .split("#[cfg(test)]")
+        .next()
+        .expect("split always yields at least one segment");
+    let mut out = String::with_capacity(production.len());
+    let mut block_depth: usize = 0;
+    for line in production.lines() {
+        let trimmed = line.trim_start();
+        if block_depth == 0 && trimmed.starts_with("//") {
+            continue;
+        }
+        let bytes = line.as_bytes();
+        let mut i = 0;
+        let mut in_string = false;
+        let mut escaped = false;
+        while i < bytes.len() {
+            if block_depth > 0 {
+                if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    block_depth += 1;
+                    i += 2;
+                } else if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    block_depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if in_string {
+                if escaped {
+                    escaped = false;
+                } else if bytes[i] == b'\\' {
+                    escaped = true;
+                } else if bytes[i] == b'"' {
+                    in_string = false;
+                }
+                i += 1;
+                continue;
+            }
+            if bytes[i] == b'"' {
+                in_string = true;
+                i += 1;
+                continue;
+            }
+            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+                break;
+            }
+            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                block_depth += 1;
+                i += 2;
+                continue;
+            }
+            let ch = line[i..].chars().next().expect("valid utf8 boundary");
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+        out.push('\n');
+    }
+    out
+}
+
 // ---------------------------------------------------------------------------
 // (1) Module exists and exposes the canonical entry point
 // ---------------------------------------------------------------------------
@@ -34,18 +96,23 @@ fn read(rel: &str) -> String {
 #[test]
 fn mid_session_watchdog_module_exists() {
     let src = read("crates/core/src/auth/mid_session_watchdog.rs");
+    let prod_code = production_code_without_comments(&src);
     assert!(
-        src.contains("pub fn spawn_mid_session_profile_watchdog"),
+        prod_code.contains("pub fn spawn_mid_session_profile_watchdog"),
         "mid_session_watchdog module must expose spawn_mid_session_profile_watchdog — \
          the only wiring contract that main.rs depends on."
     );
     assert!(
-        src.contains("MID_SESSION_CHECK_INTERVAL_SECS"),
+        prod_code.contains("MID_SESSION_CHECK_INTERVAL_SECS"),
         "module must expose a tunable interval constant."
     );
     assert!(
-        src.contains("is_within_market_hours_ist()"),
-        "loop must be market-hours gated (Rule 3)."
+        prod_code.contains("is_trading_session_now()"),
+        "loop must be calendar-aware trading-session gated via is_trading_session_now() (Rule 3)."
+    );
+    assert!(
+        !prod_code.contains("is_within_market_hours_ist()"),
+        "production loop must not regress to raw wall-clock is_within_market_hours_ist()."
     );
     assert!(
         src.contains("currently_failing"),

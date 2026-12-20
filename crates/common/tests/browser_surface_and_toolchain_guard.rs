@@ -109,6 +109,25 @@ fn scan_paths(pathspec: &str) -> Vec<String> {
     all
 }
 
+/// True iff the basename of `path` carries ASCII case-insensitive extension `ext`
+/// (e.g. `path_has_extension_ci("web/Index.HTML", "html") == true`,
+/// `path_has_extension_ci("dir.html/file.rs", "html") == false`).
+fn path_has_extension_ci(path: &str, ext: &str) -> bool {
+    let base = path.rsplit('/').next().unwrap_or(path);
+    base.rsplit_once('.')
+        .is_some_and(|(_, e)| e.eq_ignore_ascii_case(ext))
+}
+
+/// Tracked and untracked-not-ignored files matching any extension in `exts`
+/// (ASCII case-insensitive, defeating `.HTML` / `.SVG` one-keystroke evasion on
+/// case-sensitive Linux git pathspecs).
+fn scan_paths_by_extensions_ci(exts: &[&str]) -> Vec<String> {
+    scan_paths(".")
+        .into_iter()
+        .filter(|p| exts.iter().any(|ext| path_has_extension_ci(p, ext)))
+        .collect()
+}
+
 // ===================== GUARD 1: BROWSER SURFACES =====================
 
 /// Every `.rs` file permitted to contain `<script`, with its EXACT count.
@@ -247,7 +266,7 @@ fn browser_code_in_rust_is_pinned_to_the_enumerated_surfaces() {
 
 #[test]
 fn tracked_html_is_one_frontend_surface_plus_vendor_docs() {
-    let html = scan_paths("*.html");
+    let html = scan_paths_by_extensions_ci(&["html"]);
     assert!(
         !html.is_empty(),
         "no tracked .html found — the scanner is broken and would pass vacuously"
@@ -517,20 +536,165 @@ const SPAWN_SCAN_EXEMPT: &[&str] = &[
     "crates/common/tests/browser_surface_and_toolchain_guard.rs",
 ];
 
-/// Extract the literal from every `Command::new("...")` in `body`.
+/// Extract the string literal from every `Command::new(...)` or
+/// fully-qualified `Command` spawn invocation in `body` (outside comments and
+/// string literals), handling arbitrary whitespace/newlines/comments between
+/// path tokens, optional turbofish type arguments, and plain or raw string
+/// literals (`"..."`, `r"..."`, `r#"..."#`).
 fn spawned_literals(body: &str) -> Vec<String> {
-    const NEEDLE: &str = "Command::new(\"";
-    let mut out = Vec::new();
-    let mut rest = body;
-    while let Some(i) = rest.find(NEEDLE) {
-        let after = &rest[i + NEEDLE.len()..];
-        match after.find('"') {
-            Some(end) => {
-                out.push(after[..end].to_owned());
-                rest = &after[end..];
-            }
-            None => break,
+    let decommented = tickvault_common::source_scan::strip_rust_comments(body);
+    let b = decommented.as_bytes();
+    let n = b.len();
+    let is_ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let skip_ws = |mut idx: usize| -> usize {
+        while idx < n && b[idx].is_ascii_whitespace() {
+            idx += 1;
         }
+        idx
+    };
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < n {
+        let ch = b[i];
+        let prev_ident = i > 0 && is_ident(b[i - 1]);
+        // Skip raw strings `r#*"..."#*` and byte raw strings `br#*"..."#*`.
+        if !prev_ident && (ch == b'r' || (ch == b'b' && b.get(i + 1) == Some(&b'r'))) {
+            let r_at = if ch == b'b' { i + 1 } else { i };
+            let mut j = r_at + 1;
+            while j < n && b[j] == b'#' {
+                j += 1;
+            }
+            if b.get(j) == Some(&b'"') {
+                let hashes = j - r_at - 1;
+                j += 1;
+                while j < n {
+                    if b[j] == b'"' && (1..=hashes).all(|h| b.get(j + h) == Some(&b'#')) {
+                        j += 1 + hashes;
+                        break;
+                    }
+                    j += 1;
+                }
+                i = j;
+                continue;
+            }
+        }
+        // Skip ordinary strings `"..."` and byte strings `b"..."`.
+        if ch == b'"' || (!prev_ident && ch == b'b' && b.get(i + 1) == Some(&b'"')) {
+            i += if ch == b'b' { 2 } else { 1 };
+            while i < n {
+                if b[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if b[i] == b'"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        // Skip char literals without mistaking lifetimes (`'a`) for chars.
+        if ch == b'\'' {
+            if b.get(i + 1) == Some(&b'\\') {
+                i += 2;
+                while i < n && b[i] != b'\'' {
+                    if b[i] == b'\\' {
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                if i < n {
+                    i += 1;
+                }
+                continue;
+            } else if let Some(c) = decommented[i + 1..].chars().next() {
+                let close = i + 1 + c.len_utf8();
+                if b.get(close) == Some(&b'\'') {
+                    i = close + 1;
+                    continue;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        // Match standalone identifier `Command`.
+        if !prev_ident
+            && b[i..].starts_with(b"Command")
+            && !b.get(i + 7).is_some_and(|&c| is_ident(c))
+        {
+            let mut j = skip_ws(i + 7);
+            if b.get(j) == Some(&b'>') {
+                j = skip_ws(j + 1);
+            }
+            if b.get(j..j + 2) == Some(b"::") {
+                j = skip_ws(j + 2);
+                if b[j..].starts_with(b"new") && !b.get(j + 3).is_some_and(|&c| is_ident(c)) {
+                    j = skip_ws(j + 3);
+                    // Optional turbofish `::<&str>` (balanced angle brackets).
+                    if b.get(j..j + 2) == Some(b"::") {
+                        let k = skip_ws(j + 2);
+                        if b.get(k) == Some(&b'<') {
+                            let mut angle = 1usize;
+                            let mut m = k + 1;
+                            while m < n && angle > 0 {
+                                match b[m] {
+                                    b'<' => angle += 1,
+                                    b'>' => angle -= 1,
+                                    _ => {}
+                                }
+                                m += 1;
+                            }
+                            if angle == 0 {
+                                j = skip_ws(m);
+                            }
+                        }
+                    }
+                    if b.get(j) == Some(&b'(') {
+                        let arg_start = skip_ws(j + 1);
+                        if b.get(arg_start) == Some(&b'"') {
+                            let mut k = arg_start + 1;
+                            while k < n {
+                                if b[k] == b'\\' {
+                                    k += 2;
+                                    continue;
+                                }
+                                if b[k] == b'"' {
+                                    out.push(decommented[arg_start + 1..k].to_owned());
+                                    break;
+                                }
+                                k += 1;
+                            }
+                        } else if b.get(arg_start) == Some(&b'r') {
+                            let mut k = arg_start + 1;
+                            while k < n && b[k] == b'#' {
+                                k += 1;
+                            }
+                            if b.get(k) == Some(&b'"') {
+                                let hashes = k - arg_start - 1;
+                                let lit_start = k + 1;
+                                let mut m = lit_start;
+                                while m < n {
+                                    if b[m] == b'"'
+                                        && (1..=hashes).all(|h| b.get(m + h) == Some(&b'#'))
+                                    {
+                                        out.push(decommented[lit_start..m].to_owned());
+                                        break;
+                                    }
+                                    m += 1;
+                                }
+                            }
+                        }
+                        i = arg_start;
+                        continue;
+                    }
+                }
+            }
+            i += 7;
+            continue;
+        }
+        i += 1;
     }
     out
 }
@@ -1022,7 +1186,7 @@ fn javascript_volume_inside_script_tags_only_shrinks() {
         .iter()
         .map(|(p, _)| (*p).to_string())
         .collect();
-    for path in scan_paths("*.html") {
+    for path in scan_paths_by_extensions_ci(&["html"]) {
         if !scan.contains(&path) {
             scan.push(path);
         }
@@ -1107,16 +1271,14 @@ fn inline_event_handlers_only_shrink() {
     let budget: BTreeMap<&str, usize> = INLINE_HANDLER_BUDGET.iter().copied().collect();
 
     let mut actual: BTreeMap<String, usize> = BTreeMap::new();
-    for pathspec in ["*.rs", "*.html"] {
-        for path in scan_paths(pathspec) {
-            if is_the_scanner_itself(&path) {
-                continue;
-            }
-            let body = read_scan_text(&root, &path);
-            let n = inline_handler_count(&body);
-            if n > 0 {
-                actual.insert(path, n);
-            }
+    for path in scan_paths_by_extensions_ci(&["rs", "html"]) {
+        if is_the_scanner_itself(&path) {
+            continue;
+        }
+        let body = read_scan_text(&root, &path);
+        let n = inline_handler_count(&body);
+        if n > 0 {
+            actual.insert(path, n);
         }
     }
 
@@ -1331,7 +1493,7 @@ fn javascript_bytes_inside_script_tags_stay_under_the_ceiling() {
         .iter()
         .map(|(p, _)| (*p).to_string())
         .collect();
-    for path in scan_paths("*.html") {
+    for path in scan_paths_by_extensions_ci(&["html"]) {
         if !scan.contains(&path) {
             scan.push(path);
         }
@@ -1386,23 +1548,21 @@ fn javascript_urls_only_shrink() {
     let budget: BTreeMap<&str, usize> = JAVASCRIPT_URL_BUDGET.iter().copied().collect();
     let mut problems = Vec::new();
     let mut scanned = 0_usize;
-    for pathspec in ["*.rs", "*.html", "*.svg", "*.SVG"] {
-        for path in scan_paths(pathspec) {
-            if is_the_scanner_itself(&path) {
-                continue;
-            }
-            scanned += 1;
-            let n = javascript_url_count(&read_scan_text(&root, &path));
-            let allowed = budget.get(path.as_str()).copied().unwrap_or(0);
-            if n > allowed {
-                problems.push(format!(
-                    "  {path}: {n} `javascript:` URL(s), budget {allowed}"
-                ));
-            } else if n < allowed {
-                problems.push(format!(
-                    "  SHRANK: {path}: {n} against a budget of {allowed}; lower the budget"
-                ));
-            }
+    for path in scan_paths_by_extensions_ci(&["rs", "html", "svg"]) {
+        if is_the_scanner_itself(&path) {
+            continue;
+        }
+        scanned += 1;
+        let n = javascript_url_count(&read_scan_text(&root, &path));
+        let allowed = budget.get(path.as_str()).copied().unwrap_or(0);
+        if n > allowed {
+            problems.push(format!(
+                "  {path}: {n} `javascript:` URL(s), budget {allowed}"
+            ));
+        } else if n < allowed {
+            problems.push(format!(
+                "  SHRANK: {path}: {n} against a budget of {allowed}; lower the budget"
+            ));
         }
     }
     assert!(
@@ -1431,8 +1591,7 @@ fn svg_carries_script(body: &str) -> bool {
 #[test]
 fn svg_files_carry_no_script() {
     let root = repo_root();
-    let mut svgs = scan_paths("*.svg");
-    svgs.extend(scan_paths("*.SVG"));
+    let svgs = scan_paths_by_extensions_ci(&["svg"]);
     let offenders: Vec<String> = svgs
         .iter()
         .filter(|p| {
@@ -1498,4 +1657,83 @@ fn scope_fix_2026_10_26_scanners_self_test() {
         "<svg><rect width='1' height='1'/></svg>"
     ));
     assert!(inline_handler_count("<svg onload=\"alert(1)\"></svg>") > 0);
+}
+
+#[test]
+fn spawned_literals_evasion_detector_bites() {
+    // Assemble the `Command` token dynamically so this test file never carries
+    // raw banned spelling markers from `rust_only_guard.rs`.
+    let cmd = "Command";
+
+    // Positive cases: turbofish, whitespace/newlines, inline comments, UFCS,
+    // raw string literals, and preceding char literals must all be extracted.
+    for (src, expected) in [
+        (format!(r#"{cmd}::new::<&str>("node")"#), "node"),
+        (format!(r#"{cmd}::new::<&'static str>("deno")"#), "deno"),
+        (format!(r#"{cmd}::new ("node")"#), "node"),
+        (format!("{cmd}::new\n    (\"node\")"), "node"),
+        (
+            format!("{cmd}::\n    new(\n        \"node\"\n    )"),
+            "node",
+        ),
+        (format!("{cmd}::/*comment*/new(\"node\")"), "node"),
+        (format!("{cmd}::new::/*t*/<&str>(\"bun\")"), "bun"),
+        (format!("{cmd}::new(r#\"node\"#)"), "node"),
+        (format!("{cmd}::new(r\"node\")"), "node"),
+        (format!(r#"<std::process::{cmd}>::new("node")"#), "node"),
+        (format!(r#"let q = '"'; {cmd}::new("node");"#), "node"),
+        (format!(r#"let q = b'"'; {cmd}::new("node");"#), "node"),
+    ] {
+        assert_eq!(
+            spawned_literals(&src),
+            vec![expected.to_string()],
+            "spawned_literals must detect evasive form: {src}"
+        );
+    }
+
+    // Negative cases: variables, comments, and string literals carrying the
+    // shape as data must NOT false-positive.
+    for src in [
+        format!("{cmd}::new(program)"),
+        format!("{cmd}::new::<&str>(program)"),
+        format!(r#"let s = "{cmd}::new(\"node\")";"#),
+        format!(r##"let s = r#"{cmd}::new::<&str>("node")"#;"##),
+        format!(r#"// {cmd}::new("node")"#),
+        format!(r#"/* {cmd}::new::<&str>("node") */"#),
+        format!(r#"My{cmd}::new("node")"#),
+    ] {
+        assert!(
+            spawned_literals(&src).is_empty(),
+            "spawned_literals must not false-positive on: {src}"
+        );
+    }
+}
+
+#[test]
+fn case_insensitive_extension_detector_bites() {
+    for (path, ext) in [
+        ("web/index.html", "html"),
+        ("web/INDEX.HTML", "html"),
+        ("web/Page.Html", "html"),
+        ("assets/logo.svg", "svg"),
+        ("assets/LOGO.SVG", "svg"),
+        ("assets/Icon.Svg", "svg"),
+    ] {
+        assert!(
+            path_has_extension_ci(path, ext),
+            "expected `{path}` to match extension `{ext}` case-insensitively"
+        );
+    }
+    for (path, ext) in [
+        ("crates/a.html.rs", "html"),
+        ("dir.html/file.txt", "html"),
+        ("dir.SVG/file.rs", "svg"),
+        ("svg", "svg"),
+        ("README.md", "html"),
+    ] {
+        assert!(
+            !path_has_extension_ci(path, ext),
+            "expected `{path}` NOT to match extension `{ext}`"
+        );
+    }
 }

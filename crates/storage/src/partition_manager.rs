@@ -619,8 +619,21 @@ impl PartitionManager {
                 .chars()
                 .take(200)
                 .collect::<String>(); // O(1) EXEMPT: error logging
-            debug!(%status, body, table, "partition list query returned non-success (table may not exist yet)");
-            return Ok(0);
+            // Wave-33 Attacker 2 M4: only a genuine QuestDB HTTP 400
+            // "table does not exist" is benign; 5xx, 401/403, and unexpected
+            // 4xx MUST surface as `Err` so retention failures are never masked.
+            if is_table_does_not_exist_error(status.as_u16(), &body) {
+                debug!(
+                    %status,
+                    body,
+                    table,
+                    "partition list query returned table-does-not-exist (skipping)"
+                );
+                return Ok(0);
+            }
+            anyhow::bail!(
+                "partition list query failed for table {table} with HTTP {status}: {body}"
+            );
         }
 
         let body = response
@@ -690,6 +703,15 @@ impl PartitionManager {
 
         Ok(detached)
     }
+}
+
+/// Returns `true` ONLY when QuestDB returned HTTP 400 indicating the queried
+/// table does not exist yet (case-insensitive `"table does not exist"`).
+/// 5xx, 401/403, and unexpected 4xx responses return `false` so callers
+/// propagate an error instead of silently returning `Ok(0)` (Wave-33 M4).
+#[must_use]
+pub fn is_table_does_not_exist_error(status_code: u16, body: &str) -> bool {
+    status_code == 400 && body.to_ascii_lowercase().contains("table does not exist")
 }
 
 /// A single row from QuestDB's `table_partitions('<table>')` result that the

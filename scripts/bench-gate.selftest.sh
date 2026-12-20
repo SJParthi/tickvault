@@ -197,7 +197,7 @@ expect "3ns bench, lower bound +10.6% = 0.3ns under the floor -> PASS (NOISE)" 0
 # The same +10.6% on a 38ns bench is 3.6ns -> FAILS. A change with no new/
 # median has an unknown size, so it is never NOISE -> FAILS.
 K="$TMP/k"
-mk_bench "$K" "oms/state_transition" 38 "0.181" "0.106"
+mk_bench "$K" "registry/get_hit" 38 "0.181" "0.106"
 expect "38ns bench, lower bound +10.6% = 3.6ns over the floor -> still FAILS" 2 "$K"
 L="$TMP/l"
 mk_bench "$L" "registry/get_hit" 10 "0.001" "-0.020"

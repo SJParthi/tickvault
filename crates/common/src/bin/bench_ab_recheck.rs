@@ -1604,4 +1604,51 @@ mod tests {
             Some("target/release/deps/pipe-1")
         );
     }
+
+    #[test]
+    fn test_wave33_bench_ab_recheck_parse_and_io_error_paths() {
+        // parse_max_regression_pct: invalid/non-positive/missing keys return None.
+        assert_eq!(
+            parse_max_regression_pct("max_regression_pct = nope\n"),
+            None
+        );
+        assert_eq!(
+            parse_max_regression_pct("max_regression_pct = -5.0\n"),
+            None
+        );
+        assert_eq!(
+            parse_max_regression_pct("# comment only\nother = 12\n"),
+            None
+        );
+        assert_eq!(
+            parse_max_regression_pct("max_regression_pct = 7.5 # pct\n"),
+            Some(7.5)
+        );
+
+        // parse_change_estimate: malformed JSON, missing mean, missing point_estimate.
+        assert!(parse_change_estimate("not-json").is_none());
+        assert!(parse_change_estimate("{}").is_none());
+        assert!(parse_change_estimate("{\"mean\":{}}").is_none());
+        assert!(parse_change_estimate("{\"mean\":\"bad\"}").is_none());
+
+        // read_change_estimate & write_change_estimate I/O error branches.
+        let tmp = std::env::temp_dir().join(format!(
+            "tv_wave33_bench_recheck_err_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("mkdir tmp");
+        assert!(read_change_estimate(&tmp).is_err());
+        let change_dir = tmp.join("change");
+        std::fs::create_dir_all(&change_dir).expect("mkdir");
+        std::fs::write(change_dir.join("estimates.json"), "{bad").expect("write");
+        assert!(read_change_estimate(&tmp).is_err());
+
+        // File blocking `change/` directory causes write_change_estimate create_dir_all error.
+        let blocker_root = tmp.join("blocked");
+        std::fs::create_dir_all(&blocker_root).expect("mkdir");
+        std::fs::write(blocker_root.join("change"), "file-not-dir").expect("write blocker");
+        assert!(write_change_estimate(&blocker_root, 0.01, -0.01, 0.02).is_err());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

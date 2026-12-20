@@ -2091,4 +2091,45 @@ mod tests {
                 .is_some_and(|v| (v - 10.0).abs() < 1e-9)
         );
     }
+
+    #[test]
+    fn test_wave33_snapshot_deadline_overflow_and_extreme_openings_all() {
+        // Extreme i64 boundaries return None cleanly without panicking.
+        assert_eq!(snapshot_deadline(i64::MAX), None);
+        assert_eq!(snapshot_deadline(i64::MIN), None);
+        assert_eq!(snapshot_deadline(i64::MAX - 30), None);
+
+        // NaN / non-positive LTP rows are skipped; ExtremeOpenings with Direction::All
+        // keeps open==low OR open==high while skipping non-finite change_pct (open=1e-308).
+        let mut bad_ltp = row(1, f64::NAN, 5);
+        bad_ltp.session_open = Some(100.0);
+        bad_ltp.session_high = Some(105.0);
+        bad_ltp.session_low = Some(100.0);
+
+        let mut tiny_open = row(2, 100.0, 5);
+        tiny_open.session_open = Some(1e-308);
+        tiny_open.session_high = Some(100.0);
+        tiny_open.session_low = Some(1e-308);
+
+        let mut open_eq_low = row(3, 105.0, 5);
+        open_eq_low.session_open = Some(100.0);
+        open_eq_low.session_high = Some(106.0);
+        open_eq_low.session_low = Some(100.0);
+
+        let mut open_eq_high = row(4, 95.0, 5);
+        open_eq_high.session_open = Some(100.0);
+        open_eq_high.session_high = Some(100.0);
+        open_eq_high.session_low = Some(94.0);
+
+        let mut u = universe(vec![bad_ltp, tiny_open, open_eq_low, open_eq_high]);
+        u.fno = Some(vec![listed(1), listed(2), listed(3), listed(4)]);
+        let filter = Filter {
+            category: Some(MoversCategory::ExtremeOpenings),
+            direction: Direction::All,
+            ..Filter::default()
+        };
+        let snap = snapshot(select(&u, &filter));
+        let ids: Vec<u64> = snap.rows.iter().map(|r| r.price.security_id).collect();
+        assert_eq!(ids, vec![3, 4]);
+    }
 }

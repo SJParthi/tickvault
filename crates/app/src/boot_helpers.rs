@@ -253,6 +253,33 @@ pub fn build_app_log_filter_directive(base_level: &str) -> String {
     )
 }
 
+/// Opens (or creates) a log file at the given path for Alloy consumption,
+/// returning a diagnostic error string on failure so boot can record and emit
+/// a structured `AUDIT-04` warning once the tracing subscriber is installed.
+///
+/// Creates parent directory if needed.
+///
+/// Extracted from `create_log_file_writer` for testability — allows tests
+/// to exercise error paths with invalid/unwritable paths.
+pub fn create_log_file_writer_result_at(log_file_path: &str) -> Result<std::fs::File, String> {
+    let log_dir = std::path::Path::new(log_file_path)
+        .parent()
+        .unwrap_or(std::path::Path::new(LOG_DIRECTORY));
+
+    if let Err(err) = std::fs::create_dir_all(log_dir) {
+        return Err(format!(
+            "cannot create log directory {}: {err}",
+            log_dir.display()
+        ));
+    }
+
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_file_path)
+        .map_err(|err| format!("cannot open log file {log_file_path}: {err}"))
+}
+
 /// Opens (or creates) a log file at the given path for Alloy consumption.
 ///
 /// Creates parent directory if needed. Returns `None` if the directory
@@ -261,29 +288,15 @@ pub fn build_app_log_filter_directive(base_level: &str) -> String {
 /// Extracted from `create_log_file_writer` for testability — allows tests
 /// to exercise error paths with invalid/unwritable paths.
 pub fn create_log_file_writer_at(log_file_path: &str) -> Option<std::fs::File> {
-    let log_dir = std::path::Path::new(log_file_path)
-        .parent()
-        .unwrap_or(std::path::Path::new(LOG_DIRECTORY));
+    create_log_file_writer_result_at(log_file_path).ok()
+}
 
-    // O(1) EXEMPT: begin — cold path, logging bootstrap before tracing is initialized
-    #[allow(clippy::print_stderr)] // APPROVED: tracing not yet initialized at this point
-    if let Err(err) = std::fs::create_dir_all(log_dir) {
-        eprintln!("warning: cannot create log directory {log_dir:?}: {err}");
-        return None;
-    }
-
-    match std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(log_file_path)
-    {
-        Ok(file) => Some(file),
-        #[allow(clippy::print_stderr)] // APPROVED: tracing not yet initialized at this point
-        Err(err) => {
-            eprintln!("warning: cannot open log file {log_file_path}: {err}");
-            None
-        } // O(1) EXEMPT: end
-    }
+/// Creates (or opens) the error-only log file, returning the failure reason
+/// when directory creation or file open fails so boot can log `AUDIT-04` once
+/// tracing is active.
+// TEST-EXEMPT: cold-path boot wrapper delegating to `create_log_file_writer_result_at` (tested)
+pub fn create_error_log_writer_result() -> Result<std::fs::File, String> {
+    create_log_file_writer_result_at(ERROR_LOG_FILE_PATH)
 }
 
 /// Creates (or opens) the error-only log file for fast debugging.
@@ -293,7 +306,22 @@ pub fn create_log_file_writer_at(log_file_path: &str) -> Option<std::fs::File> {
 // TEST-EXEMPT: cold-path boot function — delegates to `create_log_file_writer_at`
 // which is fully tested.
 pub fn create_error_log_writer() -> Option<std::fs::File> {
-    create_log_file_writer_at(ERROR_LOG_FILE_PATH)
+    create_error_log_writer_result().ok()
+}
+
+/// Emits structured `AUDIT-04` errors for any log appender (`app_log`,
+/// `errors_log`, or per-category appenders) that failed to initialize before
+/// the tracing subscriber was installed. Returns the count emitted.
+pub fn log_deferred_log_appender_init_failures(failures: &[String]) -> usize {
+    for failure in failures {
+        tracing::error!(
+            code = tickvault_common::error_code::ErrorCode::Audit04BootWriteFailed.code_str(),
+            source = "log_appender_init",
+            detail = %failure,
+            "AUDIT-04: log appender initialization failed during boot; continuing with remaining log streams"
+        );
+    }
+    failures.len()
 }
 
 // ---------------------------------------------------------------------------

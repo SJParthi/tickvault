@@ -230,7 +230,10 @@ resource "aws_cloudwatch_metric_alarm" "budget_killswitch_errors" {
   }
 
   alarm_actions = [aws_sns_topic.tv_alerts.arn]
-  ok_actions    = [aws_sns_topic.tv_alerts.arn]
+  # Wave-33 H2: no ok_actions — Errors is a sparse Sum metric with
+  # notBreaching, so 5 quiet minutes after a failure does not mean the
+  # kill-switch is healthy again.
+  ok_actions = []
 }
 
 # ---------------------------------------------------------------------------

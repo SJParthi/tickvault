@@ -804,19 +804,8 @@ impl OrderApiClient {
             .send()
             .await
             .map_err(|err| OmsError::HttpError(err.to_string()))?;
-        let status = response.status().as_u16();
-        if !(200..300).contains(&status) {
-            let body = response
-                .text()
-                .await
-                .map_err(|err| OmsError::HttpError(err.to_string()))?;
-            record_dh_error_metric(&body);
-            return Err(OmsError::DhanApiError {
-                status_code: status,
-                message: body,
-            });
-        }
-        Ok(()) // 202 Accepted — T-PIN sent to SMS
+        self.check_empty_success_response(response, "generate_tpin")
+            .await // 202 Accepted — T-PIN sent to SMS
     }
 
     /// Generates EDIS form HTML for CDSL T-PIN entry (browser rendering).
@@ -833,11 +822,9 @@ impl OrderApiClient {
             .send()
             .await
             .map_err(|err| OmsError::HttpError(err.to_string()))?;
-        let status = response.status().as_u16();
-        let body = response
-            .text()
-            .await
-            .map_err(|err| OmsError::HttpError(err.to_string()))?;
+        let (status, body) = self
+            .read_body_checked(response, "generate_edis_form")
+            .await?;
         if !(200..300).contains(&status) {
             record_dh_error_metric(&body);
             return Err(OmsError::DhanApiError {
@@ -861,11 +848,9 @@ impl OrderApiClient {
             .send()
             .await
             .map_err(|err| OmsError::HttpError(err.to_string()))?;
-        let status = response.status().as_u16();
-        let body = response
-            .text()
-            .await
-            .map_err(|err| OmsError::HttpError(err.to_string()))?;
+        let (status, body) = self
+            .read_body_checked(response, "inquire_edis_approval")
+            .await?;
         if !(200..300).contains(&status) {
             record_dh_error_metric(&body);
             return Err(OmsError::DhanApiError {
@@ -898,11 +883,7 @@ impl OrderApiClient {
             .send()
             .await
             .map_err(|err| OmsError::HttpError(err.to_string()))?;
-        let status = response.status().as_u16();
-        let body = response
-            .text()
-            .await
-            .map_err(|err| OmsError::HttpError(err.to_string()))?;
+        let (status, body) = self.read_body_checked(response, "get_ledger").await?;
         if !(200..300).contains(&status) {
             record_dh_error_metric(&body);
             return Err(OmsError::DhanApiError {
@@ -932,11 +913,9 @@ impl OrderApiClient {
             .send()
             .await
             .map_err(|err| OmsError::HttpError(err.to_string()))?;
-        let status = response.status().as_u16();
-        let body = response
-            .text()
-            .await
-            .map_err(|err| OmsError::HttpError(err.to_string()))?;
+        let (status, body) = self
+            .read_body_checked(response, "get_trade_history")
+            .await?;
         if !(200..300).contains(&status) {
             record_dh_error_metric(&body);
             return Err(OmsError::DhanApiError {

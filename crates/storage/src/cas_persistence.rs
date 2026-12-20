@@ -235,69 +235,535 @@ pub const CAS_RECENT_RING_LEN: usize = 64;
 /// Capacity of the lock-free O(1) recent CAS drop anomaly ring buffer (power of two).
 pub const CAS_RECENT_DROPS_RING_LEN: usize = 16;
 
+#[cfg(not(feature = "loom"))]
+mod ring_atomic {
+    pub(super) use std::hint::spin_loop as spin_loop_hint;
+    pub(super) use std::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering, fence};
+}
+
+#[cfg(feature = "loom")]
+mod ring_atomic {
+    pub(super) use loom::sync::atomic::{
+        AtomicI64, AtomicU32, AtomicU64, Ordering, fence, spin_loop_hint,
+    };
+}
+
+#[cfg(not(feature = "loom"))]
+const SEQLOCK_READ_RETRIES: usize = 4;
+#[cfg(feature = "loom")]
+const SEQLOCK_READ_RETRIES: usize = 2;
+
+#[inline]
+const fn ring_slot_index<const N: usize>(ticket: u64) -> Option<usize> {
+    if N == 0 {
+        None
+    } else if N.is_power_of_two() {
+        Some((ticket as usize) & (N - 1))
+    } else {
+        Some((ticket as usize) % N)
+    }
+}
+
+/// Multi-writer seqlock writer claim: atomically transitions `seq` from an even
+/// published version to the next odd in-progress version (`even -> odd`),
+/// serializing concurrent writers that map onto the same ring slot and emitting
+/// the Boehm ARM64-safe `Release` fence before Relaxed payload stores.
+#[inline]
+fn seqlock_begin_write(seq: &ring_atomic::AtomicU64) -> u64 {
+    let mut cur = seq.load(ring_atomic::Ordering::Acquire);
+    loop {
+        if (cur & 1) == 1 {
+            ring_atomic::spin_loop_hint();
+            cur = seq.load(ring_atomic::Ordering::Acquire);
+            continue;
+        }
+        let odd = cur.wrapping_add(1);
+        match seq.compare_exchange_weak(
+            cur,
+            odd,
+            ring_atomic::Ordering::AcqRel,
+            ring_atomic::Ordering::Acquire,
+        ) {
+            Ok(_) => {
+                // Boehm seqlock write protocol (ARM64-safe): emit Release fence
+                // so no subsequent Relaxed payload store hoists above `odd`.
+                ring_atomic::fence(ring_atomic::Ordering::Release);
+                return odd;
+            }
+            Err(observed) => {
+                cur = observed;
+            }
+        }
+    }
+}
+
+/// Publishes the completed payload with `Release` ordering and advances `seq`
+/// from odd to the next non-zero even version. Wrapping `u64::MAX -> 0` maps to
+/// `2` so the slot never aliases the `0` empty-slot sentinel and never wedges.
+#[inline]
+fn seqlock_end_write(seq: &ring_atomic::AtomicU64, odd: u64) {
+    let next_even = match odd.wrapping_add(1) {
+        0 => 2,
+        next => next,
+    };
+    seq.store(next_even, ring_atomic::Ordering::Release);
+}
+
 struct CasRecentSlot {
-    seq: AtomicU64,
+    seq: ring_atomic::AtomicU64,
+    entry_seq: ring_atomic::AtomicU64,
     /// `(has_market_orders << 16) | (kind_code << 8) | segment_code`
-    meta: AtomicU32,
-    security_id: AtomicU64,
-    price_paise: AtomicI64,
-    reference_price_paise: AtomicI64,
-    buy_qty_at_iep: AtomicI64,
-    sell_qty_at_iep: AtomicI64,
-    imbalance_qty: AtomicI64,
-    ts_utc_secs: AtomicI64,
-    name_w0: AtomicU64,
-    name_w1: AtomicU64,
-    name_w2: AtomicU64,
-    name_w3: AtomicU64,
+    meta: ring_atomic::AtomicU32,
+    security_id: ring_atomic::AtomicU64,
+    price_paise: ring_atomic::AtomicI64,
+    reference_price_paise: ring_atomic::AtomicI64,
+    buy_qty_at_iep: ring_atomic::AtomicI64,
+    sell_qty_at_iep: ring_atomic::AtomicI64,
+    imbalance_qty: ring_atomic::AtomicI64,
+    ts_utc_secs: ring_atomic::AtomicI64,
+    name_w0: ring_atomic::AtomicU64,
+    name_w1: ring_atomic::AtomicU64,
+    name_w2: ring_atomic::AtomicU64,
+    name_w3: ring_atomic::AtomicU64,
 }
 
 impl CasRecentSlot {
+    #[cfg(not(feature = "loom"))]
     const fn new() -> Self {
         Self {
-            seq: AtomicU64::new(0),
-            meta: AtomicU32::new(0),
-            security_id: AtomicU64::new(0),
-            price_paise: AtomicI64::new(0),
-            reference_price_paise: AtomicI64::new(0),
-            buy_qty_at_iep: AtomicI64::new(0),
-            sell_qty_at_iep: AtomicI64::new(0),
-            imbalance_qty: AtomicI64::new(0),
-            ts_utc_secs: AtomicI64::new(0),
-            name_w0: AtomicU64::new(0),
-            name_w1: AtomicU64::new(0),
-            name_w2: AtomicU64::new(0),
-            name_w3: AtomicU64::new(0),
+            seq: ring_atomic::AtomicU64::new(0),
+            entry_seq: ring_atomic::AtomicU64::new(0),
+            meta: ring_atomic::AtomicU32::new(0),
+            security_id: ring_atomic::AtomicU64::new(0),
+            price_paise: ring_atomic::AtomicI64::new(0),
+            reference_price_paise: ring_atomic::AtomicI64::new(0),
+            buy_qty_at_iep: ring_atomic::AtomicI64::new(0),
+            sell_qty_at_iep: ring_atomic::AtomicI64::new(0),
+            imbalance_qty: ring_atomic::AtomicI64::new(0),
+            ts_utc_secs: ring_atomic::AtomicI64::new(0),
+            name_w0: ring_atomic::AtomicU64::new(0),
+            name_w1: ring_atomic::AtomicU64::new(0),
+            name_w2: ring_atomic::AtomicU64::new(0),
+            name_w3: ring_atomic::AtomicU64::new(0),
+        }
+    }
+
+    #[cfg(feature = "loom")]
+    fn new() -> Self {
+        Self {
+            seq: ring_atomic::AtomicU64::new(0),
+            entry_seq: ring_atomic::AtomicU64::new(0),
+            meta: ring_atomic::AtomicU32::new(0),
+            security_id: ring_atomic::AtomicU64::new(0),
+            price_paise: ring_atomic::AtomicI64::new(0),
+            reference_price_paise: ring_atomic::AtomicI64::new(0),
+            buy_qty_at_iep: ring_atomic::AtomicI64::new(0),
+            sell_qty_at_iep: ring_atomic::AtomicI64::new(0),
+            imbalance_qty: ring_atomic::AtomicI64::new(0),
+            ts_utc_secs: ring_atomic::AtomicI64::new(0),
+            name_w0: ring_atomic::AtomicU64::new(0),
+            name_w1: ring_atomic::AtomicU64::new(0),
+            name_w2: ring_atomic::AtomicU64::new(0),
+            name_w3: ring_atomic::AtomicU64::new(0),
         }
     }
 }
 
 struct CasDropSlot {
-    seq: AtomicU64,
+    seq: ring_atomic::AtomicU64,
+    entry_seq: ring_atomic::AtomicU64,
     /// `(reason_code << 8) | segment_code`
-    meta: AtomicU32,
-    security_id: AtomicU64,
-    ts_utc_secs: AtomicI64,
+    meta: ring_atomic::AtomicU32,
+    security_id: ring_atomic::AtomicU64,
+    ts_utc_secs: ring_atomic::AtomicI64,
 }
 
 impl CasDropSlot {
+    #[cfg(not(feature = "loom"))]
     const fn new() -> Self {
         Self {
-            seq: AtomicU64::new(0),
-            meta: AtomicU32::new(0),
-            security_id: AtomicU64::new(0),
-            ts_utc_secs: AtomicI64::new(0),
+            seq: ring_atomic::AtomicU64::new(0),
+            entry_seq: ring_atomic::AtomicU64::new(0),
+            meta: ring_atomic::AtomicU32::new(0),
+            security_id: ring_atomic::AtomicU64::new(0),
+            ts_utc_secs: ring_atomic::AtomicI64::new(0),
+        }
+    }
+
+    #[cfg(feature = "loom")]
+    fn new() -> Self {
+        Self {
+            seq: ring_atomic::AtomicU64::new(0),
+            entry_seq: ring_atomic::AtomicU64::new(0),
+            meta: ring_atomic::AtomicU32::new(0),
+            security_id: ring_atomic::AtomicU64::new(0),
+            ts_utc_secs: ring_atomic::AtomicI64::new(0),
         }
     }
 }
 
-static CAS_RECENT_CURSOR: AtomicU64 = AtomicU64::new(0);
-static CAS_RECENT_RING: [CasRecentSlot; CAS_RECENT_RING_LEN] =
-    [const { CasRecentSlot::new() }; CAS_RECENT_RING_LEN];
+/// Multi-writer, tear-free, wraparound-safe seqlock ring for recent CAS
+/// snapshots (`CAS_RECENT_RING` in production; parameterized by `N` so Loom and
+/// stress tests can force deterministic slot collisions with `N = 1`).
+pub struct CasRecentSeqlockRing<const N: usize> {
+    cursor: ring_atomic::AtomicU64,
+    slots: [CasRecentSlot; N],
+}
 
-static CAS_DROPS_CURSOR: AtomicU64 = AtomicU64::new(0);
-static CAS_DROPS_RING: [CasDropSlot; CAS_RECENT_DROPS_RING_LEN] =
-    [const { CasDropSlot::new() }; CAS_RECENT_DROPS_RING_LEN];
+impl<const N: usize> Default for CasRecentSeqlockRing<N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<const N: usize> CasRecentSeqlockRing<N> {
+    #[cfg(not(feature = "loom"))]
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            cursor: ring_atomic::AtomicU64::new(0),
+            slots: [const { CasRecentSlot::new() }; N],
+        }
+    }
+
+    #[cfg(feature = "loom")]
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            cursor: ring_atomic::AtomicU64::new(0),
+            slots: std::array::from_fn(|_| CasRecentSlot::new()),
+        }
+    }
+
+    /// Writes one snapshot into the next ring slot under per-slot CAS seqlock
+    /// mutual exclusion so concurrent writers wrapping onto the same slot can
+    /// never interleave payload stores.
+    #[inline]
+    #[allow(clippy::too_many_arguments)] // APPROVED: fixed POD hot-path ring writer (0 alloc, 0 locks)
+    pub fn push_snapshot(
+        &self,
+        kind_code: u8,
+        segment_code: u8,
+        security_id: u64,
+        price_paise: i64,
+        reference_price_paise: i64,
+        buy_qty_at_iep: i64,
+        sell_qty_at_iep: i64,
+        imbalance_qty: i64,
+        has_market_orders: bool,
+        ts_utc_secs: i64,
+        index_name: &[u8; CAS_INDEX_NAME_LEN],
+        index_name_len: u8,
+    ) {
+        let ticket = self.cursor.fetch_add(1, ring_atomic::Ordering::Relaxed);
+        let Some(idx) = ring_slot_index::<N>(ticket) else {
+            return;
+        };
+        if let Some(slot) = self.slots.get(idx) {
+            let odd = seqlock_begin_write(&slot.seq);
+            let meta = (u32::from(has_market_orders) << 16)
+                | (u32::from(kind_code) << 8)
+                | u32::from(segment_code);
+            let words = pack_index_name_words(index_name, index_name_len);
+            slot.entry_seq
+                .store(ticket.wrapping_add(1), ring_atomic::Ordering::Relaxed);
+            slot.meta.store(meta, ring_atomic::Ordering::Relaxed);
+            slot.security_id
+                .store(security_id, ring_atomic::Ordering::Relaxed);
+            slot.price_paise
+                .store(price_paise, ring_atomic::Ordering::Relaxed);
+            slot.reference_price_paise
+                .store(reference_price_paise, ring_atomic::Ordering::Relaxed);
+            slot.buy_qty_at_iep
+                .store(buy_qty_at_iep, ring_atomic::Ordering::Relaxed);
+            slot.sell_qty_at_iep
+                .store(sell_qty_at_iep, ring_atomic::Ordering::Relaxed);
+            slot.imbalance_qty
+                .store(imbalance_qty, ring_atomic::Ordering::Relaxed);
+            slot.ts_utc_secs
+                .store(ts_utc_secs, ring_atomic::Ordering::Relaxed);
+            slot.name_w0.store(words[0], ring_atomic::Ordering::Relaxed);
+            slot.name_w1.store(words[1], ring_atomic::Ordering::Relaxed);
+            slot.name_w2.store(words[2], ring_atomic::Ordering::Relaxed);
+            slot.name_w3.store(words[3], ring_atomic::Ordering::Relaxed);
+            seqlock_end_write(&slot.seq, odd);
+        }
+    }
+
+    /// Reads up to `limit` newest tear-free snapshots from this ring.
+    #[must_use]
+    pub fn read_snapshots(
+        &self,
+        filter_security_id: Option<u64>,
+        filter_kind: Option<&str>,
+        limit: usize,
+    ) -> Vec<CasRecentEntry> {
+        let cap = limit.min(N);
+        if cap == 0 {
+            return Vec::new();
+        }
+        let labels = crate::candle_contract_labels::candle_contract_labels();
+        let mut entries = Vec::with_capacity(N);
+        for slot in &self.slots {
+            for _ in 0..SEQLOCK_READ_RETRIES {
+                let s1 = slot.seq.load(ring_atomic::Ordering::Acquire);
+                if s1 == 0 {
+                    break;
+                }
+                if (s1 & 1) == 1 {
+                    ring_atomic::spin_loop_hint();
+                    continue;
+                }
+                let entry_seq = slot.entry_seq.load(ring_atomic::Ordering::Relaxed);
+                let meta = slot.meta.load(ring_atomic::Ordering::Relaxed);
+                let security_id = slot.security_id.load(ring_atomic::Ordering::Relaxed);
+                let price_paise = slot.price_paise.load(ring_atomic::Ordering::Relaxed);
+                let reference_price_paise = slot
+                    .reference_price_paise
+                    .load(ring_atomic::Ordering::Relaxed);
+                let buy_qty_at_iep = slot.buy_qty_at_iep.load(ring_atomic::Ordering::Relaxed);
+                let sell_qty_at_iep = slot.sell_qty_at_iep.load(ring_atomic::Ordering::Relaxed);
+                let imbalance_qty = slot.imbalance_qty.load(ring_atomic::Ordering::Relaxed);
+                let ts_utc_secs = slot.ts_utc_secs.load(ring_atomic::Ordering::Relaxed);
+                let words = [
+                    slot.name_w0.load(ring_atomic::Ordering::Relaxed),
+                    slot.name_w1.load(ring_atomic::Ordering::Relaxed),
+                    slot.name_w2.load(ring_atomic::Ordering::Relaxed),
+                    slot.name_w3.load(ring_atomic::Ordering::Relaxed),
+                ];
+                // Boehm seqlock read protocol (ARM64-safe): Acquire fence prevents
+                // preceding Relaxed payload loads from sinking past `s2`.
+                ring_atomic::fence(ring_atomic::Ordering::Acquire);
+                let s2 = slot.seq.load(ring_atomic::Ordering::Relaxed);
+                if s1 == s2 {
+                    let seg_code = (meta & 0xFF) as u8;
+                    let kind_code = ((meta >> 8) & 0xFF) as u8;
+                    let has_market_orders = ((meta >> 16) & 1) != 0;
+                    let kind = match kind_code {
+                        1 => CasRowKind::StockCas.as_str(),
+                        2 => CasRowKind::IndexCasId.as_str(),
+                        3 => CasRowKind::IndexCasName.as_str(),
+                        _ => "unknown",
+                    };
+                    if filter_security_id.is_some_and(|want| want != security_id) {
+                        break;
+                    }
+                    if filter_kind.is_some_and(|want| want != kind) {
+                        break;
+                    }
+                    let segment = segment_code_to_str(seg_code);
+                    let contract = i64::try_from(security_id)
+                        .ok()
+                        .and_then(|sid| labels.get(&(sid, segment)))
+                        .map(|s| s.as_ref().to_owned());
+                    entries.push(CasRecentEntry {
+                        seq: entry_seq,
+                        kind,
+                        segment,
+                        security_id,
+                        contract,
+                        price_paise,
+                        reference_price_paise,
+                        buy_qty_at_iep,
+                        sell_qty_at_iep,
+                        imbalance_qty,
+                        has_market_orders,
+                        ts_utc_secs,
+                        index_name: unpack_index_name_words(words),
+                    });
+                    break;
+                }
+            }
+        }
+        entries.sort_unstable_by_key(|e| std::cmp::Reverse(e.seq));
+        entries.truncate(cap);
+        entries
+    }
+
+    /// Reads the raw seqlock sequence of `slot_idx` (even when idle, `0` when
+    /// untouched). Used to verify wraparound and lock-release invariants.
+    #[must_use]
+    pub fn slot_seq(&self, slot_idx: usize) -> Option<u64> {
+        self.slots
+            .get(slot_idx)
+            .map(|slot| slot.seq.load(ring_atomic::Ordering::Acquire))
+    }
+
+    /// Seeds a slot sequence (clamped to even) and ring cursor before spawning
+    /// threads so wraparound tests can exercise the `u64::MAX - 1 -> u64::MAX -> 2`
+    /// boundary deterministically.
+    pub fn seed_wrap_state(&self, slot_idx: usize, even_seq: u64, cursor: u64) {
+        self.cursor.store(cursor, ring_atomic::Ordering::Relaxed);
+        if let Some(slot) = self.slots.get(slot_idx) {
+            slot.seq
+                .store(even_seq & !1, ring_atomic::Ordering::Release);
+        }
+    }
+}
+
+/// Multi-writer, tear-free, wraparound-safe seqlock ring for recent CAS drop
+/// anomalies (`CAS_DROPS_RING` in production; parameterized by `N` for Loom and
+/// stress tests).
+pub struct CasDropSeqlockRing<const N: usize> {
+    cursor: ring_atomic::AtomicU64,
+    slots: [CasDropSlot; N],
+}
+
+impl<const N: usize> Default for CasDropSeqlockRing<N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<const N: usize> CasDropSeqlockRing<N> {
+    #[cfg(not(feature = "loom"))]
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            cursor: ring_atomic::AtomicU64::new(0),
+            slots: [const { CasDropSlot::new() }; N],
+        }
+    }
+
+    #[cfg(feature = "loom")]
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            cursor: ring_atomic::AtomicU64::new(0),
+            slots: std::array::from_fn(|_| CasDropSlot::new()),
+        }
+    }
+
+    /// Writes one drop record into the next ring slot under per-slot CAS
+    /// seqlock mutual exclusion.
+    pub fn push_drop(&self, reason_code: u8, segment_code: u8, security_id: u64, ts_utc_secs: i64) {
+        let ticket = self.cursor.fetch_add(1, ring_atomic::Ordering::Relaxed);
+        let Some(idx) = ring_slot_index::<N>(ticket) else {
+            return;
+        };
+        if let Some(slot) = self.slots.get(idx) {
+            let odd = seqlock_begin_write(&slot.seq);
+            let meta = (u32::from(reason_code) << 8) | u32::from(segment_code);
+            slot.entry_seq
+                .store(ticket.wrapping_add(1), ring_atomic::Ordering::Relaxed);
+            slot.meta.store(meta, ring_atomic::Ordering::Relaxed);
+            slot.security_id
+                .store(security_id, ring_atomic::Ordering::Relaxed);
+            slot.ts_utc_secs
+                .store(ts_utc_secs, ring_atomic::Ordering::Relaxed);
+            seqlock_end_write(&slot.seq, odd);
+        }
+    }
+
+    /// Reads up to `limit` newest tear-free drop anomalies from this ring.
+    #[must_use]
+    pub fn read_drops(
+        &self,
+        filter_security_id: Option<u64>,
+        limit: usize,
+    ) -> Vec<CasRecentDropEntry> {
+        let cap = limit.min(N);
+        if cap == 0 {
+            return Vec::new();
+        }
+        let mut entries = Vec::with_capacity(N);
+        for slot in &self.slots {
+            for _ in 0..SEQLOCK_READ_RETRIES {
+                let s1 = slot.seq.load(ring_atomic::Ordering::Acquire);
+                if s1 == 0 {
+                    break;
+                }
+                if (s1 & 1) == 1 {
+                    ring_atomic::spin_loop_hint();
+                    continue;
+                }
+                let entry_seq = slot.entry_seq.load(ring_atomic::Ordering::Relaxed);
+                let meta = slot.meta.load(ring_atomic::Ordering::Relaxed);
+                let security_id = slot.security_id.load(ring_atomic::Ordering::Relaxed);
+                let ts_utc_secs = slot.ts_utc_secs.load(ring_atomic::Ordering::Relaxed);
+                ring_atomic::fence(ring_atomic::Ordering::Acquire);
+                let s2 = slot.seq.load(ring_atomic::Ordering::Relaxed);
+                if s1 == s2 {
+                    if filter_security_id.is_some_and(|want| want != security_id) {
+                        break;
+                    }
+                    let seg_code = (meta & 0xFF) as u8;
+                    let reason_code = ((meta >> 8) & 0xFF) as u8;
+                    let reason = match reason_code {
+                        1 => "non_finite",
+                        2 => "security_id_width",
+                        3 => "non_positive_ts",
+                        4 => "invalid_wire",
+                        _ => "unknown",
+                    };
+                    entries.push(CasRecentDropEntry {
+                        seq: entry_seq,
+                        reason,
+                        segment: segment_code_to_str(seg_code),
+                        security_id,
+                        ts_utc_secs,
+                    });
+                    break;
+                }
+            }
+        }
+        entries.sort_unstable_by_key(|e| std::cmp::Reverse(e.seq));
+        entries.truncate(cap);
+        entries
+    }
+
+    /// Reads the raw seqlock sequence of `slot_idx`.
+    #[must_use]
+    pub fn slot_seq(&self, slot_idx: usize) -> Option<u64> {
+        self.slots
+            .get(slot_idx)
+            .map(|slot| slot.seq.load(ring_atomic::Ordering::Acquire))
+    }
+
+    /// Seeds a slot sequence (clamped to even) and ring cursor before spawning
+    /// threads so wraparound tests can exercise `u64::MAX - 1 -> u64::MAX -> 2`.
+    pub fn seed_wrap_state(&self, slot_idx: usize, even_seq: u64, cursor: u64) {
+        self.cursor.store(cursor, ring_atomic::Ordering::Relaxed);
+        if let Some(slot) = self.slots.get(slot_idx) {
+            slot.seq
+                .store(even_seq & !1, ring_atomic::Ordering::Release);
+        }
+    }
+}
+
+#[cfg(not(feature = "loom"))]
+static CAS_RECENT_RING: CasRecentSeqlockRing<CAS_RECENT_RING_LEN> = CasRecentSeqlockRing::new();
+#[cfg(not(feature = "loom"))]
+static CAS_DROPS_RING: CasDropSeqlockRing<CAS_RECENT_DROPS_RING_LEN> = CasDropSeqlockRing::new();
+
+#[cfg(feature = "loom")]
+static CAS_RECENT_RING: OnceLock<CasRecentSeqlockRing<CAS_RECENT_RING_LEN>> = OnceLock::new();
+#[cfg(feature = "loom")]
+static CAS_DROPS_RING: OnceLock<CasDropSeqlockRing<CAS_RECENT_DROPS_RING_LEN>> = OnceLock::new();
+
+#[inline]
+fn cas_recent_ring() -> &'static CasRecentSeqlockRing<CAS_RECENT_RING_LEN> {
+    #[cfg(not(feature = "loom"))]
+    {
+        &CAS_RECENT_RING
+    }
+    #[cfg(feature = "loom")]
+    {
+        CAS_RECENT_RING.get_or_init(CasRecentSeqlockRing::new)
+    }
+}
+
+#[inline]
+fn cas_drops_ring() -> &'static CasDropSeqlockRing<CAS_RECENT_DROPS_RING_LEN> {
+    #[cfg(not(feature = "loom"))]
+    {
+        &CAS_DROPS_RING
+    }
+    #[cfg(feature = "loom")]
+    {
+        CAS_DROPS_RING.get_or_init(CasDropSeqlockRing::new)
+    }
+}
 
 /// One recent CAS snapshot decoded from the O(1) lock-free ring (for `GET /api/debug/cas`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -383,54 +849,28 @@ fn push_recent_cas_snapshot(
     index_name: &[u8; CAS_INDEX_NAME_LEN],
     index_name_len: u8,
 ) {
-    let ticket = CAS_RECENT_CURSOR.fetch_add(1, Ordering::Relaxed);
-    let idx = (ticket as usize) & (CAS_RECENT_RING_LEN - 1);
-    if let Some(slot) = CAS_RECENT_RING.get(idx) {
-        let odd_seq = ticket.saturating_mul(2).saturating_add(1);
-        // Boehm seqlock write protocol (ARM64-safe): store odd seq, emit
-        // Release fence so no subsequent Relaxed payload store hoists above
-        // `odd_seq`, write payload, then publish even seq with Release.
-        slot.seq.store(odd_seq, Ordering::Relaxed);
-        std::sync::atomic::fence(Ordering::Release);
-        let meta = (u32::from(has_market_orders) << 16)
-            | (u32::from(kind_code) << 8)
-            | u32::from(segment_code);
-        let words = pack_index_name_words(index_name, index_name_len);
-        slot.meta.store(meta, Ordering::Relaxed);
-        slot.security_id.store(security_id, Ordering::Relaxed);
-        slot.price_paise.store(price_paise, Ordering::Relaxed);
-        slot.reference_price_paise
-            .store(reference_price_paise, Ordering::Relaxed);
-        slot.buy_qty_at_iep.store(buy_qty_at_iep, Ordering::Relaxed);
-        slot.sell_qty_at_iep
-            .store(sell_qty_at_iep, Ordering::Relaxed);
-        slot.imbalance_qty.store(imbalance_qty, Ordering::Relaxed);
-        slot.ts_utc_secs.store(ts_utc_secs, Ordering::Relaxed);
-        slot.name_w0.store(words[0], Ordering::Relaxed);
-        slot.name_w1.store(words[1], Ordering::Relaxed);
-        slot.name_w2.store(words[2], Ordering::Relaxed);
-        slot.name_w3.store(words[3], Ordering::Relaxed);
-        slot.seq.store(odd_seq.saturating_add(1), Ordering::Release);
-    }
+    cas_recent_ring().push_snapshot(
+        kind_code,
+        segment_code,
+        security_id,
+        price_paise,
+        reference_price_paise,
+        buy_qty_at_iep,
+        sell_qty_at_iep,
+        imbalance_qty,
+        has_market_orders,
+        ts_utc_secs,
+        index_name,
+        index_name_len,
+    );
 }
 
 #[cold]
 fn push_recent_cas_drop(reason_code: u8, segment_code: u8, security_id: u64) {
-    let ticket = CAS_DROPS_CURSOR.fetch_add(1, Ordering::Relaxed);
-    let idx = (ticket as usize) & (CAS_RECENT_DROPS_RING_LEN - 1);
     let now_secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0_i64, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
-    if let Some(slot) = CAS_DROPS_RING.get(idx) {
-        let odd_seq = ticket.saturating_mul(2).saturating_add(1);
-        slot.seq.store(odd_seq, Ordering::Relaxed);
-        std::sync::atomic::fence(Ordering::Release);
-        let meta = (u32::from(reason_code) << 8) | u32::from(segment_code);
-        slot.meta.store(meta, Ordering::Relaxed);
-        slot.security_id.store(security_id, Ordering::Relaxed);
-        slot.ts_utc_secs.store(now_secs, Ordering::Relaxed);
-        slot.seq.store(odd_seq.saturating_add(1), Ordering::Release);
-    }
+    cas_drops_ring().push_drop(reason_code, segment_code, security_id, now_secs);
 }
 
 /// Cold-path O(1)-bounded (`<= 64` slots) tear-free snapshot inspector & filter
@@ -441,135 +881,13 @@ pub fn cas_recent_snapshots(
     filter_kind: Option<&str>,
     limit: usize,
 ) -> Vec<CasRecentEntry> {
-    let cap = limit.min(CAS_RECENT_RING_LEN);
-    if cap == 0 {
-        return Vec::new();
-    }
-    let labels = crate::candle_contract_labels::candle_contract_labels();
-    let mut entries = Vec::with_capacity(CAS_RECENT_RING_LEN);
-    for slot in &CAS_RECENT_RING {
-        for _ in 0..4 {
-            let s1 = slot.seq.load(Ordering::Acquire);
-            if s1 == 0 {
-                break;
-            }
-            if (s1 & 1) == 1 {
-                std::hint::spin_loop();
-                continue;
-            }
-            let meta = slot.meta.load(Ordering::Relaxed);
-            let security_id = slot.security_id.load(Ordering::Relaxed);
-            let price_paise = slot.price_paise.load(Ordering::Relaxed);
-            let reference_price_paise = slot.reference_price_paise.load(Ordering::Relaxed);
-            let buy_qty_at_iep = slot.buy_qty_at_iep.load(Ordering::Relaxed);
-            let sell_qty_at_iep = slot.sell_qty_at_iep.load(Ordering::Relaxed);
-            let imbalance_qty = slot.imbalance_qty.load(Ordering::Relaxed);
-            let ts_utc_secs = slot.ts_utc_secs.load(Ordering::Relaxed);
-            let words = [
-                slot.name_w0.load(Ordering::Relaxed),
-                slot.name_w1.load(Ordering::Relaxed),
-                slot.name_w2.load(Ordering::Relaxed),
-                slot.name_w3.load(Ordering::Relaxed),
-            ];
-            // Boehm seqlock read protocol (ARM64-safe): Acquire fence prevents
-            // preceding Relaxed payload loads from sinking past `s2`.
-            std::sync::atomic::fence(Ordering::Acquire);
-            let s2 = slot.seq.load(Ordering::Relaxed);
-            if s1 == s2 {
-                let seg_code = (meta & 0xFF) as u8;
-                let kind_code = ((meta >> 8) & 0xFF) as u8;
-                let has_market_orders = ((meta >> 16) & 1) != 0;
-                let kind = match kind_code {
-                    1 => CasRowKind::StockCas.as_str(),
-                    2 => CasRowKind::IndexCasId.as_str(),
-                    3 => CasRowKind::IndexCasName.as_str(),
-                    _ => "unknown",
-                };
-                if filter_security_id.is_some_and(|want| want != security_id) {
-                    break;
-                }
-                if filter_kind.is_some_and(|want| want != kind) {
-                    break;
-                }
-                let segment = segment_code_to_str(seg_code);
-                let contract = i64::try_from(security_id)
-                    .ok()
-                    .and_then(|sid| labels.get(&(sid, segment)))
-                    .map(|s| s.as_ref().to_owned());
-                entries.push(CasRecentEntry {
-                    seq: s1 / 2,
-                    kind,
-                    segment,
-                    security_id,
-                    contract,
-                    price_paise,
-                    reference_price_paise,
-                    buy_qty_at_iep,
-                    sell_qty_at_iep,
-                    imbalance_qty,
-                    has_market_orders,
-                    ts_utc_secs,
-                    index_name: unpack_index_name_words(words),
-                });
-                break;
-            }
-        }
-    }
-    entries.sort_unstable_by_key(|e| std::cmp::Reverse(e.seq));
-    entries.truncate(cap);
-    entries
+    cas_recent_ring().read_snapshots(filter_security_id, filter_kind, limit)
 }
 
 /// Cold-path O(1)-bounded (`<= 16` slots) tear-free recent drop inspector for `GET /api/debug/cas`.
 #[must_use]
 pub fn cas_recent_drops(filter_security_id: Option<u64>, limit: usize) -> Vec<CasRecentDropEntry> {
-    let cap = limit.min(CAS_RECENT_DROPS_RING_LEN);
-    if cap == 0 {
-        return Vec::new();
-    }
-    let mut entries = Vec::with_capacity(CAS_RECENT_DROPS_RING_LEN);
-    for slot in &CAS_DROPS_RING {
-        for _ in 0..4 {
-            let s1 = slot.seq.load(Ordering::Acquire);
-            if s1 == 0 {
-                break;
-            }
-            if (s1 & 1) == 1 {
-                std::hint::spin_loop();
-                continue;
-            }
-            let meta = slot.meta.load(Ordering::Relaxed);
-            let security_id = slot.security_id.load(Ordering::Relaxed);
-            let ts_utc_secs = slot.ts_utc_secs.load(Ordering::Relaxed);
-            std::sync::atomic::fence(Ordering::Acquire);
-            let s2 = slot.seq.load(Ordering::Relaxed);
-            if s1 == s2 {
-                if filter_security_id.is_some_and(|want| want != security_id) {
-                    break;
-                }
-                let seg_code = (meta & 0xFF) as u8;
-                let reason_code = ((meta >> 8) & 0xFF) as u8;
-                let reason = match reason_code {
-                    1 => "non_finite",
-                    2 => "security_id_width",
-                    3 => "non_positive_ts",
-                    4 => "invalid_wire",
-                    _ => "unknown",
-                };
-                entries.push(CasRecentDropEntry {
-                    seq: s1 / 2,
-                    reason,
-                    segment: segment_code_to_str(seg_code),
-                    security_id,
-                    ts_utc_secs,
-                });
-                break;
-            }
-        }
-    }
-    entries.sort_unstable_by_key(|e| std::cmp::Reverse(e.seq));
-    entries.truncate(cap);
-    entries
+    cas_drops_ring().read_drops(filter_security_id, limit)
 }
 
 /// Point-in-time O(1) snapshot of the CAS capture lane, read by `/dashboard`
@@ -2623,5 +2941,160 @@ mod tests {
             after_replay.last_packet_utc_secs, before_replay.last_packet_utc_secs,
             "WAL refold must never regress CAS_LAST_PACKET_UTC_SECS"
         );
+    }
+
+    #[cfg(not(feature = "loom"))]
+    #[test]
+    fn test_slot_seq_boundary_out_of_range_and_zero() {
+        const N: usize = 4;
+
+        // Zero-capacity rings: every index (including 0 and usize::MAX) returns None.
+        let empty_recent: CasRecentSeqlockRing<0> = CasRecentSeqlockRing::new();
+        assert_eq!(empty_recent.slot_seq(0), None);
+        assert_eq!(empty_recent.slot_seq(usize::MAX), None);
+        let empty_drops: CasDropSeqlockRing<0> = CasDropSeqlockRing::new();
+        assert_eq!(empty_drops.slot_seq(0), None);
+        assert_eq!(empty_drops.slot_seq(usize::MAX), None);
+
+        // Fixed-capacity CasRecentSeqlockRing: 0, N - 1 valid; N and usize::MAX None.
+        let recent: CasRecentSeqlockRing<N> = CasRecentSeqlockRing::new();
+        assert_eq!(recent.slot_seq(0), Some(0));
+        assert_eq!(recent.slot_seq(N - 1), Some(0));
+        assert_eq!(recent.slot_seq(N), None);
+        assert_eq!(recent.slot_seq(usize::MAX), None);
+        let name = [0u8; CAS_INDEX_NAME_LEN];
+        recent.push_snapshot(
+            1,
+            1,
+            2885,
+            10_000,
+            9_900,
+            100,
+            50,
+            50,
+            false,
+            1_796_897_400,
+            &name,
+            0,
+        );
+        assert_eq!(recent.slot_seq(0), Some(2));
+        assert_eq!(recent.slot_seq(N - 1), Some(0));
+        assert_eq!(recent.slot_seq(N), None);
+        assert_eq!(recent.slot_seq(usize::MAX), None);
+
+        // Fixed-capacity CasDropSeqlockRing: 0, N - 1 valid; N and usize::MAX None.
+        let drops: CasDropSeqlockRing<N> = CasDropSeqlockRing::new();
+        assert_eq!(drops.slot_seq(0), Some(0));
+        assert_eq!(drops.slot_seq(N - 1), Some(0));
+        assert_eq!(drops.slot_seq(N), None);
+        assert_eq!(drops.slot_seq(usize::MAX), None);
+        drops.push_drop(1, 1, 2885, 1_796_897_400);
+        assert_eq!(drops.slot_seq(0), Some(2));
+        assert_eq!(drops.slot_seq(N - 1), Some(0));
+        assert_eq!(drops.slot_seq(N), None);
+        assert_eq!(drops.slot_seq(usize::MAX), None);
+    }
+
+    #[cfg(not(feature = "loom"))]
+    #[test]
+    fn test_seed_wrap_state_boundary_max_and_wrap() {
+        const N: usize = 4;
+        let name = [0u8; CAS_INDEX_NAME_LEN];
+
+        // CasRecentSeqlockRing: out-of-range slot_idx, even_seq = 0 / u64::MAX - 1 / odd clamp,
+        // and cursor = u64::MAX wrapping to 0 without aliasing empty-slot sentinel 0.
+        let recent: CasRecentSeqlockRing<N> = CasRecentSeqlockRing::new();
+        recent.seed_wrap_state(N, 10, 0);
+        recent.seed_wrap_state(usize::MAX, u64::MAX - 1, u64::MAX);
+        assert_eq!(recent.slot_seq(0), Some(0));
+        assert_eq!(recent.slot_seq(N - 1), Some(0));
+
+        recent.seed_wrap_state(0, 0, 0);
+        assert_eq!(recent.slot_seq(0), Some(0));
+        // Odd input (`u64::MAX`) clamps to `u64::MAX - 1`; cursor `u64::MAX` maps to slot `N - 1`.
+        recent.seed_wrap_state(N - 1, u64::MAX, u64::MAX);
+        assert_eq!(recent.slot_seq(N - 1), Some(u64::MAX - 1));
+        recent.push_snapshot(
+            1,
+            1,
+            100,
+            1_000,
+            990,
+            10,
+            5,
+            5,
+            true,
+            1_796_897_400,
+            &name,
+            0,
+        );
+        assert_eq!(
+            recent.slot_seq(N - 1),
+            Some(2),
+            "u64::MAX - 1 -> u64::MAX -> 2 must skip empty-slot sentinel 0"
+        );
+        // Cursor wrapped from u64::MAX -> 0, so next write lands in slot 0.
+        recent.push_snapshot(
+            1,
+            1,
+            200,
+            2_000,
+            1_990,
+            20,
+            10,
+            10,
+            false,
+            1_796_897_401,
+            &name,
+            0,
+        );
+        assert_eq!(recent.slot_seq(0), Some(2));
+        let snaps = recent.read_snapshots(None, None, N);
+        assert_eq!(snaps.len(), 2);
+
+        recent.seed_wrap_state(0, u64::MAX - 1, 0);
+        assert_eq!(recent.slot_seq(0), Some(u64::MAX - 1));
+        recent.push_snapshot(
+            1,
+            1,
+            300,
+            3_000,
+            2_990,
+            30,
+            15,
+            15,
+            false,
+            1_796_897_402,
+            &name,
+            0,
+        );
+        assert_eq!(recent.slot_seq(0), Some(2));
+
+        // CasDropSeqlockRing: identical boundary coverage on slot_idx, even_seq, and cursor wrap.
+        let drops: CasDropSeqlockRing<N> = CasDropSeqlockRing::new();
+        drops.seed_wrap_state(N, 10, 0);
+        drops.seed_wrap_state(usize::MAX, u64::MAX - 1, u64::MAX);
+        assert_eq!(drops.slot_seq(0), Some(0));
+        assert_eq!(drops.slot_seq(N - 1), Some(0));
+
+        drops.seed_wrap_state(0, 0, 0);
+        assert_eq!(drops.slot_seq(0), Some(0));
+        drops.seed_wrap_state(N - 1, u64::MAX, u64::MAX);
+        assert_eq!(drops.slot_seq(N - 1), Some(u64::MAX - 1));
+        drops.push_drop(1, 1, 100, 1_796_897_400);
+        assert_eq!(
+            drops.slot_seq(N - 1),
+            Some(2),
+            "drop ring u64::MAX - 1 -> u64::MAX -> 2 must skip empty-slot sentinel 0"
+        );
+        drops.push_drop(2, 1, 200, 1_796_897_401);
+        assert_eq!(drops.slot_seq(0), Some(2));
+        let got_drops = drops.read_drops(None, N);
+        assert_eq!(got_drops.len(), 2);
+
+        drops.seed_wrap_state(0, u64::MAX - 1, 0);
+        assert_eq!(drops.slot_seq(0), Some(u64::MAX - 1));
+        drops.push_drop(3, 1, 300, 1_796_897_402);
+        assert_eq!(drops.slot_seq(0), Some(2));
     }
 }

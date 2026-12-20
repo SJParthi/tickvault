@@ -252,9 +252,23 @@ pub fn iter_errors_jsonl_files(dir_path: &Path) -> Vec<(String, PathBuf)> {
             }
         }
     }
-    let mut out: Vec<(String, PathBuf)> = seen.into_iter().collect();
-    out.sort_by(|a, b| b.0.cmp(&a.0));
-    out
+    // Wave-33 H7(e): sort by filesystem mtime descending (falling back to
+    // filename descending) so an active bare `errors.jsonl` is ordered by its
+    // true recency instead of sorting dead last behind rotated `errors.jsonl.2*`.
+    let mut decorated: Vec<(Option<std::time::SystemTime>, String, PathBuf)> = seen
+        .into_iter()
+        .map(|(name, path)| {
+            let mtime = std::fs::symlink_metadata(&path)
+                .ok()
+                .and_then(|m| m.modified().ok());
+            (mtime, name, path)
+        })
+        .collect();
+    decorated.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    decorated
+        .into_iter()
+        .map(|(_, name, path)| (name, path))
+        .collect()
 }
 
 /// legacy `_parse_event`: strip, skip empty, JSON-parse or None.
@@ -1921,7 +1935,10 @@ pub fn tool_app_log_tail(ctx: &Ctx, limit: i64, date: Option<&str>) -> Value {
             let candidate =
                 config::pathlib_lexical(&machine_dir.join(format!("app.{cur_date}-{cur_hour:02}")));
             if !std::fs::symlink_metadata(&candidate).is_ok_and(|m| m.is_file()) {
-                break;
+                // Wave-33 H7(b): keep stepping across missing overnight/idle
+                // hours (e.g. 16:30 IST stop -> 08:30 IST boot) within the
+                // 24-hour window instead of aborting on the first gap.
+                continue;
             }
             let remaining_bytes = LOG_READ_MAX_BYTES.saturating_sub(total_bytes_read);
             if remaining_bytes == 0 {
@@ -2068,6 +2085,9 @@ fn grep_single_file(
     budget: &mut GrepBudget,
     matches: &mut Vec<Value>,
 ) -> Result<(), String> {
+    if matches.len() >= max_matches {
+        return Ok(());
+    }
     if budget.files_visited >= MAX_GREP_FILES || budget.bytes_read >= MAX_GREP_BYTES {
         budget.truncated = true;
         return Ok(());
@@ -2146,6 +2166,9 @@ fn grep_walk(
     };
     let mut subdirs: Vec<PathBuf> = Vec::new();
     for entry_res in rd {
+        if matches.len() >= max_matches {
+            break;
+        }
         if budget.files_visited >= MAX_GREP_FILES
             || budget.entries_visited >= budget.max_entries
             || budget.bytes_read >= MAX_GREP_BYTES
@@ -2178,11 +2201,12 @@ fn grep_walk(
             budget,
             matches,
         )?;
-        // the legacy runtime quirk kept faithfully: at/above the cap, remaining FILES
-        // in this directory are still visited (each can add one more match
-        // — the per-line check runs only AFTER an append); only further
-        // DIRECTORIES stop (the fn-entry guard mirrors os.walk's
-        // outer-loop break).
+        // Wave-33 H7(a): stop scanning remaining files in this directory
+        // immediately once `max_matches` is reached so a wide directory can
+        // never blow past the 200-match cap.
+        if matches.len() >= max_matches || budget.truncated {
+            return Ok(());
+        }
     }
     for sub in subdirs {
         grep_walk(
@@ -2390,12 +2414,16 @@ fn is_valid_aws_region(region: &str) -> bool {
         && !region.contains("--")
 }
 
-fn paginate_cloudwatch_pages<F>(limit: i64, mut fetch_page: F) -> Result<(Vec<Value>, bool), Value>
+pub fn paginate_cloudwatch_pages<F>(
+    limit: i64,
+    mut fetch_page: F,
+) -> Result<(Vec<Value>, bool), Value>
 where
     F: FnMut(Option<&str>) -> Result<Value, Value>,
 {
     let mut buffer: Vec<Value> = Vec::new();
     let mut next_token: Option<String> = None;
+    let mut seen_tokens: std::collections::HashSet<String> = std::collections::HashSet::new();
     for _page in 0..MAX_CW_PAGES {
         let parsed = fetch_page(next_token.as_deref())?;
         let page_next_token = parsed
@@ -2413,12 +2441,71 @@ where
             });
             buffer = tail_limit(buffer, limit);
         }
-        next_token = page_next_token;
-        if next_token.is_none() {
+        let Some(tok) = page_next_token else {
+            next_token = None;
             break;
+        };
+        // Wave-33 H7(c): break immediately if CloudWatch repeats the previous
+        // (or any earlier) `nextToken` so a stalled/cyclic cursor never loops.
+        if next_token.as_deref() == Some(tok.as_str()) || seen_tokens.contains(tok.as_str()) {
+            next_token = Some(tok);
+            break;
+        }
+        if let Some(prev) = next_token.replace(tok) {
+            seen_tokens.insert(prev);
         }
     }
     Ok((buffer, next_token.is_some()))
+}
+
+/// Scrub AWS access keys, SigV4 authorization headers, signatures, session
+/// tokens, and bearer/basic tokens from CloudWatch transport or HTTP error
+/// text before surfacing it to MCP clients (Wave-33 H7(d)).
+pub fn scrub_aws_credentials(text: &str) -> String {
+    static RE_AWS_KEY: std::sync::OnceLock<Option<regex::Regex>> = std::sync::OnceLock::new();
+    static RE_SIGV4: std::sync::OnceLock<Option<regex::Regex>> = std::sync::OnceLock::new();
+    static RE_KV: std::sync::OnceLock<Option<regex::Regex>> = std::sync::OnceLock::new();
+    static RE_AUTH: std::sync::OnceLock<Option<regex::Regex>> = std::sync::OnceLock::new();
+
+    let mut out = text.to_string();
+    if let Some(re) =
+        RE_SIGV4.get_or_init(|| regex::Regex::new(r#"(?i)AWS4-HMAC-SHA256[^\r\n"'{}]*"#).ok())
+    {
+        out = re.replace_all(&out, "[REDACTED_AWS_SIGV4]").into_owned();
+    }
+    if let Some(re) = RE_KV.get_or_init(|| {
+        regex::Regex::new(
+            r#"(?i)\b(X-Amz-Security-Token|X-Amz-Credential|X-Amz-Signature|aws_secret_access_key|aws_session_token|aws_access_key_id|secret_access_key|session_token|security_token|Credential|Signature)(["']?[ \t]*[:=][ \t]*["']?)([^"'\s,&;}\]]+)"#,
+        )
+        .ok()
+    }) {
+        out = re.replace_all(&out, "${1}${2}[REDACTED]").into_owned();
+    }
+    if let Some(re) = RE_AWS_KEY.get_or_init(|| {
+        regex::Regex::new(
+            r"\b(?:A3T[A-Z0-9]|AKIA|ASIA|AGPA|AIDA|AROA|AIPA|ANPA|ANVA|ABIA|ACCA)[A-Z0-9]{16}\b",
+        )
+        .ok()
+    }) {
+        out = re.replace_all(&out, "[REDACTED_AWS_KEY]").into_owned();
+    }
+    if let Some(re) = RE_AUTH
+        .get_or_init(|| regex::Regex::new(r"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}").ok())
+    {
+        out = re.replace_all(&out, "${1} [REDACTED]").into_owned();
+    }
+    out
+}
+
+fn scrub_known_secrets(text: &str, secrets: &[&str]) -> String {
+    let mut out = text.to_string();
+    for secret in secrets {
+        let s = secret.trim();
+        if s.len() >= 4 {
+            out = out.replace(s, "[REDACTED]");
+        }
+    }
+    scrub_aws_credentials(&out)
 }
 
 fn portal_url(env: &dyn Env) -> String {
@@ -2449,6 +2536,11 @@ fn cloudwatch_via_sigv4(
         });
     }
     let (access_key, secret_key, session_token) = aws_credentials(env);
+    let known_secrets = [
+        access_key.as_str(),
+        secret_key.as_str(),
+        session_token.as_deref().unwrap_or(""),
+    ];
     let minutes = minutes.clamp(1, 43_200);
     let limit = limit.clamp(1, 10_000);
     let now_unix = std::time::SystemTime::now()
@@ -2490,8 +2582,8 @@ fn cloudwatch_via_sigv4(
             Ok(r) => r,
             Err(e) => {
                 // Exception TYPE name differs from the legacy runtime — bounded + masked;
-                // never echoes any header or the secret.
-                let text = e.to_string();
+                // strip URL via without_url() and scrub any echoed credentials/tokens.
+                let text = scrub_known_secrets(&e.without_url().to_string(), &known_secrets);
                 return Err(json!({
                     "ok": false,
                     "source": "cloudwatch_sigv4",
@@ -2508,7 +2600,10 @@ fn cloudwatch_via_sigv4(
         if !status.is_success() {
             let reason = status.canonical_reason().unwrap_or("").to_string();
             let err_body = read_body_capped(resp, HTTP_REPLY_MAX_BYTES)
-                .map(|(b, _)| legacy_slice_chars(&decode_utf8_replace(&b), 400).to_string())
+                .map(|(b, _)| {
+                    let scrubbed = scrub_known_secrets(&decode_utf8_replace(&b), &known_secrets);
+                    legacy_slice_chars(&scrubbed, 400).to_string()
+                })
                 .unwrap_or_default();
             let detail = if err_body.is_empty() {
                 reason
@@ -3577,10 +3672,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
         let machine = base.join("machine");
         std::fs::create_dir_all(&machine).unwrap();
+        std::fs::write(base.join("errors.jsonl.2026-07-18-04"), "l4").unwrap();
         std::fs::write(base.join("errors.jsonl.2026-07-18-05"), "legacy").unwrap();
         std::fs::write(machine.join("errors.jsonl.2026-07-18-05"), "machine").unwrap();
         std::fs::write(machine.join("errors.jsonl.2026-07-18-06"), "m6").unwrap();
-        std::fs::write(base.join("errors.jsonl.2026-07-18-04"), "l4").unwrap();
         std::fs::write(base.join("unrelated.log"), "x").unwrap();
         let files = iter_errors_jsonl_files(&machine);
         let names: Vec<&str> = files.iter().map(|(n, _)| n.as_str()).collect();
@@ -3749,7 +3844,10 @@ mod tests {
         std::fs::write(machine.join("app.2026-12-11-13"), "fresh1\nfresh2\n").unwrap();
         let out_m = tool_app_log_tail(&ctx, 5, Some("2026-12-11"));
         assert_eq!(out_m["ok"], json!(true), "{out_m}");
-        assert_eq!(out_m["lines"], json!(["fresh1", "fresh2"]));
+        // Wave-33: when `limit = 5` is not yet satisfied by the latest hourly
+        // file, scanning continues across quiet/stopped hours (`12..10`) to
+        // pick up `app.2026-12-11-09` while keeping `path` on the newest file.
+        assert_eq!(out_m["lines"], json!(["old", "fresh1", "fresh2"]));
         assert!(
             out_m["path"]
                 .as_str()
@@ -4971,6 +5069,34 @@ mod failure_arm_tests {
         .unwrap_err();
         assert_eq!(err["ok"], json!(false));
         assert_eq!(err["error"], json!("boom"));
+    }
+
+    #[test]
+    fn test_wave33_cloudwatch_repeated_token_breaks_and_scrub_aws_credentials() {
+        let mut calls = 0usize;
+        let (events, truncated) = paginate_cloudwatch_pages(5, |_| {
+            calls += 1;
+            Ok(json!({
+                "events": [{"timestamp": calls as i64 * 10, "logStreamName": "s", "message": "m"}],
+                "nextToken": "same-tok"
+            }))
+        })
+        .unwrap();
+        assert_eq!(calls, 2, "must break immediately on repeated nextToken");
+        assert!(truncated);
+        assert_eq!(events.len(), 2);
+
+        let fake_ak = ["AKIA", "IOSFODNN7EXAMPLE"].concat();
+        let fake_asia = ["ASIA", "IOSFODNN7EXAMPLE"].concat();
+        let raw = format!(
+            "Authorization: AWS4-HMAC-SHA256 Credential={fake_ak}/20261220/ap-south-1/logs/aws4_request, Signature=deadbeef0123456789 X-Amz-Security-Token=FwoGZXIvYXdzE Secret {fake_asia} Bearer tok_secret_12345678"
+        );
+        let scrubbed = scrub_aws_credentials(&raw);
+        assert!(!scrubbed.contains(&fake_ak), "{scrubbed}");
+        assert!(!scrubbed.contains(&fake_asia), "{scrubbed}");
+        assert!(!scrubbed.contains("deadbeef0123456789"), "{scrubbed}");
+        assert!(!scrubbed.contains("FwoGZXIvYXdzE"), "{scrubbed}");
+        assert!(!scrubbed.contains("tok_secret_12345678"), "{scrubbed}");
     }
 
     #[test]

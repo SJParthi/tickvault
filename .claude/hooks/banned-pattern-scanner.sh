@@ -21,10 +21,12 @@ VIOLATIONS=0
 REPORT=""
 
 # Helper: extract ONLY production code from a Rust file (strips #[cfg(test)] modules and test functions)
-# Uses awk to track brace depth inside #[cfg(test)] and #[test] blocks
+# Uses awk to track brace depth inside #[cfg(test)] and #[test] blocks.
+# Arg 2 (`honor_o1`): 1 for O(1)/hot-path checks, 0 (default) for universal safety bans.
 extract_prod_code() {
   local file="$1"
-  awk '
+  local honor_o1="${2:-0}"
+  awk -v honor_o1="$honor_o1" '
     BEGIN { skip=0; depth=0; exempt=0; skip_next=0; seen_item=0; buf="" }
     # Skip #[cfg(test)] and #[test] blocks (brace-depth tracking)
     # Only trigger when NOT already inside a skip block to prevent
@@ -89,15 +91,12 @@ extract_prod_code() {
     }
     # Inside a skip block, no braces yet (attribute lines like #[allow()])
     skip==1 { next }
-    # Block-level exemptions: O(1) EXEMPT: begin ... O(1) EXEMPT: end
-    /O\(1\) EXEMPT: begin/ { exempt=1; next }
-    /O\(1\) EXEMPT: end/ { exempt=0; next }
+    # Block-level exemptions: O(1) EXEMPT: begin ... end (hot-path/O(1) checks ONLY)
+    honor_o1==1 && /O\(1\) EXEMPT: begin/ { exempt=1; next }
+    honor_o1==1 && /O\(1\) EXEMPT: end/ { exempt=0; next }
     exempt==1 { next }
-    # Standalone APPROVED or O(1) EXEMPT comment lines handle two cases:
-    # 1. Comment AFTER violation (rustfmt moves #[allow()] inline comments down):
-    #    If the buffered line is a #[allow()] -> retroactively approve it
-    # 2. Comment BEFORE violation: approve the NEXT line (skip_next=1)
-    /^[[:space:]]*\/\/.*APPROVED:/ || /^[[:space:]]*\/\/.*O\(1\) EXEMPT:/ {
+    # Standalone APPROVED (all scans) or O(1) EXEMPT (hot-path/O(1) ONLY) comment lines:
+    /^[[:space:]]*\/\/.*APPROVED:/ || (honor_o1==1 && /^[[:space:]]*\/\/.*O\(1\) EXEMPT:/) {
       if (buf != "" && buf ~ /#\[allow\(/) { buf = ""; next }
       if (buf != "") print buf
       buf = ""
@@ -131,7 +130,7 @@ scan_prod_code() {
     # (proof examples + operator CLIs like tv_doctor whose OUTPUT is stdout).
     # This mirrors the compile-time policy: the print/unwrap deny lints are
     # scoped to each crate's prod lib.rs, not to examples/bins.
-    if [[ "$file" =~ (_test\.rs|/tests/|/test_|_tests\.rs|/benches/|/examples/|/src/bin/) ]]; then
+    if [[ "$file" =~ (_test\.rs|/tests/|/tests\.rs$|/test_|_tests\.rs|/benches/|/examples/|/src/bin/) ]]; then
       continue
     fi
 
@@ -140,15 +139,13 @@ scan_prod_code() {
     # Keep the same BRE pattern; avoid extraction and filter forks on no-match.
     grep -q -- "$pattern" "$full_path" || continue
 
-    # Extract prod code (strips #[cfg(test)] blocks), then scan
+    # Extract prod code (strips #[cfg(test)] blocks; never honors O(1) EXEMPT or // TODO)
     local matches
-    matches=$(extract_prod_code "$full_path" \
+    matches=$(extract_prod_code "$full_path" 0 \
       | grep "$pattern" \
       | grep -v '// test' \
-      | grep -v '// TODO' \
       | grep -v '// SAFETY:' \
       | grep -v '// APPROVED:' \
-      | grep -v '// O(1) EXEMPT:' \
       | grep -v '/// ' \
       | grep -v '//!' \
       || true)
@@ -261,7 +258,7 @@ scan_hot_path() {
 
     grep -q -- "$pattern" "$full_path" || continue
     local prod_code
-    prod_code=$(extract_prod_code "$full_path")
+    prod_code=$(extract_prod_code "$full_path" 1)
     [ -z "$prod_code" ] && continue
 
     # `<line_num>: <code>` — drop entries whose code is a comment.
@@ -281,11 +278,8 @@ scan_hot_path() {
       local exempt=0
       local hit_text
       hit_text=$(sed -n "${hit_line_num}p" "$full_path" 2>/dev/null)
-      # SAME LINE ONLY for the incidental markers. `// TODO` and
-      # `// SAFETY:` must never exempt from a distance: a TODO five lines
-      # above an unrelated `.clone()` would silently waive it, which is a
-      # LOOSENING of the pre-2026-09-05 behaviour rather than a fix.
-      if echo "$hit_text" | grep -qE '// (SAFETY:|TODO|test)|// O\(1\) EXEMPT:'; then
+      # SAME LINE ONLY for incidental markers (`// TODO` is never an exemption).
+      if echo "$hit_text" | grep -qE '// (SAFETY:|test)|// O\(1\) EXEMPT:'; then
         exempt=1
       fi
       # DELIBERATE markers may sit ONE line above: a wrapped macro
@@ -647,7 +641,7 @@ scan_hot_path_sync_fs() {
     # Production-only: strip #[cfg(test)] blocks via the same awk used
     # in the universal scanner.
     local prod_code
-    prod_code=$(extract_prod_code "$full_path")
+    prod_code=$(extract_prod_code "$full_path" 1)
     [ -z "$prod_code" ] && continue
     # Strip Rust comment lines so prose mentions of the banned literal
     # (e.g. doc-comments explaining the rule) don't trip the scanner.
@@ -749,7 +743,8 @@ scan_movers_orphan_ddl() {
   local orphans=""
   while IFS= read -r file; do
     [ -z "$file" ] && continue
-    [ ! -f "$file" ] && continue
+    local full_path="$PROJECT_DIR/$file"
+    [ ! -f "$full_path" ] && continue
     # Skip the canonical helper itself + tests. Use exact-path matches so
     # only the two known canonical storage modules are exempted (a rogue
     # `crates/api/src/movers_persistence.rs` would NOT bypass the check).
@@ -759,8 +754,8 @@ scan_movers_orphan_ddl() {
       */tests/*) continue ;;
     esac
     # Find any literal CREATE TABLE IF NOT EXISTS movers_ outside the helper
-    if grep -nE 'CREATE TABLE IF NOT EXISTS movers_' "$file" 2>/dev/null \
-       | grep -v -- '// APPROVED:'; then
+    if grep -nE 'CREATE TABLE IF NOT EXISTS movers_' "$full_path" 2>/dev/null \
+       | grep -qv -- '// APPROVED:'; then
       orphans="${orphans}${file}\n"
     fi
   done <<< "$rust_files"
@@ -829,13 +824,14 @@ scan_ram_first_hot_path() {
 
   while IFS= read -r file; do
     [ -z "$file" ] && continue
-    [ ! -f "$file" ] && continue
+    local full_path="$PROJECT_DIR/$file"
+    [ ! -f "$full_path" ] && continue
 
     # Find lines matching the pattern, excluding comment-only lines + tests
     local matches
-    matches=$(grep -n -E "$pattern" "$file" 2>/dev/null \
-      | grep -v -E '^[[:space:]]*//' \
-      | grep -v -E '^[[:space:]]*#\[' \
+    matches=$(grep -n -E "$pattern" "$full_path" 2>/dev/null \
+      | grep -v -E '^[0-9]+:[[:space:]]*//' \
+      | grep -v -E '^[0-9]+:[[:space:]]*#\[' \
       || true)
 
     [ -z "$matches" ] && continue
@@ -849,14 +845,14 @@ scan_ram_first_hot_path() {
 
       # Skip if inside a test module — naive check: any module above
       # this line containing `#[cfg(test)]` is exempt.
-      if head -n "$line_num" "$file" | grep -qE '^[[:space:]]*#\[cfg\(test\)\]' && \
-         head -n "$line_num" "$file" | tail -n 30 | grep -qE 'mod tests'; then
+      if head -n "$line_num" "$full_path" | grep -qE '^[[:space:]]*#\[cfg\(test\)\]' && \
+         head -n "$line_num" "$full_path" | tail -n 30 | grep -qE 'mod tests'; then
         continue
       fi
 
       # Allow `// HOT-PATH-EXEMPT:` comment on preceding line
-      local prev_line
-      prev_line=$(sed -n "$((line_num - 1))p" "$file" 2>/dev/null)
+      local prev_line=""
+      [ "$line_num" -gt 1 ] && prev_line=$(sed -n "$((line_num - 1))p" "$full_path" 2>/dev/null || true)
       if echo "$prev_line" | grep -qE '//\s*(HOT-PATH-EXEMPT|APPROVED):'; then
         continue
       fi
@@ -866,7 +862,7 @@ scan_ram_first_hot_path() {
       # `tokio::spawn(`; if found and no closing `})` before our line,
       # we're inside the closure).
       local in_async_closure
-      in_async_closure=$(head -n "$line_num" "$file" | tail -n 30 \
+      in_async_closure=$(head -n "$line_num" "$full_path" | tail -n 30 \
         | grep -cE 'spawn_blocking\s*\(|tokio::spawn\s*\(|tokio::task::spawn' \
         || true)
       # grep -c always prints a count; default to 0 if empty

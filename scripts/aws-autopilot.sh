@@ -146,7 +146,7 @@ is_box_up_window() {
   h=$(TZ='Asia/Kolkata' date +%H); m=$(TZ='Asia/Kolkata' date +%M)
   dow=$(TZ='Asia/Kolkata' date +%u)   # 1=Mon..7=Sun
   t=$((10#$h * 100 + 10#$m))
-  [ "$dow" -le 5 ] && [ "$t" -ge 830 ] && [ "$t" -le 1630 ]
+  [ "$dow" -le 5 ] && [ "$t" -ge 830 ] && [ "$t" -lt 1630 ]
 }
 
 # --- diagnostic: is the EventBridge daily-start rule healthy? ----------------
@@ -262,6 +262,14 @@ resize, aws-control and autopilot all tag-resolve the live box, so a stale secre
 tv-${ENVIRONMENT}-app instance was found to suggest as its replacement. Check the region and \
 whether the box was terminated without being recreated."
   fi
+elif [ "$STATE" = "pending" ]; then
+  note_ok "EC2 instance starting (state=pending — boot in progress; re-checking on next run)"
+elif [ "$STATE" = "stopping" ]; then
+  if ! is_box_up_window || grep -A1 -xF '[[trading.nse_holidays]]' config/base.toml 2>/dev/null | grep -qxF "date = \"$(TZ='Asia/Kolkata' date +%F)\""; then
+    note_ok "EC2 instance stopping (expected — schedule boundary or NSE holiday)"
+  else
+    note_issue "EC2 instance state=stopping during the 08:30-16:30 IST up-window"
+  fi
 else
   note_issue "EC2 instance state=$STATE (not running/stopped)"
 fi
@@ -310,6 +318,10 @@ if [ "$STATE" = "running" ]; then
     APP=$(ssm_run "systemctl is-active tickvault 2>/dev/null || echo inactive" | tr -d '[:space:]')
     if [ "$APP" = "active" ]; then
       note_ok "app (tickvault) active"
+    elif [ "$APP" = "activating" ]; then
+      note_ok "app (tickvault) starting (state=activating — boot/restart in progress; not interfering)"
+    elif [ "$APP" = "deactivating" ] && ! is_box_up_window; then
+      note_ok "app (tickvault) stopping (state=deactivating outside up-window — scheduled shutdown in progress)"
     else
       # Respect the operator kill-switch. `stop-app` (AWS Control) runs
       # `systemctl disable tickvault`, so a DISABLED unit means the app was
@@ -369,12 +381,16 @@ if [ "$STATE" = "running" ]; then
     fi
   fi
 
-  # 6. Required SSM secrets present? Distinguish ParameterNotFound vs AccessDenied/other errors.
+  # 6. Required SSM secrets present? Metadata-only DescribeParameters (never reads values).
   NEED=("dhan/client-id" "dhan/totp-secret" "questdb/pg-password" "telegram/bot-token" "api/bearer-token")
   MISSING=(); DENIED=()
   for k in "${NEED[@]}"; do
-    OUT=$(aws ssm get-parameter --region "$REGION" --name "/tickvault/${ENVIRONMENT}/${k}" 2>&1 >/dev/null) && continue
-    case "$OUT" in *ParameterNotFound*) MISSING+=("$k");; *) DENIED+=("$k");; esac
+    NAME="/tickvault/${ENVIRONMENT}/${k}"
+    if FOUND=$(aws ssm describe-parameters --region "$REGION" --parameter-filters "Key=Name,Option=Equals,Values=${NAME}" --query 'Parameters[0].Name' --output text 2>/dev/null); then
+      [ "$FOUND" = "$NAME" ] || MISSING+=("$k")
+    else
+      DENIED+=("$k")
+    fi
   done
   if [ "${#MISSING[@]}" -eq 0 ] && [ "${#DENIED[@]}" -eq 0 ]; then
     note_ok "all required SSM secrets present (/tickvault/${ENVIRONMENT}/*)"

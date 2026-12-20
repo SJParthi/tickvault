@@ -3056,9 +3056,10 @@ impl OpsShell for AwsShell {
         // legacy `_month_to_date_cost` (handler.py:1492-1507) — "" on any
         // failure. 2026-10-22 (plan item 63, operator Quote 37): read from the
         // free AWS Budgets `DescribeBudget` (was paid Cost Explorer). AWS
-        // refreshes that figure about every 8 to 12 hours and it carries no
-        // month stamp, so on UTC day 1 it may still be last month's total;
-        // the console only shows it, it decides nothing.
+        // refreshes that figure about every 8 to 12 hours; when
+        // `LastUpdatedTime` still points at an earlier UTC billing month,
+        // suppress the stale prior-month total rather than showing it as the
+        // new month's MTD spend.
         let coords = match self.budget_coords.as_ref() {
             Ok(coords) => coords,
             Err(e) => {
@@ -3066,8 +3067,8 @@ impl OpsShell for AwsShell {
                 return String::new();
             }
         };
-        match crate::budget_spend::describe_actual_spend(&self.budgets, coords).await {
-            Ok(usd) => format!("{usd:.2}"),
+        match crate::budget_spend::describe_spend_reading(&self.budgets, coords).await {
+            Ok(reading) => format_mtd_cost_reading(reading, chrono::Utc::now()),
             Err(e) => {
                 tracing::warn!(error = %e, "operator-portal month-to-date cost unavailable");
                 String::new()
@@ -3118,6 +3119,25 @@ impl OpsShell for AwsShell {
     }
 }
 
+/// Format a [`crate::budget_spend::SpendReading`] for the portal's
+/// `cost_mtd_usd` field. Returns `""` (unavailable) when AWS Budgets
+/// `LastUpdatedTime` still points at an earlier UTC billing month so the
+/// console does not display last month's final bill as the new month's MTD.
+pub fn format_mtd_cost_reading(
+    reading: crate::budget_spend::SpendReading,
+    now_utc: chrono::DateTime<chrono::Utc>,
+) -> String {
+    if crate::budget_spend::is_from_earlier_utc_month(reading.last_updated_unix_secs, now_utc) {
+        tracing::warn!(
+            actual_usd = reading.actual_usd,
+            last_updated_unix_secs = ?reading.last_updated_unix_secs,
+            "operator-portal month-to-date cost suppressed: AWS Budgets reading is from an earlier UTC month"
+        );
+        return String::new();
+    }
+    format!("{:.2}", reading.actual_usd)
+}
+
 static AWS_SHELL: tokio::sync::OnceCell<AwsShell> = tokio::sync::OnceCell::const_new();
 
 /// Entry point invoked by the thin `operator-control` bin — builds the live
@@ -3145,6 +3165,45 @@ mod tests {
         // Fail closed: a malformed event is treated as an action (hits auth),
         // never as a free page serve.
         assert_eq!(http_method(&json!({})), "POST");
+    }
+
+    #[test]
+    fn test_format_mtd_cost_reading_suppresses_prior_utc_month_lag() {
+        let jan_4 = chrono::Utc
+            .with_ymd_and_hms(2027, 1, 4, 6, 0, 0)
+            .single()
+            .unwrap();
+        // APPROVED: exact test epoch timestamp in f64.
+        #[allow(clippy::cast_precision_loss)]
+        let dec_31 = chrono::Utc
+            .with_ymd_and_hms(2026, 12, 31, 22, 0, 0)
+            .single()
+            .unwrap()
+            .timestamp() as f64;
+        let stale = crate::budget_spend::SpendReading {
+            actual_usd: 53.95,
+            last_updated_unix_secs: Some(dec_31),
+        };
+        assert_eq!(format_mtd_cost_reading(stale, jan_4), "");
+
+        // APPROVED: exact test epoch timestamp in f64.
+        #[allow(clippy::cast_precision_loss)]
+        let jan_4_early = chrono::Utc
+            .with_ymd_and_hms(2027, 1, 4, 1, 0, 0)
+            .single()
+            .unwrap()
+            .timestamp() as f64;
+        let fresh = crate::budget_spend::SpendReading {
+            actual_usd: 6.25,
+            last_updated_unix_secs: Some(jan_4_early),
+        };
+        assert_eq!(format_mtd_cost_reading(fresh, jan_4), "6.25");
+
+        let unstamped = crate::budget_spend::SpendReading {
+            actual_usd: 4.5,
+            last_updated_unix_secs: None,
+        };
+        assert_eq!(format_mtd_cost_reading(unstamped, jan_4), "4.50");
     }
 
     // ------------------------------------------------- class MarketHoursGuard

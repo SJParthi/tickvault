@@ -146,24 +146,45 @@ fn read_rel(rel: &str) -> Vec<u8> {
     fs::read(&path).unwrap_or_else(|err| panic!("§28 guard: cannot read frozen file {rel}: {err}"))
 }
 
-/// Every `.rs` file currently on disk under the frozen dirs (repo-relative).
+/// Recursively collects every `.rs` file under `dir` as a `/`-separated path
+/// relative to `root`. Fails closed (panics) on any I/O error so an unreadable
+/// subdirectory inside the §28 frozen area can never silently pass as empty.
+fn collect_rs_recursive(root: &Path, dir: &Path, out: &mut BTreeSet<String>) {
+    let entries = fs::read_dir(dir)
+        .unwrap_or_else(|err| panic!("§28 guard: cannot read frozen dir {}: {err}", dir.display()));
+    for entry in entries {
+        let entry = entry.unwrap_or_else(|err| {
+            panic!(
+                "§28 guard: cannot read entry in frozen dir {}: {err}",
+                dir.display()
+            )
+        });
+        let path = entry.path();
+        if path.is_dir() {
+            collect_rs_recursive(root, &path, out);
+        } else if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("rs"))
+        {
+            let rel = path
+                .strip_prefix(root)
+                .expect("collected path is under root")
+                .to_str()
+                .expect("file path is valid UTF-8")
+                .replace('\\', "/");
+            out.insert(rel);
+        }
+    }
+}
+
+/// Every `.rs` file currently on disk under the frozen dirs (repo-relative),
+/// walking subdirectories recursively so nested modules cannot bypass §28.
 fn frozen_files_on_disk() -> BTreeSet<String> {
     let root = repo_root();
     let mut out = BTreeSet::new();
     for dir in FROZEN_DIRS {
-        let abs = root.join(dir);
-        let entries = fs::read_dir(&abs)
-            .unwrap_or_else(|err| panic!("§28 guard: cannot read frozen dir {dir}: {err}"));
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) == Some("rs") {
-                let name = path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .expect("file name is valid UTF-8");
-                out.insert(format!("{dir}/{name}"));
-            }
-        }
+        collect_rs_recursive(&root, &root.join(dir), &mut out);
     }
     out
 }
@@ -299,5 +320,68 @@ fn test_boundary_manifest_covers_every_src_file() {
     assert!(
         removed.is_empty(),
         "§28 guard: pinned file(s) no longer exist on disk (deleted from frozen area): {removed:?}.{LIFT_HINT}"
+    );
+}
+
+#[test]
+fn test_collect_rs_recursive_detects_nested_subdirs_and_hashes_content() {
+    struct TempDir(PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system clock after epoch")
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!(
+        "tv-s28-recursive-guard-{}-{nonce}",
+        std::process::id()
+    ));
+    let _guard = TempDir(root.clone());
+
+    let top = root.join("indicator/mod.rs");
+    let nested = root.join("indicator/sub/bypass.rs");
+    let deep = root.join("indicator/sub/deep/sneaky.rs");
+    let non_rs = root.join("indicator/sub/notes.txt");
+    fs::create_dir_all(deep.parent().expect("deep parent")).expect("create nested dirs");
+    fs::write(&top, b"pub mod sub;\n").expect("write top");
+    fs::write(&nested, b"pub fn bypass() -> u64 { 1 }\n").expect("write nested");
+    fs::write(&deep, b"pub fn sneaky() -> u64 { 2 }\n").expect("write deep");
+    fs::write(&non_rs, b"not rust\n").expect("write non-rs");
+
+    let mut found = BTreeSet::new();
+    collect_rs_recursive(&root, &root.join("indicator"), &mut found);
+
+    let expected: BTreeSet<String> = [
+        "indicator/mod.rs".to_string(),
+        "indicator/sub/bypass.rs".to_string(),
+        "indicator/sub/deep/sneaky.rs".to_string(),
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(
+        found, expected,
+        "recursive walk must discover nested and deeply nested .rs files while skipping non-.rs"
+    );
+
+    // A shallow manifest pinning only the top-level file must flag both nested files as added.
+    let flat_pinned: BTreeSet<String> = ["indicator/mod.rs".to_string()].into_iter().collect();
+    let added: Vec<&String> = found.difference(&flat_pinned).collect();
+    assert_eq!(
+        added.len(),
+        2,
+        "nested files must register as unpinned additions against a flat manifest"
+    );
+
+    // Content hashing of a nested file must detect any mutation.
+    let before = fnv1a64(&fs::read(&nested).expect("read nested before"));
+    fs::write(&nested, b"pub fn bypass() -> u64 { 3 }\n").expect("mutate nested");
+    let after = fnv1a64(&fs::read(&nested).expect("read nested after"));
+    assert_ne!(
+        before, after,
+        "FNV-1a hash must change when a nested frozen file is edited"
     );
 }

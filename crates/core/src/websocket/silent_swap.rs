@@ -70,7 +70,7 @@
 //!   minute onto contracts Dhan never starts is never resent; the backstop
 //!   still covers it.
 
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64 as StdAtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use tracing::{info, warn};
@@ -85,6 +85,7 @@ use tickvault_common::error_code::ErrorCode;
 use super::pool_budget::{ConnectionSlot, DhanEndpointType};
 use super::pool_supervisor::{GHOST_REDIAL_SLOTS, SubscribeInstrument};
 use crate::parser::depth::parse_depth_header;
+use crate::sync::{AtomicI64, AtomicU64};
 
 /// How long a freshly swapped-in depth-200 contract may stay silent on its
 /// socket before the subscription is sent again, in seconds. Set once at boot
@@ -92,8 +93,8 @@ use crate::parser::depth::parse_depth_header;
 /// ([`set_resubscribe_after_secs`]); 90 s until then. 90 s is the owner's
 /// STARTING value (2026-10-13 decision card); lowering it once the measured
 /// first-packet p99 supports it is a config change, not a code change.
-static RESUBSCRIBE_AFTER_SECS: AtomicU64 =
-    AtomicU64::new(DEPTH200_SILENT_SWAP_RESUBSCRIBE_DEFAULT_SECS);
+static RESUBSCRIBE_AFTER_SECS: StdAtomicU64 =
+    StdAtomicU64::new(DEPTH200_SILENT_SWAP_RESUBSCRIBE_DEFAULT_SECS);
 
 /// Installs the configured wait, clamped to the validated bounds (config
 /// validation already refuses a value outside them at boot; the clamp only
@@ -154,36 +155,111 @@ pub const fn pack(security_id: u64, segment_code: u8) -> Option<u64> {
     Some(ARMED_BIT | (security_id << 8) | segment_code as u64)
 }
 
+/// Low 2 bits of `SlotState::state` encode the slot lifecycle phase; the upper
+/// 62 bits carry a strictly monotonic generation counter so re-arming the same
+/// contract can never ABA-match an older generation's `armed_at_nanos`.
+const PHASE_MASK: u64 = 0b11;
+const PHASE_EMPTY: u64 = 0;
+const PHASE_ARMED: u64 = 1;
+const PHASE_CLEARING: u64 = 2;
+const PHASE_WRITING: u64 = 3;
+const GEN_SHIFT: u32 = 2;
+const GEN_STEP: u64 = 1_u64 << GEN_SHIFT;
+
+/// Brief spin budget before yielding to the OS scheduler on contended transitions.
+#[cfg(not(feature = "loom"))]
+const MAX_SPIN_STEPS: u32 = 16;
+
+/// Hard upper bound on waits in [`SilentSwapRegister::take_elapsed`] while the
+/// read task finishes its two-store clearing sequence.
+#[cfg(not(feature = "loom"))]
+const MAX_TAKE_ELAPSED_ATTEMPTS: u32 = 32;
+#[cfg(feature = "loom")]
+const MAX_TAKE_ELAPSED_ATTEMPTS: u32 = 16;
+
+#[inline]
+fn backoff_step(attempt: u32) {
+    #[cfg(feature = "loom")]
+    {
+        let _ = attempt;
+        loom::thread::yield_now();
+    }
+    #[cfg(not(feature = "loom"))]
+    {
+        if attempt < MAX_SPIN_STEPS {
+            std::hint::spin_loop();
+        } else {
+            std::thread::yield_now();
+        }
+    }
+}
+
+struct SlotState {
+    /// Packed `(generation << 2) | phase`.
+    state: AtomicU64,
+    /// Packed `(security_id, segment_code)` word while `PHASE_ARMED`.
+    word: AtomicU64,
+    /// Wall-clock arm instant in nanoseconds for the current generation.
+    armed_at_nanos: AtomicI64,
+    /// Measured first-packet elapsed nanoseconds (`-1` = none).
+    elapsed_nanos: AtomicI64,
+}
+
+impl SlotState {
+    #[cfg(not(feature = "loom"))]
+    const fn new() -> Self {
+        Self {
+            state: AtomicU64::new(PHASE_EMPTY),
+            word: AtomicU64::new(0),
+            armed_at_nanos: AtomicI64::new(0),
+            elapsed_nanos: AtomicI64::new(-1),
+        }
+    }
+
+    #[cfg(feature = "loom")]
+    fn new() -> Self {
+        Self {
+            state: AtomicU64::new(PHASE_EMPTY),
+            word: AtomicU64::new(0),
+            armed_at_nanos: AtomicI64::new(0),
+            elapsed_nanos: AtomicI64::new(-1),
+        }
+    }
+}
+
 /// One awaited contract per connection slot, when it was armed, and the
 /// measured first-packet time once it arrived.
 ///
-/// Each slot has ONE writer that arms it (the slot's connection task) and one
-/// that clears it (the socket read task, by compare-and-swap from the exact
-/// armed word). The arm instant is stored before the word with Release, and
-/// read after an Acquire load of the word, so the reader pairs a word with its
-/// own arm instant (a re-arm of the SAME contract in between can only move it
-/// later). The measured time is handed back to the connection task's poll
-/// through `elapsed_nanos` (-1 = none), so no metric is touched per frame.
+/// Each slot embeds a 62-bit monotonic generation in `state` alongside its
+/// 2-bit phase (`EMPTY`, `ARMED`, `CLEARING`, `WRITING`). The writer transitions
+/// to `(next_gen | PHASE_WRITING)` before updating `word`, `armed_at_nanos`,
+/// and `elapsed_nanos`, and publishes `(next_gen | PHASE_ARMED)` with Release.
+/// The read task verifies `(state, word, armed_at_nanos)` under Acquire and
+/// claims `(gen | PHASE_ARMED) -> (gen | PHASE_CLEARING)` by strong CAS, so
+/// ABA cannot recycle a stale `armed_at_nanos` across re-arms of the same
+/// contract. `holds()` returns `false` during `PHASE_CLEARING` (never triggering
+/// a false resend on an already-arriving contract).
 #[doc(hidden)]
 pub struct SilentSwapRegister {
-    awaiting: [AtomicU64; GHOST_REDIAL_SLOTS],
-    armed_at_nanos: [AtomicI64; GHOST_REDIAL_SLOTS],
-    elapsed_nanos: [AtomicI64; GHOST_REDIAL_SLOTS],
+    slots: [SlotState; GHOST_REDIAL_SLOTS],
 }
-
-/// Transient state held in `awaiting` while the CAS winner computes and
-/// publishes `elapsed_nanos`, preventing `holds()`/`take_elapsed()` from
-/// reading `-1` before the measurement is stored.
-const CLEARING_SENTINEL: u64 = 1;
 
 impl SilentSwapRegister {
     /// An empty register: nothing awaited on any slot.
+    #[cfg(not(feature = "loom"))]
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            awaiting: [const { AtomicU64::new(0) }; GHOST_REDIAL_SLOTS],
-            armed_at_nanos: [const { AtomicI64::new(0) }; GHOST_REDIAL_SLOTS],
-            elapsed_nanos: [const { AtomicI64::new(-1) }; GHOST_REDIAL_SLOTS],
+            slots: [const { SlotState::new() }; GHOST_REDIAL_SLOTS],
+        }
+    }
+
+    /// An empty register (loom build: loom atomics have no `const` constructor).
+    #[cfg(feature = "loom")]
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            slots: std::array::from_fn(|_| SlotState::new()),
         }
     }
 
@@ -213,36 +289,39 @@ impl SilentSwapRegister {
         segment_code: u8,
         received_at_nanos: impl FnOnce() -> i64,
     ) -> Option<i64> {
-        let idx = usize::from(connection_index);
-        let slot = self.awaiting.get(idx)?;
-        let armed = slot.load(Ordering::Acquire);
-        if armed == 0
-            || armed == CLEARING_SENTINEL
-            || pack(security_id, segment_code) != Some(armed)
-        {
+        let slot = self.slots.get(usize::from(connection_index))?;
+        let state = slot.state.load(Ordering::Acquire);
+        if (state & PHASE_MASK) != PHASE_ARMED {
             return None;
         }
-        let armed_at = self
-            .armed_at_nanos
-            .get(idx)
-            .map_or(0, |a| a.load(Ordering::Relaxed));
-        // Transition `armed -> CLEARING_SENTINEL` so only one packet wins,
-        // write `elapsed_nanos`, then publish `0` with Release so any reader
-        // observing cleared via `holds()` is guaranteed to see `elapsed_nanos`.
-        slot.compare_exchange(
-            armed,
-            CLEARING_SENTINEL,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        )
-        .ok()?;
+        let expected_word = pack(security_id, segment_code)?;
+        let current_word = slot.word.load(Ordering::Acquire);
+        if current_word != expected_word {
+            return None;
+        }
+        let armed_at = slot.armed_at_nanos.load(Ordering::Acquire);
+        // Re-verify exact generation before reading the clock anchor so a
+        // racing re-arm never pairs an old `armed_at` with a new swap.
+        if slot.state.load(Ordering::Acquire) != state {
+            return None;
+        }
         let elapsed = received_at_nanos()
             .checked_sub(armed_at)
             .filter(|e| *e >= 0 && armed_at > 0);
-        if let Some(cell) = self.elapsed_nanos.get(idx) {
-            cell.store(elapsed.unwrap_or(-1), Ordering::Release);
-        }
-        slot.store(0, Ordering::Release);
+        let epoch = state & !PHASE_MASK;
+        let clearing = epoch | PHASE_CLEARING;
+        // Generation-tagged CAS: even if the same contract was re-armed in the
+        // meantime, its generation differs so this CAS fails cleanly (no ABA).
+        slot.state
+            .compare_exchange(state, clearing, Ordering::AcqRel, Ordering::Acquire)
+            .ok()?;
+        // Critical section is strictly two non-panicking atomic operations:
+        // publish `elapsed_nanos`, then release `clearing -> empty`. Because
+        // `store()` yields cleanly until `PHASE_EMPTY` or `PHASE_ARMED`, no
+        // other writer can touch this slot while `PHASE_CLEARING` is held.
+        slot.elapsed_nanos
+            .store(elapsed.unwrap_or(-1), Ordering::Release);
+        slot.state.store(epoch | PHASE_EMPTY, Ordering::Release);
         elapsed
     }
 
@@ -250,11 +329,11 @@ impl SilentSwapRegister {
     /// 12-byte header of the frame's first packet (fixed offsets) and clear
     /// the slot if it is a bid or ask packet for the awaited contract. O(1).
     pub fn note_frame(&self, connection_index: u8, frame: &[u8], received: Instant) {
-        let Some(slot) = self.awaiting.get(usize::from(connection_index)) else {
+        let Some(slot) = self.slots.get(usize::from(connection_index)) else {
             return;
         };
-        let state = slot.load(Ordering::Acquire);
-        if state == 0 || state == CLEARING_SENTINEL {
+        let state = slot.state.load(Ordering::Acquire);
+        if (state & PHASE_MASK) != PHASE_ARMED {
             return;
         }
         let Ok(header) = parse_depth_header(frame) else {
@@ -274,49 +353,79 @@ impl SilentSwapRegister {
     }
 
     /// Takes the first-packet time the read task left for this slot.
-    fn take_elapsed(&self, connection_index: u8) -> Option<i64> {
-        let cell = self.elapsed_nanos.get(usize::from(connection_index))?;
-        let v = cell.swap(-1, Ordering::Acquire);
+    #[doc(hidden)]
+    #[must_use]
+    pub fn take_elapsed(&self, connection_index: u8) -> Option<i64> {
+        let slot = self.slots.get(usize::from(connection_index))?;
+        for attempt in 0..MAX_TAKE_ELAPSED_ATTEMPTS {
+            let state = slot.state.load(Ordering::Acquire);
+            if (state & PHASE_MASK) != PHASE_CLEARING {
+                break;
+            }
+            backoff_step(attempt);
+        }
+        let v = slot.elapsed_nanos.swap(-1, Ordering::Acquire);
         (v >= 0).then_some(v)
     }
 
-    fn store(&self, connection_index: u8, word: u64, armed_at_nanos: i64) {
-        let idx = usize::from(connection_index);
-        if let (Some(slot), Some(at), Some(el)) = (
-            self.awaiting.get(idx),
-            self.armed_at_nanos.get(idx),
-            self.elapsed_nanos.get(idx),
-        ) {
-            let mut cur = slot.load(Ordering::Acquire);
-            loop {
-                if cur == CLEARING_SENTINEL {
-                    std::hint::spin_loop();
-                    cur = slot.load(Ordering::Acquire);
-                    continue;
-                }
-                match slot.compare_exchange_weak(
-                    cur,
-                    CLEARING_SENTINEL,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                ) {
-                    Ok(_) => break,
-                    Err(observed) => cur = observed,
-                }
+    /// Arms (`word != 0`) or clears (`word == 0`) `connection_index` under a
+    /// fresh 62-bit generation. Yields cleanly until `PHASE_EMPTY` or
+    /// `PHASE_ARMED` (`PHASE_CLEARING` is 2 non-blocking atomic ops and
+    /// `PHASE_WRITING` is 4 non-blocking atomic ops), so production and Loom
+    /// execute the exact same mutual-exclusion protocol.
+    #[doc(hidden)]
+    pub fn store(&self, connection_index: u8, word: u64, armed_at_nanos: i64) {
+        let Some(slot) = self.slots.get(usize::from(connection_index)) else {
+            return;
+        };
+        let target_phase = if word != 0 { PHASE_ARMED } else { PHASE_EMPTY };
+        let mut cur = slot.state.load(Ordering::Acquire);
+        let mut attempts: u32 = 0;
+        let next_epoch = loop {
+            let phase = cur & PHASE_MASK;
+            if phase != PHASE_EMPTY && phase != PHASE_ARMED {
+                backoff_step(attempts);
+                attempts = attempts.saturating_add(1);
+                cur = slot.state.load(Ordering::Acquire);
+                continue;
             }
-            el.store(-1, Ordering::Relaxed);
-            at.store(armed_at_nanos, Ordering::Relaxed);
-            slot.store(word, Ordering::Release);
-        }
+            let epoch = cur & !PHASE_MASK;
+            let candidate_epoch = epoch.wrapping_add(GEN_STEP);
+            match slot.state.compare_exchange(
+                cur,
+                candidate_epoch | PHASE_WRITING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break candidate_epoch,
+                Err(observed) => cur = observed,
+            }
+        };
+        slot.elapsed_nanos.store(-1, Ordering::Relaxed);
+        slot.word.store(word, Ordering::Relaxed);
+        slot.armed_at_nanos.store(armed_at_nanos, Ordering::Relaxed);
+        slot.state
+            .store(next_epoch | target_phase, Ordering::Release);
     }
 
-    fn holds(&self, connection_index: u8, word: u64) -> bool {
-        self.awaiting
-            .get(usize::from(connection_index))
-            .is_some_and(|slot| {
-                let state = slot.load(Ordering::Acquire);
-                state == word || state == CLEARING_SENTINEL
-            })
+    /// Returns `true` ONLY while `connection_index` is actively in `PHASE_ARMED`
+    /// for `word`. Returns `false` on `PHASE_EMPTY`, `PHASE_CLEARING`,
+    /// `PHASE_WRITING`, out-of-range indices, or `word == 0`.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn holds(&self, connection_index: u8, word: u64) -> bool {
+        if word == 0 {
+            return false;
+        }
+        let Some(slot) = self.slots.get(usize::from(connection_index)) else {
+            return false;
+        };
+        let state = slot.state.load(Ordering::Acquire);
+        if (state & PHASE_MASK) != PHASE_ARMED {
+            return false;
+        }
+        let current_word = slot.word.load(Ordering::Acquire);
+        current_word == word && slot.state.load(Ordering::Acquire) == state
     }
 }
 
@@ -327,7 +436,13 @@ impl Default for SilentSwapRegister {
 }
 
 /// The process's one register.
+#[cfg(not(feature = "loom"))]
 static REGISTER: SilentSwapRegister = SilentSwapRegister::new();
+
+#[cfg(feature = "loom")]
+loom::lazy_static! {
+    static ref REGISTER: SilentSwapRegister = SilentSwapRegister::new();
+}
 
 /// Nanoseconds in a millisecond, as the float the histogram takes.
 const NANOS_PER_MILLI_F64: f64 = 1_000_000.0;

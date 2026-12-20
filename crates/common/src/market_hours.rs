@@ -58,6 +58,49 @@ pub fn set_market_calendar_for_session(calendar: Arc<TradingCalendar>) -> bool {
     SESSION_CALENDAR.set(calendar).is_ok()
 }
 
+/// Returns the installed process-wide [`TradingCalendar`], if boot has
+/// registered one via [`set_market_calendar_for_session`].
+///
+/// Crate-internal so hot-path helpers (e.g. `session_window`'s cold Muhurat
+/// path) can check `SESSION_CALENDAR.get()` BEFORE paying any `NaiveDate`
+/// conversion cost. O(1): one relaxed `OnceLock::get` load.
+#[must_use]
+#[inline]
+pub(crate) fn installed_session_calendar() -> Option<&'static TradingCalendar> {
+    SESSION_CALENDAR.get().map(Arc::as_ref)
+}
+
+/// Pure single-timestamp evaluator for [`is_trading_session_now`] and
+/// [`is_trading_session_at`].
+///
+/// Fails **CLOSED** (`false`) on out-of-range / invalid timestamps whose IST
+/// calendar date cannot be represented (`checked_add` overflow or
+/// `DateTime::from_timestamp` returning `None`), rather than failing open.
+/// Evaluates weekday, regular session `[09:00, 15:45)`, holiday calendar, and
+/// configured Muhurat session from the SAME single `utc_secs` reading. O(1).
+#[must_use]
+fn is_trading_session_with_calendar(
+    calendar: Option<&TradingCalendar>,
+    utc_secs: i64,
+    force_in_market_hours: bool,
+) -> bool {
+    let Some(ist) = utc_secs
+        .checked_add(i64::from(IST_UTC_OFFSET_SECONDS))
+        .and_then(|ist_secs| chrono::DateTime::from_timestamp(ist_secs, 0))
+    else {
+        return false;
+    };
+    let date = ist.date_naive();
+    let sec_of_day = ist_secs_of_day_at(utc_secs);
+    let in_weekday_session =
+        force_in_market_hours || (in_market_hours_at(sec_of_day) && !is_ist_weekend_at(utc_secs));
+    let calendar_trading_day = calendar.map(|c| c.is_trading_day(date));
+    combine_trading_session(in_weekday_session, calendar_trading_day)
+        || calendar
+            .and_then(|c| c.muhurat_session_secs(date))
+            .is_some_and(|(start, end)| (start..end).contains(&sec_of_day))
+}
+
 /// The trading-day-aware "is the market open RIGHT NOW?" answer used by the
 /// `/feeds` live-feed health verdict.
 ///
@@ -78,10 +121,9 @@ pub fn set_market_calendar_for_session(calendar: Arc<TradingCalendar>) -> bool {
 /// api-key" Down. Gating on the trading day closes that hole.
 ///
 /// # Complexity
-/// O(1): one relaxed atomic load (`OnceLock::get`) + one
-/// [`is_within_trading_session_ist`] call (+ one `is_trading_day_today` map
-/// lookup when a calendar is installed). Cold path — called per `/feeds`
-/// request only.
+/// O(1): one relaxed atomic load (`OnceLock::get`) + ONE `chrono::Utc::now()`
+/// clock read (eliminating midnight/boundary TOCTOU across the weekday,
+/// holiday, and Muhurat checks). Cold path — called per `/feeds` request only.
 ///
 /// # Test override
 /// Honours `TEST_FORCE_IN_MARKET_HOURS` (via the inner helpers) so existing
@@ -92,17 +134,17 @@ pub fn is_trading_session_now() -> bool {
     if test_force_outside_market_hours() {
         return false;
     }
-    let cal = SESSION_CALENDAR.get().map(Arc::as_ref);
-    let calendar_trading_day_today = cal.map(TradingCalendar::is_trading_day_today);
-    combine_trading_session(is_within_trading_session_ist(), calendar_trading_day_today)
-        || in_muhurat_session_at(cal, chrono::Utc::now().timestamp())
+    let force_in = TEST_FORCE_IN_MARKET_HOURS.load(std::sync::atomic::Ordering::Relaxed);
+    let cal = installed_session_calendar();
+    is_trading_session_with_calendar(cal, chrono::Utc::now().timestamp(), force_in)
 }
 
 /// [`is_trading_session_now`] for a given Unix second (UTC), so a caller that
 /// also needs the time can take both from ONE clock reading (plan PR MV,
 /// 2026-11-06: the movers view read `market_open` and the time separately,
 /// and the two could straddle 09:00 or 15:40). The installed calendar is
-/// asked about the IST date of `utc_secs`, not today. O(1).
+/// asked about the IST date of `utc_secs`, not today. Fails CLOSED (`false`)
+/// on out-of-range / invalid timestamps. O(1).
 #[must_use]
 pub fn is_trading_session_at(utc_secs: i64) -> bool {
     if test_force_outside_market_hours() {
@@ -111,29 +153,20 @@ pub fn is_trading_session_at(utc_secs: i64) -> bool {
     if TEST_FORCE_IN_MARKET_HOURS.load(std::sync::atomic::Ordering::Relaxed) {
         return true;
     }
-    let cal = SESSION_CALENDAR.get().map(Arc::as_ref);
-    let calendar_trading_day = cal.map(|c| {
-        chrono::DateTime::from_timestamp(
-            utc_secs.saturating_add(i64::from(IST_UTC_OFFSET_SECONDS)),
-            0,
-        )
-        .is_none_or(|ist| c.is_trading_day(ist.date_naive()))
-    });
-    combine_trading_session(in_trading_session_at(utc_secs), calendar_trading_day)
-        || in_muhurat_session_at(cal, utc_secs)
+    is_trading_session_with_calendar(installed_session_calendar(), utc_secs, false)
 }
 
 /// Whether `utc_secs` falls inside a configured Muhurat trading session on its
-/// IST calendar date. Pure, O(1).
+/// IST calendar date. Fails CLOSED (`false`) on out-of-range timestamps. Pure, O(1).
 #[must_use]
 pub fn in_muhurat_session_at(calendar: Option<&TradingCalendar>, utc_secs: i64) -> bool {
     let Some(cal) = calendar else {
         return false;
     };
-    let Some(ist) = chrono::DateTime::from_timestamp(
-        utc_secs.saturating_add(i64::from(IST_UTC_OFFSET_SECONDS)),
-        0,
-    ) else {
+    let Some(ist) = utc_secs
+        .checked_add(i64::from(IST_UTC_OFFSET_SECONDS))
+        .and_then(|ist_secs| chrono::DateTime::from_timestamp(ist_secs, 0))
+    else {
         return false;
     };
     let date = ist.date_naive();
@@ -568,14 +601,25 @@ fn secs_until_next_trading_session_open_with(
         if secs > 0 || in_market_hours_at(ist_secs) || in_muhurat_session_at(Some(cal), utc_secs) {
             return secs;
         }
-        // Wave-32 Hostile Review #1: `TradingCalendar::secs_until_next_market_open`
+        // Wave-32 Hostile Review #1 + Wave-33: `TradingCalendar::secs_until_next_market_open`
         // closes regular weekdays at 16:00 IST (57_600s), while `is_trading_session_now`
         // closes at `TICK_PERSIST_END_SECS_OF_DAY_IST` (15:45 IST, 56_700s). Inside
-        // `[15:45, 16:00)` IST on a regular trading day, advance to 16:00 IST and add
-        // the shift so callers sleep until the real next session open (or same-day
-        // evening Muhurat) instead of receiving 0s and dialing post-market.
+        // `[15:45, 16:00)` IST on a regular trading day:
+        // 1) If today ALSO has a configured Muhurat session opening after `ist_secs`
+        //    (including inside `(15:45, 16:00)`), wake at `m_start` rather than
+        //    jumping past it to 16:00.
+        // 2) Otherwise advance to 16:00 IST and add the shift so callers sleep until
+        //    the real next session open instead of receiving 0s and dialing post-market.
         const CALENDAR_REGULAR_CLOSE_SECS: u32 = 16 * 3600;
         if ist_secs < CALENDAR_REGULAR_CLOSE_SECS {
+            if let Some(ist) = utc_secs
+                .checked_add(i64::from(IST_UTC_OFFSET_SECONDS))
+                .and_then(|s| chrono::DateTime::from_timestamp(s, 0))
+                && let Some((m_start, _)) = cal.muhurat_session_secs(ist.date_naive())
+                && m_start > ist_secs
+            {
+                return u64::from(m_start - ist_secs);
+            }
             let delta = CALENDAR_REGULAR_CLOSE_SECS - ist_secs;
             if let Some(after_close) =
                 cal.secs_until_next_market_open(utc_secs.saturating_add(i64::from(delta)))
@@ -1495,6 +1539,241 @@ mod tests {
         assert!(
             real_wait <= 15 * u64::from(SECONDS_PER_DAY),
             "wait {real_wait}s must stay within calendar lookahead bound"
+        );
+    }
+
+    #[test]
+    fn test_installed_session_calendar_matches_session_calendar_once_lock() {
+        assert_eq!(
+            installed_session_calendar().is_some(),
+            SESSION_CALENDAR.get().is_some()
+        );
+    }
+
+    #[test]
+    fn test_is_trading_session_with_calendar_fails_closed_on_out_of_range_timestamps() {
+        use crate::config::TradingConfig;
+        let cfg = TradingConfig {
+            market_open_time: "09:00:00".to_string(),
+            market_close_time: "15:30:00".to_string(),
+            order_cutoff_time: "15:29:00".to_string(),
+            data_collection_start: "09:00:00".to_string(),
+            data_collection_end: "15:30:00".to_string(),
+            timezone: "Asia/Kolkata".to_string(),
+            max_orders_per_second: 10,
+            nse_holidays: vec![],
+            muhurat_trading_dates: vec![],
+            nse_mock_trading_dates: vec![],
+        };
+        let cal = TradingCalendar::from_config(&cfg).expect("calendar");
+        let invalid_stamps = [
+            i64::MIN,
+            i64::MIN + 1,
+            -100_000_000_i64 * 86_400,
+            100_000_000_i64 * 86_400,
+            i64::MAX - i64::from(IST_UTC_OFFSET_SECONDS) + 1,
+            i64::MAX - 1,
+            i64::MAX,
+        ];
+        for ts in invalid_stamps {
+            assert!(
+                !is_trading_session_with_calendar(Some(&cal), ts, false),
+                "out-of-range timestamp {ts} with calendar must fail CLOSED"
+            );
+            assert!(
+                !is_trading_session_with_calendar(None, ts, false),
+                "out-of-range timestamp {ts} without calendar must fail CLOSED"
+            );
+            assert!(
+                !is_trading_session_with_calendar(Some(&cal), ts, true),
+                "out-of-range timestamp {ts} must fail CLOSED even under force_in"
+            );
+        }
+        let _force_off = ForceHours::set(false);
+        for ts in invalid_stamps {
+            assert!(
+                !is_trading_session_at(ts),
+                "public is_trading_session_at({ts}) must fail CLOSED"
+            );
+        }
+    }
+
+    #[test]
+    fn test_is_trading_session_with_calendar_regular_holiday_weekend_muhurat_and_override() {
+        use crate::config::{MuhuratTradingEntry, NseHolidayEntry, TradingConfig};
+        let cfg = TradingConfig {
+            market_open_time: "09:00:00".to_string(),
+            market_close_time: "15:30:00".to_string(),
+            order_cutoff_time: "15:29:00".to_string(),
+            data_collection_start: "09:00:00".to_string(),
+            data_collection_end: "15:30:00".to_string(),
+            timezone: "Asia/Kolkata".to_string(),
+            max_orders_per_second: 10,
+            nse_holidays: vec![NseHolidayEntry {
+                date: "2026-01-26".to_string(),
+                name: "Republic Day".to_string(),
+            }],
+            muhurat_trading_dates: vec![MuhuratTradingEntry {
+                date: "2026-11-08".to_string(),
+                name: "Diwali 2026".to_string(),
+                session_start_ist: "18:00".to_string(),
+                session_end_ist: "19:15".to_string(),
+            }],
+            nse_mock_trading_dates: vec![],
+        };
+        let cal = TradingCalendar::from_config(&cfg).expect("calendar");
+
+        // Regular Tuesday 2026-01-27 11:00 IST -> open.
+        assert!(is_trading_session_with_calendar(
+            Some(&cal),
+            ist_instant(2026, 1, 27, 11, 0, 0),
+            false
+        ));
+        // Regular Tuesday 2026-01-27 15:45 IST -> closed unless force_in.
+        assert!(!is_trading_session_with_calendar(
+            Some(&cal),
+            ist_instant(2026, 1, 27, 15, 45, 0),
+            false
+        ));
+        assert!(is_trading_session_with_calendar(
+            Some(&cal),
+            ist_instant(2026, 1, 27, 15, 45, 0),
+            true
+        ));
+        // Holiday Monday 2026-01-26 11:00 IST -> closed even under force_in when calendar present.
+        assert!(!is_trading_session_with_calendar(
+            Some(&cal),
+            ist_instant(2026, 1, 26, 11, 0, 0),
+            false
+        ));
+        assert!(!is_trading_session_with_calendar(
+            Some(&cal),
+            ist_instant(2026, 1, 26, 11, 0, 0),
+            true
+        ));
+        // Sunday Muhurat 2026-11-08: open inside [18:00, 19:15), closed outside.
+        assert!(is_trading_session_with_calendar(
+            Some(&cal),
+            ist_instant(2026, 11, 8, 18, 30, 0),
+            false
+        ));
+        assert!(!is_trading_session_with_calendar(
+            Some(&cal),
+            ist_instant(2026, 11, 8, 19, 15, 0),
+            false
+        ));
+    }
+
+    #[test]
+    fn test_secs_until_next_trading_session_open_with_weekday_muhurat_in_1545_1600_and_pre_0900() {
+        use crate::config::{MuhuratTradingEntry, TradingConfig};
+        let cfg = TradingConfig {
+            market_open_time: "09:00:00".to_string(),
+            market_close_time: "15:30:00".to_string(),
+            order_cutoff_time: "15:29:00".to_string(),
+            data_collection_start: "09:00:00".to_string(),
+            data_collection_end: "15:30:00".to_string(),
+            timezone: "Asia/Kolkata".to_string(),
+            max_orders_per_second: 10,
+            nse_holidays: vec![],
+            muhurat_trading_dates: vec![
+                // Regular Wednesday with Muhurat opening in [15:45, 16:00) and extending past 16:00
+                MuhuratTradingEntry {
+                    date: "2026-11-18".to_string(),
+                    name: "Mid-gap Muhurat".to_string(),
+                    session_start_ist: "15:50".to_string(),
+                    session_end_ist: "16:50".to_string(),
+                },
+                // Regular Thursday with Muhurat completely inside [15:45, 16:00)
+                MuhuratTradingEntry {
+                    date: "2026-11-19".to_string(),
+                    name: "Short-gap Muhurat".to_string(),
+                    session_start_ist: "15:50".to_string(),
+                    session_end_ist: "15:58".to_string(),
+                },
+                // Regular Friday with pre-09:00 Muhurat
+                MuhuratTradingEntry {
+                    date: "2026-11-20".to_string(),
+                    name: "Early Muhurat".to_string(),
+                    session_start_ist: "07:30".to_string(),
+                    session_end_ist: "08:30".to_string(),
+                },
+            ],
+            nse_mock_trading_dates: vec![],
+        };
+        let cal = TradingCalendar::from_config(&cfg).expect("calendar");
+
+        // 1. Wed 2026-11-18 at 15:46 -> must wake at 15:50 (240s), NOT 16:00!
+        assert_eq!(
+            secs_until_next_trading_session_open_with(
+                Some(&cal),
+                ist_instant(2026, 11, 18, 15, 46, 0)
+            ),
+            4 * 60
+        );
+        // Inside [15:50, 16:50) -> 0s.
+        assert_eq!(
+            secs_until_next_trading_session_open_with(
+                Some(&cal),
+                ist_instant(2026, 11, 18, 15, 50, 0)
+            ),
+            0
+        );
+        assert_eq!(
+            secs_until_next_trading_session_open_with(
+                Some(&cal),
+                ist_instant(2026, 11, 18, 16, 0, 0)
+            ),
+            0
+        );
+
+        // 2. Thu 2026-11-19 with [15:50, 15:58) Muhurat:
+        //    15:45 -> 300s (15:50), 15:52 -> 0s, 15:58 -> wakes Fri 07:30 pre-09:00 Muhurat!
+        assert_eq!(
+            secs_until_next_trading_session_open_with(
+                Some(&cal),
+                ist_instant(2026, 11, 19, 15, 45, 0)
+            ),
+            5 * 60
+        );
+        assert_eq!(
+            secs_until_next_trading_session_open_with(
+                Some(&cal),
+                ist_instant(2026, 11, 19, 15, 52, 0)
+            ),
+            0
+        );
+        // Thu 15:58 -> Fri 07:30 = 8h02m + 7h30m = 15h32m = 55_920s.
+        assert_eq!(
+            secs_until_next_trading_session_open_with(
+                Some(&cal),
+                ist_instant(2026, 11, 19, 15, 58, 0)
+            ),
+            15 * 3_600 + 32 * 60
+        );
+
+        // 3. Fri 2026-11-20 with [07:30, 08:30) Muhurat:
+        //    07:00 -> 1_800s (07:30), 07:45 -> 0s, 08:30 -> 1_800s (09:00 regular open).
+        assert_eq!(
+            secs_until_next_trading_session_open_with(
+                Some(&cal),
+                ist_instant(2026, 11, 20, 7, 0, 0)
+            ),
+            30 * 60
+        );
+        assert_eq!(
+            secs_until_next_trading_session_open_with(
+                Some(&cal),
+                ist_instant(2026, 11, 20, 7, 45, 0)
+            ),
+            0
+        );
+        assert_eq!(
+            secs_until_next_trading_session_open_with(
+                Some(&cal),
+                ist_instant(2026, 11, 20, 8, 30, 0)
+            ),
+            30 * 60
         );
     }
 }

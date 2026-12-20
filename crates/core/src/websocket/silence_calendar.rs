@@ -58,9 +58,111 @@ pub const NON_TRADING_DAY_SECS_OF_DAY_IST: u32 = 0;
 /// The calendar the gate consults, installed once by the app.
 static CALENDAR: OnceLock<Arc<TradingCalendar>> = OnceLock::new();
 
-/// The verdict for the most recent IST day asked about, packed as
-/// `((ist_day + 1) << 1) | trading`. `0` means nothing cached yet.
+/// The verdict and optional Muhurat window for the most recent IST day asked
+/// about, packed into a single `AtomicU64` (O(1) single-atomic load, zero
+/// allocation):
+///
+/// - bit `0`: `trading` (1 = regular NSE trading day, 0 = holiday/weekend)
+/// - bits `1..=17`: `muhurat_start` in IST seconds of day (`0..=86_400`)
+/// - bits `18..=34`: `muhurat_end` in IST seconds of day (`0..=86_400`, end-exclusive)
+/// - bits `35..=63`: `day_key = ist_day + 1` (29 bits; `0` = nothing cached yet)
+///
+/// Absent Muhurat window encodes `(0, 0)` where `start < end` is `false`.
 static DAY_VERDICT: AtomicU64 = AtomicU64::new(0);
+
+const TRADING_BIT_MASK: u64 = 1;
+const SECS_BITS: u32 = 17;
+const SECS_MASK: u64 = (1_u64 << SECS_BITS) - 1;
+const MUHURAT_START_SHIFT: u32 = 1;
+const MUHURAT_END_SHIFT: u32 = 1 + SECS_BITS;
+const DAY_KEY_SHIFT: u32 = 1 + SECS_BITS * 2;
+const MAX_DAY_KEY: u64 = (1_u64 << (64 - DAY_KEY_SHIFT)) - 1;
+
+const _: () = {
+    assert!(SECONDS_PER_DAY as u64 <= SECS_MASK);
+    assert!(DAY_KEY_SHIFT == 35);
+    assert!(MAX_DAY_KEY > 0);
+};
+
+/// Cached per-IST-day session schedule unpacked from [`DAY_VERDICT`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DaySchedule {
+    trading: bool,
+    muhurat: Option<(u32, u32)>,
+}
+
+impl DaySchedule {
+    #[inline]
+    const fn in_muhurat(self, secs_of_day: u32) -> bool {
+        match self.muhurat {
+            Some((start, end)) => start < end && secs_of_day >= start && secs_of_day < end,
+            None => false,
+        }
+    }
+}
+
+/// Snapshot returned by [`session_clock_now`] for the frame-silence gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionClock {
+    /// Effective IST seconds-of-day (`NON_TRADING_DAY_SECS_OF_DAY_IST` when
+    /// shut on a non-trading day outside any Muhurat window and not streaming).
+    pub secs_of_day: u32,
+    /// Active Muhurat session window `(start, end)` in IST seconds of day
+    /// (end-exclusive) when today carries a configured Muhurat session and
+    /// the gate is open for it; `None` otherwise.
+    pub muhurat_window: Option<(u32, u32)>,
+}
+
+impl SessionClock {
+    /// Midnight clock with no Muhurat window (used for `AlwaysOn` / `Off` gates).
+    pub const ZERO: Self = Self {
+        secs_of_day: NON_TRADING_DAY_SECS_OF_DAY_IST,
+        muhurat_window: None,
+    };
+}
+
+/// Pure session-window predicate shared by [`super::pool_supervisor::FrameSilenceGate`]:
+/// returns `true` when `secs_of_day_ist` sits inside either `[open_secs, close_secs)`
+/// or an active Muhurat evening window `[start, end)`. O(1), const, zero allocation.
+#[must_use]
+pub const fn in_session_or_muhurat(
+    secs_of_day_ist: u32,
+    open_secs: u32,
+    close_secs: u32,
+    muhurat_window: Option<(u32, u32)>,
+) -> bool {
+    if secs_of_day_ist >= open_secs && secs_of_day_ist < close_secs {
+        return true;
+    }
+    match muhurat_window {
+        Some((start, end)) => start < end && secs_of_day_ist >= start && secs_of_day_ist < end,
+        None => false,
+    }
+}
+
+#[inline]
+fn pack_day_schedule(key: u64, schedule: DaySchedule) -> u64 {
+    let (m_start, m_end) = match schedule.muhurat {
+        Some((s, e)) if s < e && e <= SECONDS_PER_DAY => (u64::from(s), u64::from(e)),
+        _ => (0, 0),
+    };
+    (key << DAY_KEY_SHIFT)
+        | (m_end << MUHURAT_END_SHIFT)
+        | (m_start << MUHURAT_START_SHIFT)
+        | u64::from(schedule.trading)
+}
+
+#[inline]
+fn unpack_day_schedule(stored: u64, key: u64) -> Option<DaySchedule> {
+    if (stored >> DAY_KEY_SHIFT) != key {
+        return None;
+    }
+    let trading = (stored & TRADING_BIT_MASK) == 1;
+    let m_start = u32::try_from((stored >> MUHURAT_START_SHIFT) & SECS_MASK).unwrap_or(0);
+    let m_end = u32::try_from((stored >> MUHURAT_END_SHIFT) & SECS_MASK).unwrap_or(0);
+    let muhurat = (m_start < m_end).then_some((m_start, m_end));
+    Some(DaySchedule { trading, muhurat })
+}
 
 #[cfg(test)]
 thread_local! {
@@ -91,30 +193,33 @@ fn install_calendar_in(
     cell.set(calendar).is_ok()
 }
 
-/// The IST seconds-of-day the frame-silence gate reads now: the wall clock
-/// on a trading day, [`NON_TRADING_DAY_SECS_OF_DAY_IST`] on any other day,
-/// unless the market is visibly streaming (see [`market_is_streaming`]).
+/// Returns the effective IST clock and optional Muhurat window the
+/// frame-silence gate reads now (O(1) single-atomic cache lookup, zero alloc).
 #[must_use]
-pub fn session_secs_of_day_now() -> u32 {
+pub fn session_clock_now() -> SessionClock {
     let unix_secs = chrono::Utc::now().timestamp();
     let secs_of_day = tickvault_common::market_hours::now_ist_secs_of_day();
     #[cfg(test)]
-    if let Some(secs) = TEST_CALENDAR.with(|cell| {
+    if let Some(clock) = TEST_CALENDAR.with(|cell| {
         cell.borrow().as_ref().map(|calendar| {
             TEST_VERDICT
-                .with(|cache| session_secs_of_day_at(unix_secs, secs_of_day, Some(calendar), cache))
+                .with(|cache| session_clock_at(unix_secs, secs_of_day, Some(calendar), cache))
         })
     }) {
         let streaming = TEST_STREAMING.with(std::cell::Cell::get);
-        return override_on_evidence(secs, secs_of_day, || streaming);
+        let secs = override_on_evidence(clock.secs_of_day, secs_of_day, || streaming);
+        return SessionClock {
+            secs_of_day: secs,
+            muhurat_window: clock.muhurat_window,
+        };
     }
-    let secs = session_secs_of_day_at(
+    let clock = session_clock_at(
         unix_secs,
         secs_of_day,
         CALENDAR.get().map(AsRef::as_ref),
         &DAY_VERDICT,
     );
-    override_on_evidence(secs, secs_of_day, || {
+    let secs = override_on_evidence(clock.secs_of_day, secs_of_day, || {
         let now_wall_ms =
             tickvault_storage::ws_frame_spill::receipt_nanos_from(std::time::Instant::now())
                 / 1_000_000;
@@ -122,7 +227,20 @@ pub fn session_secs_of_day_now() -> u32 {
             now_wall_ms,
             &super::pool_supervisor::snapshot_frame_activity(),
         )
-    })
+    });
+    SessionClock {
+        secs_of_day: secs,
+        muhurat_window: clock.muhurat_window,
+    }
+}
+
+/// The IST seconds-of-day the frame-silence gate reads now: the wall clock
+/// on a trading day or during an active Muhurat evening window,
+/// [`NON_TRADING_DAY_SECS_OF_DAY_IST`] on any other day, unless the market is
+/// visibly streaming (see [`market_is_streaming`]).
+#[must_use]
+pub fn session_secs_of_day_now() -> u32 {
+    session_clock_now().secs_of_day
 }
 
 /// Distinct sockets that must each have delivered a data frame within the
@@ -179,41 +297,82 @@ pub fn market_is_streaming(now_wall_ms: i64, stamps: &[i64]) -> bool {
     false
 }
 
+/// Pure, clock-injectable half of [`session_clock_now`]. Uses `cache` as an
+/// O(1) single-atomic per-IST-day cache of `(trading, muhurat_window)`.
+#[doc(hidden)]
+#[must_use]
+pub fn session_clock_at(
+    unix_secs: i64,
+    secs_of_day: u32,
+    calendar: Option<&TradingCalendar>,
+    cache: &AtomicU64,
+) -> SessionClock {
+    let schedule = day_schedule_cached(unix_secs, calendar, cache);
+    if schedule.trading || schedule.in_muhurat(secs_of_day) {
+        SessionClock {
+            secs_of_day,
+            muhurat_window: schedule.muhurat,
+        }
+    } else {
+        SessionClock::ZERO
+    }
+}
+
 /// The pure half of [`session_secs_of_day_now`].
+#[cfg(test)]
 fn session_secs_of_day_at(
     unix_secs: i64,
     secs_of_day: u32,
     calendar: Option<&TradingCalendar>,
     cache: &AtomicU64,
 ) -> u32 {
-    if is_trading_day_cached(unix_secs, calendar, cache) {
-        secs_of_day
-    } else {
-        NON_TRADING_DAY_SECS_OF_DAY_IST
-    }
+    session_clock_at(unix_secs, secs_of_day, calendar, cache).secs_of_day
 }
 
-/// Whether the IST day holding `unix_secs` is a trading day, read from
-/// `cache` when it already holds that day. Fails open (true) with no
-/// calendar or an unrepresentable date.
+/// Whether the IST day holding `unix_secs` is a regular trading day (test helper).
+#[cfg(test)]
 fn is_trading_day_cached(
     unix_secs: i64,
     calendar: Option<&TradingCalendar>,
     cache: &AtomicU64,
 ) -> bool {
+    day_schedule_cached(unix_secs, calendar, cache).trading
+}
+
+/// Returns the cached `(trading, muhurat)` schedule for the IST day holding
+/// `unix_secs`, reading `cache` via a single `AtomicU64::load(Ordering::Acquire)`
+/// on hits. Fails open (`trading = true, muhurat = None`) with no calendar or
+/// an unrepresentable date.
+fn day_schedule_cached(
+    unix_secs: i64,
+    calendar: Option<&TradingCalendar>,
+    cache: &AtomicU64,
+) -> DaySchedule {
     let Some(calendar) = calendar else {
-        return true;
+        return DaySchedule {
+            trading: true,
+            muhurat: None,
+        };
     };
     let ist_day = unix_secs
         .saturating_add(IST_UTC_OFFSET_SECONDS_I64)
         .div_euclid(i64::from(SECONDS_PER_DAY));
     let Ok(day) = u64::try_from(ist_day) else {
-        return true;
+        return DaySchedule {
+            trading: true,
+            muhurat: None,
+        };
     };
     let key = day.saturating_add(1);
+    if key > MAX_DAY_KEY {
+        return DaySchedule {
+            trading: true,
+            muhurat: None,
+        };
+    }
     let stored = cache.load(Ordering::Acquire);
-    if stored >> 1 == key {
-        return stored & 1 == 1;
+    if let Some(schedule) = unpack_day_schedule(stored, key) {
+        return schedule;
     }
     // The IST day number counts days from 1970-01-01, so UTC midnight of
     // that day number carries the same calendar date.
@@ -221,19 +380,37 @@ fn is_trading_day_cached(
         chrono::DateTime::from_timestamp(ist_day.saturating_mul(i64::from(SECONDS_PER_DAY)), 0)
             .map(|at| at.date_naive());
     let Some(date) = date else {
-        return true;
+        return DaySchedule {
+            trading: true,
+            muhurat: None,
+        };
     };
-    let trading = calendar.is_trading_day(date);
-    let packed = (key << 1) | u64::from(trading);
-    if cache.swap(packed, Ordering::AcqRel) != packed && !trading {
-        info!(
-            date = %date,
-            "today is not an NSE trading day: frame-silence redials and the overflow probe \
-             window stay shut unless at least 3 sockets are streaming (the ping watchdog \
-             and close codes still act)"
-        );
+    let schedule = DaySchedule {
+        trading: calendar.is_trading_day(date),
+        muhurat: calendar.muhurat_session_secs(date),
+    };
+    let packed = pack_day_schedule(key, schedule);
+    if cache.swap(packed, Ordering::AcqRel) != packed && !schedule.trading {
+        if let Some((start, end)) = schedule.muhurat {
+            info!(
+                date = %date,
+                muhurat_start_secs = start,
+                muhurat_end_secs = end,
+                "today is a Muhurat trading session: frame-silence redials and the overflow \
+                 probe window stay shut outside the Muhurat window unless at least 3 sockets \
+                 are streaming (active inside the Muhurat window; ping watchdog and close codes \
+                 always act)"
+            );
+        } else {
+            info!(
+                date = %date,
+                "today is not an NSE trading day: frame-silence redials and the overflow probe \
+                 window stay shut unless at least 3 sockets are streaming (the ping watchdog \
+                 and close codes still act)"
+            );
+        }
     }
-    trading
+    schedule
 }
 
 #[cfg(test)]

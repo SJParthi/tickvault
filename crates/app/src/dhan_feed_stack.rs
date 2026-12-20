@@ -91,7 +91,7 @@ mod replay_chunks;
 // Item 45a (2026-09-29): the after-close pass that writes back order-book rows
 // the ingest shed skipped. A child module so it reuses the drain's own packet
 // walk and depth writers rather than a second copy of either.
-pub(crate) mod deferred_depth_pass;
+pub mod deferred_depth_pass;
 mod unbacked_depth;
 // Plan item J2 (2026-10-26): what the drain and its writer threads still
 // held at shutdown, counted rather than dropped silently.
@@ -583,12 +583,11 @@ const SOCKET_STOP_POLL: std::time::Duration = std::time::Duration::from_millis(2
 /// to two `CLOSE_HANDSHAKE_WAIT`s (2 s each) closing.
 // TEST-EXEMPT: a two-line wrapper over `request_stop_and_wait`, which is tested; calling it from a test would park every socket wired to the process-wide SOCKET_STOP, including other tests' sockets.
 pub async fn stop_feed_sockets(budget: std::time::Duration) -> usize {
-    request_stop_and_wait(
-        &tickvault_core::websocket::pool_supervisor::SOCKET_STOP,
-        &ALIVE_CONNECTIONS,
-        budget,
-    )
-    .await
+    let stop = &tickvault_core::websocket::pool_supervisor::SOCKET_STOP;
+    stop.request();
+    cas::notify_cas_shutdown();
+    deferred_depth_pass::notify_deferred_depth_shutdown();
+    request_stop_and_wait(stop, &ALIVE_CONNECTIONS, budget).await
 }
 
 /// [`stop_feed_sockets`] over an explicit stop and live count, so it can be
@@ -6433,6 +6432,8 @@ pub const SILENCE_DETECTOR_REFUSED_GAUGE: &str = "tv_dhan_feed_silence_detector_
 /// `SHUTDOWN_GRACE_FITS_LANE_BUDGET`. Raising either constant without the
 /// other now fails the build instead of silently re-opening this hole.
 pub const OFFLOAD_SHUTDOWN_GRACE_SECS: u64 = 12;
+/// Ring-tail drain ceiling on shutdown, re-exported for `main.rs`'s budget assert.
+pub const SHUTDOWN_RING_TAIL_BUDGET_SECS: u64 = shutdown_residue::SHUTDOWN_RING_TAIL_BUDGET_SECS;
 
 /// [`OFFLOAD_SHUTDOWN_GRACE_SECS`] as a `Duration`.
 pub const OFFLOAD_SHUTDOWN_GRACE: std::time::Duration =
@@ -7892,13 +7893,11 @@ async fn run_frame_drain(
             // lost — the lost-wake hazard that makes `notify_waiters` the
             // wrong primitive here (audit-findings Rule 16).
             () = shutdown.notified() => {
-                info!("Dhan live feed: shutdown signalled — sealing and flushing before exit");
-                // Seal whatever the aggregator still holds, THEN flush, in
-                // that order: sealing produces rows, so flushing first would
-                // leave exactly the rows sealing just created.
+                info!("Dhan live feed: shutdown signalled — sealing before tail drain and flush");
+                // Wave-33 H7: seal open catch-up bars here; the shutdown tail
+                // right after this loop performs the single tick+depth flush
+                // and offload join, avoiding double-paying the ILP budget.
                 let (emitted, dropped) = ingest.catch_up_seal();
-                flush_and_record(&mut ingest, &feed_health);
-                flush_depth(ingest.depth_sink());
                 if dropped > 0 {
                     error!(
                         code = ErrorCode::WsGapConnectionState.code_str(),
@@ -7910,16 +7909,9 @@ async fn run_frame_drain(
                 } else {
                     info!(
                         emitted,
-                        "Dhan live feed: shutdown seal + flush complete — the day's tail is \
-                         persisted"
+                        "Dhan live feed: shutdown catch-up seal complete — draining tail before flush"
                     );
                 }
-                // Plan item J2: an empty ring ends the loop now, as before. A
-                // ring still holding frames (a socket still open delivered
-                // during the seal and flush above) keeps folding for at most
-                // the tail budget; the two arms around the frame arm end it,
-                // and whatever is left is counted after the loop. A second
-                // signal does not extend it.
                 if rx.is_empty() {
                     break;
                 }
@@ -15972,6 +15964,10 @@ fn wal_replay_acked(
     stage: &'static str,
     unlanded_before: tickvault_storage::wal_applied_watermark::UnlandedSnapshot,
 ) -> bool {
+    const WAL_REPLAY_ACK_POLL_SLICE_SECS: u64 = 1;
+    if shutdown_requested() {
+        return false;
+    }
     let wm = tickvault_storage::wal_applied_watermark::applied_watermark();
 
     // A SUSPECT sink's "ok" is not a landing — refuse to confirm on it.
@@ -16012,14 +16008,25 @@ fn wal_replay_acked(
     // PR RD (RD-3, 2026-11-08): a depth batch that landed nowhere no longer
     // holds the batch when its range is marked for the after-close pass and
     // the marks are on disk (`LandedDepthDeferred`); a tick loss, or a depth
-    // loss the table could not hold, still does (`TicksLost`). The two
-    // refusals log different sources (§2.17): before, a lost row was logged
-    // as a 30 s wait that never ran.
-    let outcome = wm.wait_for_replay_ack(
-        std::time::Duration::from_secs(WAL_REPLAY_ACK_WAIT_SECS),
-        unlanded_before,
-        || tickvault_storage::wal_deferred_depth::deferred_depth().persist_checked(),
-    );
+    // loss the table could not hold, still does (`TicksLost`). Wave-33 C1:
+    // slice into 1s polls so SIGTERM exits promptly instead of blocking 30s.
+    let mut outcome = tickvault_storage::wal_applied_watermark::AckOutcome::TimedOut;
+    for _ in 0..WAL_REPLAY_ACK_WAIT_SECS {
+        if shutdown_requested() {
+            return false;
+        }
+        outcome = wm.wait_for_replay_ack(
+            std::time::Duration::from_secs(WAL_REPLAY_ACK_POLL_SLICE_SECS),
+            unlanded_before,
+            || tickvault_storage::wal_deferred_depth::deferred_depth().persist_checked(),
+        );
+        if !matches!(
+            outcome,
+            tickvault_storage::wal_applied_watermark::AckOutcome::TimedOut
+        ) {
+            break;
+        }
+    }
     let lost = wm.unlanded_snapshot();
     let depth_batches = lost.depth.saturating_sub(unlanded_before.depth);
     match outcome {
@@ -16103,6 +16110,9 @@ fn replay_rows_landed(
     unlanded_before: tickvault_storage::wal_applied_watermark::UnlandedSnapshot,
 ) -> bool {
     for attempt in 0..2u8 {
+        if shutdown_requested() {
+            return false;
+        }
         if attempt > 0 {
             blocking_flush(|| ingest.flush());
         }
@@ -16345,8 +16355,6 @@ fn close_lane_before_dial(
 ) {
     // The drain's shutdown arm.
     let (arm_emitted, arm_dropped) = ingest.catch_up_seal();
-    flush_and_record(ingest, feed_health);
-    flush_depth(ingest.depth_sink());
     if arm_dropped > 0 {
         error!(
             code = ErrorCode::WsGapConnectionState.code_str(),
@@ -17822,6 +17830,17 @@ async fn run_dhan_feed_stack(mut params: DhanFeedStackParams) {
         ingest = ingest.with_live_fill_tap(live_fill_tap::LiveFillTap::from_link(link));
         info!("live paper fill chain: tap armed on the frame drain");
     }
+    // Wave-33 H5: tell the applied watermark whether this lane persists inline
+    // depth UNCONDITIONALLY right after `LiveIngest` construction (not only on
+    // WAL-replay boots), closing the clean-boot `FLAG_DEPTH_UNTRACKED` hole.
+    {
+        let wm = tickvault_storage::wal_applied_watermark::applied_watermark();
+        if ingest.inline_depth.is_some() {
+            wm.mark_depth_tracked();
+        } else {
+            wm.mark_depth_untracked();
+        }
+    }
     info!(
         boot_instruments = capacity,
         fold_slots = ingest.fold_slot_capacity(),
@@ -17931,6 +17950,8 @@ async fn run_dhan_feed_stack(mut params: DhanFeedStackParams) {
     // Whether the boot pass archived its segments. If not, they stay staged
     // and catch-up round 0 reads the same frames again (review round 7).
     let mut boot_refold_confirmed = false;
+    let mut boot_quiesce_shutdown = false;
+    let mut catchup_shutdown_stopped = false;
     let has_boot_frames = !params.wal_replay_live_feed.is_empty();
     let backlog_segments = (!has_boot_frames)
         .then(|| {
@@ -18026,11 +18047,18 @@ async fn run_dhan_feed_stack(mut params: DhanFeedStackParams) {
         // right after the refold's flush and ack (`drop` below the chain).
         let boot_quiesce =
             if has_boot_frames && seal_writer_ready && !shutdown_requested() && boot_tables_keyed {
-                tickvault_storage::archive_quiesce::archive_quiesce_for_replay(
-                    now_ist_secs_of_day(),
-                    tickvault_storage::archive_quiesce::QuiesceWriter::BootRefold,
-                )
-                .await
+                tokio::select! {
+                    biased;
+                    () = params.shutdown.notified() => {
+                        params.shutdown.notify_one();
+                        boot_quiesce_shutdown = true;
+                        None
+                    }
+                    q = tickvault_storage::archive_quiesce::archive_quiesce_for_replay(
+                        now_ist_secs_of_day(),
+                        tickvault_storage::archive_quiesce::QuiesceWriter::BootRefold,
+                    ) => q,
+                }
             } else {
                 None
             };
@@ -18051,7 +18079,7 @@ async fn run_dhan_feed_stack(mut params: DhanFeedStackParams) {
             }
         } else if !has_boot_frames {
             // Backlog-only entry (Wave-32 F-4): seal writer is installed; proceed to catch-up drain.
-        } else if shutdown_requested() {
+        } else if shutdown_requested() || boot_quiesce_shutdown {
             // A stop before the boot refold (2026-10-10): fold nothing. The
             // staged segments are not confirmed, so they stay in the replay
             // staging area and the next boot re-offers them — deferred, not
@@ -18302,7 +18330,6 @@ async fn run_dhan_feed_stack(mut params: DhanFeedStackParams) {
         // Checked before every round and on every lag-pause step, so a stop
         // waits for at most the round already running, never the full
         // budget. What it did not reach stays on disk for the next boot.
-        let mut catchup_shutdown_stopped = false;
         let lag_pause_counter = metrics::counter!(WAL_CATCHUP_LAG_PAUSE_COUNTER);
         lag_pause_counter.increment(0);
         // `true` only when the final pass found NOTHING left on disk — no
@@ -18331,18 +18358,6 @@ async fn run_dhan_feed_stack(mut params: DhanFeedStackParams) {
         // a shed from a socket dialed during the drain lands above it and its
         // bucket must survive the reset at the end.
         let catchup_ceiling_seq = tickvault_storage::ws_frame_spill::current_frame_seq();
-        {
-            // Tell the watermark whether a main-feed frame has a depth sink to
-            // be applied by at all. Without a sink `hwm_depth` never moves, so
-            // the min-of-both rule would never skip anything — the fix would
-            // be silently inert on a lane that persists ticks only.
-            let wm = tickvault_storage::wal_applied_watermark::applied_watermark();
-            if ingest.inline_depth.is_some() {
-                wm.mark_depth_tracked();
-            } else {
-                wm.mark_depth_untracked();
-            }
-        }
         let mem_ceiling_bytes = tickvault_storage::resource_monitor::resolve_memory_ceiling(
             &tickvault_storage::resource_monitor::resolve_cgroup_memory_max_path(),
             std::path::Path::new("/proc/meminfo"),
@@ -18359,7 +18374,7 @@ async fn run_dhan_feed_stack(mut params: DhanFeedStackParams) {
             // dark longer than the budget already allowed.
             let mut lag_paused_secs = 0_u64;
             loop {
-                if shutdown_requested() {
+                if shutdown_requested() || boot_quiesce_shutdown {
                     catchup_shutdown_stopped = true;
                     break;
                 }
@@ -18388,7 +18403,15 @@ async fn run_dhan_feed_stack(mut params: DhanFeedStackParams) {
                         }
                         lag_pause_counter.increment(1);
                         let step = WAL_CATCHUP_LAG_PAUSE_POLL_SECS.min(secs_left.max(1));
-                        tokio::time::sleep(std::time::Duration::from_secs(step)).await;
+                        tokio::select! {
+                            biased;
+                            () = params.shutdown.notified() => {
+                                params.shutdown.notify_one();
+                                catchup_shutdown_stopped = true;
+                                break;
+                            }
+                            () = tokio::time::sleep(std::time::Duration::from_secs(step)) => {}
+                        }
                         lag_paused_secs = lag_paused_secs.saturating_add(step);
                     }
                 }
@@ -18685,6 +18708,10 @@ async fn run_dhan_feed_stack(mut params: DhanFeedStackParams) {
             let mut chunk_start = 0usize;
             let mut gaps_in_chunk: Vec<usize> = Vec::new();
             for (segment, chunk_end) in &chunk_ends {
+                if shutdown_requested() {
+                    catchup_shutdown_stopped = true;
+                    break;
+                }
                 let chunk = staged.get(chunk_start..*chunk_end).unwrap_or(&[]);
                 replay_chunks::chunk_gaps(
                     &staged_gaps,
@@ -18698,24 +18725,32 @@ async fn run_dhan_feed_stack(mut params: DhanFeedStackParams) {
                 if !chunk.is_empty() {
                     use tickvault_storage::archive_quiesce as aq;
                     use tickvault_storage::wal_applied_watermark::applied_watermark;
-                    // PR AA (owner Quote 51): hold the old-hour writers' lock
-                    // through this chunk's refold, flush and ack. A miss
-                    // stops the drain here, before this segment settles; it
-                    // stays waiting for the next drain or boot. PR AA
-                    // review: outside the capture window the chunk waits up
-                    // to the drain's own deadline (one archive partition can
-                    // hold the lock longer than 60 s), so the wait is charged
-                    // against that clock and never runs past it.
+                    // PR AA (owner Quote 51) + Wave-33 C1: race old-hour quiesce
+                    // against shutdown so SIGTERM never hangs on a running archive.
                     let now = now_ist_secs_of_day();
                     let quiesce = aq::archive_quiesce_for_replay_until(
                         now,
                         aq::QuiesceWriter::CatchUp,
                         catchup_deadline,
                     );
-                    let Some(_quiesce) = quiesce.await else {
-                        round_quiesce_held = true;
+                    let Some(_quiesce) = (tokio::select! {
+                        biased;
+                        () = params.shutdown.notified() => {
+                            params.shutdown.notify_one();
+                            catchup_shutdown_stopped = true;
+                            None
+                        }
+                        q = quiesce => q,
+                    }) else {
+                        if !catchup_shutdown_stopped {
+                            round_quiesce_held = true;
+                        }
                         break;
                     };
+                    if shutdown_requested() {
+                        catchup_shutdown_stopped = true;
+                        break;
+                    }
                     if ltt_feed::replay_held(chunk, "catchup") {
                         round_ltt_held = true; // DHAN-LTT-02: before this segment settles
                         break;
@@ -18733,6 +18768,7 @@ async fn run_dhan_feed_stack(mut params: DhanFeedStackParams) {
                     // segment to a sink that is not answering.
                     if !replay_rows_landed(&mut ingest, "catchup", unlanded_before) {
                         round_landed = false;
+                        catchup_shutdown_stopped |= shutdown_requested();
                         break;
                     }
                 }
@@ -18756,6 +18792,9 @@ async fn run_dhan_feed_stack(mut params: DhanFeedStackParams) {
             tickvault_storage::wal_replay_settle::trim_after_round(&wal_dir);
             catchup_frames = catchup_frames.saturating_add(round_frames);
             catchup_ticks = catchup_ticks.saturating_add(round_ticks);
+            if catchup_shutdown_stopped {
+                break;
+            }
             if !round_landed {
                 catchup_early_stop = catchup_stop::STOP_ACK_TIMEOUT;
                 break;
@@ -19042,7 +19081,7 @@ async fn run_dhan_feed_stack(mut params: DhanFeedStackParams) {
     // socket once the process is stopping: close the writers here and return.
     // See `close_lane_before_dial` for the 9 and 10 Oct stops that spawned
     // the drain into a runtime that was already shutting down.
-    if shutdown_requested() {
+    if shutdown_requested() || boot_quiesce_shutdown || catchup_shutdown_stopped {
         close_lane_before_dial(&mut ingest, &params.feed_health);
         return;
     }
@@ -19183,6 +19222,9 @@ async fn run_dhan_feed_stack(mut params: DhanFeedStackParams) {
             "Dhan live feed planned zero connections — nothing was dialed and no live market \
              data will flow this session"
         );
+        // Wave-33 H6: `frame_tx` was dropped above and no socket holds a sender,
+        // so join the drain cleanly instead of orphaning its offload writers.
+        drop(drain.join().await);
         return;
     }
 
@@ -19257,10 +19299,24 @@ async fn run_dhan_feed_stack(mut params: DhanFeedStackParams) {
         &params.main_feed_instruments,
         params.questdb.clone(),
     );
-    let drain_outcome = drain.join().await;
-    cas::shutdown_cas_scheduler(cas_task).await;
-    deferred_depth_cancel.store(true, std::sync::atomic::Ordering::Release);
-    deferred_depth_task.abort();
+    // Wave-33 H4/H7: join drain, CAS shutdown, and deferred-depth supervisor
+    // (bounded OS thread join) concurrently once shutdown fires or drain exits.
+    let (cas_drain_done_tx, cas_drain_done_rx) = tokio::sync::oneshot::channel();
+    let (dd_drain_done_tx, dd_drain_done_rx) = tokio::sync::oneshot::channel();
+    let (drain_outcome, (), ()) = tokio::join!(
+        async {
+            let outcome = drain.join().await;
+            let _sent_cas = cas_drain_done_tx.send(());
+            let _sent_dd = dd_drain_done_tx.send(());
+            outcome
+        },
+        cas::shutdown_cas_scheduler_on_stop(cas_task, cas_drain_done_rx),
+        deferred_depth_pass::shutdown_after_close_supervisor_on_stop(
+            deferred_depth_task,
+            Arc::clone(&deferred_depth_cancel),
+            dd_drain_done_rx,
+        ),
+    );
 
     // Clear the up-gauge on EVERY exit, not just the error one.
     //
@@ -23098,12 +23154,20 @@ mod tests {
             .find("() = shutdown.notified() => {")
             .expect("shutdown arm");
         let arm = &drain[arm_at..arm_at + drain[arm_at..].find("break;").expect("arm ends")];
-        let full = arm
+        assert!(
+            !arm.contains("flush_and_record(") && !arm.contains("flush_depth("),
+            "Wave-33 H7: shutdown arm must not duplicate the shutdown tail flush"
+        );
+        let tail = drain
+            .split_once("// Every sender was dropped, so no socket is left.")
+            .expect("shutdown tail")
+            .1;
+        let full = tail
             .find("flush_and_record(&mut ingest, &feed_health);")
-            .expect("the shutdown arm keeps the full flush");
-        let depth = arm
+            .expect("the shutdown tail keeps the full flush");
+        let depth = tail
             .find("flush_depth(ingest.depth_sink());")
-            .expect("the shutdown arm flushes depth");
+            .expect("the shutdown tail flushes depth");
         assert!(full < depth);
     }
 
@@ -27065,11 +27129,9 @@ mod tests {
             .matches("flush_and_record(&mut ingest, &feed_health)")
             .count();
         assert!(
-            recorded_sites >= 2,
-            "expected at least the 2 known full-flush sites (shutdown arm, \
-             shutdown tail) routing through `flush_and_record`; found \
-             {recorded_sites} — did a site get deleted, or start calling the \
-             writer directly?"
+            recorded_sites >= 1,
+            "expected the shutdown tail full-flush site routing through `flush_and_record`; \
+             found {recorded_sites}"
         );
         let tick_sites = production_half
             .matches("flush_ticks_and_record(&mut ingest, &feed_health)")
@@ -33731,12 +33793,8 @@ mod shutdown_before_dial_tests {
     }
 
     /// The calls of the drain's shutdown ARM (the `shutdown.notified()`
-    /// branch), which run before the tail.
-    const SHUTDOWN_ARM: [&str; 3] = [
-        "ingest.catch_up_seal()",
-        "flush_and_record(",
-        "flush_depth(ingest.depth_sink())",
-    ];
+    /// branch), which run before the tail (Wave-33 H7: single flush in tail).
+    const SHUTDOWN_ARM: [&str; 1] = ["ingest.catch_up_seal()"];
 
     /// Returns the offset just past the last call of `calls`, found in order.
     fn assert_in_order(name: &str, body: &str, calls: &[&str]) -> usize {
@@ -33782,7 +33840,7 @@ mod shutdown_before_dial_tests {
             .expect("drain spawn present");
         let between = &lane[finish..spawn];
         let check = between
-            .find("if shutdown_requested() {")
+            .find("if shutdown_requested()")
             .expect("a shutdown check must sit between the hand-over and the drain spawn");
         let close = between
             .find("close_lane_before_dial(&mut ingest, &params.feed_health);")
@@ -33802,7 +33860,7 @@ mod shutdown_before_dial_tests {
             .find("let outcome = refold_wal_frames(&mut ingest, boot_frames")
             .expect("boot refold present");
         assert!(
-            lane[..refold].contains("} else if shutdown_requested() {"),
+            lane[..refold].contains("} else if shutdown_requested()"),
             "the boot refold must be skipped once a stop was requested"
         );
         // Before every catch-up round, inside the lag-pause loop.
@@ -33814,7 +33872,7 @@ mod shutdown_before_dial_tests {
             .split_once("loop {")
             .expect("lag-pause loop present")
             .1;
-        let first_check = pause.find("if shutdown_requested() {").expect("stop check");
+        let first_check = pause.find("if shutdown_requested()").expect("stop check");
         let first_sleep = pause.find("tokio::time::sleep(").expect("pause sleep");
         assert!(
             first_check < first_sleep,

@@ -453,8 +453,58 @@ impl MarginGate {
     /// Records a verdict on the counter and returns it (every gate return
     /// path funnels through here).
     fn record(verdict: MarginVerdict) -> MarginVerdict {
-        metrics::counter!("tv_margin_gate_verdicts_total", "verdict" => verdict.as_str())
-            .increment(1);
+        match verdict {
+            MarginVerdict::ExitAlwaysAllowed => {
+                metrics::counter!("tv_margin_gate_verdicts_total", "verdict" => "exit_allowed")
+                    .increment(1);
+            }
+            MarginVerdict::SkippedDisabled => {
+                metrics::counter!(
+                    "tv_margin_gate_verdicts_total",
+                    "verdict" => "skipped_disabled"
+                )
+                .increment(1);
+            }
+            MarginVerdict::Allowed(_) => {
+                metrics::counter!("tv_margin_gate_verdicts_total", "verdict" => "allowed")
+                    .increment(1);
+            }
+            MarginVerdict::RefusedInsufficient(_) => {
+                metrics::counter!(
+                    "tv_margin_gate_verdicts_total",
+                    "verdict" => "refused_insufficient"
+                )
+                .increment(1);
+            }
+            MarginVerdict::RefusedTenantBudget(_) => {
+                metrics::counter!(
+                    "tv_margin_gate_verdicts_total",
+                    "verdict" => "refused_tenant_budget"
+                )
+                .increment(1);
+            }
+            MarginVerdict::RefusedSelfCap => {
+                metrics::counter!(
+                    "tv_margin_gate_verdicts_total",
+                    "verdict" => "refused_self_cap"
+                )
+                .increment(1);
+            }
+            MarginVerdict::RefusedDegraded { .. } => {
+                metrics::counter!(
+                    "tv_margin_gate_verdicts_total",
+                    "verdict" => "refused_degraded"
+                )
+                .increment(1);
+            }
+            MarginVerdict::RefusedImplausible { .. } => {
+                metrics::counter!(
+                    "tv_margin_gate_verdicts_total",
+                    "verdict" => "refused_implausible"
+                )
+                .increment(1);
+            }
+        }
         verdict
     }
 
@@ -616,7 +666,19 @@ impl MarginGate {
 
     /// Records a degraded verdict on BOTH counters and returns it.
     fn record_degraded(stage: DegradedStage) -> MarginVerdict {
-        metrics::counter!("tv_margin_gate_degraded_total", "stage" => stage.as_str()).increment(1);
+        match stage {
+            DegradedStage::Token => {
+                metrics::counter!("tv_margin_gate_degraded_total", "stage" => "token").increment(1);
+            }
+            DegradedStage::MarginCall => {
+                metrics::counter!("tv_margin_gate_degraded_total", "stage" => "margin_call")
+                    .increment(1);
+            }
+            DegradedStage::FundLimitCall => {
+                metrics::counter!("tv_margin_gate_degraded_total", "stage" => "fund_limit_call")
+                    .increment(1);
+            }
+        }
         Self::record(MarginVerdict::RefusedDegraded { stage })
     }
 

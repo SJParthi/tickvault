@@ -458,10 +458,8 @@ fn build_two_hundred_depth_message(
         security_id: security_id.to_string(),
     };
 
-    #[allow(clippy::expect_used)] // APPROVED: TwoHundredDepthSubscriptionRequest
-    // is a plain struct of String/u8 fields — serde_json cannot fail on it.
-    Ok(serde_json::to_string(&request)
-        .expect("TwoHundredDepthSubscriptionRequest serialization cannot fail"))
+    serde_json::to_string(&request)
+        .map_err(|err| format!("TwoHundredDepthSubscriptionRequest serialization failed: {err}"))
     // O(1) EXEMPT: end
 }
 

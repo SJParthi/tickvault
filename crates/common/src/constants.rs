@@ -3088,7 +3088,7 @@ const _: () = assert!(DISCONNECT_PACKET_SIZE == 10, "disconnect total = 10");
 // ---------------------------------------------------------------------------
 
 /// Base URL for NSE index constituent CSV downloads.
-// O(1) EXEMPT: compile-time constant, not runtime allocation
+// APPROVED: compile-time constant, not runtime allocation
 pub const INDEX_CONSTITUENCY_BASE_URL: &str = "https://www.niftyindices.com/IndexConstituent/";
 
 /// Cache filename for the serialized constituency map.

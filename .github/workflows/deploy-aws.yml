@@ -526,6 +526,19 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Download built binary
+        id: download_binary
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: tickvault-binary
+          path: ./dist/
+
+      - name: Wait 30s before retrying built binary download
+        if: steps.download_binary.outcome != 'success'
+        run: sleep 30
+
+      - name: Download built binary (retry 2/2)
+        if: steps.download_binary.outcome != 'success'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: tickvault-binary
@@ -841,11 +854,10 @@ jobs:
           set +e
           REGION="${{ vars.AWS_REGION || 'ap-south-1' }}"
           KEYS="dhan/client-id dhan/client-secret dhan/totp-secret questdb/pg-user questdb/pg-password telegram/bot-token telegram/chat-id api/bearer-token network/static-ip"
-          PRESENT=0
-          MISSING=0
+          PRESENT=0; MISSING=0
           for key in $KEYS; do
-            # Existence check only (no --with-decryption, no value read).
-            if aws ssm get-parameter --region "$REGION" --name "/tickvault/prod/$key" >/dev/null 2>&1; then
+            # Metadata-only existence check (DescribeParameters; never reads values).
+            if [ "$(aws ssm describe-parameters --region "$REGION" --parameter-filters "Key=Name,Option=Equals,Values=/tickvault/prod/$key" --query 'Parameters[0].Name' --output text 2>/dev/null)" = "/tickvault/prod/$key" ]; then
               PRESENT=$((PRESENT+1))
               echo "  PRESENT /tickvault/prod/$key"
             else

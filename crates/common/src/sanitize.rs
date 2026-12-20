@@ -369,6 +369,125 @@ pub fn capture_rest_raw_body_sample(body: &str) -> String {
     capture_rest_body_bounded(body, REST_RAW_BODY_SAMPLE_MAX_CHARS)
 }
 
+/// Exact ASCII case-insensitive match for credential/header keys whose values
+/// must never reach logs or audit sinks (Wave-33: adds hyphenated/underscore
+/// Dhan & AWS header/JSON variants alongside existing keys).
+fn is_secret_key(key: &str) -> bool {
+    const SECRET_KEYS: &[&str] = &[
+        "accesstoken",
+        "access_token",
+        "access-token",
+        "refreshtoken",
+        "refresh_token",
+        "refresh-token",
+        "app_secret",
+        "app-secret",
+        "appsecret",
+        "auth_token",
+        "auth-token",
+        "authtoken",
+        "authorization",
+        "api_key",
+        "api-key",
+        "apikey",
+        "x-amz-security-token",
+        "x_amz_security_token",
+        "x-api-key",
+        "x_api_key",
+        "secret",
+        "token",
+        "password",
+        "client_secret",
+        "client-secret",
+        "clientsecret",
+    ];
+    SECRET_KEYS.iter().any(|k| key.eq_ignore_ascii_case(k))
+}
+
+/// True when `c` terminates an unquoted credential token (`Bearer <tok>` or
+/// plain HTTP header value) without eating surrounding JSON/text structure.
+#[inline]
+fn is_token_delimiter(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ']' | '}' | '<' | '>' | ',' | ';')
+}
+
+/// Returns the byte length of a leading `[REDACTED-JWT]` or `[REDACTED]`
+/// prefix regardless of what follows.
+#[inline]
+fn redaction_marker_prefix_len(s: &str) -> Option<usize> {
+    if s.starts_with("[REDACTED-JWT]") {
+        Some("[REDACTED-JWT]".len())
+    } else if s.starts_with("[REDACTED]") {
+        Some("[REDACTED]".len())
+    } else {
+        None
+    }
+}
+
+/// Returns the byte length of a standalone leading redaction sentinel
+/// (`[REDACTED]` or `[REDACTED-JWT]`), if present AND immediately followed by
+/// EOF or a token delimiter, so redaction passes stay idempotent without
+/// skipping smuggled secrets like `[REDACTED]real_secret`.
+#[inline]
+fn redaction_marker_len(s: &str) -> Option<usize> {
+    let marker_len = redaction_marker_prefix_len(s)?;
+    let next_ok = s[marker_len..]
+        .chars()
+        .next()
+        .is_none_or(is_token_delimiter);
+    next_ok.then_some(marker_len)
+}
+
+/// Finds the byte end (relative to `input`) of an unquoted credential token
+/// starting at `start`. Skips any non-standalone leading `[REDACTED]` /
+/// `[REDACTED-JWT]` prefix(es) so their own closing `]` cannot terminate
+/// redaction prematurely on `[REDACTED]real_secret` or control-char-split
+/// `[REDACTED]ret`.
+#[inline]
+fn find_unquoted_token_end(input: &str, start: usize) -> usize {
+    let mut scan_from = start;
+    while let Some(prefix_len) = redaction_marker_prefix_len(&input[scan_from..]) {
+        scan_from += prefix_len;
+    }
+    input[scan_from..]
+        .find(is_token_delimiter)
+        .map_or(input.len(), |off| scan_from + off)
+}
+
+/// True when `tok` names an HTTP `Authorization` scheme whose following token
+/// carries the credential (e.g. `Basic <b64>`, `Bearer <tok>`).
+#[inline]
+fn is_auth_scheme(tok: &str) -> bool {
+    const AUTH_SCHEMES: &[&str] = &["bearer", "basic", "token", "apikey", "digest"];
+    AUTH_SCHEMES.iter().any(|s| tok.eq_ignore_ascii_case(s))
+}
+
+/// Scans `bytes[start..]` for the first unescaped ASCII `quote` byte,
+/// respecting `\` escape sequences (`\"`, `\'`, `\\`). Returns `bytes.len()`
+/// if unclosed.
+fn find_unescaped_byte(bytes: &[u8], start: usize, quote: u8) -> usize {
+    let mut idx = start;
+    let mut escaped = false;
+    while idx < bytes.len() {
+        let b = bytes[idx];
+        if escaped {
+            escaped = false;
+        } else if b == b'\\' {
+            escaped = true;
+        } else if b == quote {
+            break;
+        }
+        idx += 1;
+    }
+    idx
+}
+
+/// Scans `bytes[start..]` for the first unescaped ASCII `"` byte, respecting
+/// JSON `\` escape sequences (`\"`, `\\`). Returns `bytes.len()` if unclosed.
+fn find_unescaped_quote(bytes: &[u8], start: usize) -> usize {
+    find_unescaped_byte(bytes, start, b'"')
+}
+
 /// Shared bounded pipeline behind [`capture_rest_error_body`] (300) and
 /// [`capture_rest_raw_body_sample`] (600). Redaction order is
 /// load-bearing — see the ORDER MATTERS comment below.
@@ -376,86 +495,254 @@ fn capture_rest_body_bounded(body: &str, max_chars: usize) -> String {
     if body.is_empty() {
         return String::new();
     }
-    // ORDER MATTERS: strip control chars FIRST. A token split by an embedded
-    // control char ("eyJab\ncdef…") would evade the JWT scan (short tail at
-    // the control char) and then be re-joined into a leakable contiguous
-    // string if stripping ran after redaction. Truncation runs LAST so a
-    // token can never be half-cut into an unredacted prefix.
-    let stripped: String = body.chars().filter(|c| !c.is_control()).collect();
-    let mut redacted = redact_jwt_like(&redact_url_params(&stripped));
-    // Non-JWT credential shapes (security review 2026-06-10, HIGH): a server
-    // echoing an opaque (non-`eyJ`) credential inside a JSON field must
-    // still be caught. Redact the VALUE of known credential field names.
-    // `auth_token` added 2026-07-09 (Groww reject-loop hardening security
-    // review, LOW): the NATS CONNECT frame carries the credential under
-    // exactly this JSON key — belt-and-suspenders parity with the legacy
-    // sidecar's own exact-value redaction.
-    for key in [
-        "accessToken",
-        "access_token",
-        "refreshToken",
-        "app_secret",
-        "auth_token",
-    ] {
-        redacted = redact_json_string_field(&redacted, key);
-    }
+    // ORDER MATTERS:
+    // 1. Redact HTTP header secrets BEFORE stripping control chars so `\r`/`\n`
+    //    header boundaries remain intact (preventing multi-line headers like
+    //    `Host: api.dhan.co\r\naccess-token: ...` from fusing onto the previous
+    //    header value and evading key matching).
+    // 2. Strip control chars so a token split by an embedded control char
+    //    ("eyJab\ncdef…", "access-token: sec\nret") cannot evade detection when
+    //    re-joined into a single log line.
+    // 3. Run URL, JWT, JSON, and a post-strip header redaction pass so any
+    //    control-char-split header secret (`[REDACTED]ret`) or split key is
+    //    completely collapsed to `[REDACTED]`.
+    // 4. Truncation runs LAST so a token can never be half-cut into an
+    //    unredacted prefix.
+    let pre_redacted = redact_header_secret_fields(body);
+    let stripped: String = pre_redacted.chars().filter(|c| !c.is_control()).collect();
+    let redacted = redact_jwt_like(&redact_url_params(&stripped));
+    // Non-JWT credential shapes (security review 2026-06-10, HIGH + Wave-33):
+    // a server echoing an opaque (non-`eyJ`) credential inside a JSON field or
+    // HTTP header (Dhan `access-token`, AWS `x-amz-security-token`, `Authorization`,
+    // `api-key`, `x-api-key`, `client-secret`, `secret`, `token`, `password`,
+    // NATS `auth_token`) must still be caught in a single O(n) pass.
+    let redacted = redact_json_fields_matching(&redacted, is_secret_key);
+    let redacted = redact_header_secret_fields(&redacted);
     redacted.chars().take(max_chars).collect()
 }
 
-/// Replaces the string VALUE of every `"<key>" : "<value>"` occurrence with
-/// `[REDACTED]`. Regex-free scan; tolerant of whitespace around the colon.
-/// Non-string values (numbers, null) are left untouched.
-fn redact_json_string_field(input: &str, key: &str) -> String {
-    let needle = format!("\"{key}\"");
+/// Single-pass O(n) JSON secret-field redactor. Replaces the string VALUE of
+/// every `"<key>" : "<value>"` whose key satisfies `matches_key` with
+/// `[REDACTED]`. Tolerates whitespace around `:`, escaped quotes/backslashes
+/// inside values, and stray unmatched quotes before valid JSON fields.
+/// Non-string values (numbers, null, objects) are left untouched.
+fn redact_json_fields_matching(input: &str, matches_key: impl Fn(&str) -> bool) -> String {
+    let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    while let Some(pos) = rest.find(&needle) {
-        let after_key = pos + needle.len();
-        out.push_str(&rest[..after_key]);
-        rest = &rest[after_key..];
-        // Skip whitespace, one colon, whitespace.
-        let trimmed = rest.trim_start();
-        let Some(after_colon) = trimmed.strip_prefix(':') else {
+    let mut copy_from = 0;
+    let mut i = 0;
+
+    while i < bytes.len() {
+        if bytes[i] != b'"' {
+            i += 1;
             continue;
-        };
-        let value_part = after_colon.trim_start();
-        let Some(value_body) = value_part.strip_prefix('"') else {
-            continue;
-        };
-        // Copy the structural chars we just consumed, then the redaction.
-        let consumed_len = rest.len() - value_body.len();
-        out.push_str(&rest[..consumed_len]);
-        out.push_str("[REDACTED]");
-        // Skip the original value up to the unescaped closing quote so an
-        // escaped quote (`\"`) inside a string value cannot terminate
-        // redaction early and expose the remainder of the secret.
-        let bytes = value_body.as_bytes();
-        let mut idx = 0;
-        let mut escaped = false;
-        while idx < bytes.len() {
-            let b = bytes[idx];
-            if escaped {
-                escaped = false;
-            } else if b == b'\\' {
-                escaped = true;
-            } else if b == b'"' {
-                break;
-            }
-            idx += 1;
         }
-        rest = &value_body[idx..];
+        let close_key = find_unescaped_quote(bytes, i + 1);
+        if close_key >= bytes.len() {
+            break;
+        }
+        let key = &input[i + 1..close_key];
+        if matches_key(key) {
+            let mut j = close_key + 1;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b':' {
+                j += 1;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b'"' {
+                    let value_start = j + 1;
+                    out.push_str(&input[copy_from..value_start]);
+                    out.push_str("[REDACTED]");
+                    let value_end = find_unescaped_quote(bytes, value_start);
+                    copy_from = value_end;
+                    i = if value_end < bytes.len() {
+                        value_end + 1
+                    } else {
+                        bytes.len()
+                    };
+                    continue;
+                }
+            }
+        }
+        // Advance to `close_key` (not `close_key + 1`) so an unmatched stray
+        // quote earlier in free-form text cannot pair with and hide a later
+        // real `"<secret-key>": "..."` field. Strictly O(n).
+        i = close_key;
     }
-    out.push_str(rest);
+
+    out.push_str(&input[copy_from..]);
+    out
+}
+
+/// Replaces the string VALUE of every `"<key>" : "<value>"` occurrence with
+/// `[REDACTED]` (ASCII case-insensitive on `key`). Kept for unit tests.
+#[cfg(test)]
+fn redact_json_string_field(input: &str, key: &str) -> String {
+    redact_json_fields_matching(input, |candidate| candidate.eq_ignore_ascii_case(key))
+}
+
+/// Single-pass O(n) redactor for unquoted HTTP header / `key: value` secret
+/// lines (e.g. `Authorization: Basic ...`, `access-token: ...`,
+/// `x-amz-security-token: ...`, `x-api-key: ...`). Skips JSON-quoted keys
+/// (handled by [`redact_json_fields_matching`]) and URL scheme separators.
+fn redact_header_secret_fields(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut copy_from = 0;
+    let mut i = 0;
+
+    while i < bytes.len() {
+        if bytes[i] != b':' {
+            i += 1;
+            continue;
+        }
+        // Skip URL scheme separator (`://`).
+        if i + 2 < bytes.len() && bytes[i + 1] == b'/' && bytes[i + 2] == b'/' {
+            i += 3;
+            continue;
+        }
+        // Walk back over optional horizontal whitespace, then the ASCII header key.
+        let mut key_end = i;
+        while key_end > copy_from && matches!(bytes[key_end - 1], b' ' | b'\t') {
+            key_end -= 1;
+        }
+        if key_end == 0 || bytes[key_end - 1] == b'"' {
+            i += 1;
+            continue;
+        }
+        let mut key_start = key_end;
+        while key_start > 0
+            && (bytes[key_start - 1].is_ascii_alphanumeric()
+                || bytes[key_start - 1] == b'-'
+                || bytes[key_start - 1] == b'_')
+        {
+            key_start -= 1;
+        }
+        let key = &input[key_start..key_end];
+        let left_ok = key_start == 0 || !matches!(bytes[key_start - 1], b'.' | b'/');
+        if !left_ok || !is_secret_key(key) {
+            i += 1;
+            continue;
+        }
+
+        let mut val_start = i + 1;
+        while val_start < bytes.len() && matches!(bytes[val_start], b' ' | b'\t') {
+            val_start += 1;
+        }
+        if val_start >= bytes.len() {
+            break;
+        }
+        if matches!(bytes[val_start], b'"' | b'\'') {
+            let quote = bytes[val_start];
+            let inner_start = val_start + 1;
+            let inner_end = find_unescaped_byte(bytes, inner_start, quote);
+            out.push_str(&input[copy_from..inner_start]);
+            out.push_str("[REDACTED]");
+            copy_from = inner_end;
+            i = if inner_end < bytes.len() {
+                inner_end + 1
+            } else {
+                bytes.len()
+            };
+            continue;
+        }
+        if let Some(marker_len) = redaction_marker_len(&input[val_start..]) {
+            i = val_start + marker_len;
+            continue;
+        }
+        let first_end = find_unquoted_token_end(input, val_start);
+        if first_end == val_start {
+            i = val_start;
+            continue;
+        }
+        let first_tok = &input[val_start..first_end];
+
+        if key.eq_ignore_ascii_case("authorization") && is_auth_scheme(first_tok) {
+            let mut cred_start = first_end;
+            while cred_start < bytes.len() && matches!(bytes[cred_start], b' ' | b'\t') {
+                cred_start += 1;
+            }
+            if cred_start < bytes.len() {
+                if let Some(marker_len) = redaction_marker_len(&input[cred_start..]) {
+                    i = cred_start + marker_len;
+                    continue;
+                }
+                let cred_end = find_unquoted_token_end(input, cred_start);
+                if cred_end > cred_start {
+                    out.push_str(&input[copy_from..cred_start]);
+                    out.push_str("[REDACTED]");
+                    copy_from = cred_end;
+                    i = cred_end;
+                    continue;
+                }
+            }
+            i = cred_start;
+            continue;
+        }
+
+        out.push_str(&input[copy_from..val_start]);
+        out.push_str("[REDACTED]");
+        copy_from = first_end;
+        i = first_end;
+    }
+
+    out.push_str(&input[copy_from..]);
+    out
+}
+
+/// Single-pass O(n) redactor for opaque `Bearer <token>` credentials (ASCII
+/// case-insensitive `bearer ` followed by non-whitespace/non-delimiter token
+/// bytes), even when the token is not JWT-shaped.
+fn redact_bearer_tokens(input: &str) -> String {
+    const BEARER_LEN: usize = 6; // "bearer"
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut copy_from = 0;
+    let mut i = 0;
+
+    while i + BEARER_LEN < bytes.len() {
+        if matches!(bytes[i], b'b' | b'B')
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
+            && bytes[i..i + BEARER_LEN].eq_ignore_ascii_case(b"bearer")
+            && matches!(bytes[i + BEARER_LEN], b' ' | b'\t')
+        {
+            let mut tok_start = i + BEARER_LEN + 1;
+            while tok_start < bytes.len() && matches!(bytes[tok_start], b' ' | b'\t') {
+                tok_start += 1;
+            }
+            if let Some(marker_len) = redaction_marker_len(&input[tok_start..]) {
+                i = tok_start + marker_len;
+                continue;
+            }
+            let tok_end = find_unquoted_token_end(input, tok_start);
+            if tok_end > tok_start {
+                out.push_str(&input[copy_from..tok_start]);
+                out.push_str("[REDACTED]");
+                copy_from = tok_end;
+                i = tok_end;
+                continue;
+            }
+            i = tok_start;
+            continue;
+        }
+        i += 1;
+    }
+
+    out.push_str(&input[copy_from..]);
     out
 }
 
 /// Redacts URL query parameters and known credential patterns from a string.
 ///
-/// Replaces query parameters in URLs (`?key=val&...`) with `?[REDACTED]` for
-/// every scheme in [`REDACT_URL_SCHEMES`] (http/https AND ws/wss — the live
-/// feed URL is `wss://`). Also catches standalone credential params
-/// (`token=`, `clientId=`, `dhanClientId=`, `pin=`, `totp=`, `authType=`)
-/// outside of URLs as defense-in-depth.
+/// Replaces URL `userinfo@` credentials and query parameters (`?key=val&...`)
+/// with `[REDACTED]` / `?[REDACTED]` for every scheme in [`REDACT_URL_SCHEMES`]
+/// (http/https AND ws/wss, matched ASCII case-insensitively — the live feed URL
+/// is `wss://`). Also redacts opaque `Bearer <token>` values and standalone
+/// credential params (`token=`, `clientId=`, `dhanClientId=`, `pin=`, `totp=`,
+/// `authType=`) outside of URLs as defense-in-depth.
 ///
 /// # Performance
 ///
@@ -484,6 +771,7 @@ pub fn redact_url_params(input: &str) -> String {
     }
 
     let mut result = redact_urls(input);
+    result = redact_bearer_tokens(&result);
     // Standalone (non-URL) credential params — defense-in-depth for log lines
     // that print a bare `token=...` without a recognized URL scheme.
     result = redact_param_value(&result, "token=");
@@ -502,61 +790,91 @@ pub fn redact_url_params(input: &str) -> String {
 /// here, the 24h JWT would pass through unredacted into CloudWatch/app.log.
 const REDACT_URL_SCHEMES: [&str; 4] = ["https://", "http://", "wss://", "ws://"];
 
-/// Replaces query parameters in URLs with `[REDACTED]`.
+/// Returns the byte start of the matched scheme in [`REDACT_URL_SCHEMES`]
+/// immediately preceding `"://"` at `sep_pos`, matched ASCII
+/// case-insensitively with a non-alphanumeric left boundary so prefixes like
+/// `aws://` or `news://` are not misread as `ws://`.
+fn match_url_scheme_before(bytes: &[u8], sep_pos: usize) -> Option<usize> {
+    for scheme in REDACT_URL_SCHEMES {
+        let name = &scheme.as_bytes()[..scheme.len() - 3];
+        if sep_pos >= name.len() {
+            let start = sep_pos - name.len();
+            let left_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+            if left_ok && bytes[start..sep_pos].eq_ignore_ascii_case(name) {
+                return Some(start);
+            }
+        }
+    }
+    None
+}
+
+/// Replaces URL `userinfo@` credentials and query parameters with `[REDACTED]`.
 ///
-/// Scans for any scheme in [`REDACT_URL_SCHEMES`], finds the `?` delimiter,
-/// and replaces everything from `?` to the next whitespace, `)`, or
-/// end-of-string with `?[REDACTED]`.
-///
-/// Uses `str::find` for UTF-8–safe scanning (no byte-level indexing).
+/// Scans ASCII case-insensitively for any scheme in [`REDACT_URL_SCHEMES`],
+/// terminates the URL at whitespace or delimiter characters `)`, `"`, `'`, `<`,
+/// `>` (preserving surrounding JSON/HTML/markup), strips any `userinfo@` in the
+/// authority component, and replaces everything from `?` to the URL end with
+/// `?[REDACTED]`. Single-pass O(n), UTF-8–safe, regex-free.
 fn redact_urls(input: &str) -> String {
     let mut result = String::with_capacity(input.len());
     let mut remaining = input;
 
-    while !remaining.is_empty() {
-        // Find the earliest URL prefix across ALL secret-bearing schemes.
-        let url_start = match REDACT_URL_SCHEMES
-            .iter()
-            .filter_map(|scheme| remaining.find(scheme))
-            .min()
-        {
-            Some(pos) => pos,
-            None => {
-                result.push_str(remaining);
-                break;
-            }
+    while let Some(sep_pos) = remaining.find("://") {
+        let Some(url_start) = match_url_scheme_before(remaining.as_bytes(), sep_pos) else {
+            result.push_str(&remaining[..sep_pos + 3]);
+            remaining = &remaining[sep_pos + 3..];
+            continue;
         };
 
-        // Copy everything before the URL
+        // Copy everything before the URL.
         result.push_str(&remaining[..url_start]);
+        let scheme_end = (sep_pos - url_start) + 3;
         remaining = &remaining[url_start..];
 
-        // Find the end of the URL (whitespace, ')' or end-of-string).
-        // URLs are ASCII-only, so non-ASCII chars also terminate the URL.
+        // Find the end of the URL (whitespace, closing/quoting delimiters, or end-of-string).
         let url_end = remaining
-            .find(|c: char| c.is_whitespace() || c == ')')
+            .find(|c: char| c.is_whitespace() || matches!(c, ')' | '"' | '\'' | '<' | '>'))
             .unwrap_or(remaining.len());
 
         let url = &remaining[..url_end];
+        let scheme_prefix = &url[..scheme_end];
+        let after_scheme = &url[scheme_end..];
 
-        // Check if URL has query params
-        if let Some(q_pos) = url.find('?') {
-            result.push_str(&url[..q_pos]);
+        // RFC 3986 authority ends at the first `/`, `?`, or `#`.
+        let authority_end = after_scheme
+            .find(['/', '?', '#'])
+            .unwrap_or(after_scheme.len());
+        let authority = &after_scheme[..authority_end];
+        let rest_of_url = &after_scheme[authority_end..];
+
+        result.push_str(scheme_prefix);
+        if let Some(at_pos) = authority.rfind('@') {
+            result.push_str("[REDACTED]@");
+            result.push_str(&authority[at_pos + 1..]);
+        } else {
+            result.push_str(authority);
+        }
+
+        // Check if URL has query params.
+        if let Some(q_pos) = rest_of_url.find('?') {
+            result.push_str(&rest_of_url[..q_pos]);
             result.push_str("?[REDACTED]");
         } else {
-            result.push_str(url);
+            result.push_str(rest_of_url);
         }
 
         remaining = &remaining[url_end..];
     }
 
+    result.push_str(remaining);
     result
 }
 
 /// Redacts the value portion of a `key=value` pattern.
 ///
 /// Replaces `key=<value>` with `key=[REDACTED]` where `<value>` extends
-/// to the next `&`, whitespace, `)`, or end-of-string.
+/// to the next `&`, whitespace, delimiter (`)`, `"`, `'`, `<`, `>`, `;`), or
+/// end-of-string.
 ///
 /// Uses `str::find` for UTF-8–safe scanning (no byte-level indexing).
 fn redact_param_value(input: &str, key: &str) -> String {
@@ -573,7 +891,9 @@ fn redact_param_value(input: &str, key: &str) -> String {
         // Skip past the value using char-aware scanning
         let value_start = abs_pos.saturating_add(key.len());
         let value_end = input[value_start..]
-            .find(|c: char| c == '&' || c.is_whitespace() || c == ')')
+            .find(|c: char| {
+                c.is_whitespace() || matches!(c, '&' | ')' | '"' | '\'' | '<' | '>' | ';')
+            })
             .map(|i| value_start.saturating_add(i))
             .unwrap_or(input.len());
 
@@ -1634,5 +1954,347 @@ mod tests {
                 "bypass payload {payload:?} must drop both dashes"
             );
         }
+    }
+
+    #[test]
+    fn test_wave33_url_scrubbing_case_insensitive_userinfo_and_json_delimiters() {
+        // 1. ASCII case-insensitive schemes (`HTTP://`, `HTTPS://`, `WS://`, `WSS://`, mixed).
+        for scheme in [
+            "HTTP://", "HTTPS://", "WS://", "WSS://", "HtTpS://", "WsS://",
+        ] {
+            let raw = format!("err {scheme}api.dhan.co/v2?token=secret123&pin=9999 ok");
+            let out = redact_url_params(&raw);
+            assert!(!out.contains("secret123"), "{scheme} leaked token: {out}");
+            assert!(!out.contains("9999"), "{scheme} leaked pin: {out}");
+            assert!(
+                out.contains(&format!("{scheme}api.dhan.co/v2?[REDACTED] ok")),
+                "{scheme} structure corrupted: {out}"
+            );
+        }
+
+        // 2. Non-URL schemes (`aws://`, `news://`, `s3://`, `ftp://`) are NOT misread as `ws://`.
+        assert_eq!(
+            redact_url_params("bucket s3://my-bucket/path and aws://role/name"),
+            "bucket s3://my-bucket/path and aws://role/name"
+        );
+
+        // 3. URL userinfo@ stripping (including `@` inside password, and `@` inside path preserved).
+        let with_userinfo =
+            "proxy HTTPS://alice:p@ssword123@api.dhan.co:8443/v2/orders?api-key=leak99 done";
+        let safe_userinfo = redact_url_params(with_userinfo);
+        assert!(!safe_userinfo.contains("alice"), "{safe_userinfo}");
+        assert!(!safe_userinfo.contains("ssword123"), "{safe_userinfo}");
+        assert!(!safe_userinfo.contains("leak99"), "{safe_userinfo}");
+        assert_eq!(
+            safe_userinfo,
+            "proxy HTTPS://[REDACTED]@api.dhan.co:8443/v2/orders?[REDACTED] done"
+        );
+        // `@` in path (not authority) must NOT be stripped.
+        let path_at = "see https://api.example.com/users/alice@example.com/profile";
+        assert_eq!(redact_url_params(path_at), path_at);
+
+        // 4. URL embedded in JSON / quotes / angle brackets stops on delimiter,
+        //    preserving sibling JSON fields verbatim.
+        let json_url = r#"{"url":"https://x.dhan.co/v2?token=secret_a","status":"ok"}"#;
+        let out_json = capture_rest_error_body(json_url);
+        assert_eq!(
+            out_json,
+            r#"{"url":"https://x.dhan.co/v2?[REDACTED]","status":"ok"}"#
+        );
+        assert_eq!(
+            redact_url_params("link <https://x.io/a?k=v> and 'http://y.io/b?p=q'"),
+            "link <https://x.io/a?[REDACTED]> and 'http://y.io/b?[REDACTED]'"
+        );
+        // Standalone param inside JSON also stops on `"`.
+        assert_eq!(
+            redact_url_params(r#"{"msg":"token=mysecret","status":"ok"}"#),
+            r#"{"msg":"token=[REDACTED]","status":"ok"}"#
+        );
+    }
+
+    #[test]
+    fn test_wave33_json_header_and_opaque_bearer_redaction() {
+        // 1. All required JSON keys matched ASCII case-insensitively in one pass.
+        let keys = [
+            "access-token",
+            "ACCESS-TOKEN",
+            "access_token",
+            "Access_Token",
+            "authorization",
+            "Authorization",
+            "api-key",
+            "API-KEY",
+            "api_key",
+            "x-amz-security-token",
+            "X-Amz-Security-Token",
+            "x-api-key",
+            "X-API-Key",
+            "secret",
+            "SECRET",
+            "token",
+            "password",
+            "client-secret",
+            "client_secret",
+        ];
+        for (idx, key) in keys.iter().enumerate() {
+            let val = format!("opaque_secret_val_{idx}_xyz");
+            let payload = format!(r#"{{"{key}":"{val}","status":"ok"}}"#);
+            let out = capture_rest_error_body(&payload);
+            assert!(!out.contains(&val), "key `{key}` leaked: {out}");
+            assert!(
+                out.contains(&format!(r#""{key}":"[REDACTED]""#)),
+                "key `{key}` missing marker: {out}"
+            );
+            assert!(
+                out.contains(r#""status":"ok""#),
+                "key `{key}` broke JSON: {out}"
+            );
+        }
+
+        // 2. Stray unmatched quote before valid JSON secret does not hide it.
+        let stray = r#"err " prefix {"access-token":"leak_after_stray","ok":true}"#;
+        let out_stray = capture_rest_error_body(stray);
+        assert!(!out_stray.contains("leak_after_stray"), "{out_stray}");
+        assert!(out_stray.contains(r#""access-token":"[REDACTED]""#));
+
+        // 3. Unclosed JSON string value still redacts to EOF without panic.
+        let truncated = r#"{"access-token":"truncated_secret_value"#;
+        let out_trunc = capture_rest_error_body(truncated);
+        assert!(!out_trunc.contains("truncated_secret_value"), "{out_trunc}");
+        assert_eq!(out_trunc, r#"{"access-token":"[REDACTED]"#);
+
+        // 4. Plain HTTP headers + Auth schemes + Rust Debug quoted values + edge delimiters.
+        let headers = "Authorization: Basic dXNlcjpwYXNz, X-Amz-Security-Token: aws_tok_123, access-token: dhan_tok_456, x-api-key: key_789";
+        let out_hdr = capture_rest_error_body(headers);
+        for leak in ["dXNlcjpwYXNz", "aws_tok_123", "dhan_tok_456", "key_789"] {
+            assert!(!out_hdr.contains(leak), "header leak `{leak}`: {out_hdr}");
+        }
+        assert!(
+            out_hdr.contains("Authorization: Basic [REDACTED]"),
+            "{out_hdr}"
+        );
+        // Idempotent on second pass (exercises redaction_marker_len branches).
+        assert_eq!(capture_rest_error_body(&out_hdr), out_hdr);
+        assert_eq!(
+            capture_rest_error_body("access-token: [REDACTED-JWT] ok"),
+            "access-token: [REDACTED-JWT] ok"
+        );
+        // Raw Authorization without scheme, trailing empty header, delimiter-only value, Debug quoted value.
+        assert_eq!(
+            capture_rest_error_body("Authorization: raw_opaque_cred, ok"),
+            "Authorization: [REDACTED], ok"
+        );
+        assert_eq!(
+            capture_rest_error_body("Authorization: Basic , ok"),
+            "Authorization: Basic , ok"
+        );
+        assert_eq!(capture_rest_error_body("access-token: "), "access-token: ");
+        assert_eq!(
+            capture_rest_error_body("access-token: , ok"),
+            "access-token: , ok"
+        );
+        assert_eq!(
+            capture_rest_error_body(r#"Resp { access_token: "dbg_secret_1", status: "ok" }"#),
+            r#"Resp { access_token: "[REDACTED]", status: "ok" }"#
+        );
+        assert_eq!(
+            capture_rest_error_body(r#"access_token: "unclosed_dbg"#),
+            r#"access_token: "[REDACTED]"#
+        );
+        // Header with spaces before colon and non-boundary `.secret: val`.
+        assert_eq!(
+            capture_rest_error_body("token : space_colon_secret"),
+            "token : [REDACTED]"
+        );
+        assert_eq!(capture_rest_error_body("a.secret: kept"), "a.secret: kept");
+
+        // 5. Opaque Bearer <token> (case-insensitive, non-JWT, idempotent, boundary-safe).
+        for prefix in ["Bearer ", "bearer ", "BEARER   ", "BeArEr\t"] {
+            let raw = format!("hdr {prefix}opaque_non_jwt_tok_99! end");
+            let safe = redact_url_params(&raw);
+            assert!(!safe.contains("opaque_non_jwt_tok_99"), "{safe}");
+            assert!(safe.contains("[REDACTED] end"), "{safe}");
+            assert_eq!(redact_url_params(&safe), safe, "Bearer must be idempotent");
+        }
+        assert_eq!(redact_url_params("Bearer "), "Bearer ");
+        assert_eq!(
+            redact_url_params("Bearer [REDACTED-JWT]"),
+            "Bearer [REDACTED-JWT]"
+        );
+        assert_eq!(redact_url_params("cupbearer wine"), "cupbearer wine");
+        assert_eq!(
+            capture_rest_error_body(r#"{"token_type":"Bearer","error":"Bearer opaque_123"}"#),
+            r#"{"token_type":"Bearer","error":"Bearer [REDACTED]"}"#
+        );
+        // Unclosed quote edge case in redact_json_fields_matching.
+        assert_eq!(
+            redact_json_fields_matching("unclosed \" quote", is_secret_key),
+            "unclosed \" quote"
+        );
+    }
+
+    #[test]
+    fn test_wave33_multiline_http_headers_and_control_split_redaction() {
+        // 1. Multi-line HTTP headers separated by CRLF must redact every secret
+        //    header before control characters are stripped.
+        let dhan_headers = "Host: api.dhan.co\r\naccess-token: secret_dhan_456\r\n";
+        let out_dhan = capture_rest_error_body(dhan_headers);
+        assert!(
+            !out_dhan.contains("secret_dhan_456"),
+            "dhan secret leaked: {out_dhan}"
+        );
+        assert!(
+            out_dhan.contains("[REDACTED]"),
+            "missing marker: {out_dhan}"
+        );
+        assert!(
+            !out_dhan.chars().any(char::is_control),
+            "control char survived: {out_dhan}"
+        );
+        assert_eq!(
+            capture_rest_error_body(&out_dhan),
+            out_dhan,
+            "must be idempotent"
+        );
+
+        let aws_headers =
+            "Authorization: Basic dXNlcjpwYXNz\r\nX-Amz-Security-Token: aws_secret_999\r\n";
+        let out_aws = capture_rest_error_body(aws_headers);
+        assert!(
+            !out_aws.contains("dXNlcjpwYXNz"),
+            "basic auth leaked: {out_aws}"
+        );
+        assert!(
+            !out_aws.contains("aws_secret_999"),
+            "aws token leaked: {out_aws}"
+        );
+        assert!(
+            out_aws.contains("Authorization: Basic [REDACTED]"),
+            "{out_aws}"
+        );
+        assert!(
+            !out_aws.chars().any(char::is_control),
+            "control char survived: {out_aws}"
+        );
+        assert_eq!(
+            capture_rest_error_body(&out_aws),
+            out_aws,
+            "must be idempotent"
+        );
+
+        // 2. Control-char-split header secret is caught by pre-strip AND
+        //    collapsed completely to `[REDACTED]` by the post-strip pass.
+        let split_secret = capture_rest_error_body("access-token: sec\nret");
+        assert!(
+            !split_secret.contains("sec"),
+            "prefix leaked: {split_secret}"
+        );
+        assert!(
+            !split_secret.contains("ret"),
+            "suffix leaked: {split_secret}"
+        );
+        assert_eq!(split_secret, "access-token: [REDACTED]");
+
+        let split_auth = capture_rest_error_body("Authorization: Basic dXNlc\njpwYXNz ok");
+        assert!(
+            !split_auth.contains("dXNlc"),
+            "auth prefix leaked: {split_auth}"
+        );
+        assert!(
+            !split_auth.contains("jpwYXNz"),
+            "auth suffix leaked: {split_auth}"
+        );
+        assert_eq!(split_auth, "Authorization: Basic [REDACTED] ok");
+    }
+
+    #[test]
+    fn test_wave33_redaction_marker_prefix_bypass_blocked() {
+        for payload in [
+            "access-token: [REDACTED]real_secret",
+            "access-token: [REDACTED-JWT]real_secret",
+            "access-token: [REDACTED][REDACTED]real_secret",
+        ] {
+            let out = capture_rest_error_body(payload);
+            assert!(
+                !out.contains("real_secret"),
+                "marker bypass leaked `{payload}` -> `{out}`"
+            );
+            assert_eq!(out, "access-token: [REDACTED]");
+        }
+
+        let auth_bypass = capture_rest_error_body("Authorization: Basic [REDACTED]real_secret ok");
+        assert!(!auth_bypass.contains("real_secret"), "{auth_bypass}");
+        assert_eq!(auth_bypass, "Authorization: Basic [REDACTED] ok");
+
+        let bearer_bypass = redact_url_params("Bearer [REDACTED]real_secret end");
+        assert!(!bearer_bypass.contains("real_secret"), "{bearer_bypass}");
+        assert_eq!(bearer_bypass, "Bearer [REDACTED] end");
+
+        // Standalone markers followed by EOF or token delimiter stay idempotent.
+        assert_eq!(
+            capture_rest_error_body("access-token: [REDACTED]"),
+            "access-token: [REDACTED]"
+        );
+        assert_eq!(
+            capture_rest_error_body("access-token: [REDACTED], ok"),
+            "access-token: [REDACTED], ok"
+        );
+        assert_eq!(
+            capture_rest_error_body("access-token: [REDACTED-JWT] ok"),
+            "access-token: [REDACTED-JWT] ok"
+        );
+    }
+
+    #[test]
+    fn test_wave33_single_quoted_header_secret_redacted() {
+        let single = capture_rest_error_body("access-token: 'secret123'");
+        assert!(
+            !single.contains("secret123"),
+            "single-quoted secret leaked: {single}"
+        );
+        assert_eq!(single, "access-token: '[REDACTED]'");
+        assert_eq!(
+            capture_rest_error_body(&single),
+            single,
+            "must be idempotent"
+        );
+
+        let escaped = capture_rest_error_body(r"access-token: 'sec\'ret123', status: ok");
+        assert!(
+            !escaped.contains("sec"),
+            "escaped single-quoted secret leaked: {escaped}"
+        );
+        assert!(
+            !escaped.contains("ret123"),
+            "escaped tail leaked: {escaped}"
+        );
+        assert_eq!(escaped, "access-token: '[REDACTED]', status: ok");
+
+        let unclosed = capture_rest_error_body("x-api-key: 'unclosed_secret");
+        assert!(
+            !unclosed.contains("unclosed_secret"),
+            "unclosed secret leaked: {unclosed}"
+        );
+        assert_eq!(unclosed, "x-api-key: '[REDACTED]");
+    }
+
+    #[test]
+    fn test_wave33_auth_scheme_empty_or_delimiter_credential_edge_cases() {
+        assert_eq!(
+            capture_rest_error_body("Authorization: Basic "),
+            "Authorization: Basic "
+        );
+        assert_eq!(
+            capture_rest_error_body("Authorization: Basic , status=401"),
+            "Authorization: Basic , status=401"
+        );
+        assert_eq!(
+            capture_rest_error_body("Authorization: Basic [REDACTED]"),
+            "Authorization: Basic [REDACTED]"
+        );
+        assert_eq!(
+            capture_rest_error_body("Authorization: Digest user_secret_abc, realm=api"),
+            "Authorization: Digest [REDACTED], realm=api"
+        );
     }
 }

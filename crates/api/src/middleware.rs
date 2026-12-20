@@ -643,11 +643,19 @@ pub async fn require_bearer_auth(
         return Ok(next.run(request).await);
     }
 
-    // Extract Authorization header
-    let auth_header = request
+    // Extract Authorization header — reject requests carrying duplicate
+    // Authorization headers (RFC 9110 §11.6.2 / proxy-smuggling defense):
+    // mapping >1 header to `Some("")` routes directly into the existing
+    // malformed-header 401 rejection arm (no OOB reload hint, rate-limited warn).
+    let mut auth_headers = request
         .headers()
-        .get(axum::http::header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok());
+        .get_all(axum::http::header::AUTHORIZATION)
+        .iter();
+    let auth_header = match (auth_headers.next(), auth_headers.next()) {
+        (None, _) => None,
+        (Some(_), Some(_)) => Some(""),
+        (Some(value), None) => value.to_str().ok(),
+    };
 
     match auth_header {
         Some(header) if header.starts_with("Bearer ") => {

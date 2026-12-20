@@ -134,19 +134,24 @@ pub const fn in_hold_window(secs_ist: u64) -> bool {
 /// the next 07:30 IST. O(1).
 #[must_use]
 pub const fn hold_until_unix(now_unix: i64, now_secs_ist: u64) -> i64 {
-    let to_ceiling = if now_secs_ist < DRAIN_HOLD_CEILING_SECS_IST {
-        DRAIN_HOLD_CEILING_SECS_IST - now_secs_ist
+    let clamped_secs = if now_secs_ist > 86_400 {
+        86_400
     } else {
-        86_400 - now_secs_ist + DRAIN_HOLD_CEILING_SECS_IST
+        now_secs_ist
     };
-    #[allow(clippy::cast_possible_wrap)] // APPROVED: to_ceiling < 86_400
+    let to_ceiling = if clamped_secs < DRAIN_HOLD_CEILING_SECS_IST {
+        DRAIN_HOLD_CEILING_SECS_IST - clamped_secs
+    } else {
+        86_400 - clamped_secs + DRAIN_HOLD_CEILING_SECS_IST
+    };
+    #[allow(clippy::cast_possible_wrap)] // APPROVED: to_ceiling <= 86_400
     let to_ceiling = to_ceiling as i64;
     let ahead = if to_ceiling < DRAIN_HOLD_TTL_SECS {
         to_ceiling
     } else {
         DRAIN_HOLD_TTL_SECS
     };
-    now_unix + ahead
+    now_unix.saturating_add(ahead)
 }
 
 /// What is still between the day's data and the database.
@@ -586,7 +591,11 @@ impl ProgressTracker {
             self.last_progress_unix = Some(now_unix);
             return false;
         }
-        now_unix - last >= DRAIN_HOLD_STALL_SECS
+        // Wave-33: use `saturating_sub` so an extreme backward clock glitch
+        // (including `i64::MIN`) never overflows or panics, while preserving
+        // `last` so transient backward readings cannot trigger a premature
+        // stall once the wall clock resumes (pinned by `cov_drain_hold`).
+        now_unix.saturating_sub(last) >= DRAIN_HOLD_STALL_SECS
     }
 }
 
@@ -615,9 +624,12 @@ impl HoldState {
         }
         self.done_streak = 0;
         self.released = false;
-        let due = self
-            .last_hold_write
-            .is_none_or(|at| now_unix - at >= DRAIN_HOLD_REFRESH_SECS);
+        // Wave-33: if NTP stepped the wall clock backward (`now_unix < at`),
+        // refresh the SSM hold immediately rather than waiting for the clock to
+        // catch back up while the previous TTL silently expires mid-drain.
+        let due = self.last_hold_write.is_none_or(|at| {
+            now_unix < at || now_unix.saturating_sub(at) >= DRAIN_HOLD_REFRESH_SECS
+        });
         if due {
             self.last_hold_write = Some(now_unix);
             HoldAction::Hold

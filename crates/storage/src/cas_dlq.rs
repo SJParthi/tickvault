@@ -1415,6 +1415,28 @@ enum ChunkFlushStatus {
     TransientFailure,
 }
 
+/// Inspects one CAS ILP line's measurement+tag prefix (before the first space)
+/// for its `kind=` symbol tag (`stock_cas`, `index_cas_id`, `index_cas_name`).
+/// O(line_header_len), zero allocation.
+fn classify_cas_ilp_line_kind(line: &[u8]) -> Option<CasRowKind> {
+    let header = match line.iter().position(|&b| b == b' ') {
+        Some(pos) => &line[..pos],
+        None => line,
+    };
+    // O(1) EXEMPT: fixed small ILP symbol tag set per rejected line, cold path
+    for tag in header.split(|&b| b == b',').skip(1) {
+        if let Some(val) = tag.strip_prefix(b"kind=") {
+            return match val {
+                b"stock_cas" => Some(CasRowKind::StockCas),
+                b"index_cas_id" => Some(CasRowKind::IndexCasId),
+                b"index_cas_name" => Some(CasRowKind::IndexCasName),
+                _ => None,
+            };
+        }
+    }
+    None
+}
+
 #[allow(clippy::too_many_arguments)] // APPROVED: cold-path DLQ chunk flusher
 async fn flush_cas_dlq_chunk(
     cas_dlq_dir: &Path,
@@ -1459,10 +1481,40 @@ async fn flush_cas_dlq_chunk(
                         return ChunkFlushStatus::TransientFailure;
                     }
                     let rejected_count = rejected.len() as u64;
-                    let total_chunk = chunk_stock
-                        .saturating_add(chunk_idx_id)
-                        .saturating_add(chunk_idx_name);
-                    let landed = total_chunk.saturating_sub(rejected_count);
+                    let mut rej_stock = 0u64;
+                    let mut rej_idx_id = 0u64;
+                    let mut rej_idx_name = 0u64;
+                    let mut rej_unknown = 0u64;
+                    // O(1) EXEMPT: bounded by isolated rejected lines in one chunk, cold path
+                    for range in &rejected {
+                        let slice = chunk.get(range.clone()).unwrap_or(&[]);
+                        match classify_cas_ilp_line_kind(slice) {
+                            Some(CasRowKind::StockCas) => {
+                                rej_stock = rej_stock.saturating_add(1);
+                            }
+                            Some(CasRowKind::IndexCasId) => {
+                                rej_idx_id = rej_idx_id.saturating_add(1);
+                            }
+                            Some(CasRowKind::IndexCasName) => {
+                                rej_idx_name = rej_idx_name.saturating_add(1);
+                            }
+                            None => {
+                                rej_unknown = rej_unknown.saturating_add(1);
+                            }
+                        }
+                    }
+                    let mut landed_stock = chunk_stock.saturating_sub(rej_stock);
+                    let mut landed_idx_id = chunk_idx_id.saturating_sub(rej_idx_id);
+                    let mut landed_idx_name = chunk_idx_name.saturating_sub(rej_idx_name);
+                    let mut rem = rej_unknown;
+                    for bucket in [&mut landed_stock, &mut landed_idx_id, &mut landed_idx_name] {
+                        let take = (*bucket).min(rem);
+                        *bucket -= take;
+                        rem -= take;
+                    }
+                    let landed = landed_stock
+                        .saturating_add(landed_idx_id)
+                        .saturating_add(landed_idx_name);
                     error!(
                         code = ErrorCode::CasCapture01Anomaly.code_str(),
                         severity = ErrorCode::CasCapture01Anomaly.severity().as_str(),
@@ -1474,9 +1526,9 @@ async fn flush_cas_dlq_chunk(
                         "CAS-CAPTURE-01: isolated permanently refused Tier-3 CAS DLQ lines into quarantine and continued"
                     );
                     ChunkFlushStatus::Advanced {
-                        landed_stock: landed,
-                        landed_idx_id: 0,
-                        landed_idx_name: 0,
+                        landed_stock,
+                        landed_idx_id,
+                        landed_idx_name,
                     }
                 }
                 LineIsolation::WholeFile => ChunkFlushStatus::WholeFileRefused(status),
@@ -1907,9 +1959,6 @@ pub(crate) async fn replay_cas_dlq_dir(
                         pending_stock = pending_stock.saturating_add(landed_stock);
                         pending_idx_id = pending_idx_id.saturating_add(landed_idx_id);
                         pending_idx_name = pending_idx_name.saturating_add(landed_idx_name);
-                        if rows_landed > 0 {
-                            cas_dlq_reset_quarantine_streak();
-                        }
                         let post = fresh_sink_view(view);
                         if post.suspect || post.suspect_episodes != earliest_episode {
                             warn!(
@@ -1920,6 +1969,9 @@ pub(crate) async fn replay_cas_dlq_dir(
                             rewind_cas_dlq_resume_state(&path, had_malformed, post);
                             suspect_aborted = true;
                             break;
+                        }
+                        if rows_landed > 0 {
+                            cas_dlq_reset_quarantine_streak();
                         }
                         if !flush_below_floor_cas_dlq_buf(&cas_dlq_dir, &path, &mut below_floor_buf)
                         {
@@ -2016,6 +2068,17 @@ pub(crate) async fn replay_cas_dlq_dir(
                     pending_stock = pending_stock.saturating_add(landed_stock);
                     pending_idx_id = pending_idx_id.saturating_add(landed_idx_id);
                     pending_idx_name = pending_idx_name.saturating_add(landed_idx_name);
+                    let post = fresh_sink_view(view);
+                    if post.suspect || post.suspect_episodes != earliest_episode {
+                        warn!(
+                            path = %path.display(),
+                            rows = file_replayed,
+                            "QuestDB became suspect during final Tier-3 CAS DLQ chunk; rewinding file to byte 0 and stopping round"
+                        );
+                        rewind_cas_dlq_resume_state(&path, had_malformed, post);
+                        total_replayed = total_replayed.saturating_add(file_replayed);
+                        break;
+                    }
                     if rows_landed > 0 {
                         cas_dlq_reset_quarantine_streak();
                     }
@@ -2023,7 +2086,6 @@ pub(crate) async fn replay_cas_dlq_dir(
                         total_replayed = total_replayed.saturating_add(file_replayed);
                         break;
                     }
-                    let post = fresh_sink_view(view);
                     set_cas_dlq_resume_state(
                         &path,
                         CasDlqResumeState {
@@ -2156,9 +2218,6 @@ pub(crate) async fn replay_cas_dlq_dir(
             }
             continue;
         }
-        if file_replayed > 0 {
-            cas_dlq_reset_quarantine_streak();
-        }
 
         // If the file contained zero valid rows (empty, below-floor, or all-malformed),
         // finalize immediately without waiting on QuestDB WAL durability.
@@ -2197,6 +2256,10 @@ pub(crate) async fn replay_cas_dlq_dir(
             );
             rewind_cas_dlq_resume_state(&path, had_malformed, post);
             break;
+        }
+
+        if file_replayed > 0 {
+            cas_dlq_reset_quarantine_streak();
         }
 
         set_cas_dlq_resume_state(
@@ -3575,6 +3638,96 @@ mod tests {
             forget_cas_dlq_resume_offset(p);
         }
         cas_dlq_reset_quarantine_streak();
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn test_wave33_m3_classify_and_flush_cas_dlq_chunk_mixed_kinds_subtracts_exact_rejected_kind()
+     {
+        assert_eq!(
+            classify_cas_ilp_line_kind(b"cas_snapshots,feed=dhan,kind=stock_cas iep=1.0 1\n"),
+            Some(CasRowKind::StockCas)
+        );
+        assert_eq!(
+            classify_cas_ilp_line_kind(b"cas_snapshots,kind=index_cas_id,segment=IDX_I v=1.0 1\n"),
+            Some(CasRowKind::IndexCasId)
+        );
+        assert_eq!(
+            classify_cas_ilp_line_kind(b"cas_snapshots,feed=dhan,kind=index_cas_name v=2.0 1\n"),
+            Some(CasRowKind::IndexCasName)
+        );
+        assert_eq!(
+            classify_cas_ilp_line_kind(b"cas_snapshots,feed=dhan,kind=other v=1.0 1\n"),
+            None
+        );
+        assert_eq!(classify_cas_ilp_line_kind(b"no_space_line"), None);
+
+        // Mock QuestDB server that rejects ONLY any body containing `security_id=222i`
+        // (the `index_cas_id` row) and accepts everything else with 204.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let srv = tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let resp = if req.contains("security_id=222i") {
+                        "HTTP/1.1 400 Bad Request\r\nContent-Length: 3\r\nConnection: close\r\n\r\nbad"
+                    } else {
+                        "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    };
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        let url = format!("http://{addr}/write");
+        let client = crate::http_client::build_probe_client(10).expect("client");
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "tv-cas-dlq-m3-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).expect("mkdir");
+        let fake_path = tmp_dir.join("cas_v1-2026-12-19.ndjson");
+
+        let chunk = concat!(
+            "cas_snapshots,feed=dhan,segment=NSE_EQ,kind=stock_cas security_id=111i 1\n",
+            "cas_snapshots,feed=dhan,segment=IDX_I,kind=index_cas_id security_id=222i 2\n",
+            "cas_snapshots,feed=dhan,segment=IDX_I,kind=index_cas_name security_id=0i 3\n",
+        );
+        let status = flush_cas_dlq_chunk(
+            &tmp_dir,
+            &fake_path,
+            &url,
+            &client,
+            chunk.as_bytes(),
+            1,
+            1,
+            1,
+            true,
+        )
+        .await;
+        srv.abort();
+        match status {
+            ChunkFlushStatus::Advanced {
+                landed_stock,
+                landed_idx_id,
+                landed_idx_name,
+            } => {
+                assert_eq!(landed_stock, 1, "stock_cas row landed intact");
+                assert_eq!(
+                    landed_idx_id, 0,
+                    "M3: isolated index_cas_id row must be subtracted from landed_idx_id, NOT stock"
+                );
+                assert_eq!(landed_idx_name, 1, "index_cas_name row landed intact");
+            }
+            other => panic!("expected ChunkFlushStatus::Advanced, got {other:?}"),
+        }
         let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

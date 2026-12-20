@@ -81,10 +81,15 @@ fn guard_house_line_ist_12h_and_fold_records_present() {
         );
     }
     // The fold output is what reaches Telegram (single choke point):
-    // `handle` routes the SNS records through fold_records.
+    // `handle` routes the SNS records through the staged fold (which preserves
+    // typed portal announcements) and commits cache entries ONLY after 2xx.
     assert!(
-        prod.contains("fold_for_delivery(&records, now, cache)"),
+        prod.contains("fold_for_delivery_staged(&records, now, snapshot)"),
         "handle must use the same message fold that preserves typed portal announcements"
+    );
+    assert!(
+        prod.contains("commit_confirmed_deliveries(&deliveries, &outcomes, live_cache)"),
+        "handle must commit LAST_SENT cache updates only after confirmed 2xx delivery"
     );
 }
 
@@ -223,14 +228,14 @@ fn guard_alarm_never_suppressed_by_warm_cache() {
     let alarm_arm = region(
         prod,
         "// ALARM / INSUFFICIENT_DATA",
-        "if !lone_ok_phrases.is_empty()",
+        "if !lone_ok_entries.is_empty()",
     );
     assert!(
         !alarm_arm.contains("should_suppress_ok"),
         "ALARM records must NEVER be routed through the warm-cache suppression"
     );
     assert!(
-        alarm_arm.contains("out.push(house_line(alarm));"),
+        alarm_arm.contains("house_line(alarm)") && alarm_arm.contains("push_chunked_delivery("),
         "ALARM records must always emit an individual house line"
     );
 }
@@ -251,20 +256,24 @@ fn guard_never_drop_delivery_boundary_and_fail_open_render() {
     // Malformed SNS records fold to the generic safe line — never a
     // crash, never raw JSON, never a dropped batch.
     assert!(
-        prod.contains("plain_texts.push(Delivery::plain(GENERIC_SAFE_LINE.to_string()))"),
+        prod.contains("plain_specs.push((GENERIC_SAFE_LINE.to_string(), None, false))"),
         "fold_records lost the malformed-record generic-safe-line fail-open arm"
     );
     // handle: every folded text is iterated straight into the Telegram
     // POST (single choke point — no filtering between fold and POST).
-    let send = region(prod, "pub async fn send_texts", "pub async fn deliver");
+    let send = region(
+        prod,
+        "async fn send_texts_with_outcomes",
+        "pub async fn send_texts",
+    );
     assert!(
         send.contains("for text in texts") && send.contains("post(text.clone()).await"),
-        "send_texts must POST every folded text — no filtering between \
+        "send_texts_with_outcomes must POST every folded text — no filtering between \
          fold_records and the Telegram POST"
     );
     assert!(
-        prod.contains("send_texts(&texts, records.len()"),
-        "handle must deliver through the send_texts choke point"
+        prod.contains("send_texts_with_outcomes(&deliveries, records.len()"),
+        "handle must deliver through the send_texts_with_outcomes choke point"
     );
 }
 

@@ -77,8 +77,60 @@ pub static LIFECYCLE_AUDIT_DROP_LATCH: DropLatch = DropLatch::new();
 /// (`tv_ws_event_audit_dropped_total{reason="subscription_change"}`, Wave-32 RT1-06).
 pub static SUBSCRIPTION_AUDIT_DROP_LATCH: DropLatch = DropLatch::new();
 
+/// Increments `tv_ws_event_audit_dropped_total{reason}` with static literal
+/// label arms so `metrics::counter!` constructs its `Key` in static read-only
+/// memory with **0 heap allocations** (eliminating the per-call `Vec<Label>`
+/// allocation caused by passing a runtime variable to `"reason" => var`).
+#[inline]
+pub fn increment_audit_dropped_counter(metric_reason: &'static str) {
+    match metric_reason {
+        "live_feed_lifecycle" => {
+            metrics::counter!(
+                "tv_ws_event_audit_dropped_total",
+                "reason" => "live_feed_lifecycle"
+            )
+            .increment(1);
+        }
+        "subscription_change" => {
+            metrics::counter!(
+                "tv_ws_event_audit_dropped_total",
+                "reason" => "subscription_change"
+            )
+            .increment(1);
+        }
+        "live_feed_forward" => {
+            metrics::counter!(
+                "tv_ws_event_audit_dropped_total",
+                "reason" => "live_feed_forward"
+            )
+            .increment(1);
+        }
+        "full" => {
+            metrics::counter!(
+                "tv_ws_event_audit_dropped_total",
+                "reason" => "full"
+            )
+            .increment(1);
+        }
+        "closed" => {
+            metrics::counter!(
+                "tv_ws_event_audit_dropped_total",
+                "reason" => "closed"
+            )
+            .increment(1);
+        }
+        _ => {
+            metrics::counter!(
+                "tv_ws_event_audit_dropped_total",
+                "reason" => "other"
+            )
+            .increment(1);
+        }
+    }
+}
+
 /// Records a bounded-channel `try_send` outcome against `latch` in O(1) time
-/// and zero heap allocation (Wave-32 RT1-06):
+/// and zero heap allocation (Wave-32 RT1-06, Wave-33 0-alloc counter arms):
 ///
 /// - `Ok(())`: on falling edge (`latch.on_ok()`), logs ONE `info!` recovery.
 /// - `Err(TrySendError::Full | Closed)`: increments
@@ -116,11 +168,7 @@ pub(crate) fn record_audit_try_send<T>(
                 TrySendError::Full(_) => "full",
                 TrySendError::Closed(_) => "closed",
             };
-            metrics::counter!(
-                "tv_ws_event_audit_dropped_total",
-                "reason" => metric_reason
-            )
-            .increment(1);
+            increment_audit_dropped_counter(metric_reason);
             if latch.on_drop() {
                 error!(
                     code = ErrorCode::AuditWs01EventWriteFailed.code_str(),

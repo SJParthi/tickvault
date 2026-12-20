@@ -63,34 +63,99 @@ const MAX_STATE_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const DROP_FLUSH_TIMEOUT_MS: u64 = 500;
 /// Bounded wait when flushing the last snapshot on graceful shutdown (`Drop`).
 const DROP_FLUSH_TIMEOUT: Duration = Duration::from_millis(DROP_FLUSH_TIMEOUT_MS);
+/// Retry cadence on transient disk/ENOSPC checkpoint write errors, in seconds.
+const WRITE_RETRY_INTERVAL_SECS: u64 = 5;
 /// Retry cadence on transient disk/ENOSPC checkpoint write errors.
-const WRITE_RETRY_INTERVAL: Duration = Duration::from_secs(5);
+const WRITE_RETRY_INTERVAL: Duration = Duration::from_secs(WRITE_RETRY_INTERVAL_SECS);
 
 /// Monotonic sequence suffix for collision-free atomic temp file names.
 static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
-/// Per-path monotonic writer epoch fencing detached shutdown threads from
-/// clobbering a freshly respawned writer's newer checkpoint for the same file.
-static PATH_WRITER_EPOCHS: std::sync::OnceLock<Mutex<std::collections::HashMap<PathBuf, u64>>> =
-    std::sync::OnceLock::new();
+/// Per-canonical-path writer epoch + serialization lock fencing detached
+/// shutdown threads from clobbering a freshly respawned writer's newer
+/// checkpoint for the same file (whether addressed via relative path, `.`/`..`,
+/// or a symlinked parent directory).
+static PATH_WRITER_EPOCHS: std::sync::OnceLock<
+    Mutex<std::collections::HashMap<PathBuf, Arc<Mutex<u64>>>>,
+> = std::sync::OnceLock::new();
 
-fn next_path_writer_epoch(path: &Path) -> u64 {
+/// Resolves a stable canonical epoch-map key for `path` even when the target
+/// file (or intermediate parent directories) do not exist yet, so relative
+/// paths, `.`/`..` segments, and symlinked parent directories map to the exact
+/// same epoch lock.
+///
+/// Only parent/ancestor directories are canonicalized — never the final file
+/// component itself — so target-file symlink refusal in `symlink_metadata` is
+/// preserved intact.
+fn canonical_epoch_key(path: &Path) -> PathBuf {
+    let normalized = if path.parent().is_none_or(|p| p.as_os_str().is_empty()) {
+        Path::new(".").join(path)
+    } else {
+        path.to_path_buf()
+    };
+    if let (Some(parent), Some(file_name)) = (normalized.parent(), normalized.file_name()) {
+        if let Ok(canon_parent) = fs::canonicalize(parent) {
+            return canon_parent.join(file_name);
+        }
+        let mut tail: Vec<std::ffi::OsString> = Vec::new();
+        tail.push(file_name.to_os_string());
+        let mut cursor = parent;
+        let mut reached_relative_root = false;
+        loop {
+            if let Ok(canon) = fs::canonicalize(cursor) {
+                let mut out = canon;
+                for comp in tail.into_iter().rev() {
+                    out.push(comp);
+                }
+                return out;
+            }
+            match cursor.file_name() {
+                Some(name) => {
+                    tail.push(name.to_os_string());
+                    match cursor.parent() {
+                        Some(p) if !p.as_os_str().is_empty() => cursor = p,
+                        _ => {
+                            reached_relative_root = true;
+                            break;
+                        }
+                    }
+                }
+                None => break,
+            }
+        }
+        if normalized.is_relative()
+            && let Ok(canon_cwd) = fs::canonicalize(".")
+        {
+            if reached_relative_root {
+                let mut out = canon_cwd;
+                for comp in tail.into_iter().rev() {
+                    out.push(comp);
+                }
+                return out;
+            }
+            return canon_cwd.join(&normalized);
+        }
+    }
+    normalized
+}
+
+fn path_epoch_lock(path: &Path) -> Arc<Mutex<u64>> {
+    let key = canonical_epoch_key(path);
     let map = PATH_WRITER_EPOCHS.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
     let mut guard = match map.lock() {
         Ok(g) => g,
         Err(poisoned) => poisoned.into_inner(),
     };
-    let entry = guard.entry(path.to_path_buf()).or_insert(0);
-    *entry = entry.wrapping_add(1);
-    *entry
+    Arc::clone(guard.entry(key).or_insert_with(|| Arc::new(Mutex::new(0))))
 }
 
-fn current_path_writer_epoch(path: &Path) -> u64 {
-    let map = PATH_WRITER_EPOCHS.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
-    let guard = match map.lock() {
+fn next_path_writer_epoch(path: &Path) -> u64 {
+    let lock = path_epoch_lock(path);
+    let mut guard = match lock.lock() {
         Ok(g) => g,
         Err(poisoned) => poisoned.into_inner(),
     };
-    guard.get(path).copied().unwrap_or(0)
+    *guard = guard.wrapping_add(1);
+    *guard
 }
 
 // ---------------------------------------------------------------------------
@@ -387,6 +452,19 @@ fn write_safety_state_atomic_fenced(
     state: &TradingSafetyState,
     expected_epoch: Option<u64>,
 ) -> Result<(), WriteError> {
+    let epoch_lock = path_epoch_lock(path);
+    // Fast pre-check before serializing/writing a temp file: if a newer writer
+    // has already been spawned for this canonical path, abort immediately.
+    if let Some(epoch) = expected_epoch {
+        let current = match epoch_lock.lock() {
+            Ok(g) => *g,
+            Err(poisoned) => *poisoned.into_inner(),
+        };
+        if current != epoch {
+            return Err(WriteError::Superseded);
+        }
+    }
+
     let encoded = encode_framed_safety_state(state).map_err(WriteError::Failed)?;
     if (encoded.len() as u64) > MAX_STATE_FILE_BYTES {
         return Err(WriteError::Failed(format!(
@@ -441,25 +519,46 @@ fn write_safety_state_atomic_fenced(
         return Err(WriteError::Failed(format!("tmp write/fsync failed: {err}")));
     }
 
-    // Fence detached shutdown writers: if a newer `SafetyStateWriter` has
-    // already been spawned for `path`, abort before `fs::rename` so stale
-    // state can never overwrite a fresher checkpoint.
-    if let Some(epoch) = expected_epoch
-        && current_path_writer_epoch(path) != epoch
+    // TOCTOU-free critical section: hold the per-canonical-path epoch mutex
+    // across BOTH the epoch verification AND `fs::rename` (as well as the
+    // symlink guard). Because `next_path_writer_epoch` also acquires this exact
+    // mutex before bumping the epoch, a detached/stale writer can NEVER pass
+    // the epoch check and then rename over a newer writer's checkpoint.
     {
-        if let Err(rm_err) = fs::remove_file(&tmp_path) {
-            // APPROVED: best-effort orphan tmp cleanup on superseded writer exit
-            warn!(?rm_err, path = %tmp_path.display(), "superseded safety state tmp cleanup failed");
+        let epoch_guard = match epoch_lock.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some(epoch) = expected_epoch
+            && *epoch_guard != epoch
+        {
+            drop(epoch_guard);
+            if let Err(rm_err) = fs::remove_file(&tmp_path) {
+                // APPROVED: best-effort orphan tmp cleanup on superseded writer exit
+                warn!(?rm_err, path = %tmp_path.display(), "superseded safety state tmp cleanup failed");
+            }
+            return Err(WriteError::Superseded);
         }
-        return Err(WriteError::Superseded);
-    }
-
-    if let Err(err) = fs::rename(&tmp_path, path) {
-        if let Err(rm_err) = fs::remove_file(&tmp_path) {
-            // APPROVED: best-effort orphan tmp cleanup after rename failed; primary rename error is returned and escalated via coded error!
-            warn!(?rm_err, path = %tmp_path.display(), "safety state tmp cleanup after rename err failed");
+        if let Ok(meta) = fs::symlink_metadata(path)
+            && !meta.file_type().is_file()
+        {
+            drop(epoch_guard);
+            if let Err(rm_err) = fs::remove_file(&tmp_path) {
+                // APPROVED: best-effort orphan tmp cleanup when target became symlink
+                warn!(?rm_err, path = %tmp_path.display(), "safety state tmp cleanup after symlink check failed");
+            }
+            return Err(WriteError::Failed(
+                "refusing to overwrite non-regular/symlink safety state path".to_owned(),
+            ));
         }
-        return Err(WriteError::Failed(format!("atomic rename failed: {err}")));
+        if let Err(err) = fs::rename(&tmp_path, path) {
+            drop(epoch_guard);
+            if let Err(rm_err) = fs::remove_file(&tmp_path) {
+                // APPROVED: best-effort orphan tmp cleanup after rename failed; primary rename error is returned and escalated via coded error!
+                warn!(?rm_err, path = %tmp_path.display(), "safety state tmp cleanup after rename err failed");
+            }
+            return Err(WriteError::Failed(format!("atomic rename failed: {err}")));
+        }
     }
 
     // Best-effort parent directory fsync so the directory entry survives power loss.
@@ -1226,5 +1325,132 @@ mod tests {
             SafetyLoadOutcome::Loaded(Box::new(state_b))
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_wave33_canonical_epoch_key_and_fenced_epoch_serialization() {
+        let dir = temp_dir("canon-epoch");
+        let real_sub = dir.join("real");
+        fs::create_dir_all(&real_sub).expect("create real dir");
+        let real_path = real_sub.join("trading-safety.state.json");
+        let dot_path = real_sub.join(".").join("trading-safety.state.json");
+
+        assert_eq!(
+            canonical_epoch_key(&real_path),
+            canonical_epoch_key(&dot_path),
+            "dot-segment path must canonicalize to exact same epoch key"
+        );
+
+        // Non-existent nested subdir under existing parent resolves identically
+        // before and after directory creation.
+        let nested_before = canonical_epoch_key(&real_sub.join("future/sub/state.json"));
+        fs::create_dir_all(real_sub.join("future/sub")).expect("create nested");
+        let nested_after = canonical_epoch_key(&real_sub.join("future/sub/state.json"));
+        assert_eq!(nested_before, nested_after);
+
+        // Absolute path under non-existent root directory must stay absolute (not CWD-prefixed).
+        let abs_missing =
+            canonical_epoch_key(Path::new("/definitely_nonexistent_tv_dir_w33/state.json"));
+        assert_eq!(
+            abs_missing,
+            PathBuf::from("/definitely_nonexistent_tv_dir_w33/state.json")
+        );
+
+        #[cfg(unix)]
+        {
+            let link_dir = dir.join("link_to_real");
+            std::os::unix::fs::symlink(&real_sub, &link_dir).expect("symlink dir");
+            let linked_path = link_dir.join("trading-safety.state.json");
+            assert_eq!(
+                canonical_epoch_key(&real_path),
+                canonical_epoch_key(&linked_path),
+                "symlinked parent dir must resolve to exact same epoch key"
+            );
+
+            // Stale writer using real_path MUST be fenced out by newer epoch
+            // obtained via symlinked parent dir linked_path.
+            let stale_epoch = next_path_writer_epoch(&real_path);
+            let newer_epoch = next_path_writer_epoch(&linked_path);
+            assert!(newer_epoch > stale_epoch);
+
+            let mut fresh = sample_state();
+            fresh.oms.paper_order_counter = 9_999;
+            let mut stale = sample_state();
+            stale.oms.paper_order_counter = 1;
+
+            write_safety_state_atomic_fenced(&linked_path, &fresh, Some(newer_epoch))
+                .expect("newer epoch write succeeds");
+            assert!(matches!(
+                write_safety_state_atomic_fenced(&real_path, &stale, Some(stale_epoch)),
+                Err(WriteError::Superseded)
+            ));
+            assert_eq!(
+                load_safety_state(&real_path),
+                SafetyLoadOutcome::Loaded(Box::new(fresh))
+            );
+        }
+
+        // Concurrent contention test: 8 stale threads racing against a newer
+        // epoch bump + write must never leave stale state on disk.
+        let race_path = real_sub.join("race.state.json");
+        for round in 0..8_u64 {
+            let stale_ep = next_path_writer_epoch(&race_path);
+            let barrier = Arc::new(std::sync::Barrier::new(5));
+            let mut handles = Vec::new();
+            for tid in 0..4_u64 {
+                let b = Arc::clone(&barrier);
+                let p = race_path.clone();
+                let mut s = sample_state();
+                s.oms.paper_order_counter = round * 100 + tid;
+                handles.push(thread::spawn(move || {
+                    b.wait();
+                    let _ = write_safety_state_atomic_fenced(&p, &s, Some(stale_ep));
+                }));
+            }
+            let fresh_ep = next_path_writer_epoch(&race_path);
+            let mut fresh_state = sample_state();
+            fresh_state.oms.paper_order_counter = 50_000 + round;
+            barrier.wait();
+            write_safety_state_atomic_fenced(&race_path, &fresh_state, Some(fresh_ep))
+                .expect("fresh epoch write succeeds");
+            for h in handles {
+                h.join().expect("join stale worker");
+            }
+            assert_eq!(
+                load_safety_state(&race_path),
+                SafetyLoadOutcome::Loaded(Box::new(fresh_state)),
+                "stale epoch thread must never clobber newer epoch checkpoint (round {round})"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_wave33_canonical_epoch_key_does_not_drop_unconsumed_parent_prefix() {
+        let canon_cwd = fs::canonicalize(".").expect("canonicalize cwd");
+        let direct = canonical_epoch_key(Path::new("state.json"));
+        let escaped = canonical_epoch_key(Path::new("missing/../../state.json"));
+        assert_eq!(direct, canon_cwd.join("state.json"));
+        assert_eq!(escaped, canon_cwd.join("missing/../../state.json"));
+        assert_ne!(
+            escaped, direct,
+            "unconsumed relative '..' prefix must never collide with <cwd>/state.json"
+        );
+
+        let nested_direct = canonical_epoch_key(Path::new("sub/state.json"));
+        let nested_escaped = canonical_epoch_key(Path::new("missing/../../sub/state.json"));
+        assert_ne!(
+            nested_escaped, nested_direct,
+            "unconsumed relative '..' prefix before nested subdir must never collide"
+        );
+
+        let plain_rel = canonical_epoch_key(Path::new("nonexistent_w33_dir/sub/state.json"));
+        let dot_rel = canonical_epoch_key(Path::new("./nonexistent_w33_dir/sub/state.json"));
+        assert_eq!(plain_rel, dot_rel);
+        assert_eq!(
+            plain_rel,
+            canon_cwd.join("nonexistent_w33_dir/sub/state.json")
+        );
     }
 }

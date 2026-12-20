@@ -146,6 +146,10 @@ impl BarEntry {
         (self.flags & HAS_COMMITTED != 0).then_some((self.committed_ticks, self.committed_volume))
     }
 
+    fn trusted_committed(&self, trust: u32) -> Option<Fullness> {
+        self.committed().filter(|_| self.committed_trust == trust)
+    }
+
     fn note_disk(&mut self, copy: Fullness, epoch: u32, dead_lettered: bool) {
         if self.disk().is_none_or(|held| copy > held) {
             self.disk_ticks = copy.0;
@@ -159,7 +163,7 @@ impl BarEntry {
     }
 
     fn note_committed(&mut self, copy: Fullness, trust: u32) {
-        match self.committed() {
+        match self.trusted_committed(trust) {
             Some(held) if copy < held => {}
             Some(held) if copy == held => self.committed_trust = trust,
             _ => {
@@ -171,9 +175,11 @@ impl BarEntry {
         self.flags |= HAS_COMMITTED;
     }
 
-    /// The fullest copy known on disk or in the database.
-    fn fullest(&self) -> Option<Fullness> {
-        match (self.disk(), self.committed()) {
+    /// The fullest copy known on disk or trustingly committed in the database.
+    /// Untrusted commits from before a suspicion/WAL-suspension episode are
+    /// excluded so they can never suppress spilling a bar to disk (Wave-33 C3).
+    fn fullest(&self, trust: u32) -> Option<Fullness> {
+        match (self.disk(), self.trusted_committed(trust)) {
             (Some(d), Some(c)) => Some(d.max(c)),
             (d, c) => d.or(c),
         }
@@ -354,7 +360,11 @@ impl SpillLedger {
     /// O(1), one hash probe.
     pub(crate) fn verdict(&self, seal: &SerializedSeal) -> SpillVerdict {
         match self.bars.get(&BarKey::of(seal)) {
-            Some(entry) if entry.fullest().is_some_and(|f| fullness_of(seal) < f) => {
+            Some(entry)
+                if entry
+                    .fullest(self.trust_generation)
+                    .is_some_and(|f| fullness_of(seal) < f) =>
+            {
                 SpillVerdict::OlderNotWritten
             }
             Some(_) => SpillVerdict::Write,
@@ -479,17 +489,17 @@ impl SpillLedger {
     pub(crate) fn replay_is_older(&self, replayed: &SerializedSeal) -> bool {
         let copy = fullness_of(replayed);
         self.bars.get(&BarKey::of(replayed)).is_some_and(|entry| {
-            entry.committed().is_some_and(|held| {
-                copy < held || (copy == held && entry.committed_trust == self.trust_generation)
-            })
+            entry
+                .trusted_committed(self.trust_generation)
+                .is_some_and(|held| copy <= held)
         })
     }
 
-    /// Stop trusting every committed copy recorded so far (audit PR L, L2):
-    /// a replayed copy equal to one of them is written again, as before
-    /// 2026-10-26. Called on every QuestDB suspicion transition, when an ack
-    /// may have been false and the replay re-reads its files to repair it.
-    /// A strictly older copy is still skipped.
+    /// Stop trusting every committed copy recorded so far (audit PR L, L2;
+    /// tightened Wave-33 Attacker 2 C3): after a QuestDB suspicion transition
+    /// an earlier commit's ack may have been false, so untrusted commits never
+    /// suppress spilling or replaying equal OR older copies until re-committed
+    /// in the new trust generation.
     ///
     /// # Complexity
     /// O(1): one add.
@@ -702,6 +712,30 @@ impl BootWritten {
     /// committed. Their bars keep any earlier committed copy.
     pub(crate) fn discard_pending(&mut self) {
         self.pending.clear();
+    }
+
+    /// A flush succeeded while a WAL-suspension watcher is running/expected
+    /// (Wave-33 Attacker 2 H6): keep the flushed bars in `written` for
+    /// intra-drain ordering, but do NOT promote them into `committed` so
+    /// unconfirmed bars are never persisted into `boot-committed.summary`.
+    pub(crate) fn stage_pending_unconfirmed(&mut self) {
+        self.pending.clear();
+    }
+
+    /// Suspicion fired during the boot drain (Wave-33 Attacker 2 H6): drop all
+    /// unconfirmed bars from `written` while preserving only confirmed / prior
+    /// summary-seeded `committed` entries.
+    pub(crate) fn rollback_unconfirmed(&mut self) {
+        self.pending.clear();
+        // O(1) EXEMPT: boot drain suspicion rewind, cold path
+        self.bars.retain(|_, held| {
+            if let Some(c) = held.committed {
+                held.written = c;
+                true
+            } else {
+                false
+            }
+        });
     }
 
     /// Bars with a committed copy.
@@ -1022,29 +1056,117 @@ mod tests {
         );
     }
 
-    /// Audit PR L, L2: after a QuestDB suspicion the committed copies are not
-    /// trusted, so an equal copy the replay re-reads is written again; a
-    /// commit recorded after that is trusted again. Bites: without the trust
-    /// check the equal copy stays skipped after the suspicion.
+    /// Audit PR L, L2 (tightened Wave-33 Attacker 2 C3): after a QuestDB
+    /// suspicion the committed copies are not trusted, so NEITHER an equal copy
+    /// NOR a strictly older copy is suppressed by an untrusted commit (whose
+    /// WAL-suspended ack may have been false); a commit recorded after that is
+    /// trusted again.
     #[test]
     fn test_regression_distrust_commits_lets_an_equal_copy_replay_after_a_suspicion() {
         let mut ledger = SpillLedger::with_capacity(8);
         let copy = copy_of(13, 2, TfIndex::M1, 600, 5, 40);
+        let older = copy_of(13, 2, TfIndex::M1, 600, 4, 40);
         ledger.record_on_disk(&copy, 1, false, true, 0);
         assert!(ledger.replay_is_older(&copy));
+        assert!(ledger.replay_is_older(&older));
         ledger.distrust_commits();
         assert!(
             !ledger.replay_is_older(&copy),
             "its ack may have been false"
         );
         assert!(
-            ledger.replay_is_older(&copy_of(13, 2, TfIndex::M1, 600, 4, 40)),
-            "a strictly older copy is still skipped"
+            !ledger.replay_is_older(&older),
+            "Wave-33 C3: an untrusted commit must never suppress replaying an older copy"
         );
         ledger.on_replay_commit(&copy);
         assert!(
             ledger.replay_is_older(&copy),
             "trusted again once re-committed"
+        );
+        assert!(
+            ledger.replay_is_older(&older),
+            "older copy is skipped again once a trusted commit exists"
+        );
+    }
+
+    /// Wave-33 Attacker 2 C3: a committed-only entry (no disk copy) that has
+    /// been distrusted after WAL suspension must NOT suppress spilling an older
+    /// or equal copy (`verdict == Write`) and must NOT suppress replay.
+    #[test]
+    fn test_wave33_c3_untrusted_commit_never_suppresses_spill_or_replay() {
+        let mut ledger = SpillLedger::with_capacity(8);
+        let fuller = copy_of(13, 2, TfIndex::M1, 600, 9, 90);
+        let older = copy_of(13, 2, TfIndex::M1, 600, 4, 40);
+        // Committed-only entry (queue_busy=true, no disk copy).
+        assert_eq!(
+            ledger.on_live_commit(&fuller, true, 1, 1),
+            LiveCommit::Nothing
+        );
+        assert_eq!(ledger.verdict(&older), SpillVerdict::OlderNotWritten);
+        assert!(ledger.replay_is_older(&older));
+
+        // WAL suspicion distrusts the live commit: both spill and replay MUST proceed!
+        ledger.distrust_commits();
+        assert_eq!(
+            ledger.verdict(&older),
+            SpillVerdict::Write,
+            "distrusted commit without disk copy must not suppress spill"
+        );
+        assert!(
+            !ledger.replay_is_older(&older),
+            "distrusted commit must not suppress replay of older copy"
+        );
+        // Re-committing the older bar in the new trust generation establishes it as trusted.
+        ledger.on_replay_commit(&older);
+        assert!(ledger.replay_is_older(&older));
+        assert!(!ledger.replay_is_older(&fuller));
+    }
+
+    /// Wave-33 Attacker 2 H6: `stage_pending_unconfirmed` keeps intra-drain
+    /// dedup without promoting bars into `committed`, and `rollback_unconfirmed`
+    /// discards unconfirmed bars while retaining confirmed/seeded bars.
+    #[test]
+    fn test_boot_written_stage_pending_unconfirmed_and_rollback_unconfirmed() {
+        let mut written = BootWritten::new(16);
+        let seeded = copy_of(13, 2, TfIndex::M1, 600, 3, 10);
+        let unconfirmed_upgrade = copy_of(13, 2, TfIndex::M1, 600, 7, 50);
+        let unconfirmed_new = copy_of(13, 2, TfIndex::M1, 660, 5, 20);
+
+        // 1. Confirmed/seeded bar at 600 (3 ticks).
+        assert!(written.record(&seeded));
+        written.commit_pending();
+        assert_eq!(written.committed_len(), 1);
+
+        // 2. Unconfirmed flushes (watcher running): keep written for intra-drain
+        //    dedup, but NEVER promote into committed/boot-committed.summary!
+        assert!(written.record(&unconfirmed_upgrade));
+        assert!(written.record(&unconfirmed_new));
+        written.stage_pending_unconfirmed();
+        assert_eq!(
+            written.committed_len(),
+            1,
+            "unconfirmed bars must not enter committed summary"
+        );
+        assert!(
+            written.is_older(&copy_of(13, 2, TfIndex::M1, 600, 6, 40)),
+            "intra-drain dedup sees staged unconfirmed bar before suspicion"
+        );
+        assert!(written.is_older(&copy_of(13, 2, TfIndex::M1, 660, 4, 15)));
+
+        // 3. Suspicion rewind rolls back all unconfirmed bars while keeping confirmed bar.
+        written.rollback_unconfirmed();
+        assert_eq!(written.committed_len(), 1);
+        assert!(
+            !written.is_older(&copy_of(13, 2, TfIndex::M1, 600, 4, 10)),
+            "unconfirmed upgrade rolled back to confirmed 3-tick copy"
+        );
+        assert!(
+            written.is_older(&copy_of(13, 2, TfIndex::M1, 600, 2, 10)),
+            "confirmed 3-tick copy still preserved"
+        );
+        assert!(
+            !written.is_older(&copy_of(13, 2, TfIndex::M1, 660, 1, 1)),
+            "unconfirmed-only bar completely removed on rollback"
         );
     }
 

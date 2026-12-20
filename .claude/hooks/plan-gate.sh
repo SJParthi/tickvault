@@ -51,14 +51,18 @@ set -uo pipefail
 PROJECT_DIR="${1:-.}"
 cd "$PROJECT_DIR" 2>/dev/null || { echo "  plan-gate: cannot cd to $PROJECT_DIR" >&2; exit 2; }
 
-# ── Resolve the base ref (L6): origin/main → main → none ──────────────────────
+# ── Resolve the base ref (L6): PLAN_GATE_BASE → origin/main → main (fail-closed) ──
 BASE=""
 if [ -n "${PLAN_GATE_BASE:-}" ]; then
-  BASE="$PLAN_GATE_BASE"
+  git rev-parse --verify -q "${PLAN_GATE_BASE}^{commit}" >/dev/null 2>&1 && BASE="$PLAN_GATE_BASE"
 elif git rev-parse --verify -q origin/main >/dev/null 2>&1; then
   BASE="origin/main"
 elif git rev-parse --verify -q main >/dev/null 2>&1; then
   BASE="main"
+fi
+if [ -z "$BASE" ] || ! git merge-base "$BASE" HEAD >/dev/null 2>&1; then
+  echo "  plan-gate: BLOCK — cannot resolve base ref/merge-base (${PLAN_GATE_BASE:-origin/main|main}); refusing to fail open." >&2
+  exit 2
 fi
 
 # ── Which files does this push change? ────────────────────────────────────────
@@ -74,7 +78,7 @@ while IFS= read -r -d '' f; do
     IMPL+=("$f")
   fi
 done < <(
-  { [ -n "$BASE" ] && git diff -z --name-only "${BASE}...HEAD" 2>/dev/null
+  { git diff -z --name-only "${BASE}...HEAD" 2>/dev/null
     git diff -z --name-only HEAD 2>/dev/null
     git diff -z --name-only --cached 2>/dev/null
     git ls-files -z --others --exclude-standard 2>/dev/null
@@ -109,11 +113,7 @@ for f in "${IMPL[@]}"; do
   [ -n "$c" ] && CRATES_TOUCHED[$c]=1
 done
 
-# ── Helpers ───────────────────────────────────────────────────────────────────
-
-# section_has_body <file> <lowercase-heading-regex>
-# True (0) iff a heading matching the regex exists AND has ≥1 non-blank,
-# non-heading line before the next heading (M4 — empty headings don't count).
+# section_has_body <file> <lowercase-heading-regex> (M4: non-empty body required)
 section_has_body() {
   awk -v kw="$2" '
     function isheading(s){ return (s ~ /^#+[ \t]/) }
@@ -124,28 +124,26 @@ section_has_body() {
         if (tolower($0) ~ kw) { inSec=1 }
         next
       }
-      if (inSec==1) {
-        t=$0; gsub(/[ \t\r]/,"",t)
-        if (t!="") { found=1; exit }
-      }
+      if (inSec==1) { t=$0; gsub(/[ \t\r]/,"",t); if (t!="") { found=1; exit } }
     }
     END{ exit (found?0:1) }
   ' "$1"
 }
 
-# plan_references_change <file> — true if the plan mentions a touched crate or impl path (H3).
+# plan_references_change <file> — true iff EVERY touched crate is covered by name or file path (H3).
 plan_references_change() {
-  local file="$1" c f
+  local file="$1" c f covered
   for c in "${!CRATES_TOUCHED[@]}"; do
-    grep -qiw "$c" "$file" 2>/dev/null && return 0
+    grep -qiw "$c" "$file" 2>/dev/null && continue
+    covered=0
+    for f in "${IMPL[@]}"; do
+      case "$f" in "crates/$c/src/"*) grep -qF "$f" "$file" 2>/dev/null && { covered=1; break; } ;; esac
+    done
+    [ "$covered" -eq 1 ] || return 1
   done
-  for f in "${IMPL[@]}"; do
-    grep -qF "$f" "$file" 2>/dev/null && return 0
-  done
-  return 1
+  return 0
 }
 
-# Required design sections — lowercase ERE matched against the (lowercased) heading.
 REQUIRED=("design" "edge[ -]?cases" "failure[ -]?modes" "test[ -]?plan" "rollback" "observability")
 LABELS=("Design" "Edge Cases" "Failure Modes" "Test Plan" "Rollback" "Observability")
 
@@ -153,18 +151,14 @@ LABELS=("Design" "Edge Cases" "Failure Modes" "Test Plan" "Rollback" "Observabil
 check_plan() {
   local plan="$1" miss="" i status
   for i in "${!REQUIRED[@]}"; do
-    if ! section_has_body "$plan" "${REQUIRED[$i]}"; then
-      miss="${miss}\n        - missing/empty section: ## ${LABELS[$i]}"
-    fi
+    section_has_body "$plan" "${REQUIRED[$i]}" || miss="${miss}\n        - missing/empty section: ## ${LABELS[$i]}"
   done
   status="$(grep -m1 -iE '^\*\*Status:\*\*' "$plan" 2>/dev/null | sed 's/.*\*\*[Ss]tatus:\*\*//' | tr -d '[:space:]' | tr '[:lower:]' '[:upper:]')"
   case "$status" in
     APPROVED|IN_PROGRESS|VERIFIED) : ;;
     *) miss="${miss}\n        - Status is '${status:-<none>}' (must be APPROVED before implementation)";;
   esac
-  if ! plan_references_change "$plan"; then
-    miss="${miss}\n        - plan does not reference any changed crate (${!CRATES_TOUCHED[*]}) or file"
-  fi
+  plan_references_change "$plan" || miss="${miss}\n        - plan does not cover all changed crates (${!CRATES_TOUCHED[*]})"
   printf '%b' "$miss"
 }
 

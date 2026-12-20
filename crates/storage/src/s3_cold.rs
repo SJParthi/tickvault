@@ -440,37 +440,46 @@ impl S3Cold {
         .await
     }
 
-    /// Every key under `prefix` with its size (ListObjectsV2, all pages).
+    /// Hard upper bound on total keys returned by [`Self::list_keys`] (Wave-33 M2).
+    pub const MAX_LIST_KEYS: usize = 100_000;
+    /// Hard upper bound on ListObjectsV2 pages walked by [`Self::list_keys`] (Wave-33 M2).
+    pub const MAX_LIST_PAGES: usize = 200;
+
+    /// Every key under `prefix` with its size (ListObjectsV2, bounded by
+    /// [`Self::MAX_LIST_KEYS`] and [`Self::MAX_LIST_PAGES`]).
     /// Cold path: the read-only brutex strategy download
     /// (`strategy_recipe_fetch::fetch_strategy`).
-    // TEST-EXEMPT: one paginated AWS SDK call; the download plan built from it is tested in strategy_recipe_fetch
+    // TEST-EXEMPT: one paginated AWS SDK call; pagination bounds and cycle guard are tested via list_keys_paginated
     pub(crate) async fn list_keys(&self, prefix: &str) -> Result<Vec<(String, u64)>> {
-        let mut out = Vec::new();
-        let mut token: Option<String> = None;
-        loop {
-            let resp = self
-                .s3
-                .list_objects_v2()
-                .bucket(&self.bucket)
-                .prefix(prefix)
-                .set_continuation_token(token.clone())
-                .send()
-                .await
-                .map_err(|e| anyhow::anyhow!("{}", aws_sdk_s3::error::DisplayErrorContext(&e)))
-                .with_context(|| format!("S3 ListObjectsV2 {prefix}"))?;
-            for obj in resp.contents() {
-                let size = obj.size().and_then(|n| u64::try_from(n).ok()).unwrap_or(0);
-                out.push((obj.key().unwrap_or_default().to_string(), size));
-            }
-            if resp.is_truncated() != Some(true) {
-                break;
-            }
-            token = resp.next_continuation_token().map(str::to_string);
-            if token.is_none() {
-                anyhow::bail!("S3 listing under {prefix} was truncated with no continuation token");
-            }
-        }
-        Ok(out)
+        list_keys_paginated(
+            prefix,
+            Self::MAX_LIST_KEYS,
+            Self::MAX_LIST_PAGES,
+            |token| async move {
+                let resp = self
+                    .s3
+                    .list_objects_v2()
+                    .bucket(&self.bucket)
+                    .prefix(prefix)
+                    .set_continuation_token(token)
+                    .send()
+                    .await
+                    .map_err(|e| anyhow::anyhow!("{}", aws_sdk_s3::error::DisplayErrorContext(&e)))
+                    .with_context(|| format!("S3 ListObjectsV2 {prefix}"))?;
+                let items: Vec<(String, u64)> = resp
+                    .contents()
+                    .iter()
+                    .map(|obj| {
+                        let size = obj.size().and_then(|n| u64::try_from(n).ok()).unwrap_or(0);
+                        (obj.key().unwrap_or_default().to_string(), size)
+                    })
+                    .collect();
+                let is_truncated = resp.is_truncated() == Some(true);
+                let next_token = resp.next_continuation_token().map(str::to_string);
+                Ok((items, is_truncated, next_token))
+            },
+        )
+        .await
     }
 
     /// DeleteObject. Used only by the partition archiver for an object the
@@ -486,6 +495,53 @@ impl S3Cold {
             .context("S3 DeleteObject for a stale post-mismatch archive object")?;
         Ok(())
     }
+}
+
+/// Bounded ListObjectsV2 pagination driver shared by [`S3Cold::list_keys`] and
+/// deterministic unit tests (Wave-33 Attacker 2 M2).
+///
+/// Enforces:
+/// - at most `max_pages` pages fetched;
+/// - at most `max_keys` keys accumulated;
+/// - a truncated response MUST provide a continuation token that differs from
+///   the token just sent (guards against broken/looping S3 mocks or endpoints).
+pub async fn list_keys_paginated<F, Fut>(
+    prefix: &str,
+    max_keys: usize,
+    max_pages: usize,
+    mut fetch_page: F,
+) -> Result<Vec<(String, u64)>>
+where
+    F: FnMut(Option<String>) -> Fut,
+    Fut: std::future::Future<Output = Result<(Vec<(String, u64)>, bool, Option<String>)>>,
+{
+    let mut out = Vec::new();
+    let mut token: Option<String> = None;
+    let mut pages: usize = 0;
+    loop {
+        if pages >= max_pages {
+            anyhow::bail!("S3 listing under {prefix} exceeded page bound ({max_pages} pages)");
+        }
+        pages += 1;
+        let (items, is_truncated, next_token) = fetch_page(token.clone()).await?;
+        if out.len().saturating_add(items.len()) > max_keys {
+            anyhow::bail!("S3 listing under {prefix} exceeded key bound ({max_keys} keys)");
+        }
+        out.extend(items);
+        if !is_truncated {
+            break;
+        }
+        let Some(next) = next_token else {
+            anyhow::bail!("S3 listing under {prefix} was truncated with no continuation token");
+        };
+        if token.as_deref() == Some(next.as_str()) {
+            anyhow::bail!(
+                "S3 listing under {prefix} repeated continuation token {next:?} — aborting pagination loop"
+            );
+        }
+        token = Some(next);
+    }
+    Ok(out)
 }
 
 trait ByteChunkSource {

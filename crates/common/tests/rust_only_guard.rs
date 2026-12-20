@@ -531,8 +531,22 @@ fn interpreter_shebang_line<'a>(path: &str, content: &'a str) -> Option<&'a str>
     Some(rest.lines().next().unwrap_or_default())
 }
 
+/// True iff the basename of `path` ends with `suffix` (ASCII case-insensitive).
+fn has_suffix_ci(path: &str, suffix: &str) -> bool {
+    let base = path.rsplit('/').next().unwrap_or(path);
+    base.len() >= suffix.len()
+        && base.as_bytes()[base.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
+}
+
+/// True iff `path` is a GitHub workflow or local composite action YAML file
+/// under `.github/workflows/**` or `.github/actions/**`.
+fn is_ci_yaml_path(path: &str) -> bool {
+    (path.starts_with(".github/workflows/") || path.starts_with(".github/actions/"))
+        && (has_suffix_ci(path, ".yml") || has_suffix_ci(path, ".yaml"))
+}
+
 /// The runtime a shebang line names, if any — `#!/usr/bin/env node` -> `node`,
-/// `#!/bin/bash` -> `bash`, `#!/usr/bin/env -S deno run` -> `deno`.
+/// `#!/bin/bash` -> `bash`, `#!/usr/bin/env -S FOO=1 deno run` -> `deno`.
 ///
 /// # Why this exists (SCOPE FIX #15, 2026-09-01)
 ///
@@ -553,13 +567,24 @@ fn interpreter_shebang_line<'a>(path: &str, content: &'a str) -> Option<&'a str>
 fn shebang_runtime(path: &str, content: &str) -> Option<String> {
     let rest = interpreter_shebang_line(path, content)?;
     // `env` and its `-S` split-string form introduce the real runtime; a bare
-    // path is the runtime itself. Flags between them are skipped so
-    // `#!/usr/bin/env -S deno run --allow-net` resolves to `deno`.
+    // path is the runtime itself. Flags and `KEY=VAL` env assignments between
+    // them are skipped so `#!/usr/bin/env -S FOO=bar deno run` resolves to `deno`.
     let mut parts = rest.split_whitespace().filter(|p| !p.is_empty());
     let mut current = parts.next()?;
+    let mut saw_env = false;
     loop {
         let base = current.rsplit('/').next().unwrap_or(current);
-        if base == "env" || base.starts_with('-') {
+        if base == "env" {
+            saw_env = true;
+            current = parts.next()?;
+            continue;
+        }
+        if saw_env && matches!(current, "-u" | "--unset" | "-C" | "--chdir") {
+            let _arg = parts.next()?;
+            current = parts.next()?;
+            continue;
+        }
+        if base.starts_with('-') || (saw_env && current.contains('=')) {
             current = parts.next()?;
             continue;
         }
@@ -591,10 +616,19 @@ fn shebang_inline_payload(content: &str) -> Option<String> {
     let mut parts = rest.split_whitespace();
     // Resolve the runtime exactly as `shebang_runtime` does, then keep the
     // iterator positioned after it.
+    let mut saw_env = false;
     let runtime = loop {
         let current = parts.next()?;
         let base = current.rsplit('/').next().unwrap_or(current);
-        if base == "env" || base.starts_with('-') {
+        if base == "env" {
+            saw_env = true;
+            continue;
+        }
+        if saw_env && matches!(current, "-u" | "--unset" | "-C" | "--chdir") {
+            let _arg = parts.next()?;
+            continue;
+        }
+        if base.starts_with('-') || (saw_env && current.contains('=')) {
             continue;
         }
         break base;
@@ -853,8 +887,180 @@ fn stale_invocation_sites(files: &[(String, String)], allowlist: &[&str]) -> Vec
 // the dominant form in this workspace (20+ sites, including `build.rs`, which
 // executes on every build). Same lesson as every scope row above: the hole was
 // in what the scan LOOKED AT, not in what it banned.
-fn extract_spawn_literals(content: &str) -> Vec<String> {
+/// Parses Rust source (outside comments and string/char literals) for every
+/// `Command::new` / `<...Command>::new` invocation, handling arbitrary
+/// whitespace, newlines, inline comments, optional turbofish `::<...>`, and
+/// plain or raw string literal arguments (`"..."`, `r"..."`, `r#"..."#`).
+///
+/// Each invocation yields `Some(literal)` when its first argument is a string
+/// literal or `None` when the program name is a non-literal expression.
+fn extract_command_new_calls(src: &str) -> Vec<Option<String>> {
+    let decommented = tickvault_common::source_scan::strip_rust_comments(src);
+    let b = decommented.as_bytes();
+    let n = b.len();
+    let is_ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let skip_ws = |mut idx: usize| -> usize {
+        while idx < n && b[idx].is_ascii_whitespace() {
+            idx += 1;
+        }
+        idx
+    };
     let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < n {
+        let ch = b[i];
+        let prev_ident = i > 0 && is_ident(b[i - 1]);
+        // Skip raw strings `r#*"..."#*` and byte raw strings `br#*"..."#*`.
+        if !prev_ident && (ch == b'r' || (ch == b'b' && b.get(i + 1) == Some(&b'r'))) {
+            let r_at = if ch == b'b' { i + 1 } else { i };
+            let mut j = r_at + 1;
+            while j < n && b[j] == b'#' {
+                j += 1;
+            }
+            if b.get(j) == Some(&b'"') {
+                let hashes = j - r_at - 1;
+                j += 1;
+                while j < n {
+                    if b[j] == b'"' && (1..=hashes).all(|h| b.get(j + h) == Some(&b'#')) {
+                        j += 1 + hashes;
+                        break;
+                    }
+                    j += 1;
+                }
+                i = j;
+                continue;
+            }
+        }
+        // Skip ordinary strings `"..."` and byte strings `b"..."`.
+        if ch == b'"' || (!prev_ident && ch == b'b' && b.get(i + 1) == Some(&b'"')) {
+            i += if ch == b'b' { 2 } else { 1 };
+            while i < n {
+                if b[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if b[i] == b'"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        // Skip char literals without mistaking lifetimes (`'a`) for chars.
+        if ch == b'\'' {
+            if b.get(i + 1) == Some(&b'\\') {
+                i += 2;
+                while i < n && b[i] != b'\'' {
+                    if b[i] == b'\\' {
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                if i < n {
+                    i += 1;
+                }
+                continue;
+            } else if let Some(c) = decommented[i + 1..].chars().next() {
+                let close = i + 1 + c.len_utf8();
+                if b.get(close) == Some(&b'\'') {
+                    i = close + 1;
+                    continue;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        // Match standalone identifier `Command`.
+        if !prev_ident
+            && b[i..].starts_with(b"Command")
+            && !b.get(i + 7).is_some_and(|&c| is_ident(c))
+        {
+            let mut j = skip_ws(i + 7);
+            if b.get(j) == Some(&b'>') {
+                j = skip_ws(j + 1);
+            }
+            if b.get(j..j + 2) == Some(b"::") {
+                j = skip_ws(j + 2);
+                if b[j..].starts_with(b"new") && !b.get(j + 3).is_some_and(|&c| is_ident(c)) {
+                    j = skip_ws(j + 3);
+                    // Optional turbofish `::<&str>` (balanced angle brackets).
+                    if b.get(j..j + 2) == Some(b"::") {
+                        let k = skip_ws(j + 2);
+                        if b.get(k) == Some(&b'<') {
+                            let mut angle = 1usize;
+                            let mut m = k + 1;
+                            while m < n && angle > 0 {
+                                match b[m] {
+                                    b'<' => angle += 1,
+                                    b'>' => angle -= 1,
+                                    _ => {}
+                                }
+                                m += 1;
+                            }
+                            if angle == 0 {
+                                j = skip_ws(m);
+                            }
+                        }
+                    }
+                    if b.get(j) == Some(&b'(') {
+                        let arg_start = skip_ws(j + 1);
+                        if b.get(arg_start) == Some(&b'"') {
+                            let mut k = arg_start + 1;
+                            while k < n {
+                                if b[k] == b'\\' {
+                                    k += 2;
+                                    continue;
+                                }
+                                if b[k] == b'"' {
+                                    out.push(Some(decommented[arg_start + 1..k].to_string()));
+                                    break;
+                                }
+                                k += 1;
+                            }
+                        } else if b.get(arg_start) == Some(&b'r') {
+                            let mut k = arg_start + 1;
+                            while k < n && b[k] == b'#' {
+                                k += 1;
+                            }
+                            if b.get(k) == Some(&b'"') {
+                                let hashes = k - arg_start - 1;
+                                let lit_start = k + 1;
+                                let mut m = lit_start;
+                                while m < n {
+                                    if b[m] == b'"'
+                                        && (1..=hashes).all(|h| b.get(m + h) == Some(&b'#'))
+                                    {
+                                        out.push(Some(decommented[lit_start..m].to_string()));
+                                        break;
+                                    }
+                                    m += 1;
+                                }
+                            } else {
+                                out.push(None);
+                            }
+                        } else {
+                            out.push(None);
+                        }
+                        i = arg_start;
+                        continue;
+                    }
+                }
+            }
+            i += 7;
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
+fn extract_spawn_literals(content: &str) -> Vec<String> {
+    let mut out: Vec<String> = extract_command_new_calls(content)
+        .into_iter()
+        .flatten()
+        .collect();
     // 2026-08-18 SCOPE FIX — WRAPPER FUNCTIONS (closes HONEST LIMIT 2's literal half).
     //
     // The marker set was `Command::new("` and `.arg("`, so a spawn routed through a
@@ -868,7 +1074,7 @@ fn extract_spawn_literals(content: &str) -> Vec<String> {
     // remains invisible — that residual is real and is why HONEST LIMIT 2 above stays
     // on the record rather than being deleted. Adding a new wrapper is now a
     // deliberate act, which is the most a string scan can honestly promise.
-    for marker in ["Command::new(\"", ".arg(\"", "run_with_timeout(\""] {
+    for marker in [".arg(\"", "run_with_timeout(\""] {
         let mut rest = content;
         while let Some(i) = rest.find(marker) {
             let after = &rest[i + marker.len()..];
@@ -2373,9 +2579,14 @@ fn rust_shell_spawn_count(content: &str) -> usize {
 }
 
 fn is_production_rust_path(path: &str) -> bool {
-    path.starts_with("crates/")
-        && path.ends_with(".rs")
-        && (path.contains("/src/") || path.ends_with("/build.rs"))
+    if !has_suffix_ci(path, ".rs") {
+        return false;
+    }
+    if path == "build.rs" || path.ends_with("/build.rs") {
+        return !path.contains("/tests/");
+    }
+    (path.starts_with("crates/") || path.starts_with("scripts/dep-freshness/"))
+        && path.contains("/src/")
 }
 
 #[test]
@@ -2443,6 +2654,9 @@ fn rust_shell_spawn_detector_bites() {
             1,
         ),
         ("Command::new(\n    \"sh\",\n);", 1),
+        ("Command::new::<&str>(\"sh\");", 1),
+        ("Command::new\n    (\"bash\");", 1),
+        ("Command::new(r#\"bash\"#);", 1),
         ("let s = \"( \\\"bash\\\" )\";", 0),
         ("let v = vec![\"/usr/bin/bash\", \"-c\"];", 1),
         // A quote inside a char literal or a raw string must not flip the
@@ -2467,7 +2681,11 @@ fn rust_shell_spawn_detector_bites() {
     }
     assert!(is_production_rust_path("crates/app/src/main.rs"));
     assert!(is_production_rust_path("crates/common/build.rs"));
+    assert!(is_production_rust_path("build.rs"));
+    assert!(is_production_rust_path("scripts/dep-freshness/src/main.rs"));
+    assert!(is_production_rust_path("scripts/dep-freshness/build.rs"));
     assert!(!is_production_rust_path("crates/app/tests/x_guard.rs"));
+    assert!(!is_production_rust_path("scripts/dep-freshness/tests/t.rs"));
 }
 
 /// (f) The inline-JavaScript shrinking ratchet (SCOPE FIX #5).
@@ -2486,7 +2704,10 @@ fn github_script_usage_only_shrinks() {
     );
     let root = repo_root();
     let mut counted: Vec<(String, usize)> = Vec::new();
-    for path in git_ls_files(&[".github/workflows/*.yml", ".github/workflows/*.yaml"]) {
+    for path in git_ls_files_including_untracked(&["."])
+        .into_iter()
+        .filter(|p| is_ci_yaml_path(p))
+    {
         let content = read_scan_text(&root, &path);
         let uses = count_github_script_uses(&content);
         let blocks = count_inline_script_blocks(&content);
@@ -3845,34 +4066,15 @@ const CI_ACTION_ALLOWLIST: &[&str] = &[
     "taiki-e/install-action",
 ];
 
-/// Count `Command::new(<not a quote>)` — i.e. a variable program name.
-/// Comment lines are excluded so prose describing the shape never counts.
+/// Count `Command::new(<not a literal>)` — i.e. a variable program name.
+/// Uses the comment-, string-, whitespace-, UFCS-, and turbofish-aware
+/// `extract_command_new_calls` parser so evasive spellings and multiline calls
+/// cannot bypass the budget while comments and string literals never count.
 fn non_literal_spawn_count(content: &str) -> usize {
-    const M: &str = "Command::new(";
-    content
-        .lines()
-        // `is_comment_line` is the SHELL/YAML `#` form and is wrong here — this
-        // scans Rust. Using it silently counted every `///` line that merely
-        // DESCRIBES the shape. Caught by this module's own self-test.
-        .filter(|l| !l.trim_start().starts_with("//"))
-        .map(|line| {
-            let mut n = 0usize;
-            let mut rest = line;
-            while let Some(i) = rest.find(M) {
-                let after = &rest[i + M.len()..];
-                // A quote means the program is a LITERAL, already covered by the
-                // spawn scan. The BACKSLASH-escaped form matters just as much: a
-                // guard file carries `"Command::new(\""` as its own scan marker,
-                // and reading that as a variable spawn would make every scanner
-                // in this repo look like a violation.
-                if !(after.starts_with('"') || after.starts_with("\\\"")) {
-                    n += 1;
-                }
-                rest = after;
-            }
-            n
-        })
-        .sum()
+    extract_command_new_calls(content)
+        .into_iter()
+        .filter(Option::is_none)
+        .count()
 }
 
 /// Action names referenced by `uses:`, with the version/SHA stripped.
@@ -3911,13 +4113,12 @@ fn non_literal_spawn_sites_only_shrink() {
     let root = repo_root();
     let mut counted: Vec<(String, usize)> = Vec::new();
     for path in git_ls_files_including_untracked(&["*.rs"]) {
-        // PRODUCTION source only. Test files legitimately carry this shape as
-        // DATA: scan markers in string literals, and raw-string fixtures like
-        // `r#"Command::new(program)"#` that exist precisely to prove a scanner
-        // ignores non-literals. Counting those would make the guards themselves
-        // the repo's top violators and turn this budget into noise — and a
-        // budget that reads as noise is one the next reader deletes.
-        if !path.contains("/src/") {
+        // PRODUCTION source only (`crates/*/src/**`, `build.rs`, `*/build.rs`,
+        // `scripts/dep-freshness/src/**`). Test files legitimately carry this
+        // shape as DATA: scan markers in string literals, and raw-string
+        // fixtures like `r#"Command::new(program)"#` that exist precisely to
+        // prove a scanner ignores non-literals.
+        if !is_production_rust_path(&path) {
             continue;
         }
         // SCOPE FIX #17: was `unwrap_or_default()` — an unreadable or
@@ -3951,7 +4152,10 @@ fn ci_actions_are_pinned_to_the_allowlist() {
     assert_sorted_unique(CI_ACTION_ALLOWLIST, "CI_ACTION_ALLOWLIST");
     let root = repo_root();
     let mut seen: Vec<String> = Vec::new();
-    for path in git_ls_files(&[".github/workflows/*.yml", ".github/workflows/*.yaml"]) {
+    for path in git_ls_files_including_untracked(&["."])
+        .into_iter()
+        .filter(|p| is_ci_yaml_path(p))
+    {
         // SCOPE FIX #17: was `unwrap_or_default()` — an unreadable workflow
         // contributed no action names and so could carry any vendor runtime.
         let content = read_scan_text(&root, &path);
@@ -4115,8 +4319,238 @@ const COMMAND_SPELLING_MARKERS: &[&str] = &[
     "Command:: new(",  // whitespace after `::`
     "Command::new (",  // whitespace before `(`
     "Command::new(r",  // raw string: `r"python3"` / `r#"python3"#`
+    "Command::new::<", // turbofish: `Command::new::<&str>("…")`
     "Command>::new(",  // fully-qualified: `<std::process::Command>::new("…")`
 ];
+
+/// Returns descriptions of every non-canonical `Command::new(...)` spelling in
+/// Rust code (outside comments and string/char literals): UFCS
+/// `<...Command>::new(`, turbofish `Command::new::<...>(`, whitespace/newlines/
+/// comments inside `Command::new(`, or a raw-string program argument
+/// `Command::new(r"...")` / `Command::new(r#"..."#)`.
+fn command_new_spelling_violations(content: &str) -> Vec<String> {
+    let decommented = tickvault_common::source_scan::strip_rust_comments(content);
+    let b = decommented.as_bytes();
+    let n = b.len();
+    let is_ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let skip_ws = |mut idx: usize| -> usize {
+        while idx < n && b[idx].is_ascii_whitespace() {
+            idx += 1;
+        }
+        idx
+    };
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < n {
+        let ch = b[i];
+        let prev_ident = i > 0 && is_ident(b[i - 1]);
+        // Skip raw strings `r#*"..."#*` and byte raw strings `br#*"..."#*`.
+        if !prev_ident && (ch == b'r' || (ch == b'b' && b.get(i + 1) == Some(&b'r'))) {
+            let r_at = if ch == b'b' { i + 1 } else { i };
+            let mut j = r_at + 1;
+            while j < n && b[j] == b'#' {
+                j += 1;
+            }
+            if b.get(j) == Some(&b'"') {
+                let hashes = j - r_at - 1;
+                j += 1;
+                while j < n {
+                    if b[j] == b'"' && (1..=hashes).all(|h| b.get(j + h) == Some(&b'#')) {
+                        j += 1 + hashes;
+                        break;
+                    }
+                    j += 1;
+                }
+                i = j;
+                continue;
+            }
+        }
+        // Skip ordinary strings `"..."` and byte strings `b"..."`.
+        if ch == b'"' || (!prev_ident && ch == b'b' && b.get(i + 1) == Some(&b'"')) {
+            i += if ch == b'b' { 2 } else { 1 };
+            while i < n {
+                if b[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if b[i] == b'"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        // Skip char literals without mistaking lifetimes (`'a`) for chars.
+        if ch == b'\'' {
+            if b.get(i + 1) == Some(&b'\\') {
+                i += 2;
+                while i < n && b[i] != b'\'' {
+                    if b[i] == b'\\' {
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                if i < n {
+                    i += 1;
+                }
+                continue;
+            } else if let Some(c) = decommented[i + 1..].chars().next() {
+                let close = i + 1 + c.len_utf8();
+                if b.get(close) == Some(&b'\'') {
+                    i = close + 1;
+                    continue;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        // Match standalone identifier `Command`.
+        if !prev_ident
+            && b[i..].starts_with(b"Command")
+            && !b.get(i + 7).is_some_and(|&c| is_ident(c))
+        {
+            let start = i;
+            let mut j = skip_ws(i + 7);
+            let mut saw_ufcs = false;
+            if b.get(j) == Some(&b'>') {
+                saw_ufcs = true;
+                j = skip_ws(j + 1);
+            }
+            if b.get(j..j + 2) == Some(b"::") {
+                j = skip_ws(j + 2);
+                if b[j..].starts_with(b"new") && !b.get(j + 3).is_some_and(|&c| is_ident(c)) {
+                    j = skip_ws(j + 3);
+                    let mut saw_turbofish = false;
+                    if b.get(j..j + 2) == Some(b"::") {
+                        let k = skip_ws(j + 2);
+                        if b.get(k) == Some(&b'<') {
+                            let mut angle = 1usize;
+                            let mut m = k + 1;
+                            while m < n && angle > 0 {
+                                match b[m] {
+                                    b'<' => angle += 1,
+                                    b'>' => angle -= 1,
+                                    _ => {}
+                                }
+                                m += 1;
+                            }
+                            if angle == 0 {
+                                saw_turbofish = true;
+                                j = skip_ws(m);
+                            }
+                        }
+                    }
+                    if b.get(j) == Some(&b'(') {
+                        let span = &decommented[start..=j];
+                        if saw_ufcs {
+                            out.push("fully-qualified `<...Command>::new(` spelling".to_string());
+                        } else if saw_turbofish {
+                            out.push("turbofish `Command::new::<...>(&...)` spelling".to_string());
+                        } else if span != "Command::new(" {
+                            out.push(
+                                "whitespace or comment inside `Command::new(` path".to_string(),
+                            );
+                        }
+                        let arg_start = skip_ws(j + 1);
+                        if b.get(arg_start) == Some(&b'r') {
+                            let mut k = arg_start + 1;
+                            while k < n && b[k] == b'#' {
+                                k += 1;
+                            }
+                            if b.get(k) == Some(&b'"') {
+                                out.push(
+                                    "raw-string program argument `Command::new(r...)`".to_string(),
+                                );
+                            }
+                        }
+                        i = arg_start;
+                        continue;
+                    }
+                }
+            }
+            i += 7;
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Returns descriptions of every `use ... Command as ...` or
+/// `type ... = ... Command;` alias in Rust code (outside comments and
+/// string/char literals), including multiline and comment-split forms.
+fn command_alias_violations(content: &str) -> Vec<String> {
+    let stripped = tickvault_common::source_scan::strip_rust_comments_and_strings(content);
+    let b = stripped.as_bytes();
+    let n = b.len();
+    let is_ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let mut tokens: Vec<&str> = Vec::new();
+    let mut i = 0usize;
+    while i < n {
+        if b[i].is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if is_ident(b[i]) {
+            let start = i;
+            while i < n && is_ident(b[i]) {
+                i += 1;
+            }
+            tokens.push(&stripped[start..i]);
+        } else {
+            let ch_len = stripped[i..].chars().next().map_or(1, char::len_utf8);
+            tokens.push(&stripped[i..i + ch_len]);
+            i += ch_len;
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut t = 0usize;
+    while t < tokens.len() {
+        if tokens[t] == "Command" && tokens.get(t + 1) == Some(&"as") {
+            out.push("renames `Command` via `Command as ...`".to_string());
+        } else if tokens[t] == "type"
+            && let Some(name) = tokens.get(t + 1)
+            && name
+                .as_bytes()
+                .first()
+                .is_some_and(|&c| c.is_ascii_alphabetic() || c == b'_')
+        {
+            let mut k = t + 2;
+            // Skip optional generic parameters `<...>` before `=`.
+            let mut angle = 0usize;
+            while k < tokens.len() {
+                match tokens[k] {
+                    "<" => angle += 1,
+                    ">" => angle = angle.saturating_sub(1),
+                    "=" if angle == 0 => {
+                        k += 1;
+                        break;
+                    }
+                    ";" | "{" | "}" if angle == 0 => {
+                        k = tokens.len();
+                        break;
+                    }
+                    _ => {}
+                }
+                k += 1;
+            }
+            while k < tokens.len() && !matches!(tokens[k], ";" | "{" | "}") {
+                if tokens[k] == "Command" {
+                    out.push(format!(
+                        "aliases `Command` via `type {name} = ... Command;`"
+                    ));
+                    break;
+                }
+                k += 1;
+            }
+        }
+        t += 1;
+    }
+    out
+}
 
 /// SCOPE FIX #15 (2026-09-01) — the fourteenth hole, LATENT, closed before use.
 ///
@@ -4157,40 +4591,8 @@ fn command_new_is_never_written_in_a_spelling_the_spawn_scan_cannot_see() {
         // source file was silently exempt from the spelling scan.
         let content = read_scan_text(&root, &path);
         scanned += 1;
-        for marker in COMMAND_SPELLING_MARKERS {
-            if content.contains(marker) {
-                violations.push(format!("{path}: contains `{marker}`"));
-            }
-        }
-
-        // SCOPE FIX #16 (2026-09-01) — close the CLASS, not a sixth literal.
-        //
-        // Adversarial review defeated the list above with two spellings it
-        // does not enumerate and never could, because the set is infinite:
-        //
-        //     std::process::Command::\n        new("python3")   // NEWLINE
-        //     std::process::Command::/*x*/new("python3")      // COMMENT
-        //
-        // Both compile; both passed 22/22 green. Enumerating a seventh
-        // literal would lose the same race again — the lesson this file
-        // records sixteen times is that a class nobody enumerated is
-        // invisible, and invisibility reads as green.
-        //
-        // So: strip comments, delete ALL whitespace, and compare COUNTS. A
-        // call that only becomes visible AFTER normalisation is, by
-        // definition, one the raw substring scan cannot see. Counts rather
-        // than presence, so a file holding one canonical call and one
-        // evasive call is still caught.
-        let decommented = strip_rs_comments(&content);
-        let normalised: String = decommented.chars().filter(|c| !c.is_whitespace()).collect();
-        let visible = decommented.matches("Command::new(").count();
-        let actual = normalised.matches("Command::new(").count();
-        if actual > visible {
-            violations.push(format!(
-                "{path}: {} `Command::new(` call(s) written with whitespace or a \
-                 comment inside the path, so the spawn scan cannot see them",
-                actual - visible
-            ));
+        for reason in command_new_spelling_violations(&content) {
+            violations.push(format!("{path}: {reason}"));
         }
     }
     assert!(
@@ -4246,10 +4648,8 @@ fn command_is_never_aliased_past_the_spawn_scan() {
         }
         let content = read_scan_text(&root, &path);
         scanned += 1;
-        for marker in COMMAND_ALIAS_MARKERS {
-            if content.contains(marker) {
-                violations.push(format!("{path}: renames Command via `{marker}`"));
-            }
+        for reason in command_alias_violations(&content) {
+            violations.push(format!("{path}: {reason}"));
         }
     }
 
@@ -4416,7 +4816,10 @@ fn every_lambda_declares_the_rust_runtime() {
     // `.tf.json` (terraform's HCL-JSON form) is enumerated too: `*.tf` does not
     // match it, and while `.json` IS token-scanned, the token scanner is
     // provably blind to `nodejs20.x` for the word-boundary reason above.
-    let mut entries: Vec<String> = git_ls_files_including_untracked(&["*.tf", "*.tf.json"]);
+    let mut entries: Vec<String> = git_ls_files_including_untracked(&["."])
+        .into_iter()
+        .filter(|p| has_suffix_ci(p, ".tf") || has_suffix_ci(p, ".tf.json"))
+        .collect();
     entries.sort();
     entries.dedup();
 
@@ -4450,38 +4853,166 @@ fn every_lambda_declares_the_rust_runtime() {
     );
 }
 
-/// Strip `#` and `//` line comments outside double-quoted HCL strings.
-fn strip_hcl_line_comments(line: &str) -> String {
-    let bytes = line.as_bytes();
-    let mut in_str = false;
-    let mut escaped = false;
-    let mut cut = bytes.len();
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if in_str {
-            if escaped {
-                escaped = false;
-            } else if b == b'\\' {
-                escaped = true;
-            } else if b == b'"' {
-                in_str = false;
+/// Strip `#`, `//`, and single/multiline `/* ... */` HCL comments outside
+/// double-quoted strings (including `${...}` interpolations) and heredocs
+/// (`<<EOF` / `<<-EOF`), preserving newlines and replacing block-comment bytes
+/// with spaces so adjacent tokens never merge.
+fn strip_hcl_comments(body: &str) -> String {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum HclFrame {
+        String,
+        Interp(usize),
+    }
+
+    let b = body.as_bytes();
+    let n = b.len();
+    let mut out = Vec::with_capacity(n);
+    let mut stack: Vec<HclFrame> = Vec::new();
+    let mut i = 0usize;
+    while i < n {
+        if matches!(stack.last(), Some(HclFrame::String)) {
+            if b[i] == b'\\' {
+                out.push(b[i]);
+                if i + 1 < n {
+                    out.push(b[i + 1]);
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
             }
+            if b[i] == b'$' && b.get(i + 1) == Some(&b'$') {
+                out.push(b'$');
+                out.push(b'$');
+                i += 2;
+                continue;
+            }
+            if b[i] == b'$' && b.get(i + 1) == Some(&b'{') {
+                out.push(b'$');
+                out.push(b'{');
+                stack.push(HclFrame::Interp(0));
+                i += 2;
+                continue;
+            }
+            if b[i] == b'"' {
+                out.push(b'"');
+                stack.pop();
+                i += 1;
+                continue;
+            }
+            out.push(b[i]);
             i += 1;
             continue;
         }
-        if b == b'"' {
-            in_str = true;
+
+        // Line comments `#` and `//`.
+        if b[i] == b'#' || (b[i] == b'/' && b.get(i + 1) == Some(&b'/')) {
+            while i < n && b[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // HCL2 block comments `/* ... */` (non-nesting).
+        if b[i] == b'/' && b.get(i + 1) == Some(&b'*') {
+            out.push(b' ');
+            i += 2;
+            while i < n {
+                if b[i] == b'*' && b.get(i + 1) == Some(&b'/') {
+                    out.push(b' ');
+                    i += 2;
+                    break;
+                }
+                if b[i] == b'\n' {
+                    out.push(b'\n');
+                }
+                i += 1;
+            }
+            continue;
+        }
+        // Heredocs `<<MARKER` / `<<-MARKER` until closing marker line.
+        if b[i] == b'<' && b.get(i + 1) == Some(&b'<') {
+            let mut j = i + 2;
+            let indented = b.get(j) == Some(&b'-');
+            if indented {
+                j += 1;
+            }
+            let marker_start = j;
+            while j < n && (b[j].is_ascii_alphanumeric() || b[j] == b'_' || b[j] == b'-') {
+                j += 1;
+            }
+            let mut nl = j;
+            if b.get(nl) == Some(&b'\r') {
+                nl += 1;
+            }
+            if j > marker_start && b.get(nl) == Some(&b'\n') {
+                let marker = &b[marker_start..j];
+                let mut line_start = nl + 1;
+                out.extend_from_slice(&b[i..line_start]);
+                while line_start < n {
+                    let mut line_end = line_start;
+                    while line_end < n && b[line_end] != b'\n' {
+                        line_end += 1;
+                    }
+                    let next_start = if line_end < n { line_end + 1 } else { n };
+                    out.extend_from_slice(&b[line_start..next_start]);
+                    let mut body_slice = &b[line_start..line_end];
+                    if body_slice.ends_with(b"\r") {
+                        body_slice = &body_slice[..body_slice.len() - 1];
+                    }
+                    if indented {
+                        let first_non_ws = body_slice
+                            .iter()
+                            .position(|&c| c != b' ' && c != b'\t')
+                            .unwrap_or(body_slice.len());
+                        body_slice = &body_slice[first_non_ws..];
+                    }
+                    line_start = next_start;
+                    if body_slice == marker {
+                        break;
+                    }
+                }
+                i = line_start;
+                continue;
+            }
+        }
+        if b[i] == b'"' {
+            out.push(b'"');
+            stack.push(HclFrame::String);
             i += 1;
             continue;
         }
-        if b == b'#' || (b == b'/' && bytes.get(i + 1) == Some(&b'/')) {
-            cut = i;
-            break;
+        if b[i] == b'{'
+            && let Some(HclFrame::Interp(depth)) = stack.last_mut()
+        {
+            *depth += 1;
+        } else if b[i] == b'}'
+            && let Some(HclFrame::Interp(depth)) = stack.last_mut()
+        {
+            if *depth == 0 {
+                stack.pop();
+            } else {
+                *depth -= 1;
+            }
         }
+        out.push(b[i]);
         i += 1;
     }
-    line[..cut].to_string()
+    String::from_utf8(out).expect("HCL comment stripping preserves valid UTF-8")
+}
+
+/// True when a comment-stripped HCL line opens a `resource "aws_lambda_function"`
+/// block (tolerating multiple spaces/tabs left by stripped `/* ... */` comments).
+fn line_starts_lambda_resource(line: &str) -> bool {
+    let mut words = line.split_whitespace();
+    while let Some(w) = words.next() {
+        if w == "resource"
+            && let Some(next) = words.next()
+            && next.starts_with("\"aws_lambda_function\"")
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Inspects a single `.tf` or `.tf.json` file for `aws_lambda_function`
@@ -4489,7 +5020,7 @@ fn strip_hcl_line_comments(line: &str) -> String {
 fn scan_tf_lambda_runtimes(rel: &str, body: &str, required_runtime: &str) -> (usize, Vec<String>) {
     let mut resources = 0usize;
     let mut violations = Vec::new();
-    if rel.ends_with(".tf.json") {
+    if has_suffix_ci(rel, ".tf.json") {
         let Ok(doc) = serde_json::from_str::<serde_json::Value>(body) else {
             violations.push(format!("  {rel}: invalid JSON in .tf.json file"));
             return (resources, violations);
@@ -4498,14 +5029,14 @@ fn scan_tf_lambda_runtimes(rel: &str, body: &str, required_runtime: &str) -> (us
             |name: &str, obj: &serde_json::Map<String, serde_json::Value>| {
                 resources += 1;
                 match obj.get("runtime").and_then(serde_json::Value::as_str) {
-                Some(rt) if rt == required_runtime => {}
-                Some(rt) => violations.push(format!(
-                    "  {rel}: aws_lambda_function.{name} declares runtime = \"{rt}\" — not {required_runtime}"
-                )),
-                None => violations.push(format!(
-                    "  {rel}: aws_lambda_function.{name} declares NO runtime"
-                )),
-            }
+                    Some(rt) if rt == required_runtime => {}
+                    Some(rt) => violations.push(format!(
+                        "  {rel}: aws_lambda_function.{name} declares runtime = \"{rt}\" — not {required_runtime}"
+                    )),
+                    None => violations.push(format!(
+                        "  {rel}: aws_lambda_function.{name} declares NO runtime"
+                    )),
+                }
             };
         let visit_res =
             |val: &serde_json::Value,
@@ -4549,17 +5080,19 @@ fn scan_tf_lambda_runtimes(rel: &str, body: &str, required_runtime: &str) -> (us
         return (resources, violations);
     }
 
-    // Standard `.tf` HCL: strip `#`/`//` comments and brace-match the ENTIRE
-    // `resource "aws_lambda_function"` block (no fixed 60-line cap).
-    let cleaned: Vec<String> = body.lines().map(strip_hcl_line_comments).collect();
+    // Standard `.tf` HCL: strip `#`, `//`, and `/* ... */` comments and
+    // brace-match the ENTIRE `resource "aws_lambda_function"` block.
+    let stripped = strip_hcl_comments(body);
+    let cleaned: Vec<&str> = stripped.lines().collect();
+    let expected_rhs = format!("\"{required_runtime}\"");
     for (i, line) in cleaned.iter().enumerate() {
-        if !line.contains("resource \"aws_lambda_function\"") {
+        if !line_starts_lambda_resource(line) {
             continue;
         }
         resources += 1;
         let mut depth: i32 = 0;
         let mut entered = false;
-        let mut runtime: Option<String> = None;
+        let mut runtimes: Vec<String> = Vec::new();
         for probe in cleaned.iter().skip(i) {
             let mut in_str = false;
             let mut escaped = false;
@@ -4589,20 +5122,24 @@ fn scan_tf_lambda_runtimes(rel: &str, body: &str, required_runtime: &str) -> (us
                 && lhs.trim() == "runtime"
                 && !rhs.trim_start().starts_with('=')
             {
-                runtime = Some(probe.trim().to_string());
+                runtimes.push(rhs.trim().to_string());
             }
             if entered && depth <= 0 {
                 break;
             }
         }
-        match runtime {
-            Some(decl) if decl.contains(required_runtime) => {}
-            Some(decl) => violations.push(format!(
-                "  {rel}: aws_lambda_function declares {decl} — not {required_runtime}"
-            )),
-            None => violations.push(format!(
+        if runtimes.is_empty() {
+            violations.push(format!(
                 "  {rel}: aws_lambda_function declares NO runtime within its block"
-            )),
+            ));
+        } else {
+            for rhs in runtimes {
+                if rhs != expected_rhs {
+                    violations.push(format!(
+                        "  {rel}: aws_lambda_function declares runtime = {rhs} — not {required_runtime}"
+                    ));
+                }
+            }
         }
     }
     (resources, violations)
@@ -4624,6 +5161,14 @@ fn test_tf_json_and_deep_hcl_lambda_runtime_bypasses_are_caught() {
     let (res, viols) = scan_tf_lambda_runtimes("infra/sneaky.tf.json", bad_json, "provided.al2023");
     assert_eq!(res, 1);
     assert_eq!(viols.len(), 1, "must catch nodejs20.x inside .tf.json");
+    let (res_upper, viols_upper) =
+        scan_tf_lambda_runtimes("infra/sneaky.TF.JSON", bad_json, "provided.al2023");
+    assert_eq!(res_upper, 1);
+    assert_eq!(
+        viols_upper.len(),
+        1,
+        "must catch .TF.JSON case-insensitively"
+    );
 
     let mut deep_hcl = String::from("resource \"aws_lambda_function\" \"deep\" {\n");
     for n in 0..80 {
@@ -4640,6 +5185,89 @@ fn test_tf_json_and_deep_hcl_lambda_runtime_bypasses_are_caught() {
         viols3.len(),
         1,
         "commented provided.al2023 must not hide python3.12"
+    );
+
+    // HCL `/* ... */` block comments must be stripped so they can neither
+    // smuggle a fake `provided.al2023` nor prematurely close braces via `/* } */`,
+    // while `/*` inside strings or heredocs must never swallow real resources.
+    let block_comment_smuggle = concat!(
+        "resource /* sneaky */ \"aws_lambda_function\" \"block_comment\" {\n",
+        "  runtime = \"nodejs20.x\"\n",
+        "  /*\n",
+        "  runtime = \"provided.al2023\"\n",
+        "  */\n",
+        "}\n",
+    );
+    let (res4, viols4) =
+        scan_tf_lambda_runtimes("infra/block.tf", block_comment_smuggle, "provided.al2023");
+    assert_eq!(res4, 1);
+    assert_eq!(
+        viols4.len(),
+        1,
+        "multiline /* runtime = provided.al2023 */ must not hide nodejs20.x"
+    );
+
+    let block_comment_brace = concat!(
+        "resource \"aws_lambda_function\" \"brace_smuggle\" {\n",
+        "  /* } */\n",
+        "  runtime = \"nodejs20.x\"\n",
+        "}\n",
+    );
+    let (res5, viols5) =
+        scan_tf_lambda_runtimes("infra/brace.tf", block_comment_brace, "provided.al2023");
+    assert_eq!(res5, 1);
+    assert_eq!(
+        viols5.len(),
+        1,
+        "/* }} */ must not close the resource block before runtime = nodejs20.x"
+    );
+
+    let commented_out_resource = concat!(
+        "/*\n",
+        "resource \"aws_lambda_function\" \"commented_out\" {\n",
+        "  runtime = \"nodejs20.x\"\n",
+        "}\n",
+        "*/\n",
+    );
+    let (res6, viols6) = scan_tf_lambda_runtimes(
+        "infra/commented.tf",
+        commented_out_resource,
+        "provided.al2023",
+    );
+    assert_eq!(res6, 0, "block-commented resource must not be counted");
+    assert!(viols6.is_empty());
+
+    let wildcard_str_and_heredoc = concat!(
+        "locals {\n",
+        "  arn = \"${aws_s3_bucket.cold.arn}/*\"\n",
+        "  doc = <<-EOT\n",
+        "    path /* not a comment\n",
+        "  EOT\n",
+        "}\n",
+        "resource \"aws_lambda_function\" \"after_wildcard\" {\n",
+        "  runtime = \"nodejs20.x\"\n",
+        "}\n",
+    );
+    let (res7, viols7) =
+        scan_tf_lambda_runtimes("infra/wild.tf", wildcard_str_and_heredoc, "provided.al2023");
+    assert_eq!(
+        res7, 1,
+        "`/*` inside strings or heredocs must not open a block comment and hide later resources"
+    );
+    assert_eq!(viols7.len(), 1);
+
+    let clean_rust_lambda = concat!(
+        "/* comment with /* */",
+        "\nresource \"aws_lambda_function\" \"ok\" {\n",
+        "  /* inline comment */ runtime = \"provided.al2023\" /* trailing */\n",
+        "}\n",
+    );
+    let (res8, viols8) =
+        scan_tf_lambda_runtimes("infra/ok.tf", clean_rust_lambda, "provided.al2023");
+    assert_eq!(res8, 1);
+    assert!(
+        viols8.is_empty(),
+        "valid Rust lambda with HCL block comments must stay clean: {viols8:?}"
     );
 }
 
@@ -5272,4 +5900,173 @@ fn brew_scan_self_test() {
             "self-test: {prose:?} is not a brew invocation"
         );
     }
+}
+
+#[test]
+fn command_spelling_and_alias_detector_bites() {
+    // Positive cases for `command_new_spelling_violations`: turbofish,
+    // whitespace/newlines/comments inside the path, UFCS, and raw-string args.
+    for evasive in [
+        r#"Command::new::<&str>("node")"#,
+        r#"Command::new::<&'static str>("git")"#,
+        r#"Command::new::/*c*/<&str>("git")"#,
+        r#"Command ::new("git")"#,
+        r#"Command:: new("git")"#,
+        r#"Command::new ("git")"#,
+        "Command::new\n    (\"git\")",
+        "Command::\n    new(\"git\")",
+        r#"Command::/*x*/new("git")"#,
+        r#"<std::process::Command>::new("git")"#,
+        r#"<std::process::Command >::new("git")"#,
+        "Command::new(r\"git\")",
+        "Command::new(r#\"git\"#)",
+        "Command::new(\n    r#\"git\"#\n)",
+    ] {
+        assert!(
+            !command_new_spelling_violations(evasive).is_empty(),
+            "spelling detector must bite on evasive form: {evasive}"
+        );
+    }
+
+    // Negative cases for `command_new_spelling_violations`: canonical forms,
+    // comments, string literals, and unrelated types.
+    for clean in [
+        r#"Command::new("git")"#,
+        "Command::new(\n    \"git\",\n)",
+        "Command::new(program)",
+        "Command::new(r)",
+        r#"// Command::new::<&str>("node")"#,
+        r#"/* Command::new::<&str>("node") */"#,
+        r#"let s = "Command::new::<&str>(\"node\")";"#,
+        r##"let s = r#"Command::new::<&str>("node")"#;"##,
+        r#"MyCommand::new::<&str>("git")"#,
+    ] {
+        assert!(
+            command_new_spelling_violations(clean).is_empty(),
+            "spelling detector must not false-positive on: {clean}"
+        );
+    }
+
+    // Positive cases for `command_alias_violations`: single-line and multiline
+    // `use ... Command as ...` and `type ... = ... Command;`.
+    for alias in [
+        "use std::process::Command as C;",
+        "use std::process::{Command as C, Stdio};",
+        "use std::process::{\n    Command as C,\n};",
+        "use std::process::Command\n    as Runner;",
+        "use std::process::Command /* c */ as C;",
+        "pub use tokio::process::Command as TokioCmd;",
+        "type Sh = std::process::Command;",
+        "type Sh =\n    std::process::Command;",
+        "type Sh = Command;",
+        "pub type Sh = /*c*/ tokio::process::Command;",
+    ] {
+        assert!(
+            !command_alias_violations(alias).is_empty(),
+            "alias detector must bite on: {alias}"
+        );
+    }
+
+    // Negative cases for `command_alias_violations`: unaliased imports,
+    // lookalike type names, comments, and string literals (including real
+    // test fixtures in sibling guard tests).
+    for clean in [
+        "use std::process::Command;",
+        "type DialedDepthCommands = Vec<DialedDepthCommand>;",
+        r#"let fixture = "use std::process::{\n    Command as C,\n};";"#,
+        "// type Sh = std::process::Command;",
+        "/* use std::process::Command as C; */",
+        r#"let s = "type Sh = Command;";"#,
+    ] {
+        assert!(
+            command_alias_violations(clean).is_empty(),
+            "alias detector must not false-positive on: {clean}"
+        );
+    }
+}
+
+#[test]
+fn evasion_hardening_detector_bites() {
+    let banned = banned_token();
+
+    // 1. Spawn extractor catches turbofish, multiline, comment-split, UFCS,
+    //    and raw-string invocations of banned runtimes.
+    for evasive in [
+        format!(r#"Command::new::<&str>("{banned}")"#),
+        format!("Command::new\n    (\"{banned}\")"),
+        format!("Command::/*c*/new(\"{banned}\")"),
+        format!(r#"<std::process::Command>::new("{banned}")"#),
+        format!("Command::new(r#\"{banned}\"#)"),
+    ] {
+        assert!(
+            !rust_spawn_violations(&evasive).is_empty(),
+            "rust_spawn_violations must bite on: {evasive}"
+        );
+    }
+    assert!(
+        rust_spawn_violations(&format!(r#"let s = "Command::new::<&str>(\"{banned}\")";"#))
+            .is_empty(),
+        "string literal data must not trigger rust_spawn_violations"
+    );
+
+    // 2. Non-literal spawn counter catches evasive spellings on variable args
+    //    and ignores literals, comments, and strings.
+    for evasive in [
+        "Command::new(program)",
+        "Command::new::<&str>(program)",
+        "Command::new\n    (program)",
+        "Command::/*c*/new(program)",
+        "<std::process::Command>::new(program)",
+    ] {
+        assert_eq!(
+            non_literal_spawn_count(evasive),
+            1,
+            "non_literal_spawn_count must bite on: {evasive}"
+        );
+    }
+    for clean in [
+        r#"Command::new("git")"#,
+        r#"Command::new::<&str>("git")"#,
+        "Command::new(r#\"git\"#)",
+        r#"let s = "Command::new(program)";"#,
+        "// Command::new(program)",
+    ] {
+        assert_eq!(
+            non_literal_spawn_count(clean),
+            0,
+            "non_literal_spawn_count must be 0 for: {clean}"
+        );
+    }
+
+    // 3. `env -S KEY=VAL ...` shebangs (including `-u`/`-C` arg flags).
+    assert_eq!(
+        shebang_runtime("tool", "#!/usr/bin/env -S NODE_ENV=prod FOO=1 node\n"),
+        Some("node".to_string())
+    );
+    assert_eq!(
+        shebang_runtime("tool", "#!/usr/bin/env -S -u PATH FOO=bar deno run\n"),
+        Some("deno".to_string())
+    );
+    assert_eq!(shebang_runtime("tool", "#!/usr/bin/env -S FOO=1\n"), None);
+    assert_eq!(
+        shebang_inline_payload("#!/usr/bin/env -S FOO=1 BAR=2 bash -c \"node app.js\"\n"),
+        Some("node app.js".to_string())
+    );
+    assert_eq!(
+        shebang_inline_payload("#!/usr/bin/env -S -u PATH FOO=1 sh -ec 'npm ci'\n"),
+        Some("npm ci".to_string())
+    );
+    assert_eq!(
+        shebang_inline_payload("#!/usr/bin/env -S FOO=1 bash -euo pipefail\n"),
+        None
+    );
+
+    // 4. `.github/actions/**` and case-insensitive YAML extensions.
+    assert!(is_ci_yaml_path(".github/workflows/ci.yml"));
+    assert!(is_ci_yaml_path(".github/workflows/ci.YAML"));
+    assert!(is_ci_yaml_path(".github/actions/setup/action.yml"));
+    assert!(is_ci_yaml_path(".github/actions/nested/action.YAML"));
+    assert!(!is_ci_yaml_path(".github/dependabot.yml"));
+    assert!(!is_ci_yaml_path(".github/actions/README.md"));
+    assert!(!is_ci_yaml_path("deploy/ci.yml"));
 }

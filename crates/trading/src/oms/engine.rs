@@ -598,11 +598,7 @@ impl OrderManagementSystem {
         });
         self.state_revision = self.state_revision.wrapping_add(1);
         metrics::gauge!("tv_oms_halted").set(1.0);
-        metrics::counter!(
-            "tv_oms_halt_engaged_total",
-            "cause" => halt_cause_slug(cause),
-        )
-        .increment(1);
+        validation::record_halt_engaged_metric(cause);
         true
     }
 
@@ -681,7 +677,7 @@ impl OrderManagementSystem {
         } else {
             debug!(reason, "order-readiness refusal (already latched)");
         }
-        metrics::counter!("tv_order_readiness_refusals_total", "reason" => reason).increment(1);
+        validation::record_readiness_refusal_metric(&refusal);
         Err(OmsError::OrderReadinessRefused { reason })
     }
 
@@ -1134,13 +1130,17 @@ impl OrderManagementSystem {
     /// `self.order_no_aliases` (populated when Dhan's live feed reports a
     /// broker order number differing from the REST placement ID).
     fn resolve_canonical_order_id<'a>(&'a self, order_id: &'a str) -> &'a str {
-        if self.orders.contains_key(order_id) {
-            order_id
-        } else {
-            self.order_no_aliases
-                .get(order_id)
-                .map_or(order_id, String::as_str)
+        let mut current = order_id;
+        for _ in 0..4 {
+            if self.orders.contains_key(current) || self.super_orders.contains_key(current) {
+                return current;
+            }
+            match self.order_no_aliases.get(current) {
+                Some(next) if next.as_str() != current => current = next.as_str(),
+                _ => return current,
+            }
         }
+        current
     }
 
     pub async fn modify_order(
@@ -1802,146 +1802,32 @@ impl OrderManagementSystem {
             &dhan_orders,
         );
 
-        // Apply corrections (status + fill data).
-        //
-        // M2 terminal-regression guard (2026-07-14, refined per refuter B1):
-        // the broker GET snapshot can be STALER than local state (a fill
-        // event already applied locally), so a correction whose LOCAL status
-        // is terminal NEVER changes `order.status` — a raw assign would
-        // regress a terminal order (e.g. local Traded reverted to
-        // PartTraded) bypassing the state machine. The update's FILL fields
-        // (traded_qty / avg_traded_price) DO apply even on terminal orders:
-        // the broker's fill accounting is authoritative and dropping it
-        // would lose fill data (B1). The skip counter fires ONLY when a
-        // status change was actually suppressed (broker status != local
-        // status). Routing corrections through the state machine proper is
-        // the umbrella follow-up. Non-terminal corrections apply as before.
+        let invalid_status_ids = validation::collect_invalid_reconcile_status_ids(
+            &self.orders,
+            &self.order_no_aliases,
+            &dhan_orders,
+        );
+        let now_us = now_epoch_us();
         let mut skipped_local_terminal: u64 = 0;
         let mut reconciled_any = false;
         for update in updates {
             if let Some(mut order) = self.orders.get_mut(&update.order_id) {
                 reconciled_any = true;
-                // C8 (fix-round 2026-07-14, honest envelope): an UPWARD
-                // traded_qty correction here raises the delta baseline
-                // WITHOUT emitting a FillEvent — the missed fill can never
-                // reach `record_fill` afterwards (any later WS redelivery
-                // computes delta 0). Loud until the pre-live follow-up
-                // (reconcile-emitted FillEvents) lands — see
-                // `.claude/rules/project/order-runtime-dryrun.md` §3.
-                // Fires for terminal AND non-terminal orders (the terminal
-                // guard below still applies the fill fields, so the swallow
-                // class is identical).
-                if update.traded_qty > order.traded_qty {
-                    error!(
-                        code = ErrorCode::OmsGapReconciliation.code_str(),
-                        order_id = %update.order_id,
-                        local_qty = order.traded_qty,
-                        broker_qty = update.traded_qty,
-                        "OMS-GAP-02: reconcile corrected traded_qty UPWARD — the \
-                         missed fill delta is SWALLOWED (no FillEvent); the risk \
-                         book diverges from the broker until manually corrected \
-                         (pre-live follow-up: reconcile-emitted fills)"
-                    );
+                let prior_invalid = invalid_status_ids.contains(&update.order_id);
+                if validation::apply_reconcile_update(&mut order, &update, now_us, prior_invalid) {
+                    skipped_local_terminal = skipped_local_terminal.saturating_add(1);
                 }
-                if order.is_terminal() {
-                    let status_suppressed = order.status != update.status;
-                    if update.traded_qty > order.traded_qty {
-                        order.traded_qty = update.traded_qty;
-                        if update.avg_traded_price.is_finite() && update.avg_traded_price > 0.0 {
-                            order.avg_traded_price = update.avg_traded_price;
-                        }
-                        order.clear_booked_baseline();
-                    } else if update.traded_qty == order.traded_qty
-                        && update.avg_traded_price.is_finite()
-                        && update.avg_traded_price > 0.0
-                    {
-                        order.avg_traded_price = update.avg_traded_price;
-                        order.clear_booked_baseline();
-                    }
-                    order.updated_at_us = now_epoch_us();
-                    if status_suppressed {
-                        counter!(
-                            "tv_oms_reconcile_corrections_skipped_total",
-                            "reason" => "local_terminal"
-                        )
-                        .increment(1);
-                        skipped_local_terminal = skipped_local_terminal.saturating_add(1);
-                    } else {
-                        // Statuses agree — the fill-only correction was
-                        // fully consumed; nothing was suppressed.
-                        order.needs_reconciliation = false;
-                    }
-                    continue;
-                }
-                // Downward-copy guard (2026-07-18 — direction (a) of the
-                // order-runtime-dryrun.md §3 third landmine, closing the
-                // post-#1562 MANDATORY PRE-LIVE follow-up; mirrors the C2
-                // WS-side monotone guard in `apply_fill_fields`): the M2
-                // comment above declares the broker GET snapshot can be
-                // STALER than local state, so a snapshot reporting
-                // traded_qty BELOW the locally-recorded cumulative must
-                // NOT lower the fill-delta baseline — a later WS
-                // (re)delivery of the true cumulative would compute a
-                // positive qty_delta in extract_fill_delta → a SECOND
-                // FillEvent for fills already booked → RiskEngine
-                // double-count. Must run BEFORE any `order.status` mutation so
-                // a stale snapshot cannot regress status or evict a live order
-                // from `OrderBook::active` on `OrderMut::drop`.
-                if update.traded_qty < order.traded_qty {
-                    error!(
-                        code = ErrorCode::OmsGapReconciliation.code_str(),
-                        order_id = %update.order_id,
-                        local_qty = order.traded_qty,
-                        broker_qty = update.traded_qty,
-                        local_status = ?order.status,
-                        broker_status = ?update.status,
-                        "OMS-GAP-02: stale broker snapshot reported traded_qty \
-                         below the locally-recorded cumulative — downward copy \
-                         refused on non-terminal order; status and fill-delta \
-                         baseline preserved (a lowered baseline would double-emit \
-                         a FillEvent on the next WS redelivery)"
-                    );
-                    order.needs_reconciliation = true;
-                    order.updated_at_us = now_epoch_us();
-                    continue;
-                }
-                let status_valid = order.status == update.status
-                    || is_valid_transition(order.status, update.status);
-                if status_valid {
-                    order.status = update.status;
-                } else {
-                    warn!(
-                        code = ErrorCode::OmsGapReconciliation.code_str(),
-                        order_id = %update.order_id,
-                        local_status = ?order.status,
-                        broker_status = ?update.status,
-                        "OMS-GAP-02: reconcile rejected invalid status regression \
-                         on non-terminal order — preserving local status and \
-                         keeping needs_reconciliation=true"
-                    );
-                }
-                order.traded_qty = update.traded_qty;
-                let price_valid = update.avg_traded_price.is_finite()
-                    && (update.avg_traded_price > 0.0
-                        || (update.traded_qty == 0 && update.avg_traded_price == 0.0));
-                if price_valid {
-                    order.avg_traded_price = update.avg_traded_price;
-                    order.clear_booked_baseline();
-                    order.needs_reconciliation = !status_valid;
-                } else {
-                    warn!(
-                        code = ErrorCode::OmsGapReconciliation.code_str(),
-                        order_id = %update.order_id,
-                        broker_qty = update.traded_qty,
-                        broker_avg_price = update.avg_traded_price,
-                        local_avg_price = order.avg_traded_price,
-                        "OMS-GAP-02: broker reconcile snapshot reported invalid \
-                         avg_traded_price for filled order — preserving local \
-                         avg_traded_price and keeping needs_reconciliation=true"
-                    );
-                    order.needs_reconciliation = true;
-                }
-                order.updated_at_us = now_epoch_us();
+            }
+        }
+        // Keep `needs_reconciliation` sticky for any tracked order that carried
+        // an unparsable or invalidly-regressed broker status in this snapshot,
+        // even when no `ReconciliationUpdate` was emitted (e.g. unknown status
+        // alone or a duplicate valid row matching local state).
+        for id in &invalid_status_ids {
+            if let Some(mut order) = self.orders.get_mut(id) {
+                order.needs_reconciliation = true;
+                order.updated_at_us = now_us;
+                reconciled_any = true;
             }
         }
         if reconciled_any {
@@ -2487,6 +2373,8 @@ impl OrderManagementSystem {
                     .to_owned(),
             });
         }
+        let canonical_id = self.resolve_canonical_order_id(order_id).to_owned();
+        let order_id = canonical_id.as_str();
 
         // Step 0: registry lookup + gates (copy out to end the borrow).
         let (
@@ -2720,6 +2608,8 @@ impl OrderManagementSystem {
                     .to_owned(),
             });
         }
+        let canonical_id = self.resolve_canonical_order_id(order_id).to_owned();
+        let order_id = canonical_id.as_str();
 
         // Step 0: registry lookup + the naked-leg race gate.
         let entry_status_raw = self
@@ -3390,7 +3280,7 @@ impl OrderManagementSystem {
         // LIVE-EXIT-ARM
         let access_token = self.budget_back_on_token_err(self.token_provider.get_access_token())?;
 
-        let (verdict, probe_avg_price) = if is_super {
+        let (verdict, probe_traded_qty, probe_avg_price) = if is_super {
             // ONE batched list GET serves ALL tracked supers (no per-ID
             // super GET exists — Verified V7).
             match self
@@ -3400,7 +3290,11 @@ impl OrderManagementSystem {
             {
                 Ok(list) => {
                     self.refresh_super_registry(&list);
-                    match list.iter().rev().find(|r| r.order_id == order_id) {
+                    match list
+                        .iter()
+                        .rev()
+                        .find(|r| self.resolve_canonical_order_id(&r.order_id) == order_id)
+                    {
                         Some(resp) => {
                             let quantity = self
                                 .super_orders
@@ -3417,6 +3311,7 @@ impl OrderManagementSystem {
                                     elapsed_secs,
                                     deadline_secs,
                                 ),
+                                Some(resp.filled_qty),
                                 Some(resp.average_traded_price),
                             )
                         }
@@ -3424,6 +3319,7 @@ impl OrderManagementSystem {
                             ExecutionVerdict::Unknown {
                                 raw_status: exit_rules::VERIFY_RAW_NOT_IN_SUPER_LIST.to_owned(),
                             },
+                            None,
                             None,
                         ),
                     }
@@ -3434,6 +3330,7 @@ impl OrderManagementSystem {
                         ExecutionVerdict::Unknown {
                             raw_status: "UNPARSABLE_RESPONSE_BODY".to_owned(),
                         },
+                        None,
                         None,
                     )
                 }
@@ -3475,6 +3372,7 @@ impl OrderManagementSystem {
                             elapsed_secs,
                             deadline_secs,
                         ),
+                        Some(traded_qty),
                         Some(avg_price),
                     )
                 }
@@ -3485,6 +3383,7 @@ impl OrderManagementSystem {
                             raw_status: "UNPARSABLE_RESPONSE_BODY".to_owned(),
                         },
                         None,
+                        None,
                     )
                 }
                 Err(err) => return Err(err),
@@ -3494,6 +3393,7 @@ impl OrderManagementSystem {
         self.apply_verify_verdict(
             order_id,
             &verdict,
+            probe_traded_qty,
             probe_avg_price,
             elapsed_secs,
             deadline_secs,
@@ -3504,7 +3404,8 @@ impl OrderManagementSystem {
     /// Read accessor for the super-order registry (dispatcher + tests) —
     /// also the always-resend source for the current trailing jump.
     pub fn super_order(&self, entry_order_id: &str) -> Option<&ManagedSuperOrder> {
-        self.super_orders.get(entry_order_id)
+        self.super_orders
+            .get(self.resolve_canonical_order_id(entry_order_id))
     }
 
     /// Returns all tracked super-order entry IDs matching `(security_id, exchange_segment)`
@@ -3910,7 +3811,17 @@ impl OrderManagementSystem {
     fn refresh_super_registry(&mut self, list: &[DhanSuperOrderResponse]) {
         let now_us = now_epoch_us();
         for resp in list {
-            let Some(so) = self.super_orders.get_mut(&resp.order_id) else {
+            let mut canonical_id = resp.order_id.as_str();
+            for _ in 0..4 {
+                if self.super_orders.contains_key(canonical_id) {
+                    break;
+                }
+                match self.order_no_aliases.get(canonical_id) {
+                    Some(next) if next.as_str() != canonical_id => canonical_id = next.as_str(),
+                    _ => break,
+                }
+            }
+            let Some(so) = self.super_orders.get_mut(canonical_id) else {
                 continue;
             };
             // Entry raw status: the ENTRY_LEG detail when present, else the
@@ -3947,6 +3858,7 @@ impl OrderManagementSystem {
         &mut self,
         order_id: &str,
         verdict: &ExecutionVerdict,
+        probe_traded_qty: Option<i64>,
         probe_avg_price: Option<f64>,
         elapsed_secs: u64,
         deadline_secs: u64,
@@ -3959,6 +3871,7 @@ impl OrderManagementSystem {
                     let (mutated, flagged_reconcile) = validation::apply_verify_fill_mutation(
                         &mut order,
                         verdict,
+                        probe_traded_qty,
                         probe_avg_price,
                         &mut self.pending_verify_fills,
                     );
@@ -3979,6 +3892,7 @@ impl OrderManagementSystem {
                     let (mutated, _) = validation::apply_verify_fill_mutation(
                         &mut order,
                         verdict,
+                        probe_traded_qty,
                         probe_avg_price,
                         &mut self.pending_verify_fills,
                     );
@@ -4048,9 +3962,18 @@ impl OrderManagementSystem {
             }
             ExecutionVerdict::Terminal { status } => {
                 if let Some(mut order) = self.orders.get_mut(order_id) {
-                    if order.status != *status {
+                    let (mutated, flagged_reconcile) = validation::apply_verify_fill_mutation(
+                        &mut order,
+                        verdict,
+                        probe_traded_qty,
+                        probe_avg_price,
+                        &mut self.pending_verify_fills,
+                    );
+                    state_changed |= mutated;
+                    if !flagged_reconcile && order.status != *status {
                         if is_valid_transition(order.status, *status) {
                             order.status = *status;
+                            state_changed = true;
                         } else if *status == OrderStatus::Closed && order.is_terminal() {
                             // Super top-level CLOSED after the entry already
                             // sealed terminal — the ManagedSuperOrder registry
@@ -4084,7 +4007,7 @@ impl OrderManagementSystem {
             });
         state.attempts = state.attempts.saturating_add(1);
         state.last_verdict_label = label;
-        counter!("tv_exit_verify_probes_total", "outcome" => label).increment(1);
+        validation::record_verify_probe_metric(label);
     }
 }
 
@@ -4591,17 +4514,6 @@ enum EngineAction {
     /// already fired its own operator alert — e.g. DH-904 ladder exhaustion, so
     /// only ONE Telegram per decision; F-E fix).
     PassThroughSilent,
-}
-
-/// Static metric-label slug for a halt cause.
-fn halt_cause_slug(cause: &'static str) -> &'static str {
-    match cause {
-        "DH-901" => "dh901",
-        "DH-902" => "dh902",
-        "DH-903" => "dh903",
-        "DATA-810" => "data810",
-        _ => "other",
-    }
 }
 
 /// Static operation label for a metric/alert.

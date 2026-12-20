@@ -349,60 +349,64 @@ impl TradingCalendar {
         const MARKET_CLOSE_SEC_OF_DAY_IST: i64 = 16 * 3600;
         const SECONDS_PER_DAY: i64 = 86_400;
 
-        let ist_secs = from_unix_secs.saturating_add(i64::from(IST_UTC_OFFSET_SECONDS));
+        fn earlier_open(a: Option<i64>, b: Option<i64>) -> Option<i64> {
+            match (a, b) {
+                (Some(x), Some(y)) => Some(x.min(y)),
+                (Some(x), None) | (None, Some(x)) => Some(x),
+                (None, None) => None,
+            }
+        }
+
+        let ist_secs = from_unix_secs.checked_add(i64::from(IST_UTC_OFFSET_SECONDS))?;
         let ist_day_index = ist_secs.div_euclid(SECONDS_PER_DAY);
         let ist_secs_of_day = ist_secs.rem_euclid(SECONDS_PER_DAY);
 
         // Convert IST day index back to NaiveDate (epoch 1970-01-01).
         let today_ist = NaiveDate::from_num_days_from_ce_opt(
-            (ist_day_index + 719_163) // days from CE epoch to UNIX epoch = 719_162; +1 for inclusive
+            ist_day_index
+                .checked_add(719_163)? // days from CE epoch to UNIX epoch = 719_162; +1 for inclusive
                 .try_into()
                 .ok()?,
         )?;
 
-        // Wave-12: if today has a configured Muhurat session, wake for its open
-        // (or return 0 if we are currently inside it) rather than sleeping past
-        // Diwali Muhurat until the next regular weekday 09:00 open.
+        // Wave-12 + Wave-33: evaluate regular [09:00, 16:00) and configured
+        // Muhurat [m_start, m_end) symmetrically on today_ist so a regular
+        // weekday with a pre-09:00 or post-close Muhurat wakes at whichever
+        // session opens earliest (or returns 0 if already inside either).
+        let is_regular_today = self.is_trading_day(today_ist);
         let muhurat_today = self.muhurat_session_secs(today_ist);
-        if let Some((m_start, m_end)) = muhurat_today {
-            let m_start_i = i64::from(m_start);
-            let m_end_i = i64::from(m_end);
-            if (m_start_i..m_end_i).contains(&ist_secs_of_day) {
-                return Some(0);
-            }
-            if ist_secs_of_day < m_start_i
-                && !(ist_secs_of_day < MARKET_CLOSE_SEC_OF_DAY_IST
-                    && self.is_trading_day(today_ist))
-            {
-                return u64::try_from(m_start_i - ist_secs_of_day).ok();
-            }
+        let in_regular_today = is_regular_today
+            && (MARKET_OPEN_SEC_OF_DAY_IST..MARKET_CLOSE_SEC_OF_DAY_IST).contains(&ist_secs_of_day);
+        let in_muhurat_today = muhurat_today
+            .is_some_and(|(s, e)| (i64::from(s)..i64::from(e)).contains(&ist_secs_of_day));
+        if in_regular_today || in_muhurat_today {
+            return Some(0);
         }
 
-        // If today is a regular trading day:
-        // - before 09:00 IST -> sleep until 09:00 IST today,
-        // - within [09:00, 16:00) IST -> market is open right now (return 0; do NOT skip to tomorrow).
-        if self.is_trading_day(today_ist) {
-            if ist_secs_of_day < MARKET_OPEN_SEC_OF_DAY_IST {
-                let secs = MARKET_OPEN_SEC_OF_DAY_IST - ist_secs_of_day;
-                return u64::try_from(secs).ok();
-            }
-            if ist_secs_of_day < MARKET_CLOSE_SEC_OF_DAY_IST {
-                return Some(0);
-            }
+        let next_regular_today = (is_regular_today && ist_secs_of_day < MARKET_OPEN_SEC_OF_DAY_IST)
+            .then_some(MARKET_OPEN_SEC_OF_DAY_IST);
+        let next_muhurat_today = muhurat_today
+            .map(|(s, _)| i64::from(s))
+            .filter(|&m_start| ist_secs_of_day < m_start);
+        if let Some(next_open_today) = earlier_open(next_regular_today, next_muhurat_today) {
+            return u64::try_from(next_open_today - ist_secs_of_day).ok();
         }
 
         // Otherwise, find the earliest regular trading day OR configured Muhurat
-        // session strictly after today (bounded to 14 calendar days).
+        // session strictly after today (bounded to 14 calendar days). If a future
+        // weekday also has a pre-09:00 Muhurat session, wake for the earlier open.
         const MAX_LOOKAHEAD_DAYS: u32 = 14;
         let mut candidate = today_ist.succ_opt()?;
         let mut chosen: Option<(NaiveDate, i64)> = None;
         for _ in 0..MAX_LOOKAHEAD_DAYS {
-            if self.is_trading_day(candidate) {
-                chosen = Some((candidate, MARKET_OPEN_SEC_OF_DAY_IST));
-                break;
-            }
-            if let Some((m_start, _)) = self.muhurat_session_secs(candidate) {
-                chosen = Some((candidate, i64::from(m_start)));
+            let regular_open = self
+                .is_trading_day(candidate)
+                .then_some(MARKET_OPEN_SEC_OF_DAY_IST);
+            let muhurat_open = self
+                .muhurat_session_secs(candidate)
+                .map(|(m_start, _)| i64::from(m_start));
+            if let Some(open_sec) = earlier_open(regular_open, muhurat_open) {
+                chosen = Some((candidate, open_sec));
                 break;
             }
             candidate = candidate.succ_opt()?;
@@ -1789,5 +1793,76 @@ mod tests {
         let other_sat = NaiveDate::from_ymd_opt(2026, 1, 10).unwrap();
         assert!(cal.is_mock_trading_day(mock_sat));
         assert!(!cal.is_mock_trading_day(other_sat));
+    }
+
+    #[test]
+    fn test_secs_until_next_market_open_weekday_pre_0900_and_evening_muhurat() {
+        let mut config = make_test_config();
+        config.muhurat_trading_dates = vec![
+            // Regular Wednesday 2026-11-18 with a pre-09:00 Muhurat window.
+            MuhuratTradingEntry {
+                date: "2026-11-18".to_string(),
+                name: "Early Weekday Muhurat".to_string(),
+                session_start_ist: "07:30".to_string(),
+                session_end_ist: "08:30".to_string(),
+            },
+            // Regular Thursday 2026-11-19 with an evening Muhurat window.
+            MuhuratTradingEntry {
+                date: "2026-11-19".to_string(),
+                name: "Evening Weekday Muhurat".to_string(),
+                session_start_ist: "18:00".to_string(),
+                session_end_ist: "19:15".to_string(),
+            },
+        ];
+        let cal = TradingCalendar::from_config(&config).unwrap();
+        let tue = NaiveDate::from_ymd_opt(2026, 11, 17).unwrap();
+        let wed = NaiveDate::from_ymd_opt(2026, 11, 18).unwrap();
+        let thu = NaiveDate::from_ymd_opt(2026, 11, 19).unwrap();
+
+        // Lookahead from Tue 16:00 IST -> wakes Wed 07:30 Muhurat (15h30m), not 09:00!
+        assert_eq!(
+            cal.secs_until_next_market_open(ist_unix(tue, 16, 0, 0)),
+            Some(15 * 3_600 + 30 * 60)
+        );
+        // Same-day pre-09:00 Muhurat on regular Wed:
+        // 07:00 -> 1_800s (07:30), 07:30 -> 0s, 08:30 -> 1_800s (09:00 regular open).
+        assert_eq!(
+            cal.secs_until_next_market_open(ist_unix(wed, 7, 0, 0)),
+            Some(30 * 60)
+        );
+        assert_eq!(
+            cal.secs_until_next_market_open(ist_unix(wed, 7, 30, 0)),
+            Some(0)
+        );
+        assert_eq!(
+            cal.secs_until_next_market_open(ist_unix(wed, 8, 30, 0)),
+            Some(30 * 60)
+        );
+        // Lookahead from Wed 16:00 IST -> wakes Thu 09:00 regular open (17h), not 18:00!
+        assert_eq!(
+            cal.secs_until_next_market_open(ist_unix(wed, 16, 0, 0)),
+            Some(17 * 3_600)
+        );
+        // Same-day evening Muhurat on regular Thu:
+        // 08:00 -> 3_600s (09:00), 16:00 -> 7_200s (18:00), 18:30 -> 0s, 19:15 -> Fri 09:00.
+        assert_eq!(
+            cal.secs_until_next_market_open(ist_unix(thu, 8, 0, 0)),
+            Some(3_600)
+        );
+        assert_eq!(
+            cal.secs_until_next_market_open(ist_unix(thu, 16, 0, 0)),
+            Some(2 * 3_600)
+        );
+        assert_eq!(
+            cal.secs_until_next_market_open(ist_unix(thu, 18, 30, 0)),
+            Some(0)
+        );
+        assert_eq!(
+            cal.secs_until_next_market_open(ist_unix(thu, 19, 15, 0)),
+            Some(13 * 3_600 + 45 * 60)
+        );
+        // Extreme timestamps cleanly return None without overflow.
+        assert_eq!(cal.secs_until_next_market_open(i64::MAX), None);
+        assert_eq!(cal.secs_until_next_market_open(i64::MIN), None);
     }
 }

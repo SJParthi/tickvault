@@ -192,39 +192,53 @@ fn bench_chain(c: &mut Criterion) {
     let mut sec = DAY + 33_300;
     let mut cum: u32 = 0;
     c.bench_function("live_fill/chain_on_tap", |b| {
-        b.iter(|| {
-            cum = cum.wrapping_add(10);
-            for id in 1..=KEYS {
-                chain.on_tap(black_box(&TapTick {
-                    security_id: id,
-                    receipt_ist_ns: sec * NS + 300_000_000,
-                    ltp: 100.0,
-                    exchange_secs: u32::try_from(sec).unwrap_or(u32::MAX),
-                    cum_volume: cum,
-                    best_bid: 99.95,
-                    best_ask: 100.05,
-                    best_bid_qty: 10,
-                    best_ask_qty: 10,
-                    drop_seq: 0,
-                    segment: 2,
-                    new_trade: true,
-                    older_trade: false,
-                    volume_delta: 10,
-                    first_bucket_volume_delta: 10,
-                    cumulative_restarted: false,
-                    stale_packet: false,
-                    fold_seed: false,
-                    fold_gap_reseed: false,
-                }));
+        b.iter_custom(|iters| {
+            let mut total = std::time::Duration::ZERO;
+            let mut done = 0_u64;
+            while done < iters {
+                // Stay inside one IST day: a day roll reconfigures (cold) and
+                // must happen outside the timed region so Criterion never folds
+                // chain reconstruction into hot-path latency.
+                if sec >= DAY + 86_000 {
+                    sec = DAY + 33_300;
+                    chain = self::chain();
+                }
+                let avail = u64::try_from((DAY + 86_000) - sec).unwrap_or(1).max(1);
+                let chunk = (iters - done).min(avail);
+                let start = std::time::Instant::now();
+                for _ in 0..chunk {
+                    cum = cum.wrapping_add(10);
+                    for id in 1..=KEYS {
+                        chain.on_tap(black_box(&TapTick {
+                            security_id: id,
+                            receipt_ist_ns: sec * NS + 300_000_000,
+                            ltp: 100.0,
+                            exchange_secs: u32::try_from(sec).unwrap_or(u32::MAX),
+                            cum_volume: cum,
+                            best_bid: 99.95,
+                            best_ask: 100.05,
+                            best_bid_qty: 10,
+                            best_ask_qty: 10,
+                            drop_seq: 0,
+                            segment: 2,
+                            new_trade: true,
+                            older_trade: false,
+                            volume_delta: 10,
+                            first_bucket_volume_delta: 10,
+                            cumulative_restarted: false,
+                            stale_packet: false,
+                            fold_seed: false,
+                            fold_gap_reseed: false,
+                        }));
+                    }
+                    let t = sec * NS + 500_000_000;
+                    chain.on_pass(t, t - DAY * NS).expect("pass");
+                    sec += 1;
+                }
+                total += start.elapsed();
+                done += chunk;
             }
-            let t = sec * NS + 500_000_000;
-            chain.on_pass(t, t - DAY * NS).expect("pass");
-            sec += 1;
-            // Stay inside one IST day: a day roll reconfigures (cold).
-            if sec >= DAY + 86_000 {
-                sec = DAY + 33_300;
-                chain = self::chain();
-            }
+            total
         });
     });
 }

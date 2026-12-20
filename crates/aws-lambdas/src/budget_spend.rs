@@ -295,6 +295,20 @@ fn updated_utc_month(last_updated_unix_secs: Option<f64>) -> Option<(i32, u32)> 
     Some((updated_utc.year(), updated_utc.month()))
 }
 
+/// True when `last_updated_unix_secs` resolves to a UTC `(year, month)`
+/// strictly earlier than `(now_utc.year(), now_utc.month())` (AWS Budgets
+/// lagged past the month boundary, e.g. >48 h lag onto UTC day 3+).
+///
+/// Returns `false` when `last_updated_unix_secs` is `None`, non-finite, out of
+/// range, or falls in the current (or a future) UTC month.
+pub fn is_from_earlier_utc_month(
+    last_updated_unix_secs: Option<f64>,
+    now_utc: DateTime<Utc>,
+) -> bool {
+    updated_utc_month(last_updated_unix_secs)
+        .is_some_and(|updated| updated < (now_utc.year(), now_utc.month()))
+}
+
 /// The spend a stop decision may use.
 ///
 /// Treated as unknown (`None`: page, never stop/latch) when:
@@ -721,7 +735,12 @@ mod tests {
                 Some(60.0),
                 "stamp={stamp:?}"
             );
+            assert!(!is_from_earlier_utc_month(stamp, nov_3), "stamp={stamp:?}");
         }
+        assert!(is_from_earlier_utc_month(Some(oct_31_end), nov_3));
+        assert!(is_from_earlier_utc_month(Some(dec_31_2026), jan_5_2027));
+        assert!(!is_from_earlier_utc_month(Some(nov_1_start), nov_3));
+        assert!(!is_from_earlier_utc_month(Some(nov_14), nov_17));
     }
 }
 

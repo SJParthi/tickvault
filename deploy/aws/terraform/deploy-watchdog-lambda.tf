@@ -405,10 +405,10 @@ output "binary_sha_stale_alarm_name" {
 #
 # treat_missing_data = notBreaching is CORRECT here and is not the trap it is
 # in binary_sha_stale: this metric is emitted only on FAILURE, so no data
-# genuinely means no skips. ok_actions ARE set because the recovery is real —
-# skips stopping means the comparison started working again, not a datapoint
-# ageing out. A watchdog that stops running entirely is covered separately by
-# deploy_watchdog_not_invoked above.
+# genuinely means no skips. ok_actions is [] (Wave-33 H2) because the 24h
+# rolling Sum ageing back to 0 under notBreaching does not by itself prove a
+# fresh comparison succeeded (a stopped watchdog is covered separately by
+# deploy_watchdog_not_invoked above).
 #
 # TERM filter, not a coded JSON filter: this Lambda's log group is its own
 # (/aws/lambda/tv-<env>-deploy-watchdog), NOT the app group that the
@@ -446,7 +446,7 @@ resource "aws_cloudwatch_metric_alarm" "deploy_provenance_blind" {
   threshold           = 3
   treat_missing_data  = "notBreaching"
   alarm_actions       = [aws_sns_topic.tv_alerts.arn]
-  ok_actions          = [aws_sns_topic.tv_alerts.arn]
+  ok_actions          = []
 
   tags = {
     Project = "tickvault"

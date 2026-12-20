@@ -149,9 +149,33 @@ pub const AFTER_CLOSE_PAUSE: Duration = Duration::from_secs(AFTER_CLOSE_PAUSE_SE
 pub const AFTER_CLOSE_SETTLE_SECS: u64 = 65;
 /// [`AFTER_CLOSE_SETTLE_SECS`] as a `Duration`.
 pub const AFTER_CLOSE_SETTLE: Duration = Duration::from_secs(AFTER_CLOSE_SETTLE_SECS);
-/// Cancel-check granularity during [`AFTER_CLOSE_SETTLE`]: shutdown exits
-/// within one second instead of blocking for the full 65 s settle window.
+/// Cancel-check granularity during [`AFTER_CLOSE_SETTLE`] and [`AFTER_CLOSE_PAUSE`]:
+/// shutdown exits within one second instead of blocking for the full settle or pause window.
 const AFTER_CLOSE_SETTLE_SLICE: Duration = Duration::from_secs(1); // APPROVED: named constant
+/// Supervisor sleep slice so cancellation wakes the after-close supervisor
+/// within one second instead of waiting up to 60 s (Wave-33 H4).
+const AFTER_CLOSE_SUPERVISOR_CANCEL_SLICE_SECS: u64 = 1;
+const AFTER_CLOSE_SUPERVISOR_CANCEL_SLICE: Duration =
+    Duration::from_secs(AFTER_CLOSE_SUPERVISOR_CANCEL_SLICE_SECS);
+/// Max supervisor poll interval while waiting for the after-close window.
+const AFTER_CLOSE_SUPERVISOR_POLL_MAX_SECS: u64 = 60;
+/// Bounded wait to join the `tv-deferred-depth` OS worker thread on shutdown
+/// rather than detaching it (Wave-33 H4).
+pub const DEFERRED_DEPTH_THREAD_JOIN_TIMEOUT_SECS: u64 = 5;
+const DEFERRED_DEPTH_THREAD_JOIN_TIMEOUT: Duration =
+    Duration::from_secs(DEFERRED_DEPTH_THREAD_JOIN_TIMEOUT_SECS);
+/// Non-blocking poll interval while awaiting `JoinHandle::is_finished()`.
+const DEFERRED_DEPTH_THREAD_JOIN_POLL_MS: u64 = 25;
+const DEFERRED_DEPTH_THREAD_JOIN_POLL: Duration =
+    Duration::from_millis(DEFERRED_DEPTH_THREAD_JOIN_POLL_MS);
+/// Coarse safety fallback poll interval inside [`wait_until_cancelled`] when
+/// `cancel` or `SOCKET_STOP` is flipped without calling [`notify_deferred_depth_shutdown`].
+const DEFERRED_DEPTH_CANCEL_SAFETY_POLL_SECS: u64 = 1;
+const DEFERRED_DEPTH_CANCEL_SAFETY_POLL: Duration =
+    Duration::from_secs(DEFERRED_DEPTH_CANCEL_SAFETY_POLL_SECS);
+/// Grace buffer after a Muhurat evening session closes before deferred-depth
+/// write-back starts (5 minutes, matching the regular 15:40 → 15:45 gap).
+pub const MUHURAT_AFTER_CLOSE_GRACE_SECS: u64 = 5 * 60;
 /// The pass pauses while QuestDB's largest WAL apply lag (transactions) is
 /// above this, or unknown. MEASURED 2026-10-21: a live session reads 12–350
 /// once caught up; on 20 Oct the pass, pausing only on a GROWING lag, drove
@@ -165,6 +189,116 @@ pub const AFTER_CLOSE_APPLY_LAG_CEILING: u64 = 500;
 #[must_use]
 pub const fn in_after_close_window(secs_ist: u64) -> bool {
     secs_ist >= AFTER_CLOSE_DEPTH_START_SECS_IST || secs_ist < AFTER_CLOSE_DEPTH_STOP_SECS_IST
+}
+
+/// Pure Muhurat-aware after-close window predicate (Wave-33 H1):
+/// - `muhurat_day = None`: regular day, identical to [`in_after_close_window`].
+/// - `muhurat_day = Some(Some((_start, end)))`: Muhurat day with published
+///   evening times — defers evening write-back until
+///   `max(AFTER_CLOSE_DEPTH_START_SECS_IST, end + MUHURAT_AFTER_CLOSE_GRACE_SECS)`
+///   so deferred depth NEVER runs during live Muhurat capture while keeping the
+///   pre-07:15 overnight tail intact.
+/// - `muhurat_day = Some(None)`: Muhurat day without published times — blocks
+///   evening write-back fail-safe while keeping the pre-07:15 overnight tail.
+#[must_use]
+pub const fn in_after_close_window_for_muhurat(
+    secs_ist: u64,
+    muhurat_day: Option<Option<(u32, u32)>>,
+) -> bool {
+    if secs_ist < AFTER_CLOSE_DEPTH_STOP_SECS_IST {
+        return true;
+    }
+    match muhurat_day {
+        None => secs_ist >= AFTER_CLOSE_DEPTH_START_SECS_IST,
+        Some(Some((_start, end))) => {
+            let start_after = (end as u64).saturating_add(MUHURAT_AFTER_CLOSE_GRACE_SECS);
+            let effective_start = if start_after > AFTER_CLOSE_DEPTH_START_SECS_IST {
+                start_after
+            } else {
+                AFTER_CLOSE_DEPTH_START_SECS_IST
+            };
+            secs_ist >= effective_start
+        }
+        Some(None) => false,
+    }
+}
+
+/// Calendar-aware after-close window check (Wave-33 H1): never returns `true`
+/// during a live Muhurat evening session on `date_ist`. Pure, O(1).
+#[must_use]
+pub fn in_after_close_window_on(
+    calendar: Option<&tickvault_common::trading_calendar::TradingCalendar>,
+    date_ist: chrono::NaiveDate,
+    secs_ist: u64,
+) -> bool {
+    let muhurat = calendar.and_then(|c| {
+        if c.is_muhurat_trading_day(date_ist) {
+            Some(c.muhurat_session_secs(date_ist))
+        } else {
+            None
+        }
+    });
+    in_after_close_window_for_muhurat(secs_ist, muhurat)
+}
+
+/// Seconds until the after-close window opens on a day with optional Muhurat
+/// schedule (`0` when already inside the window). Pure, O(1).
+#[must_use]
+pub const fn secs_until_window_for_muhurat(
+    secs_ist: u64,
+    muhurat_day: Option<Option<(u32, u32)>>,
+) -> u64 {
+    if in_after_close_window_for_muhurat(secs_ist, muhurat_day) {
+        return 0;
+    }
+    match muhurat_day {
+        None => AFTER_CLOSE_DEPTH_START_SECS_IST.saturating_sub(secs_ist),
+        Some(Some((_start, end))) => {
+            let start_after = (end as u64).saturating_add(MUHURAT_AFTER_CLOSE_GRACE_SECS);
+            let effective_start = if start_after > AFTER_CLOSE_DEPTH_START_SECS_IST {
+                start_after
+            } else {
+                AFTER_CLOSE_DEPTH_START_SECS_IST
+            };
+            if effective_start < 86_400 {
+                effective_start.saturating_sub(secs_ist)
+            } else {
+                86_400_u64.saturating_sub(secs_ist)
+            }
+        }
+        Some(None) => 86_400_u64.saturating_sub(secs_ist),
+    }
+}
+
+fn installed_muhurat_day(date_ist: chrono::NaiveDate) -> Option<Option<(u32, u32)>> {
+    if tickvault_common::market_hours::installed_calendar_says_muhurat(date_ist) == Some(true) {
+        Some(tickvault_common::market_hours::installed_muhurat_session_secs(date_ist))
+    } else {
+        None
+    }
+}
+
+fn now_ist_date_and_secs() -> (chrono::NaiveDate, u64) {
+    let now_utc = chrono::Utc::now().timestamp();
+    let date = crate::clock_offset_page::ist_date_of_unix_secs(now_utc);
+    let secs = u64::from(tickvault_storage::fresh_start_reset::ist_secs_of_day(
+        now_utc,
+    ));
+    (date, secs)
+}
+
+/// Calendar-aware after-close window check against the process-wide installed
+/// trading calendar. O(1).
+#[must_use]
+pub fn in_after_close_window_installed(date_ist: chrono::NaiveDate, secs_ist: u64) -> bool {
+    in_after_close_window_for_muhurat(secs_ist, installed_muhurat_day(date_ist))
+}
+
+/// Calendar-aware seconds-until-window against the process-wide installed
+/// trading calendar. O(1).
+#[must_use]
+pub fn secs_until_window_installed(date_ist: chrono::NaiveDate, secs_ist: u64) -> u64 {
+    secs_until_window_for_muhurat(secs_ist, installed_muhurat_day(date_ist))
 }
 
 // The settle must fit between the stop and the hold ceiling.
@@ -407,6 +541,58 @@ fn request_space_if_safe(signals: &PassSignals<'_>, wal_dir: &Path) -> bool {
     safe
 }
 
+/// Calendar-aware counterpart to [`after_close_step`]: returns
+/// `PassStep::Stop(PassStop::BeforeWindow)` during a live Muhurat evening
+/// session so deferred depth never competes with Muhurat capture. Pure, O(1).
+#[must_use]
+#[allow(clippy::too_many_arguments)] // APPROVED: mirrors pure after_close_step plus explicit (calendar, date_ist)
+pub fn after_close_step_on(
+    calendar: Option<&tickvault_common::trading_calendar::TradingCalendar>,
+    date_ist: chrono::NaiveDate,
+    secs_ist: u64,
+    lag_growing_tables: u32,
+    apply_lag: Option<u64>,
+    sink_suspect: bool,
+    disk_low: bool,
+    cancelled: bool,
+) -> PassStep {
+    if cancelled {
+        return PassStep::Stop(PassStop::Cancelled);
+    }
+    if !in_after_close_window_on(calendar, date_ist, secs_ist) {
+        return if secs_ist < 12 * 3_600 {
+            PassStep::Stop(PassStop::Deadline)
+        } else {
+            PassStep::Stop(PassStop::BeforeWindow)
+        };
+    }
+    after_close_step(
+        secs_ist,
+        lag_growing_tables,
+        apply_lag,
+        sink_suspect,
+        disk_low,
+        cancelled,
+    )
+}
+
+/// Sleeps for [`AFTER_CLOSE_PAUSE`] in 1 s cancel-checked slices
+/// ([`AFTER_CLOSE_SETTLE_SLICE`]) so SIGTERM / cancellation exits within 1 s
+/// instead of blocking up to 10 s per pause (Wave-33 H4). Returns `true` when
+/// cancelled or shutdown was requested.
+fn sleep_pause_cancellable(signals: &PassSignals<'_>, cancel: &AtomicBool) -> bool {
+    let mut remaining = AFTER_CLOSE_PAUSE;
+    while !remaining.is_zero() {
+        if cancel.load(Ordering::Acquire) || super::shutdown_requested() {
+            return true;
+        }
+        let slice = remaining.min(AFTER_CLOSE_SETTLE_SLICE);
+        (signals.sleep)(slice);
+        remaining = remaining.saturating_sub(slice);
+    }
+    cancel.load(Ordering::Acquire) || super::shutdown_requested()
+}
+
 /// Whether the disk is still below the floor after asking for a reclaim and
 /// waiting up to [`AFTER_CLOSE_FLOOR_RECLAIM_WAIT_POLLS`] pauses for it (PR
 /// DP-4/DP-7). Before, the pass stopped at the first low reading and nothing
@@ -428,10 +614,9 @@ fn disk_stays_low(signals: &PassSignals<'_>, wal_dir: &Path, cancel: &AtomicBool
         return true;
     }
     for _ in 0..AFTER_CLOSE_FLOOR_RECLAIM_WAIT_POLLS {
-        if cancel.load(Ordering::Acquire) {
+        if sleep_pause_cancellable(signals, cancel) {
             return true;
         }
-        (signals.sleep)(AFTER_CLOSE_PAUSE);
         if !disk_low(signals, wal_dir) {
             metrics::counter!(DEFERRED_DEPTH_PASS_COUNTER, "outcome" => "floor_reclaimed")
                 .increment(1);
@@ -504,11 +689,22 @@ fn probe_free_fraction(path: &Path) -> Option<f64> {
     }
 }
 
+/// Live IST second-of-day gated by the installed trading calendar so a live
+/// Muhurat evening session reads as outside the after-close window.
+fn live_after_close_secs_ist() -> u64 {
+    let (date, secs) = now_ist_date_and_secs();
+    if in_after_close_window_installed(date, secs) {
+        secs
+    } else {
+        AFTER_CLOSE_DEPTH_STOP_SECS_IST + AFTER_CLOSE_SETTLE_SECS
+    }
+}
+
 /// The production signals.
 #[must_use]
 pub fn live_signals() -> PassSignals<'static> {
     PassSignals {
-        now_secs_ist: &|| super::now_ist_secs_of_day(),
+        now_secs_ist: &live_after_close_secs_ist,
         lag_growing_tables: &|| tickvault_common::ingest_shed::wal_apply_lag_growing(),
         apply_lag: &|| tickvault_common::ingest_shed::wal_apply_lag_max(),
         sink_suspect: &|| {
@@ -811,7 +1007,11 @@ fn wait_for_run(
             cancel.load(Ordering::Acquire),
         ) {
             PassStep::Run => return Ok(()),
-            PassStep::Pause => (signals.sleep)(AFTER_CLOSE_PAUSE),
+            PassStep::Pause => {
+                if sleep_pause_cancellable(signals, cancel) {
+                    return Err(PassStop::Cancelled);
+                }
+            }
             PassStep::Stop(reason) => return Err(reason),
         }
     }
@@ -860,6 +1060,11 @@ pub fn run_after_close_pass(
     // PR AA-G review (2026-11-11): time this pass spent waiting for the
     // archive quiesce lock, logged with the pass summary (no metric).
     let mut quiesce_wait = Duration::ZERO;
+    // Wave-33 H3 (cross-lane contract with `wal_deferred_depth`): capture
+    // `overflow_gen` immediately BEFORE `snapshot()` so any new overflow event
+    // arriving during or after this pass advances the generation and prevents
+    // `clear_overflow_through_gen` from clearing a newer overflow.
+    let overflow_gen = marks.overflow_gen();
     let snap = marks.snapshot();
     // O(1) EXEMPT: cold after-close work list, at most DEFERRED_BUCKETS entries
     let mut work = snap.marked_buckets();
@@ -936,6 +1141,15 @@ pub fn run_after_close_pass(
         });
     }
     if work.is_empty() {
+        // Wave-33 H3: when `overflowed` was set but every covered segment is
+        // already gone (or above `overflow_high_seq`) so `work` is empty while
+        // `overflow_complete` holds, clear the latched overflow flag and
+        // persist instead of leaving `overflowed = true` spinning every 60s all
+        // night and blocking `drain_hold`.
+        if overflow_complete && summary.stop.is_none() {
+            let _ = marks.clear_overflow_through_gen(snap.overflow_high_seq, overflow_gen);
+            marks.persist_now();
+        }
         return summary;
     }
     // PR DP review M4: the disk floor's reclaim wait (up to 3 minutes) runs
@@ -1265,7 +1479,10 @@ pub fn run_after_close_pass(
                 {
                     break false;
                 }
-                (signals.sleep)(AFTER_CLOSE_PAUSE);
+                if sleep_pause_cancellable(signals, cancel) {
+                    settle_cancelled = true;
+                    break false;
+                }
             };
         if healthy {
             for &(id, kinds) in &done {
@@ -1274,7 +1491,7 @@ pub fn run_after_close_pass(
                 pass_counter("cleared");
             }
             if overflow_complete && summary.stop.is_none() {
-                marks.clear_overflow_through(snap.overflow_high_seq);
+                let _ = marks.clear_overflow_through_gen(snap.overflow_high_seq, overflow_gen);
             }
             marks.persist_now();
         } else {
@@ -1445,16 +1662,124 @@ pub const fn next_round_gap_secs(summary: &PassSummary) -> u64 {
     }
 }
 
+/// Non-blockingly waits up to `timeout` for `handle` to finish, then joins the
+/// OS thread. Returns `true` if the thread exited and was joined cleanly within
+/// `timeout`, or `false` if the timeout elapsed first (Wave-33 H4).
+pub async fn join_os_thread_bounded(
+    handle: std::thread::JoinHandle<()>,
+    timeout: Duration,
+) -> bool {
+    let deadline = tokio::time::Instant::now() + timeout;
+    while !handle.is_finished() {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        tokio::time::sleep(remaining.min(DEFERRED_DEPTH_THREAD_JOIN_POLL)).await;
+    }
+    drop(handle.join());
+    true
+}
+
+/// Sleeps up to `secs` seconds in 1 s cancel-checked slices so SIGTERM /
+/// `cancel` wakes the supervisor promptly. Returns `true` when cancelled.
+async fn sleep_supervisor_cancellable(secs: u64, cancel: &AtomicBool) -> bool {
+    let mut remaining = secs;
+    while remaining > 0 {
+        if cancel.load(Ordering::Acquire) || super::shutdown_requested() {
+            return true;
+        }
+        tokio::time::sleep(AFTER_CLOSE_SUPERVISOR_CANCEL_SLICE).await;
+        remaining = remaining.saturating_sub(AFTER_CLOSE_SUPERVISOR_CANCEL_SLICE_SECS);
+    }
+    cancel.load(Ordering::Acquire) || super::shutdown_requested()
+}
+
+/// Process-wide wake for [`wait_until_cancelled`] so stop/cancel transitions
+/// resolve in 0ms without an all-day 25ms busy poll.
+static DEFERRED_DEPTH_CANCEL_NOTIFY: std::sync::LazyLock<tokio::sync::Notify> =
+    std::sync::LazyLock::new(tokio::sync::Notify::new);
+
+/// Wakes any task awaiting [`wait_until_cancelled`] immediately on shutdown or cancel. O(1).
+pub(super) fn notify_deferred_depth_shutdown() {
+    DEFERRED_DEPTH_CANCEL_NOTIFY.notify_waiters();
+}
+
+/// Resolves once `cancel` or process shutdown is set, waking immediately via
+/// [`notify_deferred_depth_shutdown`] with a coarse
+/// [`DEFERRED_DEPTH_CANCEL_SAFETY_POLL`] fallback if `cancel` or `SOCKET_STOP`
+/// was flipped directly.
+async fn wait_until_cancelled(cancel: &AtomicBool) {
+    if cancel.load(Ordering::Acquire) || super::shutdown_requested() {
+        return;
+    }
+    loop {
+        let notified = DEFERRED_DEPTH_CANCEL_NOTIFY.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if cancel.load(Ordering::Acquire) || super::shutdown_requested() {
+            return;
+        }
+        tokio::select! {
+            biased;
+            () = &mut notified => {
+                if cancel.load(Ordering::Acquire) || super::shutdown_requested() {
+                    return;
+                }
+            }
+            () = tokio::time::sleep(DEFERRED_DEPTH_CANCEL_SAFETY_POLL) => {
+                if cancel.load(Ordering::Acquire) || super::shutdown_requested() {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Bounded wait for `spawn_after_close_supervisor` to cancel and join its
+/// `tv-deferred-depth` OS thread during lane shutdown (Wave-33 H4/H7).
+const DEFERRED_DEPTH_SUPERVISOR_SHUTDOWN_TIMEOUT_SECS: u64 =
+    DEFERRED_DEPTH_THREAD_JOIN_TIMEOUT_SECS + 2;
+const DEFERRED_DEPTH_SUPERVISOR_SHUTDOWN_TIMEOUT: Duration =
+    Duration::from_secs(DEFERRED_DEPTH_SUPERVISOR_SHUTDOWN_TIMEOUT_SECS);
+
+/// Runs alongside `drain.join()` for the lifetime of the lane (Wave-33 H4/H7):
+/// idles until planned shutdown fires, `drain_done` signals drain exit, or
+/// `task` completes, then sets `cancel = true` and performs a bounded await on
+/// the supervisor (which joins `tv-deferred-depth`) before falling back to
+/// `task.abort()`.
+pub(super) async fn shutdown_after_close_supervisor_on_stop(
+    mut task: tokio::task::JoinHandle<()>,
+    cancel: std::sync::Arc<AtomicBool>,
+    mut drain_done: tokio::sync::oneshot::Receiver<()>,
+) {
+    tokio::select! {
+        biased;
+        () = wait_until_cancelled(&cancel) => {}
+        _ = &mut drain_done => {}
+        _ = &mut task => return,
+    }
+    cancel.store(true, Ordering::Release);
+    notify_deferred_depth_shutdown();
+    if tokio::time::timeout(DEFERRED_DEPTH_SUPERVISOR_SHUTDOWN_TIMEOUT, &mut task)
+        .await
+        .is_err()
+    {
+        task.abort();
+    }
+}
+
 /// Spawns the after-close supervisor. Inside the wrapping window
-/// (15:45–07:15 IST) it asks the WAL writer to seal its open segment, runs one
-/// pass on its own OS thread with its own synchronous depth writer, publishes
-/// the outcome for the drain hold, and repeats a minute later (ten when a
-/// round made no progress) until no mark is left. Operator Quote 31
-/// (2026-10-21): the day's write-back finishes the same day; until then this
-/// ran ONE pass a day ending at 17:15, and whatever was left waited a day.
-/// `cancel` stops it (set by the lane when its drain ends); it never waits on
-/// the lane's shutdown `Notify`, which wakes a single waiter and would be
-/// stolen from the drain.
+/// (15:45–07:15 IST, deferred past Muhurat close on Muhurat trading days) it
+/// asks the WAL writer to seal its open segment, runs one pass on its own OS
+/// thread with its own synchronous depth writer, publishes the outcome for the
+/// drain hold, and repeats a minute later (ten when a round made no progress)
+/// until no mark is left. Operator Quote 31 (2026-10-21): the day's write-back
+/// finishes the same day; until then this ran ONE pass a day ending at 17:15,
+/// and whatever was left waited a day. `cancel` stops it (set by the lane when
+/// its drain ends); it never waits on the lane's shutdown `Notify`, which wakes
+/// a single waiter and would be stolen from the drain.
 ///
 /// `book_since` is the lane's array-row start instant (plan item 49e step 3),
 /// passed rather than re-read. `Some` builds a book-only ingest
@@ -1469,19 +1794,24 @@ pub fn spawn_after_close_supervisor(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         loop {
-            if cancel.load(Ordering::Acquire) {
+            if cancel.load(Ordering::Acquire) || super::shutdown_requested() {
                 return;
             }
-            // Poll the clock at most once a minute so cancellation is seen
-            // promptly without a second shutdown signal.
-            let wait = secs_until_window(super::now_ist_secs_of_day()).min(60);
+            // Poll the calendar-aware clock at most once a minute, sleeping in
+            // 1 s cancel-checked slices so cancellation is seen promptly and
+            // live Muhurat evening sessions are never interrupted.
+            let (date_ist, secs_ist) = now_ist_date_and_secs();
+            let wait = secs_until_window_installed(date_ist, secs_ist)
+                .min(AFTER_CLOSE_SUPERVISOR_POLL_MAX_SECS);
             if wait > 0 {
                 // Between windows: forget the last night's outcome, so a process
                 // that outlives a day never reads yesterday's "nothing left" as
                 // tonight's (hostile review, 2026-10-21).
                 LAST_PASS_RETRYABLE_LEFT.store(PASS_OUTCOME_UNKNOWN, Ordering::Release);
                 FLOOR_BLOCKED_SINCE_UNIX.store(0, Ordering::Release);
-                tokio::time::sleep(Duration::from_secs(wait)).await;
+                if sleep_supervisor_cancellable(wait, &cancel).await {
+                    return;
+                }
                 continue;
             }
             // Nothing marked: nothing to open a writer for. Report the empty
@@ -1490,7 +1820,9 @@ pub fn spawn_after_close_supervisor(
             let marks = tickvault_storage::wal_deferred_depth::deferred_depth().snapshot();
             if marks.is_empty() {
                 publish_pass_outcome(&PassSummary::default());
-                tokio::time::sleep(Duration::from_secs(AFTER_CLOSE_ROUND_GAP_SECS)).await;
+                if sleep_supervisor_cancellable(AFTER_CLOSE_ROUND_GAP_SECS, &cancel).await {
+                    return;
+                }
                 continue;
             }
             // The session's last segment is still open (no frame comes after
@@ -1498,11 +1830,10 @@ pub fn spawn_after_close_supervisor(
             // open segment is carried. Ask the writer to seal it in its next
             // lull, and give it a few of its 200 ms polls to do so.
             tickvault_storage::wal_idle_seal::request_idle_seal(&wal_dir);
-            tokio::time::sleep(AFTER_CLOSE_SEAL_WAIT).await;
-            if cancel.load(Ordering::Acquire) {
+            if sleep_supervisor_cancellable(AFTER_CLOSE_SEAL_WAIT.as_secs(), &cancel).await {
                 return;
             }
-            let (tx, rx) = tokio::sync::oneshot::channel();
+            let (tx, mut rx) = tokio::sync::oneshot::channel();
             let questdb = questdb.clone();
             let thread_wal_dir = wal_dir.clone();
             let thread_cancel = std::sync::Arc::clone(&cancel);
@@ -1520,26 +1851,52 @@ pub fn spawn_after_close_supervisor(
                     drop(tx.send(summary));
                 });
             let mut gap = AFTER_CLOSE_ROUND_GAP_SECS;
-            if let Err(err) = spawned {
-                error!(
-                    code = ErrorCode::WsSpill01WriterRespawn.code_str(),
-                    source = "deferred_depth_thread_spawn_failed",
-                    error = %err,
-                    "after-close depth pass thread could not start — skipped order-book rows \
-                     stay marked and on disk until a later pass"
-                );
-            } else if let Ok(summary) = rx.await {
-                publish_pass_outcome(&summary);
-                gap = next_round_gap_secs(&summary);
-            }
-            let mut remaining = gap;
-            while remaining > 0 {
-                let step = remaining.min(60);
-                tokio::time::sleep(Duration::from_secs(step)).await;
-                if cancel.load(Ordering::Acquire) {
-                    return;
+            match spawned {
+                Err(err) => {
+                    error!(
+                        code = ErrorCode::WsSpill01WriterRespawn.code_str(),
+                        source = "deferred_depth_thread_spawn_failed",
+                        error = %err,
+                        "after-close depth pass thread could not start — skipped order-book rows \
+                         stay marked and on disk until a later pass"
+                    );
                 }
-                remaining -= step;
+                Ok(thread_handle) => {
+                    let mut cancelled_during_pass = false;
+                    tokio::select! {
+                        biased;
+                        () = wait_until_cancelled(&cancel) => {
+                            cancelled_during_pass = true;
+                        }
+                        res = &mut rx => {
+                            if let Ok(summary) = res {
+                                publish_pass_outcome(&summary);
+                                gap = next_round_gap_secs(&summary);
+                            }
+                        }
+                    }
+                    // Wave-33 H4: retain and bounded-join the OS thread instead
+                    // of detaching it so shutdown waits cleanly for cancel exit
+                    // and mark persistence.
+                    if !join_os_thread_bounded(thread_handle, DEFERRED_DEPTH_THREAD_JOIN_TIMEOUT)
+                        .await
+                    {
+                        warn!(
+                            code = ErrorCode::WsSpill01WriterRespawn.code_str(),
+                            source = "deferred_depth_thread_join_timeout",
+                            timeout_secs = DEFERRED_DEPTH_THREAD_JOIN_TIMEOUT_SECS,
+                            "tv-deferred-depth OS thread did not finish within bounded shutdown join"
+                        );
+                    } else if cancelled_during_pass && let Ok(summary) = rx.try_recv() {
+                        publish_pass_outcome(&summary);
+                    }
+                    if cancelled_during_pass {
+                        return;
+                    }
+                }
+            }
+            if sleep_supervisor_cancellable(gap, &cancel).await {
+                return;
             }
         }
     })
@@ -2102,8 +2459,8 @@ mod tests {
         let (thread_marks, thread_dir) = (Arc::clone(&marks), dir.clone());
         let (thread_sleeps, thread_requests) = (Arc::clone(&sleeps), Arc::clone(&requests));
         std::thread::spawn(move || {
-            let sleep = |_: Duration| {
-                thread_sleeps.fetch_add(1, Ordering::Relaxed);
+            let sleep = |d: Duration| {
+                thread_sleeps.fetch_add(u32::try_from(d.as_secs()).unwrap_or(0), Ordering::Relaxed);
             };
             let request = || {
                 thread_requests.fetch_add(1, Ordering::Relaxed);
@@ -2145,8 +2502,8 @@ mod tests {
         assert_eq!(summary.stop, Some(PassStop::DiskFloor));
         assert_eq!(summary.rows_written, 0);
         assert_eq!(
-            sleeps.load(Ordering::Relaxed),
-            AFTER_CLOSE_FLOOR_RECLAIM_WAIT_POLLS
+            u64::from(sleeps.load(Ordering::Relaxed)),
+            u64::from(AFTER_CLOSE_FLOOR_RECLAIM_WAIT_POLLS) * AFTER_CLOSE_PAUSE_SECS
         );
         assert!(requests.load(Ordering::Relaxed) >= 1);
         assert!(summary.retryable_left() >= 1);
@@ -2998,8 +3355,11 @@ mod tests {
                 Some(u64::MAX)
             }
         };
-        let sleeps = Cell::new(0u32);
-        let sleep = |_: Duration| sleeps.set(sleeps.get() + 1);
+        let slept_secs = Cell::new(0u64);
+        let sleep = |d: Duration| {
+            assert_eq!(d, AFTER_CLOSE_SETTLE_SLICE);
+            slept_secs.set(slept_secs.get() + d.as_secs());
+        };
         let requests = Cell::new(0u32);
         let request = || requests.set(requests.get() + 1);
         let signals = PassSignals {
@@ -3014,20 +3374,27 @@ mod tests {
         };
         let dir = std::env::temp_dir();
         assert!(!disk_stays_low(&signals, &dir, &AtomicBool::new(false)));
-        assert_eq!(sleeps.get(), 3, "waited three pauses for the reclaim");
+        assert_eq!(
+            slept_secs.get(),
+            3 * AFTER_CLOSE_PAUSE_SECS,
+            "waited three pauses for the reclaim"
+        );
         assert_eq!(requests.get(), 1, "asked for space once before waiting");
         // Never recovers: waits the full budget, then reports low.
         let low = PassSignals {
             disk_free_bytes: &|_| Some(1024),
             ..signals
         };
-        sleeps.set(0);
+        slept_secs.set(0);
         assert!(disk_stays_low(&low, &dir, &AtomicBool::new(false)));
-        assert_eq!(sleeps.get(), AFTER_CLOSE_FLOOR_RECLAIM_WAIT_POLLS);
+        assert_eq!(
+            slept_secs.get(),
+            u64::from(AFTER_CLOSE_FLOOR_RECLAIM_WAIT_POLLS) * AFTER_CLOSE_PAUSE_SECS
+        );
         // Cancellation ends the wait at once.
-        sleeps.set(0);
+        slept_secs.set(0);
         assert!(disk_stays_low(&low, &dir, &AtomicBool::new(true)));
-        assert_eq!(sleeps.get(), 0);
+        assert_eq!(slept_secs.get(), 0);
         // PR DP review M5: at or below the 5% pinned line nothing is asked
         // for (the sweep would delete this pass's pinned segments) and the
         // pass does not wait.
@@ -3037,7 +3404,7 @@ mod tests {
         };
         requests.set(0);
         assert!(disk_stays_low(&pinned, &dir, &AtomicBool::new(false)));
-        assert_eq!(sleeps.get(), 0);
+        assert_eq!(slept_secs.get(), 0);
         assert_eq!(requests.get(), 0);
         // Healthy: no wait at all, and nothing asked for.
         let healthy = PassSignals {
@@ -3046,7 +3413,7 @@ mod tests {
             ..low
         };
         assert!(!disk_stays_low(&healthy, &dir, &AtomicBool::new(false)));
-        assert_eq!(sleeps.get(), 0);
+        assert_eq!(slept_secs.get(), 0);
         assert_eq!(requests.get(), 0);
     }
 

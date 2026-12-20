@@ -189,11 +189,11 @@ pub fn spawn(config: SummaryWriterConfig) -> JoinHandle<()> {
 /// Returns the number of signatures found (0 if no files or no events).
 /// Public so it can be unit-tested without a tokio runtime.
 pub fn regenerate_summary(config: &SummaryWriterConfig) -> Result<usize> {
-    let files = discover_jsonl_files(&config.errors_dir)?;
     let now_epoch = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs() as i64;
+    let files = discover_jsonl_files_at(&config.errors_dir, now_epoch)?;
     let cutoff_epoch = now_epoch.saturating_sub(config.lookback_minutes.saturating_mul(60));
 
     let mut groups: HashMap<String, SignatureGroup> = HashMap::new();
@@ -214,10 +214,12 @@ pub fn regenerate_summary(config: &SummaryWriterConfig) -> Result<usize> {
             &mut groups,
             &mut stats,
         ) {
-            debug!(
+            stats.unreadable_files = stats.unreadable_files.saturating_add(1);
+            warn!(
                 ?err,
                 path = %path.display(),
-                "errors.jsonl read failed — skipping this file"
+                unreadable_files = stats.unreadable_files,
+                "errors.jsonl read failed — summary is incomplete (no false-OK)"
             );
         }
     }
@@ -229,23 +231,51 @@ pub fn regenerate_summary(config: &SummaryWriterConfig) -> Result<usize> {
 }
 
 /// What one summary run could not show, written into the summary so a capped
-/// run never reads as a complete one.
+/// or degraded run never reads as a complete one.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct ScanStats {
     /// Files longer than the tail cap: only their last bytes were read.
     truncated_files: usize,
     /// Events of a new signature refused because the map was full.
     overflow_events: usize,
+    /// Candidate `errors.jsonl*` files that could not be opened or read
+    /// (permissions, symlink/FIFO refusal, I/O error). Surfaced loudly in the
+    /// summary so read failures never turn into a false-OK zero-errors report.
+    unreadable_files: usize,
+}
+
+/// Opens a candidate `errors.jsonl*` file read-only with `O_NOFOLLOW | O_NONBLOCK`
+/// on Unix and verifies via `fstat` that it is a regular file (closing TOCTOU
+/// symlink/FIFO swap races without blocking the blocking-pool thread).
+fn open_jsonl_readonly(path: &Path) -> std::io::Result<fs::File> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = opts.open(path)?;
+    if !file.metadata()?.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "errors.jsonl path is not a regular file",
+        ));
+    }
+    Ok(file)
 }
 
 /// Reads the last `max_tail_bytes` of `path` line by line and folds every
 /// event inside the window into `groups`.
 ///
-/// When the file is longer than the cap, the reader seeks to `len - cap` and
-/// drops the first line, which is almost always a partial one. Lines go
-/// through one reused byte buffer, and `take` bounds the total read, so the
-/// memory is at most `max_tail_bytes` whatever the file size. A line that is
-/// not UTF-8 or not JSON is skipped. O(tail bytes) per file.
+/// When the file is longer than the cap (`start > 0`), the reader inspects
+/// `byte[start - 1]`: if `byte[start - 1] == b'\n'`, `start` lands cleanly at
+/// the beginning of a complete JSONL record and that line is KEPT; only when
+/// `byte[start - 1] != b'\n'` did the seek land mid-line, in which case the
+/// partial first line is skipped. Lines go through one reused byte buffer, and
+/// `take` bounds the total read, so memory is at most `max_tail_bytes`
+/// whatever the file size. A line that is not UTF-8 or not JSON is skipped.
+/// O(tail bytes) per file.
 fn scan_file_tail(
     path: &Path,
     max_tail_bytes: u64,
@@ -253,16 +283,23 @@ fn scan_file_tail(
     groups: &mut HashMap<String, SignatureGroup>,
     stats: &mut ScanStats,
 ) -> std::io::Result<()> {
-    let mut file = fs::File::open(path)?;
+    let mut file = open_jsonl_readonly(path)?;
     let len = file.metadata()?.len();
     let start = len.saturating_sub(max_tail_bytes);
+    let mut skip_partial_first_line = false;
     if start > 0 {
-        file.seek(SeekFrom::Start(start))?;
+        // Seek to `start - 1` and read the preceding byte: this simultaneously
+        // checks whether `start` sits cleanly after a `\n` boundary AND leaves
+        // the file cursor positioned at `start`.
+        file.seek(SeekFrom::Start(start.saturating_sub(1)))?;
+        let mut prev_byte = [0_u8; 1];
+        file.read_exact(&mut prev_byte)?;
+        skip_partial_first_line = prev_byte[0] != b'\n';
         stats.truncated_files = stats.truncated_files.saturating_add(1);
     }
     let mut reader = BufReader::new(file.take(max_tail_bytes));
     let mut line: Vec<u8> = Vec::new();
-    if start > 0 {
+    if skip_partial_first_line {
         // The seek landed mid-line: the bytes up to the first newline belong
         // to an event we cannot read whole.
         reader.read_until(b'\n', &mut line)?;
@@ -342,18 +379,44 @@ fn record_event(
     }
 }
 
-/// Maximum directory entries inspected by [`discover_jsonl_files`] so a
-/// runaway file count in the log directory cannot stall the summary scan.
-const MAX_DISCOVERED_DIR_ENTRIES: usize = 4_096;
+/// Number of hourly rolling filenames probed directly from the current IST
+/// hour backwards (covers 48 IST hours as well as the current UTC hour and
+/// last ~42 UTC hours in O(48) `lstat` calls without `read_dir`).
+pub const DISCOVER_PROBE_HOURS: i64 = 48;
 
-/// Returns every `errors.jsonl*` file under `dir`, sorted newest-first
-/// by filename (the rolling appender's names sort lexicographically =
-/// chronologically).
+/// Strict filename validator for `errors.jsonl` or hourly-rotated
+/// `errors.jsonl.YYYY-MM-DD-HH` (validating digit positions and calendar/hour
+/// bounds). Rejects `.tmp`, `.bak`, subdirs, symlinks, and traversal tokens.
+#[must_use]
+pub fn is_valid_errors_jsonl_filename(name: &str) -> bool {
+    if name == "errors.jsonl" {
+        return true;
+    }
+    let Some(suffix) = name.strip_prefix("errors.jsonl.") else {
+        return false;
+    };
+    let b = suffix.as_bytes();
+    if b.len() != 13 || b[4] != b'-' || b[7] != b'-' || b[10] != b'-' {
+        return false;
+    }
+    if !b
+        .iter()
+        .enumerate()
+        .all(|(i, c)| matches!(i, 4 | 7 | 10) || c.is_ascii_digit())
+    {
+        return false;
+    }
+    let month: u8 = suffix[5..7].parse().unwrap_or(0);
+    let day: u8 = suffix[8..10].parse().unwrap_or(0);
+    let hour: u8 = suffix[11..13].parse().unwrap_or(u8::MAX);
+    (1..=12).contains(&month) && (1..=31).contains(&day) && hour <= 23
+}
+
 /// True only when the file's modification time is known and earlier than
 /// `cutoff_epoch`. An unreadable time reads as "maybe recent", so the file is
 /// still scanned (never hides an event).
 fn file_last_written_before(path: &Path, cutoff_epoch: i64) -> bool {
-    fs::metadata(path)
+    fs::symlink_metadata(path)
         .and_then(|meta| meta.modified())
         .ok()
         .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
@@ -361,29 +424,56 @@ fn file_last_written_before(path: &Path, cutoff_epoch: i64) -> bool {
         .is_some_and(|written| written < cutoff_epoch)
 }
 
-fn discover_jsonl_files(dir: &Path) -> Result<Vec<PathBuf>> {
+/// O(48) direct probe over the last [`DISCOVER_PROBE_HOURS`] IST hour
+/// `errors.jsonl.YYYY-MM-DD-HH` filenames (plus bare `errors.jsonl` fallback)
+/// without an unbounded or capped `read_dir` scan that can miss the active
+/// hour when thousands of unrelated files exist in `dir` (Wave-33).
+///
+/// Returned newest-first; only regular non-symlink files are included.
+pub fn discover_jsonl_files_at(dir: &Path, now_epoch: i64) -> Result<Vec<PathBuf>> {
+    match fs::metadata(dir) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => anyhow::bail!("errors_dir is not a directory: {}", dir.display()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(err).with_context(|| format!("metadata {}", dir.display())),
+    }
+
     let mut files: Vec<PathBuf> = Vec::new();
-    let entries = match fs::read_dir(dir) {
-        Ok(e) => e,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(files),
-        Err(err) => return Err(err).with_context(|| format!("read_dir {}", dir.display())),
-    };
-    for entry in entries.take(MAX_DISCOVERED_DIR_ENTRIES).flatten() {
-        if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
-            continue;
+    let ist = tickvault_common::trading_calendar::ist_offset();
+    if let Some(now_utc) = chrono::DateTime::from_timestamp(now_epoch, 0) {
+        let now_ist = now_utc.with_timezone(&ist);
+        for hours_ago in 0..DISCOVER_PROBE_HOURS {
+            let Some(ts) = now_ist.checked_sub_signed(chrono::TimeDelta::hours(hours_ago)) else {
+                continue;
+            };
+            let name = format!("errors.jsonl.{}", ts.format("%Y-%m-%d-%H"));
+            if !is_valid_errors_jsonl_filename(&name) {
+                continue;
+            }
+            let path = dir.join(&name);
+            if fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_file()) {
+                files.push(path);
+            }
         }
-        let path = entry.path();
-        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        if !name.starts_with("errors.jsonl") {
-            continue;
-        }
-        files.push(path);
+    }
+    let bare = dir.join("errors.jsonl");
+    if is_valid_errors_jsonl_filename("errors.jsonl")
+        && fs::symlink_metadata(&bare).is_ok_and(|meta| meta.file_type().is_file())
+    {
+        files.push(bare);
     }
     files.sort();
     files.reverse();
     Ok(files)
+}
+
+#[cfg(test)]
+fn discover_jsonl_files(dir: &Path) -> Result<Vec<PathBuf>> {
+    let now_epoch = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    discover_jsonl_files_at(dir, now_epoch)
 }
 
 /// Short, stable hash of (code, target, message). 16 hex chars.
@@ -454,6 +544,13 @@ fn render_markdown(
         config.lookback_minutes
     ));
 
+    if stats.unreadable_files > 0 {
+        out.push_str(&format!(
+            "**WARNING — Unreadable files:** {} file(s) could not be read; \
+             errors in those files are NOT included in this summary.\n\n",
+            stats.unreadable_files,
+        ));
+    }
     if stats.truncated_files > 0 {
         out.push_str(&format!(
             "**Partial read:** {} file(s) were larger than {} MiB; only their last {} MiB \
@@ -472,7 +569,15 @@ fn render_markdown(
     }
 
     if sorted.is_empty() {
-        out.push_str("**Zero ERROR-level events in the lookback window.**\n");
+        if stats.unreadable_files > 0 {
+            out.push_str(&format!(
+                "**Incomplete scan:** 0 readable ERROR-level events in the lookback window, \
+                 but {} file(s) were unreadable.\n",
+                stats.unreadable_files,
+            ));
+        } else {
+            out.push_str("**Zero ERROR-level events in the lookback window.**\n");
+        }
         return out;
     }
 
@@ -700,6 +805,12 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp);
     }
 
+    fn recent_ist_hour_filename(hours_ago: i64) -> String {
+        let ist = tickvault_common::trading_calendar::ist_offset();
+        let ts = chrono::Utc::now().with_timezone(&ist) - chrono::TimeDelta::hours(hours_ago);
+        format!("errors.jsonl.{}", ts.format("%Y-%m-%d-%H"))
+    }
+
     #[test]
     fn regenerate_summary_groups_duplicate_events() {
         let tmp = std::env::temp_dir().join(format!("tv-summary-dups-{}", std::process::id()));
@@ -715,7 +826,7 @@ mod tests {
 {{"timestamp":"{ts}","level":"ERROR","target":"t::b","code":"DH-904","severity":"high","message":"rate limit"}}
 "#
         );
-        fs::write(tmp.join("errors.jsonl.2099-01-01-00"), &jsonl)
+        fs::write(tmp.join(recent_ist_hour_filename(0)), &jsonl)
             .unwrap_or_else(|e| panic!("write jsonl: {e}"));
 
         let cfg = SummaryWriterConfig::new(&tmp);
@@ -745,7 +856,7 @@ mod tests {
             r#"{{"timestamp":"{old}","level":"ERROR","target":"t","code":"X","message":"old"}}
 "#
         );
-        fs::write(tmp.join("errors.jsonl.2099-01-01-00"), &jsonl)
+        fs::write(tmp.join(recent_ist_hour_filename(0)), &jsonl)
             .unwrap_or_else(|e| panic!("write: {e}"));
 
         let cfg = SummaryWriterConfig::new(&tmp);
@@ -764,7 +875,7 @@ mod tests {
         // The event carries no timestamp, which the scan includes
         // conservatively when it reads the file. The file itself was last
         // written two hours ago, so it is not read at all.
-        let path = tmp.join("errors.jsonl.2099-01-01-01");
+        let path = tmp.join(recent_ist_hour_filename(1));
         fs::write(
             &path,
             "{\"level\":\"ERROR\",\"target\":\"t\",\"code\":\"X\",\"message\":\"stale\"}\n",
@@ -874,7 +985,7 @@ mod tests {
             r#"{{"timestamp":"{ts}","level":"ERROR","target":"tickvault_core::notification::summary_writer","code":"I-P1-11","severity":"medium","message":"prod-format regression"}}
 "#
         );
-        fs::write(tmp.join("errors.jsonl.2099-01-01-00"), &jsonl)
+        fs::write(tmp.join(recent_ist_hour_filename(0)), &jsonl)
             .unwrap_or_else(|e| panic!("write jsonl: {e}"));
 
         let cfg = SummaryWriterConfig::new(&tmp);
@@ -1001,6 +1112,7 @@ mod tests {
         let stats = ScanStats {
             truncated_files: 2,
             overflow_events: 0,
+            unreadable_files: 0,
         };
         let cfg = SummaryWriterConfig::new("/tmp/unused");
         let md = render_markdown(&HashMap::new(), &stats, &cfg, 0);
@@ -1018,7 +1130,7 @@ mod tests {
     }
 
     #[test]
-    fn test_scan_file_tail_drops_valid_json_line_at_seek_boundary_and_keeps_exact_cap_whole() {
+    fn test_scan_file_tail_preserves_complete_line_after_newline_and_drops_mid_line() {
         let dir = scratch_dir("cut-valid");
         let early = event_line("EARLY-01", "before tail");
         let cut_valid = event_line("CUT-01", "valid json right at seek offset");
@@ -1027,18 +1139,36 @@ mod tests {
         let path = dir.join("errors.jsonl.2099-01-01-00");
         fs::write(&path, &body).unwrap_or_else(|e| panic!("write: {e}"));
 
-        // Seek lands at the exact start of `cut_valid` (`start == early.len() + 1 > 0`).
-        // Even though `cut_valid` is valid JSON, the first line after a non-zero seek
-        // MUST be dropped so truncated reads never parse a partial/misaligned record.
-        let cap = (cut_valid.len() + 1 + tail.len() + 1) as u64;
+        // Seek lands right after `\n` (`start == early.len() + 1 > 0`):
+        // byte[start - 1] == b'\n', so `cut_valid` is a complete record and
+        // MUST NOT be dropped (Wave-33 boundary fix).
+        let exact_boundary_cap = (cut_valid.len() + 1 + tail.len() + 1) as u64;
         let mut groups = HashMap::new();
         let mut stats = ScanStats::default();
-        scan_file_tail(&path, cap, 0, &mut groups, &mut stats)
+        scan_file_tail(&path, exact_boundary_cap, 0, &mut groups, &mut stats)
             .unwrap_or_else(|e| panic!("scan: {e}"));
         assert_eq!(stats.truncated_files, 1);
-        assert_eq!(groups.len(), 1, "cut_valid must be dropped: {groups:?}");
         assert_eq!(
-            groups.values().next().and_then(|g| g.code.as_deref()),
+            groups.len(),
+            2,
+            "complete record right after \\n must be kept alongside tail: {groups:?}"
+        );
+
+        // Seek lands 1 byte INSIDE `cut_valid` (`byte[start - 1] == b'{' != b'\n'`):
+        // partial first line MUST be dropped, keeping only `TAIL-01`.
+        let mid_line_cap = (cut_valid.len() + tail.len() + 1) as u64;
+        let mut mid_groups = HashMap::new();
+        let mut mid_stats = ScanStats::default();
+        scan_file_tail(&path, mid_line_cap, 0, &mut mid_groups, &mut mid_stats)
+            .unwrap_or_else(|e| panic!("scan mid: {e}"));
+        assert_eq!(mid_stats.truncated_files, 1);
+        assert_eq!(
+            mid_groups.len(),
+            1,
+            "mid-line partial record must be dropped: {mid_groups:?}"
+        );
+        assert_eq!(
+            mid_groups.values().next().and_then(|g| g.code.as_deref()),
             Some("TAIL-01")
         );
 
@@ -1167,11 +1297,11 @@ mod tests {
         fs::write(&regular_file, "plain").unwrap_or_else(|e| panic!("write: {e}"));
         assert!(
             discover_jsonl_files(&regular_file).is_err(),
-            "non-NotFound read_dir error on regular file must propagate Err"
+            "non-directory errors_dir path must propagate Err"
         );
 
-        let older = dir.join("errors.jsonl.2026-04-18-09");
-        let newer = dir.join("errors.jsonl.2026-04-18-10");
+        let older = dir.join(recent_ist_hour_filename(2));
+        let newer = dir.join(recent_ist_hour_filename(1));
         let unrelated = dir.join("other.log");
         fs::write(&older, "").unwrap_or_else(|e| panic!("write: {e}"));
         fs::write(&newer, "").unwrap_or_else(|e| panic!("write: {e}"));
@@ -1347,11 +1477,11 @@ mod tests {
         ));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).expect("create temp dir");
-        let regular = tmp.join("errors.jsonl.2026-12-15-10");
+        let regular = tmp.join(recent_ist_hour_filename(0));
         fs::write(&regular, "{}\n").expect("write regular file");
-        fs::create_dir(tmp.join("errors.jsonl.subdir")).expect("create subdir");
+        fs::create_dir(tmp.join(recent_ist_hour_filename(1))).expect("create subdir");
         #[cfg(unix)]
-        std::os::unix::fs::symlink(&regular, tmp.join("errors.jsonl.symlink"))
+        std::os::unix::fs::symlink(&regular, tmp.join(recent_ist_hour_filename(2)))
             .expect("create symlink");
 
         let found = discover_jsonl_files(&tmp).expect("discover");
@@ -1372,5 +1502,127 @@ mod tests {
         let production = src.split(marker).next().unwrap_or(src);
         assert!(!production.contains(concat!("read_to_", "string(")));
         assert!(production.contains("scan_file_tail("));
+    }
+
+    #[test]
+    fn test_is_valid_errors_jsonl_filename_strict_validation() {
+        assert!(is_valid_errors_jsonl_filename("errors.jsonl"));
+        assert!(is_valid_errors_jsonl_filename("errors.jsonl.2026-12-20-00"));
+        assert!(is_valid_errors_jsonl_filename("errors.jsonl.2026-12-20-23"));
+
+        for invalid in [
+            "",
+            "errors.jsonl.",
+            "errors.jsonl.tmp",
+            "errors.jsonl.2026-12-20-24",
+            "errors.jsonl.2026-13-01-10",
+            "errors.jsonl.2026-00-01-10",
+            "errors.jsonl.2026-12-00-10",
+            "errors.jsonl.2026-12-32-10",
+            "errors.jsonl.2026-12-20-10.bak",
+            "errors.jsonl.2026/12/20/10",
+            "../errors.jsonl",
+            "other.jsonl.2026-12-20-10",
+        ] {
+            assert!(
+                !is_valid_errors_jsonl_filename(invalid),
+                "filename {invalid:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn test_discover_jsonl_files_direct_probe_finds_current_hour_amidst_5000_junk_files() {
+        let tmp = std::env::temp_dir().join(format!(
+            "tv-discover-o48-junk-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0),
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).expect("create temp dir");
+
+        // Create 5,000 unrelated files that would have exceeded the old 4096
+        // read_dir entry cap and hidden the current-hour errors.jsonl file.
+        for i in 0..5_000_u32 {
+            fs::write(tmp.join(format!("junk-{i:05}.log")), b"").expect("write junk");
+        }
+        let current = tmp.join(recent_ist_hour_filename(0));
+        let bare = tmp.join("errors.jsonl");
+        fs::write(&current, "{}\n").expect("write current hour");
+        fs::write(&bare, "{}\n").expect("write bare fallback");
+
+        let found = discover_jsonl_files(&tmp).expect("discover");
+        assert!(
+            found.contains(&current),
+            "O(48) direct probe must find current-hour file even with 5,000 junk files"
+        );
+        assert!(
+            found.contains(&bare),
+            "O(48) direct probe must include bare errors.jsonl fallback"
+        );
+        assert_eq!(found.len(), 2, "must not return any junk files: {found:?}");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_open_jsonl_readonly_rejects_symlink_and_directory() {
+        let tmp = std::env::temp_dir().join(format!(
+            "tv-open-nofollow-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0),
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).expect("create temp dir");
+
+        let real = tmp.join("real.jsonl");
+        fs::write(&real, "{}\n").expect("write real");
+        let link = tmp.join("errors.jsonl");
+        std::os::unix::fs::symlink(&real, &link).expect("create symlink");
+        let subdir = tmp.join("subdir");
+        fs::create_dir(&subdir).expect("create subdir");
+
+        assert!(
+            open_jsonl_readonly(&link).is_err(),
+            "O_NOFOLLOW must reject symlink"
+        );
+        assert!(
+            open_jsonl_readonly(&subdir).is_err(),
+            "fstat regular-file check must reject directory"
+        );
+        assert!(
+            open_jsonl_readonly(&real).is_ok(),
+            "regular file must open cleanly"
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_render_markdown_surfaces_unreadable_files_loudly_no_false_ok() {
+        let cfg = SummaryWriterConfig::new("/tmp/unused");
+        let stats = ScanStats {
+            truncated_files: 0,
+            overflow_events: 0,
+            unreadable_files: 2,
+        };
+        let md = render_markdown(&HashMap::new(), &stats, &cfg, 1_700_000_000);
+        assert!(
+            md.contains("**WARNING — Unreadable files:** 2 file(s)"),
+            "markdown must loudly surface unreadable_files:\n{md}"
+        );
+        assert!(
+            md.contains("**Incomplete scan:** 0 readable ERROR-level events"),
+            "zero groups with unreadable_files > 0 must NOT render a false-OK message:\n{md}"
+        );
+        assert!(
+            !md.contains("Zero ERROR-level events in the lookback window"),
+            "false-OK line must be suppressed when unreadable_files > 0:\n{md}"
+        );
     }
 }
