@@ -1467,4 +1467,72 @@ mod tests {
             WindowVerdict::ReceivedAtOutOfWindow
         );
     }
+
+    #[test]
+    fn test_wave33_open_on_row_day_with_grace_midnight_rollover_and_verdict() {
+        let day_secs = i64::from(SECONDS_PER_DAY);
+        let day_ns = day_secs * NANOS_PER_SECOND;
+        let on_day = |day: i64, secs: i64| (day * day_secs + secs) * NANOS_PER_SECOND;
+        // Day 20_005 has a late Muhurat session closing at 23:59:30 IST (86_370 s),
+        // so its arrival grace spills past midnight into Day 20_006 [00:00, rolled_end).
+        let muhurat_day: i64 = 20_005;
+        let rolled_end = 86_370 + i64::from(ARRIVAL_GRACE_TAIL_SECS) - day_secs;
+        let window_on = move |ist_nanos: i64| -> Option<(u32, u32)> {
+            if ist_nanos / day_ns == muhurat_day {
+                Some((23 * 3600 + 30 * 60, 86_370))
+            } else {
+                None
+            }
+        };
+        let no_flag = |_: i64| false;
+
+        // Inside rolled midnight grace on Day 20_006 (rolled_end - 1) -> true.
+        assert!(open_on_row_day_with_grace(
+            on_day(muhurat_day + 1, rolled_end - 1),
+            ARRIVAL_GRACE_TAIL_SECS,
+            window_on,
+            no_flag
+        ));
+        // Exactly at rolled grace end -> false.
+        assert!(!open_on_row_day_with_grace(
+            on_day(muhurat_day + 1, rolled_end),
+            ARRIVAL_GRACE_TAIL_SECS,
+            window_on,
+            no_flag
+        ));
+        // Without grace (ts window), 00:00:30 on Day 20_006 is outside -> false.
+        assert!(!open_on_row_day_with_grace(
+            on_day(muhurat_day + 1, 30),
+            0,
+            window_on,
+            no_flag
+        ));
+        // Day 0 at 00:00:30 (prev_nanos < 0) safely returns false.
+        assert!(!open_on_row_day_with_grace(
+            30 * NANOS_PER_SECOND,
+            ARRIVAL_GRACE_TAIL_SECS,
+            window_on,
+            no_flag
+        ));
+        // Ungraced verdict accepts ts + received_at inside Day 20_005's Muhurat window...
+        assert_eq!(
+            verdict_by_row_day_with_window(
+                on_day(muhurat_day, 86_360),
+                Some(on_day(muhurat_day, 86_369)),
+                window_on,
+                no_flag
+            ),
+            WindowVerdict::InWindow
+        );
+        // ...and rejects a post-midnight receipt when grace=0.
+        assert_eq!(
+            verdict_by_row_day_with_window(
+                on_day(muhurat_day, 86_360),
+                Some(on_day(muhurat_day + 1, 30)),
+                window_on,
+                no_flag
+            ),
+            WindowVerdict::ReceivedAtOutOfWindow
+        );
+    }
 }

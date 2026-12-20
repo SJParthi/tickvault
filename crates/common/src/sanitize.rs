@@ -2277,4 +2277,24 @@ mod tests {
         );
         assert_eq!(unclosed, "x-api-key: '[REDACTED]");
     }
+
+    #[test]
+    fn test_wave33_auth_scheme_empty_or_delimiter_credential_edge_cases() {
+        assert_eq!(
+            capture_rest_error_body("Authorization: Basic "),
+            "Authorization: Basic "
+        );
+        assert_eq!(
+            capture_rest_error_body("Authorization: Basic , status=401"),
+            "Authorization: Basic , status=401"
+        );
+        assert_eq!(
+            capture_rest_error_body("Authorization: Basic [REDACTED]"),
+            "Authorization: Basic [REDACTED]"
+        );
+        assert_eq!(
+            capture_rest_error_body("Authorization: Digest user_secret_abc, realm=api"),
+            "Authorization: Digest [REDACTED], realm=api"
+        );
+    }
 }
