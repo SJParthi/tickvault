@@ -71,6 +71,10 @@ on:
     # applies (at the end of the 09:00-15:52 IST / 03:30-10:22 UTC band; ahead of 15:53 app deploy).
     # 10:50 UTC = 16:20 IST + 11:35 UTC = 17:05 IST — scheduler-drop retries
     # (2026-07-02 — see header; plan-gated apply makes extras free no-ops).
+    # 04:22 + 07:22 UTC Mon–Fri — anti-lag pre-slots (Dec 2026: GitHub cron
+    # delayed 5–9h; on zero-lag days preflight exits 0 in ~6s before any build).
+    - cron: '22 4 * * 1-5'
+    - cron: '22 7 * * 1-5'
     - cron: '22 10 * * 1-5'
     - cron: '50 10 * * 1-5'
     - cron: '35 11 * * 1-5'
@@ -213,7 +217,7 @@ jobs:
   terraform-plan:
     name: Terraform plan
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 45
     needs: preflight
     if: needs.preflight.outputs.bootstrap_ready == 'true'
     outputs:
@@ -301,6 +305,19 @@ jobs:
         with:
           path: ~/.cargo/bin/cargo-lambda
           key: cargo-lambda-1.9.1-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Cache Rust lambda cargo registry + target
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/aarch64-unknown-linux-gnu
+            target/release
+          key: lambda-cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'crates/aws-lambdas/Cargo.toml', 'crates/common/Cargo.toml') }}
+          restore-keys: |
+            lambda-cargo-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Build Rust lambda zips
         run: |
