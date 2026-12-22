@@ -1664,3 +1664,99 @@ fn workflow_timeout_guard_bites() {
     assert_eq!(total, 3);
     assert_eq!(missing, vec!["sample.yml:11 (missing)"]);
 }
+
+// Regression (2026-12-22): terraform-plan timed out 4x in a row at 20 minutes
+// (runs 50640961391, 50884915793, 50886121789, 50891081213) while cold-building
+// 14 Rust arm64 Lambdas because only ~/.cargo/bin/cargo-lambda was cached.
+#[test]
+fn terraform_plan_has_headroom_timeout_and_caches_lambda_cargo_target() {
+    let wf = read(WORKFLOW);
+    let plan_start = wf
+        .find("\n  terraform-plan:\n")
+        .expect("terraform-plan job present");
+    let guard_start = wf[plan_start..]
+        .find("\n  guard-market-hours:\n")
+        .map(|i| plan_start + i)
+        .expect("guard-market-hours follows terraform-plan");
+    let plan_job = &wf[plan_start..guard_start];
+
+    let timeout_line = plan_job
+        .lines()
+        .find(|l| l.trim_start().starts_with("timeout-minutes:"))
+        .expect("terraform-plan declares timeout-minutes");
+    let timeout_mins: u32 = timeout_line
+        .split(':')
+        .nth(1)
+        .expect("timeout value")
+        .split('#')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .parse()
+        .expect("numeric timeout-minutes for terraform-plan");
+    assert!(
+        timeout_mins >= 40,
+        "terraform-plan timeout-minutes ({timeout_mins}) must be >= 40 so cold arm64 Lambda builds never SIGKILL mid-compile"
+    );
+
+    let cache_step = plan_job
+        .find("- name: Cache Rust lambda cargo registry + target")
+        .expect("terraform-plan caches Cargo registry + arm64 target");
+    let build_step = plan_job
+        .find("- name: Build Rust lambda zips")
+        .expect("Build Rust lambda zips step present");
+    assert!(
+        cache_step < build_step,
+        "Cargo/target cache must restore before Build Rust lambda zips"
+    );
+    let cache_block = &plan_job[cache_step..build_step];
+    for needle in [
+        "actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9",
+        "~/.cargo/registry/cache",
+        "target/aarch64-unknown-linux-gnu",
+        "target/release",
+        "restore-keys:",
+    ] {
+        assert_contains(cache_block, needle, "terraform-plan lambda cargo cache");
+    }
+    assert!(
+        !cache_block.contains("target/lambda"),
+        "do not cache target/lambda zips; regenerate fresh bootstrap.zip files on every build"
+    );
+}
+
+// Regression (2026-12-22): multi-hour GitHub Actions cron lag stranded
+// deploy-aws-after-close runs outside the old [15:52, 16:30) gate (which also
+// dead-coded the 11:31 UTC / 17:01 IST retry slot).
+#[test]
+fn deploy_aws_after_close_absorbs_cron_lag_without_weakening_safety_guards() {
+    let wf = read(".github/workflows/deploy-aws-after-close.yml");
+    assert_contains(
+        &wf,
+        r#"[ "$ist_dow" -le 5 ] && [ "$ist_num" -ge 1552 ] && [ "$ist_num" -lt 1730 ]"#,
+        "trading-day [15:52, 17:30) IST window keeps market-hours guard and activates 17:01 slot",
+    );
+    assert_contains(
+        &wf,
+        "-e '[[trading.nse_holidays]]' -e '[[trading.muhurat_trading_dates]]'",
+        "NSE holidays and Muhurat dates remain blocked",
+    );
+    for cron in [
+        "23 1 * * 1-5",
+        "23 4 * * 1-5",
+        "23 7 * * 1-5",
+        "23 9 * * 1-5",
+    ] {
+        assert_contains(&wf, cron, "anti-lag weekday pre-slot");
+    }
+    let inflight = wf
+        .find("DEPLOY_IN_FLIGHT=")
+        .expect("in-flight deploy-aws dedup check present");
+    let dispatch = wf
+        .find("gh workflow run deploy-aws.yml")
+        .expect("deploy-aws dispatch present");
+    assert!(
+        inflight < dispatch,
+        "in-flight deploy-aws dedup must run before dispatching a duplicate deploy"
+    );
+}
