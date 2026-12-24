@@ -27,11 +27,18 @@ fn read_src(rel: &str) -> String {
 #[test]
 fn test_order_update_disconnect_paths_stamp_audit_rows() {
     // Both the clean-close and error-disconnect arms must stamp a row, and the
-    // kind must mirror the in-market vs off-hours Telegram routing.
+    // kind must mirror the in-market vs off-hours Telegram routing. The kind
+    // is decided in one place for both arms (2026-12-24, one row per outage).
     let src = read_src("src/websocket/order_update_connection.rs");
+    assert_eq!(
+        src.matches("outage.next_close_kind(within_hours)").count(),
+        2,
+        "both disconnect arms must take the row kind from the outage record."
+    );
+    let outage = read_src("src/websocket/order_update_connection/outage.rs");
     assert!(
-        src.contains("WsEventKind::Disconnected")
-            && src.contains("WsEventKind::DisconnectedOffHours"),
+        outage.contains("WsEventKind::Disconnected")
+            && outage.contains("WsEventKind::DisconnectedOffHours"),
         "the order-update disconnect audit kind must distinguish in-market vs off-hours."
     );
 }

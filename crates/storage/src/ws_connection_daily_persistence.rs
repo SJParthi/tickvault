@@ -59,6 +59,7 @@
 //!     total_attempts        LONG,       -- summed reconnect attempts
 //!     max_attempts          LONG,       -- worst single reconnect ladder
 //!     saw_any_event         BOOLEAN,    -- false = never appeared at all
+//!     still_down            BOOLEAN,    -- true = dropped and never came back
 //!     clean_day             BOOLEAN     -- true = appeared AND zero incidents
 //! ) timestamp(ts) PARTITION BY DAY
 //!   DEDUP UPSERT KEYS(ts, trading_date_ist, feed, ws_type, connection_index);
@@ -175,6 +176,11 @@ pub struct WsConnectionDailyRow {
     /// `clean_day` now requires this flag, so an unmeasured episode half reads
     /// as NOT clean — degraded and queryable, never quietly healthy.
     pub episodes_complete: bool,
+    /// `true` = the connection's last drop was never followed by a come-back.
+    /// Its time from that drop to the session close (or to the check, when
+    /// that is earlier) is already inside `total_down_secs` and
+    /// `max_down_secs`; before this column such a drop counted as 0 seconds.
+    pub still_down: bool,
 }
 
 impl WsConnectionDailyRow {
@@ -199,6 +205,7 @@ impl WsConnectionDailyRow {
             && self.stalls == 0
             && self.restarts == 0
             && self.reconnects == 0
+            && !self.still_down
             // The episode half must have been MEASURED, not merely absent. Six
             // fields above come from a second query that is allowed to fail;
             // if it did, their zeros are unmeasured rather than quiet, and a
@@ -249,6 +256,7 @@ pub const WS_CONNECTION_DAILY_COLUMNS: &[(&str, &str)] = &[
     ("saw_any_event", "BOOLEAN"),
     ("dial_started", "BOOLEAN"),
     ("episodes_complete", "BOOLEAN"),
+    ("still_down", "BOOLEAN"),
     ("clean_day", "BOOLEAN"),
 ];
 
@@ -468,6 +476,8 @@ impl WsConnectionDailyWriter {
                 .context("dial_started")?
                 .column_bool("episodes_complete", r.episodes_complete)
                 .context("episodes_complete")?
+                .column_bool("still_down", r.still_down)
+                .context("still_down")?
                 .column_bool("clean_day", r.clean_day())
                 .context("clean_day")?
                 .at(TimestampNanos::new(r.ts_ist_nanos))
@@ -563,6 +573,7 @@ mod tests {
             saw_any_event: true,
             dial_started: true,
             episodes_complete: true,
+            still_down: false,
         }
     }
 
@@ -635,6 +646,7 @@ mod tests {
             "total_attempts",
             "max_attempts",
             "saw_any_event",
+            "still_down",
             "clean_day",
         ] {
             assert!(ddl.contains(col), "DDL is missing column `{col}`");
@@ -813,6 +825,7 @@ mod tests {
         assert!(line.contains("disconnects_market=1"));
         assert!(line.contains("max_down_secs=22"));
         assert!(line.contains("saw_any_event=t"));
+        assert!(line.contains("still_down=f"));
     }
 
     #[test]

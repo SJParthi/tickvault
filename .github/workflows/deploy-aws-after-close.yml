@@ -208,6 +208,7 @@ jobs:
         id: check
         if: steps.prepwindow.outputs.suppressed != 'true'
         env:
+          AUTOMATIC_RETRY: ${{ (github.event_name == 'schedule' || inputs.automatic_retry) && 'true' || 'false' }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
@@ -225,8 +226,18 @@ jobs:
             if [ "${REAL:-0}" -gt 0 ]; then LAST_DEPLOYED="$RUN_SHA"; echo "last REAL deploy: run $RUN_ID sha $RUN_SHA (B9 provenance step executed)"; break; fi
             echo "run $RUN_ID sha $RUN_SHA concluded success but deployed nothing (green no-op skip) — ignoring"
           done <<< "$RUNS"
-          echo "last successful deploy sha = ${LAST_DEPLOYED:-<none>}"
-          if [ -n "$LAST_DEPLOYED" ] && [ "$MAIN_SHA" = "$LAST_DEPLOYED" ]; then echo "main is already deployed — nothing to do."; echo "dispatch=false" >> "$GITHUB_OUTPUT"; exit 0; fi
+          echo "last successful deploy sha = ${LAST_DEPLOYED:-<none>}"; if [ -n "$LAST_DEPLOYED" ] && [ "$MAIN_SHA" = "$LAST_DEPLOYED" ]; then echo "main is already deployed — nothing to do."; echo "dispatch=false" >> "$GITHUB_OUTPUT"; exit 0; fi
+
+          # ── A COMMIT THAT KEEPS FAILING ON THE SERVER IS NOT SENT AGAIN (2026-12-24) ──
+          # Every try stops the good app for a while, and nothing remembered the
+          # earlier tries, so each slot of this day and the next sent the same
+          # broken commit again. A failed run counts when its install command was
+          # sent to the server (that step succeeded, the run failed). Two, not
+          # one: a single failure can be a download or a database hiccup. Only
+          # automatic runs stop here; a new commit or a run by hand goes on. An
+          # unreadable answer counts as no failure.
+          FAILED=0; for RUN_ID in $(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/deploy-aws.yml/runs?branch=main&head_sha=${MAIN_SHA}&status=failure&per_page=20" --template '{{range .workflow_runs}}{{printf "%.0f " .id}}{{end}}' 2>/dev/null || echo ""); do if [ -n "$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/${RUN_ID}/jobs?per_page=30" --template '{{range .jobs}}{{range .steps}}{{if and (eq .name "Run SSM command — download binaries + smoke test + atomic swap") (eq .conclusion "success")}}1{{end}}{{end}}{{end}}' 2>/dev/null || echo "")" ]; then FAILED=$((FAILED + 1)); fi; done
+          if [ "${AUTOMATIC_RETRY:-true}" = true ] && [ "$FAILED" -ge 2 ]; then echo "::error::NOT INSTALLED: ${MAIN_SHA} already failed on the server ${FAILED} times, so it is not sent again by itself. Fix it and merge, or start deploy-aws by hand." | tee -a "$GITHUB_STEP_SUMMARY"; exit 1; fi
 
           # ── TERRAFORM-BEFORE-APP SHA GATE (Wave-30) ──
           # Never push an app deploy (e.g. Quote-66's trimmed cloudwatch-agent.json)
@@ -269,8 +280,7 @@ jobs:
           AUTOMATIC_RETRY: ${{ (github.event_name == 'schedule' || inputs.automatic_retry) && 'true' || 'false' }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh workflow run deploy-aws.yml --ref main -f "automatic_retry=$AUTOMATIC_RETRY"
-          echo "::notice::deploy-aws dispatched on main — watch Actions tab"
+          gh workflow run deploy-aws.yml --ref main -f "automatic_retry=$AUTOMATIC_RETRY" && echo "::notice::deploy-aws dispatched on main — watch Actions tab"
 
       - name: Summary
         if: always()

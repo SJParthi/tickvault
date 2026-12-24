@@ -11,9 +11,14 @@
 //! shared `ws_event_audit` table (ILP appends are independent), so every
 //! WebSocket producer reuses this exact pattern with no boot refactor.
 
+mod quiet_time;
+
 use tickvault_core::websocket::audit_drop_latch::DropLatch;
 use tokio::sync::mpsc::error::TrySendError;
 use tracing::{error, info};
+
+pub(crate) mod held_set;
+pub(crate) mod order_update_gaps;
 
 /// Bounded capacity for the WS-event audit channel. WS lifecycle events are
 /// rare (a few per connection per day), so a small bound is ample; the producer
@@ -62,6 +67,7 @@ pub fn spawn_live_feed_lifecycle_audit(
         WsLifecycleEvent, WsSubscriptionAuditEvent, install_subscription_audit,
     };
 
+    held_set::spawn_held_set_audit(&questdb_cfg);
     let rows_tx = spawn_ws_event_audit_consumer(questdb_cfg.clone());
     let gap_tx = spawn_feed_gap_audit_consumer(questdb_cfg);
     let (tx, mut rx) =
@@ -93,6 +99,9 @@ pub fn spawn_live_feed_lifecycle_audit(
         let mut gaps = GapTracker::new();
         let mut stop_poll = tokio::time::interval(GAP_STOP_POLL_INTERVAL);
         let mut stop_seen = false;
+        // Owner Quote 68 step 3 (2026-12-24): the same events prove whether
+        // Dhan accepts this server's public address. O(1) per event.
+        let mut address = crate::feed_address_proof::FeedAddressReporter::from_process_env();
         // Audit M8: every row this forwarder writes gets a STRICTLY increasing
         // stamp, so two events on one socket inside one clock tick cannot
         // share a DEDUP key and collapse into one row.
@@ -108,7 +117,13 @@ pub fn spawn_live_feed_lifecycle_audit(
                         gaps.close_all(now_ist_nanos, |row| forward_gap_row(&gap_tx, row));
                         break;
                     };
+                    address.on_event(&event, sockets_stopping());
                     let step = gaps.on_event(&event, now_ist_nanos);
+                    gaps.note_quiet_time(
+                        event.connection_index,
+                        now_ist_nanos,
+                        quiet_time::last_message_ist_nanos(event.connection_index),
+                    );
                     if let Some(row) = step.closed {
                         forward_gap_row(&gap_tx, row);
                     }
@@ -152,15 +167,22 @@ pub fn spawn_live_feed_lifecycle_audit(
                     // A process stop with every socket already parked sends
                     // no further lifecycle event, so the stop itself closes
                     // the open gaps.
-                    if tickvault_core::websocket::pool_supervisor::SOCKET_STOP.is_requested() {
+                    if sockets_stopping() {
                         stop_seen = true;
                         gaps.close_all(now_ist_nanos(), |row| forward_gap_row(&gap_tx, row));
+                    } else {
+                        address.on_tick(false);
                     }
                 }
             }
         }
     });
     tx
+}
+
+/// Whether the process asked its sockets to stop. One atomic load.
+fn sockets_stopping() -> bool {
+    tickvault_core::websocket::pool_supervisor::SOCKET_STOP.is_requested()
 }
 
 /// How often the forwarder checks whether the process asked its sockets to
@@ -217,6 +239,8 @@ struct OpenGap {
     dhan_code: Option<u16>,
     instruments_held: u32,
     attempts: u32,
+    /// Session seconds with no message before `start_ist_nanos`.
+    silent_secs: Option<i64>,
 }
 
 /// What one lifecycle event contributes to the reconnect record.
@@ -235,12 +259,36 @@ struct GapStep {
 #[derive(Debug)]
 struct GapTracker {
     open: [Option<OpenGap>; GAP_SLOTS],
+    /// When each slot last connected (IST epoch nanos).
+    connected_at: [Option<i64>; GAP_SLOTS],
 }
 
 impl GapTracker {
     const fn new() -> Self {
         Self {
             open: [None; GAP_SLOTS],
+            connected_at: [None; GAP_SLOTS],
+        }
+    }
+
+    /// Adds the quiet time before the hang-up to the gap the event at
+    /// `now_ist_nanos` opened; any other call changes nothing. O(1).
+    fn note_quiet_time(
+        &mut self,
+        connection_index: u8,
+        now_ist_nanos: i64,
+        last_message_ist_nanos: Option<i64>,
+    ) {
+        let index = usize::from(connection_index);
+        if let Some(Some(gap)) = self.open.get_mut(index)
+            && gap.start_ist_nanos == now_ist_nanos
+        {
+            let connected_at = self.connected_at.get(index).copied().flatten();
+            gap.silent_secs = quiet_time::quiet_secs(
+                last_message_ist_nanos.max(connected_at),
+                now_ist_nanos,
+                quiet_time::session_of(now_ist_nanos),
+            );
         }
     }
 
@@ -276,6 +324,7 @@ impl GapTracker {
                         dhan_code: event.dhan_code,
                         instruments_held: event.instruments_held,
                         attempts: 0,
+                        silent_secs: None,
                     });
                 }
                 GapStep::default()
@@ -286,17 +335,25 @@ impl GapTracker {
                 }
                 GapStep::default()
             }
-            WsEventKind::Connected | WsEventKind::Reconnected => match slot.take() {
-                Some(gap) => {
-                    let row = gap_row(event.connection_index, gap, now_ist_nanos, false);
-                    GapStep {
-                        down_secs: row.down_secs(),
-                        attempts: row.attempts,
-                        closed: Some(row),
-                    }
+            WsEventKind::Connected | WsEventKind::Reconnected => {
+                if let Some(at) = self
+                    .connected_at
+                    .get_mut(usize::from(event.connection_index))
+                {
+                    *at = Some(now_ist_nanos);
                 }
-                None => GapStep::default(),
-            },
+                match slot.take() {
+                    Some(gap) => {
+                        let row = gap_row(event.connection_index, gap, now_ist_nanos, false);
+                        GapStep {
+                            down_secs: row.down_secs(),
+                            attempts: row.attempts,
+                            closed: Some(row),
+                        }
+                    }
+                    None => GapStep::default(),
+                }
+            }
             _ => GapStep::default(),
         }
     }
@@ -343,6 +400,7 @@ fn gap_row(
         instruments_held: i64::from(gap.instruments_held),
         attempts: i64::from(gap.attempts),
         open_at_shutdown,
+        silent_secs: gap.silent_secs,
     }
 }
 
@@ -582,16 +640,23 @@ impl ForwardedEvent for tickvault_core::websocket::pool_supervisor::WsSubscripti
     }
 }
 
+/// Nanoseconds in the smallest step a QuestDB `TIMESTAMP` column stores.
+const NANOS_PER_STORED_TICK: i64 = 1_000;
+
 /// A strictly increasing IST-nanos stamp for the rows one forwarder writes
 /// (audit M8, 2026-10-04).
 ///
 /// `ws_event_audit`'s DEDUP key is `(ts, trading_date_ist, feed, ws_type,
 /// connection_index, event_kind)`, so two events of one kind on one socket
-/// stamped with the same nanosecond would UPSERT into ONE row and the first
-/// would vanish. A swap whose refusal and retry land inside one clock tick
-/// is exactly that shape. Each stamp is `max(now, previous + 1)`: O(1), no
-/// allocation, and a backward clock step can only hold the stamp still
-/// (advanced one nanosecond per row), never move it back.
+/// stored with the same `ts` would UPSERT into ONE row and the first would
+/// vanish. A swap whose refusal and retry land inside one clock tick is
+/// exactly that shape. The column is a QuestDB `TIMESTAMP`, which keeps whole
+/// MICROSECONDS, so every stamp lands in a later microsecond than the one
+/// before it (2026-12-24: it stepped one nanosecond, and a burst collapsed to
+/// one row per microsecond): `now`, or the start of the microsecond after the
+/// previous stamp. O(1), no allocation, and a backward clock step can only
+/// hold the stamp still (advanced one microsecond per row), never move it
+/// back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct StrictStamp {
     last: Option<i64>,
@@ -603,8 +668,10 @@ impl StrictStamp {
     }
 
     fn next(&mut self, now_ist_nanos: i64) -> i64 {
-        let stamp = match self.last {
-            Some(last) if now_ist_nanos <= last => last.saturating_add(1),
+        let stamp = match self.last.map(|last| last.div_euclid(NANOS_PER_STORED_TICK)) {
+            Some(last) if now_ist_nanos.div_euclid(NANOS_PER_STORED_TICK) <= last => {
+                last.saturating_add(1).saturating_mul(NANOS_PER_STORED_TICK)
+            }
             _ => now_ist_nanos,
         };
         self.last = Some(stamp);
@@ -1464,6 +1531,9 @@ mod lifecycle_row_tests {
     }
 }
 
+#[cfg(test)]
+mod gap_tracker_proptests;
+
 /// 2026-10-02: reconnect gaps are durably recorded. A disconnect opens a gap
 /// per connection slot, the next connect closes it into one `feed_gap_audit`
 /// row and stamps `down_secs` / `attempts` on the `ws_event_audit` recovery
@@ -1548,6 +1618,48 @@ mod feed_gap_tests {
             gaps.on_event(&connected(3), T0 + 60 * SEC),
             GapStep::default()
         );
+    }
+
+    /// A hung line is hung up only after a wait: the quiet time before the
+    /// hang-up is on the row, beside `down_secs`.
+    #[test]
+    fn test_note_quiet_time_stores_the_silence_before_the_hang_up() {
+        // 11:26:40 IST on a Tuesday, so every instant below is in session.
+        let up = 1_794_310_000 * SEC;
+        let mut gaps = GapTracker::new();
+        let _ = gaps.on_event(&connected(3), up);
+        // Last price 10 s after the connect, hung up 300 s after that.
+        let (last, down) = (up + 10 * SEC, up + 310 * SEC);
+        let _ = gaps.on_event(&close_805(3), down);
+        gaps.note_quiet_time(3, down, Some(last));
+        // Later events of the same outage do not move it.
+        let _ = gaps.on_event(&close_805(3), down + 5 * SEC);
+        gaps.note_quiet_time(3, down + 5 * SEC, Some(last));
+        let row = gaps
+            .on_event(&connected(3), down + 20 * SEC)
+            .closed
+            .expect("gap row");
+        assert_eq!(row.down_secs(), 20, "down time still starts at the hang-up");
+        assert_eq!(row.silent_secs, Some(300));
+
+        // No message at all since the connect: quiet since the connect.
+        let _ = gaps.on_event(&close_805(3), down + 50 * SEC);
+        gaps.note_quiet_time(3, down + 50 * SEC, Some(last));
+        let row = gaps
+            .on_event(&connected(3), down + 60 * SEC)
+            .closed
+            .expect("gap row");
+        assert_eq!(row.silent_secs, Some(30));
+
+        // Never connected, never heard: unknown. No such slot: nothing.
+        let _ = gaps.on_event(&close_805(4), down);
+        gaps.note_quiet_time(4, down, None);
+        gaps.note_quiet_time(200, down, Some(last));
+        let row = gaps
+            .on_event(&connected(4), down + SEC)
+            .closed
+            .expect("gap row");
+        assert_eq!(row.silent_secs, None);
     }
 
     #[test]
@@ -1814,21 +1926,22 @@ mod subscription_row_tests {
         );
         assert_eq!(
             stamp.next(1_000),
-            1_001,
-            "a stalled clock still advances one ns"
+            2_000,
+            "a stalled clock still advances one stored microsecond"
         );
-        assert_eq!(stamp.next(1_000), 1_002);
+        assert_eq!(stamp.next(1_000), 3_000);
         assert_eq!(
             stamp.next(500),
-            1_003,
+            4_000,
             "a backward step never moves the stamp back"
         );
-        assert_eq!(stamp.next(5_000), 5_000, "a clock ahead of the stamp wins");
-        let mut previous = i64::MIN;
-        for now in [7, 7, 6, 9, 9, 9, 3, 20] {
-            let next = stamp.next(now);
-            assert!(next > previous, "stamp {next} did not pass {previous}");
-            previous = next;
+        assert_eq!(stamp.next(6_700), 6_700, "a clock ahead of the stamp wins");
+        let mut previous = 6;
+        for now in [6_701, 6_999, 7, 6, 9_001, 9_999, 3, 20_000, 20_999] {
+            // What the TIMESTAMP column keeps of the stamp.
+            let stored = stamp.next(now) / 1_000;
+            assert!(stored > previous, "stored {stored} did not pass {previous}");
+            previous = stored;
         }
     }
 

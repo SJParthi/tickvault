@@ -252,7 +252,7 @@ fn preopen_retry_secs_switches_exactly_at_the_persistence_and_session_edges() {
         (
             NINE + 15 * 60,
             DEPTH_ATTACH_RETRY_SECS,
-            "09:15:00 — open; nothing races now",
+            "09:15:00 — open; only an unpriced stock keeps the quick check (attach_retry_secs)",
         ),
         (
             14 * 3_600,

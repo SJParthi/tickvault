@@ -10,6 +10,13 @@
     ["not_landed_rows", "LONG", false, false, true, true, "DAY", "ts", 32, 32, 32, false],
     ["shortfall", "LONG", false, false, true, true, "DAY", "ts", 32, 32, 32, false],
     ["count_reads", "LONG", false, false, true, true, "DAY", "ts", 32, 32, 32, false],
-    ["process_start", "TIMESTAMP", false, false, true, true, "DAY", "ts", 32, 32, 32, false]
+    ["process_start", "TIMESTAMP", false, false, true, true, "DAY", "ts", 32, 32, 32, false],
+    ["decode_messages", "LONG", false, false, true, true, "DAY", "ts", 32, 32, 32, false],
+    ["decode_packets", "LONG", false, false, true, true, "DAY", "ts", 32, 32, 32, false],
+    ["decode_unreadable", "LONG", false, false, true, true, "DAY", "ts", 32, 32, 32, false],
+    ["decode_cut_short", "LONG", false, false, true, true, "DAY", "ts", 32, 32, 32, false],
+    ["decode_skipped", "LONG", false, false, true, true, "DAY", "ts", 32, 32, 32, false],
+    ["decode_bytes_lost", "LONG", false, false, true, true, "DAY", "ts", 32, 32, 32, false],
+    ["decode_size_mismatch", "LONG", false, false, true, true, "DAY", "ts", 32, 32, 32, false]
   ]
 }

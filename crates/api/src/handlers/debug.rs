@@ -17,6 +17,9 @@ use std::path::{Path, PathBuf};
 use axum::http::{StatusCode, header};
 use axum::response::IntoResponse;
 
+mod cross_verify;
+pub use cross_verify::cross_verify_latest;
+
 /// Default logs directory. Mirrors the MCP server's default resolution:
 /// `<repo_root>/data/logs/machine` (2026-07-05 operator directive — every
 /// machine sink lives under `data/logs/machine/`; the `data/logs/` top
@@ -50,6 +53,8 @@ const AUDIT_SPILL_TABLES: &[&str] = &[
     "live_order_events",
     "tick_conservation_audit",
     "cas_session_audit",
+    "order_update_events",
+    "position_update_events",
 ];
 
 fn resolve_logs_dir() -> PathBuf {
@@ -198,7 +203,7 @@ pub async fn logs_jsonl_latest_in(dir: PathBuf) -> axum::response::Response {
 }
 
 /// Largest JSONL body the debug endpoint serves (the same 10 MiB as
-/// [`MAX_CROSS_VERIFY_CSV_BYTES`]).
+/// [`MAX_TEXT_FILE_BYTES`]).
 const MAX_JSONL_RESPONSE_BYTES: u64 = 10 * 1024 * 1024;
 
 /// Response header naming whether the JSONL body is a tail of a larger file.
@@ -416,7 +421,7 @@ fn spill_status_body_in(dir: &Path) -> String {
     let mut categories = String::from("{");
     let mut first = true;
     // `top_volume` added 2026-10-13 (top_volume spill plan item 7).
-    // `audit` (data/spill/audit/<6 tables>) and `dlq` (data/dlq + replaying)
+    // `audit` (data/spill/audit/<8 tables>) and `dlq` (data/dlq + replaying)
     // added 2026-12-03; `cas_dlq` added Wave-21; `held_cas_snapshots` and
     // `cas_dlq_corrupt` added Wave-22; `audit_quarantine` added Wave-25.
     for kind in [
@@ -886,57 +891,8 @@ fn scan_cas_dlq_corrupt_dir(dlq_root: &Path, ticks_spill_dir: &Path) -> SpillSca
     (count, bytes, newest.map(|(_, n)| n), truncated)
 }
 
-/// Default cross-verify artefact directory. The PRODUCER (the 15:31 IST
-/// post-market run, `cross_verify_1m_boot.rs`) was RETIRED with the Dhan
-/// live WS and deleted in PR-C3 (2026-07-14) — this endpoint keeps serving
-/// the RETAINED forensic artifacts (`cross-verify-1m-YYYY-MM-DD.csv` + the
-/// sibling `.summary.json`) read-only; no new files are written.
-const DEFAULT_CROSS_VERIFY_DIR: &str = "data/cross-verify";
-const CROSS_VERIFY_DIR_ENV: &str = "TV_CROSS_VERIFY_DIR";
-const CROSS_VERIFY_CSV_PREFIX: &str = "cross-verify-1m-";
-const CROSS_VERIFY_CSV_SUFFIX: &str = ".csv";
-const CROSS_VERIFY_SUMMARY_SUFFIX: &str = ".summary.json";
-/// RAM cap for serving the mismatch CSV inline. A normal day's file is a
-/// few KB (mismatch rows only); beyond this cap the endpoint serves the
-/// summary with `csv: null` instead of slurping the file into memory.
-const MAX_CROSS_VERIFY_CSV_BYTES: u64 = 10 * 1024 * 1024;
-
-fn resolve_cross_verify_dir() -> PathBuf {
-    if let Ok(custom) = std::env::var(CROSS_VERIFY_DIR_ENV)
-        && !custom.trim().is_empty()
-    {
-        return PathBuf::from(custom);
-    }
-    PathBuf::from(DEFAULT_CROSS_VERIFY_DIR)
-}
-
-/// Newest per-day mismatch CSV by lexical order (filenames embed
-/// ISO-8601 dates). STRICT filename predicate — both the
-/// `cross-verify-1m-` prefix AND the `.csv` suffix are required, so the
-/// sibling `.summary.json` (which shares the prefix and sorts AFTER the
-/// `.csv` for the same date) and any foreign/symlinked file are never
-/// selected (2026-06-10 pre-impl security review).
-fn newest_cross_verify_csv(dir: &Path) -> Option<PathBuf> {
-    // One pass keeping the greatest name: bounded O(<=4,096), no list, no sort.
-    std::fs::read_dir(dir)
-        .ok()?
-        .filter_map(|e| e.ok())
-        .take(MAX_SPILL_DIR_ENTRIES)
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
-        .map(|e| e.path())
-        .filter(|p| {
-            p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
-                n.starts_with(CROSS_VERIFY_CSV_PREFIX) && n.ends_with(CROSS_VERIFY_CSV_SUFFIX)
-            })
-        })
-        .max()
-}
-
-enum CrossVerifyOutcome {
-    Ok(String),
-    NotFound,
-    ReadFailed,
-}
+/// RAM cap for a text file served whole.
+const MAX_TEXT_FILE_BYTES: u64 = 10 * 1024 * 1024;
 
 /// Synchronous TOCTOU-safe capped UTF-8 read used on Tokio's blocking pool so
 /// multi-MiB debug artifact reads and parsing never run on runtime workers.
@@ -958,129 +914,6 @@ fn read_to_string_capped_sync(path: &Path, max_bytes: u64) -> Result<String, Cap
     }
     String::from_utf8(buf)
         .map_err(|e| CappedReadError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e)))
-}
-
-/// Blocking builder for [`cross_verify_latest`]: runs CSV capped read, line
-/// counting, sibling `.summary.json` parse, and up-to-10 MiB response JSON
-/// serialization off the async runtime worker threads.
-fn build_cross_verify_response_blocking(dir: &Path, csv_path: &Path) -> CrossVerifyOutcome {
-    // Bounded read (post-impl security review): a pathological mismatch
-    // file is not slurped into RAM — `csv` goes null and the caller falls
-    // back to the sibling summary counts.
-    let csv_bytes = std::fs::metadata(csv_path).map(|m| m.len()).unwrap_or(0);
-    let (csv, mismatch_rows) = if csv_bytes > MAX_CROSS_VERIFY_CSV_BYTES {
-        (serde_json::Value::Null, serde_json::Value::Null)
-    } else {
-        match read_to_string_capped_sync(csv_path, MAX_CROSS_VERIFY_CSV_BYTES) {
-            Ok(csv) => {
-                // The CSV is header + one line per mismatched field-cell.
-                let rows = csv.lines().filter(|l| !l.trim().is_empty()).count() as u64;
-                (
-                    serde_json::Value::String(csv),
-                    serde_json::json!(rows.saturating_sub(1)),
-                )
-            }
-            Err(CappedReadError::TooLarge) => (serde_json::Value::Null, serde_json::Value::Null),
-            Err(CappedReadError::NotFound) => return CrossVerifyOutcome::NotFound,
-            Err(CappedReadError::Io(err)) => {
-                tracing::warn!(%err, file = ?csv_path.file_name(), "cross_verify_latest CSV read failed");
-                return CrossVerifyOutcome::ReadFailed;
-            }
-        }
-    };
-    let file_name = csv_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or_default()
-        .to_string();
-    let date = file_name
-        .strip_prefix(CROSS_VERIFY_CSV_PREFIX)
-        .and_then(|rest| rest.strip_suffix(CROSS_VERIFY_CSV_SUFFIX))
-        .unwrap_or_default()
-        .to_string();
-    // Sibling summary JSON (written by the same run); null when absent
-    // or unparseable (runs that pre-date the summary artefact).
-    let summary_path = dir.join(format!(
-        "{CROSS_VERIFY_CSV_PREFIX}{date}{CROSS_VERIFY_SUMMARY_SUFFIX}"
-    ));
-    let summary: serde_json::Value =
-        match read_to_string_capped_sync(&summary_path, MAX_CROSS_VERIFY_CSV_BYTES) {
-            Ok(body) => serde_json::from_str(&body).unwrap_or(serde_json::Value::Null),
-            Err(_) => serde_json::Value::Null,
-        };
-    // serde_json builds the body — the CSV payload (newlines, quotes) is
-    // escaped correctly by construction, never by hand.
-    let body = serde_json::json!({
-        "date": date,
-        "csv_file": file_name,
-        "csv_bytes": csv_bytes,
-        "mismatch_rows": mismatch_rows,
-        "summary": summary,
-        "csv": csv,
-    })
-    .to_string();
-    CrossVerifyOutcome::Ok(body)
-}
-
-/// GET /api/debug/cross-verify/latest — the latest post-market 1-minute
-/// cross-verification artefacts (visibility directive 2026-06-10).
-///
-/// Returns JSON:
-/// ```json
-/// {
-///   "date": "2026-06-10",
-///   "csv_file": "cross-verify-1m-2026-06-10.csv",
-///   "mismatch_rows": 0,
-///   "summary": { "compared": 91230, "mismatches": 0, ... } | null,
-///   "csv": "run_ts,trading_date,...\n"
-/// }
-/// ```
-///
-/// `summary` is the parsed sibling `.summary.json` (null for runs that
-/// pre-date the summary artefact). 404 with a GENERIC error body when no
-/// run has happened yet — the resolved filesystem path is deliberately
-/// NOT disclosed. Read-only; never blocks the app.
-pub async fn cross_verify_latest() -> impl IntoResponse {
-    let Ok(_permit) = DEBUG_HEAVY_SEMAPHORE.try_acquire() else {
-        return service_unavailable_json(
-            "cross_verify_latest_concurrency",
-            "{\"error\":\"too many concurrent cross-verify reads\"}",
-        );
-    };
-    let dir = resolve_cross_verify_dir();
-    // Dynamic operator data — never cache (post-impl security review).
-    let headers = || {
-        [
-            (header::CONTENT_TYPE, "application/json"),
-            (header::CACHE_CONTROL, "no-store"),
-        ]
-    };
-    let not_found = || {
-        (
-            StatusCode::NOT_FOUND,
-            headers(),
-            "{\"error\":\"no cross-verify run yet\"}".to_string(),
-        )
-    };
-    let scan_dir = dir.clone();
-    let csv_path = match on_blocking_pool(move || newest_cross_verify_csv(&scan_dir)).await {
-        Some(Some(p)) => p,
-        Some(None) => return not_found(),
-        None => {
-            return service_unavailable_json(
-                "cross_verify_latest_scan",
-                "{\"error\":\"cross-verify scan unavailable\"}",
-            );
-        }
-    };
-    match on_blocking_pool(move || build_cross_verify_response_blocking(&dir, &csv_path)).await {
-        Some(CrossVerifyOutcome::Ok(body)) => (StatusCode::OK, headers(), body),
-        Some(CrossVerifyOutcome::NotFound) => not_found(),
-        Some(CrossVerifyOutcome::ReadFailed) | None => service_unavailable_json(
-            "cross_verify_latest_read",
-            "{\"error\":\"cross-verify read failed\"}",
-        ),
-    }
 }
 
 /// RFC-8259-complete JSON string interior escaping (covers `\`, `"`, and all
@@ -1186,7 +1019,7 @@ async fn read_text_file(
     path: &Path,
     content_type: &'static str,
 ) -> (StatusCode, [(header::HeaderName, &'static str); 2], String) {
-    match read_to_string_capped(path, MAX_CROSS_VERIFY_CSV_BYTES).await {
+    match read_to_string_capped(path, MAX_TEXT_FILE_BYTES).await {
         Ok(body) => (
             StatusCode::OK,
             [
@@ -1263,10 +1096,6 @@ mod tests {
                 "pub async fn spill_status_in(",
                 "on_blocking_pool(move || spill_status_body_in(",
             ),
-            (
-                "pub async fn cross_verify_latest",
-                "on_blocking_pool(move || newest_cross_verify_csv(",
-            ),
         ] {
             let rest = production.split(handler).nth(1).expect("handler exists");
             // Up to the next top-level item, so one handler's check cannot
@@ -1297,7 +1126,7 @@ mod tests {
     /// first. Poison is swallowed so one failing test doesn't cascade.
     static ENV_LOCK: Mutex<()> = Mutex::new(());
 
-    fn env_guard() -> std::sync::MutexGuard<'static, ()> {
+    pub(super) fn env_guard() -> std::sync::MutexGuard<'static, ()> {
         ENV_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1602,8 +1431,8 @@ mod tests {
     }
 
     #[test]
-    fn jsonl_response_cap_matches_the_cross_verify_cap() {
-        assert_eq!(MAX_JSONL_RESPONSE_BYTES, MAX_CROSS_VERIFY_CSV_BYTES);
+    fn jsonl_response_cap_matches_the_text_file_cap() {
+        assert_eq!(MAX_JSONL_RESPONSE_BYTES, MAX_TEXT_FILE_BYTES);
         assert_eq!(MAX_JSONL_RESPONSE_BYTES, 10 * 1024 * 1024);
     }
 
@@ -1748,135 +1577,6 @@ mod tests {
         assert!(body_str.contains("\"file_count\":0"));
         unsafe {
             std::env::remove_var(SPILL_DIR_ENV);
-        }
-    }
-
-    // -------------------------------------------------------------------
-    // GET /api/debug/cross-verify/latest (visibility directive 2026-06-10)
-    // -------------------------------------------------------------------
-
-    #[test]
-    fn newest_cross_verify_csv_excludes_summary_json_and_foreign_files() {
-        // Pre-impl findings H3 + S-H2: the sibling .summary.json shares the
-        // prefix and sorts AFTER the .csv for the same date — the strict
-        // .csv suffix predicate must keep it (and foreign files) out.
-        let tmp = mktemp("cv_newest");
-        let dir = tmp.path();
-        fs::write(dir.join("cross-verify-1m-2026-06-09.csv"), "h\n").unwrap();
-        fs::write(dir.join("cross-verify-1m-2026-06-10.csv"), "h\n").unwrap();
-        fs::write(dir.join("cross-verify-1m-2026-06-10.summary.json"), "{}").unwrap();
-        fs::write(dir.join("evil.csv"), "h\n").unwrap();
-        fs::write(dir.join("unrelated.txt"), "x").unwrap();
-        let newest = newest_cross_verify_csv(dir).expect("should find a csv");
-        assert_eq!(
-            newest.file_name().unwrap().to_str().unwrap(),
-            "cross-verify-1m-2026-06-10.csv"
-        );
-    }
-
-    #[test]
-    fn newest_cross_verify_csv_returns_none_when_dir_missing_or_empty() {
-        assert!(newest_cross_verify_csv(Path::new("/nonexistent/cv-test")).is_none());
-        let tmp = mktemp("cv_empty");
-        assert!(newest_cross_verify_csv(tmp.path()).is_none());
-    }
-
-    #[tokio::test]
-    #[allow(clippy::await_holding_lock)] // APPROVED: ENV_LOCK must cover the await that reads the env var; each tokio::test is its own current-thread runtime, so no other task on this runtime can wait on it.
-    async fn cross_verify_latest_returns_404_when_missing() {
-        let _env = env_guard();
-        unsafe {
-            std::env::set_var(CROSS_VERIFY_DIR_ENV, "/nonexistent-tv-cross-verify-test");
-        }
-        let response = cross_verify_latest().await.into_response();
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let body_str = std::str::from_utf8(&body).unwrap();
-        assert!(body_str.contains("no cross-verify run yet"));
-        // Pre-impl finding S-M1: the resolved filesystem path must NOT be
-        // disclosed in the 404 body.
-        assert!(!body_str.contains("nonexistent-tv-cross-verify-test"));
-        unsafe {
-            std::env::remove_var(CROSS_VERIFY_DIR_ENV);
-        }
-    }
-
-    #[tokio::test]
-    #[allow(clippy::await_holding_lock)] // APPROVED: ENV_LOCK must cover the await that reads the env var; each tokio::test is its own current-thread runtime, so no other task on this runtime can wait on it.
-    async fn cross_verify_latest_returns_200_with_content() {
-        let _env = env_guard();
-        let tmp = mktemp("cv_latest");
-        let csv = "run_ts,trading_date,security_id\n1,2026-06-10,13\n";
-        fs::write(tmp.path().join("cross-verify-1m-2026-06-10.csv"), csv).unwrap();
-        unsafe {
-            std::env::set_var(CROSS_VERIFY_DIR_ENV, tmp.path().to_str().unwrap());
-        }
-        let response = cross_verify_latest().await.into_response();
-        assert_eq!(response.status(), StatusCode::OK);
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let v: serde_json::Value = serde_json::from_slice(&body).expect("valid JSON");
-        assert_eq!(v["date"], "2026-06-10");
-        assert_eq!(v["csv_file"], "cross-verify-1m-2026-06-10.csv");
-        assert_eq!(v["mismatch_rows"], 1, "header excluded from the count");
-        assert!(v["summary"].is_null(), "no summary.json on disk → null");
-        assert_eq!(v["csv"].as_str().unwrap(), csv, "CSV served verbatim");
-        unsafe {
-            std::env::remove_var(CROSS_VERIFY_DIR_ENV);
-        }
-    }
-
-    #[tokio::test]
-    #[allow(clippy::await_holding_lock)] // APPROVED: ENV_LOCK must cover the await that reads the env var; each tokio::test is its own current-thread runtime, so no other task on this runtime can wait on it.
-    async fn cross_verify_latest_merges_summary_json() {
-        let _env = env_guard();
-        let tmp = mktemp("cv_summary");
-        fs::write(
-            tmp.path().join("cross-verify-1m-2026-06-10.csv"),
-            "header-only\n",
-        )
-        .unwrap();
-        fs::write(
-            tmp.path().join("cross-verify-1m-2026-06-10.summary.json"),
-            r#"{"compared":91230,"mismatches":0,"degraded":false}"#,
-        )
-        .unwrap();
-        unsafe {
-            std::env::set_var(CROSS_VERIFY_DIR_ENV, tmp.path().to_str().unwrap());
-        }
-        let response = cross_verify_latest().await.into_response();
-        assert_eq!(response.status(), StatusCode::OK);
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let v: serde_json::Value = serde_json::from_slice(&body).expect("valid JSON");
-        assert_eq!(v["mismatch_rows"], 0, "header-only CSV = zero mismatches");
-        assert_eq!(v["summary"]["compared"], 91_230);
-        assert_eq!(v["summary"]["degraded"], false);
-        unsafe {
-            std::env::remove_var(CROSS_VERIFY_DIR_ENV);
-        }
-    }
-
-    #[test]
-    fn resolve_cross_verify_dir_default_and_override() {
-        let _env = env_guard();
-        unsafe {
-            std::env::remove_var(CROSS_VERIFY_DIR_ENV);
-        }
-        assert_eq!(
-            resolve_cross_verify_dir(),
-            PathBuf::from(DEFAULT_CROSS_VERIFY_DIR)
-        );
-        unsafe {
-            std::env::set_var(CROSS_VERIFY_DIR_ENV, "/tmp/tv-cv-test");
-        }
-        assert_eq!(resolve_cross_verify_dir(), PathBuf::from("/tmp/tv-cv-test"));
-        unsafe {
-            std::env::remove_var(CROSS_VERIFY_DIR_ENV);
         }
     }
 
@@ -2226,29 +1926,6 @@ mod tests {
             read_to_string_capped_sync(tmp.path(), 16),
             Err(CappedReadError::Io(_))
         ));
-
-        // `build_cross_verify_response_blocking` covers NotFound, ReadFailed, and Ok+summary.
-        let missing_csv = tmp.path().join("cross-verify-1m-2026-12-15.csv");
-        assert!(matches!(
-            build_cross_verify_response_blocking(tmp.path(), &missing_csv),
-            CrossVerifyOutcome::NotFound
-        ));
-        fs::write(&missing_csv, [0xff, 0xfe, b'\n']).unwrap();
-        assert!(matches!(
-            build_cross_verify_response_blocking(tmp.path(), &missing_csv),
-            CrossVerifyOutcome::ReadFailed
-        ));
-        fs::write(&missing_csv, "col1,col2\nrow1,val1\n").unwrap();
-        let summary_file = tmp.path().join("cross-verify-1m-2026-12-15.summary.json");
-        fs::write(&summary_file, r#"{"compared":10,"mismatches":1}"#).unwrap();
-        let CrossVerifyOutcome::Ok(json_body) =
-            build_cross_verify_response_blocking(tmp.path(), &missing_csv)
-        else {
-            panic!("expected Ok cross-verify outcome");
-        };
-        let parsed: serde_json::Value = serde_json::from_str(&json_body).expect("valid json");
-        assert_eq!(parsed["mismatch_rows"], 1);
-        assert_eq!(parsed["summary"]["compared"], 10);
     }
 
     #[tokio::test]
@@ -2274,7 +1951,10 @@ mod tests {
                 .contains("too many concurrent log reads")
         );
 
-        let cv_resp = cross_verify_latest().await.into_response();
+        let state = super::cross_verify::tests::state_with_port(1);
+        let cv_resp = cross_verify_latest(axum::extract::State(state))
+            .await
+            .into_response();
         assert_eq!(cv_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
         let cv_body = axum::body::to_bytes(cv_resp.into_body(), usize::MAX)
             .await
@@ -2319,37 +1999,16 @@ mod tests {
         assert_eq!(after_spill.status(), StatusCode::OK);
     }
 
-    #[test]
-    fn cross_verify_latest_offloads_response_building_to_blocking_pool() {
-        let src = include_str!("debug.rs");
-        let production = tickvault_common::source_scan::production_code_only(src);
-        let body = production
-            .split("pub async fn cross_verify_latest")
-            .nth(1)
-            .expect("cross_verify_latest exists");
-        let end = ["\nfn ", "\npub ", "\nasync fn "]
-            .iter()
-            .filter_map(|item| body.find(item))
-            .min()
-            .unwrap_or(body.len());
-        let fn_body = &body[..end];
-        assert!(
-            fn_body.contains("on_blocking_pool(move || build_cross_verify_response_blocking("),
-            "cross_verify_latest must offload CSV line counting, summary parse, and JSON serialization to on_blocking_pool"
-        );
-    }
-
     #[tokio::test]
     async fn test_read_text_file_and_errors_jsonl_filename_edge_branches() {
         assert!(is_valid_errors_jsonl_filename(ERRORS_JSONL_PREFIX));
         assert!(!is_valid_errors_jsonl_filename("errors.jsonl.tmp"));
 
         let tmp = mktemp("read-text-edge");
-        // Sparse file strictly larger than MAX_CROSS_VERIFY_CSV_BYTES -> 413 PAYLOAD_TOO_LARGE.
+        // Sparse file strictly larger than MAX_TEXT_FILE_BYTES -> 413 PAYLOAD_TOO_LARGE.
         let huge = tmp.path().join("huge.csv");
         let f = std::fs::File::create(&huge).expect("create sparse file");
-        f.set_len(MAX_CROSS_VERIFY_CSV_BYTES + 1)
-            .expect("set sparse len");
+        f.set_len(MAX_TEXT_FILE_BYTES + 1).expect("set sparse len");
         drop(f);
         let (status, _, body) = read_text_file(&huge, "text/csv").await;
         assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);

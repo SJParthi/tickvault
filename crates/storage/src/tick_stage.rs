@@ -672,6 +672,74 @@ impl StagedBatch {
         })
     }
 
+    /// Calls `f` with the arrival time (IST nanos) of every `tick_quotes`
+    /// row and returns how many there are (Quote 68 step 5: the rows the
+    /// writer thread leaves in the raw recording). O(rows), no allocation.
+    // TEST-EXEMPT: asserted in tick_stage_tests.rs and by the raw-only sink tests.
+    pub(crate) fn for_each_quote(&self, mut f: impl FnMut(Option<i64>)) -> usize {
+        let mut quotes = 0_usize;
+        for row in &self.rows {
+            match *row {
+                StagedRow::Quote { raw, .. } => {
+                    f(raw.received_at_ist_nanos());
+                    quotes += 1;
+                }
+                #[cfg(test)]
+                StagedRow::Extra {
+                    first,
+                    len,
+                    table: GatedTable::TickQuotes,
+                    ..
+                } => {
+                    for j in run_indices(first, len) {
+                        if let Some(ExtraRow::Quote { row, .. }) = self.extras.get(j) {
+                            f(row.received_at_ist_nanos);
+                            quotes += 1;
+                        }
+                    }
+                }
+                StagedRow::Tick { .. } | StagedRow::Extra { .. } | StagedRow::Refused { .. } => {}
+            }
+        }
+        quotes
+    }
+
+    /// Calls `visit` with every `ticks` and `tick_quotes` row, converted
+    /// exactly as the encoding thread converts it and with the name its pinned
+    /// table gives it (Quote 68 step 5, the offline rebuild's capture writer).
+    /// Other tables' rows are not visited. O(rows).
+    // TEST-EXEMPT: driven through take_tick_rows by the tests in captured_rows.rs.
+    pub(crate) fn visit_tick_rows(
+        &self,
+        mut visit: impl FnMut(crate::captured_rows::CapturedTick<'_>),
+    ) {
+        for row in &self.rows {
+            let (table, tick, exchange_ts, pin) = match *row {
+                StagedRow::Tick { raw, pin } => (TICKS_TABLE, raw.to_row(), None, pin),
+                StagedRow::Quote { raw, pin } => {
+                    let (quote, exchange_ts) = raw.to_quote_row();
+                    (
+                        crate::tick_quotes_persistence::TICK_QUOTES_TABLE,
+                        quote,
+                        exchange_ts,
+                        pin,
+                    )
+                }
+                StagedRow::Extra { .. } | StagedRow::Refused { .. } => continue,
+            };
+            let contract = self
+                .labels(pin)
+                .get(&(tick.security_id, tick.segment))
+                .map(|name| &**name);
+            visit(crate::captured_rows::CapturedTick {
+                table,
+                row: tick,
+                exchange_ts_ist_nanos: exchange_ts,
+                contract,
+            });
+        }
+    }
+
     /// The encode that marks: a row (or side row) its encoder refuses is
     /// counted and replaced by a `Refused` marker. `keep` judges each staged
     /// row (a run as a whole) by its table.

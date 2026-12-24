@@ -71,8 +71,8 @@ pub const WS_EVENT_AUDIT_TABLE: &str = "ws_event_audit";
 /// such events on one connection could only collide if they carried the same
 /// `ts` AND the same `event_kind`; the live-feed forwarder that stamps every
 /// market-data row makes `ts` strictly increasing across ALL its rows
-/// (`max(now, previous + 1 ns)`), so no two rows it writes share a `ts`, and
-/// a later row can never UPSERT over an earlier one.
+/// by at least the one microsecond this column stores, so no two rows it writes
+/// share a `ts`, and a later row can never UPSERT over an earlier one.
 pub const DEDUP_KEY_WS_EVENT_AUDIT: &str =
     "ts, trading_date_ist, feed, ws_type, connection_index, event_kind";
 

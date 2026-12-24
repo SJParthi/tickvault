@@ -342,7 +342,8 @@ pub fn classify_episode(e: &EpisodeEvidence<'_>) -> (BlameClass, &'static str) {
 ///
 /// | `reason` | verdict |
 /// |---|---|
-/// | `disconnected` | rule 7: broker only with ±120 s corroboration |
+/// | `disconnected`, `transport_error` | rule 7: broker only with ±120 s corroboration |
+/// | `frame_oversize` | indeterminate `frame_oversize`: we refused a message for its size |
 /// | `dial_failed`, `subscribe_failed` | rule 8: `network_path` |
 /// | `token_stale`, `auth_rejected` | rule 2: the 807 and 808 rows |
 /// | `idle_silence` | indeterminate `idle_silence`: we closed a quiet socket |
@@ -358,7 +359,9 @@ pub fn classify_episode_with_reason(
         return verdict;
     }
     match reason {
-        "disconnected" => classify_episode(&EpisodeEvidence {
+        // `transport_error` is the bare reset itself: the close row names the
+        // read error since 2026-12-24 and said `disconnected` before.
+        "disconnected" | "transport_error" => classify_episode(&EpisodeEvidence {
             source: "Dhan or network",
             ..*e
         }),
@@ -366,6 +369,7 @@ pub fn classify_episode_with_reason(
         "token_stale" => (BlameClass::Broker, "auth_token_expired"),
         "auth_rejected" => (BlameClass::Broker, "auth_entitlement"),
         "idle_silence" => (BlameClass::Indeterminate, "idle_silence"),
+        "frame_oversize" => (BlameClass::Indeterminate, "frame_oversize"),
         "shutdown" | "probe_close" | "overflow_probe" => (BlameClass::Ours, "planned_close"),
         _ => verdict,
     }
@@ -403,6 +407,14 @@ mod tests {
                 "disconnected",
                 (BlameClass::Indeterminate, "transport_ambiguous"),
             ),
+            (
+                "transport_error",
+                (BlameClass::Indeterminate, "transport_ambiguous"),
+            ),
+            (
+                "frame_oversize",
+                (BlameClass::Indeterminate, "frame_oversize"),
+            ),
             ("dial_failed", (BlameClass::Indeterminate, "network_path")),
             (
                 "subscribe_failed",
@@ -429,10 +441,13 @@ mod tests {
         // A corroborated reset reaches the broker rule.
         let mut reset = bare;
         reset.ws_gap9_bare_reset_overlap = true;
-        assert_eq!(
-            classify_episode_with_reason(&reset, "disconnected"),
-            (BlameClass::Broker, "bare_rst")
-        );
+        for reason in ["disconnected", "transport_error"] {
+            assert_eq!(
+                classify_episode_with_reason(&reset, reason),
+                (BlameClass::Broker, "bare_rst"),
+                "{reason}"
+            );
+        }
         // The Dhan code and our own resource pressure keep their priority.
         assert_eq!(
             classify_episode_with_reason(&row("main_feed", 805), "shutdown"),

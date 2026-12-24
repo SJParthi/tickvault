@@ -13,6 +13,7 @@
 #   1. cargo-careful test — extra debug checking with FFI support
 #   2. AddressSanitizer (ASan) — memory safety via nightly
 #   3. ThreadSanitizer (TSan) — data race detection via nightly
+#   4. The frame log on macOS — write, kill, read back, lock, free space
 # =============================================================================
 
 name: Safety Net
@@ -587,8 +588,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          echo "=== df -h BEFORE cleanup ==="
-          df -h /
+          echo "=== df -h BEFORE cleanup ==="; df -h /
           sudo rm -rf /usr/share/dotnet \
                       /usr/local/lib/android \
                       /opt/ghc \
@@ -858,3 +858,27 @@ jobs:
           } > /tmp/safety-body.md
           gh issue create --title "$TITLE" --body-file /tmp/safety-body.md \
             --label bug --label safety
+
+  # ---------------------------------------------------------------------------
+  # The frame log on a Mac (2026-12-24)
+  # ---------------------------------------------------------------------------
+  # The app runs on the owner's Mac and on the Linux server, and every other
+  # job here runs on Linux only. This one writes the frame log, kills the
+  # writer with SIGKILL, reads it back, claims the folder lock twice and
+  # measures free disk space, on macOS. Standard macOS runners cost nothing on
+  # a public repository. A failure shows as a red weekly run; it blocks no
+  # merge and opens no issue (the run-line budget only shrinks).
+  wal-on-mac:
+    name: "Frame log on macOS"
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install the pinned toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.95.0
+
+      - name: Write, kill, read back, lock, measure free space
+        run: cargo test -p tickvault-storage --lib --test chaos_wal_real_sigkill --test chaos_ws_frame_wal_replay -- chaos_ wal_replay_drops wal_director a_lock_file_that degrade_arm probe_disk_free

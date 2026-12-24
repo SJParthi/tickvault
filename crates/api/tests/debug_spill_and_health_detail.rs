@@ -178,7 +178,8 @@ async fn health_reports_token_expiry_detail_and_buffering_state() {
     let state = test_state();
     let health = state.health_status();
 
-    // Token valid with headroom → status "valid" + "expires in 120s" detail.
+    // Token valid with headroom → status "valid" + "expires in 120s" detail,
+    // and no profile answer yet, so the data plan end is unknown.
     health.set_token_valid(true);
     health.set_token_remaining_secs(120);
     // Persistence DISCONNECTED but ring/spill carrying data → the honest
@@ -192,8 +193,8 @@ async fn health_reports_token_expiry_detail_and_buffering_state() {
     assert_eq!(resp.subsystems.token.status, "valid");
     assert_eq!(
         resp.subsystems.token.detail.as_deref(),
-        Some("expires in 120s"),
-        "token detail must carry the remaining seconds"
+        Some("expires in 120s; Dhan data plan end unknown"),
+        "token detail must carry the remaining seconds and the data plan end"
     );
     assert_eq!(
         resp.subsystems.tick_persistence.status, "buffering",

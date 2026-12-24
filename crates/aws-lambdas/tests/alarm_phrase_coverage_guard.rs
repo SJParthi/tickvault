@@ -315,3 +315,79 @@ fn guard_self_test_parser_bites() {
          would register as live and demand a phrase for an alarm that does not exist"
     );
 }
+
+fn repo_file(relative: &str) -> String {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join(relative);
+    std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()))
+}
+
+/// The safe log's folder on the server, read from the code that opens it
+/// (`ws_wal_dir`) and the service's working directory.
+fn safe_log_dir_on_the_server() -> String {
+    let boot = repo_file("crates/app/src/boot_helpers.rs");
+    let body = boot
+        .split_once("pub fn ws_wal_dir()")
+        .expect("boot_helpers.rs must define ws_wal_dir")
+        .1;
+    let folder = body
+        .split_once("\"./")
+        .and_then(|(_, rest)| rest.split_once('"'))
+        .expect("ws_wal_dir must have a relative default folder")
+        .0;
+    let unit = repo_file("deploy/systemd/tickvault.service");
+    let working_dir = unit
+        .lines()
+        .find_map(|l| l.strip_prefix("WorkingDirectory="))
+        .expect("the service must set its working directory");
+    format!("{}/{folder}", working_dir.trim())
+}
+
+/// Until 2026-12-24 the help text of these alarms sent the reader to
+/// `data/spill`, a different folder, while the disk may be full.
+#[test]
+fn test_regression_safe_log_alarms_name_the_folder_the_code_writes() {
+    let dir = safe_log_dir_on_the_server();
+    assert_eq!(dir, "/opt/tickvault/data/ws_wal");
+    let tf = |name: &str| repo_file(&format!("deploy/aws/terraform/{name}"));
+    let line_with = |body: &str, needle: &str| -> String {
+        body.lines()
+            .find(|l| l.contains(needle))
+            .unwrap_or_else(|| panic!("no alarm text contains {needle:?}"))
+            .to_string()
+    };
+    let retention = tf("loss-and-retention-alarms.tf");
+    let codes = tf("error-code-alarms.tf");
+    let groups = tf("loss-group-alarms.tf");
+    for text in [
+        line_with(&retention, "\"THE WRITE-AHEAD LOG"),
+        line_with(&codes, "\"WS-SPILL-01: "),
+        line_with(&codes, "\"WS-SPILL-02: "),
+        // The one spill text CloudWatch shows: the two above are per-code notes.
+        line_with(&codes, "\"Coded WAL spill or replay deferral"),
+        line_with(&groups, "unknown WAL magic: STOP"),
+    ] {
+        assert!(text.contains(&dir), "must name {dir}: {text}");
+    }
+}
+
+/// A frame the safe log refuses usually still reaches the database through the
+/// live queue, so neither message may say prices were lost.
+#[test]
+fn test_regression_safe_log_messages_say_backup_copy_not_lost_prices() {
+    for key in ["durable-floor-breach", "dhan-wal-dropped"] {
+        let phrase = ALARM_PHRASES
+            .iter()
+            .find(|(k, _)| *k == key)
+            .unwrap_or_else(|| panic!("{key} has no phrase"))
+            .1;
+        assert!(phrase.contains("backup copy"), "{key}: {phrase}");
+        assert!(
+            phrase.contains("check the free disk space"),
+            "{key}: {phrase}"
+        );
+        assert!(!phrase.contains("lost"), "{key}: {phrase}");
+        assert!(!phrase.contains("gone"), "{key}: {phrase}");
+    }
+}

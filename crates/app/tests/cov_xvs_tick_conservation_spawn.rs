@@ -16,8 +16,10 @@
 //!
 //! | scenario | start (IST) | downtime row | daily row |
 //! |---|---|---|---|
-//! | in session | Tue 2026-11-10 11:00:00 | yes, 09:15 to 11:00 (6,300 s) | Tue, at 15:45 |
-//! | after the check | Tue 2026-11-10 16:00:00 | no (after 15:40) | none on Tue; Wed at 15:45 |
+//! | in session | Tue 2026-11-10 11:00:00 | yes, 09:15 to 11:00 (6,300 s), then again to the 15:45 close because no message comes back | Tue, at 15:45 |
+//! | after the check | Tue 2026-11-10 16:00:00 | yes, 14:00 to the 15:45 close (6,300 s) | none on Tue (the database says it has one); Wed at 15:45 |
+//! | after the check, no row yet | Tue 2026-12-08 16:00:00 | no (no earlier message) | Tue at once, then Wed at 15:45 |
+//! | next morning | Tue 2026-11-10 08:30:00, died Mon 14:00 | yes, Mon 14:00 to 15:45 | Mon at once |
 //! | weekend | Sat 2026-11-14 11:00:00 | no (not a trading day) | none Sat/Sun; Mon at 15:45 |
 //! | IST midnight | Tue 2026-11-10 23:59:58 | no | none on Tue; Wed at 15:45 |
 //! | restart edge | Tue 09:15:05 / 09:15:06 | no at a 5 s gap; yes (6 s) at 6 s | not driven |
@@ -300,6 +302,119 @@ fn assert_edges_match_production() {
     assert_eq!(SESSION_OPEN_SECS * NANOS_PER_SEC, MARKET_OPEN_IST_NANOS);
     assert_eq!(SESSION_CLOSE_SECS * NANOS_PER_SEC, MARKET_CLOSE_IST_NANOS);
     assert_eq!(RESTART_GAP_SECS * NANOS_PER_SEC, PROCESS_DOWN_MIN_GAP_NANOS);
+}
+
+/// A process that starts after the check, or the morning after the server
+/// died in a session, writes the missing row at once, marked `partial`.
+async fn assert_late_and_missed_days_get_their_row() {
+    for (label, start, previous, checked_day, gap_secs) in [
+        (
+            // A day no other scenario writes: a receipt of the same day still
+            // in the local journal would rightly stop a second row.
+            "after the check, no row yet",
+            ist((2026, 12, 8), (16, 0, 0)),
+            None,
+            (2026, 12, 8),
+            None,
+        ),
+        (
+            "next morning",
+            ist((2026, 11, 10), (8, 30, 0)),
+            Some(utc_nanos_of(ist((2026, 11, 9), (14, 0, 0)))),
+            (2026, 11, 9),
+            Some(6_300),
+        ),
+    ] {
+        let srv = FakeQuestDb::start(Arc::new(|q: &str| {
+            if q.contains("table_columns('tick_conservation_audit')") {
+                (200, RECEIPT_CATALOG.to_owned())
+            } else if q.contains("from tick_conservation_audit") {
+                (200, r#"{"dataset":[[0]],"count":1}"#.to_owned())
+            } else if q.contains("count(") {
+                (200, r#"{"dataset":[[5]],"count":1}"#.to_owned())
+            } else {
+                (200, r#"{"ddl":"OK"}"#.to_owned())
+            }
+        }));
+        let s = Scenario::start_with_server(weekday_calendar(), start, previous, start, srv);
+        s.until_daily(Duration::from_secs(15 * 60)).await;
+        let rows = s.daily();
+        let [row] = rows.as_slice() else {
+            panic!("{label}: one row at once: {rows:?}")
+        };
+        assert!(
+            row.contains("verdict=partial,reason=process_started_mid_day"),
+            "{label}: {row}"
+        );
+        let midnight = ist_nanos_of(ist(checked_day, (0, 0, 0)));
+        assert!(
+            has_ts_field(row, "trading_date_ist", midnight),
+            "{label}: {row}"
+        );
+        let gap = s.gap();
+        match gap_secs {
+            Some(secs) => {
+                assert_eq!(gap.len(), 1, "{label}: {gap:?}");
+                assert!(gap[0].contains(&format!("down_secs={secs}i")), "{gap:?}");
+            }
+            None => assert!(gap.is_empty(), "{label}: {gap:?}"),
+        }
+        s.finish(label).await;
+    }
+}
+
+/// Hours that disk pressure moved to the cold bucket count again: 55 rows
+/// here plus 45 in a dropped `tick_quotes` hour equal the 100 accepted.
+async fn assert_moved_hours_are_added_back() {
+    let day = (2026, 11, 30);
+    let start = ist(day, (15, 44, 55));
+    let ledger = tickvault_storage::tick_conservation_ledger::ledger();
+    for _ in 0..100 {
+        ledger.note_row_appended(ist_nanos_of(start));
+    }
+    let count = |n: i32| format!(r#"{{"dataset":[[{n}]],"count":1}}"#);
+    let srv = FakeQuestDb::start(Arc::new(move |q| {
+        if q.contains("table_columns('tick_conservation_audit')") {
+            (200, RECEIPT_CATALOG.to_owned())
+        } else if q.contains(DESTINATION_QUERY) {
+            (200, APPLIED_DESTINATIONS.to_owned())
+        } else if q.contains("from wal_tables()") {
+            (200, count(1))
+        } else if q.contains("rows_archived") {
+            (
+                200,
+                r#"{"dataset":[["tick_quotes","2026-11-30T09","verified",45],["tick_quotes","2026-11-30T09","dropped",45],["tick_quotes","2026-11-30T10","verified",7]],"count":3}"#
+                    .to_owned(),
+            )
+        } else if q.contains("from partition_archive_audit") {
+            (200, count(1))
+        } else if q.contains("table_partitions('tick_quotes')") {
+            (
+                200,
+                r#"{"dataset":[["2026-11-30T10"]],"count":1}"#.to_owned(),
+            )
+        } else if q.contains("table_partitions('ticks')") {
+            (200, r#"{"dataset":[["2026-11-30"]],"count":1}"#.to_owned())
+        } else if q.contains("from ticks where") {
+            (200, count(50))
+        } else if q.contains("from tick_quotes where") {
+            (200, count(5))
+        } else {
+            (200, r#"{"ddl":"OK"}"#.to_owned())
+        }
+    }));
+    let s = Scenario::start_with_server(weekday_calendar(), start, None, ist(day, (8, 0, 0)), srv);
+    s.until_daily(Duration::from_secs(15 * 60)).await;
+    let rows = s.daily();
+    let [row] = rows.as_slice() else {
+        panic!("one receipt: {rows:?}")
+    };
+    assert!(
+        row.contains("verdict=match,reason=exact_with_archive"),
+        "{row}"
+    );
+    assert!(row.contains("db_tick_rows=100i"), "{row}");
+    s.finish("moved hours").await;
 }
 
 async fn assert_archive_coverage_verdicts() {
@@ -637,22 +752,27 @@ async fn test_tick_conservation_spawn_tick_conservation_writes_rows_the_clock_ca
         s.until_daily(Duration::from_secs(4 * 3_600 + 55 * 60))
             .await;
         assert_daily_row("in session", &s.daily(), tue_date, s.clock_now_ist());
-        assert_eq!(s.gap().len(), 1, "the downtime row is written once");
+        s.advance(Duration::from_secs(60)).await;
+        // No message ever comes back in this test, so the row is written a
+        // second time, with the same start, ending at the 15:45 close.
+        let gap = s.gap();
+        assert_eq!(gap.len(), 2, "the row and its real end: {gap:?}");
+        assert!(gap[1].contains("down_secs=23400i"), "{}", gap[1]);
+        assert_eq!(designated_ts(&gap[0]), designated_ts(&gap[1]));
         s.finish("in session").await;
     }
 
-    // ---- 2. After the check time: nothing today, Wednesday's row tomorrow. ----
+    // ---- 2. After the check time, today's row already there: Wednesday's tomorrow. ----
     {
         let start = ist(tue, (16, 0, 0));
         let previous = utc_nanos_of(start) - TWO_HOURS_NANOS;
         let s = Scenario::start(start, Some(previous), ist(tue, (15, 59, 59)));
         // To Wed 15:30: the whole rest of Tuesday plus Wednesday's morning.
         s.advance(Duration::from_secs(23 * 3_600 + 30 * 60)).await;
-        assert!(
-            s.gap().is_empty(),
-            "after close: no downtime row: {:?}",
-            s.gap()
-        );
+        // Died at 14:00, back after the close: the lost afternoon is a row.
+        let gap = s.gap();
+        assert_eq!(gap.len(), 1, "after close: {gap:?}");
+        assert!(gap[0].contains("down_secs=6300i"), "{}", gap[0]);
         assert!(
             s.daily().is_empty(),
             "after 15:45: no daily row for Tuesday, none for Wednesday yet: {:?}",
@@ -712,8 +832,9 @@ async fn test_tick_conservation_spawn_tick_conservation_writes_rows_the_clock_ca
     for (secs_after_open, expect_row) in [(RESTART_GAP_SECS, false), (RESTART_GAP_SECS + 1, true)] {
         let hms = u32::try_from(SESSION_OPEN_SECS + secs_after_open).expect("secs");
         let start = ist(tue, (hms / 3_600, hms % 3_600 / 60, hms % 60));
-        // The previous frame was yesterday, so the gap starts at the open.
-        let previous = utc_nanos_of(start) - 24 * 3_600 * NANOS_PER_SEC;
+        // The previous frame was yesterday evening, after that day's close,
+        // so the gap starts at today's open.
+        let previous = utc_nanos_of(start) - 12 * 3_600 * NANOS_PER_SEC;
         let s = Scenario::start(start, Some(previous), start);
         s.advance(Duration::from_secs(60)).await;
         let gap = s.gap();
@@ -785,8 +906,10 @@ async fn test_tick_conservation_spawn_tick_conservation_writes_rows_the_clock_ca
         s.finish("weekday holiday").await;
     }
 
+    assert_late_and_missed_days_get_their_row().await;
     assert_wal_lag_retries().await;
     assert_archive_coverage_verdicts().await;
+    assert_moved_hours_are_added_back().await;
     assert_destination_wal_verdicts().await;
 
     drop(cwd);

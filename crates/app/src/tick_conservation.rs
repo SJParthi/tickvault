@@ -21,6 +21,10 @@
 //!   feed = 'dhan'`, plus the same count over `tick_quotes` (plan item M5:
 //!   repeat quotes moved there and the ledger counts them too), through the shared QuestDB client builder with a
 //!   timeout;
+//!   Since 2026-12-24 (Quote 68 step 5) `tick_quotes` rows the writer left in
+//!   the raw recording only are taken off this number first, so it is the rows
+//!   the database should hold; how many that was is logged as
+//!   `kept_in_raw_rows` (0 while the switch is off, as shipped);
 //! - **not landed**: rows already counted as spilled, failed or handed to the
 //!   WAL replay (the same sites that increment `tv_ticks_dropped_total`).
 //!
@@ -41,6 +45,10 @@
 //! (`TICK-CONSERVE-01`), log only: no CloudWatch filter, no EMF name, no
 //! alarm, no Telegram (Dhan noise lock).
 //!
+//! When every archived partition of the day is gone from the table and its
+//! receipt states its rows, those rows are added to the count and the day is
+//! judged (`archived_rows`, 2026-12-24).
+//!
 //! ## 2. Boot crash-gap row
 //!
 //! At boot, inside the session (09:15 to 15:45 IST on a trading day, or the
@@ -51,14 +59,21 @@
 //! table's DEDUP key is unchanged. Outside the window, with no previous
 //! frame, or with a gap at or under five seconds, nothing is written. A
 //! previous frame from before the day's session open starts the gap at the
-//! open.
+//! open. The row is written again with its real end when the first live
+//! message arrives (at the latest the close).
+//!
+//! A process that starts after the session its predecessor died in has closed
+//! writes that session's row instead, and a line that was already down when
+//! the predecessor died gets its own row (`restart_rows`, `open_socket_gaps`,
+//! 2026-12-24).
 //!
 //! ## Where it runs
 //!
 //! Its own tokio task, never the frame drain. Market-hours aware: the daily
 //! check sleeps until 15:50 IST on a session day (a trading day or a Muhurat
-//! date, `TradingCalendar::is_session_day`) and skips the day when the
-//! process starts at or after it.
+//! date, `TradingCalendar::is_session_day`). A process that starts at or after
+//! it runs the check at once when the day has no row yet; that row is
+//! `partial`, because the process did not see the day.
 //!
 //! ## Honest limits
 //!
@@ -77,6 +92,10 @@
 //!   its end. A Muhurat date with no published times gets the daily row but
 //!   no downtime row, and its coverage reads against 09:00 like any day.
 
+mod archived_rows;
+mod open_socket_gaps;
+mod restart_rows;
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -91,7 +110,6 @@ use tickvault_common::constants::{
 use tickvault_common::error_code::ErrorCode;
 use tickvault_common::feed::Feed;
 use tickvault_common::trading_calendar::TradingCalendar;
-use tickvault_common::ws_event_types::{WS_EVENT_NO_DHAN_CODE, WsType};
 use tickvault_storage::feed_gap_audit_persistence::FeedGapRow;
 use tickvault_storage::tick_conservation_audit_persistence::{
     AuditReceiptWrite, TickConservationRow, write_or_queue_tick_conservation_row,
@@ -206,7 +224,7 @@ pub const fn process_covers_day(process_start_ist_nanos: i64, day_ist_nanos: i64
 }
 
 /// Seconds to sleep before today's check, or `None` when the check time has
-/// already passed (the day is skipped). Pure.
+/// already passed. Pure.
 #[must_use]
 pub const fn secs_until_check(now_secs_of_day_ist: u32) -> Option<u64> {
     if now_secs_of_day_ist < TICK_CONSERVATION_CHECK_SECS_OF_DAY_IST {
@@ -278,18 +296,7 @@ pub fn process_down_gap_row(
     if now_ist.saturating_sub(start) <= PROCESS_DOWN_MIN_GAP_NANOS {
         return None;
     }
-    Some(FeedGapRow {
-        gap_start_ist_nanos: start,
-        gap_end_ist_nanos: now_ist,
-        feed: Feed::Dhan,
-        ws_type: WsType::MainFeed,
-        connection_index: PROCESS_DOWN_CONNECTION_INDEX,
-        reason: PROCESS_DOWN_REASON,
-        dhan_code: WS_EVENT_NO_DHAN_CODE,
-        instruments_held: 0,
-        attempts: 0,
-        open_at_shutdown: false,
-    })
+    Some(restart_rows::process_down_row(start, now_ist))
 }
 
 /// The wall clock, UTC epoch nanos. Named `wall_now_...` on purpose (B3
@@ -354,14 +361,43 @@ where
     C: Fn() -> i64 + Send + Sync + 'static,
 {
     tokio::spawn(async move {
-        write_process_down_row(
+        let down_row = write_process_down_row(
             &questdb,
             &calendar,
             previous_receipt_utc_nanos,
             &now_utc_nanos,
         )
         .await;
-        run_daily_checks(&questdb, &calendar, process_start_ist_nanos, &now_utc_nanos).await;
+        // The first waits for prices to come back; the daily check does not
+        // wait for it.
+        tokio::join!(
+            restart_rows::rewrite_at_first_price(
+                &questdb,
+                down_row,
+                &calendar,
+                restart_rows::first_main_feed_message_ms,
+                &now_utc_nanos,
+            ),
+            async {
+                restart_rows::write_missed_session(
+                    &questdb,
+                    &calendar,
+                    previous_receipt_utc_nanos,
+                    process_start_ist_nanos,
+                    &now_utc_nanos,
+                )
+                .await;
+                open_socket_gaps::write_open_socket_gaps(
+                    &questdb,
+                    &calendar,
+                    previous_receipt_utc_nanos,
+                    process_start_ist_nanos,
+                )
+                .await;
+                run_daily_checks(&questdb, &calendar, process_start_ist_nanos, &now_utc_nanos)
+                    .await;
+            },
+        );
     })
 }
 
@@ -475,16 +511,20 @@ async fn write_process_down_row(
     calendar: &TradingCalendar,
     previous_receipt_utc_nanos: Option<i64>,
     now_utc_nanos: &impl Fn() -> i64,
-) {
+) -> Option<FeedGapRow> {
     let now = now_utc_nanos();
     let today = ist_date_of(now.saturating_add(IST_UTC_OFFSET_NANOS));
     let session = today.and_then(|d| session_window_nanos(calendar, d));
-    let Some(row) = process_down_gap_row(previous_receipt_utc_nanos, now, session) else {
-        return;
-    };
+    let row = process_down_gap_row(previous_receipt_utc_nanos, now, session)?;
+    write_down_row(questdb, &row).await;
+    Some(row)
+}
+
+/// Writes one downtime row with the bounded retry and logs the outcome.
+async fn write_down_row(questdb: &QuestDbConfig, row: &FeedGapRow) {
     match write_process_down_row_with_retry(
         questdb,
-        &row,
+        row,
         PROCESS_DOWN_WRITE_MAX_ATTEMPTS,
         PROCESS_DOWN_WRITE_BASE_DELAY,
         PROCESS_DOWN_WRITE_MAX_DELAY,
@@ -494,16 +534,19 @@ async fn write_process_down_row(
         Ok(attempts) => info!(
             attempts,
             down_secs = row.down_secs(),
-            reason = PROCESS_DOWN_REASON,
-            "feed_gap_audit: the downtime before this mid-session boot was recorded"
+            reason = row.reason,
+            connection_index = row.connection_index,
+            "feed_gap_audit: downtime around this boot was recorded"
         ),
         Err((attempts, err)) => error!(
             code = ErrorCode::StorageGap03AuditWriteFailed.code_str(),
             stage = "process_down_gap_row",
             attempts,
             down_secs = row.down_secs(),
+            reason = row.reason,
+            connection_index = row.connection_index,
             ?err,
-            "feed_gap_audit: the downtime row for this mid-session boot was not written after retries"
+            "feed_gap_audit: a downtime row for this boot was not written after retries"
         ),
     }
 }
@@ -529,6 +572,18 @@ async fn run_daily_checks(
             (session_day, today, secs_until_check(secs_of_day(now_ist)))
         {
             tokio::time::sleep(Duration::from_secs(wait)).await;
+            run_one_check(
+                questdb,
+                day,
+                now_ist,
+                process_start_ist_nanos,
+                now_utc_nanos,
+            )
+            .await;
+        } else if let (true, Some(day)) = (session_day, today)
+            && restart_rows::day_has_no_row(questdb, day).await
+        {
+            // Started after the check time with no row for the day.
             run_one_check(
                 questdb,
                 day,
@@ -686,6 +741,14 @@ async fn read_query(sql: &str, questdb: &QuestDbConfig) -> Option<String> {
     resp.text().await.ok()
 }
 
+/// The day's accepted rows less the `tick_quotes` rows the writer left in the
+/// raw recording only (Quote 68 step 5). O(1).
+fn rows_the_database_should_hold(ledger: &TickConservationLedger, day: i64) -> u64 {
+    ledger
+        .accepted_rows_on(day)
+        .saturating_sub(ledger.kept_in_raw_rows_on(day))
+}
+
 async fn run_one_check(
     questdb: &QuestDbConfig,
     day: NaiveDate,
@@ -699,14 +762,14 @@ async fn run_one_check(
     let mut reads = 0_u32;
     let (inputs, verdict, reason) = loop {
         reads += 1;
-        let accepted_rows = ledger.accepted_rows_on(ledger_day);
+        let accepted_rows = rows_the_database_should_hold(ledger, ledger_day);
         let not_landed_rows = ledger.rows_not_landed();
         let before = if full_coverage {
             destination_positions(questdb).await
         } else {
             None
         };
-        let inputs = ConservationInputs {
+        let mut inputs = ConservationInputs {
             accepted_rows,
             not_landed_rows,
             db_rows: read_tick_count(day, questdb).await,
@@ -716,7 +779,7 @@ async fn run_one_check(
         // could already be in either count, even a hot excess is ambiguous.
         let moving_admissions = full_coverage
             && inputs.db_rows.is_some()
-            && ledger.accepted_rows_on(ledger_day) != accepted_rows;
+            && rows_the_database_should_hold(ledger, ledger_day) != accepted_rows;
         let (verdict, reason) = if moving_admissions {
             (ConservationVerdict::Unverified, "admissions_changed")
         } else if needs_storage_evidence(inputs) {
@@ -724,7 +787,22 @@ async fn run_one_check(
             // certify an earlier stale read. Require both positions to be
             // applied before, and identical after, these reads.
             if before.is_some() && destination_positions(questdb).await == before {
-                classify_coverage(inputs, archive_coverage(day, questdb).await)
+                let coverage = archive_coverage(day, questdb).await;
+                let moved = if coverage == ArchiveCoverage::VerifiedPartition {
+                    archived_rows::moved_rows(day, questdb).await
+                } else {
+                    None
+                };
+                // A drop between the count and the receipts would count its
+                // rows twice, so the tables must still stand where they were.
+                let unmoved = moved.is_some() && destination_positions(questdb).await == before;
+                match (inputs.db_rows, moved) {
+                    (Some(hot), Some(moved)) if unmoved => {
+                        inputs.db_rows = hot.checked_add(moved);
+                        archived_rows::classify_with_archive(inputs)
+                    }
+                    _ => classify_coverage(inputs, coverage),
+                }
             } else {
                 (
                     ConservationVerdict::Unverified,
@@ -759,8 +837,17 @@ async fn run_one_check(
         not_landed_rows: i64::try_from(inputs.not_landed_rows).unwrap_or(i64::MAX),
         count_reads: i64::from(reads),
         process_start_ist_nanos,
+        decode: tickvault_storage::decode_day_tally::decode_day_tally().counts_on(ledger_day),
     };
     report(&row, inputs);
+    let kept_in_raw_rows = ledger.kept_in_raw_rows_on(ledger_day);
+    if kept_in_raw_rows > 0 {
+        info!(
+            kept_in_raw_rows,
+            "tick conservation: these repeat-quote rows are in the raw recording only, so \
+             they are not counted against the database"
+        );
+    }
     let retry_window = receipt_retry_window(day_ist_nanos, checked_at);
     persist(&row, retry_window, |receipt| {
         write_or_queue_tick_conservation_row(questdb, receipt)
@@ -876,6 +963,7 @@ async fn persist<'a, F>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tickvault_common::ws_event_types::WsType;
 
     #[tokio::test(start_paused = true)]
     async fn test_persist_reoffers_original_receipt_only_while_both_durable_paths_fail() {
@@ -890,6 +978,7 @@ mod tests {
             not_landed_rows: 0,
             count_reads: 3,
             process_start_ist_nanos: DAY,
+            decode: Default::default(),
         };
         let interval = tickvault_storage::audit_spill::AUDIT_SPILL_DRAIN_INTERVAL_SECS;
         for target in [
@@ -1058,6 +1147,32 @@ mod tests {
             db_rows: db,
             full_coverage: true,
         }
+    }
+
+    /// Quote 68 step 5: rows left in the raw recording on purpose are not a
+    /// shortfall, and a real one still is.
+    #[test]
+    fn test_rows_kept_in_the_raw_recording_are_not_expected_in_the_database() {
+        let ledger = TickConservationLedger::new();
+        let ts = 20_815_i64 * NANOS_PER_DAY;
+        let day = TickConservationLedger::ist_day_of(ts);
+        for _ in 0..10 {
+            ledger.note_row_appended(ts);
+        }
+        assert_eq!(rows_the_database_should_hold(&ledger, day), 10);
+        for _ in 0..4 {
+            ledger.note_row_kept_in_raw(ts);
+        }
+        let expected = rows_the_database_should_hold(&ledger, day);
+        assert_eq!(expected, 6);
+        assert_eq!(
+            classify(inputs(expected, 0, Some(6))),
+            (ConservationVerdict::Match, "exact")
+        );
+        assert_eq!(
+            classify(inputs(expected, 0, Some(5))).0,
+            ConservationVerdict::Mismatch
+        );
     }
 
     #[test]

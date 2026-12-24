@@ -25,7 +25,7 @@
 //! O(1), one atomic per call, no allocation — this sits beside a `try_send`
 //! on the socket-event path and must cost nothing that path would notice.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use tickvault_common::error_code::ErrorCode;
 use tokio::sync::mpsc::error::TrySendError;
@@ -72,6 +72,18 @@ impl DropLatch {
 /// Process-wide O(1) edge latch for `WalRingSink::on_lifecycle_detail` drops
 /// (`tv_ws_event_audit_dropped_total{reason="live_feed_lifecycle"}`, Wave-32 RT1-06).
 pub static LIFECYCLE_AUDIT_DROP_LATCH: DropLatch = DropLatch::new();
+
+/// Socket lifecycle events this process lost before its forwarder saw them.
+/// Read by `feed_address_proof` (app crate, 2026-12-24): after a lost event it
+/// no longer knows which sockets are up. Counted beside the metric, which code
+/// cannot read back.
+static LIFECYCLE_AUDIT_DROPS: AtomicU64 = AtomicU64::new(0);
+
+/// How many socket lifecycle events were lost in this process. One atomic load.
+#[must_use]
+pub fn lifecycle_audit_drops() -> u64 {
+    LIFECYCLE_AUDIT_DROPS.load(Ordering::Acquire)
+}
 
 /// Process-wide O(1) edge latch for `try_emit_subscription_audit` drops
 /// (`tv_ws_event_audit_dropped_total{reason="subscription_change"}`, Wave-32 RT1-06).
@@ -197,6 +209,9 @@ pub(crate) fn record_lifecycle_audit_try_send<T>(
     event_kind: &'static str,
     event_reason: &'static str,
 ) -> bool {
+    if res.is_err() {
+        LIFECYCLE_AUDIT_DROPS.fetch_add(1, Ordering::AcqRel);
+    }
     record_audit_try_send(
         &LIFECYCLE_AUDIT_DROP_LATCH,
         res,
@@ -562,6 +577,23 @@ mod tests {
             .count();
         assert_eq!(err_count, 1, "one rising-edge lifecycle error:\n{out}");
         assert_eq!(info_count, 1, "one falling-edge lifecycle recovery:\n{out}");
+    }
+
+    /// 2026-12-24: `feed_address_proof` reads this count, so every lost socket
+    /// event must move it, repeats inside one episode included. Other tests of
+    /// this crate may lose events too, so the check is "at least".
+    #[test]
+    fn test_lifecycle_audit_drops_counts_every_lost_event() {
+        let _lock = STATIC_LATCH_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _reset = reset_static_latches();
+        let before = lifecycle_audit_drops();
+        for err in [TrySendError::Full(()), TrySendError::Closed(())] {
+            let sent = record_lifecycle_audit_try_send(Err(err), "main_feed", 0, "x", "y");
+            assert!(!sent);
+        }
+        assert!(lifecycle_audit_drops() >= before + 2);
     }
 
     #[test]

@@ -336,13 +336,16 @@ fn verdict_of(
 /// on and the risk engine, the OMS (place, cancel, its paper-id check) or the
 /// runtime's own checks refused it. A given-up exit retry is
 /// `place_refused:<err>;retries_exhausted` (or `;retry_queue_full`), under
-/// the same prefix. Every other Reject reason is the chain's own skip.
-pub const RUNTIME_REJECT_PREFIXES: [&str; 5] = [
+/// the same prefix; one that waited behind it and was never tried is
+/// `queued_behind_earlier_exits;<why>` (a clean stop or the daily reset).
+/// Every other Reject reason is the chain's own skip.
+pub const RUNTIME_REJECT_PREFIXES: [&str; 6] = [
     "risk:",
     "place_refused:",
     "refused:",
     "cancel_refused:",
     "fill_not_applied",
+    "queued_behind_earlier_exits",
 ];
 
 /// The chain's Reject reason prefix when the fill model refused a held order

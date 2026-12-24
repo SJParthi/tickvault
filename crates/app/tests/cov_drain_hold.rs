@@ -72,6 +72,7 @@ fn done_work() -> DayWork {
         archive_backlog_bytes: None,
         brutex_export_pending: false,
         brutex_export_running: false,
+        raw_copies_waiting: 0,
     }
 }
 

@@ -120,6 +120,7 @@ fn h2_restore_safety_state_allows_halted_overflow_and_corrupt_upgrade_fires_aler
                 realized_pnl: 0.0,
                 lot_size: 25,
             },
+            mark_price: None,
         });
     }
     let snap = RiskSafetySnapshot {

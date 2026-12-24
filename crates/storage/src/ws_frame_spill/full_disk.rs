@@ -53,6 +53,9 @@ pub(super) fn flush_waiting_for_space<W: Write>(
             Err(err) if is_disk_full(&err) && !stop.load(Ordering::Acquire) => {
                 metrics::counter!("tv_ws_frame_spill_write_errors_total", "stage" => "flush")
                     .increment(1);
+                // The minute row counts what the counter above counts, or a
+                // disk full for minutes reads as minutes with no failed write.
+                crate::host_capacity_minute::wal_health::note_wal_write_error();
                 if attempts.is_multiple_of(LOG_EVERY_ATTEMPTS) {
                     error!(
                         code = ErrorCode::WsSpill01WriterRespawn.code_str(),
@@ -86,6 +89,7 @@ pub(super) fn sync_wal_dir(dir: &Path) {
         return;
     }
     metrics::counter!("tv_wal_fsync_errors_total").increment(1);
+    crate::host_capacity_minute::wal_health::note_wal_sync_error();
     error!(
         code = ErrorCode::WsSpill01WriterRespawn.code_str(),
         stage = "fsync_dir",
@@ -204,6 +208,35 @@ mod tests {
         assert!(!is_sync_not_applicable(ErrorKind::PermissionDenied));
         assert!(!is_sync_not_applicable(ErrorKind::Other));
         sync_wal_dir(&std::env::temp_dir());
+    }
+
+    /// The minute row (`wal_health`) sees a full disk too: every failed
+    /// attempt counts, the waiting line is sampled while the writer waits (it
+    /// finishes no batch, so nothing else samples it), and a failed folder
+    /// sync counts like any other.
+    #[test]
+    fn test_regression_a_full_disk_reaches_the_minute_row() {
+        use crate::host_capacity_minute::wal_health::wal_health_totals;
+        const FAILURES: usize = 1_000;
+        let before = wal_health_totals().write_errors;
+        let mut w = buffered(FAILURES, ErrorKind::StorageFull);
+        flush_waiting_for_space(&mut w, &AtomicBool::new(false), Duration::ZERO, || {})
+            .expect("space came back");
+        assert!(wal_health_totals().write_errors >= before + FAILURES as u64);
+
+        let parent = include_str!("../ws_frame_spill.rs");
+        let wait = parent
+            .split_once("full_disk::flush_waiting_for_space(")
+            .and_then(|(_, rest)| rest.split_once("match flushed"))
+            .expect("the writer's wait")
+            .0;
+        assert!(wait.contains("wal_health::note_wal_queue_depth("), "{wait}");
+        let own = include_str!("full_disk.rs");
+        let (sync, _) = own
+            .split_once("fn sync_wal_dir(")
+            .and_then(|(_, rest)| rest.split_once("fn is_sync_not_applicable("))
+            .expect("the folder sync");
+        assert!(sync.contains("note_wal_sync_error()"), "{sync}");
     }
 
     /// The writer waits on a full disk, and the folder sync left it: both are

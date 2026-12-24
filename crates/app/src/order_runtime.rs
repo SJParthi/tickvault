@@ -472,7 +472,29 @@ pub fn register_order_runtime_handle(handle: tokio::task::JoinHandle<()>) {
 /// Signals the registered order runtime to flush its final safety checkpoint
 /// and exit cleanly within `budget`. Returns `true` if no runtime was running
 /// or if it exited cleanly within `budget`.
+///
+/// The live paper fill chain is asked to stop first, so the orders it holds
+/// and the commands on their way are written down before the runtime goes; the
+/// event writer then gets what is left of `budget` for its last flush (it is
+/// never aborted: a flush still running keeps going until the process exits).
 pub async fn shutdown_order_runtime(budget: Duration) -> bool {
+    let started = std::time::Instant::now();
+    crate::live_fill::request_chain_stop();
+    let exited = stop_registered_order_runtime(budget).await;
+    let left = budget.saturating_sub(started.elapsed());
+    if !crate::live_fill::wait_event_writer(left).await {
+        warn!(
+            code = ErrorCode::Audit06OrderWriteFailed.code_str(),
+            stage = "live_order_events_shutdown",
+            "AUDIT-06: the paper order event writer had not finished its last flush inside the \
+             shutdown budget; it keeps running until the process exits"
+        );
+    }
+    exited
+}
+
+/// Stops the registered supervisor within `budget`.
+async fn stop_registered_order_runtime(budget: Duration) -> bool {
     let tx = ORDER_RUNTIME_SHUTDOWN_TX
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -708,6 +730,16 @@ mod live_fill_arm;
 // H4b: follows every open order; cancels and re-sends one open 30 s.
 #[path = "order_runtime_tracker.rs"]
 mod tracker;
+
+// What is still held: price freshness, book agreement, the reset's record.
+#[path = "order_runtime_book_watch.rs"]
+mod book_watch;
+
+// The order_audit row of every trading stop and its end.
+#[path = "order_runtime_halt_audit.rs"]
+mod halt_audit;
+
+pub(crate) use live_fill_arm::{LIVE_FILL_EXIT_RETRIES_COUNTER, POSITION_REPORTS_DROPPED};
 
 // ---------------------------------------------------------------------------
 // Time helpers (pure)
@@ -1212,6 +1244,9 @@ struct BookState {
     pending_scratch: Vec<Arc<str>>,
     /// The local reconcile's working sets, kept between heartbeats (PR18).
     reconcile_scratch: ReconcileScratch,
+    /// When each open position was last priced and whether the books agree:
+    /// what decides if new risk is allowed. Bounded by the open positions.
+    held: book_watch::HeldWatch,
     /// LF-6b: live paper fill exits a time-rolling OMS gate refused, resent
     /// on the 1 s housekeeping tick (bounded by
     /// `live_fill_arm::LIVE_FILL_EXIT_RETRY_CAPACITY`; emptied at the daily
@@ -1313,6 +1348,7 @@ impl BookState {
             pending_paper: HashMap::with_capacity_and_hasher(8, ahash::RandomState::new()),
             pending_scratch: Vec::with_capacity(8),
             reconcile_scratch: ReconcileScratch::default(),
+            held: book_watch::HeldWatch::default(),
             live_fill_exit_retry: Vec::new(),
             restored_order_fold_baseline: HashMap::new(),
             sid_refused_count: 0,
@@ -1331,6 +1367,7 @@ impl BookState {
         self.pending_paper.clear();
         self.pending_scratch.clear();
         self.reconcile_scratch.clear();
+        self.held.clear();
         self.live_fill_exit_retry.clear();
         self.restored_order_fold_baseline.clear();
         self.sid_refused_count = 0;
@@ -1805,6 +1842,9 @@ fn apply_safety_boot_outcome(
                 for key in risk.position_keys() {
                     let net = i64::from(risk.net_lots_for_in_segment(key.0, key.1));
                     book.mirror.insert(key, net);
+                    if net != 0 {
+                        book.held.note_restored(key);
+                    }
                     let active_lots = active_fold.get(&key).copied().unwrap_or(0);
                     let baseline = net.saturating_sub(active_lots);
                     if baseline != 0 {
@@ -1812,6 +1852,7 @@ fn apply_safety_boot_outcome(
                     }
                 }
                 book.rebuild_pending_paper(oms);
+                risk.set_entry_block(book.held.entry_block());
             } else if snap.risk.halt_reason == Some(RiskBreach::CorruptSafetyState) {
                 risk.force_halt_corrupt_state();
             }
@@ -1948,6 +1989,8 @@ async fn run_order_runtime(
     // Crash-safe daily persistence restore (disk read offloaded off Tokio worker).
     let now_boot = chrono::Utc::now().timestamp();
     let default_boot_epoch = reset_epoch_at(&ctx.calendar, now_boot);
+    // Whether the saved file still lists positions a missed daily reset ended.
+    let mut file_needs_rewrite = false;
     let (mut safety_writer, boot_reset_epoch) = if let Some(ref path) = ctx.safety_state_path {
         let load_path = path.clone();
         let outcome = match tokio::task::spawn_blocking(move || {
@@ -1960,6 +2003,7 @@ async fn run_order_runtime(
                 reason: format!("spawn_blocking safety state load join error: {err}"),
             },
         };
+        let reset_while_off = book_watch::positions_reset_while_off(&outcome, default_boot_epoch);
         let (allow_writes, initial_epoch) = apply_safety_boot_outcome(
             outcome,
             &mut risk,
@@ -1968,6 +2012,10 @@ async fn run_order_runtime(
             &ctx.calendar,
             now_boot,
         );
+        if allow_writes && !reset_while_off.is_empty() {
+            book_watch::record_reset_while_off(&reset_while_off, &ctx);
+            file_needs_rewrite = true;
+        }
         let writer = if allow_writes {
             let alert_sink: Arc<dyn RiskAlertSink> =
                 Arc::new(NotifierAlertSink(Arc::clone(&ctx.notifier)));
@@ -1997,7 +2045,17 @@ async fn run_order_runtime(
     } else {
         (None, default_boot_epoch)
     };
+    // The live paper fill chain starts empty: tell it what is held, so it
+    // sends prices for it and can sell it.
+    live_fill_arm::report_restored_positions(&risk, &ctx);
+    book_watch::register_metrics();
+    let mut halt_watch = halt_audit::HaltWatch::new();
     let mut last_persisted_rev = current_safety_revision(&risk, &oms);
+    if file_needs_rewrite {
+        // Saved on the first tick, so the next start does not write the same
+        // positions down again.
+        last_persisted_rev.0 = u64::MAX;
+    }
     republish_marks_wanted(&ctx.marks_wanted, &oms, &risk, &self_test);
 
     // UTC-SAFETY: the edge log and gauge of the trade-safety switch, on this
@@ -2060,6 +2118,10 @@ async fn run_order_runtime(
             // ---- Arm 0 (Wave-12): graceful shutdown + final SafetyStateWriter flush ----
             _ = shutdown_rx.changed() => {
                 if *shutdown_rx.borrow() {
+                    live_fill_arm::drain_at_shutdown(
+                        &mut live_fill_rx, &mut oms, &mut risk, &mut book, &ctx,
+                    )
+                    .await;
                     let now_utc = chrono::Utc::now().timestamp();
                     maybe_publish_safety_state(
                         safety_writer.as_ref(),
@@ -2323,6 +2385,21 @@ async fn run_order_runtime(
 
                 // Mark-to-market halt backstop (marks may be idle).
                 risk.evaluate_daily_loss_halt();
+                halt_watch.observe(&risk, oms.is_dry_run(), &ctx);
+
+                // New risk waits while a held position has no fresh price or
+                // the books disagree; what shrinks a position passes.
+                book.held.refresh(
+                    &risk,
+                    now_utc,
+                    book_watch::prices_expected(&ctx.calendar, now_utc, secs_of_day),
+                );
+                risk.set_entry_block(book.held.entry_block());
+                if book.held.checkpoint_due(risk.open_position_count() > 0, now_utc) {
+                    // Prices do not move the revision: ask for a write, so a
+                    // restart reads back a price at most a minute old.
+                    last_persisted_rev.0 = u64::MAX;
+                }
 
                 // H4b: find new orders, check open ones, cancel and re-send
                 // one open 30 s as MARKET (at most twice).
@@ -2369,9 +2446,10 @@ async fn run_order_runtime(
                     last_reset_epoch = epoch;
                 } else if epoch > last_reset_epoch {
                     last_reset_epoch = epoch;
-                    perform_daily_reset(
-                        &mut risk, &mut oms, &mut book, &mut self_test, &ctx.marks_wanted,
+                    book_watch::reset_day(
+                        &mut risk, &mut oms, &mut book, &mut self_test, &ctx,
                     );
+                    halt_watch.observe(&risk, oms.is_dry_run(), &ctx);
                     order_tracker.clear();
                 }
 
@@ -2546,6 +2624,12 @@ async fn process_mark(
         return;
     }
     risk.update_market_price_in_segment(mark.security_id, mark_segment, price);
+    if has_position && risk.last_mark_in_segment(mark.security_id, mark_segment) == Some(price) {
+        book.held.note_price(
+            (mark.security_id, mark_segment),
+            chrono::Utc::now().timestamp(),
+        );
+    }
     emit_leg_pnl(
         leg_pnl_tx,
         risk,
@@ -2748,7 +2832,10 @@ async fn run_reconcile_cycle(
             Some(&book.restored_order_fold_baseline),
             &mut book.reconcile_scratch,
         );
-        if report.divergences > 0 || report.order_fold_divergences > 0 {
+        let disagree = report.divergences > 0 || report.order_fold_divergences > 0;
+        // Read by the next housekeeping tick: new risk waits, exits pass.
+        book.held.set_books_disagree(disagree);
+        if disagree {
             error!(
                 code = ErrorCode::OmsGapReconciliation.code_str(),
                 divergences = report.divergences,
@@ -2759,7 +2846,7 @@ async fn run_reconcile_cycle(
                  risk engine's net lots (fills were double-applied, lost, or \
                  refused inside this process)"
             );
-            metrics::counter!("tv_oms_local_reconcile_divergence_total")
+            metrics::counter!(book_watch::RECONCILE_DIVERGENCE_COUNTER)
                 .increment((report.divergences + report.order_fold_divergences) as u64);
         } else {
             info!(
@@ -2874,6 +2961,9 @@ fn perform_daily_reset(
     info!(
         orders_placed = oms.total_placed(),
         realized_pnl = risk.total_realized_pnl(),
+        open_pnl = risk.total_unrealized_pnl(),
+        day_pnl = risk.total_realized_pnl() + risk.total_unrealized_pnl(),
+        open_positions = risk.open_position_count(),
         "order runtime daily reset — zeroing paper book + risk state"
     );
     risk.reset_daily();
@@ -3168,7 +3258,7 @@ mod tests {
         }
     }
 
-    fn make_oms() -> OrderManagementSystem {
+    pub(super) fn make_oms() -> OrderManagementSystem {
         make_oms_with_rate(10)
     }
 
@@ -5854,6 +5944,11 @@ mod tests {
             now_utc + 30,
         );
         assert!(allow_writes);
+        assert_eq!(
+            book2.held.entry_block(),
+            Some(RiskBreach::HeldPriceStale),
+            "no new risk until the restored position is priced"
+        );
         assert_eq!(boot_epoch, reset_epoch_at(&cal, now_utc));
         assert!(risk2.is_halted());
         assert_eq!(risk2.halt_reason(), Some(RiskBreach::ManualHalt));

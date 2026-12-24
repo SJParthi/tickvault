@@ -26,6 +26,35 @@
 //! (`<key minus .gz>.sha-<gzip sha hex>.gz`), the same rule
 //! `partition_archive` uses.
 //!
+//! # Tighter packing of WAL segments (owner Quote 68 step 4, 2026-12-24)
+//!
+//! With `[raw_frame_archive] pack_segments` on (`config/base.toml` ships it
+//! off until a full recorded day is proven), a WAL segment is packed by
+//! [`crate::raw_frame_pack`] before the gzip: the same key and the same gzip,
+//! about a quarter of the size. It is chosen per file and only outside the
+//! session ([`Packing`]); a pressure batch inside the session, and every
+//! spill, quarantine, snapshot or report file, stays plain gzip. For a packed
+//! segment:
+//!
+//! - step 2 above reads it back through the reader every consumer uses, and a
+//!   packer that fails or does not round-trip costs size only: the same file
+//!   is prepared again as plain gzip in the same pass
+//!   ([`PACK_FALLBACK_COUNTER`]);
+//! - after step 4 the stored object is downloaded, decoded and compared with
+//!   the recording's length and SHA-256. No marker is written before that, so
+//!   nothing local can be deleted on a copy that was never read back.
+//!
+//! A canonical key that holds other gzip bytes is first asked whether it
+//! decodes to THIS recording (a crash between a plain upload and its marker,
+//! then a packed retry, or the reverse). If it does it is reused; only a
+//! really different object sends the bytes to a sidecar key, because a second
+//! copy may never be deleted and makes the replay and the day repair refuse
+//! the day. An object that could not be read this time (a refused, hung or cut
+//! download) proves nothing: a packed segment then stays on disk and is tried
+//! again on the next pass. A plain one (packing off, a pressure batch, or a
+//! segment that could not be packed) is asked twice and then takes the
+//! sidecar, so a disk-pressure batch can still free the disk.
+//!
 //! # Who reads the marker
 //!
 //! `ws_frame_spill`'s WAL prune. With `[raw_frame_archive]
@@ -58,9 +87,11 @@
 //! `x-amz-checksum-sha256` and the HeadObject check are unchanged.
 //!
 //! Each file's S3 calls run under one time budget (60 s plus one second per
-//! MiB of gzip, audit SUP-5, 2026-10-11). Past it the file is a counted
-//! failure with no marker, retried on the next pass, so a hung connection
-//! can no longer stall the pass and hide its failures.
+//! MiB of gzip, audit SUP-5, 2026-10-11; since 2026-12-24 a WAL segment's
+//! download for a comparison, sized by the stored object, its upload to a
+//! sidecar key and its read-back each get a budget of their own). Past it the
+//! file is a counted failure with no marker, retried on the next pass, so a
+//! hung connection can no longer stall the pass and hide its failures.
 //!
 //! **⚠ CORRECTED 2026-10-11 (review of SUP-5).** The paragraph above is true
 //! of S3 only. A pass also waits, with no bound, on the disk: the listing
@@ -108,25 +139,28 @@
 use std::future::Future;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use flate2::Compression;
-use flate2::read::GzDecoder;
+use flate2::read::{GzDecoder, MultiGzDecoder};
 use flate2::write::GzEncoder;
 use serde::{Deserialize, Serialize};
-use tracing::{debug, error, info};
+use tracing::{debug, error, info, warn};
 
 use tickvault_common::constants::IST_UTC_OFFSET_SECONDS_I64;
 use tickvault_common::error_code::ErrorCode;
 
+use crate::raw_frame_pack::{Packer, RawReader};
 use crate::s3_cold::{
-    ExistingObject, S3Cold, S3ObjectMeta, Sha256Writer, base64_encode, classify_existing,
-    hex_encode,
+    ColdObjectBody, ExistingObject, S3Cold, S3ObjectMeta, Sha256Writer, base64_encode,
+    classify_existing, hex_encode,
 };
 
 /// Key prefix inside the cold bucket. The terraform lifecycle moves this
-/// prefix to Deep Archive after 30 days and never expires it (item 45f).
+/// prefix to Glacier Instant Retrieval after 1 day and to Deep Archive after
+/// 120 (Quote 68), and never expires it.
 pub const RAW_FRAME_S3_PREFIX: &str = "raw-frames";
 
 /// Marker directory under the WAL root (and, for the other file sets, under
@@ -233,6 +267,7 @@ impl S3InFlight {
 
 /// Stamps the end of one pass of `set` on [`LAST_PASS_END_GAUGE`]. O(1).
 fn publish_pass_end(set: &'static str, now: SystemTime) {
+    crate::raw_upload_watch::note_upload_progress();
     metrics::gauge!(LAST_PASS_END_GAUGE, "set" => set).set(pass_end_gauge_secs(now));
 }
 
@@ -251,13 +286,94 @@ const GZIP_PRESIZE_BYTES: usize = 64 * 1024 * 1024;
 /// Read chunk for hashing and compressing a segment.
 const READ_CHUNK_BYTES: usize = 1024 * 1024;
 
+/// Largest stored object downloaded for a comparison. A segment is 128 MiB of
+/// recording, so its gzip is always below this.
+const READ_BACK_MAX_BYTES: u64 = 256 * 1024 * 1024;
+
+/// How a WAL segment's bytes go into its gzip object. Every reader takes both
+/// ([`crate::raw_frame_pack::RawReader`]), so this is a size choice only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Packing {
+    /// The recorded bytes, gzipped (the only form before 2026-12-24).
+    Plain,
+    /// Packed by [`crate::raw_frame_pack`], then gzipped.
+    Packed,
+}
+
+/// What a file being uploaded is, and so how its gzip is written and checked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StoredAs {
+    /// Any other file: its bytes, gzipped.
+    File,
+    /// A WAL segment.
+    Recording(Packing),
+}
+
+/// `[raw_frame_archive] pack_segments`, set once at boot. Starts off, so a
+/// process that never sets it uploads as before. Only the writer obeys it.
+static PACK_SEGMENTS: AtomicBool = AtomicBool::new(false);
+
+/// Counter: segments whose packing failed or did not round-trip and that were
+/// uploaded as plain gzip instead. Local Prometheus only; nothing is lost.
+pub const PACK_FALLBACK_COUNTER: &str = "tv_raw_frame_pack_fallback_total";
+
+/// Whether the current WAL pass may still log its one fallback line.
+static PACK_FALLBACK_LINE_DUE: AtomicBool = AtomicBool::new(true);
+
+/// Packing one segment takes a few seconds, so none starts this close to a
+/// session.
+const PACK_MARGIN_SECS: i64 = 60;
+
+/// Turns the packing of WAL segments on or off for the uploads this process
+/// starts from now on, and registers the fallback counter at 0.
+pub fn set_pack_segments(on: bool) {
+    metrics::counter!(PACK_FALLBACK_COUNTER).increment(0);
+    PACK_SEGMENTS.store(on, Ordering::Release);
+}
+
+/// How the next WAL segment is stored if its upload starts now.
+fn packing_now() -> Packing {
+    let utc_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_secs()).ok());
+    let Some(utc_secs) = utc_secs else {
+        return Packing::Plain;
+    };
+    let muhurat =
+        chrono::DateTime::from_timestamp(utc_secs.saturating_add(IST_UTC_OFFSET_SECONDS_I64), 0)
+            .and_then(|ist| {
+                tickvault_common::market_hours::installed_muhurat_session_secs(ist.date_naive())
+            });
+    packing_at(PACK_SEGMENTS.load(Ordering::Acquire), utc_secs, muhurat)
+}
+
+/// [`Packing::Packed`] only with the switch on and outside both the daily
+/// 09:00-15:45 IST window ([`upload_window_open`]) and a Muhurat session
+/// (`(start, end)` in IST seconds of day), now and a minute from now. Pure.
+fn packing_at(on: bool, utc_secs: i64, muhurat: Option<(u32, u32)>) -> Packing {
+    let quiet = |at: i64| {
+        let ist_secs_of_day = at
+            .saturating_add(IST_UTC_OFFSET_SECONDS_I64)
+            .rem_euclid(86_400);
+        let in_muhurat = muhurat
+            .is_some_and(|(from, to)| (i64::from(from)..i64::from(to)).contains(&ist_secs_of_day));
+        upload_window_open(at) && !in_muhurat
+    };
+    if on && quiet(utc_secs) && quiet(utc_secs.saturating_add(PACK_MARGIN_SECS)) {
+        Packing::Packed
+    } else {
+        Packing::Plain
+    }
+}
+
 /// Marker format version.
 const MARKER_VERSION: u32 = 1;
 
 /// Session window (IST seconds of day) in which the scheduled pass does not
 /// run: 09:00 to 15:45.
 const SESSION_START_SECS_IST: i64 = 9 * 3_600;
-const SESSION_END_SECS_IST: i64 = 15 * 3_600 + 45 * 60;
+pub(crate) const SESSION_END_SECS_IST: i64 = 15 * 3_600 + 45 * 60;
 
 /// Counter: segments uploaded (or found already uploaded) and marked.
 pub const RAW_UPLOAD_OK_COUNTER: &str = "tv_raw_frame_upload_ok_total";
@@ -266,7 +382,7 @@ pub const RAW_UPLOAD_FAILED_COUNTER: &str = "tv_raw_frame_upload_failed_total";
 /// Gauge: sealed segments still without a valid marker after the last pass.
 pub const RAW_UPLOAD_BACKLOG_GAUGE: &str = "tv_raw_frame_upload_backlog_segments";
 
-/// The two S3 calls the uploader makes, behind a trait so its logic is
+/// The three S3 calls the uploader makes, behind a trait so its logic is
 /// testable without AWS.
 pub trait ColdObjectStore: Send + Sync {
     /// The bucket name, for the marker and the logs.
@@ -283,6 +399,15 @@ pub trait ColdObjectStore: Send + Sync {
         sha256_b64: &str,
         metadata: &[(&'static str, String)],
     ) -> impl Future<Output = Result<()>> + Send;
+
+    /// GetObject into memory, at most `max_bytes`, length and stored checksum
+    /// checked. [`ColdObjectBody::Archived`] when the object sits in a storage
+    /// class that cannot be read at once.
+    fn get_object_bytes(
+        &self,
+        key: &str,
+        max_bytes: u64,
+    ) -> impl Future<Output = Result<ColdObjectBody>> + Send;
 
     /// The time the S3 calls for one file of `gzip_len` bytes may take before
     /// the file counts as failed (audit SUP-5). The default is the production
@@ -312,6 +437,10 @@ impl ColdObjectStore for S3Cold {
     ) -> Result<()> {
         self.put_if_absent_bytes(key, body, sha256_b64, metadata)
             .await
+    }
+
+    async fn get_object_bytes(&self, key: &str, max_bytes: u64) -> Result<ColdObjectBody> {
+        self.get_bytes_capped(key, max_bytes).await
     }
 }
 
@@ -572,6 +701,9 @@ pub(crate) fn remove_verified_wal(markers_dir: &Path, path: &Path) -> std::io::R
         last_archive_decision = crate::wal_segment_move::last_archive_decision(&file),
         "Removed local WAL segment after verifying its cold copy"
     );
+    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+        crate::raw_frame_receipt::note_removed(name, &marker);
+    }
     Ok(true)
 }
 
@@ -815,6 +947,9 @@ pub fn upload_pass_gate(
 
 /// A segment read, hashed, compressed and round-trip checked.
 struct PreparedSegment {
+    /// Whether the gzip holds the packed form (its stored copy is then read
+    /// back before a marker is written).
+    packed: bool,
     raw_len: u64,
     raw_sha256_hex: String,
     raw_mtime_secs: u64,
@@ -825,10 +960,59 @@ struct PreparedSegment {
     gzip_sha256_hex: String,
 }
 
-/// Blocking: reads, hashes and gzips `path`, then decompresses the gzip and
-/// checks it hashes back to the same bytes. Errors if the file changed length
-/// while it was read. Runs inside `spawn_blocking`.
-fn prepare_segment(path: &Path) -> Result<PreparedSegment> {
+/// Reads `file` to its end into `sink`, hashing it on the way. Returns the
+/// bytes read. O(bytes).
+fn copy_hashed<W: Write>(
+    file: &mut std::fs::File,
+    hasher: &mut sha2::Sha256,
+    sink: &mut W,
+) -> Result<u64> {
+    use sha2::Digest as _;
+    let mut chunk = vec![0u8; READ_CHUNK_BYTES];
+    let mut len: u64 = 0;
+    loop {
+        let n = file.read(&mut chunk).context("read the segment")?;
+        if n == 0 {
+            return Ok(len);
+        }
+        hasher.update(&chunk[..n]);
+        sink.write_all(&chunk[..n]).context("gzip the segment")?;
+        len = len.saturating_add(n as u64);
+    }
+}
+
+/// The recording a stored `raw-frames/` object holds, packed or plain: the
+/// same decoding `raw_frame_fetch::gunzip_to` does for every consumer.
+fn recording_reader(gzip: &[u8]) -> RawReader<MultiGzDecoder<&[u8]>> {
+    RawReader::new(MultiGzDecoder::new(gzip))
+}
+
+/// Length and SHA-256 of everything `reader` gives, read to its end. An error
+/// as soon as it gives more than `max_len` bytes, so a foreign object cannot
+/// unzip without bound. O(bytes).
+fn digest_of<R: Read>(mut reader: R, max_len: u64) -> Result<(u64, [u8; 32])> {
+    use sha2::Digest as _;
+    let mut hasher = sha2::Sha256::new();
+    let mut chunk = vec![0u8; READ_CHUNK_BYTES];
+    let mut len: u64 = 0;
+    loop {
+        let n = reader.read(&mut chunk).context("decompress the gzip")?;
+        if n == 0 {
+            return Ok((len, hasher.finalize().into()));
+        }
+        len = len.saturating_add(n as u64);
+        if len > max_len {
+            anyhow::bail!("the gzip holds more than the {max_len} bytes of the segment");
+        }
+        hasher.update(&chunk[..n]);
+    }
+}
+
+/// Blocking: reads, hashes and gzips `path` (a WAL segment packed first when
+/// `stored_as` says so), then decompresses the gzip and checks it hashes back
+/// to the same bytes. Errors if the file changed length while it was read.
+/// Runs inside `spawn_blocking`.
+fn prepare_segment(path: &Path, stored_as: StoredAs) -> Result<PreparedSegment> {
     use sha2::Digest as _;
     let mut file = std::fs::File::open(path).context("open the segment")?;
     let meta = file.metadata().context("stat the segment")?;
@@ -847,35 +1031,32 @@ fn prepare_segment(path: &Path) -> Result<PreparedSegment> {
         Sha256Writer::new(Vec::with_capacity(presize)),
         Compression::fast(),
     );
-    let mut chunk = vec![0u8; READ_CHUNK_BYTES];
-    let mut raw_len: u64 = 0;
-    loop {
-        let n = file.read(&mut chunk).context("read the segment")?;
-        if n == 0 {
-            break;
-        }
-        raw_hasher.update(&chunk[..n]);
-        encoder.write_all(&chunk[..n]).context("gzip the segment")?;
-        raw_len = raw_len.saturating_add(n as u64);
-    }
+    let packed = stored_as == StoredAs::Recording(Packing::Packed);
+    let raw_len = if packed {
+        let mut packer = Packer::new(encoder);
+        let len = copy_hashed(&mut file, &mut raw_hasher, &mut packer)?;
+        let (inner, summary) = packer.finish().context("finish the packing")?;
+        encoder = inner;
+        debug!(
+            file = %path.display(),
+            raw_bytes = summary.raw_bytes,
+            kept_as_recorded = summary.literal_bytes,
+            "WAL segment packed"
+        );
+        len
+    } else {
+        copy_hashed(&mut file, &mut raw_hasher, &mut encoder)?
+    };
     let (gzip, gzip_digest) = encoder.finish().context("finish the gzip")?.finish();
     let raw_digest: [u8; 32] = raw_hasher.finalize().into();
 
-    // Round trip: the object must decompress to exactly the segment.
-    let mut check_hasher = sha2::Sha256::new();
-    let mut decoder = GzDecoder::new(gzip.as_slice());
-    let mut check_len: u64 = 0;
-    loop {
-        let n = decoder
-            .read(&mut chunk)
-            .context("decompress the gzip for the round-trip check")?;
-        if n == 0 {
-            break;
-        }
-        check_hasher.update(&chunk[..n]);
-        check_len = check_len.saturating_add(n as u64);
-    }
-    let check_digest: [u8; 32] = check_hasher.finalize().into();
+    // Round trip: the object must decompress to exactly the segment, through
+    // the reader its consumers use.
+    let checked = match stored_as {
+        StoredAs::File => digest_of(GzDecoder::new(gzip.as_slice()), raw_len),
+        StoredAs::Recording(_) => digest_of(recording_reader(&gzip), raw_len),
+    };
+    let (check_len, check_digest) = checked.context("the round-trip check")?;
     if check_digest != raw_digest || check_len != raw_len {
         anyhow::bail!(
             "gzip round trip does not reproduce the segment ({check_len} bytes back, {raw_len} read)"
@@ -892,6 +1073,7 @@ fn prepare_segment(path: &Path) -> Result<PreparedSegment> {
         .filter(|read_from| RawFileIdentity::of(&meta_now) == Some(*read_from));
     let gzip_len = gzip.len() as u64;
     Ok(PreparedSegment {
+        packed,
         raw_len,
         raw_sha256_hex: hex_encode(&raw_digest),
         raw_mtime_secs,
@@ -901,6 +1083,45 @@ fn prepare_segment(path: &Path) -> Result<PreparedSegment> {
         gzip,
         gzip_len,
     })
+}
+
+/// `packed(path)`, or the same WAL segment as plain gzip when that failed, so
+/// an error from the packer or a failed round trip costs size and never an
+/// upload. Counted, with at most one line per pass. An error only when the
+/// plain form failed too.
+///
+/// Limit: this covers returned errors. A release build aborts on a panic, so a
+/// panic inside the packer or the reader would stop the whole process, and the
+/// uploader would meet the same file again after the restart. None is known;
+/// the round trip over a full recorded day is the check against it.
+fn prepare_or_plain(
+    path: &Path,
+    packed: impl FnOnce(&Path) -> Result<PreparedSegment>,
+) -> Result<PreparedSegment> {
+    let why = match packed(path) {
+        Ok(prepared) => return Ok(prepared),
+        Err(why) => why,
+    };
+    let plain = prepare_segment(path, StoredAs::Recording(Packing::Plain))?;
+    metrics::counter!(PACK_FALLBACK_COUNTER).increment(1);
+    if PACK_FALLBACK_LINE_DUE.swap(false, Ordering::AcqRel) {
+        warn!(
+            file = %path.display(),
+            why = %format!("{why:#}"),
+            "a WAL segment could not be packed; stored as plain gzip instead, nothing lost"
+        );
+    }
+    Ok(plain)
+}
+
+/// Whether the stored object `gzip` decodes to exactly the recording with
+/// this length and SHA-256. O(bytes), blocking.
+fn check_decodes_to(gzip: &[u8], raw_len: u64, raw_sha256_hex: &str) -> Result<()> {
+    let (len, digest) = digest_of(recording_reader(gzip), raw_len)?;
+    if len != raw_len || hex_encode(&digest) != raw_sha256_hex {
+        anyhow::bail!("the stored object decodes to other bytes ({len}, {raw_len} recorded)");
+    }
+    Ok(())
 }
 
 /// How one segment ended.
@@ -933,10 +1154,13 @@ async fn put_and_verify<S: ColdObjectStore>(
     in_flight: &mut S3InFlight,
 ) -> Result<()> {
     let gzip_len = prepared.gzip_len;
-    let metadata = [
+    let mut metadata = vec![
         ("raw-sha256", prepared.raw_sha256_hex.clone()),
         ("raw-len", prepared.raw_len.to_string()),
     ];
+    if prepared.packed {
+        metadata.push(("packing", "tvpack1".to_string()));
+    }
     in_flight.start("PutObject", key);
     // Wave-28 (CHAOS-E3): move the gzip Vec instead of cloning it, eliminating
     // the 64 MiB -> 128 MiB RAM spike during S3 upload (`store_and_verify`
@@ -962,14 +1186,16 @@ async fn put_and_verify<S: ColdObjectStore>(
     }
 }
 
-/// Uploads one WAL segment to `raw-frames/<IST date>/<name>.gz` and writes
-/// its marker, recording the segment's first frame sequence. Never panics;
+/// Uploads one WAL segment to `raw-frames/<IST date>/<name>.gz`, stored as
+/// `packing` says, and writes its marker, recording the segment's first frame
+/// sequence. Never panics;
 /// every failure is a `Failed` outcome with no marker.
 // TEST-EXEMPT: driven through run_pass in test_marker_matches_after_a_successful_upload, test_regression_size_mismatch_after_upload_writes_no_marker and the reuse/sidecar tests
 pub async fn upload_segment<S: ColdObjectStore>(
     store: &S,
     markers_dir: &Path,
     segment: &Path,
+    packing: Packing,
 ) -> SegmentOutcome {
     let Some(name) = segment.file_name().and_then(|n| n.to_str()) else {
         return SegmentOutcome::Failed {
@@ -982,10 +1208,11 @@ pub async fn upload_segment<S: ColdObjectStore>(
         (
             mtime,
             crate::ws_frame_spill::first_frame_seq_in_segment(&path),
+            crate::raw_frame_receipt::read_segment_contents(&path),
         )
     })
     .await;
-    let (mtime, first_seq) = match probed {
+    let (mtime, first_seq, contents) = match probed {
         Ok(v) => v,
         Err(err) => {
             return SegmentOutcome::Failed {
@@ -996,7 +1223,37 @@ pub async fn upload_segment<S: ColdObjectStore>(
     let key = segment_key(name, mtime);
     // `0` is the probe's "unknown" (v1 record, torn or unreadable first record).
     let first_frame_seq = (first_seq != 0).then_some(first_seq);
-    upload_file_with(store, markers_dir, segment, &key, first_frame_seq).await
+    let stored_as = StoredAs::Recording(packing);
+    let held_path = markers_dir.join(name);
+    let held_before = unmarked_verified().get(&held_path).cloned();
+    let outcome = upload_file_with(
+        store,
+        markers_dir,
+        segment,
+        &key,
+        first_frame_seq,
+        stored_as,
+    )
+    .await;
+    // 2026-12-24: one database row per verified copy (`raw_frame_receipt`). An
+    // outcome with no copy gets none, whatever older marker carries the name; a
+    // copy whose marker the disk refused is verified too, and held in memory.
+    let copied = match outcome {
+        SegmentOutcome::Uploaded { .. }
+        | SegmentOutcome::UploadedSidecar { .. }
+        | SegmentOutcome::Reused { .. } => {
+            crate::off_worker::off_worker(|| read_marker(markers_dir, name))
+        }
+        SegmentOutcome::Failed { .. } => unmarked_verified()
+            .get(&held_path)
+            .filter(|held| held_before.as_ref() != Some(*held))
+            .cloned(),
+        SegmentOutcome::Unreadable { .. } | SegmentOutcome::TimedOut { .. } => None,
+    };
+    if let Some(marker) = copied {
+        crate::raw_frame_receipt::note_copied(name, &marker, contents.as_ref());
+    }
+    outcome
 }
 
 /// Uploads any one file to `key` (its canonical key; a conflicting object
@@ -1010,7 +1267,7 @@ pub async fn upload_file<S: ColdObjectStore>(
     path: &Path,
     key: &str,
 ) -> SegmentOutcome {
-    upload_file_with(store, markers_dir, path, key, None).await
+    upload_file_with(store, markers_dir, path, key, None, StoredAs::File).await
 }
 
 /// The S3 half of [`upload_file`] and NOTHING else: gzip, conditional
@@ -1026,21 +1283,30 @@ pub async fn copy_file_verified<S: ColdObjectStore>(
     path: &Path,
     key: &str,
 ) -> SegmentOutcome {
-    match copy_verified(store, path, key).await {
+    match copy_verified(store, path, key, StoredAs::File).await {
         Ok((outcome, _)) | Err(outcome) => outcome,
     }
 }
 
-/// Prepares `segment` and runs [`store_and_verify`] under the store's budget.
-/// `Ok` carries a verified outcome (uploaded, sidecar or reused) and the
-/// prepared bytes' digests; `Err` carries a failed or timed-out outcome.
+/// Prepares `segment` and stores it, every S3 call bounded
+/// ([`run_store_step`]). `Ok` carries a verified outcome (uploaded, sidecar or
+/// reused) and the stored bytes' digests; `Err` carries a failed or timed-out
+/// outcome.
 async fn copy_verified<S: ColdObjectStore>(
     store: &S,
     segment: &Path,
     key: &str,
+    stored_as: StoredAs,
 ) -> std::result::Result<(SegmentOutcome, PreparedSegment), SegmentOutcome> {
     let path = segment.to_path_buf();
-    let mut prepared = match tokio::task::spawn_blocking(move || prepare_segment(&path)).await {
+    let prepare = move || {
+        if stored_as == StoredAs::Recording(Packing::Packed) {
+            prepare_or_plain(&path, |p| prepare_segment(p, stored_as))
+        } else {
+            prepare_segment(&path, stored_as)
+        }
+    };
+    let mut prepared = match tokio::task::spawn_blocking(prepare).await {
         Ok(Ok(p)) => p,
         Ok(Err(err)) => {
             return Err(SegmentOutcome::Unreadable {
@@ -1053,40 +1319,237 @@ async fn copy_verified<S: ColdObjectStore>(
             });
         }
     };
-    let gzip_len = prepared.gzip_len;
-    let canonical = key.to_string();
+    let first = match stored_as {
+        StoredAs::File => StoreStep::CanonicalThenSidecar,
+        StoredAs::Recording(_) => StoreStep::CanonicalOnly,
+    };
+    let outcome = match run_store_step(store, key, first, &mut prepared).await? {
+        StepEnd::Done(outcome) => outcome,
+        StepEnd::OtherBytes(there) => {
+            // A WAL segment whose key holds other gzip bytes: the same
+            // recording in the other form, or really something else?
+            let mut same = same_recording(store, key, &there, &prepared).await;
+            if !prepared.packed && matches!(same, SameRecording::Unknown(_)) {
+                same = same_recording(store, key, &there, &prepared).await;
+            }
+            match same {
+                SameRecording::Same { len, sha256_hex } => {
+                    prepared.gzip = Vec::new();
+                    prepared.gzip_len = len;
+                    prepared.gzip_sha256_hex = sha256_hex;
+                    let outcome = SegmentOutcome::Reused {
+                        key: key.to_string(),
+                    };
+                    return Ok((outcome, prepared));
+                }
+                SameRecording::Different => {}
+                // A second copy is for ever, a later pass is two minutes away.
+                SameRecording::Unknown(failure) if prepared.packed => return Err(failure),
+                // Plain gzip is also what a disk-pressure batch writes: the
+                // disk must be freed even while the bucket cannot be read.
+                SameRecording::Unknown(failure) => warn!(
+                    key = %key,
+                    why = ?failure,
+                    "the object at a WAL segment's key could not be read twice in a row; \
+                     the segment goes to a second key, so this day will hold two copies"
+                ),
+            }
+            match run_store_step(store, key, StoreStep::SidecarOnly, &mut prepared).await? {
+                StepEnd::Done(outcome) => outcome,
+                StepEnd::OtherBytes(_) => SegmentOutcome::Failed {
+                    reason: format!("{key}: the sidecar step gave no outcome"),
+                },
+            }
+        }
+    };
+    let (stored_key, reused) = match &outcome {
+        SegmentOutcome::Failed { .. }
+        | SegmentOutcome::Unreadable { .. }
+        | SegmentOutcome::TimedOut { .. } => return Err(outcome),
+        SegmentOutcome::Reused { key } => (key.clone(), true),
+        SegmentOutcome::Uploaded { key } | SegmentOutcome::UploadedSidecar { key } => {
+            (key.clone(), false)
+        }
+    };
+    if prepared.packed {
+        read_back(store, &stored_key, reused, &mut prepared).await?;
+    }
+    Ok((outcome, prepared))
+}
 
-    // Audit SUP-5: every S3 call for this file runs under one budget, so a
-    // hung connection ends as a counted failure instead of a pass that never
-    // returns. The marker write stays outside it.
-    let budget = store.call_budget(gzip_len);
+/// Which keys one [`run_store_step`] may use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StoreStep {
+    /// The canonical key, then the sidecar key when it holds other bytes.
+    CanonicalThenSidecar,
+    /// The canonical key; no outcome when it holds other bytes.
+    CanonicalOnly,
+    /// The sidecar key.
+    SidecarOnly,
+}
+
+/// How one [`run_store_step`] ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StepEnd {
+    /// Stored, reused or failed.
+    Done(SegmentOutcome),
+    /// The key holds other bytes, described by its HeadObject. Nothing was
+    /// written.
+    OtherBytes(S3ObjectMeta),
+}
+
+/// What the object at a segment's key is, compared with the prepared segment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SameRecording {
+    /// The same recording in other gzip bytes: their length and SHA-256 (hex)
+    /// for the marker.
+    Same { len: u64, sha256_hex: String },
+    /// The whole object arrived and is not this recording, or it can never be
+    /// judged here: larger than any segment, or in an archive class.
+    Different,
+    /// The object did not arrive whole, so nothing is known about it. Holds
+    /// the failed or timed-out outcome.
+    Unknown(SegmentOutcome),
+}
+
+/// Runs [`store_and_verify`] under the store's budget. Audit SUP-5: the S3
+/// calls run under one budget, so a hung connection ends as a counted failure
+/// instead of a pass that never returns. The marker write stays outside it.
+async fn run_store_step<S: ColdObjectStore>(
+    store: &S,
+    key: &str,
+    step: StoreStep,
+    prepared: &mut PreparedSegment,
+) -> std::result::Result<StepEnd, SegmentOutcome> {
+    let budget = store.call_budget(prepared.gzip_len);
     let mut in_flight = S3InFlight::default();
     // A separate statement, so the timed-out future (which borrows
     // `in_flight`) is dropped before the match reads it.
     let timed = tokio::time::timeout(
         budget,
-        store_and_verify(store, canonical, gzip_len, &mut prepared, &mut in_flight),
+        store_and_verify(store, key, step, prepared, &mut in_flight),
     )
     .await;
-    let outcome = match timed {
-        Ok(outcome) => outcome,
+    match timed {
+        Ok(end) => Ok(end),
+        // Review of SUP-5: name the call and the key that hung, which can be
+        // the content-addressed sidecar rather than `key`.
+        Err(_elapsed) => Err(SegmentOutcome::TimedOut {
+            reason: format!(
+                "{} {} did not finish; the file's S3 calls ran past {budget:?} \
+                 (canonical key {key}); retried on the next pass",
+                in_flight.call, in_flight.key
+            ),
+        }),
+    }
+}
+
+/// Owner Quote 68: a packed segment gets a marker (and so may be deleted
+/// locally) only after its stored object was downloaded, decoded and compared
+/// with the recording. The download has a budget of its own. `Err` is a failed
+/// or timed-out outcome: no marker, tried again on the next pass, which finds
+/// the object identical and reads it back again.
+///
+/// One exception: an object found already there with these exact gzip bytes
+/// (length and SHA-256) that has moved to an archive class cannot be read at
+/// once. The bytes with that SHA-256 were decoded and compared a moment ago,
+/// so its checksum is accepted.
+async fn read_back<S: ColdObjectStore>(
+    store: &S,
+    key: &str,
+    reused: bool,
+    prepared: &mut PreparedSegment,
+) -> std::result::Result<(), SegmentOutcome> {
+    // The body to upload is not needed any more: one copy in memory at a time.
+    prepared.gzip = Vec::new();
+    let failed = |reason: String| SegmentOutcome::Failed { reason };
+    let budget = store.call_budget(prepared.gzip_len);
+    let get = store.get_object_bytes(key, READ_BACK_MAX_BYTES);
+    let body = match tokio::time::timeout(budget, get).await {
         Err(_elapsed) => {
-            // Review of SUP-5: name the call and the key that hung, which can
-            // be the content-addressed sidecar rather than `key`.
             return Err(SegmentOutcome::TimedOut {
                 reason: format!(
-                    "{} {} did not finish; the file's S3 calls ran past {budget:?} \
-                     (canonical key {key}); retried on the next pass",
-                    in_flight.call, in_flight.key
+                    "GetObject {key} did not finish within {budget:?}; the packed copy is not \
+                     read back yet; retried on the next pass"
                 ),
             });
         }
+        Ok(Err(err)) => return Err(failed(format!("reading back {key}: {err:#}"))),
+        Ok(Ok(ColdObjectBody::Archived)) if reused => return Ok(()),
+        Ok(Ok(ColdObjectBody::Archived)) => {
+            return Err(failed(format!("reading back {key}: it is archived")));
+        }
+        Ok(Ok(ColdObjectBody::Bytes(body))) => body,
     };
-    match outcome {
-        SegmentOutcome::Failed { .. }
-        | SegmentOutcome::Unreadable { .. }
-        | SegmentOutcome::TimedOut { .. } => Err(outcome),
-        verified => Ok((verified, prepared)),
+    let (raw_len, raw_sha256_hex) = (prepared.raw_len, prepared.raw_sha256_hex.clone());
+    let check = move || check_decodes_to(&body, raw_len, &raw_sha256_hex);
+    match tokio::task::spawn_blocking(check).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(err)) => Err(failed(format!("reading back {key}: {err:#}"))),
+        Err(err) => Err(failed(format!("read-back task failed: {err}"))),
+    }
+}
+
+/// Compares the object at `key` (`there` is its HeadObject), whose gzip bytes
+/// differ from the prepared ones, with the prepared recording. Reads only. The
+/// download has its own budget, sized by the STORED object: a plain copy is
+/// about four times the packed one. A body that does not match `there` is a
+/// download that went wrong, never a different recording. O(bytes).
+async fn same_recording<S: ColdObjectStore>(
+    store: &S,
+    key: &str,
+    there: &S3ObjectMeta,
+    prepared: &PreparedSegment,
+) -> SameRecording {
+    if there.len > READ_BACK_MAX_BYTES {
+        return SameRecording::Different;
+    }
+    let unknown = |why: String| {
+        SameRecording::Unknown(SegmentOutcome::Failed {
+            reason: format!("comparing with the object at {key}: {why}"),
+        })
+    };
+    let budget = store.call_budget(there.len);
+    let get = store.get_object_bytes(key, READ_BACK_MAX_BYTES);
+    let body = match tokio::time::timeout(budget, get).await {
+        Err(_elapsed) => {
+            return SameRecording::Unknown(SegmentOutcome::TimedOut {
+                reason: format!(
+                    "GetObject {key} did not finish within {budget:?}; the object there is not \
+                     compared yet; retried on the next pass"
+                ),
+            });
+        }
+        Ok(Err(err)) => return unknown(format!("{err:#}")),
+        Ok(Ok(ColdObjectBody::Archived)) => return SameRecording::Different,
+        Ok(Ok(ColdObjectBody::Bytes(body))) => body,
+    };
+    let there = there.clone();
+    let (raw_len, raw_sha256_hex) = (prepared.raw_len, prepared.raw_sha256_hex.clone());
+    let judged = tokio::task::spawn_blocking(move || {
+        use sha2::Digest as _;
+        let digest: [u8; 32] = sha2::Sha256::digest(&body).into();
+        let len = body.len() as u64;
+        // A checksum of checksums (a multipart upload) says nothing here.
+        let stored_sha = there
+            .checksum_sha256_b64
+            .as_deref()
+            .filter(|sha| !sha.contains('-'));
+        if len != there.len || stored_sha.is_some_and(|sha| sha != base64_encode(&digest)) {
+            return Err(format!(
+                "{len} bytes arrived that are not the {} stored ones",
+                there.len
+            ));
+        }
+        Ok(check_decodes_to(&body, raw_len, &raw_sha256_hex)
+            .is_ok()
+            .then(|| (len, hex_encode(&digest))))
+    });
+    match judged.await {
+        Ok(Ok(Some((len, sha256_hex)))) => SameRecording::Same { len, sha256_hex },
+        Ok(Ok(None)) => SameRecording::Different,
+        Ok(Err(why)) => unknown(why),
+        Err(err) => unknown(format!("the comparison task failed: {err}")),
     }
 }
 
@@ -1097,6 +1560,7 @@ async fn upload_file_with<S: ColdObjectStore>(
     segment: &Path,
     key: &str,
     first_frame_seq: Option<u64>,
+    stored_as: StoredAs,
 ) -> SegmentOutcome {
     let Some(name) = segment
         .file_name()
@@ -1107,7 +1571,7 @@ async fn upload_file_with<S: ColdObjectStore>(
             reason: "file path has no file name".to_string(),
         };
     };
-    let (outcome, prepared) = match copy_verified(store, segment, key).await {
+    let (outcome, prepared) = match copy_verified(store, segment, key, stored_as).await {
         Ok(v) => v,
         Err(failed) => return failed,
     };
@@ -1165,66 +1629,66 @@ async fn upload_file_with<S: ColdObjectStore>(
     }
 }
 
-/// The S3 half of [`upload_file_with`]: HeadObject on the canonical key,
-/// then reuse, PUT and verify, or the content-addressed sidecar. Every
-/// failure is a `Failed` outcome. Runs under the caller's time budget.
+/// The S3 half of [`upload_file_with`]: [`store_at`] the canonical key, the
+/// content-addressed sidecar key, or one after the other, as `step` says.
+/// [`StepEnd::OtherBytes`] only for [`StoreStep::CanonicalOnly`]. Every failure
+/// is a `Failed` outcome. Runs under the caller's time budget.
 async fn store_and_verify<S: ColdObjectStore>(
     store: &S,
-    canonical: String,
-    gzip_len: u64,
+    canonical: &str,
+    step: StoreStep,
     prepared: &mut PreparedSegment,
     in_flight: &mut S3InFlight,
-) -> SegmentOutcome {
-    in_flight.start("HeadObject", &canonical);
-    let head = match store.head_object(&canonical).await {
-        Ok(h) => h,
-        Err(err) => {
-            return SegmentOutcome::Failed {
-                reason: format!("HeadObject {canonical}: {err:#}"),
-            };
-        }
-    };
-    match classify_existing(head.as_ref(), gzip_len, &prepared.gzip_sha256_b64) {
-        ExistingObject::Identical => SegmentOutcome::Reused { key: canonical },
-        ExistingObject::Absent => {
-            match put_and_verify(store, &canonical, prepared, in_flight).await {
-                Ok(()) => SegmentOutcome::Uploaded { key: canonical },
-                Err(err) => SegmentOutcome::Failed {
-                    reason: format!("{canonical}: {err:#}"),
-                },
-            }
-        }
-        ExistingObject::Different => {
-            // Never overwrite: the bytes go to a content-addressed key.
-            let side = sidecar_key(&canonical, &prepared.gzip_sha256_hex);
-            in_flight.start("HeadObject", &side);
-            let side_head = match store.head_object(&side).await {
-                Ok(h) => h,
-                Err(err) => {
-                    return SegmentOutcome::Failed {
-                        reason: format!("HeadObject {side}: {err:#}"),
-                    };
-                }
-            };
-            match classify_existing(side_head.as_ref(), gzip_len, &prepared.gzip_sha256_b64) {
-                ExistingObject::Identical => SegmentOutcome::Reused { key: side },
-                ExistingObject::Absent => {
-                    match put_and_verify(store, &side, prepared, in_flight).await {
-                        Ok(()) => SegmentOutcome::UploadedSidecar { key: side },
-                        Err(err) => SegmentOutcome::Failed {
-                            reason: format!("{side}: {err:#}"),
-                        },
-                    }
-                }
-                ExistingObject::Different => SegmentOutcome::Failed {
-                    reason: format!(
-                        "{canonical} and its content-addressed sidecar {side} both hold \
-                         other bytes; neither overwritten"
-                    ),
-                },
-            }
+) -> StepEnd {
+    if step != StoreStep::SidecarOnly {
+        let stored = store_at(store, canonical, prepared, in_flight).await;
+        if step == StoreStep::CanonicalOnly || matches!(stored, StepEnd::Done(_)) {
+            return stored;
         }
     }
+    // Never overwrite: the bytes go to a content-addressed key.
+    let side = sidecar_key(canonical, &prepared.gzip_sha256_hex);
+    StepEnd::Done(match store_at(store, &side, prepared, in_flight).await {
+        StepEnd::Done(SegmentOutcome::Uploaded { key }) => SegmentOutcome::UploadedSidecar { key },
+        StepEnd::Done(outcome) => outcome,
+        StepEnd::OtherBytes(_) => SegmentOutcome::Failed {
+            reason: format!(
+                "{canonical} and its content-addressed sidecar {side} both hold \
+                 other bytes; neither overwritten"
+            ),
+        },
+    })
+}
+
+/// HeadObject on `key`, then reuse, or PUT and verify.
+async fn store_at<S: ColdObjectStore>(
+    store: &S,
+    key: &str,
+    prepared: &mut PreparedSegment,
+    in_flight: &mut S3InFlight,
+) -> StepEnd {
+    in_flight.start("HeadObject", key);
+    let head = match store.head_object(key).await {
+        Ok(h) => h,
+        Err(err) => {
+            return StepEnd::Done(SegmentOutcome::Failed {
+                reason: format!("HeadObject {key}: {err:#}"),
+            });
+        }
+    };
+    let identical = classify_existing(head.as_ref(), prepared.gzip_len, &prepared.gzip_sha256_b64)
+        == ExistingObject::Identical;
+    let key_owned = key.to_string();
+    StepEnd::Done(match head {
+        Some(_) if identical => SegmentOutcome::Reused { key: key_owned },
+        Some(other) => return StepEnd::OtherBytes(other),
+        None => match put_and_verify(store, key, prepared, in_flight).await {
+            Ok(()) => SegmentOutcome::Uploaded { key: key_owned },
+            Err(err) => SegmentOutcome::Failed {
+                reason: format!("{key}: {err:#}"),
+            },
+        },
+    })
 }
 
 /// A directory a pass scans, and where the markers of its files live.
@@ -1374,6 +1838,97 @@ fn wal_scan_dirs(wal_dir: &Path) -> Vec<ScanDir> {
     .collect()
 }
 
+/// How far a frame's receipt can sit from the times a segment's name and
+/// file carry: two sockets race to the log writer, which writes them within
+/// about a second of each other.
+const SEGMENT_SPAN_SLACK_NANOS: i64 = 2_000_000_000;
+
+/// The part of a time span whose raw recording has no verified cold copy.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RawCopyGap {
+    /// Segments on disk that can hold a frame of the span and have no
+    /// verified copy.
+    pub segments: u64,
+    /// One of them is still being written: it is copied only once sealed.
+    pub open: bool,
+}
+
+/// Which local segments can hold a frame received in `[from, to)` (UTC nanos)
+/// and have no verified cold copy (owner Quote 68 step 5: a day whose rows are
+/// only in the raw recording is not safe before all of them have one). A
+/// segment runs from the instant in its name to its file's last write; one
+/// whose name says nothing, or is later than its file, counts for every span
+/// its last write reaches. A segment no longer on disk was deleted behind the
+/// copy gate, so it has its copy. O(segments), one small file read each. Cold.
+///
+/// # Errors
+/// A folder that exists could not be listed, or a segment could not be read:
+/// nothing can be said about the span.
+pub fn segments_without_copy(
+    wal_dir: &Path,
+    from_utc_nanos: i64,
+    to_utc_nanos: i64,
+) -> std::io::Result<RawCopyGap> {
+    segments_without_copy_with(
+        wal_dir,
+        (from_utc_nanos, to_utc_nanos),
+        &crate::ws_frame_spill::is_open_segment,
+    )
+}
+
+/// [`segments_without_copy`] with the open-segment predicate injected.
+fn segments_without_copy_with(
+    wal_dir: &Path,
+    (from, to): (i64, i64),
+    is_open: &dyn Fn(&Path) -> bool,
+) -> std::io::Result<RawCopyGap> {
+    let mut gap = RawCopyGap::default();
+    for scan in wal_scan_dirs(wal_dir) {
+        let entries = match std::fs::read_dir(&scan.dir) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err),
+        };
+        for entry in entries {
+            let path = entry?.path();
+            if !is_wal_segment_path(&path) {
+                continue;
+            }
+            let meta = match std::fs::metadata(&path) {
+                Ok(meta) => meta,
+                // Moved to a folder still to be listed, or pruned.
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(err),
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            let open = is_open(&path);
+            let last_write = meta
+                .modified()
+                .ok()
+                .and_then(|m| m.duration_since(UNIX_EPOCH).ok())
+                .and_then(|d| i64::try_from(d.as_nanos()).ok())
+                .filter(|_| !open)
+                .unwrap_or(i64::MAX);
+            let begins = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(crate::ws_frame_spill::segment_name_nanos)
+                .and_then(|n| i64::try_from(n).ok())
+                .filter(|n| *n <= last_write)
+                .unwrap_or(i64::MIN);
+            let overlaps = begins < to.saturating_add(SEGMENT_SPAN_SLACK_NANOS)
+                && last_write >= from.saturating_sub(SEGMENT_SPAN_SLACK_NANOS);
+            if overlaps && (open || !marker_matches(&scan.markers, &path, meta.len())) {
+                gap.segments = gap.segments.saturating_add(1);
+                gap.open |= open;
+            }
+        }
+    }
+    Ok(gap)
+}
+
 /// Totals of one pass.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct UploadPassSummary {
@@ -1515,14 +2070,17 @@ impl PassKind<'_> {
     }
 }
 
-/// Uploads one candidate the way its pass kind needs.
+/// Uploads one candidate the way its pass kind needs. `packing` is asked for
+/// each WAL segment as its turn comes, so a pass that runs into the session
+/// stops packing there.
 async fn upload_candidate<S: ColdObjectStore>(
     store: &S,
     kind: PassKind<'_>,
     cand: &Candidate,
+    packing: &(dyn Fn() -> Packing + Send + Sync),
 ) -> SegmentOutcome {
     match kind {
-        PassKind::Wal => upload_segment(store, &cand.markers, &cand.path).await,
+        PassKind::Wal => upload_segment(store, &cand.markers, &cand.path, packing()).await,
         PassKind::Files(set) => {
             let Some(name) = cand.path.file_name().and_then(|n| n.to_str()) else {
                 return SegmentOutcome::Failed {
@@ -1548,27 +2106,31 @@ pub async fn run_pass<S: ColdObjectStore>(
     max_segments: usize,
     should_continue: &(dyn Fn() -> bool + Send + Sync),
 ) -> UploadPassSummary {
-    run_pass_with(
+    run_wal_pass_with(
         store,
         wal_dir,
         max_segments,
         should_continue,
         &crate::ws_frame_spill::is_open_segment,
         SystemTime::now(),
+        &packing_now,
     )
     .await
 }
 
-/// [`run_pass`] with the open-segment predicate and the clock injected.
-async fn run_pass_with<S: ColdObjectStore>(
+/// [`run_pass`] with the open-segment predicate, the clock and the packing
+/// choice injected.
+async fn run_wal_pass_with<S: ColdObjectStore>(
     store: &S,
     wal_dir: &Path,
     max_segments: usize,
     should_continue: &(dyn Fn() -> bool + Send + Sync),
     is_open: &(dyn Fn(&Path) -> bool + Send + Sync),
     now: SystemTime,
+    packing: &(dyn Fn() -> Packing + Send + Sync),
 ) -> UploadPassSummary {
     retry_held_markers().await;
+    PACK_FALLBACK_LINE_DUE.store(true, Ordering::Release);
     // 2026-10-03 (O(1) sweep S3): the listing stats every file in three
     // directories and reads a marker per file, so it moves the worker aside.
     let pending = crate::off_worker::off_worker(|| {
@@ -1586,6 +2148,7 @@ async fn run_pass_with<S: ColdObjectStore>(
         &pending,
         max_segments,
         should_continue,
+        packing,
     )
     .await;
     metrics::counter!(RAW_UPLOAD_OK_COUNTER).increment(summary.marked() as u64);
@@ -1668,6 +2231,8 @@ async fn run_file_pass_with<S: ColdObjectStore>(
         &pending,
         max_files,
         should_continue,
+        // Never asked: these files are always stored as they are.
+        &|| Packing::Plain,
     )
     .await;
     metrics::counter!(COLD_FILE_UPLOAD_OK_COUNTER, "set" => set.label)
@@ -1715,6 +2280,7 @@ async fn upload_candidates<S: ColdObjectStore>(
     pending: &[Candidate],
     max_files: usize,
     should_continue: &(dyn Fn() -> bool + Send + Sync),
+    packing: &(dyn Fn() -> Packing + Send + Sync),
 ) -> (UploadPassSummary, Option<String>) {
     let mut summary = UploadPassSummary::default();
     let mut consecutive_failures = 0usize;
@@ -1734,7 +2300,7 @@ async fn upload_candidates<S: ColdObjectStore>(
             break;
         }
         tried += 1;
-        match upload_candidate(store, kind, cand).await {
+        match upload_candidate(store, kind, cand, packing).await {
             SegmentOutcome::Unreadable { reason } => {
                 tried -= 1;
                 summary.failed += 1;
@@ -1786,6 +2352,7 @@ async fn upload_candidates<S: ColdObjectStore>(
                 }
             }
         }
+        crate::raw_upload_watch::note_upload_progress();
     }
     summary.backlog_after = pending.len().saturating_sub(summary.marked());
     summary.store_unreachable = consecutive_timeouts >= MAX_CONSECUTIVE_FAILURES;
@@ -1961,9 +2528,54 @@ mod tests {
         call_budget: Option<Duration>,
         /// HeadObject never returns for a key containing this text.
         hang_heads_containing: Option<&'static str>,
+        /// Whole bodies, for GetObject.
+        bodies: Mutex<HashMap<String, Vec<u8>>>,
+        /// What GetObject does instead of returning the stored body.
+        get_fault: Option<GetFault>,
+        /// Keys GetObject was asked for.
+        gets: Mutex<Vec<String>>,
+        /// Object lengths a time budget was asked for.
+        budget_lens: Mutex<Vec<u64>>,
+    }
+
+    /// A GetObject that goes wrong.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum GetFault {
+        /// One byte of the body differs.
+        Wrong,
+        /// The body ends early.
+        Short,
+        /// The call fails.
+        Refused,
+        /// The call never returns.
+        Hung,
+        /// The object sits in an archive class.
+        Archived,
     }
 
     impl FakeStore {
+        fn get_count(&self) -> usize {
+            self.gets.lock().expect("lock").len() // APPROVED: test-only
+        }
+        /// An object as an earlier upload left it: body and checksum.
+        fn preload_body(&self, key: &str, body: Vec<u8>) {
+            use sha2::Digest as _;
+            let digest: [u8; 32] = sha2::Sha256::digest(&body).into();
+            self.preload(
+                key,
+                S3ObjectMeta {
+                    len: body.len() as u64,
+                    checksum_sha256_b64: Some(base64_encode(&digest)),
+                },
+            );
+            self.bodies
+                .lock()
+                .expect("lock") // APPROVED: test-only
+                .insert(key.to_string(), body);
+        }
+        fn body(&self, key: &str) -> Vec<u8> {
+            self.bodies.lock().expect("lock")[key].clone() // APPROVED: test-only
+        }
         fn put_count(&self) -> usize {
             self.puts.lock().expect("lock").len() // APPROVED: test-only
         }
@@ -2019,11 +2631,43 @@ mod tests {
                     checksum_sha256_b64: Some(sha256_b64.to_string()),
                 },
             );
+            self.bodies
+                .lock()
+                .expect("lock") // APPROVED: test-only
+                .insert(key.to_string(), body);
             self.puts.lock().expect("lock").push(key.to_string()); // APPROVED: test-only
             Ok(())
         }
 
+        async fn get_object_bytes(&self, key: &str, max_bytes: u64) -> Result<ColdObjectBody> {
+            self.gets.lock().expect("lock").push(key.to_string()); // APPROVED: test-only
+            let mut body = self
+                .bodies
+                .lock()
+                .expect("lock") // APPROVED: test-only
+                .get(key)
+                .cloned()
+                .context("no body at this key")?;
+            anyhow::ensure!(body.len() as u64 <= max_bytes, "over the cap");
+            match self.get_fault {
+                None => {}
+                Some(GetFault::Wrong) => {
+                    // Past the 10-byte gzip header, so the content is hit.
+                    let at = body.len() / 2;
+                    body[at] ^= 0x20;
+                }
+                Some(GetFault::Short) => {
+                    body.truncate(body.len() - 9);
+                }
+                Some(GetFault::Refused) => anyhow::bail!("access denied"),
+                Some(GetFault::Hung) => std::future::pending::<()>().await,
+                Some(GetFault::Archived) => return Ok(ColdObjectBody::Archived),
+            }
+            Ok(ColdObjectBody::Bytes(body))
+        }
+
         fn call_budget(&self, gzip_len: u64) -> Duration {
+            self.budget_lens.lock().expect("lock").push(gzip_len); // APPROVED: test-only
             self.call_budget.unwrap_or_else(|| s3_call_budget(gzip_len))
         }
     }
@@ -2058,8 +2702,30 @@ mod tests {
     fn prepared_identity(body: &[u8]) -> (u64, String) {
         let dir = temp_wal_dir("ident");
         let p = plant(&dir, SEG, body);
-        let prepared = prepare_segment(&p).expect("prepare"); // APPROVED: test-only
+        let prepared = prepare_segment(&p, StoredAs::File).expect("prepare"); // APPROVED: test-only
         (prepared.gzip.len() as u64, prepared.gzip_sha256_b64)
+    }
+
+    /// A WAL pass that stores every segment as plain gzip, the only form
+    /// before Quote 68: the tests that are not about packing use it.
+    async fn run_pass_with<S: ColdObjectStore>(
+        store: &S,
+        wal_dir: &Path,
+        max_segments: usize,
+        should_continue: &(dyn Fn() -> bool + Send + Sync),
+        is_open: &(dyn Fn(&Path) -> bool + Send + Sync),
+        now: SystemTime,
+    ) -> UploadPassSummary {
+        run_wal_pass_with(
+            store,
+            wal_dir,
+            max_segments,
+            should_continue,
+            is_open,
+            now,
+            &|| Packing::Plain,
+        )
+        .await
     }
 
     fn never_open(_: &Path) -> bool {
@@ -2068,6 +2734,62 @@ mod tests {
 
     fn always() -> bool {
         true
+    }
+
+    /// Quote 68 step 5: a segment of the span counts until it has a verified
+    /// copy; an open one counts whatever its marker says, a neighbour outside
+    /// the span never does, and a folder that cannot be listed is an error,
+    /// never "all copied".
+    #[test]
+    fn test_segments_without_copy_counts_open_and_unmarked_segments_of_the_span() {
+        let dir = temp_wal_dir("gap");
+        let hour = 3_600_000_000_000_i64;
+        let base = 1_790_000_000_000_000_000_i64;
+        let put = |sub: &str, start: i64, end: i64| {
+            let folder = dir.join(sub);
+            std::fs::create_dir_all(&folder).expect("dir"); // APPROVED: test-only
+            let path = plant(&folder, &format!("ws-frames-{start:020}.wal"), b"frames");
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .expect("open") // APPROVED: test-only
+                .set_modified(UNIX_EPOCH + Duration::from_nanos(end.unsigned_abs()))
+                .expect("mtime"); // APPROVED: test-only
+            path
+        };
+        let gap = |from: i64, to: i64, open: &dyn Fn(&Path) -> bool| {
+            segments_without_copy_with(&dir, (from, to), open).expect("listed") // APPROVED: test-only
+        };
+        let first = put("", base, base + hour);
+        let second = put("archive", base + hour, base + 2 * hour);
+        let day = (base, base + 2 * hour);
+        assert_eq!(gap(day.0, day.1, &never_open).segments, 2);
+        assert_eq!(
+            gap(base + 3 * hour, base + 4 * hour, &never_open).segments,
+            0,
+            "nothing of a later span"
+        );
+        let markers = markers_dir(&dir);
+        write_marker_for_test(&markers, &first, 6);
+        assert_eq!(gap(day.0, day.1, &never_open).segments, 1);
+        write_marker_for_test(&markers, &second, 6);
+        assert_eq!(gap(day.0, day.1, &never_open), RawCopyGap::default());
+        // The session's last segment, still being written.
+        let is_first = |p: &Path| p == first;
+        let open = gap(day.0, day.1, &is_first);
+        assert_eq!((open.segments, open.open), (1, true));
+        // A name from the future says nothing: its last write decides.
+        put("", base + 90 * hour, base + hour);
+        assert_eq!(gap(day.0, day.1, &never_open).segments, 1);
+        assert_eq!(
+            segments_without_copy(&dir.join("absent"), day.0, day.1).expect("no folder"), // APPROVED: test-only
+            RawCopyGap::default()
+        );
+        let blocked = temp_wal_dir("gap-blocked");
+        std::fs::write(blocked.join("archive"), b"a file").expect("block"); // APPROVED: test-only
+        assert!(segments_without_copy(&blocked, day.0, day.1).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&blocked);
     }
 
     #[test]
@@ -2150,7 +2872,7 @@ mod tests {
         let body: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8).collect();
         let dir = temp_wal_dir("prep");
         let p = plant(&dir, SEG, &body);
-        let prepared = prepare_segment(&p).expect("prepare"); // APPROVED: test-only
+        let prepared = prepare_segment(&p, StoredAs::File).expect("prepare"); // APPROVED: test-only
         assert_eq!(prepared.raw_len, body.len() as u64);
         let digest: [u8; 32] = sha2::Sha256::digest(&body).into();
         assert_eq!(prepared.raw_sha256_hex, hex_encode(&digest));
@@ -2541,7 +3263,10 @@ mod tests {
             pending.push(candidate(plant(&dir, &name, b"x")));
         }
         let store = FakeStore::default();
-        let (s, first) = upload_candidates(&store, PassKind::Wal, &pending, 2, &always).await;
+        let (s, first) = upload_candidates(&store, PassKind::Wal, &pending, 2, &always, &|| {
+            Packing::Plain
+        })
+        .await;
         assert_eq!((s.uploaded, s.failed), (2, 4));
         assert_eq!(s.backlog_after, 4);
         assert!(!s.store_unreachable);
@@ -2627,6 +3352,10 @@ mod tests {
             _sha256_b64: &str,
             _metadata: &[(&'static str, String)],
         ) -> Result<()> {
+            anyhow::bail!("not used")
+        }
+
+        async fn get_object_bytes(&self, _key: &str, _max: u64) -> Result<ColdObjectBody> {
             anyhow::bail!("not used")
         }
     }
@@ -3307,6 +4036,42 @@ mod tests {
         drop(std::fs::remove_dir_all(&dir));
     }
 
+    /// The database row says "a verified copy exists": a file that could not
+    /// be read gets none, although an older marker carries its name, and a
+    /// copy whose marker the disk refused gets its one row.
+    #[tokio::test]
+    async fn test_regression_a_receipt_is_queued_for_a_verified_copy_only() {
+        use crate::partition_archive::ArchiveOutcome;
+        use crate::raw_frame_receipt::take_waiting_for_test;
+        let dir = temp_wal_dir("receipt");
+        let store = FakeStore::default();
+        let markers = markers_dir(&dir);
+        let gone = "ws-frames-01790000000000000771.wal";
+        write_marker_for_test(&markers, &dir.join(gone), 6);
+        let out = upload_segment(&store, &markers, &dir.join(gone), Packing::Plain).await;
+        assert!(matches!(out, SegmentOutcome::Unreadable { .. }), "{out:?}");
+        assert!(
+            take_waiting_for_test(gone).is_empty(),
+            "nothing was copied, so no row may say it was"
+        );
+
+        let name = "ws-frames-01790000000000000772.wal";
+        let seg = plant(&dir, name, b"frames");
+        let blocked = dir.join("blocked");
+        std::fs::write(&blocked, b"no marker fits here").expect("block"); // APPROVED: test-only
+        for rows in [1, 0] {
+            let out = upload_segment(&store, &blocked, &seg, Packing::Plain).await;
+            assert!(matches!(out, SegmentOutcome::Failed { .. }), "{out:?}");
+            assert_eq!(
+                take_waiting_for_test(name),
+                vec![ArchiveOutcome::Verified; rows],
+                "one row per verified copy, marker or not"
+            );
+        }
+        remove_marker(&blocked, &seg);
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
     #[test]
     fn test_regression_s2_unverified_file_is_never_covered_and_a_delete_forgets_the_record() {
         let dir = temp_wal_dir("s2-forget");
@@ -3381,4 +4146,6 @@ mod tests {
         ));
         drop(std::fs::remove_dir_all(&dir));
     }
+
+    mod packed;
 }

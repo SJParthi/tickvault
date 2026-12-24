@@ -49,7 +49,7 @@ pub mod timing;
 pub mod paper_rows;
 pub mod replay;
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -151,6 +151,35 @@ pub struct PaperLink {
 
 static TAP_SLOT: Mutex<Option<TapLink>> = Mutex::new(None);
 static PAPER_SLOT: Mutex<Option<PaperLink>> = Mutex::new(None);
+/// Set once, when the process stops: the chain thread then writes down what
+/// it holds and ends.
+static CHAIN_STOP: AtomicBool = AtomicBool::new(false);
+/// The event writer's task, for its last flush at shutdown.
+static EVENT_WRITER: Mutex<Option<tokio::task::JoinHandle<()>>> = Mutex::new(None);
+
+/// Asks the chain thread to stop (seen within its idle bound, a few ms). A
+/// no-op without a chain. One store.
+pub(crate) fn request_chain_stop() {
+    CHAIN_STOP.store(true, Ordering::Release);
+}
+
+/// Waits at most `budget` for the event writer to end, which it does after
+/// its last flush once every sender is gone. `true` when it ended or never
+/// ran. Never aborts it.
+pub(crate) async fn wait_event_writer(budget: Duration) -> bool {
+    let handle = EVENT_WRITER
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
+    wait_writer(handle, budget).await
+}
+
+async fn wait_writer(handle: Option<tokio::task::JoinHandle<()>>, budget: Duration) -> bool {
+    match handle {
+        Some(h) if !h.is_finished() => tokio::time::timeout(budget, h).await.is_ok(),
+        _ => true,
+    }
+}
 
 /// The tap's sender and shared loss total, once, for the frame drain. `None`
 /// unless the boot built the chain (never today). O(1), cold.
@@ -222,6 +251,8 @@ pub fn register_metrics() {
     metrics::counter!(ORDERS_REFUSED_COUNTER).increment(0);
     metrics::counter!(ORDERS_SENT_COUNTER).increment(0);
     metrics::counter!(LATE_TICKS_COUNTER).increment(0);
+    metrics::counter!(crate::order_runtime::LIVE_FILL_EXIT_RETRIES_COUNTER).increment(0);
+    metrics::counter!(crate::order_runtime::POSITION_REPORTS_DROPPED).increment(0);
     for r in TaintReason::ALL {
         metrics::counter!(TAINT_COUNTER, "reason" => r.as_str()).increment(0);
     }
@@ -297,10 +328,11 @@ pub fn boot(config: &ApplicationConfig) -> BootOutcome {
         BootOutcome::IdleNoEngine | BootOutcome::Running => {
             let cap = config.live_fill.event_channel_capacity;
             let (events_tx, events_rx) = mpsc::channel::<LiveOrderEvent>(cap);
-            let _writer = crate::live_order_events_boot::spawn_live_order_events_writer(
+            let writer = crate::live_order_events_boot::spawn_live_order_events_writer(
                 config.questdb.clone(),
                 events_rx,
             );
+            *EVENT_WRITER.lock().unwrap_or_else(PoisonError::into_inner) = Some(writer);
             match engine {
                 None => info!(
                     "live fill chain idle: no approved strategy engine (no brutex strategy \
@@ -742,7 +774,7 @@ struct LoopEnds {
 }
 
 /// The `tv-live-fill` thread (see the module docs). Runs until the process
-/// exits or a day roll cannot reconfigure the chain.
+/// stops ([`request_chain_stop`]) or a day roll cannot reconfigure the chain.
 fn run_live_fill_thread<E: StrategyEngine>(
     chain: LiveFillChain<E>,
     ends: LoopEnds,
@@ -753,14 +785,18 @@ fn run_live_fill_thread<E: StrategyEngine>(
     let start = Instant::now();
     info!("live paper fill chain: thread running (paper only)");
     run_chain_loop(chain, ends, tap_loss, &ParkWait(wake), || {
+        if CHAIN_STOP.load(Ordering::Acquire) {
+            return None;
+        }
         let mono = i64::try_from(start.elapsed().as_nanos()).unwrap_or(i64::MAX);
         Some((wall_ist_ns(), mono))
     });
 }
 
 /// The thread's loop. `clock` gives each pass its (wall IST, monotonic)
-/// nanoseconds; `None` ends the loop (tests only: production never returns
-/// `None`). Returns when `clock` ends it or a day roll is refused.
+/// nanoseconds; `None` ends the loop (the process is stopping), after a
+/// Reject row for every order still held. Returns when `clock` ends it or a
+/// day roll is refused.
 fn run_chain_loop<E: StrategyEngine, W: IdleWait>(
     mut chain: LiveFillChain<E>,
     mut ends: LoopEnds,
@@ -793,6 +829,15 @@ fn run_chain_loop<E: StrategyEngine, W: IdleWait>(
         // What the runtime booked since the last pass (LF-9 finding 2).
         apply_position_reports(&mut chain, &mut ends.pos_rx);
         let Some((wall, mono)) = clock() else {
+            chain.refuse_held_at_shutdown();
+            forward_outputs(
+                &mut chain,
+                &ends.cmd_tx,
+                &ends.events_tx,
+                &mut drops,
+                &mut unsent,
+            );
+            publisher.publish(chain.counters(), chain.taints_added());
             return;
         };
         // Losses the tap counted, read out of band: a tick dropped behind the
@@ -916,6 +961,46 @@ mod tests {
         }
     }
 
+    /// An absent series cannot be told from "not watched", so the runtime's
+    /// two paper counters exist from boot.
+    #[test]
+    fn test_register_metrics_shows_the_runtime_counters_at_zero() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        metrics::with_local_recorder(&recorder, register_metrics);
+        let shown = handle.render();
+        for name in [
+            "tv_live_fill_exit_retries_total 0",
+            "tv_live_fill_position_reports_dropped_total 0",
+        ] {
+            assert!(shown.contains(name), "{name} missing:\n{shown}");
+        }
+    }
+
+    /// Shutdown waits for the event writer's last flush, within its budget,
+    /// and never aborts it.
+    #[tokio::test]
+    async fn test_wait_event_writer_waits_within_its_budget() {
+        assert!(wait_event_writer(Duration::ZERO).await, "never started");
+        let done = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&done);
+        let quick = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            flag.store(true, Ordering::SeqCst);
+        });
+        assert!(wait_writer(Some(quick), Duration::from_secs(10)).await);
+        assert!(done.load(Ordering::SeqCst), "its last work was waited for");
+        let flag = Arc::new(AtomicBool::new(false));
+        let late = Arc::clone(&flag);
+        let slow = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            late.store(true, Ordering::SeqCst);
+        });
+        assert!(!wait_writer(Some(slow), Duration::from_millis(5)).await);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(flag.load(Ordering::SeqCst), "it kept running");
+    }
+
     #[tokio::test]
     async fn test_send_output_counts_full_channels_writes_a_reject_row_and_position_ring_capacity()
     {
@@ -974,7 +1059,8 @@ mod tests {
     }
 
     /// One test owns the process-wide slots (tests run in parallel), so the
-    /// empty-slot check and the start share it.
+    /// empty-slot check and the start share it. The same test, for the same
+    /// reason, checks that `request_chain_stop` ends the thread.
     #[tokio::test]
     async fn test_start_chain_spawns_the_thread_and_take_tap_sender_take_paper_link() {
         use tickvault_trading::brutex_host::engine::ReferenceDouble;
@@ -1008,8 +1094,20 @@ mod tests {
             2,
             "the link and the running thread share one wake"
         );
+        // A clean stop ends the thread, which lets go of its wake and closes
+        // the paper command channel (the runtime's shutdown waits for that).
+        request_chain_stop();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Arc::strong_count(&tap.wake) > 1 {
+            assert!(
+                Instant::now() < deadline,
+                "test: request_chain_stop did not end the chain thread"
+            );
+            std::thread::yield_now();
+        }
+        let mut cmds = link.cmds;
+        while cmds.recv().await.is_some() {}
         drop(tap);
-        drop(link);
     }
 }
 

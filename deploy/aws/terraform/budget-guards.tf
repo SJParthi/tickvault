@@ -80,6 +80,15 @@ resource "aws_iam_role_policy" "tv_daily_budget_digest" {
         Resource = aws_budgets_budget.tv_monthly.arn
       },
       {
+        # 2026-12-24: the digest reports AWS's own stop (budget.tf
+        # stop_at_100) when it is failed or missing. Read-only, free, one
+        # budget.
+        Sid      = "ReadTheOneBudgetsActions"
+        Effect   = "Allow"
+        Action   = ["budgets:DescribeBudgetActionsForBudget"]
+        Resource = aws_budgets_budget.tv_monthly.arn
+      },
+      {
         Effect   = "Allow"
         Action   = "sns:Publish"
         Resource = aws_sns_topic.tv_alerts.arn

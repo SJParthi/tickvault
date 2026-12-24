@@ -647,6 +647,28 @@ fn risk_halt_row(reason: &str, dry_run: bool, feed: &'static str) -> OrderAuditR
     }
 }
 
+/// The `order_audit` row the order runtime writes when trading stops
+/// (`halted`) and when the stop ends, with the profit or loss at that moment.
+/// Same event name both times: `outcome` says `halted` or `ended`. O(1).
+pub(crate) fn risk_halt_change_row(
+    reason: &str,
+    halted: bool,
+    dry_run: bool,
+    realized_pnl: f64,
+    open_pnl: f64,
+) -> OrderAuditRow {
+    let mut row = risk_halt_row(reason, dry_run, "dhan");
+    if !halted {
+        row.order_status = "running";
+        row.outcome = "ended";
+    }
+    row.detail = format!(
+        "{}, realized_pnl={realized_pnl:.2}, open_pnl={open_pnl:.2}",
+        row.detail
+    );
+    row
+}
+
 fn base_row(dry_run: bool, feed: &'static str) -> OrderAuditRow {
     let ts = now_ist_nanos();
     OrderAuditRow {

@@ -85,6 +85,7 @@ use std::sync::{Arc, OnceLock};
 
 pub mod cas;
 mod catchup_stop;
+mod decode_day;
 pub use catchup_stop::{boot_replay_intent_for_dir, should_enter_wal_replay_or_catchup};
 // M2 (2026-10-26): a catch-up round settled segment by segment.
 mod replay_chunks;
@@ -112,6 +113,7 @@ pub mod mid_session_exit;
 // Plan item PR23 (2026-11-23): the day's last bars are sealed at the close.
 pub mod close_seal;
 // 2026-11-15 audit (live-5): the WAL replay is paced on a non-trading day.
+mod dialed_centres;
 mod frame_ring_spin;
 mod replay_pace;
 mod topup_slots;
@@ -132,11 +134,15 @@ mod withheld_bars; // 2026-12-24: the bars a mid-day start held back, logged. //
 
 // Quote 63: the one-off past-day refold behind `tickvault day-repair`.
 pub(crate) mod day_rebuild;
+// Quote 68 step 5: which copy was kept, and the offline raw rebuild check.
+mod copy_decisions;
+pub(crate) mod raw_rows;
 use frame_tally::FrameTally;
 use std::time::Instant;
 use topup_slots::{
-    PendingTopUp, SettleWait, is_last_attempt, late_chase_until, place_late_contracts,
-    reconcile_pending_topups, record_contracts_not_subscribed, register_topup_metrics,
+    PendingTopUp, PriceWait, SettleWait, attach_retry_secs, is_last_attempt, late_chase_until,
+    late_refusal_cause, place_late_contracts, reconcile_pending_topups,
+    record_contracts_not_subscribed, register_topup_metrics, report_missing_at_finish,
     return_rooms, widen_slots, write_back_widen_rooms,
 };
 
@@ -158,7 +164,7 @@ use tickvault_core::parser::depth::{
     DepthFeedKind, DepthLevelBuffer, DepthPayload, DepthSide, DepthSplitStop, parse_depth_packet,
     split_depth_frame,
 };
-use tickvault_core::parser::dispatcher::{self, dispatch_frame};
+use tickvault_core::parser::dispatcher::{self, dispatch_frame, dispatch_frame_uncounted};
 use tickvault_core::pipeline::tick_gap_detector::{
     DetectorConfig, LttVerdict, SilenceVerdict, TickAssessment, TickGapDetector, TickObservation,
     VolumeVerdict,
@@ -1814,6 +1820,8 @@ pub struct LiveIngest {
     /// Late-attach seed batches waiting for the drain's idle arm (plan item
     /// DT-A1, 2026-10-28), seeded [`SEED_STEP_INSTRUMENTS`] at a time.
     seed_queue: SeedQueue,
+    /// Quote 68 step 5: which copy of a backup packet was kept; off by default.
+    copy_decisions: tickvault_storage::copy_decisions::CopyDecisionLog,
 }
 
 /// Batches the seed arm may hold before it stops taking more from the seed
@@ -2214,6 +2222,7 @@ impl LiveIngest {
             // the `Arc` straight back out for the attach tasks.
             spot_prices: std::sync::Arc::new(crate::spot_price_store::SpotPriceStore::new()),
             backup: crate::main_feed_backup::BackupDedup::new(),
+            copy_decisions: tickvault_storage::copy_decisions::CopyDecisionLog::off(),
             replay_backup: None,
             replay_backup_loaded: false,
             aggregator: live_fold(capacity),
@@ -2699,6 +2708,7 @@ impl LiveIngest {
     /// — durable, counted, coded, re-ingestable. Rows on disk and named is the
     /// correct end-of-session outcome; rows vanishing is not.
     pub fn close_offload_queues(&mut self) {
+        self.copy_decisions.close();
         self.writer.close_offload();
         self.writer_offloaded = false;
         self.pending_rows = 0;
@@ -2880,6 +2890,7 @@ impl LiveIngest {
 
     /// Flushes the inline-depth sink only.
     fn flush_depth_sink(&mut self) {
+        self.copy_decisions.hand_off();
         // Flush the inline-depth sink FIRST, and unconditionally.
         //
         // `flush` calls this before `flush_ticks` and its `pending_rows == 0`
@@ -2936,6 +2947,8 @@ impl LiveIngest {
     /// 1,000,000). Flushing depth with every 1,000 tick rows multiplied those
     /// commits. O(1) here; the flush itself is one hand-off or one request.
     pub fn flush_ticks(&mut self) -> u64 {
+        // Before the batch: its writer waits for its copy decisions (Quote 68).
+        self.copy_decisions.hand_off();
         // Rows a full hand-off queue gave back stay in the writer while
         // `pending_rows` already reads 0, so the writer is asked whenever it
         // still holds rows (live audit LH-02, review): returning on
@@ -4508,16 +4521,7 @@ impl LiveIngest {
         self.install_replay_backup(set.as_ref());
     }
 
-    /// Whether the replay's dedup drops this replayed tick packet as a second
-    /// copy. O(1), zero allocation. A replayed frame carries no socket.
-    #[inline]
-    fn replay_backup_drops_tick(&mut self, tick: &ParsedTick, packet: &[u8]) -> bool {
-        self.replay_backup
-            .as_mut()
-            .is_some_and(|r| r.dedup_mut().admit_tick(tick, packet, u8::MAX, 0).is_drop())
-    }
-
-    /// The previous-close / open-interest form of the check above.
+    /// The previous-close / open-interest form of `replay_backup_drops_tick`.
     #[inline]
     fn replay_backup_drops_aux(&mut self, security_id: u64, segment: u8, packet: &[u8]) -> bool {
         self.replay_backup.as_mut().is_some_and(|r| {
@@ -5237,6 +5241,10 @@ fn seed_drain_loss_baselines() {
     c.abandoned_bytes.increment(0);
     // Item 44b: the skip arm, seeded beside the abandon arm it replaces.
     c.unknown_skipped.increment(0);
+    // Read by the health page's "Reading messages" tiles, where 0 is green.
+    c.unparseable.increment(0);
+    c.truncated.increment(0);
+    c.main_feed_length_mismatch.increment(0);
     // 2026-10-02: frames the WAL refused, and depth kept off the shed path
     // because of it. Zero on a healthy lane; seeded so absent never reads as
     // zero.
@@ -7369,6 +7377,7 @@ async fn run_frame_drain(
     let mut depth_rows: u64 = 0;
     let mut depth_refused: u64 = 0;
     let mut unparseable: u64 = 0;
+    let mut decoded = tickvault_storage::decode_day_tally::DecodeCounts::default();
     let mut flush_timer = tokio::time::interval(FLUSH_INTERVAL);
     flush_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // ITEM 57b (2026-10-13): depth's timer flush rides every
@@ -7616,6 +7625,7 @@ async fn run_frame_drain(
                         ingest.flush_live_fill_wake();
                         folded = folded.saturating_add(outcome.folded);
                         unparseable = unparseable.saturating_add(outcome.unparseable);
+                        decode_day::note(&mut decoded, &outcome, received_at_nanos);
                         // Stamp the SOCKET as delivering, gated on the frame
                         // having actually produced something.
                         //
@@ -7854,6 +7864,7 @@ async fn run_frame_drain(
                     .depth_sink()
                     .is_some_and(|d| d.has_unbacked_pending());
                 if ingest.depth_flush_due() {
+                    ingest.copy_decisions.hand_off(); // before the batch, as above
                     flush_depth(ingest.depth_sink());
                     unbacked_clock.reset();
                 } else if unbacked_clock.due(unbacked, FLUSH_INTERVAL) {
@@ -7861,6 +7872,7 @@ async fn run_frame_drain(
                 }
                 if seen.is_multiple_of(DRAIN_REPORT_EVERY) {
                     publish_fold_depth(&ingest);
+                    decode_day::publish(&decoded, folded, &feed_health);
                     frame_ring_spin::publish(&rx);
                 }
                 // B3 (2026-11-13): the frame arm's work after the fold (the
@@ -7978,6 +7990,8 @@ async fn run_frame_drain(
                     retry_idle_depth_parks(ingest.depth_sink());
                 }
                 publish_fold_depth(&ingest);
+                decode_day::publish(&decoded, folded, &feed_health);
+                ingest.copy_decisions.hand_off();
             }
             // Mid-session catch-up seal. Deliberately BEFORE the silence arm
             // in source order but with no `biased` dependency between them —
@@ -8538,6 +8552,7 @@ async fn run_frame_drain(
     // the once-a-second cadence to have caught the last batch.
     tickvault_storage::wal_applied_watermark::applied_watermark().persist_now();
     publish_fold_depth(&ingest);
+    decode_day::publish(&decoded, folded, &feed_health);
     let depth_dropped = ingest.depth_dropped_rows();
     warn!(
         code = ErrorCode::WsGapConnectionState.code_str(),
@@ -8567,6 +8582,8 @@ async fn run_frame_drain(
         },
         ring_left_deferred = ring_residue.backed,
         ring_left_lost = ring_residue.unbacked,
+        folded,
+        main_feed_decode = ?decoded,
         "Dhan live-feed frame drain ended ({}) — no further live ticks will be folded \
          this session",
         if ring_closed {
@@ -8743,6 +8760,7 @@ pub fn drain_main_feed_frame(
         c.frames_wal_unbacked.increment(1);
         ingest.mark_frame_unbacked();
     }
+    ingest.keep_unstamped_book_stored(frame.seq);
     // Backup copies (scope lock 2026-10-02): pick up a newly published set and
     // stamp this socket alive. One relaxed atomic load per frame when idle.
     ingest.backup.on_frame(frame.connection_index, recv_millis);
@@ -8762,6 +8780,7 @@ pub fn drain_main_feed_frame(
                 packets = packets.saturating_add(1);
                 if packets >= MAX_PACKETS_PER_FRAME {
                     c.truncated.increment(1);
+                    out.cut_short = 1;
                     let abandoned = frame.bytes.len().saturating_sub(offset) as u64;
                     c.abandoned_bytes.increment(abandoned);
                     ingest.note_live_fill_abandoned(frame.connection_index, abandoned);
@@ -8790,6 +8809,7 @@ pub fn drain_main_feed_frame(
         let end = offset.saturating_add(len);
         if end > frame.bytes.len() {
             c.truncated.increment(1);
+            out.cut_short = 1;
             let abandoned = frame.bytes.len().saturating_sub(offset) as u64;
             c.abandoned_bytes.increment(abandoned);
             ingest.note_live_fill_abandoned(frame.connection_index, abandoned);
@@ -8797,6 +8817,7 @@ pub fn drain_main_feed_frame(
             return out;
         }
         let packet = &frame.bytes[offset..end];
+        out.packets = out.packets.saturating_add(1);
         if let Some(meta) = tickvault_core::parser::main_feed_packet_meta(packet) {
             if meta.stamped_len.map(usize::from) != Some(meta.packet_len) {
                 c.main_feed_length_mismatch.increment(1);
@@ -8816,15 +8837,7 @@ pub fn drain_main_feed_frame(
             // inline depth, no fold, no row. Not in the backup set: one bool
             // or one filter-bit test, then the arm below.
             Ok(ParsedFrame::Tick(ref t) | ParsedFrame::TickWithDepth(ref t, _))
-                if ingest
-                    .backup
-                    .admit_tick(
-                        t,
-                        &frame.bytes[offset..end],
-                        frame.connection_index,
-                        recv_millis,
-                    )
-                    .is_drop() =>
+                if ingest.live_backup_drops_tick(t, packet, frame, packets, recv_millis) =>
             {
                 out.backup_dropped = out.backup_dropped.saturating_add(1);
             }
@@ -8865,7 +8878,9 @@ pub fn drain_main_feed_frame(
                         depth_shed_verdict(frame.wal_backed, INGEST_SHED.allows_inline_depth());
                     // Audit M1: a shed the frame-fate table refuses (the WAL
                     // writer already lost the record) is written instead.
-                    let shed = verdict == DepthShedVerdict::Shed && drain_may_shed_depth(frame);
+                    let shed = verdict == DepthShedVerdict::Shed
+                        && !copy_decisions::inline_book_is_raw_only(sink, frame.seq)
+                        && drain_may_shed_depth(frame);
                     if !shed {
                         if verdict == DepthShedVerdict::WriteUnbackedPastShed {
                             c.depth_unbacked_not_shed.increment(1);
@@ -9272,6 +9287,7 @@ pub fn drain_main_feed_frame(
             // A frame claiming more packets than the protocol can produce is
             // malformed or hostile; stop walking rather than loop on it.
             c.truncated.increment(1);
+            out.cut_short = 1;
             // 2026-09-03: and say HOW MUCH was thrown away, exactly as the two
             // sibling give-up arms above already do. The 2026-08-21 fix that
             // added byte accounting ("incremented the outcome counter by 1
@@ -9326,6 +9342,10 @@ pub struct FrameOutcome {
     /// Unknown-code packets skipped on a validated length stamp (item 44b).
     /// Their payload was NOT decoded; the packets behind them were.
     pub unknown_skipped: u64,
+    /// Whole packets the walk took, readable or not (2026-12-24).
+    pub packets: u64,
+    /// 1 when the frame ended inside a packet or passed the packet cap.
+    pub cut_short: u64,
     /// Second copies of a backup-set packet (scope lock 2026-10-02): not
     /// folded and not written, because the first copy already was. The WAL
     /// holds both.
@@ -12183,9 +12203,9 @@ pub const DEPTH_ATTACH_RETRY_SECS: u64 = 60;
 /// that each read the file internally, which is a wider change than the one
 /// this commit is making, and it should be measured rather than assumed.
 ///
-/// Deliberately NOT applied all session: after 09:15 nothing is racing a
-/// deadline, and a fast poll would turn a benign all-day wait into thousands
-/// of parses.
+/// Deliberately NOT applied all session: after 09:15 only a stock still without
+/// a price is racing (`attach_retry_secs` keeps this pace for it, to 09:30),
+/// and a fast poll would turn a benign all-day wait into thousands of parses.
 pub const DEPTH_ATTACH_PREOPEN_RETRY_SECS: u64 = 15;
 
 /// IST second-of-day by which contracts and depth must be ON THE WIRE.
@@ -12578,6 +12598,7 @@ fn top_up_late_contracts_acked(
         metrics::counter!(TOPUP_REFUSED_COUNTER, "reason" => "price_drift").increment(1);
         error!(
             code = ErrorCode::WsGapSubscriptionBatching.code_str(),
+            source = "late_price_drift",
             attempts,
             delta = delta.len(),
             budget,
@@ -12603,19 +12624,11 @@ fn top_up_late_contracts_acked(
         // the 5 x 5,000 budget for it sends the operator hunting an overflow
         // that does not exist. Found by the 2026-08-22 permutation sweep,
         // which asked what this line says when there is nothing to send to.
-        let cause = if slots.is_empty() {
-            "no live connection ever registered a top-up channel — a WIRING failure, not a \
-             capacity one: the contract half reported done without leaving a sender behind"
-        } else if slots.iter().any(|(_, room)| *room > 0) {
-            "a live connection with free slots would not take the subscribe (its command \
-             channel was full) — NOT a capacity limit; the next attempt offers them again"
-        } else {
-            "every main-feed connection is at its cap: either the authorized universe no longer \
-             fits the 5 x 5,000 budget, or an 805 or a refused dial left a connection unopened"
-        };
+        let (source, cause) = late_refusal_cause(slots);
         metrics::counter!(TOPUP_REFUSED_COUNTER, "reason" => "no_slot").increment(1);
         error!(
             code = ErrorCode::WsGapSubscriptionBatching.code_str(),
+            source,
             attempts,
             delta = delta.len(),
             placed,
@@ -13509,6 +13522,7 @@ async fn attach_depth_when_available(
     // contracts with no slot. Offered again every attempt.
     let mut late_owed = 0usize;
     let mut late_settle = SettleWait::default();
+    let mut price_wait = PriceWait::default();
     // Audit D3b: set once the depth and contract halves are finished (the
     // rebalance was handed its channels) or given up, while today's spot list
     // is still missing. From then on each attempt runs only the widen.
@@ -13523,7 +13537,9 @@ async fn attach_depth_when_available(
     // The spot price each underlying's window was dialed at. Filled at the
     // contract dial and extended as late stocks price, never overwritten, so a
     // later selection can only ADD underlyings; it can never re-centre one.
-    let mut dialed_spots: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
+    // Read back from today's file, so a midday restart picks the same options.
+    let mut dialed_spots = dialed_centres::restore(&crate::dhan_universe::today_ist_date());
+    let mut centres_saved = dialed_spots.len();
     let started = Instant::now();
     loop {
         // The deadline gates RETRIES, never the FIRST attempt.
@@ -14054,19 +14070,7 @@ async fn attach_depth_when_available(
         let pending = crate::dhan_contract_universe::stock_options_are_pending(&contracts)
             && !out_of_time
             && !past_preopen_ready_deadline;
-        if pending {
-            warn!(
-                code = ErrorCode::WsGapSubscriptionBatching.code_str(),
-                attempts,
-                contracts = contracts.instruments.len(),
-                underlyings_without_spot = contracts.underlyings_without_spot,
-                atm_window_reason = contracts.atm_window_reason,
-                "contract attach is holding: the master lists stock options but NO underlying \
-                 had a live spot price yet, so at-the-money cannot be located and every stock \
-                 option would be absent. Retrying rather than dialing a partial universe — \
-                 at the deadline the partial set is dialed anyway rather than dropped."
-            );
-        }
+        price_wait.note(pending, attempts, &contracts);
 
         let (dial_contracts, dial_depth) = outstanding_halves(
             depth_resolved,
@@ -14673,6 +14677,7 @@ async fn attach_depth_when_available(
             for (underlying, paise) in &contracts.spot_used {
                 dialed_spots.entry(underlying.clone()).or_insert(*paise);
             }
+            dialed_centres::save_if_grown(&today_date, &dialed_spots, &mut centres_saved);
         }
 
         // ---- the BOUND on chasing an outstanding depth socket --------------
@@ -14768,6 +14773,7 @@ async fn attach_depth_when_available(
                     "late-attach finished: both halves on the wire and the late top-up window \
                      is closed"
                 );
+                report_missing_at_finish(attempts, contracts_not_subscribed, &contracts);
                 // Hand the depth-200 channels to the per-minute rebalance
                 // BEFORE returning, and hand them by MOVE.
                 //
@@ -14810,11 +14816,13 @@ async fn attach_depth_when_available(
                 );
             }
         }
-        // Poll fast while the open is approaching, slow the rest of the day.
-        // Re-read per iteration, never hoisted: this loop crosses 09:15, and a
-        // value captured once would keep the fast cadence for the session.
-        tokio::time::sleep(std::time::Duration::from_secs(preopen_retry_secs(
+        // Poll fast while the open is approaching or a stock still has no
+        // price, slow the rest of the day. Re-read per iteration, never
+        // hoisted: this loop crosses 09:15.
+        tokio::time::sleep(std::time::Duration::from_secs(attach_retry_secs(
             ist_second_of_day_now(),
+            attach_started_ist,
+            contracts.underlyings_without_spot,
         )))
         .await;
     }
@@ -17024,6 +17032,8 @@ pub fn refold_wal_frames(
         let mut offset = 0usize;
         let mut packets = 0u32;
         while offset < bytes.len() {
+            // No `MAX_PACKETS_PER_FRAME` stop, unlike the live walk: the frame's
+            // length bounds this loop, and a replay drops nothing it can read.
             let Some(len) = main_feed_packet_len(&bytes[offset..]) else {
                 // DA-13c: the same recovery the live drain makes (item 44b) —
                 // an unknown code whose own length stamp lands on a clean
@@ -17067,11 +17077,19 @@ pub fn refold_wal_frames(
             // exhaustively on purpose: a future `ParsedFrame` variant now has
             // to be classified here rather than silently joining the swallowed
             // set.
-            match dispatch_frame(&bytes[offset..end], *wal_received_at_nanos) {
+            // Uncounted: `tv_packets_by_response_code` is what ARRIVED live; a
+            // replay has its own counts (`tv_dhan_wal_refolded_total`).
+            match dispatch_frame_uncounted(&bytes[offset..end], *wal_received_at_nanos) {
                 // The second copy of a backed-up packet: skipped whole, as the
                 // live drain skipped it — no inline depth, no fold, no row.
                 Ok(ParsedFrame::Tick(ref t) | ParsedFrame::TickWithDepth(ref t, _))
-                    if backup_covers && ingest.replay_backup_drops_tick(t, &bytes[offset..end]) =>
+                    if backup_covers
+                        && ingest.replay_backup_drops_tick(
+                            t,
+                            &bytes[offset..end],
+                            *frame_seq,
+                            packets,
+                        ) =>
                 {
                     out.backup_dropped = out.backup_dropped.saturating_add(1);
                 }
@@ -17743,6 +17761,10 @@ async fn run_dhan_feed_stack(mut params: DhanFeedStackParams) {
     .with_fold_capacity(AGGREGATOR_MAX_SLOTS)
     .with_inline_depth(DepthIngest::new(&params.questdb, depth_book_since))
     .with_subscribe_reconcile(Arc::clone(&subscribe_reconcile))
+    .with_copy_decisions(tickvault_storage::copy_decisions::CopyDecisionLog::start(
+        tickvault_storage::copy_decisions::COPY_DECISIONS_DIR.into(),
+        tickvault_common::build_info::BUILD_GIT_SHA,
+    ))
     .with_ltt_correction(
         params.ltt_utc_autocorrect,
         ltt_feed::production_writer(params.ltt_utc_autocorrect),
@@ -21429,33 +21451,29 @@ mod tests {
         );
     }
 
-    /// The unplaced diagnostic must name WHICH of its two causes applies.
-    ///
-    /// A source scan rather than a log capture: the value under test is the
-    /// operator-facing wording, and a behavioural assertion on `tracing`
-    /// output would pin the harness rather than the message.
+    /// The unplaced diagnostic must name WHICH of its three causes applies,
+    /// each under its own `source` label.
     #[test]
     fn top_up_unplaced_error_separates_wiring_from_capacity() {
-        // The test module is scanned OUT before searching. `include_str!`
-        // embeds this whole file, so a needle spelled here matches ITSELF and
-        // the guard can never fail. Written that way first, on 2026-08-22,
-        // and caught only because the bite-proof was actually run: collapsing
-        // the branch to `if false` left the test green.
-        let full = include_str!("dhan_feed_stack.rs");
-        let test_marker = concat!("#[cfg(", "test)]");
-        let src = full.split(test_marker).next().unwrap_or(full);
-        assert!(
-            src.contains("let cause = if slots.is_empty()"),
-            "the unplaced error must branch on whether any connection exists"
-        );
-        assert!(
-            src.contains("a WIRING failure, not a"),
-            "the empty-slots branch must say it is NOT a capacity problem"
-        );
-        assert!(
-            src.contains("every main-feed connection is at its cap"),
-            "the genuine capacity branch must survive"
-        );
+        let (full, _rx_full) = topup_slot(0);
+        let (free, _rx_free) = topup_slot(5);
+        for (slots, source, says) in [
+            (
+                vec![],
+                "late_no_channel",
+                "a WIRING failure, not a capacity",
+            ),
+            (vec![full.clone()], "late_no_slot", "is at its cap"),
+            (
+                vec![full, free],
+                "late_channel_busy",
+                "NOT a capacity limit",
+            ),
+        ] {
+            let (got, cause) = late_refusal_cause(&slots);
+            assert_eq!(got, source);
+            assert!(cause.contains(says), "{source}: {cause}");
+        }
     }
 
     #[test]

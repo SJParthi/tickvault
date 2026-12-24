@@ -516,6 +516,7 @@ fn test_h2_none_sender_enforces_ilp_overflow_bound_across_all_10_writers() {
         instruments_held: 10,
         attempts: 1,
         open_at_shutdown: false,
+        silent_secs: None,
     };
     for _ in 0..MAX_PENDING_ROWS {
         gap_writer.append_row(&gap_row).expect("append gap row");
@@ -887,6 +888,7 @@ fn test_m3_trading_date_ist_nanos_saturates_on_i64_min_without_underflow_abort()
         instruments_held: 0,
         attempts: 0,
         open_at_shutdown: false,
+        silent_secs: None,
     };
     assert_eq!(gap.trading_date_ist_nanos(), i64::MIN);
 
@@ -934,6 +936,7 @@ fn test_m3_trading_date_ist_nanos_saturates_on_i64_min_without_underflow_abort()
         not_landed_rows: 0,
         count_reads: 1,
         process_start_ist_nanos: 0,
+        decode: Default::default(),
     };
     assert_eq!(cons.trading_date_ist_nanos(), i64::MIN);
 
@@ -947,7 +950,7 @@ fn test_m3_trading_date_ist_nanos_saturates_on_i64_min_without_underflow_abort()
         segment: "NSE_FNO",
         event_seq: 1,
         event_kind: "mark",
-        underlying: "NIFTY",
+        underlying: "NIFTY".to_string(),
         expiry: "2026-11-26".to_string(),
         strike_paise: 2_400_000,
         option_type: "CE",

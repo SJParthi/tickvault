@@ -749,8 +749,16 @@ fn test_regression_workflow_stop_guards_cover_the_capture_window() {
         "terraform-apply.yml must trigger on crates/aws-lambdas/** edits"
     );
     let recheck = tf
-        .find(r#"[ "$HHMM" -ge 900 ] && [ "$HHMM" -lt 1552 ]; }; } && [ "${CONFIRM_MARKET_HOURS:-no}" != "yes" ]"#)
+        .find(r#"[ "$HHMM" -ge 800 ] && [ "$HHMM" -lt 1552 ]; }; } && [ "${CONFIRM_MARKET_HOURS:-no}" != "yes" ]"#)
         .expect("terraform-apply.yml must re-check IST at apply time"); // APPROVED: test
+    // Quote 68 step 3 (2026-12-24): infra changes stop at 08:00 IST (02:30
+    // UTC), an hour before deploys, because an address change is one of them.
+    assert!(
+        tf.contains(r#"[ "$UTC_TIME_NUM" -ge 230 ] && [ "$UTC_TIME_NUM" -lt 1022 ]"#)
+            && !tf.contains(r#""$HHMM" -ge 900"#)
+            && !tf.contains(r#""$UTC_TIME_NUM" -ge 330"#),
+        "every terraform-apply.yml time check must start its band at 08:00 IST"
+    );
     let apply = tf
         .find("apply -auto-approve -no-color")
         .expect("terraform apply line"); // APPROVED: test

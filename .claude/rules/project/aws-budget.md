@@ -51,6 +51,19 @@ Owner, 2026-12-24: "yes keep it dude atekast starting jan mon th 2027 can ti be 
 
 Measured 24 December (Cost Explorer, before GST): r8g.large about $0.67 a trading day; disk $0.44, stored files about $0.30, alarms $0.21 and the fixed address $0.12 every day, server on or off.
 
+## COST NOTE 2026-12-24 — the fixed public address (Quote 68 step 3): costs a little more until it is released (Estimate)
+
+At $0.005 an hour per address, 18% GST, ₹92.19 a dollar (the rate is this repository's constant, not a bill):
+
+| Stage | ₹ a month |
+|---|---:|
+| Today: fixed address attached all month | 397 |
+| Detached but kept (AWS bills an idle address) plus the random one while the server is on, 176 to 270 h | 493 to 544 |
+| Released: only the random one | 96 to 147 |
+| **Saving, only after release** | **250 to 301** |
+
+The address check adds about 2,900 short Lambda runs a month, expected inside the free tier. No alarm, metric, filter or EMF name added. The 2026-07-19 "VERIFIED-UNSAFE-STANDALONE" verdict was about the server of that time; the order now is `docs/runbooks/eip-release.md`.
+
 ## OPERATOR RULING 2026-12-14 — strict under-₹5,000/month incl. 18% GST (@ ₹92.19/USD): $54 standing stop line & zero-monitoring-loss CloudWatch consolidation (Quote 66)
 
 Owner, 2026-12-14 (verbatim, typos preserved): `"see you shdou lrun 30 days also with buffer without missign any single ttradign day buffere runnign horus m anually or uaotmically also wihtout even stoppign anythgin ddue but still with in 5 k inr including gst tax other chanregs dude okay? not 5.5k only 5 k inr per motnhd dude okayu?"`, `"but not msisign any ticks or data or not even the single latency issues also dude okay?"`, `"jsut go ahea dwith whatver your reocmmendation dude okauy? jsut go ajea dide okay?"`. Full record and REJECT list: `docs/claude-rules-full/project/daily-universe-scope-expansion-2026-05-27.md` §0 Quote 66.

@@ -1182,6 +1182,9 @@ async fn run_dhan_rest_stack(params: DhanRestStackParams) {
                 tickvault_common::ws_event_types::WsEventAuditRow,
             >(WS_AUDIT_TEE_CAPACITY);
             let health_for_audit = params.health.clone();
+            let mut gaps = crate::ws_audit_consumer::order_update_gaps::OrderUpdateGaps::spawn(
+                config.questdb.clone(),
+            );
             tokio::spawn(async move {
                 use tickvault_common::ws_event_types::WsEventKind;
                 // One drop episode = one log line (audit J3, 2026-10-26); the
@@ -1196,7 +1199,9 @@ async fn run_dhan_rest_stack(params: DhanRestStackParams) {
                         // on the order-update socket; never a down signal.
                         | WsEventKind::SubscriptionSwapped
                         | WsEventKind::SubscriptionResubscribed
-                        | WsEventKind::GhostUnsubscribeResent => true,
+                        | WsEventKind::GhostUnsubscribeResent
+                        | WsEventKind::ContractSubscribed
+                        | WsEventKind::ContractUnsubscribed => true,
                         WsEventKind::Disconnected
                         | WsEventKind::DisconnectedOffHours
                         | WsEventKind::SleepEntered
@@ -1217,6 +1222,7 @@ async fn run_dhan_rest_stack(params: DhanRestStackParams) {
                     // Health first: it is the operator-facing verdict and
                     // must not depend on the forensic write succeeding.
                     health_for_audit.set_order_update_connected(connected);
+                    gaps.on_row(&row);
                     let row_kind = row.event_kind.as_str();
                     if persist_tx.try_send(row).is_err() {
                         metrics::counter!("tv_order_update_ws_audit_dropped_total").increment(1);

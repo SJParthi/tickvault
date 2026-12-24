@@ -13,6 +13,7 @@
 //! | `dhan-fno-underlyings-<date>.json` | `dhan_universe::write_narrowed_spot_artifacts` |
 //! | `dhan-ntm-spot-<date>.json` | `dhan_universe::write_narrowed_spot_artifacts` |
 //! | `dhan-contracts-<date>.json` | `dhan_contract_universe::write_contract_artifact` (called from `dhan_universe::build_once`) |
+//! | `main-feed-backup-set-<date>.json` | `main_feed_backup::record_backup_set` (since 2026-12-24, Quote 68 step 5; written during the session, so the next morning's pass copies it) |
 //!
 //! Each one is copied to
 //! `s3://tv-<env>-cold/instrument-snapshots/<date>/<file>.gz` through the
@@ -913,7 +914,7 @@ mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::AtomicUsize;
     use tickvault_storage::raw_frame_upload::CopyGate;
-    use tickvault_storage::s3_cold::S3ObjectMeta;
+    use tickvault_storage::s3_cold::{ColdObjectBody, S3ObjectMeta};
 
     /// In-memory bucket: key -> (length, base64 SHA-256). Counts calls so a
     /// test can prove a marked file costs one HeadObject and no upload.
@@ -987,6 +988,14 @@ mod tests {
             objects.insert(key.to_string(), (body.len() as u64, sha256_b64.to_string()));
             Ok(())
         }
+
+        async fn get_object_bytes(
+            &self,
+            _key: &str,
+            _max_bytes: u64,
+        ) -> anyhow::Result<ColdObjectBody> {
+            anyhow::bail!("these files are stored as they are and never read back")
+        }
     }
 
     fn scratch_dir(tag: &str) -> PathBuf {
@@ -1019,6 +1028,12 @@ mod tests {
             snapshot_artifact_date("dhan-ntm-spot-2026-10-20.json"),
             Some("2026-10-20")
         );
+        assert_eq!(
+            snapshot_artifact_date("main-feed-backup-set-2026-12-28.json"),
+            Some("2026-12-28")
+        );
+        // The live file the replay reads is not dated, so it is never swept.
+        assert_eq!(snapshot_artifact_date("main-feed-backup-set.json"), None);
         // A crash leftover is never a snapshot.
         assert_eq!(
             snapshot_artifact_date("dhan-contracts-2026-10-20.json.tmp"),

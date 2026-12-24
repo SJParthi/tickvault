@@ -183,8 +183,8 @@ pub struct OrderLegPnlRecord {
     pub event_seq: i64,
     /// "mark" or "fill".
     pub event_kind: &'static str,
-    /// Underlying symbol ("NIFTY" / "BANKNIFTY" / "SENSEX" / "n/a").
-    pub underlying: &'static str,
+    /// Underlying symbol ("NIFTY" / "BANKNIFTY" / a stock / "unresolved").
+    pub underlying: String,
     /// ISO expiry date, or "n/a" when identity is unresolved.
     pub expiry: String,
     /// Strike in paise (0 when unresolved).
@@ -331,7 +331,7 @@ impl OrderLegPnlWriter {
                 .symbol("event_kind", record.event_kind)
                 .context("order_leg_pnl: event_kind")?;
             self.buffer
-                .symbol("underlying", record.underlying)
+                .symbol("underlying", record.underlying.as_str())
                 .context("order_leg_pnl: underlying")?;
             self.buffer
                 .symbol("expiry", symbol_or_na(&record.expiry))
@@ -536,7 +536,7 @@ mod tests {
             segment: "NSE_FNO",
             event_seq: 7,
             event_kind: "mark",
-            underlying: "NIFTY",
+            underlying: "NIFTY".to_string(),
             expiry: "2026-07-30".to_string(),
             strike_paise: 2_450_000,
             option_type: "CE",

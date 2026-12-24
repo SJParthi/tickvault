@@ -241,6 +241,25 @@ fn grafana_operator_dashboard_json_is_valid_and_uses_only_shipped_metrics() {
         "const CAS_SESSION_AUDIT_COLUMNS",
         20,
     );
+    // (table, its column list, the parsed columns) for the practice-trades row.
+    let practice_tables = [
+        (
+            "live_order_events",
+            "crates/storage/src/live_order_events_persistence.rs",
+            "LIVE_ORDER_EVENTS_COLUMNS",
+            40,
+        ),
+        (
+            "live_fill_report_daily",
+            "crates/storage/src/live_fill_report_persistence.rs",
+            "LIVE_FILL_REPORT_DAILY_COLUMNS",
+            15,
+        ),
+    ]
+    .map(|(table, path, name, min)| {
+        let cols = parse_schema_columns(&root, path, &format!("const {name}"), min);
+        (table, name, cols)
+    });
     let panels = dash["panels"]
         .as_array()
         .expect("dashboard must contain panels array");
@@ -252,6 +271,8 @@ fn grafana_operator_dashboard_json_is_valid_and_uses_only_shipped_metrics() {
     let mut cw_metrics_checked = 0usize;
     let mut sql_panels_checked = 0usize;
     let mut cas_audit_panels_checked = 0usize;
+    let mut practice_panels_checked = 0usize;
+    let mut price_row_tables = HashSet::new();
     let mut wal_panel_checked = false;
     let mut drop_stat_panel_checked = false;
 
@@ -385,6 +406,20 @@ fn grafana_operator_dashboard_json_is_valid_and_uses_only_shipped_metrics() {
                     );
                     cas_audit_panels_checked += 1;
                 }
+                for (table, name, cols) in &practice_tables {
+                    if sql.contains(&format!(" FROM {table} ")) {
+                        verify_table_sql_columns(sql, table, name, cols);
+                        practice_panels_checked += 1;
+                    }
+                }
+                // Every price row is in one of two tables, so a tile that
+                // counts one of them reads like lost prices (2026-12-24).
+                for table in ["ticks", "tick_quotes"] {
+                    if sql.starts_with("SELECT count()") && sql.contains(&format!(" FROM {table} "))
+                    {
+                        price_row_tables.insert((panel["id"].as_i64(), table));
+                    }
+                }
                 sql_panels_checked += 1;
             }
         }
@@ -409,5 +444,14 @@ fn grafana_operator_dashboard_json_is_valid_and_uses_only_shipped_metrics() {
     assert!(
         cas_audit_panels_checked >= 1,
         "expected >= 1 Grafana panel querying cas_session_audit"
+    );
+    assert_eq!(
+        practice_panels_checked, 4,
+        "the practice-trades row shows orders, fills, refusals and the daily report"
+    );
+    assert_eq!(
+        price_row_tables,
+        HashSet::from([(Some(16), "ticks"), (Some(16), "tick_quotes")]),
+        "the stored-today tile must count both price tables"
     );
 }

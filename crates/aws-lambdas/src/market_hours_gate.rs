@@ -187,7 +187,7 @@ pub async fn handle(event: Value) -> Result<Value, Error> {
         {
             Ok(r) => r.parameter().and_then(|p| p.value()).map(str::to_string),
             Err(e) => {
-                warn!(error = %e, param = %budget_stop_param, "budget-stop latch unavailable -- fail-open");
+                warn!(error = %crate::clients::aws_error_text(&e), param = %budget_stop_param, "budget-stop latch unavailable -- fail-open");
                 None
             }
         };
@@ -220,7 +220,7 @@ pub async fn handle(event: Value) -> Result<Value, Error> {
     let marker: Option<String> = match ssm.get_parameter().name(&holiday_param).send().await {
         Ok(r) => r.parameter().and_then(|p| p.value()).map(str::to_string),
         Err(e) => {
-            warn!(error = %e, "holiday-stop marker unavailable -- fail-open, not a holiday");
+            warn!(error = %crate::clients::aws_error_text(&e), "holiday-stop marker unavailable -- fail-open, not a holiday");
             None
         }
     };
@@ -250,7 +250,7 @@ pub async fn handle(event: Value) -> Result<Value, Error> {
             (up, state, instance.and_then(rearm::launch_time))
         }
         Err(e) => {
-            warn!(error = %e, "describe_instances failed -- fail-open, treating as up");
+            warn!(error = %crate::clients::aws_error_text(&e), "describe_instances failed -- fail-open, treating as up");
             (true, "unknown".to_string(), None)
         }
     };
@@ -364,7 +364,7 @@ pub async fn handle(event: Value) -> Result<Value, Error> {
                     tracing::error!(
                         code = "LAMBDA-AWS-02",
                         alarm = %name,
-                        error = %err,
+                        error = %crate::clients::aws_error_text(&err),
                         "could not pre-reset this alarm to OK before arming. Arming \
                          continues regardless -- the cost is at most one spurious \
                          recovery page for this alarm, and the alternative is an \
@@ -376,7 +376,7 @@ pub async fn handle(event: Value) -> Result<Value, Error> {
                     tracing::error!(
                         code = "LAMBDA-AWS-02",
                         alarm = %name,
-                        error = %err,
+                        error = %crate::clients::aws_error_text(&err),
                         "could not arm this alarm -- the others are armed independently, \
                          and if NONE of them arms the invocation fails below"
                     );

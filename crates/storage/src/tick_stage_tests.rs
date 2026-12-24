@@ -574,6 +574,9 @@ fn test_encode_tables_into_and_has_rows_for_split_a_batch_by_table() {
     );
     assert!(b.has_rows_for(GatedTable::FeedAuxPackets));
     assert!(b.has_rows_for(GatedTable::TickQuotes));
+    let mut arrivals = Vec::new();
+    assert_eq!(b.for_each_quote(|a| arrivals.push(a)), 1, "one quote row");
+    assert_eq!(arrivals, vec![row(4).received_at_ist_nanos]);
     let mut parts = 0;
     let mut bytes = 0;
     for (table, rows, prefix) in [

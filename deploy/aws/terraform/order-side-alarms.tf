@@ -177,7 +177,7 @@ resource "aws_cloudwatch_log_metric_filter" "orders_placed_delta" {
 # that failure mode.
 resource "aws_cloudwatch_metric_alarm" "orders_placed_storm" {
   alarm_name          = "tv-${var.environment}-orders-placed-storm"
-  alarm_description   = "Runaway-strategy pager: 50+ orders placed in 5 minutes (Sum of the agent's per-scrape deltas of tv_orders_placed_total, both modes). Valid in PAPER and LIVE mode - a runaway signal loop places paper orders at the same rate, and catching it in paper is the point. Always armed (an off-hours storm = a session-gate bug). Triage: check the strategy evaluator + OMS logs; the order_audit table has one row per placement."
+  alarm_description   = "Runaway-strategy pager: 50+ orders placed in 5 minutes (Sum of the agent's per-scrape deltas of tv_orders_placed_total, both modes). Valid in PAPER and LIVE mode - a runaway signal loop places paper orders at the same rate, and catching it in paper is the point. Always armed (an off-hours storm = a session-gate bug). Triage: check the strategy evaluator + OMS logs; paper orders are in the live_order_events table, not in order_audit."
   comparison_operator = "GreaterThanOrEqualToThreshold"
   threshold           = 50
   evaluation_periods  = 1

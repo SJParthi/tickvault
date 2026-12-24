@@ -96,10 +96,16 @@ fn the_replay_fold_uses_the_per_frame_receipt_not_the_unknown_sentinel() {
         "the fold must destructure the per-frame receipt out of the replay tuple"
     );
     assert!(
-        code.contains("dispatch_frame(") && code.contains("*wal_received_at_nanos"),
-        "and must hand THAT receipt to dispatch_frame -- passing a constant \
+        code.contains("dispatch_frame_uncounted(&bytes[offset..end], *wal_received_at_nanos)"),
+        "and must hand THAT receipt to dispatch_frame_uncounted -- passing a constant \
          here is what made replay bucket differently from the live write of \
          the same bytes"
+    );
+    // 2026-12-24 (item 17): the counted form adds every replayed packet to
+    // `tv_packets_by_response_code`, which is what ARRIVED live.
+    assert!(
+        !code.contains("dispatch_frame("),
+        "a replay must not add to the live per-code packet count"
     );
     assert!(
         !code.contains("WAL_RECEIPT_UNKNOWN_NANOS"),

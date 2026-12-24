@@ -403,4 +403,18 @@ fn deploy_workflow_encodes_the_same_evening_edge() {
             line.trim()
         );
     }
+
+    // An automatic install is refused from 10 minutes before the stop until the
+    // stop has been re-checked, 15 minutes after it (2026-12-24).
+    let hhmm = |minute: u32| minute / 60 * 100 + minute % 60;
+    let stop = STOP_IST_HOUR * 60 + STOP_IST_MINUTE;
+    let refused = format!(
+        "[ \"$HHMM\" -ge {} ] && [ \"$HHMM\" -lt {} ]; then echo \"DEPLOY_SKIP_REASON=too_close_to_stop\"",
+        hhmm(stop - 10),
+        hhmm(stop + 15)
+    );
+    assert!(
+        wf.contains(&refused),
+        "deploy-aws.yml must refuse an automatic install close to the stop: {refused}"
+    );
 }

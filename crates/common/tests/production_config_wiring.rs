@@ -108,6 +108,18 @@ fn test_local_config_cannot_override_a_production_lock() {
     );
 }
 
+/// The test above keeps every switch out of `local.toml`, so `base.toml` may
+/// not tell the reader that `local.toml` turns one on (2026-12-24: it did, for
+/// the depth and tick writers, and a Mac was said to run the server's path).
+#[test]
+fn test_regression_base_toml_does_not_say_local_toml_turns_a_switch_on() {
+    let path = workspace_root().join("config").join("base.toml");
+    let raw = std::fs::read_to_string(&path).expect("config/base.toml must be readable"); // APPROVED: test
+    for claim in ["local.toml both turn", "so does local.toml"] {
+        assert!(!raw.contains(claim), "config/base.toml says `{claim}`");
+    }
+}
+
 #[test]
 fn test_dotted_keys_names_nested_sections() {
     let table: toml::Table = "[feeds]\ndhan_enabled = false\n[feeds.truedata]\nbidask = true\n"

@@ -716,6 +716,62 @@ fn test_drop_learned_after_the_decision_refuses_the_held_order() {
     );
 }
 
+/// A clean stop writes down every order still held; nothing is sent for it.
+#[test]
+fn test_regression_refuse_held_at_shutdown_writes_a_row_per_held_order() {
+    let mut c = chain(emitting(), true);
+    let mut f = Feed::new();
+    f.drive(&mut c, (OPEN, OPEN + 120, 1), rising, 1);
+    assert_eq!(c.held_orders(), 1);
+    f.out.clear();
+    c.refuse_held_at_shutdown();
+    c.drain_outputs(|o| f.out.push(o));
+    assert_eq!(c.held_orders(), 0);
+    assert_eq!(
+        events(&f.out),
+        vec![(
+            LiveOrderEventKind::Reject,
+            2,
+            Some(REASON_PROCESS_SHUTDOWN.to_owned())
+        )]
+    );
+    assert!(executions(&f.out).is_empty());
+    c.refuse_held_at_shutdown();
+    assert_eq!(c.outputs_waiting(), 0, "written once");
+}
+
+/// After a restart the chain has traded nothing, but the runtime still holds
+/// a position: its report makes the chain send prices for it and sell it.
+#[test]
+fn test_regression_on_position_report_of_a_restored_position_marks_and_sells_it() {
+    let seller = || Recorder {
+        emit: true,
+        exits: true,
+        side: Some(Side::Sell),
+        ..Recorder::default()
+    };
+    // Without the report nothing is held: no price, no sale.
+    let mut c = chain(seller(), true);
+    let mut f = Feed::new();
+    f.drive(&mut c, (OPEN, OPEN + 125, 66), rising, 1_000);
+    assert!(executions(&f.out).is_empty());
+    assert_eq!(marks(&f.out), 0);
+
+    let mut c = chain(seller(), true);
+    c.on_position_report(&PositionReport {
+        security_id: 2885,
+        segment: 1,
+        expected_shares: 0,
+        runtime_net_shares: 10,
+    });
+    let mut f = Feed::new();
+    f.drive(&mut c, (OPEN, OPEN + 125, 66), rising, 1_000);
+    assert!(marks(&f.out) >= 5, "{}", marks(&f.out));
+    let x = executions(&f.out);
+    assert!(!x.is_empty(), "{:?}", events(&f.out));
+    assert_eq!((x[0].exit, x[0].side, x[0].qty), (true, Side::Sell, 10));
+}
+
 /// Finding 4: a feed gap during the fill window refuses the held order while
 /// the gap lasts (the wall clock is checked every pass).
 #[test]

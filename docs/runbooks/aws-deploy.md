@@ -256,6 +256,17 @@ terraform destroy
 
 See `aws-disaster-recovery.md` for post-go-live DR procedures.
 
+## Did the earlier version come back after a failed deploy?
+
+The Telegram message says so. For the details, search the log group
+`/tickvault/prod/app` for `DEPLOY_RESTORE`: every put-back writes its result
+lines there (2026-12-24). The GitHub run shows only the first 24,000 characters
+of the server's output, so those lines can be missing from it.
+
+Automatic deploys stop by themselves in two cases, and the run says why: the
+same commit has already failed on the server twice, or it is 16:20 IST or later
+and the server stops at 16:30. Starting `deploy-aws` by hand still works.
+
 ## ⚠ Rolling back ACROSS the 2026-09-22 spill format change (seal spill v4)
 
 This applies to any rollback from a binary that carries seal-spill format

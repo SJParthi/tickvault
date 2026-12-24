@@ -179,6 +179,18 @@ pub enum WsEventKind {
     /// outage read as many drops. `reason` and `dhan_code` say what this step
     /// was. Not an up kind, and never an episode of its own.
     OutageContinued,
+    /// One contract is now on this socket's subscription list. ADDED
+    /// 2026-12-24.
+    ///
+    /// One row per contract when it arrives on a socket, not on a reconnect
+    /// that replays the same list, so "which contracts were on the line that
+    /// went dark?" is a query. The contract is in
+    /// `new_security_id`/`new_segment`. Thousands of rows a day: a read that
+    /// wants connection events leaves this kind and the next out.
+    ContractSubscribed,
+    /// One contract has left this socket's subscription list
+    /// (`security_id`/`segment`). ADDED 2026-12-24, with the kind above.
+    ContractUnsubscribed,
 }
 
 impl WsEventKind {
@@ -200,6 +212,8 @@ impl WsEventKind {
             Self::GhostUnsubscribeResent => "ghost_unsubscribe_resent",
             Self::OverflowParked => "overflow_parked",
             Self::OutageContinued => "outage_continued",
+            Self::ContractSubscribed => "contract_subscribed",
+            Self::ContractUnsubscribed => "contract_unsubscribed",
         }
     }
 
@@ -214,12 +228,14 @@ impl WsEventKind {
                 | Self::SubscriptionResubscribed
                 | Self::GhostUnsubscribeResent
                 | Self::OverflowParked
+                | Self::ContractSubscribed
+                | Self::ContractUnsubscribed
         )
     }
 
     /// All variants — lets tests assert exhaustiveness + wire-label uniqueness.
     #[must_use]
-    pub const fn all() -> [WsEventKind; 14] {
+    pub const fn all() -> [WsEventKind; 16] {
         [
             Self::Connected,
             Self::Disconnected,
@@ -235,6 +251,8 @@ impl WsEventKind {
             Self::GhostUnsubscribeResent,
             Self::OverflowParked,
             Self::OutageContinued,
+            Self::ContractSubscribed,
+            Self::ContractUnsubscribed,
         ]
     }
 }
@@ -382,6 +400,8 @@ mod tests {
                 "ghost_unsubscribe_resent",
                 "overflow_parked",
                 "outage_continued",
+                "contract_subscribed",
+                "contract_unsubscribed",
             ]
         );
         let unique: HashSet<&str> = labels.iter().copied().collect();
@@ -403,8 +423,9 @@ mod tests {
         // round-trip test, so a kind missing from it would never have had its
         // ILP append exercised.
         // 9 -> 13 on 2026-10-04 (audit M8): the four subscription-change kinds.
-        // 13 -> 14 on 2026-12-24: `OutageContinued`.
-        assert_eq!(WsEventKind::all().len(), 14);
+        // 13 -> 14 on 2026-12-24: `OutageContinued`; 14 -> 16 the same day:
+        // the two per-contract kinds.
+        assert_eq!(WsEventKind::all().len(), 16);
     }
 
     #[test]
@@ -496,6 +517,8 @@ mod tests {
                 "ghost_unsubscribe_resent",
             ),
             (WsEventKind::OverflowParked, "overflow_parked"),
+            (WsEventKind::ContractSubscribed, "contract_subscribed"),
+            (WsEventKind::ContractUnsubscribed, "contract_unsubscribed"),
         ];
         for (kind, label) in expected {
             assert_eq!(kind.as_str(), label);

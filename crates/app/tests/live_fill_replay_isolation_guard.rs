@@ -708,6 +708,7 @@ const ALLOWED_PATHS: [(&str, &[&str]); 10] = [
             "raw_frame_fetch::list_raw_frame_day",
             "raw_frame_fetch::is_sidecar_key",
             "raw_frame_fetch::gunzip_to",
+            "raw_frame_fetch::is_packed_recording",
             "raw_frame_fetch::plan_day_listing",
             "raw_frame_fetch::DayListing",
             "ws_frame_spill::SegmentRead",
@@ -825,9 +826,13 @@ const ALLOWED_PATHS: [(&str, &[&str]); 10] = [
 ];
 
 /// The only `crate::` paths the bucket reader (`raw_frame_fetch.rs`) may
-/// name: the uploader's key prefix constant, the bucket client and the WAL
-/// name parser. It may name no `super::` path.
-const ALLOWED_FETCH_IMPORTS: [&str; 3] = [
+/// name: the uploader's key prefix constant, the bucket client, the WAL
+/// name parser, and (2026-12-24, owner Quote 68 step 4) the reader of packed
+/// segments with its mark, which only decode bytes. It may name no `super::`
+/// path.
+const ALLOWED_FETCH_IMPORTS: [&str; 5] = [
+    "raw_frame_pack::MAGIC",
+    "raw_frame_pack::RawReader",
     "raw_frame_upload::RAW_FRAME_S3_PREFIX",
     "s3_cold::S3Cold",
     "ws_frame_spill::segment_name_nanos",

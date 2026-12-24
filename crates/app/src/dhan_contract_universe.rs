@@ -684,6 +684,10 @@ pub struct ContractSelection {
     /// Underlyings whose options were REFUSED because no live spot price was
     /// available to locate at-the-money. Never guessed.
     pub underlyings_without_spot: usize,
+    /// The names behind [`Self::underlyings_without_spot`], sorted. Their
+    /// options are not in [`Self::instruments`], so no count of missing
+    /// contracts can see them.
+    pub stocks_without_spot: Vec<String>,
     /// Price rows the SOURCE returned, before the join onto the symbol map.
     ///
     /// The number that separates the two ways `underlyings_without_spot` can
@@ -1385,14 +1389,11 @@ fn build_ladders<'a>(
 
     for underlying in underlyings {
         let bucket = &stock_opt[*underlying];
-        let Some(&spot) = spot_paise.get(*underlying) else {
+        let Some(&spot) = spot_paise.get(*underlying).filter(|paise| **paise > 0) else {
             out.underlyings_without_spot += 1;
+            out.stocks_without_spot.push((*underlying).to_string());
             continue;
         };
-        if spot <= 0 {
-            out.underlyings_without_spot += 1;
-            continue;
-        }
         let (expiry, skipped) = current_stock_expiry(&bucket.options, today_ymd);
         out.expiries_skipped_as_stubs += skipped;
         let Some(expiry) = expiry else {
@@ -2571,6 +2572,14 @@ pub async fn load_contract_universe(
             "candle contract names published — option candles now carry their contract name"
         );
         crate::contract_underlying_map::global_contract_underlying_map().publish_labels(labels);
+        // The paper profit lines name each option from the same rows.
+        let leg_names = tickvault_storage::off_worker::off_worker(|| {
+            crate::leg_identity::publish_leg_identities(&named_rows, today_ymd)
+        });
+        tracing::info!(
+            leg_names,
+            "option names published for the paper profit lines"
+        );
         let (build, refused_subscribed_in_build) =
             crate::contract_underlying_map::global_contract_underlying_map()
                 .publish_from_legs_selected_first(&legs, selected_first);
@@ -3602,6 +3611,7 @@ mod tests {
         let sel = select_contract_universe(&rows, &no_spot(), TODAY, 25_000);
         assert_eq!(sel.stock_options, 0);
         assert_eq!(sel.underlyings_without_spot, 1);
+        assert_eq!(sel.stocks_without_spot, ["RELIANCE"]);
         assert!(
             sel.instruments.is_empty(),
             "a guessed at-the-money is a plausible-looking window centred on nothing"
@@ -3698,6 +3708,7 @@ mod tests {
         prices.insert("RELIANCE".to_string(), 0i64);
         let sel = select_contract_universe(&rows, &prices, TODAY, 25_000);
         assert_eq!(sel.underlyings_without_spot, 1);
+        assert_eq!(sel.stocks_without_spot, ["RELIANCE"]);
         assert_eq!(sel.stock_options, 0);
     }
 

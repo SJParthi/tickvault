@@ -725,3 +725,28 @@ fn test_deploy_workflow_carries_log_ingestion_smoke() {
          longer run the LOG-INGESTION-SMOKE poll (it would warn on every deploy)"
     );
 }
+
+/// The app must stop before the log agent, or the last error lines of the day
+/// are written after nobody is left to ship them (2026-12-24). systemd stops
+/// in the reverse of the `After=` order; `Wants=` / `Requires=` on the agent
+/// would let a broken agent decide whether the app runs.
+#[test]
+fn test_regression_app_unit_stops_before_the_log_agent() {
+    let unit = read("deploy/systemd/tickvault.service");
+    let lists = |key: &str| {
+        unit.lines()
+            .filter_map(|line| line.strip_prefix(key))
+            .flat_map(str::split_whitespace)
+            .any(|name| name == "amazon-cloudwatch-agent.service")
+    };
+    assert!(
+        lists("After="),
+        "tickvault.service must be ordered After= the CloudWatch agent"
+    );
+    for key in ["Wants=", "Requires=", "BindsTo=", "PartOf="] {
+        assert!(
+            !lists(key),
+            "the app must never depend on the log agent: {key}"
+        );
+    }
+}

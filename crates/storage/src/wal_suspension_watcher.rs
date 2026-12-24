@@ -49,8 +49,8 @@
 //! `tv_questdb_wal_suspended_tables` (`deploy/aws/terraform/app-alarms.tf`)
 //! → SNS → Telegram, ≤~5 min. The `error!` is the record beside it; its own
 //! log filter was removed on 2026-11-11 (Quote 53).
-//! Recovery action (`ALTER TABLE <t> RESUME WAL`) is an OPERATOR decision —
-//! NEVER auto-executed (auto-resume can replay into a still-broken disk).
+//! Recovery action (`ALTER TABLE <t> RESUME WAL`) was an OPERATOR decision,
+//! because an auto-resume can replay into a still-broken disk.
 //! Runbook: `docs/error-runbooks/wal-suspension-error-codes.md`.
 //!
 //! **AMENDED 2026-08-19 — resume IS now auto-executed, CONDITIONALLY.** The
@@ -69,17 +69,21 @@
 //! stands and this paragraph's original advice applies again. The caution was
 //! right; what it lacked was a condition.
 //!
-//! # Honest bound — the FAST crash-recovery boot arm (2026-07-10 review)
+//! # When it runs
 //!
-//! The main.rs spawn site sits in the process-global supervised-monitor
-//! block AFTER the fast crash-recovery boot arm's early return — so a
-//! market-hours crash-restart session runs WITHOUT this watcher (and
-//! without its siblings: disk / OOM / resource monitors — the identical
-//! pre-existing sibling-wide gap). Disk-full → crash → fast-restart is
-//! exactly a suspension-producing sequence, so this bound is stated
-//! rather than hidden; moving the whole monitor block ahead of the fast
-//! arm is a flagged sibling-wide follow-up (NOT this PR — it would
-//! change the boot semantics of four existing monitors at once).
+//! On every boot. `main` has one boot path and starts this watcher in it, a
+//! restart in market hours included. (Until 2026-07-13 a second, fast crash
+//! recovery path returned before the monitors started; that path is deleted.)
+//!
+//! # What rings the phone (corrected 2026-12-24)
+//!
+//! Only two things: `tv_questdb_wal_suspended_tables` above zero (a table is
+//! suspended) and that gauge at -1 (this probe is blind). The old
+//! `wal-suspend-01` log filter and its alarm were removed on 2026-11-11 (operator Quote 53). A slow table that is not suspended is a
+//! coded log line and a number on the screen, never a page.
+
+pub mod apply_stall;
+pub mod backlog_detail;
 
 use std::collections::BTreeSet;
 use std::time::Duration;
@@ -1142,15 +1146,17 @@ pub(crate) const fn probe_verdict(
     }
 }
 
-/// Emit the growing-lag pages. One `error!` per table per episode.
+/// Emit the growing-lag lines. One `error!` per table per episode.
 ///
 /// Reuses `WAL-SUSPEND-01` deliberately rather than minting a new code: the
 /// operator-facing condition is identical ("rows are being ACKed and are not
-/// becoming visible"), the remediation starts at the same place (`df -h`, then
-/// the QuestDB logs), and the existing metric filter already pages on it — so
-/// this costs no new CloudWatch metric and no user-data byte, both of which
-/// are at their ceiling. The `source` field is what separates the two on
+/// becoming visible") and the remediation starts at the same place (`df -h`,
+/// then the QuestDB logs). The `source` field is what separates the two on
 /// triage.
+///
+/// CORRECTED 2026-12-24: this said the existing metric filter pages on it. The
+/// `wal-suspend-01` filter was removed on 2026-11-11 (Quote 53), so this line
+/// reaches the log only.
 // TEST-EXEMPT: pure log/metric side effects over the fully-tested WalLagTracker output; no branch here is reachable without a verdict the tracker tests already pin.
 fn emit_wal_lag(fired: &[(String, i64)]) {
     for (name, lag) in fired {
@@ -1203,11 +1209,11 @@ fn emit_wal_delta(delta: &WalSuspensionDelta) {
             txn_lag = lag,
             "WAL-SUSPEND-01: QuestDB table WAL apply is SUSPENDED — ILP keeps \
              ACKing rows but they silently stop becoming visible/applied. \
-             Diagnose the cause (disk-full episode? apply error?). With enough \
-             free disk the app resumes the table by itself, a few times at most \
-             (tv_wal_auto_resume_total by outcome); if it stays suspended, fix \
-             the cause and run `ALTER TABLE <table> RESUME WAL` by hand. \
-             Runbook: docs/error-runbooks/wal-suspension-error-codes.md"
+             The app sends `ALTER TABLE <table> RESUME WAL` itself, at most 3 \
+             times, and only once the disk is roomy again (a resume into a \
+             still-broken disk replays the failure). If the table stays \
+             suspended: find the cause (disk full? apply error?), then run it \
+             by hand. Runbook: docs/error-runbooks/wal-suspension-error-codes.md"
         );
     }
     for name in &delta.recovered {
@@ -1251,16 +1257,20 @@ pub fn spawn_wal_suspension_watcher(questdb: QuestDbConfig) -> tokio::task::Join
             metrics::counter!("tv_wal_suspension_probe_failed_total", "reason" => reason)
                 .increment(0);
         }
+        metrics::counter!(apply_stall::WAL_APPLY_STALLED_COUNTER).increment(0);
         info!(
             interval_secs = WAL_SUSPENSION_POLL_INTERVAL_SECS,
             "WAL-suspension watcher started (per-table wal_tables() probe)"
         );
         let mut tracker = WalSuspensionTracker::new();
         let mut lag_tracker = WalLagTracker::new();
+        let mut stall_tracker = apply_stall::WalApplyStallTracker::new();
         let mut resume_ledger = crate::wal_auto_resume::ResumeLedger::new();
         // Edge-latch for parse/schema failures so a server-version drift
         // is loud ONCE per contiguous failure run, not every 60s forever.
         let mut schema_warned = false;
+        // The same latch for polls whose tables carry no apply numbers.
+        let mut numbers_warned = false;
         // Consecutive failed probes, and whether the BLIND state has already
         // been announced for this run of failures.
         let mut consecutive_probe_failures: u32 = 0;
@@ -1302,6 +1312,11 @@ pub fn spawn_wal_suspension_watcher(questdb: QuestDbConfig) -> tokio::task::Join
                                 crate::wal_applied_watermark::ProbeVerdict::Unsafe,
                                 probe_basis,
                             );
+                        // An empty reply says nothing about the backlog
+                        // either (2026-12-24): unknown, not the last number.
+                        emit_wal_apply_lag_gauge(None);
+                        backlog_detail::publish_slowest_table(None);
+                        tickvault_common::ingest_shed::publish_wal_apply_lag_unknown();
                         debug!(
                             latched = tracker.currently_suspended(),
                             "wal_tables() returned zero rows while tables \
@@ -1333,20 +1348,42 @@ pub fn spawn_wal_suspension_watcher(questdb: QuestDbConfig) -> tokio::task::Join
                     // The GAUGE fires every poll (the number an operator asks for
                     // mid-incident); the latch below fires only after a sustained
                     // non-falling window and so cannot answer "how far behind now".
-                    emit_wal_apply_lag_gauge(&rows);
+                    // 2026-12-24: unknown whenever this poll could not read
+                    // both numbers of every table, never a zero.
+                    let lag_reading = apply_lag_reading(&rows, skipped == 0);
+                    emit_wal_apply_lag_gauge(lag_reading);
+                    backlog_detail::publish_slowest_table(
+                        lag_reading.and_then(|_| backlog_detail::slowest_table(&rows)),
+                    );
+                    if !rows.is_empty() {
+                        apply_stall::log_stall_delta(&stall_tracker.observe(&rows, skipped == 0));
+                    }
                     // Quote 31: the after-close work reads the backlog SIZE.
                     // Only a complete view is a measurement; a partial poll
                     // could hide the worst table, so it reads as unknown.
                     // An empty reply (QuestDB mid-restart) names no table, so it
                     // is not a reading of zero either.
-                    if skipped == 0 && !rows.is_empty() {
+                    if let Some(max_lag) = lag_reading {
                         tickvault_common::ingest_shed::publish_wal_apply_lag_max(
-                            max_apply_lag(&rows),
+                            max_lag,
                             delta.currently_suspended,
                         );
                     } else {
                         tickvault_common::ingest_shed::publish_wal_apply_lag_unknown();
                     }
+                    let unreadable = tables_without_apply_numbers(&rows);
+                    if unreadable > 0 && !numbers_warned {
+                        warn!(
+                            code = ErrorCode::WalSuspend01TableSuspended.code_str(),
+                            source = "apply_numbers_missing",
+                            tables = unreadable,
+                            "QuestDB did not report writerTxn / sequencerTxn for \
+                             {unreadable} table(s), so how far behind the database is \
+                             reads UNKNOWN, and no write is trusted as applied until \
+                             the numbers come back. Did a QuestDB upgrade rename them?"
+                        );
+                    }
+                    numbers_warned = unreadable > 0;
                     if lag_tracker.is_suspicious_empty(&rows) {
                         // The lag twin of the suspension check above: an
                         // empty 2xx while tables are latched stuck is a
@@ -1412,7 +1449,9 @@ pub fn spawn_wal_suspension_watcher(questdb: QuestDbConfig) -> tokio::task::Join
                         crate::wal_applied_watermark::ProbeVerdict::Unsafe
                     } else {
                         probe_verdict(
-                            skipped,
+                            // A table with no numbers is as unknown as a row
+                            // that did not parse (2026-12-24).
+                            skipped.saturating_add(unreadable),
                             delta.currently_suspended,
                             lag_tracker.untrusted_count(),
                             lag_tracker.take_forgot_untrusted(),
@@ -1473,6 +1512,10 @@ pub fn spawn_wal_suspension_watcher(questdb: QuestDbConfig) -> tokio::task::Join
                         blind_announced = true;
                         metrics::gauge!("tv_questdb_wal_suspended_tables")
                             .set(WAL_SUSPENDED_TABLES_GAUGE_BLIND);
+                        // The lag gauge went blind with it (2026-12-24): it
+                        // used to keep its last number for the whole outage.
+                        emit_wal_apply_lag_gauge(None);
+                        backlog_detail::publish_slowest_table(None);
                         // The shed gate's count is withdrawn along with the
                         // gauge. A single failed poll leaves the last count
                         // standing (a database we cannot reach is not a
@@ -1530,20 +1573,43 @@ pub fn spawn_wal_suspension_watcher(questdb: QuestDbConfig) -> tokio::task::Join
 /// decision confidently wrong.
 const RESUME_DISK_PROBE_PATH: &str = "data";
 
+/// Whether [`RESUME_DISK_PROBE_PATH`] is on the disk QuestDB writes to
+/// (2026-12-24).
+///
+/// On the Linux host the app folder and Docker's volumes share the one root
+/// disk. On a Mac, Docker keeps its volumes inside its own virtual disk, so
+/// the Mac's free space says nothing about the database's.
+const APP_FOLDER_SHARES_THE_DB_DISK: bool = cfg!(not(target_os = "macos"));
+
+/// Pure: what the resume decision may believe about the database's disk. A
+/// probe of some other disk is no evidence at all, so the resume waits.
+fn resume_disk_evidence(
+    probe: &crate::disk_health_watcher::DiskHealthOutcome,
+    probe_reads_the_db_disk: bool,
+) -> crate::wal_auto_resume::DiskEvidence {
+    use crate::disk_health_watcher::DiskHealthOutcome;
+    use crate::wal_auto_resume::DiskEvidence;
+    match probe {
+        DiskHealthOutcome::Ok {
+            free_bytes,
+            total_bytes,
+        } if probe_reads_the_db_disk => DiskEvidence::from_measurement(*free_bytes, *total_bytes),
+        _ => DiskEvidence::Unknown,
+    }
+}
+
 /// Issues `ALTER TABLE … RESUME WAL` for suspended tables whose cause has
 /// demonstrably cleared.
 ///
 /// Every refusal is logged with its reason, because "nothing happened" and
 /// "we decided not to" are different states and only one of them means the
 /// operator should look.
-// TEST-EXEMPT: async I/O composition (a `statvfs` disk probe plus one /exec per resume); every decision it makes — the disk classification, the attempt budget, the give-up point and the SQL — is a pure function tested in `wal_auto_resume`.
+// TEST-EXEMPT: the `statvfs` probe over `resume_suspended_tables`, which the mock-database tests below drive.
 async fn attempt_auto_resume(
     questdb: &QuestDbConfig,
     rows: &[WalTableRow],
     ledger: &mut crate::wal_auto_resume::ResumeLedger,
 ) {
-    use crate::wal_auto_resume::{DiskEvidence, ResumeDecision, build_resume_sql};
-
     let suspended: Vec<&WalTableRow> = rows.iter().filter(|r| r.suspended).collect();
     if suspended.is_empty() {
         return;
@@ -1562,13 +1628,18 @@ async fn attempt_auto_resume(
     .unwrap_or(crate::disk_health_watcher::DiskHealthOutcome::ProbeFailed {
         reason: "probe_task_failed",
     });
-    let disk = match probe {
-        crate::disk_health_watcher::DiskHealthOutcome::Ok {
-            free_bytes,
-            total_bytes,
-        } => DiskEvidence::from_measurement(free_bytes, total_bytes),
-        crate::disk_health_watcher::DiskHealthOutcome::ProbeFailed { .. } => DiskEvidence::Unknown,
-    };
+    let disk = resume_disk_evidence(&probe, APP_FOLDER_SHARES_THE_DB_DISK);
+    resume_suspended_tables(questdb, &suspended, disk, ledger).await;
+}
+
+/// Acts on each suspended table once, given what the disk looks like.
+async fn resume_suspended_tables(
+    questdb: &QuestDbConfig,
+    suspended: &[&WalTableRow],
+    disk: crate::wal_auto_resume::DiskEvidence,
+    ledger: &mut crate::wal_auto_resume::ResumeLedger,
+) {
+    use crate::wal_auto_resume::{ResumeDecision, build_resume_sql};
 
     for row in suspended {
         match ledger.decide(&row.name, disk) {
@@ -1583,7 +1654,11 @@ async fn attempt_auto_resume(
                     );
                     continue;
                 };
-                match exec_resume(questdb, &sql).await {
+                let answer = exec_resume(questdb, &sql).await;
+                if was_sent(&answer) {
+                    backlog_detail::note_resume_attempt();
+                }
+                match answer {
                     Ok(()) => {
                         metrics::counter!("tv_wal_auto_resume_total", "outcome" => "issued")
                             .increment(1);
@@ -1657,6 +1732,18 @@ struct ResumeFailure {
     never_sent: bool,
 }
 
+/// Whether the statement may have reached the database, so the minute row
+/// counts it: the same rule that spends an attempt.
+fn was_sent(answer: &Result<(), ResumeFailure>) -> bool {
+    !matches!(
+        answer,
+        Err(ResumeFailure {
+            never_sent: true,
+            ..
+        })
+    )
+}
+
 /// Executes one resume statement over `/exec`, under the probe's own time
 /// bound: the shared client's 2 s default is below what a loaded database
 /// takes, and three time-outs in a row used the whole budget up in three
@@ -1705,6 +1792,7 @@ pub fn spawn_supervised_wal_suspension_watcher(
     for table in crate::audit_spill::AuditSpillTable::ALL {
         let _ignored = crate::audit_spill::spawn_audit_spill_drain_once(table, &questdb);
     }
+    let _started = crate::raw_frame_receipt::spawn_raw_frame_receipt_writer_once(&questdb);
     tokio::spawn(async move {
         loop {
             let handle = spawn_wal_suspension_watcher(questdb.clone());
@@ -1777,11 +1865,39 @@ fn max_apply_lag(rows: &[WalTableRow]) -> i64 {
 /// across all tables, not a series per table. At ~41 tables a per-table gauge
 /// would be 41 CloudWatch series for a number whose only operative value is
 /// the worst one.
-// TEST-EXEMPT: one metric side effect over the fully-tested `max_apply_lag`.
-fn emit_wal_apply_lag_gauge(rows: &[WalTableRow]) {
+///
+/// `None` (the poll could not tell, or the probe is blind) publishes
+/// [`WAL_APPLY_LAG_GAUGE_UNKNOWN`], never 0 (2026-12-24).
+// TEST-EXEMPT: one metric side effect over the fully-tested `apply_lag_gauge_value`.
+fn emit_wal_apply_lag_gauge(reading: Option<i64>) {
+    metrics::gauge!("tv_questdb_wal_apply_lag_max").set(apply_lag_gauge_value(reading));
+}
+
+/// What `tv_questdb_wal_apply_lag_max` shows when the lag is not known. Same
+/// meaning as [`WAL_SUSPENDED_TABLES_GAUGE_BLIND`]: a real lag is never
+/// negative.
+pub const WAL_APPLY_LAG_GAUGE_UNKNOWN: f64 = -1.0;
+
+/// Pure: the gauge value for one reading.
+fn apply_lag_gauge_value(reading: Option<i64>) -> f64 {
     // APPROVED: cast — a txn lag is bounded by the sequencer counter and is
     // rendered for a gauge; f64 carries every i64 an operator will ever see.
-    metrics::gauge!("tv_questdb_wal_apply_lag_max").set(max_apply_lag(rows) as f64);
+    reading.map_or(WAL_APPLY_LAG_GAUGE_UNKNOWN, |lag| lag as f64)
+}
+
+/// The largest apply lag of one poll, or `None` when the poll cannot say:
+/// a row failed to parse (`complete` false), the reply was empty (QuestDB
+/// mid-restart), or any table lacks `writerTxn` or `sequencerTxn`. O(tables).
+fn apply_lag_reading(rows: &[WalTableRow], complete: bool) -> Option<i64> {
+    (complete && !rows.is_empty() && tables_without_apply_numbers(rows) == 0)
+        .then(|| max_apply_lag(rows))
+}
+
+/// Tables in `rows` that carry no `writerTxn` or no `sequencerTxn`. O(tables).
+fn tables_without_apply_numbers(rows: &[WalTableRow]) -> usize {
+    rows.iter()
+        .filter(|r| r.writer_txn.is_none() || r.sequencer_txn.is_none())
+        .count()
 }
 
 #[cfg(test)]
@@ -3198,5 +3314,216 @@ mod tests {
         assert!(body.contains("read_body_capped(response)"));
         let archive = include_str!("partition_archive.rs");
         assert!(archive.contains("wal_suspension_watcher::fetch_wal_tables("));
+    }
+
+    // -- 2026-12-24: unknown is never zero ---------------------------------
+
+    #[test]
+    fn test_apply_lag_reading_is_unknown_when_any_number_is_missing() {
+        let full = vec![lag_row("ticks", 10, 7), lag_row("order_audit", 5, 5)];
+        assert_eq!(apply_lag_reading(&full, true), Some(3));
+        assert_eq!(apply_lag_reading(&full, false), None, "partial poll");
+        assert_eq!(apply_lag_reading(&[], true), None, "empty reply");
+        for drop_writer in [true, false] {
+            let mut rows = full.clone();
+            if drop_writer {
+                rows[1].writer_txn = None;
+            } else {
+                rows[1].sequencer_txn = None;
+            }
+            assert_eq!(tables_without_apply_numbers(&rows), 1);
+            assert_eq!(apply_lag_reading(&rows, true), None);
+        }
+        assert_eq!(tables_without_apply_numbers(&full), 0);
+    }
+
+    #[test]
+    fn test_apply_lag_gauge_value_shows_minus_one_when_unknown() {
+        assert!((apply_lag_gauge_value(None) - WAL_APPLY_LAG_GAUGE_UNKNOWN).abs() < f64::EPSILON);
+        assert!(apply_lag_gauge_value(None) < 0.0);
+        assert!((apply_lag_gauge_value(Some(0)) - 0.0).abs() < f64::EPSILON);
+        assert!((apply_lag_gauge_value(Some(8)) - 8.0).abs() < f64::EPSILON);
+    }
+
+    /// A reply whose lag columns were renamed: every row parses, no number is
+    /// there, and the poll must not count as clean.
+    #[test]
+    fn a_reply_without_the_two_numbers_is_unknown_and_not_clean() {
+        let body = json!({
+            "columns": header(&["name", "suspended", "writerTransaction", "sequencerTransaction"]),
+            "dataset": [["ticks", false, 10, 10], ["order_audit", false, 4, 4]],
+        });
+        let (rows, skipped) = parse_wal_tables_response(&body).expect("rows parse");
+        assert_eq!(skipped, 0);
+        assert_eq!(apply_lag_reading(&rows, true), None);
+        assert_eq!(
+            probe_verdict(skipped + tables_without_apply_numbers(&rows), 0, 0, false),
+            crate::wal_applied_watermark::ProbeVerdict::Unsafe
+        );
+    }
+
+    // -- 2026-12-24: the disk the resume decision reads ---------------------
+
+    #[test]
+    fn test_resume_disk_evidence_waits_when_the_probe_reads_another_disk() {
+        use crate::disk_health_watcher::DiskHealthOutcome;
+        use crate::wal_auto_resume::DiskEvidence;
+        let roomy = DiskHealthOutcome::Ok {
+            free_bytes: 90,
+            total_bytes: 100,
+        };
+        assert_eq!(resume_disk_evidence(&roomy, true), DiskEvidence::Healthy);
+        assert_eq!(resume_disk_evidence(&roomy, false), DiskEvidence::Unknown);
+        let failed = DiskHealthOutcome::ProbeFailed { reason: "x" };
+        assert_eq!(resume_disk_evidence(&failed, true), DiskEvidence::Unknown);
+    }
+
+    // -- 2026-12-24: the resume itself, against a pretend QuestDB -----------
+
+    /// Answers every request with `reply`, or never answers when it is
+    /// `None`, and records each request line.
+    async fn mock_questdb(
+        reply: Option<&'static str>,
+    ) -> (QuestDbConfig, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = std::sync::Arc::clone(&seen);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let log = std::sync::Arc::clone(&log);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let text = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    log.lock()
+                        .expect("log")
+                        .push(text.lines().next().unwrap_or("").to_string());
+                    match reply {
+                        Some(reply) => {
+                            let _ = stream.write_all(reply.as_bytes()).await;
+                        }
+                        None => tokio::time::sleep(Duration::from_secs(60)).await,
+                    }
+                });
+            }
+        });
+        let cfg = QuestDbConfig {
+            host: "127.0.0.1".to_string(),
+            http_port: port,
+            pg_port: 1,
+            ilp_port: 1,
+        };
+        (cfg, seen)
+    }
+
+    const REPLY_OK: &str = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+    const REPLY_REFUSED: &str =
+        "HTTP/1.1 400 Bad Request\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+
+    #[tokio::test]
+    async fn test_exec_resume_reads_yes_no_slow_and_gone() {
+        let (yes, seen) = mock_questdb(Some(REPLY_OK)).await;
+        exec_resume(&yes, "ALTER TABLE ticks RESUME WAL;")
+            .await
+            .expect("a 200 is a resume");
+        let line = seen.lock().expect("log")[0].clone();
+        assert!(line.starts_with("GET /exec?query=ALTER"), "{line}");
+        assert!(line.contains("ticks") && line.contains("RESUME"), "{line}");
+
+        let (no, _) = mock_questdb(Some(REPLY_REFUSED)).await;
+        let err = exec_resume(&no, "ALTER TABLE ticks RESUME WAL;")
+            .await
+            .expect_err("a 400 is not a resume");
+        assert!(err.reason.contains("400") && !err.never_sent, "{err:?}");
+
+        // The statement was sent and may still run, so the attempt is spent.
+        let (slow, _) = mock_questdb(None).await;
+        let err = exec_resume(&slow, "ALTER TABLE ticks RESUME WAL;")
+            .await
+            .expect_err("no answer is not a resume");
+        assert!(
+            err.reason.contains("request failed") && !err.never_sent,
+            "{err:?}"
+        );
+
+        let gone = QuestDbConfig {
+            http_port: 1,
+            ..slow
+        };
+        let err = exec_resume(&gone, "X").await.expect_err("nobody listens");
+        assert!(err.never_sent, "{err:?}");
+    }
+
+    /// The minute row's `questdb_resume_attempts` counts statements SENT: a
+    /// refused connection sent none, and the ledger gives that try back.
+    #[test]
+    fn test_was_sent_leaves_out_a_statement_that_never_left() {
+        let failed = |never_sent| {
+            Err(ResumeFailure {
+                reason: "x".to_string(),
+                never_sent,
+            })
+        };
+        assert!(was_sent(&Ok(())));
+        assert!(was_sent(&failed(false)), "no answer: it may still run");
+        assert!(!was_sent(&failed(true)));
+        let src = include_str!("wal_suspension_watcher.rs");
+        let body = src
+            .split_once("async fn resume_suspended_tables(")
+            .and_then(|(_, rest)| rest.split_once("\n}\n"))
+            .expect("the resume step")
+            .0;
+        let guard = body.find("if was_sent(&answer) {").expect("guarded");
+        let note = body.find("note_resume_attempt()").expect("counted");
+        assert!(guard < note, "{body}");
+    }
+
+    /// A table that stays stopped is retried up to the budget and then left
+    /// alone; a tight or unreadable disk sends nothing at all.
+    #[tokio::test]
+    async fn test_resume_suspended_tables_stops_after_its_budget() {
+        use crate::wal_auto_resume::{DiskEvidence, MAX_RESUME_ATTEMPTS_PER_EPISODE, ResumeLedger};
+        for reply in [REPLY_OK, REPLY_REFUSED] {
+            let (cfg, seen) = mock_questdb(Some(reply)).await;
+            let mut ledger = ResumeLedger::new();
+            let stuck = row("ticks", true);
+            for disk in [DiskEvidence::Tight, DiskEvidence::Unknown] {
+                resume_suspended_tables(&cfg, &[&stuck], disk, &mut ledger).await;
+            }
+            assert!(seen.lock().expect("log").is_empty(), "no room, no resume");
+            for _ in 0..10 {
+                resume_suspended_tables(&cfg, &[&stuck], DiskEvidence::Healthy, &mut ledger).await;
+            }
+            assert_eq!(
+                seen.lock().expect("log").len(),
+                MAX_RESUME_ATTEMPTS_PER_EPISODE as usize
+            );
+            // The table came back and stopped again: a fresh budget.
+            ledger.clear("ticks");
+            resume_suspended_tables(&cfg, &[&stuck], DiskEvidence::Healthy, &mut ledger).await;
+            assert_eq!(
+                seen.lock().expect("log").len(),
+                MAX_RESUME_ATTEMPTS_PER_EPISODE as usize + 1
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unsafe_table_name_is_never_sent() {
+        use crate::wal_auto_resume::{DiskEvidence, ResumeLedger};
+        let (cfg, seen) = mock_questdb(Some(REPLY_OK)).await;
+        let bad = row("ticks; DROP TABLE ticks", true);
+        resume_suspended_tables(
+            &cfg,
+            &[&bad],
+            DiskEvidence::Healthy,
+            &mut ResumeLedger::new(),
+        )
+        .await;
+        assert!(seen.lock().expect("log").is_empty());
     }
 }

@@ -33,6 +33,9 @@ use super::data_plan_validity;
 use super::dhan_token_publisher;
 use super::secret_manager;
 use super::token_cache;
+use super::token_install_record::{
+    CurrentTrigger, TokenMethod, TokenTrigger, register_tokens_obtained,
+};
 use super::totp_generator::{self, generate_totp_code};
 use super::types::{DhanCredentials, DhanGenerateTokenResponse, TokenState};
 use crate::notification::events::NotificationEvent;
@@ -390,6 +393,33 @@ pub struct TokenManager {
     /// `renew_or_mint()` so peer lock loss pages the operator once per manager
     /// without causing a 60s SMS storm on subsequent callers.
     resilience03_lock_loss_paged: std::sync::atomic::AtomicBool,
+    /// Who the token now being obtained is for (log line and count only).
+    current_trigger: CurrentTrigger,
+}
+
+/// What became of the shared (or saved) token at start, one count per answer.
+/// Local `/metrics` only.
+const SHARED_TOKEN_OUTCOMES: [&str; 9] = [
+    "adopted",
+    "adopted_unverified",
+    "rejected_by_broker",
+    "expired",
+    "expiry_implausible",
+    "expiry_unreadable",
+    "unavailable",
+    "read_failed",
+    "cached_token_rejected",
+];
+
+fn count_shared_token_outcome(outcome: &'static str) {
+    metrics::counter!("tv_dhan_shared_token_adoption_total", "outcome" => outcome).increment(1);
+}
+
+/// Registers every outcome at 0, so a missing series is never read as "none".
+fn register_shared_token_outcomes() {
+    for outcome in SHARED_TOKEN_OUTCOMES {
+        metrics::counter!("tv_dhan_shared_token_adoption_total", "outcome" => outcome).increment(0);
+    }
 }
 
 impl TokenManager {
@@ -420,6 +450,8 @@ impl TokenManager {
         instance_lock_held: Option<Arc<std::sync::atomic::AtomicBool>>,
     ) -> Result<Arc<Self>, ApplicationError> {
         info!("initializing authentication — fetching credentials from SSM");
+        register_tokens_obtained();
+        register_shared_token_outcomes();
 
         // Validate HTTPS scheme — credentials must never be sent over plain HTTP.
         if !dhan_config.rest_api_base_url.starts_with("https://") {
@@ -449,6 +481,9 @@ impl TokenManager {
                     Err(err) if attempt >= 3 => return Err(err),
                     Err(err) => {
                         warn!(
+                            code = tickvault_common::error_code::ErrorCode::AuthGapTokenExpiry
+                                .code_str(),
+                            source = "login_details_fetch_retry",
                             attempt,
                             error = %err,
                             "SSM credential fetch failed, retrying"
@@ -497,6 +532,7 @@ impl TokenManager {
             stale_credential_paged_generation: std::sync::atomic::AtomicU64::new(0),
             recent_stale_failure: std::sync::Mutex::new(None),
             resilience03_lock_loss_paged: std::sync::atomic::AtomicBool::new(false),
+            current_trigger: CurrentTrigger::default(),
         });
 
         // Set when SSM held a well-formed, unexpired token that Dhan REJECTED.
@@ -593,7 +629,11 @@ impl TokenManager {
                         let plausible_ceiling = now_ist + chrono::Duration::hours(48);
                         match expires_at {
                             Some(expires_at) if expires_at > plausible_ceiling => {
+                                count_shared_token_outcome("expiry_implausible");
                                 warn!(
+                                    code = tickvault_common::error_code::ErrorCode::AuthGapTokenExpiry
+                                        .code_str(),
+                                    source = "shared_token_expiry_implausible",
                                     %expires_at,
                                     "the shared Dhan token's exp claim is further out than any \
                                      real Dhan token can be (they are 24-hour) — refusing to \
@@ -645,6 +685,7 @@ impl TokenManager {
                                 // wedged boot.
                                 match manager.get_user_profile().await {
                                     Ok(_) => {
+                                        count_shared_token_outcome("adopted");
                                         info!(
                                             expires_at = %manager.current_expiry_display(),
                                             "adopted the SHARED Dhan token from SSM and VERIFIED \
@@ -668,6 +709,9 @@ impl TokenManager {
                                         ) =>
                                     {
                                         warn!(
+                                            code = tickvault_common::error_code::ErrorCode::AuthGapTokenExpiry
+                                                .code_str(),
+                                            source = "shared_token_adopted_unverified",
                                             error = %e,
                                             expires_at = %manager.current_expiry_display(),
                                             "adopted the SHARED Dhan token from SSM WITHOUT a \
@@ -676,11 +720,7 @@ impl TokenManager {
                                              or parse), so this box does not mint. The \
                                              mid-session profile watchdog re-checks it"
                                         );
-                                        metrics::counter!(
-                                            "tv_dhan_shared_token_adoption_total",
-                                            "outcome" => "adopted_unverified"
-                                        )
-                                        .increment(1);
+                                        count_shared_token_outcome("adopted_unverified");
                                         notifier.notify(NotificationEvent::AuthenticationSuccess);
                                         return Ok(manager);
                                     }
@@ -688,6 +728,9 @@ impl TokenManager {
                                         manager.token.store(Arc::new(None));
                                         shared_token_rejected_by_broker = true;
                                         warn!(
+                                            code = tickvault_common::error_code::ErrorCode::AuthGapTokenExpiry
+                                                .code_str(),
+                                            source = "shared_token_rejected_by_broker",
                                             error = %e,
                                             "the shared Dhan token in SSM parses and has not \
                                              expired, but Dhan rejected it — something minted \
@@ -695,16 +738,16 @@ impl TokenManager {
                                              mint. If this repeats, a second minter is running \
                                              against this account"
                                         );
-                                        metrics::counter!(
-                                            "tv_dhan_shared_token_adoption_total",
-                                            "outcome" => "rejected_by_broker"
-                                        )
-                                        .increment(1);
+                                        count_shared_token_outcome("rejected_by_broker");
                                     }
                                 }
                             }
                             Some(expires_at) => {
+                                count_shared_token_outcome("expired");
                                 warn!(
+                                    code = tickvault_common::error_code::ErrorCode::AuthGapTokenExpiry
+                                        .code_str(),
+                                    source = "shared_token_expired",
                                     %expires_at,
                                     "the shared Dhan token in SSM has already expired — falling \
                                      back. If this repeats daily the scheduled minter is not \
@@ -713,7 +756,12 @@ impl TokenManager {
                                 );
                             }
                             None => {
+                                count_shared_token_outcome("expiry_unreadable");
                                 warn!(
+                                    code =
+                                        tickvault_common::error_code::ErrorCode::AuthGapTokenExpiry
+                                            .code_str(),
+                                    source = "shared_token_expiry_unrepresentable",
                                     exp_secs,
                                     "the shared Dhan token's exp claim is not a representable \
                                      timestamp — declining to adopt rather than guessing an \
@@ -724,7 +772,11 @@ impl TokenManager {
                         }
                     }
                     None => {
+                        count_shared_token_outcome("expiry_unreadable");
                         warn!(
+                            code = tickvault_common::error_code::ErrorCode::AuthGapTokenExpiry
+                                .code_str(),
+                            source = "shared_token_expiry_unreadable",
                             "could not read an exp claim from the shared Dhan token — declining \
                              to adopt. A guessed expiry is worse than no adoption: the renewal \
                              loop would sleep past the real expiry and the first symptom would \
@@ -734,6 +786,7 @@ impl TokenManager {
                 }
             }
             Err(err) if secret_manager::is_parameter_not_found(&err) => {
+                count_shared_token_outcome("unavailable");
                 info!(
                     error = %err,
                     "no shared Dhan token available in SSM — this box will mint its own. That is \
@@ -753,11 +806,7 @@ impl TokenManager {
                      to the local cache, then to a login that replaces the shared token. Check \
                      ssm:GetParameter and kms:Decrypt on dhan/access-token for this box"
                 );
-                metrics::counter!(
-                    "tv_dhan_shared_token_adoption_total",
-                    "outcome" => "read_failed"
-                )
-                .increment(1);
+                count_shared_token_outcome("read_failed");
             }
         }
 
@@ -817,7 +866,11 @@ impl TokenManager {
                 }
                 Err(e) => {
                     manager.token.store(Arc::new(None));
+                    count_shared_token_outcome("cached_token_rejected");
                     warn!(
+                        code = tickvault_common::error_code::ErrorCode::AuthGapTokenExpiry
+                            .code_str(),
+                        source = "cached_token_rejected_by_broker",
                         error = %e,
                         "the cached Dhan token parses and has not expired, but Dhan REJECTED \
                          it — the scheduled minter almost certainly re-minted after this cache \
@@ -920,6 +973,9 @@ impl TokenManager {
                         // next end.
                         let wait_secs = totp_generator::next_code_wait_secs();
                         warn!(
+                            code = tickvault_common::error_code::ErrorCode::AuthGapTokenExpiry
+                                .code_str(),
+                            source = "totp_retry",
                             attempt,
                             totp_retries,
                             max = TOTP_MAX_RETRIES,
@@ -945,17 +1001,28 @@ impl TokenManager {
 
                     let rate_limited = is_dhan_rate_limited(&reason);
                     let wait_duration = if rate_limited {
+                        warn!(
+                            code = tickvault_common::error_code::ErrorCode::AuthGapTokenExpiry
+                                .code_str(),
+                            source = "login_rate_limited",
+                            attempt,
+                            error = %reason,
+                            delay_secs = DHAN_TOKEN_GENERATION_COOLDOWN_SECS,
+                            "Dhan allows one login every two minutes; this one came too soon"
+                        );
                         Duration::from_secs(DHAN_TOKEN_GENERATION_COOLDOWN_SECS)
                     } else {
+                        warn!(
+                            code = tickvault_common::error_code::ErrorCode::AuthGapTokenExpiry
+                                .code_str(),
+                            source = "login_retry",
+                            attempt,
+                            error = %reason,
+                            delay_secs = delay.as_secs(),
+                            "auth attempt failed (transient) — retrying"
+                        );
                         delay
                     };
-                    warn!(
-                        attempt,
-                        rate_limited,
-                        error = %reason,
-                        delay_secs = wait_duration.as_secs(),
-                        "auth attempt failed (transient) — retrying"
-                    );
 
                     // Notify on each transient failure. Low severity — the
                     // retry loop is still active, so firing `Critical` would
@@ -1248,6 +1315,8 @@ impl TokenManager {
         info!(
             data_plan = %profile.data_plan,
             active_segment = %profile.active_segment,
+            data_plan_end = %data_plan_validity::data_plan_detail()
+                .unwrap_or_else(|| "unknown".to_string()),
             "pre-market check PASSED"
         );
         Ok(())
@@ -1426,6 +1495,8 @@ impl TokenManager {
         // instead of issuing a request that would invalidate this one.
         self.renew_generation
             .fetch_add(1, std::sync::atomic::Ordering::Release);
+        self.current_trigger
+            .note_token_obtained(TokenMethod::LoggedIn, &self.current_expiry_display());
 
         // Cache for fast restart on crash recovery
         self.save_current_token_to_cache();
@@ -1528,6 +1599,8 @@ impl TokenManager {
         // renewal is exactly as much a new-token event as a mint is.
         self.renew_generation
             .fetch_add(1, std::sync::atomic::Ordering::Release);
+        self.current_trigger
+            .note_token_obtained(TokenMethod::Renewed, &self.current_expiry_display());
 
         // Update cache for fast restart
         self.save_current_token_to_cache();
@@ -1568,7 +1641,8 @@ impl TokenManager {
         // does the work, the other fifteen wake, observe the generation has
         // moved, and return that caller's success as their own.
         let seen_generation = self.renew_generation();
-        self.renew_with_fallback_since(seen_generation, false).await
+        self.renew_with_fallback_since(seen_generation, false, TokenTrigger::Explicit)
+            .await
     }
 
     /// [`Self::renew_with_fallback`] against a generation the CALLER sampled.
@@ -1593,6 +1667,7 @@ impl TokenManager {
         &self,
         seen_generation: u64,
         reuse_recent_failure: bool,
+        trigger: TokenTrigger,
     ) -> Result<(), ApplicationError> {
         let _flight = self.renew_gate.lock().await;
         let current_generation = self
@@ -1622,6 +1697,7 @@ impl TokenManager {
                 reason: format!("{RENEW_FAILURE_REUSED_REASON_PREFIX} — {reason}"),
             });
         }
+        self.current_trigger.set(trigger);
         let result = self.renew_or_mint().await;
         if reuse_recent_failure && let Err(err) = &result {
             // Stored redacted and bounded: the reason is logged again by
@@ -1856,7 +1932,10 @@ impl TokenManager {
             let mut lock_lost = false;
 
             while attempts < max_attempts {
-                match self.renew_with_fallback_since(seen_generation, false).await {
+                match self
+                    .renew_with_fallback_since(seen_generation, false, TokenTrigger::Scheduled)
+                    .await
+                {
                     Ok(()) => {
                         attempts = attempts.saturating_add(1);
                         // Update token remaining gauge after successful renewal.
@@ -2200,7 +2279,10 @@ impl TokenManager {
         )
         .increment(1);
 
-        match self.renew_with_fallback_since(seen_generation, false).await {
+        match self
+            .renew_with_fallback_since(seen_generation, false, TokenTrigger::LowHeadroom)
+            .await
+        {
             Ok(()) => Ok(true),
             Err(e) => {
                 tracing::error!(
@@ -2249,7 +2331,8 @@ impl TokenManager {
             "trigger" => "explicit"
         )
         .increment(1);
-        self.renew_with_fallback_since(seen_generation, false).await
+        self.renew_with_fallback_since(seen_generation, false, TokenTrigger::Explicit)
+            .await
     }
 
     /// The number of successful token replacements so far (mints plus
@@ -2290,7 +2373,7 @@ impl TokenManager {
         )
         .increment(1);
         let result = self
-            .renew_with_fallback_since(dialled_generation, true)
+            .renew_with_fallback_since(dialled_generation, true, TokenTrigger::StaleCredential)
             .await;
         // 2026-10-01 (reality check, R3): a failure here used to page nothing.
         // The only page was the profile watchdog's, ~30 minutes later and only
@@ -2408,6 +2491,7 @@ impl TokenManager {
             stale_credential_paged_generation: std::sync::atomic::AtomicU64::new(0),
             recent_stale_failure: std::sync::Mutex::new(None),
             resilience03_lock_loss_paged: std::sync::atomic::AtomicBool::new(false),
+            current_trigger: CurrentTrigger::default(),
         })
     }
 }
@@ -2716,6 +2800,79 @@ mod tests {
             tail.contains("manager.token.store(Arc::new(None))"),
             "a rejected token must be CLEARED before falling through, or the \
              mint path inherits a token Dhan has already refused"
+        );
+    }
+
+    /// Every warning the morning login can log carries a code and its own
+    /// source, and every counted answer is registered at 0 first. Seven of
+    /// these warnings had no code, so a search by code missed them.
+    #[test]
+    fn test_regression_initialize_warnings_are_coded_and_their_outcomes_registered() {
+        let src = include_str!("token_manager.rs");
+        let start = src.find("pub async fn initialize(").expect("fn exists");
+        let end = src[start..]
+            .find("pub fn token_handle(")
+            .expect("the next fn follows");
+        let body = &src[start..start + end];
+
+        let mut sources = std::collections::BTreeSet::new();
+        for warning in body.split("warn!(").skip(1) {
+            let call = warning.split(");").next().unwrap_or(warning);
+            assert!(call.contains("code ="), "a warning has no code:{call}");
+            let source = call
+                .split("source = \"")
+                .nth(1)
+                .and_then(|rest| rest.split('"').next())
+                .unwrap_or_else(|| panic!("a warning has no source:{call}"));
+            assert!(sources.insert(source), "{source} names two warnings");
+        }
+        assert!(sources.len() >= 11, "found only {sources:?}");
+
+        let mut counted: Vec<&str> = body
+            .split("count_shared_token_outcome(\"")
+            .skip(1)
+            .filter_map(|rest| rest.split('"').next())
+            .collect();
+        counted.sort_unstable();
+        counted.dedup();
+        let mut registered = SHARED_TOKEN_OUTCOMES.to_vec();
+        registered.sort_unstable();
+        assert_eq!(counted, registered);
+    }
+
+    /// A token got in the middle of the day used to leave no line and no
+    /// count of its own; only the timed renewal did.
+    #[test]
+    fn test_regression_every_obtained_token_is_counted_with_who_asked_and_how() {
+        let renew_body = r#"{"dhanClientId":"test","accessToken":"renewed-jwt","expiryTime":"2026-03-02T13:00:00+05:30"}"#;
+        let totals = crate::test_support::metric_totals::MetricTotals::default();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        metrics::with_local_recorder(&totals, || {
+            runtime.block_on(async {
+                let (url, server_handle) = start_mock_server(200, renew_body).await;
+                let token = DhanAuthResponseData {
+                    access_token: "old-jwt".to_string(),
+                    token_type: "Bearer".to_string(),
+                    expires_in: 86400,
+                };
+                let manager =
+                    make_mock_manager(&url, &url, Some(TokenState::from_response(&token)));
+                let dialled = manager.renew_generation();
+                let renewed = manager.force_renewal_unless_replaced(dialled).await;
+                assert!(renewed.is_ok(), "{renewed:?}");
+                // Already replaced: no new token, so no new count.
+                let coalesced = manager.force_renewal_unless_replaced(dialled).await;
+                assert!(coalesced.is_ok(), "{coalesced:?}");
+                server_handle.abort();
+            });
+        });
+        assert_eq!(
+            totals
+                .counter("tv_dhan_tokens_obtained_total{method=renewed,trigger=stale_credential}"),
+            Some(1)
         );
     }
 
@@ -3160,7 +3317,9 @@ mod tests {
         assert!(body.contains("NotificationEvent::AuthenticationFailed"));
         // 808 refresh-once (2026-10-06): the stale-credential path reuses a
         // recent outright failure; the page text names every code it covers.
-        assert!(body.contains(".renew_with_fallback_since(dialled_generation, true)"));
+        assert!(body.contains(
+            ".renew_with_fallback_since(dialled_generation, true, TokenTrigger::StaleCredential)"
+        ));
         assert!(body.contains("code 807, 808 or 809"));
     }
 
@@ -3939,6 +4098,7 @@ mod tests {
             stale_credential_paged_generation: std::sync::atomic::AtomicU64::new(0),
             recent_stale_failure: std::sync::Mutex::new(None),
             resilience03_lock_loss_paged: std::sync::atomic::AtomicBool::new(false),
+            current_trigger: CurrentTrigger::default(),
         })
     }
 
@@ -4339,6 +4499,7 @@ mod tests {
             stale_credential_paged_generation: std::sync::atomic::AtomicU64::new(0),
             recent_stale_failure: std::sync::Mutex::new(None),
             resilience03_lock_loss_paged: std::sync::atomic::AtomicBool::new(false),
+            current_trigger: CurrentTrigger::default(),
         })
     }
 
@@ -4840,6 +5001,7 @@ mod tests {
             stale_credential_paged_generation: std::sync::atomic::AtomicU64::new(0),
             recent_stale_failure: std::sync::Mutex::new(None),
             resilience03_lock_loss_paged: std::sync::atomic::AtomicBool::new(false),
+            current_trigger: CurrentTrigger::default(),
         });
 
         let handle = manager.spawn_renewal_task();
@@ -5021,6 +5183,7 @@ mod tests {
             stale_credential_paged_generation: std::sync::atomic::AtomicU64::new(0),
             recent_stale_failure: std::sync::Mutex::new(None),
             resilience03_lock_loss_paged: std::sync::atomic::AtomicBool::new(false),
+            current_trigger: CurrentTrigger::default(),
         });
 
         let handle = tokio::spawn(Arc::clone(&manager).renewal_loop());
@@ -5091,6 +5254,7 @@ mod tests {
             stale_credential_paged_generation: std::sync::atomic::AtomicU64::new(0),
             recent_stale_failure: std::sync::Mutex::new(None),
             resilience03_lock_loss_paged: std::sync::atomic::AtomicBool::new(false),
+            current_trigger: CurrentTrigger::default(),
         });
 
         let handle = tokio::spawn(Arc::clone(&manager).renewal_loop());

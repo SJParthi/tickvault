@@ -681,9 +681,10 @@ async fn test_tf_consistency_boot_run_consistent_instrument_reads_pass() {
     assert!(!s.degraded);
     assert!(s.top_detail.is_empty());
     let reqs = mock.requests();
-    assert!(
-        !reqs.iter().any(|r| r.starts_with("/write")),
-        "nothing to persist on a clean pass: {reqs:?}"
+    assert_eq!(
+        reqs.iter().filter(|r| r.starts_with("/write")).count(),
+        1,
+        "a clean pass writes no finding, only the run's own row: {reqs:?}"
     );
     assert!(reqs.iter().any(|r| r.contains("FROM candles_1m")));
 }
@@ -818,7 +819,40 @@ async fn test_tf_consistency_boot_run_audit_flush_rejected_degrades_the_run() {
     let (s, mock) = run(mismatch_scenario(5003, 500)).await;
     assert_eq!(s.status_label, "mismatch");
     assert!(s.degraded, "a refused audit flush must degrade the run");
-    assert!(mock.requests().iter().any(|r| r.starts_with("/write")));
+    assert_eq!(
+        mock.requests()
+            .iter()
+            .filter(|r| r.starts_with("/write"))
+            .count(),
+        4,
+        "the findings once, then the run's own row three times"
+    );
+}
+
+/// 2026-12-24: the run's own row lands on a healthy database, and an outage
+/// gives up after its bounded attempts without failing the run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_persist_run_row_lands_once_and_gives_up_bounded() {
+    use tickvault_app::tf_consistency_run_row::persist_run_row;
+    use tickvault_storage::tf_consistency_audit_persistence::TfConsistencyRunRow;
+    let row = TfConsistencyRunRow {
+        run_ts_ist_nanos: ds() + 56_400 * 1_000_000_000,
+        trading_date_ist_nanos: ds(),
+        feed: "dhan",
+        status: "pass",
+        instruments: 1,
+        buckets_compared: 10,
+        findings: 0,
+    };
+    for (write_status, landed, writes) in [(204, true, 1), (500, false, 3)] {
+        let sc = Scenario {
+            write_status: Some(write_status),
+            ..Scenario::default()
+        };
+        let mock = spawn_mock(handler_for(sc)).await;
+        assert_eq!(persist_run_row(&qcfg(mock.port), row).await, landed);
+        assert_eq!(mock.requests().len(), writes, "status {write_status}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

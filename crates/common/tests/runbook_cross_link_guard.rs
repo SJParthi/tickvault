@@ -223,3 +223,73 @@ fn extract_repo_paths_skips_wildcards() {
     let paths = extract_repo_paths(text);
     assert!(paths.is_empty(), "wildcards should be skipped: {paths:?}");
 }
+
+/// Runbooks a person opens in a hurry. Every number they name must exist.
+const COUNTER_CHECKED_RUNBOOKS: &[&str] = &["auth.md", "feed-messages-unreadable.md"];
+
+/// Every `tv_*` metric name in `text`. A name ending in `_` is a search
+/// pattern (`tv_token_`), not a metric.
+fn metric_names(text: &str) -> HashSet<&str> {
+    text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .filter(|word| word.starts_with("tv_") && !word.ends_with('_'))
+        .collect()
+}
+
+/// Concatenated `crates/*/src` source.
+fn crate_sources() -> String {
+    let root = workspace_root().join("crates");
+    let mut pending: Vec<PathBuf> = fs::read_dir(&root)
+        .unwrap_or_else(|e| panic!("guard corpus unreadable {root:?}: {e}"))
+        .flatten()
+        .map(|e| e.path().join("src"))
+        .filter(|p| p.is_dir())
+        .collect();
+    let mut out = String::new();
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(&dir)
+            .unwrap_or_else(|e| panic!("guard corpus unreadable {dir:?}: {e}"))
+            .flatten()
+        {
+            let path = entry.path();
+            if path.is_dir() {
+                pending.push(path);
+            } else if path.extension().and_then(|s| s.to_str()) == Some("rs") {
+                out.push_str(&fs::read_to_string(&path).unwrap_or_default());
+            }
+        }
+    }
+    out
+}
+
+/// `auth.md` sent people to two counters and a web address that did not exist
+/// (2026-12-24).
+#[test]
+fn test_regression_every_counter_named_in_a_runbook_exists_in_the_code() {
+    let source = crate_sources();
+    assert!(source.len() > 1_000_000, "only {} bytes read", source.len());
+    for name in COUNTER_CHECKED_RUNBOOKS {
+        let path = workspace_root().join(RUNBOOK_DIR).join(name);
+        let text = fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path:?}: {e}"));
+        let names = metric_names(&text);
+        assert!(names.len() >= 4, "{name}: only {names:?} found");
+        let missing: Vec<&str> = names
+            .into_iter()
+            .filter(|metric| !source.contains(&format!("\"{metric}\"")))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "{name} names numbers the code never publishes: {missing:?}"
+        );
+        assert!(
+            !text.contains("/api/auth/"),
+            "{name} names a web address that does not exist"
+        );
+    }
+}
+
+#[test]
+fn metric_names_reads_labels_and_patterns() {
+    let names =
+        metric_names("`tv_token_valid`, tv_a_b_total{result=\"x\"}; grep \"tv_token_\" tvx_no");
+    assert_eq!(names, HashSet::from(["tv_token_valid", "tv_a_b_total"]));
+}

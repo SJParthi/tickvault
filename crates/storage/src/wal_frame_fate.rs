@@ -210,6 +210,7 @@ pub fn pre_register() {
 pub fn note_lost_untracked(n: u64) {
     if n > 0 {
         counters().unknown.increment(n);
+        crate::host_capacity_minute::wal_health::note_wal_records_lost(n);
     }
 }
 
@@ -416,6 +417,7 @@ impl<const N: usize> FrameFate<N> {
     /// the frame had been shed. O(1), zero allocation; the writer thread's
     /// failure arms only.
     pub fn note_lost(&self, seq: u64, ws_type: WsType) -> LostFate {
+        crate::host_capacity_minute::wal_health::note_wal_records_lost(1);
         let Some(base) = Self::base_of(seq) else {
             counters().unknown.increment(1);
             return LostFate::Unknown;

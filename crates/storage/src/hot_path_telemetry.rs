@@ -64,7 +64,7 @@
 //! | [`record_stage_nanos`] | O(1): fixed threshold classification, one bin increment, sum/max and optional stall atomics |
 //! | [`beat_at`] / [`busy_begin_at`] / [`busy_end_at`] | O(1): one `Instant` subtraction, one or two relaxed stores |
 //! | [`record_receipt_to_fold_nanos`] | O(1): the stage record plus one more relaxed add into the fine histogram |
-//! | [`publish_once`] | O(stages × buckets + tasks): 14 × 29 raw bins (9 until the drain arm stages, 2026-11-16) projected to 28 historical bins, plus 6 tasks and 58 fine bins; fixed arrays on the publisher thread, no allocation |
+//! | [`publish_once`] | O(stages × buckets + tasks): 14 × 29 raw bins (9 until the drain arm stages, 2026-11-16) projected to 28 historical bins, plus 8 tasks and 58 fine bins; fixed arrays on the publisher thread, no allocation |
 //! | [`stage_quantiles`] / [`fine_quantiles`] | O(buckets) = O(28) / O(58), on the publisher thread only, never on the frame path |
 //! | [`RollingMax::push`] | O(window) = O(75) per stage, once a second, on the publisher thread only; a fixed array, no allocation |
 //!
@@ -465,16 +465,23 @@ pub enum HotTask {
     TickWriter = 4,
     /// The `tv-depth-writer` ILP offload thread.
     DepthWriter = 5,
+    /// The WAL writer thread (beats before every wait for a record; see
+    /// `wal_worker_watch`). Gauges and a log line, never the stall page.
+    WalWriter = 6,
+    /// The `wal-syncer` thread (busy while a sync pass runs). Same.
+    WalSyncer = 7,
 }
 
 /// Every task, in index order.
-pub const ALL_TASKS: [HotTask; 6] = [
+pub const ALL_TASKS: [HotTask; 8] = [
     HotTask::MainRuntime,
     HotTask::ReaderRuntime,
     HotTask::WsReader,
     HotTask::FrameDrain,
     HotTask::TickWriter,
     HotTask::DepthWriter,
+    HotTask::WalWriter,
+    HotTask::WalSyncer,
 ];
 
 const TASK_COUNT: usize = ALL_TASKS.len();
@@ -490,6 +497,8 @@ impl HotTask {
             Self::FrameDrain => "frame_drain",
             Self::TickWriter => "tick_writer",
             Self::DepthWriter => "depth_writer",
+            Self::WalWriter => "wal_writer",
+            Self::WalSyncer => "wal_syncer",
         }
     }
 }
@@ -1443,6 +1452,7 @@ pub fn spawn_publisher(
         .name("tv-telemetry".to_owned())
         .spawn(move || {
             let mut alarm = StallAlarm::new();
+            let mut wal_watch = crate::wal_worker_watch::WalWorkerWatch::new();
             let mut sched = crate::hot_thread_sched::SchedPublisher::new();
             let mut minute = crate::hot_path_latency_minute::MinuteAccumulator::new();
             let mut host = crate::host_capacity_minute::HostSampler::new();
@@ -1452,6 +1462,7 @@ pub fn spawn_publisher(
             loop {
                 let now = Instant::now();
                 let readings = publish_once(&mut handles, now);
+                wal_watch.publish(now, is_shutting_down());
                 // 2026-10-30: the second just read joins its minute; a closed
                 // minute's latency rows, its host row (read from /proc once a
                 // minute) and, after 15:40 IST, the day's verdict go to the

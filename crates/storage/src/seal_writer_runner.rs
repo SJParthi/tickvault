@@ -134,6 +134,21 @@ pub fn set_global_seal_sender(sender: SealSender) -> bool {
     GLOBAL_SEAL_SENDER.set(sender).is_ok()
 }
 
+/// Installs a queue whose reader throws every sealed candle away, for an
+/// offline tool that folds ticks only to rebuild table rows (Quote 68 step 5,
+/// `tv-raw-rebuild-check`): with no queue at all a sealed bar would go to the
+/// disk spill of whatever folder the tool runs in. Never called by the app.
+/// Returns `false` when a queue is already installed or the reader thread
+/// could not start; nothing is discarded then.
+// TEST-EXEMPT: sets the process-wide queue once; a test doing it would discard every other test's sealed candles.
+pub fn install_discarding_seal_sender() -> bool {
+    let (tx, rx) = crossbeam_channel::bounded::<BufferedSeal>(SEAL_MPSC_CAPACITY);
+    let spawned = std::thread::Builder::new()
+        .name("tv-seal-discard".to_owned())
+        .spawn(move || while rx.recv().is_ok() {});
+    spawned.is_ok() && set_global_seal_sender(tx)
+}
+
 /// Read-only accessor for the global seal Sender. Returns `None`
 /// until the boot path installs one.
 ///

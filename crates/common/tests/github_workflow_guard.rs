@@ -160,7 +160,7 @@ fn assert_pinned_to_sha_with_tag(body: &str, action: &str, tag: &str) {
 fn r6_has_market_hours_guard_job() {
     let body = read(WORKFLOW);
     assert_contains(&body, "guard-market-hours:", "guard-market-hours job");
-    assert_contains(&body, "03:30-10:15 UTC", "IST market-hours window comment");
+    assert_contains(&body, "02:30-10:22 UTC", "IST no-apply band comment");
     assert_contains(&body, "confirm_market_hours", "override input present");
 }
 
@@ -860,6 +860,50 @@ fn mutation_push_run_mutates_only_the_changed_lines() {
         assert!(
             wf.contains(needle),
             "{label}: expected to contain {needle:?}"
+        );
+    }
+}
+
+/// The frame log also runs on a Mac, and nothing tested it there until
+/// 2026-12-24. Every filter of the macOS job must still match a test, or the
+/// job would pass by running nothing.
+#[test]
+fn weekly_macos_job_runs_the_frame_log_tests() {
+    let wf = read(".github/workflows/safety.yml");
+    let job = wf
+        .split("\n  wal-on-mac:\n")
+        .nth(1)
+        .expect("macOS job present");
+    assert!(job.contains("runs-on: macos-"));
+    let command = job
+        .lines()
+        .find_map(|l| {
+            l.trim()
+                .strip_prefix("run: cargo test -p tickvault-storage --lib ")
+        })
+        .expect("the macOS job runs the storage tests");
+    let (targets, filters) = command.split_once(" -- ").expect("test filters");
+    let mut sources = vec![
+        read("crates/storage/src/ws_frame_spill.rs"),
+        read("crates/storage/src/disk_health_watcher.rs"),
+    ];
+    let files: Vec<&str> = targets
+        .split_whitespace()
+        .filter(|word| *word != "--test")
+        .collect();
+    assert_eq!(
+        files,
+        ["chaos_wal_real_sigkill", "chaos_ws_frame_wal_replay"]
+    );
+    for file in files {
+        sources.push(read(&format!("crates/storage/tests/{file}.rs")));
+    }
+    for filter in filters.split_whitespace() {
+        assert!(
+            sources.iter().any(|source| source
+                .lines()
+                .any(|l| l.trim_start().starts_with("fn ") && l.contains(filter))),
+            "the macOS job's filter `{filter}` matches no test any more"
         );
     }
 }

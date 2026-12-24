@@ -2,10 +2,12 @@
 //! carries `x-amz-content-sha256: UNSIGNED-PAYLOAD` (the SDK did not hash the
 //! body inside `send()`, on a runtime worker) AND the precomputed
 //! `x-amz-checksum-sha256` S3 checks the body against, plus the
-//! never-overwrite `If-None-Match: *`, and is still SigV4-signed.
+//! never-overwrite `If-None-Match: *`, and is still SigV4-signed. Also the
+//! in-memory GetObject a packed WAL segment is read back with (2026-12-24,
+//! owner Quote 68 step 4).
 
 use super::*;
-use crate::s3_cold::S3Cold;
+use crate::s3_cold::{ColdObjectBody, S3Cold};
 
 /// A client pointed at the stub with the PRODUCTION checksum setting (the
 /// SDK default, not the `WhenRequired` the archiver stub tests use), so the
@@ -173,4 +175,55 @@ async fn test_put_if_absent_path_sends_unsigned_payload_with_sha256_checksum() {
     let put = only_put(&log);
     assert_unsigned_with_checksum(&put, &sha, body.len());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Answers every GetObject with `status`, `headers` and `body`.
+fn get_responder(status: u16, headers: Vec<(String, String)>, body: Vec<u8>) -> Responder {
+    Arc::new(move |req: &SeenRequest| {
+        assert_eq!(req.method, "GET", "a read-back only reads: {req:?}");
+        (status, headers.clone(), body.clone())
+    })
+}
+
+#[tokio::test]
+async fn test_get_bytes_capped_checks_the_stored_checksum_and_the_cap() {
+    const KEY: &str = "raw-frames/2026-12-24/seg.wal.gz";
+    let body: Vec<u8> = (0..150_000u32).map(|i| (i % 241) as u8).collect();
+    let sha = vec![("x-amz-checksum-sha256".to_string(), sha256_b64(&body))];
+    let len = body.len() as u64;
+
+    let (url, log) = spawn_stub(get_responder(200, sha.clone(), body.clone())).await;
+    let cold = stub_cold(&url);
+    let got = cold.get_bytes_capped(KEY, len).await.expect("whole");
+    assert_eq!(got, ColdObjectBody::Bytes(body.clone()));
+    let seen = log.lock().expect("log")[0].clone();
+    assert_eq!(seen.header("x-amz-checksum-mode"), Some("ENABLED"));
+    let e = cold.get_bytes_capped(KEY, len - 1).await.expect_err("cap");
+    assert!(e.to_string().contains("byte cap"), "{e:#}");
+
+    let mut changed = body.clone();
+    changed[70_000] ^= 1;
+    let (url, _log) = spawn_stub(get_responder(200, sha, changed)).await;
+    assert!(
+        stub_cold(&url).get_bytes_capped(KEY, len).await.is_err(),
+        "a body that does not match its stored checksum is refused"
+    );
+}
+
+/// An object in Deep Archive answers `InvalidObjectState`: told apart from a
+/// failed read, because the uploader treats the two differently.
+#[tokio::test]
+async fn test_get_bytes_capped_tells_an_archived_object_from_a_refusal() {
+    let xml = |code: &str| {
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>{code}</Code>\
+             <Message>m</Message><StorageClass>DEEP_ARCHIVE</StorageClass></Error>"
+        )
+        .into_bytes()
+    };
+    let (url, _log) = spawn_stub(get_responder(403, Vec::new(), xml("InvalidObjectState"))).await;
+    let got = stub_cold(&url).get_bytes_capped("k", 10).await;
+    assert_eq!(got.expect("answered"), ColdObjectBody::Archived);
+    let (url, _log) = spawn_stub(get_responder(403, Vec::new(), xml("AccessDenied"))).await;
+    assert!(stub_cold(&url).get_bytes_capped("k", 10).await.is_err());
 }

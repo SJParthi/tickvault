@@ -19,6 +19,8 @@
 //! | Worst step in the last 75 s, bytes kept on disk until confirmed, reconnects, candle overflow | the app's own metrics page (`[observability]` address), read once per refresh |
 //! | Ticks per minute | QuestDB `ticks` and `tick_quotes`, the last 15 full minutes |
 //! | Daily tick counts | QuestDB `tick_conservation_audit`, the last 14 days |
+//! | Raw message copy, reading messages, candle saver, options chosen this morning | the same metrics page, plus the last good disk sync read in process (`wal_sync_health`) |
+//! | Daily checks | QuestDB `dhan_live_crossverify_daily`, `tf_consistency_audit`, `expiry_scope_audit` and `feed_scoreboard_daily`, the last 14 days, one row each; the long-candle check's clean days from its "passed" marker files |
 //! | Connection gaps closed today | QuestDB `feed_gap_audit`, since IST midnight (a gap is written when it closes) |
 //! | Per-minute speed record | QuestDB `hot_path_latency_minute` when that table exists; "not yet available" when it does not |
 //!
@@ -47,7 +49,7 @@
 //!
 //! # Cost
 //!
-//! Cold path only. One refresh is at most six QuestDB queries (each bounded
+//! Cold path only. One refresh is at most eleven QuestDB queries (each bounded
 //! by [`SPEED_HEALTH_QUERY_TIMEOUT_SECS`] and by a time window on the
 //! designated timestamp) and one read of the metrics page (bounded by
 //! [`METRICS_SCRAPE_TIMEOUT_SECS`] and [`METRICS_SCRAPE_MAX_BYTES`]), run
@@ -74,6 +76,11 @@ use serde_json::Value;
 use tickvault_storage::hot_path_telemetry::{
     ALL_STAGES, QuantileBound, STAGE_BUCKETS, Stage, stage_quantiles, stage_snapshot,
 };
+
+mod pipeline;
+
+// The debug route for the price check against Dhan reads the same row.
+pub(crate) mod daily_checks;
 
 use crate::state::SharedAppState;
 use tickvault_core::websocket::pool_supervisor::{
@@ -292,13 +299,14 @@ pub(crate) async fn compute_speed_health(state: &SharedAppState) -> SpeedHealthR
     let quotes_sql = ticks_per_minute_sql(TickTable::RepeatQuotes, ist_now);
     let conservation = conservation_sql(ist_now);
     let gaps = feed_gaps_sql(ist_now);
-    let (ticks, quotes, conservation, gaps, minute_table, exporter_text) = tokio::join!(
+    let (ticks, quotes, conservation, gaps, minute_table, exporter_text, daily) = tokio::join!(
         query_rows(client, &base_url, &ticks_sql),
         query_rows(client, &base_url, &quotes_sql),
         query_rows(client, &base_url, &conservation),
         query_rows(client, &base_url, &gaps),
         read_minute_table(client, &base_url, ist_now),
         fetch_metrics_text(client, state.metrics_scrape_url()),
+        daily_checks::read_daily_checks(client, &base_url, ist_now),
     );
     let exporter = exporter_text.as_deref().map(parse_metrics_text);
     let stages = ALL_STAGES.map(|stage| {
@@ -348,9 +356,17 @@ pub(crate) async fn compute_speed_health(state: &SharedAppState) -> SpeedHealthR
         exporter,
         ticks,
         quotes,
+        late_quotes_in_raw_only: late_quotes_in_raw_only(
+            tickvault_storage::raw_only::start_day(
+                tickvault_storage::raw_only::RawOnlyTable::TickQuotes,
+            ),
+            ist_now,
+        ),
         conservation,
         gaps,
         minute_table,
+        last_log_sync: tickvault_storage::wal_sync_health::last_good_wal_sync_unix_secs(),
+        daily,
         cas,
         cas_abort_disconnect_code,
         cas_overlay_live_len: tickvault_core::websocket::pool_supervisor::cas::cas_overlay_live_len(
@@ -399,9 +415,15 @@ pub(crate) struct Inputs {
     pub exporter: Option<ExporterReadings>,
     pub ticks: QueryOutcome,
     pub quotes: QueryOutcome,
+    /// Today's late quotes are kept in the raw recording only, so an empty
+    /// table is right (owner Quote 68 step 5).
+    pub late_quotes_in_raw_only: bool,
     pub conservation: QueryOutcome,
     pub gaps: QueryOutcome,
     pub minute_table: QueryOutcome,
+    /// Unix seconds of the last good disk sync of the raw message log.
+    pub last_log_sync: Option<i64>,
+    pub daily: daily_checks::DailyChecks,
     pub cas: tickvault_storage::cas_persistence::CasLiveSnapshot,
     pub cas_abort_disconnect_code: u16,
     pub cas_overlay_live_len: u64,
@@ -412,13 +434,24 @@ pub(crate) struct Inputs {
 
 /// Builds every section, in page order.
 pub(crate) fn build_sections(inputs: &Inputs) -> SpeedHealthResponse {
+    let exporter = inputs.exporter.as_ref();
     let sections = vec![
-        speed_section(&inputs.stages, inputs.exporter.as_ref()),
+        speed_section(&inputs.stages, exporter),
         ticks_section(inputs),
         conservation_section(&inputs.conservation, inputs.ist_now),
+        daily_checks::daily_checks_section(&inputs.daily, inputs.ist_now),
         backlog_section(inputs),
         connections_section(inputs),
-        overflow_section(inputs.exporter.as_ref()),
+        pipeline::options_section(exporter, inputs.ist_now),
+        pipeline::reading_section(exporter),
+        pipeline::message_log_section(
+            exporter,
+            inputs.last_log_sync,
+            inputs.captured_at_unix_ms / 1_000,
+            inputs.market_open && in_continuous_trading(inputs.ist_now),
+        ),
+        pipeline::candle_saver_section(exporter, inputs.ist_now, inputs.market_open),
+        overflow_section(exporter),
         minute_table_section(&inputs.minute_table),
         cas_section(
             &inputs.cas,
@@ -985,11 +1018,13 @@ pub(crate) fn conservation_sql(ist_now: i64) -> String {
     )
 }
 
-/// Connection gaps since IST midnight: how many and how long in total.
+/// Connection gaps since IST midnight: how many and how long in total, the
+/// quiet time before each hang-up included.
 pub(crate) fn feed_gaps_sql(ist_now: i64) -> String {
     let midnight = ist_now.div_euclid(SECS_PER_DAY) * SECS_PER_DAY;
     format!(
-        "SELECT count(), sum(down_secs) FROM feed_gap_audit WHERE ts >= '{}'",
+        "SELECT count(), sum(down_secs + coalesce(silent_secs, 0)) FROM feed_gap_audit \
+         WHERE ts >= '{}'",
         ist_literal(midnight)
     )
 }
@@ -1099,6 +1134,13 @@ pub(crate) fn ticks_light(
     }
 }
 
+/// Whether late quotes are left out of the database today: `start` is the
+/// first IST day they are, `None` while they are stored. Pure.
+fn late_quotes_in_raw_only(start: Option<chrono::NaiveDate>, ist_now: i64) -> bool {
+    let today = chrono::DateTime::from_timestamp(ist_now, 0).map(|t| t.date_naive());
+    start.is_some_and(|from| today.is_some_and(|day| from <= day))
+}
+
 fn ticks_section(inputs: &Inputs) -> Section {
     let trades = minute_counts(&inputs.ticks, inputs.ist_now);
     let quotes = minute_counts(&inputs.quotes, inputs.ist_now);
@@ -1142,6 +1184,21 @@ fn ticks_section(inputs: &Inputs) -> Section {
         ),
     }
     match quotes.as_deref() {
+        counts if inputs.late_quotes_in_raw_only => tiles.push(
+            Tile::new(
+                "Late quotes, last full minute",
+                "kept in the raw recording",
+                Light::Grey,
+            )
+            .with_detail(format!(
+                "not written to the database a second time; the few the recording could not \
+                 vouch for are stored here ({} in the last 15 minutes)",
+                counts.map_or_else(
+                    || "could not read how many".to_owned(),
+                    |c| group_digits(c.iter().sum())
+                )
+            )),
+        ),
         Some(counts) => tiles.push(
             Tile::new(
                 "Late quotes readable in the database, last full minute",
@@ -1182,7 +1239,7 @@ fn conservation_result(
         ("match" | "unverified", "within_counted_losses") => {
             ("database shortfall still unverified", Light::Amber)
         }
-        ("match", "exact")
+        ("match", "exact" | "exact_with_archive")
             if accepted.is_some_and(|n| n > 0) && accepted == database && shortfall == Some(0) =>
         {
             ("row counts agree", Light::Green)
@@ -1297,7 +1354,7 @@ fn conservation_section(outcome: &QueryOutcome, ist_now: i64) -> Section {
     };
     Section {
         title: "Daily tick counts",
-        note: "The daily check compares writes accepted by the buffer with rows visible in the live trade and quote tables. Rows held only in the archive fall outside this count. Replaying one key can produce two accepted writes and one row. Checking individual ticks requires comparing capture keys."
+        note: "The daily check compares writes accepted by the buffer with rows visible in the live trade and quote tables. Rows already moved to the archive are added to that figure when the archive's own record can be read; when it cannot, the day stays unverified. Replaying one key can produce two accepted writes and one row. Checking individual ticks requires comparing capture keys."
             .to_string(),
         tiles,
     }
@@ -1431,8 +1488,29 @@ fn backlog_section(inputs: &Inputs) -> Section {
     Section {
         title: "Backlog waiting to be saved",
         note: "Data received but not yet confirmed by the database. Zero is best.".to_string(),
-        tiles: vec![apply_lag_tile(inputs), pinned],
+        tiles: vec![
+            apply_lag_tile(inputs),
+            pinned,
+            candle_save_delay_tile(inputs.exporter.as_ref()),
+        ],
     }
+}
+
+/// How soon after they ended candles reached the database, since the app
+/// started. No verdict: a quiet contract waits about four minutes on purpose,
+/// in case a late price comes.
+fn candle_save_delay_tile(exporter: Option<&ExporterReadings>) -> Tile {
+    const LABEL: &str = "Candles saved within 5 minutes of ending";
+    let Some(e) = exporter else {
+        return unavailable_tile(LABEL);
+    };
+    let (Some(on_time), Some(late)) = (e.candles_saved_on_time, e.candles_saved_late) else {
+        return Tile::new(LABEL, NOT_REPORTED, Light::Grey);
+    };
+    Tile::new(LABEL, group_digits(as_count(on_time)), Light::Grey).with_detail(format!(
+        "{} took longer; a quiet contract waits about 4 minutes on purpose",
+        group_digits(as_count(late))
+    ))
 }
 
 /// The verdict on reconnects since the app started.
@@ -1723,7 +1801,11 @@ pub(crate) fn classify_exec_body(body: &Value) -> QueryOutcome {
 }
 
 /// Runs one read-only query with its own timeout.
-async fn query_rows(client: &reqwest::Client, base_url: &str, sql: &str) -> QueryOutcome {
+pub(crate) async fn query_rows(
+    client: &reqwest::Client,
+    base_url: &str,
+    sql: &str,
+) -> QueryOutcome {
     let resp = match client
         .get(format!("{base_url}/exec"))
         .query(&[("query", sql)])
@@ -1888,6 +1970,11 @@ pub(crate) struct ExporterReadings {
     pub seal_refused_files: Option<f64>,
     /// Sum over every label set.
     pub seal_write_errors: Option<f64>,
+    /// Candles the database took within five minutes of their end, and later.
+    pub candles_saved_on_time: Option<f64>,
+    pub candles_saved_late: Option<f64>,
+    /// The message log, message reading, candle saver and options figures.
+    pub pipeline: pipeline::PipelineReadings,
 }
 
 fn add(slot: &mut Option<f64>, value: f64) {
@@ -1902,6 +1989,7 @@ fn max_into(slot: &mut Option<f64>, value: f64) {
 /// Comment lines, unknown series and non-finite values are skipped.
 pub(crate) fn parse_metrics_text(text: &str) -> ExporterReadings {
     use tickvault_core::websocket::pool_supervisor::RECONNECT_METRIC;
+    use tickvault_storage::candle_save_delay::CANDLE_SAVE_DELAY_COUNTER;
     use tickvault_storage::seal_spill::SEAL_SPILL_REFUSED_FILES_GAUGE;
     use tickvault_storage::wal_unapplied_ranges::{
         WAL_UNAPPLIED_PINNED_BYTES_GAUGE, WAL_UNAPPLIED_PINNED_SEGMENTS_GAUGE,
@@ -1944,7 +2032,12 @@ pub(crate) fn parse_metrics_text(text: &str) -> ExporterReadings {
             SEAL_SPILL_BYTES_METRIC => add(&mut out.seal_spill_bytes, value),
             n if n == SEAL_SPILL_REFUSED_FILES_GAUGE => add(&mut out.seal_refused_files, value),
             SEAL_SPILL_WRITE_ERRORS_METRIC => add(&mut out.seal_write_errors, value),
-            _ => {}
+            CANDLE_SAVE_DELAY_COUNTER => match label_value(labels, "within") {
+                Some("5s" | "1m" | "5m") => add(&mut out.candles_saved_on_time, value),
+                Some(_) => add(&mut out.candles_saved_late, value),
+                None => {}
+            },
+            _ => out.pipeline.take(name, labels, value),
         }
     }
     out
@@ -1968,7 +2061,7 @@ fn column_value<'a>(columns: &[String], row: &'a [Value], name: &str) -> Option<
 }
 
 /// IST wall clock now, as epoch seconds (the convention the tables use).
-fn ist_now_secs() -> i64 {
+pub(crate) fn ist_now_secs() -> i64 {
     chrono::Utc::now().timestamp() + tickvault_common::constants::IST_UTC_OFFSET_SECONDS_I64
 }
 
@@ -2122,9 +2215,12 @@ mod tests {
             exporter: None,
             ticks: QueryOutcome::Unreachable,
             quotes: QueryOutcome::Unreachable,
+            late_quotes_in_raw_only: false,
             conservation: QueryOutcome::Unreachable,
             gaps: QueryOutcome::Unreachable,
             minute_table: QueryOutcome::Unreachable,
+            last_log_sync: None,
+            daily: daily_checks::DailyChecks::unreachable(),
             cas: tickvault_storage::cas_persistence::CasLiveSnapshot::default(),
             cas_abort_disconnect_code: 0,
             cas_overlay_live_len: 0,
@@ -2132,6 +2228,45 @@ mod tests {
             cas_table_keyed: false,
             cas_table_unkeyable: false,
         }
+    }
+
+    /// Quote 68 step 5: once late quotes are kept in the raw recording only,
+    /// the page says so instead of showing an empty table as a zero.
+    #[test]
+    fn test_late_quotes_kept_in_the_raw_recording_are_named_not_counted_as_zero() {
+        let day = |d| chrono::NaiveDate::from_ymd_opt(2027, 1, d).expect("date");
+        // 2027-01-04 10:00 IST wall time.
+        let now = 1_799_056_800;
+        assert!(!late_quotes_in_raw_only(None, now));
+        assert!(!late_quotes_in_raw_only(Some(day(5)), now));
+        assert!(late_quotes_in_raw_only(Some(day(4)), now));
+        for (kept, shown) in [(false, false), (true, true)] {
+            let mut inputs = all_down_inputs(true);
+            inputs.late_quotes_in_raw_only = kept;
+            let resp = build_sections(&inputs);
+            assert_eq!(
+                all_tiles(&resp)
+                    .iter()
+                    .any(|t| t.value == "kept in the raw recording"),
+                shown
+            );
+        }
+        // Rows the recording could not vouch for are still stored: the tile
+        // says how many, and never claims the recording holds them all.
+        let mut inputs = all_down_inputs(true);
+        inputs.late_quotes_in_raw_only = true;
+        let detail = |inputs: &Inputs| {
+            let resp = build_sections(inputs);
+            all_tiles(&resp)
+                .into_iter()
+                .find(|t| t.value == "kept in the raw recording")
+                .map(|t| t.detail.clone())
+                .expect("the tile's detail")
+        };
+        assert!(detail(&inputs).contains("could not read how many"));
+        inputs.quotes = rows(&["ts", "count"], vec![]);
+        assert!(detail(&inputs).contains("(0 in the last 15 minutes)"));
+        assert!(!detail(&inputs).contains("holds every one"));
     }
 
     fn all_tiles(resp: &SpeedHealthResponse) -> Vec<&Tile> {
@@ -2175,7 +2310,7 @@ mod tests {
         assert!(c.ends_with("ORDER BY ts DESC LIMIT 5"));
         assert_eq!(
             feed_gaps_sql(IST_0930_25),
-            "SELECT count(), sum(down_secs) FROM feed_gap_audit WHERE ts >= \
+            "SELECT count(), sum(down_secs + coalesce(silent_secs, 0)) FROM feed_gap_audit WHERE ts >= \
              '2026-10-30T00:00:00.000000Z'"
         );
         for sql in [
@@ -2894,6 +3029,31 @@ garbage line without a number x
                 ("database shortfall still unverified".into(), Light::Amber)
             );
         }
+        // Hours moved to the cold store were added back to the count.
+        assert_eq!(
+            render(serde_json::json!([
+                "match",
+                "exact_with_archive",
+                100,
+                100,
+                0
+            ])),
+            render(serde_json::json!(["match", "exact", 100, 100, 0]))
+        );
+        // The note said archived rows were left out of a count that has them.
+        let note = conservation_section(&QueryOutcome::Missing, IST_0930_25).note;
+        assert!(note.contains("moved to the archive are added"), "{note}");
+        assert_eq!(
+            render(serde_json::json!([
+                "match",
+                "exact_with_archive",
+                100,
+                99,
+                1
+            ]))
+            .1,
+            Light::Amber
+        );
         for row in [
             serde_json::json!(["match", "exact", 100, 99, 0]),
             serde_json::json!(["match", "exact", 100, 100, 1]),
@@ -3055,6 +3215,28 @@ garbage line without a number x
     }
 
     #[test]
+    fn test_candle_save_delay_tile_adds_the_boxes_up_and_gives_no_verdict() {
+        let boxes = tickvault_storage::candle_save_delay::CANDLE_SAVE_DELAY_BOXES;
+        assert_eq!(boxes, ["5s", "1m", "5m", "1h", "over_1h"]);
+        let text: String = boxes
+            .iter()
+            .zip([1_000, 200, 30, 4, 5])
+            .map(|(b, n)| format!("tv_candle_save_delay_total{{within=\"{b}\"}} {n}\n"))
+            .collect();
+        let read = parse_metrics_text(&text);
+        let tile = candle_save_delay_tile(Some(&read));
+        assert_eq!((tile.value.as_str(), tile.status), ("1,230", Light::Grey));
+        assert!(tile.detail.starts_with("9 took longer"), "{}", tile.detail);
+        let nothing = parse_metrics_text("");
+        let tile = candle_save_delay_tile(Some(&nothing));
+        assert_eq!(
+            (tile.value.as_str(), tile.status),
+            (NOT_REPORTED, Light::Grey)
+        );
+        assert_eq!(candle_save_delay_tile(None).status, Light::Grey);
+    }
+
+    #[test]
     fn test_sockets_now_tile_every_case() {
         assert_eq!(
             sockets_now_tile(true, true, None, Some(5)).status,
@@ -3176,7 +3358,7 @@ garbage line without a number x
         // The false-OK guard: with every source down nothing may read green.
         for market_open in [true, false] {
             let resp = build_sections(&all_down_inputs(market_open));
-            assert_eq!(resp.sections.len(), 9);
+            assert_eq!(resp.sections.len(), 14);
             for tile in all_tiles(&resp) {
                 assert_eq!(
                     tile.status,
@@ -3949,6 +4131,12 @@ garbage line without a number x
                 r#"{"columns":[{"name":"trading_date_ist"},{"name":"feed"},{"name":"verdict"},{"name":"reason"},{"name":"accepted_rows"},{"name":"db_tick_rows"},{"name":"not_landed_rows"},{"name":"shortfall"}],"dataset":[["2026-10-29T00:00:00.000000Z","dhan","mismatch","unexplained_shortfall",100,90,0,10],["2026-10-28T00:00:00.000000Z","dhan","unverified","archived_partition",5,2,0,3]]}"#,
             );
         }
+        if request_line.contains("dhan_live_crossverify_daily") {
+            return (
+                "application/json",
+                r#"{"columns":[{"name":"trading_date_ist"},{"name":"outcome"},{"name":"cells_diverged"}],"dataset":[["2026-10-29T00:00:00.000000Z","diverged",77]]}"#,
+            );
+        }
         if request_line.contains("feed_gap_audit") {
             return (
                 "application/json",
@@ -4029,10 +4217,11 @@ garbage line without a number x
             "minute table missing: {text}"
         );
         assert!(text.contains("Connection gaps closed today"), "{text}");
-        // 4 queries + table_columns + the metrics page; the missing minute
+        assert!(text.contains("2026-10-29: differences found"), "{text}");
+        // 9 queries + table_columns + the metrics page; the missing minute
         // table is never queried for rows.
         let after_first = served.load(Ordering::SeqCst);
-        assert_eq!(after_first, 6);
+        assert_eq!(after_first, 11);
 
         let second = speed_health(State(state)).await;
         assert_eq!(
@@ -4081,7 +4270,7 @@ garbage line without a number x
         let state = test_state_with_port(1);
         assert_eq!(state.metrics_scrape_url(), None);
         let resp = compute_speed_health(&state).await;
-        assert_eq!(resp.sections.len(), 9);
+        assert_eq!(resp.sections.len(), 14);
         for tile in all_tiles(&resp) {
             // The in-memory step counters may hold samples recorded by other
             // tests in this process; every database and metrics tile is grey.

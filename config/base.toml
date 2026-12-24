@@ -585,6 +585,15 @@ held_days = ["2026-11-20"]
 # environment: `false` restores the old prune, which deletes without a copy.
 [raw_frame_archive]
 require_upload_before_prune = true
+# Owner Quote 68 step 4 (2026-12-24): with this on, WAL segments uploaded outside
+# the session are packed before their gzip (about a quarter of the size, same
+# key), read back from the bucket and compared before their marker is written.
+# Off = plain gzip, as before. It stays off until the three conditions of the
+# "Switch" row (Quote 68 step 4, daily-universe rule file) are recorded: a full
+# recorded day packed and read back, this reader through one healthy session, and
+# the owner's answer on Brutex. Packed files are readable either way. Format:
+# docs/architecture/raw-frame-pack-format.md.
+pack_segments = false
 
 # Plan item 4 (2026-10-30): the memory action ladder. "off" runs no memory
 # poll; "shadow" counts what it WOULD do; "act" returns free heap pages to the
@@ -926,17 +935,27 @@ socket_close_arm = false
 # the first boot with it on stay in `market_depth`; turn it on at a pre-market
 # boot. Turning it off again sends everything back to `market_depth`.
 # Common-runtime note (2026-10-12, deep audit HOT-6): production turns this on
-# (config/production.toml), so dev measures the 10-row-per-packet shape while
-# production runs the 2-row one. Both are DHAT-gated in
-# crates/app/tests/dhat_live_ingest_seam.rs; set it true locally to profile
-# the production shape.
+# (config/production.toml), so a Mac runs the 10-row-per-packet shape while the
+# server runs the 2-row one. Both are DHAT-gated in
+# crates/app/tests/dhat_live_ingest_seam.rs; set it true here to profile the
+# server's shape. Never in local.toml: it is deployed and wins over production.
 [depth_storage]
 array_rows = false
 
+# Owner Quote 68 step 5 (2026-12-24): tables no longer stored a second time
+# beside the raw recording. A value is the first IST day (YYYY-MM-DD) whose
+# rows are left out of QuestDB; empty writes the table as before. Both stay
+# empty until `tv-raw-rebuild-check` has proved the table rebuilds exactly and
+# the proof is recorded under Quote 68 (raw_only_switch_guard.rs refuses a date
+# without it).
+[raw_only_tables]
+market_depth_book_from = ""
+tick_quotes_from = ""
+
 # Plan ITEM DT (owner 2026-10-30): our own ILP encoder for tick rows.
 # OFF = the questdb-rs library writes and sends them, as before. Production
-# turns it on (config/production.toml, plan PF-1, 2026-11-06); dev keeps the
-# library path unless you set it true here to profile the production shape.
+# turns it on (config/production.toml, plan PF-1, 2026-11-06); a Mac keeps the
+# library path unless you set it true here to profile the server's path.
 [tick_storage]
 own_ilp_encoder = false
 

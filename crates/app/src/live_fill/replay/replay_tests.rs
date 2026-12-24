@@ -2024,11 +2024,9 @@ fn test_real_segment_head_damage_marks_the_loss_at_its_first_frame() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A gzip member holding `data` in STORED (uncompressed) deflate blocks: no
-/// compression crate in this one's dependencies, and the reader only needs a
-/// valid stream. O(len).
-fn gzip_stored(data: &[u8]) -> Vec<u8> {
-    let crc = data.iter().fold(!0u32, |mut c, &b| {
+/// The CRC-32 gzip and the packed form carry. O(len).
+fn crc32(data: &[u8]) -> u32 {
+    data.iter().fold(!0u32, |mut c, &b| {
         c ^= u32::from(b);
         for _ in 0..8 {
             c = if c & 1 == 1 {
@@ -2038,7 +2036,14 @@ fn gzip_stored(data: &[u8]) -> Vec<u8> {
             };
         }
         c
-    }) ^ !0u32;
+    }) ^ !0u32
+}
+
+/// A gzip member holding `data` in STORED (uncompressed) deflate blocks: no
+/// compression crate in this one's dependencies, and the reader only needs a
+/// valid stream. O(len).
+fn gzip_stored(data: &[u8]) -> Vec<u8> {
+    let crc = crc32(data);
     let mut out = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 255];
     let chunks: Vec<&[u8]> = data.chunks(65_535).collect();
     for (i, c) in chunks.iter().enumerate() {
@@ -2077,6 +2082,53 @@ fn test_read_main_feed_segment_reports_the_unzipped_size_of_a_gz_input() {
     assert_eq!(read.frames.len(), 121);
     let (_, plain_bytes) = super::source::read_main_feed_segment(&paths[0], None).expect("read");
     assert_eq!(plain_bytes, plain.len() as u64);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Owner Quote 68 step 4 (2026-12-24): a packed segment replays exactly like
+/// the plain one, and one that was only gunzipped (it holds no WAL record, so
+/// it would have read as an empty, damaged segment) is refused with the way
+/// out. The packed file is the smallest valid one, a single kept block; the
+/// packer's own output is tested beside it (`raw_frame_pack`).
+#[test]
+fn test_read_main_feed_segment_takes_a_packed_gz_and_refuses_it_half_unpacked() {
+    let dir = tmp_dir("packed");
+    let mut vol = 100;
+    let paths = write_segments(
+        &dir,
+        &[stream_frames(sod(9, 15, 0), sod(9, 16, 0), &mut vol)],
+    );
+    let plain = std::fs::read(&paths[0]).expect("read");
+    let len = u32::try_from(plain.len()).expect("fits");
+    let mut packed = b"TVPACK1\n\x02".to_vec();
+    packed.extend_from_slice(&len.to_le_bytes());
+    packed.extend_from_slice(&plain);
+    packed.extend_from_slice(&crc32(&plain).to_le_bytes());
+    packed.push(0);
+    packed.extend_from_slice(&u64::from(len).to_le_bytes());
+    let name = paths[0].file_name().and_then(|n| n.to_str()).expect("name");
+    let gz = dir.join(format!("{name}.gz"));
+    std::fs::write(&gz, gzip_stored(&packed)).expect("write");
+    let staging = dir.join("staging");
+    std::fs::create_dir_all(&staging).expect("dir");
+    let (read, bytes) = super::source::read_main_feed_segment(&gz, Some(&staging)).expect("read");
+    let (want, _) = super::source::read_main_feed_segment(&paths[0], None).expect("read");
+    assert_eq!(
+        bytes,
+        u64::from(len),
+        "the recorded size, not the packed one"
+    );
+    assert_eq!(read.frames.len(), 121);
+    assert_eq!(read.frames.len(), want.frames.len());
+    for (a, b) in read.frames.iter().zip(&want.frames) {
+        assert_eq!(a.frame, b.frame);
+    }
+    assert!(!read.damaged);
+
+    let half = staging.join(name);
+    std::fs::write(&half, &packed).expect("write");
+    let e = super::source::read_main_feed_segment(&half, None).expect_err("half unpacked");
+    assert!(e.to_string().contains("tv-raw-unpack"), "{e}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

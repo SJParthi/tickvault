@@ -610,6 +610,20 @@ impl<M> PendingBook<M> {
         })
     }
 
+    /// Takes one held order out unfinished, `None` when none is held (a clean
+    /// stop writes each one down). O(64).
+    pub fn take_held(&mut self) -> Option<HeldOrder<M>> {
+        let slot = self.slots.iter_mut().find(|s| s.order.is_some())?;
+        let order = slot.order.take()?;
+        slot.seconds.clear();
+        slot.gave.clear();
+        if let Some(c) = self.per_key.get_mut(order.key_index as usize) {
+            *c = c.saturating_sub(1);
+        }
+        self.held = self.held.saturating_sub(1);
+        Some(order)
+    }
+
     /// Drops every held order (a new trading day), returning how many. O(64).
     pub fn clear(&mut self) -> usize {
         let n = self.held;
@@ -1187,6 +1201,18 @@ mod tests {
 
     fn clock() -> BookClock {
         BookClock::new(&[1, 60], 1_000, 2_500)
+    }
+
+    #[test]
+    fn test_take_held_empties_the_book_one_order_at_a_time() {
+        let mut b: PendingBook<u32> = PendingBook::new(60, 2);
+        assert!(b.insert(order(0, 10)).is_ok());
+        assert!(b.insert(order(1, 20)).is_ok());
+        assert_eq!(b.take_held().map(|o| o.qty), Some(10));
+        assert!(!b.has_held(0) && b.has_held(1));
+        assert_eq!(b.take_held().map(|o| o.qty), Some(20));
+        assert!(b.take_held().is_none());
+        assert_eq!(b.held(), 0);
     }
 
     #[test]

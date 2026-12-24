@@ -58,7 +58,7 @@ fn frames() -> Vec<CapturedFrame> {
 
 /// Runs the real drain over [`frames`] at `plan`; returns its counters, the
 /// rows still pending, and every byte the writer handed off.
-async fn run(plan: DrainThreadPlan) -> ([u64; 7], u64, Vec<u8>, bool) {
+async fn run(plan: DrainThreadPlan) -> ([u64; 9], u64, Vec<u8>, bool) {
     let (producer, sink, batches) = TickWriter::for_test(Feed::Dhan).split_for_offload();
     drop(sink); // the batches are read off the queue below
     let collector = std::thread::spawn(move || {
@@ -74,6 +74,7 @@ async fn run(plan: DrainThreadPlan) -> ([u64; 7], u64, Vec<u8>, bool) {
         tx.try_send(frame).expect("ring room");
     }
     drop(tx); // the drain ends when the ring is empty and closed
+    let health = Arc::new(tickvault_common::feed_health::FeedHealthRegistry::new());
     let join = spawn_frame_drain_with(
         run_frame_drain(
             rx,
@@ -82,7 +83,7 @@ async fn run(plan: DrainThreadPlan) -> ([u64; 7], u64, Vec<u8>, bool) {
             Arc::new(RingByteBudget::new(DEPTH_RING_MAX_BYTES)),
             Arc::new(RingByteBudget::new(DEPTH_RING_MAX_BYTES)),
             Arc::new(tokio::sync::Notify::new()),
-            Arc::new(tickvault_common::feed_health::FeedHealthRegistry::new()),
+            Arc::clone(&health),
             tokio::sync::mpsc::channel(1).1,
         ),
         plan,
@@ -94,6 +95,7 @@ async fn run(plan: DrainThreadPlan) -> ([u64; 7], u64, Vec<u8>, bool) {
         .await
         .expect("the drain must end once the ring is closed and empty")
         .expect("the drain must return its outcome");
+    let screen = health.snapshot(Feed::Dhan, true, true, true, 0).input;
     let counters = [
         outcome.frames_seen,
         outcome.folded,
@@ -102,6 +104,8 @@ async fn run(plan: DrainThreadPlan) -> ([u64; 7], u64, Vec<u8>, bool) {
         outcome.depth_refused,
         outcome.depth_dropped,
         outcome.unparseable,
+        screen.decoded_emitted,
+        screen.decoded_dropped,
     ];
     let pending = outcome.ingest.pending_rows();
     drop(outcome); // drops the producer, so the collector's queue closes
@@ -130,6 +134,11 @@ fn test_drain_on_its_own_thread_matches_the_shared_runtime_byte_for_byte() {
     assert!(
         shared_counts[6] >= 20,
         "unparseable counted: {shared_counts:?}"
+    );
+    // The feeds screens get the real drain's two totals.
+    assert_eq!(
+        (shared_counts[7], shared_counts[8]),
+        (shared_counts[1], shared_counts[6])
     );
     assert!(!shared_rows.is_empty(), "the drain must hand rows off");
     assert_eq!(

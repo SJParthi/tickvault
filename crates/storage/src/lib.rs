@@ -142,6 +142,8 @@ pub mod tf_consistency_audit_persistence;
 // `top_volume_<tf>` tables now; their partitions on the box stay on the
 // retention sweep (archive, then detach) until copied. The delay renderer the
 // candle writer shares moved to `delay_render`.
+/// How long after its end each candle reached the database, in fixed boxes.
+pub mod candle_save_delay;
 /// Human-readable delay strings for the candle delay columns (relocated from
 /// the deleted top-volume writer, 2026-10-22).
 pub mod delay_render;
@@ -259,6 +261,13 @@ pub mod strategy_recipe_fetch;
 // Plan item 45e-1 (2026-10-02): raw WAL segments uploaded to the cold bucket,
 // verified, and marked, before any WAL prune may delete them.
 pub mod raw_frame_upload;
+// 2026-12-24: one database row per raw segment copied to S3 or removed.
+pub mod raw_frame_receipt;
+/// Counts a copy failure when the uploader goes quiet (2026-12-24).
+pub mod raw_upload_watch;
+// Quote 68 step 4 (2026-12-24): the reversible packer in front of the gzip of
+// a raw segment, and the one reader of both stored forms.
+pub mod raw_frame_pack;
 // Plan item LF-8 (2026-11-12): read-only fetch of one day of raw segments
 // for the offline live-fill replay (List + Get only).
 pub mod raw_frame_fetch;
@@ -297,6 +306,8 @@ pub mod fresh_start_reset;
 pub mod questdb_health;
 pub mod seal_absorption;
 pub mod seal_dlq;
+// 2026-12-24: the newest committed candles, kept against a power cut.
+pub mod seal_recent;
 pub mod seal_spill;
 pub(crate) mod seal_spill_ledger;
 pub mod seal_writer_loop;
@@ -362,6 +373,9 @@ pub mod market_data_floor;
 // Plan item DT0 (2026-10-29): per-hot-thread scheduling-wait evidence,
 // read once a second on the `tv-telemetry` thread.
 pub mod hot_thread_sched;
+// 2026-12-24: messages and packets the frame drain read, or could not read,
+// per IST day; stored on the daily `tick_conservation_audit` row.
+pub mod decode_day_tally;
 // Owner 2026-10-30: per-minute host evidence (CPU wait, CPU, disk, QuestDB
 // backlog, ticks) and the daily "is the 4-core box needed" verdict.
 pub mod host_capacity_minute;
@@ -398,6 +412,8 @@ pub mod wal_idle_seal;
 // PR M / M4 (2026-10-26): the WAL writer polls while frames flow, so the
 // socket read task never pays a futex wake to hand it a frame.
 pub mod wal_writer_wait;
+// 2026-12-24: the two WAL helper threads, watched from the telemetry thread.
+pub mod wal_worker_watch;
 // PR W review round 7: count a WAL record written past the reorder slack.
 pub mod wal_reorder_guard;
 // PR RD-1 (2026-11-08, Quote 41): the per-boot replay frame cap in force,
@@ -415,6 +431,14 @@ pub mod wal_deferred_depth;
 // Frame fate (2026-10-04, audit M1): a shed frame whose WAL record the writer
 // then loses is counted as a lost frame, not a WAL hiccup.
 pub mod wal_frame_fate;
+// Quote 68 step 5 (2026-12-24): the per-table "kept in the raw recording only"
+// switch of `market_depth_book` and `tick_quotes`, off until proven.
+pub mod raw_only;
+// Quote 68 step 5: which copy of a twice-subscribed packet the drain kept,
+// recorded so the raw recording can rebuild the stored rows exactly.
+pub mod copy_decisions;
+// Quote 68 step 5: the typed rows of a capture writer (the offline rebuild).
+pub mod captured_rows;
 // Wall-clock steps seen by this process (PR AA review, finding 2): the archive
 // holds an hour whose frame sequences a step moved away from its receipt hour.
 pub(crate) mod wal_clock_step;
@@ -422,6 +446,8 @@ pub(crate) mod wal_clock_step;
 // only after the durability lag and two clean QuestDB probes.
 pub mod wal_replay_settle;
 mod wal_segment_move;
+// When the raw message log last reached the disk, for the health page.
+pub mod wal_sync_health;
 // Bounded WAL unapplied ranges (2026-10-20, plan item PR W): the backlog guard,
 // the boot fold and an inherited overflow become at most 32 ranges in a sidecar,
 // so the WAL stops growing behind an unbounded overflow bit.

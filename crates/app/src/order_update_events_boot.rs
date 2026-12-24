@@ -6,8 +6,8 @@
 //! Groww order/position push records (built at the trading-side push
 //! decode sites behind the `groww_orders` feature) — into the NEW
 //! `order_update_events` / `position_update_events` QuestDB tables via
-//! the storage writers (ILP-over-HTTP per-flush ACK, discard-pending
-//! poisoned-buffer defense, DEDUP-idempotent re-appends).
+//! the storage writers (ILP-over-HTTP per-flush ACK, a disk copy of a batch
+//! QuestDB did not take, replayed later, DEDUP-idempotent re-appends).
 //!
 //! Contract points:
 //! - **ADDITIVE forensic lane.** The lossy 11-field `order_audit` lane and
@@ -122,8 +122,8 @@ fn blocking_flush<T>(flush: impl FnOnce() -> T) -> T {
 
 /// Append + flush one ORDER capture record (cold path, per-record flush —
 /// a handful of events per session). Failures are coded + counted; a
-/// failed flush DISCARDS the pending buffer (poisoned-buffer defense —
-/// the writer counts the discarded rows itself).
+/// failed flush goes to the writer's disk tier (2026-12-24); an `Err` here
+/// means that refused too, and the rows were DISCARDED (counted by the writer).
 fn persist_order_record(writer: &mut OrderUpdateEventsWriter, record: &OrderUpdateEventRecord) {
     if let Err(err) = writer.append_order_update_event(record) {
         counter!("tv_order_update_events_persist_errors_total", "stage" => "append").increment(1);
@@ -152,7 +152,7 @@ fn persist_order_record(writer: &mut OrderUpdateEventsWriter, record: &OrderUpda
             order_id = %log_safe_id(&record.order_id),
             discarded,
             ?err,
-            "order_update_events: ILP flush refused — pending capture rows discarded \
+            "order_update_events: neither QuestDB nor the disk copy took the pending capture rows — discarded \
              (poisoned-buffer defense; DEDUP-idempotent re-appends make later repairs safe)"
         );
     }
@@ -191,7 +191,7 @@ fn persist_position_record(
             symbol_isin = %log_safe_id(&record.symbol_isin),
             discarded,
             ?err,
-            "position_update_events: ILP flush refused — pending capture rows discarded \
+            "position_update_events: neither QuestDB nor the disk copy took the pending capture rows — discarded \
              (poisoned-buffer defense; DEDUP-idempotent re-appends make later repairs safe)"
         );
     }

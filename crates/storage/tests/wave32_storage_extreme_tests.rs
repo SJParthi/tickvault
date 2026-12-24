@@ -780,9 +780,12 @@ fn test_counts_as_order_chain_loss_boundary_all_audit_tables() {
         !AuditSpillTable::CasSessionAudit.counts_as_order_chain_loss(),
         "CAS audit must never increment order-side SEBI chain-loss counters"
     );
+    // 2026-12-24: the broker push records are the broker's words, not our chain.
+    assert!(!AuditSpillTable::OrderUpdateEvents.counts_as_order_chain_loss());
+    assert!(!AuditSpillTable::PositionUpdateEvents.counts_as_order_chain_loss());
     let order_tables = AuditSpillTable::ALL
         .iter()
         .filter(|t| t.counts_as_order_chain_loss())
         .count();
-    assert_eq!(order_tables, AuditSpillTable::ALL.len() - 1);
+    assert_eq!(order_tables, AuditSpillTable::ALL.len() - 3);
 }

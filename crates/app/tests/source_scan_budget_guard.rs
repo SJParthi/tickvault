@@ -98,7 +98,9 @@ const BUDGET: &[(&str, usize)] = &[
     // behaviour test: `test_ws_lag_max_takes_the_largest_and_resets`).
     // 2026-11-17 (speed fix 4 CI): lowered 84 -> 81; the tally's three scans
     // moved with `FrameTally` to `frame_tally_tests.rs` (2 there, one fewer).
-    ("dhan_feed_stack.rs", 81),
+    // 2026-12-24: lowered 81 -> 80; the refused top-up's cause is now a
+    // behaviour test, `top_up_unplaced_error_separates_wiring_from_capacity`.
+    ("dhan_feed_stack.rs", 80),
     // 2026-11-07 (PR AA step 1, owner Quote 51): 1 wiring scan of the lane,
     // read by two tests: each catch-up chunk takes the archive quiesce lock
     // before its refold, and the boot refold takes it and lets go before the
@@ -123,6 +125,12 @@ const BUDGET: &[(&str, usize)] = &[
     // `test_crash_after_close_seal_loses_no_bar`.
     ("dhan_feed_stack/close_seal_tests.rs", 2),
     ("dhan_feed_stack/contract_attach_tests.rs", 3),
+    // 2026-12-24 (owner Quote 68 step 5): 2 scans, that every backup-copy
+    // verdict in the drain and the replay goes through the recording helper,
+    // and that the flush arm hands the log over and the shutdown closes it.
+    // Paired behaviour test:
+    // `test_live_and_replay_verdicts_are_recorded_for_backup_contracts_only`.
+    ("dhan_feed_stack/copy_decisions_tests.rs", 2),
     // 2026-11-07 (PR AA steps 1 and 2, owner Quote 51): 3 scans. Each bucket
     // binds the archive quiesce guard through its flush, the floor wait runs
     // before the first bucket lock, and the all-night depth-partition hold

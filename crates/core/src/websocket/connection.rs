@@ -603,6 +603,15 @@ pub const fn max_frame_bytes(endpoint: DhanEndpointType) -> usize {
     }
 }
 
+/// The audit-row reason for a read error, from the refusal counter's label.
+/// A fixed set: the error's own text never reaches the row.
+fn read_error_detail(refused_reason: &str) -> &'static str {
+    match refused_reason {
+        "oversize" => "frame_oversize",
+        _ => "transport_error",
+    }
+}
+
 /// Oversize refusals seen per endpoint, in [`DhanEndpointType::ALL`] order.
 /// Process-wide on purpose: the throttle must span reconnects, because each
 /// refusal tears the socket down and the next one arrives on a new socket.
@@ -1760,6 +1769,9 @@ pub struct DhanFeedSocketImpl<T: FeedTokenSource> {
     /// [`CLOSE_HANDSHAKE_WAIT`]. `false` after every successful read and
     /// every successful dial.
     last_read_ended_by_reset: bool,
+    /// What the read error that ended this connection was, for the audit row
+    /// only ([`DhanFeedSocket::last_close_detail`]). Cleared by every dial.
+    last_close_detail: Option<&'static str>,
     /// A disconnect that arrived STACKED behind market data, owed to the
     /// supervisor as `SocketEvent::Closed` on the NEXT `recv`.
     ///
@@ -1788,6 +1800,7 @@ impl<T: FeedTokenSource> DhanFeedSocketImpl<T> {
             generation: 0,
             last_dial_failure_reason: "unknown",
             last_read_ended_by_reset: false,
+            last_close_detail: None,
             pending_close: None,
             texts: peer_words::TextMessages::new(),
         }
@@ -2043,6 +2056,9 @@ impl<T: FeedTokenSource> DhanFeedSocket for DhanFeedSocketImpl<T> {
     fn last_dial_failure_reason(&self) -> &'static str {
         self.last_dial_failure_reason
     }
+    fn last_close_detail(&self) -> Option<&'static str> {
+        self.last_close_detail
+    }
     async fn connect(&mut self) -> Result<(), SocketFailure> {
         // A previous socket must be gone before a new one is dialed, or the
         // pool budget is silently exceeded and Dhan kills the OLDEST member.
@@ -2185,6 +2201,7 @@ impl<T: FeedTokenSource> DhanFeedSocket for DhanFeedSocketImpl<T> {
                 self.writer = Some(WireWriter { jobs, stop, task });
                 self.generation = self.generation.wrapping_add(1);
                 self.last_read_ended_by_reset = false;
+                self.last_close_detail = None;
                 self.pending_close = None;
                 self.texts = peer_words::TextMessages::new();
                 Ok(())
@@ -2311,6 +2328,7 @@ impl<T: FeedTokenSource> DhanFeedSocket for DhanFeedSocketImpl<T> {
                     // `ResetWithoutClosingHandshake` class this file's
                     // history is full of): no peer left to answer a Close.
                     self.last_read_ended_by_reset = true;
+                    self.last_close_detail = Some(read_error_detail(reason));
                     return SocketEvent::Closed { code: None };
                 }
             };
@@ -4489,6 +4507,67 @@ mod tests {
         assert!(helper.contains("error!("), "the oversize line is an error!");
         assert!(helper.contains("source = \"frame_oversize\""));
         assert!(helper.contains("cap = max_frame_bytes(endpoint)"));
+    }
+
+    /// The daily report card blames a drop by this text; a word it does not
+    /// know lands every bare reset in "unclassified".
+    #[test]
+    fn test_read_error_detail_words_are_known_to_the_blame_table() {
+        use tickvault_common::feed_blame::{
+            BLAME_REASON_UNCLASSIFIED, EPISODE_KIND_DISCONNECT, EpisodeEvidence,
+            classify_episode_with_reason,
+        };
+        let row = EpisodeEvidence::bare(EPISODE_KIND_DISCONNECT, "dhan", "main_feed", -1);
+        for refused in ["oversize", "transport"] {
+            let word = read_error_detail(refused);
+            let (_, blame) = classify_episode_with_reason(&row, word);
+            assert_ne!(blame, BLAME_REASON_UNCLASSIFIED, "{word}");
+        }
+    }
+
+    /// A frame over the cap and a broken transport each leave their own
+    /// reason for the audit row; both used to read as a plain close.
+    #[tokio::test]
+    async fn test_regression_read_errors_leave_their_own_last_close_detail() {
+        use tokio::io::AsyncWriteExt as _;
+        const CAP: usize = 1_000;
+        // A server binary frame header announcing 2,000 bytes (126 = the
+        // two-byte length form), over the cap; then the bare TCP reset.
+        let over_cap: &[u8] = &[0x82, 126, 0x07, 0xD0];
+        let nothing: &[u8] = &[];
+        for (header, expected) in [(over_cap, "frame_oversize"), (nothing, "transport_error")] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let client = TcpStream::connect(addr).await.expect("connect");
+            let (mut server, _peer) = listener.accept().await.expect("accept");
+            server.write_all(header).await.expect("write");
+            drop(server);
+
+            let config = WebSocketConfig::default()
+                .max_frame_size(Some(CAP))
+                .max_message_size(Some(CAP));
+            let stream = WebSocketStream::from_raw_socket(
+                MaybeTlsStream::Plain(client),
+                tokio_tungstenite::tungstenite::protocol::Role::Client,
+                Some(config),
+            )
+            .await;
+            let mut socket = DhanFeedSocketImpl::new(
+                DhanSocketParams::new(
+                    DhanEndpointType::Depth20,
+                    main_feed_base(),
+                    fake_client_id(),
+                ),
+                || None,
+            );
+            assert_eq!(socket.last_close_detail(), None);
+            let (_sink, reader) = stream.split();
+            socket.stream = Some(reader);
+            assert_eq!(socket.recv().await, SocketEvent::Closed { code: None });
+            assert_eq!(socket.last_close_detail(), Some(expected));
+        }
     }
 
     #[test]

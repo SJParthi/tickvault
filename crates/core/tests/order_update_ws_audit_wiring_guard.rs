@@ -9,10 +9,13 @@
 use std::fs;
 use std::path::PathBuf;
 
-fn src() -> String {
-    let path =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/websocket/order_update_connection.rs");
+fn read(rel: &str) -> String {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(rel);
     fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
+}
+
+fn src() -> String {
+    read("src/websocket/order_update_connection.rs")
 }
 
 #[test]
@@ -30,7 +33,18 @@ fn test_order_update_has_audit_emit_helper_with_order_update_ws_type() {
 
 #[test]
 fn test_order_update_stamps_all_four_lifecycle_kinds() {
+    // The kind of a close row is decided in `outage.rs` (2026-12-24); both
+    // close arms must take it from there and stamp it.
     let s = src();
+    for stamped in ["ou_clean_kind", "ou_kind"] {
+        assert!(
+            s.contains(&format!(
+                "let {stamped} = outage.next_close_kind(within_hours);"
+            )) && s.contains(&format!("                    {stamped},\n")),
+            "the close arm using {stamped} must stamp the outage record's row kind."
+        );
+    }
+    let s = s + &read("src/websocket/order_update_connection/outage.rs");
     for kind in [
         "WsEventKind::Disconnected",
         "WsEventKind::DisconnectedOffHours",

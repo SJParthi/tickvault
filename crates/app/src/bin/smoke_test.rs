@@ -70,8 +70,14 @@ use std::time::Instant;
 #[path = "smoke_test/deploy_backup.rs"]
 mod deploy_backup;
 #[cfg(target_os = "linux")]
+#[path = "smoke_test/deploy_prune.rs"]
+mod deploy_prune;
+#[cfg(target_os = "linux")]
 #[path = "smoke_test/deploy_restore.rs"]
 mod deploy_restore;
+#[cfg(target_os = "linux")]
+#[path = "smoke_test/restore_log.rs"]
+mod restore_log;
 
 const DEFAULT_DURATION_SECS: u64 = 30;
 const CONFIG_BASE_PATH: &str = "config/base.toml";
@@ -87,12 +93,17 @@ fn main() -> Result<(), String> {
             return Err("DEPLOY_BACKUP: unexpected arguments".to_string());
         }
         #[cfg(target_os = "linux")]
+        let step_began = Instant::now();
+        #[cfg(target_os = "linux")]
         return deploy_backup::preserve_deployment(Path::new("/"), 0, Some("ec2-user")).and_then(
             |path| {
                 eprintln!("DEPLOY_BACKUP_CREATED {}", path.display());
                 let tool = std::env::current_exe()
                     .map_err(|_| "DEPLOY_RESTORE: own executable unknown".to_string())?;
-                deploy_restore::arm(Path::new("/"), &path, &tool, &deploy_restore::Systemd)
+                deploy_restore::arm(Path::new("/"), &path, &tool, &deploy_restore::Systemd)?;
+                let _removed =
+                    deploy_prune::prune_old_snapshots(Path::new("/"), Some("ec2-user"), step_began);
+                Ok(())
             },
         );
         #[cfg(not(target_os = "linux"))]
@@ -106,6 +117,9 @@ fn main() -> Result<(), String> {
         }
         #[cfg(target_os = "linux")]
         return deploy_restore::restore(Path::new("/"), &deploy_restore::Systemd)
+            .inspect_err(|reason| {
+                restore_log::record(Path::new("/"), reason);
+            })
             .and_then(|outcome| std::process::exit(outcome.exit_code()));
         #[cfg(not(target_os = "linux"))]
         return Err("DEPLOY_RESTORE: Linux host required".to_string());

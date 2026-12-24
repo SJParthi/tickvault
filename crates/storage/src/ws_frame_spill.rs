@@ -412,7 +412,7 @@ pub struct ReplayedFrame {
 /// connection count rather than merely surviving the chaos test. Memory at
 /// idle ≈ 12 MiB (524k × ~24 B) — 0.04% of the r8g.xlarge 32 GiB host
 /// (operator Quote 13), which is what makes the honest sizing affordable.
-const SPILL_CHANNEL_CAPACITY: usize = 524_288;
+pub const SPILL_CHANNEL_CAPACITY: usize = 524_288;
 
 /// Divisor on the resolved memory ceiling for [`wal_queue_max_bytes`]. 1/16.
 const WAL_QUEUE_RAM_FRACTION_DIVISOR: u64 = 16;
@@ -1161,7 +1161,7 @@ impl WsFrameSpill {
         let persisted_total = Arc::new(AtomicU64::new(0));
         let flushed_total = Arc::new(AtomicU64::new(0));
         let flushed_for_thread = Arc::clone(&flushed_total); // APPROVED: Arc clone in the one-shot constructor
-        let queued_bytes = Arc::new(AtomicU64::new(0));
+        let queued_bytes = crate::wal_worker_watch::register_queued_bytes();
         let queued_bytes_for_thread = Arc::clone(&queued_bytes); // APPROVED: Arc clone in the one-shot constructor
         // K2: resolved here, on the constructing thread, never on a socket read.
         let queue_budget_bytes = wal_queue_max_bytes();
@@ -1582,6 +1582,7 @@ impl WsFrameSpill {
     /// relaxed atomic). `None` registry = no-op.
     #[inline]
     fn record_feed_drop_for_health(&self, ws_type: WsType) {
+        crate::host_capacity_minute::wal_health::note_wal_records_lost(1);
         if let Some(feed) = ws_type.owning_feed()
             && let Some(ref fh) = self.feed_health
         {
@@ -2072,7 +2073,7 @@ fn syncer_loop(syncer: &WalSyncer) {
         // A timeout is a plain re-check: requests always wake, so this only
         // bounds how long a stop request can go unnoticed.
         let _woken_or_timed_out = syncer.wake_rx.recv_timeout(WAL_WRITER_STOP_POLL);
-        syncer.serve();
+        crate::wal_worker_watch::watch_syncer(|| syncer.serve());
         if syncer.stop.load(Ordering::Acquire) {
             // `hand_off_closed` refuses once the flag is set, so this pass
             // empties the closed queue for good.
@@ -2094,6 +2095,7 @@ fn spawn_wal_syncer(syncer: Arc<WalSyncer>) -> std::io::Result<thread::JoinHandl
 /// so no rescue batch at or below it is deferred to the WAL. Two relaxed
 /// atomics, no allocation.
 fn sync_failure_raises_lost_mark() {
+    crate::host_capacity_minute::wal_health::note_wal_sync_error();
     crate::wal_frame_fate::note_lost_high(crate::wal_frame_fate::flushed_high_seq());
 }
 
@@ -2103,9 +2105,9 @@ fn record_sync_result(result: std::io::Result<()>, started: Instant, stage: &'st
     match result {
         Ok(()) => {
             metrics::counter!("tv_wal_fsync_total").increment(1);
-            // A gauge, not a histogram: the number that matters operationally
-            // is "how slow was the LAST one", because a sync that starts taking
-            // seconds is the leading indicator of the device falling behind.
+            crate::wal_sync_health::note_good_sync();
+            // A gauge, not a histogram: what matters is "how slow was the LAST
+            // one"; a sync that takes seconds means the device falls behind.
             metrics::gauge!("tv_wal_fsync_duration_ms")
                 .set(started.elapsed().as_secs_f64() * 1_000.0);
             true
@@ -2655,9 +2657,9 @@ fn writer_loop(
     // even when the feed goes quiet right after a batch (2026-10-02).
     let mut unsynced = false;
     loop {
+        crate::wal_worker_watch::writer_beat();
         // Timed, not blocking, so the thread can notice a shutdown request. Polls
         // while frames flow (`wal_writer_wait`), so a reader never has to wake it.
-        //
         // The clean exit used to be reachable ONLY by every `Sender` being
         // dropped. That can never happen here: the sole sender lives inside
         // `WsFrameSpill`, which the drain paths hold through an `Arc`, so the
@@ -2761,7 +2763,9 @@ fn writer_loop(
         // On a full disk this waits with the batch kept (`full_disk`).
         let flushed = current.as_mut().map(|w| {
             full_disk::flush_waiting_for_space(w, stop, WAL_WRITER_IO_RETRY_BACKOFF, || {
-                depth_gauge.set(rx.len() as f64);
+                let queued = rx.len();
+                crate::host_capacity_minute::wal_health::note_wal_queue_depth(queued as u64);
+                depth_gauge.set(queued as f64);
             })
         });
         match flushed {
@@ -2813,11 +2817,6 @@ fn writer_loop(
         // because `persisted` counts `write_all` and `drop_critical` counts
         // only the refusals `try_send` rejected outright.
         //
-        // Until this gauge the depth of that window had never been observed,
-        // so the honest answer to "how many frames could we lose on an abort?"
-        // was Unknown with a ceiling of 524,288 (~100 s at the 5,000 fps
-        // envelope). Now it is a number.
-        //
         // Published HERE, at the batch boundary, and deliberately not in
         // `append`: the hot path already learned this lesson once, when
         // `record_ws_lag` allocated twice per tick (~36 M allocations/hour) on
@@ -2830,6 +2829,7 @@ fn writer_loop(
         // that matters — the whole point is the PEAK during a disk stall, and
         // a peak that decays between scrapes was never observed at all.
         let queued = rx.len();
+        crate::host_capacity_minute::wal_health::note_wal_queue_depth(queued as u64);
         depth_gauge.set(queued as f64);
         bytes_gauge.set(queued_bytes.load(Ordering::Relaxed) as f64);
         if queued > high_water {
@@ -2960,6 +2960,7 @@ fn persist_record_resilient(
             "stage" => "no_segment"
         )
         .increment(1);
+        crate::host_capacity_minute::wal_health::note_wal_write_error();
         // Audit M1: this record is lost; if the reader or the drain shed its
         // frame, that is a lost frame, counted by `wal_frame_fate`.
         let _fate = crate::wal_frame_fate::frame_fate().note_lost(r.frame_seq, r.ws_type);
@@ -3007,6 +3008,7 @@ fn persist_record_resilient(
 }
 
 fn report_io_error(stage: &'static str, err: &std::io::Error) {
+    crate::host_capacity_minute::wal_health::note_wal_write_error();
     error!(
         code = ErrorCode::WsSpill01WriterRespawn.code_str(),
         stage,

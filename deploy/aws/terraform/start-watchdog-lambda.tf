@@ -49,8 +49,9 @@ resource "aws_iam_role_policy" "start_watchdog" {
       {
         # DescribeInstances has no resource-level scoping in IAM (AWS limitation),
         # so "*" is required. The Lambda only ever reads EC2_INSTANCE_ID.
+        # DescribeAddresses (Quote 68 step 3) has none either.
         Effect   = "Allow"
-        Action   = ["ec2:DescribeInstances"]
+        Action   = ["ec2:DescribeInstances", "ec2:DescribeAddresses"]
         Resource = "*"
       },
       {
@@ -64,6 +65,21 @@ resource "aws_iam_role_policy" "start_watchdog" {
         Effect   = "Allow"
         Action   = ["ec2:StartInstances", "ec2:StopInstances"]
         Resource = "arn:aws:ec2:${var.aws_region}:${data.aws_caller_identity.current.account_id}:instance/${aws_instance.tv_app.id}"
+      },
+      {
+        # Quote 68 step 3 (mode address_check): put the kept fixed address
+        # back on the server when Dhan refuses the random one. Exactly that
+        # address, this server and its one network interface. No allocate,
+        # release or disassociate: it can only attach.
+        Effect = "Allow"
+        Action = ["ec2:AssociateAddress"]
+        Resource = concat(
+          aws_eip.tv_app[*].arn,
+          [
+            "arn:aws:ec2:${var.aws_region}:${data.aws_caller_identity.current.account_id}:instance/${aws_instance.tv_app.id}",
+            "arn:aws:ec2:${var.aws_region}:${data.aws_caller_identity.current.account_id}:network-interface/${aws_instance.tv_app.primary_network_interface_id}",
+          ],
+        )
       },
       {
         Effect   = "Allow"
@@ -80,7 +96,7 @@ resource "aws_iam_role_policy" "start_watchdog" {
         # self-stop) so it never "heals" an intentional holiday stop — that
         # self-start both false-paged every holiday and fed the restart war
         # racing the 09:20 IST alarm-gate sample. Read-only, scoped to
-        # exactly these two parameters.
+        # exactly the parameters listed here.
         Effect = "Allow"
         Action = ["ssm:GetParameter"]
         Resource = [
@@ -92,6 +108,9 @@ resource "aws_iam_role_policy" "start_watchdog" {
           # here). The 16:30 daily_stop, 16:45 stop_check and hourly curfew
           # leave the box up while it is fresh; never past 07:30 IST.
           "arn:aws:ssm:${var.aws_region}:${data.aws_caller_identity.current.account_id}:parameter/tickvault/${var.environment}/drain-hold",
+          # Quote 68 step 3: the app's proof that Dhan accepts the server's
+          # public address (read-only here).
+          "arn:aws:ssm:${var.aws_region}:${data.aws_caller_identity.current.account_id}:parameter/tickvault/${var.environment}/feed-address-status",
         ]
       },
       {
@@ -157,6 +176,10 @@ resource "aws_lambda_function" "start_watchdog" {
       # Plan item J8: the NSE Muhurat sessions (var.muhurat_sessions), read by
       # the muhurat_check mode and the curfew.
       MUHURAT_SESSIONS = local.muhurat_sessions_env
+      # Quote 68 step 3 (mode address_check): the kept fixed address, empty
+      # when none is kept (the check then does nothing), and the app's proof.
+      KEPT_EIP_ALLOCATION_ID = var.enable_eip ? aws_eip.tv_app[0].id : ""
+      FEED_ADDRESS_PARAM     = "/tickvault/${var.environment}/feed-address-status"
     }
   }
 
@@ -430,6 +453,36 @@ resource "aws_lambda_permission" "start_watchdog_muhurat_check" {
   source_arn    = aws_cloudwatch_event_rule.start_watchdog_muhurat_check[each.key].arn
 }
 
+# Public address check — owner Quote 68 step 3 (2026-12-24). Every 5 minutes
+# from 08:31 to 19:26 IST on weekdays, so the runs that can still help before
+# the open fall at 08:46, 08:51 and 08:56. The handler decides
+# (crates/aws-lambdas/src/address_check.rs): it attaches the kept fixed address
+# when Dhan refuses the server's random one, and does nothing while the address
+# is attached or none is kept. A weekend Muhurat date is covered by
+# muhurat_check, which runs the same check. Cost: about 2,900 short invokes a
+# month, expected inside the free tier.
+resource "aws_cloudwatch_event_rule" "start_watchdog_address_check" {
+  name                = "tv-${var.environment}-start-watchdog-address-check"
+  description         = "08:31-19:26 IST (Mon-Fri, every 5 min) attach the kept fixed address if Dhan refuses the random one"
+  schedule_expression = "cron(1/5 3-13 ? * MON-FRI *)"
+  state               = "ENABLED"
+}
+
+resource "aws_cloudwatch_event_target" "start_watchdog_address_check" {
+  rule      = aws_cloudwatch_event_rule.start_watchdog_address_check.name
+  target_id = "start-watchdog-address-check"
+  arn       = aws_lambda_function.start_watchdog.arn
+  input     = jsonencode({ mode = "address_check" })
+}
+
+resource "aws_lambda_permission" "start_watchdog_address_check" {
+  statement_id  = "AllowExecutionFromEventBridgeAddressCheck"
+  action        = "lambda:InvokeFunction"
+  function_name = aws_lambda_function.start_watchdog.function_name
+  principal     = "events.amazonaws.com"
+  source_arn    = aws_cloudwatch_event_rule.start_watchdog_address_check.arn
+}
+
 output "start_watchdog_function_name" {
   description = "Instance start-watchdog Lambda name"
   value       = aws_lambda_function.start_watchdog.function_name
@@ -448,7 +501,7 @@ output "start_watchdog_function_name" {
 
 resource "aws_cloudwatch_metric_alarm" "start_watchdog_errors" {
   alarm_name          = "tv-${var.environment}-start-watchdog-errors"
-  alarm_description   = "The START WATCHDOG itself FAILED. This is the Lambda that starts the trading box at 08:30 IST, retries a failed start, and verifies the 16:30 stop - so when it dies silently the box simply does not come up and NOTHING says so: its own not-invoked alarm covers a dropped SCHEDULE, not a throwing run. A failure here means the next trading morning is at risk. Triage: read the Lambda log group; a capacity refusal is a classify_start_failure verdict and pages separately."
+  alarm_description   = "The START WATCHDOG itself FAILED. This is the Lambda that starts the trading box at 08:30 IST, retries a failed start, and verifies the 16:30 stop - so when it dies silently the box simply does not come up and NOTHING says so: its own not-invoked alarm covers a dropped SCHEDULE, not a throwing run. A failure here means the next trading morning is at risk, or the kept public address could not be put back: see docs/runbooks/eip-release.md. Triage: read the Lambda log group; a capacity refusal is a classify_start_failure verdict and pages separately."
   comparison_operator = "GreaterThanOrEqualToThreshold"
   evaluation_periods  = 1
   metric_name         = "Errors"

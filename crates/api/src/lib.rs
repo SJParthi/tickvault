@@ -14,7 +14,7 @@
 //! - `GET /api/debug/spill/status` — spill & DLQ disk-health snapshot
 //! - `GET /api/debug/speed-health` — plain-English `/dashboard` evidence JSON
 //! - `GET /api/debug/cas` — O(1) CAS live-capture & ring-search snapshot
-//! - `GET /api/debug/cross-verify/latest` — latest 15:31 IST cross-verify CSV + summary
+//! - `GET /api/debug/cross-verify/latest` — newest saved daily price check against Dhan (`dhan_live_crossverify_daily`)
 //!
 //! # AWS-lifecycle PR #7d (2026-05-19) — frontend retired
 //! Every `/portal/*` HTML route + the dead `/api/option-chain`,
@@ -235,9 +235,8 @@ pub fn build_router_with_auth(
             "/api/debug/spill/status",
             axum::routing::get(handlers::debug::spill_status),
         )
-        // Visibility directive 2026-06-10: latest post-market 1-minute
-        // cross-verify artefacts (CSV + summary) for the operator portal
-        // Cross-verify card + MCP sessions.
+        // Visibility directive 2026-06-10: the newest daily price check
+        // against Dhan, read from the row it saves (files until 2026-12-24).
         .route(
             "/api/debug/cross-verify/latest",
             axum::routing::get(handlers::debug::cross_verify_latest),

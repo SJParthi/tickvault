@@ -110,16 +110,17 @@ use std::time::Duration;
 use tickvault_common::error_code::ErrorCode;
 use tickvault_core::parser::ParsedFrame;
 use tickvault_core::parser::depth::DepthFeedKind;
-use tickvault_core::parser::dispatcher::{dispatch_frame, main_feed_packet_len};
+use tickvault_core::parser::dispatcher::{dispatch_frame_uncounted, main_feed_packet_len};
 use tickvault_core::websocket::pool_budget::DhanEndpointType;
 use tickvault_core::websocket::pool_supervisor::CapturedFrame;
+use tickvault_storage::copy_decisions::{CopyVerdict, DayDecisions};
 use tickvault_storage::wal_applied_watermark::reorder_reach_lo;
 use tickvault_storage::wal_deferred_depth::{
     DEFERRED_BUCKET_SHIFT, DeferredDepth, SHED_DEPTH_ALL, ShedDepth,
 };
 use tickvault_storage::ws_frame_spill::{
     ReplayedFrame, WAL_RECEIPT_UNKNOWN_NANOS, WalEndpoint, deferred_segment_spans,
-    read_segment_frames_matching, segments_for_bucket,
+    packet_capture_seq, read_segment_frames_matching, segments_for_bucket,
 };
 use tracing::{error, info, warn};
 
@@ -653,6 +654,25 @@ pub struct PassSignals<'a> {
     /// DP-4/DP-7). Live: one stored permit each, never a second sweep.
     pub request_space: &'a dyn Fn(),
     pub sleep: &'a dyn Fn(Duration),
+    /// Which copy of a twice-subscribed packet the drain kept, for the
+    /// sequences `[first, last]` of one bucket (owner Quote 68 step 5).
+    pub copy_decisions: &'a dyn Fn(u64, u64) -> DayDecisions,
+}
+
+/// The live [`PassSignals::copy_decisions`]: this and earlier processes' local
+/// files. What cannot be read counts as no verdict, so both copies are
+/// written (one row too many, never one too few). Cold.
+fn local_copy_decisions(first_seq: u64, last_seq: u64) -> DayDecisions {
+    let dir = Path::new(tickvault_storage::copy_decisions::COPY_DECISIONS_DIR);
+    DayDecisions::read_local(dir, first_seq, last_seq).unwrap_or_else(|err| {
+        // APPROVED: no loss; both copies are written back, as before this record existed.
+        warn!(
+            %err,
+            "after-close depth pass: the copy decisions could not be read, so both copies of \
+             a twice-subscribed packet are written back"
+        );
+        DayDecisions::default()
+    })
 }
 
 /// The live [`PassSignals::request_space`]: wakes the reclaim sweep and the
@@ -714,6 +734,7 @@ pub fn live_signals() -> PassSignals<'static> {
         disk_free_bytes: &probe_free_bytes,
         request_space: &request_reclaim_and_raw_upload,
         sleep: &|d| std::thread::sleep(d),
+        copy_decisions: &local_copy_decisions,
     }
 }
 
@@ -904,6 +925,7 @@ pub(crate) fn rewrite_inline_depth(
     bytes: &[u8],
     frame_seq: u64,
     received_at_nanos: i64,
+    copies: &DayDecisions,
     c: &DrainCounters,
 ) -> u64 {
     let mut rows = 0u64;
@@ -927,8 +949,15 @@ pub(crate) fn rewrite_inline_depth(
         let Some(packet) = bytes.get(offset..end) else {
             return rows;
         };
-        if let Ok(ParsedFrame::TickWithDepth(tick, levels)) =
-            dispatch_frame(packet, received_at_nanos)
+        // The copy the drain dropped has no row: writing it back would store
+        // one packet twice (Quote 68 step 5). No verdict writes it.
+        let dropped = packet_capture_seq(frame_seq, u64::from(packets))
+            .is_some_and(|seq| copies.verdict(seq) == CopyVerdict::Dropped);
+        if !dropped
+            // Uncounted: this pass re-reads old packets, and the per-code
+            // count is of packets that arrived live.
+            && let Ok(ParsedFrame::TickWithDepth(tick, levels)) =
+                dispatch_frame_uncounted(packet, received_at_nanos)
         {
             rows = rows.saturating_add(append_inline_depth(
                 sink,
@@ -1281,6 +1310,12 @@ pub fn run_after_close_pass(
         let keep = |seq: u64, endpoint: WalEndpoint| {
             seq >> DEFERRED_BUCKET_SHIFT == id && endpoint_matches(endpoint, kinds)
         };
+        let copies = if endpoint_matches(WalEndpoint::MainFeed, kinds) {
+            let first = id << DEFERRED_BUCKET_SHIFT;
+            (signals.copy_decisions)(first, first | ((1 << DEFERRED_BUCKET_SHIFT) - 1))
+        } else {
+            DayDecisions::default()
+        };
         let mut failed = false;
         let mut disk_stop = false;
         let mut cancelled = false;
@@ -1328,6 +1363,7 @@ pub fn run_after_close_pass(
                             &frame.frame,
                             frame.frame_seq,
                             frame.received_at_nanos,
+                            &copies,
                             c,
                         );
                         // `append_inline_depth` does not count its own rows;
@@ -1908,6 +1944,7 @@ pub fn spawn_after_close_supervisor(
 mod tests {
     use super::*;
     use std::cell::Cell;
+    use tickvault_core::parser::dispatcher::dispatch_frame;
     use tickvault_storage::ws_frame_spill::WsType;
 
     const IN_WINDOW: u64 = AFTER_CLOSE_DEPTH_START_SECS_IST + 60;
@@ -2476,6 +2513,7 @@ mod tests {
                 disk_free_bytes: &|_| Some(1024),
                 request_space: &request,
                 sleep: &sleep,
+                copy_decisions: &|_, _| DayDecisions::default(),
             };
             let summary = run_after_close_pass(
                 &mut DepthIngest::for_test(),
@@ -2563,7 +2601,14 @@ mod tests {
         let (seq, rx) = in_session();
 
         let mut rewritten = DepthIngest::for_test();
-        let rows = rewrite_inline_depth(&mut rewritten, &frame, seq, rx, pass_counters());
+        let rows = rewrite_inline_depth(
+            &mut rewritten,
+            &frame,
+            seq,
+            rx,
+            &DayDecisions::default(),
+            pass_counters(),
+        );
         assert_eq!(rows, 20, "two packets x 5 levels x 2 sides");
         assert_eq!(
             rewritten.pending_rows(),
@@ -2608,7 +2653,14 @@ mod tests {
         // Received at the start instant (post-switch).
         let mut post = DepthIngest::for_test_book_only(rx);
         assert!(!post.writes_pre_switch_to_book(rx));
-        let rows = rewrite_inline_depth(&mut post, &frame, seq, rx, pass_counters());
+        let rows = rewrite_inline_depth(
+            &mut post,
+            &frame,
+            seq,
+            rx,
+            &DayDecisions::default(),
+            pass_counters(),
+        );
         assert_eq!(rows, 10, "5 levels x 2 sides, counted in levels");
         assert!(!post.pending_book_bytes().is_empty(), "array rows written");
         assert_eq!(
@@ -2622,7 +2674,14 @@ mod tests {
         let mut pre = DepthIngest::for_test_book_only(rx + 1);
         assert!(pre.writes_pre_switch_to_book(rx), "counted as pre-switch");
         assert!(pre.writes_book(rx, false), "routed to the book anyway");
-        let rows = rewrite_inline_depth(&mut pre, &frame, seq, rx, pass_counters());
+        let rows = rewrite_inline_depth(
+            &mut pre,
+            &frame,
+            seq,
+            rx,
+            &DayDecisions::default(),
+            pass_counters(),
+        );
         assert_eq!(rows, 10);
         assert!(!pre.pending_book_bytes().is_empty(), "array rows written");
         assert_eq!(
@@ -2641,7 +2700,14 @@ mod tests {
         // on a non-book-only ingest still goes to the level writer.
         let mut lane = DepthIngest::for_test_book(rx + 1);
         assert!(!lane.writes_pre_switch_to_book(rx), "only book-only counts");
-        let rows = rewrite_inline_depth(&mut lane, &frame, seq, rx, pass_counters());
+        let rows = rewrite_inline_depth(
+            &mut lane,
+            &frame,
+            seq,
+            rx,
+            &DayDecisions::default(),
+            pass_counters(),
+        );
         assert_eq!(rows, 10);
         assert!(lane.pending_book_bytes().is_empty(), "no array row");
         assert!(lane.pending_ilp().contains("market_depth,"));
@@ -2707,6 +2773,7 @@ mod tests {
             disk_free_bytes: &|_| Some(u64::MAX),
             request_space: &|| {},
             sleep: &sleep,
+            copy_decisions: &|_, _| DayDecisions::default(),
         };
         let cancel = AtomicBool::new(false);
         let mut sink = DepthIngest::for_test();
@@ -2733,6 +2800,91 @@ mod tests {
         PASS_TABLE_KEYED_FOR_TEST.with(|k| k.set(None));
         assert!(sink.table_keyed(), "an unarmed gate reads keyed");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The verdicts of `(sequence, dropped)` pairs.
+    fn decided(verdicts: Vec<(u64, bool)>) -> DayDecisions {
+        let mut out = DayDecisions::default();
+        out.add(&tickvault_storage::copy_decisions::DecodedFile {
+            verdicts,
+            ..Default::default()
+        });
+        out
+    }
+
+    /// Quote 68 step 5: the packet whose copy the drain dropped is not written
+    /// back; a kept one and one with no verdict are.
+    #[test]
+    fn test_rewrite_inline_depth_skips_the_copy_the_drain_dropped() {
+        let mut frame = full_packet(13);
+        frame.extend_from_slice(&full_packet(25));
+        let (seq, rx) = in_session();
+        let rows = |copies: &DayDecisions| {
+            let mut sink = DepthIngest::for_test();
+            rewrite_inline_depth(&mut sink, &frame, seq, rx, copies, pass_counters())
+        };
+        assert_eq!(rows(&decided(vec![(seq, false), (seq + 1, true)])), 10);
+        assert_eq!(rows(&decided(vec![(seq, true), (seq + 1, true)])), 0);
+        assert_eq!(rows(&DayDecisions::default()), 20, "no verdict: both");
+    }
+
+    /// A shed bucket that holds both copies of one packet gives one stored
+    /// row per side and level: the pass asks for the bucket's own verdicts.
+    #[test]
+    fn test_regression_a_shed_bucket_with_a_dropped_copy_writes_one_copy() {
+        for (known, want) in [(true, 10), (false, 20)] {
+            let dir = std::env::temp_dir().join(format!(
+                "tv-deferred-pass-copies-{known}-{}-{}",
+                std::process::id(),
+                chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let (seq, rx) = in_session();
+            let second = seq + (1 << 17);
+            {
+                let wal = tickvault_storage::ws_frame_spill::WsFrameSpill::new(&dir).expect("wal");
+                for copy in [seq, second] {
+                    wal.append_with_seq_at(
+                        WsType::LiveFeed,
+                        full_packet(13),
+                        copy,
+                        rx,
+                        WalEndpoint::MainFeed,
+                    );
+                }
+                wal.shutdown(Duration::from_secs(5));
+            }
+            let marks = DeferredDepth::new_for_tests();
+            marks.note_shed(seq, ShedDepth::Inline);
+            let verdicts = |first: u64, last: u64| {
+                assert!((first..=last).contains(&seq) && (first..=last).contains(&second));
+                if known {
+                    decided(vec![(seq, false), (second, true)])
+                } else {
+                    DayDecisions::default()
+                }
+            };
+            let signals = PassSignals {
+                now_secs_ist: &|| IN_WINDOW,
+                lag_growing_tables: &|| 0,
+                apply_lag: &|| Some(0),
+                sink_suspect: &|| false,
+                disk_free_fraction: &|_| Some(HEALTHY_FREE),
+                disk_free_bytes: &|_| Some(u64::MAX),
+                request_space: &|| {},
+                sleep: &|_| {},
+                copy_decisions: &verdicts,
+            };
+            let summary = run_after_close_pass(
+                &mut DepthIngest::for_test(),
+                &marks,
+                &dir,
+                &AtomicBool::new(false),
+                &signals,
+            );
+            assert_eq!(summary.rows_written, want, "verdicts known: {known}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     /// A shed frame's depth is written back; a frame outside the bucket is
@@ -2779,6 +2931,7 @@ mod tests {
             disk_free_bytes: &|_| Some(u64::MAX),
             request_space: &|| {},
             sleep: &sleep,
+            copy_decisions: &|_, _| DayDecisions::default(),
         };
         let cancel = AtomicBool::new(false);
         let mut sink = DepthIngest::for_test();
@@ -2850,6 +3003,7 @@ mod tests {
             disk_free_bytes: &|_| Some(u64::MAX),
             request_space: &|| {},
             sleep: &|_| {},
+            copy_decisions: &|_, _| DayDecisions::default(),
         };
         let summary = run_after_close_pass(
             &mut DepthIngest::for_test(),
@@ -2926,6 +3080,7 @@ mod tests {
             disk_free_bytes: &|_| Some(u64::MAX),
             request_space: &|| {},
             sleep: &|_| {},
+            copy_decisions: &|_, _| DayDecisions::default(),
         };
         let summary = run_after_close_pass(
             &mut DepthIngest::for_test(),
@@ -2959,6 +3114,7 @@ mod tests {
             disk_free_bytes: &|_| Some(u64::MAX),
             request_space: &|| {},
             sleep: &|_| {},
+            copy_decisions: &|_, _| DayDecisions::default(),
         };
         let cancel = AtomicBool::new(true);
         let mut sink = DepthIngest::for_test();
@@ -2983,6 +3139,7 @@ mod tests {
             disk_free_bytes: &|_| Some(u64::MAX),
             request_space: &|| {},
             sleep: &|_| {},
+            copy_decisions: &|_, _| DayDecisions::default(),
         };
         let cancel = AtomicBool::new(false);
         let mut sink = DepthIngest::for_test();
@@ -3043,6 +3200,7 @@ mod tests {
             disk_free_bytes: &|_| Some(u64::MAX),
             request_space: &|| {},
             sleep: &sleep,
+            copy_decisions: &|_, _| DayDecisions::default(),
         };
         let summary = run_after_close_pass(
             &mut DepthIngest::for_test(),
@@ -3115,6 +3273,7 @@ mod tests {
                 disk_free_bytes: &|_| Some(u64::MAX),
                 request_space: &|| {},
                 sleep: &sleep,
+                copy_decisions: &|_, _| DayDecisions::default(),
             };
             let summary = run_after_close_pass(
                 &mut DepthIngest::for_test(),
@@ -3172,6 +3331,7 @@ mod tests {
             disk_free_bytes: &|_| Some(u64::MAX),
             request_space: &|| {},
             sleep: &sleep,
+            copy_decisions: &|_, _| DayDecisions::default(),
         };
         let summary = run_after_close_pass(
             &mut DepthIngest::for_test(),
@@ -3220,6 +3380,7 @@ mod tests {
             disk_free_bytes: &|_| Some(u64::MAX),
             request_space: &|| {},
             sleep: &sleep,
+            copy_decisions: &|_, _| DayDecisions::default(),
         };
         let summary = run_after_close_pass(
             &mut DepthIngest::for_test(),
@@ -3277,6 +3438,7 @@ mod tests {
             disk_free_bytes: &|_| Some(u64::MAX),
             request_space: &|| {},
             sleep: &sleep,
+            copy_decisions: &|_, _| DayDecisions::default(),
         };
         let summary = run_after_close_pass(
             &mut DepthIngest::for_test(),
@@ -3373,6 +3535,7 @@ mod tests {
             disk_free_bytes: &bytes,
             request_space: &request,
             sleep: &sleep,
+            copy_decisions: &|_, _| DayDecisions::default(),
         };
         let dir = std::env::temp_dir();
         assert!(!disk_stays_low(&signals, &dir, &AtomicBool::new(false)));
@@ -3453,6 +3616,7 @@ mod tests {
             disk_free_bytes: &|_| Some(u64::MAX),
             request_space: &|| {},
             sleep: &sleep,
+            copy_decisions: &|_, _| DayDecisions::default(),
         };
         let summary = run_after_close_pass(
             &mut DepthIngest::for_test(),
@@ -3487,6 +3651,7 @@ mod tests {
             disk_free_bytes: &|_| Some(u64::MAX),
             request_space: &|| {},
             sleep: &|_| {},
+            copy_decisions: &|_, _| DayDecisions::default(),
         };
         let summary = run_after_close_pass(
             &mut DepthIngest::for_test(),
@@ -3568,6 +3733,7 @@ mod tests {
             disk_free_bytes: &|_| Some(u64::MAX),
             request_space: &|| {},
             sleep: &sleep,
+            copy_decisions: &|_, _| DayDecisions::default(),
         };
         let mut sink = DepthIngest::for_test();
         let summary = run_after_close_pass(&mut sink, &marks, &dir, &cancel, &signals);
@@ -3588,8 +3754,22 @@ mod tests {
 
         // Post-switch frame stages on `sink.writer` (book writer); pre-switch
         // frame stages on `sink.book.levels` (level writer).
-        let book_rows = rewrite_inline_depth(&mut sink, &frame, seq, rx, pass_counters());
-        let level_rows = rewrite_inline_depth(&mut sink, &frame, seq + 1, rx - 1, pass_counters());
+        let book_rows = rewrite_inline_depth(
+            &mut sink,
+            &frame,
+            seq,
+            rx,
+            &DayDecisions::default(),
+            pass_counters(),
+        );
+        let level_rows = rewrite_inline_depth(
+            &mut sink,
+            &frame,
+            seq + 1,
+            rx - 1,
+            &DayDecisions::default(),
+            pass_counters(),
+        );
         assert_eq!(book_rows, 10);
         assert_eq!(level_rows, 10);
         assert!(sink.writer.pending() > 0);

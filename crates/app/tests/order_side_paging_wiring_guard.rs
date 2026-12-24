@@ -164,6 +164,20 @@ fn test_order_counters_preregistered_after_recorder_install() {
     );
 }
 
+/// The person who answers the storm page is sent to the table that holds the
+/// paper orders. `order_audit` gets no paper placement (2026-12-24).
+#[test]
+fn test_regression_orders_storm_text_names_the_table_with_the_paper_orders() {
+    let tf = strip_hcl_comments(&read_repo_file(ORDER_SIDE_TF));
+    let text = tf
+        .split("resource \"aws_cloudwatch_metric_alarm\" \"orders_placed_storm\"")
+        .nth(1)
+        .and_then(|block| block.lines().find(|l| l.contains("alarm_description")))
+        .expect("the storm alarm has a description"); // APPROVED: test
+    assert!(text.contains("paper orders are in the live_order_events table"));
+    assert!(!text.contains("order_audit table has"));
+}
+
 #[test]
 fn test_orders_placed_filter_shape_matches_emitted_series() {
     let tf = compact(&strip_hcl_comments(&read_repo_file(ORDER_SIDE_TF)));

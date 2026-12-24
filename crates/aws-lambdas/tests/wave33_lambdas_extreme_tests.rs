@@ -20,9 +20,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use chrono::{Datelike, TimeZone, Utc};
 use serde_json::{Value, json};
 
-use tickvault_aws_lambdas::budget_digest::{PRIOR_MONTH_LAG_NOTE, render_digest_for_reading};
-use tickvault_aws_lambdas::budget_spend::{SpendReading, is_from_earlier_utc_month};
+use tickvault_aws_lambdas::budget_digest::{
+    BUDGET_USD, PRIOR_MONTH_LAG_NOTE, render_digest_for_reading,
+};
+use tickvault_aws_lambdas::budget_spend::{
+    SpendReading, figure_date_ist, is_from_earlier_utc_month,
+};
 use tickvault_aws_lambdas::budget_stop_latch::{billing_month_utc, latch_names_an_earlier_month};
+use tickvault_aws_lambdas::hard_stop_guard::effective_budget_kill_usd;
 use tickvault_aws_lambdas::operator_control::format_mtd_cost_reading;
 use tickvault_aws_lambdas::operator_control_action_commands::LOGS_COMMANDS;
 use tickvault_aws_lambdas::operator_control_commands::VIEW_COMMANDS;
@@ -542,7 +547,16 @@ fn test_is_from_earlier_utc_month_budget_spend_digest_and_portal_5000_cases() {
         } else {
             current_count += 1;
             assert!(!digest.contains(PRIOR_MONTH_LAG_NOTE), "{digest}");
-            assert_eq!(portal_mtd, format!("{actual_usd:.2}"));
+            let line = effective_budget_kill_usd(BUDGET_USD, now.year(), now.month());
+            assert!(
+                portal_mtd.starts_with(&format!("{actual_usd:.2} of ${line:.0} (")),
+                "{portal_mtd}"
+            );
+            assert_eq!(
+                portal_mtd.ends_with("(date unknown)"),
+                figure_date_ist(stamp, now).is_none(),
+                "an undated figure must say so: {portal_mtd}"
+            );
         }
     }
 

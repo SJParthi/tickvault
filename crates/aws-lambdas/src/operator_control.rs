@@ -2749,7 +2749,7 @@ impl AwsShell {
                 .map(|v| v.trim().to_string())
                 .unwrap_or_default(),
             Err(err) => {
-                tracing::warn!(param, %err, "SSM get_parameter failed; failing closed with empty value");
+                tracing::warn!(param, err = %crate::clients::aws_error_text(&err), "SSM get_parameter failed; failing closed with empty value");
                 String::new()
             }
         }
@@ -3102,14 +3102,14 @@ impl OpsShell for AwsShell {
         let coords = match self.budget_coords.as_ref() {
             Ok(coords) => coords,
             Err(e) => {
-                tracing::warn!(error = %e, "operator-portal month-to-date cost: budget coordinates missing");
+                tracing::warn!(code = "LAMBDA-CONFIG-01", error = %e, "operator-portal month-to-date cost: budget coordinates missing");
                 return String::new();
             }
         };
         match crate::budget_spend::describe_spend_reading(&self.budgets, coords).await {
             Ok(reading) => format_mtd_cost_reading(reading, chrono::Utc::now()),
             Err(e) => {
-                tracing::warn!(error = %e, "operator-portal month-to-date cost unavailable");
+                tracing::warn!(code = "LAMBDA-AWS-01", error = %e, "operator-portal month-to-date cost unavailable");
                 String::new()
             }
         }
@@ -3159,7 +3159,10 @@ impl OpsShell for AwsShell {
 }
 
 /// Format a [`crate::budget_spend::SpendReading`] for the portal's
-/// `cost_mtd_usd` field. Returns `""` (unavailable) when AWS Budgets
+/// `cost_mtd_usd` field: the spend, this month's stop line and the IST date
+/// AWS last refreshed the figure, as `47.32 of $66 (as of 22 Dec)`; the page
+/// puts the `$` in front (2026-12-24: AWS's figure can be two days old, and a
+/// bare amount hid that). Returns `""` (unavailable) when AWS Budgets
 /// `LastUpdatedTime` still points at an earlier UTC billing month so the
 /// console does not display last month's final bill as the new month's MTD.
 pub fn format_mtd_cost_reading(
@@ -3174,7 +3177,17 @@ pub fn format_mtd_cost_reading(
         );
         return String::new();
     }
-    format!("{:.2}", reading.actual_usd)
+    let line = crate::hard_stop_guard::effective_budget_kill_usd(
+        crate::budget_digest::BUDGET_USD,
+        chrono::Datelike::year(&now_utc),
+        chrono::Datelike::month(&now_utc),
+    );
+    let as_of = crate::budget_spend::figure_date_ist(reading.last_updated_unix_secs, now_utc)
+        .map_or_else(
+            || "date unknown".to_string(),
+            |date| format!("as of {}", date.format("%-d %b")),
+        );
+    format!("{:.2} of ${line:.0} ({as_of})", reading.actual_usd)
 }
 
 static AWS_SHELL: tokio::sync::OnceCell<AwsShell> = tokio::sync::OnceCell::const_new();
@@ -3236,13 +3249,43 @@ mod tests {
             actual_usd: 6.25,
             last_updated_unix_secs: Some(jan_4_early),
         };
-        assert_eq!(format_mtd_cost_reading(fresh, jan_4), "6.25");
+        assert_eq!(
+            format_mtd_cost_reading(fresh, jan_4),
+            "6.25 of $54 (as of 4 Jan)"
+        );
 
         let unstamped = crate::budget_spend::SpendReading {
             actual_usd: 4.5,
             last_updated_unix_secs: None,
         };
-        assert_eq!(format_mtd_cost_reading(unstamped, jan_4), "4.50");
+        assert_eq!(
+            format_mtd_cost_reading(unstamped, jan_4),
+            "4.50 of $54 (date unknown)"
+        );
+    }
+
+    /// 2026-12-24: the page showed the amount alone, so a figure two days old
+    /// read as today's and the stop line was nowhere.
+    #[test]
+    fn test_regression_format_mtd_cost_reading_names_the_stop_line_and_the_figures_date() {
+        let at = |day, hour| {
+            chrono::Utc
+                .with_ymd_and_hms(2026, 12, day, hour, 0, 0)
+                .single()
+                .unwrap()
+        };
+        // Refreshed 21 Dec 20:00 UTC, which is 22 Dec in India.
+        // APPROVED: exact test epoch timestamp in f64.
+        #[allow(clippy::cast_precision_loss)]
+        let stamp = at(21, 20).timestamp() as f64;
+        let reading = crate::budget_spend::SpendReading {
+            actual_usd: 47.32,
+            last_updated_unix_secs: Some(stamp),
+        };
+        assert_eq!(
+            format_mtd_cost_reading(reading, at(24, 9)),
+            "47.32 of $66 (as of 22 Dec)"
+        );
     }
 
     // ------------------------------------------------- class MarketHoursGuard

@@ -19,10 +19,15 @@
 //! the NUL-terminated copy of the path the kernel needs; the second window
 //! below pins it at exactly one block per call (a fork plus a parsed `df`
 //! output allocated far more).
+//!
+//! **Added 2026-12-24 (owner Quote 68 step 5):** `CopyDecisionLog::note`, which
+//! the frame drain calls once per packet of a twice-subscribed contract, is a
+//! push into a pre-sized buffer; the third window pins it at zero.
 
 #[global_allocator]
 static ALLOC: dhat::Alloc = dhat::Alloc;
 
+use tickvault_storage::copy_decisions::{CopyDecisionLog, DayDecisions, decode, list_local_files};
 use tickvault_storage::disk_health_watcher::{DiskHealthOutcome, probe_disk_free_bytes};
 use tickvault_storage::wal_applied_watermark::{
     AppliedSink, DURABILITY_SAMPLE_SLOTS, DurabilityLag, applied_watermark,
@@ -113,4 +118,45 @@ fn dhat_rescue_floor_and_durability_lag_are_zero_allocation() {
         answered, PROBES,
         "statvfs answered every probe on the temp dir"
     );
+
+    // Third window: the drain's per-packet copy decision. Three attempts stay
+    // under the hand-off size, so the writer thread sleeps throughout.
+    const NOTES: u64 = 10_000;
+    let folder = dir.join(format!("tv-dhat-copy-decisions-{}", std::process::id()));
+    let mut log = CopyDecisionLog::start(folder.clone(), "dhat");
+    // Its thread opens the day's file at the start, which allocates: let that
+    // finish before the window opens.
+    for _ in 0..200 {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        if list_local_files(&folder).is_ok_and(|files| !files.is_empty()) {
+            break;
+        }
+    }
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let mut noted = 0u64;
+    let (bytes, blocks) = dhat_support::measure_with_phantom_retry(
+        BUDGET_BYTES,
+        BUDGET_BLOCKS,
+        || {},
+        || {
+            for _ in 0..NOTES {
+                log.note(base + noted, noted % 2 == 1);
+                noted += 1;
+            }
+        },
+    );
+    assert!(
+        bytes == BUDGET_BYTES && blocks == BUDGET_BLOCKS,
+        "CopyDecisionLog::note allocated {bytes} bytes / {blocks} blocks over {NOTES} packets; it \
+         runs on the frame drain and must stay a push into a pre-sized buffer"
+    );
+    // Non-vacuity: every verdict was recorded, none fell into a hole.
+    log.close();
+    let mut day = DayDecisions::default();
+    for (_, file) in list_local_files(&folder).expect("listed") {
+        day.add(&decode(&std::fs::read(file).expect("read")).expect("decoded"));
+    }
+    assert_eq!(day.len() as u64, noted);
+    assert!(day.holes.is_empty());
+    let _ = std::fs::remove_dir_all(&folder);
 }

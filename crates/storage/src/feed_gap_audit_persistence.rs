@@ -28,14 +28,15 @@
 //!     gap_end           TIMESTAMP,  -- reconnect, or the shutdown instant
 //!     trading_date_ist  TIMESTAMP,  -- IST midnight of the gap start
 //!     feed              SYMBOL,     -- dhan / ...
-//!     ws_type           SYMBOL,     -- main_feed / depth_20 / depth_200
+//!     ws_type           SYMBOL,     -- main_feed / depth_20 / depth_200 / order_update
 //!     connection_index  LONG,       -- the socket's global slot
 //!     reason            SYMBOL,     -- the close cause slug
 //!     dhan_code         LONG,       -- vendor disconnect code, -1 = none
 //!     instruments_held  LONG,       -- instruments the socket held at the close
 //!     down_secs         LONG,       -- gap_end minus ts, whole seconds
 //!     attempts          LONG,       -- failed dials inside the gap
-//!     open_at_shutdown  BOOLEAN     -- true = closed by shutdown, not a reconnect
+//!     open_at_shutdown  BOOLEAN,    -- true = closed by shutdown, not a reconnect
+//!     silent_secs       LONG        -- quiet seconds BEFORE ts, NULL = not known
 //! ) timestamp(ts) PARTITION BY DAY
 //!   DEDUP UPSERT KEYS(ts, trading_date_ist, feed, ws_type, connection_index);
 //! ```
@@ -92,6 +93,11 @@ pub struct FeedGapRow {
     pub attempts: i64,
     /// `true` when shutdown, not a reconnect, closed the gap.
     pub open_at_shutdown: bool,
+    /// Seconds inside the session with no message on this socket BEFORE the
+    /// gap started, `None` when not known. A socket that still answers pings is
+    /// hung up only after a wait, so the blind spell is this plus
+    /// [`FeedGapRow::down_secs`].
+    pub silent_secs: Option<i64>,
 }
 
 impl FeedGapRow {
@@ -132,13 +138,14 @@ pub const FEED_GAP_AUDIT_COLUMNS: &[(&str, &str)] = &[
     ("down_secs", "LONG"),
     ("attempts", "LONG"),
     ("open_at_shutdown", "BOOLEAN"),
+    ("silent_secs", "LONG"),
 ];
 
 /// The idempotent `CREATE TABLE` DDL, generated from
 /// [`FEED_GAP_AUDIT_COLUMNS`]. Pure (testable without QuestDB).
 #[must_use]
 pub fn feed_gap_audit_create_ddl() -> String {
-    // O(1) EXEMPT: begin — boot-time DDL build over a fixed 12-column list
+    // O(1) EXEMPT: begin — boot-time DDL build over a fixed 13-column list
     let cols = FEED_GAP_AUDIT_COLUMNS
         .iter()
         .map(|(name, ty)| format!("{name} {ty}"))
@@ -164,7 +171,7 @@ pub fn feed_gap_audit_create_ddl() -> String {
 #[must_use]
 pub fn feed_gap_audit_ddl_statements() -> Vec<String> {
     let mut statements = vec![feed_gap_audit_create_ddl()];
-    // O(1) EXEMPT: begin — boot-time DDL build over a fixed 12-column list
+    // O(1) EXEMPT: begin — boot-time DDL build over a fixed 13-column list
     for (col, ty) in FEED_GAP_AUDIT_COLUMNS {
         // The designated timestamp cannot be added after the fact; it exists
         // by construction on any table this code created.
@@ -362,7 +369,13 @@ impl FeedGapAuditWriter {
                 .column_i64("attempts", r.attempts)
                 .context("attempts")?
                 .column_bool("open_at_shutdown", r.open_at_shutdown)
-                .context("open_at_shutdown")?
+                .context("open_at_shutdown")?;
+            if let Some(silent_secs) = r.silent_secs {
+                self.buffer
+                    .column_i64("silent_secs", silent_secs)
+                    .context("silent_secs")?;
+            }
+            self.buffer
                 .at(TimestampNanos::new(r.gap_start_ist_nanos))
                 .context("designated timestamp")?;
             Ok(())
@@ -435,6 +448,7 @@ mod tests {
             instruments_held: 4_990,
             attempts: 2,
             open_at_shutdown: false,
+            silent_secs: Some(17),
         }
     }
 
@@ -563,6 +577,7 @@ mod tests {
             "down_secs=42i",
             "attempts=2i",
             "open_at_shutdown=f",
+            "silent_secs=17i",
         ] {
             assert!(line.contains(part), "missing {part} in {line}");
         }
@@ -571,6 +586,15 @@ mod tests {
                 .ends_with(&r.gap_start_ist_nanos.to_string()),
             "the designated timestamp is the gap START"
         );
+        // A quiet time nobody measured stays NULL, never 0.
+        let mut unknown = FeedGapAuditWriter::for_test();
+        unknown
+            .append_row(&FeedGapRow {
+                silent_secs: None,
+                ..r
+            })
+            .expect("append");
+        assert!(!unknown.buffer_utf8().contains("silent_secs"));
     }
 
     #[test]

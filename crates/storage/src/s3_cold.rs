@@ -127,10 +127,7 @@ impl<W: Write> Write for Sha256Writer<W> {
 /// the run. There is deliberately NO `"prod"` default here: a dev box /
 /// worktree / CI shell without env vars must never write (or overwrite)
 /// objects in the prod cold bucket.
-pub(crate) fn resolve_archive_bucket(
-    configured: &str,
-    environment: Option<&str>,
-) -> Option<String> {
+pub fn resolve_archive_bucket(configured: &str, environment: Option<&str>) -> Option<String> {
     let trimmed = configured.trim();
     if !trimmed.is_empty() {
         return trimmed
@@ -218,6 +215,16 @@ pub(crate) fn classify_existing(
         }
         Some(_) => ExistingObject::Different,
     }
+}
+
+/// What a GetObject into memory gave.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ColdObjectBody {
+    /// The whole object, its length and stored SHA-256 checked.
+    Bytes(Vec<u8>),
+    /// The object is there but in a storage class that must be restored first
+    /// (S3 answered `InvalidObjectState`).
+    Archived,
 }
 
 /// An S3 client bound to the cold bucket.
@@ -485,6 +492,55 @@ impl S3Cold {
         .await
     }
 
+    /// GetObject into memory with `ChecksumMode::Enabled`, refusing more than
+    /// `max_bytes`, a body of another length than announced, and a body that
+    /// does not match the stored full-object SHA-256. Read only. Used to read
+    /// a packed WAL segment back before its marker is written (Quote 68).
+    // TEST-EXEMPT: driven against the stub S3 server by the two `#[tokio::test]`s test_get_bytes_capped_* in unsigned_payload_stub_tests.rs
+    pub(crate) async fn get_bytes_capped(
+        &self,
+        key: &str,
+        max_bytes: u64,
+    ) -> Result<ColdObjectBody> {
+        let sent = self
+            .s3
+            .get_object()
+            .bucket(&self.bucket)
+            .key(key)
+            .checksum_mode(aws_sdk_s3::types::ChecksumMode::Enabled)
+            .send()
+            .await;
+        let resp = match sent {
+            Ok(resp) => resp,
+            Err(err) => {
+                if err
+                    .as_service_error()
+                    .is_some_and(|e| e.is_invalid_object_state())
+                {
+                    return Ok(ColdObjectBody::Archived);
+                }
+                anyhow::bail!(
+                    "S3 GetObject {key}: {}",
+                    aws_sdk_s3::error::DisplayErrorContext(&err)
+                );
+            }
+        };
+        let expected_len = resp.content_length().and_then(|n| u64::try_from(n).ok());
+        let is_composite =
+            resp.checksum_type() == Some(&aws_sdk_s3::types::ChecksumType::Composite);
+        let expected_sha256_b64 = resolve_full_object_sha256(is_composite, resp.checksum_sha256());
+        let mut body = resp.body;
+        collect_chunks_verified(
+            key,
+            &mut body,
+            expected_len,
+            expected_sha256_b64.as_deref(),
+            max_bytes,
+        )
+        .await
+        .map(ColdObjectBody::Bytes)
+    }
+
     /// Hard upper bound on total keys returned by [`Self::list_keys`] (Wave-33 M2).
     pub const MAX_LIST_KEYS: usize = 100_000;
     /// Hard upper bound on ListObjectsV2 pages walked by [`Self::list_keys`] (Wave-33 M2).
@@ -631,6 +687,58 @@ fn resolve_full_object_sha256(is_composite: bool, raw: Option<&str>) -> Option<S
     raw.map(str::trim)
         .filter(|s| !s.is_empty() && !s.contains('-'))
         .map(ToString::to_string)
+}
+
+/// [`write_chunks_into_file`]'s checks for a body kept in memory. The length
+/// is judged before anything is allocated for it.
+async fn collect_chunks_verified<S: ByteChunkSource>(
+    key: &str,
+    source: &mut S,
+    expected_len: Option<u64>,
+    expected_sha256_b64: Option<&str>,
+    max_bytes: u64,
+) -> Result<Vec<u8>> {
+    use sha2::Digest as _;
+    if let Some(len) = expected_len
+        && len > max_bytes
+    {
+        anyhow::bail!("S3 GetObject {key} content_length {len} exceeds byte cap {max_bytes}");
+    }
+    let presize = expected_len
+        .and_then(|n| usize::try_from(n).ok())
+        .unwrap_or(0);
+    let mut hasher = sha2::Sha256::new();
+    let mut out: Vec<u8> = Vec::with_capacity(presize);
+    while let Some(chunk) = source
+        .next_chunk()
+        .await
+        .with_context(|| format!("S3 GetObject body {key}"))?
+    {
+        let len = (out.len() as u64).saturating_add(chunk.len() as u64);
+        if len > max_bytes {
+            anyhow::bail!("S3 GetObject {key} streamed bytes {len} exceed byte cap {max_bytes}");
+        }
+        hasher.update(&chunk);
+        out.extend_from_slice(&chunk);
+    }
+    if let Some(expected) = expected_len
+        && out.len() as u64 != expected
+    {
+        anyhow::bail!(
+            "S3 GetObject {key} length mismatch: got {} bytes, expected content_length {expected}",
+            out.len()
+        );
+    }
+    if let Some(expected_b64) = expected_sha256_b64 {
+        let digest: [u8; 32] = hasher.finalize().into();
+        let actual_b64 = base64_encode(&digest);
+        if actual_b64 != expected_b64 {
+            anyhow::bail!(
+                "S3 GetObject {key} SHA-256 checksum mismatch: got {actual_b64}, expected {expected_b64}"
+            );
+        }
+    }
+    Ok(out)
 }
 
 async fn write_chunks_into_file<S: ByteChunkSource, F: DurableFile>(
@@ -1305,6 +1413,51 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Quote 68: the in-memory read a packed segment is judged on refuses a
+    /// short, a changed and an over-long body.
+    #[tokio::test]
+    async fn test_collect_chunks_verified_checks_length_checksum_and_cap() {
+        use sha2::Digest as _;
+        let payload = b"a packed segment as S3 returns it";
+        let digest: [u8; 32] = sha2::Sha256::digest(payload).into();
+        let sha = base64_encode(&digest);
+        let len = payload.len() as u64;
+        let source = |parts: Vec<&'static [u8]>| ScriptedChunkSource {
+            items: parts
+                .into_iter()
+                .map(|p| Ok(bytes::Bytes::from_static(p)))
+                .collect(),
+        };
+        let mut good = source(vec![&payload[..5], &payload[5..]]);
+        let got = collect_chunks_verified("k", &mut good, Some(len), Some(&sha), len)
+            .await
+            .expect("whole");
+        assert_eq!(got, payload);
+
+        let mut short = source(vec![&payload[..5]]);
+        let e = collect_chunks_verified("k", &mut short, Some(len), Some(&sha), len)
+            .await
+            .expect_err("short");
+        assert!(e.to_string().contains("length mismatch"), "{e}");
+
+        let mut other = source(vec![b"A packed segment as S3 returns it"]);
+        let e = collect_chunks_verified("k", &mut other, Some(len), Some(&sha), len)
+            .await
+            .expect_err("changed");
+        assert!(e.to_string().contains("SHA-256 checksum mismatch"), "{e}");
+
+        let mut announced = source(vec![payload]);
+        let e = collect_chunks_verified("k", &mut announced, Some(len), None, len - 1)
+            .await
+            .expect_err("announced over the cap");
+        assert!(e.to_string().contains("exceeds byte cap"), "{e}");
+        let mut unannounced = source(vec![&payload[..9], &payload[9..]]);
+        let e = collect_chunks_verified("k", &mut unannounced, None, None, len - 1)
+            .await
+            .expect_err("streamed over the cap");
+        assert!(e.to_string().contains("exceed byte cap"), "{e}");
     }
 
     #[test]

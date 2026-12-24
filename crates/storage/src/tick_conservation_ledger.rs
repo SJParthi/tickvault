@@ -71,6 +71,9 @@ impl DaySlot {
 #[derive(Debug)]
 pub struct TickConservationLedger {
     accepted: [DaySlot; LEDGER_DAY_SLOTS],
+    /// `tick_quotes` rows accepted but left in the raw recording only (Quote
+    /// 68 step 5), by the same IST day the accepted row was counted under.
+    kept_in_raw: [DaySlot; LEDGER_DAY_SLOTS],
     not_landed: AtomicU64,
 }
 
@@ -86,6 +89,7 @@ impl TickConservationLedger {
     pub const fn new() -> Self {
         Self {
             accepted: [const { DaySlot::new() }; LEDGER_DAY_SLOTS],
+            kept_in_raw: [const { DaySlot::new() }; LEDGER_DAY_SLOTS],
             not_landed: AtomicU64::new(0),
         }
     }
@@ -97,23 +101,16 @@ impl TickConservationLedger {
         ts_ist_nanos.div_euclid(NANOS_PER_DAY)
     }
 
-    fn slot_for(&self, day: i64) -> &DaySlot {
+    fn slot_in(ring: &[DaySlot; LEDGER_DAY_SLOTS], day: i64) -> &DaySlot {
         // `rem_euclid` is in 0..LEDGER_DAY_SLOTS, so the index is in bounds.
         let index = usize::try_from(day.rem_euclid(LEDGER_DAY_SLOTS as i64)).unwrap_or(0);
-        &self.accepted[index % LEDGER_DAY_SLOTS]
+        &ring[index % LEDGER_DAY_SLOTS]
     }
 
-    /// Counts one `ticks` row appended to the ILP buffer, under the IST day
-    /// of its designated timestamp.
-    ///
-    /// # Performance
-    /// O(1), no allocation, no lock: one division, one relaxed load and one
-    /// relaxed `fetch_add` (plus two stores on a day's first row). Called once
-    /// per accepted tick on the frame drain.
+    /// Adds one row to `day`'s slot of `ring`. O(1), no allocation.
     #[inline]
-    pub fn note_row_appended(&self, ts_ist_nanos: i64) {
-        let day = Self::ist_day_of(ts_ist_nanos);
-        let slot = self.slot_for(day);
+    fn add_row(ring: &[DaySlot; LEDGER_DAY_SLOTS], day: i64) {
+        let slot = Self::slot_in(ring, day);
         let retained_day = slot.day.load(Ordering::Acquire);
         if retained_day != day {
             if day < retained_day {
@@ -125,12 +122,9 @@ impl TickConservationLedger {
         slot.rows.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Rows counted for `day` (an [`TickConservationLedger::ist_day_of`]
-    /// value), or `0` when the slot holds another day. The day is read before
-    /// and after the count, so a slot reset in between reads as `0`. O(1).
-    #[must_use]
-    pub fn accepted_rows_on(&self, day: i64) -> u64 {
-        let slot = self.slot_for(day);
+    /// `day`'s count in `ring`, `0` when the slot holds another day. O(1).
+    fn rows_on(ring: &[DaySlot; LEDGER_DAY_SLOTS], day: i64) -> u64 {
+        let slot = Self::slot_in(ring, day);
         if slot.day.load(Ordering::Acquire) != day {
             return 0;
         }
@@ -139,6 +133,40 @@ impl TickConservationLedger {
             return 0;
         }
         rows
+    }
+
+    /// Counts one `ticks` row appended to the ILP buffer, under the IST day
+    /// of its designated timestamp.
+    ///
+    /// # Performance
+    /// O(1), no allocation, no lock: one division, one relaxed load and one
+    /// relaxed `fetch_add` (plus two stores on a day's first row). Called once
+    /// per accepted tick on the frame drain.
+    #[inline]
+    pub fn note_row_appended(&self, ts_ist_nanos: i64) {
+        Self::add_row(&self.accepted, Self::ist_day_of(ts_ist_nanos));
+    }
+
+    /// Counts one accepted `tick_quotes` row the writer thread left in the raw
+    /// recording only (Quote 68 step 5), under the day its accepted count
+    /// used, so accepted minus kept is what QuestDB should hold. Writer
+    /// thread only, once per such row. O(1), no allocation.
+    pub fn note_row_kept_in_raw(&self, ts_ist_nanos: i64) {
+        Self::add_row(&self.kept_in_raw, Self::ist_day_of(ts_ist_nanos));
+    }
+
+    /// Rows counted by [`Self::note_row_kept_in_raw`] for `day`. O(1).
+    #[must_use]
+    pub fn kept_in_raw_rows_on(&self, day: i64) -> u64 {
+        Self::rows_on(&self.kept_in_raw, day)
+    }
+
+    /// Rows counted for `day` (an [`TickConservationLedger::ist_day_of`]
+    /// value), or `0` when the slot holds another day. The day is read before
+    /// and after the count, so a slot reset in between reads as `0`. O(1).
+    #[must_use]
+    pub fn accepted_rows_on(&self, day: i64) -> u64 {
+        Self::rows_on(&self.accepted, day)
     }
 
     /// Counts `rows` that left the tick buffer without reaching QuestDB
@@ -243,6 +271,30 @@ mod tests {
         l.note_rows_not_landed(0);
         l.note_rows_not_landed(7);
         assert_eq!(l.rows_not_landed(), 12);
+    }
+
+    /// Quote 68 step 5: rows kept in the raw recording only are counted by
+    /// day beside the accepted ones, and never change them.
+    #[test]
+    fn test_note_row_kept_in_raw_and_kept_in_raw_rows_on_count_per_day() {
+        let l = TickConservationLedger::new();
+        assert_eq!(l.kept_in_raw_rows_on(DAY), 0);
+        for _ in 0..3 {
+            l.note_row_appended(ts_on(DAY));
+        }
+        l.note_row_kept_in_raw(ts_on(DAY));
+        l.note_row_kept_in_raw(ts_on(DAY));
+        l.note_row_kept_in_raw(ts_on(DAY + 1));
+        assert_eq!(l.kept_in_raw_rows_on(DAY), 2);
+        assert_eq!(l.kept_in_raw_rows_on(DAY + 1), 1);
+        assert_eq!(l.kept_in_raw_rows_on(DAY + 2), 0);
+        assert_eq!(l.accepted_rows_on(DAY), 3);
+        // The slot is reused by a later day, never added to the older one.
+        let later = DAY + LEDGER_DAY_SLOTS as i64;
+        l.note_row_kept_in_raw(ts_on(later));
+        l.note_row_kept_in_raw(ts_on(DAY));
+        assert_eq!(l.kept_in_raw_rows_on(later), 1);
+        assert_eq!(l.kept_in_raw_rows_on(DAY), 0);
     }
 
     #[test]

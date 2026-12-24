@@ -94,6 +94,23 @@ pub(crate) fn note_data_plan_validity(raw: &str) {
     note_on(raw, today, &LATCH, &READINGS);
 }
 
+/// The data plan's end in words, from the newest readable date; `None` until
+/// one was read. For the health page and the pre-market check's log line.
+#[must_use]
+pub fn data_plan_detail() -> Option<String> {
+    let reading = (*READINGS.borrow())?;
+    let today = Utc::now().with_timezone(&ist_offset()).date_naive();
+    Some(describe_end(reading.ends_on, today))
+}
+
+fn describe_end(ends_on: NaiveDate, today: NaiveDate) -> String {
+    match (ends_on - today).num_days() {
+        days if days < 0 => format!("Dhan data plan ended {ends_on}"),
+        1 => format!("Dhan data plan ends {ends_on} (1 day left)"),
+        days => format!("Dhan data plan ends {ends_on} ({days} days left)"),
+    }
+}
+
 /// Returns the `source` of the line it logged, `None` when it logged nothing.
 fn note_on(
     raw: &str,
@@ -285,12 +302,33 @@ mod tests {
     }
 
     #[test]
+    fn test_data_plan_detail_words_say_the_date_and_the_days() {
+        let end = day(2027, 1, 8);
+        for (today, words) in [
+            (
+                day(2026, 12, 24),
+                "Dhan data plan ends 2027-01-08 (15 days left)",
+            ),
+            (
+                day(2027, 1, 7),
+                "Dhan data plan ends 2027-01-08 (1 day left)",
+            ),
+            (day(2027, 1, 9), "Dhan data plan ended 2027-01-08"),
+        ] {
+            assert_eq!(describe_end(end, today), words);
+        }
+    }
+
+    #[test]
     fn test_note_data_plan_validity_reaches_subscribe_data_plan_readings() {
         // Other tests of this process publish too, so only presence is judged;
         // the value handed on is pinned by the `note_on` test above.
         note_data_plan_validity("2099-01-31 09:37:52.0");
         let held = *subscribe_data_plan_readings().borrow();
         assert!(held.is_some(), "the newest reading is already held");
+        // The words come from that same reading, not from a store of their own.
+        let words = data_plan_detail().unwrap();
+        assert!(words.starts_with("Dhan data plan ends 2"), "{words}");
     }
 
     #[test]

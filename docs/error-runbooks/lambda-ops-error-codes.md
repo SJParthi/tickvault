@@ -103,8 +103,11 @@ wrong; here the thing that **fixes** the box is broken.
 
 `ErrorCode::LambdaAws01ReadCallFailed`. Severity **Medium**.
 
-**Fires when:** `DescribeInstances`, `DescribeAlarms`, `GetMetricData`, or `GetParameter`
-errored. The check that depended on it is **degraded**; nothing was changed.
+**Fires when:** `DescribeInstances`, `DescribeAlarms`, `GetMetricData`, `GetParameter`,
+`DescribeBudget` (month-to-date spend) or `DescribeBudgetActionsForBudget` (AWS's own
+stop) errored. The check that depended on it is **degraded**; nothing was changed.
+Since 2026-12-24 the `error` field carries the AWS error code and message, not only
+"service error".
 
 **Triage:** transient AWS errors self-heal on the next invocation. A
 persistent one is IAM or a throttle — read the `reason` field. A blinded
@@ -128,6 +131,13 @@ alarm in an unintended state, while a failed read only blinds a check.
    leaves an alarm armed overnight (false page) or disarmed all session
    (silent). Check the alarm's `ActionsEnabled` directly.
 3. A failed `StopInstances` means the box **may still be billing**.
+4. A line starting `address_check` (start watchdog, 2026-12-24) means the kept
+   fixed address could not be attached, is attached to something else, or AWS
+   refuses the permission. The last two return an error (and page) only in the
+   08:31 IST run; the other runs only log them. Before 09:00 IST attach it by
+   hand: EC2 console, Elastic IPs, Associate, the tickvault server. After 09:00
+   attach only if the current address is failing (`docs/runbooks/eip-release.md`
+   step A2.5).
 
 ## LAMBDA-CONFIG-01 — a required environment variable is empty
 

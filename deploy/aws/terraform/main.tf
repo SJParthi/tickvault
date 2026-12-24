@@ -26,9 +26,9 @@
 #     was r8g.large) with a gp3 root volume (var default 20 GB = fresh-provision
 #     intent only; the LIVE box keeps its 30 GB root [verified 2026-07-19;
 #     the 2026-07-13 grow to 50 never applied] — gp3 cannot shrink)
-#   - Elastic IP — count-gated on var.enable_eip (DEFAULT false for the 3-month
-#     data-pull: no orders → no Dhan static-IP whitelist need → ~₹430/mo saved.
-#     Flip enable_eip=true before going LIVE with orders; 7-day modify cooldown)
+#   - Elastic IP — kept while var.enable_eip, attached while var.attach_eip
+#     (Quote 68 step 3, docs/runbooks/eip-release.md; real orders need a fixed
+#     address registered with Dhan, 7-day modify cooldown)
 #   - SSM parameters for Dhan credentials, Telegram tokens, QuestDB creds,
 #     instance lock (dual-instance prevention — see crates/core/src/instance_lock.rs)
 #   - SNS topic for CRITICAL alerts → 4-channel fan-out (SMS+Telegram+Email+Connect)
@@ -105,9 +105,9 @@ resource "aws_subnet" "public" {
 
   # Auto-assign a public IP on launch so a FRESH instance is reachable without a
   # static EIP. Note this is a LAUNCH-TIME ENI attribute: it applies to newly
-  # launched instances only, which is why the 2026-07-19 finding (the live ENI can
-  # never mint an ephemeral IP after a stop/modify/start) does not contradict it —
-  # and why an EIP release is only safe bundled with a recreate.
+  # launched instances only. The server launched before it (replaced by
+  # 2026-08-12) never got one; the current server does (its interface has
+  # associatePublicIpAddress = True, read live 2026-12-24).
   map_public_ip_on_launch = true
 
   tags = {
@@ -276,6 +276,9 @@ resource "aws_iam_role_policy" "tv_instance" {
           #   - holiday-stop-date (holiday-gate intentional stop marker)
           #   - drain-hold (post-close drain hold heartbeat)
           #   - keep-alive-until (day-repair extension marker)
+          #   - deploy/binary-git-sha (the running build, right after a put-back)
+          #   - feed-address-status (Quote 68 step 3: whether Dhan accepts
+          #     this server's public address; read by the start watchdog)
           "arn:aws:ssm:${var.aws_region}:${data.aws_caller_identity.current.account_id}:parameter/tickvault/${var.environment}/instance-lock",
           "arn:aws:ssm:${var.aws_region}:${data.aws_caller_identity.current.account_id}:parameter/tickvault/${var.environment}/instance-lock-*",
           "arn:aws:ssm:${var.aws_region}:${data.aws_caller_identity.current.account_id}:parameter/tickvault/${var.environment}/dhan/access-token",
@@ -283,6 +286,8 @@ resource "aws_iam_role_policy" "tv_instance" {
           "arn:aws:ssm:${var.aws_region}:${data.aws_caller_identity.current.account_id}:parameter/tickvault/${var.environment}/holiday-stop-date",
           "arn:aws:ssm:${var.aws_region}:${data.aws_caller_identity.current.account_id}:parameter/tickvault/${var.environment}/drain-hold",
           "arn:aws:ssm:${var.aws_region}:${data.aws_caller_identity.current.account_id}:parameter/tickvault/${var.environment}/keep-alive-until",
+          "arn:aws:ssm:${var.aws_region}:${data.aws_caller_identity.current.account_id}:parameter/tickvault/${var.environment}/deploy/binary-git-sha",
+          "arn:aws:ssm:${var.aws_region}:${data.aws_caller_identity.current.account_id}:parameter/tickvault/${var.environment}/feed-address-status",
         ]
       },
       {
@@ -546,15 +551,17 @@ resource "aws_instance" "tv_app" {
   }
 }
 
-# Elastic IP — count-gated on var.enable_eip (DEFAULT 0 for the 3-month
-# data-pull; no orders → no Dhan static-IP whitelist need → ~₹430/mo saved).
-# Flip enable_eip=true before going LIVE with orders to provision + register
-# a stable IP with Dhan. Reversible one-line change — matches the
-# operator_phone count-gate pattern in sns-subscriptions.tf.
+# The one fixed public address (Elastic IP). Two switches (owner Quote 68
+# step 3, 2026-12-24, docs/runbooks/eip-release.md):
+#   enable_eip  keeps it allocated to this account; false releases it for good.
+#   attach_eip  attaches it to the server; false leaves the server on the
+#               random address AWS gives it at each start.
+# The attachment is its own resource below. `instance` must never come back on
+# aws_eip: removing it here does NOT detach the address (terraform reports "no
+# changes"), so the setting would say one thing and AWS another.
 resource "aws_eip" "tv_app" {
-  count    = var.enable_eip ? 1 : 0
-  domain   = "vpc"
-  instance = aws_instance.tv_app.id
+  count  = var.enable_eip ? 1 : 0
+  domain = "vpc"
 
   tags = {
     Name = "tv-${var.environment}-eip"
@@ -563,6 +570,38 @@ resource "aws_eip" "tv_app" {
   lifecycle {
     prevent_destroy = true
   }
+}
+
+# The attachment. On a morning when Dhan refuses the random address the
+# start-watchdog Lambda (mode address_check) attaches the kept one by itself;
+# with attach_eip = false terraform does not know about that attachment and
+# leaves it alone.
+resource "aws_eip_association" "tv_app" {
+  count               = var.enable_eip && var.attach_eip ? 1 : 0
+  allocation_id       = aws_eip.tv_app[0].id
+  instance_id         = aws_instance.tv_app.id
+  allow_reassociation = true
+
+  # AWS never reports allow_reassociation back, so an imported association
+  # reads as changed and would be REPLACED (detached and attached again) on
+  # the running server. prevent_destroy makes any other forced replace fail
+  # the plan instead. REMOVE prevent_destroy in the change that sets
+  # attach_eip = false, or that plan fails too. It does not stop a plain
+  # revert: deleting this block deletes the guard with it (use the `removed`
+  # block of docs/runbooks/eip-release.md §2).
+  lifecycle {
+    ignore_changes  = [allow_reassociation]
+    prevent_destroy = true
+  }
+}
+
+# Takes over the attachment AWS already has, without touching it. Read the id
+# live just before the merge (aws ec2 describe-addresses, AssociationId): a
+# stale id makes every plan fail. DELETE this block in the change that sets
+# attach_eip = false: with the association gone, every later plan would fail.
+import {
+  to = aws_eip_association.tv_app[0]
+  id = "eipassoc-018c7b6e85a05be27"
 }
 
 # ---------------------------------------------------------------------------

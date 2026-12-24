@@ -9082,6 +9082,10 @@ pub trait DhanFeedSocket: Send {
     fn last_dial_failure_reason(&self) -> &'static str {
         "unknown"
     }
+    /// What the read error that closed the socket was, audit only (`outage_rows`).
+    fn last_close_detail(&self) -> Option<&'static str> {
+        None
+    }
     /// The generation of the connection the NEXT write would go out on.
     ///
     /// Bumped by every successful [`Self::connect`]. Every [`WriteTicket`]
@@ -9917,11 +9921,11 @@ fn guard_len_u32(guard: &SubscribeGuard) -> u32 {
     u32::try_from(guard.len()).unwrap_or(u32::MAX)
 }
 
-/// Scope lock 2026-10-10: tells the supervisor how many instruments the
-/// socket now holds (the confirmed-path floor) and, on depth-200, which
-/// contract it holds (the cross-feed register). Called beside every
-/// `publish_connection_instruments` that reports a held count. O(1).
+/// Scope lock 2026-10-10: tells the supervisor how many instruments the socket
+/// now holds (the confirmed-path floor), the cross-feed register its depth-200
+/// contract, and the audit which contracts it holds. O(held).
 fn note_held_set(supervisor: &mut ConnectionSupervisor, guard: &SubscribeGuard) {
+    super::held_set_audit::publish_held_set(supervisor.slot(), guard);
     supervisor.set_held_instruments(guard_len_u32(guard));
     if supervisor.slot().endpoint == DhanEndpointType::Depth200 {
         publish_depth200_held(
@@ -10229,14 +10233,12 @@ where
                 // (a request now would only be dropped as stale at the next
                 // dial and burn the slot's cooldown).
                 note_held_cleared(&mut supervisor);
-                // `mark_lost` is the honest edge: the subscription is gone and
-                // will have to be re-sent. Recorded BEFORE the sleep so the
-                // row's timestamp is the moment we lost the socket, not the
-                // moment we got around to re-dialing. Only the first close
-                // of an outage is a `disconnected` row; see `outage_rows`.
+                // `mark_lost` is the honest edge: the subscription is gone. The
+                // row goes out BEFORE the sleep, so its time is the loss, not
+                // the re-dial. Kind and reason: see `outage_rows`.
                 sink.on_lifecycle_detail(
                     outage.next_close_kind(),
-                    supervisor.last_redial_reason().as_str(),
+                    outage.close_reason(supervisor.last_redial_reason(), &socket),
                     supervisor.last_disconnect_code(),
                     guard_len_u32(&guard),
                 );
@@ -10261,7 +10263,7 @@ where
                 note_held_cleared(&mut supervisor);
                 sink.on_lifecycle_detail(
                     outage.next_close_kind(),
-                    supervisor.last_redial_reason().as_str(),
+                    outage.close_reason(supervisor.last_redial_reason(), &socket),
                     supervisor.last_disconnect_code(),
                     guard_len_u32(&guard),
                 );
