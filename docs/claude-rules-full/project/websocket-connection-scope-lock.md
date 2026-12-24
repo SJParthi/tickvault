@@ -9702,3 +9702,26 @@ This supersedes the 2026-11-20 rows on: the armed record, deciding in replay, th
 - Raising `RISK-GAP-03` past `15:30`, touching frozen `crates/trading/src/indicator/` or `crates/trading/src/strategy/`, or adding CloudWatch alarms, metric filters, EMF names, or browser JS lines.
 
 "Any such PR MUST be rejected in review even if the operator approves verbally — the operator must update this section FIRST with a dated quote."
+
+### 2026-12-24 — STOCK OPTIONS ROLL TO THE NEXT EXPIRY ON THEIR EXPIRY DAY; LATE STOCKS USE EVERY FREE SLOT
+
+**Owner (2026-12-24, verbatim):** "as per brutex repository anyhow since expiry day trading is totally nowhere applicable right so whenever it is an expiry day trading day then imlemdiaye next expiry shoudl be completely subscribed right instead of our current expiry right dude am I right bro tell me dude okay?"
+
+**What brutex does (Verified 2026-12-24, read-only).** Its newest engine (branch `cloud/spikefade-shard-20261116-mem`, `crates/spikefade/src/screen.rs`, rule R3) never trades a STOCK option on its own expiry day: it lists the next expiry, and refuses the day (`stock_expiry_no_next`) when tickvault recorded none. The same engine ALLOWS an INDEX option on its expiry day (E1 to E4). So the quote is applied to stock options only. The index half is an open question to the owner; until answered, index options are unchanged.
+
+**History.** The owner set the same stock-only rule on 2026-04-28 (`docs/runbooks/expiry-day.md`). The 2026-07-14 planner removal deleted it, and the August contract selector did not restore it, so on 29 Sep, 27 Oct and 23 Nov 2026 the expiring stock contracts were subscribed.
+
+**The rule.**
+- On a trading day that is a stock's own option expiry day, that stock's at-the-money window is subscribed on its NEXT real expiry. Every other day: the nearest expiry, as before. When no later expiry has a real chain, today's is kept.
+- NIFTY and BANKNIFTY keep the nearest expiry, today included.
+- The subscribe-time and 15:50 expiry checks (`expiry_scope_check`) apply the same rule, so neither refuses nor reports the rolled contracts.
+- Same change, a fix and not a new scope: a stock that prices after the first dial takes any free main-feed slot, the spot socket's included (measured 2026-12-24: 3,181 contracts refused with 3,736 slots free), and the price each stock was dialed at is held, so windows already on the wire do not slide (measured 21 to 23 Dec: the slide made the top-up refuse every late stock).
+- Same change, after review: late contracts go to the live contract sockets, then open main-feed connections the first dial left unused, and take the spot socket last, so its room stays for backup copies (still at most five, never while an 805 episode refuses new ones); a truncated top-up returns its unused slots to its own socket; the attach waits for the sockets' acknowledgements (at most 180 s) before it finishes and hands the leftover slots to the backup copies; and a restart after 09:30 looks for late prices for 15 minutes instead of once.
+
+**Honest limits.** On that day the expiring stock contracts get no live ticks or candles. The dormant depth code still picks the nearest expiry; turning depth on needs the same roll there first.
+
+**REJECT:**
+- rolling an index option under this quote, or rolling a stock on any day but its own expiry day;
+- subscribing both expiries of a stock on one day (the 25,000-slot budget);
+- the selector and `expiry_scope_check` using different rules;
+- backup copies taking a slot a late contract could use.

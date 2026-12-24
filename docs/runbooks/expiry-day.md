@@ -64,6 +64,12 @@ branch of the planner.
 1. **Boot-time stock F&O subscribe** (Phase 1 before 09:00 IST)
 2. **09:13 IST Phase 2 dispatch** (with finalized 09:12 close prices)
 
+**Live again since 2026-12-24** (scope lock, same date; lost with the planner on
+2026-07-14): `dhan_contract_universe::current_stock_expiry` in the selector and
+`expiry_scope_check::expiry_rank` in the check. Stocks only; indices keep the
+nearest expiry. Test:
+`stock_options_roll_to_the_next_expiry_on_their_expiry_day_and_index_does_not`.
+
 **Implementation pointers (RETIRED — PR-C3 2026-07-14):**
 - Helper: `subscription_planner::select_stock_expiry_with_rollover` — the
   planner module was DELETED with the Dhan instrument chain (operator

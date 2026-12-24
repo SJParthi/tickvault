@@ -197,6 +197,10 @@ const BUDGET: &[(&str, usize)] = &[
     // drain_frame_post after the hand-offs on every frame kind. Paired behaviour
     // test (same file): `test_regression_b3_drain_records_the_post_frame_stage_after_the_hand_offs`.
     ("dhan_feed_stack/tests/b3_post_frame_tests.rs", 3),
+    // 2026-12-24: the attach needs a live pool, so its use of the free slots and
+    // the frozen dial prices is pinned by source. Paired behaviour test (same
+    // file): `test_regression_late_contracts_use_the_spot_sockets_free_slots_last`.
+    ("dhan_feed_stack/tests/late_contract_slots_tests.rs", 1),
     ("dhan_live_crossverify.rs", 7),
     ("dhan_live_crossverify_boot.rs", 8),
     ("dhan_live_universe.rs", 18),

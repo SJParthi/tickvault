@@ -118,7 +118,8 @@ fn test_session_plan_calendar_and_muhurat() {
         SessionPlan::Unknown("calendar_invalid_date")
     );
     assert_eq!(
-        SessionPlan::for_day(Some(&cal), at(365, 0, 0)),
+        // Past every year the real calendar lists (2028-11-01).
+        SessionPlan::for_day(Some(&cal), at(730, 0, 0)),
         SessionPlan::Unknown("calendar_stale_or_empty")
     );
     config.nse_holidays.clear();

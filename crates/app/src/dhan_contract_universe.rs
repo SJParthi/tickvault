@@ -748,6 +748,9 @@ pub struct ContractSelection {
     /// on a live expiry that is not the current one, expired, or unknown to the
     /// contract file. 0 on a healthy day: the selector cannot pick one.
     pub refused_off_expiry: usize,
+    /// The spot price (paise) each underlying was centred on, by symbol. The
+    /// attach keeps the dialed values and hands them back to later selections.
+    pub spot_used: HashMap<String, i64>,
 }
 
 /// Maps a master row's `EXCH_ID` to the derivative segment we subscribe.
@@ -993,7 +996,7 @@ pub fn select_contract_universe(
     // same window for every underlying: an asymmetric selection where early
     // stocks got 25 strikes and late ones got 3 would be a silent, ordering-
     // dependent bias in what the strategy can see.
-    let ladders = build_ladders(&stock_opt, spot_paise, &mut out);
+    let ladders = build_ladders(&stock_opt, spot_paise, today_ymd, &mut out);
     let remaining = capacity.saturating_sub(picked.len());
     match fit_atm_window(&ladders, remaining) {
         Some(window) => {
@@ -1275,6 +1278,30 @@ fn nearest_expiry(contracts: &[Contract<'_>]) -> (Option<u32>, usize) {
     (None, skipped)
 }
 
+/// The expiry to subscribe for ONE stock's options today.
+///
+/// The nearest real expiry AFTER today, so on the stock's own expiry day the
+/// subscription moves to the next expiry (owner, 2026-12-24, recorded in the
+/// scope lock "2026-12-24 — STOCK OPTIONS ROLL TO THE NEXT EXPIRY ON THEIR
+/// EXPIRY DAY"; the same rule the owner set on 2026-04-28 and the 2026-07-14
+/// planner removal lost). brutex never trades a stock option on its own expiry
+/// day and refuses the day when no next-expiry data was recorded.
+///
+/// When no later expiry carries a real chain, today's is kept: some data beats
+/// none. Index options do not use this (they keep their nearest expiry, today
+/// included). O(contracts of the underlying), cold.
+fn current_stock_expiry(contracts: &[Contract<'_>], today_ymd: u32) -> (Option<u32>, usize) {
+    let later: Vec<Contract<'_>> = contracts
+        .iter()
+        .filter(|c| c.expiry_ymd > today_ymd)
+        .copied()
+        .collect();
+    match nearest_expiry(&later) {
+        (Some(expiry), skipped) => (Some(expiry), skipped),
+        (None, _) => nearest_expiry(contracts),
+    }
+}
+
 /// One underlying's current-expiry option ladder, positioned at ATM.
 struct Ladder<'a> {
     /// Distinct strikes of the current expiry, ascending.
@@ -1343,6 +1370,7 @@ impl<'a> Ladder<'a> {
 fn build_ladders<'a>(
     stock_opt: &HashMap<&'a str, UnderlyingBucket<'a>>,
     spot_paise: &HashMap<String, i64>,
+    today_ymd: u32,
     out: &mut ContractSelection,
 ) -> Vec<Ladder<'a>> {
     let mut ladders = Vec::with_capacity(stock_opt.len());
@@ -1363,7 +1391,7 @@ fn build_ladders<'a>(
             out.underlyings_without_spot += 1;
             continue;
         }
-        let (expiry, skipped) = nearest_expiry(&bucket.options);
+        let (expiry, skipped) = current_stock_expiry(&bucket.options, today_ymd);
         out.expiries_skipped_as_stubs += skipped;
         let Some(expiry) = expiry else {
             continue;
@@ -2297,6 +2325,11 @@ pub async fn load_contract_universe(
     today_ymd: u32,
     today_ist_nanos: i64,
     capacity: usize,
+    // The price each underlying's window was already dialed at (empty before
+    // the dial). It WINS over a newer price, so an at-the-money window that is
+    // on the wire never slides, and what a later selection adds is only the
+    // options of underlyings that had no price before.
+    dialed_spots: &HashMap<String, i64>,
 ) -> ContractSelection {
     let contracts = match read_contract_artifact(date_ist) {
         Ok(c) => c,
@@ -2381,7 +2414,8 @@ pub async fn load_contract_universe(
     let mut prices = fetch_spot_prices_backstop(questdb, today_ist_nanos, from_ram).await;
     let from_questdb = prices.len();
     prices.extend(ram);
-    let spot = spot_paise_by_symbol(&symbols, &prices);
+    let mut spot = spot_paise_by_symbol(&symbols, &prices);
+    hold_dialed_spots(&mut spot, dialed_spots);
 
     let rows: Vec<MasterRow> = contracts.iter().map(ContractRow::to_master_row).collect();
     let mut selection = select_contract_universe(&rows, &spot, today_ymd, capacity);
@@ -2402,6 +2436,7 @@ pub async fn load_contract_universe(
     // Carried on the selection rather than logged here alone, so the pure
     // classifier below can tell the two failures apart without re-reading I/O.
     selection.spot_rows_available = prices.len();
+    selection.spot_used.clone_from(&spot);
 
     // Publish the contract -> underlying/family mapping the ranking layer reads
     // per tick. Built HERE because this is the one place that holds BOTH inputs
@@ -2561,6 +2596,18 @@ pub async fn load_contract_universe(
     );
     record_contract_spot_coverage(&selection);
     selection
+}
+
+/// Puts back the price each already-dialed underlying was centred on.
+///
+/// Measured live 2026-12-21 to 23: between the 09:08 dial and 09:15 prices
+/// moved, hundreds of dialed windows slid by a strike or two, the late top-up
+/// saw more new contracts than its budget and refused ALL of them, so the
+/// stocks that priced late had no options all day. O(dialed), cold.
+fn hold_dialed_spots(spot: &mut HashMap<String, i64>, dialed: &HashMap<String, i64>) {
+    for (underlying, paise) in dialed {
+        spot.insert(underlying.clone(), *paise);
+    }
 }
 
 /// Reads each underlying's LAST price today from `ticks`, keyed on the I-P1-11
@@ -3371,7 +3418,7 @@ mod tests {
         stock_opt.insert("RELIANCE", bucket);
 
         let mut sel = ContractSelection::default();
-        let ladders = build_ladders(&stock_opt, &spot("RELIANCE", 1000), &mut sel);
+        let ladders = build_ladders(&stock_opt, &spot("RELIANCE", 1000), 0, &mut sel);
         assert!(!ladders.is_empty(), "the fixture must produce a ladder");
 
         for ladder in &ladders {
@@ -3391,6 +3438,121 @@ mod tests {
             );
         }
     }
+    /// One stock's chain at `expiry`: strikes 900..=1100 by 10, both legs.
+    fn chain_at(first_id: u64, underlying: &str, expiry: u32) -> Vec<MasterRow> {
+        (0..=20_i64)
+            .flat_map(|k| {
+                let id = first_id + (k as u64) * 2;
+                [(id, OptionLeg::Call), (id + 1, OptionLeg::Put)].map(|(id, leg)| {
+                    contract(
+                        id,
+                        InstrumentClass::StockOption,
+                        "NSE",
+                        underlying,
+                        expiry,
+                        900 + k * 10,
+                        leg,
+                    )
+                })
+            })
+            .collect()
+    }
+
+    /// Owner, 2026-12-24: on a stock's own expiry day its NEXT expiry is
+    /// subscribed; the day before keeps the current one; with no later real
+    /// chain today's is kept; an index keeps today's expiry.
+    #[test]
+    fn stock_options_roll_to_the_next_expiry_on_their_expiry_day_and_index_does_not() {
+        const DAY: u32 = 20261229;
+        const NEXT: u32 = 20270128;
+        let spot: HashMap<String, i64> = [("SBIN".to_owned(), 100_000_i64)].into_iter().collect();
+        let mut rows = chain_at(1, "SBIN", DAY);
+        rows.extend(chain_at(101, "SBIN", NEXT));
+        let mut index = chain_at(201, "NIFTY", DAY);
+        index.extend(chain_at(301, "NIFTY", NEXT));
+        for r in &mut index {
+            r.class = InstrumentClass::IndexOption;
+        }
+        rows.extend(index);
+        let ids = |today: u32| -> (Vec<u64>, usize) {
+            let sel = select_contract_universe(&rows, &spot, today, 25_000);
+            let mut ids: Vec<u64> = sel.instruments.iter().map(|i| i.security_id).collect();
+            ids.sort_unstable();
+            (ids, sel.stock_options)
+        };
+        let (on_day, stock) = ids(DAY);
+        assert_eq!(stock, 42);
+        assert!(
+            on_day
+                .iter()
+                .all(|id| (101..=142).contains(id) || (201..=242).contains(id))
+        );
+        let (day_before, _) = ids(20261228);
+        assert!(
+            day_before
+                .iter()
+                .all(|id| (1..=42).contains(id) || (201..=242).contains(id))
+        );
+        // Only a stub (3 legs) beyond today: today's chain is kept.
+        let mut thin = chain_at(1, "SBIN", DAY);
+        thin.extend(chain_at(101, "SBIN", NEXT).into_iter().take(3));
+        let sel = select_contract_universe(&thin, &spot, DAY, 25_000);
+        assert_eq!(sel.stock_options, 42);
+        assert!(sel.instruments.iter().all(|i| i.security_id <= 42));
+    }
+
+    /// Regression, live 2026-12-21 to 23: a price that moved after the dial
+    /// slid the window, and the slid strikes made the late top-up refuse every
+    /// late stock. With the dialed price held, the only new contracts are the
+    /// late stock's own.
+    #[test]
+    fn test_regression_held_dialed_spots_make_late_stocks_the_only_delta() {
+        const DAY: u32 = 20261224;
+        let mut rows = Vec::new();
+        for (n, name) in ["AAA", "BBB"].iter().enumerate() {
+            rows.extend((0..200_i64).flat_map(|k| {
+                let id = 10_000 * (n as u64 + 1) + (k as u64) * 2;
+                [(id, OptionLeg::Call), (id + 1, OptionLeg::Put)].map(|(id, leg)| {
+                    contract(
+                        id,
+                        InstrumentClass::StockOption,
+                        "NSE",
+                        name,
+                        20261229,
+                        500 + k * 5,
+                        leg,
+                    )
+                })
+            }));
+        }
+        let dialed: HashMap<String, i64> = [("AAA".to_owned(), 100_000_i64)].into_iter().collect();
+        let first = select_contract_universe(&rows, &dialed, DAY, 25_000);
+        // 09:15: AAA jumped 6 strikes, BBB printed for the first time.
+        let mut now: HashMap<String, i64> = [
+            ("AAA".to_owned(), 103_000_i64),
+            ("BBB".to_owned(), 100_000_i64),
+        ]
+        .into_iter()
+        .collect();
+        let have: HashSet<u64> = first.instruments.iter().map(|i| i.security_id).collect();
+        let delta = |spot: &HashMap<String, i64>| -> Vec<u64> {
+            select_contract_universe(&rows, spot, DAY, 25_000)
+                .instruments
+                .iter()
+                .map(|i| i.security_id)
+                .filter(|id| !have.contains(id))
+                .collect()
+        };
+        assert!(
+            delta(&now).iter().any(|id| *id < 20_000),
+            "the bug: AAA slid"
+        );
+        hold_dialed_spots(&mut now, &dialed);
+        let held = delta(&now);
+        assert_eq!(held.len(), 102, "one late stock, ATM +/- 25, both legs");
+        assert!(held.iter().all(|id| *id >= 20_000));
+    }
+
     #[test]
     fn stock_options_take_the_atm_window_both_legs() {
         let rows = stock_ladder("RELIANCE");

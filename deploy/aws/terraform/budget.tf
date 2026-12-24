@@ -265,7 +265,12 @@ resource "aws_budgets_budget" "tv_monthly" {
   #   without downgrading r8g.large / 150 GB gp3 / EIP or dropping any failure-mode
   #   monitoring (funded by CloudWatch sparse > 0 filters, EMF 23->9, and errcode
   #   alarm consolidation in the same change).
-  limit_amount      = "54"
+  # 2026-12-24 (operator Quote 67, daily-universe §0): December 2026 only, $54 -> $66,
+  #   so the box records the last four trading days ($47.32 spent, about $63
+  #   expected; the month passes $54 even with the box off). On or after
+  #   1 January 2027 this returns to "54" (the lockstep guard fails every PR
+  #   until it does; the guard Lambda clamps January to $54 by itself).
+  limit_amount      = "66"
   limit_unit        = "USD"
   time_unit         = "MONTHLY"
   time_period_start = "2026-05-01_00:00"

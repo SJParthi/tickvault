@@ -857,6 +857,41 @@ resource "aws_s3_bucket_lifecycle_configuration" "tv_cold" {
       storage_class = "GLACIER_IR"
     }
 
+    # Operator Quote 68 (2026-12-24): older than 120 days, on to Deep Archive.
+    # 120 keeps the 90-day Glacier Instant minimum. Kept forever; reading one
+    # back needs a restore first (about 12 hours).
+    transition {
+      days          = 120
+      storage_class = "DEEP_ARCHIVE"
+    }
+
+    noncurrent_version_transition {
+      noncurrent_days = 1
+      storage_class   = "GLACIER_IR"
+    }
+
+    noncurrent_version_transition {
+      noncurrent_days = 120
+      storage_class   = "DEEP_ARCHIVE"
+    }
+  }
+
+  # Operator Quote 68 (2026-12-24): the saved tables (ticks, quotes, order
+  # book, candles) move to Glacier Instant Retrieval after 1 day instead of
+  # 30. Readable at once, never Deep Archive, nothing deleted.
+  rule {
+    id     = "questdb-partitions-glacier-ir"
+    status = "Enabled"
+
+    filter {
+      prefix = "questdb-partitions/"
+    }
+
+    transition {
+      days          = 1
+      storage_class = "GLACIER_IR"
+    }
+
     noncurrent_version_transition {
       noncurrent_days = 1
       storage_class   = "GLACIER_IR"

@@ -4040,3 +4040,40 @@ Owner wrote (2026-12-14), verbatim, typos preserved:
 - Dropping any KEPT failure mode, loss counter, or `ErrorCode` filter from paging, or trimming local `/metrics`.
 - Raising the standing stop line above $54 without a fresh dated quote, or weakening October ($185) / November ($140) historical guard checks.
 - Packing any CloudWatch metric filter pattern over 900 chars or pushing any log group past the 95-filter safety ceiling.
+
+#### Quote 67 (2026-12-24, ~14:15 IST) — DECEMBER 2026 ONLY: THE STOP LINE MOVES $54 → $66 SO THE LAST FOUR TRADING DAYS ARE RECORDED; ₹5,000 STAYS THE LIMIT FROM JANUARY 2027 (preserve EXACTLY)
+
+Owner wrote (2026-12-24), verbatim, typos kept: "see its simplw dude even including gst after conevrsion from. ussd to inr also it hsdu lneevr evr cross mroe than 5k per mpnth ddue opklay?" Then, asked "Should I keep the server on for the last four trading days of December, for about ₹350 more?" with the figures below: "yes keep it dude atekast starting jan mon th 2027 can ti be alwyas inside with 5k inr that too alwyas after considerg all oru newre requiemenets fucntionlaities scenarios and evryhtign as well dude okay?"
+
+What he was shown (one Cost Explorer read, $0.01, 24 December; estimates at ₹92.19/USD with GST): $47.32 spent to the morning of 24 December; a closed day costs about $1.33 and a trading day about $2.30; $54 is crossed on Monday 28 December. Server stopped from the 28th: about $59.20 (₹5,460). Server on every trading day: about $63.05 (₹5,810). So the stop saves about ₹350 and loses up to four sessions, the 29 December stock expiry included.
+
+**What this changes, and nothing else:** `DECEMBER_2026_KILL_USD` = **$66** and the native `limit_amount` = **"66"**, for December 2026 (UTC month) only. From 1 January 2027 the standing line is $54 (Quote 66) again: the code clamp enforces it by itself, and the native `limit_amount` returns to **"54"** on or after 1 January.
+
+**January is not solved by the line alone.** At December's daily costs January is about ₹5,600, and stored data adds about ₹160 to ₹210 a month to every later bill, so the $54 stop would fire near the end of the month. Savings with no tick loss must land first, each with its own dated owner decision.
+
+##### What violates Quote 67 (REJECT)
+- Any month other than December 2026 above $54 without a fresh dated quote, or treating $66 as standing.
+- Leaving the native `limit_amount` at "66" into January 2027, or a native stop below $66 during December 2026.
+- Changing instance, disk, IOPS, throughput, storage classes, retention or the fixed address under Quote 67.
+- Calling $66 the expected bill: it is a ceiling.
+
+#### Quote 68 (2026-12-24, ~14:30 IST) — SAVINGS STEPS 1 TO 5 FOR 2027: CHEAPER STORAGE FROM DAY 1, OLD RAW RECORDINGS TO DEEP ARCHIVE, NO FIXED ADDRESS WHILE THE SERVER IS OFF, TIGHTER PACKING, ONE COPY OF THE ORDER BOOK AND REPEAT QUOTES (preserve EXACTLY)
+
+Owner wrote (2026-12-24), verbatim, typos kept: "show me the under 5k plan for 2027 see nothign shodul never evr be missed or becoem wrong dude okay?" He was shown the seven-step table below as estimates and asked "Shall I start steps 1 to 5, with the internet address test this weekend?". He answered "Start steps 1 to 5", then "not weekedn do everythign now dude okay?"
+
+| Step | What Quote 68 authorizes |
+|---|---|
+| 1 | `questdb-partitions/` in `tv-<env>-cold` moves to Glacier Instant Retrieval after 1 day (was 30). Readable at once, nothing deleted. Replaces Quote 53's "stays STANDARD" row and its `questdb-partitions/` transition REJECT clause |
+| 2 | `raw-frames/` older than 120 days moves to Glacier Deep Archive (kept forever, about 12 hours to read back). Replaces Quote 53's Deep Archive REJECT clause for `raw-frames/` only. It also records the live 1-day Glacier Instant rule for `raw-frames/` |
+| 3 | The fixed public address (Elastic IP) is given up while no real orders are placed (Quote 10 stands), in this order: detach it after the close, prove on more than one new address that server management, the token and every Dhan socket connect, then release it. Undone by attaching it again if any check fails |
+| 4 | Raw recordings are packed tighter for S3. The bytes read back must equal the recorded bytes, and the local file is deleted only after that check and the verified copy, as today |
+| 5 | `market_depth_book` and `tick_quotes` stop being stored a second time, after full recorded days are rebuilt from `raw-frames/` and match the stored tables exactly. Until that proof is recorded here, both tables are written and exported as today. Brutex then no longer gets these two tables as daily files (changes Quote 60's table list for these two only) |
+
+Estimate, not a bill (₹92.19/USD, GST included): 2027 months of about ₹4,060 to ₹4,760 with all seven steps, against ₹5,770 rising to ₹8,100 with none. Steps 6 (Groww leftovers and similar alarms) and 7 (smaller disk) were shown and are NOT approved.
+
+##### What violates Quote 68 (REJECT)
+- Any S3 expiration, delete or versioning change, or Deep Archive for anything but `raw-frames/` older than 120 days.
+- Detaching or releasing the address between 08:00 and 15:52 IST on a session day, or releasing it before the checks in step 3 passed on more than one address.
+- A packed recording whose content was not read back and compared, or a reader that cannot read the older `.gz` files.
+- Stopping either table before its rebuild proof is recorded here, or dropping rows already stored.
+- Steps 6 or 7, or any instance, disk, IOPS, throughput or stop-line change, under Quote 68.
