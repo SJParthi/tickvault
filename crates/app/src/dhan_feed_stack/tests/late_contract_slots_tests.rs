@@ -256,8 +256,8 @@ fn the_settle_wait_is_bounded_and_starts_over() {
     assert!(!wait.keep_waiting(false, true, t0));
     assert!(wait.keep_waiting(true, true, t0));
     assert!(wait.keep_waiting(true, false, at(10)));
-    assert!(wait.keep_waiting(true, false, at(189)));
-    assert!(!wait.keep_waiting(true, false, at(190)));
+    assert!(wait.keep_waiting(true, false, at(179)));
+    assert!(!wait.keep_waiting(true, false, at(180)));
     // Four stocks price on four polls in a row: each new top-up gets the
     // whole wait, however long ago the first one went out.
     for poll in 4..8 {
