@@ -700,6 +700,7 @@ fn main() -> Result<()> {
         .context("failed to build the tokio runtime")?;
 
     let outcome = runtime.block_on(async_main());
+    tickvault_app::boot_fatal::record_returned_boot_error(&outcome);
     // RUNTIME-NOT-DROPPED-AT-EXIT (2026-10-10). The runtime is leaked, not
     // dropped, and the process exits as soon as `main` returns.
     //
@@ -1283,13 +1284,12 @@ async fn async_main() -> Result<()> {
     let ws_wal_guard = match tickvault_storage::ws_frame_spill::lock_wal_dir(&ws_wal_path) {
         Ok(guard) => guard,
         Err(err) => {
-            error!(
-                code = tickvault_common::error_code::ErrorCode::Resilience01DualInstanceDetected.code_str(),
-                dir = %ws_wal_dir,
-                error = %err,
+            tickvault_app::boot_fatal::record_fatal_boot_error(
+                tickvault_common::error_code::ErrorCode::Resilience01DualInstanceDetected,
+                tickvault_app::boot_fatal::WAL_DIR_OWNED, // no log subscriber yet
                 "STAGE-C: another live process already owns this WAL directory — refusing \
-                 to start. Two writers mint capture_seq from independent counters, collide \
-                 inside the ticks DEDUP key, and destroy ticks with no counter to show it."
+                 to start. Two writers would destroy ticks inside the ticks DEDUP key.",
+                &format!("dir={ws_wal_dir} error={err}"),
             );
             std::process::exit(1);
         }
@@ -1528,14 +1528,14 @@ async fn async_main() -> Result<()> {
             ))
         }
         Err(err) => {
-            error!(
-                code = tickvault_common::error_code::ErrorCode::WsSpill03WalInitFailed.code_str(),
-                ?err,
-                dir = %ws_wal_dir,
+            tickvault_app::boot_fatal::record_fatal_boot_error(
+                tickvault_common::error_code::ErrorCode::WsSpill03WalInitFailed,
+                "wal_init_failed", // no log subscriber yet: `error!` would be lost
                 "STAGE-C: failed to initialize WsFrameSpill — HALTING boot (fail-closed). \
                  The durable WAL is the zero-tick-loss guarantee (ring → spill → WAL); \
                  running WITHOUT it would admit SILENT frame loss under channel \
-                 backpressure. Fix disk permissions/free space, then restart."
+                 backpressure. Fix disk permissions/free space, then restart.",
+                &format!("dir={ws_wal_dir} error={err:?}"),
             );
             // Zero-tick-loss fail-closed (operator mandate 2026-06-02: "ticks
             // should never ever be lost … irrespective of any situation").

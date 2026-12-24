@@ -605,6 +605,50 @@ mod tests {
         assert_eq!(s.phase(), ConnPhase::Parked);
     }
 
+    /// Regression, 2026-12-24: the 805 park line said only a process restart
+    /// brings the socket back, while the app has redialled market-data sockets
+    /// by itself since 2 October. The order-update socket takes no part in the
+    /// probe, so for it the old line is still true.
+    #[test]
+    fn test_regression_an_805_park_line_says_the_app_redials_by_itself() {
+        let t = Instant::now();
+        let park_log = |endpoint, reason| {
+            // Parked directly: an 805 event would write process-wide state.
+            let mut s = live(endpoint, COV_SLOT, t);
+            let c = capture(|| s.park(reason, t));
+            assert_eq!(c.value, SupervisorAction::Park { reason });
+            c.logs
+        };
+        for (endpoint, tests) in [
+            (DhanEndpointType::MainFeed, OVERFLOW_PROBE_MAX_ATTEMPTS),
+            (DhanEndpointType::Depth20, DEPTH_OVERFLOW_PROBE_MAX_ATTEMPTS),
+            (
+                DhanEndpointType::Depth200,
+                DEPTH_OVERFLOW_PROBE_MAX_ATTEMPTS,
+            ),
+        ] {
+            let logs = park_log(endpoint, ParkReason::PoolOverflow);
+            assert!(logs.contains("ERROR"), "{endpoint:?}: {logs}");
+            assert!(
+                logs.contains("While tests are left, the app redials by itself"),
+                "{endpoint:?}: {logs}"
+            );
+            assert!(
+                logs.contains(&format!("only when all {tests} tests are used up")),
+                "{endpoint:?}: {logs}"
+            );
+            assert!(!logs.contains("PERMANENTLY"), "{endpoint:?}: {logs}");
+        }
+        for (endpoint, reason) in [
+            (DhanEndpointType::OrderUpdate, ParkReason::PoolOverflow),
+            (DhanEndpointType::MainFeed, ParkReason::FatalDisconnect),
+        ] {
+            let logs = park_log(endpoint, reason);
+            assert!(logs.contains("PARKED PERMANENTLY"), "{endpoint:?}: {logs}");
+            assert!(!logs.contains("by itself"), "{endpoint:?}: {logs}");
+        }
+    }
+
     #[test]
     fn an_overflow_probe_failure_never_reparks_the_order_update_socket() {
         let t = Instant::now();

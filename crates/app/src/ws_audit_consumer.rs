@@ -183,10 +183,14 @@ fn now_ist_nanos() -> i64 {
         .saturating_add(tickvault_common::constants::IST_UTC_OFFSET_NANOS)
 }
 
-/// Is this the close a socket makes when the process stops it?
+/// Is this the close a socket makes when the process stops it? A socket that
+/// was already down reports it as `outage_continued`.
 fn is_shutdown_close(event: &tickvault_core::websocket::pool_supervisor::WsLifecycleEvent) -> bool {
-    event.kind == tickvault_common::ws_event_types::WsEventKind::Disconnected
-        && event.reason == tickvault_core::websocket::pool_supervisor::ParkReason::Shutdown.as_str()
+    use tickvault_common::ws_event_types::WsEventKind;
+    matches!(
+        event.kind,
+        WsEventKind::Disconnected | WsEventKind::OutageContinued
+    ) && event.reason == tickvault_core::websocket::pool_supervisor::ParkReason::Shutdown.as_str()
 }
 
 /// The pool an endpoint's socket belongs to, as the audit tables name it.
@@ -245,7 +249,8 @@ impl GapTracker {
     /// - A disconnect opens the slot's gap, unless one is already open: the
     ///   FIRST close since the last connect is when the socket went dark (a
     ///   socket parked for 805 and later released emits a second close row
-    ///   for the release, which must not move the start).
+    ///   for the release, which must not move the start). `outage_continued`
+    ///   is treated the same, so a dropped first row still opens the gap.
     /// - A failed dial counts an attempt on the open gap.
     /// - A connect (subscribe acked) closes the gap and returns its row.
     /// - The close a socket makes at shutdown opens nothing; the caller ends
@@ -260,7 +265,9 @@ impl GapTracker {
             return GapStep::default();
         };
         match event.kind {
-            WsEventKind::Disconnected | WsEventKind::DisconnectedOffHours => {
+            WsEventKind::Disconnected
+            | WsEventKind::DisconnectedOffHours
+            | WsEventKind::OutageContinued => {
                 if slot.is_none() && !is_shutdown_close(event) {
                     *slot = Some(OpenGap {
                         start_ist_nanos: now_ist_nanos,
@@ -1484,6 +1491,45 @@ mod feed_gap_tests {
         assert_eq!(row.gap_start_ist_nanos, T0);
         assert_eq!(row.down_secs(), 320);
         assert_eq!(row.dhan_code, 805, "the code of the close that opened it");
+    }
+
+    /// 2026-12-24: the supervisor writes `outage_continued` for every close
+    /// after an outage's first. It never moves the start, it opens the gap
+    /// when the first row was dropped, and a stop while down is still a stop.
+    #[test]
+    fn test_outage_continued_keeps_the_gap_start_and_reads_as_a_shutdown_close() {
+        let still_down = |reason, code| {
+            event(
+                DhanEndpointType::MainFeed,
+                1,
+                WsEventKind::OutageContinued,
+                reason,
+                code,
+            )
+        };
+        let mut gaps = GapTracker::new();
+        let _ = gaps.on_event(&close_805(1), T0);
+        let redial = still_down("dial_failed", None);
+        assert_eq!(gaps.on_event(&redial, T0 + 5 * SEC), GapStep::default());
+        let row = gaps
+            .on_event(&connected(1), T0 + 20 * SEC)
+            .closed
+            .expect("gap row");
+        assert_eq!((row.gap_start_ist_nanos, row.dhan_code), (T0, 805));
+
+        // The opening row was dropped: the next one opens the gap.
+        let _ = gaps.on_event(&redial, T0 + 30 * SEC);
+        let row = gaps
+            .on_event(&connected(1), T0 + 40 * SEC)
+            .closed
+            .expect("gap row");
+        assert_eq!(row.gap_start_ist_nanos, T0 + 30 * SEC);
+
+        let stop = still_down(ParkReason::Shutdown.as_str(), None);
+        assert!(super::is_shutdown_close(&stop));
+        assert_eq!(gaps.on_event(&stop, T0 + 50 * SEC), GapStep::default());
+        assert_eq!(gaps.close_all(T0 + 50 * SEC, |_| {}), 0);
+        assert!(!super::is_shutdown_close(&redial));
     }
 
     #[test]

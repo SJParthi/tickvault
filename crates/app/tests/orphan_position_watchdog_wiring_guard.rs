@@ -164,14 +164,14 @@ fn test_watchdog_boot_module_resolves_global_token_manager_at_fire_time() {
          (the D2c staleness class)."
     );
     assert!(
-        src.contains("no broker session at 15:25 IST"),
+        src.contains("no broker session at check time"),
         "the no-manager degraded arm's error! wording must survive — the \
          fallback must stay LOUD (degraded Critical), never a silent skip."
     );
     assert!(
         src.contains("could NOT run — no"),
         "the no-manager degraded Telegram wording must survive — the operator \
-         must be told to check Dhan manually before the 15:30 close."
+         must be told to check Dhan by hand before the close."
     );
     assert!(
         src.contains("tv_orphan_position_watchdog_fetch_failures_total"),
@@ -209,8 +209,8 @@ fn test_watchdog_boot_module_resolves_global_token_manager_at_fire_time() {
          dead pure fn (audit Rule 11)."
     );
     assert!(
-        none_arm.contains("message: degraded_no_session_message(),"),
-        "the no-session None arm's notify must pass degraded_no_session_message() \
+        none_arm.contains("message: degraded_no_session_message(times),"),
+        "the no-session None arm's notify must pass degraded_no_session_message(times) \
          as the event message (code-shaped needle — deleting the notify or \
          swapping in a different degraded message fails this)."
     );

@@ -27,7 +27,9 @@ use std::path::{Path, PathBuf};
 
 use tickvault_aws_lambdas::hard_stop_guard::in_up_window;
 use tickvault_aws_lambdas::start_watchdog::{
-    OPERATING_CLOSE_IST_MINUTES, STOP_TRIGGER_UTC_HOUR, STOP_TRIGGER_UTC_MINUTE,
+    OPERATING_CLOSE_IST_MINUTES, START_CHECK_UTC_MINUTE, START_RETRY_INTERVAL_MINUTES,
+    START_RETRY_LAST_UTC_MINUTE, START_TRIGGER_UTC_HOUR, STOP_TRIGGER_UTC_HOUR,
+    STOP_TRIGGER_UTC_MINUTE,
 };
 
 use chrono::{TimeZone, Utc};
@@ -84,6 +86,32 @@ fn start_watchdog_stop_trigger_matches_the_cron() {
         !tf.contains("cron(0 12 ? * MON-FRI *)"),
         "main.tf still carries the OLD 17:30 IST daily_stop cron (2026-08-08 to 2026-10-22) — \
          the box would stop an hour late and the hard-stop guard would force-stop it at 17:05"
+    );
+}
+
+/// The morning check's cron must list exactly the slots `is_start_retry`
+/// knows: the first one pages, every later one only retries the start. A slot
+/// in one place and not the other is a missing retry or a second page.
+#[test]
+fn start_check_retry_slots_match_the_cron() {
+    let step = usize::try_from(START_RETRY_INTERVAL_MINUTES).expect("small interval");
+    let minutes: Vec<String> = (START_CHECK_UTC_MINUTE..=START_RETRY_LAST_UTC_MINUTE)
+        .step_by(step)
+        .map(|m| m.to_string())
+        .collect();
+    let expected = format!(
+        "schedule_expression = \"cron({} {START_TRIGGER_UTC_HOUR} ? * MON-FRI *)\"",
+        minutes.join(",")
+    );
+    let tf = read(&repo_root().join("deploy/aws/terraform/start-watchdog-lambda.tf"));
+    let rule = tf
+        .split("resource \"aws_cloudwatch_event_rule\" \"start_watchdog_check\" {")
+        .nth(1)
+        .and_then(|rest| rest.split("\n}").next())
+        .expect("start-watchdog-lambda.tf must declare the start_watchdog_check rule");
+    assert!(
+        rule.contains(&expected),
+        "the start_watchdog_check rule must carry `{expected}`"
     );
 }
 

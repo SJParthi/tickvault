@@ -46,7 +46,7 @@
 //!     pool_size             LONG,       -- configured conns of this ws_type
 //!     connects              LONG,       -- 'connected' events
 //!     reconnects            LONG,       -- 'reconnected' events
-//!     disconnect_events     LONG,       -- raw 'disconnected' events
+//!     disconnect_events     LONG,       -- raw 'disconnected' events (one per outage)
 //!     disconnects_market    LONG,       -- classified episodes, inside session
 //!     disconnects_off_hours LONG,       -- classified episodes, outside session
 //!     stalls                LONG,       -- stall / never-streamed restarts

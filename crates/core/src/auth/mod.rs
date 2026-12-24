@@ -6,6 +6,8 @@
 //!
 //! # Modules
 //!
+//! - `data_plan_validity` — days left on the Dhan data plan (gauge + one
+//!   coded warning a day near the end)
 //! - [`dhan_token_publisher`] — Publishes the minted Dhan token to SSM so peer
 //!   consumers READ it instead of minting (Dhan allows ONE active token per
 //!   account; a second minter would invalidate ours). Operator 2026-08-08.
@@ -36,6 +38,7 @@
 //! let auth_header = token.access_token().expose_secret();
 //! ```
 
+pub(crate) mod data_plan_validity;
 pub mod dhan_token_publisher;
 pub mod mid_session_watchdog;
 pub mod secret_manager;

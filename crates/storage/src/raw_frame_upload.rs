@@ -35,8 +35,12 @@
 //! is keyed by file NAME, so it follows a segment moved between the WAL root,
 //! `replaying/` and `archive/` by rename. Segments are append-only and never
 //! rewritten once sealed. A restore can nevertheless reuse a name and length.
-//! Only a file selected for deletion is re-hashed against the verified raw
-//! SHA-256. A mismatch clears the readiness marker so the uploader retries.
+//! Only a file selected for deletion is checked further: when it is still the
+//! exact file that was hashed at upload (same inode, length and nanosecond
+//! mtime, [`RawFileIdentity`]) it is deleted without reading it again.
+//! Otherwise, and for a marker written before the identity was recorded, it is
+//! re-hashed against the verified raw SHA-256. A mismatch clears the readiness
+//! marker so the uploader retries.
 //!
 //! # Where it runs
 //!
@@ -328,6 +332,48 @@ pub struct UploadMarker {
     /// record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_frame_seq: Option<u64>,
+    /// Which local file the digest above was read from, so the WAL prune can
+    /// delete that same file without hashing it again. `None` for markers
+    /// written before it existed and for a file that changed while it was
+    /// read; the prune then hashes the file as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_file: Option<RawFileIdentity>,
+}
+
+/// The local file a verified digest was read from. Its length is the marker's
+/// `raw_len`.
+///
+/// A rename (WAL root, `replaying/`, `settling/`, `archive/`) and the archive
+/// attribute change neither field; a write changes the mtime, and a restored
+/// file is a new inode with its own mtime. The device number is left out on
+/// purpose: it can change across a reboot, and the ctime because every rename
+/// moves it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RawFileIdentity {
+    pub inode: u64,
+    /// Modification time, nanoseconds since the epoch.
+    pub mtime_nanos: u64,
+}
+
+impl RawFileIdentity {
+    /// The identity in `meta`, `None` when the platform or the file has no
+    /// usable one (the caller then hashes). O(1).
+    fn of(meta: &std::fs::Metadata) -> Option<Self> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let mtime = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
+            Some(Self {
+                inode: meta.ino(),
+                mtime_nanos: u64::try_from(mtime.as_nanos()).ok()?,
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = meta;
+            None
+        }
+    }
 }
 
 /// `<wal_dir>/uploaded`.
@@ -455,8 +501,8 @@ fn read_marker(markers_dir: &Path, segment_name: &str) -> Option<UploadMarker> {
 
 /// Whether `segment` has a marker whose recorded raw length equals `len`.
 /// Fast candidate check for upload and pruning. The final delete also checks
-/// the raw digest in [`remove_verified_wal`]. Cold path: one small file
-/// read per segment per prune pass.
+/// the file's identity or its raw digest in [`remove_verified_wal`]. Cold
+/// path: one small file read per segment per prune pass.
 #[must_use]
 pub fn marker_matches(markers_dir: &Path, segment: &Path, len: u64) -> bool {
     segment
@@ -466,10 +512,20 @@ pub fn marker_matches(markers_dir: &Path, segment: &Path, len: u64) -> bool {
         .is_some_and(|m| m.raw_len == len)
 }
 
-/// At actual WAL deletion, match the candidate's bytes to the digest that was
+/// At actual WAL deletion, prove the candidate is the capture whose copy was
 /// verified on the cold object. A restored capture can share an older file's
-/// name and length. Clearing its stale readiness marker schedules ordinary
-/// upload verification on the next scan, without deleting the cold object.
+/// name and length, so those alone are not enough.
+///
+/// The usual case is O(1): the file is the very one that was hashed at upload
+/// (same inode, length and nanosecond mtime, [`RawFileIdentity`]), so its bytes
+/// are not read again. Until 2026-12-24 every delete read and hashed the whole
+/// 128 MiB segment, at full disk speed, on whichever pass selected it, the
+/// market-hours ones included.
+///
+/// Anything else, and a marker with no recorded identity, is hashed: O(file
+/// bytes). On a mismatch, clearing the stale readiness marker schedules
+/// ordinary upload verification on the next scan, without deleting the cold
+/// object.
 pub(crate) fn remove_verified_wal(markers_dir: &Path, path: &Path) -> std::io::Result<bool> {
     let Some(marker) = path
         .file_name()
@@ -490,19 +546,24 @@ pub(crate) fn remove_verified_wal(markers_dir: &Path, path: &Path) -> std::io::R
     if !before.is_file() || before.len() != marker.raw_len {
         return Ok(false);
     }
-    let mut digest = Sha256Writer::new(std::io::sink());
-    let bytes = std::io::copy(&mut file, &mut digest)?;
-    if bytes != marker.raw_len || hex_encode(&digest.finish().1) != marker.raw_sha256 {
-        remove_marker(markers_dir, path);
-        tracing::warn!(code = ErrorCode::StorageGap04S3ArchiveFailed.code_str(), segment = ?path, "WAL prune retained a segment whose bytes differ from its cold archive; upload verification is due");
-        return Ok(false);
+    // The length was compared just above.
+    let same_file = marker.raw_file.is_some() && marker.raw_file == RawFileIdentity::of(&before);
+    if !same_file {
+        let mut digest = Sha256Writer::new(std::io::sink());
+        let bytes = std::io::copy(&mut file, &mut digest)?;
+        if bytes != marker.raw_len || hex_encode(&digest.finish().1) != marker.raw_sha256 {
+            remove_marker(markers_dir, path);
+            tracing::warn!(code = ErrorCode::StorageGap04S3ArchiveFailed.code_str(), segment = ?path, "WAL prune retained a segment whose bytes differ from its cold archive; upload verification is due");
+            return Ok(false);
+        }
     }
     crate::wal_segment_move::remove_hashed_segment(path, &before)?;
     info!(
         event = "wal_verified_prune",
         segment = %path.display(),
         raw_sha256 = %marker.raw_sha256,
-        raw_len = bytes,
+        raw_len = marker.raw_len,
+        verified_by = if same_file { "identity" } else { "digest" },
         bucket = %marker.bucket,
         object_key = %marker.key,
         last_archive_decision = crate::wal_segment_move::last_archive_decision(&file),
@@ -726,6 +787,7 @@ struct PreparedSegment {
     raw_len: u64,
     raw_sha256_hex: String,
     raw_mtime_secs: u64,
+    raw_file: Option<RawFileIdentity>,
     gzip: Vec<u8>,
     gzip_len: u64,
     gzip_sha256_b64: String,
@@ -788,17 +850,21 @@ fn prepare_segment(path: &Path) -> Result<PreparedSegment> {
             "gzip round trip does not reproduce the segment ({check_len} bytes back, {raw_len} read)"
         );
     }
-    let len_now = std::fs::metadata(path)
-        .context("re-stat the segment")?
-        .len();
+    let meta_now = std::fs::metadata(path).context("re-stat the segment")?;
+    let len_now = meta_now.len();
     if len_now != raw_len {
         anyhow::bail!("segment changed length while it was read ({raw_len} -> {len_now})");
     }
+    // Recorded only when the path still names the unchanged file these bytes
+    // came from; otherwise the prune hashes it.
+    let raw_file = RawFileIdentity::of(&meta)
+        .filter(|read_from| RawFileIdentity::of(&meta_now) == Some(*read_from));
     let gzip_len = gzip.len() as u64;
     Ok(PreparedSegment {
         raw_len,
         raw_sha256_hex: hex_encode(&raw_digest),
         raw_mtime_secs,
+        raw_file,
         gzip_sha256_b64: base64_encode(&gzip_digest),
         gzip_sha256_hex: hex_encode(&gzip_digest),
         gzip,
@@ -1025,6 +1091,7 @@ async fn upload_file_with<S: ColdObjectStore>(
         raw_len: prepared.raw_len,
         raw_mtime_secs: prepared.raw_mtime_secs,
         first_frame_seq,
+        raw_file: prepared.raw_file,
     };
     let dir = markers_dir.to_path_buf();
     let marker_path = markers_dir.join(&name);
@@ -1744,6 +1811,7 @@ pub(crate) fn write_marker_for_test(markers_dir: &Path, segment: &Path, raw_len:
         raw_len,
         raw_mtime_secs: 0,
         first_frame_seq: None,
+        raw_file: None,
     };
     write_marker(markers_dir, name, &marker).expect("write test marker"); // APPROVED: test-only
 }
@@ -1768,6 +1836,7 @@ pub(crate) fn write_file_marker_for_test(path: &Path) {
         raw_len: meta.len(),
         raw_mtime_secs: mtime_secs_of(&meta),
         first_frame_seq: None,
+        raw_file: None,
     };
     let markers = sibling_markers_dir(path).expect("parent"); // APPROVED: test-only
     write_marker(&markers, name, &marker).expect("write test marker"); // APPROVED: test-only
@@ -2058,6 +2127,103 @@ mod tests {
         assert!(!path.exists());
         assert_eq!(store.objects.lock().unwrap().len(), 2);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The prune used to read and hash the whole segment on every delete. The
+    /// recorded digest is replaced with a wrong one, so a delete that reads
+    /// the bytes again refuses: only a delete by identity succeeds. The moves
+    /// to `replaying/` and `archive/` must not break the identity.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_regression_an_unchanged_segment_is_deleted_without_hashing_it_again() {
+        let dir = temp_wal_dir("prune-by-identity");
+        let path = plant(&dir, SEG, b"closed capture");
+        let store = FakeStore::default();
+        let pass = run_pass_with(&store, &dir, 4, &always, &never_open, SystemTime::now()).await;
+        assert_eq!(pass.uploaded, 1);
+        let markers = markers_dir(&dir);
+        let mut marker = read_marker(&markers, SEG).unwrap();
+        assert_eq!(
+            marker.raw_file,
+            RawFileIdentity::of(&std::fs::metadata(&path).unwrap()),
+            "the upload records which file it read"
+        );
+        marker.raw_sha256 = "not the digest of these bytes".to_string();
+        write_marker(&markers, SEG, &marker).unwrap();
+
+        let staged = dir.join(crate::ws_frame_spill::REPLAYING_SUBDIR);
+        std::fs::create_dir(&staged).unwrap();
+        std::fs::rename(&path, staged.join(SEG)).unwrap();
+        crate::ws_frame_spill::confirm_replayed(&dir);
+        let archived = dir.join(crate::ws_frame_spill::ARCHIVE_SUBDIR).join(SEG);
+        assert!(archived.exists());
+        assert!(remove_verified_wal(&markers, &archived).unwrap());
+        assert!(!archived.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Every case that is NOT provably the uploaded file still goes through
+    /// the digest: a marker from before the identity existed, a file whose
+    /// mtime moved, and a same-length file under another inode that carries
+    /// the original's mtime (a restore that preserves times).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_a_segment_without_a_matching_identity_is_still_hashed_before_delete() {
+        for case in ["old-marker", "touched", "restored"] {
+            let dir = temp_wal_dir(&format!("prune-hash-{case}"));
+            let path = plant(&dir, SEG, b"first capture");
+            let store = FakeStore::default();
+            let pass =
+                run_pass_with(&store, &dir, 4, &always, &never_open, SystemTime::now()).await;
+            assert_eq!(pass.uploaded, 1, "{case}");
+            let markers = markers_dir(&dir);
+            let good = read_marker(&markers, SEG).unwrap();
+            let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+            let mut marker = good.clone();
+            match case {
+                "old-marker" => marker.raw_file = None,
+                "touched" => {
+                    let f = std::fs::File::options().write(true).open(&path).unwrap();
+                    f.set_modified(mtime + Duration::from_nanos(1_000)).unwrap();
+                }
+                _ => {
+                    // Written beside the original, so it has another inode.
+                    let other = dir.join("restored");
+                    std::fs::write(&other, b"other capture").unwrap();
+                    let f = std::fs::File::options().write(true).open(&other).unwrap();
+                    f.set_modified(mtime).unwrap();
+                    std::fs::rename(&other, &path).unwrap();
+                }
+            }
+            if case != "restored" {
+                // The bytes no longer match what the marker recorded.
+                marker.raw_sha256 = "another capture's digest".to_string();
+            }
+            write_marker(&markers, SEG, &marker).unwrap();
+            assert!(!remove_verified_wal(&markers, &path).unwrap(), "{case}");
+            assert!(path.exists(), "{case}: no verified copy, never deleted");
+            assert!(!markers.join(SEG).exists(), "{case}: due for upload again");
+
+            if case != "restored" {
+                // With the true digest the same path deletes it.
+                let mut marker = good;
+                marker.raw_file = None;
+                write_marker(&markers, SEG, &marker).unwrap();
+                assert!(remove_verified_wal(&markers, &path).unwrap(), "{case}");
+                assert!(!path.exists(), "{case}");
+            }
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    /// A marker written by an earlier build has no `raw_file` and still reads.
+    #[test]
+    fn test_a_marker_without_a_file_identity_still_reads() {
+        let body = r#"{"version":1,"bucket":"b","key":"k","gzip_sha256":"g","gzip_len":1,
+            "raw_sha256":"r","raw_len":5,"raw_mtime_secs":7}"#;
+        let marker: UploadMarker = serde_json::from_str(body).unwrap();
+        assert_eq!(marker.raw_file, None);
+        assert!(!serde_json::to_string(&marker).unwrap().contains("raw_file"));
     }
 
     #[tokio::test]
@@ -2571,6 +2737,7 @@ mod tests {
             raw_len: 5,
             raw_mtime_secs: 0,
             first_frame_seq: None,
+            raw_file: None,
         };
         write_marker(&markers, "a.wal", &marker).expect("write"); // APPROVED: test-only
         write_marker(&markers, "b.wal", &marker).expect("write"); // APPROVED: test-only
@@ -3008,6 +3175,7 @@ mod tests {
                 raw_len: 10,
                 raw_mtime_secs: 0,
                 first_frame_seq: None,
+                raw_file: None,
             },
         ));
         assert!(marker_matches(&markers, &seg, 10));

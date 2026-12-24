@@ -20,6 +20,15 @@ paths:
 > variant in `ErrorCode` to be mentioned in at least one rule file
 > under `.claude/rules/`. This file serves that contract.
 
+> **⚠ CORRECTED 2026-12-24 — the times below are history.** The check runs at
+> **15:40 IST** (`ORPHAN_POSITION_WATCHDOG_TIME_SECS_IST`), 5 minutes before
+> the 15:45 close; on a Muhurat day, 5 minutes before that session ends. Read
+> every "15:25" below as the check time and every "15:30" close as 15:45. At
+> 15:40, stock futures and options and index futures and options not expiring
+> that day still trade (until 15:45); shares and index contracts expiring that
+> day already stopped normal trading at 15:30. The page takes its clock times
+> from `crates/core/src/notification/position_check.rs`.
+
 ## ORPHAN-POSITION-01 — open position observed at 15:25 IST
 
 **Trigger:** the orphan-position watchdog (`crates/core/src/instrument/

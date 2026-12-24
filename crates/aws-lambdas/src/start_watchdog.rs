@@ -7,7 +7,9 @@
 //! * mode="ping"         @ 08:30 IST — positive "start triggered" Telegram.
 //! * mode="check"        @ 08:45 IST — verify the box started; self-heal
 //!   (ec2:StartInstances) + page if not; flag late starts; respect the
-//!   NSE-holiday intentional-stop marker (fail-open).
+//!   NSE-holiday intentional-stop marker (fail-open). The same rule fires
+//!   again every 5 minutes until 09:15 IST ([`is_start_retry`]): a box still
+//!   down is started again, without a second page.
 //! * mode="daily_stop"   @ 16:30 IST — the scheduled stop (operator Quote 31,
 //!   2026-10-21; was an SSM stop automation): stop the box unless a fresh
 //!   drain hold says the day's data is still going into the database.
@@ -39,6 +41,8 @@ use lambda_runtime::Error;
 use serde_json::{Value, json};
 use tracing::{error, info, warn};
 
+use crate::waste_check::sdk_err;
+
 /// The daily_start EventBridge rule fires at 03:00 UTC (= 08:30 IST, Mon-Fri).
 pub const START_TRIGGER_UTC_HOUR: u32 = 3;
 pub const START_TRIGGER_UTC_MINUTE: u32 = 0;
@@ -53,6 +57,16 @@ pub const STOP_TRIGGER_UTC_MINUTE: u32 = 0;
 /// EC2 start -> running takes <1 min; anything launched more than this many
 /// minutes after the trigger means the scheduled start did NOT do it.
 pub const LATE_START_GRACE_MINUTES: i64 = 5;
+
+/// The first `check` of the morning: 03:15 UTC (= 08:45 IST), the one that
+/// pages. KEEP IN LOCKSTEP, with the two constants below, with the
+/// `start_watchdog_check` cron in start-watchdog-lambda.tf (pinned by
+/// `stop_window_lockstep_guard.rs`).
+pub const START_CHECK_UTC_MINUTE: u32 = 15;
+/// The same rule fires again this often after the first check.
+pub const START_RETRY_INTERVAL_MINUTES: u32 = 5;
+/// The last retry: 03:45 UTC (= 09:15 IST), the market open.
+pub const START_RETRY_LAST_UTC_MINUTE: u32 = 45;
 
 /// Operating hours: 08:00-**16:30** IST, Mon-Fri (curfew guard inactive inside).
 ///
@@ -429,6 +443,18 @@ fn at_utc_time(now: DateTime<Utc>, hour: u32, minute: u32) -> DateTime<Utc> {
         .unwrap_or(now) // unreachable: 0<=hour<24, 0<=minute<60
 }
 
+/// `true` for a `check` that is one of the retries after the 08:45 IST check
+/// (08:50 to 09:15 IST, each slot covering the minutes up to the next one, so
+/// EventBridge jitter stays inside it). A retry only starts a box that is
+/// still down: the 08:45 check has already sent the morning's page.
+#[must_use]
+pub fn is_start_retry(now_utc: DateTime<Utc>) -> bool {
+    now_utc.hour() == START_TRIGGER_UTC_HOUR
+        && (START_CHECK_UTC_MINUTE + START_RETRY_INTERVAL_MINUTES
+            ..START_RETRY_LAST_UTC_MINUTE + START_RETRY_INTERVAL_MINUTES)
+            .contains(&now_utc.minute())
+}
+
 /// Legacy `_instance_info` — ('unknown', None) on any error; never raises.
 pub async fn instance_info<E: Ec2Api>(
     ec2: &E,
@@ -458,7 +484,8 @@ pub async fn instance_info<E: Ec2Api>(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StartFailureKind {
     /// AWS has no capacity for this instance type in the instance's zone.
-    /// Retrying — by cron or by hand — cannot succeed; only a zone move can.
+    /// A retry fails the same way until AWS frees capacity in that zone, so
+    /// the page names the zone move, not "press Start instance".
     CapacityRefusal,
     /// Anything else (permissions, throttling, state conflict, network).
     /// A retry is legitimate here.
@@ -487,6 +514,11 @@ impl StartAttempt {
 /// error code in varying envelope text across SDK versions and error shapes.
 /// The code string itself (`InsufficientInstanceCapacity`) is stable API
 /// surface, so the substring is the durable thing to match on.
+///
+/// The text must carry that code: `SdkError`'s own `Display` is only
+/// "service error", so [`SdkEc2`] renders it with the error context
+/// (`waste_check::sdk_err`). Until 2026-12-24 it used `to_string()`, and
+/// this function never saw a real capacity refusal.
 #[must_use]
 pub fn classify_start_failure(error_text: &str) -> StartFailureKind {
     if error_text
@@ -514,11 +546,12 @@ pub async fn try_self_start<E: Ec2Api>(ec2: &E, instance_id: &str) -> StartAttem
                     code = "LAMBDA-START-02",
                     error = %exc,
                     "self-heal start_instances REFUSED — AWS has no capacity for this \
-                     instance type in the instance's availability zone. Retrying cannot \
-                     succeed: a stopped instance can only restart in its own zone. The \
-                     remedy is a zone move (terraform var availability_zone; subnets \
-                     already exist in a/b/c), which REPLACES the instance — the root \
-                     volume is zone-locked and does not follow, so snapshot first."
+                     instance type in the instance's availability zone. A retry fails \
+                     the same way until AWS frees capacity there: a stopped instance can \
+                     only restart in its own zone. The remedy is a zone move \
+                     (terraform var availability_zone; subnets already exist in \
+                     a/b/c), which REPLACES the instance — the root volume is \
+                     zone-locked and does not follow, so snapshot first."
                 ),
                 StartFailureKind::Other => {
                     error!(code = "LAMBDA-START-02", error = %exc, "self-heal start_instances FAILED");
@@ -1209,6 +1242,18 @@ with no keep-alive, and my stop attempt FAILED. Press \
 
     // mode == "check" (default): verify the box actually started — and fix it.
     let (state, launch_time) = instance_info(ec2, &env.instance_id).await;
+    let is_retry = is_start_retry(now);
+
+    // A retry (08:50 to 09:15 IST) leaves a box that is up, booting or
+    // stopping alone, and never pages: a box the 08:45 check started always
+    // has a late launch time, and that check has already said so.
+    if is_retry && matches!(state.as_str(), "running" | "pending" | "stopping") {
+        info!(state = %state, "check retry — no start needed now; staying silent");
+        return Ok(json!({
+            "mode": "check", "state": state, "alerted": false, "self_started": false,
+            "retry": true
+        }));
+    }
 
     if state == "running" {
         // Late-start detection: only meaningful inside the scheduled check
@@ -1283,6 +1328,13 @@ for AWS-StartEC2Instance, and the EventBridge rule's FailedInvocations."
             state = %state,
             "check — box is stopped and the budget-stop latch names this month; not self-starting"
         );
+        if is_retry {
+            // The 08:45 check already sent this morning's note.
+            return Ok(json!({
+                "mode": "check", "state": state, "alerted": false, "self_started": false,
+                "skipped": "budget_stop", "retry": true
+            }));
+        }
         let month = crate::budget_stop_latch::billing_month_utc(now);
         let message = format!(
             "⏸ *Box is off today: the monthly budget stop for {month} holds*\n\
@@ -1313,6 +1365,18 @@ back sooner: delete the parameter {param} and enable the daily-start rule.\n",
     // Fix first, page second.
     let attempt = try_self_start(ec2, &env.instance_id).await;
 
+    if is_retry {
+        // One page a morning, sent by the 08:45 check. A refused retry is
+        // logged (LAMBDA-START-02, by `try_self_start`); a start that works
+        // is followed by the app's own "tickvault started" message.
+        let self_started = attempt.started();
+        info!(state = %state, self_started, "check retry — box was still down");
+        return Ok(json!({
+            "mode": "check", "state": state, "alerted": false,
+            "self_started": self_started, "retry": true
+        }));
+    }
+
     // A capacity refusal gets its OWN page. The generic "press Start instance"
     // advice below is actively WRONG here: a stopped instance can only restart
     // in its own availability zone, so the manual press fails identically. The
@@ -1325,15 +1389,16 @@ back sooner: delete the parameter {param} and enable the daily-start rule.\n",
             env,
             "08:30 auto-start REFUSED — AWS has no machines free in our zone",
             &format!(
-                "🆘 The box did NOT start, and this one is NOT fixable by pressing \
-'Start instance' — that will fail the same way. Amazon currently has no \
-machine of our size free in the zone our box lives in, and a stopped box \
-can only restart in its own zone. Market opens 9:15 AM.\n\n\
-What actually fixes it: move the box to another zone (we already have \
-space reserved in all three). Be aware this REPLACES the machine and the \
-disk does NOT move with it — take a snapshot first.\n\n\
+                "🆘 The box did NOT start. Amazon currently has no machine of our \
+size free in the zone our box lives in, and a stopped box can only restart \
+in its own zone, so pressing 'Start instance' now will fail the same way. \
+I will try again every 5 minutes until the market opens at 9:15 AM.\n\n\
+If no 'tickvault started' message comes, the real fix is to move the box to \
+another zone (we already have space reserved in all three). Be aware this \
+REPLACES the machine and the disk does NOT move with it — take a snapshot \
+first.\n\n\
 Box: {}. This has happened before: three full days lost in August, and \
-nine failed attempts in a row in July. Retrying is not the answer.",
+nine failed attempts in a row in July.",
                 env.instance_id
             ),
         )
@@ -1368,7 +1433,8 @@ Systems Manager → Automation executions for AWS-StartEC2Instance."
             &format!(
                 "🆘 The 8:30 AM IST auto-start did NOT bring the box up — it is \
 '{state}' at 8:45 AM — and the watchdog's own start attempt ALSO \
-failed. Market opens 9:15 AM. Start it NOW: portal 'Start instance' or \
+failed. I will try again every 5 minutes until the market opens at \
+9:15 AM, but do not wait for me. Start it NOW: portal 'Start instance' or \
 `aws ec2 start-instances --instance-ids {} \
 --region ap-south-1`.",
                 env.instance_id
@@ -1399,7 +1465,7 @@ impl Ec2Api for SdkEc2 {
             .instance_ids(instance_id)
             .send()
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(sdk_err)?;
         let Some(reservation) = resp.reservations().first() else {
             return Ok(None);
         };
@@ -1429,7 +1495,7 @@ impl Ec2Api for SdkEc2 {
             .send()
             .await
             .map(|_| ())
-            .map_err(|e| e.to_string())
+            .map_err(sdk_err)
     }
 
     async fn stop_instances(&self, instance_id: &str) -> Result<(), String> {
@@ -1439,7 +1505,7 @@ impl Ec2Api for SdkEc2 {
             .send()
             .await
             .map(|_| ())
-            .map_err(|e| e.to_string())
+            .map_err(sdk_err)
     }
 }
 
@@ -2064,6 +2130,100 @@ mod tests {
             page.message.contains("snapshot"),
             "must warn that the disk does not follow the move"
         );
+    }
+
+    #[test]
+    fn test_is_start_retry_covers_0850_to_0915_ist_only() {
+        for (h, m, retry) in [
+            (3, 0, false),
+            (3, 15, false), // the paging 08:45 IST check
+            (3, 19, false), // still that check (jitter, Lambda's own retry)
+            (3, 20, true),
+            (3, 45, true), // 09:15 IST
+            (3, 49, true),
+            (3, 50, false),
+            (2, 30, false),
+            (4, 30, false),
+        ] {
+            assert_eq!(is_start_retry(utc(2026, 6, 10, h, m)), retry, "{h}:{m:02}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_regression_every_check_until_0915_ist_starts_a_box_still_down() {
+        for minute in [15, 20, 25, 30, 35, 40, 45] {
+            let sns = FakeSns::default();
+            let ec2 = FakeEc2::new(Some("stopped"));
+            let out = run(
+                json!({"mode": "check"}),
+                &ec2,
+                &FakeSsm::empty(),
+                &sns,
+                utc(2026, 6, 10, 3, minute),
+            )
+            .await;
+            assert_eq!(out["self_started"], json!(true), "03:{minute}");
+            assert_eq!(ec2.start_calls.borrow().len(), 1, "03:{minute}");
+            // Only the 08:45 check pages.
+            let pages = usize::from(minute == 15);
+            assert_eq!(sns.published.borrow().len(), pages, "03:{minute}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_regression_refused_retry_does_not_page_again() {
+        for error_text in ["InsufficientInstanceCapacity", "AccessDenied"] {
+            let sns = FakeSns::default();
+            let ec2 = FakeEc2::new(Some("stopped")).start_raises_with(error_text);
+            let out = run(
+                json!({"mode": "check"}),
+                &ec2,
+                &FakeSsm::empty(),
+                &sns,
+                utc(2026, 6, 10, 3, 25),
+            )
+            .await;
+            assert_eq!(out["self_started"], json!(false), "{error_text}");
+            assert_eq!(out["retry"], json!(true), "{error_text}");
+            assert!(sns.published.borrow().is_empty(), "{error_text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_regression_retry_leaves_a_box_the_first_check_started_alone() {
+        // The 08:45 check started it, so its launch time is "late": a retry
+        // must not send the "started late" page on top.
+        for state in ["running", "pending", "stopping"] {
+            let sns = FakeSns::default();
+            let ec2 = FakeEc2::new(Some(state)).launch(utc(2026, 6, 10, 3, 16));
+            let out = run(
+                json!({"mode": "check"}),
+                &ec2,
+                &FakeSsm::empty(),
+                &sns,
+                utc(2026, 6, 10, 3, 20),
+            )
+            .await;
+            assert_eq!(out["alerted"], json!(false), "{state}");
+            assert!(ec2.start_calls.borrow().is_empty(), "{state}");
+            assert!(sns.published.borrow().is_empty(), "{state}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_retry_respects_the_budget_stop_and_holiday_marker_silently() {
+        for (ssm, skipped) in [
+            (FakeSsm::empty().budget("2026-06"), "budget_stop"),
+            (FakeSsm::empty().holiday("2026-06-10"), "holiday_stop"),
+        ] {
+            let sns = FakeSns::default();
+            let ec2 = FakeEc2::new(Some("stopped"));
+            let now = utc(2026, 6, 10, 3, 30);
+            let out = run(json!({"mode": "check"}), &ec2, &ssm, &sns, now).await;
+            assert_eq!(out["skipped"], json!(skipped));
+            assert!(ec2.start_calls.borrow().is_empty(), "{skipped}");
+            assert!(sns.published.borrow().is_empty(), "{skipped}");
+        }
     }
 
     #[tokio::test]
@@ -3788,8 +3948,8 @@ mod tests {
 mod sdk_loopback_tests {
     use super::*;
     use crate::test_support::{
-        EnvVarGuard, Fleet, aws_env_guards, env_lock, loopback_sdk_config, operations, recorded,
-        start_fleet,
+        EnvVarGuard, Fleet, aws_env_guards, ec2_error, env_lock, loopback_sdk_config, operations,
+        recorded, start_fleet, start_loopback_aws,
     };
 
     async fn adapters(
@@ -3863,6 +4023,46 @@ mod sdk_loopback_tests {
         assert!(ec2.describe("i-0x").await.is_err());
         assert!(ec2.start_instances("i-0x").await.is_err());
         assert!(ec2.stop_instances("i-0x").await.is_err());
+    }
+
+    /// The real client against the EC2 error reply AWS sends for a capacity
+    /// refusal (HTTP 500, the code in the XML body). `SdkError::to_string()`
+    /// is only "service error", which classified this as `Other`.
+    #[tokio::test]
+    async fn test_regression_sdk_capacity_refusal_is_classified() {
+        let (endpoint, _requests) = start_loopback_aws(|_req| {
+            let mut reply = ec2_error(
+                "InsufficientInstanceCapacity",
+                "We currently do not have sufficient r8g.large capacity in the \
+                 Availability Zone you requested (ap-south-1b).",
+            );
+            reply.status = 500;
+            reply
+        })
+        .await;
+        let ec2 = SdkEc2 {
+            client: aws_sdk_ec2::Client::new(&loopback_sdk_config(&endpoint).await),
+        };
+        assert_eq!(
+            try_self_start(&ec2, "i-0x").await,
+            StartAttempt::Failed(StartFailureKind::CapacityRefusal)
+        );
+    }
+
+    /// Any other refusal still classifies as `Other` and names its code.
+    #[tokio::test]
+    async fn test_sdk_permission_refusal_is_not_capacity_and_names_its_code() {
+        let (ec2, _, _, _) = adapters(Fleet {
+            fail: vec!["StartInstances"],
+            ..Fleet::default()
+        })
+        .await;
+        let text = ec2
+            .start_instances("i-0x")
+            .await
+            .expect_err("the start is refused");
+        assert!(text.contains("UnauthorizedOperation"), "{text}");
+        assert_eq!(classify_start_failure(&text), StartFailureKind::Other);
     }
 
     #[tokio::test]

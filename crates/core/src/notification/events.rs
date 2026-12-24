@@ -10,6 +10,8 @@
 
 use tickvault_common::sanitize::redact_url_params;
 
+use super::position_check::PositionCheckTimes;
+
 /// Masks the last two octets of an IPv4 address for safe display in
 /// Telegram messages. Prevents full IP exposure while still confirming
 /// the network prefix for verification.
@@ -899,11 +901,11 @@ pub enum NotificationEvent {
         services_total: usize,
     },
 
-    /// Phase 0 Item 20 — orphan position 15:25 IST watchdog observed
-    /// one or more open positions (`net_qty != 0`) at 15:25:00 IST.
+    /// Phase 0 Item 20 — the pre-close orphan-position watchdog observed
+    /// one or more open positions (`net_qty != 0`) at `times`.
     /// Strategy is intraday option-buying — overnight positions are
     /// NOT allowed. Severity::Critical. In Phase 0 (dry-run) this is
-    /// the terminal signal; operator MUST manually exit before 15:30.
+    /// the terminal signal; operator MUST exit by hand before the close.
     /// In Phase 1+ the watchdog auto-exits and this Telegram is
     /// supplemented by `OrphanPositionAutoClosed` / `OrphanPositionExitFailed`.
     OrphanPositionDetected {
@@ -920,13 +922,19 @@ pub enum NotificationEvent {
         /// watchdog ran. In Phase 0 this is always `true` and the
         /// Telegram body warns the operator to exit manually.
         dry_run: bool,
+        /// The day's check and close times; every clock time in the body
+        /// comes from here.
+        times: PositionCheckTimes,
     },
 
-    /// Phase 0 Item 20 — watchdog confirms account is flat at 15:25
-    /// IST. Severity::Info. Positive-ping per audit-findings Rule 11
+    /// Phase 0 Item 20 — watchdog confirms account is flat at
+    /// `times`. Severity::Info. Positive-ping per audit-findings Rule 11
     /// — without this the operator can't tell whether the watchdog
     /// ran (the absence of `OrphanPositionDetected` is ambiguous).
-    OrphanPositionsClean,
+    OrphanPositionsClean {
+        /// The day's check time shown in the body.
+        times: PositionCheckTimes,
+    },
 
     /// Phase 0 Items 15+28+29 — 09:16:05 IST post-open cross-check
     /// found mismatched 09:15 bar(s) vs Dhan REST `/v2/charts/intraday`
@@ -1560,7 +1568,7 @@ impl NotificationEvent {
             | Self::RateLimitExhausted { .. }
             | Self::RiskHalt { .. }
             | Self::OrphanPositionDetected { .. }
-            | Self::OrphanPositionsClean => Some(FeedBadge::Dhan.badge()),
+            | Self::OrphanPositionsClean { .. } => Some(FeedBadge::Dhan.badge()),
             // ── Groww-scoped: per-minute REST legs (spot 1m + option
             //    chain + option contract) ──
             // ── WS sleep/wake: badge follows the `feed` field, falling
@@ -2453,6 +2461,7 @@ impl NotificationEvent {
                 total_abs_net_qty,
                 sample_symbols,
                 dry_run,
+                times,
             } => {
                 // `sample_symbols` are tradingSymbol strings from the Dhan
                 // REST `GET /v2/positions` response — external-origin.
@@ -2462,21 +2471,27 @@ impl NotificationEvent {
                     html_escape(&sample_symbols.join(", "))
                 };
                 let action = if *dry_run {
-                    "DRY-RUN: no auto-exit attempted. EXIT MANUALLY via Dhan web UI before 15:30 IST close."
+                    format!(
+                        "DRY-RUN: no auto-exit attempted. EXIT MANUALLY via Dhan web UI now. {}",
+                        times.exit_advice()
+                    )
                 } else {
                     "Auto-exit attempted — see follow-up Telegram for per-position outcome."
+                        .to_string()
                 };
                 format!(
-                    "<b>ORPHAN POSITIONS AT 15:25 IST</b>\n\
+                    "<b>ORPHAN POSITIONS AT {check} IST</b>\n\
                      Open positions: {count}\n\
                      Total |net_qty|: {total_abs_net_qty}\n\
                      Sample: {sample}\n\n\
-                     {action}"
+                     {action}",
+                    check = times.check_clock()
                 )
             }
-            Self::OrphanPositionsClean => {
-                "<b>Orphan-position watchdog</b>\n15:25 IST: account is flat. \u{2705}".to_string()
-            }
+            Self::OrphanPositionsClean { times } => format!(
+                "<b>Orphan-position watchdog</b>\n{} IST: account is flat. \u{2705}",
+                times.check_clock()
+            ),
             Self::BarMismatchCorrectedFromHistorical {
                 compared_count,
                 mismatches_count,
@@ -2810,7 +2825,7 @@ impl NotificationEvent {
             Self::DualInstanceDetected { .. } => "DualInstanceDetected",
             Self::BootHealthCheck { .. } => "BootHealthCheck",
             Self::OrphanPositionDetected { .. } => "OrphanPositionDetected",
-            Self::OrphanPositionsClean => "OrphanPositionsClean",
+            Self::OrphanPositionsClean { .. } => "OrphanPositionsClean",
             Self::BarMismatchCorrectedFromHistorical { .. } => "BarMismatchCorrectedFromHistorical",
             Self::BarMismatchCrossCheckInconclusive { .. } => "BarMismatchCrossCheckInconclusive",
             Self::BarMismatchCrossCheckFailed { .. } => "BarMismatchCrossCheckFailed",
@@ -3164,7 +3179,7 @@ impl NotificationEvent {
             Self::InstrumentBuildSuccess { .. } => Severity::Low,
             Self::BootHealthCheck { .. } => Severity::Low,
             Self::OrphanPositionDetected { .. } => Severity::Critical,
-            Self::OrphanPositionsClean => Severity::Info,
+            Self::OrphanPositionsClean { .. } => Severity::Info,
             Self::BarMismatchCorrectedFromHistorical { .. } => Severity::Critical,
             Self::BarMismatchCrossCheckInconclusive { .. } => Severity::Critical,
             Self::BarMismatchCrossCheckFailed { .. } => Severity::Critical,
@@ -5708,6 +5723,7 @@ mod tests {
             total_abs_net_qty: 50,
             sample_symbols: vec![HOSTILE.to_string()],
             dry_run: true,
+            times: PositionCheckTimes::regular(),
         };
         assert_external_text_escaped(&ev.to_message());
     }
@@ -5790,13 +5806,16 @@ mod tests {
             total_abs_net_qty: 50,
             sample_symbols: vec!["NIFTY-Mar2026-24500-CE".to_string()],
             dry_run: true,
+            times: PositionCheckTimes::regular(),
         };
         assert_eq!(event.severity(), Severity::Critical);
     }
 
     #[test]
     fn test_orphan_positions_clean_is_info() {
-        let event = NotificationEvent::OrphanPositionsClean;
+        let event = NotificationEvent::OrphanPositionsClean {
+            times: PositionCheckTimes::regular(),
+        };
         assert_eq!(event.severity(), Severity::Info);
     }
 
@@ -5808,9 +5827,12 @@ mod tests {
             total_abs_net_qty: 0,
             sample_symbols: vec![],
             dry_run: true,
+            times: PositionCheckTimes::regular(),
         };
         assert_eq!(detected.topic(), "OrphanPositionDetected");
-        let clean = NotificationEvent::OrphanPositionsClean;
+        let clean = NotificationEvent::OrphanPositionsClean {
+            times: PositionCheckTimes::regular(),
+        };
         assert_eq!(clean.topic(), "OrphanPositionsClean");
     }
 
@@ -5824,9 +5846,10 @@ mod tests {
                 "BANKNIFTY-Mar2026-52000-PE".to_string(),
             ],
             dry_run: true,
+            times: PositionCheckTimes::regular(),
         };
         let msg = event.to_message();
-        assert!(msg.contains("ORPHAN POSITIONS AT 15:25 IST"));
+        assert!(msg.contains("ORPHAN POSITIONS AT 3:40 PM IST"));
         assert!(msg.contains("Open positions: 2"));
         assert!(msg.contains("Total |net_qty|: 75"));
         assert!(msg.contains("NIFTY-Mar2026-24500-CE"));
@@ -5837,7 +5860,7 @@ mod tests {
         );
         assert!(
             msg.contains("EXIT MANUALLY"),
-            "Phase 0 message MUST instruct operator to exit before 15:30"
+            "Phase 0 message MUST instruct operator to exit before the close"
         );
     }
 
@@ -5848,6 +5871,7 @@ mod tests {
             total_abs_net_qty: 50,
             sample_symbols: vec!["NIFTY-Mar2026-24500-CE".to_string()],
             dry_run: false,
+            times: PositionCheckTimes::regular(),
         };
         let msg = event.to_message();
         assert!(msg.contains("Auto-exit attempted"));
@@ -5859,9 +5883,11 @@ mod tests {
 
     #[test]
     fn test_orphan_positions_clean_message_is_positive_ping() {
-        let event = NotificationEvent::OrphanPositionsClean;
+        let event = NotificationEvent::OrphanPositionsClean {
+            times: PositionCheckTimes::regular(),
+        };
         let msg = event.to_message();
-        assert!(msg.contains("15:25 IST"));
+        assert!(msg.contains("3:40 PM IST"));
         assert!(msg.contains("flat"));
     }
 
@@ -6290,8 +6316,11 @@ mod tests {
                 total_abs_net_qty: 50,
                 sample_symbols: vec!["NIFTY-Jun2026-28500-CE".to_string()],
                 dry_run: true,
+                times: PositionCheckTimes::regular(),
             },
-            NotificationEvent::OrphanPositionsClean,
+            NotificationEvent::OrphanPositionsClean {
+                times: PositionCheckTimes::regular(),
+            },
         ];
         for ev in events {
             assert_eq!(ev.feed_badge(), Some("🔷 DHAN"), "event: {}", ev.topic());

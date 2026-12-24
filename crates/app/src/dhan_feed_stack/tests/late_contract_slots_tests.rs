@@ -1,7 +1,8 @@
 //! Late contracts use every free main-feed slot (2026-12-24).
 
 use super::super::topup_slots::{
-    LateAttempt, LatePlacement, TopUpSlot, place_late_contracts_in_order,
+    CONTRACTS_NOT_SUBSCRIBED_GAUGE, LateAttempt, LatePlacement, TopUpSlot,
+    place_late_contracts_in_order,
 };
 use super::*;
 
@@ -162,6 +163,8 @@ fn the_late_top_up_offers_the_spot_socket_and_freezes_dialed_prices() {
         "late_settle.keep_waiting(unsettled, late_progress, Instant::now())",
         "if !(chasing || settling) || is_last_attempt(ist_second_of_day_now()) {",
         "dialed_spots.entry(underlying.clone()).or_insert(*paise)",
+        "let contracts_not_subscribed = record_contracts_not_subscribed(",
+        "register_topup_metrics();",
     ] {
         assert!(attach.contains(needle), "the attach lost: {needle}");
     }
@@ -287,4 +290,96 @@ fn the_attempt_before_the_hard_stop_is_the_last() {
     assert!(is_last_attempt(stop - poll));
     assert!(!is_last_attempt(stop - poll - 1));
     assert!(!is_last_attempt(CONTRACT_TOPUP_CUTOFF_IST_SECS));
+}
+
+/// What `/metrics` shows after `f`.
+fn rendered(f: impl FnOnce()) -> String {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    metrics::with_local_recorder(&recorder, f);
+    handle.render()
+}
+
+/// Regression, 2026-12-24: both late top-up refusals only logged. Each now
+/// counts under its own reason, and both reasons read 0 before the first one.
+#[test]
+fn test_regression_late_topup_refusals_are_counted_by_reason() {
+    let refused = |drift: u64, no_slot: u64, out: &str| {
+        for (reason, n) in [("price_drift", drift), ("no_slot", no_slot)] {
+            let line = format!("{TOPUP_REFUSED_COUNTER}{{reason=\"{reason}\"}} {n}");
+            assert!(
+                out.lines().any(|l| l == line),
+                "missing `{line}` in:\n{out}"
+            );
+        }
+    };
+    // `room` slots free on the one live socket, `budget` contracts explained.
+    let offer = |n: u64, room: usize, budget: usize| {
+        rendered(|| {
+            register_topup_metrics();
+            let (slot, _rx) = topup_slot(room);
+            top_up_late_contracts_acked(
+                &contracts(n),
+                &mut std::collections::HashSet::new(),
+                &mut [slot],
+                &mut Vec::new(),
+                1,
+                budget,
+                0,
+                None,
+            );
+        })
+    };
+    refused(0, 0, &rendered(register_topup_metrics));
+    refused(0, 0, &offer(3, 3, 3));
+    refused(1, 0, &offer(4, 4, 3));
+    refused(0, 1, &offer(3, 2, 3));
+}
+
+/// The gauge counts what was never sent and what no socket ever confirmed,
+/// and an empty selection never reads as "nothing missing".
+#[test]
+fn the_unsubscribed_gauge_counts_unsent_and_unanswered_contracts() {
+    let selection = contracts(10);
+    let (slot, _rx) = topup_slot(2);
+    let mut slots = [slot];
+    let mut sent: std::collections::HashSet<(u64, u8)> =
+        selection[..5].iter().map(contract_identity).collect();
+    let mut pending: Vec<PendingTopUp> = Vec::new();
+    let check = |selection: &[SubscribeInstrument],
+                 sent: &std::collections::HashSet<(u64, u8)>,
+                 pending: &[PendingTopUp],
+                 owed: usize,
+                 want: usize| {
+        let mut got = usize::MAX;
+        let out = rendered(|| {
+            got = record_contracts_not_subscribed(selection, sent, pending, owed);
+        });
+        assert_eq!(got, want);
+        let line = format!("{CONTRACTS_NOT_SUBSCRIBED_GAUGE} {want}");
+        assert!(
+            out.lines().any(|l| l == line),
+            "missing `{line}` in:\n{out}"
+        );
+    };
+    check(&selection, &sent, &pending, 5, 5);
+    // Two more are queued on a socket that never answers: still not known to
+    // be subscribed, beside the three no socket was offered.
+    top_up_late_contracts_acked(
+        &selection,
+        &mut sent,
+        &mut slots,
+        &mut pending,
+        1,
+        10,
+        0,
+        None,
+    );
+    assert_eq!((sent.len(), pending.len()), (7, 1));
+    check(&selection, &sent, &pending, 3, 5);
+    check(&[], &sent, &pending, 3, 5);
+    // The socket answered and holds them; the last three were sent as well.
+    pending.clear();
+    sent.extend(selection.iter().map(contract_identity));
+    check(&selection, &sent, &pending, 0, 0);
 }

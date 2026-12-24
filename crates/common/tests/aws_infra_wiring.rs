@@ -1192,14 +1192,15 @@ fn test_start_watchdog_lambda_monitors_the_morning_start() {
         workspace_root().join("deploy/aws/terraform/start-watchdog-lambda.tf"),
     )
     .expect("start-watchdog-lambda.tf must be readable"); // APPROVED: test
-    // Ping at 08:30 IST (03:00 UTC) + check at 08:45 IST (03:15 UTC), weekdays.
+    // Ping at 08:30 IST (03:00 UTC) + check at 08:45 IST (03:15 UTC) with a
+    // start retry every 5 minutes until 09:15 IST (03:45 UTC), weekdays.
     assert!(
         tf.contains("cron(0 3 ? * MON-FRI *)"),
         "ping schedule must be 03:00 UTC Mon-Fri (08:30 IST)"
     );
     assert!(
-        tf.contains("cron(15 3 ? * MON-FRI *)"),
-        "check schedule must be 03:15 UTC Mon-Fri (08:45 IST)"
+        tf.contains("cron(15,20,25,30,35,40,45 3 ? * MON-FRI *)"),
+        "check schedule must be 03:15 UTC Mon-Fri (08:45 IST), then every 5 minutes to 03:45"
     );
     // Least-privilege: describe EC2 + publish to the alerts topic.
     assert!(

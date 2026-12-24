@@ -331,7 +331,7 @@ body.stocks-open{padding:0;background:#000;color:#ccc;font-family:Arial,Helvetic
           <label class="switch" data-operator-only><input type="checkbox" id="force_inst"> force (override market-hours guard)</label>
           <span class="muted" id="updated"></span>
         </div>
-        <div data-operator-only class="muted" style="margin-top:8px">One button, context-aware: ▶ Start when the box is stopped, ■ Stop when it is running. Stop is blocked 9:15 AM–3:45 PM IST Mon–Fri unless force is ticked.</div>
+        <div data-operator-only class="muted" style="margin-top:8px">One button, context-aware: ▶ Start when the box is stopped, ■ Stop when it is running. Stop is blocked 9:00 AM–3:52 PM IST Mon–Fri unless force is ticked.</div>
       </div>
       <div class="card" data-operator-only>
         <details class="fold" id="awsdetails">
@@ -409,7 +409,7 @@ body.stocks-open{padding:0;background:#000;color:#ccc;font-family:Arial,Helvetic
           <button class="b-amb" onclick="act('restart-app')">♻ Restart app</button>
           <button class="b-amb" onclick="act('restart-questdb')">♻ Restart QuestDB</button>
           <button class="b-stop" onclick="act('stop-app')">⏹ Stop app</button></div>
-        <div class="muted" style="margin-top:10px">Stop / restart are blocked 9:15 AM–3:45 PM IST Mon–Fri.</div>
+        <div class="muted" style="margin-top:10px">Stop / restart are blocked 9:00 AM–3:52 PM IST Mon–Fri.</div>
         <label class="switch" style="margin-top:8px"><input type="checkbox" id="force"> force (override market-hours guard)</label>
       </div>
       <div class="card">
@@ -537,7 +537,7 @@ let timer=null, lastTicks=0, curTab='overview';
 
 function toast(m){ const t=$('toast'); t.textContent=m; t.classList.add('show'); clearTimeout(t._h); t._h=setTimeout(()=>t.classList.remove('show'),2600); }
 function esc(s){ return String(s).replace(/[<>&]/g,c=>({'<':'&lt;','>':'&gt;','&':'&amp;'}[c])); }
-function setLive(on){ $('livedot').classList.toggle('on',on); $('livetxt').textContent=on?'Connected':'Offline'; }
+function setLive(on,t){ $('livedot').classList.toggle('on',on); $('livetxt').textContent=t||(on?'Connected':'Offline'); }
 
 function showSession(){
   document.body.classList.toggle('telegram-viewer',Boolean(viewerExpires));
@@ -598,15 +598,15 @@ function shield(t,s,good,cls){ return '<div class="shield '+(good?'good':'bad')+
 function shieldIdle(t){ return '<div class="shield idle"><div class="ttl">'+t+'</div><div class="st">—</div></div>'; }
 
 async function loadOverview(){ $('refbtn').innerHTML='<span class="spin">🔄</span> Refreshing…'; const j=await call('view'); $('refbtn').textContent='🔄 Refresh now'; if(!j) return;
-  const appOk=j.app==='active', running=j.instance_state==='running'; setLive(appOk&&running);
+  const cls={active:'ok',unknown:'warn'}[j.app]||'bad', running=j.instance_state==='running'; setLive(cls==='ok',cls==='warn'&&j.app);
   instState=j.instance_state||'';
   const ib=$('instbtn'); ib.hidden=false;
   if(running){ ib.textContent='■ Stop instance'; ib.className='b-stop'; }
   else{ ib.textContent='▶ Start instance'; ib.className='b-go'; }
-  if(j.rows_today_total==null||j.rows_today_total===''){ $('ticksbig').textContent='—'; lastTicks=0; }
+  if(!j.rows_today_total){ $('ticksbig').textContent='—'; lastTicks=0; }
   else countUp($('ticksbig'), j.rows_today_total);
   $('p_inst').innerHTML='<span class="'+(running?'ok':'bad')+'">'+esc(j.instance_state||'?')+'</span>';
-  $('p_app').innerHTML='<span class="'+(appOk?'ok':'bad')+'">'+(appOk?'up':esc(j.app||'down'))+'</span>';
+  $('p_app').innerHTML='<span class="'+cls+'">'+(cls==='ok'?'up':esc(j.app||'down'))+'</span>';
   $('p_mkt').innerHTML='<span class="'+(j.market_hours?'warn':'')+'">'+(j.market_hours?'OPEN':'closed')+'</span>';
   const dl=$('dangerlock'); if(dl) dl.hidden=!(j.data_destructive_locked===undefined?j.market_hours:j.data_destructive_locked);
   const perFeed={};

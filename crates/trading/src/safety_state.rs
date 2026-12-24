@@ -24,7 +24,7 @@
 //!   a single dedicated OS thread (`tv-safety-state`) fed by a 1-slot coalescing
 //!   `Condvar` hand-off (`publish` overwrites the pending slot in O(1) and never
 //!   touches disk on the calling thread), retains failed checkpoints across
-//!   transient ENOSPC/I/O errors for periodic retry, and fences renames on a
+//!   transient ENOSPC/I/O errors for retry with backoff, and fences renames on a
 //!   process-wide monotonic writer epoch so a detached thread from a respawned
 //!   runtime can never clobber a newer writer's checkpoint.
 
@@ -63,10 +63,13 @@ const MAX_STATE_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const DROP_FLUSH_TIMEOUT_MS: u64 = 500;
 /// Bounded wait when flushing the last snapshot on graceful shutdown (`Drop`).
 const DROP_FLUSH_TIMEOUT: Duration = Duration::from_millis(DROP_FLUSH_TIMEOUT_MS);
-/// Retry cadence on transient disk/ENOSPC checkpoint write errors, in seconds.
+/// First retry delay after a checkpoint write error, in seconds. It doubles
+/// after every further failure, up to [`WRITE_RETRY_MAX_FACTOR`] times this.
 const WRITE_RETRY_INTERVAL_SECS: u64 = 5;
-/// Retry cadence on transient disk/ENOSPC checkpoint write errors.
+/// First retry delay after a checkpoint write error.
 const WRITE_RETRY_INTERVAL: Duration = Duration::from_secs(WRITE_RETRY_INTERVAL_SECS);
+/// Longest retry delay, as a multiple of the first one (60 s in production).
+const WRITE_RETRY_MAX_FACTOR: u32 = 12;
 
 /// Monotonic sequence suffix for collision-free atomic temp file names.
 static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -668,10 +671,10 @@ impl SafetyStateWriter {
         })
     }
 
-    /// O(1) atomic latch indicating that at least one runtime safety-state
-    /// checkpoint write failed (e.g. ENOSPC / EIO). Fail-closed: callers MUST
-    /// halt new order placements once latched so unpersisted risk/OMS state
-    /// cannot be reopened after a crash.
+    /// O(1) atomic flag: `true` from a failed runtime checkpoint write (e.g.
+    /// ENOSPC / EIO) until the newest published snapshot is on disk again.
+    /// Fail-closed: callers MUST halt new order placements while it is set, so
+    /// unpersisted risk/OMS state cannot be reopened after a crash.
     #[must_use]
     pub fn has_write_failure(&self) -> bool {
         self.write_failed_latch
@@ -756,6 +759,11 @@ fn writer_loop_with_retry(
     let (lock, cv) = &**shared;
     let mut pending_retry: Option<TradingSafetyState> = None;
     let mut alerted_degraded = false;
+    let max_backoff = retry_interval.saturating_mul(WRITE_RETRY_MAX_FACTOR);
+    let mut backoff = retry_interval;
+    // While writes fail, no write starts before this instant, a newly
+    // published snapshot included; shutdown tries once more at once.
+    let mut retry_at: Option<Instant> = None;
 
     loop {
         let next_state = {
@@ -764,48 +772,30 @@ fn writer_loop_with_retry(
                 Err(poisoned) => poisoned.into_inner(),
             };
             loop {
-                if let Some(fresh) = slot.latest.take() {
-                    pending_retry = None;
-                    slot.has_pending_retry = false;
+                let wait = retry_at
+                    .map(|at| at.saturating_duration_since(Instant::now()))
+                    .filter(|left| !left.is_zero() && !slot.shutdown);
+                if let Some(left) = wait {
+                    slot = match cv.wait_timeout(slot, left) {
+                        Ok((g, _)) => g,
+                        Err(poisoned) => poisoned.into_inner().0,
+                    };
+                    continue;
+                }
+                // The newest snapshot wins; the failed one is only a fallback.
+                let failed = pending_retry.take();
+                slot.has_pending_retry = false;
+                if let Some(state) = slot.latest.take().or(failed) {
                     slot.in_flight = true;
-                    break Some(fresh);
+                    break Some(state);
                 }
                 if slot.shutdown {
-                    if let Some(retry_state) = pending_retry.take() {
-                        slot.has_pending_retry = false;
-                        slot.in_flight = true;
-                        break Some(retry_state);
-                    }
-                    slot.has_pending_retry = false;
                     break None;
                 }
-                if pending_retry.is_some() {
-                    let wait_res = cv.wait_timeout(slot, retry_interval);
-                    let (guard, timed_out) = match wait_res {
-                        Ok((g, status)) => (g, status.timed_out()),
-                        Err(poisoned) => {
-                            let (g, status) = poisoned.into_inner();
-                            (g, status.timed_out())
-                        }
-                    };
-                    slot = guard;
-                    if let Some(fresh) = slot.latest.take() {
-                        pending_retry = None;
-                        slot.has_pending_retry = false;
-                        slot.in_flight = true;
-                        break Some(fresh);
-                    }
-                    if timed_out && let Some(retry_state) = pending_retry.take() {
-                        slot.has_pending_retry = false;
-                        slot.in_flight = true;
-                        break Some(retry_state);
-                    }
-                } else {
-                    slot = match cv.wait(slot) {
-                        Ok(g) => g,
-                        Err(poisoned) => poisoned.into_inner(),
-                    };
-                }
+                slot = match cv.wait(slot) {
+                    Ok(g) => g,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
             }
         };
 
@@ -822,6 +812,13 @@ fn writer_loop_with_retry(
         let should_exit = match write_result {
             Ok(()) => {
                 alerted_degraded = false;
+                backoff = retry_interval;
+                retry_at = None;
+                // Safe again only once nothing newer is waiting: `publish`
+                // stores its snapshot under this same lock.
+                if slot.latest.is_none() {
+                    write_failed_latch.store(false, std::sync::atomic::Ordering::Release);
+                }
                 slot.write_ok_count = slot.write_ok_count.saturating_add(1);
                 metrics::counter!("tv_safety_state_writes_total", "outcome" => "ok").increment(1);
                 false
@@ -838,12 +835,14 @@ fn writer_loop_with_retry(
                 slot.write_err_count = slot.write_err_count.saturating_add(1);
                 write_failed_latch.store(true, std::sync::atomic::Ordering::Release);
                 metrics::counter!("tv_safety_state_writes_total", "outcome" => "err").increment(1);
+                retry_at = Some(Instant::now() + backoff);
+                backoff = backoff.saturating_mul(2).min(max_backoff);
                 error!(
                     code = ErrorCode::RiskGapPreTrade.code_str(),
                     path = %path.display(),
                     reason = %reason,
-                    "RISK-GAP-01: trading safety state checkpoint write FAILED — latching \
-                     runtime halt and retaining snapshot for periodic retry until disk recovers"
+                    "RISK-GAP-01: trading safety state checkpoint write FAILED — trading stays \
+                     halted and the snapshot is kept and retried with backoff until a write succeeds"
                 );
                 if !alerted_degraded {
                     alerted_degraded = true;
@@ -1180,6 +1179,55 @@ mod tests {
             );
             thread::sleep(Duration::from_millis(10));
         }
+        drop(writer);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 2026-12-24: one failed write used to set the failure flag for good, and
+    /// every snapshot published meanwhile was written to the bad disk at once.
+    #[test]
+    fn test_regression_has_write_failure_clears_on_recovery_and_publish_waits_for_backoff() {
+        let dir = temp_dir("recover");
+        let blocker = dir.join("blocked");
+        fs::write(&blocker, b"not-a-dir").expect("create blocker file");
+        let path = blocker.join("trading-safety.state.json");
+        let writer = SafetyStateWriter::spawn_inner(path.clone(), None, Duration::from_millis(400))
+            .expect("spawn writer");
+        let mut state = sample_state();
+        writer.publish(state.clone());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !writer.has_write_failure() {
+            assert!(Instant::now() < deadline, "the first write must fail");
+            thread::sleep(Duration::from_millis(2));
+        }
+
+        // Fifty new snapshots inside the retry delay add no disk write.
+        let start = Instant::now();
+        for n in 0..50 {
+            state.oms.paper_order_counter = 1_000 + n;
+            writer.publish(state.clone());
+            thread::sleep(Duration::from_millis(2));
+        }
+        let errors = writer.shared.0.lock().expect("lock slot").write_err_count;
+        // Only what the elapsed time allows; the old code wrote all fifty.
+        let allowed = 2 + u64::try_from(start.elapsed().as_millis() / 400).expect("small");
+        assert!(errors <= allowed, "{errors} writes, {allowed} allowed");
+        assert!(writer.has_write_failure(), "still failing, still flagged");
+
+        fs::remove_file(&blocker).expect("remove blocker file");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while writer.has_write_failure() {
+            assert!(
+                Instant::now() < deadline,
+                "a good write must clear the flag"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        // The flag cleared only with the NEWEST snapshot on disk.
+        assert_eq!(
+            load_safety_state(&path),
+            SafetyLoadOutcome::Loaded(Box::new(state))
+        );
         drop(writer);
         let _ = fs::remove_dir_all(&dir);
     }

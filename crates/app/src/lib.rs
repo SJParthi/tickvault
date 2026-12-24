@@ -94,6 +94,8 @@ pub mod archive_backlog;
 /// The daily archive leg's free-space target and its session-size file
 /// (PR AA step 5, owner Quote 51).
 pub mod archive_free_target;
+/// Fatal boot errors before logging is on: stderr and the error files.
+pub mod boot_fatal;
 pub mod boot_helpers;
 /// STAGE-C: which boot replay outcomes may archive `replaying/` (2026-11-07).
 pub mod boot_wal_confirm;

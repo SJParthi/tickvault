@@ -1320,7 +1320,10 @@ pub struct SdkWasteAws {
     s3_claim: aws_sdk_s3::Client,
 }
 
-fn sdk_err<E: std::error::Error>(e: E) -> String {
+/// An SDK error with its whole source chain, so the AWS error code is in the
+/// text (`SdkError`'s own `Display` is only "service error"). Shared with
+/// `start_watchdog`, which classifies on that code.
+pub(crate) fn sdk_err<E: std::error::Error>(e: E) -> String {
     aws_sdk_ec2::error::DisplayErrorContext(e).to_string()
 }
 

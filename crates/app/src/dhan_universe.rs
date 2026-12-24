@@ -1081,6 +1081,14 @@ async fn build_once(date: &str, questdb: &QuestDbConfig) -> anyhow::Result<JoinO
         "instrument master parsed"
     );
 
+    // 1a. The F&O underlying list: which NSE_EQ id each stock option's
+    // underlying ticker is. It comes from the master alone, so it is written
+    // here, before anything asks niftyindices for a list. The full mapping
+    // below can be refused, time out or never finish on a bad niftyindices
+    // morning, and without either file the contract attach cannot price any
+    // stock, so every stock option is lost for the day.
+    tokio::task::block_in_place(|| write_fno_underlying_set(date, &master));
+
     // 1b. The derivative subset, written for the contract attach.
     //
     // Written HERE, while the parsed master is still in hand, because it is
@@ -1635,27 +1643,7 @@ fn write_narrowed_spot_artifacts(
     // behaviour rather than to a silently narrower universe. That is the
     // safe direction: too many instruments is a capacity error the lane
     // reports; too few is a coverage hole nothing reports.
-    let narrowed = narrowed_spot_mappings(master);
-    let fno_count = narrowed
-        .iter()
-        .filter(|e| e.index_name == FNO_UNDERLYING_TAG)
-        .count();
-    let index_count_narrowed = narrowed.len() - fno_count;
-    match write_fno_underlying_artifact(date, narrowed) {
-        Ok(fno_path) => info!(
-            path = %fno_path.display(),
-            fno_underlyings = fno_count,
-            nse_indices = index_count_narrowed,
-            "F&O underlying set written"
-        ),
-        Err(e) => error!(
-            code = tickvault_common::error_code::ErrorCode::WsGapConnectionState.code_str(),
-            error = %e,
-            fno_underlyings = fno_count,
-            "F&O underlying artifact could not be written — a narrowed-universe \
-             boot will fall back to the master-sourced spot set and say so"
-        ),
-    }
+    write_fno_underlying_set(date, master);
 
     // The NTM spot set (NSE indices + Nifty Total Market), written on the same
     // terms as the F&O one directly above and for the same reasons: AFTER the
@@ -1698,6 +1686,38 @@ fn write_narrowed_spot_artifacts(
                  back to the master-sourced spot set and say so"
             ),
         }
+    }
+}
+
+/// Writes the F&O underlying set (plus the NSE indices), logging a failure
+/// instead of returning it. Needs the master only, never an index list, so
+/// `build_once` calls it before the first niftyindices download and
+/// [`write_narrowed_spot_artifacts`] rewrites the same rows after it.
+/// O(master), cold path.
+pub(crate) fn write_fno_underlying_set(
+    date: &str,
+    master: &[tickvault_core::instrument::master_csv::MasterRow],
+) {
+    let narrowed = narrowed_spot_mappings(master);
+    let fno_count = narrowed
+        .iter()
+        .filter(|e| e.index_name == FNO_UNDERLYING_TAG)
+        .count();
+    let index_count_narrowed = narrowed.len() - fno_count;
+    match write_fno_underlying_artifact(date, narrowed) {
+        Ok(fno_path) => info!(
+            path = %fno_path.display(),
+            fno_underlyings = fno_count,
+            nse_indices = index_count_narrowed,
+            "F&O underlying set written"
+        ),
+        Err(e) => error!(
+            code = tickvault_common::error_code::ErrorCode::WsGapConnectionState.code_str(),
+            error = %e,
+            fno_underlyings = fno_count,
+            "F&O underlying artifact could not be written — a narrowed-universe \
+             boot will fall back to the master-sourced spot set and say so"
+        ),
     }
 }
 
@@ -2543,6 +2563,7 @@ mod tests {
             raw_len: meta.len(),
             raw_mtime_secs: mtime,
             first_frame_seq: None,
+            raw_file: None,
         };
         let markers = tickvault_storage::raw_frame_upload::sibling_markers_dir(path).unwrap();
         std::fs::create_dir_all(&markers).unwrap();
@@ -3291,12 +3312,25 @@ mod tests {
     /// Audit D3c-1: the index-list reject writes the two narrowed spot sets
     /// BEFORE it fails the build, and the normal path writes them through the
     /// same function, so the two paths cannot drift into different sets.
+    /// The F&O half is also written before the FIRST index-list download, so a
+    /// refused join or a build that times out on niftyindices leaves it too.
     #[test]
     fn write_narrowed_spot_artifacts_runs_before_the_index_list_reject() {
         // The whole file: a doc comment above mentions the test attribute, so a
         // split on it would cut production short. `find` takes the first
         // (production) occurrence of each needle.
         let production = include_str!("dhan_universe.rs");
+        let build = production
+            .find(concat!("async fn build_", "once("))
+            .expect("the build exists");
+        let lists = build
+            + production[build..]
+                .find("for (display_name, slug) in INDEX_CONSTITUENCY_SLUGS")
+                .expect("the index-list loop exists");
+        assert!(
+            production[build..lists].contains("write_fno_underlying_set(date, &master)"),
+            "the F&O underlying list must be written before any niftyindices download"
+        );
         let gate = production
             .find("if failed_fraction > MAX_FAILED_INDEX_LIST_FRACTION {")
             .expect("the list-count gate exists");

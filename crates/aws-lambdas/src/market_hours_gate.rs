@@ -9,6 +9,11 @@
 //! mode="close" (15:40 IST since 2026-10-26, audit PR L4; 15:35 before) →
 //! disable them again.
 //!
+//! mode="open" with `"rearm": true` (every 10 min, 09:30 to 15:20 IST, Mon-Fri,
+//! 2026-12-24) → the same open checks, then arm only the alarms that are still
+//! disarmed once the box has been up 20 minutes (`market_hours_gate/rearm.rs`).
+//! Covers a box that came up after the 09:20 open skipped it.
+//!
 //! Environment variables (unchanged): `ALARM_NAMES` (comma-separated),
 //! `EC2_INSTANCE_ID`, `HOLIDAY_STOP_PARAM`.
 //!
@@ -22,6 +27,8 @@ use serde_json::{Value, json};
 use tracing::{info, warn};
 
 pub use crate::alarm_gate::GateMode;
+
+mod rearm;
 
 /// The exact SetAlarmState reason the heredoc used.
 pub const MARKET_OPEN_STATE_REASON: &str = "market-hours window opened (09:20 IST)";
@@ -161,10 +168,13 @@ pub async fn handle(event: Value) -> Result<Value, Error> {
     // (`alarms_to_open`); the weekday rule sends no skip list.
     let alarm_names = alarms_to_open(&alarm_names, &event);
     let now_utc = Utc::now();
-    let is_muhurat_open = event
-        .get(SKIP_ALARMS_EVENT_KEY)
-        .and_then(Value::as_array)
-        .is_some_and(|a| !a.is_empty());
+    let is_rearm = rearm::is_rearm(&event);
+    // A re-arm is weekday-only: it never takes the Muhurat calendar bypass.
+    let is_muhurat_open = !is_rearm
+        && event
+            .get(SKIP_ALARMS_EVENT_KEY)
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty());
     let ssm = crate::clients::ssm(&config);
     let budget_stop_param = std::env::var("BUDGET_STOP_PARAM")
         .unwrap_or_else(|_| crate::budget_stop_latch::DEFAULT_BUDGET_STOP_PARAM.to_string());
@@ -218,7 +228,7 @@ pub async fn handle(event: Value) -> Result<Value, Error> {
 
     // FAIL-OPEN: any DescribeInstances error enables as before.
     let ec2 = crate::clients::ec2(&config);
-    let (instance_up, state) = match ec2
+    let (instance_up, state, launched_utc) = match ec2
         .describe_instances()
         .instance_ids(&instance_id)
         .send()
@@ -226,21 +236,43 @@ pub async fn handle(event: Value) -> Result<Value, Error> {
     {
         // Missing shape on a SUCCESSFUL call routes through
         // classify_instance_state's None arm → fail-open (legacy parity).
-        Ok(r) => classify_instance_state(
-            r.reservations()
+        Ok(r) => {
+            let instance = r
+                .reservations()
                 .first()
-                .and_then(|res| res.instances().first())
-                .and_then(|i| i.state())
-                .and_then(|s| s.name())
-                .map(|n| n.as_str().to_string()),
-        ),
+                .and_then(|res| res.instances().first());
+            let (up, state) = classify_instance_state(
+                instance
+                    .and_then(|i| i.state())
+                    .and_then(|s| s.name())
+                    .map(|n| n.as_str().to_string()),
+            );
+            (up, state, instance.and_then(rearm::launch_time))
+        }
         Err(e) => {
             warn!(error = %e, "describe_instances failed -- fail-open, treating as up");
-            (true, "unknown".to_string())
+            (true, "unknown".to_string(), None)
         }
     };
 
     let decision = open_decision(holiday_stop_today, instance_up, &state);
+    let alarm_names = if is_rearm && decision == OpenDecision::Enable {
+        let read = rearm::read_disarmed(&cw, &alarm_names);
+        match rearm::alarms_to_rearm(&alarm_names, now_utc, &state, launched_utc, read).await {
+            Ok(disarmed) => disarmed,
+            Err(reason) => {
+                info!(reason, state = %state, "re-arm check: nothing to arm");
+                return Ok(rearm::skipped_result(reason));
+            }
+        }
+    } else {
+        alarm_names
+    };
+    let state_reason = if is_rearm {
+        rearm::REARM_STATE_REASON
+    } else {
+        MARKET_OPEN_STATE_REASON
+    };
     match &decision {
         OpenDecision::SkipHolidayStop => {
             info!(
@@ -324,7 +356,7 @@ pub async fn handle(event: Value) -> Result<Value, Error> {
                     .set_alarm_state()
                     .alarm_name(name)
                     .state_value(aws_sdk_cloudwatch::types::StateValue::Ok)
-                    .state_reason(MARKET_OPEN_STATE_REASON)
+                    .state_reason(state_reason)
                     .send()
                     .await
                 {

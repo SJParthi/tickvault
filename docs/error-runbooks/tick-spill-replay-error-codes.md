@@ -127,3 +127,9 @@ line) or when either cap is reached. Triage of a `.rejected-lines` file is
 A steady `failed` with a flat `replayed_bytes` was the live signature of the
 blocked queue. After this change that shape means a genuinely unhealthy
 database; a poison file shows up as `quarantined` instead.
+
+2026-12-24: after three whole files of one table are refused in a row with the
+same status, no more files of that table are set aside, in that round or any
+later one. They wait in the spill folder (`source = "spill_table_still_refused"`,
+one line a round, `failed` +1) and drain once QuestDB takes a row of that table
+again. Fix the table or the endpoint; a restart sets up to three more aside.

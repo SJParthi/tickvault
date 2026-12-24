@@ -36,6 +36,17 @@ const COMPOSE_UP_MAX_RETRIES: u32 = 5;
 /// Initial delay between `docker compose up -d` retries.
 const COMPOSE_UP_RETRY_DELAY: Duration = Duration::from_secs(10); // APPROVED: named constant, not hardcoded Duration
 
+/// Total time all `docker compose up -d` attempts at boot may take, retry
+/// pauses included. The live feed starts only after this step, so a Docker
+/// that never answers may not hold it for longer. With everything already up
+/// (the unit's `ExecStartPre` starts QuestDB first) compose returns in about a
+/// second; image pulls belong to the deploy and to that step, not here.
+const COMPOSE_UP_BUDGET: Duration = Duration::from_secs(120); // APPROVED: named constant, not hardcoded Duration
+
+/// Longest one Docker query (`info`, `compose version`, `compose ps`) or one
+/// desktop launcher call (`open`, `xdg-open`) may take before we stop waiting.
+const HOST_COMMAND_TIMEOUT: Duration = Duration::from_secs(30); // APPROVED: named constant, not hardcoded Duration
+
 /// Maximum wait time for Docker daemon to start after launching Docker Desktop.
 const DOCKER_DAEMON_TIMEOUT: Duration = Duration::from_secs(90); // APPROVED: named constant, not hardcoded Duration
 
@@ -390,29 +401,9 @@ pub async fn ensure_infra_running(questdb_config: &QuestDbConfig) {
                 compose_file = resolve_compose_path().unwrap_or(DOCKER_COMPOSE_PATH),
                 "resolved Docker Compose front-end"
             );
-            for attempt in 1..=COMPOSE_UP_MAX_RETRIES {
-                match run_docker_compose_up(cli, &env_vars).await {
-                    Ok(()) => {
-                        info!(
-                            attempt,
-                            "docker compose started — waiting for services to be healthy"
-                        );
-                        compose_succeeded = true;
-                        break;
-                    }
-                    Err(err) => {
-                        warn!(
-                            ?err,
-                            attempt,
-                            max_attempts = COMPOSE_UP_MAX_RETRIES,
-                            "docker compose up failed — retrying"
-                        );
-                        if attempt < COMPOSE_UP_MAX_RETRIES {
-                            tokio::time::sleep(COMPOSE_UP_RETRY_DELAY).await;
-                        }
-                    }
-                }
-            }
+            compose_succeeded =
+                compose_up_within(COMPOSE_UP_BUDGET, || run_docker_compose_up(cli, &env_vars))
+                    .await;
         }
     }
     // false-CRITICAL fix (2026-07-01): compose-up may fail all retries while
@@ -436,7 +427,8 @@ pub async fn ensure_infra_running(questdb_config: &QuestDbConfig) {
             tracing::error!(
                 code = tickvault_common::error_code::ErrorCode::Boot01QuestDbSlow.code_str(),
                 source = "compose_up_failed",
-                "docker compose up failed after {COMPOSE_UP_MAX_RETRIES} attempts and \
+                "docker compose up did not succeed within {COMPOSE_UP_MAX_RETRIES} attempts \
+                 or its time limit, and \
                  QuestDB is unreachable — services may not be available. \
                  Telegram CRITICAL alert should fire."
             );
@@ -449,6 +441,74 @@ pub async fn ensure_infra_running(questdb_config: &QuestDbConfig) {
 
     // Auto-open all monitoring dashboards in the default browser.
     open_all_dashboards().await;
+}
+
+/// Runs `up` until it succeeds, for at most [`COMPOSE_UP_MAX_RETRIES`]
+/// attempts and at most `budget` in total. An attempt still running when the
+/// budget ends is dropped, which kills its compose process
+/// ([`compose_output`] sets `kill_on_drop`). Returns whether one succeeded.
+async fn compose_up_within<F, Fut>(budget: Duration, mut up: F) -> bool
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<()>>,
+{
+    let attempts = async {
+        for attempt in 1..=COMPOSE_UP_MAX_RETRIES {
+            match up().await {
+                Ok(()) => {
+                    info!(
+                        attempt,
+                        "docker compose started — waiting for services to be healthy"
+                    );
+                    return true;
+                }
+                Err(err) => {
+                    warn!(
+                        ?err,
+                        attempt,
+                        max_attempts = COMPOSE_UP_MAX_RETRIES,
+                        "docker compose up failed — retrying"
+                    );
+                    if attempt < COMPOSE_UP_MAX_RETRIES {
+                        tokio::time::sleep(COMPOSE_UP_RETRY_DELAY).await;
+                    }
+                }
+            }
+        }
+        false
+    };
+    match tokio::time::timeout(budget, attempts).await {
+        Ok(succeeded) => succeeded,
+        Err(_) => {
+            warn!(
+                budget_secs = budget.as_secs(),
+                "docker compose up did not finish in time and was stopped — \
+                 Docker is stuck or very slow; boot goes on without it"
+            );
+            false
+        }
+    }
+}
+
+/// Waits for one host command for at most `limit`. A command still running
+/// then is reported and read as a `TimedOut` error, so a stuck Docker cannot
+/// hold boot. The caller sets `kill_on_drop` when the process must die too.
+async fn within<T>(
+    command: &str,
+    limit: Duration,
+    run: impl std::future::Future<Output = std::io::Result<T>>,
+) -> std::io::Result<T> {
+    match tokio::time::timeout(limit, run).await {
+        Ok(result) => result,
+        Err(_) => {
+            warn!(
+                command,
+                timeout_secs = limit.as_secs(),
+                "host command did not finish in time — no longer waiting for it"
+            );
+            Err(std::io::ErrorKind::TimedOut.into())
+        }
+    }
 }
 
 /// Opens all reachable monitoring dashboards in the default browser.
@@ -1217,16 +1277,21 @@ pub async fn container_health_snapshot() -> Option<(usize, usize)> {
     // exempts exactly this READ-ONLY `ps` site by the text
     // `cli.program())`. It is deliberately NOT seam-routed — `ps` changes
     // nothing on the machine.
-    let output = match Command::new(cli.program())
-        .args(compose_cli_args(
-            cli,
-            // Same resolution as the up path.
-            resolve_compose_path().unwrap_or(DOCKER_COMPOSE_PATH),
-            &["ps", "--format", "{{.Name}} {{.State}}"],
-        ))
-        .envs(env_vars.iter().map(|(key, value)| (*key, value.as_str())))
-        .output()
-        .await
+    let output = match within(
+        "docker compose ps",
+        HOST_COMMAND_TIMEOUT,
+        Command::new(cli.program())
+            .args(compose_cli_args(
+                cli,
+                // Same resolution as the up path.
+                resolve_compose_path().unwrap_or(DOCKER_COMPOSE_PATH),
+                &["ps", "--format", "{{.Name}} {{.State}}"],
+            ))
+            .envs(env_vars.iter().map(|(key, value)| (*key, value.as_str())))
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
     {
         Ok(o) => o,
         Err(err) => {
@@ -1263,20 +1328,24 @@ pub async fn container_health_counts() -> (usize, usize) {
 // Internal
 // ---------------------------------------------------------------------------
 
-/// Checks if the Docker daemon is responding to `docker info`.
+/// Checks if the Docker daemon is responding to `docker info`. A daemon that
+/// accepts the connection and never answers reads as not running after
+/// [`HOST_COMMAND_TIMEOUT`].
 async fn is_docker_daemon_running() -> bool {
     use tokio::process::Command;
 
-    match Command::new("docker")
-        .args(["info"])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .await
-    {
-        Ok(status) => status.success(),
-        Err(_) => false,
-    }
+    within(
+        "docker info",
+        HOST_COMMAND_TIMEOUT,
+        Command::new("docker")
+            .args(["info"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .status(),
+    )
+    .await
+    .is_ok_and(|status| status.success())
 }
 
 /// Ensures the Docker daemon is running. On macOS, launches Docker Desktop
@@ -1306,12 +1375,16 @@ async fn ensure_docker_daemon_running() -> bool {
         // `!cfg!(target_os = "macos")` guard above means CI never gets here,
         // so the hazard is invisible on Linux and real on the Mac this repo
         // is developed on. See `spawn_program`.
-        let launch_result = Command::new(spawn_program("open"))
-            .args(["-a", DOCKER_DESKTOP_APP_NAME])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .await;
+        let launch_result = within(
+            "open -a Docker",
+            HOST_COMMAND_TIMEOUT,
+            Command::new(spawn_program("open"))
+                .args(["-a", DOCKER_DESKTOP_APP_NAME])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status(),
+        )
+        .await;
 
         match launch_result {
             Ok(status) if status.success() => {
@@ -1425,12 +1498,17 @@ pub async fn open_in_browser(url: &str) {
         "xdg-open"
     };
 
-    match Command::new(spawn_program(program))
-        .arg(url)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .await
+    // Not killed on a time-out: on Linux the launcher can be the browser itself.
+    match within(
+        program,
+        HOST_COMMAND_TIMEOUT,
+        Command::new(spawn_program(program))
+            .arg(url)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status(),
+    )
+    .await
     {
         Ok(status) if status.success() => {
             info!(url, "opened dashboard in browser");
@@ -1454,19 +1532,23 @@ async fn is_service_reachable(host: &str, port: u16) -> bool {
     .is_ok_and(|r| r.is_ok())
 }
 
-/// True when `program args…` exits 0 (stdout/stderr discarded). Used only
-/// for cold-path CLI capability probes.
+/// True when `program args…` exits 0 within [`HOST_COMMAND_TIMEOUT`]
+/// (stdout/stderr discarded). Used only for cold-path CLI capability probes.
 async fn probe_command_succeeds(program: &str, args: &[&str]) -> bool {
     use tokio::process::Command;
 
-    Command::new(program)
-        .args(args)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .await
-        .map(|status| status.success())
-        .unwrap_or(false)
+    within(
+        program,
+        HOST_COMMAND_TIMEOUT,
+        Command::new(program)
+            .args(args)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .status(),
+    )
+    .await
+    .is_ok_and(|status| status.success())
 }
 
 /// True when `path` is an existing regular file with an execute bit set.
@@ -1552,7 +1634,9 @@ async fn run_docker_compose_up(cli: ComposeCli, env_vars: &[(&str, String)]) -> 
 ///
 /// The ONE place compose is spawned, shared by the boot compose-up and by
 /// `tickvault ensure-questdb` (audit D6d), so the non-literal spawn count does
-/// not grow. The child is killed if the caller drops the future (a timeout).
+/// not grow. It has no time limit of its own: both callers set one
+/// ([`compose_up_within`], `ensure_questdb`), and the child is killed when the
+/// future is dropped.
 // TEST-EXEMPT: spawns docker compose, so no unit test can run it here; callers are ensure_questdb and infra
 pub(crate) async fn compose_output<V: AsRef<std::ffi::OsStr>>(
     cli: ComposeCli,
@@ -1858,6 +1942,95 @@ mod tests {
     // -----------------------------------------------------------------------
     // Async function tests
     // -----------------------------------------------------------------------
+
+    /// A Docker that never answers must not hold boot: the compose step ends
+    /// at its budget (virtual time) and boot goes on.
+    #[tokio::test(start_paused = true)]
+    async fn test_regression_compose_up_within_gives_up_on_a_stuck_docker() {
+        let start = tokio::time::Instant::now();
+        let mut calls = 0_u32;
+        let up = compose_up_within(COMPOSE_UP_BUDGET, || {
+            calls += 1;
+            std::future::pending::<Result<()>>()
+        })
+        .await;
+        assert!(!up);
+        assert_eq!(calls, 1);
+        assert_eq!(start.elapsed().as_secs(), COMPOSE_UP_BUDGET.as_secs());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_compose_up_within_retries_failures_then_succeeds() {
+        let mut calls = 0_u32;
+        let up = compose_up_within(COMPOSE_UP_BUDGET, || {
+            calls += 1;
+            let ok = calls == 3;
+            async move {
+                if ok {
+                    Ok(())
+                } else {
+                    Err(anyhow::anyhow!("not yet"))
+                }
+            }
+        })
+        .await;
+        assert!(up);
+        assert_eq!(calls, 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_compose_up_within_stops_after_the_last_attempt() {
+        let mut calls = 0_u32;
+        let up = compose_up_within(COMPOSE_UP_BUDGET, || {
+            calls += 1;
+            std::future::ready(Err(anyhow::anyhow!("refused")))
+        })
+        .await;
+        assert!(!up);
+        assert_eq!(calls, COMPOSE_UP_MAX_RETRIES);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_regression_within_stops_waiting_for_a_stuck_command() {
+        let start = tokio::time::Instant::now();
+        let stuck = std::future::pending::<std::io::Result<()>>();
+        let result = within("docker info", HOST_COMMAND_TIMEOUT, stuck).await;
+        assert_eq!(
+            result.map_err(|err| err.kind()),
+            Err(std::io::ErrorKind::TimedOut)
+        );
+        assert_eq!(start.elapsed().as_secs(), HOST_COMMAND_TIMEOUT.as_secs());
+        let done = within("docker info", HOST_COMMAND_TIMEOUT, async { Ok(7) }).await;
+        assert_eq!(done.ok(), Some(7));
+    }
+
+    /// Every process this file starts at boot waits under a limit. The limits
+    /// themselves are tested above; this keeps a new spawn from skipping them.
+    #[test]
+    fn test_regression_every_host_command_in_infra_has_a_time_limit() {
+        // Assembled, so the spawn scanners do not read this line as a spawn.
+        let spawn = concat!("Command", "::new(");
+        let src = production_src();
+        for sig in [
+            "pub async fn container_health_snapshot(",
+            "async fn is_docker_daemon_running(",
+            "async fn ensure_docker_daemon_running(",
+            "pub async fn open_in_browser(",
+            "async fn probe_command_succeeds(",
+        ] {
+            let body = fn_body(src, sig);
+            assert_eq!(
+                body.matches(spawn).count(),
+                body.matches("within(").count(),
+                "`{sig}` starts a process without a time limit"
+            );
+        }
+        assert!(
+            fn_body(src, "pub async fn ensure_infra_running(")
+                .contains("compose_up_within(COMPOSE_UP_BUDGET"),
+            "the boot compose-up must run under its budget"
+        );
+    }
 
     #[tokio::test]
     async fn test_is_docker_daemon_running_no_panic() {

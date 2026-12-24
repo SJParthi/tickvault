@@ -14,10 +14,53 @@ use tracing::{error, info, warn};
 
 use super::{
     CONTRACT_TOPUP_CUTOFF_IST_SECS, DEPTH_ATTACH_HARD_STOP_IST_SECS, DIAL_HALF_MAIN_FEED,
-    DialContext, WidenCtx, build_feed_stack_plan, contract_identity, dial_planned_connections,
-    preopen_retry_secs, report_dial_shortfall, top_up_late_contracts_acked, widen_delta,
-    widen_pool_room,
+    DialContext, TOPUP_REFUSED_COUNTER, WidenCtx, build_feed_stack_plan, contract_identity,
+    dial_planned_connections, preopen_retry_secs, report_dial_shortfall,
+    top_up_late_contracts_acked, widen_delta, widen_pool_room,
 };
+
+/// Gauge: selected contracts not sent, or sent and never confirmed, when the
+/// late attach finishes. Set once per attach and never before, so an absent
+/// series means the attach has not finished (or gave up, which has its own
+/// page), not that nothing is missing. Local `/metrics` only.
+pub(super) const CONTRACTS_NOT_SUBSCRIBED_GAUGE: &str = "tv_dhan_contracts_not_subscribed";
+
+/// Puts both refusal reasons on `/metrics` at zero, once per lane start.
+pub(super) fn register_topup_metrics() {
+    for reason in ["price_drift", "no_slot"] {
+        metrics::counter!(TOPUP_REFUSED_COUNTER, "reason" => reason).increment(0);
+    }
+}
+
+/// Publishes [`CONTRACTS_NOT_SUBSCRIBED_GAUGE`] and returns the count: every
+/// selected contract that was never sent, plus those in a top-up whose socket
+/// never answered. `owed` stands in for the first part when this attempt's
+/// selection came back empty (an unreadable contract file), so that never
+/// reads as "nothing missing". A connection planned but never dialed is not in
+/// this figure: `tv_dhan_dial_incomplete_total` reports it. O(selection), once,
+/// cold.
+pub(super) fn record_contracts_not_subscribed(
+    selection: &[SubscribeInstrument],
+    sent: &HashSet<(u64, u8)>,
+    pending: &[PendingTopUp],
+    owed: usize,
+) -> usize {
+    let unanswered: HashSet<(u64, u8)> = pending
+        .iter()
+        .flat_map(|p| p.offered.iter().map(contract_identity))
+        .collect();
+    let missing = if selection.is_empty() {
+        owed.saturating_add(unanswered.len())
+    } else {
+        selection
+            .iter()
+            .map(contract_identity)
+            .filter(|key| !sent.contains(key) || unanswered.contains(key))
+            .count()
+    };
+    metrics::gauge!(CONTRACTS_NOT_SUBSCRIBED_GAUGE).set(missing as f64);
+    missing
+}
 
 /// A top-up the connection task has been handed but not yet answered.
 ///

@@ -15,6 +15,8 @@
 //!
 //! SSM fetch fails at boot → `NotificationService` is created in no-op mode.
 //! HTTP/SNS send fails → logged as `warn`, not propagated. Never blocks caller.
+//! A High/Critical Telegram page that failed for a passing reason is re-sent in
+//! the background for minutes (`super::urgent_redelivery`).
 //! Bot token NEVER logged (SecretString enforces `[REDACTED]`).
 //!
 //! # Performance
@@ -51,6 +53,7 @@ use super::episode::{
     render_episode_stale_closed, render_episode_steady,
 };
 use super::events::{NotificationEvent, Severity};
+use super::urgent_redelivery::{EpisodeLink, RedeliveryTransport, UrgentPage, UrgentRedelivery};
 
 /// Renders the fallback bubble body when an episode has no live `message_id`
 /// to edit: preserves the `Recovering` state instead of falsely rendering `Down`.
@@ -141,6 +144,9 @@ pub struct NotificationService {
     /// Bounded concurrency semaphore for fire-and-forget SNS SMS spawns so a
     /// stalled or flooded SNS endpoint cannot grow spawned tasks unboundedly.
     sns_permits: Arc<tokio::sync::Semaphore>,
+    /// High/Critical pages whose short retry ladder ran out, re-sent in the
+    /// background for minutes (bounded queue, see `urgent_redelivery`).
+    urgent: Arc<UrgentRedelivery>,
 }
 
 /// Hard cap on concurrent fire-and-forget SNS SMS publish tasks (Wave-12).
@@ -175,16 +181,36 @@ impl NotificationService {
     /// field defaults live in one place. Adding a new field to the struct
     /// requires updating only this method.
     fn build(mode: NotificationMode) -> Self {
+        let episodes = Arc::new(EpisodeRegistry::new());
+        let episode_dispatch_lock = Arc::new(tokio::sync::Mutex::new(()));
+        let transport = match &mode {
+            NotificationMode::Active {
+                bot_token,
+                chat_id,
+                http_client,
+                telegram_api_base_url,
+                ..
+            } => Some(RedeliveryTransport {
+                client: http_client.clone(),
+                base_url: telegram_api_base_url.clone(),
+                bot_token: bot_token.clone(),
+                chat_id: chat_id.clone(),
+                episodes: Arc::clone(&episodes),
+                episode_lock: Arc::clone(&episode_dispatch_lock),
+            }),
+            NotificationMode::NoOp => None,
+        };
         Self {
             mode,
             coalescer: None,
             episode_mode: true,
-            episodes: Arc::new(EpisodeRegistry::new()),
+            episodes,
             episode_store_tx: None,
             boot_bubble: true,
             boot_dispatch_lock: Arc::new(tokio::sync::Mutex::new(())),
-            episode_dispatch_lock: Arc::new(tokio::sync::Mutex::new(())),
+            episode_dispatch_lock,
             sns_permits: Arc::new(tokio::sync::Semaphore::new(SNS_SMS_MAX_INFLIGHT)),
+            urgent: Arc::new(UrgentRedelivery::new(transport)),
         }
     }
 
@@ -540,13 +566,18 @@ impl NotificationService {
                     let client = http_client.clone();
                     let base_url = telegram_api_base_url.clone();
                     let chunks = split_message_for_telegram(&message);
+                    let urgent = (severity >= Severity::High).then(|| Arc::clone(&self.urgent));
 
                     if let Some(inflight) =
                         InflightAlertTask::try_start(admits_past_inflight_cap(severity, None))
                     {
                         tokio::spawn(async move {
                             let _inflight = inflight;
-                            send_chunked_page(&client, &base_url, &token, &chat_id, &chunks).await;
+                            let urgent = urgent.as_ref().map(|queue| (queue, severity, topic));
+                            send_chunked_page(
+                                &client, &base_url, &token, &chat_id, &chunks, urgent,
+                            )
+                            .await;
                         });
                     }
                 }
@@ -793,6 +824,9 @@ impl NotificationService {
     /// shutdown teardown.
     pub async fn shutdown_flush(&self) {
         let flush = async {
+            // High/Critical pages still waiting for a re-send go first: one
+            // last try, then each one left is counted and logged as lost.
+            self.urgent.flush_at_shutdown().await;
             if let NotificationMode::Active {
                 bot_token,
                 chat_id,
@@ -925,7 +959,7 @@ impl NotificationService {
                     .increment(1);
                 let page = render_episode_first_page(&event.to_message());
                 let message = format!("{} {}", telegram_message_prefix(severity), page);
-                let (ok, msg_id) = send_telegram_chunk_with_retry_returning_id(
+                let (outcome, msg_id) = send_telegram_chunk_capture_ladder(
                     http_client,
                     telegram_api_base_url,
                     bot_token,
@@ -933,10 +967,22 @@ impl NotificationService {
                     &message,
                 )
                 .await;
-                if ok {
+                if outcome == TelegramSendOutcome::Success {
                     self.episodes
                         .record_sent_with_mono(key, msg_id, now_ms, mono_ms);
-                } else {
+                    self.urgent.forget_episode(key);
+                } else if !self.urgent.keep_failed(
+                    outcome,
+                    UrgentPage::single(
+                        severity,
+                        event.topic(),
+                        &message,
+                        Some(EpisodeLink {
+                            key,
+                            had_bubble: false,
+                        }),
+                    ),
+                ) {
                     // Terminal transport failure — identical loudness to
                     // the legacy path. The episode keeps message_id=None so
                     // the NEXT event retries via SendNewFallback.
@@ -1030,6 +1076,7 @@ impl NotificationService {
                     EditOutcome::Applied | EditOutcome::NotModifiedNoop => {
                         self.episodes
                             .record_edit_applied_with_mono(key, now_ms, mono_ms, hash);
+                        self.urgent.forget_episode(key);
                         metrics::counter!(
                             "tv_telegram_episode_events_total",
                             "action" => "edit",
@@ -1039,8 +1086,14 @@ impl NotificationService {
                     EditOutcome::Fallback => {
                         // Message gone (>48h, operator-deleted) — fresh
                         // bubble, duplicate-over-drop.
-                        self.episode_fallback_send(key, &text, "not_found", now_ms, mono_ms)
-                            .await;
+                        self.episode_fallback_send(
+                            key,
+                            &text,
+                            "not_found",
+                            decision.state.severity_peak,
+                            (now_ms, mono_ms),
+                        )
+                        .await;
                     }
                     EditOutcome::Transient => {
                         let failures = self.episodes.record_edit_failure(key);
@@ -1057,8 +1110,8 @@ impl NotificationService {
                                 key,
                                 &text,
                                 "transient_exhausted",
-                                now_ms,
-                                mono_ms,
+                                decision.state.severity_peak,
+                                (now_ms, mono_ms),
                             )
                             .await;
                         } else {
@@ -1097,7 +1150,7 @@ impl NotificationService {
                 let ctx = EpisodeRenderCtx { now_ms };
                 let body = render_episode_fallback_body(&decision.state, &event, &ctx);
                 let message = format!("{} {}", telegram_message_prefix(severity), body);
-                let (ok, msg_id) = send_telegram_chunk_with_retry_returning_id(
+                let (outcome, msg_id) = send_telegram_chunk_capture_ladder(
                     http_client,
                     telegram_api_base_url,
                     bot_token,
@@ -1105,10 +1158,22 @@ impl NotificationService {
                     &message,
                 )
                 .await;
-                if ok {
+                if outcome == TelegramSendOutcome::Success {
                     self.episodes
                         .record_sent_with_mono(key, msg_id, now_ms, mono_ms);
-                } else {
+                    self.urgent.forget_episode(key);
+                } else if !self.urgent.keep_failed(
+                    outcome,
+                    UrgentPage::single(
+                        severity,
+                        event.topic(),
+                        &message,
+                        Some(EpisodeLink {
+                            key,
+                            had_bubble: false,
+                        }),
+                    ),
+                ) {
                     metrics::counter!(
                         "tv_telegram_dropped_total",
                         "reason" => "send_failed",
@@ -1144,7 +1209,7 @@ impl NotificationService {
                 .increment(1);
                 let body = render_episode_first_page(&event.to_message());
                 let message = format!("{} {}", telegram_message_prefix(severity), body);
-                let ok = send_telegram_chunk_with_retry(
+                let outcome = send_telegram_chunk_ladder(
                     http_client,
                     telegram_api_base_url,
                     bot_token,
@@ -1152,7 +1217,12 @@ impl NotificationService {
                     &message,
                 )
                 .await;
-                if !ok {
+                if outcome != TelegramSendOutcome::Success
+                    && !self.urgent.keep_failed(
+                        outcome,
+                        UrgentPage::single(severity, event.topic(), &message, None),
+                    )
+                {
                     metrics::counter!(
                         "tv_telegram_dropped_total",
                         "reason" => "send_failed",
@@ -1178,8 +1248,8 @@ impl NotificationService {
         key: EpisodeKey,
         text: &str,
         reason: &'static str,
-        now_ms: u64,
-        mono_ms: u64,
+        severity: Severity,
+        (now_ms, mono_ms): (u64, u64),
     ) {
         let NotificationMode::Active {
             bot_token,
@@ -1199,7 +1269,7 @@ impl NotificationService {
             fallback_cause = reason,
             "TELEGRAM-03: episode bubble edit rejected — sending a fresh bubble (duplicate-over-drop)"
         );
-        let (ok, msg_id) = send_telegram_chunk_with_retry_returning_id(
+        let (outcome, msg_id) = send_telegram_chunk_capture_ladder(
             http_client,
             telegram_api_base_url,
             bot_token,
@@ -1207,10 +1277,22 @@ impl NotificationService {
             text,
         )
         .await;
-        if ok {
+        if outcome == TelegramSendOutcome::Success {
             self.episodes
                 .replace_message_id_with_mono(key, msg_id, now_ms, mono_ms);
-        } else {
+            self.urgent.forget_episode(key);
+        } else if !self.urgent.keep_failed(
+            outcome,
+            UrgentPage::single(
+                severity,
+                "EpisodeFallback",
+                text,
+                Some(EpisodeLink {
+                    key,
+                    had_bubble: true,
+                }),
+            ),
+        ) {
             metrics::counter!(
                 "tv_telegram_dropped_total",
                 "reason" => "send_failed",
@@ -1407,8 +1489,14 @@ impl NotificationService {
                         // Bubble gone (>48h / deleted) — fresh full-checklist
                         // bubble; the dirty flag stays and the ticker's
                         // hash-skip self-heals it once the fallback landed.
-                        self.episode_fallback_send(key_boot(), &text, "not_found", now_ms, mono_ms)
-                            .await;
+                        self.episode_fallback_send(
+                            key_boot(),
+                            &text,
+                            "not_found",
+                            Severity::Low,
+                            (now_ms, mono_ms),
+                        )
+                        .await;
                     }
                     EditOutcome::Transient => {
                         let failures = self.episodes.record_edit_failure(key_boot());
@@ -1417,8 +1505,8 @@ impl NotificationService {
                                 key_boot(),
                                 &text,
                                 "transient_exhausted",
-                                now_ms,
-                                mono_ms,
+                                Severity::Low,
+                                (now_ms, mono_ms),
                             )
                             .await;
                         } else {
@@ -1555,7 +1643,7 @@ const EPISODE_STORE_DEBOUNCE_MS: u64 = 1000;
 
 /// Wall-clock epoch milliseconds (shell-side only — the pure episode core
 /// never reads a clock).
-fn epoch_ms_now() -> u64 {
+pub(super) fn epoch_ms_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -1567,7 +1655,7 @@ fn epoch_ms_now() -> u64 {
 /// Advances solely via `std::time::Instant::elapsed()` so backward NTP steps
 /// cannot stall edit throttles, stability promotion, stale-Down expiry,
 /// tombstone GC, boot retirement, or transient-warn rate-limiting.
-fn monotonic_ms_now() -> u64 {
+pub(super) fn monotonic_ms_now() -> u64 {
     static ANCHOR: std::sync::OnceLock<(u64, std::time::Instant)> = std::sync::OnceLock::new();
     let (boot_wall_ms, boot_instant) =
         ANCHOR.get_or_init(|| (epoch_ms_now(), std::time::Instant::now()));
@@ -2455,21 +2543,36 @@ pub(crate) async fn send_telegram_chunk_with_retry(
     chat_id: &str,
     text: &str,
 ) -> bool {
+    send_telegram_chunk_ladder(client, base_url, bot_token, chat_id, text).await
+        == TelegramSendOutcome::Success
+}
+
+/// The ladder behind [`send_telegram_chunk_with_retry`], returning the last
+/// outcome so the caller can tell a page worth keeping (`Transient`) from
+/// one Telegram refused (`Permanent`).
+async fn send_telegram_chunk_ladder(
+    client: &reqwest::Client,
+    base_url: &str,
+    bot_token: &SecretString,
+    chat_id: &str,
+    text: &str,
+) -> TelegramSendOutcome {
     let mut delay = Duration::from_millis(TELEGRAM_SEND_BACKOFF_INITIAL_MS);
     let cap = Duration::from_secs(TELEGRAM_SEND_BACKOFF_CAP_SECS);
+    let mut last = TelegramSendOutcome::Transient {
+        retry_after_secs: None,
+    };
     for attempt in 1..=TELEGRAM_SEND_MAX_ATTEMPTS {
-        match send_telegram_message(client, base_url, bot_token, chat_id, text).await {
-            TelegramSendOutcome::Success => return true,
-            TelegramSendOutcome::Permanent => return false,
-            TelegramSendOutcome::Transient { retry_after_secs } => {
-                if attempt < TELEGRAM_SEND_MAX_ATTEMPTS {
-                    tokio::time::sleep(telegram_retry_wait(delay, retry_after_secs)).await;
-                    delay = delay.saturating_mul(2).min(cap);
-                }
-            }
+        last = send_telegram_message(client, base_url, bot_token, chat_id, text).await;
+        let TelegramSendOutcome::Transient { retry_after_secs } = last else {
+            return last;
+        };
+        if attempt < TELEGRAM_SEND_MAX_ATTEMPTS {
+            tokio::time::sleep(telegram_retry_wait(delay, retry_after_secs)).await;
+            delay = delay.saturating_mul(2).min(cap);
         }
     }
-    false
+    last
 }
 
 // ---------------------------------------------------------------------------
@@ -2490,8 +2593,8 @@ pub(crate) fn parse_send_message_id(body: &str) -> Option<i64> {
 
 /// One sendMessage attempt that ALSO captures the created message id from
 /// the response body (the legacy `send_telegram_message` discards it).
-/// Used ONLY by the episode path.
-async fn send_telegram_message_capture(
+/// Used by the episode path and by the urgent re-send worker.
+pub(super) async fn send_telegram_message_capture(
     client: &reqwest::Client,
     base_url: &str,
     bot_token: &SecretString,
@@ -2541,21 +2644,38 @@ pub(crate) async fn send_telegram_chunk_with_retry_returning_id(
     chat_id: &str,
     text: &str,
 ) -> (bool, Option<i64>) {
+    let (outcome, message_id) =
+        send_telegram_chunk_capture_ladder(client, base_url, bot_token, chat_id, text).await;
+    (outcome == TelegramSendOutcome::Success, message_id)
+}
+
+/// The ladder behind [`send_telegram_chunk_with_retry_returning_id`],
+/// returning the last outcome (see [`send_telegram_chunk_ladder`]).
+async fn send_telegram_chunk_capture_ladder(
+    client: &reqwest::Client,
+    base_url: &str,
+    bot_token: &SecretString,
+    chat_id: &str,
+    text: &str,
+) -> (TelegramSendOutcome, Option<i64>) {
     let mut delay = Duration::from_millis(TELEGRAM_SEND_BACKOFF_INITIAL_MS);
     let cap = Duration::from_secs(TELEGRAM_SEND_BACKOFF_CAP_SECS);
+    let mut last = TelegramSendOutcome::Transient {
+        retry_after_secs: None,
+    };
     for attempt in 1..=TELEGRAM_SEND_MAX_ATTEMPTS {
-        match send_telegram_message_capture(client, base_url, bot_token, chat_id, text).await {
-            (TelegramSendOutcome::Success, message_id) => return (true, message_id),
-            (TelegramSendOutcome::Permanent, _) => return (false, None),
-            (TelegramSendOutcome::Transient { retry_after_secs }, _) => {
-                if attempt < TELEGRAM_SEND_MAX_ATTEMPTS {
-                    tokio::time::sleep(telegram_retry_wait(delay, retry_after_secs)).await;
-                    delay = delay.saturating_mul(2).min(cap);
-                }
-            }
+        let (outcome, message_id) =
+            send_telegram_message_capture(client, base_url, bot_token, chat_id, text).await;
+        let TelegramSendOutcome::Transient { retry_after_secs } = outcome else {
+            return (outcome, message_id);
+        };
+        last = outcome;
+        if attempt < TELEGRAM_SEND_MAX_ATTEMPTS {
+            tokio::time::sleep(telegram_retry_wait(delay, retry_after_secs)).await;
+            delay = delay.saturating_mul(2).min(cap);
         }
     }
-    (false, None)
+    (last, None)
 }
 
 /// Outcome of an editMessageText exchange.
@@ -2659,6 +2779,12 @@ pub(crate) async fn edit_telegram_message_with_retry(
 /// terminal send failure that logged TELEGRAM-01 but never counted, so a
 /// lost Critical page was invisible to the tv-telegram-drops alarm.
 ///
+/// `urgent` is set for High and Critical pages: a part that failed for a
+/// reason that can pass (network, 5xx, 429) and every part after it go to
+/// the minutes-long re-send queue instead of being lost, in order, and
+/// count as lost only when that queue is full or gives up. A part Telegram
+/// accepted is never sent again.
+///
 /// # Performance
 ///
 /// Cold path only. Called from a spawned task.
@@ -2668,9 +2794,12 @@ async fn send_chunked_page(
     bot_token: &SecretString,
     chat_id: &str,
     chunks: &[String],
+    urgent: Option<(&Arc<UrgentRedelivery>, Severity, &'static str)>,
 ) -> usize {
     let total = chunks.len();
     let mut failed_parts: Vec<usize> = Vec::new();
+    let mut waiting: Vec<String> = Vec::new();
+    let mut waiting_parts: Vec<usize> = Vec::new();
     for (idx, chunk) in chunks.iter().enumerate() {
         let part_num = idx.saturating_add(1);
         let body = if total > 1 {
@@ -2678,9 +2807,32 @@ async fn send_chunked_page(
         } else {
             chunk.clone()
         };
-        if !send_telegram_chunk_with_retry(client, base_url, bot_token, chat_id, &body).await {
-            failed_parts.push(part_num);
+        if !waiting.is_empty() {
+            waiting.push(body);
+            waiting_parts.push(part_num);
+            continue;
         }
+        match send_telegram_chunk_ladder(client, base_url, bot_token, chat_id, &body).await {
+            TelegramSendOutcome::Success => {}
+            TelegramSendOutcome::Transient { .. } if urgent.is_some() => {
+                waiting.push(body);
+                waiting_parts.push(part_num);
+            }
+            TelegramSendOutcome::Transient { .. } | TelegramSendOutcome::Permanent => {
+                failed_parts.push(part_num);
+            }
+        }
+    }
+    if let Some((queue, severity, topic)) = urgent
+        && !waiting.is_empty()
+        && !queue.offer(UrgentPage {
+            severity,
+            topic,
+            parts: waiting.into(),
+            episode: None,
+        })
+    {
+        failed_parts.append(&mut waiting_parts);
     }
     if !failed_parts.is_empty() {
         metrics::counter!(
@@ -5818,6 +5970,7 @@ mod tests {
                 &token,
                 "1",
                 &chunks,
+                None,
             ))
         });
         assert_eq!(lost, 2, "both chunks were unreachable");
@@ -5840,7 +5993,15 @@ mod tests {
         let lost = metrics::with_local_recorder(&recorder, || {
             rt.block_on(async {
                 let (base_url, _hits) = start_rate_limited_then_ok_server(0, 0).await;
-                send_chunked_page(&short_timeout_client(), &base_url, &token, "1", &chunks).await
+                send_chunked_page(
+                    &short_timeout_client(),
+                    &base_url,
+                    &token,
+                    "1",
+                    &chunks,
+                    None,
+                )
+                .await
             })
         });
         assert_eq!(lost, 0);
@@ -6354,6 +6515,7 @@ mod tests {
             &token,
             "1",
             &["solo payload".to_string()],
+            None,
         )
         .await;
         assert_eq!(lost1, 0);
@@ -6372,6 +6534,7 @@ mod tests {
             &token,
             "1",
             &["first".to_string(), "second".to_string()],
+            None,
         )
         .await;
         assert_eq!(lost2, 0);
@@ -6469,6 +6632,144 @@ mod tests {
             "the Telegram and episode sends go through the cap; the SMS copy (High+ only) does not"
         );
         assert_eq!(notify.matches("tokio::spawn(").count(), 3);
+    }
+
+    // -----------------------------------------------------------------------
+    // High/Critical pages outlive the 300 ms retry ladder
+    // -----------------------------------------------------------------------
+
+    /// `failures` 500 answers, then one 200 with `message_id` 777, then 500s.
+    fn failures_then_ok(failures: usize) -> Vec<(&'static str, String)> {
+        let mut answers = vec![
+            (
+                "HTTP/1.1 500 Internal Server Error",
+                r#"{"ok":false}"#.to_string()
+            );
+            failures
+        ];
+        answers.push((
+            "HTTP/1.1 200 OK",
+            r#"{"ok":true,"result":{"message_id":777}}"#.to_string(),
+        ));
+        answers
+    }
+
+    /// A service whose background re-send paces in milliseconds.
+    fn make_fast_redelivery_service(base_url: String) -> Arc<NotificationService> {
+        let mut owned =
+            Arc::into_inner(make_scripted_service(base_url)).expect("service is not shared yet");
+        let urgent = std::mem::replace(&mut owned.urgent, Arc::new(UrgentRedelivery::new(None)));
+        owned.urgent = Arc::new(
+            Arc::into_inner(urgent)
+                .expect("queue is not shared yet")
+                .retimed(super::super::urgent_redelivery::RedeliveryTimings {
+                    initial: Duration::from_millis(5),
+                    cap: Duration::from_millis(20),
+                    budget: Duration::from_secs(30),
+                    spacing: Duration::from_millis(1),
+                }),
+        );
+        Arc::new(owned)
+    }
+
+    async fn wait_for_hits(hits: &std::sync::atomic::AtomicUsize, wanted: usize) {
+        for _ in 0..500 {
+            if hits.load(Ordering::SeqCst) >= wanted {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // Long enough for an unwanted extra send to show up.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(hits.load(Ordering::SeqCst), wanted);
+    }
+
+    // Regression: a High page was given up after three tries about 300 ms
+    // apart and nothing sent it again.
+    #[tokio::test]
+    async fn test_regression_high_page_is_resent_after_the_short_ladder_and_only_once() {
+        let (base_url, hits) = start_scripted_sequence_server(failures_then_ok(4)).await;
+        let service = make_fast_redelivery_service(base_url);
+        service.notify(NotificationEvent::Custom {
+            message: "disk is full".to_string(),
+        });
+        // Three ladder tries and one re-send fail, the second re-send lands.
+        wait_for_hits(&hits, 5).await;
+        assert_eq!(service.urgent.waiting(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_low_page_keeps_the_short_ladder_only() {
+        let (base_url, hits) = start_scripted_sequence_server(failures_then_ok(3)).await;
+        let service = make_fast_redelivery_service(base_url);
+        service.notify(NotificationEvent::CustomStatus {
+            message: "status".to_string(),
+        });
+        wait_for_hits(&hits, TELEGRAM_SEND_MAX_ATTEMPTS as usize).await;
+        assert_eq!(service.urgent.waiting(), 0);
+    }
+
+    // Regression: a High episode whose first page failed was silent until
+    // its next event, and for ever when there was none.
+    #[tokio::test]
+    async fn test_regression_high_episode_first_page_is_resent_without_a_next_event() {
+        let (base_url, hits) = start_scripted_sequence_server(failures_then_ok(3)).await;
+        let service = make_fast_redelivery_service(base_url);
+        Arc::clone(&service)
+            .dispatch_episode_event(NotificationEvent::WebSocketDisconnected {
+                connection_index: 0,
+                reason: "reset".to_string(),
+            })
+            .await;
+        wait_for_hits(&hits, 4).await;
+        let snap = service.episodes.snapshot();
+        assert_eq!(snap.len(), 1);
+        assert_eq!(
+            snap[0].message_id,
+            Some(777),
+            "later events edit the page that arrived late"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_next_episode_message_replaces_the_waiting_page() {
+        let (base_url, hits) = start_scripted_sequence_server(failures_then_ok(3)).await;
+        // Production pacing: the first re-send is seconds away.
+        let service = make_scripted_service(base_url);
+        for waiting_after in [1, 0] {
+            Arc::clone(&service)
+                .dispatch_episode_event(NotificationEvent::WebSocketDisconnected {
+                    connection_index: 0,
+                    reason: "reset".to_string(),
+                })
+                .await;
+            assert_eq!(service.urgent.waiting(), waiting_after);
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 4, "sent once, not twice");
+        assert_eq!(service.episodes.snapshot()[0].message_id, Some(777));
+    }
+
+    #[tokio::test]
+    async fn test_long_page_keeps_every_part_after_the_first_failure_in_order() {
+        let (base_url, hits) = start_scripted_sequence_server(failures_then_ok(3)).await;
+        let service = make_scripted_service(base_url.clone());
+        let token = SecretString::from("test-bot-token".to_string());
+        let lost = send_chunked_page(
+            &short_timeout_client(),
+            &base_url,
+            &token,
+            "1",
+            &["first".to_string(), "second".to_string()],
+            Some((&service.urgent, Severity::High, "Custom")),
+        )
+        .await;
+        assert_eq!(lost, 0, "a waiting part is not lost yet");
+        assert_eq!(service.urgent.waiting(), 1, "one page, two parts");
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            TELEGRAM_SEND_MAX_ATTEMPTS as usize,
+            "the second part waits behind the first"
+        );
     }
 
     #[tokio::test]

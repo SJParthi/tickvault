@@ -134,7 +134,8 @@ use frame_tally::FrameTally;
 use std::time::Instant;
 use topup_slots::{
     PendingTopUp, SettleWait, is_last_attempt, late_chase_until, place_late_contracts,
-    reconcile_pending_topups, return_rooms, widen_slots, write_back_widen_rooms,
+    reconcile_pending_topups, record_contracts_not_subscribed, register_topup_metrics,
+    return_rooms, widen_slots, write_back_widen_rooms,
 };
 
 use secrecy::ExposeSecret;
@@ -12544,6 +12545,7 @@ fn top_up_late_contracts_acked(
     }
     // ATM-DRIFT REFUSAL. See `MAX_CONTRACTS_PER_LATE_UNDERLYING`.
     if delta.len() > budget {
+        metrics::counter!(TOPUP_REFUSED_COUNTER, "reason" => "price_drift").increment(1);
         error!(
             code = ErrorCode::WsGapSubscriptionBatching.code_str(),
             attempts,
@@ -12581,6 +12583,7 @@ fn top_up_late_contracts_acked(
             "every main-feed connection is at its cap, which means the authorized universe no \
              longer fits the 5 x 5,000 budget"
         };
+        metrics::counter!(TOPUP_REFUSED_COUNTER, "reason" => "no_slot").increment(1);
         error!(
             code = ErrorCode::WsGapSubscriptionBatching.code_str(),
             attempts,
@@ -12704,6 +12707,13 @@ fn outstanding_halves(
 /// note in `dhan-rest-only-noise-lock-2026-07-14.md` — deliberately not taken
 /// here rather than taken silently.
 pub const DIAL_INCOMPLETE_COUNTER: &str = "tv_dhan_dial_incomplete_total";
+
+/// Counter: a late contract top-up refused, by `reason`: `price_drift` (more
+/// contracts than the newly priced stocks explain, nothing sent) or `no_slot`
+/// (the sockets offered could not take them all; the error line names the
+/// cause). Counts refusals, not contracts: every attempt that is refused
+/// again counts again. Local `/metrics` only.
+pub const TOPUP_REFUSED_COUNTER: &str = "tv_dhan_late_topup_refused_total";
 
 /// `half` label for the main-feed dial (boot spots and the contract attach).
 pub const DIAL_HALF_MAIN_FEED: &str = "main_feed";
@@ -14711,12 +14721,19 @@ async fn attach_depth_when_available(
             let chasing = contracts.underlyings_without_spot > 0
                 && ist_second_of_day_now() < late_chase_until(attach_started_ist);
             if !(chasing || settling) || is_last_attempt(ist_second_of_day_now()) {
+                let contracts_not_subscribed = record_contracts_not_subscribed(
+                    &contracts.instruments,
+                    &sent_contracts,
+                    &pending_topups,
+                    late_owed,
+                );
                 info!(
                     attempts,
                     late_topped_up,
                     underlyings_without_spot = contracts.underlyings_without_spot,
                     subscribed_contracts = sent_contracts.len(),
                     late_owed,
+                    contracts_not_subscribed,
                     unanswered = pending_topups.len(),
                     "late-attach finished: both halves on the wire and the late top-up window \
                      is closed"
@@ -17441,6 +17458,7 @@ async fn run_dhan_feed_stack(mut params: DhanFeedStackParams) {
     // series that never emits reads the same as a healthy zero (LH-02 review).
     metrics::counter!(WAL_REPLAY_PACE_WAITS_COUNTER).increment(0);
     metrics::counter!(WAL_REPLAY_PACE_STALLED_COUNTER).increment(0);
+    register_topup_metrics();
     // Before any dial and before the drain starts: both read it.
     set_configured_frame_silence_fast_path(params.frame_silence_fast_path);
 

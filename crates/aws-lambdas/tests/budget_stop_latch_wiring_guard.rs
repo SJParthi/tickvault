@@ -99,7 +99,17 @@ fn writer_hard_stop_guard_latches_after_the_stop_and_before_the_disable() {
 #[test]
 fn writer_budget_killswitch_latches_after_the_stop() {
     let rs = code_only(&read("crates/aws-lambdas/src/budget_killswitch.rs"));
+    let month_check = position(
+        &rs,
+        "= notice_for_an_ended_month(",
+        "kill-switch month check",
+    );
     let stop = position(&rs, ".stop_instances()", "kill-switch stop");
+    assert!(
+        month_check < stop,
+        "the kill-switch must check which billing month the notice is about \
+         BEFORE it stops the box"
+    );
     let latch = position(&rs, ".put_parameter()", "kill-switch latch write");
     let publish = position(&rs, "payload.message.push_str(&note)", "kill-switch page");
     assert!(

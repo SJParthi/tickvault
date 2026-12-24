@@ -226,6 +226,38 @@ pub fn data_is_stale(age_secs: Option<f64>) -> bool {
     age_secs.is_some_and(|a| a > BUDGET_DATA_STALE_WARN_SECS)
 }
 
+/// Billing days (UTC, fractional) a Budgets figure covers: from 00:00 UTC on
+/// the first of its month to `LastUpdatedTime`. Dividing the figure by this,
+/// not by today's date, gives its daily rate (2026-12-24).
+///
+/// `None` when the age is unknown, the figure is from another UTC month than
+/// `now_utc`, or `LastUpdatedTime` falls on UTC day 1 or 2 of its month
+/// ([`in_unstamped_month_start`]: it may still be last month's total).
+pub fn days_elapsed_at_update(
+    last_updated_unix_secs: Option<f64>,
+    now_utc: DateTime<Utc>,
+) -> Option<f64> {
+    data_age_secs(last_updated_unix_secs, now_utc)?;
+    let updated = last_updated_unix_secs?;
+    // Truncation to whole seconds is only used to find the UTC month.
+    // APPROVED: a finite epoch-seconds value, floored before the cast.
+    #[allow(clippy::cast_possible_truncation)]
+    let updated_utc = Utc.timestamp_opt(updated.floor() as i64, 0).single()?;
+    if (updated_utc.year(), updated_utc.month()) != (now_utc.year(), now_utc.month()) {
+        return None;
+    }
+    if in_unstamped_month_start(updated_utc) {
+        return None;
+    }
+    let month_start = Utc
+        .with_ymd_and_hms(updated_utc.year(), updated_utc.month(), 1, 0, 0, 0)
+        .single()?;
+    // APPROVED: i64 seconds → f64 is exact for any date this guard sees.
+    #[allow(clippy::cast_precision_loss)]
+    let days_elapsed = (updated - month_start.timestamp() as f64) / SECS_PER_DAY;
+    (days_elapsed > 0.0).then_some(days_elapsed)
+}
+
 /// A labelled ESTIMATE of month-to-date spend now, projected from a stale
 /// figure at the rate it shows (2026-11-16): `actual + days_stale ×
 /// (actual / days_elapsed_at_LastUpdated)`, where days elapsed are counted
@@ -249,24 +281,8 @@ pub fn estimated_spend_now_usd(
     now_utc: DateTime<Utc>,
 ) -> Option<f64> {
     let age = data_age_secs(last_updated_unix_secs, now_utc)?;
-    let updated = last_updated_unix_secs?;
-    // Truncation to whole seconds is only used to find the UTC month.
-    // APPROVED: a finite epoch-seconds value, floored before the cast.
-    #[allow(clippy::cast_possible_truncation)]
-    let updated_utc = Utc.timestamp_opt(updated.floor() as i64, 0).single()?;
-    if (updated_utc.year(), updated_utc.month()) != (now_utc.year(), now_utc.month()) {
-        return None;
-    }
-    if in_unstamped_month_start(updated_utc) {
-        return None;
-    }
-    let month_start = Utc
-        .with_ymd_and_hms(updated_utc.year(), updated_utc.month(), 1, 0, 0, 0)
-        .single()?;
-    // APPROVED: i64 seconds → f64 is exact for any date this guard sees.
-    #[allow(clippy::cast_precision_loss)]
-    let days_elapsed = (updated - month_start.timestamp() as f64) / SECS_PER_DAY;
-    if days_elapsed <= 0.0 || !actual_usd.is_finite() || actual_usd < 0.0 {
+    let days_elapsed = days_elapsed_at_update(last_updated_unix_secs, now_utc)?;
+    if !actual_usd.is_finite() || actual_usd < 0.0 {
         return None;
     }
     let estimate = actual_usd + (age / SECS_PER_DAY) * (actual_usd / days_elapsed);
@@ -457,6 +473,32 @@ mod tests {
             )),
             v["Budget"]["LastUpdatedTime"].as_f64(),
         )
+    }
+
+    #[test]
+    fn test_days_elapsed_at_update_counts_from_the_month_start_to_the_stamp() {
+        let now = utc(2026, 11, 16, 12);
+        // 14 Nov 06:29:00.25 UTC is 13 days and 6.4834 hours into November.
+        let days = days_elapsed_at_update(Some(RECORDED_LAST_UPDATED), now).expect("known stamp");
+        assert!(
+            (days - (13.0 + 23_340.25 / 86_400.0)).abs() < 1e-6,
+            "{days}"
+        );
+        // Unknown, future, earlier-month and first-48-hours stamps: no rate.
+        assert_eq!(days_elapsed_at_update(None, now), None);
+        assert_eq!(days_elapsed_at_update(Some(f64::NAN), now), None);
+        assert_eq!(
+            days_elapsed_at_update(Some(RECORDED_LAST_UPDATED), utc(2026, 11, 14, 6)),
+            None
+        );
+        assert_eq!(
+            days_elapsed_at_update(Some(RECORDED_LAST_UPDATED), utc(2026, 12, 5, 0)),
+            None
+        );
+        // APPROVED: exact test epoch timestamp in f64.
+        #[allow(clippy::cast_precision_loss)]
+        let day_two = utc(2026, 11, 2, 23).timestamp() as f64;
+        assert_eq!(days_elapsed_at_update(Some(day_two), now), None);
     }
 
     #[test]

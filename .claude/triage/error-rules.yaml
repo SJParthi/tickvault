@@ -1602,11 +1602,11 @@ rules:
     confidence: 1.0
     cooldown_secs: 0
     justification: >-
-      ORPHAN-POSITION-01 = open position observed at 15:25 IST.
+      ORPHAN-POSITION-01 = open position observed at 15:40 IST.
       Severity::Critical. Overnight derivative position exposes
       account to gap risk. Phase 0 = dry-run alert; Phase 1+ = auto
-      cancel-and-exit. Operator MUST verify each exit before 15:30
-      NSE close.
+      cancel-and-exit. Operator MUST verify each exit before the
+      15:45 close.
 
   - name: bar-mismatch-01-corrected-from-historical-escalate
     match:

@@ -50,8 +50,8 @@ pub(crate) fn move_segment(from: &Path, to: &Path) -> io::Result<()> {
     std::fs::remove_file(from)
 }
 
-/// A verified prune pins its file descriptor while hashing. Check that its
-/// directory entry still refers to the same sealed file before deleting it.
+/// A verified prune pins its file descriptor while it checks the file. Check
+/// that its directory entry still refers to that sealed file before deleting it.
 pub(crate) fn remove_hashed_segment(path: &Path, before: &std::fs::Metadata) -> io::Result<()> {
     let _names = SEGMENT_NAMES
         .lock()

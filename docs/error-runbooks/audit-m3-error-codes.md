@@ -48,8 +48,16 @@ the boot-heartbeat alarm (`deploy/aws/terraform/boot-heartbeat-alarm.tf`) and, i
 session, the market-hours liveness alarm
 (`deploy/aws/terraform/market-hours-liveness-alarm.tf`) fire. This line tells you WHY.
 
+**⚠ CHANGED 2026-12-24 — where the line is.** Boot halts before the log subscriber
+exists, so until this date the `error!` was never written anywhere. The reason now goes,
+synchronously, to the journal (`tickvault boot halted: WS-SPILL-03 …`),
+`data/logs/machine/errors.log` and the hourly `errors.jsonl` file
+(`crates/app/src/boot_fatal.rs`, `source = "wal_init_failed"`). A refused WAL claim
+(another process owns the folder) is written the same way as `RESILIENCE-01`,
+`source = "wal_dir_owned"`.
+
 **Do:**
-1. Read the `err` and `dir` fields on the line.
+1. Read the `detail` field on the line: it holds the folder and the error.
 2. `df -h /data` and `ls -la` on the WAL directory: a full or read-only volume, or a
    permission change, is the usual cause.
 3. Fix the volume, then let systemd restart the service (or restart it by hand).
@@ -77,6 +85,10 @@ what it means.
 3. Check for a crash or power loss just before the boot (journal, `PROC-03` lines).
 
 ## PROC-03 — the process panicked
+
+**Not a panic when `source = "boot_error_returned"` (2026-12-24):** the boot returned an
+error before logging was on (a bad config file, the metrics port in use). `detail` holds the
+error; systemd restarts into the same fault until it is fixed. No page, like the rest.
 
 **What happened:** a thread panicked. The panic hook first writes one line
 synchronously to `data/logs/machine/errors.log` (it carries `"code": "PROC-03"` too),

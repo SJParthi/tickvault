@@ -474,6 +474,8 @@ const _: () = {
 /// act. Owned by the config crate, re-exported here.
 pub use tickvault_common::config::FrameSilenceFastPath;
 pub mod live_shed;
+mod outage_rows;
+mod park_notice;
 
 /// Why a frame-silence redial fired. Audit and counter label only; every
 /// basis schedules the same `ReconnectReason::IdleSilence` redial.
@@ -4520,7 +4522,8 @@ impl ParkReason {
     /// # Why this is a per-reason table and not a blanket policy
     ///
     /// A park is a PERMANENT capacity loss: the slot goes dark for the rest of
-    /// the session and only a process restart brings it back, which is exactly
+    /// the session and only a process restart brings it back (except an 805
+    /// park, which the overflow probe may release since 2026-10-02): exactly
     /// the manual intervention the operator's standing mandate forbids. So the
     /// blanket "never re-dial" is not free — it is a trade, and the trade is
     /// only correct where a re-dial is actively HARMFUL rather than merely
@@ -6152,11 +6155,11 @@ impl ConnectionSupervisor {
         )
         .increment(1);
         // Reaching here means the park STANDS: either the reason is not
-        // respawn-eligible, or this slot already spent its one respawn. From
-        // this point it is PERMANENT — this socket will never dial again for
-        // the rest of the session, by design (re-dialing into a 805 kills a
-        // healthy pool member, and re-dialing into a credential rejection just
-        // repeats it).
+        // respawn-eligible, or this slot already spent its one respawn. It is
+        // PERMANENT for this session, by design (re-dialing into a credential
+        // rejection just repeats it), with one exception since 2026-10-02: a
+        // market-data socket parked for 805 is redialled by the overflow
+        // probe. `park_notice` says which of the two this park is.
         //
         // The park POLICY is correct and is not changed here. What was wrong,
         // until 2026-08-14, is that it happened in complete silence: the
@@ -6166,16 +6169,15 @@ impl ConnectionSupervisor {
         // metric nobody was watching. A permanent capacity loss must announce
         // itself.
         //
-        // Cold path by construction: a park is terminal for this slot, so this
-        // can log at most once per connection per session.
+        // Cold path by construction: one line per park, and only an 805 park
+        // (bounded by the overflow probe's caps) can happen again.
         error!(
             code = ErrorCode::WsGapConnectionState.code_str(),
             endpoint = self.slot.endpoint.as_str(),
             connection_index = self.slot.global_index,
             reason = reason.as_str(),
-            "a Dhan live-feed socket has PARKED PERMANENTLY and will not dial again this \
-             session — the pool is now carrying fewer connections than it was planned for, \
-             and this one only returns on a process restart"
+            "{}",
+            park_notice::park_notice(reason, self.slot.endpoint)
         );
         SupervisorAction::Park { reason }
     }
@@ -10123,6 +10125,7 @@ where
     // one per 5 s poll. Re-armed by the first permitted dial.
     let mut dial_refusal_reported = false;
     let mut cas_overlay = cas::CasOverlayState::default();
+    let mut outage = outage_rows::OutageRows::default();
     if supervisor.slot().endpoint == DhanEndpointType::MainFeed && supervisor.slot().pool_index == 0
     {
         cas::publish_socket0_continuous_len(guard.len());
@@ -10151,7 +10154,7 @@ where
                 // back, saw no live-feed rows, and read that as no drops
                 // rather than as not recorded.
                 sink.on_lifecycle_detail(
-                    tickvault_common::ws_event_types::WsEventKind::Disconnected,
+                    outage.next_close_kind(),
                     reason.as_str(),
                     supervisor.last_disconnect_code(),
                     guard_len_u32(&guard),
@@ -10226,9 +10229,10 @@ where
                 // `mark_lost` is the honest edge: the subscription is gone and
                 // will have to be re-sent. Recorded BEFORE the sleep so the
                 // row's timestamp is the moment we lost the socket, not the
-                // moment we got around to re-dialing.
+                // moment we got around to re-dialing. Only the first close
+                // of an outage is a `disconnected` row; see `outage_rows`.
                 sink.on_lifecycle_detail(
-                    tickvault_common::ws_event_types::WsEventKind::Disconnected,
+                    outage.next_close_kind(),
                     supervisor.last_redial_reason().as_str(),
                     supervisor.last_disconnect_code(),
                     guard_len_u32(&guard),
@@ -10250,13 +10254,10 @@ where
                     tokio::time::Instant::now(),
                 );
                 guard.mark_lost();
-                // Review 2026-10-10: the socket holds nothing during the
-                // backoff, so the depth-200 cross-feed check must not judge it
-                // (a request now would only be dropped as stale at the next
-                // dial and burn the slot's cooldown).
+                // As in the arm above.
                 note_held_cleared(&mut supervisor);
                 sink.on_lifecycle_detail(
-                    tickvault_common::ws_event_types::WsEventKind::Disconnected,
+                    outage.next_close_kind(),
                     supervisor.last_redial_reason().as_str(),
                     supervisor.last_disconnect_code(),
                     guard_len_u32(&guard),
@@ -10424,6 +10425,7 @@ where
                     None,
                     guard_len_u32(&guard),
                 );
+                outage.recovered();
                 action = supervisor.on_event(ConnEvent::SubscribeAcked, Instant::now());
                 if action == SupervisorAction::Continue
                     && let Some(decided) = cas::replay_cas_overlay(

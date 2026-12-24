@@ -834,8 +834,9 @@ pub fn append_panic_wal_drain_jsonl_line_sync(dir: &std::path::Path, wal_drain: 
 /// Serializes `line`, appends `\n`, and writes it with ONE `write_all` to
 /// `path` opened for append, creating the parent directory first (the panic
 /// hook is installed before logging creates `data/logs/machine`). Every
-/// failure is ignored: these lines are best-effort by design.
-fn append_whole_line_best_effort(path: &std::path::Path, line: &serde_json::Value) {
+/// failure is ignored: these lines are best-effort by design. Also used by
+/// `boot_fatal` for a boot that halts before logging is on.
+pub(crate) fn append_whole_line_best_effort(path: &std::path::Path, line: &serde_json::Value) {
     use std::io::Write as _;
     if let Some(parent) = path.parent() {
         let _best_effort: std::io::Result<()> = std::fs::create_dir_all(parent);
@@ -1397,6 +1398,18 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_append_whole_line_best_effort_creates_the_folder_and_appends_lines() {
+        let dir = std::env::temp_dir().join(format!("tv-append-line-{}", std::process::id()));
+        let path = dir.join("nested").join("errors.jsonl");
+        for n in [1, 2] {
+            super::append_whole_line_best_effort(&path, &serde_json::json!({ "n": n }));
+        }
+        let text = std::fs::read_to_string(&path).expect("line file");
+        assert_eq!(text, "{\"n\":1}\n{\"n\":2}\n");
+        std::fs::remove_dir_all(&dir).expect("remove the test folder");
     }
 
     #[test]

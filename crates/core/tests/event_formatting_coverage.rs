@@ -294,6 +294,7 @@ fn test_misc_event_messages() {
         total_abs_net_qty: 4251,
         sample_symbols: vec!["NIFTY-Jun2026-28500-CE".to_string()],
         dry_run: true,
+        times: tickvault_core::notification::PositionCheckTimes::regular(),
     });
     assert!(m.contains("NIFTY-Jun2026-28500-CE"), "{m}");
 

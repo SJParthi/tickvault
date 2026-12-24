@@ -155,6 +155,10 @@ pub struct RiskEngine {
     halted: bool,
     /// The breach that caused the halt (if any).
     halt_reason: Option<RiskBreach>,
+    /// Set while a failed safety-file write holds the halt
+    /// ([`Self::halt_safety_state_write_failed`]); it keeps the halt that was
+    /// there before, or that came during it, so recovery restores that one.
+    write_failure_halt: Option<WriteFailureHalt>,
     /// Total orders checked since startup.
     total_checks: u64,
     /// Total orders rejected by risk checks.
@@ -167,6 +171,12 @@ pub struct RiskEngine {
     /// restores so callers detect persistence-worthy mutations in O(1) without
     /// touching `check_order` or `update_market_price`.
     state_revision: u64,
+}
+
+/// The breach held underneath a halt caused by a failed safety-file write.
+#[derive(Debug, Clone, Copy)]
+struct WriteFailureHalt {
+    prior: Option<RiskBreach>,
 }
 
 /// Callback trait for Risk Engine → Telegram alerts.
@@ -271,6 +281,7 @@ impl RiskEngine {
             } else {
                 None
             },
+            write_failure_halt: None,
             total_checks: 0,
             total_rejections: 0,
             alert_sink: None,
@@ -912,6 +923,7 @@ impl RiskEngine {
             info!(reason = ?self.halt_reason, "risk halt reset by operator");
             self.halted = false;
             self.halt_reason = None;
+            self.write_failure_halt = None;
             self.state_revision = self.state_revision.wrapping_add(1);
         }
     }
@@ -932,6 +944,11 @@ impl RiskEngine {
         if self.halt_reason != Some(RiskBreach::CorruptSafetyState) {
             self.halted = false;
             self.halt_reason = None;
+        }
+        // The file is still not safe, so the halt stays; yesterday's breach
+        // under it ends with the day like any other.
+        if let Some(held) = self.write_failure_halt.as_mut() {
+            held.prior = None;
         }
         self.total_checks = 0;
         // Re-arms the log throttle: a NaN episode on a NEW day must report
@@ -1118,7 +1135,19 @@ impl RiskEngine {
     // -----------------------------------------------------------------------
 
     fn trigger_halt(&mut self, breach: RiskBreach) {
-        if !self.halted {
+        let first = match self.write_failure_halt.as_mut() {
+            // Already stopped by a failed safety-file write: keep this breach
+            // under it, so it still halts once the file is safe again.
+            Some(held) => {
+                let first = held.prior.is_none();
+                if first {
+                    held.prior = Some(breach);
+                }
+                first
+            }
+            None => !self.halted,
+        };
+        if first {
             // ERROR level + typed code (2026-07-14: the previously-uncoded
             // halt error gains `code = RISK-GAP-01` per charter rule 5; the
             // stale legacy log-routing claim is retired — the reachable
@@ -1132,7 +1161,9 @@ impl RiskEngine {
                  blocked. Investigate immediately."
             );
             self.halted = true;
-            self.halt_reason = Some(breach);
+            if self.write_failure_halt.is_none() {
+                self.halt_reason = Some(breach);
+            }
             self.state_revision = self.state_revision.wrapping_add(1);
             // Fire immediate Telegram notification (not just ERROR log with 2-min delay).
             // O(1) EXEMPT: cold path — risk halt fires at most once per day
@@ -1172,10 +1203,16 @@ impl RiskEngine {
                 }
             })
             .collect(); // O(1) EXEMPT: cold-path snapshot
+        // A failed-write halt is never saved: a file that holds this snapshot
+        // was written, so it must not halt the next boot for good.
+        let (halted, halt_reason) = match self.write_failure_halt {
+            Some(held) => (held.prior.is_some(), held.prior),
+            None => (self.halted, self.halt_reason),
+        };
         crate::safety_state::RiskSafetySnapshot {
             total_realized_pnl: self.total_realized_pnl,
-            halted: self.halted,
-            halt_reason: self.halt_reason,
+            halted,
+            halt_reason,
             positions,
         }
     }
@@ -1242,6 +1279,7 @@ impl RiskEngine {
             *by_sid = by_sid.saturating_add(i64::from(entry.info.net_lots));
         }
         self.total_realized_pnl = snap.total_realized_pnl;
+        self.write_failure_halt = None;
         self.halted = snap.halted || snap.halt_reason.is_some();
         self.halt_reason = if self.halted {
             Some(snap.halt_reason.unwrap_or(RiskBreach::ManualHalt))
@@ -1264,6 +1302,7 @@ impl RiskEngine {
     /// Fail-closed halt when the on-disk trading safety checkpoint fails
     /// integrity or schema verification at boot. Never cleared by `reset_daily`.
     pub fn force_halt_corrupt_state(&mut self) {
+        self.write_failure_halt = None;
         let was_halted = self.halted;
         let prior_reason = self.halt_reason;
         self.trigger_halt(RiskBreach::CorruptSafetyState);
@@ -1284,6 +1323,48 @@ impl RiskEngine {
         self.halted = true;
         self.halt_reason = Some(RiskBreach::CorruptSafetyState);
         self.state_revision = self.state_revision.wrapping_add(1);
+    }
+
+    /// Halts while the safety file cannot be written. Unlike
+    /// [`Self::force_halt_corrupt_state`] it ends when the file is safe again
+    /// ([`Self::clear_safety_state_write_failed`]), and it keeps the halt it
+    /// covers. Returns `true` on the rising edge; a repeat changes nothing, so
+    /// it never asks for another write. A corrupt-file halt stays as it is.
+    pub fn halt_safety_state_write_failed(&mut self) -> bool {
+        if self.write_failure_halt.is_some()
+            || self.halt_reason == Some(RiskBreach::CorruptSafetyState)
+        {
+            return false;
+        }
+        let prior = self.halt_reason;
+        self.write_failure_halt = Some(WriteFailureHalt { prior });
+        self.halted = true;
+        self.halt_reason = Some(RiskBreach::CorruptSafetyState);
+        error!(
+            code = ErrorCode::RiskGapPreTrade.code_str(),
+            prior_reason = ?prior,
+            realized_pnl = self.total_realized_pnl,
+            "RISK-GAP-01 CRITICAL: the trading safety file could not be written — trading \
+             HALTED until a write succeeds"
+        );
+        if let Some(ref sink) = self.alert_sink {
+            sink.fire_risk_halt("CorruptSafetyState");
+        }
+        true
+    }
+
+    /// Ends a halt set by [`Self::halt_safety_state_write_failed`] once the
+    /// file is safe again: the halt it covered (if any) is back in force, and
+    /// the daily loss is checked before anything can trade. Returns `true`
+    /// when there was one to end.
+    pub fn clear_safety_state_write_failed(&mut self) -> bool {
+        let Some(held) = self.write_failure_halt.take() else {
+            return false;
+        };
+        self.halted = held.prior.is_some();
+        self.halt_reason = held.prior;
+        self.evaluate_daily_loss_halt();
+        true
     }
 
     /// Test-only accumulator poison — exercises the fail-closed non-finite
@@ -3355,5 +3436,69 @@ mod tests {
             corrupt_engine.halt_reason(),
             Some(RiskBreach::CorruptSafetyState)
         );
+    }
+
+    #[test]
+    fn test_halt_safety_state_write_failed_repeats_change_nothing_and_clear_ends_it() {
+        let mut engine = RiskEngine::new(2.0, 100, 1_000_000.0);
+        let before = engine.state_revision();
+        assert!(engine.halt_safety_state_write_failed());
+        for _ in 0..5 {
+            assert!(!engine.halt_safety_state_write_failed());
+        }
+        assert!(engine.is_halted());
+        assert_eq!(engine.halt_reason(), Some(RiskBreach::CorruptSafetyState));
+        assert_eq!(
+            engine.state_revision(),
+            before,
+            "the halt must not ask for another file write"
+        );
+        let snap = engine.snapshot_safety_state();
+        assert!(!snap.halted, "the file must not halt the next boot");
+        assert_eq!(snap.halt_reason, None);
+
+        engine.reset_daily();
+        assert!(engine.is_halted(), "the day reset does not make it safe");
+        assert!(engine.clear_safety_state_write_failed());
+        assert!(!engine.is_halted());
+        assert_eq!(engine.halt_reason(), None);
+        assert!(!engine.clear_safety_state_write_failed());
+    }
+
+    #[test]
+    fn test_clear_safety_state_write_failed_restores_the_halt_it_covered() {
+        // A halt from before the failed write.
+        let mut engine = RiskEngine::new(2.0, 100, 1_000_000.0);
+        engine.trigger_halt(RiskBreach::MaxDailyLossExceeded);
+        assert!(engine.halt_safety_state_write_failed());
+        let snap = engine.snapshot_safety_state();
+        assert_eq!(snap.halt_reason, Some(RiskBreach::MaxDailyLossExceeded));
+        assert!(engine.clear_safety_state_write_failed());
+        assert!(engine.is_halted());
+        assert_eq!(engine.halt_reason(), Some(RiskBreach::MaxDailyLossExceeded));
+
+        // A halt that came during it.
+        let mut engine = RiskEngine::new(2.0, 100, 1_000_000.0);
+        assert!(engine.halt_safety_state_write_failed());
+        engine.trigger_halt(RiskBreach::PositionCapacityExhausted);
+        assert!(engine.clear_safety_state_write_failed());
+        assert_eq!(
+            engine.halt_reason(),
+            Some(RiskBreach::PositionCapacityExhausted)
+        );
+
+        // A daily loss reached during it, which nothing evaluated.
+        let mut engine = RiskEngine::new(2.0, 100, 1_000_000.0);
+        assert!(engine.halt_safety_state_write_failed());
+        engine.total_realized_pnl = -50_000.0;
+        assert!(engine.clear_safety_state_write_failed());
+        assert_eq!(engine.halt_reason(), Some(RiskBreach::MaxDailyLossExceeded));
+
+        // A corrupt file is never recovered this way.
+        let mut engine = RiskEngine::new(2.0, 100, 1_000_000.0);
+        engine.force_halt_corrupt_state();
+        assert!(!engine.halt_safety_state_write_failed());
+        assert!(!engine.clear_safety_state_write_failed());
+        assert_eq!(engine.halt_reason(), Some(RiskBreach::CorruptSafetyState));
     }
 }
