@@ -4056,3 +4056,24 @@ What he was shown (one Cost Explorer read, $0.01, 24 December; estimates at ₹9
 - Leaving the native `limit_amount` at "66" into January 2027, or a native stop below $66 during December 2026.
 - Changing instance, disk, IOPS, throughput, storage classes, retention or the fixed address under Quote 67.
 - Calling $66 the expected bill: it is a ceiling.
+
+#### Quote 68 (2026-12-24, ~14:30 IST) — SAVINGS STEPS 1 TO 5 FOR 2027: CHEAPER STORAGE FROM DAY 1, OLD RAW RECORDINGS TO DEEP ARCHIVE, NO FIXED ADDRESS WHILE THE SERVER IS OFF, TIGHTER PACKING, ONE COPY OF THE ORDER BOOK AND REPEAT QUOTES (preserve EXACTLY)
+
+Owner wrote (2026-12-24), verbatim, typos kept: "show me the under 5k plan for 2027 see nothign shodul never evr be missed or becoem wrong dude okay?" He was shown the seven-step table below as estimates and asked "Shall I start steps 1 to 5, with the internet address test this weekend?". He answered "Start steps 1 to 5", then "not weekedn do everythign now dude okay?"
+
+| Step | What Quote 68 authorizes |
+|---|---|
+| 1 | `questdb-partitions/` in `tv-<env>-cold` moves to Glacier Instant Retrieval after 1 day (was 30). Readable at once, nothing deleted. Replaces Quote 53's "stays STANDARD" row and its `questdb-partitions/` transition REJECT clause |
+| 2 | `raw-frames/` older than 120 days moves to Glacier Deep Archive (kept forever, about 12 hours to read back). Replaces Quote 53's Deep Archive REJECT clause for `raw-frames/` only. It also records the live 1-day Glacier Instant rule for `raw-frames/` |
+| 3 | The fixed public address (Elastic IP) is given up while no real orders are placed (Quote 10 stands), in this order: detach it after the close, prove on more than one new address that server management, the token and every Dhan socket connect, then release it. Undone by attaching it again if any check fails |
+| 4 | Raw recordings are packed tighter for S3. The bytes read back must equal the recorded bytes, and the local file is deleted only after that check and the verified copy, as today |
+| 5 | `market_depth_book` and `tick_quotes` stop being stored a second time, after full recorded days are rebuilt from `raw-frames/` and match the stored tables exactly. Until that proof is recorded here, both tables are written and exported as today. Brutex then no longer gets these two tables as daily files (changes Quote 60's table list for these two only) |
+
+Estimate, not a bill (₹92.19/USD, GST included): 2027 months of about ₹4,060 to ₹4,760 with all seven steps, against ₹5,770 rising to ₹8,100 with none. Steps 6 (Groww leftovers and similar alarms) and 7 (smaller disk) were shown and are NOT approved.
+
+##### What violates Quote 68 (REJECT)
+- Any S3 expiration, delete or versioning change, or Deep Archive for anything but `raw-frames/` older than 120 days.
+- Detaching or releasing the address between 08:00 and 15:52 IST on a session day, or releasing it before the checks in step 3 passed on more than one address.
+- A packed recording whose content was not read back and compared, or a reader that cannot read the older `.gz` files.
+- Stopping either table before its rebuild proof is recorded here, or dropping rows already stored.
+- Steps 6 or 7, or any instance, disk, IOPS, throughput or stop-line change, under Quote 68.

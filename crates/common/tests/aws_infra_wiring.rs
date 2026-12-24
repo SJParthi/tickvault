@@ -478,7 +478,7 @@ fn test_terraform_tv_cold_lifecycle_never_expires_and_tiers_down() {
     );
     // Operator Quote 53 (2026-11-11): raw-frames/ moves to Glacier Instant
     // Retrieval after 30 days (was Deep Archive under ITEM 45f), current and
-    // noncurrent versions, and nothing goes to Deep Archive any more.
+    // noncurrent versions; since Quote 68 on to Deep Archive at 120 days.
     assert!(
         lifecycle.contains("prefix = \"raw-frames/\"")
             && lifecycle.contains("id     = \"raw-frames-glacier-ir\"")
@@ -486,16 +486,47 @@ fn test_terraform_tv_cold_lifecycle_never_expires_and_tiers_down() {
         "the tv_cold lifecycle must move raw-frames/ to Glacier IR, current and \
          noncurrent (Quote 53). Found:\n{lifecycle}"
     );
+    // Operator Quote 68 (2026-12-24): Deep Archive only for raw-frames/ and
+    // only after 120 days; the saved tables go to Glacier IR after 1 day and
+    // never deeper.
+    let rules: Vec<&str> = lifecycle.split("\n  rule {").skip(1).collect();
+    assert_eq!(rules.len(), 3, "tv_cold carries three rules:\n{lifecycle}");
+    for rule in &rules {
+        if rule.contains("prefix = \"raw-frames/\"") {
+            assert_eq!(rule.matches("\"DEEP_ARCHIVE\"").count(), 2, "{rule}");
+            assert!(
+                rule.contains("days          = 120\n      storage_class = \"DEEP_ARCHIVE\"")
+                    && rule.contains(
+                        "noncurrent_days = 120\n      storage_class   = \"DEEP_ARCHIVE\""
+                    ),
+                "raw frames reach Deep Archive at 120 days, never sooner (Quote 68):\n{rule}"
+            );
+        } else {
+            assert!(
+                !rule.contains("DEEP_ARCHIVE"),
+                "only raw-frames/ may reach Deep Archive (Quote 68):\n{rule}"
+            );
+        }
+        if rule.contains("prefix = \"questdb-partitions/\"") {
+            assert!(
+                rule.contains("days          = 1\n      storage_class = \"GLACIER_IR\""),
+                "the saved tables move to Glacier IR after 1 day (Quote 68):\n{rule}"
+            );
+        }
+    }
     assert!(
-        !lifecycle.contains("DEEP_ARCHIVE") && !lifecycle.contains("\"GLACIER\""),
-        "Quote 53 REJECTs Deep Archive or Glacier Flexible in tv_cold. Found:\n{lifecycle}"
+        lifecycle.contains("prefix = \"questdb-partitions/\""),
+        "Quote 68 moves questdb-partitions/ after 1 day. Found:\n{lifecycle}"
     );
     assert!(
-        !lifecycle.contains("questdb-partitions/")
-            && !lifecycle.contains("deploys/")
+        !lifecycle.contains("\"GLACIER\""),
+        "Glacier Flexible stays out of tv_cold (Quote 53). Found:\n{lifecycle}"
+    );
+    assert!(
+        !lifecycle.contains("deploys/")
             && !lifecycle.contains("instrument-snapshots/")
             && !lifecycle.contains("prefix = \"logs/\""),
-        "Quote 53 REJECTs a new transition rule for questdb-partitions/, deploys/, \
+        "Quote 53 REJECTs a new transition rule for deploys/, \
          instrument-snapshots/ or logs/. Found:\n{lifecycle}"
     );
     assert!(

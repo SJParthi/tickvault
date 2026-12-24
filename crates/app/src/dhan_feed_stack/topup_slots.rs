@@ -191,7 +191,8 @@ pub(super) fn return_rooms(
 
 /// Longest the attach keeps running only to settle late contracts: an
 /// acknowledgement still to come, or contracts left over while a slot is free.
-const LATE_SETTLE_WAIT: Duration = Duration::from_secs(180);
+const LATE_SETTLE_WAIT_SECS: u64 = 180;
+const LATE_SETTLE_WAIT: Duration = Duration::from_secs(LATE_SETTLE_WAIT_SECS);
 
 /// How long after its own start an attach keeps looking for late prices. A
 /// restart after 09:30 is past the wall-clock cutoff on its first attempt, so

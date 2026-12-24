@@ -3620,6 +3620,9 @@ Closes the `operator_control` >20-alarm blind spot, MCP `FilterLogEvents` `nextT
 - [ ] W34-4 Flaky ARM nightly tests wait out neighbour tests
   - Files: crates/app/src/dhan_feed_stack.rs, crates/app/src/dhan_feed_stack/aux_repeat_tests.rs
   - Tests: test_production_filter_writes_the_repeat_after_a_wal_record_loss, test_drain_main_feed_frame_folds_one_copy_of_a_backup_packet_from_two_sockets
+- [ ] W34-5 Saved tables to Glacier Instant after 1 day, raw recordings to Deep Archive after 120 (Quote 68, steps 1 and 2)
+  - Files: deploy/aws/terraform/main.tf, crates/common/tests/aws_infra_wiring.rs
+  - Tests: test_terraform_tv_cold_lifecycle_never_expires_and_tiers_down, test_terraform_cold_bucket_keeps_everything
 
 #### Design
 Measured live 2026-12-24: 218 stocks priced, 23,051 contracts selected, 20,000 subscribed, 3,181 refused as "universe no longer fits" while the spot socket had 3,736 free slots; it was offered only when the first dial had already overflowed. The late top-up now offers the live contract sockets first, then connections nobody opened, and the spot socket last, and seeds what it placed into the silence detector. The attach keeps the price each underlying was dialed at and hands it to later selections, so the only new contracts are those of stocks that had no price (21 to 23 Dec: the slide refused every late stock). After review: late contracts beyond the live sockets open connections the first dial left unused, a truncated top-up returns its slots to its own socket, the attach waits up to 180 s for acknowledgements before it finishes, and a midday restart looks for prices for 15 minutes.
@@ -3634,7 +3637,7 @@ A truncated subscribe frees its tail and its slots through the acknowledgement, 
 `cargo test -p tickvault-app`, `-p tickvault-aws-lambdas`, `-p tickvault-common`; full CI on the pull request.
 
 #### Rollback
-Revert the pull request; no schema, table or AWS change.
+Revert the pull request; no schema or table change. The storage rules only move files to cheaper classes; reverting stops further moves and deletes nothing.
 
 #### Observability
 Existing lines carry it: `late_topped_up`, `WS-GAP-02` with a truthful cause, `contract universe resolved`, the 15:50 `expiry_scope_audit` row, `tv_calendar_coverage_days_remaining`. No new alarm.
