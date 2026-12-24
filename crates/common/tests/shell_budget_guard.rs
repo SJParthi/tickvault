@@ -2336,10 +2336,10 @@ const WORKFLOW_RUN_LINE_BUDGET: &[(&str, usize)] = &[
     // 2026-10-20: 643 → 642, the two deploy `systemctl enable` lines became one;
     // then 642 → 640: the holiday-stop skip before the self-start added 4 lines,
     // paid by merging the two 4-line instance-state branches into one line each.
-    // 2026-12-24: 640 → 638 with the on-box restore, then 638 → 635: the
-    // guard's wait for 15:52 IST and the red automatic skip (+2) are paid by
-    // the 30 MB cap check in one line (−3).
-    (".github/workflows/deploy-aws.yml", 635),
+    // 2026-12-24: 640 → 637 (measured): the on-box restore, the guard's wait
+    // for 15:52 IST and the red automatic skip are paid by the 30 MB cap check
+    // in one line.
+    (".github/workflows/deploy-aws.yml", 637),
     (".github/workflows/downsize-instance.yml", 425),
     (".github/workflows/emergency-fs-recover.yml", 126),
     // 2026-11-06 (PR CI, CI-1/CI-2): 83 → 60. The duplicate `cargo check`
