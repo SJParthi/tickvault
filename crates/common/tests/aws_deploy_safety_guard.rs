@@ -12,22 +12,35 @@ use std::sync::atomic::{AtomicU64, Ordering};
 const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
-fn workflow() -> String {
+fn workflow_file(name: &str) -> String {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    fs::read_to_string(root.join("../../.github/workflows/deploy-aws.yml")).unwrap()
+    fs::read_to_string(root.join("../../.github/workflows").join(name)).unwrap()
+}
+
+fn workflow() -> String {
+    workflow_file("deploy-aws.yml")
 }
 
 fn step_run(source: &str, marker: &str) -> String {
+    let script = step_script(source, marker);
+    assert!(!script.contains("${{"), "fixture must execute actual shell");
+    script
+}
+
+/// The step's shell as written, `${{ }}` expressions included.
+fn step_script(source: &str, marker: &str) -> String {
     let (_, tail) = source.split_once(marker).expect("known deployment step");
     let step = tail.split("\n      - name:").next().unwrap();
     let (_, body) = step.split_once("\n        run: |\n").expect("step script");
     let script = body
         .lines()
+        // The block ends at the first line indented less than its body: a
+        // step that closes its job is followed by the next job, not a step.
+        .take_while(|line| line.trim().is_empty() || line.starts_with("          "))
         .map(|line| line.strip_prefix("          ").unwrap_or(line))
         .collect::<Vec<_>>()
         .join("\n");
     assert!(!script.trim().is_empty());
-    assert!(!script.contains("${{"), "fixture must execute actual shell");
     script
 }
 
@@ -389,7 +402,14 @@ fn automatic_deploys_obey_the_window_at_the_moment_of_start() {
             .output()
             .unwrap();
         let scenario = (origin, state, initial_clock, final_clock);
-        assert!(output.status.success(), "{scenario:?} {output:?}");
+        // 2026-12-24: an automatic retry that finds the server stopped has
+        // installed nothing, so its run is red (Telegram stays silent through
+        // DEPLOY_SKIP_REASON). A push that arrives off hours stays green.
+        assert_eq!(
+            output.status.success(),
+            !(should_defer && origin == retry),
+            "{scenario:?} {output:?}"
+        );
         let calls = fixture.text("calls");
         let environment = fixture.text("environment");
         assert_eq!(
@@ -864,4 +884,393 @@ fn test_regression_terraform_budget_read_retains_bounded_single_parameter_surfac
         assert!(!step.contains("--with-decryption"));
         assert!(!step.contains("TF_VAR_daily_start_enabled=true"));
     }
+}
+
+// ---------------------------------------------------------------------------
+// 2026-12-24: merged code waited days for production. An after-close deploy
+// could only be dispatched if GitHub STARTED a scheduled run between 15:52 and
+// about 16:17 IST, while GitHub was starting them 5 to 9 hours late. The
+// scheduled run now waits for its window, the deploy and Terraform guards wait
+// out the last minutes of the band, and the app deploy follows Terraform.
+// These tests run the real workflow steps on a fake clock.
+// ---------------------------------------------------------------------------
+
+const AFTER_CLOSE: &str = "deploy-aws-after-close.yml";
+const GATE_STEP: &str = "- name: Trading-day post-close window gate";
+const COMPARE_STEP: &str = "- name: Compare main HEAD vs last successful deploy";
+const BAND_STEP: &str = "- name: Check current IST time against market window";
+const SWAP_STEP: &str = "- name: Re-gate market hours at SWAP time";
+
+/// IST minutes of the day.
+const fn ist(hour: u32, minute: u32) -> u32 {
+    hour * 60 + minute
+}
+
+/// A clock held in `$FIXTURE/minute` (IST minutes of 2026-12-24, or the day
+/// in `IST_DAY` / `IST_DOW`); only `sleep` moves it.
+const CLOCK_DATE: &str = r#"
+minute=$(cat "$FIXTURE/minute")
+utc=$((minute - 330))
+case "${TZ:-} $*" in
+  'Asia/Kolkata +%F %u %H%M') printf '%s %s %02d%02d\n' "$IST_DAY" "$IST_DOW" $((minute / 60)) $((minute % 60));;
+  'Asia/Kolkata +%H%M') printf '%02d%02d\n' $((minute / 60)) $((minute % 60));;
+  'Asia/Kolkata +%u') echo "$IST_DOW";;
+  'Asia/Kolkata +%F') echo "$IST_DAY";;
+  *' -u +%u%H%M') printf '%s%02d%02d\n' "$IST_DOW" $((utc / 60)) $((utc % 60));;
+  *' -u +%H %M %u') printf '%02d %02d %s\n' $((utc / 60)) $((utc % 60)) "$IST_DOW";;
+  *) echo "unexpected date call: ${TZ:-} $*" >&2; exit 97;;
+esac
+"#;
+
+/// Advances the clock; a sleep under a minute still moves it by one, so a
+/// waiting loop always ends.
+const CLOCK_SLEEP: &str = r#"
+minute=$(cat "$FIXTURE/minute")
+echo $((minute + ($1 + 59) / 60)) > "$FIXTURE/minute"
+"#;
+
+fn clock_fixture(minute: u32) -> Fixture {
+    let fixture = Fixture::new();
+    fixture.script("date", CLOCK_DATE);
+    fixture.script("sleep", CLOCK_SLEEP);
+    fs::write(fixture.0.join("minute"), format!("{minute}\n")).unwrap();
+    fs::create_dir(fixture.0.join("config")).unwrap();
+    fs::write(
+        fixture.0.join("config/base.toml"),
+        "[[trading.nse_holidays]]\ndate = \"2026-12-25\"\nname = \"Christmas\"\n\n\
+         [[trading.muhurat_trading_dates]]\ndate = \"2026-11-09\"\nname = \"Muhurat\"\n",
+    )
+    .unwrap();
+    fixture
+}
+
+impl Fixture {
+    fn minute(&self) -> u32 {
+        self.text("minute").trim().parse().unwrap()
+    }
+}
+
+#[test]
+fn test_regression_after_close_run_that_starts_early_waits_for_its_window() {
+    let script = step_run(&workflow_file(AFTER_CLOSE), GATE_STEP);
+    let thursday = ("2026-12-24", "4");
+    for (event, (day, dow), start, dispatches, ends) in [
+        // Started hours early or late: waits, never thrown away.
+        ("schedule", thursday, ist(10, 30), true, ist(15, 35)),
+        ("schedule", thursday, ist(14, 53), true, ist(15, 35)),
+        ("schedule", thursday, ist(15, 35), true, ist(15, 35)),
+        ("schedule", thursday, ist(16, 16), true, ist(16, 16)),
+        ("schedule", thursday, ist(17, 29), true, ist(17, 29)),
+        // The morning (server boot, market open) never dispatches.
+        ("schedule", thursday, ist(8, 30), false, ist(8, 30)),
+        ("schedule", thursday, ist(10, 29), false, ist(10, 29)),
+        ("schedule", thursday, ist(17, 30), false, ist(17, 30)),
+        // No wait and no dispatch on a weekend, a holiday or a Muhurat date.
+        (
+            "schedule",
+            ("2026-12-26", "6"),
+            ist(12, 0),
+            false,
+            ist(12, 0),
+        ),
+        (
+            "schedule",
+            ("2026-12-25", "5"),
+            ist(12, 0),
+            false,
+            ist(12, 0),
+        ),
+        (
+            "schedule",
+            ("2026-11-09", "1"),
+            ist(12, 0),
+            false,
+            ist(12, 0),
+        ),
+        // A person or the watchdog is never held.
+        ("workflow_dispatch", thursday, ist(8, 31), true, ist(8, 31)),
+    ] {
+        let fixture = clock_fixture(start);
+        let output = fixture
+            .command(&script)
+            .env("GITHUB_EVENT_NAME", event)
+            .env("IST_DAY", day)
+            .env("IST_DOW", dow)
+            .output()
+            .unwrap();
+        let row = (event, day, start);
+        assert!(output.status.success(), "{row:?}: {output:?}");
+        assert_eq!(
+            fixture.text("outputs"),
+            format!("suppressed={}\n", !dispatches),
+            "{row:?}"
+        );
+        assert_eq!(fixture.minute(), ends, "{row:?}");
+    }
+}
+
+/// However late GitHub starts the slots, two of the day (up to 9 hours late;
+/// one up to 10) start late enough to be able to wait (10:30 IST) and early
+/// enough to build and install before the 16:30 IST stop (16:12 IST, the
+/// bound `postmerge-catchup.yml` uses). Before 2026-12-24 only a start from 15:52
+/// counted, and most delays had no such slot.
+#[test]
+fn after_close_slots_cover_every_scheduler_delay_up_to_ten_hours() {
+    let text = workflow_file(AFTER_CLOSE);
+    let slots: Vec<u32> = text
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("- cron: '"))
+        .map(|expr| {
+            let fields: Vec<&str> = expr.trim_end_matches('\'').split_whitespace().collect();
+            assert_eq!(fields.len(), 5, "{expr}");
+            assert_eq!(fields[4], "1-5", "{expr}");
+            let minute: u32 = fields[0].parse().unwrap();
+            let hour: u32 = fields[1].parse().unwrap();
+            hour * 60 + minute + 330
+        })
+        .collect();
+    assert!(slots.len() >= 6, "{slots:?}");
+    // Slots that start inside the useful range when GitHub is `delay` minutes late.
+    let useful = |delay: u32, first: u32| {
+        slots
+            .iter()
+            .filter(|slot| (first..=ist(16, 12)).contains(&(**slot + delay)))
+            .count()
+    };
+    for delay in 0..=600 {
+        let wanted = if delay <= 540 { 2 } else { 1 };
+        assert!(
+            useful(delay, ist(10, 30)) >= wanted,
+            "a start {delay} minutes late leaves too few slots: {slots:?}"
+        );
+    }
+    assert!(
+        (0..=600).filter(|d| useful(*d, ist(15, 52)) == 0).count() > 300,
+        "without the wait most delays miss the window; the check must bite"
+    );
+    // The longest wait plus the Terraform poll fits the job's own limit,
+    // which fits GitHub's 360 minutes.
+    let limit: u32 = text
+        .split_once("    timeout-minutes: ")
+        .and_then(|(_, tail)| tail.lines().next())
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(limit > (ist(15, 35) - ist(10, 30)) + 18 * 2 && limit < 360);
+    // A waiting scheduled run must not block a manual or watchdog run.
+    assert!(text.contains("group: deploy-aws-after-close-${{ github.event_name }}"));
+}
+
+const MAIN_SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const OLD_SHA: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+/// GitHub as the Compare step sees it. `APPLIED_AT` is the IST minute from
+/// which Terraform run 77 (for main) is a success; `DEPLOYED` is the commit of
+/// the last real deploy; `DEPLOY_BUSY` marks a deploy in flight.
+const GH: &str = r#"
+minute=$(cat "$FIXTURE/minute")
+case "$*" in
+  'workflow run terraform-apply.yml --ref main') echo terraform >> "$FIXTURE/dispatched";;
+  *'/workflows/deploy-aws.yml/runs?branch=main&status=success'*) echo "11 $DEPLOYED";;
+  *'/actions/runs/11/jobs'*) echo 1;;
+  *'/commits?sha=main&path=deploy/aws/terraform&'*) echo "$MAIN 2026-12-24T09:00:00Z";;
+  *'/commits?sha=main&path='*) echo "$DEPLOYED 2026-12-01T09:00:00Z";;
+  *'/workflows/terraform-apply.yml/runs?branch=main&status=success'*)
+    if [ "$minute" -ge "$APPLIED_AT" ]; then echo "77 $MAIN"; fi; echo "70 $DEPLOYED";;
+  *'/actions/runs/77/jobs'* | *'/actions/runs/70/jobs'*) echo 1;;
+  *'/compare/'*) echo ahead;;
+  *'/workflows/terraform-apply.yml/runs?branch=main&per_page=5'*)
+    if [ -f "$FIXTURE/dispatched" ] && [ "$minute" -lt "$APPLIED_AT" ]; then echo 1; fi;;
+  *'/workflows/deploy-aws.yml/runs?branch=main&head_sha='*) echo "${DEPLOY_BUSY:-}";;
+  *) echo "unexpected gh call: $*" >&2; exit 96;;
+esac
+"#;
+
+#[test]
+fn test_regression_app_deploy_follows_terraform_instead_of_stopping_there() {
+    let script = step_run(&workflow_file(AFTER_CLOSE), COMPARE_STEP);
+    let never = ist(23, 0);
+    for (deployed, applied_at, busy, succeeds, output_line, terraform_runs) in [
+        // Terraform already applied: straight to the app deploy.
+        (OLD_SHA, 0, "", true, "dispatch=true\n", 0),
+        // Not applied: start it once, wait, then deploy the app. Before
+        // 2026-12-24 this ended with dispatch=false and nothing followed.
+        (OLD_SHA, ist(15, 58), "", true, "dispatch=true\n", 1),
+        // Never applied: red, no app deploy, and still only one apply.
+        (OLD_SHA, never, "", false, "", 1),
+        // Nothing to do, or another lane is already deploying this commit.
+        (MAIN_SHA, 0, "", true, "dispatch=false\n", 0),
+        (OLD_SHA, 0, "1", true, "dispatch=false\n", 0),
+    ] {
+        let fixture = clock_fixture(ist(15, 35));
+        fixture.script("gh", GH);
+        fixture.script(
+            "git",
+            "case \"$1\" in fetch) :;; rev-parse) [ \"$2\" = FETCH_HEAD ]; echo \"$MAIN\";; *) exit 95;; esac\n",
+        );
+        let output = fixture
+            .command(&script)
+            .env("GITHUB_REPOSITORY", "owner/repository")
+            .env("MAIN", MAIN_SHA)
+            .env("DEPLOYED", deployed)
+            .env("APPLIED_AT", applied_at.to_string())
+            .env("DEPLOY_BUSY", busy)
+            .output()
+            .unwrap();
+        let row = (deployed, applied_at, busy);
+        assert_eq!(output.status.success(), succeeds, "{row:?}: {output:?}");
+        assert_eq!(fixture.text("outputs"), output_line, "{row:?}");
+        assert_eq!(
+            fixture.text("dispatched").lines().count(),
+            terraform_runs,
+            "{row:?}"
+        );
+        if !succeeds {
+            assert!(String::from_utf8_lossy(&output.stdout).contains("NOT INSTALLED"));
+            assert_eq!(fixture.minute(), ist(15, 35) + 36, "{row:?}");
+        }
+    }
+}
+
+/// Runs the start-of-deploy band check of `name` at `start` for `event`.
+fn band_check(name: &str, event: &str, start: u32, day: (&str, &str), confirm: &str) -> Fixture {
+    let script = step_script(&workflow_file(name), BAND_STEP)
+        .replace("${{ github.event_name }}", event)
+        .replace("${{ github.sha }}", SHA);
+    assert!(!script.contains("${{"), "{name}: unexpected expression");
+    let fixture = clock_fixture(start);
+    let output = fixture
+        .command(&script)
+        .env("GITHUB_REF", "refs/heads/main")
+        .env("CONFIRM_MARKET_HOURS", confirm)
+        .env("IST_DAY", day.0)
+        .env("IST_DOW", day.1)
+        .output()
+        .unwrap();
+    let code = output.status.code().unwrap();
+    fs::write(fixture.0.join("status"), code.to_string()).unwrap();
+    fixture
+}
+
+#[test]
+fn test_regression_deploy_and_terraform_wait_out_the_end_of_the_band() {
+    let thursday = ("2026-12-24", "4");
+    let sunday = ("2026-12-27", "7");
+    for name in ["deploy-aws.yml", "terraform-apply.yml"] {
+        for (start, day, confirm, status, ends) in [
+            // A run that is ready early waits for 15:52 and then proceeds.
+            (ist(15, 30), thursday, "no", "0", ist(15, 52)),
+            (ist(15, 51), thursday, "no", "0", ist(15, 52)),
+            (ist(15, 52), thursday, "no", "0", ist(15, 52)),
+            // Earlier in the session it is refused at once, as before.
+            (ist(15, 29), thursday, "no", "1", ist(15, 29)),
+            (ist(9, 0), thursday, "no", "1", ist(9, 0)),
+            // The emergency override and a weekend never wait.
+            (ist(15, 40), thursday, "yes", "0", ist(15, 40)),
+            (ist(15, 40), sunday, "no", "0", ist(15, 40)),
+            // A Muhurat date is refused whole, whatever the wait did.
+            (ist(15, 40), ("2026-11-09", "1"), "no", "1", ist(15, 52)),
+        ] {
+            let fixture = band_check(name, "workflow_dispatch", start, day, confirm);
+            let row = (name, start, day, confirm);
+            assert_eq!(fixture.text("status"), status, "{row:?}");
+            assert_eq!(fixture.minute(), ends, "{row:?}");
+        }
+    }
+}
+
+/// Nothing is installed from 08:40 IST on, so a restart that takes minutes
+/// ends before 09:00. Until 2026-12-24 both checks still passed at 08:59.
+#[test]
+fn test_regression_no_install_starts_in_the_minutes_before_the_market() {
+    let thursday = ("2026-12-24", "4");
+    for (start, allowed) in [
+        (ist(8, 39), "deploy_allowed=true\n"),
+        (ist(8, 40), "deploy_allowed=false\n"),
+        (ist(8, 59), "deploy_allowed=false\n"),
+        (ist(15, 45), "deploy_allowed=true\n"),
+    ] {
+        let fixture = band_check("deploy-aws.yml", "push", start, thursday, "");
+        assert_eq!(fixture.text("status"), "0", "{start}");
+        assert_eq!(fixture.text("outputs"), allowed, "{start}");
+    }
+    let script = step_run(&workflow(), SWAP_STEP);
+    for (start, installs) in [
+        (ist(8, 39), true),
+        (ist(8, 40), false),
+        (ist(8, 59), false),
+        (ist(15, 51), false),
+        (ist(15, 52), true),
+    ] {
+        let fixture = clock_fixture(start);
+        let output = fixture
+            .command(&script)
+            .env("CONFIRM_MARKET_HOURS", "no")
+            .env("IST_DAY", thursday.0)
+            .env("IST_DOW", thursday.1)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.success(), installs, "{start}: {output:?}");
+        assert_eq!(
+            fixture
+                .text("environment")
+                .contains("DEPLOY_SKIP_REASON=market_hours_swap_abort"),
+            !installs,
+            "{start}"
+        );
+    }
+}
+
+/// One commit is compiled once: a run that deferred, or that found the server
+/// stopped, leaves its binaries for the next run of the same commit.
+#[test]
+fn deploy_reuses_the_binaries_of_the_same_commit() {
+    let text = workflow();
+    let build = text
+        .split_once("\n  build:\n")
+        .and_then(|(_, tail)| tail.split_once("\n  guard_market_hours:\n"))
+        .unwrap()
+        .0;
+    let (_, reuse) = build
+        .split_once("- name: Reuse this commit's binaries if an earlier run built them")
+        .expect("reuse step");
+    let reuse = reuse.split("\n      - name:").next().unwrap();
+    for needle in [
+        "id: built",
+        "uses: actions/cache@",
+        "path: dist\n",
+        "key: deploy-binaries-arm64-musl-${{ github.sha }}",
+    ] {
+        assert!(reuse.contains(needle), "reuse step lacks `{needle}`");
+    }
+    assert!(
+        !reuse.contains("restore-keys"),
+        "a partial key could install another commit's binaries"
+    );
+    for step in [
+        "Install Rust toolchain",
+        "Install ARM64 musl build deps",
+        "Cache cargo registry + target",
+        "Build tickvault release binary",
+        "Build smoke_test binary",
+        "Verify binaries exist",
+        "Stage app, smoke test",
+    ] {
+        let (_, tail) = build
+            .split_once(&format!("      - name: {step}"))
+            .unwrap_or_else(|| panic!("build step `{step}`"));
+        assert!(
+            tail.split("\n      - name:")
+                .next()
+                .unwrap()
+                .contains("\n        if: steps.built.outputs.cache-hit != 'true'\n"),
+            "`{step}` must be skipped when the binaries exist"
+        );
+    }
+    // The upload is unconditional: the deploy job downloads it either way.
+    let (_, upload) = build
+        .split_once("      - name: Upload artifact")
+        .expect("upload step");
+    let upload = upload.split("\n      - name:").next().unwrap();
+    assert!(!upload.contains("\n        if:"));
 }

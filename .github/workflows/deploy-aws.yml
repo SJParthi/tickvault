@@ -16,8 +16,12 @@
 # Safety nets that prevent the auto-trigger from causing harm:
 #   1. preflight job — skips entire workflow if AWS_ROLE_ARN / AWS_ACCESS_KEY_ID
 #      bootstrap secrets are absent (charter §C "100% no false-OK PR checks").
-#   2. guard_market_hours job — blocks deploy during 09:00-15:45 IST Mon-Fri
-#      unless workflow_dispatch with confirm_market_hours=yes. Since
+#   2. guard_market_hours job — blocks deploy during 08:40-15:52 IST Mon-Fri
+#      unless workflow_dispatch with confirm_market_hours=yes. (2026-12-24: the
+#      band opened at 09:00; a swap takes minutes, so one that started at 08:59
+#      restarted the app after 09:00. A run that reaches the guard between
+#      15:30 and 15:52 IST now WAITS for 15:52 instead of being refused, so
+#      the build is already done when the band ends.) Since
 #      2026-07-17 an in-window MAIN-BRANCH push run defers GREEN
 #      (deploy_allowed=false, no-op; the 15:46 IST after-close cron delivers
 #      it) instead of dying red; an in-window dispatch without the override
@@ -236,7 +240,22 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      # 2026-12-24: the three binaries of one commit are built once. A push run
+      # that defers or finds the server stopped still leaves them here, so the
+      # next run for the same commit (after-close, watchdog, manual) skips the
+      # ~10 min build and only installs. The key is the exact commit, the same
+      # value the build embeds, so a hit can never be another commit's code.
+      # The entry is written by the action's own post step, only when this job
+      # succeeded; GitHub never shows main an entry a pull request wrote.
+      - name: Reuse this commit's binaries if an earlier run built them
+        id: built
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: dist
+          key: deploy-binaries-arm64-musl-${{ github.sha }}
+
       - name: Install Rust toolchain (host = aarch64-unknown-linux-musl, static binary)
+        if: steps.built.outputs.cache-hit != 'true'
         # MUSL static target eliminates GLIBC version dependency entirely.
         # Background: AL2023 ships GLIBC 2.34; ubuntu-24.04-arm runners have 2.39.
         # A glibc-dynamic binary built on the runner refuses to load on the box
@@ -248,6 +267,7 @@ jobs:
           targets: aarch64-unknown-linux-musl
 
       - name: Install ARM64 musl build deps (cmake for aws-lc-rs + musl-tools)
+        if: steps.built.outputs.cache-hit != 'true'
         # 2026-07-15: SUSTAINED ports.ubuntu.com outage killed deploy runs
         # 29430374817 / 29431100541 / 29432110918 (IPv6 net-unreachable +
         # IPv4 connect timeouts on 91.189.91.102/.103/.104). Hardening:
@@ -305,6 +325,7 @@ jobs:
           exit 1
 
       - name: Cache cargo registry + target
+        if: steps.built.outputs.cache-hit != 'true'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
@@ -314,6 +335,7 @@ jobs:
           key: ${{ runner.os }}-arm64-musl-cargo-release-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Build tickvault release binary (ARM64 musl static)
+        if: steps.built.outputs.cache-hit != 'true'
         env:
           # musl needs the right C compiler/linker for aws-lc-rs's cmake build
           CC_aarch64_unknown_linux_musl: musl-gcc
@@ -328,6 +350,7 @@ jobs:
         run: cargo build --release --target aarch64-unknown-linux-musl --bin tickvault --bin tv-movers -p tickvault-app
 
       - name: Build smoke_test binary (ARM64 musl static)
+        if: steps.built.outputs.cache-hit != 'true'
         # Separate binary at crates/app/src/bin/smoke_test.rs — exits 0/1
         # without burning Dhan rate limit. Run by deploy as a pre-swap gate.
         env:
@@ -339,6 +362,7 @@ jobs:
         run: cargo build --release --target aarch64-unknown-linux-musl --bin smoke_test -p tickvault-app
 
       - name: Verify binaries exist + tickvault under 30MB + statically linked
+        if: steps.built.outputs.cache-hit != 'true'
         run: |
           BIN_DIR=target/aarch64-unknown-linux-musl/release
           file "$BIN_DIR/tickvault"
@@ -366,12 +390,10 @@ jobs:
           # crates/common/tests/aws_infra_wiring.rs::
           # test_deploy_aws_binary_size_cap_is_30mb.
           # Note: musl static linking adds ~2-3MB vs glibc-dynamic; cap unchanged.
-          if [ "$SIZE_BYTES" -gt 31457280 ]; then
-            echo "FAIL: binary exceeds 30MB cap"
-            exit 1
-          fi
+          if [ "$SIZE_BYTES" -gt 31457280 ]; then echo "FAIL: binary exceeds 30MB cap"; exit 1; fi
 
       - name: Stage app, smoke test and read-only operator helper
+        if: steps.built.outputs.cache-hit != 'true'
         run: |
           mkdir -p dist
           BIN_DIR=target/aarch64-unknown-linux-musl/release
@@ -426,7 +448,7 @@ jobs:
   guard_market_hours:
     name: Market-hours guard
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 40 # up to 22 min of waiting for 15:52 IST
     needs: [preflight, build]
     if: needs.preflight.outputs.bootstrap_ready == 'true'
     outputs:
@@ -452,20 +474,23 @@ jobs:
           # No-deploy band 09:00-15:45 IST = 03:30-10:15 UTC (operator lock
           # 2026-06-03: "only between 9 am till 3.45 pm it should not happen").
           # Monday-Friday only (NSE trading days, ignoring holidays for now).
+          # 2026-12-24: 15:30-15:52 IST (1000-1022 UTC) waits for the band to end.
+          while [ "${CONFIRM_MARKET_HOURS:-no}" != yes ] && [[ "$(date -u +%u%H%M)" =~ ^[1-5]10([01][0-9]|2[01])$ ]]; do sleep 20; done
           read -r UTC_HOUR UTC_MINUTE UTC_DOW <<< "$(date -u '+%H %M %u')"; MUHURAT=no; grep -A1 -xF '[[trading.muhurat_trading_dates]]' config/base.toml | grep -qxF "date = \"$(TZ=Asia/Kolkata date +%F)\"" && MUHURAT=yes  # 1=Mon, 7=Sun; MUHURAT = a calendar Muhurat date (IST), a whole no-deploy day
           UTC_TIME_NUM=$((10#$UTC_HOUR * 100 + 10#$UTC_MINUTE))
 
           echo "UTC time: $UTC_HOUR:$UTC_MINUTE (day $UTC_DOW), numeric $UTC_TIME_NUM"
 
-          # No-deploy window in UTC: 0330 (09:00 IST) to 1022 (15:52 IST, Wave-19A SEBI CAS 2.0)
-          if [ "$MUHURAT" = "yes" ] || { [ "$UTC_DOW" -le 5 ] && [ "$UTC_TIME_NUM" -ge 330 ] && [ "$UTC_TIME_NUM" -lt 1022 ]; }; then
+          # No-deploy window in UTC: 0310 (08:40 IST; was 0330 = 09:00 IST until
+          # 2026-12-24) to 1022 (15:52 IST, Wave-19A SEBI CAS 2.0)
+          if [ "$MUHURAT" = "yes" ] || { [ "$UTC_DOW" -le 5 ] && [ "$UTC_TIME_NUM" -ge 310 ] && [ "$UTC_TIME_NUM" -lt 1022 ]; }; then
             if [ "${CONFIRM_MARKET_HOURS:-no}" = "yes" ]; then
               echo "WARNING: deploying during market hours with explicit override"
             elif [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
               # An explicit human/dispatcher action asked for an in-window
               # deploy WITHOUT the override — keep the loud red signal so the
               # asker learns immediately that nothing was deployed.
-              echo "BLOCK: deploying during 09:00-15:52 IST on a weekday, or on a calendar Muhurat date (MUHURAT=$MUHURAT), is forbidden without override."
+              echo "BLOCK: deploying during 08:40-15:52 IST on a weekday, or on a calendar Muhurat date (MUHURAT=$MUHURAT), is forbidden without override."
               echo "Re-run with confirm_market_hours=yes if this is an emergency fix."
               exit 1
             elif [ "${{ github.event_name }}" = "push" ] && [ "$GITHUB_REF" = "refs/heads/main" ]; then
@@ -493,7 +518,7 @@ jobs:
               # TAG pushes still block red below (the after-close cron
               # delivers main HEAD only).
               echo "deploy_allowed=false" >> "$GITHUB_OUTPUT"
-              echo "::notice::Deploy of ${{ github.sha }} deferred: inside the 09:00-15:52 IST weekday market window, or on a calendar Muhurat date (MUHURAT=$MUHURAT); the next weekday after-close redeploy cron (deploy-aws-after-close.yml: 15:53 IST, or the next weekday morning after a Muhurat date) will deliver it. Immediate delivery remains available via workflow_dispatch with confirm_market_hours=yes."
+              echo "::notice::Deploy of ${{ github.sha }} deferred: inside the 08:40-15:52 IST weekday no-install window, or on a calendar Muhurat date (MUHURAT=$MUHURAT); the next weekday after-close redeploy cron (deploy-aws-after-close.yml: 15:53 IST, or the next weekday morning after a Muhurat date) will deliver it. Immediate delivery remains available via workflow_dispatch with confirm_market_hours=yes."
               exit 0
             else
               # HOSTILE-REVIEW FIX 2026-07-17: the green defer above is
@@ -502,12 +527,12 @@ jobs:
               # in-window TAG push (v*.*.*, possibly on a non-HEAD commit)
               # would be a SILENT never-deploy. Tags and any other in-window
               # non-override shape keep the original loud red block.
-              echo "BLOCK: deploying during 09:00-15:52 IST on a weekday, or on a calendar Muhurat date (MUHURAT=$MUHURAT), is forbidden without override."
+              echo "BLOCK: deploying during 08:40-15:52 IST on a weekday, or on a calendar Muhurat date (MUHURAT=$MUHURAT), is forbidden without override."
               echo "This event (${{ github.event_name }} on $GITHUB_REF) cannot be green-deferred: the after-close cron redeploys main HEAD only."
               exit 1
             fi
           else
-            echo "OK: outside the 09:00-15:52 IST no-deploy band, deploy can proceed"
+            echo "OK: outside the 08:40-15:52 IST no-deploy band, deploy can proceed"
           fi
           echo "deploy_allowed=true" >> "$GITHUB_OUTPUT"
 
@@ -748,6 +773,10 @@ jobs:
             if [ "$DOW" -le 5 ] && [ "$HHMM" -ge 830 ] && [ "$HHMM" -lt 1630 ]; then UP_WINDOW=yes; fi
             if [ "$UP_WINDOW" = yes ]; then return 0; fi
             echo "DEPLOY_SKIP_REASON=intentional_stopped" >> "$GITHUB_ENV"
+            # 2026-12-24: an automatic retry exists only to install a commit. It was
+            # green here, so a day on which nothing was installed looked delivered.
+            # Red now; DEPLOY_SKIP_REASON above still keeps Telegram silent.
+            if [ "$DEPLOY_ORIGIN" = automatic_retry ]; then echo "::error::NOT INSTALLED: the server is stopped at $HHMM IST, so this commit waits for the next trading day's run."; exit 1; fi
             echo "::notice::Keeping the EC2 instance stopped at $HHMM IST ($DEPLOY_ORIGIN)."
             exit 0
           }
@@ -909,6 +938,9 @@ jobs:
         # intentional defer, not a failure) while keeping the run non-success
         # so the cron re-fires. The manual override path stays open via
         # workflow_dispatch confirm_market_hours=yes (same as the start guard).
+        # 2026-12-24: the band starts at 08:40 IST here (was 09:00). The swap
+        # takes about 2 min and has slow paths of several minutes, so a check
+        # that passed at 08:59 restarted the app inside the 09:00 band.
         env:
           CONFIRM_MARKET_HOURS: ${{ github.event.inputs.confirm_market_hours }}
         run: |
@@ -919,12 +951,12 @@ jobs:
           fi
           DOW=$(TZ='Asia/Kolkata' date +%u); MUHURAT=no; grep -A1 -xF '[[trading.muhurat_trading_dates]]' config/base.toml | grep -qxF "date = \"$(TZ=Asia/Kolkata date +%F)\"" && MUHURAT=yes
           HHMM=$(TZ='Asia/Kolkata' date +%H%M); HHMM=$((10#$HHMM))
-          if [ "$MUHURAT" = "yes" ] || { [ "$DOW" -le 5 ] && [ "$HHMM" -ge 900 ] && [ "$HHMM" -lt 1552 ]; }; then
+          if [ "$MUHURAT" = "yes" ] || { [ "$DOW" -le 5 ] && [ "$HHMM" -ge 840 ] && [ "$HHMM" -lt 1552 ]; }; then
             echo "DEPLOY_SKIP_REASON=market_hours_swap_abort" >> "$GITHUB_ENV"
-            echo "::warning::Market is OPEN ($HHMM IST, MUHURAT=$MUHURAT) at swap time — the build crossed into the 09:00-15:52 IST weekday no-deploy band or a calendar Muhurat date. ABORTING the binary swap to avoid a mid-session restart. The next weekday after-close cron (15:53 IST) will redeploy this commit. (Override: re-run with confirm_market_hours=yes.)"
+            echo "::warning::Too late to install ($HHMM IST, MUHURAT=$MUHURAT) — the build crossed into the 08:40-15:52 IST weekday no-deploy band or a calendar Muhurat date. ABORTING the binary swap to avoid a mid-session restart. The next weekday after-close cron (15:53 IST) will redeploy this commit. (Override: re-run with confirm_market_hours=yes.)"
             exit 1
           fi
-          echo "outside market hours ($HHMM IST, dow=$DOW) — safe to swap"
+          echo "outside the no-deploy band ($HHMM IST, dow=$DOW) — safe to swap"
 
       # ---------------------------------------------------------------------------
       # BOX-SIDE COMMENTARY (relocated 2026-08-18, verbatim).
@@ -1691,8 +1723,10 @@ jobs:
           # the swap re-gate above; the next deploy or the post-close crons fix
           # a bad binary. Net run-line count unchanged (shell budget): the two
           # check lines are paid by joining four send-command flags below.
+          # 2026-12-24: from 08:00 IST (was 09:00). A morning deploy that failed at
+          # 08:35 stopped the app and nothing started it again before the open.
           DOW=$(TZ='Asia/Kolkata' date +%u); HHMM=$(TZ='Asia/Kolkata' date +%H%M); HHMM=$((10#$HHMM)); MUHURAT=no; grep -A1 -xF '[[trading.muhurat_trading_dates]]' config/base.toml | grep -qxF "date = \"$(TZ=Asia/Kolkata date +%F)\"" && MUHURAT=yes
-          if [ "$MUHURAT" = "yes" ] || { [ "$DOW" -le 5 ] && [ "$HHMM" -ge 900 ] && [ "$HHMM" -le 1552 ]; }; then echo "::warning::Deploy failed inside the 09:00-15:52 IST capture window or on a Muhurat date ($HHMM IST); NOT stopping the app."; exit 0; fi
+          if [ "$MUHURAT" = "yes" ] || { [ "$DOW" -le 5 ] && [ "$HHMM" -ge 800 ] && [ "$HHMM" -le 1552 ]; }; then echo "::warning::Deploy failed between 08:00 and 15:52 IST or on a Muhurat date ($HHMM IST); NOT stopping the app."; exit 0; fi
           # QUOTING FIX (2026-07-02, run #415 rc=127): the on-box echo message
           # previously contained an unquoted `;` — SSM runs each commands[]
           # element as a shell line, so the `;` TERMINATED the echo and the

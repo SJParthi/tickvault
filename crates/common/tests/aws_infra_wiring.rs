@@ -691,10 +691,11 @@ fn test_deploy_aws_workflow_has_market_hours_guard() {
         content.contains("guard_market_hours"),
         "deploy-aws.yml must have guard_market_hours job"
     );
-    // The 09:00-15:52 IST no-deploy band in UTC is 03:30-10:22 (Wave-19A SEBI CAS 2.0).
+    // The 08:40-15:52 IST no-install band in UTC is 03:10-10:22 (15:52 since
+    // Wave-19A SEBI CAS 2.0; 08:40 since 2026-12-24, was 09:00).
     assert!(
-        content.contains("330") && content.contains("1022"),
-        "deploy-aws.yml must encode the 09:00-15:52 IST window in UTC (330-1022)"
+        content.contains(r#"[ "$UTC_TIME_NUM" -ge 310 ] && [ "$UTC_TIME_NUM" -lt 1022 ]"#),
+        "deploy-aws.yml must encode the 08:40-15:52 IST band in UTC (310-1022)"
     );
 }
 
@@ -727,11 +728,13 @@ fn test_regression_workflow_stop_guards_cover_the_capture_window() {
         !downsize.contains("-le 1535") && !downsize.contains("-le 1545"),
         "downsize-instance.yml still ends its window before 15:52 IST"
     );
-    // The deploy failure auto-stop skips the capture+audit window before it stops.
+    // The deploy failure auto-stop skips the morning boot and the capture+audit
+    // window before it stops (08:00 since 2026-12-24, was 09:00: a deploy that
+    // failed at 08:35 left the session to open with no app).
     let deploy = read(".github/workflows/deploy-aws.yml");
     let check = deploy
-        .find(r#"[ "$HHMM" -ge 900 ] && [ "$HHMM" -le 1552 ]; }; then echo "::warning::Deploy failed inside"#)
-        .expect("deploy-aws.yml auto-stop must skip 09:00-15:52 IST"); // APPROVED: test
+        .find(r#"[ "$HHMM" -ge 800 ] && [ "$HHMM" -le 1552 ]; }; then echo "::warning::Deploy failed between"#)
+        .expect("deploy-aws.yml auto-stop must skip 08:00-15:52 IST"); // APPROVED: test
     let stop = deploy
         .find("tickvault auto-stop on deploy failure")
         .expect("deploy-aws.yml auto-stop dispatch"); // APPROVED: test
@@ -969,11 +972,12 @@ fn test_deploy_aws_regates_market_hours_at_swap_time() {
         "the swap-time re-gate must set DEPLOY_SKIP_REASON=market_hours_swap_abort \
          so the deferred run does not page the operator + the 15:46 cron redeploys"
     );
-    // The swap-time gate must encode the 09:00-15:52 IST window (900/1552) and
-    // honour the same operator override as the start-time guard.
+    // The swap-time gate must encode the 08:40-15:52 IST band (840/1552; 900
+    // until 2026-12-24) and honour the same operator override as the
+    // start-time guard.
     assert!(
-        content.contains("900") && content.contains("1552"),
-        "swap-time re-gate must encode the 09:00-15:52 IST market window (900/1552)"
+        content.contains(r#"[ "$HHMM" -ge 840 ] && [ "$HHMM" -lt 1552 ]"#),
+        "swap-time re-gate must encode the 08:40-15:52 IST band (840/1552)"
     );
     assert!(
         content.contains("confirm_market_hours"),

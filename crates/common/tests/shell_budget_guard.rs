@@ -2330,12 +2330,16 @@ const WORKFLOW_RUN_LINE_BUDGET: &[(&str, usize)] = &[
     (".github/workflows/claude-mobile-command.yml", 2),
     (".github/workflows/claude-triage-loop.yml", 6),
     (".github/workflows/dep-freshness-nightly.yml", 82),
-    (".github/workflows/deploy-aws-after-close.yml", 58),
+    // 2026-12-24: 58 → 49. The wait for 15:35 IST and the Terraform poll are
+    // paid by the poll reusing one function and one-line branches.
+    (".github/workflows/deploy-aws-after-close.yml", 49),
     // 2026-10-20: 643 → 642, the two deploy `systemctl enable` lines became one;
     // then 642 → 640: the holiday-stop skip before the self-start added 4 lines,
     // paid by merging the two 4-line instance-state branches into one line each.
-    // 2026-12-24: 640 → 638 (measured), with the on-box restore.
-    (".github/workflows/deploy-aws.yml", 638),
+    // 2026-12-24: 640 → 638 with the on-box restore, then 638 → 635: the
+    // guard's wait for 15:52 IST and the red automatic skip (+2) are paid by
+    // the 30 MB cap check in one line (−3).
+    (".github/workflows/deploy-aws.yml", 635),
     (".github/workflows/downsize-instance.yml", 425),
     (".github/workflows/emergency-fs-recover.yml", 126),
     // 2026-11-06 (PR CI, CI-1/CI-2): 83 → 60. The duplicate `cargo check`
@@ -2357,7 +2361,9 @@ const WORKFLOW_RUN_LINE_BUDGET: &[(&str, usize)] = &[
     // 2026-10-26 (audit PR L4): 287 → 286. The apply step re-checks IST
     // right before `terraform apply` (+2), paid by joining the guard job's
     // four clock reads into one line (−3).
-    (".github/workflows/terraform-apply.yml", 286),
+    // 2026-12-24: 286 → 254, measured. The guard's wait for 15:52 IST (+1) is
+    // paid by its last branch in one line (−2).
+    (".github/workflows/terraform-apply.yml", 254),
     (".github/workflows/wipe-log-streams.yml", 115),
 ];
 

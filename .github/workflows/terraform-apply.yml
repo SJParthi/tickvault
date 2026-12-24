@@ -506,7 +506,7 @@ jobs:
   guard-market-hours:
     name: Market-hours guard
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 40 # up to 22 min of waiting for 15:52 IST
     needs: [preflight, terraform-plan]
     if: needs.preflight.outputs.bootstrap_ready == 'true' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule')
     steps:
@@ -531,6 +531,10 @@ jobs:
           # app OR infra, during 09:00 till 3.45 pm IST).
           # 1=Mon, 7=Sun. One line since 2026-10-26 (audit PR L4): the lines
           # saved pay for the same check re-run right before `terraform apply`.
+          # 2026-12-24: 15:30-15:52 IST (1000-1022 UTC) waits for the band to end,
+          # so a plan that finished early applies at 15:52 and the app deploy that
+          # waits for it (deploy-aws-after-close.yml) still fits before 16:30.
+          while [ "${CONFIRM_MARKET_HOURS:-no}" != yes ] && [[ "$(date -u +%u%H%M)" =~ ^[1-5]10([01][0-9]|2[01])$ ]]; do sleep 20; done
           read -r UTC_HOUR UTC_MINUTE UTC_DOW <<< "$(date -u '+%H %M %u')"; UTC_TIME_NUM=$((10#$UTC_HOUR * 100 + 10#$UTC_MINUTE)); MUHURAT=no; grep -A1 -xF '[[trading.muhurat_trading_dates]]' config/base.toml | grep -qxF "date = \"$(TZ=Asia/Kolkata date +%F)\"" && MUHURAT=yes
 
           echo "UTC time: $UTC_HOUR:$UTC_MINUTE (day $UTC_DOW), numeric $UTC_TIME_NUM"
@@ -543,9 +547,7 @@ jobs:
               echo "Re-run via workflow_dispatch with confirm_market_hours=yes if this is a critical fix."
               exit 1
             fi
-          else
-            echo "OK: outside the 09:00-15:52 IST no-deploy band, apply can proceed"
-          fi
+          else echo "OK: outside the 09:00-15:52 IST no-deploy band, apply can proceed"; fi
 
   # ─────────────────────────────────────────────────────────────────
   # Job 3: terraform apply — only on push to main or workflow_dispatch
