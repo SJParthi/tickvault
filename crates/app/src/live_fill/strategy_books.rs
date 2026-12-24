@@ -626,6 +626,15 @@ impl StrategyBooks {
         }
     }
 
+    /// The order runtime booked `signal_id` at `avg_paise`, which is not the
+    /// price it was sent with when an exit went out late. Called just before
+    /// that order's [`Self::on_report`]. O(1).
+    pub fn on_booked_price(&mut self, signal_id: i64, avg_paise: i64) {
+        if let Some(t) = self.orders.get_mut(&signal_id) {
+            t.avg_paise = Some(avg_paise);
+        }
+    }
+
     /// The order ended and the order runtime will never book it: its answer,
     /// once. O(1).
     pub fn on_ended(&mut self, signal_id: i64, now_ns: i64) -> Option<OrderNotice> {
@@ -649,7 +658,8 @@ impl StrategyBooks {
     /// What was booked is the change since the last report, so it is the
     /// runtime's own figure. A change the order cannot explain leaves the book
     /// at the runtime's count, priced at the last close, and stops new entries
-    /// of the contract's owner for the day.
+    /// of the contract's owner for the day (of every strategy when shares
+    /// appear that nobody owns).
     pub fn on_report(
         &mut self,
         signal_id: Option<i64>,
@@ -726,6 +736,12 @@ impl StrategyBooks {
         if h.shares != 0 {
             self.remark(k);
         }
+    }
+
+    /// Whether an order handed to the order runtime has no answer yet.
+    /// O(open orders), cold.
+    pub(super) fn awaits_report(&self) -> bool {
+        self.orders.values().any(|t| t.sent)
     }
 
     /// The positions held: contract index and signed shares. O(held).
@@ -904,9 +920,13 @@ impl StrategyBooks {
     }
 
     /// The runtime's count of contract `k` moved by `rest` shares no order of
-    /// ours explains. O(1).
+    /// ours explains. New shares that nobody owns are on no strategy's score,
+    /// so every strategy stops. O(1), O(strategies) then.
     fn unexplained(&mut self, k: usize, rest: i64) {
-        let owner = self.held.get(k).map_or(NO_OWNER, |h| h.owner);
+        let (owner, before) = self
+            .held
+            .get(k)
+            .map_or((NO_OWNER, 0), |h| (h.owner, h.shares));
         warn!(
             code = ErrorCode::OrderReady01GateRefused.code_str(),
             source = "strategy_books_unexplained_change",
@@ -914,10 +934,20 @@ impl StrategyBooks {
             shares = rest,
             strategy = self.recipe_of(owner).map_or("unknown", |(n, _)| n),
             "strategy books: the paper order book changed a position by shares no \
-             strategy's order explains; the owner opens nothing more today, and \
-             closing still works"
+             strategy's order explains; the owner (every strategy when shares appear \
+             that nobody owns) opens nothing more today, and closing still works"
         );
         self.book(k, rest, None);
+        // Fewer of shares already known to be nobody's (a part close) is no news.
+        if owner == NO_OWNER
+            && self.held.get(k).is_some_and(|h| {
+                h.shares != 0
+                    && (h.shares.unsigned_abs() > before.unsigned_abs()
+                        || (h.shares > 0) != (before > 0))
+            })
+        {
+            self.stop_all(StopCause::BookUnsure);
+        }
     }
 
     /// [`Self::revalue`], then the owner's limit. O(1).
@@ -1060,7 +1090,7 @@ fn slot_of(i: usize) -> u8 {
     u8::try_from(i).unwrap_or(NO_OWNER)
 }
 
-fn is_derivative(segment: u8) -> bool {
+pub(super) fn is_derivative(segment: u8) -> bool {
     matches!(
         ExchangeSegment::from_byte(segment),
         Some(ExchangeSegment::NseFno | ExchangeSegment::BseFno)

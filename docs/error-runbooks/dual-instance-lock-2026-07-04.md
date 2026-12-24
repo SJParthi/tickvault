@@ -142,6 +142,11 @@ boot):
   the lock flag reads not held; it waits (5 s doubling to 60 s, one
   RESILIENCE-01 line per episode, `wait_for_dial_preconditions`) and never
   dials before both hold.
+  **2026-12-25:** the looks inside the patience window changed, the page and
+  the park did not. The lock is looked at every 5 s for the first 105 s (its
+  lifetime plus 15 s), then at 150 s (the page), then the stack parks at 300 s.
+  Before, the 10/20/40/80 s ladder could sleep up to 80 s past the expiry of a
+  crashed process's entry, with every socket closed.
 - **SSM transport errors** (`stage = "ssm_transport"`, distinct from the
   AlreadyHeld `stage = "already_held"` arms) retry with bounded exponential
   backoff FOREVER in the background — never blocking the Groww feed
@@ -272,8 +277,8 @@ taken"). The self-stop on an outage is removed by the owner's decision of
 Three more changes the same day:
 - **The wait after an outage is shorter.** While SSM does not answer, the
   acquire loop retries at least every 30 s (`DHAN_REST_STACK_SSM_RETRY_CAP_SECS`;
-  the shared ladder went up to 300 s). A lock held by a peer keeps the shared
-  ladder and the 300 s park.
+  the shared ladder went up to 300 s). A lock held by a peer keeps the 300 s
+  park (its waits before the park changed 2026-12-25, see §3.5).
 - **A slow renewal that landed counts as landed.** A renewal whose own
   read-to-put window is over 5 s, but whose write is read back after the 10 s
   settle as ours at the version right after the one it read, is a good

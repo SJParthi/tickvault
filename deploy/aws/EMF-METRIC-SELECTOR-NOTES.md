@@ -97,7 +97,7 @@ That happened on 2026-08-21, and it is recorded because the trade was real:
 | Metric | Outcome | Why |
 |---|---|---|
 | `tv_depth_rows_dropped_total` | **shipped** | depth row LOSS; emitted for months, shipped by nothing, while the rows-WRITTEN counter beside it was shipped — depth read healthy off-box while its losses were unobservable |
-| `tv_depth_persist_errors_total` | **shipped** | same blindness; its `HOT-PATH-02` coded line has no errcode alarm either, so there was no second path |
+| `tv_depth_persist_errors_total` | **shipped** | same blindness; its `HOT-PATH-02` coded line has no errcode alarm either, so there was no second path. *(2026-12-25, noise lock §2.26 row 4: it counts a failed table setup, never a row, so it no longer feeds the rows-lost page; `HOT-PATH-02` pages it.)* |
 | `tv_ilp_rows_discarded_total` | **shipped** | the new ILP retention bound; a bound that discards invisibly is worse than the leak it replaced |
 | `tv_order_fill_lag_seconds` | **removed** | the only entry in the whole allowlist with ZERO emit sites in `crates/*/src` — a name nothing could ever publish |
 | `tv_risk_mark_rejected_total` | **NOT shipped** | ~28 bytes short |

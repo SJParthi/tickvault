@@ -14,7 +14,8 @@
 //!
 //! SECURITY MODEL (deliberately strict — this can stop a live trading box):
 //! * Disruptive box actions (stop/reboot/restart-app/stop-app/restart-questdb)
-//!   are blocked 09:00-15:52 IST Mon-Fri unless `{"force": true}`.
+//!   are blocked 08:55-15:52 IST Mon-Fri unless `{"force": true}`, and every
+//!   press of them (and of start) leaves one log record.
 //! * DATA-DESTRUCTIVE actions (wipe-questdb/docker-reset/docker-nuke-bare)
 //!   are HARD-LOCKED 09:00-15:45 IST every day — refused with 409 even with
 //!   `{"force": true}` (operator incident 2026-07-02 15:05 IST; window widened
@@ -26,8 +27,11 @@
 //! hot-path (zero-alloc / O(1)) constraints apply, but the charter lints on
 //! lib.rs do.
 
+mod press_log;
 mod telegram_session;
 mod trading_buttons;
+
+pub use press_log::PressRecord;
 
 use std::sync::LazyLock;
 
@@ -52,6 +56,21 @@ pub const DESTRUCTIVE: [&str; 8] = [
     "wipe-questdb",
     "docker-reset",
     "docker-nuke-bare",
+];
+
+/// What "Restart app" runs. The enable comes first (2026-12-24): "Stop app"
+/// disables the service on purpose, and a restart alone left it disabled, so
+/// the app ran that day and did not start by itself the next morning.
+///
+/// 2026-12-24 (night audit): `reset-failed` clears the unit's five starts an
+/// hour; after a crash loop systemd refuses the restart without it. The last
+/// command's exit status is the one the page shows, so it asks whether the
+/// unit failed: `is-active` would call an app that is still booting
+/// ("activating", minutes on a normal morning) a failure.
+pub const RESTART_APP_COMMANDS: [&str; 3] = [
+    "systemctl enable tickvault",
+    "systemctl reset-failed tickvault",
+    "systemctl restart tickvault --no-block&&sleep 5&&! systemctl is-failed -q tickvault",
 ];
 
 // legacy: handler.py:123 — HARD LOCK: the DATA-DESTRUCTIVE subset of
@@ -102,6 +121,16 @@ pub const DATA_DESTRUCTIVE_LOCK_OPEN_SECS: u32 = 9 * 3600;
 /// Seven minutes past [`MKT_CLOSE_SECS`] (past the 15:49:05 final seal), for Quote 65.
 pub const DATA_DESTRUCTIVE_LOCK_CLOSE_SECS: u32 = 15 * 3600 + 52 * 60;
 
+/// Start of the capture window a [`DESTRUCTIVE`] action needs force in, 08:55
+/// IST (seconds-of-day): five minutes before the first price.
+///
+/// 2026-12-24: it was 09:00, so one unforced click at 08:59:59 was let
+/// through. The box may pick a command up [`SSM_DELIVERY_TIMEOUT_SECS`] later
+/// and the app needs time to start and subscribe, so that click could cut the
+/// first minutes, which the broker never resends. `aws-control.yml` opens at
+/// the same minute. The data-destructive lock keeps its own 09:00.
+pub const CAPTURE_WINDOW_OPEN_SECS: u32 = 8 * 3600 + 55 * 60;
+
 /// How long SSM may hold a command for a box that has not picked it up
 /// before it gives up on it (SSM `TimeoutSeconds`, minimum 30).
 ///
@@ -133,6 +162,10 @@ pub const IST_OFFSET_SECS: i64 = 19_800;
 
 /// legacy: `_SECRET_TTL_SECS = 60.0` — control-secret SSM cache TTL.
 pub const SECRET_TTL_SECS: f64 = 60.0;
+/// A wrong key makes the portal and the database console read the secret again
+/// only when their copy is at least this old, so guessing keys costs at most
+/// one parameter read per container in this many seconds.
+pub const SECRET_REREAD_MIN_AGE_SECS: f64 = 5.0;
 /// legacy: `_VIEW_TIMEOUT_SECS = 6.0` — SSM RunCommand poll budget (view).
 pub const VIEW_TIMEOUT_SECS: f64 = 6.0;
 /// legacy: `_VIEW_POLL_SECS = 0.4` — SSM get_command_invocation poll cadence.
@@ -238,6 +271,23 @@ pub fn is_market_hours(now_utc: DateTime<Utc>) -> bool {
     (MKT_OPEN_SECS..MKT_CLOSE_SECS).contains(&sod)
 }
 
+/// The OPEN / closed word on the Status page: [`is_market_hours`] on an NSE
+/// trading day, or inside a listed Muhurat session (`muhurat_raw` is the
+/// rendered `MUHURAT_SESSIONS`). Display only; no lock or gate reads it.
+///
+/// 2026-12-24: the page used the weekday clock alone, so a weekday holiday
+/// read OPEN beside a stopped server and a weekend session read closed.
+pub fn market_open_now(now_utc: DateTime<Utc>, muhurat_raw: &str) -> bool {
+    if is_market_hours(now_utc) && crate::nse_calendar::is_nse_trading_day_at(now_utc) {
+        return true;
+    }
+    let ist = (now_utc + TimeDelta::seconds(IST_OFFSET_SECS)).naive_utc();
+    crate::muhurat_window::parse_muhurat_sessions(muhurat_raw)
+        .sessions
+        .iter()
+        .any(|s| s.date == ist.date() && (s.start_ist..s.end_ist).contains(&ist.time()))
+}
+
 /// True inside the data-destructive lock, 09:00 ≤ t < 15:52 IST, on EVERY
 /// day of the week.
 ///
@@ -252,7 +302,7 @@ pub fn is_data_destructive_locked(now_utc: DateTime<Utc>) -> bool {
     (DATA_DESTRUCTIVE_LOCK_OPEN_SECS..DATA_DESTRUCTIVE_LOCK_CLOSE_SECS).contains(&sod)
 }
 
-/// True while a [`DESTRUCTIVE`] action needs force: 09:00 ≤ t < 15:52 IST,
+/// True while a [`DESTRUCTIVE`] action needs force: 08:55 ≤ t < 15:52 IST,
 /// Mon-Fri, the capture window `aws-control.yml` guards. The live shell adds
 /// the whole of a Muhurat date, as that workflow does.
 ///
@@ -261,7 +311,9 @@ pub fn is_data_destructive_locked(now_utc: DateTime<Utc>) -> bool {
 /// day's last candles were sealed (15:49:05).
 pub fn is_capture_window(now_utc: DateTime<Utc>) -> bool {
     let ist = now_utc + TimeDelta::seconds(IST_OFFSET_SECS);
-    ist.weekday().num_days_from_monday() < 5 && is_data_destructive_locked(now_utc)
+    let sod = ist.hour() * 3600 + ist.minute() * 60 + ist.second();
+    ist.weekday().num_days_from_monday() < 5
+        && (CAPTURE_WINDOW_OPEN_SECS..DATA_DESTRUCTIVE_LOCK_CLOSE_SECS).contains(&sod)
 }
 
 /// legacy: `_http_method` (handler.py:202-206). Fail closed: a malformed
@@ -887,10 +939,8 @@ fn first_chars(s: &str, n: usize) -> String {
     s.chars().take(n).collect()
 }
 
-// The hex/feed-name gate regexes cannot fail to compile; the `Option` +
-// fail-closed arms exist only to satisfy the no-unwrap/no-expect lints.
-static FEED_NAME_RE: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"^[a-z][a-z0-9_-]{0,31}$").ok());
+// The hex gate regex cannot fail to compile; the `Option` + fail-closed arm
+// exists only to satisfy the no-unwrap/no-expect lints.
 static HEX_SHA_RE: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"^[0-9a-f]{7,40}$").ok());
 
 // ---- `TOKEN_RE` / `is_token` / `parse_num` are RETIRED 2026-09-17 ----
@@ -902,11 +952,10 @@ static HEX_SHA_RE: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"^[0-9
 // `""`/`null`/`NaN` into `None` so a percentile that the database could not
 // compute never became a plausible number.
 //
-// BOTH rules are still enforced, by the parsers that survive — which is why
-// this is a tombstone and not a lost guarantee:
-//   * `FEED_NAME_RE` (immediately above) is the SAME charset gate, anchored
-//     tighter (must start with a letter), and `is_feed_name` applies it to
-//     every feed symbol the console renders.
+// What holds in their place:
+//   * the page escapes every feed name it renders (`esc()`), and since
+//     2026-12-24 no feed name reaches a shell line (the on/off action and its
+//     `FEED_NAME_RE` gate are gone).
 //   * `parse_ws_lag_rows` drops a malformed Prometheus line rather than
 //     defaulting it, and `prom_label` returns `None` instead of falling back
 //     to connection 0.
@@ -1450,39 +1499,6 @@ pub fn parse_feeds_view(stdout: &str) -> Value {
     })
 }
 
-/// legacy: `_validate_feed_toggle` (handler.py:801-815) — strict validation
-/// for the feed-toggle action. Returns "" when valid, else the rejection
-/// reason. The feed name is charset-locked (lowercase token — injection-safe
-/// for the shell/URL interpolation) but NOT allowlisted, so a future feed #3
-/// toggles with zero portal changes; the app itself 400s unknown names.
-/// `enabled` must be a JSON boolean — 1/"true"/null are rejected so nothing
-/// ambiguous ever reaches the shell.
-pub fn validate_feed_toggle(feed: &Value, enabled: &Value) -> String {
-    let feed_ok = feed
-        .as_str()
-        .is_some_and(|s| FEED_NAME_RE.as_ref().is_some_and(|re| re.is_match(s)));
-    if !feed_ok {
-        return "feed must be a lowercase feed name like 'dhan' or 'truedata'".to_string();
-    }
-    if !enabled.is_boolean() {
-        return "enabled must be a JSON boolean (true or false)".to_string();
-    }
-    String::new()
-}
-
-/// legacy: `_feed_toggle_commands` (handler.py:818-835) — build the SSM curl
-/// for POST /api/feeds/{feed}. Only called AFTER [`validate_feed_toggle`]
-/// passed, so `feed` is a charset-locked lowercase token and `enabled` is a
-/// real bool — the interpolations cannot carry shell metacharacters. The
-/// body literal mirrors legacy `json.dumps({"enabled": enabled})` byte-exact
-/// (`{"enabled": true}` — WITH the space; oracle golden).
-pub fn feed_toggle_commands(feed: &str, enabled: bool) -> Vec<String> {
-    app_post_commands(
-        &format!("feeds/{feed}"),
-        &format!("{{\"enabled\": {enabled}}}"),
-    )
-}
-
 /// The SSM curl for one keyed `POST /api/{path}` on the box, its answer read
 /// by [`parse_feed_toggle`]. `path` and `body` go into a shell line, so a
 /// caller passes only text it has charset-checked: no quote, no space in
@@ -1490,7 +1506,7 @@ pub fn feed_toggle_commands(feed: &str, enabled: bool) -> Vec<String> {
 fn app_post_commands(path: &str, body: &str) -> Vec<String> {
     vec![
         "set +e".to_string(),
-        // Wave-25: POST /api/feeds/{feed} requires API bearer auth (`require_bearer_auth`).
+        // Wave-25: the app's POST routes require API bearer auth (`require_bearer_auth`).
         // Read `/tickvault/<env>/api/bearer-token` on-box (EC2 IAM role already grants
         // read-only SSM access) with bounded timeout, escape for curl `-K`, use unique
         // `chmod 600` temp files with EXIT trap so neither secret nor response leaks.
@@ -1627,6 +1643,14 @@ pub fn resp(status: u16, body: &Value) -> Value {
     })
 }
 
+/// The page's Content-Security-Policy, the one the app's `/feeds` page sends:
+/// this origin only, so an injected script could not send the key or a reply
+/// to another site. Inline script stays allowed (the page is one file with
+/// inline handlers), so it does not stop an injected script from running.
+pub const CONSOLE_CSP: &str = "default-src 'self'; script-src 'unsafe-inline'; \
+     style-src 'unsafe-inline'; img-src 'self'; connect-src 'self'; \
+     frame-ancestors 'self'; base-uri 'none'; form-action 'none'";
+
 /// legacy: `_html_resp` (handler.py:974-991) — B9 deploy provenance: inject
 /// the footer just before `</body>` so the giant static console template
 /// stays untouched. (The legacy try/except fail-soft around the replace is
@@ -1640,6 +1664,7 @@ pub fn html_resp(footer_html: &str) -> Value {
             "content-type": "text/html; charset=utf-8",
             "cache-control": "no-store",
             "referrer-policy": "no-referrer",
+            "content-security-policy": CONSOLE_CSP,
             "x-content-type-options": "nosniff",
             "x-frame-options": "SAMEORIGIN",
         },
@@ -1716,7 +1741,13 @@ pub trait OpsShell {
     }
     /// legacy `_control_secret()` — SSM SecureString, 60s-cached.
     async fn control_secret(&self) -> String;
-    /// legacy `_is_market_hours(datetime.datetime.utcnow())`.
+    /// The secret re-read after a credential failed against `used`, when it
+    /// is a different one: the key was replaced while this container still
+    /// held the old copy. `None` keeps `used`.
+    async fn newer_control_secret(&self, _used: &str) -> Option<String> {
+        None
+    }
+    /// [`market_open_now`] at the current instant.
     fn market_hours_now(&self) -> bool;
     /// [`is_capture_window`], or a Muhurat date, at the current instant.
     fn capture_window_now(&self) -> bool;
@@ -1726,12 +1757,18 @@ pub trait OpsShell {
     fn data_wipes_authorized(&self) -> bool;
     /// legacy `int(time.time())`.
     fn now_epoch(&self) -> i64;
+    /// Records one finished box-control press.
+    fn record_press(&self, record: &PressRecord) {
+        record.log();
+    }
     /// legacy `os.environ.get(key, "")`.
     fn env(&self, key: &str) -> String;
     /// legacy `_client("ec2").start_instances(...)`.
     async fn ec2_start(&self) -> Result<(), String>;
     /// legacy `_client("ec2").stop_instances(...)`.
     async fn ec2_stop(&self) -> Result<(), String>;
+    /// Stores the stopped-by-owner note (`owner_stop`).
+    async fn write_owner_stop(&self, value: &str) -> Result<(), String>;
     /// legacy `_client("ec2").reboot_instances(...)`.
     async fn ec2_reboot(&self) -> Result<(), String>;
     /// legacy `describe_instances(...)["Reservations"][0]["Instances"][0]["State"]["Name"]`.
@@ -1941,7 +1978,25 @@ fn merged(base: Value, extra: &Value) -> Value {
 /// branch-for-branch (same gate order, same response bodies, same status
 /// codes). Generic over the shell so the ported routing tests drive it with
 /// a mock exactly like the legacy tests monkeypatched the module globals.
+///
+/// A box-control press leaves one record whatever the answer was
+/// (`press_log`).
 pub async fn route<S: OpsShell>(event: &Value, shell: &S) -> Value {
+    let mut press = None;
+    let answer = answer_request(event, shell, &mut press).await;
+    if let Some(press) = press {
+        shell.record_press(&press.finished(&answer));
+    }
+    answer
+}
+
+/// The router body. Notes a box-control press in `press` before the
+/// market-hours guard can refuse it.
+async fn answer_request<S: OpsShell>(
+    event: &Value,
+    shell: &S,
+    press: &mut Option<press_log::BoxPress>,
+) -> Value {
     if http_method(event) == "GET" {
         let footer = provenance_footer_html(
             &shell.binary_sha().await,
@@ -1966,7 +2021,7 @@ pub async fn route<S: OpsShell>(event: &Value, shell: &S) -> Value {
     }
 
     let headers = event.get("headers").cloned().unwrap_or(Value::Null);
-    let secret = shell.control_secret().await;
+    let mut secret = shell.control_secret().await;
     // 2026-11-17 (owner card "Remember 30 days"): the page now remembers the
     // key in the browser and forgets it on a 401. An unreadable secret is our
     // failure, not a wrong key, so it answers 503: a 401 here would make the
@@ -1977,13 +2032,26 @@ pub async fn route<S: OpsShell>(event: &Value, shell: &S) -> Value {
             &json!({"error": "control secret unreadable on the server — try again shortly"}),
         );
     }
-    let admin = authorized(&headers, &secret);
+    let mut admin = authorized(&headers, &secret);
     let now = shell.now_epoch();
-    let session_expiry = if admin {
+    let mut session_expiry = if admin {
         None
     } else {
         telegram_session::signed_expiry(&headers, &secret)
     };
+    // 2026-12-24: right after a key rotation the cached copy can be the old
+    // key for a minute. Look again before calling the new one wrong (or
+    // signing a Telegram session with the old one).
+    if !admin
+        && session_expiry.is_none()
+        && let Some(newer) = shell.newer_control_secret(&secret).await
+    {
+        secret = newer;
+        admin = authorized(&headers, &secret);
+        if !admin {
+            session_expiry = telegram_session::signed_expiry(&headers, &secret);
+        }
+    }
     if session_expiry.is_some_and(|exp| exp <= now) {
         return resp(401, &json!({"error":"Telegram session expired"}));
     }
@@ -2093,6 +2161,7 @@ pub async fn route<S: OpsShell>(event: &Value, shell: &S) -> Value {
         );
     }
     let force = truthy(payload.get("force").unwrap_or(&Value::Bool(false)));
+    *press = press_log::BoxPress::of(&action, force, &source, shell.now_epoch());
 
     // HARD gate first: data-destructive actions have NO force escape inside
     // the lock window (audit fix #2 — see DATA_DESTRUCTIVE above; the window
@@ -2128,7 +2197,7 @@ pub async fn route<S: OpsShell>(event: &Value, shell: &S) -> Value {
         return resp(
             409,
             &json!({
-                "error": "blocked during market hours (09:00-15:52 IST Mon-Fri, or all of a Muhurat date). Re-send with {\"force\": true} to override.",
+                "error": "blocked during market hours (08:55-15:52 IST Mon-Fri, or all of a Muhurat date). Re-send with {\"force\": true} to override.",
                 "action": action,
             }),
         );
@@ -2136,15 +2205,30 @@ pub async fn route<S: OpsShell>(event: &Value, shell: &S) -> Value {
 
     match action.as_str() {
         // ---- box control ----
-        "start" => match shell.ec2_start().await {
-            Ok(()) => resp(200, &json!({"ok": true, "action": action})),
-            Err(exc) => {
-                tracing::error!(code = "LAMBDA-PORTAL-01", %action, %exc, "operator-portal action failed");
-                action_failed(&action)
+        "start" => {
+            // Quote 69 row 10: the owner's Start ends his own stop. First, so a
+            // start AWS refuses is left to the helpers to repeat.
+            note_owner_stop(shell, crate::owner_stop::OWNER_STARTED).await;
+            match shell.ec2_start().await {
+                Ok(()) => resp(200, &json!({"ok": true, "action": action})),
+                Err(exc) => {
+                    tracing::error!(code = "LAMBDA-PORTAL-01", %action, %exc, "operator-portal action failed");
+                    action_failed(&action)
+                }
             }
-        },
+        }
         "stop" => match shell.ec2_stop().await {
-            Ok(()) => resp(200, &json!({"ok": true, "action": action})),
+            // Quote 69 row 10: noted once AWS has taken the stop. `stays_off`
+            // is false when the note could not be stored, so a helper may
+            // start the box again.
+            Ok(()) => {
+                let now = DateTime::from_timestamp(shell.now_epoch(), 0).unwrap_or_else(Utc::now);
+                let stays_off = note_owner_stop(shell, &crate::owner_stop::stop_day(now)).await;
+                resp(
+                    200,
+                    &json!({"ok": true, "action": action, "stays_off": stays_off}),
+                )
+            }
             Err(exc) => {
                 tracing::error!(code = "LAMBDA-PORTAL-01", %action, %exc, "operator-portal action failed");
                 action_failed(&action)
@@ -2159,7 +2243,7 @@ pub async fn route<S: OpsShell>(event: &Value, shell: &S) -> Value {
         },
         "restart-app" => {
             match shell
-                .ssm_shell(&["systemctl restart tickvault".to_string()])
+                .ssm_shell(&RESTART_APP_COMMANDS.map(str::to_string))
                 .await
             {
                 Ok(cid) => resp(
@@ -2173,9 +2257,10 @@ pub async fn route<S: OpsShell>(event: &Value, shell: &S) -> Value {
             }
         }
         "stop-app" => {
+            // The stop comes last: the page shows the last command's result.
             let cmds = [
-                "systemctl stop tickvault || true".to_string(),
-                "systemctl disable tickvault || true".to_string(),
+                "systemctl disable tickvault".to_string(),
+                "systemctl stop tickvault".to_string(),
             ];
             match shell.ssm_shell(&cmds).await {
                 Ok(cid) => resp(
@@ -2540,34 +2625,6 @@ pub async fn route<S: OpsShell>(event: &Value, shell: &S) -> Value {
                 ),
             )
         }
-        "feed-toggle" => {
-            // MUTATING but feed-scoped (not box-destructive): flips one
-            // feed's runtime flag via the app's POST /api/feeds/{feed}. The
-            // dangerous direction (disabling Dhan during live trading) is
-            // guarded by the APP's own 409 — passed through verbatim below.
-            // Not in DESTRUCTIVE: the app is the authority on when a flip is
-            // unsafe.
-            let feed = payload.get("feed").cloned().unwrap_or(Value::Null);
-            let enabled = payload.get("enabled").cloned().unwrap_or(Value::Null);
-            let verr = validate_feed_toggle(&feed, &enabled);
-            if !verr.is_empty() {
-                return resp(400, &json!({"error": verr, "action": action}));
-            }
-            // Validated above: feed is a str token, enabled is a bool.
-            let feed_str = feed.as_str().unwrap_or_default();
-            let enabled_bool = enabled.as_bool().unwrap_or_default();
-            let cmds = feed_toggle_commands(feed_str, enabled_bool);
-            let out = shell.ssm_shell_sync(&cmds, FEEDS_TIMEOUT_SECS).await;
-            let r = parse_feed_toggle(&out);
-            let ok = r.get("app_status").and_then(Value::as_i64) == Some(200);
-            resp(
-                200,
-                &merged(
-                    json!({"ok": ok, "action": action, "feed": feed, "enabled": enabled}),
-                    &r,
-                ),
-            )
-        }
         "trading-control" => {
             // The owner's stop, pause, close and resume buttons (practice
             // trading only). Never on the market-hours `force` list: a stop
@@ -2714,6 +2771,17 @@ async fn read_body_bounded(
         }
     }
     Ok(first.unwrap_or_else(|| bytes::Bytes::from(joined)))
+}
+
+/// Stores the stopped-by-owner note; `false` when it was not stored.
+async fn note_owner_stop<S: OpsShell>(shell: &S, value: &str) -> bool {
+    match shell.write_owner_stop(value).await {
+        Ok(()) => true,
+        Err(exc) => {
+            tracing::error!(code = "LAMBDA-PORTAL-01", value, %exc, "operator-portal: the stopped-by-owner note was not stored");
+            false
+        }
+    }
 }
 
 fn lock_unpoisoned<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -2938,8 +3006,30 @@ impl OpsShell for AwsShell {
         self.cached_param(&self.secret_param).await
     }
 
+    async fn newer_control_secret(&self, used: &str) -> Option<String> {
+        // The lock is released before the read below.
+        let held = lock_unpoisoned(&self.param_cache)
+            .get(&self.secret_param)
+            .map(|(value, at)| (value.clone(), at.elapsed().as_secs_f64()));
+        if held.is_some_and(|(value, age)| value == used && age < SECRET_REREAD_MIN_AGE_SECS) {
+            return None;
+        }
+        let fresh = self.load_param(&self.secret_param).await;
+        if fresh.is_empty() {
+            return None;
+        }
+        lock_unpoisoned(&self.param_cache).insert(
+            self.secret_param.clone(),
+            (fresh.clone(), std::time::Instant::now()),
+        );
+        (fresh != used).then_some(fresh)
+    }
+
     fn market_hours_now(&self) -> bool {
-        is_market_hours(Utc::now())
+        market_open_now(
+            Utc::now(),
+            &self.env(crate::muhurat_window::MUHURAT_SESSIONS_ENV),
+        )
     }
 
     fn capture_window_now(&self) -> bool {
@@ -2983,6 +3073,21 @@ impl OpsShell for AwsShell {
             .await
             .map(|_| ())
             .map_err(|e| format!("{e:?}"))
+    }
+
+    async fn write_owner_stop(&self, value: &str) -> Result<(), String> {
+        let param = std::env::var(crate::owner_stop::OWNER_STOP_PARAM_ENV)
+            .unwrap_or_else(|_| crate::owner_stop::DEFAULT_OWNER_STOP_PARAM.to_string());
+        self.ssm
+            .put_parameter()
+            .name(param)
+            .value(value)
+            .r#type(aws_sdk_ssm::types::ParameterType::String)
+            .overwrite(true)
+            .send()
+            .await
+            .map(|_| ())
+            .map_err(|e| crate::clients::aws_error_text(&e))
     }
 
     async fn ec2_reboot(&self) -> Result<(), String> {
@@ -3129,10 +3234,8 @@ impl OpsShell for AwsShell {
         // legacy `_month_to_date_cost` (handler.py:1492-1507) — "" on any
         // failure. 2026-10-22 (plan item 63, operator Quote 37): read from the
         // free AWS Budgets `DescribeBudget` (was paid Cost Explorer). AWS
-        // refreshes that figure about every 8 to 12 hours; when
-        // `LastUpdatedTime` still points at an earlier UTC billing month,
-        // suppress the stale prior-month total rather than showing it as the
-        // new month's MTD spend.
+        // refreshes that figure about every 8 to 12 hours and does not say
+        // when it last did, so the page shows "date unknown" (2026-12-24).
         let coords = match self.budget_coords.as_ref() {
             Ok(coords) => coords,
             Err(e) => {
@@ -3218,7 +3321,14 @@ pub fn format_mtd_cost_reading(
     );
     let as_of = crate::budget_spend::figure_date_ist(reading.last_updated_unix_secs, now_utc)
         .map_or_else(
-            || "date unknown".to_string(),
+            || {
+                let day = chrono::Datelike::day(&now_utc);
+                if day <= crate::budget_spend::LAST_MONTHS_TOTAL_LAST_DAY {
+                    "may be last month's) (date unknown".to_string()
+                } else {
+                    "date unknown".to_string()
+                }
+            },
             |date| format!("as of {}", date.format("%-d %b")),
         );
     format!("{:.2} of ${line:.0} ({as_of})", reading.actual_usd)
@@ -3296,6 +3406,11 @@ mod tests {
             format_mtd_cost_reading(unstamped, jan_4),
             "4.50 of $54 (date unknown)"
         );
+        // On UTC days 1 to 3 it may still be December's total.
+        assert_eq!(
+            format_mtd_cost_reading(unstamped, jan_4 - TimeDelta::days(1)),
+            "4.50 of $54 (may be last month's) (date unknown)"
+        );
     }
 
     /// 2026-12-24: the page showed the amount alone, so a figure two days old
@@ -3347,6 +3462,25 @@ mod tests {
         // read as CLOSED while MKT_CLOSE_SECS was stale at 15:30.
         let utc = Utc.with_ymd_and_hms(2026, 6, 1, 10, 5, 0).unwrap();
         assert!(is_market_hours(utc));
+    }
+
+    /// 25 Dec 2026 is a Friday and an NSE holiday; 11:00 IST is 05:30 UTC.
+    #[test]
+    fn test_regression_market_open_now_knows_holidays_and_muhurat_sessions() {
+        let at = |m, d, h, mi| Utc.with_ymd_and_hms(2026, m, d, h, mi, 0).unwrap();
+        assert!(is_market_hours(at(12, 25, 5, 30)), "the old answer");
+        assert!(!market_open_now(at(12, 25, 5, 30), ""));
+        // The Thursday before is an ordinary session: open at 11:00 AM only.
+        assert!(market_open_now(at(12, 24, 5, 30), ""));
+        assert!(!market_open_now(at(12, 24, 12, 0), ""));
+        // Sunday 8 Nov 2026, 18:00-19:15 IST: open inside the session only.
+        let muhurat = "2026-11-08@18:00-19:15";
+        assert!(market_open_now(at(11, 8, 12, 30), muhurat));
+        assert!(market_open_now(at(11, 8, 13, 44), muhurat));
+        assert!(!market_open_now(at(11, 8, 12, 29), muhurat));
+        assert!(!market_open_now(at(11, 8, 13, 45), muhurat));
+        assert!(!market_open_now(at(11, 8, 12, 30), ""));
+        assert!(!market_open_now(at(11, 7, 12, 30), muhurat));
     }
 
     #[test]
@@ -3624,6 +3758,8 @@ mod tests {
         movers_gate: Option<std::sync::Arc<tokio::sync::Semaphore>>,
         last_movers_command: std::sync::atomic::AtomicBool,
         secret: String,
+        /// The key after a rotation, returned by the second look.
+        newer_secret: Option<String>,
         market_hours: bool,
         /// `None` = the data-destructive lock follows `market_hours` (every
         /// pre-PR20 test's assumption); `Some(v)` pins it independently, for
@@ -3657,6 +3793,11 @@ mod tests {
         /// Plan PR MV review: viewer heartbeats written.
         heartbeats: std::sync::Mutex<Vec<Vec<u8>>>,
         clock_after_heartbeat: Option<i64>,
+        /// Box-control press records written.
+        presses: std::sync::Mutex<Vec<PressRecord>>,
+        /// Stopped-by-owner notes stored; `false` = storing them fails.
+        owner_notes: std::sync::Mutex<Vec<String>>,
+        owner_note_ok: bool,
     }
 
     impl Default for MockShell {
@@ -3667,6 +3808,7 @@ mod tests {
                 movers_gate: None,
                 last_movers_command: std::sync::atomic::AtomicBool::new(false),
                 secret: AUTH_SECRET.to_string(),
+                newer_secret: None,
                 market_hours: false,
                 destructive_locked: None,
                 wipes_authorized: true,
@@ -3688,6 +3830,9 @@ mod tests {
                 published_delay_ms: 0,
                 heartbeats: std::sync::Mutex::new(Vec::new()),
                 clock_after_heartbeat: None,
+                presses: std::sync::Mutex::new(Vec::new()),
+                owner_notes: std::sync::Mutex::new(Vec::new()),
+                owner_note_ok: true,
             }
         }
     }
@@ -3735,6 +3880,9 @@ mod tests {
         async fn control_secret(&self) -> String {
             self.secret.clone()
         }
+        async fn newer_control_secret(&self, used: &str) -> Option<String> {
+            self.newer_secret.clone().filter(|s| s != used)
+        }
         fn market_hours_now(&self) -> bool {
             self.market_hours
         }
@@ -3753,6 +3901,9 @@ mod tests {
                 .filter(|_| !self.heartbeats.lock().unwrap().is_empty())
                 .unwrap_or(self.now)
         }
+        fn record_press(&self, record: &PressRecord) {
+            self.presses.lock().unwrap().push(record.clone());
+        }
         fn env(&self, key: &str) -> String {
             self.env.get(key).cloned().unwrap_or_default()
         }
@@ -3769,6 +3920,13 @@ mod tests {
             } else {
                 Err("ec2 down".to_string())
             }
+        }
+        async fn write_owner_stop(&self, value: &str) -> Result<(), String> {
+            if !self.owner_note_ok {
+                return Err("ssm down".to_string());
+            }
+            self.owner_notes.lock().unwrap().push(value.to_string());
+            Ok(())
         }
         async fn ec2_reboot(&self) -> Result<(), String> {
             if self.ec2_ok {
@@ -4824,13 +4982,18 @@ mod tests {
         // 2026-12-24: a past day with no prices says its ticks were archived (text only, no script).
         // 2026-12-24: the owner's practice-trading buttons (stop, close, pause, resume) and
         // the time on each of their answers; paid for by shorter script, so no more bytes.
+        // 2026-12-24: the feeds on/off button is gone (the app refuses every one), a key
+        // inside a link is no longer read, and the stop captions start at 8:55 AM.
+        // 2026-12-24 (night audit): Restart, Stop app and Restart QuestDB show the
+        // result the box reported, not a tick for sending; an old tab uses the stored
+        // key before it locks. Paid for by one message list in pollNuke.
         let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, CONSOLE_HTML.as_bytes());
         let hex: String = digest.as_ref().iter().map(|b| format!("{b:02x}")).collect();
         assert_eq!(
             hex,
-            "bf7d5b7efcf3858a005d705e9b8b955481a942d0747bde57f99ac1e33abca7d6"
+            "8619f4f35f235eed0956a23c20bf83a34798fd5bb59a47aa39dea92503783d7f"
         );
-        assert_eq!(CONSOLE_HTML.len(), 109_068);
+        assert_eq!(CONSOLE_HTML.len(), 107_813);
     }
 
     #[test]
@@ -4971,6 +5134,16 @@ mod tests {
                 && lock_fn.contains("localStorage.removeItem('tv_key')")
         );
         assert!(CONSOLE_HTML.contains("if(r.status===401){ lock(viewerExpires?"));
+        // 2026-12-24: a tab left open with the old key used to delete the new
+        // key another tab had just saved. On a 401 it takes the stored key and
+        // asks once more; only a refusal of the STORED key locks.
+        let call = between(CONSOLE_HTML, "async function call(", "function countUp(");
+        assert!(call.contains("key=TOKEN;") && call.contains("'Bearer '+key"));
+        let retry = call
+            .find("if(k&&k!==key){TOKEN=k; return call(action,extra,signal);}")
+            .expect("one retry with the stored key");
+        assert!(call.contains("const k=r.status===401&&!viewerExpires&&keyLoad();"));
+        assert!(retry < call.find("if(r.status===401){ lock(").expect("lock"));
         assert_eq!(CONSOLE_HTML.matches("localStorage.setItem").count(), 1);
         let launch = CONSOLE_HTML
             .split_once("function takeLaunch(){")
@@ -4980,14 +5153,11 @@ mod tests {
             .expect("end of launch parser")
             .0;
         assert!(launch.contains("new URLSearchParams(location.hash.slice(1))"));
-        assert!(launch.contains("fragment.get('key')||query.get('key')"));
         assert!(
             launch
                 .find("history.replaceState(null,'',location.pathname)")
                 .expect("scrub URL")
-                < launch
-                    .find("return {initData,legacyKey}")
-                    .expect("return parsed launch")
+                < launch.find("return initData;").expect("return the launch")
         );
     }
 
@@ -5113,6 +5283,25 @@ mod tests {
             assert_eq!(status_of(&r), 503);
         }
         assert_eq!(shell.auth_failures.tracked_sources(), 0);
+    }
+
+    /// 2026-12-24: a container still holding the old key answered 401 to the
+    /// correct new one for up to a minute, counted it as a wrong key, and the
+    /// page then forgot it.
+    #[tokio::test]
+    async fn test_regression_the_new_key_works_at_once_after_a_rotation() {
+        let shell = MockShell {
+            secret: "the-key-before-rotation".to_string(),
+            newer_secret: Some(AUTH_SECRET.to_string()),
+            ..MockShell::default()
+        };
+        let r = route(&post_from("198.51.100.9", AUTH_SECRET), &shell).await;
+        assert_eq!(status_of(&r), 200);
+        assert_eq!(shell.auth_failures.tracked_sources(), 0);
+        // A key that matches neither is still refused and still counted.
+        let r = route(&post_from("198.51.100.9", "a-guess"), &shell).await;
+        assert_eq!(status_of(&r), 401);
+        assert_eq!(shell.auth_failures.tracked_sources(), 1);
     }
 
     #[tokio::test]
@@ -5301,14 +5490,110 @@ mod tests {
     }
 
     #[test]
-    fn test_html_supports_ready_made_key_link() {
-        // A #key=... link must auto-unlock + strip the fragment from the URL.
-        assert!(CONSOLE_HTML.contains("location.hash"));
-        assert!(CONSOLE_HTML.contains("replaceState"));
-        assert!(
-            CONSOLE_HTML
-                .contains("if(launch.legacyKey){ TOKEN=launch.legacyKey; keySave(TOKEN); }")
+    fn test_html_ignores_a_key_inside_a_link() {
+        // The key never travels in a link. A page opened with `#key=` or
+        // `?key=` reads neither and only wipes it from the address bar.
+        for read in ["get('key')", "legacyKey", "TOKEN=launch"] {
+            assert!(!CONSOLE_HTML.contains(read), "{read}");
+        }
+        let launch = between(
+            CONSOLE_HTML,
+            "function takeLaunch(){",
+            "async function startPortal()",
         );
+        assert!(launch.contains("k==='key'||k.startsWith('tgWebApp')"));
+        assert!(launch.contains("history.replaceState(null,'',location.pathname)"));
+        // The saved key and the paste form are the only two ways in.
+        assert_eq!(CONSOLE_HTML.matches("keySave(").count(), 2);
+        assert!(CONSOLE_HTML.contains("TOKEN=v; keySave(v);"));
+    }
+
+    /// The page may talk to its own origin only, and nobody may frame it.
+    #[tokio::test]
+    async fn test_console_page_sends_a_content_security_policy() {
+        let page = route(
+            &json!({"requestContext": {"http": {"method": "GET"}}}),
+            &MockShell::default(),
+        )
+        .await;
+        let csp = page["headers"]["content-security-policy"]
+            .as_str()
+            .expect("the page sends a policy");
+        assert_eq!(csp, CONSOLE_CSP);
+        for rule in [
+            "default-src 'self'",
+            "connect-src 'self'",
+            "img-src 'self'",
+            "frame-ancestors 'self'",
+            "base-uri 'none'",
+            "form-action 'none'",
+        ] {
+            assert!(csp.split("; ").any(|part| part == rule), "{rule}: {csp}");
+        }
+        // What the policy forbids, the page does not need.
+        for blocked in [
+            "script src=",
+            "<link ",
+            "<img",
+            "<iframe",
+            "@import",
+            "url(",
+        ] {
+            assert!(!CONSOLE_HTML.contains(blocked), "{blocked}");
+        }
+    }
+
+    /// Accepted, refused, forced and failed presses each leave exactly one
+    /// record; nothing else leaves any.
+    #[tokio::test]
+    async fn test_every_box_control_press_leaves_exactly_one_record() {
+        for action in press_log::RECORDED_PRESSES {
+            for (in_window, force, aws_ok) in [
+                (false, false, true),
+                (true, false, true),
+                (true, true, true),
+                (true, true, false),
+            ] {
+                let shell = MockShell {
+                    destructive_locked: Some(in_window),
+                    ec2_ok: aws_ok,
+                    ssm_result: if aws_ok {
+                        Ok("cid-9".to_string())
+                    } else {
+                        Err("down".to_string())
+                    },
+                    ..MockShell::default()
+                };
+                let reply = post(&shell, json!({"action": action, "force": force})).await;
+                let presses = shell.presses.lock().unwrap().clone();
+                assert_eq!(presses.len(), 1, "{action} {in_window} {force} {aws_ok}");
+                let refused = in_window && !force && action != "start";
+                let (status, outcome) = match (refused, aws_ok) {
+                    (true, _) => (409, "refused"),
+                    (false, true) => (200, "accepted"),
+                    (false, false) => (500, "failed"),
+                };
+                assert_eq!(status_of(&reply), status, "{action}");
+                assert_eq!(presses[0].action, action);
+                assert_eq!(presses[0].outcome, outcome, "{action}");
+                assert_eq!(presses[0].force, force);
+                let on_box = !matches!(action, "start" | "stop" | "reboot");
+                let sent = if on_box && outcome == "accepted" {
+                    "cid-9"
+                } else {
+                    ""
+                };
+                assert_eq!(presses[0].command_id, sent, "{action}");
+            }
+        }
+        // Not presses: a read, an unknown action, a wrong key.
+        let shell = MockShell::default();
+        for body in [json!({"action": "view"}), json!({"action": "nope"})] {
+            let _ = post(&shell, body).await;
+        }
+        let wrong = route(&post_event(&json!({"action": "stop"}), Some("bad")), &shell).await;
+        assert_eq!(status_of(&wrong), 401);
+        assert!(shell.presses.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -5521,8 +5806,7 @@ mod tests {
     //     `test_parse_ws_lag_rows_drops_malformed_lines`).
     //
     // The charset gate those tests also exercised (`is_token`) is retired with
-    // them; `FEED_NAME_RE` is the surviving, tighter equivalent and is
-    // exercised by the feed-name tests.
+    // them, and the feed on/off action that needed one went on 2026-12-24.
 
     /// Two sockets, one healthy and one badly late — the exact shape the panel
     /// exists to make visible, and the one a `{host}`-folded or per-endpoint
@@ -6598,6 +6882,66 @@ mod tests {
             );
         }
     }
+
+    /// "Stop app" disables the service on purpose; "Restart app" is how it
+    /// comes back, so it must enable the service before it restarts it.
+    #[tokio::test]
+    async fn test_restart_app_never_leaves_tickvault_disabled() {
+        let shell = MockShell::default();
+        assert_eq!(
+            status_of(&post(&shell, json!({"action": "stop-app"})).await),
+            200
+        );
+        let sent = shell.captured_joined();
+        assert!(sent.contains("systemctl disable tickvault"));
+        assert!(sent.ends_with("systemctl stop tickvault"), "{sent}");
+        let shell = MockShell::default();
+        assert_eq!(
+            status_of(&post(&shell, json!({"action": "restart-app"})).await),
+            200
+        );
+        let sent = shell.captured_joined();
+        assert_eq!(sent, RESTART_APP_COMMANDS.join("\n"));
+        let enable = sent.find("systemctl enable tickvault").expect("enable");
+        let restart = sent.find("systemctl restart tickvault").expect("restart");
+        assert!(enable < restart, "{sent}");
+        assert!(!sent.contains("disable"));
+    }
+
+    /// 2026-12-24: after a crash loop (five starts in an hour) systemd refuses
+    /// a bare restart, and the page showed a green tick for it.
+    #[test]
+    fn test_regression_restart_app_clears_a_crash_loop_and_reports_the_result() {
+        let sent = RESTART_APP_COMMANDS.join("\n");
+        let reset = sent
+            .find("systemctl reset-failed tickvault")
+            .expect("reset");
+        let restart = sent.find("systemctl restart tickvault").expect("restart");
+        assert!(reset < restart, "{sent}");
+        // SSM reports the last command's exit status: nothing may swallow it,
+        // and an app still booting ("activating") is not a failure.
+        assert!(
+            sent.ends_with("! systemctl is-failed -q tickvault"),
+            "{sent}"
+        );
+        assert!(!sent.contains("|| true"), "{sent}");
+        // The page asks for that result and only then shows a tick.
+        let act = between(
+            CONSOLE_HTML,
+            "async function act(",
+            "function dangerExecute(",
+        );
+        assert!(act.contains("id?pollNuke(id,0,action)"), "{act}");
+        assert!(act.contains("(id?'⏳ ':'✅ ')+action+' sent'"), "{act}");
+        let poll = between(
+            CONSOLE_HTML,
+            "async function pollNuke(",
+            "function startAuto(",
+        );
+        assert!(poll.contains("name?(st==='Success'?"), "{poll}");
+        assert!(poll.contains("+name+' FAILED on the box"), "{poll}");
+    }
+
     /// The set of tables this action MUST export, DERIVED from the
     /// repository's own authoritative never-delete lists rather than restated
     /// here.
@@ -7319,79 +7663,30 @@ mod tests {
     // IST-shifted table; rule 2 has no live consumer, which is why it is
     // written out rather than pinned.
 
-    // ---------------------------------------------- class FeedToggleValidation
-    #[test]
-    fn test_valid_feed_and_bool_accepted() {
-        assert_eq!(validate_feed_toggle(&json!("dhan"), &json!(true)), "");
-        assert_eq!(validate_feed_toggle(&json!("groww"), &json!(false)), "");
-        // Future feed #3: a well-formed lowercase name passes the Lambda; the
-        // APP is the authority that 400s unknown feeds (passed through).
-        assert_eq!(validate_feed_toggle(&json!("kite"), &json!(true)), "");
-    }
-
-    #[test]
-    fn test_bad_feed_name_rejected() {
-        for bad in [
-            json!(""),
-            json!("DHAN"),
-            json!("dhan; rm -rf /"),
-            json!("a b"),
-            json!("../etc"),
-            Value::Null,
-            json!(7),
-            json!(["dhan"]),
-        ] {
-            assert_ne!(validate_feed_toggle(&bad, &json!(true)), "", "{bad:?}");
-        }
-    }
-
-    #[test]
-    fn test_enabled_must_be_json_bool() {
-        for bad in [
-            json!(1),
-            json!(0),
-            json!("true"),
-            json!("false"),
-            Value::Null,
-            json!("yes"),
-        ] {
-            let msg = validate_feed_toggle(&json!("dhan"), &bad);
-            assert!(msg.contains("boolean"), "{bad:?}");
-        }
-    }
-
+    /// The on/off action is gone (2026-12-24): the app refuses every feed
+    /// switch, so the console neither offers one nor sends one.
     #[tokio::test]
-    async fn test_lambda_rejects_bad_feed_with_400() {
+    async fn test_the_console_offers_no_feed_switch() {
+        for gone in ["feedToggle", "feed-toggle", "turn ON", "turn OFF"] {
+            assert!(!CONSOLE_HTML.contains(gone), "{gone}");
+        }
         let shell = MockShell::default();
-        let resp = post(
-            &shell,
-            json!({"action": "feed-toggle", "feed": "x; reboot", "enabled": true}),
-        )
-        .await;
-        assert_eq!(status_of(&resp), 400);
+        let body = json!({"action": "feed-toggle", "feed": "dhan", "enabled": false});
+        assert_eq!(status_of(&post(&shell, body).await), 400);
+        assert!(shell.captured_sync.lock().unwrap().is_empty());
+        assert!(!DESTRUCTIVE.contains(&"feeds-view"));
     }
 
     #[test]
-    fn test_toggle_commands_target_correct_url_and_body() {
-        let joined = feed_toggle_commands("truedata", true).join("\n");
-        assert!(joined.contains("http://127.0.0.1:3001/api/feeds/truedata"));
-        assert!(joined.contains(r#"{"enabled": true}"#));
+    fn test_app_post_commands_keep_the_token_off_the_command_line() {
+        let joined = app_post_commands("trading/stop", r#"{"request_id":"a"}"#).join("\n");
+        assert!(joined.contains("http://127.0.0.1:3001/api/trading/stop"));
+        assert!(joined.contains(r#"{"request_id":"a"}"#));
         assert!(joined.contains("-X POST"));
         assert!(joined.contains("/api/bearer-token"));
         assert!(joined.contains("chmod 600"));
         assert!(joined.contains("-K \"$HDR\""));
         assert!(joined.contains("rm -f \"$HDR\""));
-        let cmds_off = feed_toggle_commands("dhan", false).join("\n");
-        assert!(cmds_off.contains("http://127.0.0.1:3001/api/feeds/dhan"));
-        assert!(cmds_off.contains(r#"{"enabled": false}"#));
-    }
-
-    #[test]
-    fn test_feed_toggle_is_not_market_hours_blocked() {
-        // The APP owns the safety gate (409 on Dhan-disable during live
-        // trading); the Lambda must not double-gate a read-mostly feed flip.
-        assert!(!DESTRUCTIVE.contains(&"feed-toggle"));
-        assert!(!DESTRUCTIVE.contains(&"feeds-view"));
     }
 
     // ------------------------------------------- class FeedTogglePassthrough
@@ -7445,28 +7740,6 @@ data-pull phase, so the system is never blinded mid-trade";
                 .unwrap()
                 .contains("SSM offline or instance stopped")
         );
-    }
-
-    #[tokio::test]
-    async fn test_lambda_passes_409_through_with_ok_false() {
-        let stdout = format!(
-            "FEED_TOGGLE_STATUS=409\nFEED_TOGGLE_BODY_BEGIN\n{}\nFEED_TOGGLE_BODY_END\n",
-            json!({"error": DHAN_GUARD, "allowed": ["groww"]})
-        );
-        let shell = MockShell {
-            sync_output: stdout,
-            ..MockShell::default()
-        };
-        let resp = post(
-            &shell,
-            json!({"action": "feed-toggle", "feed": "dhan", "enabled": false}),
-        )
-        .await;
-        assert_eq!(status_of(&resp), 200);
-        let body = body_of(&resp);
-        assert_eq!(body["ok"], false);
-        assert_eq!(body["app_status"], 409);
-        assert_eq!(body["app_response"]["error"], DHAN_GUARD);
     }
 
     /// A press the Lambda turns away says why and reaches no box; a stop goes
@@ -7542,9 +7815,7 @@ data-pull phase, so the system is never blinded mid-trade";
     #[test]
     fn test_html_has_feeds_card_and_actions() {
         assert!(CONSOLE_HTML.contains("loadFeeds()"));
-        assert!(CONSOLE_HTML.contains("feedToggle("));
         assert!(CONSOLE_HTML.contains("feeds-view"));
-        assert!(CONSOLE_HTML.contains("feed-toggle"));
         assert!(CONSOLE_HTML.contains(r#"id="feeds""#));
         assert!(CONSOLE_HTML.contains(r#"id="feedsplit""#));
     }
@@ -7558,23 +7829,6 @@ data-pull phase, so the system is never blinded mid-trade";
         assert!(CONSOLE_HTML.contains("_enabled'"));
         assert!(!CONSOLE_HTML.contains("row('dhan'"));
         assert!(!CONSOLE_HTML.contains("row('groww'"));
-    }
-
-    #[test]
-    fn test_disable_asks_for_confirmation() {
-        // Turning a broker off asks first, and "no" stops before the call.
-        // The text no longer names the official-candle pulls: they went on
-        // 2026-09-16 (2026-12-24).
-        let toggle = CONSOLE_HTML
-            .split("async function feedToggle(feed,enabled){")
-            .nth(1)
-            .expect("the toggle function");
-        let ask = toggle
-            .find(r#"if(!enabled&&!confirm('Turn OFF "'+feed+'"?'))return"#)
-            .expect("turning a broker off asks first");
-        let send = toggle.find("call('feed-toggle'").expect("the call");
-        assert!(ask < send);
-        assert!(!CONSOLE_HTML.contains("live feed? Ticks"));
     }
 
     // ---- `test_failed_bucket_excludes_never_attempted_minutes` is RETIRED
@@ -7594,7 +7848,6 @@ data-pull phase, so the system is never blinded mid-trade";
     #[test]
     fn test_errors_render_verbatim_through_esc() {
         assert!(CONSOLE_HTML.contains("esc(j.feeds_error"));
-        assert!(CONSOLE_HTML.contains("j.app_response?.error||j.error"));
     }
 
     #[test]
@@ -7745,6 +7998,44 @@ data-pull phase, so the system is never blinded mid-trade";
         }
     }
 
+    /// Quote 69 row 10: Stop leaves the note the helpers obey, Start clears
+    /// it, and nothing else touches it.
+    #[tokio::test]
+    async fn test_owner_buttons_store_and_clear_the_stop_note() {
+        // Monday 2026-12-28, 10:30 IST, and the refused cases.
+        let now = Utc.with_ymd_and_hms(2026, 12, 28, 5, 0, 0).unwrap();
+        for (action, ec2_ok, note_ok, status, stays_off, notes) in [
+            ("stop", true, true, 200, json!(true), vec!["2026-12-28"]),
+            // The stop still happens, and the reply says it may not last.
+            ("stop", true, false, 200, json!(false), vec![]),
+            // AWS refused the stop: the box is up, so no note.
+            ("stop", false, true, 500, Value::Null, vec![]),
+            ("start", true, true, 200, Value::Null, vec!["started"]),
+            ("start", true, false, 200, Value::Null, vec![]),
+            // A refused start stays wanted.
+            ("start", false, true, 500, Value::Null, vec!["started"]),
+            ("reboot", true, true, 200, Value::Null, vec![]),
+            ("stop-app", true, true, 200, Value::Null, vec![]),
+        ] {
+            let shell = MockShell {
+                now: now.timestamp(),
+                ec2_ok,
+                owner_note_ok: note_ok,
+                ..MockShell::default()
+            };
+            let reply = post(&shell, json!({"action": action})).await;
+            let row = (action, ec2_ok, note_ok);
+            assert_eq!(status_of(&reply), status, "{row:?}");
+            assert_eq!(body_of(&reply)["stays_off"], stays_off, "{row:?}");
+            assert_eq!(*shell.owner_notes.lock().unwrap(), notes, "{row:?}");
+        }
+        // Refused by the capture window: nothing was stopped, so no note.
+        let shell = market_open_locked_shell();
+        let reply = post(&shell, json!({"action": "stop"})).await;
+        assert_eq!(status_of(&reply), 409);
+        assert!(shell.owner_notes.lock().unwrap().is_empty());
+    }
+
     #[tokio::test]
     async fn test_lifecycle_actions_keep_force_override_in_window() {
         // Emergencies stay possible: stop/reboot/restart-app/stop-app with
@@ -7883,21 +8174,23 @@ data-pull phase, so the system is never blinded mid-trade";
             let resp = post(&lifecycle, json!({"action": action})).await;
             assert_eq!(status_of(&resp), 409, "{action}");
             let err = body_of(&resp)["error"].as_str().unwrap().to_string();
-            assert!(err.contains("09:00-15:52 IST Mon-Fri"), "{action}: {err}");
+            assert!(err.contains("08:55-15:52 IST Mon-Fri"), "{action}: {err}");
             let resp = post(&lifecycle, json!({"action": action, "force": true})).await;
             assert_eq!(status_of(&resp), 200, "{action} with force");
         }
     }
 
-    /// The soft gate's window: 09:00 ≤ t < 15:52 IST, Mon-Fri, as in
-    /// `aws-control.yml`.
+    /// The soft gate's window: 08:55 ≤ t < 15:52 IST, Mon-Fri, as in
+    /// `aws-control.yml`. It opens early enough that a command sent just
+    /// before it is dropped or picked up well before 09:00.
     #[test]
     fn test_is_capture_window_boundaries() {
         // 2026-06-01 is a Monday, 2026-06-05 a Friday, 2026-06-06 a Saturday.
         let cases = [
-            ((1, 3, 29, 59), false), // Mon 08:59:59 IST
+            ((1, 3, 24, 59), false), // Mon 08:54:59 IST
+            ((1, 3, 25, 0), true),   // Mon 08:55:00 IST
+            ((1, 3, 29, 59), true),  // Mon 08:59:59 IST
             ((1, 3, 30, 0), true),   // Mon 09:00:00 IST
-            ((1, 3, 44, 59), true),  // Mon 09:14:59 IST
             ((5, 10, 15, 0), true),  // Fri 15:45:00 IST
             ((5, 10, 21, 59), true), // Fri 15:51:59 IST
             ((5, 10, 22, 0), false), // Fri 15:52:00 IST
@@ -7907,6 +8200,9 @@ data-pull phase, so the system is never blinded mid-trade";
             let utc = Utc.with_ymd_and_hms(2026, 6, d, h, m, sec).unwrap();
             assert_eq!(is_capture_window(utc), blocked, "{utc}");
         }
+        // Two minutes to deliver a command, and time left to start the app.
+        let lead = DATA_DESTRUCTIVE_LOCK_OPEN_SECS - CAPTURE_WINDOW_OPEN_SECS;
+        assert!(i64::from(lead) >= 2 * i64::from(SSM_DELIVERY_TIMEOUT_SECS));
     }
 
     /// A box read that failed or timed out is "unknown", never "down"; a box
@@ -7940,9 +8236,10 @@ data-pull phase, so the system is never blinded mid-trade";
     #[test]
     fn test_stop_captions_name_the_enforced_window() {
         assert_eq!(
-            CONSOLE_HTML.matches("blocked 9:00 AM–3:52 PM IST").count(),
+            CONSOLE_HTML.matches("blocked 8:55 AM–3:52 PM IST").count(),
             2
         );
+        assert!(!CONSOLE_HTML.contains("blocked 9:00 AM"));
         assert!(!CONSOLE_HTML.contains("9:15 AM–3:45 PM"));
     }
 
@@ -8048,11 +8345,7 @@ data-pull phase, so the system is never blinded mid-trade";
         assert!(CONSOLE_HTML.contains("due=id=>!(performance.now()-$(id).dataset.loaded<6e4)"));
         // Each card stamps the start of every read and prints when it was read.
         for (start, end, card) in [
-            (
-                "async function loadFeeds(quiet)",
-                "async function feedToggle(",
-                "feeds",
-            ),
+            ("async function loadFeeds(quiet)", "let tradeSeq=0", "feeds"),
             ("async function loadAws(quick)", "function fmtNs(", "alarms"),
         ] {
             let js = between(CONSOLE_HTML, start, end);
@@ -9526,17 +9819,6 @@ data-pull phase, so the system is never blinded mid-trade";
             extract_marked_json("BEGIN_M\n{not json}\nEND_M", "BEGIN_M", "END_M");
         assert!(bad_val.is_null());
         assert_eq!(bad_err, "app API returned invalid JSON");
-    }
-
-    #[test]
-    fn test_validate_feed_toggle_and_feed_toggle_commands() {
-        assert!(validate_feed_toggle(&json!("dhan"), &json!(true)).is_empty());
-        assert!(!validate_feed_toggle(&json!("BAD!"), &json!(true)).is_empty());
-        assert!(!validate_feed_toggle(&json!("dhan"), &json!("yes")).is_empty());
-        let cmds = feed_toggle_commands("dhan", false);
-        assert!(!cmds.is_empty());
-        assert!(cmds.iter().any(|c| c.contains("/api/feeds/dhan")));
-        assert!(cmds.iter().any(|c| c.contains("\"enabled\": false")));
     }
 
     #[test]

@@ -7,7 +7,9 @@
 //! - while stopped: halts the risk engine once per press (which sends the
 //!   existing risk halt message unless trading was already halted; the press
 //!   itself is the `owner_stop` audit row) and cancels open ENTRY orders;
-//!   exits are left alone;
+//!   exits are left alone. A stop kept overnight halts again at the next
+//!   start with a log line only: its message went out when it was pressed
+//!   (noise lock §2.26 row 5);
 //! - after a resume: ends that halt and no other;
 //! - while a close-everything is pending: decides whether it ended. The
 //!   exits themselves come from the live paper chain
@@ -48,6 +50,8 @@ pub(super) struct OwnerSync {
     started: bool,
     /// The press the risk engine was halted for.
     halted_for: Option<u64>,
+    /// The press whose halt message went out and is still to be noted.
+    told_stop: Option<u64>,
     /// The close the chain was told the held positions for.
     told_for: Option<i64>,
     /// The close whose overdue line was written.
@@ -126,6 +130,7 @@ fn tell_chain_what_is_held(risk: &RiskEngine, ctx: &RuntimeCtx) -> bool {
             expected_shares: 0,
             runtime_net_shares: i64::from(p.net_lots).saturating_mul(i64::from(p.lot_size.max(1))),
             runtime_before_shares: None,
+            booked_avg_paise: None,
         };
         all &= tx.try_send(report).is_ok();
     }
@@ -148,8 +153,22 @@ pub(super) async fn drive_owner(
     let seq = owner.seq();
     if owner.is_stopped() {
         if sync.halted_for != Some(seq) {
-            risk.manual_halt();
+            if owner.stop_told() {
+                risk.reapply_manual_halt();
+            } else {
+                risk.manual_halt();
+                // Under a halt with another reason no message named the stop.
+                sync.told_stop = risk.owner_stop_in_force().then_some(seq);
+            }
             sync.halted_for = Some(seq);
+        }
+        if sync
+            .told_stop
+            .is_some_and(|told| owner.note_stop_told(told))
+        {
+            sync.told_stop = None;
+            // Saved on this tick: the wait is for a write that failed.
+            sync.last_save = None;
         }
         for id in open_entry_ids(oms, risk) {
             // Tried again next tick if a rate or budget gate refuses it.
@@ -242,6 +261,8 @@ fn drive_close(
     if !ctx.owner.finish_close(asked_ist_ns, outcome, now_ist_ns) {
         return;
     }
+    // Saved on this tick, not a while after the stop's own note.
+    sync.last_save = None;
     info!(?outcome, open_positions = open, "close everything ended");
     let questdb = ctx.config.questdb.clone();
     let note = OwnerActionNote {

@@ -58,6 +58,8 @@ struct Seen {
     method: String,
     /// Decoded path + query (the SQL for `/exec`).
     target: String,
+    /// The rows of a `/write`.
+    body: String,
     status: u16,
 }
 
@@ -145,12 +147,14 @@ async fn spawn_questdb(decide: Decide, refuse_delay: Duration) -> (QuestDbConfig
                         }
                     }
                     buf = rest.split_off(content_length.min(rest.len()));
+                    let body = String::from_utf8_lossy(&rest).into_owned();
                     let status = {
                         let mut guard = log.lock().expect("log");
                         let status = decide(&target, &guard);
                         guard.push(Seen {
                             method,
                             target,
+                            body,
                             status,
                         });
                         status
@@ -409,4 +413,99 @@ async fn test_regression_tg1_spill_drain_keys_the_table_before_the_first_write()
         1,
         "Wave-25 DA-13b must hold the ACKed audit spill file on disk until 2 clean WAL probes + 60s confirm"
     );
+}
+
+/// 2026-12-24: the process stops while QuestDB is down. The two socket audit
+/// consumers used to drop every row they still held; now each table's rows
+/// are on disk before its consumer exits, and the drain puts each one in the
+/// database once when QuestDB is back. The rows travel the live path: the
+/// socket events go in at the forwarder the app installs at boot.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_regression_socket_audit_rows_held_at_stop_go_to_disk_and_land_once() {
+    use tickvault_common::ws_event_types::WsEventKind;
+    use tickvault_core::websocket::pool_budget::DhanEndpointType;
+    use tickvault_core::websocket::pool_supervisor::WsLifecycleEvent;
+
+    let _cwd = enter_temp_cwd();
+    let back = Arc::new(AtomicUsize::new(0));
+    let is_back = Arc::clone(&back);
+    let decide: Decide = Arc::new(move |target: &str, _log: &[Seen]| {
+        if !target.starts_with("/write") {
+            200
+        } else if is_back.load(Ordering::SeqCst) == 0 {
+            503
+        } else {
+            204
+        }
+    });
+    let (questdb, log) = spawn_questdb(decide, Duration::ZERO).await;
+
+    // One gap opened and never closed, with two failed dials inside it.
+    let events = tickvault_app::ws_audit_consumer::spawn_live_feed_lifecycle_audit(questdb.clone());
+    for (kind, reason) in [
+        (WsEventKind::Disconnected, "transport_error"),
+        (WsEventKind::DialFailed, "tcp_connect"),
+        (WsEventKind::DialFailed, "tls_handshake"),
+    ] {
+        events
+            .send(WsLifecycleEvent {
+                endpoint: DhanEndpointType::MainFeed,
+                connection_index: 3,
+                kind,
+                reason,
+                dhan_code: None,
+                instruments_held: 4_990,
+            })
+            .await
+            .expect("the forwarder listens");
+    }
+    // The app stops: every socket is gone, so the forwarder writes the open
+    // gap and closes both consumers.
+    drop(events);
+
+    let expected = [
+        (AuditSpillTable::WsEventAudit, 3_usize),
+        (AuditSpillTable::FeedGapAudit, 1),
+    ];
+    let on_disk = |table: AuditSpillTable| -> Vec<String> {
+        std::fs::read_dir(table.default_dir())
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| std::fs::read_to_string(entry.ok()?.path()).ok())
+            .flat_map(|text| text.lines().map(str::to_owned).collect::<Vec<_>>())
+            .collect()
+    };
+    for (table, rows) in expected {
+        wait_until("the held rows on disk", Duration::from_secs(20), || {
+            on_disk(table).len() == rows && spill_files(table) == 1
+        })
+        .await;
+    }
+
+    let held = expected.map(|(table, _)| on_disk(table));
+
+    back.store(1, Ordering::SeqCst);
+    for (table, _) in expected {
+        assert!(spawn_audit_spill_drain_once(table, &questdb));
+    }
+    let landed = |table: AuditSpillTable| -> Vec<String> {
+        let prefix = format!("{},", table.table_name());
+        let log = log.lock().expect("log");
+        log.iter()
+            .filter(|s| s.target.starts_with("/write") && s.status == 204)
+            .flat_map(|s| s.body.lines())
+            .filter(|line| line.starts_with(&prefix))
+            .map(str::to_owned)
+            .collect()
+    };
+    for ((table, rows), mut want) in expected.into_iter().zip(held) {
+        wait_until("the replay", Duration::from_secs(20), || {
+            landed(table).len() >= rows
+        })
+        .await;
+        let mut got = landed(table);
+        got.sort();
+        want.sort();
+        assert_eq!(got, want, "{}: each row once", table.table_name());
+    }
 }

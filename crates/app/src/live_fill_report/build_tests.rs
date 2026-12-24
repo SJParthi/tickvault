@@ -377,6 +377,25 @@ fn test_verdict_boundaries_buy_sell_equal() {
     assert!(!is_red_verdict("match"));
 }
 
+/// Quote 69 row 13: an exit sent late is booked at a worse price on purpose.
+/// The report judges the price the chain first worked out, which its row
+/// carries, so the rule is no finding and a wrong first price still is one.
+#[test]
+fn test_late_exit_first_price_is_what_the_report_judges() {
+    let run = |repriced: i64| {
+        let mut rows = one_fill("SELL", 6_000);
+        rows[2].worse_than_model = Some("worse".to_owned());
+        rows[2].reason = Some("late_exit_wait_s=2400;first_price_paise=10000".to_owned());
+        let again = priced(500, Some(repriced), vec![(0, 500)]);
+        let r = build_report(DAY, &rows, &[(9, again)], ctx());
+        (r.orders[0].verdict, r.orders[0].avg_paise, r.light)
+    };
+    assert_eq!(run(10_000), ("match", Some(6_000), "green"));
+    assert_eq!(run(10_005).0, "worse_than_worst");
+    assert_eq!(late_exit_first_price(Some("late_fill_ticks=2")), None);
+    assert_eq!(late_exit_first_price(None), None);
+}
+
 #[test]
 fn test_null_recheck_is_never_a_pass() {
     for (rechecks, verdict) in [

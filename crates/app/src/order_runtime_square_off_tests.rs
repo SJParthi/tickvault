@@ -282,6 +282,51 @@ async fn test_tick_never_makes_up_a_price_and_before_daily_reset_writes_the_left
     assert!(arm.seen.is_empty() && !arm.logged);
 }
 
+/// After a start an option that never trades again has no close here, but the
+/// last one of the run before came back with the book: it is closed at the
+/// worse of that and its entry, not left open as never priced.
+#[tokio::test]
+async fn test_regression_tick_closes_on_the_price_restored_with_the_book() {
+    let (tx, mut rx) = mpsc::channel(64);
+    let ctx = ctx(tx);
+    let (mut oms, mut risk, mut book) = (oms(), risk(), BookState::new());
+    risk.update_market_price_in_segment(1, SEG, 90.0);
+    risk.update_market_price_in_segment(2, SEG, 40.0);
+    let mut arm = SquareOffArm::new(Some(plan()));
+    for at in [SQUARE_OFF - 1, BACKSTOP] {
+        arm.tick(&mut oms, &mut risk, &mut book, &ctx, utc(at))
+            .await;
+    }
+    let fills: Vec<(i64, Option<i64>)> = rows(&mut rx)
+        .iter()
+        .filter(|r| r.event == LiveOrderEventKind::Fill)
+        .map(|r| (r.security_id, r.avg_price_paise))
+        .collect();
+    assert_eq!(fills, vec![(1, Some(9_000)), (2, Some(5_000))]);
+    assert!(!arm.logged, "both had a price");
+}
+
+/// A row the full channel did not take makes the day's report read Amber.
+#[tokio::test]
+async fn test_regression_a_dropped_square_off_row_is_counted_for_the_report() {
+    let (tx, _rx) = mpsc::channel(1);
+    let ctx = ctx(tx);
+    let arm_row = || {
+        event_row(
+            &plan(),
+            (1, SEG),
+            2,
+            contract(&plan(), (1, SEG)).expect("spec"),
+        )
+    };
+    let lost = crate::live_fill::event_loss::event_rows_lost_on;
+    let day = crate::trade_safety::ist_day_now();
+    push_row(&ctx, arm_row());
+    let before = lost(day);
+    push_row(&ctx, arm_row());
+    assert!(lost(day) > before || crate::trade_safety::ist_day_now() != day);
+}
+
 /// One position still open at the daily reset leaves one `square_off` row,
 /// not two: the plan's own with its cost and last price, and the reset's for a
 /// position no plan owns.

@@ -32,6 +32,7 @@ pipeline                 = 100          # <100ns per tick — matches pipeline/b
 # Criterion IDs are unchanged — only the methods measured moved to the segment-aware
 # accessors after the id-only ones were deleted.
 registry_get             = 50           # <50ns  — matches registry/get_hit, registry/get_miss (HashMap O(1) composite lookup)
+token_real_handle        = 150          # <150ns per single read, clock pair included (20-48ns of it) — matches token_real_handle/load: the auth TokenHandle holding a TokenState, one read per timed sample (2026-12-24). Not measured yet; the read itself is budgeted at 50ns below
 token_handle             = 50           # <50ns  — matches token_handle/load (arc-swap hot-path read)
 # f32_to_f64_clean budget removed in the stage-2 dead-WS sweep (2026-07-17):
 # its Criterion bench lived in the deleted crates/storage/benches/
@@ -194,6 +195,8 @@ live_fill_chain          = 1000         # <1us per tick — matches live_fill/ch
 # Wave-19B (2026-12-08): DhanHQ v2.6 Closing Auction Session (CAS) binary parser & ILP encoder.
 cas_parser               = 200          # <200ns (0.2us) per packet — matches cas_parser/code9_stock_128b (128B 5-level book, measured p50 52ns / p99 109ns), code10_index_value_12b (p50 6ns / p99 7ns), code11_index_name_33b_swapped (p50 16ns / p99 17ns); DHAT 0 blocks in crates/core/tests/dhat_allocation.rs.
 cas_ilp_encode           = 1000         # <1us per row — matches cas_ilp_encode/stock_row, cas_ilp_encode/index_id_row, cas_ilp_encode/index_name_row (OwnIlpBuffer O(1) encode; DHAT 0 blocks in crates/storage/tests/dhat_tick_row_append.rs).
+hot_path_telemetry       = 250          # <250ns per call — matches hot_path_telemetry/record_stage_nanos, record_stage_nanos_weighted and record_receipt_to_fold_nanos, and their p99 gate (2026-12-24). Measured with the optimised storage crate on a loaded x86 dev VM (load ~24 on 4 cores): median 24-53 ns, per-call p99 59-144 ns with the clock pair.
+log_line_hand_off        = 5000         # <5us per line, p99 and median (NOT the 1us target) — matches log_line/hand_off: one finished line into a lossy log sink (a copy and a send that never waits). Measured on the same loaded VM (2026-12-24): median 0.25-0.61 us, per-call p50 ~80 ns, p99 1.5-1.6 us; the tail is the send waking a sleeping writer thread, a system call. Formatting the line is not in it.
 
 # =============================================================================
 # Per-element counts for BATCH benchmarks (2026-06-02)

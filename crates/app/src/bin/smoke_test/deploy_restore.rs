@@ -15,11 +15,12 @@
 //! The database is checked too: an earlier build that is up over a dead
 //! database is not called running ([`with_database`]).
 //!
-//! Honest limits: nothing runs this after the deploy workflow has ended, so a
-//! build that dies later stays installed until a person runs
-//! `/var/lib/tickvault-deploy-backups/restore --restore-deploy` or deploys
-//! again; the source clone, the compose `.env` and unit drop-ins are left as
-//! they are; a file the new build added is not removed; a power cut between
+//! After the workflow has ended, `tickvault-restore.service` runs
+//! `--auto-restore` (`auto_restore.rs`) once the app crash-loops into its start
+//! limit; an app it cannot replace is started again after five minutes.
+//!
+//! Honest limits: the source clone, the compose `.env` and unit drop-ins are
+//! left as they are; a file the new build added is not removed; a power cut between
 //! two renames leaves a mix.
 use super::deploy_backup::{BACKUPS, checked_metadata, output, sha256_command};
 use super::restore_log::say;
@@ -42,6 +43,8 @@ pub(super) const PREVIOUS: &str = "PREVIOUS";
 pub(super) const LAST_GOOD: &str = "LAST_GOOD";
 /// Copy of this binary that the EXIT trap runs; the staged one moves mid-deploy.
 const TOOL: &str = "restore";
+/// Held while files are put back, so two restores never mix.
+const LOCK: &str = ".restore-lock";
 /// Longer than a build that dies about ten minutes after it is ready.
 const PROVEN_SECS: u64 = 900;
 const POLL_SECS: u64 = 5;
@@ -58,8 +61,13 @@ const DATABASE_START_SECS: u64 = 180;
 const DATABASE_POLLS: u32 = 12;
 type Result<T> = std::result::Result<T, String>;
 
+#[path = "auto_restore.rs"]
+mod auto_restore;
 #[path = "session_proof.rs"]
 mod session_proof;
+#[cfg(test)]
+use auto_restore::auto_restore;
+pub(super) use auto_restore::restore_or_start_again;
 
 fn failure(reason: &str) -> String {
     format!("DEPLOY_RESTORE: {reason}")
@@ -88,6 +96,14 @@ pub(super) struct UnitState {
     main_pid: u32,
     restarts: u32,
     active_since_secs: u64,
+    /// Why the unit last ended, for example `exit-code`.
+    result: String,
+    /// When the unit last became inactive or failed, and when its process last
+    /// ended (microseconds since the machine started).
+    inactive_since_us: u64,
+    main_exited_us: u64,
+    /// `enabled`, or `disabled` when a person switched the app off.
+    unit_file: String,
 }
 impl UnitState {
     fn parse(text: &str) -> Self {
@@ -96,6 +112,14 @@ impl UnitState {
             match key {
                 "ActiveState" => state.active = value.to_string(),
                 "SubState" => state.sub = value.to_string(),
+                "Result" => state.result = value.to_string(),
+                "UnitFileState" => state.unit_file = value.to_string(),
+                "InactiveEnterTimestampMonotonic" => {
+                    state.inactive_since_us = value.parse().unwrap_or(0);
+                }
+                "ExecMainExitTimestampMonotonic" => {
+                    state.main_exited_us = value.parse().unwrap_or(0);
+                }
                 "MainPID" => state.main_pid = value.parse().unwrap_or(0),
                 "NRestarts" => state.restarts = value.parse().unwrap_or(0),
                 "ActiveEnterTimestampMonotonic" => {
@@ -133,7 +157,8 @@ impl Host for Systemd {
         command.args([
             "show",
             UNIT,
-            "--property=ActiveState,SubState,MainPID,NRestarts,ActiveEnterTimestampMonotonic",
+            "--property=ActiveState,SubState,MainPID,NRestarts,ActiveEnterTimestampMonotonic,\
+             Result,UnitFileState,InactiveEnterTimestampMonotonic,ExecMainExitTimestampMonotonic",
         ]);
         let bytes = output(command).map_err(|_| failure("unit state unavailable"))?;
         Ok(UnitState::parse(&String::from_utf8_lossy(&bytes)))
@@ -472,8 +497,24 @@ fn forget_staged(root: &Path) {
     let _ = fs::remove_file(root.join(STAGED_APP));
 }
 
+/// Waits for a restore that is already running (it ends by itself within
+/// about 15 minutes). The lock goes with the process that holds it. `None`
+/// when it cannot be taken: an unprotected restore beats none.
+fn one_at_a_time(root: &Path) -> Option<File> {
+    let path = root.join(BACKUPS).join(LOCK);
+    let file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(path)
+        .ok()?;
+    file.lock().ok().map(|()| file)
+}
+
 /// Leave a good build installed and running, over a database that answers.
 pub(super) fn restore(root: &Path, host: &impl Host) -> Result<Outcome> {
+    let _held = one_at_a_time(root);
     with_database(host, restore_build(root, host)?)
 }
 
@@ -1083,6 +1124,198 @@ mod tests {
         );
     }
 
+    impl TestBox {
+        /// The newest deploy began `secs` ago.
+        fn deploy_began(&self, secs: u64) {
+            File::options()
+                .write(true)
+                .open(self.root.join(BACKUPS).join(PREVIOUS))
+                .unwrap()
+                .set_modified(SystemTime::now() - Duration::from_secs(secs))
+                .unwrap();
+        }
+        /// A is proven, B replaced it and crash-looped into the start limit.
+        fn crash_looped(began: u64) -> Self {
+            let host = Self::new();
+            host.install("A");
+            host.run_installed(PROVEN_SECS);
+            host.preserve();
+            host.swap_in("B");
+            host.deploy_began(began);
+            host.script(vec![start_limit()]);
+            host
+        }
+    }
+    /// What systemd shows after five crashes: the result is the crash's, and
+    /// the unit failed three seconds (`RestartSec`) after the process ended.
+    fn start_limit() -> UnitState {
+        UnitState {
+            result: "exit-code".to_string(),
+            restarts: 5,
+            main_exited_us: 900_000_000,
+            inactive_since_us: 903_000_000,
+            unit_file: "enabled".to_string(),
+            ..state("failed", "failed", 0)
+        }
+    }
+
+    #[test]
+    fn test_auto_restore_replaces_a_build_that_crash_loops_after_its_deploy_ended() {
+        let host = TestBox::crash_looped(3_600);
+        host.script(vec![
+            start_limit(),
+            start_limit(),
+            state("activating", "start", 9),
+            state("active", "running", 9),
+        ]);
+        assert_eq!(auto_restore(&host.root, &host), Ok(Some(Outcome::Running)));
+        assert_eq!(host.installed(), all("A"));
+        assert!(
+            host.calls
+                .borrow()
+                .contains(&"restart --no-block tickvault".to_string())
+        );
+        // A crash-loops too: it is already the last good build, so nothing
+        // more is tried and the answer says the app is down.
+        host.script(vec![start_limit()]);
+        let calls = host.calls.borrow().len();
+        let answer = auto_restore(&host.root, &host).unwrap_err();
+        assert!(answer.contains("already the last good build"), "{answer}");
+        assert_eq!(host.calls.borrow().len(), calls);
+    }
+
+    #[test]
+    fn test_auto_restore_leaves_a_running_deploy_and_an_ordinary_stop_alone() {
+        // The deploy that began ten minutes ago restores by itself: this one
+        // waits until the app is no longer held down, and touches nothing.
+        let host = TestBox::crash_looped(600);
+        host.script(vec![
+            start_limit(),
+            start_limit(),
+            state("activating", "start", 9),
+        ]);
+        assert_eq!(auto_restore(&host.root, &host), Ok(None));
+        assert_eq!(host.installed(), all("B"));
+        // A stop that had to be killed also makes the unit `failed`, at the
+        // moment the process ended, even after restarts earlier that day.
+        let host = TestBox::crash_looped(3_600);
+        for result in ["timeout", "signal", "exit-code", ""] {
+            host.script(vec![UnitState {
+                result: result.to_string(),
+                inactive_since_us: 900_010_000,
+                ..start_limit()
+            }]);
+            assert_eq!(auto_restore(&host.root, &host), Ok(None), "{result:?}");
+        }
+        // The kill switch: a person switched the app off, before or while
+        // this waits for a deploy.
+        let off = || UnitState {
+            unit_file: "disabled".to_string(),
+            ..start_limit()
+        };
+        host.script(vec![off()]);
+        assert_eq!(auto_restore(&host.root, &host), Ok(None));
+        let waiting = TestBox::crash_looped(600);
+        waiting.script(vec![start_limit(), start_limit(), off()]);
+        assert_eq!(auto_restore(&waiting.root, &waiting), Ok(None));
+        assert_eq!(waiting.installed(), all("B"));
+        assert!(waiting.calls.borrow().is_empty());
+        // systemd gives no answer.
+        host.script(vec![]);
+        assert!(auto_restore(&host.root, &host).is_err());
+        assert_eq!(host.installed(), all("B"));
+        assert!(host.calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn test_auto_restore_needs_a_last_good_build_and_an_unproven_installed_one() {
+        use session_proof::tests::{A, write_log};
+        // The installed build ran a whole session: it is not what is wrong.
+        let host = TestBox::crash_looped(3_600);
+        host.write(APP, A);
+        write_log(
+            &host.root,
+            &[
+                ("2026-12-28T08:32:00", A),
+                ("2026-12-28T12:00:00", ""),
+                ("2026-12-28T15:46:00", ""),
+            ],
+        );
+        let answer = auto_restore(&host.root, &host).unwrap_err();
+        assert!(answer.contains("ran a whole session"), "{answer}");
+        assert_eq!(host.read(APP), A);
+        // Nothing was ever proven: the build before it is not put back.
+        let host = TestBox::crash_looped(3_600);
+        fs::remove_file(host.root.join(BACKUPS).join(LAST_GOOD)).unwrap();
+        assert!(auto_restore(&host.root, &host).is_err());
+        assert_eq!(host.installed(), all("B"));
+        assert!(host.calls.borrow().is_empty());
+    }
+
+    /// Until 2026-12-24 an app held down by its start limit, on a build that
+    /// was not replaced, waited for a GitHub schedule that ran hours late.
+    #[test]
+    fn test_regression_restore_or_start_again_starts_a_crash_looped_app_a_few_times_a_day() {
+        let started = ["reset-failed tickvault", "start --no-block tickvault"];
+        // Nothing to put back: the build is already the last good one.
+        let looped = || {
+            let host = TestBox::crash_looped(3_600);
+            fs::remove_file(host.root.join(BACKUPS).join(LAST_GOOD)).unwrap();
+            host
+        };
+        let host = looped();
+        let mut starts = 0;
+        while restore_or_start_again(&host.root, &host).is_ok() {
+            starts += 1;
+            assert!(starts <= 20, "no daily limit");
+            assert_eq!(*host.calls.borrow(), started);
+            host.calls.borrow_mut().clear();
+        }
+        assert_eq!(starts, 8, "started on the server itself, and not for ever");
+        assert!(host.calls.borrow().is_empty());
+        assert_eq!(host.installed(), all("B"), "no file changes");
+        // The next day it may again: a record of another day does not count.
+        host.write(&format!("{BACKUPS}/STARTS"), "1 8");
+        assert_eq!(restore_or_start_again(&host.root, &host), Ok(()));
+        assert_eq!(*host.calls.borrow(), started);
+
+        // Switched off, stopped, or already started while this waited.
+        for later in [
+            UnitState {
+                unit_file: "disabled".to_string(),
+                ..start_limit()
+            },
+            state("inactive", "dead", 0),
+            state("active", "running", 9),
+        ] {
+            let host = looped();
+            host.script(vec![start_limit(), later.clone()]);
+            assert!(restore_or_start_again(&host.root, &host).is_err());
+            assert!(host.calls.borrow().is_empty(), "{later:?}");
+        }
+        // Nothing wrong, or a build that was put back: no extra start.
+        let host = TestBox::crash_looped(3_600);
+        host.script(vec![state("inactive", "dead", 0)]);
+        assert_eq!(restore_or_start_again(&host.root, &host), Ok(()));
+        assert!(host.calls.borrow().is_empty());
+    }
+
+    /// Two restores at once (the deploy's and the crash loop's) would mix the
+    /// files of two builds.
+    #[test]
+    fn test_one_at_a_time_makes_a_second_restore_wait() {
+        let host = TestBox::crash_looped(3_600);
+        let held = one_at_a_time(&host.root).expect("the lock");
+        let path = host.root.join(BACKUPS).join(LOCK);
+        let second = File::options().write(true).open(&path).unwrap();
+        assert!(second.try_lock().is_err());
+        drop(held);
+        assert!(second.try_lock().is_ok());
+        // No folder to put it in: the restore goes on without it.
+        let empty = TestBox::new();
+        assert!(one_at_a_time(&empty.root).is_none());
+    }
+
     /// The new build broke the database: the earlier app is up, and that is
     /// not "running" until the database answers.
     #[test]
@@ -1154,8 +1387,12 @@ mod tests {
         assert_eq!(Outcome::Starting.exit_code(), 88);
         let unit = UnitState::parse(
             "ActiveState=activating\nSubState=auto-restart\nMainPID=0\nNRestarts=4\n\
-             ActiveEnterTimestampMonotonic=1234567890\nOther=x\n",
+             ActiveEnterTimestampMonotonic=1234567890\nResult=exit-code\nUnitFileState=enabled\n\
+             InactiveEnterTimestampMonotonic=1240000000\n\
+             ExecMainExitTimestampMonotonic=1237000000\nOther=x\n",
         );
+        assert_eq!((&*unit.result, &*unit.unit_file), ("exit-code", "enabled"));
+        assert_eq!(unit.inactive_since_us - unit.main_exited_us, 3_000_000);
         assert_eq!(unit.restarts, 4);
         assert_eq!(unit.active_since_secs, 1_234);
         assert!(!unit.booting());

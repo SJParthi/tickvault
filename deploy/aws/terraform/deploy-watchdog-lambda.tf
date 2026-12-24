@@ -56,9 +56,13 @@ resource "aws_iam_role_policy" "deploy_watchdog" {
         # B9 deploy provenance: read the deployed-binary git SHA (written
         # by deploy-aws.yml after a verified swap) to compare against main
         # HEAD for the tv_binary_main_sha_mismatch metric.
-        Effect   = "Allow"
-        Action   = ["ssm:GetParameter"]
-        Resource = "arn:aws:ssm:${var.aws_region}:*:parameter/tickvault/${var.environment}/deploy/binary-git-sha"
+        Effect = "Allow"
+        Action = ["ssm:GetParameter"]
+        Resource = [
+          "arn:aws:ssm:${var.aws_region}:*:parameter/tickvault/${var.environment}/deploy/binary-git-sha",
+          # Quote 69 row 11: the commit the owner pinned with a tag install.
+          "arn:aws:ssm:${var.aws_region}:*:parameter/tickvault/${var.environment}/deploy/pinned-git-sha",
+        ]
       },
       {
         # 2026-09-02: read the SSM MIRROR of main HEAD, so the provenance
@@ -157,6 +161,9 @@ resource "aws_lambda_function" "deploy_watchdog" {
       # The watchdog falls back to the deploy-relevant mirror when it cannot
       # read main from GitHub. postmerge-catchup.yml writes the prod path.
       DESIRED_SHA_PARAM = "/tickvault/${var.environment}/deploy/desired-git-sha"
+      # Quote 69 row 11: written by deploy-aws.yml; no redeploy while it holds
+      # a commit.
+      PINNED_SHA_PARAM = "/tickvault/${var.environment}/deploy/pinned-git-sha"
       # 2026-10-20: no redeploy dispatch while this marker is today's IST date
       # (the holiday gate stopped the box on purpose).
       HOLIDAY_STOP_PARAM = "/tickvault/${var.environment}/holiday-stop-date"

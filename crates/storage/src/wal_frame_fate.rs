@@ -71,6 +71,7 @@ use std::sync::OnceLock;
 use crate::sync::{AtomicU64, Ordering};
 
 use tickvault_common::error_code::ErrorCode;
+use tickvault_common::feed::Feed;
 use tracing::error;
 
 use crate::ws_frame_spill::{
@@ -168,6 +169,27 @@ struct FateCounters {
 static COUNTERS: OnceLock<FateCounters> = OnceLock::new();
 /// Losses attributed so far, for the log-line throttle.
 static LOSSES_LOGGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whole frames lost per feed because the ring shed them and the log then lost
+/// their record, for the feed health page. The WAL drop arms report their own
+/// frames to the health registry; these were invisible to it (2026-12-24).
+static FEED_FRAMES_LOST: [std::sync::atomic::AtomicU64; Feed::COUNT] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; Feed::COUNT];
+
+/// Adds `n` lost frames of the transport's own feed. An order-update frame is
+/// no market data and counts nowhere. O(1), no allocation.
+fn note_feed_frames_lost(ws_type: WsType, n: u64) {
+    if let Some(feed) = ws_type.owning_feed() {
+        FEED_FRAMES_LOST[feed.index()].fetch_add(n, Ordering::Relaxed);
+    }
+}
+
+/// Frames of `feed` this process shed at the ring and then lost from the log.
+/// One relaxed load.
+#[must_use]
+pub fn feed_frames_lost(feed: Feed) -> u64 {
+    FEED_FRAMES_LOST[feed.index()].load(Ordering::Relaxed)
+}
 
 fn counters() -> &'static FateCounters {
     COUNTERS.get_or_init(|| FateCounters {
@@ -522,6 +544,7 @@ impl<const N: usize> FrameFate<N> {
         if ring > 0 {
             c.ring_lost.increment(ring);
             c.ticks_lost[ws_type_index(ws_type)].increment(ring);
+            note_feed_frames_lost(ws_type, ring);
         }
         if drain > 0 {
             c.drain_lost.increment(drain);
@@ -567,6 +590,7 @@ fn record_shed_loss(kind: ShedKind, ws_type: WsType, seq: u64) {
         ShedKind::Ring => {
             c.ring_lost.increment(1);
             c.ticks_lost[ws_type_index(ws_type)].increment(1);
+            note_feed_frames_lost(ws_type, 1);
         }
         ShedKind::DrainDepth => c.drain_lost.increment(1),
     }
@@ -606,6 +630,34 @@ mod tests {
             t.note_lost(seq(10), LIVE),
             LostFate::WasShed(ShedKind::Ring)
         );
+    }
+
+    /// Whole lost frames reach the feed health page, on every path that counts
+    /// one; a depth-only shed and an order-update frame do not. Other tests in
+    /// this process lose Dhan frames too, so TrueData's count is read.
+    #[test]
+    fn test_feed_frames_lost_counts_every_ring_shed_the_log_lost() {
+        const TD: WsType = WsType::TruedataFeed;
+        let t = FrameFate::<64>::new();
+        let before = feed_frames_lost(Feed::Truedata);
+        // Shed, then lost.
+        t.note_shed(seq(10), ShedKind::Ring, TD);
+        t.note_lost(seq(10), TD);
+        assert_eq!(feed_frames_lost(Feed::Truedata), before + 1);
+        // Lost, then shed.
+        t.note_lost(seq(11), TD);
+        t.note_shed(seq(11), ShedKind::Ring, TD);
+        assert_eq!(feed_frames_lost(Feed::Truedata), before + 2);
+        // Still queued when the shutdown gave the writer up.
+        t.note_shed(seq(12), ShedKind::Ring, TD);
+        assert_eq!(t.count_unflushed_sheds(seq(11), TD), (1, 0));
+        assert_eq!(feed_frames_lost(Feed::Truedata), before + 3);
+        // Neither of these is a lost market-data frame of the feed.
+        t.note_shed(seq(13), ShedKind::DrainDepth, TD);
+        t.note_lost(seq(13), TD);
+        t.note_shed(seq(14), ShedKind::Ring, WsType::OrderUpdate);
+        t.note_lost(seq(14), WsType::OrderUpdate);
+        assert_eq!(feed_frames_lost(Feed::Truedata), before + 3);
     }
 
     #[test]

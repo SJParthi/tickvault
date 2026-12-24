@@ -24,7 +24,8 @@
 //!
 //! **Why not the paper rows' own verdict:** in paper mode the chain fills at
 //! exactly the worst-case price and writes `worse_than_model = not_worse`
-//! every time, so a report reading only that column passes every day without
+//! every time (an exit sent more than 5 s late excepted, whose row names its
+//! first price), so a report reading only that column passes every day without
 //! testing anything. The re-pricing compares the chain against the stored
 //! data instead. A difference is a finding to read (a late tick the chain
 //! never saw can widen a stored second), not proof of a defect.

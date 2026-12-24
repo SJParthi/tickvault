@@ -145,3 +145,149 @@ fn test_owed_close_decision_takes_the_owed_code_once() {
     let mut s = sup(DhanEndpointType::MainFeed, 0, t0());
     assert_eq!(owed_close_decision(&mut sock, &mut s), None, "taken once");
 }
+
+/// Runs a socket holding 10 instruments through `events`; the first close
+/// reads `close_code`. Returns the exit and how often it dialled.
+async fn run_rejections(
+    events: Vec<SocketEvent>,
+    close_code: Option<DisconnectCode>,
+) -> (ConnectionExit, usize) {
+    let st = std::sync::Arc::new(Mutex::new(FakeState {
+        recv_events: VecDeque::from(events),
+        close_code,
+        ..FakeState::default()
+    }));
+    let guard =
+        SubscribeGuard::try_new(DhanEndpointType::MainFeed, instruments(10)).expect("inside cap");
+    let exit = run_connection(
+        fake(&st),
+        sup(DhanEndpointType::MainFeed, 0, t0()),
+        guard,
+        std::sync::Arc::new(RecordingSink::default()),
+        no_refresh(),
+    )
+    .await;
+    let connects = st.lock().expect("fake state").connects;
+    (exit, connects)
+}
+
+fn rejected(code: DisconnectCode) -> SocketEvent {
+    SocketEvent::Closed { code: Some(code) }
+}
+
+/// Dhan can say "too many" once per message it refused. The second one, read
+/// while closing the same connection, used up the park and the promised one
+/// re-dial never happened.
+#[tokio::test(start_paused = true)]
+async fn test_regression_a_repeated_rejection_on_one_connection_still_redials() {
+    for repeated in [
+        DisconnectCode::InstrumentsExceedLimit,
+        DisconnectCode::InvalidSecurityId,
+    ] {
+        let (exit, connects) = run_rejections(
+            vec![rejected(DisconnectCode::InstrumentsExceedLimit)],
+            Some(repeated),
+        )
+        .await;
+        assert_eq!(connects, 2, "the one re-dial happens");
+        // The script's terminator (810) ends the second connection.
+        assert_eq!(exit, ConnectionExit::Parked(ParkReason::FatalDisconnect));
+    }
+}
+
+/// A rejection on the SECOND connection still parks: the re-dial stays one.
+#[tokio::test(start_paused = true)]
+async fn a_rejection_on_the_next_connection_parks() {
+    let (exit, connects) = run_rejections(
+        vec![
+            rejected(DisconnectCode::InstrumentsExceedLimit),
+            rejected(DisconnectCode::InstrumentsExceedLimit),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(connects, 2);
+    assert_eq!(
+        exit,
+        ConnectionExit::Parked(ParkReason::SubscriptionRejected)
+    );
+}
+
+/// A worse code read while closing after a rejection still decides.
+#[tokio::test(start_paused = true)]
+async fn an_805_read_after_a_rejection_still_parks() {
+    let (exit, connects) = run_rejections(
+        vec![rejected(DisconnectCode::InstrumentsExceedLimit)],
+        Some(DisconnectCode::ExceededActiveConnections),
+    )
+    .await;
+    assert_eq!(connects, 1);
+    assert_eq!(exit, ConnectionExit::Parked(ParkReason::PoolOverflow));
+}
+
+/// Tops up a socket holding 250 instruments with 400 more and closes it with
+/// `code` in the gap after the first of the four top-up messages.
+async fn run_topup_closed_by(code: DisconnectCode) -> (ExtendOutcome, usize) {
+    let st = std::sync::Arc::new(Mutex::new(FakeState {
+        recv_events: VecDeque::from(vec![rejected(code)]),
+        recv_after_subscribes: VecDeque::from(vec![4]),
+        ..FakeState::default()
+    }));
+    let guard =
+        SubscribeGuard::try_new(DhanEndpointType::MainFeed, instruments(250)).expect("inside cap");
+    let (tx, rx) = tokio::sync::mpsc::channel(1);
+    let (ack_tx, mut ack_rx) = tokio::sync::oneshot::channel();
+    tx.send(LiveSubscriptionCommand::Extend {
+        more: instruments_from(250, 400),
+        ack: Some(ack_tx),
+    })
+    .await
+    .expect("channel open");
+    drop(tx);
+    let _exit = run_connection_with_commands(
+        fake(&st),
+        sup(DhanEndpointType::MainFeed, 0, t0()),
+        guard,
+        std::sync::Arc::new(RecordingSink::default()),
+        no_refresh(),
+        Some(rx),
+    )
+    .await;
+    let outcome = ack_rx.try_recv().expect("the top-up is answered");
+    let subscribes = st.lock().expect("fake state").subscribes;
+    (outcome, subscribes)
+}
+
+/// A socket that closes for good part-way through a top-up holds none of it,
+/// so the caller offers the set to another socket. It used to answer `Held`.
+#[tokio::test(start_paused = true)]
+async fn test_regression_a_topup_on_a_socket_that_parks_for_good_is_handed_back() {
+    let (outcome, subscribes) =
+        run_topup_closed_by(DisconnectCode::DataApiSubscriptionRequired).await;
+    assert_eq!(subscribes, 3 + 1, "the close landed inside the top-up");
+    assert_eq!(outcome, ExtendOutcome::Refused);
+    // A first 804 redials and an 805 comes back through the probe: `Held`.
+    for code in [
+        DisconnectCode::InstrumentsExceedLimit,
+        DisconnectCode::ExceededActiveConnections,
+    ] {
+        let (outcome, _) = run_topup_closed_by(code).await;
+        assert_eq!(outcome, ExtendOutcome::Held, "{code:?}");
+    }
+}
+
+#[test]
+fn test_interrupted_outcome_takes_the_added_set_back_only_from_a_parked_socket() {
+    let mut guard =
+        SubscribeGuard::try_new(DhanEndpointType::MainFeed, instruments(10)).expect("inside cap");
+    assert_eq!(
+        topup_audit::interrupted_outcome(&mut guard, 4, false),
+        ExtendOutcome::Held
+    );
+    assert_eq!(guard.len(), 10);
+    assert_eq!(
+        topup_audit::interrupted_outcome(&mut guard, 4, true),
+        ExtendOutcome::Refused
+    );
+    assert_eq!(guard.len(), 4);
+}

@@ -367,6 +367,16 @@ fn runtime_reject(reason: Option<&str>, built: bool) -> bool {
         || (built && r == "exit_without_position")
 }
 
+/// The price the chain worked out for an exit the runtime then sent late and
+/// booked at a worse one on purpose (`first_price_paise=N` in a row's reason).
+/// The report judges that price, and such a fill is not a finding. O(len).
+pub(super) fn late_exit_first_price(reason: Option<&str>) -> Option<i64> {
+    reason?.split(';').find_map(|part| {
+        let (key, paise) = part.split_once('=')?;
+        (key == crate::live_fill::LATE_EXIT_FIRST_PRICE_KEY).then(|| paise.parse().ok())?
+    })
+}
+
 /// The rows sorted the way the report groups them: by signal, then seq,
 /// time and event. O(rows log rows).
 fn sorted_rows(rows: &[EventRow]) -> Vec<&EventRow> {
@@ -412,9 +422,10 @@ fn classify(group: &[&EventRow]) -> Classified {
         .filter(|r| r.event == "fill")
         .filter_map(|r| r.fill_qty)
         .sum();
-    let stored_worse = group
-        .iter()
-        .any(|r| r.worse_than_model.as_deref() == Some("worse"));
+    let stored_worse = group.iter().any(|r| {
+        r.worse_than_model.as_deref() == Some("worse")
+            && late_exit_first_price(r.reason.as_deref()).is_none()
+    });
     let mut model_refused = false;
     let outcome = if fill_qty > 0 {
         if fill_qty < order_qty {
@@ -580,6 +591,10 @@ pub fn build_report(
             stored_worse,
         } = classify(group);
         let avg = fills.iter().rev().find_map(|f| f.avg_price_paise);
+        let judged = fills
+            .iter()
+            .find_map(|f| late_exit_first_price(f.reason.as_deref()))
+            .or(avg);
         let model = group.iter().find_map(|r| r.model_price_paise);
         counts.orders += 1;
         match outcome.as_str() {
@@ -618,7 +633,7 @@ pub fn build_report(
                 head.tick_paise,
                 order_qty,
                 fill_qty,
-                avg,
+                judged,
                 recheck,
             )
         } else {

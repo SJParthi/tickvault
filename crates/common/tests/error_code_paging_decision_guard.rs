@@ -6,21 +6,27 @@
 //! that a DECISION: a new code landed log-only silently, visible only by
 //! searching the cloud log within its retention.
 //!
-//! `every_error_code_is_alarmed_or_listed_log_only` makes it one. Every
-//! `ErrorCode::all()` variant's code string must either appear in
-//! `deploy/aws/terraform/*.tf` (an alarm, a filter pattern, or the DO step of
-//! a loss-group page) or be listed in `LOG_ONLY_CODES` below. A new code in
-//! neither fails the build, so its author decides. A listed code that becomes
-//! referenced by terraform, or is deleted, is stale and must leave the list.
+//! `every_error_code_is_filtered_or_decided` makes it one. Every
+//! `ErrorCode::all()` variant's code string must be in exactly one place:
+//! a CloudWatch filter `pattern` in `deploy/aws/terraform/*.tf`, or
+//! `NAMED_NOT_FILTERED` below (terraform names the code somewhere, but no
+//! filter reads it; each row says what pages instead, or why nothing does), or
+//! `LOG_ONLY_CODES`. A new code in none fails the build, so its author
+//! decides. A listed code that gets a filter, or is deleted, is stale and must
+//! leave the list.
+//!
+//! Until 2026-12-24 a code named only in a comment or in another alarm's
+//! description counted as decided; 30 codes had passed that way.
 //!
 //! This adds NO page and NO alarm; a digest page for unalarmed codes still
 //! needs a dated noise-lock row first (dhan-rest-only-noise-lock §3). The
 //! non-paging way to see these codes today is the logs MCP tool
 //! `list_novel_signatures`.
 //!
-//! HONEST LIMITS: "referenced by terraform" is a text match, so a code named
-//! only in a comment or an alarm description counts; it does not prove a
-//! filter matches the code. The seeded list below was recorded at guard
+//! HONEST LIMITS: a filter counts when its pattern names the code; whether a
+//! real line trips it is `crates/aws-lambdas/tests/alarm_end_to_end.rs`. A
+//! `NAMED_NOT_FILTERED` row proves its alarm or phone message exists, not that
+//! every line with that code reaches it. The seeded list below was recorded at guard
 //! creation as the codes then unreferenced, not individually reviewed: each
 //! is "log-only by the noise lock" until someone gives it a page.
 
@@ -28,7 +34,7 @@ use std::path::{Path, PathBuf};
 
 use tickvault_common::error_code::ErrorCode;
 
-/// Codes deliberately log-only (no terraform reference). Sorted, unique.
+/// Codes deliberately log-only. Sorted, unique.
 /// SHRINK FREELY; ADD only with a reason in the PR that adds the code.
 /// Seeded 2026-10-12 from the then-unreferenced set (89 codes).
 const LOG_ONLY_CODES: &[&str] = &[
@@ -153,6 +159,174 @@ const LOG_ONLY_CODES: &[&str] = &[
     "WS-SPILL-04",
 ];
 
+/// What reaches the owner for a code no filter reads.
+enum Pages {
+    /// The alarm `tv-<env>-<slug>`, which reads a counter, not the code.
+    Alarm(&'static str),
+    /// A `NotificationEvent` the app sends to the phone itself.
+    Message(&'static str),
+    /// Nothing: the line is in the log only.
+    No,
+}
+
+/// Codes terraform names in a comment or a description but no filter reads.
+/// Sorted, unique. Reviewed one by one 2026-12-24.
+const NAMED_NOT_FILTERED: &[(&str, Pages, &str)] = &[
+    (
+        "AGGREGATOR-SEAL-01",
+        Pages::Alarm("durability-sync-failing"),
+        "failed candle spill and dead-letter syncs are counted; a refused write is retried",
+    ),
+    (
+        "AUDIT-06",
+        Pages::Alarm("order-audit-chain-loss"),
+        "discarded and unwritten order audit rows are counted",
+    ),
+    (
+        "AUDIT-WS-01",
+        Pages::Alarm("audit-rows-lost"),
+        "failed socket and feed-gap audit writes are counted",
+    ),
+    (
+        "AUTH-GAP-01",
+        Pages::Message("TokenRenewalFailed"),
+        "the token manager sends it when renewal gives up; publish failures are log only",
+    ),
+    (
+        "AUTH-GAP-03",
+        Pages::Alarm("token-remaining-low"),
+        "a renewal on wake is the fix; the alarm fires only if the token still runs down",
+    ),
+    (
+        "BOOT-01",
+        Pages::Alarm("questdb-disconnected"),
+        "a slow database start; the alarm fires if it stays unreachable",
+    ),
+    (
+        "BOUNDARY-01",
+        Pages::No,
+        "its emitter was deleted 2026-07-17; the name is kept for old rows",
+    ),
+    (
+        "DATA-805",
+        Pages::Alarm("order-path-dropped"),
+        "order side only: orders refused during the 805 pause are counted; a parked \
+         price socket pages as dhan-socket-parked",
+    ),
+    (
+        "DH-904",
+        Pages::Alarm("order-path-dropped"),
+        "orders given up after the DH-904 retries are counted",
+    ),
+    (
+        "DH-905",
+        Pages::No,
+        "one refused order; on paper no order reaches the broker",
+    ),
+    (
+        "DH-906",
+        Pages::No,
+        "one refused order; on paper no order reaches the broker",
+    ),
+    (
+        "FEED-STALL-01",
+        Pages::No,
+        "its emitter was deleted with the Groww feed; the name is kept for old rows",
+    ),
+    (
+        "GAP-SEC-01",
+        Pages::Alarm("api-auth-failed"),
+        "refused logins are counted; 25 in 5 minutes page",
+    ),
+    (
+        "OMS-GAP-03",
+        Pages::Message("CircuitBreakerOpened"),
+        "the order runtime sends it when the breaker opens",
+    ),
+    (
+        "ORDER-EVT-02",
+        Pages::Alarm("order-path-dropped"),
+        "hollow order updates are counted",
+    ),
+    (
+        "ORDER-PNL-01",
+        Pages::Alarm("audit-rows-lost"),
+        "order-leg rows not written or dropped are counted",
+    ),
+    (
+        "ORPHAN-POSITION-01",
+        Pages::Message("OrphanPositionDetected"),
+        "the 15:40 position watchdog sends it",
+    ),
+    (
+        "RESILIENCE-01",
+        Pages::Message("DualInstanceDetected"),
+        "sent at boot when another copy holds the lock",
+    ),
+    (
+        "RESILIENCE-03",
+        Pages::Message("AuthenticationFailed"),
+        "a refused mint ends as the failed-login message",
+    ),
+    (
+        "RESOURCE-02",
+        Pages::No,
+        "an early memory warning; its alarm left 2026-11-11 (operator Quote 53), \
+         and the kill itself pages through PROC-01",
+    ),
+    (
+        "RISK-GAP-01",
+        Pages::Message("RiskHalt"),
+        "a risk halt is sent; a single refused order is log only",
+    ),
+    (
+        "SCOREBOARD-01",
+        Pages::No,
+        "a summary table; its alarm left 2026-11-11 (operator Quote 53), and the \
+         rows it sums page as audit-rows-lost",
+    ),
+    (
+        "STORAGE-GAP-01",
+        Pages::Alarm("market-data-refused"),
+        "refused market-data rows are counted",
+    ),
+    (
+        "STORAGE-GAP-03",
+        Pages::Alarm("audit-rows-lost"),
+        "refused, quarantined and unreplayed audit rows are counted",
+    ),
+    (
+        "STORAGE-GAP-04",
+        Pages::Alarm("cold-backup-failing"),
+        "failed uploads are counted; a kept partition is log only",
+    ),
+    (
+        "TELEGRAM-01",
+        Pages::Alarm("telegram-drops"),
+        "dropped messages are counted, and the alarm does not use the app's own sender",
+    ),
+    (
+        "TICK-CONSERVE-01",
+        Pages::No,
+        "the daily count check; the losses it can show page on their own counters",
+    ),
+    (
+        "TICK-SPILL-01",
+        Pages::Alarm("tick-spill-quarantined"),
+        "each file set aside is counted",
+    ),
+    (
+        "WAL-SUSPEND-01",
+        Pages::Alarm("questdb-wal-suspended"),
+        "the alarm reads the number of stuck tables",
+    ),
+    (
+        "WS-GAP-02",
+        Pages::Alarm("subscription-coverage-lost"),
+        "failed or short subscribes are counted; a healed one is log only",
+    ),
+];
+
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
@@ -181,15 +355,35 @@ fn text_references_code(text: &str, code: &str) -> bool {
     false
 }
 
-fn terraform_text() -> String {
+/// `line` without its comment. A `#` or `//` inside a quoted string is text.
+fn without_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let (mut quoted, mut escaped) = (false, false);
+    for (i, &b) in bytes.iter().enumerate() {
+        match b {
+            _ if escaped => escaped = false,
+            b'\\' if quoted => escaped = true,
+            b'"' => quoted = !quoted,
+            b'#' if !quoted => return &line[..i],
+            b'/' if !quoted && bytes.get(i + 1) == Some(&b'/') => return &line[..i],
+            _ => {}
+        }
+    }
+    line
+}
+
+/// Every terraform file, comments removed.
+fn terraform_code() -> String {
     let dir = repo_root().join("deploy/aws/terraform");
     let mut out = String::new();
     let mut n = 0;
     for entry in std::fs::read_dir(&dir).expect("terraform dir").flatten() {
         let p = entry.path();
         if p.extension().is_some_and(|e| e == "tf") {
-            out.push_str(&std::fs::read_to_string(&p).expect("tf readable"));
-            out.push('\n');
+            for line in std::fs::read_to_string(&p).expect("tf readable").lines() {
+                out.push_str(without_comment(line));
+                out.push('\n');
+            }
             n += 1;
         }
     }
@@ -197,8 +391,20 @@ fn terraform_text() -> String {
     out
 }
 
+/// The `pattern = "..."` lines: the only text that makes a log line page.
+fn filter_patterns(code: &str) -> String {
+    code.lines()
+        .map(str::trim)
+        .filter(|l| {
+            l.strip_prefix("pattern")
+                .is_some_and(|rest| rest.trim_start().starts_with('='))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 #[test]
-fn every_error_code_is_alarmed_or_listed_log_only() {
+fn every_error_code_is_filtered_or_decided() {
     let mut sorted = LOG_ONLY_CODES.to_vec();
     sorted.sort_unstable();
     sorted.dedup();
@@ -206,42 +412,107 @@ fn every_error_code_is_alarmed_or_listed_log_only() {
         sorted, LOG_ONLY_CODES,
         "LOG_ONLY_CODES must be sorted and unique"
     );
+    let named: Vec<&str> = NAMED_NOT_FILTERED.iter().map(|(c, ..)| *c).collect();
+    let mut sorted = named.clone();
+    sorted.sort_unstable();
+    sorted.dedup();
+    assert_eq!(
+        sorted, named,
+        "NAMED_NOT_FILTERED must be sorted and unique"
+    );
 
-    let tf = terraform_text();
+    let patterns = filter_patterns(&terraform_code());
     let all: Vec<&str> = ErrorCode::all().iter().map(|c| c.code_str()).collect();
     assert!(all.len() > 100, "only {} error codes", all.len());
-
-    let referenced: Vec<&str> = all
+    let filtered: Vec<&str> = all
         .iter()
         .copied()
-        .filter(|c| text_references_code(&tf, c))
+        .filter(|c| text_references_code(&patterns, c))
         .collect();
-    // Anti-vacuity: the alarmed set is real.
+    // Anti-vacuity: the filtered set is real.
     assert!(
-        referenced.len() > 20,
-        "only {} codes referenced by terraform; the matcher is broken",
-        referenced.len()
+        filtered.len() >= 18,
+        "only {} codes have a filter; the matcher is broken or a page was removed",
+        filtered.len()
     );
 
-    let undecided: Vec<&str> = all
+    for code in &all {
+        let places = usize::from(filtered.contains(code))
+            + usize::from(LOG_ONLY_CODES.contains(code))
+            + usize::from(named.contains(code));
+        assert_eq!(
+            places, 1,
+            "error code {code} must be in exactly one place: a filter pattern, \
+             NAMED_NOT_FILTERED or LOG_ONLY_CODES (found in {places}). A new code \
+             goes to LOG_ONLY_CODES (the noise-lock default), or gets a filter after \
+             a dated noise-lock row; a listed code that got a filter leaves its list."
+        );
+    }
+    let stale: Vec<&&str> = LOG_ONLY_CODES
         .iter()
-        .copied()
-        .filter(|c| !referenced.contains(c) && !LOG_ONLY_CODES.contains(c))
-        .collect();
-    assert!(
-        undecided.is_empty(),
-        "error code(s) {undecided:?} have no terraform alarm or filter and are not in LOG_ONLY_CODES. Decide: add the code to LOG_ONLY_CODES (it stays log-only, the noise-lock default), or give it an alarm after a dated noise-lock row."
-    );
-
-    let stale: Vec<&str> = LOG_ONLY_CODES
-        .iter()
-        .copied()
-        .filter(|c| !all.contains(c) || referenced.contains(c))
+        .chain(&named)
+        .filter(|c| !all.contains(c))
         .collect();
     assert!(
         stale.is_empty(),
-        "STALE LOG_ONLY_CODES row(s) {stale:?}: the code was deleted, or terraform now references it. Remove the row in the same PR."
+        "listed code(s) that no longer exist: {stale:?}"
     );
+}
+
+/// A `NAMED_NOT_FILTERED` row must point at a page that is really there.
+#[test]
+fn every_named_code_points_at_a_page_that_exists() {
+    let tf = terraform_code();
+    let mut sources = String::new();
+    for file in [
+        "crates/app/src/dhan_rest_stack.rs",
+        "crates/app/src/order_observability.rs",
+        "crates/app/src/orphan_position_watchdog_boot.rs",
+        "crates/core/src/auth/token_manager.rs",
+    ] {
+        sources.push_str(&std::fs::read_to_string(repo_root().join(file)).expect("source"));
+    }
+    for (code, pages, why) in NAMED_NOT_FILTERED {
+        assert!(why.len() > 20, "{code}: say why");
+        match pages {
+            Pages::Alarm(slug) => assert!(
+                tf.contains(&format!("\"tv-${{var.environment}}-{slug}\"")),
+                "{code}: no alarm tv-<env>-{slug}"
+            ),
+            Pages::Message(event) => assert!(
+                sources.contains(&format!("NotificationEvent::{event}")),
+                "{code}: nothing sends NotificationEvent::{event}"
+            ),
+            Pages::No => {}
+        }
+    }
+}
+
+/// Only a pattern decides: not a comment, not a description, not a name that
+/// merely starts with `pattern`.
+#[test]
+fn only_a_filter_pattern_counts() {
+    let tf = concat!(
+        "# WS-GAP-01 is named in a comment\n",
+        "alarm_description = \"see WS-GAP-02 # not a comment\"\n",
+        "pattern_note = \"WS-GAP-03\"\n",
+        "pattern = \"{ $.code = \\\"WS-GAP-04\\\" }\" # and WS-GAP-05\n",
+    );
+    let code: String = tf
+        .lines()
+        .map(|l| format!("{}\n", without_comment(l)))
+        .collect();
+    assert!(code.contains("WS-GAP-02 # not a comment"));
+    let patterns = filter_patterns(&code);
+    for (code, want) in [
+        ("WS-GAP-01", false),
+        ("WS-GAP-02", false),
+        ("WS-GAP-03", false),
+        ("WS-GAP-04", true),
+        ("WS-GAP-05", false),
+    ] {
+        assert_eq!(text_references_code(&patterns, code), want, "{code}");
+    }
 }
 
 #[test]

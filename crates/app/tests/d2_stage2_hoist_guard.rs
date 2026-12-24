@@ -110,6 +110,13 @@ fn single_shared_infra_construction() {
         1,
         "the single `axum::serve` bind must live inside build_shared_infra."
     );
+    // 2026-12-24: on the API's own low-priority thread, never as a task on the
+    // main runtime (behaviour: `api_flood_isolation.rs`).
+    assert!(
+        builder_body.contains("api_runtime::spawn_api_server(listener, serve)"),
+        "the API must be served from its own runtime, so a request flood does \
+         not share workers with the database writers."
+    );
 
     // The seal-writer is spawned exactly once, inside the builder (stage-3
     // dead-WS sweep, 2026-07-17: the tick-aggregator spawn pin retired with

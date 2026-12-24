@@ -769,6 +769,7 @@ fn record_rename(table: &str, target: &str) {
 
 /// Run one statement; `Some(body)` on 2xx, `None` on anything else.
 async fn exec(client: &Client, base_url: &str, sql: &str) -> Option<String> {
+    crate::boot_progress::note();
     match client.get(base_url).query(&[("query", sql)]).send().await {
         Ok(resp) if resp.status().is_success() => resp.text().await.ok(),
         Ok(resp) => {

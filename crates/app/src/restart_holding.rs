@@ -14,19 +14,25 @@
 //!    ([`parse_note`]), and the stored ticks since the entry say whether one
 //!    of them was passed meanwhile ([`Seen`]);
 //! 4. orders the old process never finished get one closing row, and a lost
-//!    exit is handed to the chain to send again.
+//!    exit is handed to the chain to send again: one with no last row, one a
+//!    clean stop cut off ([`PROCESS_SHUTDOWN`]), and one an earlier start
+//!    promised and never got filled ([`owed_keep`]).
 //!
 //! Everything here runs once per start (or at a daily reset), never per tick:
-//! O(today's order rows) plus one QuestDB read of `ticks` per held trade,
-//! which scans every instrument's ticks since the entry on the server
-//! (`security_id` is not indexed). PAPER ONLY.
+//! O(today's order rows) plus one QuestDB read each of `ticks` and
+//! `tick_quotes` per held trade, which scans every instrument's rows since
+//! the entry on the server (`security_id` is not indexed). PAPER ONLY.
 //!
 //! # What it cannot see
 //!
 //! No packet is captured while the app is down. A stop touched in that hole
 //! is found only if the price is still beyond it, or if it set a new low or
 //! high of the DAY (the vendor sends the day's low and high with every
-//! packet). Trails, break-even moves and time exits are not kept here.
+//! packet). Prices still in a spill file are not in the tables: the chain
+//! judges the ones it saw itself since the start, and `look_back` names a
+//! trade whose earlier ones may still be on disk. On a day whose `tick_quotes`
+//! rows are kept in the raw recording only, it says so too. Trails, break-even moves
+//! and time exits are not kept here.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -35,13 +41,20 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use chrono::NaiveDate;
+use tickvault_common::constants::IST_UTC_OFFSET_NANOS;
 use tickvault_common::error_code::ErrorCode;
 use tickvault_common::types::ExchangeSegment;
+use tickvault_storage::audit_spill::AuditSpillTable;
 use tickvault_storage::live_order_events_persistence::{
     LIVE_ORDER_EVENTS_FEED_DHAN, LIVE_ORDER_EVENTS_SYMBOL_NA, LiveOrderEvent, LiveOrderEventKind,
     LiveOrderMode, LiveOrderSide,
 };
+use tickvault_storage::ltt_correction::ist_day_date;
 use tickvault_storage::off_worker::off_worker;
+use tickvault_storage::raw_only::{RawOnlyTable, kept_since};
+use tickvault_storage::tick_persistence::TICK_SPILL_DIR;
+use tickvault_storage::tick_quotes_persistence::TICK_QUOTES_TABLE;
+use tickvault_storage::tick_spill_replay::list_spill_files;
 use tickvault_trading::brutex_host::InstrumentKey;
 use tickvault_trading::brutex_host::strike_rule::ContractRule;
 use tickvault_trading::brutex_host::worst_fill::rupees_to_paise;
@@ -49,6 +62,7 @@ use tickvault_trading::safety_state::{SafetyLoadOutcome, TradingSafetyState, loa
 use tokio::sync::mpsc;
 use tracing::{error, info, warn};
 
+use crate::live_fill::event_loss::note_event_row_dropped;
 use crate::live_fill_report::recheck::ts_text;
 use crate::live_fill_report::rows::{self, EventRow};
 
@@ -67,6 +81,11 @@ pub const REASON_HELD_ONLY: &str = "restart_held_contract_only";
 /// Reject reason of an order the old process never finished. The daily report
 /// counts it as `orphaned_by_restart`.
 pub const REASON_LOST: &str = "lost_in_restart";
+/// How the Reject reason of an order a clean stop cut off ends: the chain's
+/// `skip:process_shutdown` and the runtime's `<refusal>;process_shutdown`.
+pub const PROCESS_SHUTDOWN: &str = "process_shutdown";
+/// How the note of an exit the chain owes after a restart starts.
+const RESENT_NOTE: &str = "restart:";
 
 /// How long a book that differs, or an unfinished order, may still be rows on
 /// their way (a spill file, the database's own queue) before it counts.
@@ -122,7 +141,20 @@ impl OwedWhy {
         }
     }
 
-    const fn missed(self) -> Self {
+    /// Whether the exit always closes the whole trade.
+    fn closes_all(why: &str) -> bool {
+        [
+            Self::Stop,
+            Self::Target,
+            Self::MissedStop,
+            Self::MissedTarget,
+            Self::SquareOff,
+        ]
+        .iter()
+        .any(|w| w.as_str() == why)
+    }
+
+    pub(crate) const fn missed(self) -> Self {
         match self {
             Self::Stop => Self::MissedStop,
             Self::Target => Self::MissedTarget,
@@ -323,7 +355,7 @@ pub fn entry_note(stop: f64, target: f64, intent_id: u64) -> String {
 #[must_use]
 pub fn exit_note(owed: Option<OwedWhy>, intent_id: u64) -> String {
     match owed {
-        Some(w) => format!("restart:{}", w.as_str()),
+        Some(w) => format!("{RESENT_NOTE}{}", w.as_str()),
         None => format!("strategy;intent={intent_id}"),
     }
 }
@@ -334,7 +366,7 @@ pub fn parse_note(reason: Option<&str>) -> OrderNote {
     let Some(text) = reason else {
         return OrderNote::Unknown;
     };
-    if text.starts_with("strategy;") || text.starts_with("restart:") {
+    if text.starts_with("strategy;") || text.starts_with(RESENT_NOTE) {
         return OrderNote::Exit;
     }
     if !text.starts_with("stop=") {
@@ -418,6 +450,9 @@ pub struct DayRecords {
     pub net: BTreeMap<InstrumentKey, i64>,
     pub open: BTreeMap<InstrumentKey, TradeRecord>,
     pub lost: Vec<LostOrder>,
+    /// Shares that should remain of an open trade after the exits earlier
+    /// processes asked for and never finished; see [`owed_keep`].
+    pub owed_keep: BTreeMap<InstrumentKey, i64>,
     /// Fill rows whose instrument, side or quantity could not be read.
     pub unreadable: usize,
 }
@@ -457,6 +492,79 @@ fn signed_qty(side: &str, qty: i64) -> Option<i64> {
     }
 }
 
+/// Whether a Reject reason says the process stopped under the order, not that
+/// the order was refused: a clean stop, or a later start's closing row.
+fn cut_by_a_stop(reason: Option<&str>) -> bool {
+    reason.is_some_and(|r| r == REASON_LOST || r.ends_with(PROCESS_SHUTDOWN))
+}
+
+/// The shares that should remain of the open trade `t` (`net` signed shares
+/// now) after the exits asked for since it opened and never finished, or
+/// `None` when none is owed. `cut_at(signal)` is when a stop cut that order
+/// off (`i64::MAX`: it has no last row at all), `None` for one that ended.
+///
+/// * A strategy's exit counts when a stop cut it off, less what later exits of
+///   the trade closed: those a start sent again for it, and any after the row
+///   that closed it.
+/// * One a start sent again (note `restart:`) was asked until the trade was
+///   closed, so it counts whatever its last row says.
+///
+/// O(exits x exit fills of the trade); cold.
+fn owed_keep(
+    (key, t): (InstrumentKey, &TradeRecord),
+    net: i64,
+    decisions: &BTreeMap<i64, &EventRow>,
+    fills: &[&EventRow],
+    cut_at: impl Fn(i64) -> Option<i64>,
+) -> Option<i64> {
+    // The shares an exit row of this trade closes.
+    let closes = |r: &EventRow, qty: i64| {
+        signed_qty(&r.side, qty)
+            .filter(|q| q.signum() == -net.signum() && key_of(r) == Some(key))
+            .map(i64::saturating_abs)
+    };
+    let resent = |signal: i64| {
+        decisions
+            .get(&signal)
+            .and_then(|d| d.reason.as_deref()?.strip_prefix(RESENT_NOTE))
+            .map(|rest| rest.split(';').next().unwrap_or(rest))
+    };
+    let closed: Vec<(i64, i64, i64)> = fills
+        .iter()
+        .filter(|f| f.signal_id > t.signal_id)
+        .filter_map(|f| Some((f.signal_id, f.ts_ns, closes(f, f.fill_qty?)?)))
+        .collect();
+    let size = net.saturating_abs();
+    let mut keep = size;
+    let mut lost = 0i64;
+    for (signal, d) in decisions.range(t.signal_id.saturating_add(1)..) {
+        if parse_note(d.reason.as_deref()) != OrderNote::Exit || key_of(d) != Some(key) {
+            continue;
+        }
+        let why = resent(*signal);
+        if why.is_some_and(OwedWhy::closes_all) {
+            keep = 0;
+            continue;
+        }
+        let Some(qty) = closes(d, d.qty) else {
+            continue; // refused before its size was known
+        };
+        if why.is_some() {
+            let since = closed.iter().filter(|c| c.1 > d.ts_ns);
+            let held_then = since.fold(size, |a, c| a.saturating_add(c.2));
+            keep = keep.min(held_then.saturating_sub(qty).max(0));
+        } else if let Some(cut) = cut_at(*signal) {
+            let done = closed
+                .iter()
+                .filter(|c| c.1 > cut || (c.0 > *signal && resent(c.0).is_some()))
+                .fold(0i64, |a, c| a.saturating_add(c.2));
+            lost = lost.saturating_add(qty.saturating_sub(done).max(0));
+        }
+    }
+    keep = keep.min(size.saturating_sub(lost).max(0));
+    (keep < size).then_some(keep)
+}
+
 /// Adds up the day's rows. Fills and decisions stamped after `upto_ns` belong
 /// to the process that is starting and are left out. O(rows log rows).
 #[must_use]
@@ -464,6 +572,7 @@ pub fn read_records(rows: &[EventRow], upto_ns: i64) -> DayRecords {
     let mut decisions: BTreeMap<i64, &EventRow> = BTreeMap::new();
     let mut last_seq: BTreeMap<i64, i64> = BTreeMap::new();
     let mut finished: BTreeSet<i64> = BTreeSet::new();
+    let mut cut: BTreeMap<i64, i64> = BTreeMap::new();
     let mut fills: Vec<&EventRow> = Vec::new();
     for r in rows {
         let seq = last_seq.entry(r.signal_id).or_insert(r.seq);
@@ -480,6 +589,9 @@ pub fn read_records(rows: &[EventRow], upto_ns: i64) -> DayRecords {
             }
             "reject" | "cancel" => {
                 finished.insert(r.signal_id);
+                if r.event == "reject" && cut_by_a_stop(r.reason.as_deref()) {
+                    cut.insert(r.signal_id, r.ts_ns);
+                }
             }
             _ => {}
         }
@@ -493,7 +605,7 @@ pub fn read_records(rows: &[EventRow], upto_ns: i64) -> DayRecords {
             .saturating_add(1)
     };
     let mut out = DayRecords::default();
-    for f in fills {
+    for &f in &fills {
         let qty = f.fill_qty.and_then(|q| signed_qty(&f.side, q));
         let (Some(key), Some(q)) = (key_of(f), qty) else {
             out.unreadable += 1;
@@ -544,6 +656,18 @@ pub fn read_records(rows: &[EventRow], upto_ns: i64) -> DayRecords {
             t.target_paise = target.or(t.target_paise);
         }
     }
+    let cut_at = |signal: i64| match cut.get(&signal) {
+        // Its Fill row came later than its closing row: it did end.
+        Some(_) if fills.iter().any(|f| f.signal_id == signal) => None,
+        Some(at) => Some(*at),
+        None => (!finished.contains(&signal)).then_some(i64::MAX),
+    };
+    for (key, t) in &out.open {
+        let net = out.net.get(key).copied().unwrap_or(0);
+        if let Some(keep) = owed_keep((*key, t), net, &decisions, &fills, cut_at) {
+            out.owed_keep.insert(*key, keep);
+        }
+    }
     out.lost = decisions
         .into_iter()
         .filter(|(signal, _)| !finished.contains(signal))
@@ -583,44 +707,66 @@ pub fn compare(held: &[HeldPosition], rec: &DayRecords) -> Result<(), String> {
     Ok(())
 }
 
-/// The levels of every held trade whose rows hold the same direction, and an
-/// owed exit for each exit of THIS trade the old process lost (decided after
-/// the order that opened it: signal ids rise with time across starts). A lost
-/// exit is owed only when the trade's own rows add up to the book, whatever
-/// the other instruments say. O(held × lost).
+/// The order that opened the trade `h` still holds: from today's Fill rows
+/// when they hold the same direction. Else the newest entry on that contract
+/// and side with no last row: a process killed right after it booked a fill
+/// has the shares in its book and no Fill row. O(lost), one clone.
+#[must_use]
+fn trade_of(h: &HeldPosition, rec: &DayRecords) -> Option<TradeRecord> {
+    let way = h.net_shares.signum();
+    let same_way = rec.net.get(&h.key).is_some_and(|n| n.signum() == way);
+    if let Some(t) = rec.open.get(&h.key).filter(|_| same_way) {
+        return Some(t.clone());
+    }
+    rec.lost.iter().rev().find_map(|l| {
+        let d = &l.decision;
+        let OrderNote::Entry {
+            stop_paise,
+            target_paise,
+        } = l.note
+        else {
+            return None;
+        };
+        if key_of(d) != Some(h.key) || signed_qty(&d.side, d.qty)?.signum() != way {
+            return None;
+        }
+        Some(TradeRecord {
+            signal_id: d.signal_id,
+            next_seq: l.next_seq,
+            recipe: d.recipe.clone(),
+            recipe_version: d.recipe_version,
+            symbol: d.symbol.clone(),
+            levels_since_ns: d.ts_ns,
+            stop_paise,
+            target_paise,
+            contract: terms_of(d),
+            by_rule: parse_rule_note(d.reason.as_deref()),
+        })
+    })
+}
+
+/// The levels of every held trade whose opening order is known
+/// ([`trade_of`]), and an owed exit for the exits of THIS trade earlier
+/// processes never finished (decided after the order that opened it: signal
+/// ids rise with time across starts). An exit is owed only when the trade's
+/// own rows add up to the book, whatever the other instruments say.
+/// O(held × lost).
 #[must_use]
 pub fn levels_for(held: &[HeldPosition], rec: &DayRecords) -> Vec<TradeLevels> {
     held.iter()
         .filter(|h| h.net_shares != 0)
         .map(|h| {
-            let same_way = rec
-                .net
-                .get(&h.key)
-                .is_some_and(|n| n.signum() == h.net_shares.signum());
-            let t = rec.open.get(&h.key).filter(|_| same_way);
-            let size = h.net_shares.saturating_abs();
+            let t = trade_of(h, rec);
             let agrees = rec.unreadable == 0 && rec.net.get(&h.key) == Some(&h.net_shares);
-            let lost: i64 = rec
-                .lost
-                .iter()
-                .filter(|l| agrees && l.note == OrderNote::Exit)
-                .filter(|l| t.is_some_and(|t| l.decision.signal_id > t.signal_id))
-                .filter(|l| key_of(&l.decision) == Some(h.key))
-                .filter_map(|l| signed_qty(&l.decision.side, l.decision.qty))
-                .filter(|q| q.signum() == -h.net_shares.signum())
-                .fold(0i64, |a, q| a.saturating_add(q.saturating_abs()));
+            let owed = rec.owed_keep.get(&h.key).filter(|_| agrees);
             TradeLevels {
                 key: h.key,
-                stop_paise: t.and_then(|t| t.stop_paise),
-                target_paise: t.and_then(|t| t.target_paise),
-                owed: if lost > 0 {
-                    Some((OwedWhy::LostExit, size.saturating_sub(lost).max(0)))
-                } else {
-                    None
-                },
-                opened_by: t.map(|t| (t.recipe.clone(), t.recipe_version)),
-                contract: t.and_then(|t| t.contract.clone()),
-                by_rule: t.and_then(|t| t.by_rule),
+                stop_paise: t.as_ref().and_then(|t| t.stop_paise),
+                target_paise: t.as_ref().and_then(|t| t.target_paise),
+                owed: owed.map(|keep| (OwedWhy::LostExit, *keep)),
+                opened_by: t.as_ref().map(|t| (t.recipe.clone(), t.recipe_version)),
+                contract: t.as_ref().and_then(|t| t.contract.clone()),
+                by_rule: t.as_ref().and_then(|t| t.by_rule),
             }
         })
         .collect()
@@ -635,19 +781,107 @@ pub enum Step {
     Wait(String, Option<Box<DayRecords>>),
 }
 
-/// Judges one read taken `age_secs` after the start. An order with no last
-/// row counts as lost only after [`SETTLE_SECS`]: its row may still be in a
-/// spill file. O(rows log rows).
+/// Judges one read taken `settled_secs` into the wait for late rows
+/// ([`SettleClock`]). An order with no last row counts as lost only after
+/// [`SETTLE_SECS`]: its row may still be in a spill file. O(rows log rows).
 #[must_use]
-pub fn judge(rows: &[EventRow], held: &[HeldPosition], boot_ist_ns: i64, age_secs: u64) -> Step {
+pub fn judge(
+    rows: &[EventRow],
+    held: &[HeldPosition],
+    boot_ist_ns: i64,
+    settled_secs: u64,
+) -> Step {
     let rec = Box::new(read_records(rows, boot_ist_ns));
     if let Err(why) = compare(held, &rec) {
         return Step::Wait(why, Some(rec));
     }
-    if !rec.lost.is_empty() && age_secs < SETTLE_SECS {
+    if !rec.lost.is_empty() && settled_secs < SETTLE_SECS {
         return Step::Wait("order rows may still be on their way".to_owned(), Some(rec));
     }
     Step::Ready(rec)
+}
+
+/// The wait for late rows: from the first read that worked, and again from
+/// each read made while order rows still wait on disk. Counted from the start
+/// of the process, a database down for longer than the wait made its first
+/// good read look settled, and orders whose fills were still in a spill file
+/// were written down as lost.
+#[derive(Debug, Default)]
+struct SettleClock(Option<tokio::time::Instant>);
+
+impl SettleClock {
+    /// One good read begun at `now`: the seconds waited so far. O(1).
+    fn on_read(&mut self, now: tokio::time::Instant, rows_on_disk: bool) -> u64 {
+        let from = match self.0 {
+            Some(from) if !rows_on_disk => from,
+            _ => now,
+        };
+        self.0 = Some(from);
+        now.saturating_duration_since(from).as_secs()
+    }
+}
+
+/// Seconds until the next read: slow once [`SETTLE_SECS`] of the start are
+/// over, except while late rows are still given their wait (`settled_secs`,
+/// [`SettleClock`]) and none of them is on disk any more. O(1).
+const fn next_read_secs(age_secs: u64, settled_secs: u64, rows_on_disk: bool) -> u64 {
+    if age_secs >= SETTLE_SECS && (settled_secs >= SETTLE_SECS || rows_on_disk) {
+        POLL_SLOW_SECS
+    } else {
+        POLL_FAST_SECS
+    }
+}
+
+/// What the check does after one read.
+#[derive(Debug, PartialEq, Eq)]
+enum Act {
+    Wait,
+    Finish(Box<DayRecords>),
+    /// Entries stay blocked; the chain gets what the rows give so far.
+    Tell {
+        rec: Box<DayRecords>,
+        matched: bool,
+        /// Set once per start: why the book and the rows differ.
+        differs: Option<String>,
+    },
+}
+
+/// What this start's check has told so far.
+#[derive(Debug, Default)]
+struct Told {
+    differs: bool,
+    levels: Option<Vec<TradeLevels>>,
+}
+
+impl Told {
+    /// Judges one step taken `age_secs` after the start. Past [`SETTLE_SECS`]
+    /// a difference is told once, and the levels again whenever a later read
+    /// gives other ones: a trade whose rows came back keeps its stop although
+    /// another trade never agrees. O(held × lost).
+    fn next(&mut self, step: Step, held: &[HeldPosition], age_secs: u64) -> Act {
+        let (why, rec) = match step {
+            Step::Ready(rec) => return Act::Finish(rec),
+            Step::Wait(why, rec) => (why, rec),
+        };
+        if age_secs < SETTLE_SECS || (rec.is_none() && self.levels.is_some()) {
+            return Act::Wait;
+        }
+        let matched = rec.as_ref().is_some_and(|r| compare(held, r).is_ok());
+        let rec = rec.unwrap_or_default();
+        let levels = levels_for(held, &rec);
+        let differs = (!matched && !self.differs).then_some(why);
+        let told = self.levels.as_deref().unwrap_or_default();
+        if differs.is_none() && told == levels {
+            return Act::Wait;
+        }
+        self.differs |= !matched;
+        self.levels = Some(levels);
+        Act::Tell {
+            rec,
+            matched,
+            differs,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -676,13 +910,68 @@ pub fn passed(
     }
 }
 
+/// The day's low and high as the vendor sent them with each packet since a
+/// moment: the first and the furthest.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct DayRange {
+    first_low: Option<i64>,
+    min_low: Option<i64>,
+    first_high: Option<i64>,
+    max_high: Option<i64>,
+}
+
+impl DayRange {
+    /// The day low and high set after that moment: only one beyond the first
+    /// seen proves the price was there since.
+    fn moved(&self) -> (Option<i64>, Option<i64>) {
+        (
+            self.min_low
+                .filter(|now| self.first_low.is_some_and(|first| *now < first)),
+            self.max_high
+                .filter(|now| self.first_high.is_some_and(|first| *now > first)),
+        )
+    }
+}
+
+fn lowest(all: impl IntoIterator<Item = Option<i64>>) -> Option<i64> {
+    all.into_iter().flatten().min()
+}
+
+fn highest(all: impl IntoIterator<Item = Option<i64>>) -> Option<i64> {
+    all.into_iter().flatten().max()
+}
+
 /// The price range one instrument is known to have traded in since a moment.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Seen {
     pub low_paise: Option<i64>,
     pub high_paise: Option<i64>,
-    /// Trade second of the newest tick, IST epoch seconds.
+    /// Second of the newest row, IST epoch seconds.
     pub newest_secs: Option<i64>,
+    day: DayRange,
+}
+
+impl Seen {
+    /// Both ranges of one instrument since the same moment, read from two
+    /// tables. The day's low only falls, so of the two first ones the higher
+    /// was the day's low at some time since that moment, and one below it was
+    /// set after (the high mirrored).
+    #[must_use]
+    pub fn and(self, other: Self) -> Self {
+        let day = DayRange {
+            first_low: highest([self.day.first_low, other.day.first_low]),
+            min_low: lowest([self.day.min_low, other.day.min_low]),
+            first_high: lowest([self.day.first_high, other.day.first_high]),
+            max_high: highest([self.day.max_high, other.day.max_high]),
+        };
+        let (new_low, new_high) = day.moved();
+        Self {
+            low_paise: lowest([self.low_paise, other.low_paise, new_low]),
+            high_paise: highest([self.high_paise, other.high_paise, new_high]),
+            newest_secs: highest([self.newest_secs, other.newest_secs]),
+            day,
+        }
+    }
 }
 
 /// The look-back query over `ticks` after `from_secs`. Besides the traded
@@ -700,7 +989,24 @@ pub fn look_back_sql(security_id: u64, segment: ExchangeSegment, from_secs: i64)
     )
 }
 
-/// Reads the [`look_back_sql`] reply. No tick gives an empty range.
+/// The same over `tick_quotes`, where a packet goes whose trade is more than
+/// 2 s old when it arrives: for an option that trades rarely, all of them. `ts`
+/// there is the arrival, so its price counts only when the trade itself was
+/// after `from_secs`; the day's low and high count as they came. Pure.
+#[must_use]
+pub fn look_back_quotes_sql(security_id: u64, segment: ExchangeSegment, from_secs: i64) -> String {
+    let from = ts_text(from_secs);
+    let traded = format!("CASE WHEN exchange_timestamp > '{from}' THEN ltp END");
+    format!(
+        "SELECT min({traded}), max({traded}), first(low), min(low), first(high), max(high), \
+         max(ts) FROM {TICK_QUOTES_TABLE} WHERE security_id = {security_id} \
+         AND segment = '{}' AND feed = 'dhan' AND ts > '{from}'",
+        segment.as_str()
+    )
+}
+
+/// Reads the reply of [`look_back_sql`] or [`look_back_quotes_sql`]. No tick
+/// gives an empty range.
 ///
 /// # Errors
 /// The body is not the reply of that query.
@@ -719,11 +1025,17 @@ pub fn parse_look_back(body: &str) -> Result<Seen, String> {
             .and_then(serde_json::Value::as_f64)
             .and_then(|p| rupees_to_paise(p).ok())
     };
-    let new_low = paise(3).filter(|now| paise(2).is_some_and(|first| *now < first));
-    let new_high = paise(5).filter(|now| paise(4).is_some_and(|first| *now > first));
+    let day = DayRange {
+        first_low: paise(2),
+        min_low: paise(3),
+        first_high: paise(4),
+        max_high: paise(5),
+    };
+    let (new_low, new_high) = day.moved();
     Ok(Seen {
-        low_paise: [paise(0), new_low].into_iter().flatten().min(),
-        high_paise: [paise(1), new_high].into_iter().flatten().max(),
+        low_paise: lowest([paise(0), new_low]),
+        high_paise: highest([paise(1), new_high]),
+        day,
         newest_secs: row
             .get(6)
             .and_then(rows::parse_ts_nanos)
@@ -753,6 +1065,48 @@ async fn read_look_back(exec_url: &str, sql: &str) -> Result<Seen, String> {
         .await
         .map_err(|_| "timeout".to_owned())??;
     parse_look_back(&body)
+}
+
+/// Reads both tables ([`look_back_sql`], [`look_back_quotes_sql`]). When only
+/// `tick_quotes` cannot be read, the range of `ticks` and why.
+async fn read_both(
+    exec_url: &str,
+    (security_id, segment): (u64, ExchangeSegment),
+    from_secs: i64,
+) -> Result<(Seen, Option<String>), String> {
+    let sql = look_back_sql(security_id, segment, from_secs);
+    let ticks = read_look_back(exec_url, &sql).await?;
+    let sql = look_back_quotes_sql(security_id, segment, from_secs);
+    Ok(match read_look_back(exec_url, &sql).await {
+        Ok(quotes) => (ticks.and(quotes), None),
+        Err(e) => (ticks, Some(e)),
+    })
+}
+
+/// Whether tick spill files last written since `since_ist_ns` wait in `dir`:
+/// prices of that time are then not all in the tables. A file whose time
+/// cannot be read counts. O(files).
+fn prices_on_disk(dir: &Path, since_ist_ns: i64) -> bool {
+    let since_utc = since_ist_ns.saturating_sub(IST_UTC_OFFSET_NANOS);
+    list_spill_files(dir).iter().any(|f| {
+        std::fs::metadata(f)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .is_none_or(|d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX) >= since_utc)
+    })
+}
+
+/// Whether the database leaves out `tick_quotes` rows of the IST day holding
+/// `ist_secs`. A record that cannot be read counts as yes. One small file
+/// read, cold.
+fn quotes_left_out(ist_secs: i64) -> bool {
+    ist_day_date(ist_secs.div_euclid(SECS_PER_DAY)).is_none_or(|day| {
+        !matches!(
+            off_worker(|| kept_since(RawOnlyTable::TickQuotes, day)),
+            Ok(None)
+        )
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -865,7 +1219,7 @@ pub fn restored_row(
         h.net_shares,
     );
     row.avg_price_paise = h.avg_paise;
-    if let Some(t) = rec.open.get(&h.key) {
+    if let Some(t) = trade_of(h, rec) {
         row.signal_id = t.signal_id;
         row.seq = i32::try_from(t.next_seq).unwrap_or(i32::MAX);
         row.recipe.clone_from(&t.recipe);
@@ -902,7 +1256,7 @@ fn restored_rows(
         .zip(0i64..)
         .filter_map(|((h, l), i)| {
             let mut row = restored_row(h, rec, Some(l), ts_ist_nanos, matched)?;
-            if !rec.open.contains_key(&h.key) {
+            if trade_of(h, rec).is_none() {
                 row.signal_id = row.signal_id.saturating_add(i);
             }
             Some(row)
@@ -910,7 +1264,8 @@ fn restored_rows(
         .collect()
 }
 
-/// Hands rows to the event writer without waiting; a full channel is counted.
+/// Hands rows to the event writer without waiting; a full channel is counted,
+/// also for the day's report.
 pub fn send_rows(
     events: Option<&mpsc::Sender<LiveOrderEvent>>,
     rows: impl IntoIterator<Item = LiveOrderEvent>,
@@ -918,7 +1273,7 @@ pub fn send_rows(
     let Some(tx) = events else { return };
     for r in rows {
         if tx.try_send(r).is_err() {
-            metrics::counter!(crate::live_fill::EVENTS_DROPPED_COUNTER).increment(1);
+            note_event_row_dropped("restart_event_channel");
         }
     }
 }
@@ -949,67 +1304,81 @@ pub fn ist_date(ist_ns: i64) -> Option<NaiveDate> {
 }
 
 /// Reads today's rows until they add up to the restored book, then opens the
-/// entries. While they do not (or cannot be read) entries stay blocked: every
-/// [`POLL_FAST_SECS`] at first, every [`POLL_SLOW_SECS`] after
-/// [`SETTLE_SECS`], until the IST day ends. Its own task, once per start.
+/// entries. While they do not (or cannot be read) entries stay blocked; read
+/// again after [`next_read_secs`] until the IST day ends. Its own task, once
+/// per start.
 pub async fn run_records_check(job: RecordsJob) {
     let Some(day) = ist_date(job.boot_ist_ns) else {
         return;
     };
     let started = tokio::time::Instant::now();
-    let mut reported = false;
+    let order_rows = AuditSpillTable::LiveOrderEvents.default_dir();
+    let mut settle = SettleClock::default();
+    let mut told = Told::default();
     loop {
-        let age = started.elapsed().as_secs();
+        // One instant for both clocks, taken before the read: with a slow
+        // first read the wait for late rows ended a whole slow round later
+        // than the start's own.
+        let asked = tokio::time::Instant::now();
+        let age = asked.saturating_duration_since(started).as_secs();
+        let mut settled = SETTLE_SECS;
+        // Looked at before the read: rows drained after it are in the next one.
+        let on_disk = off_worker(|| !list_spill_files(&order_rows).is_empty());
         let step = match rows::read_day(&job.exec_url, day).await {
-            Ok((rows, false)) => off_worker(|| judge(&rows, &job.held, job.boot_ist_ns, age)),
+            Ok((rows, false)) => {
+                settled = settle.on_read(asked, on_disk);
+                off_worker(|| judge(&rows, &job.held, job.boot_ist_ns, settled))
+            }
             Ok((_, true)) => Step::Wait("today has too many order rows to check".to_owned(), None),
             Err(e) => Step::Wait(format!("today's order rows could not be read: {e}"), None),
         };
-        match step {
-            Step::Ready(rec) => {
+        match told.next(step, &job.held, age) {
+            Act::Finish(rec) => {
                 finish(&job, &rec).await;
                 return;
             }
-            Step::Wait(why, rec) if age >= SETTLE_SECS && !reported => {
-                reported = true;
-                report_differs(&job, &why, rec.as_deref()).await;
-            }
-            Step::Wait(..) => {}
+            Act::Tell {
+                rec,
+                matched,
+                differs,
+            } => tell(&job, &rec, matched, differs).await,
+            Act::Wait => {}
         }
         if ist_day(crate::live_fill::wall_ist_ns()) != ist_day(job.boot_ist_ns) {
             return;
         }
-        let wait = if reported {
-            POLL_SLOW_SECS
-        } else {
-            POLL_FAST_SECS
-        };
+        let wait = next_read_secs(age, settled, on_disk);
         tokio::time::sleep(Duration::from_secs(wait)).await;
     }
 }
 
-/// The book differs: entries stay blocked, and a held trade still gets the
-/// stop, target and lost exit its own rows give, and the look-back.
-async fn report_differs(job: &RecordsJob, why: &str, rec: Option<&DayRecords>) {
-    error!(
-        code = ErrorCode::OrderReady01GateRefused.code_str(),
-        source = "restart_book_differs",
-        held = job.held.len(),
-        why,
-        "live paper fill: after this start the paper book does not match today's order rows; \
-         no new paper entry goes out until they agree, exits still do (paper only)"
-    );
-    let none = DayRecords::default();
-    let rec = rec.unwrap_or(&none);
+/// The book differs, or late rows are still waited for: entries stay blocked,
+/// and a held trade still gets the stop, target and lost exit its own rows
+/// give, and the look-back. A difference is logged once per start.
+async fn tell(job: &RecordsJob, rec: &DayRecords, matched: bool, differs: Option<String>) {
+    if let Some(why) = differs {
+        error!(
+            code = ErrorCode::OrderReady01GateRefused.code_str(),
+            source = "restart_book_differs",
+            held = job.held.len(),
+            why = why.as_str(),
+            "live paper fill: after this start the paper book does not match today's order rows; \
+             no new paper entry goes out until they agree, exits still do (paper only)"
+        );
+    }
     let mut trades = levels_for(&job.held, rec);
     let verdict = |trades: Vec<TradeLevels>| Verdict {
-        gate: EntryGate::Refuse(REASON_BOOK_DIFFERS),
+        gate: EntryGate::Refuse(if matched {
+            REASON_WAITING
+        } else {
+            REASON_BOOK_DIFFERS
+        }),
         trades,
     };
     job.handback.publish(job.run, verdict(trades.clone()));
     look_back(job, rec, &mut trades).await;
     let now = crate::live_fill::wall_ist_ns();
-    let rows = restored_rows(&job.held, &trades, rec, now, false);
+    let rows = restored_rows(&job.held, &trades, rec, now, matched);
     send_rows(job.events.as_ref(), rows);
     job.handback.publish(job.run, verdict(trades));
 }
@@ -1067,12 +1436,6 @@ async fn look_back(job: &RecordsJob, rec: &DayRecords, trades: &mut [TradeLevels
     let started = tokio::time::Instant::now();
     let boot_secs = job.boot_ist_ns.div_euclid(NANOS_PER_SEC);
     for (h, l) in job.held.iter().zip(trades.iter_mut()) {
-        let (Some(t), Some(segment)) = (
-            rec.open.get(&h.key),
-            ExchangeSegment::from_byte(h.key.exchange_segment),
-        ) else {
-            continue;
-        };
         if l.stop_paise.is_none() && l.target_paise.is_none() {
             warn!(
                 code = ErrorCode::OrderReady01GateRefused.code_str(),
@@ -1083,14 +1446,38 @@ async fn look_back(job: &RecordsJob, rec: &DayRecords, trades: &mut [TradeLevels
             );
             continue;
         }
-        let sql = look_back_sql(
-            h.key.security_id,
-            segment,
-            t.levels_since_ns.div_euclid(NANOS_PER_SEC),
-        );
+        let (Some(t), Some(segment)) = (
+            trade_of(h, rec),
+            ExchangeSegment::from_byte(h.key.exchange_segment),
+        ) else {
+            continue;
+        };
+        let since = t.levels_since_ns.div_euclid(NANOS_PER_SEC);
+        let key = (h.key.security_id, segment);
+        if off_worker(|| prices_on_disk(Path::new(TICK_SPILL_DIR), t.levels_since_ns)) {
+            warn!(
+                code = ErrorCode::OrderReady01GateRefused.code_str(),
+                source = "restart_look_back_prices_on_disk",
+                security_id = h.key.security_id,
+                "live paper fill: some prices since a held trade's entry are still in spill \
+                 files, so the look-back for its stop and target cannot see them all; the ones \
+                 since this start are judged by the chain itself (paper only)"
+            );
+        }
+        if quotes_left_out(since) {
+            warn!(
+                code = ErrorCode::OrderReady01GateRefused.code_str(),
+                source = "restart_look_back_quotes_in_recording",
+                security_id = h.key.security_id,
+                "live paper fill: today's late prices are kept in the raw recording only, so the \
+                 look-back for a held trade's stop and target sees only the ones in `ticks` \
+                 (paper only)"
+            );
+        }
         let last = loop {
-            let read = read_look_back(&job.exec_url, &sql).await;
-            let fresh = matches!(&read, Ok(s) if s.newest_secs.is_some_and(|n| n >= boot_secs));
+            let read = read_both(&job.exec_url, key, since).await;
+            let fresh =
+                matches!(&read, Ok((s, _)) if s.newest_secs.is_some_and(|n| n >= boot_secs));
             if fresh {
                 break read;
             }
@@ -1110,7 +1497,18 @@ async fn look_back(job: &RecordsJob, rec: &DayRecords, trades: &mut [TradeLevels
             tokio::time::sleep(Duration::from_secs(POLL_FAST_SECS)).await;
         };
         match last {
-            Ok(seen) => {
+            Ok((seen, quotes_error)) => {
+                if let Some(e) = quotes_error {
+                    warn!(
+                        code = ErrorCode::OrderReady01GateRefused.code_str(),
+                        source = "restart_look_back_quotes_failed",
+                        security_id = h.key.security_id,
+                        error = %e,
+                        "live paper fill: the packets of a held trade with an old trade time \
+                         could not be read, so a stop or target only they show is not seen \
+                         (paper only)"
+                    );
+                }
                 let why = passed(
                     h.net_shares > 0,
                     (l.stop_paise, l.target_paise),

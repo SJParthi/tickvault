@@ -53,7 +53,7 @@
 //!   2026-10-04), workflow `run:` steps (`workflow_run_lines_never_grow`) and
 //!   Makefile recipes (`makefile_recipe_lines_never_grow`) below, and Rust
 //!   that starts a shell (`rust_shell_spawns_are_allowlisted` in
-//!   `rust_only_guard.rs`, one dev-only row: the MCP doctor).
+//!   `rust_only_guard.rs`, one row: a test of the MCP server).
 //! - Line ceilings count lines, not logic. A script can be rewritten at the
 //!   same length; the ceiling only stops it from growing.
 
@@ -73,7 +73,6 @@ const SHELL_DEV_TOOLING_FILES: &[&str] = &[
     ".claude/hooks/data-integrity-guard.sh",
     ".claude/hooks/dedup-latency-scanner.sh",
     ".claude/hooks/dep-freshness-scanner.sh",
-    ".claude/hooks/error-triage.sh",
     ".claude/hooks/financial-test-guard.sh",
     ".claude/hooks/hot-path-scanner-selftest.sh",
     ".claude/hooks/notification-log.sh",
@@ -125,22 +124,18 @@ const SHELL_OPS_FILES: &[(&str, usize)] = &[
     ("scripts/auto-fix-drain-spill.sh", 97),
     ("scripts/auto-fix-refresh-instruments-rollback.sh", 49),
     ("scripts/auto-fix-refresh-instruments.sh", 64),
-    ("scripts/auto-fix-rotate-token-rollback.sh", 56),
-    ("scripts/auto-fix-rotate-token.sh", 97),
     ("scripts/aws-autopilot.sh", 453),
     ("scripts/aws-bootstrap-state-backend.sh", 94),
     ("scripts/aws-one-shot-bootstrap.sh", 306),
-    ("scripts/aws-seed-ssm-parameters.sh", 250),
     ("scripts/aws-upgrade-instance.sh", 542),
     ("scripts/bench-gate.selftest.sh", 208),
     ("scripts/bench-gate.sh", 437),
-    ("scripts/bootstrap.sh", 301),
+    ("scripts/bootstrap.sh", 297),
     ("scripts/claude-session-bootstrap.sh", 199),
     ("scripts/clippy-local.sh", 86),
     ("scripts/count-current-expiry-universe.sh", 128),
     ("scripts/coverage-gate.sh", 368),
     ("scripts/diagnose-write-amplification.sh", 99),
-    ("scripts/doctor.sh", 292),
     ("scripts/ensure-aws-cli.sh", 71),
     ("scripts/ensure-ready.sh", 312),
     ("scripts/flaky-detect.sh", 93),
@@ -148,14 +143,12 @@ const SHELL_OPS_FILES: &[(&str, usize)] = &[
     ("scripts/mcp-servers/tickvault-logs-launch.sh", 33),
     ("scripts/measure-ram-residency-cost.sh", 113),
     ("scripts/notify-telegram.sh", 83),
-    ("scripts/provision-infra-secrets.sh", 101),
     ("scripts/quality-full.sh", 137),
     ("scripts/questdb-console-gate-matrix.sh", 265),
     ("scripts/questdb-init.sh", 190),
     ("scripts/questdb-tunnel.sh", 304),
     ("scripts/register-dhan-ip.sh", 316),
     ("scripts/setup-observability.sh", 375),
-    ("scripts/setup-secrets.sh", 118),
     ("scripts/sync-to-integration.sh", 255),
     ("scripts/test-coverage-guard.sh", 310),
     ("scripts/test-register-dhan-ip.sh", 114),
@@ -164,7 +157,7 @@ const SHELL_OPS_FILES: &[(&str, usize)] = &[
     ("scripts/tv-tunnel/doctor.sh", 160),
     ("scripts/tv-tunnel/install-aws.sh", 138),
     ("scripts/tv-tunnel/install-mac.sh", 168),
-    ("scripts/validate-automation.sh", 178),
+    ("scripts/validate-automation.sh", 176),
     ("scripts/validate-deploy-ssm-quoting.sh", 74),
     ("scripts/verify-stack.sh", 122),
 ];
@@ -1100,12 +1093,15 @@ fn shell_budget_guard_self_test() {
 /// now holds each ceiling at the measured value.
 /// 2026-12-24: 21,861 → 22,005 bytes, still under the 34,447 of the last
 /// merged ceiling: two new audit tables joined the names a wipe keeps.
-/// 2026-12-24: 22,005 → 22,022 bytes: `premarket_checks` joined them too.
+/// 2026-12-24: 302 / 22,005 → 301 / 21,967: `feed_unreadable_frames` joined
+/// those names and one comment line left the shell text.
+/// 2026-12-24: 21,967 → 21,985: `token_event_audit` joined those names too.
+/// 2026-12-24: 21,985 → 22,002 bytes: `premarket_checks` joined them too.
 const CONSOLE_SHELL_SOURCES: &[(&str, usize, usize)] = &[
     (
         "crates/aws-lambdas/src/operator_control_action_commands.rs",
-        302,
-        22022,
+        301,
+        22002,
     ),
     (
         "crates/aws-lambdas/src/operator_control_commands.rs",
@@ -1131,9 +1127,15 @@ const CONSOLE_SHELL_SOURCES: &[(&str, usize, usize)] = &[
 /// the rollback's eight shell elements became one call of the Rust restore
 /// tool, and the unconditional `bin/tickvault.backup` copy went.
 /// 2026-12-24: the other three rows lowered to what they measure.
+/// 2026-12-24: `aws-control.yml` 1,463 → 1,455 bytes: restart-app enables the
+/// service again, paid for by dropping stream redirects the status step never
+/// read.
+/// 2026-12-25: `deploy-aws.yml` 85 / 11,574 → 82 / 11,525 (lowered with the
+/// owner's yes): the clean-up lines of the retired sidecar went, and the time
+/// limits and the server's own clock check came in.
 const SSM_WORKFLOW_SHELL_BUDGET: &[(&str, usize, usize)] = &[
-    (".github/workflows/aws-control.yml", 18, 1463),
-    (".github/workflows/deploy-aws.yml", 85, 11574),
+    (".github/workflows/aws-control.yml", 18, 1455),
+    (".github/workflows/deploy-aws.yml", 82, 11525),
     (".github/workflows/downsize-instance.yml", 29, 3417),
     (".github/workflows/grow-ebs-volume.yml", 9, 352),
 ];
@@ -1150,7 +1152,6 @@ const AWK_JQ_BUDGET: &[(&str, usize)] = &[
     (".claude/hooks/boot-symmetry-guard.sh", 1),
     (".claude/hooks/data-integrity-guard.sh", 1),
     (".claude/hooks/dedup-latency-scanner.sh", 1),
-    (".claude/hooks/error-triage.sh", 2),
     (".claude/hooks/financial-test-guard.sh", 1),
     (".claude/hooks/hot-path-scanner-selftest.sh", 1),
     (".claude/hooks/notification-log.sh", 2),
@@ -1203,7 +1204,6 @@ const AWK_JQ_BUDGET: &[(&str, usize)] = &[
     ("scripts/questdb-console-gate-matrix.sh", 2),
     ("scripts/register-dhan-ip.sh", 9),
     ("scripts/setup-observability.sh", 6),
-    ("scripts/setup-secrets.sh", 1),
     ("scripts/test-register-dhan-ip.sh", 1),
     ("scripts/triage/verify.sh", 2),
     ("scripts/tv-tunnel/doctor.sh", 1),
@@ -2404,7 +2404,9 @@ const WORKFLOW_RUN_LINE_BUDGET: &[(&str, usize)] = &[
     // in one line.
     (".github/workflows/deploy-aws.yml", 637),
     (".github/workflows/downsize-instance.yml", 417),
-    (".github/workflows/emergency-fs-recover.yml", 126),
+    // 2026-12-24: 126 → 77. The on-box recovery script is the Rust subcommand
+    // `tickvault-host host-tuning fs-recover`.
+    (".github/workflows/emergency-fs-recover.yml", 77),
     // 2026-11-06 (PR CI, CI-1/CI-2): 83 → 60. The duplicate `cargo check`
     // step went, the issue body is written to a file in one step (one open
     // issue, failure lines first), and both jobs print `df -h /` around the

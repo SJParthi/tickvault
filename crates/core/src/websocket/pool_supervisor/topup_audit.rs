@@ -4,7 +4,7 @@
 //! Until then a top-up wrote no row, so the table's last word on a socket
 //! that gained 1,000 contracts at 09:16 was the count it connected with.
 
-use super::{ExtendOutcome, ResubscribeAudit, SubscribeInstrument};
+use super::{ExtendOutcome, ResubscribeAudit, SubscribeGuard, SubscribeInstrument};
 
 /// The answer to a top-up that stopped on its wire budget. When the only
 /// thing outstanding was the write that timed out, the guard still names
@@ -14,6 +14,24 @@ pub(super) fn budget_outcome(not_held: Vec<SubscribeInstrument>) -> ExtendOutcom
         ExtendOutcome::Held
     } else {
         ExtendOutcome::Truncated { not_held }
+    }
+}
+
+/// The answer to a top-up a closing socket cut short. A redial (or the 805
+/// probe) replays the whole guard: `Held`. A socket parked for good replays
+/// nothing, so everything added from `start` on leaves the guard and the
+/// caller may give it to another socket (2026-12-24; it was told `Held`, and
+/// those contracts were ticked as subscribed on a dead line). Cold.
+pub(super) fn interrupted_outcome(
+    guard: &mut SubscribeGuard,
+    start: usize,
+    parked: bool,
+) -> ExtendOutcome {
+    if parked {
+        drop(guard.take_from(start));
+        ExtendOutcome::Refused
+    } else {
+        ExtendOutcome::Held
     }
 }
 

@@ -119,6 +119,11 @@ pub enum OrderAuditEvent {
     OwnerPause,
     /// The owner resumed one strategy.
     OwnerUnpause,
+    /// The order runtime filled a paper order from a mark.
+    Filled,
+    /// A paper position a daily reset cleared without a sale. `order_id` is
+    /// `position-<security_id>-<segment>`: it belongs to no order.
+    PositionCleared,
 }
 
 impl OrderAuditEvent {
@@ -141,6 +146,8 @@ impl OrderAuditEvent {
             Self::OwnerResume => "owner_resume",
             Self::OwnerPause => "owner_pause",
             Self::OwnerUnpause => "owner_unpause",
+            Self::Filled => "filled",
+            Self::PositionCleared => "position_cleared",
         }
     }
 }
@@ -774,6 +781,8 @@ mod tests {
             (OrderAuditEvent::RateLimited, "rate_limited"),
             (OrderAuditEvent::RiskHalt, "risk_halt"),
             (OrderAuditEvent::OwnerCloseEnded, "owner_close_ended"),
+            (OrderAuditEvent::Filled, "filled"),
+            (OrderAuditEvent::PositionCleared, "position_cleared"),
         ];
         for (variant, wire) in all {
             assert_eq!(variant.as_str(), wire);

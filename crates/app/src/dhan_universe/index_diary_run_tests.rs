@@ -6,6 +6,8 @@ use std::sync::{Arc, Mutex};
 use tickvault_core::instrument::master_csv::ResolvedConstituent;
 
 const FIFTY: &str = "Nifty 50";
+/// The wait before the place is saved, left out.
+const NOW: Duration = Duration::ZERO;
 
 struct Scratch(PathBuf);
 
@@ -216,7 +218,7 @@ async fn test_run_days_catches_up_after_the_database_refused_a_day() {
     let up = Arc::new(AtomicBool::new(true));
     let (questdb, accepted) = database(Arc::clone(&up));
 
-    run_days(&questdb, &dir.0, DiaryState::empty(), &days[..1])
+    run_days(&questdb, &dir.0, DiaryState::empty(), &days[..1], NOW)
         .await
         .expect("first day");
     let saved = load_state(&dir.0).expect("loads").expect("saved");
@@ -226,7 +228,7 @@ async fn test_run_days_catches_up_after_the_database_refused_a_day() {
 
     up.store(false, Ordering::SeqCst);
     assert!(
-        run_days(&questdb, &dir.0, saved.clone(), &days)
+        run_days(&questdb, &dir.0, saved.clone(), &days, NOW)
             .await
             .is_err()
     );
@@ -237,7 +239,7 @@ async fn test_run_days_catches_up_after_the_database_refused_a_day() {
     );
 
     up.store(true, Ordering::SeqCst);
-    run_days(&questdb, &dir.0, saved, &days)
+    run_days(&questdb, &dir.0, saved, &days, NOW)
         .await
         .expect("catches up");
     let all = accepted.lock().expect("log").clone();
@@ -248,11 +250,32 @@ async fn test_run_days_catches_up_after_the_database_refused_a_day() {
     assert!(left[0].ends_with(&day), "{}", left[0]);
 
     let done = load_state(&dir.0).expect("loads").expect("saved");
-    run_days(&questdb, &dir.0, done, &days)
+    run_days(&questdb, &dir.0, done, &days, NOW)
         .await
         .expect("again");
     let again = accepted.lock().expect("log").clone();
     assert_eq!(again.matches("change=left").count(), 1);
+}
+
+/// The database says yes before the rows are on its disk. A machine lost right
+/// then kept the synced place and not the rows, and the next day read the date
+/// as already written.
+#[tokio::test]
+async fn test_regression_the_place_is_not_saved_right_after_the_databases_yes() {
+    let dir = Scratch::new("settle");
+    let days = [write_day(&dir.0, "2026-11-05", &outcome(50, 0))];
+    let (questdb, accepted) = database(Arc::new(AtomicBool::new(true)));
+    let run = run_days(
+        &questdb,
+        &dir.0,
+        DiaryState::empty(),
+        &days,
+        Duration::from_secs(3_600),
+    );
+    let cut = tokio::time::timeout(Duration::from_secs(2), run).await;
+    assert!(cut.is_err(), "still waiting");
+    assert!(accepted.lock().expect("log").contains("change=start"));
+    assert!(load_state(&dir.0).expect("loads").is_none());
 }
 
 #[tokio::test]
@@ -266,7 +289,7 @@ async fn test_run_days_leaves_out_an_unreadable_day_and_goes_on() {
         write_day(&dir.0, "2026-11-09", &outcome(50, 1)),
     ];
     let (questdb, accepted) = database(Arc::new(AtomicBool::new(true)));
-    run_days(&questdb, &dir.0, DiaryState::empty(), &days)
+    run_days(&questdb, &dir.0, DiaryState::empty(), &days, NOW)
         .await
         .expect("runs");
     let log = accepted.lock().expect("log").clone();

@@ -7,6 +7,9 @@
 
 // House restriction-lint blanket (match the lib.rs / binary-root shape):
 // no unwrap/expect/print/dbg, no dropped Results, in production code.
+// The AWS SDK futures nest past the default type-layout depth once the press
+// log wraps the router (2026-12-24); as in `telegram_webhook.rs`.
+#![recursion_limit = "256"]
 #![cfg_attr(not(test), deny(unsafe_code))]
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 #![cfg_attr(not(test), deny(clippy::expect_used))]

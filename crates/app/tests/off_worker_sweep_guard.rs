@@ -182,3 +182,113 @@ fn test_regression_post_close_stamps_heartbeat_and_off_worker_reads_contract_art
         "write_tomorrows_seed must wrap read_contract_artifact in off_worker"
     );
 }
+
+/// `src` with comments, string literals and character literals blanked out,
+/// so a parenthesis in prose never counts as code.
+fn blank_text(src: &str) -> String {
+    let b = src.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i..].starts_with(b"//") {
+            while i < b.len() && b[i] != b'\n' {
+                out.push(b' ');
+                i += 1;
+            }
+        } else if b[i] == b'"' {
+            out.push(b' ');
+            i += 1;
+            while i < b.len() && b[i] != b'"' {
+                let step = if b[i] == b'\\' { 2 } else { 1 };
+                out.extend(std::iter::repeat_n(b' ', step));
+                i += step;
+            }
+            out.push(b' ');
+            i += 1;
+        } else if b[i] == b'\'' && b.get(i + 2) == Some(&b'\'') {
+            out.extend_from_slice(b"   ");
+            i += 3;
+        } else {
+            out.push(if b[i].is_ascii() { b[i] } else { b' ' });
+            i += 1;
+        }
+    }
+    String::from_utf8(out).expect("ascii")
+}
+
+/// The body of the function that starts with `head`, to its closing brace in
+/// column 0.
+fn body_of<'a>(src: &'a str, head: &str) -> &'a str {
+    let at = src
+        .find(head)
+        .unwrap_or_else(|| panic!("`{head}` not found"));
+    let end = src[at..].find("\n}\n").expect("the function closes");
+    &src[at..at + end]
+}
+
+/// The calls of `call` in `body` that do NOT sit inside the parentheses of an
+/// `off_worker(` or `block_in_place(` call, and how many calls there are.
+fn bare_calls(body: &str, call: &str) -> (usize, usize) {
+    let mut open: Vec<bool> = Vec::new();
+    let mut inside = vec![false; body.len()];
+    for (i, c) in body.char_indices() {
+        match c {
+            '(' => open
+                .push(body[..i].ends_with("off_worker") || body[..i].ends_with("block_in_place")),
+            ')' => {
+                open.pop();
+            }
+            _ => {}
+        }
+        inside[i] = open.contains(&true);
+    }
+    let calls: Vec<usize> = body.match_indices(call).map(|(i, _)| i).collect();
+    (calls.iter().filter(|i| !inside[**i]).count(), calls.len())
+}
+
+/// The steps that walk a whole instrument file, in the two places that run
+/// while prices are arriving: the daily build and every contract attach try.
+#[test]
+fn test_regression_whole_file_steps_of_the_build_and_the_attach_run_off_the_worker() {
+    let build = blank_text(&workspace_file("crates/app/src/dhan_universe.rs"));
+    let build = body_of(&build, "async fn build_once(");
+    for (call, times) in [
+        ("parse_detailed_master(", 1),
+        ("build_isin_index(", 1),
+        ("contract_rows_from_master(", 1),
+        ("write_days_contracts(", 1),
+        ("join_constituents(", 2),
+        ("write_narrowed_spot_artifacts(", 2),
+        ("write_fno_underlying_set(", 1),
+        ("write_mapping_atomic(", 1),
+        ("save_stock_watch(", 1),
+    ] {
+        assert_eq!(bare_calls(build, call), (0, times), "build_once: `{call}`");
+    }
+
+    let attach = blank_text(&workspace_file("crates/app/src/dhan_contract_universe.rs"));
+    let load = body_of(&attach, "pub async fn load_contract_universe(");
+    assert_eq!(bare_calls(load, "select_and_publish_contracts("), (0, 1));
+    let blocking = body_of(&attach, "fn select_and_publish_contracts(attach");
+    for call in [
+        "to_master_row)",
+        "select_contract_universe(",
+        "legs_from_artifact(",
+        "order_selected_first(",
+        "labels_from_artifact_selected_first(",
+        "publish_from_legs_selected_first(",
+        "publish_for_attach(",
+        "spot_labels_from(",
+    ] {
+        assert!(!load.contains(call), "`{call}` is back on the async side");
+        assert!(blocking.contains(call), "`{call}` left the attach");
+    }
+}
+
+#[test]
+fn test_bare_calls_bites_on_a_call_beside_the_wrapper() {
+    let src = blank_text(
+        "a(\")\"); x::off_worker(|| { heavy(1) }); // off_worker(\nheavy(2); other(heavy(3));",
+    );
+    assert_eq!(bare_calls(&src, "heavy("), (2, 3));
+}

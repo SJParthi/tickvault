@@ -79,6 +79,15 @@
 //! (81.0%) or the day's first volume and open in the 09:15 bar (19.0%).
 //! Those two exact shapes are counted (`attributed_wider`) and do not page.
 //!
+//! **CHANGED 2026-12-24.** (1) When the wait ends with candles still on their
+//! way into the tables, a difference or an absent row is counted
+//! (`unjudged_unsettled`) and the run reads `degraded`, never `mismatch` or
+//! `pass`. (2) A contract whose values differ is read a second time, because
+//! an official closing price can rewrite its last bars between the two reads.
+//! (3) A `blind` or `degraded` answer is tried again before the 16:30 stop,
+//! and a day that never got an answer is checked at the next start
+//! (`tf_consistency_retry`).
+//!
 //! The bucket grid is REIMPLEMENTED here independently (windows
 //! `[33_300 + k*S, min(+S, 55_800))` per trading day) and cross-pinned
 //! against `TfIndex::bucket_start` by a hand-literal TRIPWIRE test below —
@@ -126,7 +135,7 @@ pub use tickvault_common::constants::TF_VERIFY_TRIGGER_SECS_OF_DAY_IST;
 pub const TF_VERIFY_RUN_BUDGET_SECS: u64 = 900;
 
 /// Per-request HTTP timeout against the local QuestDB `/exec` endpoint.
-const TF_VERIFY_HTTP_TIMEOUT_SECS: u64 = 15;
+pub(crate) const TF_VERIFY_HTTP_TIMEOUT_SECS: u64 = 15;
 
 /// Response-body byte cap on every `/exec` read — checked BEFORE the
 /// serde_json parse (stage `oversize`), so a hostile / runaway response
@@ -192,6 +201,15 @@ const TF_VERIFY_TOP_DETAIL_MAX: usize = 10;
 /// self-disarm visibility; one warn per pass, never per instrument).
 const TF_VERIFY_OUT_OF_SESSION_SAMPLE_MAX: usize = 5;
 
+/// Pause before a contract whose stored values differ is read a second time:
+/// an official closing price rewrites a stock's last bar in all eight tables,
+/// and the two reads can fall on either side of it.
+const TF_VERIFY_RECHECK_PAUSE_SECS: u64 = 3;
+
+/// Contracts read a second time per pass. Past it a difference is kept as
+/// first read: that many at once is a fault, not a price correction.
+const TF_VERIFY_RECHECK_MAX_INSTRUMENTS: u32 = 20;
+
 /// How far back the Groww previous-trading-day walk searches before the
 /// pass degrades loudly (a >7-day gap has never occurred on NSE).
 pub const TF_VERIFY_PREV_DAY_LOOKBACK_DAYS: u32 = 7;
@@ -235,7 +253,7 @@ const _: () = assert!(
 /// fix round 2: a trading-day no_data can be a silently-empty discovery
 /// dataset — the PR #1474 blind-since-birth class — so a same-day restart
 /// must re-run, not read "nothing to check" forever).
-const TF_CONSISTENCY_MARKER_TASK: &str = "tf-consistency";
+pub(crate) const TF_CONSISTENCY_MARKER_TASK: &str = "tf-consistency";
 
 /// Pure notify predicate for the daily summary: a `no_data` day ("nothing to
 /// check" — feeds were off) is LOG-ONLY, never a Telegram card; every other
@@ -1244,6 +1262,11 @@ pub struct PassStats {
     pub attributed_extreme: u64,
     /// Mismatches of the `FirstTrade` shape (plan item M3). Never pages.
     pub attributed_first_trade: u64,
+    /// Differences and absent rows seen while the candles were not all in the
+    /// tables: not judged, so never a finding and never a pass (2026-12-24).
+    pub unjudged_unsettled: u64,
+    /// Findings gone on the second read of a contract (2026-12-24).
+    pub cleared_on_recheck: u64,
 }
 
 impl PassStats {
@@ -1439,8 +1462,13 @@ struct PassParams<'a> {
     date: NaiveDate,
     always_on: &'a HashSet<(i64, String)>,
     run_started: std::time::Instant,
+    /// Longest this pass may take.
+    budget_secs: u64,
     /// The live side's sealed floor at the read (plan item M3).
     sealed_through_secs_of_day: Option<i64>,
+    /// Some of the day's candles were still on their way into the tables, so
+    /// a difference or an absent row proves nothing.
+    unsettled: bool,
 }
 
 /// Shared mutable run state across the two passes.
@@ -1503,6 +1531,102 @@ fn count_query_failure(stats: &mut PassStats, stage: &'static str) {
     stats.query_failures = stats.query_failures.saturating_add(1);
     stats.degraded = true;
     metrics::counter!("tv_tf_verify_query_failures_total", "stage" => stage).increment(1);
+}
+
+/// Every finding of one contract, and its summed counts: duplicate 1-minute
+/// keys, then each target timeframe against the 1-minute rows, as
+/// [`dedup_sorted_rows`] returns them. Pure.
+fn compare_instrument(
+    (rows_1m_sorted, dup_1m_ts): (Vec<CandleRow>, Vec<i64>),
+    tf_rows: Vec<(TfIndex, CandleRow)>,
+    day_start_nanos: i64,
+    sealed_through_secs_of_day: Option<i64>,
+) -> (Vec<FindingDraft>, TfCompareCounts) {
+    // 1m duplicates are their own paging finding (DEDUP not engaged).
+    let mut drafts: Vec<FindingDraft> = dup_1m_ts
+        .into_iter()
+        .map(|ts| FindingDraft {
+            tf: TfIndex::M1.display_name(),
+            bucket_secs_of_day: secs_of_day_from_nanos(ts, day_start_nanos),
+            category: FindingCategory::DuplicateKey,
+            field: "n/a",
+            stored_value: 0.0,
+            recomputed_value: 0.0,
+            stored_volume: 0,
+            recomputed_volume: 0,
+            one_m_rows: 0,
+        })
+        .collect();
+    let mut total = TfCompareCounts::default();
+    let mut by_tf: HashMap<u8, Vec<CandleRow>> = HashMap::new();
+    for (tf, row) in tf_rows {
+        by_tf.entry(tf as u8).or_default().push(row);
+    }
+    for tf in tf_verify_targets() {
+        let stored = by_tf.remove(&(tf as u8)).unwrap_or_default();
+        if stored.is_empty() && rows_1m_sorted.is_empty() {
+            continue;
+        }
+        let (tf_drafts, c) = compare_tf(
+            tf,
+            &rows_1m_sorted,
+            &stored,
+            day_start_nanos,
+            sealed_through_secs_of_day,
+        );
+        drafts.extend(tf_drafts);
+        for (sum, n) in [
+            (&mut total.buckets_compared, c.buckets_compared),
+            (&mut total.bucket_gaps, c.bucket_gaps),
+            (&mut total.soft_tick_count, c.soft_tick_count),
+            (&mut total.volume_overflows, c.volume_overflows),
+            (&mut total.unsealed_at_read, c.unsealed_at_read),
+            (&mut total.attributed_extreme, c.attributed_extreme),
+            (&mut total.attributed_first_trade, c.attributed_first_trade),
+        ] {
+            *sum = sum.saturating_add(n);
+        }
+    }
+    (drafts, total)
+}
+
+/// The findings of the second read that the first read had too: the same bar,
+/// kind and field. A bar corrected between the two reads leaves neither. Pure,
+/// O(first x second), a handful each.
+#[must_use]
+fn repeated_findings(first: &[FindingDraft], second: Vec<FindingDraft>) -> Vec<FindingDraft> {
+    let key = |d: &FindingDraft| (d.tf, d.bucket_secs_of_day, d.category, d.field);
+    second
+        .into_iter()
+        .filter(|d| first.iter().any(|f| key(f) == key(d)))
+        .collect()
+}
+
+/// Reads one contract's 1-minute and longer rows again after a short pause
+/// and compares them. `None` when either read failed or was cut short: the
+/// first read's findings then stand.
+async fn recheck(
+    p: &PassParams<'_>,
+    security_id: i64,
+    segment: &str,
+    day_start_nanos: i64,
+) -> Option<(Vec<FindingDraft>, TfCompareCounts)> {
+    tokio::time::sleep(std::time::Duration::from_secs(TF_VERIFY_RECHECK_PAUSE_SECS)).await;
+    let sql_1m = select_1m_sql(p.feed, security_id, segment, day_start_nanos);
+    let body = http_get_text(p.client, p.exec_url, &sql_1m).await.ok()?;
+    let (rows_1m, cut_1m) = parse_1m_dataset(&body, TF_VERIFY_1M_ROW_LIMIT).ok()?;
+    let sql_tf = select_tf_union_sql(p.feed, security_id, segment, day_start_nanos);
+    let body = http_get_text(p.client, p.exec_url, &sql_tf).await.ok()?;
+    let (tf_rows, cut_tf) = parse_tf_union_dataset(&body, TF_VERIFY_TF_UNION_ROW_LIMIT).ok()?;
+    if cut_1m || cut_tf || rows_1m.is_empty() {
+        return None;
+    }
+    Some(compare_instrument(
+        dedup_sorted_rows(rows_1m),
+        tf_rows,
+        day_start_nanos,
+        p.sealed_through_secs_of_day,
+    ))
 }
 
 /// One (feed, date) verification pass. Private live-deps helper — the
@@ -1619,6 +1743,7 @@ async fn run_tf_pass(p: PassParams<'_>, state: &mut RunState) -> PassStats {
     // ── Per-instrument sweep ──
     let mut pass_samples: Vec<String> = Vec::new();
     let mut bad_segments: u64 = 0;
+    let mut rechecked: u32 = 0;
     // Refuter round 2 (self-disarm visibility): data-derived
     // out-of-session exclusions — reported via ONE coalesced warn after
     // the sweep, never per instrument.
@@ -1627,7 +1752,7 @@ async fn run_tf_pass(p: PassParams<'_>, state: &mut RunState) -> PassStats {
     for (idx, (sid, segment)) in instruments.iter().enumerate() {
         // Wall-clock budget between SIDs: remaining SIDs read-degraded.
         // The `break` right after guarantees exactly ONE coalesced emission.
-        if p.run_started.elapsed().as_secs() >= TF_VERIFY_RUN_BUDGET_SECS {
+        if p.run_started.elapsed().as_secs() >= p.budget_secs {
             let remaining = (instruments.len() - idx) as u64;
             stats.query_failures = stats.query_failures.saturating_add(remaining);
             stats.degraded = true;
@@ -1759,67 +1884,66 @@ async fn run_tf_pass(p: PassParams<'_>, state: &mut RunState) -> PassStats {
             }
         };
 
-        // 1m duplicates are their own paging finding (DEDUP not engaged).
-        let (rows_1m_sorted, dup_1m_ts) = dedup_sorted_rows(rows_1m);
-        let mut drafts: Vec<FindingDraft> = dup_1m_ts
-            .into_iter()
-            .map(|ts| FindingDraft {
-                tf: TfIndex::M1.display_name(),
-                bucket_secs_of_day: secs_of_day_from_nanos(ts, day_start_nanos),
-                category: FindingCategory::DuplicateKey,
-                field: "n/a",
-                stored_value: 0.0,
-                recomputed_value: 0.0,
-                stored_volume: 0,
-                recomputed_volume: 0,
-                one_m_rows: 0,
-            })
-            .collect();
-
-        // Group the union rows per TF and compare each target TF.
-        let mut by_tf: HashMap<u8, Vec<CandleRow>> = HashMap::new();
-        for (tf, row) in tf_rows {
-            by_tf.entry(tf as u8).or_default().push(row);
+        let (mut drafts, mut counts) = compare_instrument(
+            dedup_sorted_rows(rows_1m),
+            tf_rows,
+            day_start_nanos,
+            p.sealed_through_secs_of_day,
+        );
+        // A value that differs is read twice before it is a finding: a closing
+        // price correction can land between the two reads above.
+        if !p.unsettled
+            && rechecked < TF_VERIFY_RECHECK_MAX_INSTRUMENTS
+            && drafts
+                .iter()
+                .any(|d| d.category == FindingCategory::Mismatch)
+        {
+            rechecked += 1;
+            if let Some((second, second_counts)) = recheck(&p, *sid, segment, day_start_nanos).await
+            {
+                let kept = repeated_findings(&drafts, second);
+                stats.cleared_on_recheck = stats
+                    .cleared_on_recheck
+                    .saturating_add(drafts.len().saturating_sub(kept.len()) as u64);
+                (drafts, counts) = (kept, second_counts);
+            }
         }
-        for tf in tf_verify_targets() {
-            let stored = by_tf.remove(&(tf as u8)).unwrap_or_default();
-            if stored.is_empty() && rows_1m_sorted.is_empty() {
-                continue;
-            }
-            let (tf_drafts, counts) = compare_tf(
-                tf,
-                &rows_1m_sorted,
-                &stored,
-                day_start_nanos,
-                p.sealed_through_secs_of_day,
-            );
-            drafts.extend(tf_drafts);
-            stats.buckets_compared = stats
-                .buckets_compared
-                .saturating_add(counts.buckets_compared);
-            stats.bucket_gaps = stats.bucket_gaps.saturating_add(counts.bucket_gaps);
-            stats.soft_tick_count = stats.soft_tick_count.saturating_add(counts.soft_tick_count);
-            stats.unsealed_at_read = stats
-                .unsealed_at_read
-                .saturating_add(counts.unsealed_at_read);
-            stats.attributed_extreme = stats
-                .attributed_extreme
-                .saturating_add(counts.attributed_extreme);
-            stats.attributed_first_trade = stats
-                .attributed_first_trade
-                .saturating_add(counts.attributed_first_trade);
-            if counts.volume_overflows > 0 {
-                // Corrupt data — Σ(volume) overflowed i64. Degrades the run
-                // under the query_failed stage (the data was unusable).
-                stats.query_failures = stats.query_failures.saturating_add(counts.volume_overflows);
-                stats.degraded = true;
-                metrics::counter!("tv_tf_verify_query_failures_total", "stage" => "query_failed")
-                    .increment(counts.volume_overflows);
-            }
+        stats.buckets_compared = stats
+            .buckets_compared
+            .saturating_add(counts.buckets_compared);
+        stats.bucket_gaps = stats.bucket_gaps.saturating_add(counts.bucket_gaps);
+        stats.soft_tick_count = stats.soft_tick_count.saturating_add(counts.soft_tick_count);
+        stats.unsealed_at_read = stats
+            .unsealed_at_read
+            .saturating_add(counts.unsealed_at_read);
+        stats.attributed_extreme = stats
+            .attributed_extreme
+            .saturating_add(counts.attributed_extreme);
+        stats.attributed_first_trade = stats
+            .attributed_first_trade
+            .saturating_add(counts.attributed_first_trade);
+        if counts.volume_overflows > 0 {
+            // Corrupt data — Σ(volume) overflowed i64. Degrades the run
+            // under the query_failed stage (the data was unusable).
+            stats.query_failures = stats.query_failures.saturating_add(counts.volume_overflows);
+            stats.degraded = true;
+            metrics::counter!("tv_tf_verify_query_failures_total", "stage" => "query_failed")
+                .increment(counts.volume_overflows);
         }
 
         // Fold the drafts into audit rows + counters + samples.
         for d in &drafts {
+            if p.unsettled
+                && matches!(
+                    d.category,
+                    FindingCategory::Mismatch
+                        | FindingCategory::MissingTfRow
+                        | FindingCategory::No1mCoverage
+                )
+            {
+                stats.unjudged_unsettled = stats.unjudged_unsettled.saturating_add(1);
+                continue;
+            }
             match d.category {
                 FindingCategory::Mismatch => {
                     stats.mismatch_cells = stats.mismatch_cells.saturating_add(1);
@@ -1988,7 +2112,7 @@ fn run_row(date: NaiveDate, status: RunStatus, stats: &PassStats) -> TfConsisten
 }
 
 /// Run the full daily verification: the Dhan pass for `dhan_date` (today,
-/// amend-frozen after the close seal). Cold path, fail-soft; never blocks.
+/// once its candles are final). Cold path, fail-soft; never blocks.
 /// Returns the summary for the caller to emit the typed Telegram event.
 // TEST-EXEMPT: live-deps async orchestrator (grid/recompute/compare/classify/SQL/parse decisions are pure fns unit-tested below); wiring pinned by crates/app/tests/tf_consistency_wiring_guard.rs.
 pub async fn run_tf_consistency(
@@ -2048,7 +2172,22 @@ pub async fn run_tf_consistency(
         ist_day_start_nanos(dhan_date),
     )
     .await;
+    judge_candles(questdb_config, &client, dhan_date, readiness).await
+}
 
+/// Reads and judges `dhan_date`'s candles, given what the wait found. When
+/// the wait ended with candles still on their way in, a difference or an
+/// absent row is counted but not judged, and the run is never a pass.
+pub async fn judge_candles(
+    questdb_config: &QuestDbConfig,
+    client: &reqwest::Client,
+    dhan_date: NaiveDate,
+    readiness: crate::tf_consistency_readiness::TfReadiness,
+) -> TfConsistencySummaryData {
+    let exec_url = format!(
+        "http://{}:{}/exec",
+        questdb_config.host, questdb_config.http_port
+    );
     let always_on = always_on_string_set(&tickvault_common::always_on::current());
     let run_started = std::time::Instant::now();
     let mut state = RunState {
@@ -2058,16 +2197,21 @@ pub async fn run_tf_consistency(
         top_detail: Vec::new(),
     };
 
-    // ── Pass 1: Dhan verifies TODAY (amend-frozen after the close seal).
+    // ── Pass 1: Dhan verifies TODAY. Official closing prices still rewrite
+    // last bars after the close seal, so a value that differs is read twice.
     let dhan_stats = run_tf_pass(
         PassParams {
-            client: &client,
+            client,
             exec_url: &exec_url,
             feed: "dhan",
             date: dhan_date,
             always_on: &always_on,
             run_started,
+            budget_secs: crate::tf_consistency_retry::read_budget_secs(
+                crate::tf_consistency_retry::ist_now().1,
+            ),
             sealed_through_secs_of_day: readiness.sealed_through_secs_of_day,
+            unsettled: readiness.verdict.is_err(),
         },
         &mut state,
     )
@@ -2090,12 +2234,14 @@ pub async fn run_tf_consistency(
         );
     }
 
-    // Rows were read while an earlier process's candles may still have been
-    // on their way in: the run cannot vouch for the day, so it is never a
-    // pass and leaves no marker (2026-12-24). A day with no rows stays
-    // `no_data`.
-    let read_unsettled = dhan_stats.rows_seen
-        && readiness.verdict == Err(crate::tf_consistency_readiness::TfNotReady::NoSweep);
+    // Rows were read while candles were still on their way in: the run
+    // cannot vouch for the day, so it is never a pass and leaves no marker
+    // (2026-12-24). A day with no rows stays `no_data`, unless its candles
+    // are known to be waiting on disk.
+    let read_unsettled = readiness.verdict.is_err()
+        && (dhan_stats.rows_seen
+            || readiness.verdict
+                == Err(crate::tf_consistency_readiness::TfNotReady::SealSpillStaged));
     let degraded = dhan_stats.degraded || flush_degraded || read_unsettled;
     let dhan_status = classify_run_status(
         dhan_stats.buckets_compared,
@@ -2141,6 +2287,9 @@ pub async fn run_tf_consistency(
         unsealed_at_read = dhan_stats.unsealed_at_read,
         sealed_through_secs_of_day = readiness.sealed_through_secs_of_day.unwrap_or(-1),
         read_final = readiness.verdict.is_ok(),
+        not_final_reason = readiness.verdict.err().map_or("", |r| r.as_str()),
+        unjudged_unsettled = dhan_stats.unjudged_unsettled,
+        cleared_on_recheck = dhan_stats.cleared_on_recheck,
         elapsed_secs = run_started.elapsed().as_secs(),
         budget_secs = TF_VERIFY_RUN_BUDGET_SECS,
         "tf_consistency: daily timeframe-consistency verification complete"
@@ -2151,6 +2300,25 @@ pub async fn run_tf_consistency(
 // ---------------------------------------------------------------------------
 // Spawn wiring (dual-spawn from main.rs — process-global prefix + FAST arm)
 // ---------------------------------------------------------------------------
+
+/// The run's answer as its Telegram event. Pure.
+#[must_use]
+pub fn summary_event(s: TfConsistencySummaryData) -> NotificationEvent {
+    NotificationEvent::TfConsistencySummary {
+        dhan_date_ist: s.dhan_date_ist,
+        instruments: s.instruments,
+        buckets_compared: s.buckets_compared,
+        mismatches: s.mismatches,
+        missing_tf_rows: s.missing_tf_rows,
+        no_coverage: s.no_coverage,
+        off_grid: s.off_grid,
+        duplicates: s.duplicates,
+        degraded: s.degraded,
+        truncated: s.truncated,
+        status_label: s.status_label,
+        top_detail: s.top_detail,
+    }
+}
 
 /// Once-per-process guard: main.rs calls this from BOTH boot paths (the
 /// FAST crash-recovery arm returns before the process-global prefix), and
@@ -2191,6 +2359,7 @@ pub fn spawn_tf_consistency_tasks(
     metrics::counter!("tv_tf_verify_unsealed_at_read_total").increment(0);
     let qcfg = config.questdb.clone();
     let calendar = std::sync::Arc::clone(trading_calendar);
+    let previous_notifier = std::sync::Arc::clone(notifier);
     let inner: tokio::task::JoinHandle<Result<Option<(TfConsistencySummaryData, bool)>, String>> =
         tokio::spawn(async move {
             use chrono::{FixedOffset, TimeZone, Timelike, Utc};
@@ -2198,12 +2367,24 @@ pub fn spawn_tf_consistency_tasks(
             let Some(ist_offset) = FixedOffset::east_opt(IST_UTC_OFFSET_SECONDS) else {
                 return Err("IST offset construction failed".to_string());
             };
-            let now_ist = ist_offset.from_utc_datetime(&Utc::now().naive_utc());
-            let today_ist = now_ist.date_naive();
-            let now_secs_of_day = now_ist.time().num_seconds_from_midnight();
             let force_now = std::env::var("TICKVAULT_TF_VERIFY_NOW")
                 .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
                 .unwrap_or(false);
+            // The previous session day, if its check never reached an answer:
+            // before today's session, or after today's own check.
+            let started = crate::tf_consistency_retry::ist_now();
+            let previous_done = force_now
+                || (started.1 < TF_VERIFY_TRIGGER_SECS_OF_DAY_IST
+                    && crate::tf_consistency_retry::check_previous_session(
+                        &qcfg,
+                        &calendar,
+                        &previous_notifier,
+                        started,
+                    )
+                    .await);
+            let now_ist = ist_offset.from_utc_datetime(&Utc::now().naive_utc());
+            let today_ist = now_ist.date_naive();
+            let now_secs_of_day = now_ist.time().num_seconds_from_midnight();
             // Past-day backfill: TICKVAULT_TF_VERIFY_DATE=YYYY-MM-DD,
             // honored ONLY alongside TICKVAULT_TF_VERIFY_NOW. Fail-closed:
             // a malformed / future / non-trading target refuses the run
@@ -2319,11 +2500,44 @@ pub fn spawn_tf_consistency_tasks(
                 }
             }
             let target = date_override.unwrap_or(today_ist);
-            let summary = run_tf_consistency(&qcfg, target).await;
+            // An answer that vouches for nothing, or not for everything, is
+            // tried again while a whole attempt still ends before the stop.
+            // Only the last answer is sent.
+            let mut attempts: u32 = 1;
+            let summary = loop {
+                let summary = run_tf_consistency(&qcfg, target).await;
+                let wait = crate::tf_consistency_retry::next_attempt_in_secs(
+                    &summary.status_label,
+                    attempts,
+                    crate::tf_consistency_retry::ist_now().1,
+                )
+                .filter(|_| !force_now);
+                let Some(wait) = wait else {
+                    break summary;
+                };
+                warn!(
+                    status = %summary.status_label,
+                    attempts,
+                    retry_in_secs = wait,
+                    "tf_consistency: the check could not vouch for the day — trying again"
+                );
+                tokio::time::sleep(std::time::Duration::from_secs(u64::from(wait))).await;
+                attempts = attempts.saturating_add(1);
+            };
             info!("PROOF: tf_consistency verifier fired @ 15:45:00 IST");
             // Its own task: the summary above never waits for it.
+            let after_calendar = std::sync::Arc::clone(&calendar);
             tokio::spawn(async move {
                 crate::tf_consistency_seconds::run_seconds_sample(&qcfg, target).await;
+                if !previous_done {
+                    crate::tf_consistency_retry::check_previous_session(
+                        &qcfg,
+                        &after_calendar,
+                        &previous_notifier,
+                        crate::tf_consistency_retry::ist_now(),
+                    )
+                    .await;
+                }
             });
             if summary_is_log_only(force_now, calendar.is_trading_day(target)) {
                 warn!(
@@ -2359,20 +2573,7 @@ pub fn spawn_tf_consistency_tasks(
                 let marker_date =
                     chrono::NaiveDate::parse_from_str(&s.dhan_date_ist, "%Y-%m-%d").ok();
                 if should_notify_summary(&status_label, forced_run) {
-                    tf_notifier.notify(NotificationEvent::TfConsistencySummary {
-                        dhan_date_ist: s.dhan_date_ist,
-                        instruments: s.instruments,
-                        buckets_compared: s.buckets_compared,
-                        mismatches: s.mismatches,
-                        missing_tf_rows: s.missing_tf_rows,
-                        no_coverage: s.no_coverage,
-                        off_grid: s.off_grid,
-                        duplicates: s.duplicates,
-                        degraded: s.degraded,
-                        truncated: s.truncated,
-                        status_label: s.status_label,
-                        top_detail: s.top_detail,
-                    });
+                    tf_notifier.notify(summary_event(s));
                 } else {
                     // no_data is log-only (2026-07-15): "nothing to check"
                     // must never page — the suppressed send is replaced by

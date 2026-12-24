@@ -173,6 +173,44 @@ fn test_assemble_keeps_the_last_good_file_and_marks_it_old() {
     assert!(report.stale, "36 days");
 }
 
+/// Regression (2026-12-24): one fresh row of a dated table made a stock file
+/// of almost seven months ago read as fresh.
+#[test]
+fn test_regression_a_fresh_dated_row_never_hides_an_old_or_missing_full_file() {
+    let dated = file(
+        "dated-nse.tsv",
+        format!("{TABLE_HEAD}NIFTY\t2026-12-20\t1800\tNSE_FNO\n"),
+    );
+    let old = file(
+        "qtyfreeze-2026-06-01.csv",
+        csv(&[("NIFTY", 1_800), ("SBIN", 9_000)]),
+    );
+    let ahead = file(
+        "qtyfreeze-2026-12-28.csv",
+        csv(&[("NIFTY", 1_800), ("SBIN", 9_000)]),
+    );
+    let contracts = [contract(1, "NSE", "SBIN", 20_261_229, 750)];
+    let load = |files: &[(String, String)], today: &str| {
+        let (_, report) = assemble(files, Vec::new(), &contracts, d(today), 35).expect("built");
+        report
+    };
+    let r = load(&[dated.clone(), old.clone()], "2026-12-24");
+    assert_eq!(r.newest, d("2026-12-20"));
+    assert!(r.stale, "the stock limits are of 1 June");
+    assert_eq!(morning_of(r).newest_limit, d("2026-06-01"));
+    // No full file at all: old, and named. One of a later day is not today's.
+    for files in [vec![dated.clone()], vec![dated.clone(), ahead.clone()]] {
+        let r = load(&files, "2026-12-24");
+        assert!(r.stale && r.newest_daily.is_none());
+        assert_eq!(r.skipped.len(), 1, "{:?}", r.skipped);
+        assert!(r.skipped[0].contains("no usable qtyfreeze"));
+    }
+    // From its own day on it counts.
+    let r = load(&[dated, old, ahead], "2026-12-28");
+    assert!(!r.stale && r.skipped.is_empty());
+    assert_eq!(r.newest_daily, Some(d("2026-12-28")));
+}
+
 #[test]
 fn test_assemble_refuses_when_nothing_is_usable() {
     let live = [contract(1, "NSE", "NIFTY", 20_260_113, 65)];

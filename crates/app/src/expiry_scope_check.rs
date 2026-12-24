@@ -1456,6 +1456,9 @@ pub fn ymd_of(day: NaiveDate) -> u32 {
 
 /// Registers every series at 0 so the first sample is a real baseline.
 pub fn pre_register_expiry_scope_metrics() {
+    tickvault_storage::ilp_overflow::register_given_up_rows(
+        tickvault_storage::expiry_scope_audit_persistence::EXPIRY_SCOPE_AUDIT_TABLE,
+    );
     metrics::counter!(SUBSCRIBE_REFUSED_COUNTER).increment(0);
     metrics::gauge!(SUBSCRIBE_CHECKED_GAUGE).set(0.0);
     for verdict in [
@@ -1752,7 +1755,7 @@ fn report_daily(
 /// `error!` only when every attempt failed.
 async fn persist(questdb: &QuestDbConfig, row: &ExpiryScopeRow) {
     use tickvault_storage::expiry_scope_audit_persistence::{
-        ExpiryScopeAuditWriter, ensure_expiry_scope_audit_table,
+        EXPIRY_SCOPE_AUDIT_TABLE, ExpiryScopeAuditWriter, ensure_expiry_scope_audit_table,
     };
     let mut attempt = 0_u32;
     loop {
@@ -1774,6 +1777,7 @@ async fn persist(questdb: &QuestDbConfig, row: &ExpiryScopeRow) {
                 ?err,
                 "expiry_scope_audit: today's row was not written (the verdict is in this log)"
             );
+            tickvault_storage::ilp_overflow::count_given_up_rows(EXPIRY_SCOPE_AUDIT_TABLE, 1);
             return;
         }
         debug!(

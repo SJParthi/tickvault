@@ -113,9 +113,10 @@ not applied logs this code once, with a `source` field, and boot continues:
 | `drain_thread_runtime_refused` / `drain_thread_spawn_refused` | The drain's own runtime or thread could not be created. The drain runs on the shared runtime, as before the switch. | Check memory and thread limits (`LimitNPROC`). |
 | `drain_thread_placement_refused` | The drain runs on its own thread but its core pin or `SCHED_FIFO` was refused (`pin_ok`, `fifo_ok`, `os_errno`). | As for the reader rows above. |
 | `background_core_refused` / `background_core_pin_failed` | `TICKVAULT_BACKGROUND_CORE` named the readers' core, a core the process may not use, or not a core id; or the readers are not pinned to a core of their own (`plan = ReadersNotPinned`: pinning main would move them, or an unpinned drain thread, onto the background core); or the kernel refused it. Background threads run unpinned. | Name core 0 on the 2-core box; keep the reader runtime on and pinned (`TICKVAULT_WS_READER_THREADS` ≥ 1, `TICKVAULT_WS_READER_CORE` unset or 1). |
+| `api_runtime_refused` / `api_thread_priority_refused` | (2026-12-24, no switch) The web API's own runtime could not be created, so it shares the main one; or the kernel refused the lower priority for one of its threads. Capture runs either way; a request flood can then take more CPU from the database writers. | Check memory and thread limits (`LimitNPROC`), then restart in the next safe window. |
 
 Source for these: `crates/core/src/websocket/hot_thread_placement.rs`,
-`crates/app/src/drain_thread.rs`, `crates/app/src/main.rs::report_hot_thread_placement`.
+`crates/app/src/api_runtime.rs`, `crates/app/src/drain_thread.rs`, `crates/app/src/main.rs::report_hot_thread_placement`.
 
 ## HOT-PATH-04 — the hot-path telemetry thread did not start
 

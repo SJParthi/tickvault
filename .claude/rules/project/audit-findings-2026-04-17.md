@@ -108,7 +108,7 @@ Every counter panel in `deploy/docker/grafana/dashboards/*.json` must use
 `increase()` or `rate()`.
 
 Enforcement: follow-up to the existing
-`grafana_dashboard_snapshot_filter_guard.rs` — add a rule that scans for
+`grafana_dashboard_snapshot_filter_guard.rs` (DELETED 2026-05-19 with Grafana; nothing checks this now) — add a rule that scans for
 bare counter expressions and requires them to be wrapped.
 
 ### New Rule 13 — If a method exists + is tested but is never called, it IS a bug
@@ -279,8 +279,8 @@ mechanically by `crates/storage/tests/dedup_segment_meta_guard.rs`.
 
 ## Rule 9 — Dashboard panel ratchet
 
-`crates/storage/tests/grafana_dashboard_snapshot_filter_guard.rs`
-enforces:
+`crates/storage/tests/grafana_dashboard_snapshot_filter_guard.rs` (DELETED 2026-05-19 with Grafana; nothing checks this now)
+enforced:
 1. Every `count_distinct(security_id)` must also include segment.
 2. Every required metric prefix must have at least one panel.
 3. `KNOWN_DASHBOARD_GAPS` is a shrinking-only list.

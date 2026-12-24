@@ -762,6 +762,19 @@ pub(crate) trait ArchiveIo {
         async { true }
     }
 
+    /// Whether `table` has applied every row accepted so far, asked by an
+    /// UNQUIESCED caller after the records of the copy are committed and just
+    /// before the last recount (2026-12-24 audit): a recount sees applied
+    /// rows only, so a row accepted during that commit was dropped with the
+    /// partition. The default suits callers no writer runs beside.
+    fn wal_applied_before_drop(
+        &mut self,
+        _table: &str,
+        _partition: &str,
+    ) -> impl Future<Output = bool> + Send {
+        async { true }
+    }
+
     /// The DROP, with its audit row and counters.
     fn drop_verified(
         &mut self,
@@ -1076,6 +1089,13 @@ async fn recheck_and_drop_inner<I: ArchiveIo>(
         return PartitionStep::Done;
     }
     if recheck_after_commit {
+        // 2026-12-24 audit: proven applied BEFORE the recount below, so a row
+        // accepted while the records were committing is either counted by it
+        // or keeps the partition. The S3 object stays: the records name it.
+        if !io.wal_applied_before_drop(table, partition).await {
+            metrics::counter!("tv_partition_drop_withheld_total").increment(1);
+            return PartitionStep::WalNotAppliedBeforeDrop;
+        }
         // Wave-33 Reviewer 3 #3: for unquiesced tables (`process_one`), re-verify
         // `count()` and `max(ts)` immediately AFTER `commit_verified_records` and
         // BEFORE `drop_verified` so an unquiesced write landing during audit/amend

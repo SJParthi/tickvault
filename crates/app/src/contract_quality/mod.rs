@@ -62,6 +62,7 @@ pub fn spawn_contract_quality(config: &Arc<ApplicationConfig>, calendar: &Arc<Tr
         min_needed_live_pct = settings.min_needed_live_pct,
         "contract quality: started"
     );
+    evening::register_unsaved_rows();
     tokio::spawn(live::run_live_poll(settings, gate));
     tokio::spawn(evening::run_evening(
         Arc::clone(config),

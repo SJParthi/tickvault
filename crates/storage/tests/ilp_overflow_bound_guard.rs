@@ -295,6 +295,10 @@ fn the_loss_counters_reach_cloudwatch_via_both_selector_copies() {
     // (`cloudwatch-agent.json`) to sparse `> 0` `/metrics` log metric filters
     // in `loss-and-retention-alarms.tf` so idle zero-loss months incur $0
     // custom-metric spend while any non-zero delta pages identically.
+    //
+    // 2026-12-25 (noise lock §2.26 row 4): `tv_depth_persist_errors_total` and
+    // its tick twin left the page. They count a failed client build or table
+    // setup, never a row; both log a coded HOT-PATH-02 beside the count.
     let tf_live: String = LOSS_RETENTION_TF
         .lines()
         .filter(|l| !l.trim_start().starts_with('#'))
@@ -308,10 +312,6 @@ fn the_loss_counters_reach_cloudwatch_via_both_selector_copies() {
         (
             "tv_ilp_rows_discarded_total",
             "counter = \"tv_ilp_rows_discarded_total\"",
-        ),
-        (
-            "tv_depth_persist_errors_total",
-            "counter = \"tv_depth_persist_errors_total\"",
         ),
         (
             "tv_depth_rows_dropped_total",
@@ -329,6 +329,55 @@ fn the_loss_counters_reach_cloudwatch_via_both_selector_copies() {
             "`{metric}` is still in deploy/aws/cloudwatch-agent.json — under Quote 66 it \
              must be routed ONLY via the sparse `> 0` /metrics log filter to avoid \
              double-counting Sum and always-on $0.30/mo EMF billing."
+        );
+    }
+    for setup in [
+        "tv_tick_persist_errors_total",
+        "tv_depth_persist_errors_total",
+    ] {
+        assert!(
+            !tf_live.contains(setup),
+            "`{setup}` counts a setup error, not a lost row, so it must not feed the \
+             rows-lost page (noise lock §2.26 row 4)"
+        );
+    }
+}
+
+/// 2026-12-25 (noise lock §2.26 row 4): the two counters may stay off the
+/// rows-lost page only while every count is a setup error. A new stage that
+/// loses a row needs its own cover first.
+#[test]
+fn test_regression_the_setup_error_counters_count_no_lost_row() {
+    for (file, src, counter) in [
+        (
+            "tick_persistence.rs",
+            include_str!("../src/tick_persistence.rs"),
+            "tv_tick_persist_errors_total",
+        ),
+        (
+            "depth_persistence.rs",
+            include_str!("../src/depth_persistence.rs"),
+            "tv_depth_persist_errors_total",
+        ),
+    ] {
+        let stages: std::collections::BTreeSet<&str> = src
+            .split(&format!("\"{counter}\""))
+            .skip(1)
+            .filter_map(|after| {
+                let args = after.strip_prefix(',')?.trim_start();
+                let stage = args.strip_prefix("\"stage\" =>")?.trim_start();
+                Some(
+                    stage
+                        .strip_prefix('"')
+                        .and_then(|s| s.split('"').next())
+                        .unwrap_or("<stage is not a literal>"),
+                )
+            })
+            .collect();
+        assert_eq!(
+            stages.into_iter().collect::<Vec<_>>(),
+            ["ensure_client_build", "ensure_ddl"],
+            "{file}: {counter}"
         );
     }
 }

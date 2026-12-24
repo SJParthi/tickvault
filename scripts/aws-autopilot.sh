@@ -16,10 +16,7 @@
 # Exit code: 0 when everything is healthy or was auto-healed; 1 when any issue
 # is left UNHEALED — on every trigger, scheduled runs included.
 #
-# (Until 2026-08-07 the non-zero exit applied only to --strict manual runs, so
-# the scheduled lane always exited 0 and a green tick meant nothing more than
-# "the script ran". `strict` is now retained only for backward compatibility
-# with existing dispatch inputs; it no longer changes behaviour.)
+# (`strict` is kept for existing dispatch inputs; it changes nothing.)
 # =============================================================================
 set -uo pipefail
 
@@ -134,13 +131,9 @@ ssm_run() {
 }
 
 # --- up-window (IST) helper: is now within 08:00-17:00 IST Mon-Fri? ----------
-# This is the EventBridge START/STOP schedule window — the box is SUPPOSED to
-# be running for the WHOLE of it, not just market hours (09:15-15:30). The
-# pre-market gap (08:30-09:00) is when the daily universe is fetched + the WS
-# subscribes, so a stopped box there is a real problem, not "expected". Using
-# is_market_window() for the self-start left the 08:30-09:00 window uncovered:
-# if the EventBridge 08:30 start silently failed, autopilot waited until 09:00
-# to rescue it (2026-06-02 incident). is_box_up_window() closes that gap.
+# The EventBridge START/STOP window: the box is SUPPOSED to be up for the WHOLE
+# of it, not just market hours, so a failed 08:30 start is rescued before 09:00
+# (2026-06-02 incident).
 is_box_up_window() {
   local h m dow t
   h=$(TZ='Asia/Kolkata' date +%H); m=$(TZ='Asia/Kolkata' date +%M)
@@ -149,12 +142,17 @@ is_box_up_window() {
   [ "$dow" -le 5 ] && [ "$t" -ge 830 ] && [ "$t" -lt 1630 ]
 }
 
+# --- did the owner stop the box himself? (Quote 69 row 10) Also run by deploy-aws.yml
+# The note names the operating day (from 08:30 IST = 03:00 UTC) of his stop. An
+# older day counts while the 08:30 start is off and nothing launched the box since.
+owner_keeps_it_off() {
+  local day ran; day=$(aws ssm get-parameter --region "$REGION" --name "/tickvault-guard/${ENVIRONMENT}/owner-stop-day" --query 'Parameter.Value' --output text 2>/dev/null) || return 1
+  [ "$day" = "$(date -u -d '-3 hours' +%F)" ] || { [[ "$day" =~ ^20[0-9]{2}-[0-9]{2}-[0-9]{2}$ ]] && ran=$(aws ec2 describe-instances --region "$REGION" --instance-ids "$INSTANCE_ID" --query 'Reservations[0].Instances[0].LaunchTime' --output text 2>/dev/null) && [[ "$ran" == 20* && "$ran" < "$(date -u -d "$day +1 day" +%F)T03" ]] && [ "$(aws events describe-rule --region "$REGION" --name "tv-${ENVIRONMENT}-daily-start" --query State --output text 2>/dev/null)" = DISABLED ]; }
+}
+
 # --- diagnostic: is the EventBridge daily-start rule healthy? ----------------
-# Called when the box is found stopped DURING the up-window — i.e. the 08:30
-# EventBridge start should have run but didn't. Surfaces WHICH layer failed so
-# the operator (or a future Claude session) doesn't have to guess. Infra
-# resources are named with the terraform var.environment = "prod" (the SNS
-# topic above is tv-prod-alerts), so the rule is tv-prod-daily-start.
+# Called when the box is found stopped DURING the up-window, i.e. the 08:30
+# start should have run but didn't. Says WHICH layer failed.
 diagnose_eventbridge_start() {
   local rule="tv-prod-daily-start" state today execs
   state=$(aws events describe-rule --region "$REGION" --name "$rule" \
@@ -203,6 +201,8 @@ elif [ "$STATE" = "stopped" ]; then
     CAL=config/base.toml; TODAY_IST=$(TZ='Asia/Kolkata' date +%F); NOW_HM=$(TZ='Asia/Kolkata' date +%H%M)
     if [ -n "$HOLIDAY_MARKER" ] && [ "$HOLIDAY_MARKER" = "$TODAY_IST" ]; then
       note_ok "EC2 instance stopped (expected — NSE-holiday self-stop marker for today)"
+    elif owner_keeps_it_off; then
+      note_ok "EC2 instance stopped (expected — the owner stopped it; it stays off until the owner starts it)"
     elif [ "$BUDGET_UNREADABLE" -eq 1 ]; then
       note_issue "EC2 instance stopped and budget-stop latch unreadable (non-ParameterNotFound) — failing closed; not auto-starting"
     elif [ -n "$BUDGET_LATCH" ] && [ "$BUDGET_LATCH" = "$(date -u +%Y-%m)" ]; then
@@ -212,8 +212,8 @@ elif [ "$STATE" = "stopped" ]; then
     elif ! grep -qxF '[[trading.nse_holidays]]' "$CAL" 2>/dev/null && [ "$((10#$NOW_HM))" -ge 900 ]; then
       note_issue "EC2 instance stopped and the trading calendar ${CAL} is unreadable — not starting it after 09:00 IST (today could be a holiday)"
     else
-      echo "  instance stopped DURING up-window (08:30-16:30 IST) — diagnosing + starting it"
-      diagnose_eventbridge_start
+      LAUNCHED=$(aws ec2 describe-instances --region "$REGION" --instance-ids "$INSTANCE_ID" --query 'Reservations[0].Instances[0].LaunchTime' --output text 2>/dev/null || echo "")
+      if [ -n "$LAUNCHED" ] && [ "$(TZ='Asia/Kolkata' date -d "$LAUNCHED" +%F 2>/dev/null)" = "$TODAY_IST" ]; then note_issue "EC2 instance started today at $(TZ='Asia/Kolkata' date -d "$LAUNCHED" +%H:%M) IST and was stopped before 16:30 IST (a person or a guard; the 08:30 auto-start is not at fault). Autopilot is starting it again now"; else diagnose_eventbridge_start; fi
       if aws ec2 start-instances --region "$REGION" --instance-ids "$INSTANCE_ID" >/dev/null 2>&1; then
         note_heal "started EC2 instance (was stopped during the 08:30-16:30 IST up-window)"
       else
@@ -265,7 +265,7 @@ whether the box was terminated without being recreated."
 elif [ "$STATE" = "pending" ]; then
   note_ok "EC2 instance starting (state=pending — boot in progress; re-checking on next run)"
 elif [ "$STATE" = "stopping" ]; then
-  if ! is_box_up_window || grep -A1 -xF '[[trading.nse_holidays]]' config/base.toml 2>/dev/null | grep -qxF "date = \"$(TZ='Asia/Kolkata' date +%F)\""; then
+  if ! is_box_up_window || owner_keeps_it_off || grep -A1 -xF '[[trading.nse_holidays]]' config/base.toml 2>/dev/null | grep -qxF "date = \"$(TZ='Asia/Kolkata' date +%F)\""; then
     note_ok "EC2 instance stopping (expected — schedule boundary or NSE holiday)"
   else
     note_issue "EC2 instance state=stopping during the 08:30-16:30 IST up-window"

@@ -60,6 +60,11 @@
 //! would overwrite a stored row or publish a wrong one, which is what this
 //! file exists to catch.
 //!
+//! A second property, `the_official_close_ends_the_last_bar_after_a_restart`
+//! (2026-12-24), adds the packets Dhan sends after the close with the official
+//! price, in both forms and before and after the restart: see
+//! [`check_official`].
+//!
 //! 256 cases per run. Measured on the round-21 fix: 20,000 cases with zero
 //! failures, in about 56 s in a release build. The round-18 aggregator failed
 //! these checks 32,761 times over 20,000 cases; the round-19 one fails in
@@ -68,7 +73,9 @@
 use std::collections::{HashMap, HashSet};
 
 use proptest::prelude::*;
+use tickvault_common::constants::CAS_WINDOW_CLOSE_SECS_OF_DAY_IST;
 use tickvault_common::feed::Feed;
+use tickvault_common::price_precision::f32_to_f64_clean;
 use tickvault_common::tick_types::ParsedTick;
 use tickvault_trading::candles::aggregator_cell::FeedStrategy;
 use tickvault_trading::candles::multi_tf_aggregator::MultiTfAggregator;
@@ -88,6 +95,8 @@ const IST_OFFSET_MS: i64 = 19_800_000;
 const SKEW_SECS: u64 = 5;
 /// Out of 100: a replayed WAL frame below this is unreadable.
 const UNREADABLE_PERCENT: u8 = 4;
+/// Yesterday's close, in the `close` field until the closing auction is over.
+const PREV_CLOSE: f32 = 1_000.0;
 
 #[derive(Clone, Debug)]
 struct Event {
@@ -210,6 +219,9 @@ struct Packet {
     high: f32,
     low: f32,
     open: f32,
+    /// The packet's `close` field: yesterday's close, or today's official
+    /// close on a packet sent after the closing auction.
+    day_close: f32,
     received_ms: u64,
 }
 
@@ -231,7 +243,7 @@ fn tick(p: &Packet, received_ms: u64) -> ParsedTick {
         exchange_timestamp: p.trade,
         volume: u32::try_from(p.cumulative % (1_u64 << 32)).unwrap_or(0),
         day_open: p.open,
-        day_close: 1_000.0,
+        day_close: p.day_close,
         day_high: p.high,
         day_low: p.low,
         received_at_nanos: (received_ms as i64 - IST_OFFSET_MS) * 1_000_000,
@@ -303,6 +315,7 @@ fn packets(c: &Case) -> Vec<Packet> {
                 high,
                 low,
                 open,
+                day_close: PREV_CLOSE,
                 received_ms,
             };
             out.push(p);
@@ -493,6 +506,95 @@ fn describe(bar: Option<&LiveCandleState>) -> String {
     )
 }
 
+/// The restarted process up to its first live packet: replays the WAL (some
+/// frames unreadable), hands over at `capture_start` and sweeps once. Also
+/// returns, per instrument, the last replayed packet the fold accepted.
+fn replay(
+    c: &Case,
+    all: &[Packet],
+    crash_ms: u64,
+    capture_start: u32,
+    close: bool,
+    out: &mut Written,
+) -> (MultiTfAggregator, HashMap<usize, Packet>) {
+    let mut agg = aggregator();
+    agg.set_replay_mode(true);
+    // Per instrument, the last replayed packet the fold accepted (a stale one,
+    // whose cumulative went backwards, is refused).
+    let mut last_replayed: HashMap<usize, Packet> = HashMap::new();
+    let mut gap = true;
+    for (k, p) in all.iter().filter(|p| p.received_ms <= crash_ms).enumerate() {
+        if c.unreadable[k % c.unreadable.len()] < UNREADABLE_PERCENT {
+            gap = true;
+            continue;
+        }
+        if last_replayed
+            .get(&p.instrument)
+            .is_none_or(|l| p.cumulative >= l.cumulative)
+        {
+            last_replayed.insert(p.instrument, *p);
+        }
+        if std::mem::replace(&mut gap, false) {
+            agg.mark_replay_gap();
+        }
+        agg.consume_tick(
+            Feed::Dhan,
+            &tick(p, p.received_ms),
+            None,
+            |_, sid, _, tf, bar| out.put(sid, tf, bar),
+        );
+    }
+    agg.set_live_capture_start(capture_start);
+    agg.finish_replay(gap, |_, sid, _, tf, bar| out.put(sid, tf, bar));
+    sweep(&mut agg, capture_start, close, out);
+    (agg, last_replayed)
+}
+
+/// What the restarted process receives live, in order.
+fn live_packets(c: &Case, all: &[Packet], crash_ms: u64, listen: &[u32]) -> Vec<(u64, u8, Packet)> {
+    // `(receipt ms, order, packet)`: a subscribe re-send (order 0) arrives
+    // at the listen instant, before anything else received then.
+    let mut live: Vec<(u64, u8, Packet)> = all
+        .iter()
+        .filter(|p| {
+            p.received_ms > crash_ms && p.received_ms >= u64::from(listen[p.instrument]) * 1000
+        })
+        .map(|p| (p.received_ms, 1, *p))
+        .collect();
+    for (i, &resend) in c
+        .resend_on_subscribe
+        .iter()
+        .enumerate()
+        .take(c.instruments.len())
+    {
+        let listen_ms = u64::from(listen[i]) * 1000;
+        let sent_by = match resend {
+            1 => listen_ms,
+            2 => crash_ms + 1,
+            _ => 0,
+        };
+        if let Some(p) = all
+            .iter()
+            .rfind(|p| p.instrument == i && p.received_ms < sent_by)
+        {
+            live.push((listen_ms, 0, *p));
+        }
+    }
+    live.sort_by_key(|(received, order, p)| (*received, *order, p.instrument, p.cumulative));
+    live
+}
+
+/// Whether `p` tells the restarted fold nothing new after `last`, the last
+/// packet it replayed for that instrument: a repeat of it, or an older one.
+fn repeats_or_stale(last: Option<&Packet>, p: &Packet) -> bool {
+    last.is_some_and(|l| {
+        p.cumulative < l.cumulative
+            || (p.trade == l.trade
+                && p.cumulative == l.cumulative
+                && p.price.to_bits() == l.price.to_bits())
+    })
+}
+
 fn check(c: &Case) -> Result<(), TestCaseError> {
     let all = packets(c);
     let (Some(first), Some(last)) = (all.first(), all.last()) else {
@@ -536,66 +638,9 @@ fn check(c: &Case) -> Result<(), TestCaseError> {
     // The restarted process: replay the WAL (some frames unreadable), hand
     // over, then fold what each socket receives once it listens.
     let mut restart = Written::default();
-    let mut agg = aggregator();
-    agg.set_replay_mode(true);
-    // Per instrument, the last replayed packet the fold accepted (a stale one,
-    // whose cumulative went backwards, is refused).
-    let mut last_replayed: HashMap<usize, Packet> = HashMap::new();
-    let mut gap = true;
-    for (k, p) in all.iter().filter(|p| p.received_ms <= crash_ms).enumerate() {
-        if c.unreadable[k % c.unreadable.len()] < UNREADABLE_PERCENT {
-            gap = true;
-            continue;
-        }
-        if last_replayed
-            .get(&p.instrument)
-            .is_none_or(|l| p.cumulative >= l.cumulative)
-        {
-            last_replayed.insert(p.instrument, *p);
-        }
-        if std::mem::replace(&mut gap, false) {
-            agg.mark_replay_gap();
-        }
-        agg.consume_tick(
-            Feed::Dhan,
-            &tick(p, p.received_ms),
-            None,
-            |_, sid, _, tf, bar| restart.put(sid, tf, bar),
-        );
-    }
-    agg.set_live_capture_start(capture_start);
-    agg.finish_replay(gap, |_, sid, _, tf, bar| restart.put(sid, tf, bar));
-    sweep(&mut agg, capture_start, close, &mut restart);
+    let (mut agg, last_replayed) = replay(c, &all, crash_ms, capture_start, close, &mut restart);
 
-    // `(receipt ms, order, packet)`: a subscribe re-send (order 0) arrives
-    // at the listen instant, before anything else received then.
-    let mut live: Vec<(u64, u8, Packet)> = all
-        .iter()
-        .filter(|p| {
-            p.received_ms > crash_ms && p.received_ms >= u64::from(listen[p.instrument]) * 1000
-        })
-        .map(|p| (p.received_ms, 1, *p))
-        .collect();
-    for (i, &resend) in c
-        .resend_on_subscribe
-        .iter()
-        .enumerate()
-        .take(c.instruments.len())
-    {
-        let listen_ms = u64::from(listen[i]) * 1000;
-        let sent_by = match resend {
-            1 => listen_ms,
-            2 => crash_ms + 1,
-            _ => 0,
-        };
-        if let Some(p) = all
-            .iter()
-            .rfind(|p| p.instrument == i && p.received_ms < sent_by)
-        {
-            live.push((listen_ms, 0, *p));
-        }
-    }
-    live.sort_by_key(|(received, order, p)| (*received, *order, p.instrument, p.cumulative));
+    let live = live_packets(c, &all, crash_ms, &listen);
     // Per instrument: the first live packet's `(trade second, receipt ms)`.
     // Per instrument, the receipt of the first live packet that ends its
     // hand-over gap: not a repeat of the last replayed trade (a stale copy
@@ -619,12 +664,7 @@ fn check(c: &Case) -> Result<(), TestCaseError> {
     let mut after_add: HashMap<usize, Vec<(u32, u64)>> = HashMap::new();
     let mut first_live: HashMap<usize, (u32, u64)> = HashMap::new();
     for (received, _, p) in &live {
-        let repeats_or_stale = last_replayed.get(&p.instrument).is_some_and(|l| {
-            p.cumulative < l.cumulative
-                || (p.trade == l.trade
-                    && p.cumulative == l.cumulative
-                    && p.price.to_bits() == l.price.to_bits())
-        });
+        let repeats_or_stale = repeats_or_stale(last_replayed.get(&p.instrument), p);
         if let Some(cum) = gap_cum.get_mut(&p.instrument) {
             if taint_done.contains(&p.instrument) {
                 let last = tainted
@@ -902,4 +942,389 @@ fn close_seal_cases_seal_buckets_the_usual_cutoff_leaves_open() {
         0,
         "nothing is left open after the close seal"
     );
+}
+
+/// Start and length of the post-close session, whose trades happen at the
+/// official price only (15:50 to 16:00 IST).
+const POST_CLOSE_START: u32 = DAY + 57_000;
+const POST_CLOSE_SECS: u16 = 600;
+/// The fold knows an official close by its receipt, once the closing auction
+/// is over; the first one here is sent at the session end.
+const _: () = assert!(SESSION_END >= DAY + CAS_WINDOW_CLOSE_SECS_OF_DAY_IST);
+/// The longest delivery delay of a real trade in an official-close case. Under
+/// the catch-up margin, so no real trade is a late amendment and every check
+/// of [`check_official`] is exact (production's measured maximum is 199 s).
+const OFFICIAL_CASE_MAX_LAG_MS: u32 = 150_000;
+
+/// One packet Dhan sends a cash stock after the close: the last price and the
+/// `close` field both carry the day's official close.
+#[derive(Clone, Copy, Debug)]
+struct OfficialCopy {
+    /// `false`: under the last trade's own second and day volume. `true`: on a
+    /// trade of the post-close session.
+    post_close: bool,
+    at: u16,
+    lag_ms: u32,
+}
+
+/// A stock's official close, relative to its last trade's price, and every
+/// packet that carries it. No packet: the vendor never sent one.
+#[derive(Clone, Debug)]
+struct OfficialClose {
+    price_steps: i8,
+    copies: Vec<OfficialCopy>,
+}
+
+fn official_close() -> impl Strategy<Value = OfficialClose> {
+    let copy =
+        (any::<bool>(), 0..POST_CLOSE_SECS, 0u32..=200_000).prop_map(|(post_close, at, lag_ms)| {
+            OfficialCopy {
+                post_close,
+                at,
+                lag_ms,
+            }
+        });
+    (-40i8..=40, prop::collection::vec(copy, 0..=4)).prop_map(|(price_steps, copies)| {
+        OfficialClose {
+            price_steps,
+            copies,
+        }
+    })
+}
+
+/// [`case`] at the end of the session with the close seal, every instrument's
+/// last trade delivered, in order and inside the catch-up margin. The other
+/// property covers the shapes left out here.
+fn official_case() -> impl Strategy<Value = (Case, Vec<OfficialClose>)> {
+    (case(), prop::collection::vec(official_close(), 4)).prop_map(|(mut c, closes)| {
+        c.close_crash = true;
+        c.day_close = false;
+        for events in &mut c.instruments {
+            for e in events.iter_mut() {
+                e.out_of_order = false;
+                e.lag_ms = e.lag_ms.min(OFFICIAL_CASE_MAX_LAG_MS);
+            }
+            if let Some(last) = events.last_mut() {
+                last.delivered = true;
+            }
+        }
+        (c, closes)
+    })
+}
+
+/// The stock's last trade and its official close, or `None` for the index, for
+/// an instrument with no packet and for a stock whose close was never sent.
+fn last_trade_and_official(
+    plain: &[Packet],
+    closes: &[OfficialClose],
+    instrument: usize,
+) -> Option<(Packet, f32)> {
+    let last = plain
+        .iter()
+        .filter(|p| p.instrument == instrument)
+        .max_by_key(|p| (p.trade, p.received_ms))?;
+    let close = closes
+        .get(instrument)
+        .filter(|o| instrument != 0 && !o.copies.is_empty())?;
+    let price = (last.price + f32::from(close.price_steps) * 0.05).max(1.0);
+    Some((*last, price))
+}
+
+/// `plain` plus every official-close packet, in receipt order. A socket
+/// delivers in order, so each comes after everything before it.
+fn with_official(plain: &[Packet], closes: &[OfficialClose]) -> Vec<Packet> {
+    let mut out = plain.to_vec();
+    for (instrument, close) in closes.iter().enumerate() {
+        let Some((last, price)) = last_trade_and_official(plain, closes, instrument) else {
+            continue;
+        };
+        let mut sent: Vec<(u64, Packet)> = close
+            .copies
+            .iter()
+            .map(|copy| {
+                let (from, trade, extra) = if copy.post_close {
+                    let trade = POST_CLOSE_START + u32::from(copy.at);
+                    (trade, trade, 500)
+                } else {
+                    (SESSION_END + u32::from(copy.at), last.trade, 0)
+                };
+                let packet = Packet {
+                    trade,
+                    // The post-close trade's own shares belong to no bar.
+                    cumulative: last.cumulative + extra,
+                    price,
+                    day_close: price,
+                    ..last
+                };
+                (u64::from(from) * 1000 + u64::from(copy.lag_ms), packet)
+            })
+            .collect();
+        sent.sort_by_key(|(at_ms, _)| *at_ms);
+        let mut received_ms = last.received_ms;
+        for (at_ms, packet) in sent {
+            received_ms = at_ms.max(received_ms + 1);
+            out.push(Packet {
+                received_ms,
+                ..packet
+            });
+        }
+    }
+    out.sort_by_key(|p| (p.received_ms, p.instrument, p.cumulative));
+    out
+}
+
+/// How often a case reached what [`check_official`] claims, counted in last
+/// bars whose close the official price changed.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct OfficialReach {
+    /// Written by the restarted process, on a bucket it captured in full.
+    by_restart: usize,
+    /// Stored by the previous process, which saw the official close itself.
+    by_previous: usize,
+}
+
+/// The official closing price (owner, 2026-12-24) across a restart. Four
+/// folds of one market: uninterrupted without the official packets (PLAIN) and
+/// with them (TRUTH), the previous process up to the crash or clean exit
+/// (STORED), and the restarted one.
+///
+/// 1. TRUTH is PLAIN with one change: the last bar of every size of a stock
+///    that got an official close ends at it, its range widened to hold it;
+///    open, volume and yesterday's close stay. No other bar moves.
+/// 2. A previous process that saw the official close before it stopped holds
+///    TRUTH in every last bar it stored.
+/// 3. The restarted process never writes more volume than TRUTH, and never
+///    writes a bar that is neither TRUTH, PLAIN nor the stored row.
+/// 4. It never writes PLAIN over a last bar stored with the official close.
+/// 5. A last bar that began after the instrument was captured, if written,
+///    is TRUTH: it ends as in the uninterrupted run.
+///
+/// Not claimed, because the fold does not do it: a last bar that began before
+/// the restart's capture start is not amended by an official close that only
+/// the restarted process received, so its stored row keeps the last trade.
+fn check_official(c: &Case, closes: &[OfficialClose]) -> Result<OfficialReach, TestCaseError> {
+    let mut reach = OfficialReach::default();
+    let plain_packets = packets(c);
+    let all = with_official(&plain_packets, closes);
+    let (Some(first), Some(last)) = (all.first(), all.last()) else {
+        return Ok(reach);
+    };
+    let last_wall_of = |ps: &[Packet]| ps.last().map_or(START, |p| (p.received_ms / 1000) as u32);
+
+    let mut plain = Written::default();
+    let mut agg = fold_live(plain_packets.iter(), true, &mut plain);
+    let wall = last_wall_of(&plain_packets);
+    finish(&mut agg, End::CloseCrash, wall, &mut plain);
+    let mut truth = Written::default();
+    let mut agg = fold_live(all.iter(), true, &mut truth);
+    finish(&mut agg, End::CloseCrash, last_wall_of(&all), &mut truth);
+
+    let crash_ms = first.received_ms
+        + (last.received_ms - first.received_ms) * u64::from(c.crash_per_mille) / 1000;
+    let crash_secs = (crash_ms / 1000) as u32;
+    let capture_start = crash_secs + 1 + c.start_after_crash;
+    let listen: Vec<u32> = (0..c.instruments.len())
+        .map(|i| capture_start + c.listen_after_start[i])
+        .collect();
+
+    let mut stored = Written::default();
+    let mut previous = fold_live(
+        all.iter().filter(|p| p.received_ms <= crash_ms),
+        true,
+        &mut stored,
+    );
+    if c.clean_exit {
+        sweep(&mut previous, crash_secs, true, &mut stored);
+        let _ = previous.withhold_open_buckets();
+    }
+
+    let mut restart = Written::default();
+    let (mut agg, last_replayed) = replay(c, &all, crash_ms, capture_start, true, &mut restart);
+    let live = live_packets(c, &all, crash_ms, &listen);
+    // Per instrument, the receipt of the live packet that ended its downtime.
+    let mut gap_ended: HashMap<usize, u64> = HashMap::new();
+    for (received, _, p) in &live {
+        if !repeats_or_stale(last_replayed.get(&p.instrument), p) {
+            gap_ended.entry(p.instrument).or_insert(*received);
+        }
+        // The app sweeps every 5 s, so everything is sealed long before a
+        // 15:50 trade. A sweep only after each packet left a kept bucket open
+        // until then, and a stock whose last trade fell in the downtime ended
+        // that earlier bucket at the official price.
+        sweep(&mut agg, (*received / 1000) as u32, true, &mut restart);
+        agg.consume_tick(
+            Feed::Dhan,
+            &tick(p, *received),
+            None,
+            |_, sid, _, tf, bar| restart.put(sid, tf, bar),
+        );
+        sweep(&mut agg, (*received / 1000) as u32, true, &mut restart);
+    }
+    let last_wall = live
+        .last()
+        .map_or(capture_start, |(received, _, _)| (*received / 1000) as u32);
+    finish(&mut agg, End::CloseCrash, last_wall, &mut restart);
+    let confirmed_start = live.first().map_or(capture_start, |(received, _, _)| {
+        capture_start.max((*received / 1000) as u32)
+    });
+
+    for (i, &listen_at) in listen.iter().enumerate() {
+        let sid = security_id(i);
+        let official = last_trade_and_official(&plain_packets, closes, i);
+        // Every official packet comes after the stock's last trade.
+        let first_official_ms = official.and_then(|(last, _)| {
+            all.iter()
+                .filter(|p| p.instrument == i && p.received_ms > last.received_ms)
+                .map(|p| p.received_ms)
+                .min()
+        });
+        let captured_from = gap_ended
+            .get(&i)
+            .map(|&received| confirmed_start.max((received / 1000) as u32));
+        for tf in TfIndex::ALL {
+            let mut starts: Vec<u32> = [&plain, &truth, &stored, &restart]
+                .iter()
+                .flat_map(|w| w.last.keys())
+                .filter(|k| k.0 == sid && k.1 == tf.as_ordinal())
+                .map(|k| k.2)
+                .collect();
+            starts.sort_unstable();
+            starts.dedup();
+            for start in starts {
+                let key = (sid, tf.as_ordinal(), start);
+                let (p, t) = (plain.last.get(&key), truth.last.get(&key));
+                let (s, r) = (stored.last.get(&key), restart.last.get(&key));
+                let context = format!(
+                    "sid {sid} {tf:?} bucket {}, crash {crash_secs}, listen {}, first official \
+                     {first_official_ms:?}: restart {} | stored {} | truth {} | plain {}",
+                    start - DAY,
+                    listen_at,
+                    describe(r),
+                    describe(s),
+                    describe(t),
+                    describe(p)
+                );
+                let (Some(p), Some(t)) = (p, t) else {
+                    return Err(TestCaseError::fail(format!(
+                        "a bar outside the plain or the uninterrupted run: {context}"
+                    )));
+                };
+
+                // 1. The uninterrupted run.
+                let ends_official = official.filter(|(l, _)| tf.bucket_start(l.trade) == start);
+                let mut want = *p;
+                if let Some((_, price)) = ends_official {
+                    let price = f32_to_f64_clean(price);
+                    want.close = price;
+                    want.high = want.high.max(price);
+                    want.low = want.low.min(price);
+                }
+                prop_assert!(same(t, &want, true), "not the official close: {context}");
+                prop_assert_eq!(t.prev_day_close, f64::from(PREV_CLOSE), "{}", &context);
+                let changed = ends_official.is_some() && t.close != p.close;
+
+                // 2. The previous process.
+                let seen_before =
+                    changed && first_official_ms.is_some_and(|received| received <= crash_ms);
+                if let Some(s) = s.filter(|_| seen_before) {
+                    prop_assert!(same(s, t, true), "the stored row lost it: {context}");
+                    reach.by_previous += 1;
+                }
+
+                // 3 to 5. The restarted process.
+                if let Some(&max) = restart.max_volume.get(&key) {
+                    prop_assert!(max <= t.volume, "over-count ({max}): {context}");
+                }
+                let Some(r) = r else { continue };
+                prop_assert_eq!(r.prev_day_close, f64::from(PREV_CLOSE), "{}", &context);
+                // An unclassified net volume says the direction is unknown.
+                let is = |bar: &LiveCandleState| {
+                    same(r, bar, false) && (!r.net_volume_classified || same(r, bar, true))
+                };
+                if captured_from.is_some_and(|from| start > from) {
+                    prop_assert!(is(t), "a captured bar ends differently: {context}");
+                    reach.by_restart += usize::from(changed);
+                } else if let Some(s) = s {
+                    prop_assert!(
+                        same(r, t, true) || (!seen_before && same(r, s, true)),
+                        "a stored bar was rewritten differently: {context}"
+                    );
+                } else {
+                    prop_assert!(is(t) || is(p), "a wrong bar was written: {context}");
+                }
+            }
+        }
+    }
+    Ok(reach)
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(256))]
+
+    #[test]
+    fn the_official_close_ends_the_last_bar_after_a_restart((c, closes) in official_case()) {
+        check_official(&c, &closes)?;
+    }
+}
+
+/// The property above is not vacuous: with each form alone, a restart in the
+/// session's last minutes itself writes last bars that end at the official
+/// close, and a process that stops after it leaves every last bar ended so.
+#[test]
+fn the_official_close_property_reaches_both_sides_of_a_restart() {
+    let events: Vec<Event> = (0..60)
+        .map(|_| Event {
+            dt: 10,
+            size: 5,
+            price_steps: 1,
+            lag_ms: 0,
+            resend_ms: None,
+            delivered: true,
+            out_of_order: false,
+        })
+        .collect();
+    for post_close in [false, true] {
+        let copy = |at| OfficialCopy {
+            post_close,
+            at,
+            lag_ms: 500,
+        };
+        let closes = vec![
+            OfficialClose {
+                price_steps: -7,
+                copies: vec![copy(330), copy(590)],
+            };
+            3
+        ];
+        let run = |crash_per_mille| {
+            let c = Case {
+                instruments: vec![events.clone(); 3],
+                crash_per_mille,
+                start_after_crash: 0,
+                listen_after_start: vec![0; 4],
+                unreadable: vec![99; 64],
+                resend_on_subscribe: vec![0; 4],
+                day_close: false,
+                near_wrap: false,
+                clean_exit: false,
+                close_crash: true,
+            };
+            check_official(&c, &closes).expect("the official close holds across the restart")
+        };
+        // About two minutes into the ten minutes of trades: the 1 s, 1, 3 and
+        // 5 minute closing bars of both stocks began after the restart.
+        let early = run(100);
+        assert_eq!(early.by_previous, 0, "post-close {post_close}: {early:?}");
+        assert!(early.by_restart >= 8, "post-close {post_close}: {early:?}");
+        // After the last packet: the previous process stored every last bar.
+        let late = run(1_000);
+        assert_eq!(
+            late,
+            OfficialReach {
+                by_restart: 0,
+                by_previous: 2 * TfIndex::ALL.len(),
+            },
+            "post-close {post_close}"
+        );
+    }
 }

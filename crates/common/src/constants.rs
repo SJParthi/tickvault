@@ -2538,6 +2538,9 @@ pub const SPILL_FILE_MAX_AGE_SECS: u64 = 7 * 24 * 3600;
 /// this is still an AGE bound with no BYTE bound, so an abnormal traffic day
 /// scales it linearly. A size ceiling that prunes oldest-first past N GB is
 /// the real fix and is a separate change to the prune logic.
+///
+/// Past 75% disk used a segment in the database with a verified S3 copy may
+/// go before this age, and before the active one below (operator Quote 69).
 pub const WS_WAL_ARCHIVE_RETENTION_SECS: u64 = 259_200;
 
 /// Byte ceiling on `<wal_dir>/archive/`, enforced oldest-first AFTER the age
@@ -2646,25 +2649,29 @@ pub const TOKEN_RENEWAL_MAX_CIRCUIT_BREAKER_CYCLES: u32 = 5;
 /// no automatic recovery on a 24h+ uptime session.
 ///
 /// The token-sweep task closes this gap. Every `TOKEN_SWEEP_INTERVAL_SECS`
-/// seconds it calls `force_renewal_if_stale(threshold_secs = 14400)`
-/// which renews if there is less than 4h headroom remaining. Even if
+/// seconds it calls `force_renewal_if_stale(threshold_secs = 16200)`
+/// which renews if there is less than 4h30 headroom remaining. Even if
 /// the primary loop has halted, the sweep keeps trying because each
 /// call is independent and uses the same retry-with-backoff path.
 ///
-/// Cadence: 4h (14_400s). Pinned to match the
-/// `force_renewal_if_stale` threshold so the worst case is one full
-/// sweep cycle (4h) of staleness on top of the 4h threshold, giving
-/// 8h total worst-case before forced renewal.
+/// Cadence: 4h (14_400s). The deleted lane's cadence; the running sweep
+/// uses [`DHAN_REST_STACK_TOKEN_SWEEP_INTERVAL_SECS`].
 pub const TOKEN_SWEEP_INTERVAL_SECS: u64 = 4 * 3600;
 
 /// Audit Finding #6 (2026-05-03): token-sweep staleness threshold.
 ///
 /// Passed to `force_renewal_if_stale(threshold_secs)`. If the loaded
 /// token has fewer seconds of validity left than this, the sweep
-/// triggers a renewal. 4h aligns with the existing WS-wake call sites
-/// (main feed, depth, order update) so behaviour is uniform across all
-/// renewal triggers.
-pub const TOKEN_SWEEP_STALENESS_THRESHOLD_SECS: i64 = 4 * 3600;
+/// triggers a renewal.
+///
+/// 4h30, not 4h (2026-12-25). The `token-remaining-low` alarm fires below
+/// 14_400s, and a sweep with that same line renewed up to 900s AFTER it, so a
+/// box held up overnight paged at about 02:20 IST for a token that then
+/// renewed by itself. 1_800s is two sweeps of
+/// [`DHAN_REST_STACK_TOKEN_SWEEP_INTERVAL_SECS`]: the first starts with at
+/// least 900s to spare. A renewal that really fails still pages.
+/// `crates/api/tests/token_headroom_wired_guard.rs` holds it above the alarm.
+pub const TOKEN_SWEEP_STALENESS_THRESHOLD_SECS: i64 = 4 * 3600 + 1800;
 
 /// GAP-02 (2026-07-14, Dhan noise lock backstop): the Dhan REST-only
 /// stack's stale-token sweep cadence.
@@ -4596,13 +4603,13 @@ mod tests {
     }
 
     #[test]
-    fn test_token_sweep_staleness_threshold_is_exactly_4_hours() {
-        // 4 * 3600 — kills the `*`→`+` / `*`→`/` mutants at the initializer,
-        // and pins the alignment with TOKEN_SWEEP_INTERVAL_SECS.
-        assert_eq!(TOKEN_SWEEP_STALENESS_THRESHOLD_SECS, 14_400);
+    fn test_token_sweep_staleness_threshold_is_exactly_4_and_a_half_hours() {
+        // 4 * 3600 + 1800 — kills every operator mutant at the initializer,
+        // and pins two sweeps between it and the 4h alarm line.
+        assert_eq!(TOKEN_SWEEP_STALENESS_THRESHOLD_SECS, 16_200);
         assert_eq!(
             TOKEN_SWEEP_STALENESS_THRESHOLD_SECS,
-            TOKEN_SWEEP_INTERVAL_SECS as i64
+            14_400 + 2 * DHAN_REST_STACK_TOKEN_SWEEP_INTERVAL_SECS as i64
         );
     }
 }

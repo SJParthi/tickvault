@@ -53,11 +53,14 @@ use std::sync::Mutex;
 use chrono::NaiveDate;
 use tracing::{error, info};
 
-use tickvault_common::constants::TICK_PERSIST_END_SECS_OF_DAY_IST;
+use tickvault_common::constants::{
+    STOCK_OPTION_ATM_STRIKES_EACH_SIDE, TICK_PERSIST_END_SECS_OF_DAY_IST,
+};
 use tickvault_common::error_code::ErrorCode;
 use tickvault_common::types::{ExchangeSegment, SecurityId};
 use tickvault_core::websocket::pool_supervisor::SubscribeInstrument;
 
+use crate::dhan_contract_universe::ContractSelection;
 use crate::xverify_day_record::{DAY_RECORD_DIR, ist_date_now, ist_secs_of_day_now};
 
 /// `(security_id, segment byte)`, the key the attach itself uses.
@@ -112,6 +115,42 @@ pub struct ContractEntry {
     pub first_secs: Option<u32>,
 }
 
+/// How the day's choice fitted the room on the sockets. A strike cut for lack
+/// of room is in no selection, so it is in no [`ContractEntry`] either: until
+/// 2026-12-24 a day with cut strikes could read as whole.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RoomUse {
+    /// Strikes kept on each side of the money; `None` when no stock window was
+    /// applied (no stock had a price, or not one strike of each fitted).
+    pub strikes_each_side: Option<usize>,
+    /// Contracts left out because not even the narrowest window fitted.
+    pub dropped: usize,
+}
+
+impl RoomUse {
+    /// What `selection` says; `None` for an empty one (an unreadable file).
+    #[must_use]
+    pub fn of(selection: &ContractSelection) -> Option<Self> {
+        if selection.instruments.is_empty() && selection.dropped_for_capacity == 0 {
+            return None;
+        }
+        Some(Self {
+            strikes_each_side: (selection.atm_window_reason == "applied")
+                .then_some(selection.atm_window_used),
+            dropped: selection.dropped_for_capacity,
+        })
+    }
+
+    /// Whether authorised contracts were left out for lack of room.
+    #[must_use]
+    pub fn is_cut(self) -> bool {
+        self.dropped > 0
+            || self
+                .strikes_each_side
+                .is_some_and(|kept| kept < STOCK_OPTION_ATM_STRIKES_EACH_SIDE)
+    }
+}
+
 /// One day's contracts, in memory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContractDayRecord {
@@ -125,6 +164,9 @@ pub struct ContractDayRecord {
     pub selection_known: bool,
     /// No contract was refused for room and no earlier file was unreadable.
     pub complete: bool,
+    /// How the latest selection fitted the sockets; `None` when not recorded
+    /// (a file written before 2026-12-24, or no selection was read).
+    pub room: Option<RoomUse>,
     entries: HashMap<CoverageKey, ContractEntry>,
 }
 
@@ -137,6 +179,7 @@ impl ContractDayRecord {
             finished: false,
             selection_known: true,
             complete: true,
+            room: None,
             entries: HashMap::new(),
         }
     }
@@ -190,6 +233,7 @@ pub fn merge_restart(
 ) -> ContractDayRecord {
     let mut out = current.clone();
     out.complete &= earlier.complete;
+    out.room = out.room.or(earlier.room);
     for (key, before) in earlier.sorted() {
         match out.entries.get_mut(&key) {
             Some(now) => {
@@ -221,6 +265,8 @@ struct Tracker {
     earlier: ContractDayRecord,
     /// The latest selection that was not empty.
     chosen: Vec<CoverageKey>,
+    /// How that selection fitted the sockets.
+    room: Option<RoomUse>,
     /// Contracts now marked sent, with the second each was first seen sent.
     first: HashMap<CoverageKey, u32>,
     unanswered: HashSet<CoverageKey>,
@@ -235,6 +281,7 @@ impl Tracker {
             date_ist,
             earlier,
             chosen: Vec::new(),
+            room: None,
             first: HashMap::new(),
             unanswered: HashSet::new(),
             selection_known: true,
@@ -248,14 +295,15 @@ impl Tracker {
     /// its later re-send gets its own second. O(selection + sent).
     fn note<S: std::hash::BuildHasher>(
         &mut self,
-        selection: &[SubscribeInstrument],
+        selection: &ContractSelection,
         sent: &HashSet<CoverageKey, S>,
         secs_of_day: u32,
     ) {
-        self.selection_known = !selection.is_empty();
+        self.selection_known = !selection.instruments.is_empty();
         if self.selection_known {
-            self.chosen = selection.iter().map(key_of).collect();
+            self.chosen = selection.instruments.iter().map(key_of).collect();
         }
+        self.room = RoomUse::of(selection).or(self.room);
         self.first.retain(|key, _| sent.contains(key));
         for key in sent {
             self.first.entry(*key).or_insert(secs_of_day);
@@ -267,6 +315,7 @@ impl Tracker {
         let mut current = ContractDayRecord::new(self.date_ist);
         current.finished = self.finished;
         current.selection_known = self.selection_known;
+        current.room = self.room;
         for (key, secs) in &self.first {
             let state = if self.unanswered.contains(key) {
                 SentState::Unanswered
@@ -322,7 +371,7 @@ pub fn pre_register_contract_coverage_metrics() {
 /// the day is written to disk at once, so a crash before the finish still
 /// leaves names. O(selection + sent), cold.
 pub fn note_attempt<S: std::hash::BuildHasher>(
-    selection: &[SubscribeInstrument],
+    selection: &ContractSelection,
     sent: &HashSet<CoverageKey, S>,
 ) {
     note_in(
@@ -339,7 +388,7 @@ pub fn note_attempt<S: std::hash::BuildHasher>(
 /// missing. `unanswered` are contracts queued to a socket that never replied.
 /// O(selection + sent), cold, once per attach.
 pub fn note_finished<S: std::hash::BuildHasher>(
-    selection: &[SubscribeInstrument],
+    selection: &ContractSelection,
     sent: &HashSet<CoverageKey, S>,
     unanswered: &HashSet<CoverageKey>,
 ) {
@@ -357,7 +406,7 @@ fn note_in<S: std::hash::BuildHasher>(
     base: &Path,
     date_ist: NaiveDate,
     secs_of_day: u32,
-    selection: &[SubscribeInstrument],
+    selection: &ContractSelection,
     sent: &HashSet<CoverageKey, S>,
     finish: Option<&HashSet<CoverageKey>>,
 ) {
@@ -510,6 +559,8 @@ struct DayFile {
     finished: bool,
     selection_known: bool,
     complete: bool,
+    #[serde(default)]
+    room: Option<RoomUse>,
     contracts: Vec<FileEntry>,
 }
 
@@ -542,6 +593,7 @@ fn read_in(base: &Path, date_ist: NaiveDate) -> std::io::Result<Option<ContractD
     record.finished = file.finished;
     record.selection_known = file.selection_known;
     record.complete = file.complete;
+    record.room = file.room;
     for entry in file.contracts {
         let sound_second = entry.first_secs_of_day.is_none_or(|s| s < 86_400);
         if ExchangeSegment::from_byte(entry.segment).is_none() || !sound_second {
@@ -570,6 +622,7 @@ fn write_in(base: &Path, record: &ContractDayRecord) -> std::io::Result<()> {
         finished: record.finished,
         selection_known: record.selection_known,
         complete: record.complete,
+        room: record.room,
         contracts: record
             .sorted()
             .into_iter()

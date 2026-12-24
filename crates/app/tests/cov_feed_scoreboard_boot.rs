@@ -103,6 +103,15 @@ struct Responses {
     tick_tables_wal: (u16, String),
     /// Whether `feed_episode_audit` is applied.
     episodes_applied: (u16, String),
+    /// Whether `ws_event_audit` is applied.
+    ws_events_applied: (u16, String),
+    /// Whether the archive receipts are applied.
+    receipts_applied: (u16, String),
+    /// Whether the day has an archive receipt, the receipts, and the
+    /// partitions still on the box.
+    archived: (u16, String),
+    receipts: (u16, String),
+    partitions: (u16, String),
     dhan_instruments: (u16, String),
     dhan_minutes: (u16, String),
     other_ticks: (u16, String),
@@ -135,6 +144,11 @@ impl Responses {
             dhan_quotes: answer.clone(),
             tick_tables_wal: answer.clone(),
             episodes_applied: answer.clone(),
+            ws_events_applied: answer.clone(),
+            receipts_applied: answer.clone(),
+            archived: answer.clone(),
+            receipts: answer.clone(),
+            partitions: answer.clone(),
             dhan_instruments: answer.clone(),
             dhan_minutes: answer.clone(),
             other_ticks: answer.clone(),
@@ -163,9 +177,21 @@ impl Responses {
         if sql.contains("from wal_tables()") {
             if sql.contains("'feed_episode_audit'") {
                 self.episodes_applied.clone()
+            } else if sql.contains("'ws_event_audit'") {
+                self.ws_events_applied.clone()
+            } else if sql.contains("'partition_archive_audit'") {
+                self.receipts_applied.clone()
             } else {
                 self.tick_tables_wal.clone()
             }
+        } else if sql.contains("from partition_archive_audit") {
+            if sql.starts_with("select count()") {
+                self.archived.clone()
+            } else {
+                self.receipts.clone()
+            }
+        } else if sql.contains("from table_partitions(") {
+            self.partitions.clone()
         } else if sql.contains("from ws_event_audit") {
             self.ws.clone()
         } else if sql.contains("detector = 'boot_reconciled'") {
@@ -709,6 +735,11 @@ fn rich_responses(dropped_metric: u64) -> Responses {
         dhan_quotes: ok("{\"dataset\":[[0]]}"),
         tick_tables_wal: ok(&tick_tables_wal(7)),
         episodes_applied: ok("{\"dataset\":[[1]]}"),
+        ws_events_applied: ok("{\"dataset\":[[1]]}"),
+        receipts_applied: ok("{\"dataset\":[[1]]}"),
+        archived: ok("{\"dataset\":[[0]]}"),
+        receipts: ok(EMPTY),
+        partitions: ok(EMPTY),
         dhan_instruments: ok("{\"dataset\":[[50]]}"),
         dhan_minutes: ok(&minutes),
         other_ticks: ok("{\"dataset\":[[0]]}"),
@@ -785,6 +816,97 @@ async fn test_regression_scoreboard_counts_both_tick_tables() {
                 && sql.contains("from tick_quotes")),
         "the distinct instruments cover both tables"
     );
+}
+
+/// 2026-12-24: hours of `tick_quotes` copied to the cold bucket and dropped
+/// here are in the day's count, a stored larger count is never lowered, and
+/// receipts that cannot be read leave the day partial.
+#[tokio::test]
+async fn test_regression_scoreboard_counts_rows_dropped_after_archive() {
+    setup_env();
+    let mut moved = rich_responses(0);
+    moved.daily = ok(EMPTY);
+    moved.archived = ok("{\"dataset\":[[1]]}");
+    moved.receipts = ok(&dataset(vec![
+        serde_json::json!(["tick_quotes", "2024-10-04T09", "verified", 700]),
+        serde_json::json!(["tick_quotes", "2024-10-04T09", "dropped", 700]),
+        serde_json::json!(["tick_quotes", "2024-10-04T10", "verified", 50]),
+    ]));
+    moved.partitions = ok(&dataset(vec![serde_json::json!(["2024-10-04T10"])]));
+    let mut unread = moved.clone();
+    unread.receipts_applied = ok("{\"dataset\":[[0]]}");
+    let mut stored = unread.clone();
+    stored.daily = ok(&dataset(vec![serde_json::json!([
+        "dhan",
+        "partial",
+        -1,
+        -1,
+        -1,
+        -1,
+        -1,
+        -1,
+        -1,
+        -1,
+        -1,
+        "sql_backfill",
+        9_000
+    ])]));
+    for (responses, ticks, partial) in [
+        (moved, 1234 + 700, false),
+        (unread, 1234, true),
+        (stored, 9_000, true),
+    ] {
+        let server = FakeQuestDb::start(responses);
+        let summary = run_feed_scoreboard(
+            &server.questdb(),
+            server.port,
+            DAY,
+            "2024-10-04".to_string(),
+            false,
+            false,
+            false,
+            0,
+            &[],
+            None,
+        )
+        .await
+        .expect("measured");
+        assert_eq!(summary.dhan.ticks, ticks);
+        assert_eq!(summary.partial_coverage, partial, "{ticks}");
+    }
+}
+
+/// 2026-12-24: a socket-drop row QuestDB has not applied yet is missing from a
+/// valid answer, so neither daily table may call the day measured.
+#[tokio::test]
+async fn test_regression_scoreboard_never_completes_over_a_lagging_event_table() {
+    setup_env();
+    let mut r = rich_responses(0);
+    r.daily = ok(EMPTY);
+    r.ws_events_applied = ok("{\"dataset\":[[0]]}");
+    let server = FakeQuestDb::start(r);
+    let questdb = server.questdb();
+    let run = run_feed_scoreboard(
+        &questdb,
+        server.port,
+        DAY,
+        "2024-10-04".to_string(),
+        false,
+        false,
+        true,
+        0,
+        &[],
+        Some((true, false)),
+    );
+    // Before 16:20 IST the attempt is retried after five minutes; after it,
+    // the row is written as partial. The five looks take about eight seconds.
+    tokio::select! {
+        summary = run => assert!(summary.expect("measured").partial_coverage),
+        () = tokio::time::sleep(Duration::from_secs(12)) => {}
+    }
+    let writes = server.writes().join("\n");
+    assert!(!writes.contains("outcome=complete"), "{writes}");
+    assert!(!writes.contains("episodes_complete=t"), "{writes}");
 }
 
 /// Today's counts read from a lagging table were written as a complete day,
@@ -1383,6 +1505,51 @@ async fn test_feed_scoreboard_reconcile_in_market_death_is_synthesized_and_flush
     assert!(writes[0].contains("feed_episode_audit"), "{}", writes[0]);
 }
 
+/// 2026-12-24: a later boot finds an earlier boot's crash again. It is still
+/// counted, but the row that boot stored with its own evidence is kept; one
+/// that never reached the table is written now.
+#[tokio::test]
+async fn test_regression_reconcile_never_rewrites_a_death_an_earlier_boot_stored() {
+    setup_env();
+    let row = |secs: i64, kind: &str| ws_row(secs, "dhan", "main_feed", 0, kind, "boot", -1, false);
+    let stored = dataset(vec![serde_json::json!([
+        "dhan",
+        "process_death",
+        "ours",
+        true,
+        "main_feed",
+        0,
+        ts_micros(hms(11, 5))
+    ])]);
+    for (boot_rows, lines) in [(stored, 1), (EMPTY.to_string(), 2)] {
+        let mut r = Responses::all(ok(EMPTY), 204);
+        r.boot = ok(&boot_rows);
+        r.ws = ok(&dataset(vec![
+            row(hms(8, 34), "connected"),
+            row(hms(11, 4), "dial_started"),
+            row(hms(11, 5), "connected"),
+            row(hms(13, 1), "dial_started"),
+            row(hms(13, 2), "connected"),
+        ]));
+        let server = FakeQuestDb::start(r);
+        let found = reconcile_process_death_episodes(
+            &server.questdb(),
+            DAY,
+            ts_nanos(0),
+            ts_nanos(hms(13, 0)),
+        )
+        .await;
+        let at: Vec<i64> = found.iter().map(|r| r.ts_ist_nanos).collect();
+        assert_eq!(at, [ts_nanos(hms(11, 5)), ts_nanos(hms(13, 2))]);
+        let writes = server.writes().join("\n");
+        assert_eq!(
+            writes.matches("episode_kind=process_death").count(),
+            lines,
+            "{writes}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn test_feed_scoreboard_reconcile_post_close_with_hole_before_close_is_real_death() {
     setup_env();
@@ -1920,6 +2087,12 @@ async fn same_day_socket_audit_counters_control_stored_outcome() {
         ),
     ];
     let mut cases = cases.to_vec();
+    let all_zero_body = expected_reasons
+        .iter()
+        .map(|r| format!("{drops}{{reason=\"{r}\"}} 0"))
+        .chain([writer_zeros.clone()])
+        .collect::<Vec<_>>()
+        .join("\n");
     for missing in expected_reasons {
         let body = expected_reasons
             .iter()
@@ -1935,6 +2108,31 @@ async fn same_day_socket_audit_counters_control_stored_outcome() {
         ));
     }
     cases.extend([
+        (
+            "a failed flush saved on disk",
+            ok(&format!(
+                "{all_zero_body}\ntv_ws_event_audit_flush_kept_total 2"
+            )),
+            true,
+            "partial",
+        ),
+        (
+            "no flush was saved on disk",
+            ok(&format!(
+                "{all_zero_body}\ntv_ws_event_audit_flush_kept_total 0"
+            )),
+            true,
+            "complete",
+        ),
+        (
+            "a zero of saved flushes does not stand in for the missing flush errors",
+            ok(&format!(
+                "{}\ntv_ws_event_audit_flush_kept_total 0",
+                all_zero_body.replace(&format!("\n{flush} 0"), "")
+            )),
+            true,
+            "partial",
+        ),
         (
             "one seed present",
             ok(&format!("{drops}{{reason=\"full\"}} 0\n{writer_zeros}")),

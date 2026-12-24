@@ -2465,16 +2465,16 @@ fn no_rust_spawn_of_banned_interpreter() {
 // are out of scope: they run the repo's own `.sh` hooks as test harnesses
 // and never ship.
 //
-// The budget is per file and per count, shrink only. The one row today is the
-// dev-only MCP server: `tool_run_doctor` runs `bash scripts/doctor.sh` and a
-// test in the same file runs `sh -c`. A count below the pin fails too, so a
+// The budget is per file and per count, shrink only. The one row today is a
+// test in the dev-only MCP server that runs `sh -c` (its health check started
+// a shell script until 2026-12-24). A count below the pin fails too, so a
 // port forces the row down in the same PR.
 //
 // HONEST LIMIT: a shell named through a variable (`Command::new(prog)`) is not
 // seen here; `NON_LITERAL_SPAWN_BUDGET` pins how many such sites exist.
 const SHELL_PROGRAMS: &[&str] = &["ash", "bash", "dash", "ksh", "sh", "zsh"];
 
-const RUST_SHELL_SPAWN_BUDGET: &[(&str, usize)] = &[("crates/tickvault-logs-mcp/src/tools.rs", 2)];
+const RUST_SHELL_SPAWN_BUDGET: &[(&str, usize)] = &[("crates/tickvault-logs-mcp/src/tools.rs", 1)];
 
 /// True when a spawn literal names a shell: the bare name (`"sh"`) or a path
 /// ending in one (`"/bin/bash"`, `"/usr/bin/env"` is NOT a shell).

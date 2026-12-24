@@ -11,11 +11,11 @@
 //!
 //! ## Was every message readable that day? (2026-12-24)
 //!
-//! The seven `decode_*` columns are [`crate::decode_day_tally`]'s counts for
-//! the day, up to the check's instant. They are this PROCESS's counts, so on
-//! a `partial` row (a restart inside the session) they cover only the part of
-//! the day this process saw. They are outside the DEDUP key; rows written
-//! before that date read null.
+//! The ten `decode_*` columns are [`crate::decode_day_tally`]'s counts for
+//! the day, up to the check's instant. A restart inside the session keeps
+//! them ([`crate::decode_day_file`]); a crash loses at most the last minute's
+//! counts. They are outside the DEDUP key; rows written before that date read
+//! null.
 //!
 //! ## Table
 //!
@@ -32,13 +32,16 @@
 //!     shortfall         LONG,       -- accepted minus db (negative = extra rows)
 //!     count_reads       LONG,       -- database count attempts made
 //!     process_start     TIMESTAMP,  -- this process's boot instant (IST nanos)
-//!     decode_messages   LONG,       -- live main-feed messages this process read that day
+//!     decode_messages   LONG,       -- live main-feed messages read that day
 //!     decode_packets    LONG,       -- whole packets inside them
 //!     decode_unreadable LONG,       -- packets the parser refused, or an unknown code that stopped the message
 //!     decode_cut_short  LONG,       -- messages that ended inside a packet, or held too many
 //!     decode_skipped    LONG,       -- unknown packets stepped over
 //!     decode_bytes_lost LONG,       -- bytes thrown away unread
-//!     decode_size_mismatch LONG     -- packets whose stamped length was wrong (still read)
+//!     decode_size_mismatch LONG,    -- packets whose stamped length was wrong (still read)
+//!     decode_bad_price  LONG,       -- ticks read whole, no row: unusable price
+//!     decode_bad_time   LONG,       -- ticks read whole, no row: unusable trade time
+//!     decode_not_saved  LONG        -- ticks read whole, no row: any other reason
 //! ) timestamp(ts) PARTITION BY DAY
 //!   DEDUP UPSERT KEYS(ts, trading_date_ist, feed);
 //! ```
@@ -89,6 +92,9 @@ pub const TICK_CONSERVATION_AUDIT_COLUMNS: &[(&str, &str)] = &[
     ("decode_skipped", "LONG"),
     ("decode_bytes_lost", "LONG"),
     ("decode_size_mismatch", "LONG"),
+    ("decode_bad_price", "LONG"),
+    ("decode_bad_time", "LONG"),
+    ("decode_not_saved", "LONG"),
 ];
 
 /// One daily check, ready for ILP write. `Copy`; building one allocates
@@ -527,6 +533,13 @@ impl TickConservationAuditWriter {
         self.pending
     }
 
+    /// The ILP text of the rows appended so far, for tests in other crates.
+    #[must_use]
+    // TEST-EXEMPT: test accessor, called by the app's bad-price drain test.
+    pub fn pending_ilp_for_test(&self) -> String {
+        String::from_utf8_lossy(self.buffer.as_bytes()).into_owned()
+    }
+
     /// Appends one row. Cold path: once a day.
     ///
     /// # Errors
@@ -578,6 +591,12 @@ impl TickConservationAuditWriter {
                 .context("decode_bytes_lost")?
                 .column_i64("decode_size_mismatch", count(r.decode.size_mismatch))
                 .context("decode_size_mismatch")?
+                .column_i64("decode_bad_price", count(r.decode.not_stored.bad_price))
+                .context("decode_bad_price")?
+                .column_i64("decode_bad_time", count(r.decode.not_stored.bad_time))
+                .context("decode_bad_time")?
+                .column_i64("decode_not_saved", count(r.decode.not_stored.other))
+                .context("decode_not_saved")?
                 .at(TimestampNanos::new(r.checked_at_ist_nanos))
                 .context("designated timestamp")?;
             Ok(())
@@ -726,6 +745,11 @@ mod tests {
                 skipped: 1,
                 bytes_lost: 64,
                 size_mismatch: 4,
+                not_stored: crate::decode_day_tally::NotStored {
+                    bad_price: 5,
+                    bad_time: 6,
+                    other: 7,
+                },
             },
         }
     }
@@ -791,7 +815,7 @@ mod tests {
         let mut w = TickConservationAuditWriter::for_test();
         w.append_row(&sample()).expect("append");
         assert_eq!(w.pending(), 1);
-        let line = String::from_utf8(w.buffer.as_bytes().to_vec()).unwrap_or_default();
+        let line = w.pending_ilp_for_test();
         for needle in [
             "tick_conservation_audit,feed=dhan,verdict=match,reason=reconciled",
             "accepted_rows=1000i",
@@ -806,6 +830,9 @@ mod tests {
             "decode_skipped=1i",
             "decode_bytes_lost=64i",
             "decode_size_mismatch=4i",
+            "decode_bad_price=5i",
+            "decode_bad_time=6i",
+            "decode_not_saved=7i",
         ] {
             assert!(line.contains(needle), "{needle} missing in {line}");
         }

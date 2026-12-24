@@ -24,6 +24,8 @@
 //! admits trades there by time of day alone (a weekend daytime Muhurat or a
 //! mock trading Saturday folds them too). A Muhurat evening session is the
 //! fold's own evening window ([`super::mid_session_exit::muhurat_exit_window`]).
+//! The one exception (2026-12-25): a special day whose published session ends
+//! before 15:30 has that session alone, in the fold and here.
 //!
 //! # Honest limits
 //! - The close term reads the box clock alone, where the usual cutoff is
@@ -210,9 +212,21 @@ impl ClosePlan {
     /// nothing: the term needs this process to have folded a trade of the
     /// session (the watermark at or past its start).
     ///
-    /// O(1): one calendar check and at most two hash probes.
+    /// A special day whose session ends before 15:30 IST has that session
+    /// alone (owner, 2026-12-25): the fold takes no trade outside it, so its
+    /// last bars are sealed 245 s after its own end, not at 15:49:05.
+    ///
+    /// O(1): one calendar check and a few hash probes.
     #[must_use]
     pub fn for_installed_calendar(ist_day: i64) -> (Self, bool) {
+        let own = u32::try_from(ist_day)
+            .ok()
+            .and_then(tickvault_common::market_hours::own_session_on_ist_day);
+        if let Some((start, end)) = own
+            && end < TICK_PERSIST_END_SECS_OF_DAY_IST
+        {
+            return (Self::build(ist_day, false, Some((start, end))), false);
+        }
         let day_start = ist_day.saturating_mul(i64::from(SECONDS_PER_DAY));
         let date = chrono::DateTime::from_timestamp(day_start, 0).map(|t| t.date_naive());
         let info = date.and_then(tickvault_common::market_hours::installed_calendar_session_day);

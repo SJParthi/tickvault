@@ -195,9 +195,8 @@ pub fn contract_rows_from_master(master: &[MasterRow]) -> Vec<ContractRow> {
 ///
 /// # Errors
 ///
-/// Any filesystem or serialisation failure. The caller treats this as
-/// non-fatal: a missing artifact costs the session its contracts, never its
-/// spot universe.
+/// Any filesystem or serialisation failure. The daily build carries on to its
+/// spot lists, writes once more at the end, and is retried if that fails too.
 ///
 /// # Why atomic
 ///
@@ -205,13 +204,29 @@ pub fn contract_rows_from_master(master: &[MasterRow]) -> Vec<ContractRow> {
 /// artifact: it would yield a partial contract set that looks complete. Same
 /// reasoning, same mechanism as the mapping artifact beside it.
 pub fn write_contract_artifact(date_ist: &str, rows: &[ContractRow]) -> anyhow::Result<()> {
-    let path = contract_artifact_path(date_ist);
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
+    write_contract_artifact_in(std::path::Path::new(CONTRACT_DIR), date_ist, rows)
+}
+
+/// [`write_contract_artifact`] into `dir`.
+pub(crate) fn write_contract_artifact_in(
+    dir: &std::path::Path,
+    date_ist: &str,
+    rows: &[ContractRow],
+) -> anyhow::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let path = dir.join(
+        contract_artifact_path(date_ist)
+            .file_name()
+            .unwrap_or_default(),
+    );
     let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_vec(rows)?)?;
-    std::fs::rename(&tmp, &path)?;
+    let bytes = serde_json::to_vec(rows)?;
+    let written = std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, &path));
+    if written.is_err() {
+        // Half a file would only hold the disk space the next try needs.
+        drop(std::fs::remove_file(&tmp));
+    }
+    written?;
     Ok(())
 }
 
@@ -513,6 +528,15 @@ pub const CONTRACT_FAILURE_REASONS: [&str; 10] = [
     "dropped_for_capacity",
 ];
 
+/// The verdict of a contract file without the NIFTY or BANKNIFTY option chain
+/// (2026-12-24: a missing chain was skipped without a word).
+///
+/// NOT in [`CONTRACT_FAILURE_REASONS`] and never counted on
+/// [`CONTRACT_UNIVERSE_FAILED_COUNTER`]: that counter pages, and a new reason
+/// to page needs the owner's dated row in the noise lock first. It is an error
+/// line with its own `source`.
+pub const MISSING_INDEX_CHAIN_REASON: &str = "missing_index_chain";
+
 /// Publish a 0 baseline for every reason. Call ONCE, before the first attempt.
 pub fn pre_register_contract_failure_counters() {
     for reason in CONTRACT_FAILURE_REASONS {
@@ -584,12 +608,18 @@ pub fn contract_verdict_reasons(selection: &ContractSelection) -> Vec<&'static s
     if selection.dropped_for_capacity > 0 {
         reasons.push("dropped_for_capacity");
     }
+    if !selection.missing_index_chains.is_empty() {
+        reasons.push(MISSING_INDEX_CHAIN_REASON);
+    }
     reasons
 }
 
 /// Local gauges for the last successfully read contract master. If the master is
 /// unreadable the attach records its existing failure counter and keeps the
-/// last observation. A successfully read empty master sets both gauges to zero.
+/// last observation. A successfully read empty master sets them to zero. The
+/// health page's options light reads the first and the last: neither an
+/// unpriced stock nor a contract refused for room is in the count of contracts
+/// chosen and not sent.
 fn record_contract_spot_coverage(selection: &ContractSelection) {
     // APPROVED: cast — the selected market universe fits exactly in f64.
     metrics::gauge!("tv_dhan_contract_underlyings_without_spot")
@@ -597,11 +627,26 @@ fn record_contract_spot_coverage(selection: &ContractSelection) {
     // APPROVED: cast — same bounded count as the denominator in the attach log.
     metrics::gauge!("tv_dhan_contract_stock_option_underlyings")
         .set(selection.stock_option_underlyings as f64);
+    // APPROVED: cast — bounded by the contract file.
+    metrics::gauge!("tv_dhan_contracts_left_out_for_room")
+        .set(selection.dropped_for_capacity as f64);
 }
 
-/// Record the terminal verdict. One increment per reason, once per session.
+/// Record the terminal verdict. One increment per reason, once per session;
+/// a missing index chain is an error line instead, see
+/// [`MISSING_INDEX_CHAIN_REASON`].
 pub fn record_contract_verdict(selection: &ContractSelection) {
     for reason in contract_verdict_reasons(selection) {
+        if reason == MISSING_INDEX_CHAIN_REASON {
+            tracing::error!(
+                code = tickvault_common::error_code::ErrorCode::WsGapConnectionState.code_str(),
+                source = MISSING_INDEX_CHAIN_REASON,
+                indices = ?selection.missing_index_chains,
+                "contract universe: today's contract file has no live option chain for these \
+                 indices, so none of their options is recorded"
+            );
+            continue;
+        }
         metrics::counter!(CONTRACT_UNIVERSE_FAILED_COUNTER, "reason" => reason).increment(1);
     }
 }
@@ -626,8 +671,18 @@ pub fn record_contract_verdict(selection: &ContractSelection) {
 /// contracts DID reach the wire and only depth did not would page for a
 /// failure that did not happen, which is the fastest way to teach an operator
 /// to ignore the alarm.
+///
+/// Nothing is counted on a day with no session (2026-12-24): no contract file
+/// is due then, so a start on a holiday paged half an hour later for contracts
+/// nobody trades.
 pub fn record_contract_give_up() {
-    metrics::counter!(CONTRACT_UNIVERSE_FAILED_COUNTER, "reason" => "gave_up").increment(1);
+    count_give_up(crate::dhan_live_universe::market_opens_today());
+}
+
+fn count_give_up(market_opens_today: bool) {
+    if market_opens_today {
+        metrics::counter!(CONTRACT_UNIVERSE_FAILED_COUNTER, "reason" => "gave_up").increment(1);
+    }
 }
 
 /// What a contract selection produced, and everything it refused.
@@ -649,6 +704,9 @@ pub struct ContractSelection {
     // selected", which is the dead-monitor class the house rules forbid.
     /// Index options selected (current expiry, full chain, 2 underlyings).
     pub index_options: usize,
+    /// The full-chain indices the contract file lists no live option for.
+    /// Empty on a healthy day.
+    pub missing_index_chains: Vec<&'static str>,
     /// Stock options selected (current expiry, ATM window both legs).
     pub stock_options: usize,
     /// The ATM half-window actually APPLIED to at least one ladder. Below
@@ -948,11 +1006,13 @@ pub fn select_contract_universe(
     // what "entire options contracts" means.
     for underlying in FULL_CHAIN_INDEX_UNDERLYINGS {
         let Some(bucket) = index_opt.get(underlying) else {
+            out.missing_index_chains.push(underlying);
             continue;
         };
         let (expiry, skipped) = nearest_expiry(&bucket.options);
         out.expiries_skipped_as_stubs += skipped;
         let Some(expiry) = expiry else {
+            out.missing_index_chains.push(underlying);
             continue;
         };
         // NEAREST THE MIDDLE OF THE LADDER FIRST.
@@ -2149,20 +2209,62 @@ fn newest_readable_day<T>(
 }
 
 /// `YYYY-MM-DD` as `YYYYMMDD`; 0 when it does not parse.
-fn day_key(date_ist: &str) -> u32 {
+pub(crate) fn day_key(date_ist: &str) -> u32 {
     chrono::NaiveDate::parse_from_str(date_ist, "%Y-%m-%d")
         .ok()
         .and_then(|d| d.format("%Y%m%d").to_string().parse().ok())
         .unwrap_or(0)
 }
 
+/// The names a boot publishes, and the day of the files they came from.
+///
+/// The two files are picked separately (2026-12-24): the daily build writes
+/// the contract file first and the symbol map last, so on a morning when the
+/// NSE lists fail today's contract file exists and today's symbol map does
+/// not. One day used to be picked for both by the symbol map alone, so today's
+/// option rows were named from yesterday's contract file, and a contract
+/// number Dhan re-issued overnight kept yesterday's name for good (the evening
+/// repair only fills empty names).
+///
+/// A contract file OLDER than the symbol map found is not used: today's build
+/// then ran without one, and an empty name the evening repair fills is better
+/// than a wrong one nothing corrects. `None` when neither file reads.
+fn boot_labels(
+    date_ist: &str,
+) -> Option<(
+    String,
+    tickvault_storage::candle_contract_labels::CandleContractLabels,
+)> {
+    let symbols = newest_readable_day(date_ist, BOOT_LABEL_LOOKBACK_DAYS, |d| {
+        read_symbol_map(d).ok()
+    });
+    // `YYYY-MM-DD`, so the text order is the date order.
+    let contracts = newest_readable_day(date_ist, BOOT_LABEL_LOOKBACK_DAYS, |d| {
+        read_contract_artifact(d).ok()
+    })
+    .filter(|(day, _)| symbols.as_ref().is_none_or(|(spot_day, _)| day >= spot_day));
+    let mut labels = symbols
+        .as_ref()
+        .map(|(_, map)| spot_labels_from(map))
+        .unwrap_or_default();
+    // Spot segments and option segments never share a key, so the order
+    // only matters for readability.
+    if let Some((day, rows)) = &contracts {
+        labels.extend(option_labels_from(rows, day_key(day)));
+    }
+    let day = contracts
+        .map(|(day, _)| day)
+        .or_else(|| symbols.map(|(day, _)| day))?;
+    Some((day, labels))
+}
+
 /// Publishes contract names at boot, before the seal writer's boot drain and
 /// before the lane's WAL replay: spot and index names from the symbol map,
-/// and (since 2026-10-10) every option name from the contract file, both from
+/// and (since 2026-10-10) every option name from the contract file, each from
 /// the newest day at or before `date_ist` (at most
-/// [`BOOT_LABEL_LOOKBACK_DAYS`] back) whose symbol map reads. Returns how many
-/// names it published (0 when no symbol map reads, or the held table wins —
-/// both leave the column as it is, never wrong).
+/// [`BOOT_LABEL_LOOKBACK_DAYS`] back) that reads ([`boot_labels`]). Returns
+/// how many names it published (0 when neither file reads, or the held table
+/// wins — both leave the column as it is, never wrong).
 ///
 /// Called twice per boot, both times before the lane starts, so the attach
 /// (which runs in the lane) can never interleave with it.
@@ -2180,18 +2282,9 @@ fn day_key(date_ist: &str) -> u32 {
 /// reassigned overnight would carry today's name. The attach has the same
 /// limit.
 pub fn publish_contract_labels_at_boot(date_ist: &str) -> usize {
-    let Some((date, symbols)) = newest_readable_day(date_ist, BOOT_LABEL_LOOKBACK_DAYS, |d| {
-        read_symbol_map(d).ok()
-    }) else {
+    let Some((date, labels)) = boot_labels(date_ist) else {
         return 0;
     };
-    let mut labels = spot_labels_from(&symbols);
-    // Spot segments and option segments never share a key, so the order
-    // only matters for readability. A missing contract file publishes spot
-    // names only, as before.
-    if let Ok(contracts) = read_contract_artifact(&date) {
-        labels.extend(option_labels_from(&contracts, day_key(&date)));
-    }
     let n = labels.len();
     let new_day = day_key(&date);
     let held_len = tickvault_storage::candle_contract_labels::candle_contract_labels().len();
@@ -2331,6 +2424,42 @@ fn contract_artifact_error_is_expected(err: &anyhow::Error, absence_expected: bo
             .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
 }
 
+/// Logs why today's contract file did not read, and counts it on
+/// [`CONTRACT_UNIVERSE_FAILED_COUNTER`] unless the file cannot exist yet.
+///
+/// That counter pages. Until 2026-12-24 an expected absence was logged as
+/// expected and counted all the same, once per attach attempt, so a planned
+/// restart after midnight paged "contracts are getting no data" with the
+/// market shut. Cold, O(1).
+fn report_contract_artifact_error(err: &anyhow::Error, date_ist: &str, absence_expected: bool) {
+    if contract_artifact_error_is_expected(err, absence_expected) {
+        tracing::warn!(
+            code = tickvault_common::error_code::ErrorCode::WsGapConnectionState.code_str(),
+            source = crate::dhan_live_universe::PRE_RIDER_BOOT_SOURCE,
+            %err,
+            date_ist,
+            path = %contract_artifact_path(date_ist).display(),
+            "contract universe: today's contract artifact does not exist yet \
+             (non-trading day, or before the daily rider's build hour) — the lane \
+             carries its spot universe until it does. Expected for this boot."
+        );
+        return;
+    }
+    tracing::error!(
+        code = tickvault_common::error_code::ErrorCode::WsGapConnectionState.code_str(),
+        %err,
+        date_ist,
+        path = %contract_artifact_path(date_ist).display(),
+        "contract universe: today's contract artifact is unreadable — the lane will \
+         carry its spot universe only. No futures, no option contracts."
+    );
+    // Bumped HERE rather than through `record_contract_verdict`: the caller
+    // returns a default selection, which carries none of the information
+    // needed to classify what went wrong.
+    metrics::counter!(CONTRACT_UNIVERSE_FAILED_COUNTER, "reason" => "artifact_unreadable")
+        .increment(1);
+}
+
 /// Loads today's contract universe: artifact from disk, prices from QuestDB.
 ///
 /// Returns an EMPTY selection on any failure, having said which one. An empty
@@ -2367,32 +2496,7 @@ pub async fn load_contract_universe(
             let absence_expected = crate::dhan_live_universe::day_artifact_absence_expected_at(
                 crate::dhan_feed_stack::ist_second_of_day_now(),
             );
-            if contract_artifact_error_is_expected(&err, absence_expected) {
-                tracing::warn!(
-                    code = tickvault_common::error_code::ErrorCode::WsGapConnectionState.code_str(),
-                    source = crate::dhan_live_universe::PRE_RIDER_BOOT_SOURCE,
-                    %err,
-                    date_ist,
-                    path = %contract_artifact_path(date_ist).display(),
-                    "contract universe: today's contract artifact does not exist yet \
-                     (non-trading day, or before the daily rider's build hour) — the lane \
-                     carries its spot universe until it does. Expected for this boot."
-                );
-            } else {
-                tracing::error!(
-                    code = tickvault_common::error_code::ErrorCode::WsGapConnectionState.code_str(),
-                    %err,
-                    date_ist,
-                    path = %contract_artifact_path(date_ist).display(),
-                    "contract universe: today's contract artifact is unreadable — the lane will \
-                     carry its spot universe only. No futures, no option contracts."
-                );
-            }
-            // Bumped HERE rather than through `record_contract_verdict`: this
-            // path returns a default selection, which carries none of the
-            // information needed to classify what went wrong.
-            metrics::counter!(CONTRACT_UNIVERSE_FAILED_COUNTER, "reason" => "artifact_unreadable")
-                .increment(1);
+            report_contract_artifact_error(&err, date_ist, absence_expected);
             return ContractSelection::default();
         }
     };
@@ -2431,6 +2535,55 @@ pub async fn load_contract_universe(
     let mut prices = fetch_spot_prices_backstop(questdb, today_ist_nanos, from_ram).await;
     let from_questdb = prices.len();
     prices.extend(ram);
+    // Everything from here on is O(rows) over about 136,000 contracts and runs
+    // on every attach attempt while prices are arriving, so it leaves the
+    // shared worker as ONE step (2026-12-24).
+    tickvault_storage::off_worker::off_worker(|| {
+        select_and_publish_contracts(PricedAttach {
+            contracts,
+            mapped_symbols,
+            symbol_map_source,
+            symbols,
+            prices,
+            from_ram,
+            from_questdb,
+            today_ymd,
+            capacity,
+            dialed_spots,
+        })
+    })
+}
+
+/// What [`load_contract_universe`] read, ready to select from.
+struct PricedAttach<'a> {
+    contracts: std::sync::Arc<Vec<ContractRow>>,
+    mapped_symbols: std::sync::Arc<HashMap<String, (u64, u8)>>,
+    symbol_map_source: symbol_map_fallback::SymbolMapSource,
+    symbols: std::sync::Arc<HashMap<String, (u64, u8)>>,
+    prices: HashMap<(u64, u8), i64>,
+    from_ram: usize,
+    from_questdb: usize,
+    today_ymd: u32,
+    capacity: usize,
+    dialed_spots: &'a HashMap<String, i64>,
+}
+
+/// The blocking half of [`load_contract_universe`]: selects the contracts and
+/// publishes the names and the contract-to-underlying map. Never call it on a
+/// tokio worker without `off_worker` (`off_worker_sweep_guard`).
+fn select_and_publish_contracts(attach: PricedAttach<'_>) -> ContractSelection {
+    let PricedAttach {
+        contracts,
+        mapped_symbols,
+        symbol_map_source,
+        symbols,
+        prices,
+        from_ram,
+        from_questdb,
+        today_ymd,
+        capacity,
+        dialed_spots,
+    } = attach;
     let mut spot = spot_paise_by_symbol(&symbols, &prices);
     symbol_map_fallback::refuse_unproven_prices(&symbol_map_source, &mut spot, &contracts);
     hold_dialed_spots(&mut spot, dialed_spots);
@@ -2789,6 +2942,46 @@ mod tests {
         assert!(!super::contract_artifact_error_is_expected(&denied, true));
     }
 
+    /// Regression (2026-12-24): a restart after midnight finds no file for the
+    /// new date yet. It was logged as expected and still moved the counter that
+    /// pages, once per attempt.
+    #[test]
+    fn test_regression_an_expected_missing_contract_file_never_moves_the_paged_counter() {
+        let missing =
+            read_contract_artifact_on_this_thread("1999-01-01").expect_err("no artifact for 1999");
+        let report = |absence_expected: bool| {
+            for _ in 0..3 {
+                super::report_contract_artifact_error(&missing, "1999-01-01", absence_expected);
+            }
+        };
+        let counted = |expected| failures_counted("artifact_unreadable", || report(expected));
+        assert_eq!(counted(true).as_deref(), Some("0"), "before the build hour");
+        assert_eq!(counted(false).as_deref(), Some("3"), "after it");
+    }
+
+    /// The paged counter's value for `reason` once `run` has reported.
+    fn failures_counted(reason: &str, run: impl FnOnce()) -> Option<String> {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        metrics::with_local_recorder(&recorder, || {
+            pre_register_contract_failure_counters();
+            run();
+        });
+        let line = format!("{CONTRACT_UNIVERSE_FAILED_COUNTER}{{reason=\"{reason}\"}} ");
+        let page = handle.render();
+        page.lines()
+            .find_map(|l| l.strip_prefix(line.as_str()).map(str::to_owned))
+    }
+
+    /// Regression (2026-12-24): a start on a holiday has no contract file all
+    /// day, and the give-up half an hour later paged for it all the same.
+    #[test]
+    fn test_regression_a_give_up_on_a_day_with_no_session_never_pages() {
+        let counted = |opens| failures_counted("gave_up", || super::count_give_up(opens));
+        assert_eq!(counted(false).as_deref(), Some("0"), "a holiday");
+        assert_eq!(counted(true).as_deref(), Some("1"), "a session day");
+    }
+
     /// Regression (2026-10-28, HAVELLS-23Nov2026-1260-CE written with a NULL
     /// `contract`): the attach must publish the candle names from EVERY option
     /// row of the day's file, never from the 25,000-capped ranking table, or a
@@ -2798,7 +2991,7 @@ mod tests {
     fn test_regression_attach_publishes_every_option_name_uncapped() {
         let src = include_str!("dhan_contract_universe.rs");
         let body = src
-            .split(concat!("pub async fn ", "load_contract_universe("))
+            .split(concat!("fn select_and_", "publish_contracts(attach"))
             .nth(1)
             .and_then(|rest| rest.split("\n}\n").next())
             .unwrap_or("");
@@ -3216,6 +3409,42 @@ mod tests {
         assert_eq!(sel.index_options, 0);
         assert_eq!(sel.stock_options, 0);
         assert_eq!(sel.dropped_for_capacity, 0);
+    }
+
+    /// A file with stock options and BANKNIFTY but no NIFTY names NIFTY; an
+    /// expired NIFTY chain is no chain; the whole file names nobody.
+    #[test]
+    fn test_regression_a_file_without_an_index_chain_gives_the_missing_index_chain_reason() {
+        let mut rows = stock_ladder("RELIANCE");
+        let chain = |first: u64, index: &str, expiry: u32| -> Vec<MasterRow> {
+            chain_at(first, index, expiry)
+                .into_iter()
+                .map(|mut r| {
+                    r.class = InstrumentClass::IndexOption;
+                    r
+                })
+                .collect()
+        };
+        rows.extend(chain(900_000, "BANKNIFTY", TODAY));
+        rows.extend(chain(910_000, "NIFTY", TODAY - 1));
+        let prices = spot("RELIANCE", 1_400);
+        let sel = select_contract_universe(&rows, &prices, TODAY, 25_000);
+        assert_eq!(sel.missing_index_chains, vec!["NIFTY"]);
+        assert!(contract_verdict_reasons(&sel).contains(&MISSING_INDEX_CHAIN_REASON));
+        assert!(sel.index_options > 0, "the chain that is there is taken");
+        record_contract_verdict(&sel);
+
+        rows.extend(chain(920_000, "NIFTY", TODAY));
+        let whole = select_contract_universe(&rows, &prices, TODAY, 25_000);
+        assert!(whole.missing_index_chains.is_empty());
+        assert!(!contract_verdict_reasons(&whole).contains(&MISSING_INDEX_CHAIN_REASON));
+    }
+
+    /// The reason is logged, never counted: the counter pages, and a new page
+    /// needs the owner first.
+    #[test]
+    fn test_missing_index_chain_is_not_a_paging_reason() {
+        assert!(!CONTRACT_FAILURE_REASONS.contains(&MISSING_INDEX_CHAIN_REASON));
     }
 
     #[test]
@@ -3720,11 +3949,19 @@ mod tests {
                 for (metric, count) in [
                     ("tv_dhan_contract_underlyings_without_spot", missing),
                     ("tv_dhan_contract_stock_option_underlyings", total),
+                    ("tv_dhan_contracts_left_out_for_room", 0),
                 ] {
                     let sample = format!("{metric} {count}");
                     assert!(output.lines().any(|line| line == sample), "{sample}");
                 }
             }
+            super::record_contract_spot_coverage(&ContractSelection {
+                dropped_for_capacity: 44,
+                ..ContractSelection::default()
+            });
+            let output = handle.render();
+            let sample = "tv_dhan_contracts_left_out_for_room 44";
+            assert!(output.lines().any(|line| line == sample), "{sample}");
         });
     }
 
@@ -4905,6 +5142,67 @@ mod tests {
             assert!(names.contract_file_error.is_some(), "{day}");
         }
         assert!(!DayContractNames::default().incomplete());
+    }
+
+    /// Regression (2026-12-24): today's contract file on disk without today's
+    /// symbol map (a morning the NSE lists failed) named today's options from
+    /// yesterday's contract file, so a re-issued number got the wrong name.
+    #[test]
+    fn test_regression_boot_labels_takes_options_from_todays_contract_file() {
+        let _g = CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Dates no other test uses, more than the lookback from any that does.
+        let (yesterday, today) = ("1971-03-09", "1971-03-10");
+        let row = |underlying: &str| {
+            let mut one = crow(77);
+            one.e = 19_710_325;
+            one.u = underlying.to_owned();
+            one
+        };
+        let map = |day: &str| {
+            let path = crate::dhan_universe::mapping_artifact_path(day);
+            std::fs::write(
+                &path,
+                r#"{"mappings":[{"symbol":"ITC","security_id":1660,"exchange_segment":1}]}"#,
+            )
+            .expect("writes the map");
+            path
+        };
+        let names = |date: &str| {
+            boot_labels(date).map(|(day, labels)| {
+                let name =
+                    |id: i64, seg: &'static str| labels.get(&(id, seg)).map(|n| n.to_string());
+                (day, name(1_660, "NSE_EQ"), name(77, "NSE_FNO"))
+            })
+        };
+        let spot = Some("ITC".to_owned());
+
+        write_contract_artifact(yesterday, &[row("OLDNAME")]).expect("writes");
+        let old_map = map(yesterday);
+        let (day, equity, option) = names(today).expect("yesterday's files stand in");
+        assert_eq!((day.as_str(), &equity), (yesterday, &spot));
+        assert!(option.is_some_and(|n| n.starts_with("OLDNAME-")));
+
+        write_contract_artifact(today, &[row("NEWNAME")]).expect("writes");
+        let (day, equity, option) = names(today).expect("both kinds of name");
+        assert_eq!((day.as_str(), &equity), (today, &spot));
+        assert!(option.is_some_and(|n| n.starts_with("NEWNAME-")));
+
+        // No symbol map at all: the options still get their names.
+        std::fs::remove_file(old_map).expect("cleanup");
+        let (day, equity, option) = names(today).expect("the options");
+        assert_eq!((day.as_str(), equity), (today, None));
+        assert!(option.is_some_and(|n| n.starts_with("NEWNAME-")));
+
+        // Today's map without today's contract file: no name, never an old one.
+        std::fs::remove_file(super::contract_artifact_path(today)).expect("cleanup");
+        let new_map = map(today);
+        let got = names(today);
+        std::fs::remove_file(new_map).expect("cleanup");
+        std::fs::remove_file(super::contract_artifact_path(yesterday)).expect("cleanup");
+        assert_eq!(got, Some((today.to_owned(), spot, None)));
+        assert_eq!(names(today), None);
     }
 
     /// Regression (2026-10-10): the 02:01 IST boot replayed 9 Oct frames with

@@ -195,6 +195,20 @@ rows may still be waiting, the run is reported `degraded` (`reason =
 day again. An evening restart with nothing left to save judges every bucket at
 once after the five minutes, as before.
 
+**2026-12-24 (second change):** the same is true of every other unfinished
+wait (`seals_pending`, `seal_spill_staged`, `not_applied`, `not_sealed`): a
+difference or an absent row read then is counted in `unjudged_unsettled` on
+the run's log line, is no finding, and the run is `degraded` (`blind` when no
+candle row could be read at all and the day's candles wait on disk). A contract whose
+stored values differ is read a second time after three seconds (at most 20
+contracts a run) and only what both reads show is a finding; the rest is
+`cleared_on_recheck`. An official closing price rewrites a stock's last bars
+after the close, and used to be able to land between the two reads. A `blind`
+or `degraded` answer is tried again every five minutes, at most four attempts,
+never past 16:24 IST, and only the last answer is sent. A session day with no
+pass file and no saved `pass` or `mismatch` is checked again at the next start
+before the session, or after that day's own check.
+
 What still pages: any other difference (a narrower longer bar, a close or
 volume disagreement outside the 09:15 first-trade case), a missing row for
 a bucket that had sealed, no coverage, off-grid, duplicates. A sudden rise in
@@ -222,6 +236,7 @@ repairs the day once the cause is fixed; the operator inspects first).
 | `oversize` | an /exec response exceeded the 8 MiB `TF_VERIFY_MAX_RESPONSE_BYTES` cap — refused on the DECLARED Content-Length BEFORE the body is read at all (refuter round 2), and again post-read BEFORE the JSON parse |
 | `truncated` | a query returned MORE rows than its cap (500 1m / 2,000 TF-union / 3,000 discovery — each query fetches cap + 1 rows per the 2026-07-18 LIMIT+1 probe convention, so an exactly-cap dataset is a legitimately COMPLETE result and only `len > cap` flags) — a truncated compare is NEVER trusted; the SID/pass reads degraded. *(2026-07-18 note: previously the queries fetched exactly `LIMIT cap` and refused at `len >= cap` — a zero-headroom false-PARTIAL on any legitimate exactly-cap day; unified to the #1630 spot_crossverify / market_ram_store probe shape, ratcheted by `crates/app/tests/truncation_probe_convention_guard.rs`.)* |
 | `flush_failed` | the audit ILP-over-HTTP flush was refused by the per-request server ACK — pending rows DISCARDED (poisoned-buffer defense, `tv_tf_verify_audit_rows_discarded_total`) |
+| `previous_day_marker` | (2026-12-24) the previous day's check passed but its pass file was not saved; its saved row still says so |
 | `run_row_failed` | (2026-12-24) the run finished but its own `run_summary` row was refused three times; the verdict stands, the table cannot say the day was checked |
 | `source_without_candles` | (2026-07-16, HIGH-3) candle discovery came back EMPTY for a (feed, day) while `spot_1m_rest` carries rows for the SAME window — the bar-fold (the sole candles_* author) derived nothing; the pass classifies Blind, never NoData. Triage: check the fold's `tv_rest_candle_fold_heartbeat_total` liveness + FOLD-01 lines (`rest-candle-fold-error-codes.md`) |
 | `budget_exceeded` | the 900s run budget elapsed between SIDs — remaining instruments skipped, ONE coalesced error |

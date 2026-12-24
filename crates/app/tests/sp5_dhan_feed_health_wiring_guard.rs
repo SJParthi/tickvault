@@ -15,8 +15,11 @@
 //!   drop arms) — SP5.1: a dropped Dhan live-feed frame now flips the feed light
 //!   to `degraded`, closing the SP5 connected+fresh-but-dropping false-OK.
 //!
-//! Still pending (cosmetic, not a false-OK): `record_candle(Feed::Dhan)` at the
-//! Dhan seal site (makes `candles_total` non-zero) — folded into the SP6 page work.
+//! Not wired: `record_candle(Feed::Dhan)`, so `candles_total` is 0. The Live
+//! Board and the dashboard printed that 0 as a fact until 2026-12-24; neither
+//! shows it any more (the database strip has a real candle count). The
+//! subscribed count is wired since that day, from the contract-quality poll
+//! (`contract_quality::live::publish_subscribed`, tested there).
 
 //! ## RE-BLESSED 2026-08-11 — Dhan 16-connection live-feed revival
 //!

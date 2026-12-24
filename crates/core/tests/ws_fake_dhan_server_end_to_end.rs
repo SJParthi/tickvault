@@ -35,8 +35,9 @@
 //!
 //! ## Honest limits
 //!
-//! * Plain `ws://` on loopback: TLS, ALPN and the vendor's real server are not
-//!   exercised. `connect_async_tls_with_config` picks plain mode for a `ws://`
+//! * Plain `ws://` on loopback: TLS and ALPN are covered by
+//!   `ws_fake_dhan_server_tls.rs`, the vendor's real server by neither.
+//!   `connect_async_tls_with_config` picks plain mode for a `ws://`
 //!   URL and ignores the connector.
 //! * The 805 sets process-wide state (the rotation breaker and the overflow
 //!   episodes), so the whole scenario is ONE test in its OWN binary, run in

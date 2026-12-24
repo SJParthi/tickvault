@@ -33,8 +33,12 @@
 //!   live CAS counters or clobbers `CAS_LAST_PACKET_UTC_SECS`.
 
 mod coverage;
+mod halted_retry;
+mod plan_latch;
+mod receipt;
 
 use std::collections::HashSet;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
@@ -59,9 +63,11 @@ use tickvault_core::parser::{CasIndexPacket, CasStockPacket};
 use tickvault_core::websocket::pool_budget::DhanEndpointType;
 use tickvault_core::websocket::pool_supervisor::cas::{
     CasOutcome, cas_abort_state, cas_overlay_live_len, socket0_continuous_len,
+    take_cas_replay_halted,
 };
 use tickvault_core::websocket::pool_supervisor::{
-    LiveSubscriptionCommand, SubscribeInstrument, subscribed_wall_ms,
+    LiveSubscriptionCommand, SubscribeInstrument, main_feed_overflow_widen_permitted,
+    subscribed_wall_ms,
 };
 use tickvault_storage::cas_persistence::{
     CasIndexRow, CasLiveSnapshot, CasStockRow, cas_live_snapshot, prewarm_cas_counters,
@@ -73,7 +79,11 @@ use tickvault_storage::cas_session_audit_persistence::{
     write_or_queue_cas_session_audit_row,
 };
 
-use self::coverage::{DB_RECOUNT_MAX, DB_RECOUNT_PAUSE, OverlayCoverage, count_until_landed};
+use self::coverage::{
+    ACCOUNT_POLL, ACCOUNT_POLLS_MAX, DB_RECOUNT_MAX, DB_RECOUNT_PAUSE, OverlayCoverage,
+    count_until_landed, wait_until_accounted,
+};
+use self::halted_retry::HaltedRetry;
 use super::{LiveIngest, capture_seq_from_frame_seq, counters, shutdown_requested};
 
 /// Reserved slot headroom on MainFeed Socket 0 for the prioritized CAS cohort
@@ -618,6 +628,9 @@ pub const fn classify_cas_session_verdict(
 /// Pure `(verdict, reason)` classification including QuestDB `cas_snapshots`
 /// `count()` cross-check and wire-drop-all detection (Wave-25). O(1).
 ///
+/// `some_rows_dropped`: refused packets are never staged, so no row count can
+/// show them; until 2026-12-24 one good row was enough for `ok`.
+///
 /// `db_partial`: the table holds fewer rows for the day than this window
 /// staged. The rest are on disk (spill, fallback queue or frame log) or not
 /// applied yet. Until 2026-12-24 one row in the table was enough for `ok`.
@@ -671,6 +684,9 @@ pub const fn classify_cas_session_verdict_with_db(
     }
     if db_cas_rows.unsigned_abs() < delta.rows_staged {
         return ("db_partial", "rows_not_yet_in_db");
+    }
+    if delta.rows_dropped > 0 {
+        return ("partial", "some_rows_dropped");
     }
     ("ok", "window_complete")
 }
@@ -898,7 +914,13 @@ pub fn spawn_cas_scheduler(
         );
         return tokio::spawn(async {});
     };
-    tokio::spawn(run_cas_scheduler(tx, questdb))
+    tokio::spawn(async move {
+        tokio::select! {
+            biased;
+            () = plan_latch::keep_refusals_on_disk() => {}
+            () = run_cas_scheduler(tx, questdb) => {}
+        }
+    })
 }
 
 async fn sleep_until_window_end_or_closed(
@@ -964,6 +986,9 @@ async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>, questdb: Q
     // Latches the last completed IST trading day (`YYYYMMDD`) so a backward
     // NTP clock step across `unsubscribe_sod` can never re-enter the same day.
     let mut completed_session_day_ist: u32 = 0;
+    // The day whose receipt was looked for after a start past its window.
+    // Its own latch: a clock put back into the window must still capture.
+    let mut receipt_settled_day_ist: u32 = 0;
     // Wave-25: remembers an empty-cohort or socket-not-ready attempt during
     // today's CAS window so `cas_session_audit` ALWAYS receives a durable SEBI
     // receipt at window end, midnight rollover (even into a holiday/weekend),
@@ -1032,6 +1057,12 @@ async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>, questdb: Q
 
         if completed_session_day_ist == sched.session_day_ist || now_sod >= sched.unsubscribe_sod {
             set_cas_window_state(false, 0, sched.session_day_ist);
+            if completed_session_day_ist != sched.session_day_ist
+                && receipt_settled_day_ist != sched.session_day_ist
+                && receipt::settle_after_restart(&questdb, today).await
+            {
+                receipt_settled_day_ist = sched.session_day_ist;
+            }
             let sleep_secs = u64::from(86_400_u32.saturating_sub(now_sod).saturating_add(60));
             sleep_or_closed(&tx, Duration::from_secs(sleep_secs.min(300))).await;
             continue;
@@ -1041,6 +1072,21 @@ async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>, questdb: Q
             let wait_secs = u64::from(sched.subscribe_sod - now_sod);
             set_cas_window_state(false, 0, sched.session_day_ist);
             sleep_or_closed(&tx, Duration::from_secs(wait_secs.min(300))).await;
+            continue;
+        }
+
+        // Dhan refused the auction (806) and the owner has not confirmed the
+        // plan since. On the refused day itself its own receipt stands.
+        if let Some(refused_day) = plan_latch::standing(Path::new(plan_latch::CAS_PLAN_LATCH_PATH))
+        {
+            set_cas_window_state(false, 0, sched.session_day_ist);
+            if refused_day != sched.session_day_ist {
+                plan_latch::note_day_not_asked(&questdb, today, refused_day).await;
+                completed_session_day_ist = sched.session_day_ist;
+            }
+            if !sleep_until_window_end_or_closed(&tx, today, sched.unsubscribe_sod).await {
+                return;
+            }
             continue;
         }
 
@@ -1243,6 +1289,7 @@ async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>, questdb: Q
         let mut sent_subscribe = false;
         let mut pending_ack: Option<tokio::sync::oneshot::Receiver<CasOutcome>> = None;
         let mut coverage = OverlayCoverage::default();
+        let mut halted_retry = HaltedRetry::default();
 
         // Send `CasSubscribe`, with one automatic adaptive re-trim retry if
         // Socket 0 returned `REASON_ABOVE_CAP` (after publishing authoritative
@@ -1276,6 +1323,7 @@ async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>, questdb: Q
                     .await
                     {
                         CasWaitOutcome::Completed(Ok(outcome)) => {
+                            halted_retry.note(&outcome);
                             let (aborted_now, _) = cas_abort_state();
                             if aborted_now != 0 {
                                 record_cas_breaker_804_day(aborted_now);
@@ -1483,12 +1531,14 @@ async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>, questdb: Q
         // promotion, and channel close).
         let mut aborted_mid_window = false;
         let mut late_above_cap_retried = false;
+        coverage.charge_late_start(sched.subscribe_sod, current_ist_date_and_sod().1);
         let mut last_look = tokio::time::Instant::now();
         loop {
             if let Some(ref mut rx) = pending_ack {
                 match rx.try_recv() {
                     Ok(outcome) => {
                         pending_ack = None;
+                        halted_retry.note(&outcome);
                         let (aborted_now, _) = cas_abort_state();
                         if aborted_now != 0 {
                             record_cas_breaker_804_day(aborted_now);
@@ -1573,7 +1623,7 @@ async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>, questdb: Q
                         } else {
                             // Explicit rollback if an earlier poll had promoted prematurely
                             // before a late Refused / WireFailed(0) ack arrived.
-                            applied_subscribed = 0;
+                            applied_subscribed = halted_retry.applied_before;
                             if matches!(
                                 outcome,
                                 CasOutcome::Refused { .. }
@@ -1592,6 +1642,49 @@ async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>, questdb: Q
                         pending_ack = None;
                     }
                     Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
+                }
+            }
+
+            if halted_retry.due(
+                take_cas_replay_halted(sched.session_day_ist),
+                pending_ack.is_some(),
+                main_feed_overflow_widen_permitted(),
+            ) {
+                let continuous = usize::try_from(socket0_continuous_len()).unwrap_or(0);
+                let budget = effective_cas_slot_budget(continuous, socket_cap);
+                let mut again = build_cas_cohort_prioritized(&universe_snap, &fno_spots, budget);
+                let instruments = std::mem::take(&mut again.instruments);
+                let requested = instruments.len();
+                if requested > 0
+                    && let Some(rx) = halted_retry
+                        .send(
+                            &tx,
+                            |ack| LiveSubscriptionCommand::CasSubscribe {
+                                instruments,
+                                session_day_ist: sched.session_day_ist,
+                                expires_at,
+                                ack: Some(ack),
+                            },
+                            wait_for_cas_shutdown(),
+                        )
+                        .await
+                {
+                    set_cas_cohort_stats(
+                        again.universe_eligible as u64,
+                        again.fno_included as u64,
+                        again.truncated as u64,
+                    );
+                    selection = again;
+                    halted_retry.applied_before = applied_subscribed;
+                    coverage.requested = requested;
+                    sent_subscribe = true;
+                    pending_ack = Some(rx);
+                    warn!(
+                        session_day_ist = sched.session_day_ist,
+                        requested,
+                        "the main feed has recovered from an 805; asking for the closing \
+                         auction again"
+                    );
                 }
             }
 
@@ -1768,6 +1861,18 @@ async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>, questdb: Q
         // silent-entitlement audit, QuestDB `count()` cross-check, AND durable
         // `cas_session_audit` SEBI 5-year table persistence.
         sleep_or_closed(&tx, CAS_AUDIT_SETTLE).await;
+        // A save still on its way is not a lost row.
+        wait_until_accounted(
+            || {
+                tx.is_closed()
+                    || cas_shutdown_requested()
+                    || !compute_cas_session_delta(start_snap, cas_live_snapshot())
+                        .has_conservation_mismatch()
+            },
+            || sleep_or_closed(&tx, ACCOUNT_POLL),
+            ACCOUNT_POLLS_MAX,
+        )
+        .await;
         // Wave-25: re-read `cas_abort_state()` AFTER settle so any late 15:41
         // unsubscribe disconnect (`804`/`805`/`806`) is captured, and mask
         // prior-day codes so Day-1 aborts never leak into Day-2 audit rows.
@@ -2055,9 +2160,10 @@ async fn persist_daily_cas_audit_with_verdict(
     coverage: OverlayCoverage,
 ) -> i64 {
     let shutting_down = cas_shutdown_requested();
-    // Wait for the rows only when they are all that is left to check.
+    // Wait for the rows only when they are what is left to check (`partial`
+    // here is a refused packet; the rows that were taken still count).
     let judged = classify_cas_session_verdict(applied_subscribed, aborted_today, abort_code, delta);
-    let expected_rows = if override_verdict.is_none() && judged.0 == "ok" {
+    let expected_rows = if override_verdict.is_none() && matches!(judged.0, "ok" | "partial") {
         delta.rows_staged
     } else {
         0
@@ -2682,8 +2788,18 @@ mod tests {
             evaluate_cas_session_audit(215, false, delta),
             (false, false)
         );
+        // The two refused rows never reach the database, so the day is not ok.
+        assert_eq!(delta.rows_dropped, 2);
         assert_eq!(
             classify_cas_session_verdict(215, false, 0, delta),
+            ("partial", "some_rows_dropped")
+        );
+        let none_dropped = CasSessionDelta {
+            rows_dropped: 0,
+            ..delta
+        };
+        assert_eq!(
+            classify_cas_session_verdict(215, false, 0, none_dropped),
             ("ok", "window_complete")
         );
         assert_eq!(
@@ -2767,6 +2883,16 @@ mod tests {
             assert_eq!(with_db(spilled, landed), ("ok", "window_complete"));
             assert_eq!(with_db(encoded, landed), ("ok", "window_complete"));
         }
+        // Refused packets keep the day from `ok`, but never hide a worse
+        // finding about the rows that were taken.
+        let refused = CasSessionDelta {
+            stock_packets: 72_000,
+            rows_dropped: 12_000,
+            ..encoded
+        };
+        assert_eq!(with_db(refused, 60_000), ("partial", "some_rows_dropped"));
+        assert_eq!(with_db(refused, 59_999), partial);
+        assert_eq!(with_db(refused, 0).0, "db_missing");
     }
 
     #[test]

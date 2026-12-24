@@ -288,6 +288,26 @@ pub struct EpisodeState {
     pub projected_only: bool,
 }
 
+impl EpisodeState {
+    /// Whether the episode escalated because the limited passes are not
+    /// keeping up, while the last one still freed something (2026-12-24
+    /// audit). Such an episode keeps passing: at 90%+ used, stopping took the
+    /// box from one partition a minute to one an hour. O(1).
+    #[must_use]
+    pub fn still_freeing(&self) -> bool {
+        self.escalated && self.gated_stalled && self.last_pass_dropped.is_some_and(|n| n > 0)
+    }
+
+    /// Whether deleting old data cannot relieve the volume right now: the
+    /// episode escalated and its last pass freed nothing, or its limited
+    /// passes are not keeping up. The ingest shed reads it on every poll, not
+    /// only on the one that escalates (2026-12-24 audit). O(1).
+    #[must_use]
+    pub fn reclaim_exhausted(&self) -> bool {
+        self.escalated && (self.last_pass_dropped == Some(0) || self.gated_stalled)
+    }
+}
+
 /// Gated (one-partition, refunded) passes in a row with used% not falling
 /// after which a pressure episode escalates (PR DP review M1). Five passes
 /// at the 60 s poll is five minutes of in-session reclaim that did not move
@@ -406,6 +426,10 @@ pub fn decide_pressure_action(
             if used < cfg.pressure_low_water_pct && !projection {
                 return PressureAction::EndEpisode;
             }
+            // 2026-12-24 audit: paged, but the passes still free something.
+            if ep.still_freeing() {
+                return PressureAction::ContinuePass;
+            }
             if ep.escalated {
                 // RE-ARM, added 2026-09-01 after an adversarial audit found
                 // this arm was a permanent stand-down, not a page.
@@ -519,12 +543,22 @@ pub fn apply_action(
         PressureAction::ContinuePass => {
             if let Some(ep) = state.episode.as_mut() {
                 ep.passes_used = ep.passes_used.saturating_add(1);
-                ep.last_pass_dropped = dropped_this_pass;
+                // Not a re-arm: the wait for one starts after the last pass
+                // that freed something.
+                let continued = ep.still_freeing();
+                if continued {
+                    ep.escalated_at_secs = Some(now_secs);
+                }
+                // A pass that could not start says nothing about what is left,
+                // so it does not end the passes of a stall still freeing.
+                if !continued || dropped_this_pass.is_some() {
+                    ep.last_pass_dropped = dropped_this_pass;
+                }
                 // A ContinuePass reached while ALREADY escalated is a re-arm,
                 // and it is the only way `rearms_used` can move. Counting it
                 // here rather than at the decision keeps the two in lockstep:
                 // a decision the caller never executed cannot spend a re-arm.
-                if ep.escalated {
+                if ep.escalated && !continued {
                     ep.rearms_used = ep.rearms_used.saturating_add(1);
                     // Re-stamp so the NEXT re-arm is another full hour away
                     // rather than firing on every poll once the first hour has
@@ -1659,6 +1693,75 @@ mod dp_gate_and_rearm_tests {
             decide_pressure_action(PressureProbe::used(92), &state, &c, 0),
             PressureAction::Escalate
         );
+    }
+
+    // Regression: 2026-12-24 audit — at 92% with every limited pass dropping
+    // one partition the stall paged and then held, so the passes went from one
+    // a minute to one an hour. The page stays once; the passes go on until one
+    // frees nothing, and only then does the hourly re-arm take over.
+    #[test]
+    fn test_regression_still_freeing_episode_pages_once_and_keeps_passing() {
+        let c = cfg();
+        let over = PressureProbe::used(92);
+        let mut state = PressureState {
+            episode: Some(EpisodeState {
+                passes_used: 1,
+                last_pass_dropped: Some(1),
+                gated_stalled: true,
+                ..EpisodeState::default()
+            }),
+            last_episode_end_secs: None,
+        };
+        let ep = |s: &PressureState| s.episode.expect("open");
+        assert!(!ep(&state).still_freeing() && !ep(&state).reclaim_exhausted());
+        let action = decide_pressure_action(over, &state, &c, 300);
+        assert_eq!(action, PressureAction::Escalate);
+        apply_action(&mut state, action, 300, None);
+        let mut now = 300;
+        for _ in 0..90 {
+            now += 60;
+            assert!(ep(&state).still_freeing() && ep(&state).reclaim_exhausted());
+            let action = decide_pressure_action(over, &state, &c, now);
+            assert_eq!(action, PressureAction::ContinuePass, "at {now} s");
+            apply_action(&mut state, action, now, Some(1));
+        }
+        assert_eq!(ep(&state).rearms_used, 0, "no re-arm was spent");
+        // A pass that could not start does not end it.
+        apply_action(&mut state, PressureAction::ContinuePass, now, None);
+        assert!(ep(&state).still_freeing());
+        // A pass that frees nothing ends it: hold, then the hourly re-arm.
+        apply_action(&mut state, PressureAction::ContinuePass, now, Some(0));
+        assert!(!ep(&state).still_freeing() && ep(&state).reclaim_exhausted());
+        let hold = |s: &PressureState, at| decide_pressure_action(over, s, &c, at);
+        assert_eq!(hold(&state, now + 60), PressureAction::Hold);
+        assert_eq!(
+            hold(&state, now + PRESSURE_REARM_AFTER_SECS),
+            PressureAction::ContinuePass
+        );
+        // An ordinary escalation (nothing reclaimable) still holds at once.
+        let mut dry = state;
+        dry.episode = Some(EpisodeState {
+            last_pass_dropped: Some(3),
+            escalated: true,
+            escalated_at_secs: Some(now),
+            ..EpisodeState::default()
+        });
+        assert_eq!(hold(&dry, now + 60), PressureAction::Hold);
+        assert!(!ep(&dry).reclaim_exhausted());
+    }
+
+    #[test]
+    fn test_reclaim_exhausted_only_once_escalated_with_nothing_or_too_little_freed() {
+        let ep = |escalated, dropped, gated_stalled| EpisodeState {
+            escalated,
+            last_pass_dropped: dropped,
+            gated_stalled,
+            ..EpisodeState::default()
+        };
+        assert!(ep(true, Some(0), false).reclaim_exhausted());
+        assert!(ep(true, Some(1), true).reclaim_exhausted());
+        assert!(!ep(true, Some(1), false).reclaim_exhausted());
+        assert!(!ep(false, Some(0), true).reclaim_exhausted());
     }
 
     // Regression: audit 2026-11-15 (live-2) — on 13 Nov a stalled episode

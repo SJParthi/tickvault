@@ -122,6 +122,7 @@ impl GuardEc2Api for GuardEc2Stub {
         Ok(Some(GuardInstance {
             state: "running".to_string(),
             launch_time: Some(Utc.with_ymd_and_hms(2026, 12, 7, 3, 0, 0).unwrap()),
+            ..GuardInstance::default()
         }))
     }
     async fn stop_instances(&self, instance_id: &str) -> Result<(), String> {
@@ -295,6 +296,7 @@ async fn start_watchdog_daily_stop_and_stop_check_honor_keep_alive() {
         keep_alive_param: "/tickvault/prod/keep-alive-until".to_string(),
         holiday_stop_param: "/tickvault/prod/holiday-stop-date".to_string(),
         budget_stop_param: "/tickvault/prod/budget-stop-month".to_string(),
+        owner_stop_param: "/tickvault-guard/prod/owner-stop-day".to_string(),
         drain_hold_param: "/tickvault/prod/drain-hold".to_string(),
         muhurat_sessions: String::new(),
     };

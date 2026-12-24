@@ -4,8 +4,9 @@
 //!
 //! * The files stay on disk for a week, so a day the database refused is
 //!   written on the next run under its own date.
-//! * The place is saved only after the database accepted the rows. A crash in
-//!   between writes the same rows again, which the table's key folds together.
+//! * The place is saved only after the database accepted the rows and had a
+//!   minute to put them on its disk. A crash in between writes the same rows
+//!   again, which the table's key folds together.
 //! * With no saved place (the first run ever) the past days are fetched once
 //!   from the cold bucket. If that fails the diary does not start that day: a
 //!   diary started late would say a stock was a member only from today.
@@ -166,11 +167,16 @@ fn shorter_than_todays_own(state: &DiaryState, lists: &Lists, date: &str) -> Vec
         .collect()
 }
 
+/// Diary runs that failed every try. Not a lost-rows counter: the daily files
+/// stay on disk and the next build writes the missing days. On the box only.
+const DIARY_FAILED_COUNTER: &str = "tv_index_diary_runs_failed_total";
+
 /// Starts one diary run after a successful build. A run still going keeps the
 /// place; the files it does not reach wait for the next build.
 // TEST-EXEMPT: spawns the task over live QuestDB and S3; the pass it drives is
 // tested through `run_days`, `days_to_read` and `load_state`.
 pub(super) fn spawn_index_diary(questdb: QuestDbConfig, bucket: String, today: String) {
+    metrics::counter!(DIARY_FAILED_COUNTER).increment(0);
     drop(tokio::spawn(async move {
         let Ok(_running) = RUNNING.try_lock() else {
             info!("the index diary is still running; this build's lists wait for the next one");
@@ -190,6 +196,7 @@ pub(super) fn spawn_index_diary(questdb: QuestDbConfig, bucket: String, today: S
                 Err(_) => format!("took longer than {DIARY_ATTEMPT_TIMEOUT_SECS} s"),
             };
             if attempt >= DIARY_ATTEMPTS {
+                metrics::counter!(DIARY_FAILED_COUNTER).increment(1);
                 error!(
                     code = ErrorCode::StorageGap03AuditWriteFailed.code_str(),
                     source = "index_diary",
@@ -230,7 +237,8 @@ async fn run_once(
         ensure_index_membership_changes_table(questdb).await,
         "the index_membership_changes table is not ready"
     );
-    run_days(questdb, dir, state, &days).await?;
+    let settle = crate::daily_task_marker::ROWS_ON_DISK_LAG;
+    run_days(questdb, dir, state, &days, settle).await?;
     off_worker(|| remove_folder(&past))?;
     Ok(())
 }
@@ -283,13 +291,18 @@ fn days_to_read(
     Ok(days.into_iter().collect())
 }
 
-/// Reads each day into the diary: rows first, then the saved place.
+/// Reads each day into the diary: the rows of every day first, then, `settle`
+/// after the last yes, the saved place. A day the database refuses ends the
+/// run; the days before it keep their place.
 async fn run_days(
     questdb: &QuestDbConfig,
     dir: &Path,
     mut state: DiaryState,
     days: &[(String, PathBuf)],
+    settle: Duration,
 ) -> anyhow::Result<()> {
+    let mut accepted = false;
+    let mut refused = None;
     let expected: Vec<&str> = INDEX_CONSTITUENCY_SLUGS.iter().map(|(n, _)| *n).collect();
     for (date, path) in days {
         let read = off_worker(|| read_day(&state, date, path, &expected));
@@ -306,13 +319,23 @@ async fn run_days(
                 continue;
             }
         };
-        let rows = rows_of(&outcome.entries, &sha256)?;
-        append_index_membership_changes(questdb, &rows).await?;
-        off_worker(|| save_state(dir, &outcome.state))?;
+        let written = match rows_of(&outcome.entries, &sha256) {
+            Ok(rows) => append_index_membership_changes(questdb, &rows).await,
+            Err(err) => Err(err),
+        };
+        if let Err(err) = written {
+            refused = Some(err);
+            break;
+        }
         report_day(date, &outcome);
         state = outcome.state;
+        accepted = true;
     }
-    Ok(())
+    if accepted {
+        crate::daily_task_marker::settle_before_mark(settle, None).await;
+        off_worker(|| save_state(dir, &state))?;
+    }
+    refused.map_or(Ok(()), Err)
 }
 
 /// Reads and compares one day's file. Returns its SHA-256 with the result.

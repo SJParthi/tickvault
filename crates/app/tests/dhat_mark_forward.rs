@@ -8,17 +8,11 @@
 //!   - DISARMED (the dominant path — no positions, no pending paper orders):
 //!     ONE `Relaxed` atomic load and nothing else — ZERO heap allocation.
 //!   - ARMED + channel FULL (backpressure drop arm): the bounded `try_send`
-//!     of a 16-byte `Copy` struct fails without blocking; the drop counter
-//!     is a static-key `metrics::counter!` — ZERO heap allocation after the
-//!     one-time recorder/key warm-up. HP-5 honesty: this zero-alloc proof is
-//!     measured against THIS test process's NO-OP recorder; under the
-//!     production prometheus recorder each uncached `counter!` does a
-//!     sharded registry read-lock lookup (no alloc post-registration, but
-//!     not lock-free) — bounded to the drop arm only. Caching the Counter
-//!     handle at construction was evaluated and REJECTED: the forwarder is
-//!     built in main.rs BEFORE `observability::init_metrics` installs the
-//!     recorder, so a construction-time handle would permanently bind the
-//!     no-op recorder (the feed-stall first-sample-baseline trap class).
+//!     of a 16-byte `Copy` struct fails without blocking; the drop counter's
+//!     handle is kept from the first drop — ZERO heap allocation after the
+//!     warm-up. Both arms run with the recorder production uses installed.
+//!     Until 2026-12-24 a no-op recorder stood in for it, and hid that a
+//!     `counter!` call per drop allocated 32 bytes each time.
 //!
 //! HONEST COVERAGE: the armed+ACCEPTED arm is deliberately NOT in the DHAT
 //! window — tokio's mpsc grows/reuses its 32-slot block list as the queue
@@ -53,6 +47,8 @@ const BUDGET_BLOCKS: u64 = 8;
 fn dhat_mark_forward_hot_arms_zero_allocation() {
     // ONE profiler per process (dhat constraint; house pattern = one #[test]
     // per dhat file) — both hot arms measured sequentially under it.
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    metrics::set_global_recorder(recorder).expect("no recorder installed yet"); // APPROVED: test
 
     // ---- Arm A: DISARMED (the dominant per-mark path) -----------------
     // One-time construction OUTSIDE the measured windows.
@@ -121,7 +117,7 @@ fn dhat_mark_forward_hot_arms_zero_allocation() {
         b_bytes <= BUDGET_BYTES && b_blocks <= BUDGET_BLOCKS,
         "mark_forward ARMED+FULL drop arm allocated {b_bytes} bytes / {b_blocks} \
          blocks over 10,000 calls (budget {BUDGET_BYTES} B / {BUDGET_BLOCKS} blocks) \
-         — the backpressure drop must stay alloc-free (counter key is static)"
+         — the backpressure drop must stay alloc-free (its counter handle is kept)"
     );
 
     // The drop arm must have COUNTED every one of those drops — 5 warm-up +

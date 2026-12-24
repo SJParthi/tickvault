@@ -38,6 +38,8 @@
 //! a one-go scan at the begin instant would leave them out. A reconcile lock
 //! taker between steps makes that sweep plan no round (counted by the book).
 
+mod deaf_socket;
+
 use std::time::Instant;
 
 use tickvault_common::error_code::ErrorCode;
@@ -469,7 +471,8 @@ pub(super) enum PagerAction {
 pub(super) struct SilencePager {
     /// Consecutive alarm-worthy sweeps.
     silent_scans: u32,
-    /// Whether this episode already paged.
+    /// Whether this episode already paged. Re-armed when the count falls below
+    /// the paging floor, not only at zero.
     silence_reported: bool,
     /// §2.19: an episode below the paging floor is logged once at `warn!`.
     /// A separate latch, so an episode that grows past the floor still pages.
@@ -482,6 +485,8 @@ pub(super) struct SilencePager {
     never_high: u64,
     /// When the last RISK-GAP-03 page fired (unix seconds).
     last_silence_page: Option<u64>,
+    /// Sockets already named as delivering nothing; a main-feed one pages.
+    deaf: deaf_socket::DeafSockets,
 }
 
 impl SilencePager {
@@ -554,9 +559,16 @@ impl SilencePager {
             self.silence_logged = false;
             self.never_reported = false;
             self.never_high = 0;
+            self.deaf.pause();
             return PagerAction::OutOfSession;
         }
         self.note_never_ticked_growth(never, done.tracked);
+        let halted = crate::market_halt::silence_checks_paused();
+        if halted {
+            self.deaf.pause();
+        } else {
+            self.deaf.observe(now_millis);
+        }
         if !silence_scan_pending(silent, never, self.never_reported) {
             if self.silence_reported {
                 info!(
@@ -582,7 +594,7 @@ impl SilencePager {
             self.silence_logged = false;
             return PagerAction::Cleared;
         }
-        if crate::market_halt::silence_checks_paused() {
+        if halted {
             // A market-wide halt: everything is quiet and nothing is wrong
             // with the feed. Said once, not paged.
             self.silent_scans = 0;
@@ -598,6 +610,23 @@ impl SilencePager {
                  halted; not paged"
             );
             return PagerAction::Logged;
+        }
+        let page_floor = silence_page_floor(done.tracked);
+        if self.silence_reported && silent.saturating_sub(never) < page_floor {
+            // The episode that paged is over once fewer than the floor are
+            // quiet (audit 2026-12-24). Waiting for zero let one slow stock
+            // hold the latch, and a later outage neither paged nor logged.
+            // The stocks left over count as said, and the cooldown still
+            // spaces the pages.
+            info!(
+                silent,
+                never_ticked = never,
+                page_floor,
+                "Dhan live feed: fewer instruments are quiet than the paging floor; the \
+                 page is armed again"
+            );
+            self.silence_reported = false;
+            self.silence_logged = true;
         }
         self.silent_scans = self.silent_scans.saturating_add(1);
         let silent_scans = self.silent_scans;
@@ -640,6 +669,13 @@ impl SilencePager {
         let tracked_now = done.tracked;
         let pages = silence_warrants_page(silent, never, self.never_reported, tracked_now);
         let silence_reported = self.silence_reported;
+        if !pages && self.silence_logged {
+            // Already said, nothing to page. The confirming count starts over,
+            // so slow stocks quiet all day never stand in for the second
+            // sweep a page needs.
+            self.silent_scans = 0;
+            return PagerAction::Counting;
+        }
         if silent_scans >= SILENCE_SCANS_BEFORE_ALERT
             && !silence_reported
             && !self.silence_logged
@@ -651,7 +687,7 @@ impl SilencePager {
                 silent,
                 never_ticked = never,
                 tracked = tracked_now,
-                page_floor = silence_page_floor(tracked_now),
+                page_floor,
                 consecutive_scans = silent_scans,
                 "Dhan live feed: {silent} subscribed instrument(s) are quiet beyond their \
                  own learned cadence, below the paging floor (1% of tracked); logged and \
@@ -1393,6 +1429,50 @@ mod tests {
         );
     }
 
+    /// Regression, 2026-12-24 audit: a page fired in the morning, then one to
+    /// three slow stocks were quiet in every sweep. The latch cleared only at
+    /// zero, so a large outage hours later neither paged nor logged.
+    #[test]
+    fn test_regression_a_few_slow_stocks_do_not_hold_the_page_latch() {
+        let gate = u64::from(IN_SESSION);
+        // First page for quiet instruments, then for a never-ticked one.
+        for never in [0, 1] {
+            let mut pager = SilencePager::default();
+            let mut now = LATE_MILLIS;
+            let mut judge = |went_quiet: u64, now: u64| {
+                pager.judge(&done_with(went_quiet + never, never, gate, now))
+            };
+            assert_eq!(judge(50, now), PagerAction::Counting);
+            assert_eq!(judge(50, now), PagerAction::Paged);
+            for sweep in 0..=SILENCE_PAGE_COOLDOWN_SECS / 30 {
+                now += 30_000;
+                assert_eq!(judge(1 + sweep % 3, now), PagerAction::Counting);
+            }
+            // The outage: confirmed by a second sweep, then paged once.
+            assert_eq!(judge(400, now + 30_000), PagerAction::Counting);
+            assert_eq!(judge(400, now + 60_000), PagerAction::Paged);
+            assert_eq!(judge(400, now + 90_000), PagerAction::Counting);
+        }
+    }
+
+    /// The re-arm adds no page inside the 30 minutes: a count that keeps
+    /// crossing the floor pages once per cooldown.
+    #[test]
+    fn test_a_count_crossing_the_floor_pages_once_per_cooldown() {
+        let gate = u64::from(IN_SESSION);
+        let mut pager = SilencePager::default();
+        let mut pages = 0;
+        // Two hours of 30 s sweeps, two over the floor of 10, two under.
+        for sweep in 0..240u64 {
+            let silent = if sweep % 4 < 2 { 11 } else { 9 };
+            let now = LATE_MILLIS + sweep * 30_000;
+            if pager.judge(&done_with(silent, 0, gate, now)) == PagerAction::Paged {
+                pages += 1;
+            }
+        }
+        assert_eq!(pages, 4, "one per 30 minutes over two hours");
+    }
+
     /// Regression, 2026-12-24 audit: one dead contract paged at 09:16, then a
     /// lost subscribe left a hundred more never-ticked and nothing was written.
     /// The growth is logged once per new high, and never pages.
@@ -1419,6 +1499,21 @@ mod tests {
         assert!(!pager.note_never_ticked_growth(60, 1_000));
         assert!(!pager.note_never_ticked_growth(101, 1_000));
         assert!(pager.note_never_ticked_growth(102, 1_000));
+    }
+
+    /// Regression, 2026-12-24 audit: a socket carrying only options could go
+    /// deaf with 0 instruments silent, so the pager watches the sockets on
+    /// every in-session sweep, a clean one included, and never outside it.
+    #[test]
+    fn test_regression_the_pager_watches_sockets_on_a_clean_sweep() {
+        let from = i64::try_from(LATE_MILLIS).expect("fits");
+        let mut pager = SilencePager::default();
+        let clean = done_with(0, 0, u64::from(IN_SESSION), LATE_MILLIS);
+        assert_eq!(pager.judge(&clean), PagerAction::Cleared);
+        assert_eq!(pager.deaf.watch_from, Some(from));
+        let night = done_with(0, 0, 3 * 3_600, LATE_MILLIS);
+        assert_eq!(pager.judge(&night), PagerAction::OutOfSession);
+        assert_eq!(pager.deaf.watch_from, None);
     }
 
     #[test]

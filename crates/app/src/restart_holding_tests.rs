@@ -288,6 +288,357 @@ fn test_levels_for_owes_a_lost_exit_only_when_it_closes_the_trade() {
     assert_eq!((l[0].stop_paise, l[0].opened_by.clone()), (None, None));
 }
 
+fn reject(signal: i64, at: i64, reason: &str) -> EventRow {
+    EventRow {
+        reason: Some(reason.to_owned()),
+        ..row(signal, 2, at, "reject")
+    }
+}
+
+/// A long of 75 opened by order 1, and whatever came after.
+fn opened_then(rest: &[EventRow]) -> Vec<EventRow> {
+    let mut rows = vec![
+        decision(1, 34_000, "BUY", "stop=90;target=120;intent=1"),
+        fill(1, 34_010, "BUY", 75),
+    ];
+    rows.extend_from_slice(rest);
+    rows
+}
+
+fn sell(signal: i64, at: i64, qty: i64, note: &str) -> EventRow {
+    EventRow {
+        qty,
+        ..decision(signal, at, "SELL", note)
+    }
+}
+
+fn owed_of(rows: &[EventRow], net: i64) -> Option<(OwedWhy, i64)> {
+    let rec = read_records(rows, BOOT);
+    assert!(compare(&[held(net)], &rec).is_ok());
+    levels_for(&[held(net)], &rec)[0].owed
+}
+
+/// A clean stop writes a Reject on the exit it cut off; that exit is as owed
+/// as the one a kill leaves with no last row, and no second closing row is
+/// written for it. A real refusal, and an entry cut off, owe nothing.
+#[test]
+fn test_regression_an_exit_cut_off_by_a_clean_stop_is_owed_like_after_a_kill() {
+    let exit = sell(2, 35_000, 75, "strategy;intent=2");
+    let killed = opened_then(std::slice::from_ref(&exit));
+    assert_eq!(owed_of(&killed, 75), Some((OwedWhy::LostExit, 0)));
+    for reason in [
+        crate::live_fill::chain::REASON_PROCESS_SHUTDOWN,
+        "place_refused:rate;process_shutdown",
+    ] {
+        let stopped = opened_then(&[exit.clone(), reject(2, 35_001, reason)]);
+        assert_eq!(owed_of(&stopped, 75), owed_of(&killed, 75), "{reason}");
+        assert!(read_records(&stopped, BOOT).lost.is_empty(), "{reason}");
+    }
+    for reason in ["skip:late_price", "exit_without_position", "daily_reset"] {
+        let refused = opened_then(&[exit.clone(), reject(2, 35_001, reason)]);
+        assert_eq!(owed_of(&refused, 75), None, "{reason}");
+    }
+    let entry = opened_then(&[
+        decision(2, 35_000, "BUY", "stop=95;target=0;intent=2"),
+        reject(2, 35_001, "skip:process_shutdown"),
+    ]);
+    assert_eq!(owed_of(&entry, 75), None);
+}
+
+/// The exit a first start promised to send again is still owed at a second
+/// one: it was written off as `lost_in_restart`, and the tries since were
+/// refused. What a later try did sell is not asked for twice.
+#[test]
+fn test_regression_owed_keep_survives_a_second_restart_and_counts_what_was_sold() {
+    let lost = |qty| sell(2, 35_000, qty, "strategy;intent=2");
+    let written_off = reject(2, 36_000, REASON_LOST);
+    let rows = opened_then(&[lost(75), written_off.clone()]);
+    assert_eq!(owed_of(&rows, 75), Some((OwedWhy::LostExit, 0)));
+    // Tried again and refused, before its size was known and after.
+    let rows = opened_then(&[
+        lost(25),
+        written_off.clone(),
+        sell(3, 36_010, 0, "restart:lost_exit"),
+        reject(3, 36_010, "tick_gap"),
+        sell(4, 36_030, 25, "restart:lost_exit"),
+        reject(4, 36_050, "skip:late_price"),
+    ]);
+    assert_eq!(
+        owed_of(&rows, 75),
+        Some((OwedWhy::LostExit, 50)),
+        "25 once, not once per try"
+    );
+    // A part of the next try filled, then all of it.
+    let mut rows = rows;
+    rows.push(sell(5, 36_100, 25, "restart:lost_exit"));
+    rows.push(fill(5, 36_110, "SELL", 10));
+    assert_eq!(owed_of(&rows, 65), Some((OwedWhy::LostExit, 50)));
+    rows.push(sell(6, 36_200, 15, "restart:lost_exit"));
+    rows.push(fill(6, 36_210, "SELL", 15));
+    assert_eq!(owed_of(&rows, 50), None, "all 25 are sold");
+    // Written off as lost, then its Fill row came out of a spill file: done.
+    let rows = opened_then(&[lost(25), written_off, fill(2, 35_010, "SELL", 25)]);
+    assert_eq!(owed_of(&rows, 50), None, "sold once, not asked for again");
+    // A stop passed in the downtime closes everything, whatever was refused.
+    let rows = opened_then(&[
+        sell(3, 36_010, 0, "restart:missed_during_restart_stop"),
+        reject(3, 36_010, "tick_gap"),
+    ]);
+    assert_eq!(owed_of(&rows, 75), Some((OwedWhy::LostExit, 0)));
+    // Two exits the last process lost at once are both owed; one of them
+    // running beside a third that filled is not paid by it.
+    let rows = opened_then(&[
+        sell(2, 35_000, 25, "strategy;intent=2"),
+        sell(3, 35_005, 25, "strategy;intent=3"),
+        fill(2, 35_030, "SELL", 25),
+    ]);
+    assert_eq!(owed_of(&rows, 50), Some((OwedWhy::LostExit, 25)));
+}
+
+/// A kill between the booking of an entry and its Fill row: the book holds
+/// the trade, the rows only its decision. Its stop and target stand.
+#[test]
+fn test_regression_trade_of_an_entry_without_its_fill_row_keeps_its_levels() {
+    let mut entry = decision(7, 38_000, "BUY", "stop=90;target=120;intent=1");
+    entry.tick_paise = Some(5);
+    entry.lot_size = Some(75);
+    let old = decision(5, 37_000, "BUY", "stop=80;target=0;intent=0");
+    let rows = [
+        old,
+        entry,
+        sell(8, 38_001, 75, "stop=130;target=9;intent=2"),
+    ];
+    let rec = read_records(&rows, BOOT);
+    let l = &levels_for(&[held(75)], &rec)[0];
+    assert_eq!(
+        (l.stop_paise, l.target_paise, l.owed),
+        (Some(9_000), Some(12_000), None),
+        "the newest entry on this side"
+    );
+    assert_eq!(l.opened_by, Some(("toy".to_owned(), 3)));
+    assert_eq!(l.contract.as_ref().map(|c| c.lot_size), Some(75));
+    let t = trade_of(&held(75), &rec).expect("found");
+    assert_eq!(t.levels_since_ns, DAY_NS + 38_000 * NANOS_PER_SEC);
+    // Its own rows are the better source when they are there.
+    let rows = opened_then(&rows);
+    let t = trade_of(&held(75), &read_records(&rows, BOOT)).expect("open");
+    assert_eq!(t.signal_id, 1);
+    // An entry on another contract says nothing about this trade.
+    let mut other = held(75);
+    other.key.security_id += 1;
+    assert_eq!(trade_of(&other, &rec), None);
+}
+
+/// Late rows are waited for from the first read that works, and again while
+/// order rows still wait on disk, not from the start of the process.
+#[test]
+fn test_regression_settle_clock_on_read_starts_at_the_first_good_read() {
+    let t0 = tokio::time::Instant::now();
+    let at = |s: u64| t0 + Duration::from_secs(s);
+    let mut clock = SettleClock::default();
+    assert_eq!(clock.on_read(at(600), true), 0, "the database came back");
+    assert_eq!(clock.on_read(at(660), true), 0, "rows still on disk");
+    assert_eq!(clock.on_read(at(720), false), 60);
+    assert_eq!(clock.on_read(at(750), false), SETTLE_SECS);
+    // So the finished round trip whose rows are still on disk is not lost.
+    let rows = [
+        decision(1, 34_000, "BUY", "stop=90;target=120;intent=1"),
+        sell(2, 35_000, 75, "strategy;intent=2"),
+    ];
+    let settled = SettleClock::default().on_read(at(600), false);
+    assert!(matches!(judge(&rows, &[], BOOT, settled), Step::Wait(..)));
+}
+
+/// Entries do not wait a slow round more when the rows came back late and
+/// only their wait is left.
+#[test]
+fn test_next_read_secs_is_slow_only_when_nothing_is_about_to_settle() {
+    assert_eq!(next_read_secs(0, SETTLE_SECS, false), POLL_FAST_SECS);
+    assert_eq!(next_read_secs(600, 0, false), POLL_FAST_SECS);
+    assert_eq!(next_read_secs(600, 0, true), POLL_SLOW_SECS);
+    assert_eq!(next_read_secs(600, SETTLE_SECS, false), POLL_SLOW_SECS);
+}
+
+/// A start with the database down tells the difference once; when the rows
+/// come back, a trade they explain gets its stop although another trade's
+/// book and rows never agree.
+#[tokio::test(start_paused = true)]
+async fn test_regression_told_next_gives_levels_again_when_a_later_read_has_them() {
+    let mut other = held(75);
+    other.key.security_id += 1;
+    let both = vec![other, held(75)];
+    let mut told = Told::default();
+    let down = || Step::Wait("down".to_owned(), None);
+    assert_eq!(told.next(down(), &both, SETTLE_SECS - 1), Act::Wait);
+    let Act::Tell { differs, .. } = told.next(down(), &both, SETTLE_SECS) else {
+        panic!("told once"); // APPROVED: test
+    };
+    assert_eq!(differs.as_deref(), Some("down"));
+    assert_eq!(told.next(down(), &both, 200), Act::Wait);
+
+    let rows = opened_then(&[]);
+    let step = || judge(&rows, &both, BOOT, 10_000);
+    let Act::Tell {
+        rec,
+        matched,
+        differs,
+    } = told.next(step(), &both, 300)
+    else {
+        panic!("the levels are news"); // APPROVED: test
+    };
+    assert_eq!((matched, differs.clone()), (false, None), "logged once");
+    let handback = Arc::new(Handback::default());
+    let run = handback.begin_run(both.clone());
+    let _positions = handback.take();
+    let job = RecordsJob {
+        handback: Arc::clone(&handback),
+        run,
+        exec_url: "http://127.0.0.1:1/exec".to_owned(),
+        events: None,
+        held: both.clone(),
+        boot_ist_ns: BOOT,
+    };
+    tell(&job, &rec, matched, differs).await;
+    let Some(HandbackMsg::Verdict(v)) = handback.take().into_iter().next() else {
+        panic!("a verdict"); // APPROVED: test
+    };
+    assert_eq!(v.gate, EntryGate::Refuse(REASON_BOOK_DIFFERS));
+    assert_eq!(v.trades[0].stop_paise, None);
+    assert_eq!(v.trades[1].stop_paise, Some(9_000));
+    assert_eq!(told.next(step(), &both, 360), Act::Wait, "nothing new");
+    assert_eq!(told.next(down(), &both, 420), Act::Wait);
+}
+
+/// A packet with an old trade time goes to `tick_quotes`, the vendor's new
+/// day low with it. One lower than the low `ticks` showed proves the price
+/// was there; the table alone, or the same low, proves nothing.
+#[test]
+fn test_regression_look_back_quotes_sql_and_seen_and_find_a_low_only_quotes_show() {
+    let sql = look_back_quotes_sql(42_001, ExchangeSegment::NseFno, 60);
+    assert!(sql.contains("FROM tick_quotes WHERE security_id = 42001 AND segment = 'NSE_FNO'"));
+    assert!(sql.contains("feed = 'dhan'"));
+    // An old trade's price is not one since the levels were given.
+    assert_eq!(
+        sql.matches("WHEN exchange_timestamp > '1970-01-01T00:01:00.000000Z' THEN ltp")
+            .count(),
+        2
+    );
+    let body = |cells: &str| parse_look_back(&format!(r#"{{"dataset":[[{cells}]]}}"#));
+    let ticks = body(r#"95.0,101.0,94.0,94.0,130.0,130.0,"2026-05-21T10:40:00.000000Z""#);
+    let ticks = ticks.expect("parse");
+    let quotes = body(r#"null,null,88.0,88.0,130.0,130.0,"2026-05-21T11:00:05.000000Z""#);
+    let quotes = quotes.expect("parse");
+    assert_eq!((ticks.low_paise, quotes.low_paise), (Some(9_500), None));
+    for both in [ticks.and(quotes), quotes.and(ticks)] {
+        assert_eq!(
+            (both.low_paise, both.high_paise),
+            (Some(8_800), Some(10_100))
+        );
+        assert_eq!(both.newest_secs, quotes.newest_secs, "a quote is a new row");
+    }
+    assert_eq!(ticks.and(ticks), ticks);
+    assert_eq!(ticks.and(Seen::default()), ticks);
+}
+
+/// Serves the two look-back replies until the test ends; `quotes = None`
+/// refuses that query.
+async fn look_back_stub(ticks: String, quotes: Option<String>) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let url = format!("http://{}/exec", listener.local_addr().expect("addr"));
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let mut req = Vec::new();
+            let mut buf = [0u8; 2_048];
+            while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                match sock.read(&mut buf).await {
+                    Ok(n) if n > 0 => req.extend_from_slice(&buf[..n]),
+                    _ => break,
+                }
+            }
+            let asks_quotes = String::from_utf8_lossy(&req).contains("tick_quotes");
+            let reply = if asks_quotes {
+                quotes.as_ref()
+            } else {
+                Some(&ticks)
+            };
+            let (status, body) = match reply {
+                Some(b) => ("200 OK", b.as_str()),
+                None => ("400 Bad Request", ""),
+            };
+            let out = format!(
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _sent = sock.write_all(out.as_bytes()).await;
+        }
+    });
+    url
+}
+
+/// The look-back reads both tables; with `tick_quotes` unreadable it still
+/// judges what `ticks` shows.
+#[tokio::test]
+async fn test_regression_look_back_closes_a_trade_on_a_low_only_tick_quotes_holds() {
+    let reply = |low: &str| {
+        format!(
+            r#"{{"dataset":[[95.0,101.0,{low},{low},130.0,130.0,"2026-05-21T11:00:05.000000Z"]]}}"#
+        )
+    };
+    for (quotes, want) in [
+        (Some(reply("88.0")), Some((OwedWhy::MissedStop, 0))),
+        (None, None),
+    ] {
+        let job = RecordsJob {
+            handback: Arc::new(Handback::default()),
+            run: 0,
+            exec_url: look_back_stub(reply("94.0"), quotes).await,
+            events: None,
+            held: vec![held(75)],
+            boot_ist_ns: BOOT,
+        };
+        let rec = read_records(&opened_then(&[]), BOOT);
+        let mut trades = levels_for(&job.held, &rec);
+        look_back(&job, &rec, &mut trades).await;
+        assert_eq!(trades[0].owed, want);
+    }
+}
+
+/// The quotes of such a day are not in the table, so the look-back cannot
+/// read them and must not pass for a whole one.
+#[test]
+fn test_regression_quotes_kept_in_the_recording_only_are_named_by_the_look_back() {
+    // 2 January 1999; its own day, so no other test meets the file.
+    const SINCE: i64 = 10_593 * SECS_PER_DAY + 36_000;
+    assert!(!quotes_left_out(SINCE));
+    let dir = Path::new(tickvault_storage::raw_only::RAW_ONLY_STATE_DIR);
+    std::fs::create_dir_all(dir).expect("folder");
+    let record = dir.join("tick_quotes-1999-01-02");
+    std::fs::write(&record, "1999-01-01").expect("record");
+    let left_out = quotes_left_out(SINCE);
+    let _ = std::fs::remove_file(&record);
+    assert!(left_out);
+    assert!(!quotes_left_out(SINCE + SECS_PER_DAY));
+}
+
+/// Only a spill file written since the levels were given can hide a price
+/// from the look-back.
+#[test]
+fn test_prices_on_disk_counts_files_written_since_the_levels() {
+    let dir = std::env::temp_dir().join(format!("tv-look-back-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("dir");
+    let now = crate::live_fill::wall_ist_ns();
+    let hour = 3_600 * NANOS_PER_SEC;
+    assert!(!prices_on_disk(&dir, now - hour), "an empty folder");
+    std::fs::write(dir.join("ticks-dhan-1.ilp"), b"x").expect("write");
+    assert!(prices_on_disk(&dir, now - hour));
+    assert!(!prices_on_disk(&dir, now + hour), "written before them");
+    assert!(!prices_on_disk(Path::new("/nonexistent/spill"), now));
+    let _cleaned = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn test_judge_waits_for_late_rows_before_it_calls_an_order_lost() {
     let rows = vec![decision(1, 34_000, "BUY", "stop=90;target=120;intent=1")];

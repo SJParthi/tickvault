@@ -467,7 +467,20 @@ fn evaluate(at: &Inputs<'_>) -> (OvernightRecord, Option<OvernightTable>) {
                     back + 1
                 ));
             }
-            match comparable(before, &today) {
+            // A file filled from an earlier day holds that day's rows: finding
+            // no change in it would be finding nothing.
+            let file_len = stamp(&contracts_path(at.kept, at.date)).map_or(0, |s| s.0);
+            let filled =
+                crate::dhan_universe::completed_contracts_note(at.kept, &text(at.date), file_len);
+            let whole = match filled {
+                Some(note) => Err(format!(
+                    "today's contract file was filled from {} ({}), so it cannot show what \
+                     changed overnight",
+                    note.from_day, note.why
+                )),
+                None => comparable(before, &today),
+            };
+            match whole {
                 Ok(()) => {
                     let f = compare(before, &today);
                     r.names_compared = f.names_compared;
@@ -665,7 +678,10 @@ fn keep_morning_files(dir: &Path, kept: &Path, dates: &[NaiveDate]) -> std::io::
     let mut result = Ok(());
     for &date in dates {
         let [fno, all] = share_paths(dir, date);
-        for from in [contracts_path(dir, date), fno, all] {
+        // The note goes with the contract file it is about: an evening build
+        // writes over both.
+        let note = crate::dhan_universe::completed_note_path(dir, &text(date));
+        for from in [contracts_path(dir, date), note, fno, all] {
             result = result.and(keep_file(&from, kept, date));
         }
     }

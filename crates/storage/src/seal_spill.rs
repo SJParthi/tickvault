@@ -1650,6 +1650,29 @@ impl SealSpillWriter {
             .store(ledger.is_active(), Ordering::Release);
     }
 
+    /// Copies of bars in spill files the boot drain left in `replaying/`
+    /// (2026-12-24). Recorded as on disk at epoch 0, older than anything this
+    /// process appends, so a fuller copy committed live is known when the
+    /// replay reads the old one: until then the ledger knew only this
+    /// process's own copies, and the old copy replaced the fuller row.
+    ///
+    /// # Complexity
+    /// O(copies), one hash probe each, 512 per lock hold. Once per boot, cold.
+    pub(crate) fn note_staged_at_boot(&self, copies: &[SerializedSeal]) {
+        const COPIES_PER_LOCK: usize = 512;
+        for chunk in copies.chunks(COPIES_PER_LOCK) {
+            let mut state = self.lock_state();
+            let (_, mark) = self.queue_progress();
+            for copy in chunk {
+                if !state.ledger.record_on_disk(copy, 0, false, false, mark) {
+                    self.superseded.untracked.increment(1);
+                }
+            }
+            self.ledger_active
+                .store(state.ledger.is_active(), Ordering::Release);
+        }
+    }
+
     /// Append several serialised seals with ONE `write(2)` (audit PR15).
     ///
     /// The escalation thread's batch path. Every seal in `seals` is filed
@@ -1878,8 +1901,9 @@ impl SealSpillWriter {
     /// While the escalation queue holds anything, a committed copy of a bar
     /// with no entry is recorded too, so an older copy still in the queue is
     /// refused when it reaches the spill. While the ledger is overflowed,
-    /// every committed copy of an untracked bar is appended, because an older
-    /// copy may be on disk untracked.
+    /// every committed copy of an untracked bar no later than the latest
+    /// untracked copy is appended, because an older copy may be on disk
+    /// untracked.
     ///
     /// Called after a live flush succeeded, with the seals it committed.
     /// Returns how many copies were appended.
@@ -2059,10 +2083,9 @@ impl SealSpillWriter {
         for _ in 0..MAX_STEPS {
             let (progress, _) = self.queue_progress();
             let mut state = self.lock_state();
+            // `0` while nothing of this process was staged: only copies left by
+            // an earlier one (epoch 0) and commits with no copy on disk go.
             let through = state.staged_through;
-            if through == 0 {
-                return total_forgotten;
-            }
             let (forgotten, finished) = state.ledger.forget_replayed_step(
                 &mut cursor,
                 FORGET_CHUNK_ENTRIES,
@@ -5874,6 +5897,34 @@ mod pr41a_tests {
         // Audit PR L, L2: an equal copy is the committed bar itself; the
         // replay skips it rather than re-write the row with unknown delays.
         assert!(writer.replay_is_superseded(&pr41a_buffered(&amended)));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn test_note_staged_at_boot_guards_a_fuller_live_commit_and_is_forgotten() {
+        let dir = temp_spill_dir("staged-at-boot");
+        let writer = SealSpillWriter::with_spill_dir_for_test(dir.clone());
+        let now = pr41a_now();
+        let original = pr41a_copy(13, 1_727_760_000, 4, 40);
+        let amended = pr41a_copy(13, 1_727_760_000, 5, 40);
+        writer.note_staged_at_boot(&[original]);
+        assert_eq!(
+            writer.note_live_commits(&[pr41a_buffered(&amended)], now),
+            1,
+            "the fuller copy goes to the spill for the next boot"
+        );
+        assert!(writer.replay_is_superseded(&pr41a_buffered(&original)));
+
+        // This process appended a copy that is not staged yet: kept.
+        assert_eq!(writer.forget_replayed(), 0);
+        assert!(writer.replay_is_superseded(&pr41a_buffered(&original)));
+
+        // With no copy of its own, the bar is forgotten once the replay has
+        // consumed the old files, so later commits pay nothing.
+        let quiet = SealSpillWriter::with_spill_dir_for_test(dir.clone());
+        quiet.note_staged_at_boot(&[original]);
+        assert_eq!(quiet.forget_replayed(), 1);
+        assert!(!quiet.ledger_active.load(Ordering::Acquire));
         let _ = std::fs::remove_dir_all(dir);
     }
 

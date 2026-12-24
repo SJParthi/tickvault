@@ -82,6 +82,12 @@ resource "aws_iam_role_policy" "start_watchdog" {
         )
       },
       {
+        # Quote 69 row 10: is the 08:30 start switched off? Read-only.
+        Effect   = "Allow"
+        Action   = ["events:DescribeRule"]
+        Resource = aws_cloudwatch_event_rule.daily_start.arn
+      },
+      {
         Effect   = "Allow"
         Action   = ["sns:Publish"]
         Resource = aws_sns_topic.tv_alerts.arn
@@ -104,6 +110,8 @@ resource "aws_iam_role_policy" "start_watchdog" {
           "arn:aws:ssm:${var.aws_region}:${data.aws_caller_identity.current.account_id}:parameter/tickvault/${var.environment}/holiday-stop-date",
           # Audit PR30: the budget-stop latch (read-only here).
           "arn:aws:ssm:${var.aws_region}:${data.aws_caller_identity.current.account_id}:parameter/tickvault-guard/${var.environment}/budget-stop-month",
+          # Quote 69 row 10: the stopped-by-owner note (read-only here).
+          "arn:aws:ssm:${var.aws_region}:${data.aws_caller_identity.current.account_id}:parameter/tickvault-guard/${var.environment}/owner-stop-day",
           # Operator Quote 31 (2026-10-21): the app's drain hold (read-only
           # here). The 16:30 daily_stop, 16:45 stop_check and hourly curfew
           # leave the box up while it is fresh; never past 07:30 IST.
@@ -170,6 +178,10 @@ resource "aws_lambda_function" "start_watchdog" {
       # Audit PR30: the budget-stop latch — the 08:45 check skips the
       # self-start while it names the current UTC billing month.
       BUDGET_STOP_PARAM = "/tickvault-guard/${var.environment}/budget-stop-month"
+      # Quote 69 row 10: the owner's own stop, and the rule whose DISABLED
+      # state keeps that stop past the next 08:30.
+      OWNER_STOP_PARAM = "/tickvault-guard/${var.environment}/owner-stop-day"
+      DAILY_START_RULE = aws_cloudwatch_event_rule.daily_start.name
       # Operator Quote 31 (2026-10-21): the app's drain hold (JSON, written
       # by the box while the day's data is still going into the database).
       DRAIN_HOLD_PARAM = "/tickvault/${var.environment}/drain-hold"

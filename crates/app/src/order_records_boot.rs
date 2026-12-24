@@ -24,8 +24,10 @@
 //! ## What a new box does
 //!
 //! With no local safety file and a copy in S3 this module says so and names
-//! the copy. It never puts it back by itself: an old file could bring closed
-//! positions back. A day whose order rows are gone from QuestDB is reported,
+//! the newest copy from before the box started without one. That instant is
+//! kept in [`MISSING_SINCE_PATH`] until S3 has answered, so an early restart or
+//! a failed look loses nothing. It never puts it back by itself: an old file
+//! could bring closed positions back. A day whose order rows are gone from QuestDB is reported,
 //! and restored from its seal only when the operator lists it in
 //! `restore_order_days`. The steps are in
 //! `docs/runbooks/aws-disaster-recovery.md` §5b.
@@ -66,6 +68,8 @@ use tickvault_trading::safety_state::{
     DEFAULT_SAFETY_STATE_PATH, SafetyLoadOutcome, load_safety_state,
 };
 
+use crate::contract_coverage::{read_bounded, write_atomic};
+
 /// When a session day's order rows are final: two minutes after the 16:00
 /// paper reset.
 pub const RECORDS_OPEN_SECS_IST: u32 = 16 * 3_600 + 2 * 60;
@@ -99,6 +103,12 @@ const POLL: Duration = Duration::from_secs(POLL_SECS);
 /// Bound on one safety-file upload, seconds.
 const STATE_PUT_TIMEOUT_SECS: u64 = 45;
 const STATE_PUT_TIMEOUT: Duration = Duration::from_secs(STATE_PUT_TIMEOUT_SECS);
+/// Since when this box has had no safety file, while S3 has not yet said
+/// whether it holds a copy. The order runtime writes its own empty book within
+/// a second of a boot, so the file itself cannot tell a later look.
+const MISSING_SINCE_PATH: &str = "data/state/trading-safety.missing-since";
+/// Largest such note read.
+const MISSING_SINCE_CAP_BYTES: u64 = 64;
 /// Days searched for an older copy when the local file is missing.
 const STATE_LOOK_BACK_DAYS: u32 = 7;
 
@@ -382,24 +392,51 @@ pub fn spawn_order_records(questdb: QuestDbConfig, cfg: PartitionRetentionConfig
     // Asked here, before any task runs and before `main` starts the order
     // runtime: a new box writes its own EMPTY book within a second of boot,
     // and a later look would take it for the real one.
-    let missing_at_start = off_worker(|| {
+    let since = off_worker(|| {
         clean_scratch(Path::new(ORDER_RECORDS_TEMP_DIR));
-        matches!(
+        let absent = matches!(
             std::fs::symlink_metadata(DEFAULT_SAFETY_STATE_PATH),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound
-        )
+        );
+        missing_since(Path::new(MISSING_SINCE_PATH), absent, ist_now())
     });
     let (q, c) = (questdb.clone(), cfg.clone());
     tokio::spawn(async move {
         supervise("daily", || run_daily(q.clone(), c.clone())).await;
     });
     tokio::spawn(async move {
-        supervise("state", || {
-            run_state(questdb.clone(), cfg.clone(), missing_at_start)
-        })
-        .await;
+        supervise("state", || run_state(questdb.clone(), cfg.clone(), since)).await;
     });
     true
+}
+
+/// The IST instant this box was first seen without a safety file: an earlier
+/// start's note when S3 has not answered for it yet, else `now` when the file
+/// is `absent` (and the note is written). `None` when nothing is missing.
+/// Blocking, one small read and at most one synced write.
+fn missing_since(note: &Path, absent: bool, now: (NaiveDate, u32)) -> Option<(NaiveDate, u32)> {
+    let kept = read_bounded(note, MISSING_SINCE_CAP_BYTES).ok().flatten();
+    if let Some(since) = kept.as_deref().and_then(parse_missing_since) {
+        return Some(since);
+    }
+    if !absent {
+        return None;
+    }
+    if let Err(err) = write_atomic(note, format!("{} {}\n", now.0, now.1).as_bytes()) {
+        warn!(
+            ?err,
+            "order records: the note that this box started without its safety file was not \
+             written; a restart before S3 answers would lose it"
+        );
+    }
+    Some(now)
+}
+
+/// `<YYYY-MM-DD> <second of day>`. Pure.
+fn parse_missing_since(bytes: &[u8]) -> Option<(NaiveDate, u32)> {
+    let (day, secs) = std::str::from_utf8(bytes).ok()?.trim().split_once(' ')?;
+    let secs = secs.parse::<u32>().ok().filter(|s| *s < 86_400)?;
+    Some((day.parse().ok()?, secs))
 }
 
 /// Removes what an interrupted run left in the scratch folder (at most one
@@ -669,22 +706,42 @@ async fn drill_if_due(
     }
 }
 
-/// The once-a-minute task. `missing_at_start`: this box had no safety file
-/// when the process started.
-async fn run_state(questdb: QuestDbConfig, cfg: PartitionRetentionConfig, missing_at_start: bool) {
+/// The once-a-minute task. `missing`: since when this box has had no safety
+/// file, while S3 has not said yet whether it holds a copy.
+async fn run_state(
+    questdb: QuestDbConfig,
+    cfg: PartitionRetentionConfig,
+    mut missing: Option<(NaiveDate, u32)>,
+) {
     let Some(mut records) = connect(&questdb, &cfg).await else {
         return;
     };
     let mut tracker = StateTracker::default();
-    let mut missing_reported = false;
-    if missing_at_start {
-        // Before the first copy: the newest name in S3 is still the lost
-        // box's, not this box's empty book.
-        missing_reported = true;
-        report_missing_state(&records).await;
-    }
+    let mut missing_seen = missing.is_some();
+    let mut unknown_reported = false;
     let mut last_unusable: Option<String> = None;
     loop {
+        // Every minute until S3 answers. Copies made meanwhile are of this
+        // box's own book and are left out by their time.
+        if let Some(since) = missing {
+            match report_missing_state(&records, since).await {
+                Ok(()) => {
+                    missing = None;
+                    off_worker(|| forget_missing_since(Path::new(MISSING_SINCE_PATH)));
+                }
+                Err(problem) if !unknown_reported => {
+                    unknown_reported = true;
+                    error!(
+                        code = ErrorCode::StorageGap04S3ArchiveFailed.code_str(),
+                        source = "order_state_missing_unknown",
+                        error = %problem,
+                        "order records: this box started with no safety file, and S3 could not \
+                         be asked for a copy; asked again every minute"
+                    );
+                }
+                Err(_) => {}
+            }
+        }
         let read = tokio::task::spawn_blocking(|| {
             read_state(
                 Path::new(DEFAULT_SAFETY_STATE_PATH),
@@ -697,9 +754,10 @@ async fn run_state(questdb: QuestDbConfig, cfg: PartitionRetentionConfig, missin
                 last_unusable = None;
                 copy_state(&mut records, &mut tracker, content, bytes).await;
             }
-            Ok(StateRead::Absent) if !missing_reported => {
-                missing_reported = true;
-                report_missing_state(&records).await;
+            Ok(StateRead::Absent) if !missing_seen => {
+                missing_seen = true;
+                missing =
+                    off_worker(|| missing_since(Path::new(MISSING_SINCE_PATH), true, ist_now()));
             }
             Ok(StateRead::Absent) => {}
             Ok(StateRead::Unusable(reason)) => {
@@ -752,29 +810,43 @@ async fn copy_state(
     }
 }
 
-/// Once per process with no local safety file: says whether S3 has one.
-async fn report_missing_state(records: &OrderRecords) {
-    let (date, _) = ist_now();
-    match records
-        .latest_state_backup(date, STATE_LOOK_BACK_DAYS)
-        .await
+/// Removes the note once S3 has answered. A note that stays only repeats the
+/// report at the next start.
+fn forget_missing_since(note: &Path) {
+    if let Err(err) = std::fs::remove_file(note)
+        && err.kind() != std::io::ErrorKind::NotFound
     {
-        Ok(None) => info!("order records: no safety file here and no recent copy (a first start)"),
-        Ok(Some(key)) => error!(
+        warn!(?err, "order records: the missing-safety-file note stayed");
+    }
+}
+
+/// Says whether S3 has a copy of the safety file from before `since`, when
+/// this box was first seen without one.
+///
+/// # Errors
+/// S3 did not answer: nothing was said.
+async fn report_missing_state(
+    records: &OrderRecords,
+    (day, secs): (NaiveDate, u32),
+) -> Result<(), String> {
+    let asked = records.latest_state_backup(day, secs, STATE_LOOK_BACK_DAYS);
+    match tokio::time::timeout(STATE_PUT_TIMEOUT, asked)
+        .await
+        .map_err(|_| "the listing timed out".to_string())?
+        .map_err(|err| format!("{err:#}"))?
+    {
+        None => info!("order records: no safety file here and no recent copy (a first start)"),
+        Some(key) => error!(
             code = ErrorCode::StorageGap04S3ArchiveFailed.code_str(),
             source = "order_state_missing_here",
             newest_copy = %key,
-            "order records: this box has NO safety file while a copy exists in S3. The paper \
+            missing_since = %format!("{day} {secs}"),
+            "order records: this box had NO safety file while a copy exists in S3. The paper \
              book started EMPTY. Compare with the broker before trusting it \
              (aws-disaster-recovery 5b); nothing is restored by itself"
         ),
-        Err(err) => error!(
-            code = ErrorCode::StorageGap04S3ArchiveFailed.code_str(),
-            source = "order_state_missing_unknown",
-            error = %format!("{err:#}"),
-            "order records: this box has no safety file, and S3 could not be asked for a copy"
-        ),
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1027,6 +1099,28 @@ mod tests {
         let left = std::fs::read_dir(&scratch).expect("scratch").count();
         assert_eq!(left, 0, "no copy of the book is left behind");
         assert!(path.exists(), "the file itself is only read");
+        std::fs::remove_dir_all(&dir).expect("clean");
+    }
+
+    /// Regression (2026-12-24): a restart before S3 answered found the empty
+    /// book the first start had written, and said nothing.
+    #[test]
+    fn missing_since_survives_a_restart_until_s3_has_answered() {
+        let dir = std::env::temp_dir().join(format!("tv-missing-since-{}", std::process::id()));
+        let note = dir.join("note");
+        let (first, later) = ((d(12, 24), 30_600), (d(12, 25), 5));
+        assert_eq!(missing_since(&note, false, first), None);
+        assert!(!note.exists(), "a normal start writes nothing");
+        assert_eq!(missing_since(&note, true, first), Some(first));
+        // The restart sees this box's own empty book.
+        assert_eq!(missing_since(&note, false, later), Some(first));
+        assert_eq!(missing_since(&note, true, later), Some(first));
+        forget_missing_since(&note);
+        assert_eq!(missing_since(&note, false, later), None, "answered");
+        forget_missing_since(&note);
+        for bad in ["", "2026-12-24", "2026-12-24 86400", "24 Dec 5"] {
+            assert_eq!(parse_missing_since(bad.as_bytes()), None, "{bad:?}");
+        }
         std::fs::remove_dir_all(&dir).expect("clean");
     }
 

@@ -26,7 +26,7 @@ use serde_json::{Map, Value, json};
 use crate::config::{self, Ctx, Env, RealEnv};
 use crate::legacy_compat::{
     decode_utf8_ignore, decode_utf8_replace, legacy_fnmatch, legacy_int, legacy_slice_chars,
-    legacy_splitlines, legacy_tail_chars, legacy_urllib_quote,
+    legacy_splitlines, legacy_urllib_quote,
 };
 use crate::signature::signature_hash;
 use crate::sigv4::{
@@ -86,8 +86,6 @@ const PROC_CAPTURE_TRUNCATED_NOTICE: &str = "\n[tickvault-logs-mcp] capture INCO
      reader did not reach end-of-stream within the drain budget, so the output above may be \
      partial. The usual cause is a background grandchild that inherited the pipe and is still \
      holding it open.\n";
-/// Subprocess timeout for `scripts/doctor.sh` (parity: the retired reference implementation timeout=120).
-const DOCTOR_TIMEOUT_SECS: u64 = 120;
 /// Subprocess timeout for `git log` (parity: the retired reference implementation timeout=10).
 const GIT_LOG_TIMEOUT_SECS: u64 = 10;
 /// Subprocess timeout for `docker compose ps` (parity: the retired reference implementation timeout=15).
@@ -1067,7 +1065,7 @@ pub fn tool_find_runbook_for_code(ctx: &Ctx, code: &str) -> Value {
 /// Logs, the portal) and none of them answers with a redirect. Following one
 /// would let a reply send the next request somewhere the tool never checked,
 /// such as the database behind the read-only SQL gate, so redirects are off.
-fn http_client(timeout_secs: u64) -> Result<reqwest::blocking::Client, String> {
+pub(crate) fn http_client(timeout_secs: u64) -> Result<reqwest::blocking::Client, String> {
     reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(timeout_secs))
         .redirect(reqwest::redirect::Policy::none())
@@ -1536,7 +1534,7 @@ fn collect_bounded_stream(
     (bytes, finished)
 }
 
-fn run_with_timeout(
+pub(crate) fn run_with_timeout(
     program: &str,
     args: &[String],
     cwd: &Path,
@@ -1626,86 +1624,16 @@ fn run_with_timeout(
     }
 }
 
-/// Pure parser for doctor.sh stdout (unit-testable).
-pub fn parse_doctor_stdout(stdout: &str) -> (Vec<Value>, i64, i64) {
-    let mut rows: Vec<Value> = Vec::new();
-    let mut pass_count = 0i64;
-    let mut fail_count = 0i64;
-    for line in legacy_splitlines(stdout) {
-        let line = line.trim_end();
-        for status in ["[PASS]", "[FAIL]", "[WARN]", "[SKIP]"] {
-            if let Some(stripped) = line.strip_prefix(status) {
-                let rest = stripped.trim();
-                let bare = status.trim_matches(['[', ']']);
-                rows.push(json!({"status": bare, "detail": rest}));
-                if status == "[PASS]" {
-                    pass_count += 1;
-                } else if status == "[FAIL]" {
-                    fail_count += 1;
-                }
-                break;
-            }
-        }
-    }
-    (rows, pass_count, fail_count)
-}
-
-/// The reply for a doctor run cut at its budget: the checks that finished.
-/// Never `ok`, because the rest did not run.
-fn doctor_timeout_reply(stdout: &str, stderr: &str) -> Value {
-    let (rows, pass_count, fail_count) = parse_doctor_stdout(stdout);
-    json!({
-        "ok": false,
-        "timed_out": true,
-        "error": format!(
-            "doctor.sh timed out after {DOCTOR_TIMEOUT_SECS}s; `rows` holds only the checks \
-             that finished"
-        ),
-        "pass_count": pass_count,
-        "fail_count": fail_count,
-        "rows": rows,
-        "stderr": legacy_slice_chars(stderr.trim(), 1000),
-    })
-}
-
-/// the retired reference implementation `tool_run_doctor`. Runs the script's
-/// runtime sections only: its first section compiles the workspace and runs the
-/// guard suite, which on a cold tree used up the whole budget before a single
-/// service was checked. `make doctor` runs everything.
+/// The health check's runtime sections (`crate::doctor`), in this process:
+/// services, app health and log files. The compile check and the guard suite
+/// are left out, because on a cold tree they take minutes; `make doctor` runs
+/// everything.
 pub fn tool_run_doctor(ctx: &Ctx) -> Value {
-    let out = match run_with_timeout(
-        "bash",
-        &["scripts/doctor.sh".to_string(), "--runtime".to_string()],
-        &ctx.repo_root,
-        Duration::from_secs(DOCTOR_TIMEOUT_SECS),
-    ) {
-        Ok(out) => out,
-        Err(ProcError::Timeout { stdout, stderr }) => {
-            return doctor_timeout_reply(&stdout, &stderr);
-        }
-        Err(ProcError::Spawn(err)) => {
-            return json!({"ok": false, "error": format!("bash not available: {err}")});
-        }
+    let opts = crate::doctor::DoctorOptions {
+        runtime_only: true,
+        gate: false,
     };
-    let (rows, pass_count, fail_count) = parse_doctor_stdout(&out.stdout);
-    let mut reply = json!({
-        "ok": out.code == 0 && !out.truncated && fail_count == 0,
-        "exit_code": out.code,
-        "truncated": out.truncated,
-        "pass_count": pass_count,
-        "fail_count": fail_count,
-        "rows": rows,
-        "raw_stdout_tail": if out.stdout.is_empty() { "" } else { legacy_tail_chars(&out.stdout, 2000) },
-    });
-    if (out.truncated || !out.stderr.trim().is_empty())
-        && let Some(obj) = reply.as_object_mut()
-    {
-        obj.insert(
-            "stderr".to_string(),
-            json!(legacy_slice_chars(out.stderr.trim(), 1000)),
-        );
-    }
-    reply
+    crate::doctor::run(ctx, opts).reply()
 }
 
 /// Pure parser for the `git log --pretty=format:%H%x1f%an%x1f%aI%x1f%s`
@@ -2951,12 +2879,12 @@ pub const TOOL_NAMES: [&str; 14] = [
 const DESC_TAIL_ERRORS: &str = "Return the last N ERROR events from data/logs/machine/errors.jsonl.*. Optionally filter by `code` (e.g. 'I-P1-11', 'DH-904').";
 const DESC_NOVEL: &str = "Signatures first observed within the last N minutes. Uses the same FNV-1a signature hash as the Rust summary_writer.";
 const DESC_SUMMARY: &str = "Return the current errors.summary.md markdown. Regenerated every 60s by the Rust summary_writer task.";
-const DESC_TRIAGE: &str = "Last N lines of data/logs/auto-fix.log — audit trail of the error-triage hook's actions. Reads at most the last 32 MiB and returns at most 5000 lines; `truncated` says when the file was longer.";
+const DESC_TRIAGE: &str = "Last N lines of data/logs/auto-fix.log — audit trail of `make triage-dry-run` and the auto-fix scripts. Reads at most the last 32 MiB and returns at most 5000 lines; `truncated` says when the file was longer.";
 const DESC_SIG_HISTORY: &str = "All events whose computed signature hash equals `signature`. Newest first; `limit_reached` says when older ones may be missing. Use after list_novel_signatures to drill into a specific signature's history.";
 const DESC_RUNBOOK: &str = "Given an ErrorCode string (e.g. 'DH-904', 'I-P1-11'), search every file under docs/runbooks/, docs/error-runbooks/, .claude/rules/ AND docs/claude-rules-full/ for the code and return matching file paths + a preview of the relevant section. Lets Claude jump from a Telegram alert to the operator runbook in one tool call.";
 const DESC_QUESTDB: &str = "Run READ-ONLY SQL against the local QuestDB (HTTP /exec). Exactly one SELECT, SHOW, EXPLAIN or WITH statement, no comments, no data-changing keyword (the operator console's gate); anything else is refused before it is sent. SELECT and WITH are capped at 1000 rows and a reply at 8 MiB. Returns columnar JSON. Lets Claude query the trading data plane — ticks, cas_snapshots, cas_session_audit, orders, candles — without pg CLI.";
 const DESC_GREP: &str = "Regex-search the repo for a pattern. Skips target/, .git/, node_modules/, data/, .terraform/. Returns up to 200 matches of {file, line, text}. Lets Claude find any function, error string, config key, test name across the workspace in one call.";
-const DESC_DOCTOR: &str = "Invoke `bash scripts/doctor.sh --runtime` (services, app health, logs; NOT the compile and guard checks, and NOT CloudWatch alarms) and return the parsed output as {pass_count, fail_count, rows[{status, detail}]}. One-call runtime health check for Claude.";
+const DESC_DOCTOR: &str = "Run the health check (services, app health, logs; NOT the compile and guard checks, and NOT CloudWatch alarms) and return it as {pass_count, fail_count, rows[{status, detail}]}. One-call runtime health check for Claude.";
 const DESC_GIT: &str = "Return the last N commits on the current branch with sha/author/date/subject. Lets Claude investigate 'what changed recently' without leaving the MCP surface.";
 const DESC_API: &str = "HTTP GET against the tickvault app's own REST API (port 3001 by default). Paths: /health, /api/stats, /api/quote/{security_id}, /api/feeds/health, /api/debug/speed-health, /api/debug/cas, /api/debug/spill/status, /api/debug/logs/summary. Returns status + json (or text).";
 const DESC_DOCKER: &str = "Return `docker compose ps --format json` for the tickvault stack. Gives Claude container name/service/state/health without shelling into the host.";
@@ -3620,21 +3548,6 @@ mod tests {
         assert_eq!(legacy_file_lines("a\nb"), vec!["a", "b"]);
         assert_eq!(legacy_file_lines(""), Vec::<&str>::new());
         assert_eq!(legacy_file_lines("\n"), vec![""]);
-    }
-
-    #[test]
-    fn doctor_parser_counts_and_strips() {
-        let stdout =
-            "[PASS] questdb reachable  \n[FAIL] api offline\nnoise\n[WARN]  disk 81%\n[SKIP] aws\n";
-        let (rows, pass, fail) = parse_doctor_stdout(stdout);
-        assert_eq!(pass, 1);
-        assert_eq!(fail, 1);
-        assert_eq!(rows.len(), 4);
-        assert_eq!(
-            rows[0],
-            json!({"status": "PASS", "detail": "questdb reachable"})
-        );
-        assert_eq!(rows[2], json!({"status": "WARN", "detail": "disk 81%"}));
     }
 
     #[test]
@@ -5371,6 +5284,40 @@ mod failure_arm_tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn test_run_with_timeout_gives_the_exit_code_and_the_output() {
+        let out = run_test_script(
+            "echo out; echo err >&2; exit 3",
+            &std::env::temp_dir(),
+            Duration::from_secs(20),
+        )
+        .unwrap_or_else(|_| panic!("echo must run"));
+        assert_eq!((out.code, out.truncated), (3, false));
+        assert_eq!((out.stdout.trim(), out.stderr.trim()), ("out", "err"));
+    }
+
+    /// Following a redirect would let a reply pick the next address asked.
+    #[test]
+    fn test_http_client_does_not_follow_a_redirect() {
+        use std::io::{Read, Write};
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/a", server.local_addr().unwrap());
+        let next = url.clone();
+        let one_reply = std::thread::spawn(move || {
+            let (mut conn, _) = server.accept().unwrap();
+            let _ = conn.read(&mut [0u8; 1024]).unwrap();
+            write!(
+                conn,
+                "HTTP/1.1 302 Found\r\nLocation: {next}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+        });
+        let resp = http_client(5).unwrap().get(&url).send().unwrap();
+        assert_eq!(resp.status().as_u16(), 302);
+        one_reply.join().unwrap();
+    }
+
     /// A run cut at its budget keeps what it printed, and its children die.
     #[cfg(unix)]
     #[test]
@@ -5379,14 +5326,10 @@ mod failure_arm_tests {
         std::fs::create_dir_all(&base).unwrap();
         let script = "echo '[PASS] first check'; (sleep 3; touch survived) & sleep 30";
         let out = run_test_script(script, &base, Duration::from_secs(1));
-        let Err(ProcError::Timeout { stdout, stderr }) = out else {
+        let Err(ProcError::Timeout { stdout, .. }) = out else {
             panic!("a 30 s command must hit a 1 s budget");
         };
-        let reply = doctor_timeout_reply(&stdout, &stderr);
-        assert_eq!(reply["ok"], json!(false));
-        assert_eq!(reply["timed_out"], json!(true));
-        assert_eq!(reply["pass_count"], json!(1));
-        assert_eq!(reply["rows"][0]["detail"], json!("first check"));
+        assert_eq!(stdout.trim_end(), "[PASS] first check");
         std::thread::sleep(Duration::from_secs(4));
         assert!(
             !base.join("survived").exists(),
@@ -5486,31 +5429,21 @@ mod failure_arm_tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// An empty folder has no logs, so the tool answers with rows and a
+    /// failure instead of an error about a missing script.
     #[test]
-    fn test_parse_doctor_stdout_counts_statuses() {
-        let (rows, pass, fail) =
-            parse_doctor_stdout("[PASS] questdb\n[WARN] slow\n[FAIL] feed\n[SKIP] optional\n");
-        assert_eq!(rows.len(), 4);
-        assert_eq!(pass, 1);
-        assert_eq!(fail, 1);
-        assert_eq!(rows[0]["status"], json!("PASS"));
-        assert_eq!(rows[2]["detail"], json!("feed"));
-    }
-
-    #[test]
-    fn test_tool_run_doctor_executes_script_and_parses_rows() {
+    fn test_tool_run_doctor_reports_rows_from_this_process() {
         let (base, ctx) = fresh_temp_ctx("run_doctor");
-        let scripts = base.join("scripts");
-        std::fs::create_dir_all(&scripts).unwrap();
-        std::fs::write(
-            scripts.join("doctor.sh"),
-            "#!/usr/bin/env bash\necho '[PASS] disk ok'\necho '[WARN] minor'\n",
-        )
-        .unwrap();
         let out = tool_run_doctor(&ctx);
-        assert_eq!(out["ok"], json!(true), "{out}");
-        assert_eq!(out["pass_count"], json!(1));
-        assert_eq!(out["fail_count"], json!(0));
+        assert_eq!(out["ok"], json!(false), "{out}");
+        let rows = out["rows"].as_array().unwrap();
+        assert!(rows.len() >= 10, "{out}");
+        assert!(
+            rows.iter()
+                .any(|r| r["status"] == "SKIP"
+                    && r["detail"].as_str().unwrap().contains("--runtime")),
+            "{out}"
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 

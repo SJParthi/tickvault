@@ -6,7 +6,7 @@
 //! The partition archiver copies an old partition to S3, checks the copy and
 //! then drops the partition from the box. A row written into that partition
 //! after the copy and before the drop would be dropped with it and exist
-//! nowhere. The live drain only writes into the current hour, but six other
+//! nowhere. The live drain only writes into the current hour, but seven other
 //! writers can post into an OLD hour:
 //!
 //! | Writer | Where | What it holds the lock around |
@@ -17,6 +17,7 @@
 //! | Framed depth spill replay | `depth_spill_frame::replay_framed_spill_dir` | one file, first POST to last ack |
 //! | After-close depth pass | `deferred_depth_pass` (each flush since PR AA-G 2026-11-09, was each bucket; only a flush with rows pending, plus its book writer's pin-cut commit, since the 2026-11-11 review) | flush |
 //! | After-close contract name repair | `contract_name_repair` (each table of each day) | re-count, `INSERT … SELECT` |
+//! | Seal spill replay (2026-12-24 audit) | `seal_writer_task` (the boot drain, and each mid-session step holding a bar of an earlier day) | the whole boot drain; one step's append and flush |
 //!
 //! Each writer takes the SHARED (read) side. The archiver takes the EXCLUSIVE
 //! (write) side for one partition, from before its WAL snapshot to after its
@@ -57,6 +58,14 @@
 //!   end the round with the files kept;
 //! - the after-close depth pass runs on its own OS thread and waits for the
 //!   one partition an archive pass may have in flight;
+//! - the seal spill replay (2026-12-24 audit): a mid-session step only TRIES
+//!   and is read again next cycle, because the same task writes the live
+//!   candles; the boot drain registers a [`ReplayIntent`], waits at most
+//!   [`WRITER_QUIESCE_WAIT`] outside the capture window, and on a miss leaves
+//!   every file staged for the mid-session replay or the next boot. Honest
+//!   limit: the archiver takes its side for a candle partition of the last
+//!   eight days only (`repair_may_rewrite_partition`), so a bar replayed into
+//!   an older partition is covered by its WAL checks and recounts alone;
 //! - the after-close contract name repair (from 15:45 IST) waits at most
 //!   [`WRITER_QUIESCE_WAIT`] per table, then leaves that table, and so the
 //!   day, for its next attempt.
@@ -113,16 +122,19 @@ pub enum QuiesceWriter {
     FramedSpillReplay,
     /// The after-close contract name repair, one table of one day.
     ContractRepair,
+    /// The seal spill replay, at boot or mid-session (2026-12-24 audit).
+    SealReplay,
 }
 
 impl QuiesceWriter {
     /// Every writer that can be held, for the boot-time zero registration.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::BootRefold,
         Self::CatchUp,
         Self::SpillReplay,
         Self::FramedSpillReplay,
         Self::ContractRepair,
+        Self::SealReplay,
     ];
 
     /// The stable `writer` label value.
@@ -134,6 +146,7 @@ impl QuiesceWriter {
             Self::SpillReplay => "spill_replay",
             Self::FramedSpillReplay => "framed_spill_replay",
             Self::ContractRepair => "contract_repair",
+            Self::SealReplay => "seal_replay",
         }
     }
 }
@@ -530,7 +543,8 @@ mod tests {
                 "catch_up",
                 "spill_replay",
                 "framed_spill_replay",
-                "contract_repair"
+                "contract_repair",
+                "seal_replay"
             ]
         );
         let mut sorted = labels.clone();

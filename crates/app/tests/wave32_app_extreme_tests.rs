@@ -382,13 +382,34 @@ fn test_f1_admit_tick_cross_day_permutations_never_drop_new_day_or_poison_today(
         ),
         BackupVerdict::Accept
     );
-    // Same IST day: cum drop 10_000 -> 5 on replay (conn=u8::MAX) MUST drop as older,
-    // proving we did NOT erroneously add +19_800 to already-IST timestamps!
+    // Same IST day: a cum drop 10_000 -> 5 whose trade second is LATER is a counter
+    // that fell (2026-12-24), never an old copy, so it is kept, on replay too.
     assert_eq!(
         d.admit_tick(&at_utc_mid, &make_packet_bytes(&at_utc_mid, 2), u8::MAX, 2),
-        BackupVerdict::DropOlder,
-        "18:29:59 and 18:30:00 IST are the SAME IST day"
+        BackupVerdict::Accept,
+        "a lower volume traded later is not an older copy"
     );
+    // The other order proves we did NOT erroneously add +19_800 to already-IST
+    // timestamps: were 18:29:59 another IST day, its higher volume would drop as
+    // a prior-day snapshot.
+    let mut same_day = BackupDedup::new();
+    same_day.install(&[(88, SEG_FNO)]);
+    let (late_low, early_high, early_low) = (
+        make_tick(88, 10_000, ist_hms(DAY0_IST_SECS, 18, 30, 0), 50.0),
+        make_tick(88, 10_001, ist_hms(DAY0_IST_SECS, 18, 29, 59), 50.0),
+        make_tick(88, 5, ist_hms(DAY0_IST_SECS, 18, 29, 59), 50.0),
+    );
+    for (t, want) in [
+        (&late_low, BackupVerdict::Accept),
+        (&early_high, BackupVerdict::Accept),
+        (&early_low, BackupVerdict::DropOlder),
+    ] {
+        assert_eq!(
+            same_day.admit_tick(t, &make_packet_bytes(t, 3), u8::MAX, 2),
+            want,
+            "18:29:59 and 18:30:00 IST are the SAME IST day"
+        );
+    }
     let just_before_ist_mid = make_tick(88, 20_000, ist_hms(DAY0_IST_SECS, 23, 59, 59), 50.0);
     assert_eq!(
         d.admit_tick(

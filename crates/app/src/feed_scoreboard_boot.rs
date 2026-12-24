@@ -61,6 +61,7 @@ use tickvault_common::feed_blame::{
     EPISODE_KIND_OFF_HOURS_DISCONNECT, EPISODE_KIND_PROCESS_DEATH, EPISODE_KIND_STALL_RESTART,
     EpisodeEvidence, classify_episode, classify_episode_with_reason,
 };
+use tickvault_common::ws_event_types::WsEventKind;
 use tickvault_storage::feed_episode_audit_persistence::{
     FeedEpisodeAuditRow, FeedEpisodeAuditWriter, ensure_feed_episode_audit_table,
     ensure_feed_episode_audit_table_with,
@@ -540,7 +541,8 @@ pub fn build_existing_daily_outcome_sql(target_ist_day: u64) -> String {
     format!(
         "select feed, outcome, lag_p50_ms, lag_p99_ms, lag_max_ms, \
          lag_samples, unique_win_minutes, both_minutes, mapped_instruments, \
-         unmapped_instruments, covered_instrument_minutes, coverage_source \
+         unmapped_instruments, covered_instrument_minutes, coverage_source, \
+         ticks_captured \
          from feed_scoreboard_daily \
          where ts >= {start} and ts < {end}"
     )
@@ -603,6 +605,34 @@ pub fn parse_existing_daily_lag(body: &str) -> Option<BTreeMap<String, ExistingD
         }
     }
     Some(out)
+}
+
+/// Tick-count keep-better rule (2026-12-24): a later run of the same day
+/// can only miss rows (hours moved to the cold bucket whose receipts cannot
+/// be read), never find ones that were not there, so the larger stored count
+/// of `feed` in a [`build_existing_daily_outcome_sql`] response is kept.
+/// Returns `true` when it was. Pure.
+pub fn fold_existing_ticks_keep_better(
+    n: &mut FeedDayNumbers,
+    feed: &str,
+    existing_daily_body: Option<&str>,
+) -> bool {
+    let stored = existing_daily_body
+        .and_then(parse_dataset)
+        .and_then(|rows| {
+            rows.iter()
+                .filter_map(serde_json::Value::as_array)
+                .find(|cols| cols.first().and_then(serde_json::Value::as_str) == Some(feed))?
+                .get(12)?
+                .as_i64()
+        });
+    match stored {
+        Some(stored) if stored > n.ticks => {
+            n.ticks = stored;
+            true
+        }
+        _ => false,
+    }
 }
 
 /// Lag keep-better rule (PR-C review round 1, 2026-07-11 — HIGH): when
@@ -1579,6 +1609,13 @@ fn socket_audit_counters(body: &str) -> (Option<u64>, Option<u64>, Option<u64>) 
             r#"tv_ws_event_audit_write_errors_total{stage="flush"}"# => {
                 flush.observe(fields.next())
             }
+            // Flushes whose rows went to disk (2026-12-25) are counted apart so
+            // they do not page. Whether those rows landed is unknown here too.
+            // A zero here never stands in for a missing flush-error series.
+            "tv_ws_event_audit_flush_kept_total" => match fields.next() {
+                Some("0") => {}
+                raw => flush.observe(raw),
+            },
             _ => {
                 let Some(labels) = metric.strip_prefix("tv_ws_event_audit_dropped_total") else {
                     continue;
@@ -2158,29 +2195,82 @@ fn death_window_overlaps_market_hours(prior_ts_ist_nanos: i64, connect_ts_ist_na
 /// on which keys are pairing candidates).
 #[must_use]
 pub fn post_boot_pairing_complete(rows: &[WsAuditEventLite], boot_ts_ist_nanos: i64) -> bool {
-    let mut state: BTreeMap<(&str, &str, i64), (Option<&str>, bool)> = BTreeMap::new();
-    for ev in rows {
-        let key = (ev.feed.as_str(), ev.ws_type.as_str(), ev.connection_index);
-        let entry = state.entry(key).or_insert((None, false));
-        if ev.ts_ist_nanos < boot_ts_ist_nanos {
-            // Lockstep with synthesize_process_death_episodes: a stall
-            // kill+relaunch row never occupies the last-pre slot (the
-            // literal is pinned by test_stall_restarted_literal_matches_event_kind).
-            if ev.event_kind != "stall_restarted" {
-                entry.0 = Some(ev.event_kind.as_str());
-            }
-        } else if is_up_kind(&ev.event_kind) {
-            entry.1 = true;
-        }
-    }
-    state
+    walk_process_deaths(rows, boot_ts_ist_nanos)
         .values()
-        .all(|(last_pre, has_post)| !last_pre.is_some_and(is_up_kind) || *has_post)
+        .all(|k| k.paired || (k.up.is_none() && k.died.is_none()))
 }
 
-/// Pure process-death detection over the day's audit rows.
+/// One connection's day so far, as [`walk_process_deaths`] reads it.
+#[derive(Default)]
+struct DeathWalk<'a> {
+    /// The last up row, while nothing has closed the connection since.
+    up: Option<&'a WsAuditEventLite>,
+    /// An up row whose process is gone: a new process began dialing (or this
+    /// boot began) with no close row in between.
+    died: Option<&'a WsAuditEventLite>,
+    /// This boot's first up row was seen; nothing after it is read.
+    paired: bool,
+    /// Each death: the last up row before it, and the next connect.
+    deaths: Vec<(&'a WsAuditEventLite, i64)>,
+}
+
+/// Walks every connection's rows in time order and finds each process that
+/// ended without a close row, not only the one just before this boot: a
+/// second restart a few minutes after a crash used to hide it, because the
+/// crash's own boot was stopped before it had looked (2026-12-24). A process
+/// writes `dial_started` once per market-data socket before its first dial,
+/// so an up row followed by it with no close between is a death. O(rows log
+/// rows), cold. Pure.
+fn walk_process_deaths(
+    rows: &[WsAuditEventLite],
+    boot_ts_ist_nanos: i64,
+) -> BTreeMap<(&str, &str, i64), DeathWalk<'_>> {
+    let mut ordered: Vec<&WsAuditEventLite> = rows.iter().collect();
+    ordered.sort_by_key(|ev| ev.ts_ist_nanos);
+    let mut by_key: BTreeMap<(&str, &str, i64), DeathWalk<'_>> = BTreeMap::new();
+    for ev in ordered {
+        let k = by_key
+            .entry((ev.feed.as_str(), ev.ws_type.as_str(), ev.connection_index))
+            .or_default();
+        if k.paired || is_pairing_transparent(&ev.event_kind) {
+            continue;
+        }
+        let after_boot = ev.ts_ist_nanos >= boot_ts_ist_nanos;
+        if (after_boot || ev.event_kind == WsEventKind::DialStarted.as_str())
+            && let Some(prior) = k.up.take()
+        {
+            k.died = Some(prior);
+        }
+        if is_up_kind(&ev.event_kind) {
+            if let Some(prior) = k.died.take() {
+                k.deaths.push((prior, ev.ts_ist_nanos));
+            }
+            k.up = Some(ev);
+            k.paired = after_boot;
+        } else {
+            k.up = None;
+        }
+    }
+    by_key
+}
+
+/// Rows that say nothing about whether the socket was up: a stall kill and
+/// relaunch, and every subscription change (a contract top-up, a swap, the
+/// marker beside an 805 park, whose own close row is separate). Pure.
+fn is_pairing_transparent(event_kind: &str) -> bool {
+    event_kind == WsEventKind::StallRestarted.as_str()
+        || WsEventKind::all()
+            .into_iter()
+            .any(|k| k.is_subscription_change() && k.as_str() == event_kind)
+}
+
+/// Pure process-death detection over the day's audit rows: every process of
+/// the day that ended with a connection up, up to this boot
+/// ([`walk_process_deaths`]). An earlier boot's death is found again with the
+/// same timestamp, so writing it twice stores one row.
 ///
-/// For each `(feed, ws_type, connection_index)`: the last row BEFORE
+/// For the death just before this boot, per `(feed, ws_type,
+/// connection_index)`: the last row BEFORE
 /// `boot_ts_ist_nanos` must be an "up" kind (`connected` / `reconnected` /
 /// `sleep_resumed` — the connection was live when the process died), and a
 /// first post-boot "up"-kind row must exist (this boot's connect — the
@@ -2225,41 +2315,12 @@ pub fn synthesize_process_death_episodes(
     boot_ts_ist_nanos: i64,
 ) -> Vec<SynthesizedProcessDeath> {
     // BTreeMap for deterministic output ordering.
-    let mut by_key: BTreeMap<(String, String, i64), (Option<&WsAuditEventLite>, Option<i64>)> =
-        BTreeMap::new();
-    for ev in rows {
-        let key = (ev.feed.clone(), ev.ws_type.clone(), ev.connection_index);
-        let entry = by_key.entry(key).or_insert((None, None));
-        if ev.ts_ist_nanos < boot_ts_ist_nanos {
-            // A stall kill+relaunch row is TRANSPARENT for pairing (see
-            // the fn doc; literal pinned by
-            // test_stall_restarted_literal_matches_event_kind).
-            if ev.event_kind == "stall_restarted" {
-                continue;
-            }
-            // Track the LAST pre-boot row (rows arrive ts-ordered, but do
-            // not depend on it).
-            match entry.0 {
-                Some(prev) if prev.ts_ist_nanos >= ev.ts_ist_nanos => {}
-                _ => entry.0 = Some(ev),
-            }
-        } else if is_up_kind(&ev.event_kind) {
-            // The EARLIEST post-boot up-kind row (Groww double-connect
-            // collapse: both sources qualify; earliest wins, deterministic).
-            match entry.1 {
-                Some(prev) if prev <= ev.ts_ist_nanos => {}
-                _ => entry.1 = Some(ev.ts_ist_nanos),
-            }
-        }
-    }
     let mut out = Vec::new();
-    for ((feed, ws_type, connection_index), (prior, first_connect)) in by_key {
-        let (Some(prior), Some(connect_ts)) = (prior, first_connect) else {
-            continue;
-        };
-        if !is_up_kind(&prior.event_kind) {
-            continue;
-        }
+    let walked = walk_process_deaths(rows, boot_ts_ist_nanos);
+    for ((feed, ws_type, connection_index), prior, connect_ts) in walked
+        .into_iter()
+        .flat_map(|(key, k)| k.deaths.into_iter().map(move |(p, ts)| (key, p, ts)))
+    {
         // Death-WINDOW gate: [prior_ts, connect_ts] must overlap the
         // session (the prior row's market_hours flag kept as belt and
         // braces against a mis-stamped ts column).
@@ -2274,8 +2335,8 @@ pub fn synthesize_process_death_episodes(
         let post_close_restart = is_post_close_connect(prior.ts_ist_nanos, connect_ts);
         out.push(SynthesizedProcessDeath {
             ts_ist_nanos: connect_ts,
-            feed,
-            ws_type,
+            feed: feed.to_owned(),
+            ws_type: ws_type.to_owned(),
             connection_index,
             gap_upper_bound_secs: connect_ts
                 .saturating_sub(prior.ts_ist_nanos)
@@ -2520,7 +2581,19 @@ pub async fn reconcile_process_death_episodes(
         tickvault_common::build_info::BUILD_GIT_SHA,
         deployed_sha.as_deref(),
     );
-    let rows_to_write: Vec<FeedEpisodeAuditRow> = deaths
+    // A death an earlier boot found too: that boot stored it with its own
+    // evidence, which this boot must not replace. What this boot cannot read
+    // back it writes again.
+    let already_stored = if deaths.iter().any(|d| d.ts_ist_nanos < boot_ts_ist_nanos) {
+        let stored_sql = build_boot_reconciled_episode_day_sql(target_ist_day);
+        exec_query(&client, questdb, &stored_sql)
+            .await
+            .map(|body| stored_episode_keys(&body))
+            .unwrap_or_default()
+    } else {
+        HashSet::new()
+    };
+    let found: Vec<FeedEpisodeAuditRow> = deaths
         .iter()
         .map(|d| {
             let evidence_inputs = EpisodeEvidence {
@@ -2533,7 +2606,8 @@ pub async fn reconcile_process_death_episodes(
                 resilience_peer_evidence: false,
                 resource_pressure_overlap: false,
                 stall_reason: "",
-                build_sha_changed: sha_changed,
+                // This boot's build says nothing about an earlier restart.
+                build_sha_changed: sha_changed.filter(|_| d.ts_ist_nanos >= boot_ts_ist_nanos),
             };
             let (blame, blame_reason) = classify_episode(&evidence_inputs);
             // Round-3 sub-reason: a reconnect at/after session close is
@@ -2569,8 +2643,8 @@ pub async fn reconcile_process_death_episodes(
                 // session — not the boot instant, not the prior instant.
                 market_hours: d.market_hours,
                 evidence: format!(
-                    "prior state up; last audit row {}s before this boot's \
-                     first connect (upper bound, not a measured outage){}",
+                    "prior state up; last audit row {}s before the next \
+                     process's first connect (upper bound, not a measured outage){}",
                     d.gap_upper_bound_secs,
                     if d.post_close_restart {
                         "; reconnect landed post-close — indistinguishable \
@@ -2584,6 +2658,11 @@ pub async fn reconcile_process_death_episodes(
             }
         })
         .collect();
+    let rows_to_write = rows_not_stored_yet(&found, &already_stored, boot_ts_ist_nanos);
+    if rows_to_write.is_empty() {
+        info!("feed_scoreboard: every process death of the day is already stored");
+        return found;
+    }
     // Bounded flush retry (round-2 fix: a QuestDB blip during the
     // boot+3–13 min window used to lose this boot's death episodes FOREVER
     // — no re-run can re-create boot-reconciled rows, only the boot
@@ -2653,7 +2732,40 @@ pub async fn reconcile_process_death_episodes(
              in-memory, but the month restart count will under-count"
         );
     }
-    rows_to_write
+    found
+}
+
+/// The keys of a [`build_boot_reconciled_episode_day_sql`] reply. Pure; an
+/// unreadable reply or row gives none.
+fn stored_episode_keys(body: &str) -> HashSet<EpisodeRowKey> {
+    parse_dataset(body)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|row| {
+            Some((
+                row.get(0)?.as_str()?.to_string(),
+                row.get(4)?.as_str()?.to_string(),
+                row.get(5)?.as_i64()?,
+                row.get(6)?.as_i64()?,
+            ))
+        })
+        .collect()
+}
+
+/// The rows to write: this boot's own death always, an earlier one only while
+/// it is not in `stored`. Pure.
+fn rows_not_stored_yet<'a>(
+    found: &'a [FeedEpisodeAuditRow],
+    stored: &HashSet<EpisodeRowKey>,
+    boot_ts_ist_nanos: i64,
+) -> Vec<&'a FeedEpisodeAuditRow> {
+    found
+        .iter()
+        .filter(|r| {
+            r.ts_ist_nanos >= boot_ts_ist_nanos
+                || boot_reconciled_skip_keys(std::slice::from_ref(*r)).is_disjoint(stored)
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -2936,6 +3048,22 @@ async fn write_daily_rows_once(
     }
 }
 
+/// The rows of `day` that left the tick tables for the cold bucket; `None`
+/// with no day, or when that cannot be told. Five queries at most, cold.
+async fn archived_tick_rows(
+    day: Option<chrono::NaiveDate>,
+    questdb: &QuestDbConfig,
+) -> Option<u64> {
+    crate::tick_conservation::rows_dropped_after_archive(day?, questdb).await
+}
+
+/// The archived rows to add to a count taken between two
+/// [`archived_tick_rows`] reads. An hour dropped between them may or may not
+/// be in the count, so only an unchanged answer is used. Pure.
+fn moved_rows_to_add(before: Option<u64>, after: Option<u64>) -> Option<u64> {
+    after.filter(|rows| *rows == 0 || before == after)
+}
+
 /// Runs the daily scoreboard aggregation once. Cold path (once/day at the
 /// configured trigger). Fail-soft: missing sources record sentinels + an
 /// honest `partial`/`degraded` outcome — the summary is ALWAYS returned so
@@ -3138,6 +3266,27 @@ async fn run_feed_scoreboard_attempt(
     //    unbounded under load), so a same-run read-back can silently fold
     //    the day's episodes in as ZEROS stamped outcome=complete.
     let ws_sql = build_ws_events_day_sql(target_ist_day);
+    // A drop row the database has not applied yet is missing from a valid
+    // answer, and the day then reads clean (2026-12-24). Same-day runs only,
+    // as for the tick tables in step 4a.
+    if is_same_day_run
+        && !forced_early_run
+        && !crate::ws_connection_rollup::ws_event_rows_applied(|sql| {
+            exec_query(&client, questdb, sql)
+        })
+        .await
+    {
+        scoreboard_failure!(
+            final_attempt,
+            stage = "ws_events_not_applied",
+            "SCOREBOARD-01: ws_event_audit is behind, suspended or its position \
+             could not be read, so today's drops may be missing"
+        );
+        if !final_attempt {
+            return ScoreboardAttemptEnd::Retry;
+        }
+        sources_complete = false;
+    }
     // Keep-better guard (round 3, 2026-07-10): when THIS run's evidence is
     // PARTIAL (the errors.jsonl correlation scan was incomplete or aged
     // past the 48h horizon — every row it classifies carries
@@ -3486,9 +3635,15 @@ async fn run_feed_scoreboard_attempt(
         .as_ref()
         .map_or(SCOREBOARD_UNAVAILABLE_SENTINEL, CaptureMinutes::duration);
     let mut feed_numbers: BTreeMap<&'static str, FeedDayNumbers> = BTreeMap::new();
+    let trading_date = chrono::NaiveDate::parse_from_str(&trading_date_label, "%Y-%m-%d").ok();
     for feed in tickvault_common::feed::Feed::ALL {
         let label = feed.as_str();
         let mut n = FeedDayNumbers::unavailable();
+        // Hours that disk pressure copied to the cold bucket and dropped are
+        // in neither tick table, so their rows are read from the receipts,
+        // before and after the counts. Only the Dhan writer fills the tables.
+        let moved_day = trading_date.filter(|_| matches!(feed, tickvault_common::feed::Feed::Dhan));
+        let moved_before = archived_tick_rows(moved_day, questdb).await;
         // Ticks (LOCAL micros-literal builder — see the regression lock),
         // summed over both tick tables; one unread table leaves it unmeasured.
         let mut ticks = Some(0_i64);
@@ -3501,6 +3656,27 @@ async fn run_feed_scoreboard_attempt(
         }
         if let Some(count) = ticks {
             n.ticks = count;
+            if matches!(feed, tickvault_common::feed::Feed::Dhan) {
+                let moved_after = archived_tick_rows(moved_day, questdb).await;
+                match moved_rows_to_add(moved_before, moved_after) {
+                    Some(rows) => {
+                        n.ticks = count.saturating_add(i64::try_from(rows).unwrap_or(i64::MAX));
+                    }
+                    None => {
+                        scoreboard_failure!(
+                            final_attempt,
+                            stage = "archived_rows_read",
+                            "SCOREBOARD-01: how many of the day's ticks were moved \
+                             to the cold bucket could not be read, so the count may \
+                             read low"
+                        );
+                        if !final_attempt {
+                            return ScoreboardAttemptEnd::Retry;
+                        }
+                        sources_complete = false;
+                    }
+                }
+            }
         }
         // Distinct (security_id, segment) pairs.
         let instr_sql = build_feed_instruments_count_sql(label, target_ist_day);
@@ -3715,6 +3891,15 @@ async fn run_feed_scoreboard_attempt(
     for feed in tickvault_common::feed::Feed::ALL {
         let label = feed.as_str();
         if let Some(n) = feed_numbers.get_mut(label) {
+            let measured = n.ticks;
+            if fold_existing_ticks_keep_better(n, label, existing_daily_body.as_deref()) {
+                info!(
+                    feed = label,
+                    measured,
+                    kept = n.ticks,
+                    "feed_scoreboard: an earlier run of this day counted more ticks — kept"
+                );
+            }
             let existing = existing_lag.as_ref().and_then(|m| m.get(label));
             if fold_existing_lag_keep_better(n, existing) {
                 scoreboard_finding!(
@@ -4200,6 +4385,8 @@ mod tests {
             "boot_reconciled_read",
             "outcome_keep_better_read",
             "tick_tables_not_applied",
+            "ws_events_not_applied",
+            "archived_rows_read",
         ] {
             let needle = format!("stage = \"{stage}\"");
             let mut found = 0;
@@ -4950,6 +5137,87 @@ mod tests {
         // The gate agrees: last-pre = disconnected → not a pairing
         // candidate → vacuously complete even before any post-boot row.
         assert!(post_boot_pairing_complete(&rows[..2], boot));
+    }
+
+    /// `(second of the day, kind)` rows of one main-feed socket.
+    fn socket_day(rows: &[(i64, &str)]) -> Vec<WsAuditEventLite> {
+        rows.iter()
+            .map(|(at, kind)| ev(day_ts(*at), "dhan", "main_feed", kind, "n/a", -1, true))
+            .collect()
+    }
+
+    /// 2026-12-24: a contract top-up (or any subscription change) after the
+    /// connect hid the crash that followed it.
+    #[test]
+    fn test_regression_a_subscription_change_never_hides_a_process_death() {
+        let boot = day_ts(39_600);
+        for kind in WsEventKind::all()
+            .into_iter()
+            .filter(|k| k.is_subscription_change())
+        {
+            let rows = socket_day(&[
+                (30_900, "connected"),
+                (33_400, kind.as_str()),
+                (39_610, "dial_started"),
+                (39_612, "connected"),
+            ]);
+            let deaths = synthesize_process_death_episodes(&rows, boot);
+            assert_eq!(deaths.len(), 1, "{}", kind.as_str());
+            assert_eq!(deaths[0].ts_ist_nanos, day_ts(39_612));
+            assert!(!post_boot_pairing_complete(&rows[..2], boot));
+            assert!(post_boot_pairing_complete(&rows, boot));
+        }
+    }
+
+    /// 2026-12-24: the boot after a crash is stopped, or crashes, before it
+    /// looked. The next boot still finds the first crash, at the timestamp
+    /// the first look would have used.
+    #[test]
+    fn test_regression_a_second_restart_within_minutes_keeps_the_first_death() {
+        let boot = day_ts(39_840);
+        let first = [
+            (30_900, "connected"),
+            // Crash at 11:00:00; the next process connects at 11:00:10.
+            (39_605, "dial_started"),
+            (39_610, "connected"),
+        ];
+        let third = [(39_845, "dial_started"), (39_850, "connected")];
+        let stopped = [&first[..], &[(39_720, "disconnected")], &third[..]].concat();
+        let crashed = [&first[..], &third[..]].concat();
+        let at = |rows: &[(i64, &str)]| -> Vec<i64> {
+            synthesize_process_death_episodes(&socket_day(rows), boot)
+                .iter()
+                .map(|d| d.ts_ist_nanos)
+                .collect()
+        };
+        assert_eq!(
+            at(&stopped),
+            vec![day_ts(39_610)],
+            "crash, then a clean stop"
+        );
+        assert_eq!(
+            at(&crashed),
+            vec![day_ts(39_610), day_ts(39_850)],
+            "two crashes"
+        );
+        // The second process died while still dialing: one connection was
+        // lost, once.
+        let dialing = [&first[..2], &third[..]].concat();
+        assert_eq!(at(&dialing), vec![day_ts(39_850)]);
+        // A reconnect inside one process is no death.
+        let one_process = [
+            (30_900, "connected"),
+            (39_610, "disconnected"),
+            (39_612, "reconnected"),
+        ];
+        assert!(at(&one_process).is_empty());
+        // Nor is a clean stop and start.
+        let clean = [
+            &[(30_900, "connected"), (39_600, "disconnected")][..],
+            &third[..],
+        ]
+        .concat();
+        assert!(at(&clean).is_empty());
     }
 
     #[test]
@@ -6236,6 +6504,43 @@ mod tests {
             Some(&never_measured)
         ));
         assert_eq!(n.lag_samples, SCOREBOARD_UNAVAILABLE_SENTINEL);
+    }
+
+    /// An hour dropped while the tables were being counted is never added
+    /// twice; rows that only arrive late do not matter.
+    #[test]
+    fn test_moved_rows_to_add_needs_the_same_answer_before_and_after() {
+        assert_eq!(moved_rows_to_add(Some(700), Some(700)), Some(700));
+        assert_eq!(moved_rows_to_add(Some(0), Some(0)), Some(0));
+        assert_eq!(moved_rows_to_add(None, Some(0)), Some(0));
+        assert_eq!(moved_rows_to_add(Some(0), Some(700)), None);
+        assert_eq!(moved_rows_to_add(None, Some(700)), None);
+        assert_eq!(moved_rows_to_add(Some(700), None), None);
+    }
+
+    #[test]
+    fn test_regression_fold_existing_ticks_keep_better_never_lowers_a_day() {
+        let row = |feed: &str, ticks: &str| {
+            format!(
+                r#"{{"dataset":[["{feed}","complete",1,2,3,4,5,6,7,8,9,"in_memory",{ticks}]]}}"#
+            )
+        };
+        let run = |ticks: i64, body: Option<&str>| {
+            let mut n = FeedDayNumbers::unavailable();
+            n.ticks = ticks;
+            (
+                fold_existing_ticks_keep_better(&mut n, "dhan", body),
+                n.ticks,
+            )
+        };
+        let stored = row("dhan", "19000000");
+        assert_eq!(run(4_000_000, Some(&stored)), (true, 19_000_000));
+        assert_eq!(run(-1, Some(&stored)), (true, 19_000_000), "unmeasured");
+        assert_eq!(run(20_000_000, Some(&stored)), (false, 20_000_000));
+        assert_eq!(run(7, Some(&row("groww", "19000000"))), (false, 7));
+        assert_eq!(run(7, Some(&row("dhan", "null"))), (false, 7));
+        assert_eq!(run(7, Some("not json")), (false, 7));
+        assert_eq!(run(7, None), (false, 7));
     }
 
     #[test]

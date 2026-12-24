@@ -85,6 +85,9 @@ const NANOS_PER_SEC: i64 = 1_000_000_000;
 const REREAD_DAYS: i64 = 1;
 /// The final row is stamped this much after the awaiting row.
 const FINAL_ROW_LATER_NANOS: i64 = 1_000;
+/// How long a pass waits for the writer to store the rows it handed over,
+/// seconds: the writer flushes once a second and a dead database costs it 5 s.
+const ROWS_SAVED_WAIT_SECS: u64 = 15;
 
 fn state_dir(safety_file: &Path) -> PathBuf {
     safety_file
@@ -307,6 +310,14 @@ trait Facts {
         security_id: u64,
         segment: ExchangeSegment,
     ) -> impl Future<Output = Result<(i64, i64), String>> + Send;
+    /// Whether every row handed to `events` is stored: in the database or on
+    /// its disk tier, no longer in memory only. `lost_before`: the writer's
+    /// lost flushes before the rows were handed over.
+    fn rows_saved(
+        &self,
+        events: &mpsc::Sender<LiveOrderEvent>,
+        lost_before: u64,
+    ) -> impl Future<Output = bool> + Send;
 }
 
 /// The real sources: the day's contract file and QuestDB.
@@ -332,6 +343,11 @@ impl Facts for StoredFacts {
         segment: ExchangeSegment,
     ) -> Result<(i64, i64), String> {
         traded::read_traded_range(&self.exec_url, day, security_id, segment).await
+    }
+
+    async fn rows_saved(&self, events: &mpsc::Sender<LiveOrderEvent>, lost_before: u64) -> bool {
+        let limit = Duration::from_secs(ROWS_SAVED_WAIT_SECS);
+        crate::live_order_events_boot::rows_saved(events, lost_before, limit).await
     }
 }
 
@@ -535,15 +551,13 @@ fn settle_row(held: &LeftoverDay, index: i64, p: &Leftover) -> LiveOrderEvent {
     row
 }
 
-/// Hands over the rows that are due. A full or absent writer leaves them for
-/// the next pass.
-fn send_rows(held: &mut LeftoverDay, events: Option<&mpsc::Sender<LiveOrderEvent>>) {
-    let Some(events) = events else {
-        return;
-    };
+/// Hands over the rows that are due and returns whether there was one. A full
+/// writer leaves them for the next pass.
+fn send_rows(held: &mut LeftoverDay, events: &mpsc::Sender<LiveOrderEvent>) -> bool {
+    let mut sent = false;
     for (i, index) in (0..held.positions.len()).zip(0i64..) {
         let Some(p) = held.positions.get(i) else {
-            return;
+            break;
         };
         let last = match p.state {
             LeftoverState::Awaiting { .. } if !p.waiting_row_sent => false,
@@ -553,8 +567,9 @@ fn send_rows(held: &mut LeftoverDay, events: Option<&mpsc::Sender<LiveOrderEvent
             _ => continue,
         };
         if events.try_send(settle_row(held, index, p)).is_err() {
-            return;
+            break;
         }
+        sent = true;
         if let Some(p) = held.positions.get_mut(i) {
             if last {
                 p.final_row_sent = true;
@@ -562,6 +577,17 @@ fn send_rows(held: &mut LeftoverDay, events: Option<&mpsc::Sender<LiveOrderEvent
                 p.waiting_row_sent = true;
             }
         }
+    }
+    sent
+}
+
+/// Takes back this pass's "sent" marks: the rows were handed over and not seen
+/// stored, so the next pass (or the next start) sends them again. The same key
+/// makes a second copy replace the first.
+fn unmark_sent(before: &LeftoverDay, held: &mut LeftoverDay) {
+    for (old, new) in before.positions.iter().zip(&mut held.positions) {
+        new.waiting_row_sent = old.waiting_row_sent;
+        new.final_row_sent = old.final_row_sent;
     }
 }
 
@@ -610,7 +636,12 @@ async fn run_pass<F: Facts + Sync>(
         let reread = today.is_some_and(|t| t.signed_duration_since(day).num_days() <= REREAD_DAYS);
         settle_day(&mut held, cfg, facts, reread).await;
         report_changes(&before, &held);
-        send_rows(&mut held, events);
+        if let Some(events) = events {
+            let lost_before = crate::live_order_events_boot::flushes_lost();
+            if send_rows(&mut held, events) && !facts.rows_saved(events, lost_before).await {
+                unmark_sent(&before, &mut held);
+            }
+        }
         if held != before
             && let Err(err) = off_worker(|| store::save_progress(dir, &mut held))
         {

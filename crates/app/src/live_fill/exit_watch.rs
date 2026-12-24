@@ -294,6 +294,11 @@ impl ExitWatch {
         }
     }
 
+    /// Takes the clock times of a new day. O(1).
+    pub(super) fn set_times(&mut self, config: LiveFillExitWatchConfig) {
+        self.config = config;
+    }
+
     /// Whose entry the next [`Self::judge_entry`] and [`Self::entry_held`]
     /// are about. O(1).
     pub(super) fn set_asker(&mut self, slot: u8) {
@@ -482,7 +487,8 @@ impl ExitWatch {
     /// position is now `net` signed shares. `first_sec` is the first second
     /// the entry could fill in. The seconds traded since are replayed through
     /// the new position's rules, so a stop touched while the entry was still
-    /// filling is not missed. O(fill window), per entry.
+    /// filling is not missed; more of a position already watched is replayed
+    /// against its own stop and target. O(fill window), per entry.
     pub(super) fn entry_filled(
         &mut self,
         ki: u32,
@@ -511,6 +517,20 @@ impl ExitWatch {
                     0
                 };
                 st.add(held, added, price_paise, levels);
+                // The seconds traded while it filled, against its own stop and
+                // target only: the position's other rules saw them live.
+                let mut own = ExitState::new(long, price_paise, first_sec, &[], levels);
+                let hit = s
+                    .filling
+                    .iter()
+                    .filter(|b| b.0 >= first_sec)
+                    .find_map(|&(sec, high, low)| own.on_second(sec, high, low).map(|f| (f, sec)));
+                if let Some((f, sec)) = hit
+                    && s.owed.is_none_or(|o| o.keep > 0)
+                {
+                    self.counters.fired = self.counters.fired.saturating_add(1);
+                    self.owe(ki, ExitWhy::Rule(f), 0, sec);
+                }
                 return;
             }
             if !net_agrees {
@@ -1184,6 +1204,33 @@ mod tests {
         assert_eq!(w.owed_keep(0), Some(0), "the stop was touched at T0 + 1");
         assert!(matches!(w.plan(0, T0 + 3, at(10)), Step::Send { .. }));
         assert_eq!(w.counters().fired, 1);
+    }
+
+    /// Regression: an add-on's own stop, touched while that add-on was still
+    /// filling, was lost once the price came back.
+    #[test]
+    fn test_regression_entry_filled_replays_an_add_ons_own_stop_and_target() {
+        let add_on = |low: i64, high: i64, levels: EntryLevels| {
+            let mut w = holding();
+            // Traded before the add-on could fill: not its business.
+            w.entry_held(0, 8, 100.0, T0, 0);
+            w.on_second(0, (T0 + 1, 10_900, 9_600), 100.0, 1);
+            w.on_second(0, (T0 + 2, high, low), 100.0, 1);
+            w.on_second(0, (T0 + 3, 10_100, 10_050), 101.0, 1);
+            w.entry_done(0);
+            w.entry_filled(0, (10, 20), 10_000, T0 + 2, levels);
+            (w.owed_keep(0), w.counters().fired)
+        };
+        let levels = |stop: i64, target: Option<i64>| EntryLevels {
+            stop_paise: Some(stop),
+            target_paise: target,
+        };
+        assert_eq!(add_on(9_700, 10_000, levels(9_800, None)), (Some(0), 1));
+        assert_eq!(add_on(9_850, 10_000, levels(9_800, None)), (None, 0));
+        let both = levels(9_800, Some(10_500));
+        assert_eq!(add_on(9_900, 10_600, both), (Some(0), 1));
+        assert_eq!(add_on(9_900, 10_400, both), (None, 0));
+        assert_eq!(add_on(9_700, 10_000, EntryLevels::default()), (None, 0));
     }
 
     #[test]

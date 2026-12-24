@@ -29,6 +29,12 @@
 //! could cut it off. The pass's own result replaces it; a pass that did not
 //! run its sweep removes it.
 //!
+//! 2026-12-24 audit: a daily tick that finds the disk-pressure leg holding the
+//! pass lock renews the reading instead of ageing or removing it
+//! ([`ArchiveBacklog::note_contended`]): that leg is copying, so copy work is
+//! left. Before, back-to-back pressure passes let the reading lapse and the
+//! 16:30 stop could cut the copying off.
+//!
 //! A cross-verification hold is not counted. An hour whose rows are still in
 //! flight is left out only when a pass REACHED it; an hour no pass reached
 //! (not listed yet, or the pass was quiesce-busy, WAL-blocked or capped) is
@@ -162,6 +168,26 @@ impl ArchiveBacklog {
             } else if let Some(reading) = slot.as_mut() {
                 reading.pass_running_since = None;
             }
+        });
+    }
+
+    /// Records a daily tick that did not sweep because the disk-pressure leg
+    /// was copying partitions: the last measured bytes (or
+    /// [`PROVISIONAL_BACKLOG_BYTES`] when none are known) count from now, with
+    /// `below_target` as probed now. It lapses like any reading once the ticks
+    /// stop renewing it. O(1).
+    pub fn note_contended(&self, below_target: bool, now_unix: i64) {
+        self.with(|slot| {
+            let bytes = slot
+                .map(|r| r.bytes)
+                .filter(|bytes| *bytes > 0)
+                .unwrap_or(PROVISIONAL_BACKLOG_BYTES);
+            *slot = Some(BacklogReading {
+                bytes,
+                below_target,
+                at_unix: now_unix,
+                pass_running_since: None,
+            });
         });
     }
 
@@ -428,6 +454,40 @@ mod tests {
         // A pass that measured nothing clears the reading.
         cell.publish(None, true, NOW + 900);
         assert_eq!(cell.reading(), None);
+    }
+
+    /// Regression (2026-12-24 audit): a daily tick that found the pressure
+    /// leg copying removed or aged the reading, so the box was released in
+    /// the middle of the copy work.
+    #[test]
+    fn test_regression_note_contended_keeps_the_box_up() {
+        let cell = ArchiveBacklog::new();
+        // The first tick of the process, and the ticks after it.
+        for tick in 0..12 {
+            let now = NOW + tick * 300;
+            cell.note_pass_started(now, true);
+            cell.note_contended(true, now + 1);
+            assert_eq!(
+                holds(cell.reading(), now + 299),
+                Some(PROVISIONAL_BACKLOG_BYTES),
+                "tick {tick}"
+            );
+        }
+        // Measured bytes are kept; a measured 0 is not proof of no work while
+        // another leg is copying.
+        cell.publish(Some(42), true, NOW);
+        cell.note_contended(true, NOW + 5_000);
+        assert_eq!(cell.reading(), Some(reading(42, true, NOW + 5_000)));
+        cell.publish(Some(0), true, NOW);
+        cell.note_contended(true, NOW + 300);
+        assert!(holds(cell.reading(), NOW + 300).is_some());
+        // Free space at the target, or no tick for a while: nothing holds.
+        assert_eq!(
+            holds(cell.reading(), NOW + 300 + ARCHIVE_BACKLOG_FRESH_SECS),
+            None
+        );
+        cell.note_contended(false, NOW + 600);
+        assert_eq!(holds(cell.reading(), NOW + 600), None);
     }
 
     /// PR AA finding 5: every process starts with the cell empty, so the

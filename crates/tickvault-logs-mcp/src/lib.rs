@@ -117,6 +117,7 @@
 #![cfg_attr(not(test), warn(clippy::let_underscore_must_use))]
 
 pub mod config;
+pub mod doctor;
 pub mod legacy_compat;
 pub mod rpc;
 pub mod selftest;
@@ -124,3 +125,4 @@ pub mod signature;
 pub mod sigv4;
 pub mod sql_gate;
 pub mod tools;
+pub mod triage;

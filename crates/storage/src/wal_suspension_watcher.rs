@@ -1028,6 +1028,14 @@ impl WalLagTracker {
             .count()
     }
 
+    /// [`Self::untrusted_count`] over the candle tables alone.
+    fn untrusted_candle_count(&self) -> usize {
+        self.state
+            .iter()
+            .filter(|(name, s)| is_candle_table(name) && (s.reported || s.watermark_hold))
+            .count()
+    }
+
     /// Whether a still-untrusted table was dropped from the map since the
     /// last call, clearing the flag (plan item W4 review, 2026-10-30). The
     /// watcher calls it once per parsed poll, after `observe_with_completeness`.
@@ -1144,6 +1152,36 @@ pub(crate) const fn probe_verdict(
     } else {
         ProbeVerdict::Clean
     }
+}
+
+/// Whether `name` is one of the sealed-candle tables.
+fn is_candle_table(name: &str) -> bool {
+    name.starts_with("candles_")
+}
+
+/// [`probe_verdict`] for the candle tables alone (2026-12-24): a table of
+/// another kind that lags, is suspended or has no numbers does not count. A
+/// row that did not parse still does (it may be a candle table), and so does
+/// an empty reply. O(tables).
+fn candle_probe_verdict(
+    rows: &[WalTableRow],
+    skipped_rows: usize,
+    untrusted_candle_tables: usize,
+    forgot_untrusted: bool,
+) -> crate::wal_applied_watermark::ProbeVerdict {
+    if rows.is_empty() {
+        return crate::wal_applied_watermark::ProbeVerdict::Unsafe;
+    }
+    let candles = || rows.iter().filter(|r| is_candle_table(&r.name));
+    let unreadable = candles()
+        .filter(|r| r.writer_txn.is_none() || r.sequencer_txn.is_none())
+        .count();
+    probe_verdict(
+        skipped_rows.saturating_add(unreadable),
+        candles().filter(|r| r.suspended).count(),
+        untrusted_candle_tables,
+        forgot_untrusted,
+    )
 }
 
 /// Emit the growing-lag lines. One `error!` per table per episode.
@@ -1445,6 +1483,7 @@ pub fn spawn_wal_suspension_watcher(questdb: QuestDbConfig) -> tokio::task::Join
                     // W4 (2026-10-30): the verdict also says whether the only
                     // fault is apply lag, so an episode that never saw worse
                     // can have its parked acks confirmed once the lag clears.
+                    let forgot = lag_tracker.take_forgot_untrusted();
                     let verdict = if rows.is_empty() {
                         crate::wal_applied_watermark::ProbeVerdict::Unsafe
                     } else {
@@ -1454,11 +1493,20 @@ pub fn spawn_wal_suspension_watcher(questdb: QuestDbConfig) -> tokio::task::Join
                             skipped.saturating_add(unreadable),
                             delta.currently_suspended,
                             lag_tracker.untrusted_count(),
-                            lag_tracker.take_forgot_untrusted(),
+                            forgot,
                         )
                     };
-                    crate::wal_applied_watermark::applied_watermark()
-                        .note_questdb_probe_verdict(verdict, probe_basis);
+                    let candles = candle_probe_verdict(
+                        &rows,
+                        skipped,
+                        lag_tracker.untrusted_candle_count(),
+                        forgot,
+                    );
+                    crate::wal_applied_watermark::applied_watermark().note_questdb_probe_verdicts(
+                        verdict,
+                        candles,
+                        probe_basis,
+                    );
                     // DA-13c: archive acked replay segments once they are past
                     // the durability lag and two clean probes. A few renames at
                     // most, off the runtime worker; a join error only defers.
@@ -2690,6 +2738,64 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// 2026-12-24: one lagging depth table held every candle back. The candle
+    /// verdict reads the candle tables only; the whole-database one is
+    /// unchanged. Bite: judge the candles with `probe_verdict` over all rows.
+    #[test]
+    fn test_regression_note_questdb_probe_verdicts_and_candle_sink_ignore_other_tables() {
+        use crate::wal_applied_watermark::{AppliedWatermark, ProbeVerdict};
+        let mut t = latched_tracker("market_depth_book");
+        let mut rows = vec![
+            lag_row("market_depth_book", 10_000, 0),
+            lag_row("candles_1s", 7, 7),
+        ];
+        assert_eq!((t.untrusted_count(), t.untrusted_candle_count()), (1, 0));
+        let all = probe_verdict(0, 0, t.untrusted_count(), false);
+        let candles = candle_probe_verdict(&rows, 0, t.untrusted_candle_count(), false);
+        assert_eq!((all, candles), (ProbeVerdict::LagOnly, ProbeVerdict::Clean));
+
+        let wm = AppliedWatermark::new();
+        wm.note_questdb_probe_verdicts(all, candles, (0, 0));
+        assert!(wm.is_sink_suspect(), "the frame log still waits");
+        assert!(!wm.candle_sink().suspect, "the candles do not");
+        wm.note_questdb_probe(false);
+        assert!(wm.candle_sink().suspect, "a blind probe covers every table");
+
+        // Suspended or numberless: only a candle table counts.
+        rows[0].suspended = true;
+        rows[0].writer_txn = None;
+        assert_eq!(
+            candle_probe_verdict(&rows, 0, 0, false),
+            ProbeVerdict::Clean
+        );
+        rows[1].suspended = true;
+        assert_eq!(
+            candle_probe_verdict(&rows, 0, 0, false),
+            ProbeVerdict::Unsafe
+        );
+        rows[1].suspended = false;
+        rows[1].sequencer_txn = None;
+        assert_eq!(
+            candle_probe_verdict(&rows, 0, 0, false),
+            ProbeVerdict::Unsafe
+        );
+        rows[1].sequencer_txn = Some(7);
+        for (skipped, forgot) in [(1, false), (0, true)] {
+            assert_eq!(
+                candle_probe_verdict(&rows, skipped, 0, forgot),
+                ProbeVerdict::Unsafe
+            );
+        }
+        assert_eq!(candle_probe_verdict(&[], 0, 0, false), ProbeVerdict::Unsafe);
+
+        t = latched_tracker("candles_1m");
+        assert_eq!(t.untrusted_candle_count(), 1);
+        assert_eq!(
+            candle_probe_verdict(&rows, 0, t.untrusted_candle_count(), false),
+            ProbeVerdict::LagOnly
+        );
     }
 
     /// Latches `name` (five non-decreasing polls above the floor).

@@ -9,7 +9,7 @@
 //! - `GET /flow`, `GET /flow/{contract}` — who started an option's trades (Rust only, no script)
 //! - `GET /premarket` — the morning check (Rust only, no script)
 //! - `GET /health` — health check
-//! - `GET /feeds` — operator feed-control webpage (turn feeds on/off, single or multiple)
+//! - `GET /feeds` — feed status webpage (read only: a feed changes by configuration and a restart)
 //! - `GET /api/stats` — QuestDB table counts
 //! - `GET /api/quote/{security_id}` — latest tick for a security (from QuestDB)
 //! - `POST /api/trading/{action}` — the owner's stop, pause, close and resume buttons
@@ -180,10 +180,9 @@ pub fn build_router_with_auth(
     // Under 4-IDX_I LOCKED_UNIVERSE there is no CSV to rebuild — the
     // universe is a compile-time constant. The endpoint and its handler
     // (handlers::instruments::rebuild_instruments) are deleted.
-    // Feed-toggle API (operator AskUserQuestion 2026-06-19): authenticated
-    // runtime per-feed enable/disable. `GET /api/feeds` reports state;
-    // `POST /api/feeds/{feed}` flips it. Behind bearer auth so only the
-    // operator can change the live feed topology.
+    // Feed status API: `GET /api/feeds` reports state. `POST
+    // /api/feeds/{feed}` is refused with 409 for every feed (no socket reads
+    // the flag) and stays behind bearer auth.
     // The read-only status + health GETs carry no secrets (FeedHealthRow is
     // &'static str only) → always PUBLIC (below) so the /feeds page renders with
     // no token (operator 2026-06-23 "public read, authed toggle" — the READ half
@@ -326,10 +325,9 @@ pub fn build_router_with_auth(
             "/health",
             axum::routing::get(handlers::health::health_check),
         )
-        // Operator feed-control webpage (operator directive 2026-06-21): a single
-        // self-contained HTML page to turn feeds on/off (single or multiple). The
-        // HTML shell is public (no secrets); every read/toggle it performs goes
-        // through the bearer-auth `/api/feeds` endpoints below.
+        // Feed status webpage: one self-contained, read-only HTML page. It
+        // reads the two public `/api/feeds` GETs below and offers no switch
+        // (2026-12-24: the server refuses every one).
         .route(
             "/feeds",
             axum::routing::get(handlers::feeds_page::feeds_page),

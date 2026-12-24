@@ -293,3 +293,27 @@ fn every_non_clean_escalation_arm_clears_the_tail_complete_flag() {
         "the abandoned arm clears the flag too"
     );
 }
+
+/// Regression: 2026-12-24 — the paper chain was asked to stop only with the
+/// order runtime, long after the feed sockets closed, so an exit it held was
+/// refused for the gap in prices the stop itself made and the next start never
+/// sent it again. Its thread now ends when the process begins to stop.
+#[test]
+fn the_paper_chain_ends_before_the_feed_sockets_close() {
+    let code = main_rs_code();
+    let began = code.find("hot_path_telemetry::begin_shutdown();");
+    let sockets = code.find("dhan_feed_stack::stop_feed_sockets(");
+    assert!(began.is_some() && began < sockets, "{began:?} {sockets:?}");
+    let chain = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/live_fill/mod.rs");
+    let chain = std::fs::read_to_string(chain).expect("live_fill/mod.rs must be readable");
+    let thread = chain
+        .split("fn run_live_fill_thread<")
+        .nth(1)
+        .and_then(|t| t.split("fn run_chain_loop<").next())
+        .expect("the chain thread's body");
+    assert!(
+        thread
+            .contains("chain_must_stop(tickvault_storage::hot_path_telemetry::is_shutting_down())"),
+        "the chain thread no longer ends with the process"
+    );
+}

@@ -71,6 +71,11 @@ const WRITE_RETRY_INTERVAL: Duration = Duration::from_secs(WRITE_RETRY_INTERVAL_
 /// Longest retry delay, as a multiple of the first one (60 s in production).
 const WRITE_RETRY_MAX_FACTOR: u32 = 12;
 
+/// How long writes must have worked before a new failure is a new event with
+/// its own Critical message (noise lock §2.26 row 5). A disk hovering at full
+/// fails, works and fails again within seconds.
+const ALERT_REARM_AFTER: Duration = Duration::from_secs(5 * 60);
+
 /// Monotonic sequence suffix for collision-free atomic temp file names.
 static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 /// Per-canonical-path writer epoch + serialization lock fencing detached
@@ -632,13 +637,14 @@ impl SafetyStateWriter {
         path: PathBuf,
         alert_sink: Option<Arc<dyn RiskAlertSink>>,
     ) -> Result<Self, String> {
-        Self::spawn_inner(path, alert_sink, WRITE_RETRY_INTERVAL)
+        Self::spawn_inner(path, alert_sink, WRITE_RETRY_INTERVAL, ALERT_REARM_AFTER)
     }
 
     fn spawn_inner(
         path: PathBuf,
         alert_sink: Option<Arc<dyn RiskAlertSink>>,
         retry_interval: Duration,
+        alert_rearm_after: Duration,
     ) -> Result<Self, String> {
         // Zero-baseline counter registration (first-sample delta discipline).
         metrics::counter!("tv_safety_state_writes_total", "outcome" => "ok").absolute(0);
@@ -669,6 +675,7 @@ impl SafetyStateWriter {
                     epoch,
                     alert_sink.as_deref(),
                     retry_interval,
+                    alert_rearm_after,
                 );
             })
             .map_err(|e| format!("failed to spawn tv-safety-state thread: {e}"))?;
@@ -763,10 +770,13 @@ fn writer_loop_with_retry(
     epoch: u64,
     alert_sink: Option<&dyn RiskAlertSink>,
     retry_interval: Duration,
+    alert_rearm_after: Duration,
 ) {
     let (lock, cv) = &**shared;
     let mut pending_retry: Option<TradingSafetyState> = None;
     let mut alerted_degraded = false;
+    // The first good write since the last failure.
+    let mut good_since: Option<Instant> = None;
     let max_backoff = retry_interval.saturating_mul(WRITE_RETRY_MAX_FACTOR);
     let mut backoff = retry_interval;
     // While writes fail, no write starts before this instant, a newly
@@ -819,7 +829,7 @@ fn writer_loop_with_retry(
         slot.in_flight = false;
         let should_exit = match write_result {
             Ok(()) => {
-                alerted_degraded = false;
+                good_since.get_or_insert_with(Instant::now);
                 backoff = retry_interval;
                 retry_at = None;
                 // Safe again only once nothing newer is waiting: `publish`
@@ -852,7 +862,10 @@ fn writer_loop_with_retry(
                     "RISK-GAP-01: trading safety state checkpoint write FAILED — trading stays \
                      halted and the snapshot is kept and retried with backoff until a write succeeds"
                 );
-                if !alerted_degraded {
+                let new_event = good_since
+                    .take()
+                    .is_some_and(|since| since.elapsed() >= alert_rearm_after);
+                if new_event || !alerted_degraded {
                     alerted_degraded = true;
                     if let Some(sink) = alert_sink {
                         sink.fire_risk_halt("SafetyStateWriteFailed");
@@ -1152,6 +1165,7 @@ mod tests {
             path.clone(),
             Some(sink.clone()),
             Duration::from_millis(20),
+            ALERT_REARM_AFTER,
         )
         .expect("spawn retry writer");
 
@@ -1193,6 +1207,67 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// Regression (24 Dec 2026 audit): one failed write sent two Critical
+    /// messages (the writer's and the risk engine's), and the pair again each
+    /// time a full disk worked for one write. Fail, work, fail through both:
+    /// one message, and a second one only once writes had worked long enough.
+    #[test]
+    fn test_regression_a_failed_save_pages_once_and_rearms_after_good_saves() {
+        struct Shared(Arc<CountingAlertSink>);
+        impl RiskAlertSink for Shared {
+            fn fire_risk_halt(&self, reason: &'static str) {
+                self.0.fire_risk_halt(reason);
+            }
+        }
+        assert_eq!(ALERT_REARM_AFTER, Duration::from_secs(300));
+        for (tag, rearm_after, pages) in [
+            ("page-once", ALERT_REARM_AFTER, 1),
+            ("page-again", Duration::ZERO, 2),
+        ] {
+            let dir = temp_dir(tag);
+            let blocker = dir.join("blocked");
+            let path = blocker.join("trading-safety.state.json");
+            let sink = Arc::new(CountingAlertSink {
+                fires: AtomicU64::new(0),
+            });
+            let mut risk = crate::risk::engine::RiskEngine::new(2.0, 100, 1_000_000.0);
+            risk.set_alert_sink(Box::new(Shared(Arc::clone(&sink))));
+            let writer = SafetyStateWriter::spawn_inner(
+                path,
+                Some(sink.clone()),
+                Duration::from_millis(20),
+                rearm_after,
+            )
+            .expect("spawn writer");
+            for round in 0..2 {
+                for fails in [true, false] {
+                    if fails {
+                        let _ = fs::remove_dir_all(&blocker);
+                        fs::write(&blocker, b"not-a-dir").expect("block the folder");
+                        writer.publish(sample_state());
+                    } else {
+                        fs::remove_file(&blocker).expect("unblock the folder");
+                    }
+                    let deadline = Instant::now() + Duration::from_secs(20);
+                    while writer.has_write_failure() != fails {
+                        assert!(Instant::now() < deadline, "round {round} fails={fails}");
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    // As the order runtime does, each second.
+                    if fails {
+                        assert!(risk.halt_safety_state_write_failed());
+                        assert!(risk.is_halted(), "it still halts");
+                    } else {
+                        assert!(risk.clear_safety_state_write_failed());
+                    }
+                }
+            }
+            drop(writer);
+            assert_eq!(sink.fires.load(Ordering::Relaxed), pages, "{tag}");
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
     /// 2026-12-24: one failed write used to set the failure flag for good, and
     /// every snapshot published meanwhile was written to the bad disk at once.
     #[test]
@@ -1201,8 +1276,13 @@ mod tests {
         let blocker = dir.join("blocked");
         fs::write(&blocker, b"not-a-dir").expect("create blocker file");
         let path = blocker.join("trading-safety.state.json");
-        let writer = SafetyStateWriter::spawn_inner(path.clone(), None, Duration::from_millis(400))
-            .expect("spawn writer");
+        let writer = SafetyStateWriter::spawn_inner(
+            path.clone(),
+            None,
+            Duration::from_millis(400),
+            ALERT_REARM_AFTER,
+        )
+        .expect("spawn writer");
         let mut state = sample_state();
         writer.publish(state.clone());
         let deadline = Instant::now() + Duration::from_secs(5);

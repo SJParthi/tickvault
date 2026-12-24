@@ -166,7 +166,7 @@ pub const GENERIC_SAFE_LINE: &str = "🔔 Alert received — details are in the 
 ///
 /// O(n) scan per lookup — cold path (a handful of alarm renders per SNS
 /// batch), deliberately not a hash map so the table stays a reviewable literal.
-pub const ALARM_PHRASES: [(&str, &str); 62] = [
+pub const ALARM_PHRASES: [(&str, &str); 65] = [
     // ---- capacity + candle building ----
     (
         "seal-writer-dropped",
@@ -257,7 +257,7 @@ pub const ALARM_PHRASES: [(&str, &str); 62] = [
     ),
     (
         "audit-rows-lost",
-        "Some audit history rows could not be saved — there is a gap in the record",
+        "Some audit history rows could not be saved, or have waited on the server's disk for over 30 minutes — check the database; if rows were lost there is a gap in the record",
     ),
     (
         "durability-sync-failing",
@@ -392,14 +392,18 @@ pub const ALARM_PHRASES: [(&str, &str); 62] = [
         "dhan-depth-token-minter-not-invoked",
         "🔷 DHAN: the second (depth-only) account's daily access-key helper did not run — its schedule was dropped",
     ),
-    // ---- coded error families (Quote 66, 2026-12-14: all 21 filters kept, grouped into 6 operator-triage alarms) ----
+    // ---- coded error families (Quote 66, 2026-12-14: all 21 filters kept, grouped into 6 operator-triage alarms; since 2026-12-25, noise lock §2.26 row 3, three once-only codes have their own again) ----
     (
         "errcode-recoverable",
         "🔷 DHAN / HOST: a recoverable error fired (broker sign-in check, rotated login code, or disk high-water mark) — check the server log line to see which; on a broker 5xx error do not replace the key, and if the login code rotated verify the app is running before trusting a recovery",
     ),
     (
         "errcode-data-loss",
-        "A permanent data-loss or out-of-memory crash error fired (dropped candle, failed write to the database, or the server ran out of memory) — check the server log line right away",
+        "A permanent data-loss error fired (a dropped candle or a failed write to the database) — check the server log line right away",
+    ),
+    (
+        "errcode-proc-01",
+        "🖥️ HOST: the server ran out of memory and a program was stopped — check that the trading app is running and what used the memory",
     ),
     (
         "errcode-spill-deferral",
@@ -407,7 +411,15 @@ pub const ALARM_PHRASES: [(&str, &str); 62] = [
     ),
     (
         "errcode-live-feed",
-        "🔷 DHAN / HOST: a live market data stall, clock drift, wrong trade-time format, or silent-instrument error fired — check the server log line for which one; today may be held for repair while raw data is kept",
+        "🔷 DHAN / HOST: a live market data stall, a silent price connection, or silent instruments — check the server log line for which one",
+    ),
+    (
+        "errcode-clock-skew-01",
+        "🖥️ HOST: the server clock has been more than 1 millisecond off for 5 minutes — signal and order times may be slightly wrong; check the clock service",
+    ),
+    (
+        "errcode-dhan-feed-time-01",
+        "🔷 DHAN: live trade times look wrong, or prices arrive and no candles are being made — today may be held for repair while the raw data is kept; check the server log line for which one",
     ),
     (
         "errcode-boot-auth-oms",
@@ -935,6 +947,48 @@ pub fn alarm_repeat_streak(name: &str, now_epoch: f64, cache: &AlertCache) -> u3
     }
 }
 
+/// Alarms one name of which covers several different errors: the coded-error
+/// families and the loss groups. A repeat page of one of these may be a new
+/// and different error, so it is never shortened to "Still down".
+///
+/// 2026-12-24: the families were folded together on 14 December and send no
+/// recovery message, so a feed error at 10:08 arrived as the silent-stock
+/// error of 10:00 "still down". A new family belongs in this list, and so does
+/// a coded error with its own alarm: it logs once, so a second page is new.
+const MANY_CAUSE_ALARMS: [&str; 15] = [
+    "errcode-recoverable",
+    "errcode-data-loss",
+    "errcode-proc-01",
+    "errcode-spill-deferral",
+    "errcode-live-feed",
+    "errcode-clock-skew-01",
+    "errcode-dhan-feed-time-01",
+    "errcode-boot-auth-oms",
+    "errcode-universe-xverify",
+    "market-data-refused",
+    "subscription-coverage-lost",
+    "audit-rows-lost",
+    "durability-sync-failing",
+    "order-path-dropped",
+    "safety-bound-or-monitor-blind",
+];
+
+/// True when `alarm_name` covers several different errors.
+fn covers_many_causes(alarm_name: &str) -> bool {
+    MANY_CAUSE_ALARMS.contains(&strip_env_prefix(alarm_name.trim()))
+}
+
+/// A repeat page of a [`MANY_CAUSE_ALARMS`] alarm: the full page plus one line
+/// saying that this is another error, not the earlier one going on.
+fn another_error_page(alarm: &Value, streak: u32) -> String {
+    let window_mins = (ALARM_REPEAT_COALESCE_SECS / 60.0).round() as u64;
+    format!(
+        "{}\nAnother error of this kind fired ({} page in {window_mins} min) — it may be a different one",
+        house_line(alarm),
+        ordinal(streak)
+    )
+}
+
 /// English ordinal for a page number — "2nd", "3rd", "4th", "11th", "21st".
 /// Plain English is a Telegram commandment; "page #4" reads like a machine.
 fn ordinal(n: u32) -> String {
@@ -1271,7 +1325,9 @@ fn fold_for_delivery_staged(
         } else {
             1
         };
-        let rendered = if streak > 1 {
+        let rendered = if streak > 1 && covers_many_causes(name) {
+            another_error_page(alarm, streak)
+        } else if streak > 1 {
             info!("alarm-repeat-coalesced name={name} page={streak}");
             repeat_alarm_line(alarm, streak)
         } else {
@@ -2807,7 +2863,7 @@ mod tests {
         }
         assert!(
             alarm_phrase("errcode-live-feed").starts_with("🔷 DHAN / HOST: "),
-            "errcode-live-feed covers both Dhan feed and host clock/aggregator stalls and must lead with DHAN / HOST"
+            "errcode-live-feed covers both Dhan feed silence and host disk/runtime stalls and must lead with DHAN / HOST"
         );
     }
 
@@ -2915,6 +2971,43 @@ mod tests {
             other[0]
         );
         assert!(other[0].contains('\n'), "a full page is two lines");
+    }
+
+    /// 2026-12-24: RISK-GAP-03 at 10:00 and DHAN-FEED-TIME-01 at 10:08 turned
+    /// one alarm red; the second arrived as the first one "Still down".
+    #[test]
+    fn test_regression_a_family_alarm_repeat_is_a_full_page_not_still_down() {
+        for name in MANY_CAUSE_ALARMS {
+            assert!(
+                ALARM_PHRASES.iter().any(|(key, _)| *key == name),
+                "{name} is not a live alarm"
+            );
+            let full_name = format!("tv-prod-{name}");
+            let mut cache = HashMap::new();
+            let first = fold_records(&[alarm(&full_name, "ALARM")], 1_000_000.0, &mut cache);
+            let second = fold_records(
+                &[alarm(&full_name, "ALARM")],
+                1_000_000.0 + 480.0,
+                &mut cache,
+            );
+            assert_eq!(second.len(), 1, "{name}");
+            assert!(!second[0].contains("Still down"), "{:?}", second[0]);
+            assert!(second[0].starts_with(&first[0]), "{:?}", second[0]);
+            assert!(
+                second[0].contains("Another error of this kind fired (2nd page in 10 min)"),
+                "{:?}",
+                second[0]
+            );
+        }
+        // Every coded-error family is listed; the silent-stream alarm has one
+        // cause and keeps the short repeat.
+        for (key, _) in ALARM_PHRASES {
+            if key.starts_with("errcode-") && key != "errcode-stream-silent" {
+                assert!(covers_many_causes(key), "{key}");
+            }
+        }
+        assert!(!covers_many_causes("tv-prod-errcode-stream-silent"));
+        assert!(!covers_many_causes("tv-prod-disk-used-high"));
     }
 
     #[test]

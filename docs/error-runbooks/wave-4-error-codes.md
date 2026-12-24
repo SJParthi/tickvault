@@ -199,7 +199,8 @@ the operator at the exact SSM parameter to reconcile.
 > (~30-min retry cadence) while an episode persists, still honoring the
 > ~125s mint cooldown + the RESILIENCE-03 lock refusals; (GAP-02) the
 > REST-only stack additionally runs a 900s `force_renewal_if_stale(4h)`
-> sweep (`DHAN_REST_STACK_TOKEN_SWEEP_INTERVAL_SECS`) as the
+> sweep (`DHAN_REST_STACK_TOKEN_SWEEP_INTERVAL_SECS`; 4h30 since
+> 2026-12-25, so it renews before the 4h alarm line) as the
 > renewal-loop-halt backstop. A TERMINAL re-mint failure now pages the
 > family-(c) Critical directly (`AuthenticationFailed` emitted from the
 > watchdog's terminal arm — `force_renewal`→`acquire_token` pages nothing

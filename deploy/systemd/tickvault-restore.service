@@ -1,0 +1,31 @@
+# =============================================================================
+# tickvault-restore — put the last good build back after a crash loop
+# =============================================================================
+# Started by systemd when tickvault.service fails (`OnFailure=` there). It runs
+# the restore tool that every deploy leaves outside the install folder. The
+# tool decides: it changes nothing after an ordinary stop, for an app a person
+# switched off (`systemctl disable`), for a build that
+# already ran a whole market session, or when the last good build is the
+# installed one, and it waits while a deploy that began within the hour may
+# still be running (crates/app/src/bin/smoke_test/auto_restore.rs). When it
+# leaves the app down, it starts the same app again after 5 minutes, at most 8
+# times an IST day; the next crash loop starts this unit again.
+#
+# Installed by the deploy. Never enabled: only OnFailure= starts it. On a new
+# server without the tool the start fails and nothing else happens.
+# =============================================================================
+
+[Unit]
+Description=tickvault — put the last good build back after a crash loop
+Documentation=https://github.com/SJParthi/tickvault
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/tickvault
+ExecStart=/var/lib/tickvault-deploy-backups/restore --auto-restore
+# An hour of waiting for a deploy, a restore of at most about 15 minutes, then
+# 5 minutes before the app is started again.
+TimeoutStartSec=7200
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=tickvault-restore

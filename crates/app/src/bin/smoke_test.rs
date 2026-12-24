@@ -46,6 +46,11 @@
 //!   proves it (`deploy_restore`).
 //! - `--restore-deploy`: put the last good build, its config and its units
 //!   back and start it. Exit 87 = running, 88 = still starting, 1 = failed.
+//! - `--auto-restore`: the same after a crash loop, run by
+//!   `tickvault-restore.service`; an app it cannot replace is started again.
+//!   Exit 0 = done or nothing to do, 1 = the app stays down.
+//! - `--check-window yes|no`: exit 1 while the market must not be disturbed;
+//!   `yes` is the owner's override (`deploy_window`).
 //!
 //! # Exit codes
 //!
@@ -75,6 +80,8 @@ mod deploy_prune;
 #[cfg(target_os = "linux")]
 #[path = "smoke_test/deploy_restore.rs"]
 mod deploy_restore;
+#[path = "smoke_test/deploy_window.rs"]
+mod deploy_window;
 #[cfg(target_os = "linux")]
 #[path = "smoke_test/restore_log.rs"]
 mod restore_log;
@@ -123,6 +130,21 @@ fn main() -> Result<(), String> {
             .and_then(|outcome| std::process::exit(outcome.exit_code()));
         #[cfg(not(target_os = "linux"))]
         return Err("DEPLOY_RESTORE: Linux host required".to_string());
+    }
+    // `tickvault-restore.service` runs this when the app hit its start limit.
+    #[cfg(target_os = "linux")]
+    if std::env::args().nth(1).as_deref() == Some("--auto-restore") {
+        return deploy_restore::restore_or_start_again(Path::new("/"), &deploy_restore::Systemd)
+            .inspect_err(|reason| {
+                restore_log::record(Path::new("/"), reason);
+            });
+    }
+    if std::env::args().nth(1).as_deref() == Some("--check-window") {
+        // Only the deploy script asks this, and only after its source reset.
+        #[cfg(target_os = "linux")]
+        deploy_backup::source_settled(Path::new("/"));
+        let forced = std::env::args().nth(2).unwrap_or_default();
+        return deploy_window::check(&forced, DEPLOY_CONFIG_ENV);
     }
     let start = Instant::now();
     let duration = parse_duration_flag().unwrap_or(DEFAULT_DURATION_SECS);

@@ -922,7 +922,10 @@ jobs:
             --message "commit=${{ github.sha }} actor=${{ github.actor }} instance_id=${{ needs.terraform-apply.outputs.instance_id }} elastic_ip=${{ needs.terraform-apply.outputs.elastic_ip }} run=https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"
 
       - name: Notify on failure
-        if: needs.terraform-apply.result == 'failure' || needs.terraform-plan.result == 'failure'
+        # 2026-12-24: a job that ran out of time ends as "cancelled", not
+        # "failure", and sent nothing; the next run failing on the state lock
+        # was then the first sign. The message prints both results.
+        if: needs.terraform-apply.result == 'failure' || needs.terraform-plan.result == 'failure' || needs.terraform-apply.result == 'cancelled' || needs.terraform-plan.result == 'cancelled'
         run: |
           aws sns publish \
             --region ${{ env.AWS_REGION }} \

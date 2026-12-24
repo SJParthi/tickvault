@@ -13,8 +13,10 @@ use chrono::NaiveDate;
 use tickvault_common::config::QuestDbConfig;
 use tickvault_common::error_code::ErrorCode;
 use tickvault_common::premarket::{LineState, MorningCheck};
+use tickvault_storage::ilp_overflow::{count_given_up_rows, register_given_up_rows};
 use tickvault_storage::premarket_checks_persistence::{
-    PremarketCheckRow, append_premarket_checks, ensure_premarket_checks_table,
+    PREMARKET_CHECKS_TABLE, PremarketCheckRow, append_premarket_checks,
+    ensure_premarket_checks_table,
 };
 use tracing::{error, info, warn};
 
@@ -65,6 +67,11 @@ fn rows_of(check: &MorningCheck, known_only: bool) -> Vec<PremarketCheckRow> {
         .collect()
 }
 
+/// Shows the rows given up on as zero from the start.
+pub(super) fn register_unsaved_rows() {
+    register_given_up_rows(PREMARKET_CHECKS_TABLE);
+}
+
 /// The look to save, and whether it is.
 #[derive(Debug, Default)]
 pub(super) struct Saver {
@@ -90,6 +97,11 @@ impl Saver {
         let in_the_morning = check.at_ist_secs.rem_euclid(SECS_PER_DAY) < BUSY_UNTIL_SECS_OF_DAY;
         match self.held.as_ref().filter(|h| h.day == check.day) {
             None => {
+                // A new day: a morning still not saved is given up here.
+                if let Some(lost) = self.due() {
+                    let rows = rows_of(&lost, self.saved_before).len();
+                    count_given_up_rows(PREMARKET_CHECKS_TABLE, rows);
+                }
                 let saved_before = saved_before(check.day);
                 let closed = saved_before && !in_the_morning;
                 *self = Self {
@@ -246,6 +258,33 @@ mod tests {
         let mut s = Saver::default();
         s.hold(&look(9, 17, "again"), true, |_| true);
         assert!(s.due().is_some() && s.saved_before);
+    }
+
+    /// Tried until the next day comes; then the row is gone and is counted.
+    #[test]
+    fn test_register_unsaved_rows_and_an_unsaved_morning_is_counted_at_the_next_day() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let shows = |rows: usize| {
+            let line = format!("tv_daily_rows_given_up_total{{table=\"premarket_checks\"}} {rows}");
+            handle.render().lines().any(|l| l == line)
+        };
+        let later = |days: i64| {
+            let mut check = (*look(9, 0, "a")).clone();
+            check.at_ist_secs += days * SECS_PER_DAY;
+            check.day = tickvault_storage::ltt_correction::ist_day_date(DAY + days).expect("a day");
+            Arc::new(check)
+        };
+        metrics::with_local_recorder(&recorder, || {
+            register_unsaved_rows();
+            let mut s = Saver::default();
+            s.hold(&later(0), true, |_| false);
+            s.saved = true;
+            s.hold(&later(1), true, |_| false);
+            assert!(shows(0), "the first day was saved");
+            s.hold(&later(2), true, |_| false);
+            assert!(shows(1), "the second was not");
+        });
     }
 
     #[tokio::test]

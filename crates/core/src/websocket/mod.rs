@@ -49,6 +49,9 @@ pub mod connection;
 // 2026-10-20 (audit M1): the live frame ring, pre-allocated so a backlog never
 // allocates on the socket read task (tokio's mpsc grows in 32-slot blocks).
 pub mod frame_ring;
+// 2026-12-24: the order of the steps around the ring's sleep, model-checked by
+// `tests/loom_frame_ring.rs`.
+pub mod frame_ring_wake;
 /// Which contracts each socket holds, for `ws_event_audit` (2026-12-24).
 pub mod held_set_audit;
 pub mod idle_watchdog;

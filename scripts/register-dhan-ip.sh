@@ -138,7 +138,7 @@ is_valid_ipv4 "$TARGET_IP" || die "target IP '$TARGET_IP' is not a valid IPv4 do
 
 # ---------------------------------------------------------------------------
 # Step 2 — Resolve credentials
-#   - Client ID:    SSM SecureString (seeded by aws-seed-ssm-parameters.sh)
+#   - Client ID:    SSM SecureString (seeded by tv_secrets seed)
 #   - Access token: TV_DHAN_ACCESS_TOKEN env override, OR the on-disk JWT
 #                   cache the running app maintains. We do NOT shell out
 #                   to TOTP generation here — that's the app's job; this
@@ -155,7 +155,7 @@ CLIENT_ID=$(aws ssm get-parameter \
     --with-decryption \
     --query 'Parameter.Value' \
     --output text 2>/dev/null) \
-    || die "could not read $SSM_CLIENT_ID_PATH from SSM. Run scripts/aws-seed-ssm-parameters.sh first." 1
+    || die "could not read $SSM_CLIENT_ID_PATH from SSM. Run tv_secrets seed first." 1
 [[ -n "$CLIENT_ID" ]] || die "client ID is empty" 1
 
 # Token resolution order: env override -> on-disk cache.

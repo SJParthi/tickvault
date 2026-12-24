@@ -1,11 +1,14 @@
 //! Reads one past day of one-minute candles back from the cold bucket, for
-//! the strategy warm-up. READ ONLY: one listing and one GetObject per day.
+//! the strategy warm-up. READ ONLY: one listing per day and one GetObject per
+//! stored copy.
 //!
 //! The archive keeps each day of `candles_1m` at
-//! `questdb-partitions/candles_1m/<day>.csv.gz`. When a day was archived twice
-//! with different rows a second copy sits beside it (`.sha-<hash>.csv.gz`);
-//! nothing in the listing says which one is right, so such a day is refused,
-//! never guessed.
+//! `questdb-partitions/candles_1m/<day>.csv.gz`. A day archived twice has a
+//! second copy beside it (`.sha-<hash>.csv.gz`). That is normal when the day
+//! was moved off a full disk during the session: the same rows, written in
+//! another order. So every copy is read and the wanted rows are compared;
+//! nothing in the listing says which copy is right, so a day whose copies
+//! really differ is refused, never guessed.
 //!
 //! Cold, before the market opens. O(bytes of the day) to download, unzip and
 //! read; only the wanted instruments' rows are kept in memory. Never call it
@@ -32,10 +35,12 @@ pub const HISTORY_SOURCE: &str = "candles_1m";
 const MAX_ZIPPED_DAY_BYTES: u64 = 512 * 1024 * 1024;
 /// Largest unzipped day read.
 const MAX_UNZIPPED_DAY_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+/// Most stored copies of one day that are read and compared.
+const MAX_DAY_COPIES: usize = 4;
 /// Longest CSV line accepted.
 const MAX_LINE_BYTES: u64 = 64 * 1024;
-/// The columns read, in the order of [`Row`].
-const COLUMNS: [&str; 9] = [
+/// The columns read, in the order [`parse_row`] takes them.
+const COLUMNS: [&str; 10] = [
     "ts",
     "security_id",
     "segment",
@@ -45,7 +50,11 @@ const COLUMNS: [&str; 9] = [
     "low",
     "close",
     "volume",
+    CONTRACT_COLUMN,
 ];
+/// The contract's stored name. A day archived before candles had one is read
+/// with no name ([`HistoryRow::contract`] = 0).
+const CONTRACT_COLUMN: &str = "contract";
 
 /// One stored one-minute candle.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -61,6 +70,22 @@ pub struct HistoryRow {
     pub close: f64,
     /// Magnitude: the stored sign is the candle's direction.
     pub volume: u64,
+    /// [`contract_tag`] of the stored contract name; 0 = none stored. An
+    /// option's id can belong to another contract on an earlier day.
+    pub contract: u64,
+}
+
+/// A contract name as one number, so a candle row stays small; 0 = no name.
+/// Compare tags made in this process only. O(name).
+#[must_use]
+pub fn contract_tag(name: &str) -> u64 {
+    use std::hash::Hasher;
+    if name.is_empty() {
+        return 0;
+    }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    h.write(name.as_bytes());
+    h.finish().max(1)
 }
 
 /// The segment code of a stored segment name. O(1) (at most 9 compares).
@@ -69,23 +94,56 @@ pub fn segment_code_of(name: &str) -> Option<u8> {
     (0..=8u8).find(|c| ExchangeSegment::from_byte(*c).is_some_and(|s| s.as_str() == name))
 }
 
-/// The single stored copy of `day`, from the bucket listing of its prefix.
-/// Pure. O(keys).
+/// The stored copies of `day`, the main one first, from the bucket listing of
+/// its prefix. Pure. O(keys).
 ///
 /// # Errors
-/// No copy, or more than one.
-pub fn single_day_copy(day: NaiveDate, keys: &[(String, u64)]) -> Result<String> {
+/// The main copy is missing, a file is not a copy of the whole day, or there
+/// are more than [`MAX_DAY_COPIES`].
+fn day_copies(day: NaiveDate, keys: &[(String, u64)]) -> Result<Vec<String>> {
     let canonical = canonical_archive_key(HISTORY_SOURCE, &day.format("%Y-%m-%d").to_string());
-    let copies = keys.iter().filter(|(k, _)| k.ends_with(".csv.gz")).count();
-    if copies > 1 {
-        bail!(
-            "{day} has {copies} archived copies of {HISTORY_SOURCE}: not guessing which is right"
-        );
-    }
+    let second = format!("{}.sha-", canonical.trim_end_matches(".csv.gz"));
     if !keys.iter().any(|(k, _)| *k == canonical) {
         bail!("{day} has no archived copy of {HISTORY_SOURCE}");
     }
-    Ok(canonical)
+    let mut copies = vec![canonical];
+    for (key, _) in keys {
+        if !key.ends_with(".csv.gz") || *key == copies[0] {
+            continue;
+        }
+        if !key.starts_with(&second) {
+            bail!("{key} is not a copy of the whole day {day}");
+        }
+        copies.push(key.clone());
+    }
+    if copies.len() > MAX_DAY_COPIES {
+        bail!(
+            "{day} has {} archived copies of {HISTORY_SOURCE}, more than {MAX_DAY_COPIES}",
+            copies.len()
+        );
+    }
+    Ok(copies)
+}
+
+/// `rows` of one more stored copy of `day`, in time order, when they equal the
+/// rows of the copies before it. The order inside a copy says nothing.
+/// O(rows log rows).
+///
+/// # Errors
+/// A row differs, is missing or is extra.
+fn agree_with(
+    day: NaiveDate,
+    before: Option<Vec<HistoryRow>>,
+    mut rows: Vec<HistoryRow>,
+) -> Result<Vec<HistoryRow>> {
+    rows.sort_by_key(|r| (r.open_ist_secs, r.security_id, r.segment));
+    if before.is_some_and(|b| b != rows) {
+        bail!(
+            "the archived copies of {HISTORY_SOURCE} for {day} hold different rows: not \
+             guessing which is right"
+        );
+    }
+    Ok(rows)
 }
 
 /// Splits one CSV record into the first cells of `fields` and returns how many
@@ -135,7 +193,7 @@ fn number(text: &str, name: &str) -> Result<f64> {
 /// One wanted record to a candle. `cols` are the positions of [`COLUMNS`].
 fn parse_row(
     fields: &[String],
-    cols: &[usize; 9],
+    cols: &[usize; 10],
     security_id: u64,
     segment: u8,
 ) -> Result<HistoryRow> {
@@ -154,6 +212,7 @@ fn parse_row(
             .parse::<i64>()
             .with_context(|| format!("volume {:?}", cell(8)))?
             .unsigned_abs(),
+        contract: contract_tag(cell(9)),
     })
 }
 
@@ -169,7 +228,7 @@ pub fn read_history_csv<R: BufRead, S: BuildHasher>(
 ) -> Result<Vec<HistoryRow>> {
     let mut line = String::new();
     let mut fields: Vec<String> = Vec::new();
-    let mut at: Option<([usize; 9], usize)> = None;
+    let mut at: Option<([usize; 10], usize)> = None;
     let mut out = Vec::new();
     let mut n: u64 = 0;
     loop {
@@ -194,11 +253,13 @@ pub fn read_history_csv<R: BufRead, S: BuildHasher>(
             bail!("candle csv line {n} has an open quote");
         };
         let Some((cols, width)) = at else {
-            let mut cols = [0usize; 9];
+            let mut cols = [0usize; 10];
             for (slot, name) in cols.iter_mut().zip(COLUMNS) {
                 *slot = fields
                     .iter()
                     .position(|f| f == name)
+                    // Past every field, so it reads as no name.
+                    .or((name == CONTRACT_COLUMN).then_some(usize::MAX))
                     .with_context(|| format!("candle csv has no {name} column"))?;
             }
             at = Some((cols, count));
@@ -228,13 +289,14 @@ pub fn read_history_csv<R: BufRead, S: BuildHasher>(
     Ok(out)
 }
 
-/// Downloads `day`'s one-minute candles, keeps the wanted instruments and
-/// removes the downloaded file. One listing, one GetObject (length and, when
-/// stored, SHA-256 checked by [`S3Cold`]). O(bytes); blocks while it unzips.
+/// Downloads `day`'s one-minute candles and keeps the wanted instruments. One
+/// listing, then every stored copy one after the other ([`fetch_copy`]).
+/// O(bytes); blocks while it unzips.
 ///
 /// # Errors
-/// No copy, more than one, a failed download, or an unreadable file.
-// TEST-EXEMPT: two AWS SDK calls; the copy choice (`single_day_copy`) and the read (`read_history_csv`) are unit-tested.
+/// No copy, copies whose wanted rows differ, a failed download, or an
+/// unreadable file.
+// TEST-EXEMPT: AWS SDK calls; the copy choice (`day_copies`), the comparison (`agree_with`) and the read (`read_history_csv`) are unit-tested.
 pub async fn fetch_history_day<S: BuildHasher>(
     s3: &S3Cold,
     day: NaiveDate,
@@ -245,7 +307,23 @@ pub async fn fetch_history_day<S: BuildHasher>(
     let keys = s3
         .list_keys(&format!("{ARCHIVE_S3_PREFIX}/{HISTORY_SOURCE}/{name}"))
         .await?;
-    let key = single_day_copy(day, &keys)?;
+    let mut agreed = None;
+    for key in day_copies(day, &keys)? {
+        let rows = fetch_copy(s3, &key, &name, wanted, staging).await?;
+        agreed = Some(agree_with(day, agreed, rows)?);
+    }
+    Ok(agreed.unwrap_or_default())
+}
+
+/// Downloads one stored copy, reads the wanted rows and removes the file. One
+/// GetObject (length and, when stored, SHA-256 checked by [`S3Cold`]).
+async fn fetch_copy<S: BuildHasher>(
+    s3: &S3Cold,
+    key: &str,
+    name: &str,
+    wanted: &HashSet<(u64, u8), S>,
+    staging: &Path,
+) -> Result<Vec<HistoryRow>> {
     std::fs::create_dir_all(staging).with_context(|| format!("create {}", staging.display()))?;
     // The clock is in the name too: a file a killed process left behind must
     // not refuse a later process that got the same id.
@@ -258,7 +336,7 @@ pub async fn fetch_history_day<S: BuildHasher>(
     ));
     reserve_new_file(&gz)?;
     let guard = RemoveOnDrop(&gz);
-    s3.get_to_path_capped(&key, &gz, MAX_ZIPPED_DAY_BYTES)
+    s3.get_to_path_capped(key, &gz, MAX_ZIPPED_DAY_BYTES)
         .await?;
     let file = std::fs::File::open(&gz).with_context(|| format!("open {}", gz.display()))?;
     let capped = flate2::read::MultiGzDecoder::new(std::io::BufReader::new(file))
@@ -310,13 +388,54 @@ mod tests {
     }
 
     #[test]
-    fn test_single_day_copy_refuses_none_and_two() {
-        let main = "questdb-partitions/candles_1m/2026-11-24.csv.gz".to_owned();
-        let second = "questdb-partitions/candles_1m/2026-11-24.sha-ab.csv.gz".to_owned();
-        assert_eq!(single_day_copy(day(), &[(main.clone(), 1)]).unwrap(), main);
-        assert!(single_day_copy(day(), &[]).is_err());
-        assert!(single_day_copy(day(), &[(second.clone(), 1)]).is_err());
-        assert!(single_day_copy(day(), &[(main, 1), (second, 1)]).is_err());
+    fn test_day_copies_lists_every_copy_and_refuses_what_is_not_one() {
+        let key = |tail: &str| {
+            (
+                format!("questdb-partitions/candles_1m/2026-11-24{tail}"),
+                1u64,
+            )
+        };
+        let (main, second) = (key(".csv.gz"), key(".sha-ab.csv.gz"));
+        assert_eq!(
+            day_copies(day(), &[main.clone(), key(".txt")]).unwrap(),
+            std::slice::from_ref(&main.0)
+        );
+        assert_eq!(
+            day_copies(day(), &[second.clone(), main.clone()]).unwrap(),
+            [main.0.clone(), second.0.clone()],
+            "the main copy first"
+        );
+        assert!(day_copies(day(), &[]).is_err());
+        assert!(day_copies(day(), &[second]).is_err(), "no main copy");
+        assert!(day_copies(day(), &[main.clone(), key("T10.csv.gz")]).is_err());
+        let mut many = vec![main];
+        many.extend((0..MAX_DAY_COPIES).map(|n| key(&format!(".sha-{n}.csv.gz"))));
+        assert!(day_copies(day(), &many).is_err());
+    }
+
+    /// Regression (2026-12-24): a day moved off a full disk in the session has
+    /// a second copy with the same rows in another order. It was refused, which
+    /// refused the whole warm-up; only a row that really differs does so now.
+    #[test]
+    fn test_regression_two_copies_of_the_same_rows_are_one_day() {
+        let a = "\"2026-11-24T09:15:00.000000Z\",,\"dhan\",\"NSE_EQ\",2885,,10,11,9,10,5\r\n";
+        let b = "\"2026-11-24T09:15:00.000000Z\",,\"dhan\",\"IDX_I\",13,,20,21,19,20,0\r\n";
+        let c = "\"2026-11-24T09:16:00.000000Z\",,\"dhan\",\"NSE_EQ\",2885,,10,12,9,11,-7\r\n";
+        let copy = |lines: &[&str]| {
+            read_history_csv(format!("{HEADER}{}", lines.concat()).as_bytes(), &wanted()).unwrap()
+        };
+        let main = agree_with(day(), None, copy(&[b, a, c])).unwrap();
+        assert_eq!(main.len(), 3);
+        let both = agree_with(day(), Some(main.clone()), copy(&[c, a, b])).unwrap();
+        assert_eq!(both, main, "the same rows, sorted");
+        let changed = c.replace(",12,", ",13,");
+        for other in [
+            copy(&[b, a, changed.as_str()]),
+            copy(&[b, a]),
+            copy(&[b, a, c, c]),
+        ] {
+            assert!(agree_with(day(), Some(main.clone()), other).is_err());
+        }
     }
 
     #[test]
@@ -332,9 +451,23 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert_eq!((rows[0].security_id, rows[0].segment), (2885, 1));
         assert_eq!(rows[0].volume, 900);
+        assert_eq!(rows[0].contract, contract_tag("RELI\"X"));
+        assert_eq!(rows[1].contract, 0, "no name stored");
         assert_eq!(rows[0].open_ist_secs.rem_euclid(86_400), 33_300);
         assert_eq!((rows[1].security_id, rows[1].segment), (13, 0));
         assert_eq!(rows[1].open_ist_secs - rows[0].open_ist_secs, 60);
+    }
+
+    #[test]
+    fn test_contract_tag_tells_names_apart_and_a_day_without_the_column_has_none() {
+        let a = contract_tag("NIFTY-25Nov2026-24500-CE");
+        assert_eq!(a, contract_tag("NIFTY-25Nov2026-24500-CE"));
+        assert_ne!(a, contract_tag("NIFTY-25Nov2026-24500-PE"));
+        assert!(a != 0 && contract_tag("") == 0);
+        let old = "ts,security_id,segment,feed,open,high,low,close,volume\n\
+                   2026-11-24T09:15:00.000000Z,2885,NSE_EQ,dhan,10,11,9,10,1\n";
+        let rows = read_history_csv(old.as_bytes(), &wanted()).unwrap();
+        assert_eq!((rows.len(), rows[0].contract), (1, 0));
     }
 
     #[test]

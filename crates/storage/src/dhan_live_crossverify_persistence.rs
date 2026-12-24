@@ -872,6 +872,7 @@ pub fn xverify_ddl_is_key_bearing(ddl: &str) -> bool {
 /// it, and the first ILP row auto-created an un-keyable table).
 // TEST-EXEMPT: live-QuestDB DDL runner (the statement list is unit-tested via dhan_live_xverify_ddl_statements; the verdict via test_regression_xverify_ensure_returns_a_verdict_and_keys_the_writer).
 pub async fn ensure_dhan_live_crossverify_tables(questdb_config: &QuestDbConfig) -> bool {
+    let _step = crate::boot_progress::bounded_step();
     let base_url = format!(
         "http://{}:{}/exec",
         questdb_config.host, questdb_config.http_port

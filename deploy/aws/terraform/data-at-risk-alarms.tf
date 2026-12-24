@@ -39,6 +39,10 @@
 #   tv_raw_frame_upload_failed_total        WAL segment upload ended unmarked
 #   tv_cold_file_upload_failed_total{set}   seal spill / quarantine upload failed
 #   tv_raw_upload_marker_write_failed_total upload verified, marker write failed
+# A file this box cannot read is left out of the first two (2026-12-25, noise
+# lock section 2.26 row 7): it says nothing about the bucket, is counted on the
+# local tv_raw_upload_unreadable_files_total{set}, and is named once per start in
+# a STORAGE-GAP-04 line (source=upload_file_unreadable) no filter matches.
 # Nothing is deleted without a verified copy, so this is disk-fill risk, not
 # loss. 2 of 3 periods because one failed upload is retried on the next pass
 # (every 2 minutes outside the session); a failure that lasts half an hour is

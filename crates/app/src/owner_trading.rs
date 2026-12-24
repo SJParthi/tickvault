@@ -84,19 +84,29 @@ pub fn boot(config: &ApplicationConfig) {
     );
 }
 
+/// What a saved stop or pause still does while the buttons are switched off;
+/// `None` when there is none. A stop also halted the risk engine, and that
+/// halt is in the trading safety file: only the daily reset ends it now.
+fn left_behind(saved: &LoadedDoc) -> Option<&'static str> {
+    match saved {
+        LoadedDoc::Absent => None,
+        LoadedDoc::Doc(doc) if doc.stop.is_none() && doc.paused.is_empty() => None,
+        LoadedDoc::Doc(doc) if doc.stop.is_none() => Some("the pause is not applied"),
+        LoadedDoc::Doc(_) | LoadedDoc::Unreadable(_) => Some(
+            "a stop pressed since the last daily reset, or found at a start since then with the \
+             buttons on, still refuses new paper entries until the next reset; any other stop, \
+             and any pause, is not applied",
+        ),
+    }
+}
+
 /// [`boot`] against a given state and file (the test seam).
 fn boot_with(control: &OwnerControl, enabled: bool, path: &Path, now_ist_ns: i64) {
     if !enabled {
-        // Say so when switching the buttons off also lifts a saved stop.
-        let held = match read_doc(path) {
-            LoadedDoc::Doc(doc) => doc.stop.is_some() || !doc.paused.is_empty(),
-            LoadedDoc::Absent => false,
-            LoadedDoc::Unreadable(_) => true,
-        };
-        if held {
+        if let Some(effect) = left_behind(&read_doc(path)) {
             warn!(
-                "trading buttons: switched off in the config while a saved stop or pause \
-                 exists; it is not applied"
+                effect,
+                "trading buttons: switched off in the config while a saved stop or pause exists"
             );
         }
         return;
@@ -144,6 +154,41 @@ mod tests {
         let damaged = default_control();
         boot_with(damaged, true, &path, 4);
         assert!(damaged.is_stopped(), "an unreadable file starts stopped");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Regression (2026-12-24): the line said a saved stop "is not applied",
+    /// while the halt it left in the safety file refused entries all day.
+    #[test]
+    fn test_left_behind_says_a_stop_of_today_still_refuses_entries() {
+        let dir = std::env::temp_dir().join(format!("tv-owner-left-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("s.json");
+        assert_eq!(left_behind(&read_doc(&path)), None, "no file");
+        let c = default_control();
+        c.load(&path, 1);
+        let pause = Action::Pause {
+            recipe: "alpha".to_owned(),
+        };
+        assert!(c.apply(&pause, "p", 2).is_ok_and(|a| a.saved));
+        assert_eq!(
+            left_behind(&read_doc(&path)),
+            Some("the pause is not applied")
+        );
+        assert!(c.apply(&Action::Stop, "s", 3).is_ok_and(|a| a.saved));
+        let says = left_behind(&read_doc(&path)).expect("a stop is saved"); // APPROVED: test
+        assert!(says.contains("still refuses new paper entries"), "{says}");
+        std::fs::write(&path, "damaged").expect("write"); // APPROVED: test
+        assert_eq!(left_behind(&read_doc(&path)), Some(says), "it may hold one");
+        // The halt is as said: it stays over a restart and ends with the day.
+        let mut before = tickvault_trading::risk::engine::RiskEngine::new(2.0, 100, 1.0e6);
+        before.manual_halt();
+        let mut risk = tickvault_trading::risk::engine::RiskEngine::new(2.0, 100, 1.0e6);
+        let snap = before.snapshot_safety_state();
+        assert_eq!(risk.restore_safety_state(&snap), Ok(()));
+        assert!(!risk.check_order(1, 1).is_approved());
+        risk.reset_daily();
+        assert!(risk.check_order(1, 1).is_approved());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

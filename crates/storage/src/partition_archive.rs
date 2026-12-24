@@ -1766,6 +1766,13 @@ pub fn apply_pass_limits(
     (kept, held)
 }
 
+/// Failed partitions one capped pass may leave behind without spending its
+/// slot (2026-12-24 audit). Before, one failed export, upload or verify used
+/// the only in-session slot, the pass read "nothing dropped", and disk relief
+/// stopped for about an hour. Two, so a pass where everything fails still
+/// ends after three exports.
+const CAPPED_PASS_FREE_FAILURES: u32 = 2;
+
 /// Whether a pass with stop time `stop_at_unix_secs` must stop before its
 /// next partition, at wall time `now_unix_secs`. Pure, O(1).
 #[must_use]
@@ -1780,7 +1787,8 @@ pub const fn pass_deadline_reached(stop_at_unix_secs: Option<i64>, now_unix_secs
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PartitionStep {
     /// Dropped, kept, or failed for a partition-local reason — the next
-    /// partition of the same table is still attempted.
+    /// partition of the same table is still attempted (a capped pass too,
+    /// after a failure: [`CAPPED_PASS_FREE_FAILURES`]).
     Done,
     /// The table's WAL could not be proven fully applied BEFORE the export:
     /// nothing was exported, so it does not count against a caller's
@@ -1942,6 +1950,9 @@ pub struct PartitionArchiver {
     /// Canonical objects written unsorted whose drop is still to come
     /// (2026-12-24): the process record in production, a private one in tests.
     first_copies: &'static copy_order::UnsortedFirstCopies,
+    /// Partitions whose last attempt in this process failed (2026-12-24): a
+    /// capped pass tries them last. A private set in tests.
+    failed_partitions: &'static copy_order::PartitionSet,
     /// `diskSize` of each hour-path-table partition this pass may drop,
     /// listed at the pass start before any quiesce lock (finding 11).
     drop_sizes: std::collections::HashMap<(String, String), u64>,
@@ -2213,6 +2224,7 @@ impl PartitionArchiver {
             dropped_tally: drop_tally::process_drop_tally(),
             drop_ledger: &ARCHIVE_DROPS,
             first_copies: &copy_order::UNSORTED_FIRST_COPIES,
+            failed_partitions: &copy_order::FAILED_PARTITIONS,
             drop_sizes: std::collections::HashMap::new(),
             depth_ack_bound_trusted: std::sync::Arc::new(
                 snapshot_gate::process_depth_ack_bound_trusted,
@@ -2273,6 +2285,7 @@ impl PartitionArchiver {
             dropped_tally: drop_tally::process_drop_tally(),
             drop_ledger: &ARCHIVE_DROPS,
             first_copies: Box::leak(Box::new(copy_order::UnsortedFirstCopies::new())),
+            failed_partitions: Box::leak(Box::new(copy_order::PartitionSet::new())),
             drop_sizes: std::collections::HashMap::new(),
             depth_ack_bound_trusted: std::sync::Arc::new(
                 snapshot_gate::process_depth_ack_bound_trusted,
@@ -3049,6 +3062,14 @@ impl PartitionArchiver {
                     std::collections::HashSet::new(),
                 )
             };
+        // 2026-12-24 audit: a partition that failed its last attempt is tried
+        // after every other one, so one that always fails cannot sit at the
+        // front of a one-partition pass for good.
+        let worklist = if self.pass_limits.max_partitions.is_some() {
+            copy_order::failed_last(worklist, |t, p| self.failed_partitions.contains(t, p))
+        } else {
+            worklist
+        };
         // Set once a candidate with nothing at its canonical key was dropped
         // in this pass; from then on an exported candidate is left for a
         // later pass (counted as held by the gate), so the pass never writes
@@ -3078,6 +3099,7 @@ impl PartitionArchiver {
         let cap = self.pass_limits.max_partitions;
         let mut exported: u32 = 0;
         let mut attempted: u32 = 0;
+        let mut cap_failures: u32 = 0;
         // PR AA step 2: set once the quiesce lock was busy for a full wait.
         let mut quiesce_busy = false;
         // Recheck of PR AA finding 1 (narrowed): the repair rewrites only
@@ -3148,6 +3170,7 @@ impl PartitionArchiver {
                 summary.held_in_flight,
                 summary.held_deferred_depth,
             );
+            let failed_before = summary.failed;
             let step = if uses_snapshot_gate(table, &hour_path_tables) {
                 if quiesce_busy {
                     summary.held_quiesce_busy = summary.held_quiesce_busy.saturating_add(1);
@@ -3183,7 +3206,18 @@ impl PartitionArchiver {
             if step == PartitionStep::QuiesceBusy {
                 quiesce_busy = true;
             }
-            if step.exported() {
+            // 2026-12-24 audit: a failed attempt freed nothing, so it leaves
+            // the capped pass's slot to the next partition, at most
+            // `CAPPED_PASS_FREE_FAILURES` times a pass.
+            let failed_here = summary.failed > failed_before && summary.dropped == before.0;
+            if failed_here {
+                self.failed_partitions.record(table, &partition);
+            } else if summary.dropped > before.0 {
+                self.failed_partitions.forget(table, &partition);
+            }
+            if failed_here && cap_failures < CAPPED_PASS_FREE_FAILURES {
+                cap_failures = cap_failures.saturating_add(1);
+            } else if step.exported() {
                 exported = exported.saturating_add(1);
             }
             if !candidate_exported && summary.dropped > before.0 {
@@ -4538,6 +4572,10 @@ impl ArchiveIo for PartitionArchiver {
     ) -> bool {
         self.commit_verified_records_for_drop(table, partition, copied, summary)
             .await
+    }
+
+    async fn wal_applied_before_drop(&mut self, table: &str, partition: &str) -> bool {
+        self.wal_applied_gate(table, partition, "pre_drop").await
     }
 
     async fn drop_verified(&mut self, copied: CopiedPartition, summary: &mut ArchiveRunSummary) {
@@ -6679,6 +6717,8 @@ mod stub_integration_tests {
     mod unsigned_payload_stub_tests;
     // Quote 63: the 20 Nov quarantine copy and drop against the same stubs.
     mod quarantine_copy_stub_tests;
+    // 2026-12-24 audit: capped passes and the last WAL check before a drop.
+    mod capped_pass_stub_tests;
     // 2026-12-24: the daily order-record copy and the restore drill.
     mod order_records_stub_tests;
 
@@ -8843,54 +8883,6 @@ mod stub_integration_tests {
         assert_eq!(summary.dropped, 0);
         let qdb_reqs = qdb_log.lock().expect("qdb log").clone();
         assert!(!qdb_reqs.iter().any(|r| r.target.starts_with("/exp")));
-    }
-
-    // Multi-thread runtime: the questdb-rs ILP flush is SYNC-blocking;
-    // a current_thread runtime would starve the stub server tasks while
-    // the flush blocks (deadlock until the request timeout).
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn test_stub_fully_applied_table_probes_before_export_and_drop_then_drops() {
-        let (qdb_url, qdb_log) =
-            spawn_stub(qdb_responder(vec!["2026-04-01T09"], 3, CSV, vec![], 200)).await;
-        let (ilp_url, _ilp_log) = spawn_stub(ilp_responder(204)).await;
-        let objects = Arc::new(Mutex::new(HashMap::new()));
-        let (s3_url, _s3_log) = spawn_stub(s3_responder(Arc::clone(&objects))).await;
-
-        let mut archiver =
-            build_archiver(&qdb_url, &ilp_url, &s3_url, test_retention_cfg(200)).await;
-        let summary = archiver.run_archive_pass().await;
-
-        assert_eq!(summary.dropped, 1);
-        assert_eq!(summary.tables_wal_not_applied, 0);
-        let qdb_reqs = qdb_log.lock().expect("qdb log").clone();
-        let pos = |needle: &str| -> Vec<usize> {
-            qdb_reqs
-                .iter()
-                .enumerate()
-                .filter(|(_, r)| r.target.contains(needle) || r.target.starts_with(needle))
-                .map(|(i, _)| i)
-                .collect()
-        };
-        let probes = pos("wal_tables()");
-        let exports = pos("/exp");
-        let drops = pos("DROP PARTITION");
-        let counts = pos("count()");
-        assert_eq!(probes.len(), 3, "run start + pre-export + pre-drop");
-        assert_eq!(exports.len(), 1);
-        assert_eq!(drops.len(), 1);
-        assert_eq!(
-            counts.len(),
-            3,
-            "verify recount + pre-commit recount + post-commit pre-drop re-read"
-        );
-        assert!(
-            probes[1] < exports[0],
-            "the pre-export gate precedes the export"
-        );
-        assert!(
-            probes[2] < counts[1] && counts[1] < counts[2] && counts[2] < drops[0],
-            "the pre-drop gate precedes both recounts, and the post-commit recount precedes the DROP"
-        );
     }
 
     // Multi-thread runtime: the questdb-rs ILP flush is SYNC-blocking;

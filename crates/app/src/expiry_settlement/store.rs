@@ -61,10 +61,10 @@ pub(crate) struct Leftover {
     pub(crate) traded: Option<(i64, i64)>,
     #[serde(flatten)]
     pub(crate) state: LeftoverState,
-    /// The "awaiting" row has been handed to the database writer.
+    /// The "awaiting" row is stored (the writer flushed it).
     #[serde(default)]
     pub(crate) waiting_row_sent: bool,
-    /// The final row has been handed to the database writer.
+    /// The final row is stored (the writer flushed it).
     #[serde(default)]
     pub(crate) final_row_sent: bool,
 }

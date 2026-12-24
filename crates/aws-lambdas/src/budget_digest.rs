@@ -78,9 +78,9 @@ pub const BUDGET_USD: f64 = 185.0;
 pub const DIGEST_SUBJECT: &str = "[BUDGET] daily AWS cost";
 
 /// The caveat line shown on UTC days 1 and 2 (day 1 only until 2026-10-26),
-/// when a Budgets figure may still be last month's (a `DescribeBudget` reply
-/// carries no month stamp).
-pub const FIRST_DAY_CAVEAT: &str = "_Note_: on the 1st and 2nd this figure may still be last month's (AWS refreshes it every 8-12 h)";
+/// and on day 3 for a figure at or above the stop line, when a Budgets figure
+/// may still be last month's (a `DescribeBudget` reply carries no month stamp).
+pub const FIRST_DAY_CAVEAT: &str = "_Note_: in a month's first days this figure may still be last month's (AWS refreshes it every 8-12 h)";
 
 /// Estimate rupees for a pre-tax service price, including GST (waste alerts).
 pub fn inr(pre_tax_usd: f64) -> f64 {
@@ -246,6 +246,10 @@ pub fn render_digest(
         0.0
     };
     let emoji = emoji_for_pct(pct);
+    // The same days the hourly guard will not act on such a figure.
+    let last_month =
+        crate::budget_spend::may_be_last_months_total(mtd_usd, ceiling, today_utc.day());
+    let days_elapsed = days_elapsed.filter(|_| !last_month);
     let m = month_math(today_utc, mtd_usd, days_elapsed);
     let forecast = match m.forecast_usd {
         Some(usd) => format!("₹{:.0}   (${usd:.2})", estimated_inr(usd)),
@@ -272,6 +276,7 @@ pub fn render_digest(
     if (crate::budget_spend::UNSTAMPED_FIRST_DAY_OF_MONTH
         ..=crate::budget_spend::UNSTAMPED_LAST_DAY_OF_MONTH)
         .contains(&today_utc.day())
+        || last_month
     {
         lines.push(FIRST_DAY_CAVEAT.to_string());
     }
@@ -627,6 +632,19 @@ mod tests {
         let day3 = NaiveDate::from_ymd_opt(2026, 11, 3).unwrap();
         let (msg, _) = render_digest(day3, 3.0, Some(3.0));
         assert!(!msg.contains(FIRST_DAY_CAVEAT), "{msg}");
+    }
+
+    /// 2026-12-24: December's $63 read on 3 January must not become a
+    /// January forecast; the same figure on 5 January is this month's.
+    #[test]
+    fn test_regression_day_three_figure_over_the_line_is_not_forecast() {
+        let on = |day| NaiveDate::from_ymd_opt(2027, 1, day).unwrap();
+        let (msg, _) = render_digest(on(3), 63.0, Some(3.0));
+        assert!(msg.contains(FIRST_DAY_CAVEAT), "{msg}");
+        assert!(msg.contains("_Forecast EOM_: pending"), "{msg}");
+        let (msg, _) = render_digest(on(5), 63.0, Some(5.0));
+        assert!(!msg.contains(FIRST_DAY_CAVEAT), "{msg}");
+        assert!(!msg.contains("pending"), "{msg}");
     }
 
     #[test]

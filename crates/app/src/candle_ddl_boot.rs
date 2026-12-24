@@ -34,7 +34,8 @@
 //! `build_shared_infra` AWAITS this fn INLINE, BEFORE
 //! `spawn_seal_writer_loop` installs the process-wide seal sender — so the
 //! candle DDL (with DEDUP) lands before the first fold seal can reach ILP.
-//! Worst-case inline cost is the 60s probe bound; on probe exhaustion the
+//! The probe is bounded at 60 s of pauses and the DDL after it at
+//! [`CANDLE_DDL_BOOT_LIMIT_SECS`]; on probe exhaustion the
 //! DDL is SKIPPED LOUDLY (attempting 45+ DROP/CREATE HTTP calls against a
 //! down QuestDB would serialize ~10s timeouts each into a multi-minute
 //! boot stall for zero benefit) and the next boot retries.
@@ -56,6 +57,11 @@ pub const CANDLE_DDL_READINESS_ATTEMPTS: u32 = 12;
 pub const CANDLE_ENSURE_ATTEMPTS: u32 = 6;
 /// Seconds between candle-ensure attempts.
 pub const CANDLE_ENSURE_BACKOFF_SECS: u64 = 5;
+/// The longest the boot waits for the drop sweeps and the candle ensure
+/// together. The readiness probe asks only `SELECT 1`, which a QuestDB whose
+/// disk or table writer hangs still answers; after it every statement may take
+/// 10 s, and there are hundreds.
+pub const CANDLE_DDL_BOOT_LIMIT_SECS: u64 = 60;
 /// Seconds between readiness probe attempts.
 pub const CANDLE_DDL_READINESS_BACKOFF_SECS: u64 = 5;
 
@@ -73,6 +79,7 @@ pub const CANDLE_DDL_READINESS_BACKOFF_SECS: u64 = 5;
 ///   the background retry or at the next boot (audit PR53).
 // TEST-EXEMPT: network I/O orchestration — the call order + boot wiring are pinned by crates/app/tests/ensure_ddl_boot_wiring_guard.rs; the probe-bound constants are unit-tested below; the underlying DDL fns carry their own unit tests in tickvault-storage.
 pub async fn run_candle_ddl_at_boot(questdb: &QuestDbConfig) {
+    let _step = tickvault_storage::boot_progress::bounded_step();
     let probe_url = format!(
         "http://{}:{}/exec?query=SELECT%201",
         questdb.host, questdb.http_port
@@ -140,6 +147,59 @@ pub async fn run_candle_ddl_at_boot(questdb: &QuestDbConfig) {
     // After the id is logged this is one count query per boot, forever.
     tickvault_storage::fresh_start_reset::run_fresh_start_reset_at_boot(questdb).await;
 
+    let limit = std::time::Duration::from_secs(CANDLE_DDL_BOOT_LIMIT_SECS);
+    let Some(keyed) = candle_ddl_within(questdb, limit).await else {
+        error!(
+            code = tickvault_common::error_code::ErrorCode::HotPath02WriterQueueDrop.code_str(),
+            source = "candle_ddl_timed_out",
+            limit_secs = CANDLE_DDL_BOOT_LIMIT_SECS,
+            "candle DDL boot: QuestDB did not finish answering in time — the start goes on \
+             without it. The candle writer refuses to send until the tables are confirmed \
+             keyed, so sealed candles go to the disk spill meanwhile; the sweeps and the \
+             ensure re-run in the background."
+        );
+        drop(spawn_ensure_until_keyed(
+            questdb.clone(),
+            DdlTables::CandlesWithSkippedSweep,
+        ));
+        return;
+    };
+    if !keyed {
+        error!(
+            code = tickvault_common::error_code::ErrorCode::HotPath02WriterQueueDrop.code_str(),
+            attempts = CANDLE_ENSURE_ATTEMPTS,
+            "candle DDL boot: candle tables NOT confirmed keyed after every \
+             attempt. Consequence: the candle writer refuses to send until they \
+             are, so sealed candles go to the disk spill meanwhile. The ensure \
+             keeps re-running in the background; the spill replays after the live \
+             flushes are clean again, or at the next boot."
+        );
+        // Audit PR31a: the candle writer refuses to send until these tables are
+        // keyed, so keep re-running the ensure for this session.
+        drop(spawn_ensure_until_keyed(
+            questdb.clone(),
+            DdlTables::Candles,
+        ));
+    }
+
+    info!(
+        keyed,
+        "candle DDL boot complete — retired views dropped + retired-object sweep + candle ensure attempted"
+    );
+}
+
+/// [`candle_sweep_and_ensure`], given up on (`None`) after `limit`. Stopping it
+/// between two statements is safe: every one is `IF EXISTS` / `IF NOT EXISTS` or
+/// idempotent, and a sweep writes its marker only after its last one.
+async fn candle_ddl_within(questdb: &QuestDbConfig, limit: std::time::Duration) -> Option<bool> {
+    tokio::time::timeout(limit, candle_sweep_and_ensure(questdb))
+        .await
+        .ok()
+}
+
+/// The drop sweeps, then the candle ensure with its retries. `true` once every
+/// candle table is confirmed keyed.
+async fn candle_sweep_and_ensure(questdb: &QuestDbConfig) -> bool {
     // 2026-09-22 (SECOND) — NO VIEWS ANYWHERE. Drop every retired console view
     // BEFORE any table DDL: a surviving `candles_10m` VIEW occupies the name the
     // `candles_10m` TABLE needs, and the CREATE below would be refused on it.
@@ -178,6 +238,7 @@ pub async fn run_candle_ddl_at_boot(questdb: &QuestDbConfig) {
     // or an idempotent `DEDUP ENABLE`.
     let mut keyed = false;
     for attempt in 1..=CANDLE_ENSURE_ATTEMPTS {
+        tickvault_storage::boot_progress::note();
         if tickvault_storage::shadow_persistence::ensure_shadow_candle_tables(questdb).await {
             keyed = true;
             if attempt > 1 {
@@ -196,28 +257,7 @@ pub async fn run_candle_ddl_at_boot(questdb: &QuestDbConfig) {
             tokio::time::sleep(std::time::Duration::from_secs(CANDLE_ENSURE_BACKOFF_SECS)).await;
         }
     }
-    if !keyed {
-        error!(
-            code = tickvault_common::error_code::ErrorCode::HotPath02WriterQueueDrop.code_str(),
-            attempts = CANDLE_ENSURE_ATTEMPTS,
-            "candle DDL boot: candle tables NOT confirmed keyed after every \
-             attempt. Consequence: the candle writer refuses to send until they \
-             are, so sealed candles go to the disk spill meanwhile. The ensure \
-             keeps re-running in the background; the spill replays after the live \
-             flushes are clean again, or at the next boot."
-        );
-        // Audit PR31a: the candle writer refuses to send until these tables are
-        // keyed, so keep re-running the ensure for this session.
-        drop(spawn_ensure_until_keyed(
-            questdb.clone(),
-            DdlTables::Candles,
-        ));
-    }
-
-    info!(
-        keyed,
-        "candle DDL boot complete — retired views dropped + retired-object sweep + candle ensure attempted"
-    );
+    keyed
 }
 
 /// Attempts at the `ticks` + `market_depth` DDL before the boot gives up.
@@ -230,6 +270,17 @@ pub async fn run_candle_ddl_at_boot(questdb: &QuestDbConfig) {
 pub const LIVE_TABLE_DDL_ATTEMPTS: u32 = 6;
 /// Seconds between `ticks` / `market_depth` DDL attempts.
 pub const LIVE_TABLE_DDL_BACKOFF_SECS: u64 = 5;
+/// The longest the boot waits for the live-table DDL as a whole.
+///
+/// The attempts above bound a database that REFUSES. One that accepts the
+/// connection and never answers costs a 10 s time-out per statement, about 80
+/// statements an attempt: more than an hour with no price socket open, and
+/// nothing received in it can be recovered. Past this the background re-run
+/// takes over and the writers keep their rows on disk meanwhile.
+pub const LIVE_TABLE_DDL_BOOT_LIMIT_SECS: u64 = 30;
+/// The same for each table ensure that only a later writer needs (the
+/// cross-verification tables, `market_depth_book`). Both are run again later.
+pub const LATER_TABLE_DDL_BOOT_LIMIT_SECS: u64 = 10;
 
 /// Ensure the LIVE-writer tables — `ticks`, `market_depth` and
 /// `feed_aux_packets` (the four `top_volume_<tf>` tables were dropped from this
@@ -259,12 +310,52 @@ pub const LIVE_TABLE_DDL_BACKOFF_SECS: u64 = 5;
 /// consequence — never a panic, and never a silent continue.
 // TEST-EXEMPT: network I/O orchestration — the retry bound is unit-tested below, the give-up path is exercised against an unreachable port, and the boot call site is pinned by crates/app/tests/ensure_ddl_boot_wiring_guard.rs.
 pub async fn run_live_table_ddl_at_boot(questdb: &QuestDbConfig) -> bool {
+    let _step = tickvault_storage::boot_progress::bounded_step();
     // B1 (2026-11-13): from here on the live tick and depth writers post only
     // into tables an ensure below (or its background re-run) has keyed. Armed
     // BEFORE the first ensure so no live row can reach a table ILP would
     // create without its key; a refusal keeps the rows in the spill / WAL.
     tickvault_storage::ilp_table_gate::arm_live_write_gate();
-    live_table_ddl_loop(questdb).await
+    let limit = std::time::Duration::from_secs(LIVE_TABLE_DDL_BOOT_LIMIT_SECS);
+    live_table_ddl_within(questdb, limit).await
+}
+
+/// [`live_table_ddl_loop`], given up on (`false`) after `limit`.
+async fn live_table_ddl_within(questdb: &QuestDbConfig, limit: std::time::Duration) -> bool {
+    match tokio::time::timeout(limit, live_table_ddl_loop(questdb)).await {
+        Ok(keyed) => keyed,
+        Err(_) => {
+            error!(
+                code = tickvault_common::error_code::ErrorCode::Boot01QuestDbSlow.code_str(),
+                source = "live_table_ddl_timed_out",
+                limit_secs = limit.as_secs(),
+                "live-table DDL boot: QuestDB did not finish answering in time — the start goes \
+                 on without it. Ticks and depth stay on disk until the ensure, which keeps \
+                 re-running in the background, has keyed the tables."
+            );
+            false
+        }
+    }
+}
+
+/// Ensures the 1-minute cross-verification tables, waiting at most
+/// [`LATER_TABLE_DDL_BOOT_LIMIT_SECS`]. On `false` nothing is lost: the writer
+/// refuses to post until they are keyed, and each run ensures them again.
+pub async fn ensure_xverify_tables_at_boot(questdb: &QuestDbConfig) -> bool {
+    use tickvault_storage::dhan_live_crossverify_persistence as xverify;
+    let ensure = xverify::ensure_dhan_live_crossverify_tables(questdb);
+    let limit = std::time::Duration::from_secs(LATER_TABLE_DDL_BOOT_LIMIT_SECS);
+    match tokio::time::timeout(limit, ensure).await {
+        Ok(keyed) => keyed,
+        Err(_) => {
+            warn!(
+                limit_secs = LATER_TABLE_DDL_BOOT_LIMIT_SECS,
+                "cross-verification DDL boot: QuestDB did not finish answering in time — the \
+                 start goes on; the 15:41 run ensures the tables again first"
+            );
+            false
+        }
+    }
 }
 
 /// The bounded ensure loop behind [`run_live_table_ddl_at_boot`], without the
@@ -272,6 +363,7 @@ pub async fn run_live_table_ddl_at_boot(questdb: &QuestDbConfig) -> bool {
 /// other tests in this binary.
 async fn live_table_ddl_loop(questdb: &QuestDbConfig) -> bool {
     for attempt in 1..=LIVE_TABLE_DDL_ATTEMPTS {
+        tickvault_storage::boot_progress::note();
         let ticks_ok = tickvault_storage::tick_persistence::ensure_ticks_table(questdb).await;
         let depth_ok =
             tickvault_storage::depth_persistence::ensure_market_depth_table(questdb).await;
@@ -667,6 +759,75 @@ mod tests {
             ilp_port: 1,
         };
         assert!(!live_table_ddl_loop(&questdb).await);
+    }
+
+    /// A QuestDB that accepts every connection and never answers.
+    async fn spawn_frozen_questdb() -> QuestDbConfig {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let http_port = listener.local_addr().expect("addr").port();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                held.push(stream);
+            }
+        });
+        QuestDbConfig {
+            http_port,
+            ..unreachable_questdb()
+        }
+    }
+
+    /// The same for the candle sweeps and ensure, which run after a probe that
+    /// asks only `SELECT 1`. Bite: await `candle_sweep_and_ensure` with no limit.
+    #[tokio::test]
+    async fn test_regression_a_questdb_that_hangs_on_ddl_does_not_hold_the_candle_step() {
+        let questdb = spawn_frozen_questdb().await;
+        let gave_up = tokio::time::timeout(
+            std::time::Duration::from_secs(8),
+            candle_ddl_within(&questdb, std::time::Duration::from_millis(300)),
+        )
+        .await;
+        assert_eq!(gave_up, Ok(None), "the boot must go on");
+    }
+
+    /// Regression, 2026-12-24: a frozen database held the price sockets closed
+    /// for over an hour, because only the pauses between attempts were bounded
+    /// and not the 10 s each statement may take. Measured in real time.
+    /// Bite: await `live_table_ddl_loop` with no limit.
+    #[tokio::test]
+    async fn test_regression_a_frozen_questdb_does_not_hold_the_boot() {
+        let questdb = spawn_frozen_questdb().await;
+        let limit = std::time::Duration::from_millis(300);
+        let started = std::time::Instant::now();
+        let gave_up = tokio::time::timeout(
+            std::time::Duration::from_secs(8),
+            live_table_ddl_within(&questdb, limit),
+        )
+        .await;
+        assert_eq!(gave_up, Ok(false), "the boot must go on");
+        assert!(
+            started.elapsed() >= limit,
+            "a slow database gets its chance"
+        );
+        // The most a start in market hours waits for the three, in seconds.
+        assert_eq!(
+            LIVE_TABLE_DDL_BOOT_LIMIT_SECS + 2 * LATER_TABLE_DDL_BOOT_LIMIT_SECS,
+            50
+        );
+    }
+
+    #[tokio::test]
+    async fn test_ensure_xverify_tables_at_boot_gives_up_on_a_frozen_questdb() {
+        let questdb = spawn_frozen_questdb().await;
+        let limit = std::time::Duration::from_secs(LATER_TABLE_DDL_BOOT_LIMIT_SECS);
+        let keyed = tokio::time::timeout(
+            limit + std::time::Duration::from_secs(5),
+            ensure_xverify_tables_at_boot(&questdb),
+        )
+        .await;
+        assert_eq!(keyed, Ok(false));
     }
 
     // B1 (2026-11-13): that the boot's live-table DDL step arms the live

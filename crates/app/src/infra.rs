@@ -1148,6 +1148,7 @@ pub async fn wait_for_ctrl_c_or_lock_loss(
 /// C1: Sends systemd `READY=1` notification (called once after boot).
 // TEST-EXEMPT: requires $NOTIFY_SOCKET (systemd only), no-op otherwise — tested by systemd integration
 pub fn notify_systemd_ready() {
+    tickvault_storage::boot_progress::mark_ready();
     if let Ok(p) = std::env::var("NOTIFY_SOCKET")
         && !p.is_empty()
         && notify_systemd_to(std::path::Path::new(&p), b"READY=1")

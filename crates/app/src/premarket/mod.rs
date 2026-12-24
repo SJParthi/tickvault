@@ -247,6 +247,7 @@ fn next_look(now: i64, looks: Option<Looks>) -> Option<Looks> {
 async fn run(config: Arc<ApplicationConfig>, calendar: Arc<TradingCalendar>) {
     let mut looks = None;
     let mut saver = save::Saver::default();
+    save::register_unsaved_rows();
     loop {
         let now = crate::live_fill::wall_ist_ns().div_euclid(1_000_000_000);
         let opening = special_open(&calendar, now);

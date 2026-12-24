@@ -81,6 +81,18 @@
 //! running box, and refuses to start it again if it stops); (c) when the marker put fails twice (below),
 //! a second start the same day is stopped again, which errs toward the stop.
 //!
+//! **A weekday Muhurat holiday (2026-12-24).** The Monday-to-Friday 08:30
+//! start also runs on a holiday that has a Muhurat session (first: Friday
+//! 2027-10-29). Until this date the gate let the app start, and the hourly
+//! hard-stop guard then stopped the box at 09:20 IST with false pages. Now the
+//! scheduled start is stopped quietly ([`Verdict::StopUntilMuhurat`]) while
+//! the session's box window is not open, or its times are not published: no
+//! page, and NO holiday-stop marker, because the start watchdog's Muhurat
+//! check refuses to start a box while the marker names today. That check
+//! starts the box for the session. **Honest limit:** without a marker a start
+//! by hand between 08:25 and 09:00 IST that day is stopped again; use
+//! `ALLOW_HOLIDAY_RUN` or start it later.
+//!
 //! Exit codes, consumed by the oneshot unit and journald:
 //! - `0` = let the app start (trading day, override, fail-open, or a second
 //!   start on a day the gate already stopped the box);
@@ -172,10 +184,17 @@ pub enum CalendarDay {
     /// Saturday or Sunday with no Muhurat or mock session.
     Weekend,
     /// Monday to Friday, in the NSE holiday list, with no Muhurat or mock
-    /// session. The only verdict the gate can stop on.
+    /// session. The gate stops on it, with a marker and a page.
     WeekdayHoliday,
     /// A Muhurat or NSE mock-trading session falls on this date.
     SpecialSession,
+    /// Monday to Friday, in the NSE holiday list, with a Muhurat session
+    /// later that day and no mock session (2026-12-24).
+    WeekdayMuhuratHoliday {
+        /// Session start, IST seconds of day; `None` when NSE has not
+        /// published the times.
+        session_start_secs: Option<u32>,
+    },
     /// The config or the calendar could not be loaded.
     Unreadable,
 }
@@ -201,6 +220,31 @@ pub fn classify_calendar_day(
         CalendarDay::TradingDay
     }
 }
+
+/// What the trading calendar says about `date`, for the gate (2026-12-24;
+/// `main.rs` called [`classify_calendar_day`] itself before).
+pub fn calendar_day_of(
+    calendar: &tickvault_common::trading_calendar::TradingCalendar,
+    date: chrono::NaiveDate,
+) -> CalendarDay {
+    let holiday = calendar.is_holiday(date);
+    let muhurat = calendar.is_muhurat_trading_day(date);
+    let mock = calendar.is_mock_trading_day(date);
+    if muhurat
+        && !mock
+        && classify_calendar_day(date, holiday, false) == CalendarDay::WeekdayHoliday
+    {
+        return CalendarDay::WeekdayMuhuratHoliday {
+            session_start_secs: calendar.muhurat_session_secs(date).map(|(start, _)| start),
+        };
+    }
+    classify_calendar_day(date, holiday, muhurat || mock)
+}
+
+/// The start watchdog starts the box this long before a Muhurat session:
+/// `MUHURAT_BOX_START_LEAD_MINUTES` in `crates/aws-lambdas/src/muhurat_window.rs`,
+/// pinned equal by `crates/app/tests/holiday_gate_muhurat_lead_guard.rs`.
+pub const MUHURAT_BOX_START_LEAD_SECS: u32 = 3_600;
 
 /// True when `secs_of_day_ist` falls inside the scheduled-start window.
 fn in_scheduled_start_window(secs_of_day_ist: u32) -> bool {
@@ -264,6 +308,10 @@ enum Verdict {
     /// the instance, unless the gate's own marker shows it already stopped
     /// this box today ([`decide_second_start`], 2026-10-20).
     Stop,
+    /// A weekday holiday whose Muhurat session comes later (or has no times
+    /// yet), at the scheduled start: stop with no marker and no page
+    /// (2026-12-24).
+    StopUntilMuhurat,
 }
 
 /// Pure decision (2026-10-20): the override marker wins; otherwise stop ONLY
@@ -298,6 +346,19 @@ fn decide(
             "config or calendar could not be loaded (not a definitive holiday) — fail-open, app starts"
                 .to_string(),
         ),
+        CalendarDay::WeekdayMuhuratHoliday { session_start_secs } => {
+            let now_secs = now_ist.num_seconds_from_midnight();
+            let window_open = session_start_secs
+                .is_some_and(|start| now_secs >= start.saturating_sub(MUHURAT_BOX_START_LEAD_SECS));
+            if in_scheduled_start_window(now_secs) && !window_open {
+                Verdict::StopUntilMuhurat
+            } else {
+                Verdict::Start(format!(
+                    "Muhurat session on the NSE holiday {today}; this boot at {clock} is inside \
+                     its window or outside the scheduled start window — app starts"
+                ))
+            }
+        }
         CalendarDay::WeekdayHoliday => {
             if in_scheduled_start_window(now_ist.num_seconds_from_midnight()) {
                 Verdict::Stop
@@ -332,6 +393,15 @@ pub async fn run(calendar_day: impl FnOnce(chrono::NaiveDate) -> CalendarDay) ->
                 now.format("%H:%M IST")
             ));
             stop_this_instance(IMDS_BASE_URL).await
+        }
+        Verdict::StopUntilMuhurat => {
+            emit(&format!(
+                "NSE holiday {} with a Muhurat session whose window is not open at {} — stopping \
+                 quietly; the start watchdog starts the box for the session",
+                now.date(),
+                now.format("%H:%M IST")
+            ));
+            stop_until_muhurat(IMDS_BASE_URL).await
         }
     }
 }
@@ -482,6 +552,49 @@ async fn with_timeout<T, E>(call: impl std::future::Future<Output = Result<T, E>
     )
 }
 
+/// The metadata client and the instance facts, or `None` (logged, fail-open)
+/// when the instance cannot be resolved safely.
+async fn instance_facts(imds_base: &str) -> Option<(reqwest::Client, InstanceFacts)> {
+    let Some(client) = imds_client() else {
+        emit("could not build the metadata client — fail-open");
+        return None;
+    };
+    let Some(token) = imds_token(&client, imds_base).await else {
+        emit("IMDSv2 token fetch failed — fail-open (cannot resolve instance-id safely)");
+        return None;
+    };
+    let instance_id = imds_get(&client, imds_base, &token, "meta-data/instance-id").await;
+    let region = imds_get(&client, imds_base, &token, "meta-data/placement/region").await;
+    let (Some(instance_id), Some(region)) = (instance_id, region) else {
+        emit("instance-id/region resolve failed — fail-open");
+        return None;
+    };
+    let facts = InstanceFacts {
+        token,
+        instance_id,
+        region,
+    };
+    Some((client, facts))
+}
+
+async fn aws_config_for(facts: &InstanceFacts) -> aws_config::SdkConfig {
+    aws_config::defaults(aws_config::BehaviorVersion::latest())
+        .region(aws_config::Region::new(facts.region.clone()))
+        .load()
+        .await
+}
+
+/// The quiet stop of a weekday Muhurat holiday (2026-12-24): no marker (the
+/// start watchdog's Muhurat check would obey it and not start the box) and no
+/// page. `0` (fail-open) when the instance cannot be resolved, else `1`.
+async fn stop_until_muhurat(imds_base: &str) -> i32 {
+    let Some((_, facts)) = instance_facts(imds_base).await else {
+        return EXIT_LET_APP_START;
+    };
+    let config = aws_config_for(&facts).await;
+    issue_stop(&config, &facts).await
+}
+
 /// Resolve the instance from IMDS, check the marker for a second start today,
 /// stamp the marker, page, and stop. Returns `0` (fail-open) when the
 /// instance cannot be resolved safely, and `0` when the gate already stopped
@@ -491,34 +604,15 @@ async fn with_timeout<T, E>(call: impl std::future::Future<Output = Result<T, E>
 /// scheduled start; a reboot the same day starts the app, because the marker
 /// already reads today (the module doc's honest limit (a)).
 async fn stop_this_instance(imds_base: &str) -> i32 {
-    let Some(client) = imds_client() else {
-        emit("could not build the metadata client — fail-open");
+    let Some((client, facts)) = instance_facts(imds_base).await else {
         return EXIT_LET_APP_START;
-    };
-    let Some(token) = imds_token(&client, imds_base).await else {
-        emit("IMDSv2 token fetch failed — fail-open (cannot resolve instance-id safely)");
-        return EXIT_LET_APP_START;
-    };
-    let instance_id = imds_get(&client, imds_base, &token, "meta-data/instance-id").await;
-    let region = imds_get(&client, imds_base, &token, "meta-data/placement/region").await;
-    let (Some(instance_id), Some(region)) = (instance_id, region) else {
-        emit("instance-id/region resolve failed — fail-open");
-        return EXIT_LET_APP_START;
-    };
-    let facts = InstanceFacts {
-        token,
-        instance_id,
-        region,
     };
 
     let environment =
         std::env::var(ENVIRONMENT_VAR).unwrap_or_else(|_| DEFAULT_ENVIRONMENT.to_string());
     let now = ist_now();
     let today_ist = now.format("%F").to_string();
-    let config = aws_config::defaults(aws_config::BehaviorVersion::latest())
-        .region(aws_config::Region::new(facts.region.clone()))
-        .load()
-        .await;
+    let config = aws_config_for(&facts).await;
 
     let marker = holiday_stop_param(&environment);
     let ssm = aws_sdk_ssm::Client::new(&config);
@@ -616,11 +710,16 @@ async fn stop_this_instance(imds_base: &str) -> i32 {
         None => emit("account id unresolved — holiday-stop page skipped (fail-open)"),
     }
 
+    issue_stop(&config, &facts).await
+}
+
+/// The stop call itself, then the wait for the power-off.
+async fn issue_stop(config: &aws_config::SdkConfig, facts: &InstanceFacts) -> i32 {
     emit(&format!(
         "stopping instance {} in {} (NSE holiday — saves ~8h of billing)",
         facts.instance_id, facts.region
     ));
-    let ec2 = aws_sdk_ec2::Client::new(&config);
+    let ec2 = aws_sdk_ec2::Client::new(config);
     let stop = ec2.stop_instances().instance_ids(&facts.instance_id).send();
     if with_timeout(stop).await {
         // Hold the Before=tickvault.service barrier while EC2 powers off
@@ -630,8 +729,8 @@ async fn stop_this_instance(imds_base: &str) -> i32 {
         tokio::time::sleep(Duration::from_secs(HOLIDAY_STOP_SETTLE_SECS)).await;
     } else {
         emit(
-            "aws ec2 stop-instances call failed (the next scheduled start tries again; a reboot \
-             today starts the app, the marker already reads today)",
+            "aws ec2 stop-instances call failed (the next scheduled start tries again; after a \
+             holiday stop a reboot today starts the app, the marker already reads today)",
         );
     }
     // Abort the app start: the OS is going down.
@@ -855,6 +954,86 @@ mod tests {
             decide(false, at(date(2026, 10, 20), 8, 30), |_| CalendarDay::Unreadable),
             Verdict::Start(ref r) if r.contains("fail-open")
         ));
+    }
+
+    /// The Monday-to-Friday 08:30 start on a holiday with a Muhurat session.
+    /// Until 2026-12-24 the app started and the hourly guard stopped the box
+    /// at 09:20 IST with false pages.
+    #[test]
+    fn test_regression_weekday_muhurat_holiday_is_stopped_quietly_until_its_window() {
+        let day = date(2027, 10, 29); // a Friday
+        let evening = CalendarDay::WeekdayMuhuratHoliday {
+            session_start_secs: Some(18 * 3600),
+        };
+        let unpublished = CalendarDay::WeekdayMuhuratHoliday {
+            session_start_secs: None,
+        };
+        for kind in [evening, unpublished] {
+            for (h, m) in [(8, 25), (8, 30), (8, 59)] {
+                assert_eq!(
+                    decide(false, at(day, h, m), |_| kind),
+                    Verdict::StopUntilMuhurat,
+                    "{kind:?} {h:02}:{m:02}"
+                );
+            }
+            // A deploy, a person, or the start watchdog's own start.
+            for (h, m) in [(8, 24), (9, 0), (17, 0), (18, 30)] {
+                assert!(
+                    matches!(decide(false, at(day, h, m), |_| kind), Verdict::Start(_)),
+                    "{kind:?} {h:02}:{m:02}"
+                );
+            }
+            assert!(matches!(
+                decide(true, at(day, 8, 30), |_| kind),
+                Verdict::Start(_)
+            ));
+        }
+        // A morning session: its box window opens at 08:30.
+        let morning = CalendarDay::WeekdayMuhuratHoliday {
+            session_start_secs: Some(9 * 3600 + 30 * 60),
+        };
+        assert_eq!(
+            decide(false, at(day, 8, 29), |_| morning),
+            Verdict::StopUntilMuhurat
+        );
+        assert!(matches!(
+            decide(false, at(day, 8, 30), |_| morning),
+            Verdict::Start(_)
+        ));
+    }
+
+    /// The shipped calendar: 2027-10-29 is both the holiday and the Muhurat
+    /// day; the 2026 Muhurat session is on a Sunday and still starts.
+    #[test]
+    fn test_calendar_day_of_reads_the_shipped_calendar() {
+        use figment::Figment;
+        use figment::providers::{Format as _, Toml};
+        use tickvault_common::trading_calendar::TradingCalendar;
+        let config: tickvault_common::config::ApplicationConfig = Figment::new()
+            .merge(Toml::string(include_str!("../../../config/base.toml")))
+            .extract()
+            .expect("config/base.toml parses"); // APPROVED: test
+        let calendar = TradingCalendar::from_app_config(&config).expect("calendar"); // APPROVED: test
+        assert!(matches!(
+            calendar_day_of(&calendar, date(2027, 10, 29)),
+            CalendarDay::WeekdayMuhuratHoliday { .. }
+        ));
+        for (day, expected) in [
+            (date(2026, 11, 8), CalendarDay::SpecialSession),
+            (date(2026, 10, 20), CalendarDay::WeekdayHoliday),
+            (date(2026, 10, 21), CalendarDay::TradingDay),
+            (date(2026, 10, 25), CalendarDay::Weekend),
+        ] {
+            assert_eq!(calendar_day_of(&calendar, day), expected, "{day}");
+        }
+    }
+
+    /// The quiet stop must not write the marker: the Muhurat start check obeys
+    /// it. Both stops share only the instance facts and the stop call.
+    #[tokio::test]
+    async fn test_stop_until_muhurat_fails_open_without_instance_metadata() {
+        let (base, _seen) = serve_once("403 Forbidden", "").await;
+        assert_eq!(stop_until_muhurat(&base).await, EXIT_LET_APP_START);
     }
 
     #[test]

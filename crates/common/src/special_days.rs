@@ -410,6 +410,26 @@ impl TradingCalendar {
         Some(SessionWindows::new(session, pause))
     }
 
+    /// The session `[start, end)` that replaces the ordinary trading hours on
+    /// `date` (owner, 2026-12-25, scope lock row 15): on a closed day, a
+    /// published session that ends before 15:30 IST or starts after it; on a
+    /// trading day, one that ends between 09:15 and 15:30, because the
+    /// exchange shortened the day. `None` on an ordinary trading day, one with
+    /// an extra session before 09:15 or in the evening included (it keeps its
+    /// ordinary hours), on a full market day, and when the times are not
+    /// published. O(1).
+    #[must_use]
+    pub fn own_session_secs(&self, date: NaiveDate) -> Option<(u32, u32)> {
+        let (start, end) = self.muhurat_session_secs(date)?;
+        let close = FULL_DAY_END_AT_EARLIEST_SECS;
+        let own = if self.is_trading_day(date) {
+            end > FULL_DAY_START_AT_LATEST_SECS && end < close
+        } else {
+            end < close || start > close
+        };
+        own.then_some((start, end))
+    }
+
     /// The window `secs` belongs to on a Muhurat or drill day
     /// ([`SessionWindows::in_force`]). With no break this is
     /// [`Self::muhurat_session_secs`]. O(1).

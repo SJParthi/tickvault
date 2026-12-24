@@ -1639,7 +1639,7 @@ mod tests {
 
 #[cfg(test)]
 mod shared_token_expiry_tests {
-    use chrono::Datelike;
+    use chrono::{DateTime, Datelike, Duration, Utc};
 
     /// A millisecond `exp` must be REFUSED, not adopted with a wrong expiry.
     ///
@@ -1700,7 +1700,10 @@ mod shared_token_expiry_tests {
         assert!(now * 1_000 > ceiling);
     }
 
-    use super::{decode_base64url_nopad, jwt_exp_epoch_seconds};
+    use super::{
+        DhanGenerateTokenResponse, TokenState, decode_base64url_nopad, jwt_exp_epoch_seconds,
+        parse_expiry_time,
+    };
 
     /// Build a JWT-shaped string with the given payload JSON.
     fn jwt_with_payload(payload_json: &str) -> String {
@@ -1803,5 +1806,83 @@ mod shared_token_expiry_tests {
         assert_eq!(jwt_exp_epoch_seconds(&jwt), Some(0));
         let jwt = jwt_with_payload(r#"{"exp":-1}"#);
         assert_eq!(jwt_exp_epoch_seconds(&jwt), Some(-1));
+    }
+
+    /// Any value an `expiryTime` can hold: numbers over the whole range and at
+    /// the first and last date there is, text of every shape, other JSON.
+    fn any_expiry_value() -> impl proptest::strategy::Strategy<Value = serde_json::Value> {
+        use proptest::prelude::*;
+        let first = DateTime::<Utc>::MIN_UTC.timestamp();
+        let last = DateTime::<Utc>::MAX_UTC.timestamp();
+        let secs = prop_oneof![
+            any::<i64>(),
+            (first - 100_000)..(first + 100_000),
+            (last - 100_000)..(last + 100_000),
+            Just(i64::MIN),
+            Just(i64::MAX),
+            (-200_000i64..200_000).prop_map(|near| Utc::now().timestamp() + near),
+        ];
+        let dates = (-300_000i32..300_000, 0u32..14, 0u32..33, 0u32..26, 0u32..62)
+            .prop_map(|(y, mo, d, h, s)| format!("{y:+}-{mo:02}-{d:02}T{h:02}:59:{s:02}"));
+        prop_oneof![
+            secs.clone().prop_map(|n| serde_json::json!(n)),
+            secs.clone()
+                .prop_map(|n| serde_json::json!(n.saturating_mul(1_000))),
+            secs.prop_map(|n| serde_json::json!(n.to_string())),
+            any::<u64>().prop_map(|n| serde_json::json!(n)),
+            any::<f64>().prop_map(|n| serde_json::json!(n)),
+            dates.clone().prop_map(|d| serde_json::json!(d)),
+            dates.prop_map(|d| serde_json::json!(format!("{d}+05:30"))),
+            ".{0,40}".prop_map(|t| serde_json::json!(t)),
+            any::<bool>().prop_map(|b| serde_json::json!(b)),
+            Just(serde_json::Value::Null),
+            Just(serde_json::json!({"a": [1]})),
+        ]
+    }
+
+    proptest::proptest! {
+        /// Whatever Dhan writes as the expiry, reading and printing it never
+        /// panics, and the token never ends in the past or past 48 hours.
+        #[test]
+        fn proptest_from_generate_response_always_ends_inside_48_hours(
+            expiry_time in any_expiry_value(),
+        ) {
+            if let Some(parsed) = parse_expiry_time(&expiry_time) {
+                proptest::prop_assert!(!parsed.to_string().is_empty());
+            }
+            let before = Utc::now();
+            let state = TokenState::from_generate_response(&DhanGenerateTokenResponse {
+                dhan_client_id: "1".to_string(),
+                access_token: "t".to_string(),
+                expiry_time,
+            });
+            let after = Utc::now();
+            let limit = after + Duration::hours(TokenState::MAX_ACCEPTED_TOKEN_EXPIRY_HOURS);
+            proptest::prop_assert!(state.expires_at() > before, "{}", state.expires_at());
+            proptest::prop_assert!(state.expires_at() <= limit, "{}", state.expires_at());
+        }
+
+        /// A token's own expiry reads back exactly, whatever else it says.
+        #[test]
+        fn proptest_jwt_exp_epoch_seconds_reads_back_any_exp(
+            exp in proptest::prelude::any::<i64>(),
+            sub in ".{0,30}",
+        ) {
+            let payload = serde_json::json!({ "sub": sub, "exp": exp }).to_string();
+            proptest::prop_assert_eq!(jwt_exp_epoch_seconds(&jwt_with_payload(&payload)), Some(exp));
+        }
+
+        /// Text that is no token never panics.
+        #[test]
+        fn proptest_jwt_exp_epoch_seconds_never_panics(
+            text in "[A-Za-z0-9_.=+/ -]{0,80}",
+            wild in ".{0,80}",
+        ) {
+            let _ = jwt_exp_epoch_seconds(&text);
+            let _ = jwt_exp_epoch_seconds(&wild);
+            let _ = jwt_exp_epoch_seconds(&format!("{text}.{wild}.{text}"));
+            // Two dots and nothing else usable: no expiry is ever made up.
+            proptest::prop_assert_eq!(jwt_exp_epoch_seconds(&format!("..{}", text.replace('.', ""))), None);
+        }
     }
 }

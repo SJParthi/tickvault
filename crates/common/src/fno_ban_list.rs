@@ -302,7 +302,8 @@ pub struct BanDayRecord {
     /// Banned names not found in the day's contract file.
     pub unknown_names: Vec<String>,
     pub updated_ist: String,
-    /// Every distinct valid file, oldest first; the last one is in force.
+    /// Every new valid text of each origin, oldest first; the last one is in
+    /// force (a text the other origin also gave sits just before it).
     pub versions: Vec<BanFileVersion>,
 }
 

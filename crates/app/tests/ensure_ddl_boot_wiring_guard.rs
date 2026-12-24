@@ -306,6 +306,12 @@ fn test_every_live_table_ensure_fn_keeps_its_boot_call_site() {
         // feed_gap_audit — one row per reconnect gap (2026-10-02), ensured by
         // its own writer task before the first row, like ws_event_audit.
         ("ensure_feed_gap_audit_table", "src/ws_audit_consumer.rs"),
+        // feed_unreadable_frames: one row per message not read to its end,
+        // ensured by its own writer task before the first row.
+        (
+            "ensure_feed_unreadable_frames_table",
+            "src/ws_audit_consumer/unreadable_frames.rs",
+        ),
         // hot_path_latency_minute — one row per hot-path stage per minute
         // (2026-10-30), ensured beside its writer thread at boot (main.rs
         // calls `start_hot_path_proof`).
@@ -340,6 +346,9 @@ fn test_every_live_table_ensure_fn_keeps_its_boot_call_site() {
             "ensure_market_halt_events_table",
             "src/market_halt/watcher.rs",
         ),
+        // token_event_audit: its writer task ensures the table before the
+        // first row; the stack starts it before the first login.
+        ("start_token_event_log", "src/dhan_rest_stack.rs"),
         // option_pcr_1m: puts against calls each minute, ensured by its own
         // task before the first row is sent.
         (
@@ -385,6 +394,16 @@ fn test_every_live_table_ensure_fn_keeps_its_boot_call_site() {
         (
             "ensure_order_leg_pnl_table(&questdb).await",
             "src/order_leg_pnl_boot.rs",
+        ),
+        // pnl_audit: written by the paper order runtime at its daily reset,
+        // ensured by its own task when the runtime starts (2026-12-24).
+        (
+            "day_audit::ensure_table_at_start(&ctx)",
+            "src/order_runtime.rs",
+        ),
+        (
+            "ensure_pnl_audit_table(&questdb).await",
+            "src/order_runtime_day_audit.rs",
         ),
         // option_greeks_1m: its saver ensures it before the first write.
         (

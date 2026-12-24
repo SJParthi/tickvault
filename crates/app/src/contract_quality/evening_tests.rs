@@ -191,6 +191,25 @@ async fn test_run_day_without_a_database_writes_nothing_and_says_later() {
     assert!(matches!(end, RunEnd::Later(_)), "{end:?}");
 }
 
+/// A down-time QuestDB refused waits on disk with no transaction, so the
+/// tables looked ready and the day was graded without it.
+#[tokio::test]
+async fn test_regression_wait_saved_downtimes_landed_holds_the_day_while_a_row_is_on_disk() {
+    let dir = std::env::temp_dir().join(format!("tv-evening-downtimes-{}", std::process::id()));
+    drop(std::fs::remove_dir_all(&dir));
+    let now = tokio::time::Instant::now();
+    let landed = |deadline| wait_saved_downtimes_landed(dir.clone(), deadline);
+    assert_eq!(landed(now).await, Ok(()), "no folder, nothing waits");
+    std::fs::create_dir_all(&dir).expect("folder");
+    let file = dir.join("feed_gap_audit-1-1.ilp");
+    std::fs::write(&file, "feed_gap_audit x=1i 1\n").expect("saved");
+    let held = landed(tokio::time::Instant::now()).await;
+    assert_eq!(held, Err("a down-time is still waiting on disk".to_owned()));
+    std::fs::remove_file(file).expect("the drain is done with it");
+    assert_eq!(landed(now).await, Ok(()));
+    std::fs::remove_dir_all(&dir).expect("clean up");
+}
+
 /// Last evening's write stopped half way; in the morning the gate reads that
 /// half before the catch-up writes the whole day. It must read again, once.
 #[test]
@@ -253,4 +272,35 @@ fn test_finish_run_a_failed_day_leaves_its_attempts_to_the_loop() {
     );
     finish_run(d(1, 2), &RunEnd::Later("x".to_owned()), true, &mut attempts);
     assert!(attempts.is_empty());
+}
+
+/// 2026-12-24: the last failed write counts the rows it lost; an earlier try
+/// and a day that was never read count none.
+#[test]
+fn test_register_unsaved_rows_then_only_the_last_failed_write_counts_its_rows() {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let lost = || {
+        let page = handle.render();
+        page.lines()
+            .find_map(|line| {
+                line.strip_prefix("tv_daily_rows_given_up_total{table=\"contract_quality_daily\"} ")
+            })
+            .and_then(|n| n.parse::<u64>().ok())
+    };
+    let unsaved = RunEnd::Unsaved {
+        why: "write: refused".to_owned(),
+        rows: 20_007,
+    };
+    let mut attempts = HashMap::new();
+    metrics::with_local_recorder(&recorder, || {
+        register_unsaved_rows();
+        assert_eq!(lost(), Some(0), "on the wire from boot");
+        finish_run(d(1, 2), &unsaved, false, &mut attempts);
+        assert_eq!(lost(), Some(0), "it is tried again");
+        finish_run(d(1, 2), &RunEnd::Later("x".to_owned()), true, &mut attempts);
+        assert_eq!(lost(), Some(0), "no row was built");
+        finish_run(d(1, 2), &unsaved, true, &mut attempts);
+        assert_eq!(lost(), Some(20_007));
+    });
 }

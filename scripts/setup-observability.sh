@@ -221,7 +221,7 @@ fi
 
 # ---- Step 5: SSM secrets ----
 step "Provisioning infrastructure secrets (SSM)"
-ENVIRONMENT="${SSM_ENV}" bash "${SCRIPT_DIR}/provision-infra-secrets.sh"
+cargo run --quiet --manifest-path "${SCRIPT_DIR}/../Cargo.toml" -p tickvault-app --bin tv_secrets -- provision --env "${SSM_ENV}"
 
 info "Fetching credentials for docker-compose..."
 TV_QUESTDB_PG_USER=$(fetch_ssm_secret "/tickvault/${SSM_ENV}/questdb/pg-user")

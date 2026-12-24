@@ -44,6 +44,14 @@ const DELIBERATELY_LOCAL_ONLY: &[(&str, &str)] = &[
         "tv_tick_rescue_abandoned_total",
         "ADDED 2026-12-03 (Quote-53 Tier-2 consolidation, operator authorization): paged by `tv-<env>-market-data-refused` through a whole-counter log metric filter on `/tickvault/<env>/metrics` in deploy/aws/terraform/loss-group-alarms.tf. That route adds no EMF custom-metric charge and preserves identical 1/1 x 300s alerting.",
     ),
+    (
+        "tv_tick_persist_errors_total",
+        "ADDED 2026-12-25 (noise lock §2.26 row 4). It counts a failed client build or table setup at start, never a row, so it left the rows-lost page `market-data-persistence-loss`. The same arm writes a coded HOT-PATH-02 `error!`, which pages through `errcode-data-loss`; a tick row the writer refuses pages on its own counter.",
+    ),
+    (
+        "tv_depth_persist_errors_total",
+        "ADDED 2026-12-25 (noise lock §2.26 row 4). It counts a failed client build or table setup at start, never a row, so it left the rows-lost page `market-data-persistence-loss`. The same arm writes a coded HOT-PATH-02 `error!`, which pages through `errcode-data-loss`; a depth row dropped without a rescue pages on its own counter.",
+    ),
     // 2026-11-11, operator Quote 53: four writer metrics left CloudWatch.
     (
         "tv_tick_optional_price_dropped_total",

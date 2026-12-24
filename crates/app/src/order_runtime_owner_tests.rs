@@ -127,6 +127,129 @@ async fn test_drive_owner_stop_halts_cancels_entries_keeps_exits_and_resume_rele
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Counts the halt messages.
+#[derive(Clone, Default)]
+struct Messages(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+impl tickvault_trading::risk::engine::RiskAlertSink for Messages {
+    fn fire_risk_halt(&self, _reason: &'static str) {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+impl Messages {
+    fn sent(&self) -> usize {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// Regression (24 Dec 2026 audit): a stop kept overnight sent the Critical
+/// halt message again at every morning start. It halts, with no message; a
+/// new press sends one.
+#[tokio::test]
+async fn test_regression_a_stop_kept_overnight_halts_again_without_a_second_message() {
+    let (monday, dir) = ctx("overnight");
+    let messages = Messages::default();
+    let (mut o, mut r, mut b) = (oms(), risk(), BookState::new());
+    r.set_alert_sink(Box::new(messages.clone()));
+    let mut sync = OwnerSync::default();
+    press(monday.owner, &Action::Stop, "s1");
+    for _ in 0..500 {
+        drive_owner(&mut sync, &mut o, &mut r, &mut b, &monday, now_utc()).await;
+        if monday.owner.stop_told() && !monday.owner.needs_save() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(r.is_halted());
+    assert!(monday.owner.stop_told() && !monday.owner.needs_save());
+    assert_eq!(messages.sent(), 1, "the press itself");
+
+    // The 16:00 reset cleared the engine's halt; two mornings, new processes.
+    for morning in ["tuesday", "wednesday"] {
+        let next = super::super::tests::make_ctx();
+        next.owner.load(&dir.join("s.json"), now_ist());
+        let (mut o, mut r, mut b) = (oms(), risk(), BookState::new());
+        r.set_alert_sink(Box::new(messages.clone()));
+        let mut sync = OwnerSync::default();
+        for _ in 0..3 {
+            drive_owner(&mut sync, &mut o, &mut r, &mut b, &next, now_utc()).await;
+        }
+        assert!(r.is_halted(), "{morning}: the stop still acts");
+        assert!(r.owner_stop_in_force() && next.owner.is_stopped());
+        assert_eq!(messages.sent(), 1, "{morning}");
+        if morning == "wednesday" {
+            r.reset_daily();
+            press(next.owner, &Action::Stop, "s2");
+            drive_owner(&mut sync, &mut o, &mut r, &mut b, &next, now_utc()).await;
+            assert!(r.is_halted());
+            assert_eq!(messages.sent(), 2, "a new press is a new event");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Two notes close together are both saved at once: the wait between saves is
+/// for a write that failed, and the page says "NOT SAVED yet" until then.
+#[tokio::test]
+async fn test_a_told_stop_and_an_ended_close_are_saved_without_the_retry_wait() {
+    let (ctx, dir) = ctx("save-now");
+    let (mut o, mut r, mut b) = (oms(), risk(), BookState::new());
+    let mut sync = OwnerSync::default();
+    press(ctx.owner, &Action::Stop, "s1");
+    press(ctx.owner, &Action::CloseAll, "c1");
+    let started = Instant::now();
+    for round in ["close", "stop again"] {
+        for _ in 0..500 {
+            drive_owner(&mut sync, &mut o, &mut r, &mut b, &ctx, now_utc()).await;
+            if ctx.owner.stop_told()
+                && ctx.owner.close_pending().is_none()
+                && !ctx.owner.needs_save()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(ctx.owner.stop_told() && !ctx.owner.needs_save(), "{round}");
+        assert_eq!(ctx.owner.close_pending(), None, "{round}");
+        if round == "close" {
+            press(ctx.owner, &Action::Stop, "s2");
+            assert!(!ctx.owner.stop_told());
+        }
+    }
+    assert!(started.elapsed() < Duration::from_secs(SAVE_RETRY_SECS));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A stop pressed while a loss halt already held trading sent no message of
+/// its own, so its first one is still owed when it halts by itself.
+#[tokio::test]
+async fn test_a_stop_pressed_under_a_loss_halt_still_sends_its_first_message() {
+    let (ctx, dir) = ctx("under-loss");
+    let messages = Messages::default();
+    let (mut o, mut r, mut b) = (oms(), risk(), BookState::new());
+    r.record_fill_in_segment(7, ExchangeSegment::IdxI, 1, 400.0, 100);
+    r.record_fill_in_segment(7, ExchangeSegment::IdxI, -1, 100.0, 100);
+    assert!(r.evaluate_daily_loss_halt());
+    r.set_alert_sink(Box::new(messages.clone()));
+    press(ctx.owner, &Action::Stop, "s1");
+    let mut sync = OwnerSync::default();
+    drive_owner(&mut sync, &mut o, &mut r, &mut b, &ctx, now_utc()).await;
+    assert!(!ctx.owner.stop_told());
+    assert_eq!(messages.sent(), 0);
+    r.reset_daily();
+    drive_owner(
+        &mut OwnerSync::default(),
+        &mut o,
+        &mut r,
+        &mut b,
+        &ctx,
+        now_utc(),
+    )
+    .await;
+    assert!(r.is_halted());
+    assert_eq!(messages.sent(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[tokio::test]
 async fn test_resume_is_refused_while_the_loss_limit_is_broken_even_under_the_owners_stop() {
     let (ctx, dir) = ctx("loss");
@@ -143,6 +266,33 @@ async fn test_resume_is_refused_while_the_loss_limit_is_broken_even_under_the_ow
         ctx.owner.apply(&Action::Resume { seq }, "r1", now_ist()),
         Err(tickvault_common::owner_control::Refusal::LossLimitBroken)
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Regression (2026-12-24): the limit crossed under the owner's stop, then the
+/// price came back: the resume used to open new trades the same day.
+#[tokio::test]
+async fn test_regression_resume_is_refused_after_a_loss_that_came_back_under_the_stop() {
+    let (ctx, dir) = ctx("loss-back");
+    let (mut o, mut r, mut b) = (oms(), risk(), BookState::new());
+    let mut sync = OwnerSync::default();
+    let seg = ExchangeSegment::IdxI;
+    r.record_fill_in_segment(7, seg, 1, 400.0, 100);
+    press(ctx.owner, &Action::Stop, "s1");
+    drive_owner(&mut sync, &mut o, &mut r, &mut b, &ctx, now_utc()).await;
+    for price in [100.0, 399.0] {
+        r.update_market_price_in_segment(7, seg, price);
+        // The runtime judges the loss after each batch of prices.
+        r.evaluate_daily_loss_halt();
+    }
+    drive_owner(&mut sync, &mut o, &mut r, &mut b, &ctx, now_utc()).await;
+    assert!(!r.daily_loss_limit_broken(), "inside the limit again");
+    let seq = ctx.owner.seq();
+    assert_eq!(
+        ctx.owner.apply(&Action::Resume { seq }, "r1", now_ist()),
+        Err(tickvault_common::owner_control::Refusal::HaltedForOtherReason)
+    );
+    assert_eq!(r.halt_reason(), Some(RiskBreach::MaxDailyLossExceeded));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

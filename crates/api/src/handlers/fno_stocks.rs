@@ -11,7 +11,7 @@
 //! | Field | Source |
 //! |---|---|
 //! | which stocks | today's F&O underlying list, `data/instrument-cache/dhan-fno-underlyings-<IST date>.json`, rows tagged `FNO_UNDERLYING` on `NSE_EQ`, written by the morning instrument build |
-//! | LTP | `ticks.ltp` of the stock's latest `NSE_EQ` row |
+//! | LTP | `ticks.ltp` of the stock's latest `NSE_EQ` row; after the close, the official closing price its last candle ends at (`official_close`) |
 //! | previous close | `ticks.close` of that row: on a Quote/Full packet Dhan carries the PREVIOUS session's close there (Ticket #5525125, `docs/dhan-ref/03-live-market-feed-websocket.md` §7.3). NULL on a row without it, and then change is `null` |
 //! | change, change % | `ltp − prev_close`, `change / prev_close × 100`, only when both are finite and positive |
 //! | volume | `ticks.volume`, the day's cumulative volume |
@@ -44,11 +44,14 @@
 //!
 //! Cold path, never per tick. Per refresh: one bounded QuestDB query
 //! (`LATEST ON ts PARTITION BY security_id, segment` over at most
-//! [`FNO_STOCKS_WINDOW_SECS`] of `ticks`, ids in an `IN` list), then
+//! [`FNO_STOCKS_WINDOW_SECS`] of `ticks`, ids in an `IN` list; after the close
+//! a second one over `candles_1m`), then
 //! O(F&O stocks) to parse and O(k log k) to sort the k priced rows (k ≤ about
 //! 220). The F&O list file is read and parsed once per IST date (O(list
 //! rows)) and kept; the 2 s response cache and the shared public rate limiter
-//! bound how often the query runs.
+//! bound how often the query runs. After the close the read covers the whole
+//! session, so once the day has settled its answer is kept for 60 s and one
+//! reader at a time runs the query ([`SettledSlot`], 2026-12-24).
 
 use std::collections::HashMap;
 use std::io::Read;
@@ -64,6 +67,7 @@ use tickvault_common::constants::{
 };
 use tickvault_common::segment::{segment_code_to_str, segment_str_to_code};
 
+pub use super::official_close::CLOSING_QUERY_TIMEOUT;
 use crate::response_cache::cached_json_response;
 use crate::state::SharedAppState;
 
@@ -115,7 +119,7 @@ const RUPEES_PER_CRORE: f64 = 10_000_000.0;
 const VALUE_BASIS: &str = "Value (Cr.) is an estimate: day volume x average traded price / 1 crore";
 
 /// The `feed` whose rows the page reads (the one live market-data feed).
-const FNO_STOCKS_FEED: &str = "dhan";
+pub(super) const FNO_STOCKS_FEED: &str = "dhan";
 
 /// One F&O stock on the page.
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -364,12 +368,6 @@ pub(super) fn load_fno_underlyings(path: &Path) -> Option<Arc<FnoUnderlyings>> {
     Some(list)
 }
 
-/// IST wall-clock now, as a naive date-time (the same convention `ticks.ts`
-/// is stored in).
-pub(super) fn now_ist_naive() -> chrono::NaiveDateTime {
-    (chrono::Utc::now() + chrono::Duration::nanoseconds(IST_UTC_OFFSET_NANOS)).naive_utc()
-}
-
 /// Timeout for the after-close read, which covers the whole session that just
 /// ended instead of the last 15 minutes. Measured 2026-11-03 on the live box:
 /// 743 NSE_EQ stocks over 09:15–15:40 answered inside the portal's 4 s round
@@ -381,12 +379,31 @@ pub(super) const FNO_STOCKS_CLOSED_QUERY_TIMEOUT_SECS: u64 = 8;
 /// page must always show the data the server holds, never a blank table after
 /// the close. `None` before the date's 09:15 (nothing traded yet that day).
 /// A weekend or holiday yields a window with no rows, which reads `closed`.
+/// Once a Muhurat session of the date has started, the window reaches its end.
 #[must_use]
 pub(super) fn closed_session_window(
     now_ist: chrono::NaiveDateTime,
 ) -> Option<(chrono::NaiveDateTime, chrono::NaiveDateTime)> {
+    closed_window_on(
+        now_ist,
+        tickvault_common::market_hours::installed_muhurat_session_secs(now_ist.date()),
+    )
+}
+
+/// [`closed_session_window`] with the date's Muhurat session (`start`, `end`
+/// in seconds of the IST day) given. Pure, O(1).
+fn closed_window_on(
+    now_ist: chrono::NaiveDateTime,
+    muhurat: Option<(u32, u32)>,
+) -> Option<(chrono::NaiveDateTime, chrono::NaiveDateTime)> {
     let midnight = now_ist.date().and_time(chrono::NaiveTime::MIN);
     let open = midnight + chrono::Duration::nanoseconds(MARKET_OPEN_IST_NANOS);
+    let at = |secs: u32| midnight + chrono::Duration::seconds(i64::from(secs));
+    if let Some((start, end)) = muhurat.map(|(start, end)| (at(start), at(end)))
+        && now_ist > start
+    {
+        return Some((open.min(start), now_ist.min(end)));
+    }
     // Cash-market base close (15:40 IST); F&O-eligible stocks extend through
     // MARKET_CLOSE_IST_NANOS (15:45 IST) via `stock_movers::cash_auction_window`.
     let close = midnight + chrono::Duration::minutes(15 * 60 + 40);
@@ -467,14 +484,7 @@ pub(super) struct TickRow {
 /// Parses one row in [`build_fno_stocks_sql`] column order. `None` for a row
 /// missing a mandatory field.
 fn parse_tick_row(row: &[serde_json::Value]) -> Option<TickRow> {
-    let ts_text = row.get(6)?.as_str()?;
-    // QuestDB serializes its stored timestamp on the UTC axis. Tickvault already
-    // stores IST wall time on that axis, so do not add the IST offset again.
-    // Keep fractions for the window comparison, including older zone-less rows.
-    let ts = chrono::DateTime::parse_from_rfc3339(ts_text)
-        .map(|stamp| stamp.naive_utc())
-        .or_else(|_| chrono::NaiveDateTime::parse_from_str(ts_text, "%Y-%m-%dT%H:%M:%S%.f"))
-        .ok()?;
+    let ts = parse_stored_ts(row.get(6)?)?;
     Some(TickRow {
         security_id: row.first()?.as_u64()?,
         segment_code: segment_str_to_code(row.get(1)?.as_str()?)?,
@@ -487,6 +497,18 @@ fn parse_tick_row(row: &[serde_json::Value]) -> Option<TickRow> {
         avg_price: row.get(5).and_then(serde_json::Value::as_f64),
         ts,
     })
+}
+
+/// A stored `ts` as naive IST. O(text length).
+pub(super) fn parse_stored_ts(value: &serde_json::Value) -> Option<chrono::NaiveDateTime> {
+    let ts_text = value.as_str()?;
+    // QuestDB serializes its stored timestamp on the UTC axis. Tickvault already
+    // stores IST wall time on that axis, so do not add the IST offset again.
+    // Keep fractions for the window comparison, including older zone-less rows.
+    chrono::DateTime::parse_from_rfc3339(ts_text)
+        .map(|stamp| stamp.naive_utc())
+        .or_else(|_| chrono::NaiveDateTime::parse_from_str(ts_text, "%Y-%m-%dT%H:%M:%S%.f"))
+        .ok()
 }
 
 /// Why the query gave no rows.
@@ -508,6 +530,31 @@ pub(super) async fn query_fno_rows(
     max_rows: usize,
     body_limit: usize,
 ) -> Result<Vec<TickRow>, QueryFailure> {
+    query_rows(
+        client,
+        base_url,
+        sql,
+        timeout,
+        max_rows,
+        body_limit,
+        parse_tick_row,
+    )
+    .await
+}
+
+/// Turns one row of a QuestDB answer into a `T`; `None` skips the row.
+type RowParser<T> = fn(&[serde_json::Value]) -> Option<T>;
+
+/// [`query_fno_rows`] for any row shape: one bounded query, one bounded body.
+pub(super) async fn query_rows<T: Send + 'static>(
+    client: &reqwest::Client,
+    base_url: &str,
+    sql: &str,
+    timeout: Duration,
+    max_rows: usize,
+    body_limit: usize,
+    parse_row: RowParser<T>,
+) -> Result<Vec<T>, QueryFailure> {
     let mut resp = client
         .get(format!("{base_url}/exec"))
         .timeout(timeout)
@@ -534,14 +581,18 @@ pub(super) async fn query_fno_rows(
     }
     // Parsing up to two lists' worth of JSON is CPU work: it runs on the
     // blocking pool, never on a runtime worker (plan PR MV review).
-    tokio::task::spawn_blocking(move || parse_query_body(&bytes, max_rows))
+    tokio::task::spawn_blocking(move || parse_query_body(&bytes, max_rows, parse_row))
         .await
         .map_err(|_| QueryFailure::Refused)?
 }
 
 /// Parses a QuestDB `/exec` body into rows. Malformed rows are skipped, a
 /// malformed body or more than `max_rows` rows is a failure. O(bytes).
-fn parse_query_body(bytes: &[u8], max_rows: usize) -> Result<Vec<TickRow>, QueryFailure> {
+fn parse_query_body<T>(
+    bytes: &[u8],
+    max_rows: usize,
+    parse_row: RowParser<T>,
+) -> Result<Vec<T>, QueryFailure> {
     let body: serde_json::Value =
         serde_json::from_slice(bytes).map_err(|_| QueryFailure::Refused)?;
     let dataset = body
@@ -553,7 +604,7 @@ fn parse_query_body(bytes: &[u8], max_rows: usize) -> Result<Vec<TickRow>, Query
     }
     Ok(dataset
         .iter()
-        .filter_map(|row| parse_tick_row(row.as_array()?))
+        .filter_map(|row| parse_row(row.as_array()?))
         .collect())
 }
 
@@ -714,6 +765,9 @@ pub(super) async fn compute_for_list(
             return FnoStocksResponse::empty("query_failed", open, total, observed_at_epoch_secs);
         }
     };
+    if !open {
+        super::official_close::apply(inputs.client, inputs.base_url, at, &mut rows).await;
+    }
     // A split shows no fall against a close nobody rescaled.
     let day = at.format("%Y-%m-%d").to_string();
     let rescaled = super::overnight_view::not_comparable(inputs.artifact_dir, &day).await;
@@ -767,51 +821,168 @@ pub(super) async fn compute_for_list(
     }
 }
 
+/// Continuous trading of cash stocks ends here (15:30 IST): after it come only
+/// the closing auction's prints.
+const CASH_CONTINUOUS_CLOSE_SECS_OF_DAY_IST: u32 =
+    tickvault_common::constants::CAS_WINDOW_OPEN_SECS_OF_DAY_IST;
+
+/// The second half of the page's status line, where the status alone would
+/// mislead. Cash stocks do not trade between the opening auction and 09:15,
+/// nor from 15:30 until the closing auction matches, so an old newest price is
+/// normal then. After the close the page shows the official closing price
+/// (owner, 2026-12-25), or the last stored trade of a stock whose official
+/// price did not reach us. O(1).
+fn why(status: &str, now_ist: chrono::NaiveDateTime, muhurat: Option<(u32, u32)>) -> &'static str {
+    use chrono::Timelike;
+    let secs = now_ist.num_seconds_from_midnight();
+    let open_secs = u32::try_from(MARKET_OPEN_IST_NANOS / 1_000_000_000).unwrap_or(0);
+    let trading = (open_secs..CASH_CONTINUOUS_CLOSE_SECS_OF_DAY_IST).contains(&secs)
+        || muhurat.is_some_and(|(start, end)| (start..end).contains(&secs));
+    match status {
+        "stale" if trading => "the newest price is old; the feed may be stalled",
+        "stale" => "no trades right now (auction); these are the last traded prices",
+        "closed" => {
+            "each price is the official closing price where we have it, else the last trade we stored"
+        }
+        _ => "",
+    }
+}
+
 /// The page's answer: the price movers as before, plus today's ban list.
 #[derive(Serialize)]
 struct FnoStocksPage {
     #[serde(flatten)]
     prices: FnoStocksResponse,
+    /// The rest of the status line, from [`why`]; empty when there is none.
+    why: &'static str,
     /// `null` only when its read did not finish.
     fno_ban: Option<super::fno_ban::FnoBanView>,
+}
+
+/// The answer of a settled closed day, kept for
+/// [`stock_movers::SETTLED_REUSE_TTL`], behind the lock that lets one reader at
+/// a time run the query. A reuse carries the observation time of its own
+/// request, as a fresh read of the same rows would.
+///
+/// [`stock_movers::SETTLED_REUSE_TTL`]: super::stock_movers::SETTLED_REUSE_TTL
+pub(crate) type SettledSlot = tokio::sync::Mutex<Option<SettledPage>>;
+
+/// One kept answer: when it was read, which day and window it answers, and
+/// the page.
+pub(crate) struct SettledPage {
+    stored: std::time::Instant,
+    key: super::stock_movers::ClosedReadKey,
+    page: FnoStocksPage,
+}
+
+impl SettledPage {
+    /// The kept page as read at `now_epoch`: the same rows, older by the time
+    /// gone since. O(rows) to serialize.
+    fn body_at(&mut self, now_epoch: i64) -> Result<String, serde_json::Error> {
+        let prices = &mut self.page.prices;
+        let gone = now_epoch.saturating_sub(prices.observed_at_epoch_secs);
+        prices.observed_at_epoch_secs = now_epoch;
+        prices.data_age_secs = prices
+            .data_age_secs
+            .map(|age| age.saturating_add(gone).max(0));
+        serde_json::to_string(&self.page)
+    }
+}
+
+/// The key of a closed read whose window ended long enough ago that reading it
+/// again gives the same rows; `None` for every other read. O(1).
+fn settled_key(
+    clock: super::stock_movers::LiveClock,
+) -> Option<super::stock_movers::ClosedReadKey> {
+    let settled_from = |end: i64| end.saturating_add(super::stock_movers::SETTLED_AFTER_SECS);
+    super::stock_movers::closed_read_key(clock)
+        .filter(|key| clock.now_ist.and_utc().timestamp() >= settled_from(key.window_end_ist_secs))
+}
+
+/// The body for this clock and whether the day's kept answer gave it. The
+/// caller holds the slot's lock. An answer with no prices is never kept.
+async fn body_at(
+    held: &mut Option<SettledPage>,
+    state: &SharedAppState,
+    clock: super::stock_movers::LiveClock,
+    dir: &Path,
+) -> Result<(String, bool), serde_json::Error> {
+    let key = settled_key(clock);
+    if let Some(kept) = held.as_mut()
+        && key.as_ref() == Some(&kept.key)
+        && kept.stored.elapsed() < super::stock_movers::SETTLED_REUSE_TTL
+    {
+        return Ok((kept.body_at(clock.now_epoch)?, true));
+    }
+    let cfg = state.questdb_config();
+    let base_url = format!("http://{}:{}", cfg.host, cfg.http_port);
+    let prices = compute_fno_stocks(FnoStocksInputs {
+        client: state.questdb_http_client(),
+        base_url: &base_url,
+        artifact_dir: dir,
+        market_open: clock.market_open,
+        now_ist: clock.now_ist,
+        read_at_ist: None,
+        timeout: Duration::from_secs(FNO_STOCKS_QUERY_TIMEOUT_SECS),
+    })
+    .await;
+    let date = clock.now_ist.date();
+    let ban_dir = dir.to_path_buf();
+    let fno_ban =
+        tokio::task::spawn_blocking(move || super::fno_ban::load_ban_view(&ban_dir, date))
+            .await
+            .ok();
+    let priced = !prices.stocks.is_empty();
+    let muhurat = tickvault_common::market_hours::installed_muhurat_session_secs(date);
+    let why = why(prices.status, clock.now_ist, muhurat);
+    let page = FnoStocksPage {
+        prices,
+        why,
+        fno_ban,
+    };
+    let body = serde_json::to_string(&page)?;
+    *held = key.filter(|_| priced).map(|key| SettledPage {
+        stored: std::time::Instant::now(),
+        key,
+        page,
+    });
+    Ok((body, false))
 }
 
 /// `GET /api/fno-stocks` — the F&O stocks price movers. Bearer-gated and on
 /// the shared public rate limiter (both in `build_router_with_auth`); the
 /// body is cached for 2 s (`SharedAppState::fno_stocks_cache`), so a cache
-/// hit runs no query and reads no file. Every answer is 200 with a status;
-/// see the module docs.
+/// hit runs no query and reads no file. On a miss one request reads and the
+/// others wait for its answer; after the close see [`SettledSlot`]. Every
+/// answer is 200 with a status; see the module docs.
 // TEST-EXEMPT: covered by #[tokio::test] test_get_fno_stocks_cache_hit_skips_the_query (the pub-fn-test-guard greps #[test] files only, not #[tokio::test]).
 pub async fn get_fno_stocks(State(state): State<SharedAppState>) -> Response {
     if let Some(body) = state.fno_stocks_cache().get() {
         metrics::counter!("tv_api_cache_hits_total", "endpoint" => "fno_stocks").increment(1);
         return cached_json_response(body, "hit");
     }
-    let cfg = state.questdb_config();
-    let base_url = format!("http://{}:{}", cfg.host, cfg.http_port);
-    let now_ist = now_ist_naive();
-    let prices = compute_fno_stocks(FnoStocksInputs {
-        client: state.questdb_http_client(),
-        base_url: &base_url,
-        artifact_dir: Path::new(FNO_UNDERLYING_ARTIFACT_DIR),
-        market_open: tickvault_common::market_hours::is_trading_session_now(),
-        now_ist,
-        read_at_ist: None,
-        timeout: Duration::from_secs(FNO_STOCKS_QUERY_TIMEOUT_SECS),
-    })
-    .await;
-    let fno_ban = tokio::task::spawn_blocking(move || {
-        super::fno_ban::load_ban_view(Path::new(FNO_UNDERLYING_ARTIFACT_DIR), now_ist.date())
-    })
-    .await
-    .ok();
-    let snapshot = FnoStocksPage { prices, fno_ban };
-    match serde_json::to_string(&snapshot) {
-        Ok(body) => {
+    let mut held = state.fno_stocks_settled().lock().await;
+    // The request that held the lock may just have answered this one too.
+    if let Some(body) = state.fno_stocks_cache().get() {
+        metrics::counter!("tv_api_cache_hits_total", "endpoint" => "fno_stocks").increment(1);
+        return cached_json_response(body, "hit");
+    }
+    let clock = super::stock_movers::LiveClock::now();
+    let dir = Path::new(FNO_UNDERLYING_ARTIFACT_DIR);
+    match body_at(&mut held, &state, clock, dir).await {
+        Ok((body, true)) => {
+            metrics::counter!("tv_api_cache_hits_total", "endpoint" => "fno_stocks").increment(1);
+            cached_json_response(body, "hit")
+        }
+        Ok((body, false)) => {
             state.fno_stocks_cache().put(body.clone());
             cached_json_response(body, "miss")
         }
-        Err(_) => axum::Json(snapshot).into_response(),
+        Err(_) => (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            "F&O stocks unavailable",
+        )
+            .into_response(),
     }
 }
 
@@ -1064,6 +1235,35 @@ pub(super) mod tests {
         );
     }
 
+    /// Regression (2026-12-24): after an evening Muhurat session the read
+    /// looked at 09:15 to 15:40, where nothing had traded, and went blank.
+    #[test]
+    fn test_regression_closed_window_reaches_an_evening_muhurat_session() {
+        let evening = Some((18 * 3_600, 19 * 3_600 + 15 * 60));
+        let on = |time: &str, session| closed_window_on(at(&format!("2027-10-29 {time}")), session);
+        let window = |a: &str, b: &str| {
+            Some((
+                at(&format!("2027-10-29 {a}")),
+                at(&format!("2027-10-29 {b}")),
+            ))
+        };
+        assert_eq!(on("20:00:00", evening), window("09:15:00", "19:15:00"));
+        // A chosen minute inside it, and one before it starts.
+        assert_eq!(on("18:30:00", evening), window("09:15:00", "18:30:00"));
+        assert_eq!(on("17:59:00", evening), window("09:15:00", "15:40:00"));
+        assert_eq!(on("20:00:00", None), window("09:15:00", "15:40:00"));
+        // The closing-auction stretch of an ordinary day leaves it alone.
+        let (start, end) = on("20:00:00", evening).expect("window");
+        let at_eight = at("2027-10-29 20:00:00");
+        assert_eq!(
+            super::super::stock_movers::cash_auction_window(at_eight, start, end, true),
+            None
+        );
+        // A session that starts before 09:15 is read from its own start.
+        let early = Some((8 * 3_600, 10 * 3_600));
+        assert_eq!(on("09:00:00", early), window("08:00:00", "09:00:00"));
+    }
+
     #[test]
     fn test_both_sql_windows_bound_the_rows_before_latest_on() {
         let end = at("2026-10-30 15:40:00");
@@ -1290,6 +1490,169 @@ pub(super) mod tests {
         assert_eq!(run(&url, &dir, true).await.status, "query_failed");
         let url = mock("200 OK", r#"{"nope":1}"#.to_string()).await;
         assert_eq!(run(&url, &dir, true).await.status, "query_failed");
+    }
+
+    // ---- the status line ----
+
+    /// Regression (2026-12-24): the page blamed the feed every afternoon while
+    /// stocks were only waiting for the closing auction to match.
+    #[test]
+    fn test_regression_why_blames_the_feed_only_while_stocks_trade() {
+        let stale = |time: &str, session| why("stale", at(&format!("2026-12-24 {time}")), session);
+        for time in ["09:15:00", "12:00:00", "15:29:59"] {
+            assert!(stale(time, None).contains("feed may be stalled"), "{time}");
+        }
+        for time in ["09:14:59", "15:30:00", "15:34:00", "15:44:59"] {
+            let text = stale(time, None);
+            assert!(text.contains("no trades right now"), "{time}: {text}");
+            assert!(!text.contains("feed"), "{time}: {text}");
+        }
+        let evening = Some((18 * 3_600, 19 * 3_600));
+        assert!(stale("18:30:00", evening).contains("feed may be stalled"));
+        let closed = why("closed", at("2026-12-24 18:00:00"), None);
+        assert!(closed.contains("the official closing price where we have it"));
+        assert!(closed.contains("else the last trade we stored"));
+        assert_eq!(why("live", at("2026-12-24 12:00:00"), None), "");
+    }
+
+    // ---- the settled day ----
+
+    /// A database that answers every query with `body`, and its query count.
+    async fn counting(body: String) -> (u16, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let count = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&count);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = vec![0_u8; 16_384];
+                let _ = stream.read(&mut buf).await;
+                seen.fetch_add(1, Ordering::SeqCst);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        (port, count)
+    }
+
+    fn clock(text: &str, market_open: bool) -> crate::handlers::stock_movers::LiveClock {
+        let now_ist = at(text);
+        crate::handlers::stock_movers::LiveClock {
+            market_open,
+            now_ist,
+            now_epoch: now_ist.and_utc().timestamp() - 19_800,
+        }
+    }
+
+    async fn poll(
+        held: &mut Option<SettledPage>,
+        state: &SharedAppState,
+        dir: &Path,
+        time: &str,
+        market_open: bool,
+    ) -> (String, bool) {
+        body_at(held, state, clock(time, market_open), dir)
+            .await
+            .expect("body")
+    }
+
+    /// Regression (2026-12-24): with the dashboard open after the close, each
+    /// 5 s poll read the whole day's ticks again.
+    #[tokio::test]
+    async fn test_regression_body_at_reads_a_settled_day_once() {
+        use std::sync::atomic::Ordering;
+        let dir = list_dir("settled");
+        let (port, count) = counting(dataset(&[RELIANCE])).await;
+        let state = mock_state(port);
+        let mut held = None;
+        let (first, kept) = poll(&mut held, &state, &dir, "2026-10-30 16:00:00", false).await;
+        assert!(!kept && first.contains("RELIANCE"), "{first}");
+        let (second, kept) = poll(&mut held, &state, &dir, "2026-10-30 16:00:05", false).await;
+        assert!(kept, "the second poll must not query");
+        // Exactly what a fresh read of the same rows would say, 5 s later.
+        let json = |body: &str| serde_json::from_str::<serde_json::Value>(body).expect("json");
+        let (mut expected, second) = (json(&first), json(&second));
+        for field in ["observed_at_epoch_secs", "data_age_secs"] {
+            let was = expected[field].as_i64().expect("a number");
+            expected[field] = (was + 5).into();
+        }
+        assert_eq!(second, expected);
+        // One read of `ticks`, one of `candles_1m` for the closing prices.
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+        // In session, and before the day has settled, every read is fresh.
+        for (time, open) in [
+            ("2026-10-30 11:15:30", true),
+            ("2026-10-30 15:41:00", false),
+            ("2026-10-30 15:41:05", false),
+        ] {
+            let (_, kept) = poll(&mut held, &state, &dir, time, open).await;
+            assert!(!kept, "{time}");
+        }
+        // Before 15:45 there is no closing price to read: `ticks` only.
+        assert_eq!(count.load(Ordering::SeqCst), 5);
+    }
+
+    #[tokio::test]
+    async fn test_body_at_keeps_no_failed_or_old_answer() {
+        let dir = list_dir("settled-fail");
+        let evening = clock("2026-10-30 18:00:00", false);
+        let mut held = None;
+        let down = mock_state(1);
+        let failed = body_at(&mut held, &down, evening, &dir)
+            .await
+            .expect("body");
+        assert!(failed.0.contains("unreachable"), "{}", failed.0);
+        assert!(held.is_none(), "a failure is never kept");
+
+        let kept_at = |stored| {
+            Some(SettledPage {
+                stored,
+                key: settled_key(evening).expect("settled"),
+                page: FnoStocksPage {
+                    prices: FnoStocksResponse::empty("closed", false, 3, evening.now_epoch),
+                    why: "kept",
+                    fno_ban: None,
+                },
+            })
+        };
+        let mut held = kept_at(std::time::Instant::now());
+        let answer = body_at(&mut held, &down, evening, &dir)
+            .await
+            .expect("body");
+        assert!(answer.1 && answer.0.contains("kept"), "{}", answer.0);
+        let ttl = crate::handlers::stock_movers::SETTLED_REUSE_TTL;
+        // A host up for less than a minute cannot hold this age.
+        if let Some(old) = std::time::Instant::now().checked_sub(ttl) {
+            let mut held = kept_at(old);
+            assert!(
+                !body_at(&mut held, &down, evening, &dir)
+                    .await
+                    .expect("body")
+                    .1
+            );
+        }
+    }
+
+    /// Two tabs that miss together run one read: the second waits for it.
+    #[tokio::test]
+    async fn test_fno_stocks_settled_makes_a_second_request_wait_for_the_first() {
+        let state = mock_state(1);
+        let reading = state.fno_stocks_settled().lock().await;
+        let mut second = Box::pin(get_fno_stocks(State(state.clone())));
+        let early = tokio::time::timeout(Duration::from_millis(50), &mut second).await;
+        assert!(early.is_err(), "it must wait");
+        state.fno_stocks_cache().put(r#"{"first":true}"#.to_owned());
+        drop(reading);
+        let response = second.await;
+        assert_eq!(response.headers()["x-tv-cache"], "hit");
     }
 
     // ---- route ----

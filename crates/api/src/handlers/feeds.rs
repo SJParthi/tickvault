@@ -1,12 +1,11 @@
-//! Feed-toggle endpoints (operator AskUserQuestion 2026-06-19: "Feed-toggle API
-//! endpoint"). True two-way runtime control of the pluggable market-data feeds.
+//! Feed status endpoints, and the switch that is refused.
 //!
-//! - `GET  /api/feeds`          → current per-feed enabled state (status).
-//! - `POST /api/feeds/{feed}`   → `{ "enabled": bool }` flips the feed live.
+//! - `GET  /api/feeds`          → current per-feed enabled state (public).
+//! - `POST /api/feeds/{feed}`   → 409 for every feed, behind bearer auth: no
+//!   socket reads the flag, so a feed changes by configuration and a restart.
+//!   No page offers the switch (2026-12-24).
 //!
-//! Both live behind the existing bearer-auth `protected_routes`. The toggle flips
-//! a shared [`crate::feed_state::FeedRuntimeState`] `Arc` that the Groww bridge
-//! reads every loop iteration — pause/resume Groww writes mid-session, no restart.
+//! The paragraph below is the history of the flag the POST used to flip.
 //!
 //! **Honest envelope (PR-E / PR-2, amended 2026-07-13):** BOTH feeds are
 //! runtime-toggleable when their boot config allows a lane. The Dhan *disable*
@@ -25,6 +24,7 @@ use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
+use tickvault_common::feed_health::{FeedHealthReport, evaluate_feed_health};
 
 use crate::feed_state::Feed;
 use crate::state::SharedAppState;
@@ -207,6 +207,18 @@ pub(crate) fn now_ist_nanos() -> i64 {
         .saturating_add(tickvault_common::constants::IST_UTC_OFFSET_NANOS)
 }
 
+/// `report` with the frames its feed lost after a ring shed added to its drops
+/// and the verdict taken again (2026-12-24). The registry never hears of those,
+/// so the card said "no loss" after a counted one.
+fn with_shed_losses(report: FeedHealthReport, lost: u64) -> FeedHealthReport {
+    if lost == 0 {
+        return report;
+    }
+    let mut input = report.input;
+    input.drops_total = input.drops_total.saturating_add(lost);
+    evaluate_feed_health(report.feed, input)
+}
+
 /// `GET /api/feeds/health` — the truthful per-feed LIVE-FEED health check
 /// (operator 2026-06-22: the ultimate aim). Iterates [`Feed::ALL`] so every feed
 /// (current + future) is reported automatically; each row's verdict comes from
@@ -230,12 +242,15 @@ pub async fn get_feeds_health(State(state): State<SharedAppState>) -> Json<Feeds
         .iter()
         .copied()
         .map(|feed| {
-            let report = registry.snapshot(
-                feed,
-                runtime.is_enabled(feed),
-                runtime.lane_running(feed),
-                market_open,
-                now,
+            let report = with_shed_losses(
+                registry.snapshot(
+                    feed,
+                    runtime.is_enabled(feed),
+                    runtime.lane_running(feed),
+                    market_open,
+                    now,
+                ),
+                tickvault_storage::wal_frame_fate::feed_frames_lost(feed),
             );
             FeedHealthRow {
                 feed: feed.as_str(),
@@ -648,6 +663,36 @@ mod tests {
             assert!(body.allowed.is_empty());
             assert!(!state.feed_runtime().is_enabled(Feed::Truedata));
         }
+    }
+
+    /// The rule the pages draw from ([`Feed::is_runtime_toggleable`]) and the
+    /// server agree for every feed: neither page offers a switch the server
+    /// refuses.
+    #[tokio::test]
+    async fn test_no_feed_is_offered_a_switch_the_server_refuses() {
+        let state = test_state(FeedsConfig {
+            dhan_enabled: true,
+            truedata_enabled: true,
+            ..Default::default()
+        });
+        for &feed in Feed::ALL {
+            for enabled in [true, false] {
+                let accepted = set_feed(
+                    State(state.clone()),
+                    Path(feed.as_str().to_string()),
+                    Json(SetFeedRequest { enabled }),
+                )
+                .await
+                .is_ok();
+                assert_eq!(
+                    accepted,
+                    feed.is_runtime_toggleable(),
+                    "{} enabled={enabled}",
+                    feed.as_str()
+                );
+            }
+        }
+        assert!(toggleable_feed_labels().is_empty());
     }
 
     #[tokio::test]

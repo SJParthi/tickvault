@@ -219,14 +219,22 @@ pub fn leg_code(leg: &str) -> u8 {
     }
 }
 
+/// Whether a contract row can be on a depth socket at all: Dhan serves depth
+/// on NSE alone. Both id-keyed maps below skip every other row, so a BSE
+/// contract that reuses an NSE id (the I-P1-11 class) can neither stand in for
+/// the NSE one nor hide it, whichever comes first in the file (2026-12-24).
+fn on_nse(row: &ContractRow) -> bool {
+    row.x == "NSE"
+}
+
 /// Contract identity `(expiry, strike_paise, leg)` by `security_id`, built once
 /// from today's artifact so the seed WRITER can stamp each held contract.
-/// O(rows) once per write, at the 15:40 close, cold.
+/// NSE rows only. O(rows) once per write, at the 15:40 close, cold.
 #[must_use]
-// APPROVED: bare id, not single-segment — a reused id across exchanges stamps a wrong identity, and judge refuses it (fails closed).
+// APPROVED: single-segment — only NSE derivative rows enter (`on_nse`), and those are all NSE_FNO.
 pub fn identity_index(rows: &[ContractRow]) -> HashMap<u64, (u32, i64, u8)> {
     let mut index = HashMap::with_capacity(rows.len());
-    for r in rows {
+    for r in rows.iter().filter(|r| on_nse(r)) {
         // First write wins, matching `TodayIndex::build`.
         index.entry(r.i).or_insert((r.e, r.s, leg_code(&r.l)));
     }
@@ -421,23 +429,18 @@ enum Verdict {
 struct TodayIndex {
     /// `security_id` → (is a stock-option CE/PE leg, expiry `YYYYMMDD`,
     /// strike paise, leg code).
-    // APPROVED: bare id, not single-segment — the artifact spans exchanges; a reused id fails closed (is_leg false, or Segment / IdentityChanged in judge).
+    // APPROVED: single-segment — only NSE derivative rows enter (`on_nse`), and those are all NSE_FNO.
     rows: HashMap<u64, (bool, u32, i64, u8)>,
 }
 
 impl TodayIndex {
     fn build(rows: &[ContractRow]) -> Self {
         let mut index = HashMap::with_capacity(rows.len());
-        for r in rows {
-            // NSE only. Dhan serves depth on NSE alone and the seed row's
-            // segment is checked against `NSE_FNO` in `judge`, but the
-            // artifact is keyed here on the bare id — so a seed id whose
-            // TODAY row is a BSE stock option (a reused id across exchanges,
-            // the I-P1-11 class) would otherwise read as a live NSE leg and be
-            // dialed on a segment it does not trade on. Found by the
-            // 2026-09-08 hostile sweep.
-            let is_stock_option_leg =
-                r.x == "NSE" && r.c == "OPTSTK" && (r.l == "CE" || r.l == "PE");
+        // NSE rows only (`on_nse`): a BSE stock option reusing a seed id must
+        // never read as a live NSE leg (2026-09-08 hostile sweep), nor take
+        // the id's place ahead of the NSE row (2026-12-24).
+        for r in rows.iter().filter(|r| on_nse(r)) {
+            let is_stock_option_leg = r.c == "OPTSTK" && (r.l == "CE" || r.l == "PE");
             // First write wins: the artifact should carry one row per id, and
             // if it did not, the FIRST row is the one every other reader sees.
             index
@@ -1041,8 +1044,8 @@ mod tests {
         assert!(!boot_seeded(SeedPool::Depth20));
     }
 
-    /// The artifact index is NSE-only: a seed id whose today-row is a BSE
-    /// stock option (a reused id across exchanges) is refused as not a leg,
+    /// The artifact index is NSE-only: a seed id whose only row today is a BSE
+    /// stock option (a reused id across exchanges) is refused as unknown,
     /// never dialed on `NSE_FNO`.
     #[test]
     fn a_seed_id_that_is_a_bse_stock_option_today_is_refused() {
@@ -1059,9 +1062,37 @@ mod tests {
         let mut sel = DepthSelection::default();
         let applied = apply_depth_seed(&mut sel, &seed, &rows, 20_260_908);
         assert_eq!(applied.depth_200.applied, 1);
-        assert_eq!(applied.depth_200.refused_not_stock_option, 1);
+        assert_eq!(applied.depth_200.refused_unknown, 1);
+        assert_eq!(applied.depth_200.refused_not_stock_option, 0);
         let ids: Vec<u64> = sel.depth_200.iter().map(|i| i.security_id).collect();
         assert_eq!(ids, vec![102]);
+    }
+
+    /// 2026-12-24: a BSE row sharing the NSE contract's id used to win when it
+    /// came first, so the good NSE contract was refused (and, at the close,
+    /// stamped with the BSE contract's identity). Both orders keep the NSE one.
+    #[test]
+    fn test_regression_a_bse_row_sharing_an_id_never_hides_the_nse_contract() {
+        let _serialised = BOOT_FLAG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_boot_seeded_for_tests();
+        let nse = row(101, "OPTSTK", "CE", 20_260_925);
+        let mut bse = row(101, "OPTIDX", "PE", 20_260_930);
+        bse.x = "BSE".to_owned();
+        bse.s = 7_700_000;
+        for rows in [vec![bse.clone(), nse.clone()], vec![nse, bse]] {
+            let ids = identity_index(&rows);
+            assert_eq!(ids.get(&101), Some(&(20_260_925, 100_000, LEG_CE)));
+            let seed = DepthSeed {
+                date_ist: "2026-09-07".into(),
+                depth_200: vec![sc(101)],
+                depth_20: vec![],
+            };
+            let mut sel = DepthSelection::default();
+            let applied = apply_depth_seed(&mut sel, &seed, &rows, 20_260_908);
+            assert_eq!(applied.depth_200.applied, 1);
+            assert_eq!(applied.depth_200.refused(), 0);
+            assert_eq!(sel.depth_200, vec![inst(101)]);
+        }
     }
 
     #[test]

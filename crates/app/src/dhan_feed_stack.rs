@@ -140,10 +140,11 @@ pub(crate) mod raw_rows;
 use frame_tally::FrameTally;
 use std::time::Instant;
 use topup_slots::{
-    PendingTopUp, PriceWait, SettleWait, attach_retry_secs, is_last_attempt, late_chase_until,
-    late_refusal_cause, place_late_contracts, reconcile_pending_topups,
-    record_contracts_not_subscribed, register_topup_metrics, report_missing_at_finish,
-    return_rooms, save_contract_names, widen_slots, write_back_widen_rooms,
+    AttachClock, PendingTopUp, PriceWait, SettleWait, attach_retry_secs, contract_file_landed,
+    is_last_attempt, late_chase_until, late_refusal_cause, place_late_contracts,
+    reconcile_pending_topups, record_contracts_not_subscribed, register_topup_metrics,
+    report_missing_at_finish, return_rooms, save_contract_names, widen_slots,
+    write_back_widen_rooms,
 };
 
 use secrecy::ExposeSecret;
@@ -716,10 +717,10 @@ pub fn install_health_reporter(health: tickvault_api::state::SharedHealthStatus)
 /// [`AliveConnectionGuard`] — that is the whole reason its own doc calls it
 /// "one function owns the health push, so there is no second path to drift".
 /// Threading an `Arc` down to a `Drop` impl would either add a field to the
-/// guard or add a second push site. This mirrors `HEALTH_REPORTER` directly
-/// above, which solved the identical problem for the same function.
-static FEED_HEALTH: std::sync::OnceLock<Arc<tickvault_common::feed_health::FeedHealthRegistry>> =
-    std::sync::OnceLock::new();
+/// guard or add a second push site. Same shape as `HEALTH_REPORTER` above.
+pub(crate) static FEED_HEALTH: std::sync::OnceLock<
+    Arc<tickvault_common::feed_health::FeedHealthRegistry>,
+> = std::sync::OnceLock::new();
 
 /// Install the feed-health registry. Returns `false` if one was already
 /// installed — first writer wins, same shape as [`install_health_reporter`].
@@ -2965,18 +2966,16 @@ impl LiveIngest {
         match self.writer.flush() {
             Ok(()) => {
                 counters().flush_ok.increment(1);
-                report_tick_persistence(true);
+                // Offloaded, `Ok` means queued (or still held): the writer
+                // thread reports what landed, and only it may say "saved".
+                if !self.writer_is_offloaded() {
+                    report_tick_persistence(true);
+                }
                 covered
             }
             Err(err) => {
                 counters().flush_failed.increment(1);
                 report_tick_persistence(false);
-                // 2026-08-12 — the second sentence of this message used to
-                // read "The raw frames remain in the write-ahead log and are
-                // recoverable by replay." That was wrong in a way that
-                // mattered: an operator reading it would treat a flush
-                // failure as deferred rather than as loss.
-                //
                 // CORRECTED 2026-08-19. This block used to say replay "logs
                 // the replayed live-feed frames and DROPS them — there is no
                 // re-fold path (the fold takes a live ring, not a replay
@@ -2985,12 +2984,6 @@ impl LiveIngest {
                 // exactly the replay batch the comment said could not exist,
                 // and `main.rs` hands the staged frames to the lane whenever
                 // the lane will run.
-                //
-                // The correction is not cosmetic: a same-day hostile audit
-                // read this comment, trusted it over the code, and reported
-                // the WAL as write-only — a false CRITICAL. A stale comment
-                // does not merely fail to inform, it manufactures findings,
-                // which is the exact failure this repo has hit before.
                 //
                 // What is TRUE today, both halves stated:
                 //   ACROSS A RESTART — recovered. The next boot re-folds
@@ -3013,9 +3006,6 @@ impl LiveIngest {
                 // case while the process lives: the honest statement is that
                 // the rows are absent from the database until someone replays
                 // the file or the box reboots, and BOTH recoveries exist.
-                // The `error!` below was rewritten in the same change — it
-                // still said recovery was impossible, which contradicted the
-                // WS-GAP-03 line printed beside it for the same event.
                 error!(
                     code = ErrorCode::WsGapConnectionState.code_str(),
                     %err,
@@ -3208,6 +3198,7 @@ impl LiveIngest {
     /// ([`Self::ingest_tick`], the WAL refold), or the live drain once per
     /// frame through `FrameTally`. Same total; one atomic per frame instead of
     /// one per tick on the drain.
+    #[deny(clippy::arithmetic_side_effects)]
     pub fn ingest_tick_at(
         &mut self,
         tick: &ParsedTick,
@@ -3817,7 +3808,11 @@ impl LiveIngest {
         // tracking during regular CAS/post-close (15:30..18:00 IST) while keeping
         // evening Muhurat sessions (18:00+) unaffected.
         let sod = tick.exchange_timestamp % tickvault_common::constants::SECONDS_PER_DAY;
-        if (tickvault_common::constants::CAS_WINDOW_OPEN_SECS_OF_DAY_IST..64_800).contains(&sod) {
+        if (tickvault_common::constants::CAS_WINDOW_OPEN_SECS_OF_DAY_IST..64_800).contains(&sod)
+            // Dhan's official close comes after 15:41 under the last trade's
+            // own second: the field then holds TODAY's close, not yesterday's.
+            || tickvault_trading::candles::aggregator_cell::close_field_is_todays(tick)
+        {
             return;
         }
         let close = tick.day_close;
@@ -6074,13 +6069,12 @@ pub const DRAIN_UNKNOWN_PACKET_SKIPPED_COUNTER: &str = "tv_dhan_feed_unknown_pac
 /// Two consecutive unknown packets therefore abandon at the first; that is
 /// the safe direction. O(1), no allocation, never panics.
 #[must_use]
+#[deny(clippy::arithmetic_side_effects)]
 pub fn unknown_packet_skip(frame: &[u8], offset: usize) -> Option<usize> {
     let header_end = offset.checked_add(tickvault_common::constants::BINARY_HEADER_SIZE)?;
     let header = frame.get(offset..header_end)?;
-    let stamp = usize::from(u16::from_le_bytes([
-        *header.get(HEADER_OFFSET_MESSAGE_LENGTH)?,
-        *header.get(HEADER_OFFSET_MESSAGE_LENGTH + 1)?,
-    ]));
+    let stamp = header.get(HEADER_OFFSET_MESSAGE_LENGTH..)?.first_chunk()?;
+    let stamp = usize::from(u16::from_le_bytes(*stamp));
     if stamp < tickvault_common::constants::BINARY_HEADER_SIZE {
         return None;
     }
@@ -7628,7 +7622,7 @@ async fn run_frame_drain(
                         ingest.flush_live_fill_wake();
                         folded = folded.saturating_add(outcome.folded);
                         unparseable = unparseable.saturating_add(outcome.unparseable);
-                        decode_day::note(&mut decoded, &outcome, received_at_nanos);
+                        decode_day::note(&mut decoded, &outcome, &frame, received_at_nanos);
                         // Stamp the SOCKET as delivering, gated on the frame
                         // having actually produced something.
                         //
@@ -8555,7 +8549,7 @@ async fn run_frame_drain(
     // the once-a-second cadence to have caught the last batch.
     tickvault_storage::wal_applied_watermark::applied_watermark().persist_now();
     publish_fold_depth(&ingest);
-    decode_day::publish(&decoded, folded, &feed_health);
+    decode_day::finish(&decoded, folded, &feed_health);
     let depth_dropped = ingest.depth_dropped_rows();
     warn!(
         code = ErrorCode::WsGapConnectionState.code_str(),
@@ -8701,8 +8695,6 @@ fn drain_may_shed_depth(frame: &CapturedFrame) -> bool {
             .allow_drain_shed(frame.seq, WsType::LiveFeed)
 }
 
-/// Parses and folds ONE main-feed frame. Split out so the endpoint routing in
-/// the drain reads as routing rather than as a wall of parse logic.
 /// Decode one captured WebSocket frame and fold every packet it carries.
 ///
 /// # Why this is `pub`
@@ -8713,8 +8705,7 @@ fn drain_may_shed_depth(frame: &CapturedFrame) -> bool {
 /// response measured `ingest_tick_at` alone, so the exact function it was
 /// built for sat one line outside it. Exposing this closes that gap:
 /// `dhat_live_ingest_seam.rs` now measures the whole frame walk.
-// The guard matches tests BY NAME, and the two that drive this function are
-// named for the seam they gate rather than for the callee.
+#[deny(clippy::arithmetic_side_effects)]
 // TEST-EXEMPT: driven directly by dhat_live_ingest_seam.rs — frame_drain_seam_does_not_allocate_per_tick + frame_drain_gate_is_not_vacuous
 pub fn drain_main_feed_frame(
     ingest: &mut LiveIngest,
@@ -8995,7 +8986,9 @@ pub fn drain_main_feed_frame(
                 // `frame.seq` is per-FRAME, but `capture_seq` must be unique
                 // per ROW or two ticks in one message would collapse into one
                 // under the DEDUP key. The packet index is folded in.
+                let refused_before = decode_day::refusals(ingest);
                 let outcome = ingest.ingest_tick_at(tick, frame.seq, packets, recv_millis);
+                decode_day::note_not_stored(&mut out, &outcome, refused_before, ingest);
                 // Delivery lag, per SOCKET — see the note above the spot-price
                 // arm for why it now sits after the fold. Only packet types
                 // that carry an LTT reach this arm (OI, PrevClose and
@@ -9085,12 +9078,9 @@ pub fn drain_main_feed_frame(
                         }
                     }
                     IngestOutcome::WrittenOutOfSession => {
-                        // A ROW was written, so it counts as folded for the
-                        // purpose of "did this frame produce data?" — the
-                        // per-tick `out_of_session` counter already records
-                        // that no candle opened, and double-counting the same
-                        // tick as a failure here would make the drain's frame
-                        // mix read as though the pre-open were broken.
+                        // A ROW was written, so it counts as folded for "did
+                        // this frame produce data?"; the per-tick
+                        // `out_of_session` counter records the missing candle.
                         tally.folded = tally.folded.saturating_add(1);
                         out.folded = out.folded.saturating_add(1);
                     }
@@ -9239,7 +9229,9 @@ pub fn drain_main_feed_frame(
                     tickvault_common::types::ExchangeSegment::from_byte(exchange_segment_code)
                 {
                     let recv_sod = u32::try_from(
-                        ((received_at_nanos / 1_000_000_000) + 19_800).rem_euclid(86_400),
+                        (received_at_nanos / 1_000_000_000)
+                            .saturating_add(19_800)
+                            .rem_euclid(86_400),
                     )
                     .unwrap_or(0);
                     let frozen = (tickvault_common::constants::CAS_WINDOW_OPEN_SECS_OF_DAY_IST
@@ -9332,15 +9324,11 @@ pub struct FrameOutcome {
     /// this is a measurement of the stamp, not a refusal.
     pub length_mismatch: u64,
     /// Depth rows appended from the 5 levels carried INLINE in Full-mode tick
-    /// packets. Zero unless the ingest was built with
-    /// [`LiveIngest::with_inline_depth`] — which the production boot site does
-    /// unconditionally. (CORRECTED 2026-08-20: said "unless `[dhan_feed]
-    /// persist_full_mode_depth` is on", a key that exists nowhere.)
+    /// packets. Zero unless built with [`LiveIngest::with_inline_depth`].
     pub inline_depth_rows: u64,
     /// Bytes of this frame the walk never decoded, because it hit an unknown
     /// response code or a trailing partial packet and stopped rather than
-    /// guessing. Returned as well as counted so a test can assert the
-    /// magnitude — the whole reason this struct exists.
+    /// guessing. Returned as well as counted so a test can assert it.
     pub abandoned_bytes: u64,
     /// Unknown-code packets skipped on a validated length stamp (item 44b).
     /// Their payload was NOT decoded; the packets behind them were.
@@ -9349,6 +9337,8 @@ pub struct FrameOutcome {
     pub packets: u64,
     /// 1 when the frame ended inside a packet or passed the packet cap.
     pub cut_short: u64,
+    /// Ticks read whole that left no row, by reason (2026-12-24).
+    pub not_stored: tickvault_storage::decode_day_tally::NotStored,
     /// Second copies of a backup-set packet (scope lock 2026-10-02): not
     /// folded and not written, because the first copy already was. The WAL
     /// holds both.
@@ -13288,7 +13278,8 @@ fn widen_running_session(
             today = today.instruments.len(),
             truncated,
             spot_universe = kind,
-            "today's spot list is on the wire — the session no longer needs a restart"
+            "today's spot list is on the wire — the spot list no longer needs a restart (the \
+             option contracts are a separate step with their own finish line)"
         );
         return true;
     }
@@ -13391,8 +13382,10 @@ async fn attach_depth_when_available(
     //
     // This exists to answer one question the deadline verdict below cannot
     // answer for itself: is this attach the PRE-OPEN one at all? See
-    // `preopen_deadline_applies`.
-    let attach_started_ist = ist_second_of_day_now();
+    // `preopen_deadline_applies`. On a late special session `clock` reads as if
+    // that session opened at 09:00; on any other day it is the wall clock.
+    let clock = AttachClock::for_attach();
+    let mut attach_started_ist = clock.now();
     let mut attempts: u32 = 0;
     // Whether the PREVIOUS attempt resolved something dialable.
     //
@@ -13518,7 +13511,8 @@ async fn attach_depth_when_available(
     // The readiness gauge and its deadline verdict fire ONCE per session. The
     // loop can now outlive that moment, so it needs a latch rather than the
     // `return` that used to guarantee it.
-    let mut readiness_published = false;
+    // Never judged on a special session: that alarm is about 09:12.
+    let mut readiness_published = clock.is_special();
     let mut late_topped_up = 0usize;
     // Selected contracts that belong on the wire and are not there yet: an
     // overflow the spot socket would not queue, a truncated top-up, or late
@@ -13530,6 +13524,8 @@ async fn attach_depth_when_available(
     // rebalance was handed its channels) or given up, while today's spot list
     // is still missing. From then on each attempt runs only the widen.
     let mut widen_only = false;
+    // The 10:00 give-up on contracts, paged and counted once.
+    let mut contracts_gave_up = false;
     // The backup ranking held while the widen still needs the spot socket's
     // room (scope lock 2026-10-02); subscribed once the widen is done.
     let mut backup_pending: Option<Vec<SubscribeInstrument>> = None;
@@ -13563,7 +13559,7 @@ async fn attach_depth_when_available(
         // "Is it late?" and "has the chain had a chance since we started?" are
         // the same question on a normal morning and opposite ones after a late
         // start; both have to be asked.
-        let now_ist = ist_second_of_day_now();
+        let now_ist = clock.now();
         let window_elapsed = started.elapsed().as_secs();
         let past_hard_stop = now_ist >= DEPTH_ATTACH_HARD_STOP_IST_SECS;
         let past_deadline_and_window = now_ist >= DEPTH_ATTACH_DEADLINE_IST_SECS
@@ -13597,7 +13593,7 @@ async fn attach_depth_when_available(
             // failed: contracts reaching the wire while only depth stayed dark
             // is a DEPTH failure, and paging it as a contract failure would
             // teach the operator to distrust the alarm.
-            if !contracts_done {
+            if !contracts_done && !contracts_gave_up {
                 crate::dhan_contract_universe::record_contract_give_up();
             }
             if widen.is_some() {
@@ -13614,8 +13610,22 @@ async fn attach_depth_when_available(
             return;
         }
 
+        // The daily job retries all day, so today's contract file can land after
+        // the 10:00 give-up (2026-12-24). Then this attempt runs in full again,
+        // with a fresh wait for stock prices; until then the wait is quiet.
+        if widen_only
+            && !contracts_done
+            && contract_file_landed(&crate::dhan_universe::today_ist_date())
+        {
+            widen_only = false;
+            last_had_instruments = true;
+            attach_started_ist = now_ist;
+        }
+        widen_only |= contracts_gave_up && !contracts_done && out_of_time && !last_had_instruments;
+
         // Audit D3b: the depth and contract halves are finished and handed
-        // off; this loop now runs only to add today's spot list.
+        // off, or given up; this loop now runs only to add today's spot list
+        // and to watch for a late contract file.
         if widen_only {
             let today_date = crate::dhan_universe::today_ist_date();
             attempts = attempts.saturating_add(1);
@@ -13644,7 +13654,7 @@ async fn attach_depth_when_available(
                     attempts,
                 )
             });
-            if done {
+            if done && contracts_done {
                 if let Some(ranked) = backup_pending.take() {
                     subscribe_main_feed_backup(
                         backup_top_n,
@@ -13659,8 +13669,11 @@ async fn attach_depth_when_available(
                 }
                 return;
             }
+            if done {
+                widen = None;
+            }
             tokio::time::sleep(std::time::Duration::from_secs(preopen_retry_secs(
-                ist_second_of_day_now(),
+                clock.now(),
             )))
             .await;
             continue;
@@ -13679,11 +13692,9 @@ async fn attach_depth_when_available(
                 },
                 "late-attach gave up: neither the option chain nor the contract artifact \
                  yielded anything, so depth-20 and depth-200 will carry NO data this session \
-                 AND the main feed will carry its SPOT universe only — no futures, no option \
-                 contracts. Check that the option-chain leg is running with \
-                 contract_security_id populated, and that the daily rider wrote today's \
-                 contract artifact. If `attempts` is small, this app started late — the chain \
-                 leg publishes from 09:16 IST and cannot have run before the app did."
+                 AND the main feed will carry its SPOT universe only — no option contracts, \
+                 unless today's contract file still lands (looked for until the close). Check \
+                 that the daily job wrote it."
             );
             // Same gate as the hard-stop arm above. Reaching here means
             // NEITHER half ever yielded instruments, so contracts are
@@ -13691,12 +13702,13 @@ async fn attach_depth_when_available(
             // because a later edit to the give-up predicate would otherwise
             // silently turn this into a false page.
             if !contracts_done {
+                contracts_gave_up = true;
                 crate::dhan_contract_universe::record_contract_give_up();
             }
             // Audit D3b: the halves are given up and paged on time, but a
-            // session still waiting for today's spot list keeps running for
-            // it, until the list lands or the 15:30 hard stop.
-            if widen.is_some() {
+            // session still waiting for today's spot list or contract file
+            // keeps running for it, until it lands or the hard stop.
+            if widen.is_some() || !contracts_done {
                 widen_only = true;
                 continue;
             }
@@ -13802,7 +13814,7 @@ async fn attach_depth_when_available(
                     Vec::new()
                 }
             };
-            let index_due = ist_second_of_day_now() >= PREOPEN_READY_DEADLINE_IST_SECS;
+            let index_due = clock.now() >= PREOPEN_READY_DEADLINE_IST_SECS;
             depth20_index_due = index_due;
             let each_side = crate::depth20_static::index_strikes_each_side(
                 spots.len(),
@@ -14035,41 +14047,12 @@ async fn attach_depth_when_available(
         // close the loop on a universe missing ~17,000 authorized contracts,
         // which is exactly what happened live on 2026-08-20. Wait, unless
         // waiting has run out of time.
-        // ── Why the price-INDEPENDENT contracts wait here too ──────────────
-        //
-        // Index futures, stock futures and the two full index option chains
-        // (~1,380 contracts) need NO spot price — `select_contract_universe`
-        // says so at its own class-3 comment, and selects them with an empty
-        // price map. So holding them behind a STOCK-pricing quorum looks
-        // obviously wrong, and splitting the dial into "price-independent
-        // now, stock options later" looks like the fix.
-        //
-        // It is not. Analysed 2026-08-21 with the real arithmetic, and it
-        // makes the session WORSE:
-        //
-        //   5 main-feed connections x 5,000 = 25,000 slots.
-        //   The spot universe (~4,565) packs onto ONE, leaving 4 whole
-        //   connections plus ~435 spare on the spot socket ≈ 20,435 for
-        //   contracts. The authorized contract set is ~23,820, so it ALREADY
-        //   does not fit and `fit_atm_window` shrinks the window to suit.
-        //
-        //   Dialing the ~1,380 price-independent contracts FIRST gives them a
-        //   connection of their own, of which they use 28%. The other ~3,620
-        //   slots are then stranded — `plan_pool` cannot retroactively pack a
-        //   later set onto a socket already dialed — so stock options lose
-        //   ~3,620 slots, which is roughly EIGHT strikes each side off the ATM
-        //   window, every day, forever.
-        //
-        // Trading eight strikes of permanent option coverage for an earlier
-        // start on 1,380 futures is a bad trade, and the loss it avoids is
-        // bounded anyway: `pending` is ANDed with `!out_of_time` directly
-        // below, so the whole set dials at the deadline regardless of whether
-        // a single stock ever priced. The wait is bounded; the strike loss
-        // would not have been.
-        //
-        // Recorded because the split is an attractive-looking change that a
-        // reader arrives at independently — I did — and the arithmetic that
-        // rejects it is not visible from this call site.
+        // Why the index chains, which need no price, wait here too: they would
+        // take a connection of their own and strand most of its 5,000 slots,
+        // because `plan_pool` cannot pack a later set onto a socket already
+        // dialed. That costs the stock options several strikes each side every
+        // day (analysed 2026-08-21), for an earlier start on ~1,380 contracts.
+        // The wait is bounded by the deadlines below; the strike loss is not.
         let pending = crate::dhan_contract_universe::stock_options_are_pending(&contracts)
             && !out_of_time
             && !past_preopen_ready_deadline;
@@ -14681,7 +14664,7 @@ async fn attach_depth_when_available(
                 dialed_spots.entry(underlying.clone()).or_insert(*paise);
             }
             dialed_centres::save_if_grown(&today_date, &dialed_spots, &mut centres_saved);
-            crate::contract_coverage::note_attempt(&contracts.instruments, &sent_contracts);
+            crate::contract_coverage::note_attempt(&contracts, &sent_contracts);
         }
 
         // ---- the BOUND on chasing an outstanding depth socket --------------
@@ -14758,15 +14741,15 @@ async fn attach_depth_when_available(
             let unsettled = !pending_topups.is_empty() || (late_owed > 0 && free_slots);
             let settling = late_settle.keep_waiting(unsettled, late_progress, Instant::now());
             let chasing = contracts.underlyings_without_spot > 0
-                && ist_second_of_day_now() < late_chase_until(attach_started_ist);
-            if !(chasing || settling) || is_last_attempt(ist_second_of_day_now()) {
+                && clock.now() < late_chase_until(attach_started_ist);
+            if !(chasing || settling) || is_last_attempt(clock.now()) {
                 let contracts_not_subscribed = record_contracts_not_subscribed(
                     &contracts.instruments,
                     &sent_contracts,
                     &pending_topups,
                     late_owed,
                 );
-                save_contract_names(&contracts.instruments, &sent_contracts, &pending_topups);
+                save_contract_names(&contracts, &sent_contracts, &pending_topups);
                 info!(
                     attempts,
                     late_topped_up,
@@ -14825,7 +14808,7 @@ async fn attach_depth_when_available(
         // price, slow the rest of the day. Re-read per iteration, never
         // hoisted: this loop crosses 09:15.
         tokio::time::sleep(std::time::Duration::from_secs(attach_retry_secs(
-            ist_second_of_day_now(),
+            clock.now(),
             attach_started_ist,
             contracts.underlyings_without_spot,
         )))
@@ -16659,6 +16642,7 @@ fn replay_pace_after_flush(
 /// exactly as before. `None` is chosen inside the capture window, where a
 /// second spent waiting is a second the sockets are not dialled
 /// (`wal_replay_pace_until`).
+#[deny(clippy::arithmetic_side_effects)]
 pub fn refold_wal_frames(
     ingest: &mut LiveIngest,
     frames: &[(u64, i64, WalEndpoint, bytes::Bytes)],
@@ -16834,7 +16818,8 @@ pub fn refold_wal_frames(
     let ist_now_secs = chrono::Utc::now().timestamp().saturating_add(i64::from(
         tickvault_common::constants::IST_UTC_OFFSET_SECONDS,
     ));
-    let ist_day_start_secs = u32::try_from(ist_now_secs.max(0) / 86_400 * 86_400).unwrap_or(0);
+    let ist_day_start = ist_now_secs.saturating_sub(ist_now_secs.rem_euclid(86_400));
+    let ist_day_start_secs = u32::try_from(ist_day_start).unwrap_or(0);
     ingest
         .aggregator
         .seed_watermark_at_least(ist_day_start_secs);
@@ -16861,7 +16846,7 @@ pub fn refold_wal_frames(
                 out.gaps_marked = out.gaps_marked.saturating_add(1);
                 gap_marked_here = true;
             }
-            gap_cursor += 1;
+            gap_cursor = gap_cursor.saturating_add(1);
         }
         // Live audit F2/F5/F6 review (2026-10-29): a frame RECEIVED before
         // the market-data floor (the fresh-start reset's cutoff) is from
@@ -21128,9 +21113,9 @@ mod tests {
             body.contains(concat!(
                 "record_contract_give_up();\n            }\n",
                 "            // Audit D3b"
-            )) && body.contains("            if widen.is_some() {\n                widen_only = true;\n                continue;"),
+            )) && body.contains("            if widen.is_some() || !contracts_done {\n                widen_only = true;\n                continue;"),
             "the give-up arm must page on time, then keep a session that is still waiting \
-             for today's list running for it instead of returning"
+             for today's list or contract file running for it instead of returning"
         );
     }
     /// The defect this exists to pin (2026-09-01): a chunk the socket only
@@ -30084,6 +30069,8 @@ mod contract_attach_tests;
 
 #[cfg(test)]
 mod frame_tally_tests;
+#[cfg(test)]
+mod random_walk_tests;
 #[cfg(test)]
 mod tick_quotes_route_tests;
 

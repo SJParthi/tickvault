@@ -112,6 +112,11 @@ const REVIEWED_WARN_SITES: &[(&str, &str, &str)] = &[
         "but the day marker could not be saved",
         "retried marker-only and paged on xverify_failed after the last attempt (no-rest rule section 12.15.7)",
     ),
+    (
+        "crates/app/src/restart_holding.rs",
+        "are still in spill files",
+        "no write failed: a look-back that reads stored prices says that some still wait in a spill file; the spill replay owns those rows and reports its own failures as error!, and paper trades only",
+    ),
     // Recovery review, 2026-10-31: retain the original 51e/51f/51g retry
     // warnings under no-rest sections 12.15.13-15 and the existing daily
     // xverify_failed page policy. Each entry identifies one live call site.

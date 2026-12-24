@@ -45,6 +45,13 @@
 //! (`TICK-CONSERVE-01`), log only: no CloudWatch filter, no EMF name, no
 //! alarm, no Telegram (Dhan noise lock).
 //!
+//! When those reads end without an answer from the database
+//! ([`waits_for_database`]), the row is written as it stands and the same three
+//! reads are made again every [`TICK_CONSERVATION_RECHECK_SPACING_SECS`] until
+//! they answer or [`TICK_CONSERVATION_RECHECK_UNTIL_SECS_OF_DAY_IST`] passes. The
+//! answer is a SECOND row of the day: `ts` is the check's instant and part of
+//! the key, so the newest row of a day is the one that counts.
+//!
 //! When every archived partition of the day is gone from the table and its
 //! receipt states its rows, those rows are added to the count and the day is
 //! judged (`archived_rows`, 2026-12-24).
@@ -96,6 +103,8 @@ mod archived_rows;
 mod open_socket_gaps;
 mod restart_rows;
 
+pub(crate) use restart_rows::day_row_missing;
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -110,9 +119,11 @@ use tickvault_common::constants::{
 use tickvault_common::error_code::ErrorCode;
 use tickvault_common::feed::Feed;
 use tickvault_common::trading_calendar::TradingCalendar;
-use tickvault_storage::feed_gap_audit_persistence::FeedGapRow;
+use tickvault_storage::feed_gap_audit_persistence::{FEED_GAP_AUDIT_TABLE, FeedGapRow};
+use tickvault_storage::ilp_overflow::{count_given_up_rows, register_given_up_rows};
 use tickvault_storage::tick_conservation_audit_persistence::{
-    AuditReceiptWrite, TickConservationRow, write_or_queue_tick_conservation_row,
+    AuditReceiptWrite, TICK_CONSERVATION_AUDIT_TABLE, TickConservationRow,
+    write_or_queue_tick_conservation_row,
 };
 use tickvault_storage::tick_conservation_ledger::TickConservationLedger;
 
@@ -128,6 +139,12 @@ pub const TICK_CONSERVATION_MAX_READS: u32 = 3;
 
 /// Seconds between count attempts (WAL apply lag can hold rows back).
 pub const TICK_CONSERVATION_READ_SPACING_SECS: u64 = 120;
+
+/// Seconds between two looks at a day the database could not answer for yet.
+pub const TICK_CONSERVATION_RECHECK_SPACING_SECS: u64 = 600;
+
+/// No further look starts after 23:00 IST, so the last one ends that day.
+pub const TICK_CONSERVATION_RECHECK_UNTIL_SECS_OF_DAY_IST: u32 = 23 * 3_600;
 
 /// Timeout on one count query.
 pub const TICK_COUNT_QUERY_TIMEOUT_SECS: u64 = 30;
@@ -327,6 +344,10 @@ pub fn spawn_tick_conservation(
     process_start_ist_nanos: i64,
     previous_receipt_utc_nanos: Option<i64>,
 ) -> tokio::task::JoinHandle<()> {
+    // The day's decode counts of an earlier process come back here.
+    tickvault_storage::decode_day_file::start_decode_day_file(
+        tickvault_storage::decode_day_file::DECODE_DAY_FILE_PATH.into(),
+    );
     spawn_tick_conservation_with_clock(
         questdb,
         calendar,
@@ -360,6 +381,9 @@ pub fn spawn_tick_conservation_with_clock<C>(
 where
     C: Fn() -> i64 + Send + Sync + 'static,
 {
+    for table in [FEED_GAP_AUDIT_TABLE, TICK_CONSERVATION_AUDIT_TABLE] {
+        register_given_up_rows(table);
+    }
     tokio::spawn(async move {
         let down_row = write_process_down_row(
             &questdb,
@@ -538,16 +562,19 @@ async fn write_down_row(questdb: &QuestDbConfig, row: &FeedGapRow) {
             connection_index = row.connection_index,
             "feed_gap_audit: downtime around this boot was recorded"
         ),
-        Err((attempts, err)) => error!(
-            code = ErrorCode::StorageGap03AuditWriteFailed.code_str(),
-            stage = "process_down_gap_row",
-            attempts,
-            down_secs = row.down_secs(),
-            reason = row.reason,
-            connection_index = row.connection_index,
-            ?err,
-            "feed_gap_audit: a downtime row for this boot was not written after retries"
-        ),
+        Err((attempts, err)) => {
+            error!(
+                code = ErrorCode::StorageGap03AuditWriteFailed.code_str(),
+                stage = "process_down_gap_row",
+                attempts,
+                down_secs = row.down_secs(),
+                reason = row.reason,
+                connection_index = row.connection_index,
+                ?err,
+                "feed_gap_audit: a downtime row for this boot was not written after retries"
+            );
+            count_given_up_rows(FEED_GAP_AUDIT_TABLE, 1);
+        }
     }
 }
 
@@ -572,12 +599,21 @@ async fn run_daily_checks(
             (session_day, today, secs_until_check(secs_of_day(now_ist)))
         {
             tokio::time::sleep(Duration::from_secs(wait)).await;
-            run_one_check(
+            let reason = run_one_check(
                 questdb,
                 day,
                 now_ist,
                 process_start_ist_nanos,
                 now_utc_nanos,
+            )
+            .await;
+            recheck_until_answered(
+                questdb,
+                day,
+                now_ist,
+                process_start_ist_nanos,
+                now_utc_nanos,
+                reason,
             )
             .await;
         } else if let (true, Some(day)) = (session_day, today)
@@ -683,6 +719,21 @@ async fn archive_coverage(day: NaiveDate, questdb: &QuestDbConfig) -> ArchiveCov
     }
 }
 
+/// Tick rows of `day` that disk pressure copied to the cold bucket and then
+/// dropped here, from the archive receipts; 0 when nothing was archived, `None`
+/// when the receipts cannot be read or do not add up. The daily scorecard adds
+/// them to its count. Read it AFTER the hot counts (see [`archive_coverage`]).
+pub(crate) async fn rows_dropped_after_archive(
+    day: NaiveDate,
+    questdb: &QuestDbConfig,
+) -> Option<u64> {
+    match archive_coverage(day, questdb).await {
+        ArchiveCoverage::HotOnly => Some(0),
+        ArchiveCoverage::VerifiedPartition => archived_rows::moved_rows(day, questdb).await,
+        ArchiveCoverage::Unknown => None,
+    }
+}
+
 // More cold Dhan rows can only increase the database side. An already
 // observed hot excess remains an independently demonstrated mismatch.
 fn needs_storage_evidence(i: ConservationInputs) -> bool {
@@ -749,18 +800,100 @@ fn rows_the_database_should_hold(ledger: &TickConservationLedger, day: i64) -> u
         .saturating_sub(ledger.kept_in_raw_rows_on(day))
 }
 
+/// What the reads of one look ended with.
+struct Compared {
+    inputs: ConservationInputs,
+    verdict: ConservationVerdict,
+    reason: &'static str,
+    reads: u32,
+}
+
+/// Whether `reason` says the database (or its archive record) could not be
+/// read as it stands, so a later look can still judge the day. Pure, O(1).
+fn waits_for_database(reason: &str) -> bool {
+    matches!(
+        reason,
+        "count_unreadable"
+            | "destination_wal_unverified"
+            | "admissions_changed"
+            | "archive_coverage_unknown"
+    )
+}
+
+/// One look at `day`, written and logged. Returns why it ended as it did.
 async fn run_one_check(
     questdb: &QuestDbConfig,
     day: NaiveDate,
     day_ist_nanos: i64,
     process_start_ist_nanos: i64,
     now_utc_nanos: &impl Fn() -> i64,
+) -> &'static str {
+    let look = compare(questdb, day, day_ist_nanos, process_start_ist_nanos).await;
+    let reason = look.reason;
+    record(
+        questdb,
+        look,
+        day_ist_nanos,
+        process_start_ist_nanos,
+        now_utc_nanos,
+    )
+    .await;
+    reason
+}
+
+/// Looks again while the day still waits for the database, and writes the
+/// first look that no longer does. This process alone holds the exact accepted
+/// count, so a day it gives up on is never compared again. A few queries every
+/// [`TICK_CONSERVATION_RECHECK_SPACING_SECS`] on the daily task.
+async fn recheck_until_answered(
+    questdb: &QuestDbConfig,
+    day: NaiveDate,
+    day_ist_nanos: i64,
+    process_start_ist_nanos: i64,
+    now_utc_nanos: &impl Fn() -> i64,
+    mut reason: &'static str,
 ) {
+    while waits_for_database(reason) {
+        tokio::time::sleep(Duration::from_secs(TICK_CONSERVATION_RECHECK_SPACING_SECS)).await;
+        let now_ist = now_utc_nanos().saturating_add(IST_UTC_OFFSET_NANOS);
+        if ist_date_of(now_ist) != Some(day)
+            || secs_of_day(now_ist) >= TICK_CONSERVATION_RECHECK_UNTIL_SECS_OF_DAY_IST
+        {
+            warn!(
+                %day,
+                reason,
+                "tick conservation: the database could not be counted all evening; the day \
+                 stays unverified"
+            );
+            return;
+        }
+        let look = compare(questdb, day, day_ist_nanos, process_start_ist_nanos).await;
+        reason = look.reason;
+        if !waits_for_database(reason) {
+            record(
+                questdb,
+                look,
+                day_ist_nanos,
+                process_start_ist_nanos,
+                now_utc_nanos,
+            )
+            .await;
+        }
+    }
+}
+
+/// Reads and judges the day, at most [`TICK_CONSERVATION_MAX_READS`] times.
+async fn compare(
+    questdb: &QuestDbConfig,
+    day: NaiveDate,
+    day_ist_nanos: i64,
+    process_start_ist_nanos: i64,
+) -> Compared {
     let ledger = tickvault_storage::tick_conservation_ledger::ledger();
     let ledger_day = TickConservationLedger::ist_day_of(day_ist_nanos);
     let full_coverage = process_covers_day(process_start_ist_nanos, day_ist_nanos);
     let mut reads = 0_u32;
-    let (inputs, verdict, reason) = loop {
+    loop {
         reads += 1;
         let accepted_rows = rows_the_database_should_hold(ledger, ledger_day);
         let not_landed_rows = ledger.rows_not_landed();
@@ -819,10 +952,33 @@ async fn run_one_check(
             )
             || reason == "no_rows";
         if settled || reads >= TICK_CONSERVATION_MAX_READS {
-            break (inputs, verdict, reason);
+            return Compared {
+                inputs,
+                verdict,
+                reason,
+                reads,
+            };
         }
         tokio::time::sleep(Duration::from_secs(TICK_CONSERVATION_READ_SPACING_SECS)).await;
-    };
+    }
+}
+
+/// Writes one look's row and logs its verdict.
+async fn record(
+    questdb: &QuestDbConfig,
+    look: Compared,
+    day_ist_nanos: i64,
+    process_start_ist_nanos: i64,
+    now_utc_nanos: &impl Fn() -> i64,
+) {
+    let Compared {
+        inputs,
+        verdict,
+        reason,
+        reads,
+    } = look;
+    let ledger = tickvault_storage::tick_conservation_ledger::ledger();
+    let ledger_day = TickConservationLedger::ist_day_of(day_ist_nanos);
     let checked_at = now_utc_nanos().saturating_add(IST_UTC_OFFSET_NANOS);
     let row = TickConservationRow {
         checked_at_ist_nanos: checked_at,
@@ -931,6 +1087,7 @@ async fn persist<'a, F>(
                         ?row,
                         "daily receipt retry window ended with no confirmed database or journal copy"
                     );
+                    count_given_up_rows(TICK_CONSERVATION_AUDIT_TABLE, 1);
                     return;
                 }
                 // A write already in flight can have published its journal. Let it
@@ -1328,6 +1485,29 @@ mod tests {
         }
     }
 
+    /// Only an answer the database could not give is looked for again; a
+    /// judged day, an empty one and counted losses are not.
+    #[test]
+    fn test_waits_for_database_is_only_the_unanswered_reasons() {
+        for (i, waits) in [
+            (inputs(10, 0, None), true),
+            (inputs(10, 0, Some(10)), false),
+            (inputs(10, 0, Some(9)), false),
+            (inputs(10, 1, Some(9)), false),
+            (inputs(0, 0, Some(0)), false),
+        ] {
+            assert_eq!(waits_for_database(classify(i).1), waits, "{i:?}");
+        }
+        assert!(waits_for_database("destination_wal_unverified"));
+        assert!(waits_for_database("admissions_changed"));
+        assert!(!waits_for_database("archived_partition"));
+        // The last look, its three reads included, ends before midnight.
+        let longest = TICK_CONSERVATION_RECHECK_SPACING_SECS
+            + u64::from(TICK_CONSERVATION_MAX_READS)
+                * (TICK_CONSERVATION_READ_SPACING_SECS + 8 * TICK_COUNT_QUERY_TIMEOUT_SECS);
+        assert!(u64::from(TICK_CONSERVATION_RECHECK_UNTIL_SECS_OF_DAY_IST) + longest < 86_400);
+    }
+
     #[test]
     fn test_classify_zero_baseline_is_unverified_not_match() {
         assert_eq!(
@@ -1499,6 +1679,9 @@ mod tests {
         let body = &prod[outer..inner];
         assert!(body.contains("spawn_tick_conservation_with_clock("));
         assert!(body.contains("wall_now_utc_nanos,"));
+        // Production keeps the day's decode counts across a restart.
+        assert!(body.contains("start_decode_day_file("));
+        assert!(body.contains("DECODE_DAY_FILE_PATH.into(),"));
         assert!(prod.contains("chrono::Utc::now().timestamp_nanos_opt()"));
         assert!(wall_now_utc_nanos() > 1_700_000_000_000_000_000);
         // The wall-clock fn must not share the clock parameter's name, or a

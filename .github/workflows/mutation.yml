@@ -89,16 +89,22 @@ jobs:
   # symbols (`CARGO_PROFILE_DEV_DEBUG: "0"`), and switched to pinned
   # `cargo-nextest@0.9.148` (`--test-tool=nextest`, `--timeout=180`) after
   # live run 49364875067 hit the 350-minute shard timeout.
+  # 2026-12-24: 32 -> 96 weekly shards. Run 50778422657 (21 Dec) gave each
+  # shard 453 mutants; 22 of 32 were killed at 350 minutes, and one that
+  # finished took 334. A third of the work per shard leaves room.
+  # `max-parallel` keeps the sweep off some of the account's 20 runners, so a
+  # pull request's own checks still start while it runs.
   mutants:
     name: "Mutation Testing (critical crates, shard ${{ matrix.shard }})"
     runs-on: ubuntu-latest
     timeout-minutes: ${{ (github.event_name == 'push' || inputs.changed_lines_only) && 60 || 350 }}
     strategy:
       fail-fast: false
+      max-parallel: 14
       matrix:
-        shard: ${{ (github.event_name == 'push' || inputs.changed_lines_only) && fromJSON('[0]') || fromJSON('[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31]') }}
+        shard: ${{ (github.event_name == 'push' || inputs.changed_lines_only) && fromJSON('[0]') || fromJSON('[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95]') }}
     env:
-      MUTATION_SHARDS: ${{ (github.event_name == 'push' || inputs.changed_lines_only) && 1 || 32 }}
+      MUTATION_SHARDS: ${{ (github.event_name == 'push' || inputs.changed_lines_only) && 1 || 96 }}
       CHANGED_LINES_ONLY: ${{ github.event_name == 'push' || inputs.changed_lines_only }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -116,7 +122,7 @@ jobs:
       - name: Install cargo-mutants
         uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # cargo-mutants
         with:
-          tool: cargo-mutants
+          tool: cargo-mutants@27.1.0
 
       - name: Install cargo-nextest
         uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2
@@ -172,7 +178,8 @@ jobs:
         # green with ZERO mutants tested after `--test-threads` became an
         # unrecognized top-level flag. Wave-29 switched to `--test-tool=nextest`
         # + `--timeout=180` + `CARGO_PROFILE_DEV_DEBUG: "0"` across 32 shards so
-        # weekly runs complete well inside the 350-minute job timeout.
+        # weekly runs complete well inside the 350-minute job timeout
+        # (they did not: 96 shards since 2026-12-24, see the job comment).
         #
         # `--in-place` (2026-10-04): by default cargo-mutants copies the tree
         # into a scratch directory WITHOUT `.git`, so every guard test that

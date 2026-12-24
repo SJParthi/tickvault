@@ -33,9 +33,6 @@ const UNVERSIONED_INSTALL_BUDGET: &[(&str, usize)] = &[
     // "install: cargo install …" hints in `echo` lines of the local hooks.
     (".claude/hooks/pre-commit-gate.sh", 1),
     (".claude/hooks/pre-push-gate.sh", 1),
-    (".github/workflows/fuzz.yml", 1),     // tool: cargo-fuzz
-    (".github/workflows/mutation.yml", 1), // tool: cargo-mutants
-    (".github/workflows/safety.yml", 1),   // tool: cargo-careful
     // `cargo install "$cargo_name"` (the name list carries no versions) and
     // its "install manually" hint.
     ("scripts/bootstrap.sh", 2),

@@ -49,6 +49,16 @@ fn repo_root() -> PathBuf {
 /// This list may SHRINK freely. Growing it is a deliberate edit, in the same
 /// change, with the reason visible to a reviewer.
 const ALLOWED_IGNORED: &[(&str, &str)] = &[
+    // Added 2026-12-24: the deploy's put-back against a REAL systemd (start
+    // limit, reset-failed, Type=notify, OnFailure=). It writes to /opt, /etc
+    // and /var/lib and starts services as root, so it cannot run on a
+    // developer machine or in the per-crate job; outside a fresh GitHub runner
+    // it FAILS rather than skips. The weekly chaos lane (`chaos-nightly.yml`,
+    // step "Deploy put-back vs a real systemd") runs it.
+    (
+        "crates/app/tests/deploy_real_systemd.rs",
+        "crash_loop_is_ended_by_the_deploy_and_later_by_the_helper_on_a_real_systemd",
+    ),
     // Added 2026-11-17 with the silence arm slot cells: two wall-clock
     // measurement harnesses. One times the 30 s silence arm at 20,000
     // instruments with the probe and with the slot cells; the other compares
@@ -76,6 +86,19 @@ const ALLOWED_IGNORED: &[(&str, &str)] = &[
     (
         "crates/storage/tests/questdb_dropped_partition_probe.rs",
         "dropped_wal_partition_recreated_on_insert",
+    ),
+    // Added 2026-12-24: ticks, books and candles written while the REAL
+    // QuestDB is paused and killed. It needs the Docker compose stack and
+    // kills its database, so it cannot gate a PR; the weekly chaos lane
+    // (`chaos-nightly.yml`, `--test 'chaos_*' -- --include-ignored`) runs it
+    // with TV_QDB_REAL_REQUIRED=1, which turns a missing stack into a failure.
+    // The same faults against a stand-in server run on every PR
+    // (`crates/storage/src/{tick,depth}_questdb_down_chaos_tests.rs`). Run it with:
+    //
+    //   TV_QDB_REAL_HTTP=127.0.0.1:9000 TV_QDB_REAL_REQUIRED=1 cargo test -p tickvault-storage --test chaos_questdb_kill_mid_write -- --ignored --nocapture
+    (
+        "crates/storage/tests/chaos_questdb_kill_mid_write.rs",
+        "chaos_a_real_questdb_killed_in_the_middle_of_writes_loses_and_doubles_no_row",
     ),
     // 2026-11-02: the two evening-state defect tests now run unignored.
     // Added 2026-11-07 with plan item TG-4 (2026-11-06 archiver incident):
@@ -382,6 +405,13 @@ const ALLOWED_IGNORED: &[(&str, &str)] = &[
     (
         "crates/core/tests/chaos_cascade_triple_failure.rs",
         "cascade_01_wal_capture_survives_a_real_questdb_pause_live_docker",
+    ),
+    // 2026-12-24: pauses the real QuestDB container under the live writers.
+    // The weekly `chaos-nightly.yml` run includes it and fails it when the
+    // stack is missing (`TV_QDB_REAL_REQUIRED=1`).
+    (
+        "crates/storage/tests/chaos_questdb_pause_rows.rs",
+        "every_row_written_across_a_real_questdb_pause_lands_exactly_once",
     ),
     // Added 2026-09-03 with the streaming spill-replay repair it proves.
     //

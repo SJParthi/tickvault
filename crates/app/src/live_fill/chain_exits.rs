@@ -41,7 +41,10 @@ const RETRY_REASONS: [&str; 4] = [
 #[derive(Debug, Default)]
 pub(super) struct ExitLink {
     watch: Option<Box<ExitWatch>>,
+    /// With the day's own clock times ([`Self::set_times`]).
     config: Option<LiveFillExitWatchConfig>,
+    /// As it was handed in.
+    base: Option<LiveFillExitWatchConfig>,
     /// Set while a watched exit goes through `decide`.
     pub(super) tag: Option<ExitTag>,
     /// The last refusal `decide` wrote, `None` when it held the order.
@@ -67,6 +70,23 @@ impl ExitLink {
 impl ExitLink {
     pub(super) fn config(&self) -> Option<LiveFillExitWatchConfig> {
         self.config
+    }
+
+    /// The config as it was handed in, for another day's chain.
+    pub(super) fn base(&self) -> Option<LiveFillExitWatchConfig> {
+        self.base
+    }
+
+    /// Works `times` out from the config that was handed in and uses them:
+    /// a special day squares off before its own end, not at 15:10. Cold.
+    pub(super) fn set_times(
+        &mut self,
+        times: impl FnOnce(LiveFillExitWatchConfig) -> LiveFillExitWatchConfig,
+    ) {
+        self.config = self.base.map(times);
+        if let (Some(w), Some(c)) = (self.watch.as_mut(), self.config) {
+            w.set_times(c);
+        }
     }
 
     pub(super) fn clear(&mut self) {
@@ -157,7 +177,10 @@ impl<E: StrategyEngine> LiveFillChain<E> {
             self.setup.universe.len(),
             self.params.max_fill_seconds,
         )));
-        self.exits.config = Some(config);
+        self.exits.base = Some(config);
+        let day = self.day;
+        self.exits
+            .set_times(|c| super::super::special_day_gate::exit_times_for(c, day));
         Ok(())
     }
 
@@ -308,10 +331,12 @@ impl<E: StrategyEngine> LiveFillChain<E> {
             Finished::Filled {
                 summary,
                 beyond_limit_qty,
+                beyond_limit_seconds,
                 ..
             } => w.exit_window_ended(
                 order.key_index,
                 *beyond_limit_qty == 0
+                    && !*beyond_limit_seconds
                     && summary.filled_qty < u64::from(order.meta.lot_size.max(1)),
             ),
             // No traded second at all, or nothing the model could price.

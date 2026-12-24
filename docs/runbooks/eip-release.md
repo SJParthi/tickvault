@@ -183,7 +183,7 @@ One change, applied after a close:
 | the waste-check exemption | `kept_eip_quiet_until`, `waste-check-lambda.tf` |
 | `EXPECTED_EIP` | `.github/workflows/downsize-instance.yml` |
 | the `rotate-ip` action and its guards | `.github/workflows/aws-control.yml` |
-| the `network/static-ip` seed | `scripts/aws-seed-ssm-parameters.sh` |
+| the `network/static-ip` seed | `crates/app/src/bin/tv_secrets.rs` |
 | `deploy_eip_is_enabled_by_default` and its neighbours | `crates/storage/tests/aws_deploy_safety_guard.rs` |
 
 `scripts/aws-autopilot.sh` passes with any public address, and

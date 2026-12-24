@@ -1,13 +1,15 @@
 //! The once-a-day after-close run of the contract name repair
 //! ([`tickvault_storage::contract_name_repair`]).
 //!
-//! After the close (from [`REPAIR_START_SECS_OF_DAY_IST`], 15:45 IST) the
+//! After the close (from [`REPAIR_START_SECS_OF_DAY_IST`], 15:50 IST) the
 //! task repairs every day from today back [`REPAIR_LOOKBACK_DAYS`] days whose
 //! contract files are still on disk: rows of feed `dhan` that carry no
 //! `contract` get the name that day's files give them. It runs once per IST
 //! day per process, and up to [`REPAIR_MAX_ATTEMPTS_PER_DAY`] times when a
 //! run hits a failure; a boot after the close (the after-close deploy) runs it
-//! after [`REPAIR_BOOT_GRACE_SECS`].
+//! after [`REPAIR_BOOT_GRACE_SECS`]. On a Muhurat date it starts no earlier than
+//! five minutes after that session ends. A look at which QuestDB does not answer
+//! is not a run: the next one tries again, until the Brutex export stops waiting.
 //!
 //! Why after the close: nothing writes the live tables then, so the repair
 //! cannot race a live write, and the INSERT … SELECT it runs (one per table
@@ -43,15 +45,20 @@ use std::time::Duration;
 use tracing::{info, warn};
 
 use tickvault_common::config::QuestDbConfig;
+use tickvault_common::market_hours::installed_muhurat_session_secs;
 use tickvault_storage::contract_name_repair::{
     CONTRACT_NAME_REPAIR_REQUEST_TIMEOUT_SECS, NameRow, RepairDayTally, begin_repair_run,
     blank_rows_left, repair_contract_names_for_day,
 };
 
+/// How long after a session's last write the repair starts, so its final
+/// writes have landed.
+const REPAIR_AFTER_SESSION_SECS: u32 = 300;
+
 /// Earliest IST second-of-day the repair runs: five minutes after the last
-/// tick is persisted (15:40), so the close's final writes have landed.
+/// tick is persisted (15:45).
 pub const REPAIR_START_SECS_OF_DAY_IST: u32 =
-    tickvault_common::constants::TICK_PERSIST_END_SECS_OF_DAY_IST + 300;
+    tickvault_common::constants::TICK_PERSIST_END_SECS_OF_DAY_IST + REPAIR_AFTER_SESSION_SECS;
 
 /// Days before today the repair also covers. Contract files are kept seven
 /// days (`ARTIFACT_RETENTION_DAYS`), so a day older than this has no names to
@@ -72,6 +79,9 @@ pub const REPAIR_MAX_ATTEMPTS_PER_DAY: u32 = 3;
 
 /// How often the task checks whether today's run is due.
 const REPAIR_CHECK_INTERVAL_SECS: u64 = 600;
+
+/// Bound on the one question asked before a run: does QuestDB answer.
+const DATABASE_PROBE_TIMEOUT_SECS: u64 = 10;
 
 /// What this process has done today.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -285,11 +295,49 @@ pub fn repair_state_for(day: chrono::NaiveDate, after_midnight: bool) -> RepairD
     }
 }
 
-/// `true` when the repair should run now: after the close, and today has
-/// neither finished nor used up [`REPAIR_MAX_ATTEMPTS_PER_DAY`].
+/// When today's repair may start: [`REPAIR_START_SECS_OF_DAY_IST`], and on a
+/// Muhurat date no earlier than five minutes after that session ends. An
+/// earlier run would find no blank name, end the day clean, and leave the
+/// evening's blank names to be sealed. Pure, O(1).
+fn repair_start_secs(muhurat_end_secs: Option<u32>) -> u32 {
+    muhurat_end_secs.map_or(REPAIR_START_SECS_OF_DAY_IST, |end| {
+        end.saturating_add(REPAIR_AFTER_SESSION_SECS)
+            .max(REPAIR_START_SECS_OF_DAY_IST)
+    })
+}
+
+/// Until when a run waits for a QuestDB that does not answer: the export's
+/// soft wait, counted from the repair's start (the export's window opens
+/// within minutes of it). After that a run is made and counted whatever the
+/// answer, so a database that never comes back still ends the day. Pure, O(1).
+fn database_wait_ends_secs(muhurat_end_secs: Option<u32>) -> u32 {
+    repair_start_secs(muhurat_end_secs)
+        .saturating_add(crate::brutex_export_boot::EXPORT_SOFT_WAIT_SECS)
+}
+
+/// Whether QuestDB answers one trivial statement within
+/// [`DATABASE_PROBE_TIMEOUT_SECS`]. Cold, at most once per check.
+async fn database_answers(client: &reqwest::Client, url: &str) -> bool {
+    client
+        .get(url)
+        .query(&[("query", "select 1")])
+        .timeout(Duration::from_secs(DATABASE_PROBE_TIMEOUT_SECS))
+        .send()
+        .await
+        .is_ok_and(|response| response.status().is_success())
+}
+
+/// `true` when the repair should run now: today's session is over
+/// (`muhurat_end_secs` on a Muhurat date), and today has neither finished nor
+/// used up [`REPAIR_MAX_ATTEMPTS_PER_DAY`].
 #[must_use]
-pub fn repair_is_due(secs_of_day_ist: u32, today: &str, state: &RepairRunState) -> bool {
-    if secs_of_day_ist < REPAIR_START_SECS_OF_DAY_IST {
+pub fn repair_is_due(
+    secs_of_day_ist: u32,
+    today: &str,
+    state: &RepairRunState,
+    muhurat_end_secs: Option<u32>,
+) -> bool {
+    if secs_of_day_ist < repair_start_secs(muhurat_end_secs) {
         return false;
     }
     if state.day.as_deref() != Some(today) {
@@ -543,9 +591,25 @@ pub async fn run_contract_name_repair_loop(config: QuestDbConfig) {
         }
         let today = crate::dhan_universe::today_ist_date();
         let now = tickvault_common::market_hours::now_ist_secs_of_day();
+        let muhurat_end = today
+            .parse::<chrono::NaiveDate>()
+            .ok()
+            .and_then(installed_muhurat_session_secs)
+            .map(|(_, end)| end);
         if let Some(client) = client.as_ref()
-            && repair_is_due(now, &today, &state)
+            && repair_is_due(now, &today, &state, muhurat_end)
         {
+            // A run no database answered is not one of the day's three: they
+            // were used up in 20 minutes, and the day was then sealed with
+            // blank names although the database came back.
+            if now < database_wait_ends_secs(muhurat_end) && !database_answers(client, &url).await {
+                warn!(
+                    "contract name repair: QuestDB does not answer; trying again at the next \
+                     check, not counted as a run"
+                );
+                tokio::time::sleep(Duration::from_secs(REPAIR_CHECK_INTERVAL_SECS)).await;
+                continue;
+            }
             // 2026-11-15 review: an earlier process's end of today must not
             // stand while this process reruns today's repair.
             if state.day.as_deref() != Some(today.as_str()) {
@@ -577,13 +641,69 @@ mod tests {
     fn test_repair_is_due_only_after_the_close_and_once_a_day() {
         let close = REPAIR_START_SECS_OF_DAY_IST;
         let fresh = RepairRunState::default();
-        assert!(!repair_is_due(close - 1, "2026-10-12", &fresh));
-        assert!(repair_is_due(close, "2026-10-12", &fresh));
+        assert!(!repair_is_due(close - 1, "2026-10-12", &fresh, None));
+        assert!(repair_is_due(close, "2026-10-12", &fresh, None));
         let mut done = RepairRunState::default();
         done.record("2026-10-09", 0);
-        assert!(repair_is_due(close + 3600, "2026-10-12", &done));
+        assert!(repair_is_due(close + 3600, "2026-10-12", &done, None));
         done.record("2026-10-12", 0);
-        assert!(!repair_is_due(close + 3600, "2026-10-12", &done));
+        assert!(!repair_is_due(close + 3600, "2026-10-12", &done, None));
+    }
+
+    /// Regression (2026-12-24): for an evening session the repair ran and ended
+    /// the day clean before the session began.
+    #[test]
+    fn test_repair_waits_for_an_evening_muhurat_session_to_end() {
+        let fresh = RepairRunState::default();
+        let end = Some(19 * 3_600 + 15 * 60);
+        let due = |h: u32, m: u32| repair_is_due(h * 3_600 + m * 60, "2027-10-29", &fresh, end);
+        assert!(!due(15, 50) && !due(17, 45) && !due(19, 19));
+        assert!(due(19, 20));
+        // An afternoon session ends before the ordinary start, which stands.
+        assert_eq!(
+            repair_start_secs(Some(15 * 3_600 + 40 * 60)),
+            REPAIR_START_SECS_OF_DAY_IST
+        );
+        assert_eq!(repair_start_secs(None), REPAIR_START_SECS_OF_DAY_IST);
+    }
+
+    /// Regression (2026-12-24): three runs against a database that was down
+    /// used up the day in 20 minutes.
+    #[tokio::test]
+    async fn test_a_database_that_does_not_answer_is_waited_for() {
+        // Nothing listens on the discard port.
+        let client = tickvault_storage::http_client::build_probe_client(5).expect("client");
+        assert!(!database_answers(&client, "http://127.0.0.1:9/exec").await);
+        // One that answers is not waited for; one that refuses is.
+        for (status, answers) in [("200 OK", true), ("503 Service Unavailable", false)] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            let url = format!("http://{}/exec", listener.local_addr().expect("address"));
+            let server = std::thread::spawn(move || {
+                use std::io::{Read as _, Write as _};
+                let (mut stream, _) = listener.accept().expect("accept");
+                let mut request = [0_u8; 1_024];
+                let read = stream.read(&mut request).expect("read");
+                let reply =
+                    format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                stream.write_all(reply.as_bytes()).expect("reply");
+                String::from_utf8_lossy(&request[..read]).into_owned()
+            });
+            assert_eq!(database_answers(&client, &url).await, answers, "{status}");
+            let request = server.join().expect("server");
+            assert!(request.starts_with("GET /exec?query=select"), "{request}");
+        }
+        // The wait covers the hour of the finding and still ends the same
+        // evening, before the export stops treating the day as today.
+        for end in [None, Some(19 * 3_600 + 15 * 60)] {
+            let waits = database_wait_ends_secs(end) - repair_start_secs(end);
+            assert_eq!(waits, crate::brutex_export_boot::EXPORT_SOFT_WAIT_SECS);
+            assert!(u64::from(waits) > 3 * REPAIR_CHECK_INTERVAL_SECS + 3_600);
+            assert!(
+                u64::from(waits)
+                    + u64::from(REPAIR_MAX_ATTEMPTS_PER_DAY) * REPAIR_CHECK_INTERVAL_SECS
+                    < u64::from(crate::brutex_export_boot::EXPORT_GIVE_UP_AFTER_SECS)
+            );
+        }
     }
 
     #[test]
@@ -592,17 +712,20 @@ mod tests {
         let close = REPAIR_START_SECS_OF_DAY_IST;
         let mut state = RepairRunState::default();
         for attempt in 1..=REPAIR_MAX_ATTEMPTS_PER_DAY {
-            assert!(repair_is_due(close, "2026-10-12", &state), "{attempt}");
+            assert!(
+                repair_is_due(close, "2026-10-12", &state, None),
+                "{attempt}"
+            );
             state.record("2026-10-12", 1);
         }
-        assert!(!repair_is_due(close, "2026-10-12", &state));
+        assert!(!repair_is_due(close, "2026-10-12", &state, None));
         // A new day starts over.
-        assert!(repair_is_due(close, "2026-10-13", &state));
+        assert!(repair_is_due(close, "2026-10-13", &state, None));
         state.record("2026-10-13", 1);
         assert_eq!(state.attempts, 1);
         state.record("2026-10-13", 0);
         assert!(state.finished);
-        assert!(!repair_is_due(close, "2026-10-13", &state));
+        assert!(!repair_is_due(close, "2026-10-13", &state, None));
     }
 
     /// Owner Quote 60 (and the 2026-11-14 review): the export reads the
@@ -718,6 +841,12 @@ mod tests {
             .expect("the loop must clear today's markers before its first run");
         let run = body.find("run_once(client, &url, &today)").expect("run");
         assert!(clear < run, "cleared before the run");
+        // 2026-12-24: a database that does not answer never costs a run.
+        let probe = body
+            .find("&& !database_answers(client, &url).await")
+            .expect("the loop must ask the database before a run");
+        assert!(probe < clear, "asked before anything of the day changes");
+        assert!(body[probe..clear].contains("continue;"));
         assert_eq!(
             repair_state_for(
                 chrono::NaiveDate::from_ymd_opt(1999, 1, 1).expect("d"),

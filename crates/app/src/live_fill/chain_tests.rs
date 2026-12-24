@@ -799,6 +799,7 @@ fn test_regression_on_position_report_of_a_restored_position_marks_and_sells_it(
         expected_shares: 0,
         runtime_net_shares: 10,
         runtime_before_shares: None,
+        booked_avg_paise: None,
     });
     let mut f = Feed::new();
     f.drive(&mut c, (OPEN, OPEN + 125, 66), rising, 1_000);
@@ -828,8 +829,12 @@ fn test_feed_gap_during_the_fill_window_refuses_the_held_order() {
 #[test]
 fn test_mid_session_start_taints_the_first_bars_chain_start() {
     let start = OPEN + 600;
-    let mut c =
-        LiveFillChain::new(emitting(), setup(true), params(), start * NS + 1).expect("chain");
+    // Asks on every bar, the cut first one included.
+    let engine = Recorder {
+        emit_all: true,
+        ..Recorder::default()
+    };
+    let mut c = LiveFillChain::new(engine, setup(true), params(), start * NS + 1).expect("chain");
     assert_eq!(c.taints_added()[3], 1);
     let mut f = Feed::new();
     f.drive(&mut c, (start, start + 182, 1), |_| 100.0, 1_000);
@@ -842,6 +847,11 @@ fn test_mid_session_start_taints_the_first_bars_chain_start() {
         )),
         "{ev:?}"
     );
+    let refused = ev
+        .iter()
+        .filter(|e| e.2.as_deref() == Some("chain_start"))
+        .count();
+    assert_eq!(refused, 1, "only the bar open at the start: {ev:?}");
     assert!(
         ev.iter().any(|e| e.0 == LiveOrderEventKind::Built),
         "the first full bar after the start decides normally: {ev:?}"
@@ -1879,6 +1889,7 @@ fn test_regression_overlapping_exits_on_position_report_and_forget_unsent_resync
         expected_shares: 0,
         runtime_net_shares: 10,
         runtime_before_shares: None,
+        booked_avg_paise: None,
     });
     assert_eq!(c.counters().position_resyncs, 1);
     let mut f = Feed::new();
@@ -1941,6 +1952,7 @@ fn test_regression_a_short_first_exit_is_completed_by_the_overlapping_one() {
         expected_shares: 0,
         runtime_net_shares: runtime,
         runtime_before_shares: None,
+        booked_avg_paise: None,
     });
     let mut f = Feed::new();
     // The 09:15 candle's exit fills 1 share a second for 5 seconds of its
@@ -2059,6 +2071,59 @@ fn test_regression_first_tapped_tick_after_a_loss_marks_the_day_volume_unknown()
     }
 }
 
+/// Quote 69 row 14 (2026-12-25): the same first tapped tick after a loss, but
+/// the loss was seen before 09:15:00, when nothing had been tapped yet: the
+/// day's volume is known. A loss first counted by the last pass before the
+/// open is not proven early, so it still counts, and a clock that steps back
+/// before 09:15 never forgives a session loss.
+#[test]
+fn test_regression_judge_losses_before_open_keeps_the_day_volume_known() {
+    let step = 100_000_000;
+    let run = |loss_at: i64, back: bool| {
+        let mut c = chain(emitting(), true);
+        let mut now = (OPEN - 60) * NS;
+        while now < OPEN * NS {
+            if now == loss_at {
+                c.note_tap_loss(1);
+            }
+            pass(&mut c, now);
+            now += step;
+        }
+        if back {
+            pass(&mut c, OPEN * NS);
+            c.note_tap_loss(1);
+            for i in 1..4 {
+                pass(&mut c, OPEN * NS - i * NS);
+            }
+        }
+        let mut f = Feed::new();
+        f.cum = 5_000;
+        f.drop_seq = 1;
+        f.drive(&mut c, (OPEN, OPEN + 240, 66), rising, 1_000);
+        c.volume_unknown[0]
+    };
+    assert!(!run((OPEN - 50) * NS, false), "seen at 09:14:10");
+    assert!(!run(OPEN * NS - 2 * step, false), "seen a pass earlier");
+    assert!(run(OPEN * NS - step, false), "not proven early");
+    assert!(run(i64::MAX, false), "seen after the open");
+    assert!(run(i64::MAX, true), "a step back forgives nothing");
+}
+
+/// The same row: a session candle the release queue lost is a session loss,
+/// also when no pass has reached 09:15:00 yet; a stretch that began before
+/// the open, with no loss counted, is not.
+#[test]
+fn test_regression_a_lost_session_candle_counts_before_the_first_open_pass() {
+    use crate::live_fill::warm_gate::REASON_STATE_DIRTY;
+    for (lo, refused) in [(OPEN - 300, None), (OPEN, Some(REASON_STATE_DIRTY))] {
+        let mut c = chain(emitting(), true).with_warm_gate(false, true);
+        pass(&mut c, (OPEN - 60) * NS);
+        c.taints.add(lo, OPEN + 59, TaintReason::TickDropped);
+        pass(&mut c, OPEN * NS);
+        assert_eq!(c.warm.entry_refusal(0), refused);
+    }
+}
+
 /// LF-9 review (second pass), the high finding: a day-long
 /// `day_volume_unknown` mark refuses only NEW risk. A paper long booked before
 /// the instrument was marked is still closed by the strategy's exit (it was
@@ -2080,6 +2145,7 @@ fn test_regression_a_day_volume_unknown_mark_still_lets_an_exit_out() {
         expected_shares: 0,
         runtime_net_shares: 10,
         runtime_before_shares: None,
+        booked_avg_paise: None,
     });
     c.mark_volume_unknown(0);
     let mut f = Feed::new();
@@ -2681,6 +2747,7 @@ fn test_gate_a_exit_identical_to_switch_off() {
             expected_shares: 0,
             runtime_net_shares: 10,
             runtime_before_shares: None,
+            booked_avg_paise: None,
         });
         let mut f = Feed::new();
         f.drive(&mut c, (OPEN, OPEN + 130, 66), rising, 1_000);
@@ -2742,6 +2809,7 @@ fn test_quality_gate_refuses_entries_and_never_changes_an_exit() {
                 expected_shares: 0,
                 runtime_net_shares: 10,
                 runtime_before_shares: None,
+                booked_avg_paise: None,
             });
         }
         let mut f = Feed::new();
@@ -2798,6 +2866,7 @@ fn test_special_day_gate_refuses_entries_and_never_an_exit() {
                 expected_shares: 0,
                 runtime_net_shares: 10,
                 runtime_before_shares: None,
+                booked_avg_paise: None,
             });
         }
         let mut f = Feed::new();
@@ -2874,6 +2943,7 @@ fn test_gate_b_refuses_held_entry_before_any_mutation_and_held_exit_finishes() {
         expected_shares: c.net_shares[0],
         runtime_net_shares: 0,
         runtime_before_shares: None,
+        booked_avg_paise: None,
     });
     assert_eq!(c.net_shares[0], 0, "resynced to what the runtime holds");
 }
@@ -3334,6 +3404,7 @@ fn test_owner_stop_lets_the_strategys_exit_through() {
         expected_shares: 0,
         runtime_net_shares: 10,
         runtime_before_shares: None,
+        booked_avg_paise: None,
     });
     let mut f = Feed::new();
     f.drive(&mut c, (OPEN, OPEN + 130, 66), rising, 1_000);
@@ -3400,6 +3471,7 @@ fn test_owner_close_everything_exits_what_is_held_and_nothing_else() {
             expected_shares: 0,
             runtime_net_shares: net,
             runtime_before_shares: None,
+            booked_avg_paise: None,
         });
         let mut f = Feed::new();
         f.drive(&mut c, (OPEN, OPEN + 100, 0), rising, 1_000);
@@ -3430,6 +3502,50 @@ fn test_owner_close_everything_exits_what_is_held_and_nothing_else() {
     }
 }
 
+/// Regression: after a mid-session restart (without `restart_safe`) the
+/// owner's close was refused as `chain_start` until the longest candle open at
+/// the start had ended. A stretch with lost ticks still refuses it.
+#[test]
+fn test_regression_owner_close_everything_works_right_after_a_restart() {
+    let start = OPEN + 600;
+    for lost in [false, true] {
+        let mut s = setup(true);
+        s.engine_frames_secs = vec![900];
+        let mut c = LiveFillChain::new(Recorder::default(), s, params(), start * NS).expect("c");
+        let dir = owner_on(&c, &format!("restart{lost}"));
+        c.on_position_report(&PositionReport {
+            signal_id: None,
+            security_id: 2885,
+            segment: 1,
+            expected_shares: 0,
+            runtime_net_shares: 10,
+            runtime_before_shares: None,
+            booked_avg_paise: None,
+        });
+        if lost {
+            c.taints.add(start, start + 299, TaintReason::TickDropped);
+        }
+        let mut f = Feed::new();
+        f.drive(&mut c, (start, start + 10, 0), |_| 100.0, 1_000);
+        assert!(
+            c.owner_control()
+                .apply(&Action::CloseAll, "r1", (start + 10) * NS)
+                .is_ok()
+        );
+        // The 15-minute candle open at the start ends 300 s after it.
+        f.drive(&mut c, (start + 10, start + 60, 5), |_| 100.0, 1_000);
+        let x = executions(&f.out);
+        if lost {
+            assert!(x.is_empty(), "{x:?}");
+        } else {
+            assert_eq!(x.len(), 1, "{:?}", events(&f.out));
+            assert!(x[0].exit && x[0].filled_qty == 10);
+            assert_eq!(c.net_shares[0], 0);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// Buyers for only part of it: each exit takes what the seconds traded and
 /// the next one asks for the rest, never more than is held.
 #[test]
@@ -3443,6 +3559,7 @@ fn test_owner_close_everything_repeats_until_flat_when_volume_is_thin() {
         expected_shares: 0,
         runtime_net_shares: 100,
         runtime_before_shares: None,
+        booked_avg_paise: None,
     });
     assert!(
         c.owner_control()

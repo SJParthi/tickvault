@@ -49,15 +49,25 @@ const BOOK_ENSURE_RETRY_SECS: u64 = 3;
 /// Creates `market_depth_book`, trying again when QuestDB did not accept it (it
 /// is often still starting at 08:30). A refusal of the table's LAYOUT is final.
 /// Runs before the sockets dial, so it waits only as long as a WAL replay may:
-/// one try during a session, and none started past the pre-open stop line. Cold,
-/// once per lane start.
+/// one try during a session, and none started past the pre-open stop line. A
+/// try that a database never answers ends as a failed create after
+/// `LATER_TABLE_DDL_BOOT_LIMIT_SECS`; the lane then ensures the table in the
+/// background. Cold, once per lane start.
 pub async fn ensure_book_table_before_dial(questdb: &QuestDbConfig) -> BookEnsureOutcome {
     let until = crate::dhan_feed_stack::wal_replay_pace_until(
         crate::dhan_feed_stack::now_ist_secs_of_day(),
         Instant::now(),
     );
     let pause = Duration::from_secs(BOOK_ENSURE_RETRY_SECS);
-    ensure_with_retries(until, pause, || ensure_market_depth_book_table(questdb)).await
+    let limit = Duration::from_secs(crate::candle_ddl_boot::LATER_TABLE_DDL_BOOT_LIMIT_SECS);
+    ensure_with_retries(until, pause, || ensure_once(questdb, limit)).await
+}
+
+/// One try, `Failed` when it is not over within `limit`.
+async fn ensure_once(questdb: &QuestDbConfig, limit: Duration) -> BookEnsureOutcome {
+    tokio::time::timeout(limit, ensure_market_depth_book_table(questdb))
+        .await
+        .unwrap_or(BookEnsureOutcome::Failed)
 }
 
 /// `None` for `until` means no retry at all.
@@ -282,6 +292,26 @@ mod tests {
             .await;
             assert_eq!((got, calls.get()), (want, want_calls));
         }
+    }
+
+    /// Regression, 2026-12-24: a QuestDB that takes the connection and never
+    /// answers cost 10 s per statement here, before any socket was opened.
+    #[tokio::test]
+    async fn test_regression_ensure_once_gives_up_on_a_frozen_database() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let questdb = QuestDbConfig {
+            host: "127.0.0.1".to_string(),
+            http_port: listener.local_addr().unwrap().port(),
+            pg_port: 1,
+            ilp_port: 1,
+        };
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(8),
+            ensure_once(&questdb, Duration::from_millis(300)),
+        )
+        .await;
+        assert_eq!(outcome, Ok(BookEnsureOutcome::Failed));
+        drop(listener);
     }
 
     #[test]

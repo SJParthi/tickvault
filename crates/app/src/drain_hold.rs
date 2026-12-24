@@ -176,6 +176,12 @@ pub struct DayWork {
     /// cannot drain tonight, so they never keep the hold. Their rows stay on
     /// disk and replay once the table is ensured.
     pub spill_files_held_unensured: usize,
+    /// Depth spill files saved in full but not emptied yet, because their
+    /// hour has just ended or is still running (2026-12-24 audit). Stopping
+    /// now would make each read as waiting all of tomorrow's session. Holds
+    /// the box for at most two replay rounds past the file's hour, never the
+    /// evening WAL restart.
+    pub spill_files_to_empty: usize,
     /// Today's sealed-candle spill files not yet confirmed in the database,
     /// plus parked ones; `None` when the folder could not be read.
     pub seal_staged: Option<usize>,
@@ -224,6 +230,7 @@ impl DayWork {
             && self.archive_backlog_bytes.is_none()
             && !self.brutex_export_pending
             && self.raw_copies_waiting == 0
+            && self.spill_files_to_empty == 0
     }
 
     /// [`Self::is_done`] without the archive copy work: the day's data is in
@@ -332,6 +339,11 @@ impl DayWork {
             } else {
                 String::new()
             }
+            + &if self.spill_files_to_empty > 0 {
+                format!(" spill_files_to_empty={}", self.spill_files_to_empty)
+            } else {
+                String::new()
+            }
             + if self.brutex_export_running {
                 " brutex_export=running"
             } else if self.brutex_export_pending {
@@ -415,6 +427,21 @@ fn spill_file_counts(dir: &Path, held_unensured: impl Fn(&Path) -> bool) -> Spil
     counts
 }
 
+/// The framed and text depth spill files in `dir` that are drained but not
+/// emptied yet ([`DayWork::spill_files_to_empty`]). O(files).
+fn spill_files_to_empty(dir: &Path, now_unix_secs: u64) -> usize {
+    use tickvault_storage::tick_spill_replay as replay;
+    replay::list_spill_files(dir)
+        .into_iter()
+        .chain(tickvault_storage::depth_spill_frame::list_framed_spill_files(dir))
+        .filter(|path| {
+            std::fs::metadata(path).is_ok_and(|m| {
+                replay::drained_file_waits_to_be_emptied(path, m.len(), now_unix_secs)
+            })
+        })
+        .count()
+}
+
 /// Seconds the after-close pass has been floor-blocked at `now_unix`, from
 /// the start instant it published; `None` when it is not blocked. A clock
 /// behind the start reads as 0 seconds (still blocked, not yet capped).
@@ -475,6 +502,10 @@ pub fn measure_day_work(today_ist: chrono::NaiveDate) -> DayWork {
         ),
         spill_files,
         spill_files_held_unensured,
+        spill_files_to_empty: spill_files_to_empty(
+            Path::new(tickvault_storage::depth_persistence::DEPTH_SPILL_DIR),
+            u64::try_from(chrono::Utc::now().timestamp()).unwrap_or(0),
+        ),
         seal_staged,
         apply_lag: tickvault_common::ingest_shed::wal_apply_lag_max(),
         suspended: tickvault_common::ingest_shed::wal_suspended_tables(),
@@ -789,10 +820,14 @@ pub fn spawn_drain_hold_supervisor(environment: String) -> tokio::task::JoinHand
                         crate::dhan_live_crossverify_boot::CROSSVERIFY_MARKER_TASK,
                         day,
                     ),
+                    crate::daily_task_marker::daily_marker_exists(
+                        crate::coverage_report_boot::SAVED_MARKER_TASK,
+                        day,
+                    ),
                 )
             })
             .await;
-            let (mut work, evening, xverify_marker) = match measured {
+            let (mut work, evening, xverify_marker, coverage_marker) = match measured {
                 Ok(pair) => pair,
                 Err(err) => {
                     // Not measured means not refreshed: repeated, the hold lapses.
@@ -835,7 +870,8 @@ pub fn spawn_drain_hold_supervisor(environment: String) -> tokio::task::JoinHand
                     evening_day,
                     // Owner Quote 60: the restart waits for the export.
                     work.evening_work_done(),
-                    crate::evening_drain::crossverify_settled(xverify_marker, secs_ist),
+                    crate::evening_drain::crossverify_settled(xverify_marker, secs_ist)
+                        && crate::evening_drain::coverage_settled(coverage_marker, secs_ist),
                     work.wal_backlog,
                     now_unix,
                     secs_ist,
@@ -1119,6 +1155,31 @@ mod tests {
         assert!(!t.observe(&waiting(1), 0, DRAIN_HOLD_STALL_SECS));
         assert!(!t.observe(&waiting(1), 0, 2 * DRAIN_HOLD_STALL_SECS - 1));
         assert!(t.observe(&waiting(1), 0, 2 * DRAIN_HOLD_STALL_SECS));
+    }
+
+    /// Regression (2026-12-24 audit): a depth spill file saved in full but
+    /// not emptied keeps the box up, or tomorrow's replay hold leaves it
+    /// looking unsaved all session. The evening WAL restart does not wait.
+    #[test]
+    fn test_regression_a_saved_spill_file_not_yet_emptied_holds_the_box() {
+        let work = DayWork {
+            spill_files_to_empty: 1,
+            ..done_work()
+        };
+        assert!(!work.is_done());
+        assert!(work.data_in_database() && work.evening_work_done());
+        assert!(work.left_text().ends_with(" spill_files_to_empty=1"));
+        assert!(!done_work().left_text().contains("to_empty"));
+        // An empty file, a file with rows still to post and a missing folder
+        // are not in this count.
+        let dir = std::env::temp_dir().join(format!("tv-drain-to-empty-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(spill_files_to_empty(&dir, 3_600), 0);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("depth-dhan-1.dspl"), b"").unwrap();
+        std::fs::write(dir.join("depth-dhan-1.ilp"), b"row\n").unwrap();
+        assert_eq!(spill_files_to_empty(&dir, 3_600), 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// ... but never the evening WAL restart, which waits for it instead.

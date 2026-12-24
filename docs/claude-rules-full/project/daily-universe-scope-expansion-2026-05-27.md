@@ -4209,3 +4209,19 @@ Proof lines (none yet):
 **Honest limits:** once the switch is on, anyone who only runs `gunzip` on a new file gets a `TVPACK1` file, not a recording, which changes Brutex's documented raw access (Quote 60); whether Brutex reads `raw-frames/` today is Unknown. A program older than this change reports a packed segment as damaged. A lasting failure to download from the bucket keeps segments on the disk; it counts as a failed upload and the existing cold-backup page covers it.
 
 Also REJECT under step 4: turning the switch on, in any config file, before its three conditions are recorded here; a second copy written for a packed segment because a download failed; removing or switching off the reader; a new layout under the same mark; rewriting or deleting stored objects to save space; packing inside the session; a marker without the read-back; adding a compression package for this without a fresh dated quote.
+
+#### Quote 69 (2026-12-25) — decisions 1, 8 and 10 to 14 of the night audit
+
+Owner, 2026-12-25 IST, verbatim: "Yes to all". He was asked to approve a numbered list of 15 decisions, each with its reason, that came out of the night audit of 24 to 25 December 2026. The words of the rows recorded here are quoted from that list.
+
+| # | What the owner approved | What it means here |
+|---|---|---|
+| 1 | "Lower the install-step limit in the rule-check file from 85 lines to 82, and correct the wording of one alarm" | The `deploy-aws.yml` row of `SSM_WORKFLOW_SHELL_BUDGET` goes 85 / 11,574 → 82 / 11,525; the `boot-heartbeat-missing` description says a hung start restarts itself |
+| 8 | "When the disk is nearly full, delete old raw log files early, but only those already in the database **and** with a checked copy in S3" | Past the pressure line (75% used) the prune may take segments oldest first before their 48 h / 72 h age and under the folder caps. Every other refusal stands: unapplied, no verified copy, deferred-depth marks |
+| 10 | "If you stop the server yourself, it stays off until you start it" | Both owner stop buttons write a "stopped by owner" note; autopilot and the start watchdog obey it; the owner's start buttons clear it. The normal 08:30 start of the next trading day clears it too, unless the owner used the switch that turns the schedule off |
+| 11 | "If you install an older version on purpose, it stays until you say otherwise" | A tag install records the pinned version; the after-close redeploy and the watchdog leave it and say it is pinned; a hand-started deploy of main clears it |
+| 12 | "After the close, show the exchange's official closing price on the Stocks pages" | Display only |
+| 13 | "A practice exit sent more than 5 seconds late is booked at the worse price" | Paper only: the worse of the first price and the newest price, with the wait noted on the row |
+| 14 | "A connection hiccup just before 9:15 that loses nothing no longer blocks the day's practice trades" | Only a loss seen at or after 09:15:00 IST makes the day's volume unknown |
+
+**REJECT:** row 8 deleting an unapplied segment, one with no verified copy, or anything in S3; row 10 stopping the scheduled 08:30 start of a later trading day; row 11 pinning on any deploy that is not a tag install; row 13 booking a better price than the first one; row 14 ignoring a loss at or after 09:15:00; a real order, `dry_run`, `[live_fill] enabled`, the exit lockout, or any instance, disk, IOPS or stop-line change under Quote 69.

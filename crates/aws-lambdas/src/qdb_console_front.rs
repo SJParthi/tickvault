@@ -735,6 +735,12 @@ pub trait FrontDeps {
     /// Legacy `_control_secret()` — SSM runtime read, 60s cache,
     /// fail-closed to `""` on any error.
     async fn control_secret(&mut self) -> String;
+    /// The key re-read after a credential failed against `used`, when it is a
+    /// different one: the key was replaced while this container still held
+    /// the old copy. `None` keeps `used`.
+    async fn newer_control_secret(&mut self, _used: &str) -> Option<String> {
+        None
+    }
     /// Legacy `_invoke_back(payload)` — lambda:InvokeFunction
     /// (RequestResponse) to the VPC back Lambda; `{"err": "..."}` on any
     /// invoke failure.
@@ -1039,7 +1045,7 @@ pub async fn handle_core<D: FrontDeps>(event: &Value, now_epoch: i128, deps: &mu
         });
     }
 
-    let secret = deps.control_secret().await;
+    let mut secret = deps.control_secret().await;
     if secret.is_empty() {
         // Fail closed: with no key to compare against nobody gets in, and
         // nothing is counted as a wrong key.
@@ -1077,7 +1083,12 @@ pub async fn handle_core<D: FrontDeps>(event: &Value, now_epoch: i128, deps: &mu
             Some(v) if truthy(v) => legacy_str(v),
             _ => String::new(),
         };
-        if verify_signed(&secret, "qdblink", &tok, now_epoch) {
+        let mut linked = verify_signed(&secret, "qdblink", &tok, now_epoch);
+        if !linked && let Some(newer) = deps.newer_control_secret(&secret).await {
+            linked = verify_signed(&newer, "qdblink", &tok, now_epoch);
+            secret = newer;
+        }
+        if linked {
             deps.auth_failures().record_success(&source);
             req.write("ok", 302, "");
             return session_redirect(&secret, now_epoch);
@@ -1115,6 +1126,12 @@ pub async fn handle_core<D: FrontDeps>(event: &Value, now_epoch: i128, deps: &mu
             .unwrap_or_default()
             .to_lowercase();
         let key = login_key(&body, &ctype);
+        if !key.is_empty()
+            && !ct_eq(&key, &secret)
+            && let Some(newer) = deps.newer_control_secret(&secret).await
+        {
+            secret = newer;
+        }
         if !key.is_empty() && ct_eq(&key, &secret) {
             deps.auth_failures().record_success(&source);
             req.write("ok", 302, "");
@@ -1126,6 +1143,14 @@ pub async fn handle_core<D: FrontDeps>(event: &Value, now_epoch: i128, deps: &mu
     }
 
     // ---- everything else requires auth (cookie or Bearer) — fail closed
+    // 2026-12-24: right after a key rotation this container can hold the old
+    // key for a minute; look again before a good cookie is deleted.
+    if !authenticated(event, now_epoch, &secret)
+        && presented_invalid_credential(event, &secret)
+        && let Some(newer) = deps.newer_control_secret(&secret).await
+    {
+        secret = newer;
+    }
     if !authenticated(event, now_epoch, &secret) {
         if presented_invalid_credential(event, &secret) {
             record_auth_failure(deps.auth_failures(), &source, now_secs);
@@ -1274,6 +1299,29 @@ impl FrontDeps for LiveDeps {
         fresh
     }
 
+    async fn newer_control_secret(&mut self, used: &str) -> Option<String> {
+        {
+            let guard = SECRET_CACHE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some((value, at)) = guard.as_ref()
+                && value == used
+                && at.elapsed().as_secs_f64() < crate::operator_control::SECRET_REREAD_MIN_AGE_SECS
+            {
+                return None;
+            }
+        }
+        let fresh = self.load_param().await;
+        if fresh.is_empty() {
+            return None;
+        }
+        let mut guard = SECRET_CACHE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Some((fresh.clone(), Instant::now()));
+        (fresh != used).then_some(fresh)
+    }
+
     async fn invoke_back(&mut self, payload: Value) -> Value {
         if self.back_fn_arn.is_empty() {
             return json!({"err": "back_not_configured"});
@@ -1355,6 +1403,8 @@ mod tests {
 
     struct FakeDeps {
         secret: String,
+        /// The key after a rotation, returned by the second look.
+        newer_secret: Option<String>,
         back_calls: Vec<Value>,
         back: Box<dyn FnMut(&Value) -> Value + Send>,
         auth_failures: AuthFailureGuard,
@@ -1364,6 +1414,7 @@ mod tests {
         fn new() -> Self {
             Self {
                 secret: SECRET.to_string(),
+                newer_secret: None,
                 back_calls: Vec::new(),
                 back: Box::new(|_payload| {
                     json!({
@@ -1386,6 +1437,10 @@ mod tests {
     impl FrontDeps for FakeDeps {
         async fn control_secret(&mut self) -> String {
             self.secret.clone()
+        }
+
+        async fn newer_control_secret(&mut self, used: &str) -> Option<String> {
+            self.newer_secret.clone().filter(|s| s != used)
         }
 
         async fn invoke_back(&mut self, payload: Value) -> Value {
@@ -2459,6 +2514,52 @@ mod tests {
         let cookie = format!("qdb_sess={expired}");
         let r = run(&with_cookies(&[cookie.as_str()]), &mut deps).await;
         assert!(r.get("cookies").is_none());
+    }
+
+    /// 2026-12-24: for up to a minute after a rotation a container holding the
+    /// old key refused the new one on every route and deleted a good cookie.
+    #[tokio::test]
+    async fn test_regression_the_new_key_works_at_once_after_a_rotation() {
+        let mut deps = FakeDeps::new();
+        deps.secret = "the-key-before-rotation".to_string();
+        deps.newer_secret = Some(SECRET.to_string());
+
+        let body = legacy_urlencode(&[("key".to_string(), SECRET.to_string())]);
+        let login = event_full("POST", "/login", None, None, None, Some(&body), false);
+        let r = run(&login, &mut deps).await;
+        assert_eq!(status_of(&r), 302);
+        // The cookie it hands out is signed with the new key.
+        let set = r["cookies"][0].as_str().unwrap_or("").to_string();
+        let value = set["qdb_sess=".len()..].split(';').next().unwrap_or("");
+        assert!(verify_signed(SECRET, "qdbsess", value, now_epoch()));
+
+        let tok = mint_signed(SECRET, "qdblink", now_epoch() + 60);
+        let open = event("GET", "/open", Some(&[("tok", tok.as_str())]));
+        assert_eq!(status_of(&run(&open, &mut deps).await), 302);
+
+        let cookie = format!(
+            "qdb_sess={}",
+            mint_signed(SECRET, "qdbsess", now_epoch() + 3600)
+        );
+        let chk = event_full(
+            "GET",
+            "/chk",
+            None,
+            None,
+            Some(&[cookie.as_str()]),
+            None,
+            false,
+        );
+        let r = run(&chk, &mut deps).await;
+        assert_eq!(status_of(&r), 200);
+        assert!(r.get("cookies").is_none());
+        assert_eq!(deps.auth_failures.tracked_sources(), 0);
+
+        // A key that matches neither is still refused and still counted.
+        let body = legacy_urlencode(&[("key".to_string(), "a-guess".to_string())]);
+        let login = event_full("POST", "/login", None, None, None, Some(&body), false);
+        assert_eq!(status_of(&run(&login, &mut deps).await), 401);
+        assert_eq!(deps.auth_failures.tracked_sources(), 1);
     }
 
     #[tokio::test]

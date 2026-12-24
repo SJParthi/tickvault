@@ -132,3 +132,25 @@ fn test_tf_consistency_boot_uses_once_per_process_guard() {
         "spawn_tf_consistency_tasks must gate on [tf_consistency] enabled."
     );
 }
+
+/// 2026-12-24: an answer that vouches for nothing is tried again before the
+/// Telegram, and the previous session day gets two chances: at a start before
+/// the day's check, and after it.
+#[test]
+fn test_check_previous_session_and_the_retry_are_wired_into_the_task() {
+    let src = app_src("src/tf_consistency_boot.rs");
+    let task = src
+        .split("pub fn spawn_tf_consistency_tasks(")
+        .nth(1)
+        .expect("the spawn fn");
+    let retry = task
+        .find("tf_consistency_retry::next_attempt_in_secs(")
+        .expect("the retry rule");
+    let sent = task.find("notify(summary_event(").expect("the card");
+    assert!(retry < sent, "only the last answer is sent");
+    assert_eq!(
+        task.matches("tf_consistency_retry::check_previous_session(")
+            .count(),
+        2
+    );
+}

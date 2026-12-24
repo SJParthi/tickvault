@@ -115,7 +115,7 @@ use idle_probe::{IdleProbe, SessionWatchdog};
 mod outage;
 #[path = "order_update_connection/unreadable_frames.rs"]
 mod unreadable_frames;
-use outage::OrderOutage;
+use outage::{ConnectRow, OrderOutage};
 
 // ---------------------------------------------------------------------------
 // Public API
@@ -204,8 +204,8 @@ pub async fn run_order_update_connection(
         // inside `connect_and_listen` ONLY after the new socket survives
         // the 60s stability window — a connect that dies ~10ms after login
         // must never read as "recovered" (the 2026-07-06 false-recovery
-        // storm). The audit row still records the physical reconnect at
-        // the connect edge.
+        // storm). The audit row waits for the same proof, or for the first
+        // order frame (2026-12-24): see `outage::ConnectRow`.
         let failures_before_attempt = consecutive_failures;
         let mut stability_reached = false;
 
@@ -447,6 +447,29 @@ fn emit_order_update_ws_audit(
     down_secs: u64,
     attempts: u32,
 ) {
+    emit_order_update_ws_audit_ago(
+        ws_audit_tx,
+        Duration::ZERO,
+        event_kind,
+        source,
+        reason,
+        down_secs,
+        attempts,
+    );
+}
+
+/// [`emit_order_update_ws_audit`] for an event that happened `ago`.
+fn emit_order_update_ws_audit_ago(
+    ws_audit_tx: Option<
+        &tokio::sync::mpsc::Sender<tickvault_common::ws_event_types::WsEventAuditRow>,
+    >,
+    ago: Duration,
+    event_kind: tickvault_common::ws_event_types::WsEventKind,
+    source: &str,
+    reason: &str,
+    down_secs: u64,
+    attempts: u32,
+) {
     let Some(tx) = ws_audit_tx else {
         return;
     };
@@ -455,7 +478,8 @@ fn emit_order_update_ws_audit(
     let now_ist_nanos = chrono::Utc::now()
         .timestamp_nanos_opt()
         .unwrap_or_default()
-        .saturating_add(tickvault_common::constants::IST_UTC_OFFSET_NANOS);
+        .saturating_add(tickvault_common::constants::IST_UTC_OFFSET_NANOS)
+        .saturating_sub(i64::try_from(ago.as_nanos()).unwrap_or(0));
     let nanos_per_day: i64 = 86_400 * 1_000_000_000;
     let trading_date_ist_nanos = now_ist_nanos - now_ist_nanos.rem_euclid(nanos_per_day);
     let row = tickvault_common::ws_event_types::WsEventAuditRow {
@@ -490,6 +514,39 @@ fn emit_order_update_ws_audit(
         );
         metrics::counter!("tv_ws_event_audit_dropped_total", "reason" => drop_reason).increment(1);
     }
+}
+
+/// Stamps the row of a proven come-back, dated `up_for` ago (its dial).
+fn emit_connect_row(
+    ws_audit_tx: Option<
+        &tokio::sync::mpsc::Sender<tickvault_common::ws_event_types::WsEventAuditRow>,
+    >,
+    failures_before_attempt: u32,
+    down_secs: u64,
+    up_for: Duration,
+) {
+    // `Connected` is the boot-time connect or the one after a clean close of a
+    // stable session; `Reconnected` ends a streak of failed attempts.
+    let (event_kind, reason) = if failures_before_attempt > 0 {
+        (
+            tickvault_common::ws_event_types::WsEventKind::Reconnected,
+            "order-update reconnected after failure streak",
+        )
+    } else {
+        (
+            tickvault_common::ws_event_types::WsEventKind::Connected,
+            "order-update initial connect / clean-close reconnect",
+        )
+    };
+    emit_order_update_ws_audit_ago(
+        ws_audit_tx,
+        up_for,
+        event_kind,
+        "n/a",
+        reason,
+        down_secs,
+        failures_before_attempt,
+    );
 }
 
 /// Maps a ws_event_audit channel `TrySendError` to its static drop-reason
@@ -717,7 +774,7 @@ async fn connect_and_listen(
     // window; the caller uses it to end the outage episode (re-arm the HIGH
     // page latch + reset the streak).
     stability_reached: &mut bool,
-    // The caller's open outage; the connect edge below ends it.
+    // The caller's open outage; a proven login ends it, not the dial.
     outage: &mut OrderOutage,
 ) -> Result<(), OrderUpdateConnectionError> {
     // Read current token.
@@ -773,41 +830,10 @@ async fn connect_and_listen(
     let ws_stream = dial_order_update_socket(request, tls_connector, DIAL_TIMEOUT).await?;
     // O(1) EXEMPT: end
 
-    let down_secs = outage.connected();
-    info!(down_secs, "order update WebSocket connected");
-
-    // 2026-07-06 RC2: the audit row still records the physical reconnect
-    // here, but the operator-facing recovery Telegram moved to the stability
-    // arm below — a connect that dies ~10ms after login must not read as
-    // "recovered" (the 2026-07-06 incident produced false
-    // "[LOW] reconnected x8" storms from the old connect-edge emission).
-    if failures_before_attempt > 0 {
-        // 2026-06-12: forensic reconnect row (attempts = prior failure streak).
-        emit_order_update_ws_audit(
-            ws_audit_tx,
-            tickvault_common::ws_event_types::WsEventKind::Reconnected,
-            "n/a",
-            "order-update reconnected after failure streak",
-            down_secs,
-            failures_before_attempt,
-        );
-    } else {
-        // 2026-07-05: the missing initial-`Connected` row — mirrors the
-        // main-feed initial-connect emit (`connection.rs`, the B1 fix). Every
-        // successful order-update connect that is NOT a failure-recovery
-        // (boot-time initial connect, or the fresh episode after a clean
-        // close) now leaves exactly one forensic row. Edge semantics hold:
-        // `connect_and_listen` connects once per invocation, so this fires
-        // once per connect episode — never per loop turn or per message.
-        emit_order_update_ws_audit(
-            ws_audit_tx,
-            tickvault_common::ws_event_types::WsEventKind::Connected,
-            "n/a",
-            "order-update initial connect / clean-close reconnect",
-            down_secs,
-            0,
-        );
-    }
+    // The dial is not the recovery (2026-12-24): Dhan refuses a login only
+    // after it, so the come-back row waits until the session is proven.
+    outage.dialed();
+    info!("order update WebSocket connected");
 
     let _ = calendar; // market-hours flag no longer needed in the read loop
     listen_on_connected_order_stream(
@@ -823,6 +849,7 @@ async fn connect_and_listen(
             notifier,
             failures_before_attempt,
             stability_reached,
+            connect_row: ConnectRow::new(outage, ws_audit_tx, failures_before_attempt),
             #[cfg(test)]
             test_watchdog_notify: None,
         },
@@ -885,6 +912,7 @@ struct OrderUpdateSession<'a> {
     notifier: Option<&'a Arc<crate::notification::NotificationService>>,
     failures_before_attempt: u32,
     stability_reached: &'a mut bool,
+    connect_row: ConnectRow<'a>,
     /// Inject only the idle signal in unit tests; production uses its watchdog.
     #[cfg(test)]
     test_watchdog_notify: Option<Arc<tokio::sync::Notify>>,
@@ -910,6 +938,7 @@ where
         notifier,
         failures_before_attempt,
         stability_reached,
+        mut connect_row,
         #[cfg(test)]
         test_watchdog_notify,
     } = session;
@@ -1023,6 +1052,7 @@ where
                 // sessions with failures==0) so the caller's episode re-arm
                 // always works; the Telegram fires only on genuine recovery.
                 *stability_reached = true;
+                connect_row.write_once();
                 if should_emit_stable_recovery(failures_before_attempt) {
                     metrics::counter!("tv_order_update_stable_reconnects_total").increment(1);
                     info!(
@@ -1175,6 +1205,9 @@ where
                                  written against — do not guess at Dhan's field names from this \
                                  message alone."
                             );
+                        } else {
+                            // A real order frame proves the login.
+                            connect_row.write_once();
                         }
                         // Broadcast to subscribers (OMS, notification, etc.).
                         // 2026-04-24 audit finding #4: previously discarded the

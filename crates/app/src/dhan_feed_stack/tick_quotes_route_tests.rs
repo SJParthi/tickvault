@@ -288,29 +288,57 @@ proptest! {
 }
 
 // Audit 2026-12-24 (item 16): the live walk and the replay walk are two copies
-// of the same steps, so both are fed the same frames here. One difference is
-// kept on purpose: past `MAX_PACKETS_PER_FRAME`, far above any real frame, the
-// live walk gives up and the replay reads on.
+// of the same steps, so both are fed the same frames here, and both are held
+// to a third walk written in this file. One difference is kept on purpose:
+// past `MAX_PACKETS_PER_FRAME`, far above any real frame, the live walk gives
+// up and the replay reads on.
 
 /// One piece of a generated frame.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum Piece {
     /// A quote whose own length stamp is wrong on `true` (still decoded).
     Quote(bool),
+    /// A Full packet: a quote with open interest and the five-level book.
+    Full,
+    /// A ticker under code 1 (index) or 2.
+    Ticker(u8),
     /// An open-interest packet.
     OpenInterest,
+    PrevClose,
+    MarketStatus,
+    Disconnect(u16),
+    /// The closing auction's stock, index-value and index-name packets.
+    CasStock,
+    CasIndexValue,
+    CasIndexName,
     /// An unknown code (200..=255) of `len` bytes carrying `stamp`: skipped
     /// when the stamp lands on a clean header, otherwise the walk gives up.
-    Unknown { code: u8, len: u16, stamp: u16 },
+    Unknown {
+        code: u8,
+        len: u16,
+        stamp: u16,
+    },
+    /// Any bytes at all: read as whatever their first byte claims.
+    Random(Vec<u8>),
     /// A quote cut short; it ends the frame, so its missing bytes are never
     /// read out of the next packet.
     CutQuote(u16),
+    /// A Full packet cut short; it ends the frame too.
+    CutFull(u16),
 }
 
 fn piece() -> impl Strategy<Value = Piece> {
     prop_oneof![
-        6 => (0_u8..8).prop_map(|n| Piece::Quote(n == 0)),
+        4 => (0_u8..8).prop_map(|n| Piece::Quote(n == 0)),
+        8 => Just(Piece::Full),
+        2 => (1_u8..=2).prop_map(Piece::Ticker),
         2 => Just(Piece::OpenInterest),
+        2 => Just(Piece::PrevClose),
+        1 => Just(Piece::MarketStatus),
+        1 => (800_u16..=814).prop_map(Piece::Disconnect),
+        1 => Just(Piece::CasStock),
+        1 => Just(Piece::CasIndexValue),
+        1 => Just(Piece::CasIndexName),
         2 => (200_u8..=255, 8_u16..40).prop_map(|(code, len)| Piece::Unknown {
             code,
             len,
@@ -318,58 +346,244 @@ fn piece() -> impl Strategy<Value = Piece> {
         }),
         1 => (200_u8..=255, 1_u16..40, 0_u16..64)
             .prop_map(|(code, len, stamp)| Piece::Unknown { code, len, stamp }),
+        1 => proptest::collection::vec(any::<u8>(), 1..60).prop_map(Piece::Random),
         1 => (1_u16..50).prop_map(Piece::CutQuote),
+        1 => (1_u16..162).prop_map(Piece::CutFull),
     ]
+}
+
+/// The 8-byte header every packet but the index name starts with, on a
+/// zeroed packet of `len` bytes for contract 52175 in `segment`.
+fn headed(code: u8, len: u16, segment: u8) -> Vec<u8> {
+    let mut p = vec![0_u8; usize::from(len)];
+    p[0] = code;
+    p[1..3].copy_from_slice(&len.to_le_bytes());
+    p[3] = segment;
+    p[4..8].copy_from_slice(&52_175_u32.to_le_bytes());
+    p
+}
+
+/// Five 20-byte levels at `at`, no two values alike.
+fn put_book(p: &mut [u8], at: usize, i: u32) {
+    for level in 0..5_u32 {
+        let l = at + 20 * level as usize;
+        p[l..l + 4].copy_from_slice(&(100 + 10 * i + level).to_le_bytes());
+        p[l + 4..l + 8].copy_from_slice(&(5_000 + 10 * i + level).to_le_bytes());
+        p[l + 8..l + 10].copy_from_slice(&(1 + level as u16).to_le_bytes());
+        p[l + 10..l + 12].copy_from_slice(&(11 + level as u16).to_le_bytes());
+        p[l + 12..l + 16].copy_from_slice(&(101.0 - level as f32 * 0.05).to_le_bytes());
+        p[l + 16..l + 20].copy_from_slice(&(101.5 + level as f32 * 0.05).to_le_bytes());
+    }
+}
+
+/// The bytes of the `i`-th piece. No two pieces of a kind are alike, so no
+/// row is left out as an exact repeat.
+fn piece_bytes(piece: &Piece, i: u32) -> Vec<u8> {
+    let quote = || quote_packet(52_175 + (i % 3), TEN_AM_IST + 60, 100 + i);
+    let full = || {
+        let mut p = vec![0_u8; 162];
+        p[..34].copy_from_slice(&quote()[..34]);
+        p[0] = 8;
+        p[1..3].copy_from_slice(&162_u16.to_le_bytes());
+        p[34..38].copy_from_slice(&(9_000 + i).to_le_bytes());
+        for (at, price) in [(46, 99.0_f32), (50, 98.0), (54, 104.0), (58, 97.5)] {
+            p[at..at + 4].copy_from_slice(&price.to_le_bytes());
+        }
+        put_book(&mut p, 62, i);
+        p
+    };
+    let cut = |mut p: Vec<u8>, len: u16| {
+        p.truncate(usize::from(len));
+        p
+    };
+    match piece {
+        Piece::Quote(bad_stamp) => {
+            let mut p = quote();
+            if *bad_stamp {
+                p[1] = 49;
+            }
+            p
+        }
+        Piece::Full => full(),
+        Piece::Ticker(code) => {
+            let mut p = headed(*code, 16, 2);
+            p[8..12].copy_from_slice(&(200.0 + i as f32).to_le_bytes());
+            p[12..16].copy_from_slice(&(TEN_AM_IST + 60).to_le_bytes());
+            p
+        }
+        Piece::OpenInterest => {
+            let mut p = headed(5, 12, 2);
+            p[8..12].copy_from_slice(&(1_000 + i).to_le_bytes());
+            p
+        }
+        Piece::PrevClose => {
+            let mut p = headed(6, 16, 2);
+            p[8..12].copy_from_slice(&(90.0 + i as f32).to_le_bytes());
+            p[12..16].copy_from_slice(&(700 + i).to_le_bytes());
+            p
+        }
+        Piece::MarketStatus => headed(7, 8, 0),
+        Piece::Disconnect(reason) => {
+            let mut p = headed(50, 10, 0);
+            p[8..10].copy_from_slice(&reason.to_le_bytes());
+            p
+        }
+        Piece::CasStock => {
+            let mut p = headed(9, 128, 1);
+            p[8..12].copy_from_slice(&(1_400.0 + i as f32).to_le_bytes());
+            p[12..16].copy_from_slice(&500_i32.to_le_bytes());
+            p[16..20].copy_from_slice(&400_i32.to_le_bytes());
+            put_book(&mut p, 20, i);
+            p[120..124].copy_from_slice(&(-100_i32).to_le_bytes());
+            p[124..128].copy_from_slice(&1_398.5_f32.to_le_bytes());
+            p
+        }
+        Piece::CasIndexValue => {
+            let mut p = headed(10, 12, 0);
+            p[8..12].copy_from_slice(&(24_000.0 + i as f32).to_le_bytes());
+            p
+        }
+        Piece::CasIndexName => {
+            let mut p = vec![0_u8; 33];
+            p[0] = 33;
+            p[2] = 11;
+            p[4..12].copy_from_slice(b"NIFTY 50");
+            p[25..33].copy_from_slice(&(24_000.0 + f64::from(i)).to_le_bytes());
+            p
+        }
+        Piece::Unknown { code, len, stamp } => {
+            let mut p = vec![0_u8; usize::from(*len)];
+            p[0] = *code;
+            if *len >= 3 {
+                p[1..3].copy_from_slice(&stamp.to_le_bytes());
+            }
+            p
+        }
+        Piece::Random(bytes) => bytes.clone(),
+        Piece::CutQuote(len) => cut(quote(), *len),
+        Piece::CutFull(len) => cut(full(), *len),
+    }
 }
 
 /// Builds one frame. It always starts with a whole quote, so it can never look
 /// like a depth-socket frame.
 fn mixed_frame(pieces: &[Piece]) -> Vec<u8> {
-    let quote = |i: usize| quote_packet(52_175 + (i as u32 % 3), TEN_AM_IST + 60, 100 + i as u32);
-    let mut out = quote(0);
+    let mut out = quote_packet(52_175, TEN_AM_IST + 60, 100);
     for (i, piece) in pieces.iter().enumerate() {
-        let mut bytes = match *piece {
-            Piece::Quote(bad_stamp) => {
-                let mut p = quote(i + 1);
-                if bad_stamp {
-                    p[1] = 49;
-                }
-                p
-            }
-            Piece::OpenInterest => {
-                let mut p = vec![0_u8; 12];
-                p[0] = 5;
-                p[1] = 12;
-                p[3] = 2;
-                p[4..8].copy_from_slice(&52_175_u32.to_le_bytes());
-                p[8..12].copy_from_slice(&(1_000 + i as u32).to_le_bytes());
-                p
-            }
-            Piece::Unknown { code, len, stamp } => {
-                let mut p = vec![0_u8; usize::from(len)];
-                p[0] = code;
-                if len >= 3 {
-                    p[1..3].copy_from_slice(&stamp.to_le_bytes());
-                }
-                p
-            }
-            Piece::CutQuote(len) => {
-                let mut p = quote(i + 1);
-                p.truncate(usize::from(len));
-                p
-            }
-        };
-        out.append(&mut bytes);
-        if matches!(piece, Piece::CutQuote(_)) {
+        out.extend(piece_bytes(piece, i as u32 + 1));
+        if matches!(piece, Piece::CutQuote(_) | Piece::CutFull(_)) {
             break;
         }
     }
     out
 }
 
-/// What one walk of one frame produced: rows from ticks, unknown packets
-/// skipped, bytes given up, and every row's exact text.
-type Walked = (u64, u64, u64, Vec<u8>);
+/// What the walk of one frame has to come to.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct Expected {
+    /// Whole known packets.
+    packets: u64,
+    /// Those that carry a trade (codes 1, 2, 4 and 8).
+    ticks: u64,
+    /// Unknown packets stepped over.
+    skipped: u64,
+    /// Bytes never read.
+    lost: u64,
+    /// 1 when an unknown code ended the walk.
+    unreadable: u64,
+    /// 1 when the frame ended inside a packet.
+    cut_short: u64,
+}
+
+/// Dhan's packet sizes, typed from its document and not read from our
+/// constants, so a wrong size there and here cannot agree by construction.
+fn documented_size(b: &[u8]) -> Option<usize> {
+    if b.starts_with(&[33, 0, 11]) {
+        return Some(33);
+    }
+    match b.first()? {
+        1 | 2 | 6 => Some(16),
+        4 => Some(50),
+        5 | 10 => Some(12),
+        7 => Some(8),
+        8 => Some(162),
+        9 => Some(128),
+        50 => Some(10),
+        _ => None,
+    }
+}
+
+/// The length a packet states for itself.
+fn stated_size(b: &[u8]) -> Option<usize> {
+    if b.starts_with(&[33, 0, 11]) {
+        return Some(33);
+    }
+    Some(usize::from(*b.get(1)?) + 256 * usize::from(*b.get(2)?))
+}
+
+/// The rule in words: read each packet at its documented size; step over an
+/// unknown one only when its stated length (8 or more) ends exactly at the
+/// frame's end or at a whole known packet that states its own size correctly;
+/// otherwise stop, and everything from there is lost.
+fn expected_walk(frame: &[u8]) -> Expected {
+    let mut want = Expected::default();
+    let mut rest = frame;
+    while !rest.is_empty() {
+        if let Some(size) = documented_size(rest) {
+            let Some(after) = rest.get(size..) else {
+                want.cut_short = 1;
+                break;
+            };
+            want.packets += 1;
+            want.ticks += u64::from(matches!(rest[0], 1 | 2 | 4 | 8));
+            rest = after;
+            continue;
+        }
+        let next = (rest.len() >= 8)
+            .then(|| stated_size(rest))
+            .flatten()
+            .filter(|len| *len >= 8)
+            .and_then(|len| rest.get(len..))
+            .filter(|next| {
+                next.is_empty()
+                    || documented_size(next)
+                        .is_some_and(|size| size <= next.len() && stated_size(next) == Some(size))
+            });
+        let Some(next) = next else {
+            want.unreadable = 1;
+            break;
+        };
+        want.skipped += 1;
+        rest = next;
+    }
+    want.lost = rest.len() as u64;
+    want
+}
+
+/// What one walk of one frame produced, live or replayed.
+#[derive(Debug, PartialEq, Eq)]
+struct Walked {
+    /// Rows from ticks.
+    folded: u64,
+    /// Unknown packets skipped.
+    skipped: u64,
+    /// Bytes given up.
+    lost: u64,
+    /// Packets that could not be read, and frames that ended inside one.
+    not_read: u64,
+    /// Order-book levels stored.
+    levels: u64,
+    /// The exact text of every tick, quote, auction and side row.
+    rows: Vec<u8>,
+    /// The exact bytes of every order-book row.
+    book: Vec<u8>,
+}
+
+/// An ingest with the order book on, as the live lane has it.
+fn book_ingest() -> (LiveIngest, std::sync::mpsc::Receiver<FlushBatch>) {
+    let (ingest, rx) = offload_ingest();
+    (ingest.with_inline_depth(DepthIngest::for_test_book(0)), rx)
+}
 
 fn rows_text(ingest: &mut LiveIngest, rx: &std::sync::mpsc::Receiver<FlushBatch>) -> Vec<u8> {
     let _flushed = ingest.writer.flush();
@@ -378,8 +592,17 @@ fn rows_text(ingest: &mut LiveIngest, rx: &std::sync::mpsc::Receiver<FlushBatch>
         .collect()
 }
 
-fn walk_live(bytes: &[u8]) -> Walked {
-    let (mut ingest, rx) = offload_ingest();
+/// The pending book rows' bytes, and how many rows there are.
+fn book_rows(ingest: &mut LiveIngest) -> (Vec<u8>, usize) {
+    let Some(depth) = ingest.inline_depth.as_mut() else {
+        return (Vec::new(), 0);
+    };
+    let bytes = depth.writer.pending_ilp_bytes();
+    (bytes, depth.writer.take_book_rows(|_| {}))
+}
+
+fn walk_live(bytes: &[u8]) -> (Walked, Expected, usize) {
+    let (mut ingest, rx) = book_ingest();
     let at = receipt(60, 250_000_000);
     let out = drain_main_feed_frame(
         &mut ingest,
@@ -396,12 +619,29 @@ fn walk_live(bytes: &[u8]) -> Walked {
         1_000,
         counters(),
     );
-    let text = rows_text(&mut ingest, &rx);
-    (out.folded, out.unknown_skipped, out.abandoned_bytes, text)
+    let (book, book_row_count) = book_rows(&mut ingest);
+    let walked = Walked {
+        folded: out.folded,
+        skipped: out.unknown_skipped,
+        lost: out.abandoned_bytes,
+        not_read: out.unparseable + out.cut_short,
+        levels: out.inline_depth_rows,
+        rows: rows_text(&mut ingest, &rx),
+        book,
+    };
+    let counted = Expected {
+        packets: out.packets,
+        ticks: out.tick_packets,
+        skipped: out.unknown_skipped,
+        lost: out.abandoned_bytes,
+        unreadable: out.unparseable,
+        cut_short: out.cut_short,
+    };
+    (walked, counted, book_row_count)
 }
 
 fn walk_replay(bytes: &[u8]) -> Walked {
-    let (mut ingest, rx) = offload_ingest();
+    let (mut ingest, rx) = book_ingest();
     let frame = (
         frame_seq(1),
         receipt(60, 250_000_000),
@@ -409,23 +649,85 @@ fn walk_replay(bytes: &[u8]) -> Walked {
         bytes::Bytes::copy_from_slice(bytes),
     );
     let out = refold_wal_frames(&mut ingest, &[frame], &[], None);
-    let text = rows_text(&mut ingest, &rx);
-    (out.refolded, out.unknown_skipped, out.abandoned_bytes, text)
+    let (book, _rows) = book_rows(&mut ingest);
+    Walked {
+        folded: out.refolded,
+        skipped: out.unknown_skipped,
+        lost: out.abandoned_bytes,
+        not_read: out.unparseable + out.undecodable,
+        levels: out.inline_depth_rows,
+        rows: rows_text(&mut ingest, &rx),
+        book,
+    }
+}
+
+/// Every packet kind Dhan sends, one of each, in one message: all are read,
+/// each lands in its table, and the Full packet's book is stored both ways.
+#[test]
+fn test_live_and_replay_read_every_packet_kind_and_store_the_book() {
+    let bytes = mixed_frame(&[
+        Piece::Full,
+        Piece::Ticker(1),
+        Piece::Ticker(2),
+        Piece::OpenInterest,
+        Piece::PrevClose,
+        Piece::MarketStatus,
+        Piece::Disconnect(804),
+        Piece::CasStock,
+        Piece::CasIndexValue,
+        Piece::CasIndexName,
+        Piece::Unknown {
+            code: 0xEE,
+            len: 12,
+            stamp: 12,
+        },
+        Piece::Full,
+        Piece::CutFull(100),
+    ]);
+    let (live, counted, book_row_count) = walk_live(&bytes);
+    let want = Expected {
+        packets: 12,
+        ticks: 5,
+        skipped: 1,
+        lost: 100,
+        unreadable: 0,
+        cut_short: 1,
+    };
+    assert_eq!(expected_walk(&bytes), want);
+    assert_eq!(counted, want);
+    assert_eq!((live.folded, live.levels, book_row_count), (5, 20, 4));
+    let text = String::from_utf8_lossy(&live.rows);
+    let rows_of = |table: &str| text.lines().filter(|l| l.starts_with(table)).count();
+    assert_eq!(rows_of("ticks,"), 5, "{text}");
+    assert_eq!(rows_of("feed_aux_packets,"), 4, "{text}");
+    assert_eq!(rows_of("cas_snapshots,"), 3, "{text}");
+    assert_eq!(walk_replay(&bytes), live);
 }
 
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(128))]
 
-    /// The same mixed, junk-filled frame read live and re-read after a restart
-    /// writes the same rows, skips the same packets and gives up at the same
-    /// byte.
+    /// The same mixed, junk-filled frame, with a few bits flipped after its
+    /// first packet, read live and re-read after a restart: the live walk
+    /// reads, skips and loses exactly what the walk written in this file says,
+    /// and the replay writes the same rows and the same order book.
     #[test]
     fn proptest_live_and_replay_walk_the_same_frame_the_same_way(
         pieces in proptest::collection::vec(piece(), 0..40),
+        flips in proptest::collection::vec((any::<prop::sample::Index>(), 0_u8..8), 0..4),
     ) {
-        let bytes = mixed_frame(&pieces);
-        let live = walk_live(&bytes);
-        prop_assert!(live.0 > 0, "the leading quote is always read");
+        /// The leading quote, which no flip touches.
+        const FIRST: usize = 50;
+        let mut bytes = mixed_frame(&pieces);
+        for (at, bit) in &flips {
+            if bytes.len() > FIRST {
+                let at = FIRST + at.index(bytes.len() - FIRST);
+                bytes[at] ^= 1_u8 << *bit;
+            }
+        }
+        let (live, counted, _book_rows) = walk_live(&bytes);
+        prop_assert!(live.folded > 0, "the leading quote is always read");
+        prop_assert_eq!(counted, expected_walk(&bytes));
         prop_assert_eq!(walk_replay(&bytes), live);
     }
 }

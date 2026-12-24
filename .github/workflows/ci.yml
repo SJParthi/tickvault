@@ -573,14 +573,9 @@ jobs:
         timeout-minutes: 5
         run: rustc --edition 2024 -O -o target/llvm-cov/coverage-prod-report crates/common/src/bin/coverage_prod_report.rs && target/llvm-cov/coverage-prod-report target/llvm-cov/coverage.json quality/crate-coverage-thresholds.toml
 
-      # PROOF-12 (2026-10-12): per-FILE floors live in the [files] table and
-      # are checked by the Rust bin `coverage_file_floors`. It is NOT run in
-      # this job: llvm-cov builds into its own target dir, so `cargo run`
-      # here would build common's whole dependency tree a second time,
-      # uninstrumented, in the job that has run out of runner disk before
-      # (#1442, #1455). The table is empty, so nothing is gated yet. Run it
-      # by hand on the uploaded report:
-      #   cargo run -p tickvault-common --bin coverage_file_floors -- coverage.json quality/crate-coverage-thresholds.toml
+      # The step above also prints the 15 largest files with their production
+      # coverage and holds each file listed in the [files] table to its own
+      # floor (2026-12-24; PROOF-12).
 
       - name: Upload coverage report
         if: always()
@@ -1181,6 +1176,7 @@ jobs:
           actual=$(ls crates/*/tests/loom_*.rs | LC_ALL=C sort)
           expected=$(LC_ALL=C sort <<'EOF'
           crates/core/tests/loom_activity_watchdog.rs
+          crates/core/tests/loom_frame_ring.rs
           crates/core/tests/loom_ghost_register.rs
           crates/core/tests/loom_silent_swap.rs
           crates/core/tests/loom_ws_decoupling.rs
@@ -1188,6 +1184,7 @@ jobs:
           crates/storage/tests/loom_wal_applied_watermark.rs
           crates/storage/tests/loom_wal_deferred_depth.rs
           crates/storage/tests/loom_wal_frame_fate.rs
+          crates/storage/tests/loom_wal_writer_wait.rs
           crates/trading/tests/loom_circuit_breaker.rs
           EOF
           )
@@ -1195,10 +1192,7 @@ jobs:
           # heredoc to column 0, but a future re-indent must not silently
           # break the comparison.
           expected=$(echo "$expected" | sed 's/^[[:space:]]*//' | grep -v '^$')
-          if ! diff <(echo "$expected") <(echo "$actual"); then
-            echo "::error::crates/*/tests/loom_*.rs on disk disagrees with the explicit loom lane target list in ci.yml (loom-concurrency job). A new/renamed loom test MUST be added to BOTH the drift list and the matching cargo test step below, or it would silently run in no CI lane."
-            exit 1
-          fi
+          diff <(echo "$expected") <(echo "$actual") || { echo "::error::crates/*/tests/loom_*.rs on disk disagrees with the explicit loom lane target list in ci.yml (loom-concurrency job). A new/renamed loom test MUST be added to BOTH the drift list and the matching cargo test step below, or it would silently run in no CI lane."; exit 1; }
           echo "Loom target list matches the filesystem ($(echo "$actual" | wc -l) targets)."
 
       - name: Install Rust toolchain 1.95.0
@@ -1229,8 +1223,8 @@ jobs:
             local n; n=$(grep -c 'Running.*tests/loom_' "$log" || true)
             [ "$n" -eq "$want" ] || { echo "::error::Expected $want executed loom targets in $pkg, saw $n"; exit 1; }
           }
-          run_loom tickvault-core 4 --test loom_activity_watchdog --test loom_ghost_register --test loom_silent_swap --test loom_ws_decoupling
-          run_loom tickvault-storage 4 --test loom_cas_ring --test loom_wal_applied_watermark --test loom_wal_deferred_depth --test loom_wal_frame_fate
+          run_loom tickvault-core 5 --test loom_activity_watchdog --test loom_frame_ring --test loom_ghost_register --test loom_silent_swap --test loom_ws_decoupling
+          run_loom tickvault-storage 5 --test loom_cas_ring --test loom_wal_applied_watermark --test loom_wal_deferred_depth --test loom_wal_frame_fate --test loom_wal_writer_wait
           run_loom tickvault-trading 1 --test loom_circuit_breaker
 
   # -------------------------------------------------------------------------

@@ -78,6 +78,11 @@
 
 # ---------------------------------------------------------------------------
 # 2. MARKET-DATA ROWS DID NOT REACH QUESTDB — one composite over FIVE counters
+#    (THREE since 2026-12-25, noise lock section 2.26 row 4: the two setup
+#    error counters, tv_tick_persist_errors_total and
+#    tv_depth_persist_errors_total, left. They count a failed client build or
+#    table setup, never a row; each logs a coded HOT-PATH-02 beside it. The
+#    text below that says "five" is kept as history.)
 # ---------------------------------------------------------------------------
 # WHY ONE ALARM AND NOT FIVE. These five counters are five MECHANISMS for one
 # CONDITION: a tick or depth row that the pipeline produced did not land in the
@@ -117,7 +122,8 @@
 # a shutdown DISCARD is loss.
 # 2026-12-14 (Quote 66 — Option B zero counters dropped): moved all 6 raw
 # counters off EMF (`deploy/aws/cloudwatch-agent.json`) onto sparse `> 0`
-# `/tickvault/<env>/metrics` log metric filters. The 4 additive counters feed
+# `/tickvault/<env>/metrics` log metric filters. The 4 additive counters (2
+# since 2026-12-25) feed
 # one derived metric `tv_market_data_persistence_loss_total`, while
 # `tv_depth_rows_dropped_total` and `tv_depth_rows_spilled_total` keep their
 # exact sparse subtraction leg (`IF(FILL(m3,0)-FILL(m3b,0)>0, ...)`).
@@ -125,10 +131,8 @@
 # instead of 6 (-$0.30/mo), and 100% of all 6 counters preserved.
 locals {
   market_data_persistence_loss_filters = {
-    "tick-persist-errors"  = { counter = "tv_tick_persist_errors_total", slice = "" }
-    "tick-rows-refused"    = { counter = "tv_tick_rows_refused_total", slice = "" }
-    "depth-persist-errors" = { counter = "tv_depth_persist_errors_total", slice = "" }
-    "ilp-rows-discarded"   = { counter = "tv_ilp_rows_discarded_total", slice = "" }
+    "tick-rows-refused"  = { counter = "tv_tick_rows_refused_total", slice = "" }
+    "ilp-rows-discarded" = { counter = "tv_ilp_rows_discarded_total", slice = "" }
   }
 }
 
@@ -183,7 +187,7 @@ resource "aws_cloudwatch_log_metric_filter" "depth_rows_spilled_sparse" {
 
 resource "aws_cloudwatch_metric_alarm" "market_data_persistence_loss" {
   alarm_name        = "tv-${var.environment}-market-data-persistence-loss"
-  alarm_description = "TICK or DEPTH ROWS DID NOT REACH QUESTDB. Sums five counters: tick persist errors, tick rows refused, depth rows dropped, depth persist errors, ILP pending rows discarded. These are the PERSISTENCE result, not the rescue chain - the spill/replay tier has its own alarms and those rows are recoverable; these are not. Depth rows that reached the rescue tier are SUBTRACTED here, so this counts only rows that were dropped and NOT rescued: a rescued row is deferred and replays, it is not lost. DO: (1) check QuestDB first - ILP flush latency, tv_questdb_wal_suspended_tables, df -h /data. (2) grep /tickvault/<env>/app for HOT-PATH-02 lines; they name the feed, the stage and the row count. (3) the raw frames remain in the write-ahead log, so a bounded window may be replayable by hand. Runbook: docs/error-runbooks/wave-1-error-codes.md"
+  alarm_description = "TICK or DEPTH ROWS DID NOT REACH QUESTDB. Sums three counters: tick rows refused, depth rows dropped, ILP pending rows discarded. These are the PERSISTENCE result, not the rescue chain - the spill/replay tier has its own alarms and those rows are recoverable; these are not. Depth rows that reached the rescue tier are SUBTRACTED here, so this counts only rows that were dropped and NOT rescued: a rescued row is deferred and replays, it is not lost. DO: (1) check QuestDB first - ILP flush latency, tv_questdb_wal_suspended_tables, df -h /data. (2) grep /tickvault/<env>/app for HOT-PATH-02 lines; they name the feed, the stage and the row count. (3) the raw frames remain in the write-ahead log, so a bounded window may be replayable by hand. Runbook: docs/error-runbooks/wave-1-error-codes.md"
 
   comparison_operator = "GreaterThanOrEqualToThreshold"
   threshold           = 1
@@ -211,7 +215,7 @@ resource "aws_cloudwatch_metric_alarm" "market_data_persistence_loss" {
   # and a counter that legitimately did not increment in the window has no
   # sample - without FILL, healthy legs would silence a failing leg.
   #
-  # m_pers combines the 4 additive persistence-loss counters via sparse > 0
+  # m_pers combines the 2 additive persistence-loss counters via sparse > 0
   # /metrics log filters. m3 is depth rows dropped MINUS depth rows rescued to
   # the spill tier (m3b).
   #
@@ -230,7 +234,7 @@ resource "aws_cloudwatch_metric_alarm" "market_data_persistence_loss" {
   metric_query {
     id          = "persistence_loss_total"
     expression  = "FILL(m_pers,0)+IF(FILL(m3,0)-FILL(m3b,0)>0,FILL(m3,0)-FILL(m3b,0),0)"
-    label       = "tick/depth rows lost at persistence (all five mechanisms)"
+    label       = "tick/depth rows lost at persistence (all three mechanisms)"
     return_data = true
   }
 

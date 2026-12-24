@@ -48,7 +48,7 @@ Auto-fired by `.claude/settings.json` SessionStart hooks (already wired):
 
 **If ANY step fails:** fix the underlying issue. Do NOT bypass with skip-flags.
 
-> **⚠ CORRECTED 2026-12-24:** row 3 is wrong: `run_doctor` runs `scripts/doctor.sh`, which has no CloudWatch call, so it never shows a firing alarm. Read alarms in the AWS console or with the AWS CLI. It runs the script's `--runtime` sections (services, app `/health`, logs); `make doctor` also compiles and runs the guard suite.
+> **⚠ CORRECTED 2026-12-24:** row 3 is wrong: `run_doctor` runs the health check of `make doctor`, which has no CloudWatch call, so it never shows a firing alarm. Read alarms in the AWS console or with the AWS CLI. It runs the script's `--runtime` sections (services, app `/health`, logs); `make doctor` also compiles and runs the guard suite.
 
 ### B. Every new Claude Cowork task
 

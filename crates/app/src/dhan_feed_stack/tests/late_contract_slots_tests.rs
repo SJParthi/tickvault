@@ -1,8 +1,9 @@
 //! Late contracts use every free main-feed slot (2026-12-24).
 
 use super::super::topup_slots::{
-    CONTRACTS_NOT_SUBSCRIBED_GAUGE, CONTRACTS_WANTED_GAUGE, LateAttempt, LatePlacement, TopUpSlot,
-    missing_at_finish, place_late_contracts_in_order,
+    AttachClock, CONTRACTS_NOT_SUBSCRIBED_GAUGE, CONTRACTS_WANTED_GAUGE, LateAttempt,
+    LatePlacement, TopUpSlot, contract_file_landed, missing_at_finish,
+    place_late_contracts_in_order,
 };
 use super::*;
 use crate::dhan_contract_universe::ContractSelection;
@@ -223,7 +224,16 @@ fn the_late_top_up_offers_the_spot_socket_and_freezes_dialed_prices() {
         "let late = place_late_contracts(",
         "&dialed_spots,",
         "late_settle.keep_waiting(unsettled, late_progress, Instant::now())",
-        "if !(chasing || settling) || is_last_attempt(ist_second_of_day_now()) {",
+        "if !(chasing || settling) || is_last_attempt(clock.now()) {",
+        "&& clock.now() < late_chase_until(attach_started_ist);",
+        "let now_ist = clock.now();",
+        // A contract file that lands after the 10:00 give-up is dialed
+        // (2026-12-24), and that give-up is counted once.
+        "&& contract_file_landed(&crate::dhan_universe::today_ist_date())",
+        "widen_only = false;",
+        "attach_started_ist = now_ist;",
+        "if done && contracts_done {",
+        "if !contracts_done && !contracts_gave_up {",
         "dialed_spots.entry(underlying.clone()).or_insert(*paise)",
         "let contracts_not_subscribed = record_contracts_not_subscribed(",
         "register_topup_metrics();",
@@ -344,6 +354,113 @@ fn late_prices_are_chased_after_a_midday_restart_too() {
         CONTRACT_TOPUP_CUTOFF_IST_SECS
     );
     assert_eq!(late_chase_until(12 * 3_600), 12 * 3_600 + 900);
+}
+
+/// Regression, 2026-12-24: on a Muhurat afternoon or evening the attach was
+/// past every one of its times before the session opened, so it finished with
+/// no stock option. It must still be looking 15 minutes after the open.
+#[test]
+fn test_regression_the_attach_follows_a_late_special_session() {
+    const fn hm(h: u32, m: u32) -> u32 {
+        h * 3_600 + m * 60
+    }
+    for (what, open, close, box_up) in [
+        ("afternoon", hm(14, 5), hm(15, 40), hm(13, 6)),
+        ("evening", hm(18, 0), hm(19, 0), hm(17, 5)),
+        ("long day", hm(9, 30), hm(23, 0), hm(8, 30)),
+    ] {
+        let clock = AttachClock::for_day(Some((open, close)), false, box_up);
+        assert!(clock.is_special(), "{what}");
+        let started = clock.at(box_up);
+        assert!(
+            !is_last_attempt(started),
+            "{what}: the first look is the last"
+        );
+        assert!(
+            clock.at(open - 1) < PREOPEN_READY_DEADLINE_IST_SECS,
+            "{what}: waits for prices before the open"
+        );
+        assert_eq!(clock.at(open), 9 * 3_600, "{what}");
+        for wall in [open, open + 720, open + 900] {
+            let now = clock.at(wall);
+            assert!(now < late_chase_until(started), "{what}: stopped chasing");
+            assert!(!is_last_attempt(now), "{what}");
+            assert_eq!(
+                attach_retry_secs(now, started, 5),
+                DEPTH_ATTACH_PREOPEN_RETRY_SECS,
+                "{what}"
+            );
+        }
+        assert!(
+            clock.at(open + 720) >= PREOPEN_READY_DEADLINE_IST_SECS,
+            "{what}: and stops waiting 12 minutes in"
+        );
+        // The end: one last attempt inside the last poll, then the hard stop.
+        assert!(!is_last_attempt(clock.at(close - 61)), "{what}");
+        assert!(is_last_attempt(clock.at(close - 60)), "{what}");
+        assert!(clock.at(close - 1) < DEPTH_ATTACH_HARD_STOP_IST_SECS);
+        assert_eq!(clock.at(close), DEPTH_ATTACH_HARD_STOP_IST_SECS, "{what}");
+        assert!(
+            (1..86_400).all(|s| clock.at(s - 1) <= clock.at(s)),
+            "{what}: the clock never goes backwards"
+        );
+    }
+}
+
+/// Every ordinary day, and a session that opens in the regular morning, keeps
+/// the wall clock exactly.
+#[test]
+fn the_attach_clock_is_the_wall_clock_on_any_other_day() {
+    let evening = Some((18 * 3_600, 19 * 3_600));
+    let morning = 9 * 3_600;
+    for (special, trading, started) in [
+        (None, true, morning),
+        (None, false, morning),
+        // A drill Saturday from 09:15.
+        (Some((33_300, 45_000)), false, morning),
+        // Times that make no window.
+        (Some((60_000, 60_000)), false, morning),
+        // A trading day that also has an evening session, before its close.
+        (evening, true, morning),
+    ] {
+        let clock = AttachClock::for_day(special, trading, started);
+        assert!(!clock.is_special(), "{special:?}");
+        assert!((0..86_400).all(|s| clock.at(s) == s), "{special:?}");
+    }
+    assert!(AttachClock::for_day(evening, true, DEPTH_ATTACH_HARD_STOP_IST_SECS).is_special());
+    // The attach takes today's clock, whatever day and calendar that is.
+    assert_eq!(AttachClock::for_attach(), AttachClock::today());
+}
+
+/// Regression, 2026-12-24: a contract file that first landed after the 10:00
+/// give-up was never read, so the day had no option.
+#[test]
+fn test_regression_a_contract_file_that_lands_late_is_seen() {
+    use crate::dhan_contract_universe::{
+        ContractRow, contract_artifact_path, write_contract_artifact,
+    };
+    // A date no other test uses.
+    let date = "1972-05-06";
+    assert!(!contract_file_landed(date), "not there yet");
+    write_contract_artifact(date, &[]).expect("writes");
+    assert!(
+        !contract_file_landed(date),
+        "an empty list is not an answer"
+    );
+    let row = ContractRow {
+        i: 7,
+        x: "NSE".to_owned(),
+        c: "OPTSTK".to_owned(),
+        e: 19_720_525,
+        s: 100_000,
+        l: "CE".to_owned(),
+        u: "ITC".to_owned(),
+        z: 1,
+    };
+    write_contract_artifact(date, &[row]).expect("writes");
+    let landed = contract_file_landed(date);
+    std::fs::remove_file(contract_artifact_path(date)).expect("cleanup");
+    assert!(landed);
 }
 
 /// Regression, 2026-12-24: the quick check stopped at exactly 09:15:00, so a

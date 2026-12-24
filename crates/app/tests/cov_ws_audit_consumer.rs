@@ -17,10 +17,13 @@ use tickvault_app::ws_audit_consumer::{
 use tickvault_common::config::QuestDbConfig;
 use tickvault_common::error_code::ErrorCode;
 use tickvault_common::ws_event_types::{
-    WS_EVENT_NO_DHAN_CODE, WsEventAuditRow, WsEventKind, WsSubscriptionDetail, WsType,
+    WS_EVENT_NO_DHAN_CODE, WsAuditInstrument, WsEventAuditRow, WsEventKind, WsSubscriptionDetail,
+    WsType,
 };
 use tickvault_core::websocket::pool_budget::DhanEndpointType;
 use tickvault_core::websocket::pool_supervisor::WsLifecycleEvent;
+use tickvault_storage::audit_spill::{AuditSpillTable, drain_audit_spill_dir};
+use tickvault_storage::tick_spill_replay::list_spill_files;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::Notify;
@@ -29,6 +32,10 @@ use tokio::sync::Notify;
 /// the stub lives on loopback, and a proxy in between would answer instead
 /// of it. Called first by every test that talks HTTP, before any client is
 /// built; `Once` makes every other caller wait until the variables are set.
+///
+/// It also moves this process into a fresh temporary folder: rows the database
+/// does not take go to `data/spill/audit/`, relative to the working directory,
+/// and must not land in the repository, where another test counts them.
 fn bypass_proxy_for_loopback() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
@@ -46,6 +53,13 @@ fn bypass_proxy_for_loopback() {
                 std::env::set_var(key, joined);
             }
         }
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir =
+            std::env::temp_dir().join(format!("tv-cov-ws-audit-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp cwd");
+        std::env::set_current_dir(&dir).expect("enter temp cwd");
     });
 }
 
@@ -263,6 +277,16 @@ fn writes_containing(seen: &Arc<Mutex<Vec<Seen>>>, needle: &str) -> Vec<String> 
         .collect()
 }
 
+/// The `ws_event_audit` rows waiting on disk that contain `needle`.
+fn rows_on_disk(needle: &str) -> Vec<String> {
+    list_spill_files(&AuditSpillTable::WsEventAudit.default_dir())
+        .iter()
+        .filter_map(|path| std::fs::read_to_string(path).ok())
+        .flat_map(|body| body.lines().map(str::to_owned).collect::<Vec<String>>())
+        .filter(|l| l.contains(needle))
+        .collect()
+}
+
 /// Polls until `pred` holds or `deadline` passes.
 async fn wait_until(deadline: Duration, mut pred: impl FnMut() -> bool) -> bool {
     let start = std::time::Instant::now();
@@ -399,6 +423,10 @@ fn flush_errors(handle: &metrics_exporter_prometheus::PrometheusHandle) -> f64 {
     )
 }
 
+fn flushes_kept(handle: &metrics_exporter_prometheus::PrometheusHandle) -> f64 {
+    series(handle, "tv_ws_event_audit_flush_kept_total ")
+}
+
 // ---------------------------------------------------------------------------
 // ws_event_audit consumer
 // ---------------------------------------------------------------------------
@@ -455,7 +483,7 @@ async fn test_ws_audit_consumer_spawn_ws_event_audit_consumer_refused_flush_keep
     bypass_proxy_for_loopback();
     let (cap, metrics_handle) = global_observers();
     // This test's own marker: no other test writes an order-update row or
-    // uses these connection indices, and only this test refuses a flush.
+    // uses these connection indices.
     let persisted_order_update = || {
         metrics_handle
             .render()
@@ -467,68 +495,97 @@ async fn test_ws_audit_consumer_spawn_ws_event_audit_consumer_refused_flush_keep
             .count()
     };
     let flush_errors_before = flush_errors(metrics_handle);
+    let kept_before = flushes_kept(metrics_handle);
     let (port, seen) = start_stub(WriteMode::Refuse).await;
     let tx = spawn_ws_event_audit_consumer(cfg_for(port));
-    let mut row1 = audit_row(WsEventKind::Connected, 9_001);
-    row1.ws_type = WsType::OrderUpdate;
-    let mut row2 = audit_row(WsEventKind::Reconnected, 9_002);
-    row2.ws_type = WsType::OrderUpdate;
-    tx.send(row1).await.expect("send row 1");
-    tx.send(row2).await.expect("send row 2");
-
-    // 2026-11-23 (batched flush with backoff): rows already queued go out
-    // in one request, and a refused flush keeps them buffered and tries
-    // again after the backoff wait (5 s), not once per row. So: both rows
-    // reach the database in the first request, a second request (the retry)
-    // follows the wait, and each refusal is logged with its code and the
-    // number of rows kept.
-    let posts = || {
-        seen.lock()
-            .expect("log")
-            .iter()
-            .filter(|s| s.method == "POST")
-            .map(|s| s.body.clone())
-            .collect::<Vec<String>>()
+    let order_row = |kind, index| {
+        let mut row = audit_row(kind, index);
+        row.ws_type = WsType::OrderUpdate;
+        row
     };
-    let attempted = wait_until(Duration::from_secs(5), || {
-        let all = posts().concat();
-        all.contains("connection_index=9001i") && all.contains("connection_index=9002i")
+    for (kind, index) in [
+        (WsEventKind::Connected, 9_001),
+        (WsEventKind::Reconnected, 9_002),
+    ] {
+        tx.send(order_row(kind, index)).await.expect("send");
+    }
+
+    // 2026-12-24: a refused flush puts the rows on disk, where a crash cannot
+    // lose them; they were kept in memory only.
+    let on_disk = |index: i64| rows_on_disk(&format!("connection_index={index}i")).len();
+    let kept = wait_until(Duration::from_secs(10), || {
+        on_disk(9_001) == 1 && on_disk(9_002) == 1
     })
     .await;
-    assert!(attempted, "both rows are sent to the database: {seen:?}");
-    let retried = wait_until(Duration::from_secs(10), || posts().len() >= 2).await;
+    assert!(kept, "both refused rows are on disk, once each: {seen:?}");
+    // A row inside the 5 s wait goes to disk without another request.
+    tx.send(order_row(WsEventKind::Connected, 9_003))
+        .await
+        .expect("send row 3");
     assert!(
-        retried,
-        "a refused flush is retried after the backoff wait, rows kept: {seen:?}"
+        wait_until(Duration::from_secs(4), || on_disk(9_003) == 1).await,
+        "a row that arrives during the wait is on disk too"
     );
     assert!(
-        posts()[1].contains("connection_index=9001i")
-            && posts()[1].contains("connection_index=9002i"),
-        "the retry re-sends the rows the refusal kept: {:?}",
-        posts()
+        writes_containing(&seen, "connection_index=9003i").is_empty(),
+        "no request before the wait is over: {seen:?}"
     );
+
+    // The consumer keeps consuming: a row after the wait is a new request,
+    // and it carries only itself (the saved rows are the drain's to put back).
+    tokio::time::sleep(Duration::from_millis(5_500)).await;
+    tx.send(order_row(WsEventKind::Connected, 9_004))
+        .await
+        .expect("send row 4");
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            !writes_containing(&seen, "connection_index=9004i").is_empty()
+        })
+        .await,
+        "the database is asked again after the wait: {seen:?}"
+    );
+    assert!(
+        wait_until(Duration::from_secs(5), || on_disk(9_004) == 1).await,
+        "the refused row is on disk"
+    );
+    for index in [9_001, 9_002, 9_003, 9_004] {
+        let marker = format!("connection_index={index}i");
+        assert_eq!(on_disk(index), 1, "row {index} is saved exactly once");
+        let posts = seen
+            .lock()
+            .expect("log")
+            .iter()
+            .filter(|s| s.method == "POST" && s.body.contains(&marker))
+            .count();
+        assert!(posts <= 1, "saved row {index} is not sent again: {posts}");
+    }
 
     let code = ErrorCode::AuditWs01EventWriteFailed.code_str();
     let logged = wait_until(Duration::from_secs(15), || {
-        cap.lines_with(&["ws_event_audit: flush failed", code, "pending="])
-            .len()
-            >= 2
+        !cap.lines_with(&["ws_event_audit: flush failed", code, "on local disk"])
+            .is_empty()
     })
     .await;
     assert!(
         logged,
-        "each refusal is logged as {code} with the rows kept: {:?}",
+        "the refusal is logged as {code}, saying where the rows are: {:?}",
         cap.lines_with(&["ws_event_audit: flush failed"])
     );
-    // ... counted on the flush-error counter ...
+    // ... counted as kept on disk, not on the counter that pages: both refused
+    // batches are on disk (2026-12-25, noise lock §2.26 row 4) ...
     let counted = wait_until(Duration::from_secs(15), || {
-        flush_errors(metrics_handle) >= flush_errors_before + 2.0
+        flushes_kept(metrics_handle) >= kept_before + 2.0
     })
     .await;
     assert!(
         counted,
-        "both refusals are counted: before {flush_errors_before}, now {}",
-        flush_errors(metrics_handle)
+        "both refusals are counted: before {kept_before}, now {}",
+        flushes_kept(metrics_handle)
+    );
+    assert_eq!(
+        flush_errors(metrics_handle),
+        flush_errors_before,
+        "a flush whose rows are on disk is not a write error"
     );
     // ... and never reported as persisted.
     assert_eq!(
@@ -538,6 +595,72 @@ async fn test_ws_audit_consumer_spawn_ws_event_audit_consumer_refused_flush_keep
         metrics_handle.render()
     );
     drop(tx);
+}
+
+/// 2026-12-24: the record of which contract a deep socket held survives the
+/// database being down AND the app stopping: the swap row is on disk when the
+/// consumer is gone, and the drain lands it once the database answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_regression_a_swap_row_survives_a_dead_database_and_an_app_stop() {
+    use tickvault_common::types::ExchangeSegment;
+    bypass_proxy_for_loopback();
+    const MARKER: &str = "connection_index=9101i";
+    let files = || -> Vec<std::path::PathBuf> {
+        list_spill_files(&AuditSpillTable::WsEventAudit.default_dir())
+            .into_iter()
+            .filter(|p| std::fs::read_to_string(p).is_ok_and(|body| body.contains(MARKER)))
+            .collect()
+    };
+    // Nothing listens on port 1: the database is down.
+    let tx = spawn_ws_event_audit_consumer(cfg_for(1));
+    let mut row = audit_row(WsEventKind::SubscriptionSwapped, 9_101);
+    row.ws_type = WsType::Depth200;
+    row.subscription = WsSubscriptionDetail {
+        instrument: Some(WsAuditInstrument {
+            security_id: 52_175,
+            segment: ExchangeSegment::NseFno,
+        }),
+        new_instrument: Some(WsAuditInstrument {
+            security_id: 52_176,
+            segment: ExchangeSegment::NseFno,
+        }),
+        added: Some(1),
+        removed: Some(1),
+        held: Some(1),
+    };
+    tx.send(row).await.expect("send the swap row");
+    // The app stops: every producer is gone and the consumer ends.
+    drop(tx);
+    let saved = wait_until(Duration::from_secs(20), || files().len() == 1).await;
+    assert!(saved, "the swap row is on disk after the consumer stopped");
+
+    // The database is back. Only this test's file is drained: it is moved to
+    // a folder of its own, because other tests here share the production one.
+    let file = files().remove(0);
+    let own = std::path::PathBuf::from("own-spill");
+    std::fs::create_dir_all(&own).expect("own folder");
+    std::fs::rename(&file, own.join(file.file_name().expect("name"))).expect("move");
+    let (live_port, seen) = start_stub(WriteMode::Accept).await;
+    let client = tickvault_storage::http_client::build_probe_client(5).expect("client");
+    let outcome = drain_audit_spill_dir(
+        &own,
+        AuditSpillTable::WsEventAudit,
+        &format!("http://127.0.0.1:{live_port}/write?precision=n"),
+        &client,
+    )
+    .await;
+    assert_eq!((outcome.files_replayed, outcome.rows_replayed), (1, 1));
+    let lines = writes_containing(&seen, "event_kind=subscription_swapped");
+    assert_eq!(lines.len(), 1, "one row, once: {lines:?}");
+    for part in [
+        "ws_event_audit,",
+        "ws_type=depth_200",
+        ",segment=NSE_FNO",
+        "security_id=52175i",
+        "new_security_id=52176i",
+    ] {
+        assert!(lines[0].contains(part), "{part} missing: {}", lines[0]);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -695,17 +818,18 @@ async fn test_ws_audit_consumer_spawn_live_feed_lifecycle_audit_drop_closes_open
 }
 
 // ---------------------------------------------------------------------------
-// Backpressure: a stalled writer fills the row channel, rows are dropped
-// (counted, logged once per episode), and the episode closes when rows land.
+// Backpressure: a stalled writer fills the row channel, and the rows it has no
+// room for go to disk. No row is lost.
 // ---------------------------------------------------------------------------
 
-/// This test's connection slot: no other test uses it, so its log lines can
-/// be told apart from every other test's in the shared buffer.
+/// This test's connection slot: no other test uses it, so its rows and log
+/// lines can be told apart from every other test's.
 const STALL_TEST_SLOT: u8 = 27;
+/// Well past the 1,024-row channel.
+const FLOOD_ROWS: usize = 1_200;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn test_ws_audit_consumer_spawn_live_feed_lifecycle_audit_stalled_writer_drops_then_recovers()
-{
+async fn test_regression_spawn_live_feed_lifecycle_audit_stalled_writer_loses_no_row() {
     bypass_proxy_for_loopback();
     let (cap, metrics_handle) = global_observers();
     let marker = format!("connection_index={STALL_TEST_SLOT}");
@@ -730,8 +854,7 @@ async fn test_ws_audit_consumer_spawn_live_feed_lifecycle_audit_stalled_writer_d
     .await;
     assert!(held, "the first write reaches the stub and is held");
 
-    // Flood well past the 1,024-row channel while the writer is held.
-    for _ in 0..1_200 {
+    for _ in 0..FLOOD_ROWS {
         tx.send(lifecycle(
             DhanEndpointType::MainFeed,
             STALL_TEST_SLOT,
@@ -742,93 +865,38 @@ async fn test_ws_audit_consumer_spawn_live_feed_lifecycle_audit_stalled_writer_d
         .await
         .expect("send");
     }
-    let dropped = wait_until(Duration::from_secs(5), || {
-        dropped_rows(metrics_handle) >= dropped_before + 1.0
+    let on_disk = wait_until(Duration::from_secs(10), || {
+        !rows_on_disk("flood_row").is_empty()
     })
     .await;
-    assert!(
-        dropped,
-        "rows past the channel bound are counted as dropped"
-    );
-    // Regression (2026-11-06, CI flake on PR #2197): `send().await` returns
-    // once a row is in the forwarder's own inbox, so up to 1,024 flood rows
-    // could still be unforwarded at the release below. Draining them after
-    // the writer resumed closed the drop episode and then opened a SECOND one
-    // (the code is right; the test assumed one), failing the one-line-per-
-    // episode check about one run in many. Wait until the forwarder has taken
-    // every row and the drop count has stopped moving.
-    let inbox_empty = wait_until(Duration::from_secs(5), || {
-        tx.capacity() == tx.max_capacity()
-    })
-    .await;
-    assert!(
-        inbox_empty,
-        "the forwarder takes every flood row while the writer is held"
-    );
-    let mut last = dropped_rows(metrics_handle);
-    let mut stable_reads = 0_u32;
-    let settled = wait_until(Duration::from_secs(5), || {
-        let now = dropped_rows(metrics_handle);
-        if (now - last).abs() < f64::EPSILON {
-            stable_reads += 1;
-        } else {
-            stable_reads = 0;
-            last = now;
-        }
-        stable_reads >= 5
-    })
-    .await;
-    assert!(
-        settled,
-        "the drop count stops moving once every row is forwarded or dropped"
-    );
-    // Still held: nothing past the first write has reached the stub.
-    assert_eq!(
-        writes_containing(&seen, "flood_row").len(),
-        0,
-        "the writer is held, so no flood row can have been written yet"
-    );
+    assert!(on_disk, "rows past the channel bound go to disk");
 
-    // Release the stall: the queue drains; the next row lands and closes the
-    // drop episode.
+    // Release the stall. Every row is now in the database or on disk; a row can
+    // be in both only if its request timed out, which DEDUP makes one row.
     gate.release.notify_one();
-    let drained = wait_until(Duration::from_secs(15), || {
-        writes_containing(&seen, "flood_row").len() >= 900
-    })
-    .await;
-    assert!(drained, "the queued rows are written after the stall");
-    tx.send(lifecycle(
-        DhanEndpointType::MainFeed,
-        STALL_TEST_SLOT,
-        WsEventKind::DialFailed,
-        "recovered_probe",
-        None,
-    ))
-    .await
-    .expect("send");
-    let landed = wait_until(Duration::from_secs(5), || {
-        !writes_containing(&seen, "recovered_probe").is_empty()
-    })
-    .await;
-    assert!(landed, "a row sent after the episode lands");
-
-    let recovered = wait_until(Duration::from_secs(5), || {
-        !cap.lines_with(&["the drop episode is over", &marker])
-            .is_empty()
-    })
-    .await;
-    assert!(recovered, "the recovery is said once rows land again");
-    // Paged ONCE per episode, not once per dropped row; recovery said once.
-    let drop_lines = cap.lines_with(&["socket-lifecycle row was DROPPED", &marker]);
-    assert_eq!(drop_lines.len(), 1, "one line per episode: {drop_lines:?}");
+    let rows = || {
+        let mut all = writes_containing(&seen, "flood_row");
+        all.extend(rows_on_disk("flood_row"));
+        all.sort_unstable();
+        all.dedup();
+        all.len()
+    };
+    let landed = wait_until(Duration::from_secs(30), || rows() >= FLOOD_ROWS).await;
+    assert!(landed, "every row is kept: {} of {FLOOD_ROWS}", rows());
+    assert_eq!(rows(), FLOOD_ROWS);
     assert!(
-        drop_lines[0].contains(ErrorCode::HotPath02WriterQueueDrop.code_str()),
-        "the drop page carries its code: {drop_lines:?}"
+        (dropped_rows(metrics_handle) - dropped_before).abs() < f64::EPSILON,
+        "a row on disk is not counted as dropped"
     );
-    assert_eq!(
-        cap.lines_with(&["the drop episode is over", &marker]).len(),
-        1,
-        "one recovery line per episode"
+    assert!(
+        cap.lines_with(&["socket-lifecycle row was DROPPED", &marker])
+            .is_empty(),
+        "and not reported as dropped"
+    );
+    assert!(
+        !cap.lines_with(&["the socket audit writer is behind"])
+            .is_empty(),
+        "the full channel is still said"
     );
     drop(tx);
 }

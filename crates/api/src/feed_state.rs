@@ -7,6 +7,11 @@
 //! pause/resume a feed mid-session with no restart. The flags are lock-free
 //! `AtomicBool`s: O(1), zero-alloc reads on the lane's hot loop.
 //!
+//! ⚠ CORRECTED 2026-12-24: no feed can be switched while the app runs. No
+//! socket reads these flags and `POST /api/feeds/{feed}` answers 409 for every
+//! feed (`Feed::is_runtime_toggleable` is `false`). The text above and below is
+//! the history of the switch.
+//!
 //! **Honest envelope (PR-E / PR-2):** BOTH Dhan and Groww are runtime-toggleable.
 //! The Dhan *disable* direction is safety-gated — `POST /api/feeds/dhan {enabled:
 //! false}` is permitted only while `can_disable_dhan()` is true (the no-orders
@@ -336,10 +341,12 @@ mod tests {
     }
 
     #[test]
-    fn test_both_feeds_runtime_toggleable_after_pr_e() {
-        // PR-E (2026-06-21): Dhan is now runtime-toggleable too (operator-
-        // authorized); the Dhan-disable direction is safety-gated separately.
-        assert!(Feed::Dhan.is_runtime_toggleable());
+    fn test_no_feed_is_runtime_toggleable() {
+        // 2026-12-24: the flags here are read-out only. No socket follows
+        // them, and `POST /api/feeds/{feed}` refuses every feed.
+        for &feed in Feed::ALL {
+            assert!(!feed.is_runtime_toggleable(), "{}", feed.as_str());
+        }
     }
 
     #[test]
@@ -527,11 +534,6 @@ mod tests {
                 dhan_disable_allowed: true,
             }
         );
-    }
-
-    #[test]
-    fn test_dhan_is_runtime_toggleable_after_pr_e() {
-        assert!(Feed::Dhan.is_runtime_toggleable());
     }
 
     #[test]

@@ -107,3 +107,47 @@ async fn test_regression_wait_for_dial_preconditions_never_gives_up() {
         "it kept waiting far past the {budget}s authentication wait, got {waited}s"
     );
 }
+
+// Regression: 2026-12-24 — after 15:41 Dhan sends each stock again under its
+// last trade's own second with the close field set to TODAY's official close.
+// That moved the "yesterday's close disagrees" count for about 700 good stocks
+// every evening, and a process started then stored today's close as yesterday's.
+#[test]
+fn test_regression_the_official_close_is_never_read_as_yesterdays() {
+    use tickvault_common::types::ExchangeSegment::NseEquity;
+    const DAY: u32 = 1_779_321_600; // 2026-05-21 00:00 IST, in IST epoch seconds
+    let secs = |h: u32, m: u32, s: u32| DAY + h * 3_600 + m * 60 + s;
+    let packet = |id: u64, ltp: f32, close: f32, traded: u32, received: u32| {
+        tickvault_common::tick_types::ParsedTick {
+            security_id: id,
+            exchange_segment_code: NseEquity.binary_code(),
+            last_traded_price: ltp,
+            day_close: close,
+            exchange_timestamp: traded,
+            received_at_nanos: (i64::from(received) - 19_800) * 1_000_000_000,
+            ..Default::default()
+        }
+    };
+    let mut ingest = LiveIngest::new(TickWriter::for_test(Feed::Dhan), 4);
+    ingest
+        .spot_prices()
+        .reset_for_trading_day(crate::spot_price_store::ist_day_of(DAY));
+
+    let ten = secs(10, 0, 0);
+    ingest.record_prev_close_from_tick(&packet(2885, 101.0, 100.0, ten, ten));
+    let (last_trade, evening) = (secs(15, 29, 53), secs(15, 41, 10));
+    for id in [2885, 3045] {
+        ingest.record_prev_close_from_tick(&packet(id, 102.5, 102.5, last_trade, evening));
+    }
+    assert_eq!(ingest.prev_close_disagreements(), 0, "a good stock");
+    assert_eq!(ingest.prev_close().get(2885, NseEquity), Some(100.0));
+    assert_eq!(
+        ingest.prev_close().get(3045, NseEquity),
+        None,
+        "first seen in the evening: today's close is not yesterday's"
+    );
+
+    // A wrong close that is not the last price is still counted.
+    ingest.record_prev_close_from_tick(&packet(2885, 102.5, 90.0, last_trade, evening));
+    assert_eq!(ingest.prev_close_disagreements(), 1);
+}

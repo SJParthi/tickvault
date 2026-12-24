@@ -40,9 +40,10 @@ use tickvault_common::error_code::ErrorCode;
 use tickvault_common::feed::Feed;
 use tickvault_common::trading_calendar::TradingCalendar;
 use tickvault_storage::feed_aux_persistence::FEED_AUX_PACKETS_TABLE;
+use tickvault_storage::ilp_overflow::{count_given_up_rows, register_given_up_rows};
 use tickvault_storage::instrument_coverage_persistence::{
-    COVERAGE_REPORT_LATEST_PATH, InstrumentCoverageRow, ensure_instrument_coverage_table,
-    write_instrument_coverage_rows,
+    COVERAGE_REPORT_LATEST_PATH, INSTRUMENT_COVERAGE_TABLE, InstrumentCoverageRow,
+    ensure_instrument_coverage_table, write_instrument_coverage_rows,
 };
 use tickvault_storage::raw_only::{RawOnlyTable, kept_since};
 use tickvault_storage::tick_quotes_persistence::TICK_QUOTES_TABLE;
@@ -127,8 +128,9 @@ const PAGE_SUFFIX: &str = ".txt";
 const MARKER_TASK: &str = "coverage-report";
 
 /// Day marker: a report of the day, whole or not, is on the page and in the
-/// table.
-const SAVED_MARKER_TASK: &str = "coverage-rows";
+/// table. The evening WAL restart waits for it
+/// (`evening_drain::coverage_settled`).
+pub(crate) const SAVED_MARKER_TASK: &str = "coverage-rows";
 
 /// Counter: reports by verdict.
 pub const RUNS_COUNTER: &str = "tv_coverage_report_runs_total";
@@ -150,10 +152,11 @@ fn candles_sql(day: NaiveDate) -> String {
 
 /// Today's instruments with a stored packet in `table`, with the first and the
 /// last one's time. A market-status or disconnect packet is not proof that an
-/// instrument was delivered, and only `feed_aux_packets` holds those. Pure.
+/// instrument was delivered, nor is the previous close an index gets as the
+/// answer to its subscribe; only `feed_aux_packets` holds those. Pure.
 fn packets_sql(table: &str, day: NaiveDate) -> String {
     let only_instruments = if table == FEED_AUX_PACKETS_TABLE {
-        " and kind != 'market_status' and kind != 'disconnect'"
+        " and kind != 'market_status' and kind != 'disconnect' and kind != 'prev_close'"
     } else {
         ""
     };
@@ -441,6 +444,7 @@ pub fn pre_register_coverage_report_metrics() {
     ] {
         metrics::counter!(RUNS_COUNTER, "verdict" => verdict.as_str()).increment(0);
     }
+    register_given_up_rows(INSTRUMENT_COVERAGE_TABLE);
 }
 
 /// The wall clock, UTC epoch nanos.
@@ -576,6 +580,13 @@ async fn run_one(
     };
     announce(&report, page.as_ref().err());
     let saved = save_rows(questdb, day, rows).await && page.is_ok();
+    if saved {
+        crate::daily_task_marker::settle_before_mark(
+            crate::daily_task_marker::ROWS_ON_DISK_LAG,
+            None,
+        )
+        .await;
+    }
     for (task, due) in [
         (SAVED_MARKER_TASK, saved),
         (MARKER_TASK, saved && every_read),
@@ -677,6 +688,7 @@ async fn save_rows(
                 why,
                 "today's coverage rows were not saved; the page on the box has the names"
             );
+            count_given_up_rows(INSTRUMENT_COVERAGE_TABLE, rows.len());
             return false;
         }
         tokio::time::sleep(Duration::from_secs(WRITE_SPACING_SECS)).await;

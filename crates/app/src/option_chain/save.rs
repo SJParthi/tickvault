@@ -37,8 +37,9 @@ use tickvault_common::market_hours::{
 use tickvault_common::option_chain::{ChainGroup, ChainRow, ChainSnapshot};
 use tickvault_common::session_window::row_is_in_an_open_window;
 use tickvault_common::types::ExchangeSegment;
+use tickvault_storage::ilp_overflow::{count_given_up_rows, register_given_up_rows};
 use tickvault_storage::option_greeks_persistence::{
-    OptionGreeksRow, ensure_option_greeks_table, write_option_greeks_rows,
+    OPTION_GREEKS_TABLE, OptionGreeksRow, ensure_option_greeks_table, write_option_greeks_rows,
 };
 use tracing::{error, info, warn};
 
@@ -57,7 +58,8 @@ const OPTIONS_OPEN_SECS_OF_DAY: i64 = 9 * 3_600 + 15 * 60;
 static SAVER: OnceLock<SyncSender<Arc<ChainSnapshot>>> = OnceLock::new();
 
 /// Called on the chain's own thread right after each new picture is published.
-/// O(1), never waits.
+/// O(1), never waits; O(contracts) once for a minute the saver cannot take,
+/// whose rows it counts as given up.
 pub fn save_minute(snapshot: &Arc<ChainSnapshot>) {
     let Some(saver) = SAVER.get() else { return };
     if saver.try_send(Arc::clone(snapshot)).is_err() {
@@ -67,6 +69,7 @@ pub fn save_minute(snapshot: &Arc<ChainSnapshot>) {
             minute_ist_secs = snapshot.minute_ist_secs,
             "option chain: the saver is still busy; this minute's Greeks are not saved"
         );
+        count_given_up_minute(snapshot);
     }
 }
 
@@ -110,6 +113,12 @@ fn rows_of(s: &ChainSnapshot, yearly_rate: f64) -> impl Iterator<Item = OptionGr
     })
 }
 
+/// Counts the rows of a minute that will not be saved. O(contracts).
+fn count_given_up_minute(s: &ChainSnapshot) {
+    // The rate goes into every row and leaves none out.
+    count_given_up_rows(OPTION_GREEKS_TABLE, rows_of(s, 0.0).count());
+}
+
 fn row_for<'a>(
     minute_ist_secs: i64,
     g: &ChainGroup,
@@ -147,7 +156,9 @@ impl Waiting {
     fn add(&mut self, picture: Arc<ChainSnapshot>) {
         self.pictures.push_back(picture);
         while self.pictures.len() > MINUTES_KEPT {
-            self.pictures.pop_front();
+            if let Some(lost) = self.pictures.pop_front() {
+                count_given_up_minute(&lost);
+            }
             self.given_up = self.given_up.saturating_add(1);
         }
     }
@@ -232,6 +243,7 @@ pub fn spawn(config: &Arc<ApplicationConfig>) {
     if !config.option_chain.enabled {
         return;
     }
+    register_given_up_rows(OPTION_GREEKS_TABLE);
     let (tx, rx) = sync_channel(HAND_OVER);
     let questdb = config.questdb.clone();
     let yearly_rate = config.greeks.risk_free_rate;
@@ -374,6 +386,23 @@ mod tests {
         assert_eq!(wrote, [4, 5, 6, 7, 8]);
         assert!(waiting.pictures.is_empty() && !waiting.failing);
         assert_eq!(waiting.given_up, 0);
+    }
+
+    /// A minute dropped for want of room is gone: its rows are counted.
+    #[test]
+    fn test_waiting_counts_the_rows_of_the_minutes_it_gave_up() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        metrics::with_local_recorder(&recorder, || {
+            register_given_up_rows(OPTION_GREEKS_TABLE);
+            let mut waiting = Waiting::default();
+            for i in 0..=MINUTES_KEPT as i64 + 1 {
+                waiting.add(picture(ten() + i * 60));
+            }
+        });
+        let line = "tv_daily_rows_given_up_total{table=\"option_greeks_1m\"} 2";
+        let shown = handle.render();
+        assert!(shown.lines().any(|l| l == line), "{shown}");
     }
 
     /// The database comes back after the last picture of the day.

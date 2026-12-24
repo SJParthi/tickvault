@@ -290,7 +290,7 @@ locals {
     # WsReinject01Aborted variant retirement is the post-sibling-merge
     # variant sweep.
     "proc-01" = {
-      group       = "data_loss"
+      group       = "proc_01"
       pattern     = "{ $.code = \"PROC-01\" && $.level = \"ERROR\" }"
       period      = 300
       threshold   = 1
@@ -412,7 +412,7 @@ locals {
     # excluded by the level clause. ok_recovery = false: the rule forbids a
     # recovery page.
     "clock-skew-01" = {
-      group       = "live_feed"
+      group       = "clock_skew_01"
       pattern     = "{ $.code = \"CLOCK-SKEW-01\" && $.level = \"ERROR\" }"
       period      = 300
       threshold   = 1
@@ -435,7 +435,7 @@ locals {
     # and its day is auto-held too (the drain's feed-time scan hands it to the
     # latch thread within 30 s). No terraform change was needed.
     "dhan-feed-time-01" = {
-      group       = "live_feed"
+      group       = "dhan_feed_time_01"
       pattern     = "{ $.code = \"DHAN-FEED-TIME-01\" && $.level = \"ERROR\" }"
       period      = 300
       threshold   = 1
@@ -790,6 +790,11 @@ locals {
     # 30-minute cooldown between pages is unchanged, so a 300 s window does
     # not bring back the 2026-08-14 burst of ~50 messages; ok_recovery stays
     # false (no OK page).
+    #
+    # 2026-12-25 (noise lock section 2.26 row 2): the same filter also pages
+    # source = "socket_deaf": one main-feed socket that holds instruments and
+    # delivered no frame for 600 s inside the session, once per outage
+    # (dhan_feed_stack/silence_sweep/deaf_socket.rs). No terraform changed.
     "risk-gap-03" = {
       group       = "live_feed"
       pattern     = "{ $.code = \"RISK-GAP-03\" && $.level = \"ERROR\" }"
@@ -928,6 +933,11 @@ locals {
   # Splitting `spill-deferral` (`WS-SPILL-01`/`WS-SPILL-02`) out of `data-loss`
   # ensures benign disk-queue deferrals can NEVER mask `PROC-01`,
   # `AGGREGATOR-DROP-01`, or `HOT-PATH-02` inside a 15-min ALARM window.
+  #
+  # 2026-12-25 (noise lock section 2.26 row 3): three codes that log once per
+  # episode have their own alarm again on their existing filter. An alarm sends
+  # one message per change to red, so inside a family that was already red
+  # their only line sent nothing. Three alarms, no new filter; 9 alarms here.
   error_code_alarm_groups = {
     "recoverable" = {
       group       = "recoverable"
@@ -945,7 +955,16 @@ locals {
       eval        = 3
       dta         = 1
       ok_recovery = false
-      desc        = "Coded permanent data-loss or OOM crash error fired in /tickvault/<env>/app: AGGREGATOR-DROP-01 (sealed candle dropped or tick refused), HOT-PATH-02 (persistence lost/refused rows or ensure_ddl; rescued_to_spill excluded), or PROC-01 (cgroup OOM kill). Read $.code and fields in errors-jsonl immediately. NO recovered/OK page. Runbooks: docs/error-runbooks/wave-1-error-codes.md, wave-4-error-codes.md, wave-6-error-codes.md"
+      desc        = "Coded permanent data-loss error fired in /tickvault/<env>/app: AGGREGATOR-DROP-01 (sealed candle dropped or tick refused) or HOT-PATH-02 (persistence lost/refused rows or ensure_ddl; rescued_to_spill excluded). Read $.code and fields in errors-jsonl immediately. NO recovered/OK page. Runbooks: docs/error-runbooks/wave-1-error-codes.md, wave-6-error-codes.md"
+    }
+    "proc-01" = {
+      group       = "proc_01"
+      period      = 300
+      threshold   = 1
+      eval        = 3
+      dta         = 1
+      ok_recovery = false
+      desc        = "PROC-01 fired in /tickvault/<env>/app: the kernel killed a process of this service because memory ran out. Fields: new_kills, total_kills. NO recovered/OK page: the pressure behind the kill is not fixed by the alarm ageing out. Runbook: docs/error-runbooks/wave-4-error-codes.md"
     }
     "spill-deferral" = {
       group       = "spill_deferral"
@@ -963,7 +982,25 @@ locals {
       eval        = 1
       dta         = 1
       ok_recovery = false
-      desc        = "Coded live-feed stall, clock or silence error fired in /tickvault/<env>/app: AGGREGATOR-STALL-01 (drain waited >=1s on disk), HOT-PATH-STALL-01 (live path stalled >=2s), CLOCK-SKEW-01 (chrony offset >1ms for 5 min), DHAN-FEED-TIME-01 (wrong trade times, format revert, or 10m no candles; today auto-held), or RISK-GAP-03 (subscribed instruments silent/never ticked). Read $.code in errors-jsonl. NO recovered/OK page. Runbooks: docs/error-runbooks/ & gap-enforcement.md"
+      desc        = "Coded live-feed stall or silence error fired in /tickvault/<env>/app: AGGREGATOR-STALL-01 (drain waited >=1s on disk), HOT-PATH-STALL-01 (live path stalled >=2s), or RISK-GAP-03 (subscribed instruments silent/never ticked; source=socket_deaf: one main-feed connection delivered nothing for 10 minutes). Read $.code and $.source in errors-jsonl. NO recovered/OK page. Runbooks: docs/error-runbooks/ & gap-enforcement.md"
+    }
+    "clock-skew-01" = {
+      group       = "clock_skew_01"
+      period      = 300
+      threshold   = 1
+      eval        = 1
+      dta         = 1
+      ok_recovery = false
+      desc        = "CLOCK-SKEW-01 fired in /tickvault/<env>/app: chrony's offset was over 1 ms for 5 consecutive minute samples inside the session. Fields: offset_ns, consecutive_minutes. Check chronyc tracking on the box. Once per episode, NO recovered/OK page. Runbook: docs/error-runbooks/clock-offset-and-network-rtt-error-codes.md"
+    }
+    "dhan-feed-time-01" = {
+      group       = "dhan_feed_time_01"
+      period      = 300
+      threshold   = 1
+      eval        = 1
+      dta         = 1
+      ok_recovery = false
+      desc        = "DHAN-FEED-TIME-01 fired in /tickvault/<env>/app: live trade times still look wrong after the correction, no candle formed for 10 minutes while prices arrive, or Dhan went back to the old time format. Read $.cause and $.source in errors-jsonl. Today is auto-held out of the archive and the export; raw frames are kept. NO recovered/OK page. Runbook: docs/error-runbooks/dhan-feed-time-error-codes.md"
     }
     "boot-auth-oms" = {
       group       = "boot_auth_oms"

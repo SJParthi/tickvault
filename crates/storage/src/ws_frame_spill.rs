@@ -4472,6 +4472,7 @@ pub const WAL_REPLAY_TRUNCATED_SEGMENTS_COUNTER: &str = "tv_wal_replay_truncated
 pub const WAL_REPLAY_ABANDONED_BYTES_COUNTER: &str = "tv_wal_replay_abandoned_bytes_total";
 
 mod full_disk;
+mod pressure_prune;
 mod replay_retry;
 mod shutdown_outcome;
 #[cfg(test)]
@@ -4859,6 +4860,7 @@ pub fn replay_all_with_report_guarded<P: AsRef<Path>, R: Fn() -> Option<u64>>(
     let mut leading_gap: Option<bool> = None;
     let read_failures = ReadFailurePass::begin(wal_dir);
     for (seg_idx, path) in segments.iter().enumerate() {
+        crate::boot_progress::note();
         if gap_before_segment.get(seg_idx).copied().unwrap_or(false) {
             gap_pending = true;
             real_gap = true;
@@ -6651,8 +6653,8 @@ pub fn prune_archived_segments<P: AsRef<Path>>(
     let deferred = crate::wal_deferred_depth::prune_view(wal_dir.as_ref());
     let below_floor = wal_disk_below_floor(wal_dir.as_ref());
     let gate = UploadGateOwned::for_wal_dir(wal_dir.as_ref(), require_upload);
-    let outcome = prune_archived_segments_deferred_at(
-        wal_dir,
+    let mut outcome = prune_archived_segments_deferred_at(
+        &wal_dir,
         retention_secs,
         max_bytes,
         std::time::SystemTime::now(),
@@ -6660,6 +6662,10 @@ pub fn prune_archived_segments<P: AsRef<Path>>(
         below_floor,
         gate.gate(),
     );
+    // Quote 69 row 8: past the pressure line, age and cap no longer hold.
+    let root: &Path = wal_dir.as_ref();
+    let archive = root.join(ARCHIVE_SUBDIR);
+    pressure_prune::relieve(root, &archive, gate.gate(), &mut outcome);
     publish_deferred_kept("archive", outcome.deferred_kept);
     publish_not_uploaded_refusals("archive", &outcome);
     // DA-13d: the byte pass and the disk-floor pass delete here too. Before,
@@ -6678,7 +6684,7 @@ pub fn prune_archived_segments<P: AsRef<Path>>(
             retention_secs,
             max_bytes,
             "WAL archive prune pass complete (archived segments past retention, \
-             and any the byte ceiling or the disk floor took)"
+             and any the byte ceiling, the disk floor or the pressure line took)"
         );
     }
     outcome
@@ -6758,7 +6764,7 @@ pub fn prune_active_segments<P: AsRef<Path>>(
     let deferred = crate::wal_deferred_depth::prune_view(wal_dir);
     // Item 45e-1: every delete needs a verified S3 copy when the gate is on.
     let gate = UploadGateOwned::for_wal_dir(wal_dir, require_upload);
-    let outcome = prune_active_segments_deferred_at(
+    let mut outcome = prune_active_segments_deferred_at(
         wal_dir,
         retention_secs,
         max_bytes,
@@ -6768,6 +6774,8 @@ pub fn prune_active_segments<P: AsRef<Path>>(
         wal_disk_below_floor(wal_dir),
         gate.gate(),
     );
+    // Quote 69 row 8: past the pressure line, age and cap no longer hold.
+    pressure_prune::relieve(wal_dir, wal_dir, gate.gate(), &mut outcome);
     publish_deferred_kept("active", outcome.deferred_kept);
     publish_not_uploaded_refusals("active", &outcome);
     // Unconditional, possibly zero: creates both series on the first pass so
@@ -6822,8 +6830,8 @@ pub fn prune_active_segments<P: AsRef<Path>>(
             retention_secs,
             max_bytes,
             "WAL ACTIVE prune pass complete — applied segments deleted by age and, \
-             separately, by the byte ceiling. Every deleted segment was one the applied \
-             watermark had passed, so its frames are already in the database; segments \
+             separately, by the byte ceiling or the disk-pressure line. Every deleted \
+             segment was one the applied watermark had passed, so its frames are already in the database; segments \
              it had not passed are kept (see tv_wal_prune_refused_unapplied_total)."
         );
     }
@@ -13447,6 +13455,8 @@ mod tests {
     mod frame_base_tests;
     mod k2_tests;
     mod l10_tests;
+    mod power_cut_tests;
+    mod pressure_prune_tests;
     mod rd3_tests;
     mod z11a_tests;
 

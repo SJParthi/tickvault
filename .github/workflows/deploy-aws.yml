@@ -552,9 +552,10 @@ jobs:
     # on-box script with its restore (44 min, see "Wait for SSM command
     # completion"), the readiness check with its restore (about 23 min) and the
     # log check (5 min). It was 60 until 2026-12-24, so a slow failed deploy
-    # was cut off as "cancelled" before it could report. Pinned by
+    # was cut off as "cancelled" before it could report; 100 until the wait for
+    # Terraform (10 min) was added. Pinned by
     # crates/common/tests/aws_deploy_safety_guard.rs.
-    timeout-minutes: 100
+    timeout-minutes: 115
     needs: [preflight, build, guard_market_hours]
     # deploy_allowed gate (2026-07-17): on an in-window MAIN-BRANCH push run
     # the guard now exits GREEN with deploy_allowed=false (deferred no-op)
@@ -565,6 +566,10 @@ jobs:
     # which skips this job via `needs` exactly as before.
     if: needs.preflight.outputs.bootstrap_ready == 'true' && needs.guard_market_hours.outputs.deploy_allowed == 'true'
     environment: prod
+    permissions:
+      id-token: write # OIDC, as for the whole workflow
+      contents: read
+      actions: read # the Terraform check before the swap reads earlier runs
     steps:
       - name: Checkout (for deploy scripts)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -721,6 +726,26 @@ jobs:
         id: acct
         run: echo "id=$(aws sts get-caller-identity --query Account --output text)" >> "$GITHUB_OUTPUT"
 
+      - name: Leave a pinned version, and a server its owner stopped, alone
+        # Owner Quote 69 rows 10 and 11 (2026-12-25), automatic runs only (a
+        # merge, the after-close job, the catch-up). A version installed from a
+        # release tag stays until main is deployed by hand, and a server the
+        # owner stopped is not started by an install. An unreadable pin stops
+        # the run in red, because a guess would replace the version he chose;
+        # an unreadable stop note is no note, as in every other reader. The stop
+        # note is read by the autopilot's own function, so the two cannot differ.
+        if: github.ref_type != 'tag' && (github.event_name == 'push' || inputs.automatic_retry)
+        env:
+          REGION: ${{ vars.AWS_REGION || 'ap-south-1' }}
+          ENVIRONMENT: prod
+          INSTANCE_ID: ${{ env.IID }}
+        run: |
+          PIN=$(aws ssm get-parameter --region "$REGION" --name /tickvault/prod/deploy/pinned-git-sha --query Parameter.Value --output text 2>&1) || case "$PIN" in *"(ParameterNotFound)"*) PIN=none ;; *) PIN=unreadable ;; esac
+          [[ "$PIN" =~ ^([0-9a-f]{40}|none)$ ]] || PIN=unreadable
+          if [ "$PIN" != none ]; then echo "DEPLOY_SKIP_REASON=pinned" >> "$GITHUB_ENV"; echo "::notice::NOT INSTALLED: pinned version = $PIN. A version the owner installed from a tag stays until main is deployed by hand." | tee -a "$GITHUB_STEP_SUMMARY"; [ "$PIN" != unreadable ] || exit 1; exit 0; fi
+          source <(sed -n '/^owner_keeps_it_off() {$/,/^}$/p' scripts/aws-autopilot.sh)
+          if owner_keeps_it_off && [ "$(aws ec2 describe-instances --region "$REGION" --instance-ids "$INSTANCE_ID" --query 'Reservations[0].Instances[0].State.Name' --output text)" != running ]; then echo "DEPLOY_SKIP_REASON=owner_stop" >> "$GITHUB_ENV"; echo "::notice::NOT INSTALLED: the owner stopped the server; it stays off until he starts it." | tee -a "$GITHUB_STEP_SUMMARY"; fi
+
       - name: Ensure instance running (self-start + wait for SSM online)
         # ROOT-CAUSE FIX 2026-06-02: every deploy ships the binary via
         # `aws ssm send-command`, which can ONLY reach a RUNNING, SSM-online
@@ -773,6 +798,7 @@ jobs:
           REGION: ${{ vars.AWS_REGION || 'ap-south-1' }}
           IID: ${{ env.IID }}
           DEPLOY_ORIGIN: ${{ inputs.automatic_retry && 'automatic_retry' || github.event_name }}
+        if: env.DEPLOY_SKIP_REASON == ''
         run: |
           set -uo pipefail
           # Check the clock in the child: the scheduler, build, EC2 transition,
@@ -929,6 +955,25 @@ jobs:
             s3://tv-prod-cold/deploys/${{ github.sha }}/ --recursive --exclude '*' --include tickvault --include smoke_test --include tv-movers --include tv-raw-unpack \
             --region ${{ vars.AWS_REGION || 'ap-south-1' }}
 
+      - name: Leave the commit to the after-close run while its Terraform is not applied
+        # 2026-12-24: a merge by hand that changes both the cloud setup and the
+        # app starts terraform-apply and this workflow together, and the server
+        # could load a new cloudwatch-agent.json while the matching alarms were
+        # still the old ones (they treat missing data as healthy). The other
+        # two routes already refuse that. Same check, read from the file that
+        # owns it, so the two cannot differ; anything unreadable counts as not
+        # applied. Both runs start at 15:52 IST, so the apply gets 10 minutes to
+        # end; after that the run ends green and the after-close run (which
+        # waits for Terraform) installs the commit. Before the clock check, so
+        # that this wait cannot carry an install past it. Not for a tag: the
+        # after-close run delivers main only. A run by hand is not stopped.
+        if: env.DEPLOY_SKIP_REASON == '' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          eval "$(sed -n '/^ *tf_current() {$/,/^          }$/p' .github/workflows/deploy-aws-after-close.yml)"
+          for _ in $(seq 1 20); do if tf_current; then exit 0; fi; sleep 30; done; echo "DEPLOY_SKIP_REASON=terraform_not_applied" >> "$GITHUB_ENV"; echo "::warning::NOT INSTALLED: a Terraform or Lambda commit on main is not applied yet, so the after-close run installs this commit once it is."
+
       - name: Re-gate market hours at SWAP time (no mid-session restart)
         # Skipped on an intentional off-hours skip (box down on purpose) — there
         # is no swap to gate. (This step itself may set a DIFFERENT skip reason,
@@ -955,11 +1000,14 @@ jobs:
         # takes about 2 min and has slow paths of several minutes, so a check
         # that passed at 08:59 restarted the app inside the 09:00 band.
         # 2026-12-24 (second): an automatic install is also refused from 16:20
-        # IST until 16:45. The server stops at 16:30 whatever this run is
-        # doing, and an install cut in half left half-new files, or a build
-        # nobody had checked, for the next morning. An install takes about
-        # 2.5 min; 10 min leaves room for a slow start. 16:45 is when the stop
-        # has been re-checked: a server still up then is held up on purpose.
+        # IST to midnight (until 16:45 in the first version). The server stops
+        # at 16:30 whatever this run is doing, and an install cut in half left
+        # half-new files, or a build nobody had checked, for the next morning.
+        # An install takes about 2.5 min; 10 min leaves room for a slow start.
+        # A server still up after 16:45 is held by the app's own evening work,
+        # and no stop path asks whether an install is running: the sweeps from
+        # 16:55 stop it the moment that work ends. The 15:52 install and the
+        # next trading day deliver the commit.
         # A person who starts a run by hand is not refused, and neither is an
         # ordinary weekend run: the 16:30 stop is Monday to Friday only.
         env:
@@ -972,7 +1020,7 @@ jobs:
             exit 0
           fi
           DOW=$(TZ='Asia/Kolkata' date +%u); MUHURAT=no; grep -A1 -xF '[[trading.muhurat_trading_dates]]' config/base.toml | grep -qxF "date = \"$(TZ=Asia/Kolkata date +%F)\"" && MUHURAT=yes; HHMM=$(TZ='Asia/Kolkata' date +%H%M); HHMM=$((10#$HHMM))
-          if [ "${DEPLOY_ORIGIN:-}" != workflow_dispatch ] && { [ "$MUHURAT" = "yes" ] || [ "$DOW" -le 5 ]; } && [ "$HHMM" -ge 1620 ] && [ "$HHMM" -lt 1645 ]; then echo "DEPLOY_SKIP_REASON=too_close_to_stop" >> "$GITHUB_ENV"; echo "::error::NOT INSTALLED: it is $HHMM IST and the server stops at 16:30, so this commit waits for the next automatic run. To install it now, start deploy-aws by hand."; exit 1; fi
+          if [ "${DEPLOY_ORIGIN:-}" != workflow_dispatch ] && { [ "$MUHURAT" = "yes" ] || [ "$DOW" -le 5 ]; } && [ "$HHMM" -ge 1620 ]; then echo "DEPLOY_SKIP_REASON=too_close_to_stop" >> "$GITHUB_ENV"; echo "::error::NOT INSTALLED: it is $HHMM IST and the server stops at 16:30, or as soon as its evening work ends, so this commit waits for the next automatic run. To install it now, start deploy-aws by hand."; exit 1; fi
           if [ "$MUHURAT" = "yes" ] || { [ "$DOW" -le 5 ] && [ "$HHMM" -ge 840 ] && [ "$HHMM" -lt 1552 ]; }; then
             echo "DEPLOY_SKIP_REASON=market_hours_swap_abort" >> "$GITHUB_ENV"
             echo "::warning::Too late to install ($HHMM IST, MUHURAT=$MUHURAT) — the build crossed into the 08:40-15:52 IST weekday no-deploy band or a calendar Muhurat date. ABORTING the binary swap to avoid a mid-session restart. The next weekday after-close cron (15:53 IST) will redeploy this commit. (Override: re-run with confirm_market_hours=yes.)"
@@ -1032,10 +1080,20 @@ jobs:
       # version. Mismatch = silent cp failure = abort the deploy loudly.
       # Refresh the systemd unit from the repo (TV_ENVIRONMENT=prod et al).
       # Without this the box runs its first-boot unit forever.
-      # Groww live feed RETIRED 2026-07-15 (operator directive: REST legs
-      # only) — the legacy sidecar ship + venv-reset steps were removed with
-      # scripts/groww-sidecar/. Clean any leftover on-box sidecar artifacts so
-      # nothing stale can be launched (idempotent no-ops once clean).
+      # THE CLOCK IS READ ON THE SERVER TOO (2026-12-24): the check above this
+      # step runs on GitHub before the command is sent, and the steps before the
+      # restart can take tens of minutes, so an install that started at 08:39
+      # could restart the app, or the database, after the open. The new
+      # `smoke_test --check-window` refuses 08:55-15:52 IST (and a whole Muhurat
+      # date) before the swap, before a database re-create and right before the
+      # restart. A refusal runs the EXIT trap: the files go back and a running
+      # app is not touched. FORCE carries the confirm_market_hours override.
+      # EVERY STEP HAS A TIME LIMIT (2026-12-24): the first clone, `docker rm`,
+      # the database re-create and the database poll had none.
+      # tickvault-restore.service (2026-12-24) puts the last good build back
+      # when a build crash-loops after this run has ended.
+      # The Groww clean-up lines went the same day: the server was rebuilt from
+      # nothing on 2026-10-28, so there is nothing left to clean.
       # RESTORE ON FAILURE (2026-12-24): the snapshot element also arms an EXIT
       # trap that runs a copy of the restore tool kept outside bin/. Until then
       # a build that never became ready skipped the only rollback (it sat in a
@@ -1202,16 +1260,17 @@ jobs:
         env:
           AWS_REGION_EFF: ${{ vars.AWS_REGION || 'ap-south-1' }}
           DEPLOY_SHA: ${{ github.sha }}
+          CONFIRM_MARKET_HOURS: ${{ github.event.inputs.confirm_market_hours }}
         run: |
-          [[ "$DEPLOY_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::invalid deployment SHA"; exit 1; }; CMD_ID=$(aws ssm send-command \
+          [[ "$DEPLOY_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::invalid deployment SHA"; exit 1; }; FORCE=no; [ "${CONFIRM_MARKET_HOURS:-no}" != yes ] || FORCE=yes; CMD_ID=$(aws ssm send-command \
             --region "$AWS_REGION_EFF" \
             --instance-ids "$IID" \
             --document-name "AWS-RunShellScript" \
             --comment "tickvault deploy sha=$DEPLOY_SHA" \
-            --parameters 'commands=["set -euo pipefail; DEPLOY_SHA='$DEPLOY_SHA'",
+            --parameters 'commands=["set -euo pipefail; DEPLOY_SHA='$DEPLOY_SHA' FORCE='$FORCE'",
               "command -v git >/dev/null 2>&1 || sudo timeout 180 dnf install -y git || sudo timeout 180 yum install -y git",
               "command -v docker >/dev/null 2>&1 || sudo timeout 180 dnf install -y docker || sudo timeout 180 yum install -y docker",
-              "sudo systemctl enable --now docker",
+              "sudo timeout 180 systemctl enable --now docker",
               "sudo usermod -aG docker ec2-user || true",
               "COMPOSE_PIN=v2.29.7",
               "COMPOSE_SHA256_AARCH64=6e9fbd5daa20dca5d7d89145081ae8155d68ef2928b497d9f85b54fe0f9dbb2c",
@@ -1226,30 +1285,27 @@ jobs:
               "chmod 755 tickvault smoke_test tv-movers",
               "(cd ../..; timeout -k 5 120 bin/.next/smoke_test --preserve-deploy); trap \"exec /var/lib/tickvault-deploy-backups/restore --restore-deploy\" EXIT",
               "chown root:root /opt/tickvault{,/bin,/bin/.next} && chmod 755 /opt/tickvault{,/bin,/bin/.next} && chown -R ec2-user:ec2-user /opt/tickvault/{config,data,logs,repo}",
-              "if [ ! -d /opt/tickvault/repo/.git ]; then sudo -u ec2-user git clone --depth 1 https://github.com/SJParthi/tickvault.git /opt/tickvault/repo; fi",
+              "if [ ! -d /opt/tickvault/repo/.git ]; then sudo -u ec2-user timeout 300 git clone --depth 1 https://github.com/SJParthi/tickvault.git /opt/tickvault/repo; fi",
               "cd /opt/tickvault",
               "sudo -u ec2-user timeout 120 git -C repo fetch --depth 1 origin $DEPLOY_SHA && sudo -u ec2-user git -C repo reset --hard $DEPLOY_SHA && TV_REV=$(sudo -u ec2-user git -C repo rev-parse HEAD) && test \"$TV_REV\" = $DEPLOY_SHA || exit 1",
               "if [ ! -d repo/config ]; then echo FATAL: repo/config missing after git clone; exit 1; fi",
               "cp -f repo/config/*.toml config/",
               "chown -R ec2-user:ec2-user config/",
-              "echo ===== deployed config/production.toml line count + head =====",
-              "wc -l config/production.toml repo/config/production.toml",
               "diff -q config/production.toml repo/config/production.toml || (echo FATAL: deployed config differs from repo after copy; diff config/production.toml repo/config/production.toml; exit 1)",
               "if [ -f repo/deploy/systemd/tickvault-host-tuning.service ]; then cp -f repo/deploy/systemd/tickvault-host-tuning.service /etc/systemd/system/tickvault-host-tuning.service; fi",
-              "rm -rf scripts/groww-sidecar && echo GROWW-SIDECAR-RETIRED: on-box sidecar source removed",
-              "rm -rf /opt/tickvault/data/groww/venv && echo GROWW-VENV-RETIRED: stale sidecar venv removed",
               "timeout 40 bin/.next/smoke_test --duration 30",
+              "bin/.next/smoke_test --check-window $FORCE",
               "(cd bin/.next; chown root:root tickvault smoke_test tv-movers; mv tickvault smoke_test tv-movers ..)",
               "install -m 0755 -o root -g root bin/tickvault bin/tickvault-host",
-              "cp -f repo/deploy/systemd/tickvault-holiday-gate.service /etc/systemd/system/tickvault-holiday-gate.service",
+              "cp -f repo/deploy/systemd/tickvault-holiday-gate.service repo/deploy/systemd/tickvault-restore.service /etc/systemd/system/",
               "if [ -f repo/deploy/systemd/tickvault.service ]; then cp -f repo/deploy/systemd/tickvault.service /etc/systemd/system/tickvault.service; fi",
               "grep -q \"^TV_QDB_HTTP_BIND=\" repo/deploy/docker/.env 2>/dev/null || echo \"TV_QDB_HTTP_BIND=0.0.0.0\" >> repo/deploy/docker/.env",
               "chown ec2-user:ec2-user repo/deploy/docker/.env",
               "systemctl daemon-reload",
               "systemctl enable tickvault tickvault-host-tuning tickvault-holiday-gate || true",
               "systemctl restart tickvault-host-tuning || true",
-              "if [ -f repo/deploy/docker/docker-compose.yml ]; then TV_QUESTDB_PG_USER=$(aws ssm get-parameter --region ap-south-1 --name /tickvault/prod/questdb/pg-user --with-decryption --output text --query Parameter.Value) && [ -n \"$TV_QUESTDB_PG_USER\" ] && TV_QUESTDB_PG_PASSWORD=$(aws ssm get-parameter --region ap-south-1 --name /tickvault/prod/questdb/pg-password --with-decryption --output text --query Parameter.Value) && [ -n \"$TV_QUESTDB_PG_PASSWORD\" ] && export TV_QUESTDB_PG_USER TV_QUESTDB_PG_PASSWORD && (cd repo/deploy/docker && { timeout 600 docker compose up -d && echo COMPOSE-UP-OK: first attempt; } || { echo \"WARN: compose retry after stale-container cleanup; named volumes and data retained\"; docker compose ps -aq 2>/dev/null | xargs -r docker rm -f >/dev/null 2>&1 || true; timeout 600 docker compose up -d && echo COMPOSE-UP-OK: recovered on attempt 2 after clearing stale containers; }) || (echo FATAL: docker compose up failed on BOTH attempts or exceeded 600s; docker compose -f repo/deploy/docker/docker-compose.yml ps -a || true; exit 1); else echo FATAL: docker-compose.yml missing from repo/deploy/docker; exit 1; fi",
-              "for i in 1 2 3 4 5 6; do if curl -fsS http://127.0.0.1:9000/exec?query=SELECT%201 >/dev/null 2>&1; then echo QUESTDB-UP; break; fi; sleep 5; if [ $i -eq 6 ]; then echo FATAL: QuestDB not responding on :9000 after 30s; docker compose -f repo/deploy/docker/docker-compose.yml ps; exit 1; fi; done",
+              "if [ -f repo/deploy/docker/docker-compose.yml ]; then TV_QUESTDB_PG_USER=$(aws ssm get-parameter --region ap-south-1 --name /tickvault/prod/questdb/pg-user --with-decryption --output text --query Parameter.Value) && [ -n \"$TV_QUESTDB_PG_USER\" ] && TV_QUESTDB_PG_PASSWORD=$(aws ssm get-parameter --region ap-south-1 --name /tickvault/prod/questdb/pg-password --with-decryption --output text --query Parameter.Value) && [ -n \"$TV_QUESTDB_PG_PASSWORD\" ] && export TV_QUESTDB_PG_USER TV_QUESTDB_PG_PASSWORD && (cd repo/deploy/docker && { timeout 600 docker compose up -d && echo COMPOSE-UP-OK: first attempt; } || { echo \"WARN: compose retry after stale-container cleanup; named volumes and data retained\"; timeout 30 docker compose ps -aq 2>/dev/null | xargs -r timeout 90 docker rm -f >/dev/null 2>&1 || true; timeout 600 docker compose up -d && echo COMPOSE-UP-OK: recovered on attempt 2 after clearing stale containers; }) || (echo FATAL: docker compose up failed on BOTH attempts or exceeded 600s; docker compose -f repo/deploy/docker/docker-compose.yml ps -a || true; exit 1); else echo FATAL: docker-compose.yml missing from repo/deploy/docker; exit 1; fi",
+              "for i in 1 2 3 4 5 6; do if curl -fsS --max-time 5 http://127.0.0.1:9000/exec?query=SELECT%201 >/dev/null 2>&1; then echo QUESTDB-UP; break; fi; sleep 5; if [ $i -eq 6 ]; then echo FATAL: QuestDB not responding on :9000 after 30s; docker compose -f repo/deploy/docker/docker-compose.yml ps; exit 1; fi; done",
               "curl -fsS --max-time 5 -o /dev/null http://127.0.0.1:9000/index.html || { echo \"FATAL: console shell page (/index.html) not served as a complete HTTP 200 within 5s on the box\"; exit 1; }",
               "ENVF=/opt/tickvault/repo/deploy/docker/.env",
               "touch $ENVF",
@@ -1259,10 +1315,10 @@ jobs:
               "QDB_BEFORE=$(grep -E \"^QDB_MEM_LIMIT=\" $ENVF | tail -1 || true)",
               "grep -qE \"^QDB_MEM_LIMIT=\" $ENVF && sed -i \"s/^QDB_MEM_LIMIT=.*/QDB_MEM_LIMIT=$QDB_WANT/\" $ENVF || echo \"QDB_MEM_LIMIT=$QDB_WANT\" >> $ENVF",
               "QDB_AFTER=$(grep -E \"^QDB_MEM_LIMIT=\" $ENVF | tail -1 || true)",
-              "if [ \"$QDB_BEFORE\" != \"$QDB_AFTER\" ]; then echo \"questdb-mem: CORRECTED [$QDB_BEFORE] -> [$QDB_AFTER] — recreating questdb so the new cap takes effect\"; (cd /opt/tickvault/repo/deploy/docker && { docker compose up -d --force-recreate tv-questdb || { docker compose ps -aq 2>/dev/null | xargs -r docker rm -f >/dev/null 2>&1 || true; docker compose up -d; }; }) || echo \"questdb-mem: WARNING recreate failed — cap applies on next container start\"; else echo \"questdb-mem: already $QDB_AFTER\"; fi",
+              "if [ \"$QDB_BEFORE\" != \"$QDB_AFTER\" ]; then bin/smoke_test --check-window $FORCE; echo \"questdb-mem: CORRECTED [$QDB_BEFORE] -> [$QDB_AFTER] — recreating questdb so the new cap takes effect\"; (cd /opt/tickvault/repo/deploy/docker && { timeout 600 docker compose up -d --force-recreate tv-questdb || { timeout 30 docker compose ps -aq 2>/dev/null | xargs -r timeout 90 docker rm -f >/dev/null 2>&1 || true; timeout 600 docker compose up -d; }; }) || echo \"questdb-mem: WARNING recreate failed — cap applies on next container start\"; else echo \"questdb-mem: already $QDB_AFTER\"; fi",
               "systemctl is-active tickvault-host-tuning >/dev/null 2>&1 && echo \"host-tuning: applied\" || echo \"host-tuning: WARNING not active - check journalctl -u tickvault-host-tuning\"",
               "cat /opt/tickvault/net-tuning.status 2>/dev/null || echo \"host-tuning: no net-tuning.status yet\"",
-              "if systemctl is-active --quiet tickvault; then date +%s > /opt/tickvault/data/planned-restart.marker && chown ec2-user:ec2-user /opt/tickvault/data/planned-restart.marker && echo PLANNED-RESTART-MARKER-WRITTEN || echo WARN: planned-restart marker not written - this restart will page as an unexpected stop; else echo planned-restart-marker: app not running, no stop to announce; fi; systemctl reset-failed tickvault || true",
+              "bin/smoke_test --check-window $FORCE; if systemctl is-active --quiet tickvault; then date +%s > /opt/tickvault/data/planned-restart.marker && chown ec2-user:ec2-user /opt/tickvault/data/planned-restart.marker && echo PLANNED-RESTART-MARKER-WRITTEN || echo WARN: planned-restart marker not written - this restart will page as an unexpected stop; else echo planned-restart-marker: app not running, no stop to announce; fi; systemctl reset-failed tickvault || true",
               "systemctl restart tickvault --no-block || (echo == restart failed == && systemctl status tickvault.service --no-pager -l || true; echo == journal -xeu == && journalctl -xeu tickvault.service -n 100 --no-pager || true; exit 1)",
               "READY_OK=no; for i in $(seq 1 150); do if systemctl is-active --quiet tickvault; then READY_OK=yes; break; fi; systemctl is-failed -q tickvault && sleep 5 && systemctl is-failed -q tickvault && break; sleep 5; done",
               "if [ \"$READY_OK\" != yes ]; then echo ===== tickvault not active: failed or no READY=1 within 750s ===== && systemctl status tickvault.service --no-pager -l || true; echo ===== app stdout/stderr ONLY last 200 ===== && journalctl -u tickvault.service -n 200 --no-pager --output=cat || true; echo ===== journalctl -xeu last 100 ===== && journalctl -xeu tickvault.service -n 100 --no-pager || true; exit 1; fi",
@@ -1409,8 +1465,14 @@ jobs:
           # readiness (unit reaches "active" = the app sent READY=1) with up to 180s
           # headroom (matches the unit's TimeoutStartSec=infinity intent), while
           # still catching a GENUINE crash immediately (unit "failed" via
-          # StartLimitBurst, or the auto-restart count climbing above baseline).
+          # StartLimitBurst, or an auto-restart count above 0).
           # A slow-but-healthy WAL-replay boot must NEVER be killed.
+          # 2026-12-24: "active" once is not enough. The build must stay active
+          # for READINESS_HOLD_SECS with no restart at all. The count to compare
+          # with is 0, not whatever is read first: the on-box script ran
+          # `reset-failed`, which sets it to 0, so a first reading of 1 IS a
+          # crash, and it used to be taken as the normal value.
+          READINESS_HOLD_SECS: "60"
           READINESS_TIMEOUT_SECS: "180"
           READINESS_POLL_SECS: "10"
         run: |
@@ -1436,35 +1498,33 @@ jobs:
           }
           parse_state() { printf '%s' "$1" | sed -n 's/.*STATE=\([a-z-]*\).*/\1/p'; }
           parse_nr()    { printf '%s' "$1" | sed -n 's/.*NRESTARTS=\([0-9]\+\).*/\1/p'; }
-          # Baseline restart count captured right after the deploy restart: any
-          # increase means the new binary died at least once (genuine crash).
-          BASELINE=$(parse_nr "$(probe)"); BASELINE="${BASELINE:-0}"
-          echo "Baseline NRestarts after deploy = ${BASELINE}"
-          VERIFIED=0; CRASHED=0; ELAPSED=0
-          while [ "$ELAPSED" -lt "${READINESS_TIMEOUT_SECS}" ]; do
-            OUT="$(probe)"
-            STATE=$(parse_state "$OUT")
-            NR=$(parse_nr "$OUT"); NR="${NR:-$BASELINE}"
-            echo "Readiness probe @ ~${ELAPSED}s: state=${STATE:-unknown} NRestarts=${NR} (baseline ${BASELINE})"
-            if [ "$STATE" = "active" ]; then VERIFIED=1; break; fi
-            if [ "$STATE" = "failed" ] || [ "$NR" -gt "$BASELINE" ]; then CRASHED=1; break; fi
-            # activating / reloading / transient probe hiccup -> slow WAL-replay boot; keep waiting.
-            sleep "${READINESS_POLL_SECS}"
-            ELAPSED=$((ELAPSED + READINESS_POLL_SECS))
+          look() { OUT="$(probe)"; STATE=$(parse_state "$OUT"); NR=$(parse_nr "$OUT"); NR="${NR:-0}"; }
+          VERIFIED=0; CRASHED=0; ELAPSED=0; SINCE=""; STATE=""
+          # An active app is always watched to the end of its hold.
+          while [ "$ELAPSED" -lt "${READINESS_TIMEOUT_SECS}" ] || [ "$STATE" = "active" ]; do
+            look
+            echo "Readiness probe @ ~${ELAPSED}s: state=${STATE:-unknown} NRestarts=${NR} (any restart is a crash; active since ~${SINCE:-never}s)"
+            if [ "$STATE" = "failed" ] || [ "$NR" -gt 0 ]; then CRASHED=1; break; fi
+            # activating / reloading -> slow WAL-replay boot; an unread probe says
+            # nothing (the restart count would still show a crash in between).
+            case "$STATE" in
+              active) SINCE="${SINCE:-$ELAPSED}"; if [ $((ELAPSED - SINCE)) -ge "${READINESS_HOLD_SECS}" ]; then VERIFIED=1; break; fi ;;
+              activating|reloading|inactive|deactivating) SINCE="" ;;
+            esac
+            sleep "${READINESS_POLL_SECS}"; ELAPSED=$((ELAPSED + READINESS_POLL_SECS))
           done
           if [ "$VERIFIED" -eq 0 ] && [ "$CRASHED" -eq 0 ]; then
-            # Timed out: re-probe once. Alive-but-slow (still "activating", no extra
-            # restart) is a healthy slow boot we DO NOT kill; only a failed/looping
-            # unit is a crash.
-            OUT="$(probe)"; STATE=$(parse_state "$OUT"); NR=$(parse_nr "$OUT"); NR="${NR:-$BASELINE}"
-            if [ "$STATE" = "active" ]; then
-              VERIFIED=1
-            elif [ "$STATE" = "failed" ] || [ "$NR" -gt "$BASELINE" ]; then
-              CRASHED=1
-            else
-              echo "::warning::Readiness not confirmed within ${READINESS_TIMEOUT_SECS}s, but the unit is '${STATE:-unknown}' with no extra restarts (baseline ${BASELINE}) — NOT rolling back. systemd Type=notify sends READY=1 only after the WAL-replay boot gates; a slow-but-healthy boot must not be killed."
-              VERIFIED=1
-            fi
+            # Timed out: read once more. Only a unit that is still starting, with
+            # no restart, is a healthy slow boot we DO NOT kill. A stopped one
+            # goes to the external-stop check below (2026-12-24: it passed as a
+            # slow boot, so a stop during the check ended green with the app
+            # down). No answer is a failure, not a pass; nothing is rolled back.
+            look
+            case "$STATE" in
+              activating|reloading|active) if [ "$NR" -gt 0 ]; then CRASHED=1; else VERIFIED=1; echo "::warning::Readiness not confirmed within ${READINESS_TIMEOUT_SECS}s, but the unit is '${STATE}' with no restarts — NOT rolling back. systemd Type=notify sends READY=1 only after the WAL-replay boot gates; a slow-but-healthy boot must not be killed."; fi ;;
+              failed|inactive|deactivating) CRASHED=1 ;;
+              *) echo "::error::The app state could not be read (last answer '${STATE:-empty}'), so this deploy is NOT verified. Nothing was rolled back; check the app."; exit 1 ;;
+            esac
           fi
           if [ "$CRASHED" -eq 1 ]; then
             # ── EXTERNAL-STOP DISAMBIGUATION (2026-07-02 fix, runs #415/#416) ─
@@ -1472,21 +1532,22 @@ jobs:
             # while this verify window was polling — the binary was healthy,
             # but this step declared a CRASH, rolled back, auto-stopped the
             # service and paged "deploy FAILED". Before taking the crash path:
-            #   1. Re-check after ~10s — a transient blip (or an external
-            #      stop-then-start) may already have recovered.
+            #   1. Re-check after ~10s — an external stop-then-start may already
+            #      have recovered. Only with no restart counted: a crash-looping
+            #      app is also active for a moment between two crashes.
             #   2. Ask systemd WHY the unit is down. A clean EXTERNAL stop
-            #      shows Result=success with ActiveState != failed, and the
-            #      journal carries a "Stopping tickvault" line WITHOUT a crash
-            #      signature (panic / oom / non-zero exit status). That is NOT
-            #      a crash — fail with a DISTINCT message and skip the
-            #      rollback + auto-stop (the real-crash path below is
-            #      unchanged and still rolls back + auto-stops).
+            #      shows Result=success with ActiveState != failed, and either
+            #      the unit is down for good (after a crash Restart=always would
+            #      be starting it) or the journal carries a "Stopping tickvault"
+            #      line, WITHOUT a crash signature (panic / oom / non-zero exit
+            #      status). That is NOT a crash — fail with a DISTINCT message
+            #      and skip the rollback + auto-stop (the real-crash path below
+            #      is unchanged and still rolls back + auto-stops).
             echo "possible crash detected — re-checking after 10s before declaring"
             sleep 10
-            OUT="$(probe)"; STATE=$(parse_state "$OUT")
-            if [ "$STATE" = "active" ]; then
-              echo "service is ACTIVE again on re-check — transient, not a crash; deploy verified"
-              CRASHED=0; VERIFIED=1
+            look
+            if [ "$STATE" = "active" ] && [ "$NR" -eq 0 ]; then
+              echo "service is ACTIVE again on re-check with no restart counted — not a crash; deploy verified"; CRASHED=0; VERIFIED=1
             else
               EXT_CMD=$(aws ssm send-command \
                 --region "$REGION" --instance-ids "${IID:?instance id not resolved — the Resolve-the-LIVE-instance-id-by-tag step must have run and succeeded}" \
@@ -1506,7 +1567,7 @@ jobs:
               echo "--------------------------------------------------------------"
               if echo "$EXT_OUT" | grep -q 'Result=success' \
                  && ! echo "$EXT_OUT" | grep -q 'ActiveState=failed' \
-                 && echo "$EXT_OUT" | grep -qi 'Stopping tickvault' \
+                 && { [[ "$STATE" =~ ^(inactive|deactivating)$ ]] || echo "$EXT_OUT" | grep -qi 'Stopping tickvault'; } \
                  && ! echo "$EXT_OUT" | grep -Eqi 'panic|out of memory|oom-kill|status=[1-9]'; then
                 # Cleanly STOPPED by someone else (Result=success, no failed
                 # state, no crash signature). Skip the rollback (the new binary
@@ -1588,7 +1649,7 @@ jobs:
             fi
             exit 1
           fi
-          echo "DEPLOY VERIFIED: tickvault reached readiness (systemd active, or a healthy slow WAL-replay boot with no crash)"
+          echo "DEPLOY VERIFIED: tickvault reached readiness (active for ${READINESS_HOLD_SECS}s with no restart, or a healthy slow WAL-replay boot with no crash)"
 
       - name: Verify log ingestion (LOG-INGESTION-SMOKE, non-fatal)
         # Incident 2026-07-06 17:19 IST: the app moved its machine logs to
@@ -1677,7 +1738,12 @@ jobs:
         # fail (or roll back) a verified-healthy deploy — the next deploy
         # retries the write. The IAM grant lives in deploy/aws/terraform/
         # oidc.tf (ssm:PutParameter on exactly this parameter ARN).
+        # Owner Quote 69 row 11: an install from a release tag also pins its
+        # commit, and main deployed by hand (not by a merge or a retry) ends
+        # the pin. Every other run leaves the pin as it is.
         if: success() && env.DEPLOY_SKIP_REASON == ''
+        env:
+          PIN: ${{ github.ref_type == 'tag' && github.sha || (github.event_name == 'workflow_dispatch' && !inputs.automatic_retry && github.ref == 'refs/heads/main') && 'none' || '' }}
         run: |
           # LOCKSTEP NOTE: the SSM path below hardcodes the single real env
           # (prod) while terraform reads /tickvault/${var.environment}/deploy/
@@ -1689,15 +1755,13 @@ jobs:
           # still non-fatal overall.
           if [[ "${GITHUB_SHA}" =~ ^[0-9a-f]{40}$ ]]; then
             aws ssm put-parameter \
-              --region ${{ vars.AWS_REGION || 'ap-south-1' }} \
-              --name "/tickvault/prod/deploy/binary-git-sha" \
-              --type String \
-              --overwrite \
-              --value "${GITHUB_SHA}" \
+              --region ${{ vars.AWS_REGION || 'ap-south-1' }} --name "/tickvault/prod/deploy/binary-git-sha" --type String --overwrite --value "${GITHUB_SHA}" \
             || echo "::warning::WARN: provenance param write failed — /tickvault/prod/deploy/binary-git-sha NOT updated (deploy itself is verified healthy; portal footer + stale-binary alarm will show the previous/unknown sha until the next deploy)"
           else
             echo "::warning::refusing to record non-hex sha to /tickvault/prod/deploy/binary-git-sha (GITHUB_SHA failed the 40-lowercase-hex check; deploy itself is verified healthy)"
           fi
+          [ -z "$PIN" ] || aws ssm put-parameter \
+            --region ${{ vars.AWS_REGION || 'ap-south-1' }} --name /tickvault/prod/deploy/pinned-git-sha --type String --overwrite --value "$PIN" || echo "::error::the pinned version was NOT recorded as '$PIN' (the install itself is healthy); start this deploy again."
 
       # 2026-07-09 (operator escalation — Telegram noise N1): the standalone
       # "✅ tickvault deployed — new code is LIVE" success publish is RETIRED.
@@ -1787,8 +1851,7 @@ jobs:
         # 2026-12-24: so does a job that ran out of time ("cancelled").
         if: (failure() || cancelled()) && env.DEPLOY_SKIP_REASON == ''
         run: |
-          SHORT_SHA="${GITHUB_SHA:0:7}"
-          IST_TIME="$(TZ='Asia/Kolkata' date +'%I:%M %p IST')"
+          SHORT_SHA="${GITHUB_SHA:0:7}"; IST_TIME="$(TZ='Asia/Kolkata' date +'%I:%M %p IST')"
           if [ "${EXTERNAL_STOP_DETECTED:-}" = "yes" ]; then
             # 2026-07-02 (runs #415/#416): NOT a crash — another session
             # stopped the service during verify. The binary is healthy, no
@@ -1834,6 +1897,14 @@ jobs:
             echo "Inside 08:30-16:30 IST Mon-Fri window, or a Muhurat date (the Muhurat start watchdog owns the box today) — leaving the box running."
             exit 0
           fi
+          # 2026-12-24: a box still writing the day's data (`drain-hold`) or kept
+          # up by the owner (`keep-alive-until`) stays up, as every stop Lambda
+          # already does (operator Quote 31). The app writes its first hold about
+          # a minute after it starts. The evening sweeps and the hourly guard
+          # stop the box when the hold ends. Unreadable = no hold, also as there.
+          param() { timeout 20 aws ssm get-parameter --region "$REGION" --name "/tickvault/prod/$1" --query Parameter.Value --output text 2>/dev/null || true; }
+          sleep 60; HOLD=$(param drain-hold); KEEP=$(param keep-alive-until); NOW=$(date +%s); LEFT=0; [[ "${HOLD// /}" =~ \"state\":\"holding\" ]] && [[ "${HOLD// /}" =~ \"until_unix\":([0-9]{1,12})[,}] ]] && LEFT=$((BASH_REMATCH[1] - NOW))
+          if { [ "$LEFT" -gt 0 ] && [ "$LEFT" -le 3600 ]; } || [ "$(TZ='Asia/Kolkata' date -d "${KEEP:-1970-01-01}" +%s 2>/dev/null || echo 0)" -gt "$NOW" ]; then echo "The box is held up (drain hold: ${LEFT}s left, keep-alive: ${KEEP:-none}) — leaving it running; the sweeps stop it when that ends."; exit 0; fi
           echo "Outside the up-window (dow=$DOW time=$HHMM) and THIS run started the box — stopping it to avoid an out-of-window bill."
           # Announce the stop to the app first (dhan-rest-only-noise-lock
           # §2.3x, 2026-09-23): the SIGTERM this stop delivers lands outside

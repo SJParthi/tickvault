@@ -4402,12 +4402,11 @@ impl TickWriter {
                     return dropped;
                 }
                 Err(std::sync::mpsc::TrySendError::Full(returned)) => {
-                    // H4 (2026-10-03): rows the WAL cannot defer (no capture
-                    // sequence, or a frame the WAL refused) would be written
-                    // to disk on the drain below. Park them in RAM instead
-                    // while the bound allows; the next flush retries. The
-                    // floor stays held, since the batch is still on its way.
-                    if (range.0 == 0 || unbacked) && self.park_rescue_fits(&returned) {
+                    // H4: rows the WAL check refuses (since 2026-12-24 also a
+                    // frame it has not flushed yet) park in RAM, floor held.
+                    if !(self.wal_defer_check)(range.0, range.1, unbacked)
+                        && self.park_rescue_fits(&returned)
+                    {
                         self.park_rescue(returned);
                         wm.note_ticks_handed_off();
                         self.pending = 0;
@@ -9836,6 +9835,7 @@ mod tests {
     fn test_regression_tick_full_rescue_queue_retracts_the_refused_batch_floor() {
         let dir = scratch_dir("z7-full");
         let mut w = TickWriter::for_test(Feed::Dhan).with_spill_dir_for_test(dir.clone());
+        w.wal_defer_check = wal_has_it; // deferred to the WAL, so not parked
         let (sink, rx) = w.split_rescue_offload();
         let wm = crate::wal_applied_watermark::applied_watermark();
         let kind = crate::wal_applied_watermark::AppliedSink::Ticks;

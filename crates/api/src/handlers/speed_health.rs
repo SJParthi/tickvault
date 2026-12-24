@@ -1305,11 +1305,29 @@ pub(crate) fn conservation_freshness_tile(
     }
 }
 
+/// Whether a row before `rows[at]` (newest first) is about the same day and
+/// feed: a day the database could not answer for is counted again the same
+/// evening, and only its newest row is shown. O(rows), at most
+/// [`CONSERVATION_ROWS`].
+fn superseded(columns: &[String], rows: &[Vec<Value>], at: usize) -> bool {
+    let key = |row: &[Value]| {
+        Some((
+            column_value(columns, row, "trading_date_ist")?
+                .as_str()?
+                .to_owned(),
+            column_value(columns, row, "feed")?.as_str()?.to_owned(),
+        ))
+    };
+    key(&rows[at]).is_some_and(|own| rows[..at].iter().any(|row| key(row).as_ref() == Some(&own)))
+}
+
 fn conservation_section(outcome: &QueryOutcome, ist_now: i64) -> Section {
     let tiles = match outcome {
         QueryOutcome::Rows { columns, rows } if !rows.is_empty() => {
             std::iter::once(conservation_freshness_tile(columns, rows, ist_now))
-                .chain(rows.iter().map(|row| {
+                .chain(rows.iter().enumerate()
+                    .filter(|(at, _)| !superseded(columns, rows, *at))
+                    .map(|(_, row)| {
                     let cell = |name: &str| column_value(columns, row, name);
                     let verdict = cell("verdict").and_then(Value::as_str).unwrap_or("");
                     let day = cell("trading_date_ist")
@@ -3095,6 +3113,39 @@ garbage line without a number x
         ] {
             assert_eq!(render(row), (label.into(), status));
         }
+    }
+
+    /// A day counted again later in the evening shows its newest row only.
+    #[test]
+    fn test_conservation_section_shows_one_row_a_day() {
+        let row = |day: &str, feed: &str, verdict: &str| {
+            vec![json_str(day), json_str(feed), json_str(verdict)]
+        };
+        let outcome = rows(
+            &["trading_date_ist", "feed", "verdict"],
+            vec![
+                row("2026-10-29T00:00:00.000000Z", "dhan", "mismatch"),
+                row("2026-10-29T00:00:00.000000Z", "dhan", "unverified"),
+                row("2026-10-29T00:00:00.000000Z", "other", "partial"),
+                row("2026-10-28T00:00:00.000000Z", "dhan", "partial"),
+            ],
+        );
+        let section = conservation_section(&outcome, IST_0930_25);
+        let shown: Vec<_> = section.tiles[1..]
+            .iter()
+            .map(|t| (t.label.as_str(), t.status))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("2026-10-29 · dhan", Light::Red),
+                ("2026-10-29 · other", Light::Amber),
+                ("2026-10-28 · dhan", Light::Amber),
+            ]
+        );
+        // Rows with no readable day are all kept.
+        let unknown = rows(&["verdict"], vec![vec![json_str("partial")]; 2]);
+        assert_eq!(conservation_section(&unknown, IST_0930_25).tiles.len(), 3);
     }
 
     #[test]

@@ -41,7 +41,7 @@ const PROOF_DAYS: usize = 5;
 
 /// Every production file whose code names one of the two tables, with what
 /// happens to it on a day the table is not stored.
-const TABLE_USERS: [(&str, &str); 21] = [
+const TABLE_USERS: [(&str, &str); 22] = [
     (
         "crates/api/src/handlers/speed_health.rs",
         "says the rows are kept in the raw recording instead of an empty tile",
@@ -69,6 +69,10 @@ const TABLE_USERS: [(&str, &str); 21] = [
     (
         "crates/app/src/raw_rebuild/compare.rs",
         "the check itself, whose --raw-only --export-csv gives such a day's rows back",
+    ),
+    (
+        "crates/app/src/restart_holding.rs",
+        "asks the day's own record and says that the look-back sees `ticks` only",
     ),
     (
         "crates/app/src/tick_conservation.rs",

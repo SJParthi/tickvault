@@ -169,8 +169,11 @@ pub fn parse_mapping_artifact(body: &str) -> Result<Vec<MasterEntry>, String> {
     let Some(rows) = v.get("mappings").and_then(|m| m.as_array()) else {
         return Err("mapping artifact has no `mappings` array".to_owned());
     };
+    // Stocks with options that no index list held that morning, written beside
+    // the list rows (`dhan_universe::MappingArtifact::option_stocks`).
+    let option_stocks = v.get("option_stocks").and_then(|m| m.as_array());
     let mut out = Vec::with_capacity(rows.len());
-    for row in rows {
+    for row in rows.iter().chain(option_stocks.into_iter().flatten()) {
         let Some(security_id) = row.get("security_id").and_then(serde_json::Value::as_u64) else {
             continue;
         };
@@ -1183,24 +1186,60 @@ pub const PRE_RIDER_BOOT_SOURCE: &str = "pre_rider_boot";
 static RIDER_TARGET_IST_SECS: AtomicU32 = AtomicU32::new(u32::MAX);
 
 /// Whether a day artifact the rider builds may legitimately be absent at
-/// `now_ist_secs` today: a non-trading day, or before the rider's build hour,
+/// `now_ist_secs` today: a day with no session, or before the rider's build hour,
 /// the [`collapse_is_expected_for_this_boot`] rule judged at this moment. The
 /// trading day comes from the installed calendar (none installed: a trading
 /// day, so the line stays at ERROR). Used by the contract attach, whose
 /// artifact the same rider writes (2026-11-15 audit, live-6). O(1).
 #[must_use]
 pub(crate) fn day_artifact_absence_expected_at(now_ist_secs: u32) -> bool {
-    let trading_day = tickvault_common::market_hours::installed_calendar_session_day(
-        chrono::Utc::now()
-            .with_timezone(&tickvault_common::trading_calendar::ist_offset())
-            .date_naive(),
-    )
-    .is_none_or(|day| day.trading);
+    use tickvault_common::market_hours::installed_muhurat_session_secs;
+    let special_open = today_session_day()
+        .filter(|day| !day.trading)
+        .and_then(|_| installed_muhurat_session_secs(today_ist()))
+        .map(|(open, _)| open);
     day_artifact_absence_expected(
-        RIDER_TARGET_IST_SECS.load(Ordering::Relaxed),
-        trading_day,
+        day_file_due_secs(RIDER_TARGET_IST_SECS.load(Ordering::Relaxed), special_open),
+        market_opens_today(),
         now_ist_secs,
     )
+}
+
+/// How long before a Muhurat or drill session opens its day files must be
+/// there. The box starts an hour before such a session, past the build hour,
+/// so its first build still runs when the attach first looks; a missing file
+/// then is not yet a fault (2026-12-24).
+const SPECIAL_DAY_FILE_DUE_BEFORE_OPEN_SECS: u32 = 1_800;
+
+/// The second from which a missing day file is a fault. `special_open` is the
+/// opening of a session on a day that is not a trading day; no recorded build
+/// hour (`u32::MAX`) stays so. Pure, O(1).
+fn day_file_due_secs(rider_target: u32, special_open: Option<u32>) -> u32 {
+    special_open.map_or(rider_target, |open| {
+        rider_target.max(open.saturating_sub(SPECIAL_DAY_FILE_DUE_BEFORE_OPEN_SECS))
+    })
+}
+
+fn today_ist() -> chrono::NaiveDate {
+    chrono::Utc::now()
+        .with_timezone(&tickvault_common::trading_calendar::ist_offset())
+        .date_naive()
+}
+
+fn today_session_day() -> Option<tickvault_common::market_hours::SessionDayInfo> {
+    tickvault_common::market_hours::installed_calendar_session_day(today_ist())
+}
+
+/// Whether today (IST) holds any session: a trading day or a Muhurat date. No
+/// calendar installed reads as yes, so nothing is silenced by it. O(1).
+pub(crate) fn market_opens_today() -> bool {
+    today_session_day().is_none_or(holds_a_session)
+}
+
+/// Whether the market opens on `day` at all: a Muhurat date needs its contract
+/// file as much as a trading day does (2026-12-24). Pure, O(1).
+const fn holds_a_session(day: tickvault_common::market_hours::SessionDayInfo) -> bool {
+    day.trading || day.muhurat_end_secs.is_some()
 }
 
 /// [`day_artifact_absence_expected_at`] over explicit inputs; `u32::MAX` as
@@ -2128,6 +2167,7 @@ pub async fn await_mapping_artifact(
     // and there is no elapsed-time bound left to disagree with it — that
     // disagreement is exactly what cost 2026-09-07 its first four boots.
     while tickvault_common::market_hours::now_ist_secs_of_day() < end_ist {
+        tickvault_storage::boot_progress::note();
         tokio::time::sleep(interval).await;
         if path.exists() {
             metrics::counter!(MAPPING_WAIT_COUNTER, "outcome" => "became_ready").increment(1);
@@ -3800,8 +3840,37 @@ mod tests {
             expected(RIDER, false, RIDER),
             "a weekend or holiday, any hour"
         );
+        // A Muhurat date is not a trading day and still needs the file.
+        let day = |trading, muhurat_end_secs| tickvault_common::market_hours::SessionDayInfo {
+            trading,
+            muhurat_end_secs,
+        };
+        assert!(super::holds_a_session(day(false, Some(56_400))));
+        assert!(super::holds_a_session(day(true, None)));
+        assert!(!super::holds_a_session(day(false, None)));
+        // Its box starts at 13:05, past the build hour: the first build has
+        // until half an hour before the open.
+        let hm = |h: u32, m: u32| h * 3_600 + m * 60;
+        let due = super::day_file_due_secs(RIDER, Some(hm(14, 5)));
+        assert!(expected(due, true, hm(13, 6)), "the build still runs");
+        assert!(!expected(due, true, hm(13, 35)), "now it is missing");
+        assert_eq!(super::day_file_due_secs(RIDER, None), RIDER);
+        assert_eq!(super::day_file_due_secs(RIDER, Some(hm(7, 15))), RIDER);
+        assert_eq!(super::day_file_due_secs(u32::MAX, Some(1)), u32::MAX);
         // The wrapper never panics, whatever hour a resolve recorded.
         let _ = super::day_artifact_absence_expected_at(0);
+        let _ = super::market_opens_today();
+    }
+
+    /// No calendar installed must read as yes: a "no" here silences errors.
+    #[test]
+    fn test_market_opens_today_is_yes_without_a_calendar_and_else_the_days_own() {
+        // Another unit test of this process may have installed one.
+        let want = match super::today_session_day() {
+            None => true,
+            Some(day) => day.trading || day.muhurat_end_secs.is_some(),
+        };
+        assert_eq!(super::market_opens_today(), want);
     }
 
     /// The wait and the resolve must be judged by the SAME verdict, computed

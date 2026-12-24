@@ -14,11 +14,12 @@ use tokio::sync::mpsc::Sender;
 use tracing::{error, info, warn};
 
 use super::{
-    CONTRACT_TOPUP_CUTOFF_IST_SECS, DEPTH_ATTACH_HARD_STOP_IST_SECS,
-    DEPTH_ATTACH_PREOPEN_RETRY_SECS, DIAL_HALF_MAIN_FEED, DialContext, TOPUP_REFUSED_COUNTER,
-    WidenCtx, build_feed_stack_plan, contract_identity, dial_planned_connections,
-    ist_second_of_day_now, preopen_retry_secs, remaining_main_feed_capacity, report_dial_shortfall,
-    silence_page_allowed_today, top_up_late_contracts_acked, widen_delta, widen_pool_room,
+    CONTINUOUS_SESSION_START_SECS_OF_DAY_IST, CONTRACT_TOPUP_CUTOFF_IST_SECS,
+    DEPTH_ATTACH_HARD_STOP_IST_SECS, DEPTH_ATTACH_PREOPEN_RETRY_SECS, DEPTH_ATTACH_RETRY_SECS,
+    DIAL_HALF_MAIN_FEED, DialContext, TOPUP_REFUSED_COUNTER, WidenCtx, build_feed_stack_plan,
+    contract_identity, dial_planned_connections, ist_second_of_day_now, preopen_retry_secs,
+    remaining_main_feed_capacity, report_dial_shortfall, top_up_late_contracts_acked, widen_delta,
+    widen_pool_room,
 };
 use crate::dhan_contract_universe::ContractSelection;
 
@@ -44,7 +45,7 @@ pub(super) fn register_topup_metrics() {
 /// Hands the finished attach to the day's by-name record
 /// ([`crate::contract_coverage`]). O(selection + sent), once, cold.
 pub(super) fn save_contract_names(
-    selection: &[SubscribeInstrument],
+    selection: &ContractSelection,
     sent: &HashSet<(u64, u8)>,
     pending: &[PendingTopUp],
 ) {
@@ -269,6 +270,112 @@ pub(super) fn return_rooms(
     }
 }
 
+/// The clock the attach judges its fixed times by (09:12, 09:30, 10:00, the
+/// close).
+///
+/// Those times are a regular day's. A Muhurat session can open at 14:05 or
+/// 18:00, and until 2026-12-24 the attach had stopped looking for stock prices
+/// long before such a session had one, so it subscribed no stock option all
+/// day. On such a day this clock is moved so the session's first second reads
+/// 09:00:00 and its end reads the hard stop; every rule then keeps its place
+/// relative to the open. On any other day it IS the wall clock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct AttachClock {
+    /// Start and end of a session that does not open in the regular morning.
+    session: Option<(u32, u32)>,
+}
+
+impl AttachClock {
+    /// `special` is the day's Muhurat or drill session (IST seconds of day),
+    /// `trading_day` whether the day also holds a regular one, whose hours the
+    /// special session then follows. A session that opens by 09:15 keeps the
+    /// regular times.
+    pub(super) fn for_day(special: Option<(u32, u32)>, trading_day: bool, now_ist: u32) -> Self {
+        Self {
+            session: special.filter(|&(start, end)| {
+                u64::from(start) > CONTINUOUS_SESSION_START_SECS_OF_DAY_IST
+                    && start < end
+                    && (!trading_day || now_ist >= DEPTH_ATTACH_HARD_STOP_IST_SECS)
+            }),
+        }
+    }
+
+    /// Today's clock, by the installed calendar. O(1).
+    pub(super) fn today() -> Self {
+        let day = chrono::Utc::now()
+            .with_timezone(&tickvault_common::trading_calendar::ist_offset())
+            .date_naive();
+        Self::for_day(
+            tickvault_common::market_hours::installed_muhurat_session_secs(day),
+            tickvault_common::market_hours::installed_calendar_session_day(day)
+                .is_some_and(|d| d.trading),
+            ist_second_of_day_now(),
+        )
+    }
+
+    /// [`Self::today`] for an attach that starts now; a moved clock is logged,
+    /// because the times in the attach's own lines are then read from it.
+    pub(super) fn for_attach() -> Self {
+        let clock = Self::today();
+        if let Some((session_start_ist, session_end_ist)) = clock.session {
+            info!(
+                session_start_ist,
+                session_end_ist,
+                "contract attach follows today's special session: its lines give the time as if \
+                 that session opened at 09:00"
+            );
+        }
+        clock
+    }
+
+    /// Whether the clock is moved.
+    pub(super) const fn is_special(self) -> bool {
+        self.session.is_some()
+    }
+
+    /// The attach's reading of wall-clock second `ist`. Never goes backwards.
+    pub(super) fn at(self, ist: u32) -> u32 {
+        /// The last attempt before the hard stop is the one inside its last
+        /// poll, so that much of the session's end is kept in step with it.
+        const LAST_POLL_SECS: u32 = DEPTH_ATTACH_RETRY_SECS as u32;
+        const OPENS: u32 = tickvault_common::constants::TICK_PERSIST_START_SECS_OF_DAY_IST;
+        let Some((start, end)) = self.session else {
+            return ist;
+        };
+        if ist.saturating_add(LAST_POLL_SECS) >= end {
+            return DEPTH_ATTACH_HARD_STOP_IST_SECS
+                .saturating_add(ist)
+                .saturating_sub(end);
+        }
+        // Capped so a session longer than a regular day does not stop early.
+        ist.saturating_add(OPENS)
+            .saturating_sub(start)
+            .min(DEPTH_ATTACH_HARD_STOP_IST_SECS - LAST_POLL_SECS - 1)
+    }
+
+    /// The attach's reading of the time now.
+    pub(super) fn now(self) -> u32 {
+        self.at(ist_second_of_day_now())
+    }
+}
+
+/// Whether today's contract file is on disk with contracts in it. Asked once a
+/// minute after the attach gave up on it: the daily job retries all day, and
+/// until 2026-12-24 a file that landed after 10:00 was never looked at again,
+/// so the day had no option. Cold: one failed open while the file is missing.
+pub(super) fn contract_file_landed(date_ist: &str) -> bool {
+    let landed = crate::dhan_contract_universe::read_contract_artifact(date_ist)
+        .is_ok_and(|rows| !rows.is_empty());
+    if landed {
+        info!(
+            date_ist,
+            "today's contract file is here after the attach gave up on it: choosing the option \
+             contracts now"
+        );
+    }
+    landed
+}
+
 /// Longest the attach keeps running only to settle late contracts: an
 /// acknowledgement still to come, or contracts left over while a slot is free.
 const LATE_SETTLE_WAIT_SECS: u64 = 180;
@@ -412,7 +519,9 @@ pub(super) fn report_missing_at_finish(
     let Some(first_stocks) = missing_at_finish(contracts_missing, contracts) else {
         return;
     };
-    if ist_second_of_day_now() >= DEPTH_ATTACH_HARD_STOP_IST_SECS || !silence_page_allowed_today() {
+    if AttachClock::today().now() >= DEPTH_ATTACH_HARD_STOP_IST_SECS
+        || !crate::dhan_live_universe::market_opens_today()
+    {
         return;
     }
     error!(

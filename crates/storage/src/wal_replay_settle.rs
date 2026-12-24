@@ -505,20 +505,21 @@ impl SettleState {
         }
         // O(1) EXEMPT: end
         if !unreadable.is_empty() {
-            let set_apart = rename_all(
-                &unreadable,
-                &settling_dir.join(SETTLING_UNREADABLE_SUBDIR),
-                "replay_settle_unreadable",
-            );
-            metrics::counter!(WAL_REPLAY_SETTLE_HELD_COUNTER).increment(set_apart);
+            let apart_dir = settling_dir.join(SETTLING_UNREADABLE_SUBDIR);
+            // One an earlier boot set apart is already where it belongs. A
+            // rename onto itself is refused, and that used to hold every
+            // readable leftover, this boot and each later one.
+            let (already_apart, to_move): (Vec<PathBuf>, Vec<PathBuf>) = unreadable
+                .into_iter()
+                .partition(|seg| seg.parent() == Some(apart_dir.as_path()));
+            let set_apart = rename_all(&to_move, &apart_dir, "replay_settle_unreadable");
+            metrics::counter!(WAL_REPLAY_SETTLE_HELD_COUNTER)
+                .increment(set_apart.saturating_add(already_apart.len() as u64));
             metrics::gauge!(WAL_REPLAY_SETTLE_UNREADABLE_BYTES_GAUGE)
-                .set(segment_bytes(&settling_dir.join(SETTLING_UNREADABLE_SUBDIR)) as f64);
-            if set_apart < unreadable.len() as u64 {
+                .set(segment_bytes(&apart_dir) as f64);
+            if set_apart < to_move.len() as u64 {
                 // One stayed in settling/: the next settle must not archive it.
-                self.hold(
-                    unreadable.len() as u64 - set_apart,
-                    "unreadable_not_set_apart",
-                );
+                self.hold(to_move.len() as u64 - set_apart, "unreadable_not_set_apart");
                 return 0;
             }
         }
@@ -1080,6 +1081,48 @@ mod tests {
             apart.join("ws-frames-00000000000000000009.wal").exists(),
             "the unreadable leftover is never archived"
         );
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// A segment an earlier boot set apart, and still unreadable, is already
+    /// in `settling/unreadable/`: it must not stop this boot from re-reading
+    /// the readable leftovers, nor hold the batches settled after them.
+    #[test]
+    fn test_regression_a_segment_already_set_apart_does_not_hold_the_others() {
+        let dir = tmp("already-apart");
+        let settling = dir.join(SETTLING_SUBDIR);
+        let bad = settling
+            .join(SETTLING_UNREADABLE_SUBDIR)
+            .join("ws-frames-00000000000000000009.wal");
+        std::fs::create_dir_all(&bad).expect("mkdir"); // APPROVED: test-only
+        segment(&settling, 0, 5);
+        persist_high_water(&dir, 5_000);
+
+        let wm = AppliedWatermark::new_for_tests();
+        let mut st = SettleState::new();
+        assert_eq!(st.recover(&dir, &wm), 1, "the readable one is recovered");
+        assert!(!st.held, "nothing is left in settling/ to protect");
+        assert_eq!(replay(&dir), 5);
+        assert_eq!(
+            st.settle(&dir, &wm, Instant::now(), SettleBatchStart::of(&wm)),
+            1
+        );
+        wm.note_questdb_probe(true);
+        wm.note_questdb_probe(true);
+        assert_eq!(
+            st.promote(&wm, lagged(Instant::now())),
+            SettleVerdict::Promoted(1)
+        );
+        assert!(bad.exists(), "still set apart, never archived");
+
+        // One that really could not be moved out of settling/ still holds the
+        // set: its name is taken in unreadable/.
+        std::fs::create_dir_all(settling.join("ws-frames-00000000000000000009.wal"))
+            .expect("mkdir"); // APPROVED: test-only
+        segment(&settling, 100, 5);
+        let mut next = SettleState::new();
+        assert_eq!(next.recover(&dir, &wm), 0);
+        assert!(next.held);
         drop(std::fs::remove_dir_all(&dir));
     }
 

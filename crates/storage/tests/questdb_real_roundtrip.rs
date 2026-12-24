@@ -19,6 +19,9 @@
 //! * the same `security_id` in another segment is a separate row (I-P1-11);
 //! * a candle written twice keeps the later values (UPSERT);
 //! * a price survives the f32 to f64 conversion as the decimal it was;
+//! * (2026-12-24) the tables the live lane fills most, `market_depth_book`,
+//!   `tick_quotes` and `feed_aux_packets`, read back row by row and value by
+//!   value, with a replayed row collapsing and another segment kept;
 //! * rows survive a QuestDB restart, and the DDL re-runs cleanly on the
 //!   populated tables (the restart test, two phases);
 //! * every tick round trip runs through BOTH tick encoders: the library one
@@ -85,9 +88,11 @@ use tickvault_storage::depth_persistence::{
     BookEnsureOutcome, DEPTH_KIND_5, DEPTH_KIND_20, DEPTH_SIDE_ASK, DEPTH_SIDE_BID, DepthBookRow,
     DepthRow, DepthWriter, ensure_market_depth_book_table, ensure_market_depth_table,
 };
-use tickvault_storage::feed_aux_persistence::ensure_feed_aux_table;
+use tickvault_storage::feed_aux_persistence::{AuxPacketKind, AuxPacketRow, ensure_feed_aux_table};
 use tickvault_storage::shadow_candle_writer::ShadowCandleWriter;
-use tickvault_storage::shadow_persistence::ensure_shadow_candle_tables;
+use tickvault_storage::shadow_persistence::{
+    emitted_candle_table_names, ensure_shadow_candle_tables,
+};
 use tickvault_storage::shadow_seal_columns::ShadowSealRow;
 use tickvault_storage::tick_ilp::{
     IlpLine, RawIlpSender, TickIlpEncoder, TickIlpError, TickIlpSender, TickRowBuffer,
@@ -277,6 +282,10 @@ async fn ensure_all(cfg: &QuestDbConfig) {
     assert!(ensure_ticks_table(cfg).await, "ticks");
     assert!(ensure_market_depth_table(cfg).await, "market_depth");
     assert!(ensure_feed_aux_table(cfg).await, "feed_aux");
+    assert_eq!(
+        ensure_market_depth_book_table(cfg).await,
+        BookEnsureOutcome::Ensured
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -286,7 +295,16 @@ async fn ddl_creates_every_live_table_idempotently_with_dedup_on() {
     ensure_all(&cfg).await;
     ensure_all(&cfg).await;
 
-    for table in ["ticks", "market_depth", "candles_1m", "candles_5m"] {
+    let mut tables = vec![
+        "ticks",
+        "tick_quotes",
+        "feed_aux_packets",
+        "market_depth",
+        "market_depth_book",
+    ];
+    tables.extend(emitted_candle_table_names());
+    assert!(tables.contains(&"candles_1s") && tables.contains(&"candles_60m"));
+    for table in tables {
         let r = rows(
             &cfg,
             &format!("SELECT dedup FROM tables() WHERE table_name = '{table}'"),
@@ -545,6 +563,219 @@ async fn depth_keeps_every_level_side_and_segment_and_collapses_a_replay() {
         .await,
         5
     );
+}
+
+/// The order book as production writes it (`market_depth_book`, ILP v2, three
+/// arrays per row): every level of every row reads back as sent, a replayed
+/// row collapses, and another capture, side or segment is its own row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn book_rows_read_back_level_by_level_and_a_replay_collapses() {
+    let Some(cfg) = qdb() else { return };
+    assert_eq!(
+        ensure_market_depth_book_table(&cfg).await,
+        BookEnsureOutcome::Ensured
+    );
+    const SID: i64 = 925_001;
+    // One row per segment, side and capture, each with its own values.
+    let mut sent = Vec::new();
+    for segment in ["NSE_FNO", "NSE_EQ"] {
+        for side in [DEPTH_SIDE_BID, DEPTH_SIDE_ASK] {
+            for capture_seq in [7_i64, 8] {
+                let n = sent.len() as f64;
+                // Whole paise, so the JSON text reads back to the same f64.
+                let prices: [f64; 5] =
+                    std::array::from_fn(|i| (2_100_495.0 + n * 100.0 + i as f64 * 5.0) / 100.0);
+                let quantities: [f64; 5] = std::array::from_fn(|i| 75.0 * (n + i as f64 + 1.0));
+                let orders: [f64; 5] = std::array::from_fn(|i| n + i as f64 + 1.0);
+                sent.push((segment, side, capture_seq, prices, quantities, orders));
+            }
+        }
+    }
+    let mut w = DepthWriter::new_book(&cfg, Feed::Dhan);
+    for _pass in 0..2 {
+        // Pass 1 replays pass 0 exactly, in its own transaction.
+        for (segment, side, capture_seq, prices, quantities, orders) in &sent {
+            w.append_book_row(&DepthBookRow {
+                security_id: SID,
+                segment,
+                depth_kind: DEPTH_KIND_5,
+                side,
+                prices,
+                quantities,
+                orders,
+                capture_seq: *capture_seq,
+                ts_nanos: i64::from(TEN) * NANOS,
+            })
+            .expect("append"); // APPROVED: test-only
+        }
+        tokio::task::block_in_place(|| w.flush()).expect("book flush acknowledged"); // APPROVED: test-only
+    }
+    wait_applied(&cfg, "market_depth_book").await;
+
+    let table = format!("market_depth_book WHERE security_id = {SID}");
+    assert_eq!(
+        count(&cfg, &format!("SELECT count() FROM {table}")).await,
+        sent.len() as u64,
+        "2 segments x 2 sides x 2 captures, the replay collapsed"
+    );
+    let levels: Vec<String> = ["price", "quantity", "orders"]
+        .iter()
+        .flat_map(|column| (1..=5).map(move |i| format!("{column}[{i}]")))
+        .collect();
+    let levels = levels.join(", ");
+    for (segment, side, capture_seq, prices, quantities, orders) in &sent {
+        let r = rows(
+            &cfg,
+            &format!(
+                "SELECT depth_kind, feed, ts, levels, {levels} FROM {table} \
+                 AND segment = '{segment}' AND side = '{side}' AND capture_seq = {capture_seq}"
+            ),
+        )
+        .await;
+        let named = format!("{segment} {side} {capture_seq}");
+        assert_eq!(r.len(), 1, "{named}: {r:?}");
+        let row = &r[0];
+        assert_eq!(row[0], DEPTH_KIND_5, "{named}");
+        assert_eq!(row[1], "dhan", "{named}");
+        let ts = row[2].as_str().unwrap_or_default();
+        assert!(ts.starts_with("2026-05-21T10:00:00"), "{named}: {ts}");
+        assert_eq!(row[3], 5, "{named}: levels");
+        let read: Vec<Option<f64>> = (4..19).map(|i| row[i].as_f64()).collect();
+        let want: Vec<Option<f64>> = prices
+            .iter()
+            .chain(quantities)
+            .chain(orders)
+            .copied()
+            .map(Some)
+            .collect();
+        assert_eq!(read, want, "{named}: a level did not read back as sent");
+    }
+}
+
+/// `tick_quotes`: stamped with the ARRIVAL time and keeping the vendor's
+/// trade time beside it; a replay collapses, a second capture and another
+/// segment stay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repeat_quotes_read_back_at_arrival_time_and_a_replay_collapses() {
+    let Some(cfg) = qdb() else { return };
+    assert!(ensure_ticks_table(&cfg).await, "ticks and tick_quotes");
+    const SID: u64 = 970_001;
+    // Traded at 10:00:00, sent again by the vendor at 10:30:00.
+    let quote = |segment: u8, ltp: f32| {
+        let mut t = tick(SID, segment, TEN, ltp, 11);
+        t.received_at_nanos += 1_800 * NANOS;
+        t
+    };
+    let mut w = TickWriter::new_with_encoder(&cfg, Feed::Dhan, TickIlpEncoder::Own);
+    for _pass in 0..2 {
+        for (segment, ltp, capture_seq) in [
+            (SEG_NSE_FNO, 21_004.95, 1),
+            (SEG_NSE_FNO, 21_004.95, 2),
+            (SEG_NSE_EQ, 512.30, 1),
+        ] {
+            w.append_tick_quote_with_seq(&quote(segment, ltp), capture_seq)
+                .expect("append"); // APPROVED: test-only
+        }
+        tokio::task::block_in_place(|| w.flush()).expect("quote flush acknowledged"); // APPROVED: test-only
+    }
+    wait_applied(&cfg, "tick_quotes").await;
+
+    let r = rows(
+        &cfg,
+        &format!(
+            "SELECT segment, capture_seq, ltp, volume, feed, ts, exchange_timestamp \
+             FROM tick_quotes WHERE security_id = {SID} ORDER BY segment, capture_seq"
+        ),
+    )
+    .await;
+    let want = [
+        ("NSE_EQ", 1, 512.30),
+        ("NSE_FNO", 1, 21_004.95),
+        ("NSE_FNO", 2, 21_004.95),
+    ];
+    assert_eq!(r.len(), want.len(), "6 appends, 3 of them a replay: {r:?}");
+    for (row, (segment, capture_seq, ltp)) in r.iter().zip(want) {
+        assert_eq!(row[0], segment, "{row}");
+        assert_eq!(row[1], capture_seq, "{row}");
+        assert_eq!(row[2].as_f64(), Some(ltp), "{row}");
+        assert_eq!(row[3], 11, "{row}");
+        assert_eq!(row[4], "dhan", "{row}");
+        let at = |i: usize| row[i].as_str().unwrap_or_default().to_owned();
+        assert!(at(5).starts_with("2026-05-21T10:30:00"), "arrival: {row}");
+        assert!(at(6).starts_with("2026-05-21T10:00:00"), "trade: {row}");
+    }
+    assert_eq!(
+        count(
+            &cfg,
+            &format!("SELECT count() FROM ticks WHERE security_id = {SID}")
+        )
+        .await,
+        0,
+        "a repeat quote is in one table, never both"
+    );
+}
+
+/// `feed_aux_packets`: the packets the candles do not use. Each kind is its
+/// own row, an absent value reads back NULL (never 0), a replay collapses.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn aux_packets_read_back_by_kind_and_a_replay_collapses() {
+    let Some(cfg) = qdb() else { return };
+    assert!(ensure_feed_aux_table(&cfg).await, "feed_aux");
+    const SID: u64 = 975_001;
+    let received = (i64::from(TEN) - IST_OFFSET_SECS) * NANOS;
+    let row = |kind, segment, capture_seq| {
+        AuxPacketRow::from_header(kind, SID, segment, received, capture_seq).expect("the id fits") // APPROVED: test-only
+    };
+    let interest = |segment, capture_seq| AuxPacketRow {
+        oi: Some(1_234_567),
+        ..row(AuxPacketKind::OpenInterest, segment, capture_seq)
+    };
+    let close = AuxPacketRow {
+        prev_close: Some(21_004.95),
+        prev_oi: Some(99),
+        ..row(AuxPacketKind::PrevClose, SEG_NSE_FNO, 1)
+    };
+    let mut w = TickWriter::new_with_encoder(&cfg, Feed::Dhan, TickIlpEncoder::Own);
+    for _pass in 0..2 {
+        for aux in [
+            interest(SEG_NSE_FNO, 1),
+            interest(SEG_NSE_FNO, 2),
+            interest(SEG_NSE_EQ, 1),
+            close,
+        ] {
+            w.append_aux(&aux).expect("append"); // APPROVED: test-only
+        }
+        tokio::task::block_in_place(|| w.flush()).expect("aux flush acknowledged"); // APPROVED: test-only
+    }
+    wait_applied(&cfg, "feed_aux_packets").await;
+
+    let r = rows(
+        &cfg,
+        &format!(
+            "SELECT kind, segment, capture_seq, oi, prev_close, prev_oi, feed, ts \
+             FROM feed_aux_packets WHERE security_id = {SID} \
+             ORDER BY kind, segment, capture_seq"
+        ),
+    )
+    .await;
+    let want = [
+        ("oi", "NSE_EQ", 1, Some(1_234_567), None, None),
+        ("oi", "NSE_FNO", 1, Some(1_234_567), None, None),
+        ("oi", "NSE_FNO", 2, Some(1_234_567), None, None),
+        ("prev_close", "NSE_FNO", 1, None, Some(21_004.95), Some(99)),
+    ];
+    assert_eq!(r.len(), want.len(), "8 appends, 4 of them a replay: {r:?}");
+    for (row, (kind, segment, capture_seq, oi, prev_close, prev_oi)) in r.iter().zip(want) {
+        assert_eq!(row[0], kind, "{row}");
+        assert_eq!(row[1], segment, "{row}");
+        assert_eq!(row[2], capture_seq, "{row}");
+        assert_eq!(row[3].as_i64(), oi, "{row}");
+        assert_eq!(row[4].as_f64(), prev_close, "{row}");
+        assert_eq!(row[5].as_i64(), prev_oi, "{row}");
+        assert_eq!(row[6], "dhan", "{row}");
+        let ts = row[7].as_str().unwrap_or_default();
+        assert!(ts.starts_with("2026-05-21T10:00:00"), "{row}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

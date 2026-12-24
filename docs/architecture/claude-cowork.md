@@ -126,7 +126,7 @@ make doctor              # 7-section total health (exit 0 = all green)
 make validate-automation # 30-guard test suite (exit 0 = no regression)
 make errors-summary      # cat data/logs/errors.summary.md
 make tail-errors         # live tail of errors.jsonl.* with jq pretty-print
-make triage-dry-run      # simulate .claude/hooks/error-triage.sh
+make triage-dry-run      # what the triage rules say about each active error
 ```
 
 An operator who remembers these 5 commands — and nothing else — can

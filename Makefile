@@ -436,17 +436,16 @@ errors-summary: ## Print data/logs/machine/errors.summary.md (refreshed every 60
 		echo "  (no errors.summary.md yet — app may not have run since Phase 5 shipped)"; \
 	fi
 
-triage-dry-run: ## Run the error-triage hook without executing auto-fixes
-	@bash .claude/hooks/error-triage.sh
+triage-dry-run: ## What the triage rules say about each active error code (runs no fix)
+	@bash scripts/mcp-servers/tickvault-logs-launch.sh --triage
 
-triage-execute: ## Run the error-triage hook WITH auto-fix execution
-	@bash .claude/hooks/error-triage.sh --execute-autofix
+triage-execute: triage-dry-run ## The same: no command here runs a fix, the triage loop does
 
 validate-automation: ## End-to-end validation of the zero-touch chain (20 checks)
 	@bash scripts/validate-automation.sh
 
 doctor: ## Total-system health check (one command — every section explicit pass/fail)
-	@bash scripts/doctor.sh
+	@bash scripts/mcp-servers/tickvault-logs-launch.sh --doctor
 
 guarantees: ## Rust-only + O(1) + automation report, every number measured now
 	@cargo run -q -p tickvault-app --bin tv-guarantees

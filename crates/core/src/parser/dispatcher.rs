@@ -488,6 +488,7 @@ pub struct MainFeedPacketMeta {
 /// `[33, !=0, ...]`, `[33, 0, !=11]`).
 #[must_use]
 #[inline]
+#[deny(clippy::arithmetic_side_effects)]
 pub fn main_feed_packet_meta(bytes: &[u8]) -> Option<MainFeedPacketMeta> {
     if is_swapped_cas_index_name(bytes) {
         return Some(MainFeedPacketMeta {
@@ -596,6 +597,7 @@ pub fn note_unknown_main_feed_packet(bytes: &[u8], offset: usize) {
 /// 2026-08-25 audit found. One function makes them agree by construction.
 #[must_use]
 #[inline]
+#[deny(clippy::arithmetic_side_effects)]
 pub fn main_feed_packet_len(bytes: &[u8]) -> Option<usize> {
     main_feed_packet_meta(bytes).map(|m| m.packet_len)
 }

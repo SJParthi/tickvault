@@ -17,6 +17,8 @@
 //!    one-day NIC receive-coalescing trial (`host_tuning/nic_rx.rs`, 2026-11-13), and
 //!    the two systemd drop-ins that keep the app's CPU and memory limits
 //!    satisfiable on a smaller host. Always exits 0.
+//! 4. `fs-recover [force]` is not a boot step: `emergency-fs-recover.yml` runs it
+//!    by hand on a box whose disk is full (`host_tuning/fs_recover.rs`).
 //!
 //! The behaviour is the scripts', check for check and message for message.
 //! Three deliberate differences, each in the safe direction:
@@ -42,6 +44,7 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 mod disk_ballast;
+mod fs_recover;
 mod nic_rx;
 
 /// The CLI word that selects this module: `tickvault host-tuning <action>`.
@@ -119,9 +122,10 @@ pub fn run_cli(args: &[String]) -> Option<i32> {
         Some("verify") => run_verify(),
         Some("apply") => run_apply(),
         Some("release-ballast") => disk_ballast::release_disk_ballast(&emit),
+        Some(fs_recover::FS_RECOVER_ACTION) => fs_recover::run(args.get(3..).unwrap_or_default()),
         other => {
             emit(&format!(
-                "host-tuning: unknown action {other:?}; expected bbr, verify, apply or release-ballast"
+                "host-tuning: unknown action {other:?}; expected bbr, verify, apply, release-ballast or fs-recover"
             ));
             2
         }
@@ -1187,6 +1191,10 @@ mod tests {
             run_cli(&["tickvault".to_string(), HOST_TUNING_SUBCOMMAND.to_string()]),
             Some(2)
         );
+        // Reaches the recovery's own word check, which refuses before it
+        // touches the host.
+        let misspelt = ["tickvault", HOST_TUNING_SUBCOMMAND, "fs-recover", "yes"];
+        assert_eq!(run_cli(&misspelt.map(str::to_string)), Some(2));
     }
 
     #[test]

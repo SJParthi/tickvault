@@ -22,6 +22,14 @@
 //! (noise lock §2.22-a). A permanent refusal is counted on
 //! `tv_order_audit_chain_lost_total`.
 //!
+//! `ws_event_audit` (which contract was on which socket) and `feed_gap_audit`
+//! joined on 2026-12-24 with their own code, `AUDIT-WS-01`. Their writers keep a
+//! batch the disk refused in memory and try again, so a refusal there is not yet
+//! a loss; one last try is made before a full buffer would be discarded.
+//! The daily tables (coverage, quality, expiry, conservation gaps, scorecards)
+//! stay in memory only, on purpose: each is rebuilt from data that is already
+//! saved, so a lost row costs a re-run, not a fact.
+//!
 //! A daily tick conservation receipt uses the same directory protocol before
 //! its first send. A process exit during the request leaves the receipt replayable.
 //!
@@ -32,7 +40,11 @@
 //! itself: once the oldest file still waiting is
 //! [`AUDIT_SPILL_BACKLOG_PAGE_SECS`] old, it counts one
 //! `tv_order_audit_persist_errors_total{stage="spill_backlog"}` (a leg of the
-//! same alarm) and logs AUDIT-06, once per backlog episode.
+//! same alarm) and logs AUDIT-06, once per backlog episode. A table outside
+//! that alarm counts one `tv_audit_spill_backlog_stuck_total` instead, which
+//! `audit-rows-lost` reads (2026-12-25, noise lock §2.26 row 4; until then
+//! only its failed rounds paged). A failed round alone pages nothing: its rows
+//! are still on disk.
 //!
 //! # Why this is not `tick_spill_replay`
 //!
@@ -137,11 +149,17 @@ pub enum AuditSpillTable {
     OrderUpdateEvents,
     /// `position_update_events`: the full broker position push record (2026-12-24).
     PositionUpdateEvents,
+    /// `ws_event_audit`: one row per socket event (2026-12-24).
+    WsEventAudit,
+    /// `feed_gap_audit`: one row per stretch a socket was down (2026-12-24).
+    FeedGapAudit,
+    /// `token_event_audit`: what happened to our Dhan token (2026-12-24).
+    TokenEventAudit,
 }
 
 impl AuditSpillTable {
     /// Every table, for metric seeding.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 11] = [
         Self::OrderAudit,
         Self::PnlAudit,
         Self::OrderLegPnl,
@@ -150,6 +168,9 @@ impl AuditSpillTable {
         Self::CasSessionAudit,
         Self::OrderUpdateEvents,
         Self::PositionUpdateEvents,
+        Self::WsEventAudit,
+        Self::FeedGapAudit,
+        Self::TokenEventAudit,
     ];
 
     /// The QuestDB table name, also the spill sub-directory name.
@@ -170,6 +191,9 @@ impl AuditSpillTable {
             Self::PositionUpdateEvents => {
                 crate::position_update_events_persistence::POSITION_UPDATE_EVENTS_TABLE
             }
+            Self::WsEventAudit => crate::ws_event_audit_persistence::WS_EVENT_AUDIT_TABLE,
+            Self::FeedGapAudit => crate::feed_gap_audit_persistence::FEED_GAP_AUDIT_TABLE,
+            Self::TokenEventAudit => crate::token_event_audit_persistence::TOKEN_EVENT_AUDIT_TABLE,
         }
     }
 
@@ -185,6 +209,9 @@ impl AuditSpillTable {
             Self::CasSessionAudit => "cas_session_audit_spill_lost",
             Self::OrderUpdateEvents => "order_update_events_spill_lost",
             Self::PositionUpdateEvents => "position_update_events_spill_lost",
+            Self::WsEventAudit => "ws_event_audit_spill_lost",
+            Self::FeedGapAudit => "feed_gap_audit_spill_lost",
+            Self::TokenEventAudit => "token_event_audit_spill_lost",
         }
     }
 
@@ -199,6 +226,8 @@ impl AuditSpillTable {
             Self::OrderUpdateEvents | Self::PositionUpdateEvents => {
                 ErrorCode::OrderEvt01PersistFailed
             }
+            Self::WsEventAudit | Self::FeedGapAudit => ErrorCode::AuditWs01EventWriteFailed,
+            Self::TokenEventAudit => ErrorCode::StorageGap03AuditWriteFailed,
             Self::OrderAudit
             | Self::PnlAudit
             | Self::OrderLegPnl
@@ -211,13 +240,18 @@ impl AuditSpillTable {
     /// the order-side SEBI chain-loss alarm counters.
     ///
     /// The two broker push records do not: they are the broker's words, not our
-    /// order chain. Their refused and quarantined rows still count on the
-    /// generic `tv_audit_spill_*` counters.
+    /// order chain. Nor do the two socket records or the token events. Their refused and
+    /// quarantined rows still count on the generic `tv_audit_spill_*` counters.
     #[must_use]
     pub const fn counts_as_order_chain_loss(self) -> bool {
         !matches!(
             self,
-            Self::CasSessionAudit | Self::OrderUpdateEvents | Self::PositionUpdateEvents
+            Self::CasSessionAudit
+                | Self::OrderUpdateEvents
+                | Self::PositionUpdateEvents
+                | Self::WsEventAudit
+                | Self::FeedGapAudit
+                | Self::TokenEventAudit
         )
     }
 
@@ -238,6 +272,9 @@ impl AuditSpillTable {
             Self::CasSessionAudit => 5,
             Self::OrderUpdateEvents => 6,
             Self::PositionUpdateEvents => 7,
+            Self::WsEventAudit => 8,
+            Self::FeedGapAudit => 9,
+            Self::TokenEventAudit => 10,
         }
     }
 }
@@ -253,6 +290,7 @@ pub fn register_audit_spill_baseline() {
         metrics::counter!("tv_audit_spill_refused_rows_total", "table" => name).increment(0);
         metrics::counter!("tv_audit_spill_quarantined_rows_total", "table" => name).increment(0);
         metrics::counter!("tv_audit_spill_replay_failed_total", "table" => name).increment(0);
+        metrics::counter!("tv_audit_spill_backlog_stuck_total", "table" => name).increment(0);
         metrics::gauge!("tv_audit_spill_awaiting_confirm_files", "table" => name).set(0.0);
         if table.counts_as_order_chain_loss() {
             metrics::counter!(CHAIN_LOST_COUNTER, "source" => table.lost_source()).increment(0);
@@ -261,16 +299,10 @@ pub fn register_audit_spill_baseline() {
     metrics::counter!(BACKLOG_PAGE_COUNTER, "stage" => BACKLOG_PAGE_STAGE).increment(0);
 }
 
-static AUDIT_SPILL_AWAITING_CONFIRM: [AtomicU64; 8] = [
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-];
+/// One slot per table, sized from [`AuditSpillTable::ALL`]: a fixed length would
+/// panic on the first drain round of a table added past it.
+static AUDIT_SPILL_AWAITING_CONFIRM: [AtomicU64; AuditSpillTable::ALL.len()] =
+    [const { AtomicU64::new(0) }; AuditSpillTable::ALL.len()];
 
 fn record_audit_spill_awaiting_confirm(table: AuditSpillTable, files: u64) {
     AUDIT_SPILL_AWAITING_CONFIRM[table.index()].store(files, Ordering::Relaxed);
@@ -534,9 +566,8 @@ pub fn spill_failed_batch(spill: Option<&AuditSpill>, payload: &[u8], rows: usiz
     };
     let name = spill.table.table_name();
     let code = spill.table.error_code().code_str();
-    match spill.spill(payload, rows) {
+    match store_batch(spill, payload, rows) {
         Ok(path) => {
-            metrics::counter!("tv_audit_spill_rows_total", "table" => name).increment(rows as u64);
             error!(
                 code = code,
                 table = name,
@@ -548,8 +579,6 @@ pub fn spill_failed_batch(spill: Option<&AuditSpill>, payload: &[u8], rows: usiz
             true
         }
         Err(err) => {
-            metrics::counter!("tv_audit_spill_refused_rows_total", "table" => name)
-                .increment(rows as u64);
             error!(
                 code = code,
                 table = name,
@@ -560,6 +589,64 @@ pub fn spill_failed_batch(spill: Option<&AuditSpill>, payload: &[u8], rows: usiz
             );
             false
         }
+    }
+}
+
+/// Writes `rows` whole rows to `spill` and counts them as stored or refused.
+fn store_batch(spill: &AuditSpill, payload: &[u8], rows: usize) -> std::io::Result<PathBuf> {
+    let name = spill.table.table_name();
+    let stored = spill.spill(payload, rows);
+    if stored.is_ok() {
+        metrics::counter!("tv_audit_spill_rows_total", "table" => name).increment(rows as u64);
+    } else {
+        metrics::counter!("tv_audit_spill_refused_rows_total", "table" => name)
+            .increment(rows as u64);
+    }
+    stored
+}
+
+/// Moves a writer's buffered rows to the disk tier, for a writer that keeps
+/// its rows after a failed flush. Returns whether they are on disk; the buffer
+/// is then empty. Otherwise the rows stay in memory, as before.
+///
+/// Only a refusal is logged: the caller has already said the flush failed.
+pub(crate) fn spill_buffered_rows(
+    spill: Option<&AuditSpill>,
+    buffer: &mut questdb::ingress::Buffer,
+    pending: &mut usize,
+) -> bool {
+    let Some(spill) = spill.filter(|_| *pending > 0) else {
+        return false;
+    };
+    if let Err(err) = store_batch(spill, buffer.as_bytes(), *pending) {
+        let code = spill.table.error_code().code_str();
+        error!(
+            code = code,
+            table = spill.table.table_name(),
+            rows = *pending,
+            %err,
+            "{code}: the disk tier refused these rows; they are held in memory only"
+        );
+        return false;
+    }
+    buffer.clear();
+    *pending = 0;
+    true
+}
+
+/// [`spill_buffered_rows`], once such a buffer has reached the bound at which
+/// `ilp_overflow` would discard it. Returns the rows saved.
+pub(crate) fn spill_when_full(
+    spill: Option<&AuditSpill>,
+    buffer: &mut questdb::ingress::Buffer,
+    pending: &mut usize,
+) -> usize {
+    let rows = *pending;
+    if rows >= crate::ilp_overflow::MAX_PENDING_ROWS && spill_buffered_rows(spill, buffer, pending)
+    {
+        rows
+    } else {
+        0
     }
 }
 
@@ -1777,6 +1864,15 @@ async fn ensure_table(table: AuditSpillTable, questdb: &QuestDbConfig) -> bool {
             crate::position_update_events_persistence::ensure_position_update_events_table(questdb)
                 .await
         }
+        AuditSpillTable::WsEventAudit => {
+            crate::ws_event_audit_persistence::ensure_ws_event_audit_table(questdb).await
+        }
+        AuditSpillTable::FeedGapAudit => {
+            crate::feed_gap_audit_persistence::ensure_feed_gap_audit_table(questdb).await
+        }
+        AuditSpillTable::TokenEventAudit => {
+            crate::token_event_audit_persistence::ensure_token_event_audit_table(questdb).await
+        }
     }
 }
 
@@ -1802,6 +1898,18 @@ impl BacklogPager {
             }
             Some(_) => false,
         }
+    }
+}
+
+/// Counts one stale backlog on the counter that pages for `table`: the
+/// order-audit chain-loss alarm for an order-side table, `audit-rows-lost` for
+/// every other one. Exactly one of the two moves.
+fn count_stale_backlog(table: AuditSpillTable) {
+    if table.counts_as_order_chain_loss() {
+        metrics::counter!(BACKLOG_PAGE_COUNTER, "stage" => BACKLOG_PAGE_STAGE).increment(1);
+    } else {
+        metrics::counter!("tv_audit_spill_backlog_stuck_total", "table" => table.table_name())
+            .increment(1);
     }
 }
 
@@ -1914,9 +2022,7 @@ async fn run_drain_loop(dir: PathBuf, table: AuditSpillTable, url: String, quest
         let now_nanos = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
         let oldest = crate::off_worker::off_worker(|| oldest_spill_age_secs(&dir, now_nanos));
         if pager.observe(oldest) {
-            if table.counts_as_order_chain_loss() {
-                metrics::counter!(BACKLOG_PAGE_COUNTER, "stage" => BACKLOG_PAGE_STAGE).increment(1);
-            }
+            count_stale_backlog(table);
             error!(
                 code = code,
                 table = name,
@@ -2129,6 +2235,29 @@ mod tests {
         assert!(pager.observe(Some(AUDIT_SPILL_BACKLOG_PAGE_SECS + 1)));
     }
 
+    /// 2026-12-25 (noise lock §2.26 row 4): a backlog older than 30 minutes
+    /// moves exactly one paged counter for EVERY table. Six tables only logged.
+    #[test]
+    fn test_regression_a_stale_backlog_moves_one_paged_counter_for_every_table() {
+        use crate::tick_spill_replay::tests::{OneCounterRecorder, counter_test_runtime};
+        let rt = counter_test_runtime();
+        let moved = |counter: &'static str, table: AuditSpillTable| {
+            OneCounterRecorder::new(counter)
+                .count_during(&rt, async { count_stale_backlog(table) })
+                .1
+        };
+        for table in AuditSpillTable::ALL {
+            let order_side = moved(BACKLOG_PAGE_COUNTER, table);
+            let other = moved("tv_audit_spill_backlog_stuck_total", table);
+            let expected = if table.counts_as_order_chain_loss() {
+                (1, 0)
+            } else {
+                (0, 1)
+            };
+            assert_eq!((order_side, other), expected, "{}", table.table_name());
+        }
+    }
+
     #[test]
     fn the_drain_url_states_nanosecond_precision() {
         let cfg = QuestDbConfig {
@@ -2154,6 +2283,66 @@ mod tests {
         assert!(!spill_failed_batch(Some(&spill), ROWS, 2));
         let ok = AuditSpill::in_dir(AuditSpillTable::OrderAudit, tmp.path().join("ok"));
         assert!(spill_failed_batch(Some(&ok), ROWS, 2));
+    }
+
+    /// A kept buffer goes to disk whole and is emptied only when the disk took
+    /// it; below the bound `spill_when_full` leaves it for the next try.
+    #[test]
+    fn test_spill_buffered_rows_and_spill_when_full_empty_the_buffer_only_when_the_rows_are_safe() {
+        use questdb::ingress::{Buffer, ProtocolVersion, TimestampNanos};
+        let filled = || {
+            let mut buffer = Buffer::new(ProtocolVersion::V1);
+            buffer
+                .table("ws_event_audit")
+                .and_then(|b| b.column_i64("x", 1))
+                .and_then(|b| b.at(TimestampNanos::new(1)))
+                .expect("one row");
+            buffer
+        };
+        let tmp = TestDir::new();
+        let spill = AuditSpill::in_dir(AuditSpillTable::WsEventAudit, tmp.path().join("ok"));
+        let full = crate::ilp_overflow::MAX_PENDING_ROWS;
+
+        let (mut buffer, mut pending) = (filled(), full - 1);
+        assert_eq!(spill_when_full(Some(&spill), &mut buffer, &mut pending), 0);
+        assert_eq!(
+            (pending, buffer.as_bytes().is_empty()),
+            (full - 1, false),
+            "kept"
+        );
+        pending = full;
+        let want = buffer.as_bytes().to_vec();
+        assert_eq!(
+            spill_when_full(Some(&spill), &mut buffer, &mut pending),
+            full
+        );
+        assert_eq!((pending, buffer.as_bytes().is_empty()), (0, true));
+        let files = list_spill_files(spill.dir());
+        assert_eq!(files.len(), 1);
+        assert_eq!(std::fs::read(&files[0]).expect("spill"), want);
+
+        // Nothing to save, no disk tier, and a disk that refuses.
+        assert!(!spill_buffered_rows(
+            Some(&spill),
+            &mut buffer,
+            &mut pending
+        ));
+        let (mut buffer, mut pending) = (filled(), 1);
+        assert!(!spill_buffered_rows(None, &mut buffer, &mut pending));
+        std::fs::write(tmp.path().join("file"), b"").expect("a file in the way");
+        let refused = AuditSpill::in_dir(AuditSpillTable::WsEventAudit, tmp.path().join("file"));
+        assert!(!spill_buffered_rows(
+            Some(&refused),
+            &mut buffer,
+            &mut pending
+        ));
+        assert_eq!(
+            (pending, buffer.as_bytes().is_empty()),
+            (1, false),
+            "still held"
+        );
+        assert!(spill_buffered_rows(Some(&spill), &mut buffer, &mut pending));
+        assert_eq!(list_spill_files(spill.dir()).len(), 2);
     }
 
     #[test]
@@ -2200,9 +2389,15 @@ mod tests {
             dirs[7],
             Path::new("data/spill/audit/position_update_events")
         );
+        assert_eq!(dirs[8], Path::new("data/spill/audit/ws_event_audit"));
+        assert_eq!(dirs[9], Path::new("data/spill/audit/feed_gap_audit"));
+        assert_eq!(dirs[10], Path::new("data/spill/audit/token_event_audit"));
+        for table in [AuditSpillTable::WsEventAudit, AuditSpillTable::FeedGapAudit] {
+            assert_eq!(table.error_code(), ErrorCode::AuditWs01EventWriteFailed);
+        }
         assert_eq!(sources.len(), AuditSpillTable::ALL.len());
         let indexes: Vec<usize> = AuditSpillTable::ALL.iter().map(|t| t.index()).collect();
-        assert_eq!(indexes, vec![0, 1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(indexes, (0..AuditSpillTable::ALL.len()).collect::<Vec<_>>());
         assert_eq!(DRAIN_SPAWNED.len(), AuditSpillTable::ALL.len());
     }
 
@@ -2881,9 +3076,14 @@ mod tests {
         assert!(!tracker.is_full());
 
         // Atomic awaiting-confirm gauge helper reflects live per-table counts.
-        record_audit_spill_awaiting_confirm(AuditSpillTable::CasSessionAudit, 5);
+        // Every table has a slot: each drain loop writes one on its first round.
+        for table in AuditSpillTable::ALL {
+            record_audit_spill_awaiting_confirm(table, 5);
+        }
         assert!(audit_spill_awaiting_confirm_total() >= 5);
-        record_audit_spill_awaiting_confirm(AuditSpillTable::CasSessionAudit, 0);
+        for table in AuditSpillTable::ALL {
+            record_audit_spill_awaiting_confirm(table, 0);
+        }
     }
 
     #[test]

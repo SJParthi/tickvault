@@ -328,10 +328,11 @@ pub fn fold_ws_event_rows(
     Some(folded)
 }
 
-/// Add the time of every drop that never ended to the rows
-/// [`fold_ws_event_rows`] built from the same `body`, and mark those rows
-/// `still_down`. Down time otherwise arrives only on the come-back row, so a
-/// line that parked at 10:00 for the day read as 0 seconds.
+/// Add the time of every drop that never ended, and of every drop whose
+/// come-back row carries no time, to the rows [`fold_ws_event_rows`] built from
+/// the same `body`; the first kind is also marked `still_down`. Down time
+/// otherwise arrives only on the come-back row, so a line that parked at 10:00
+/// for the day read as 0 seconds.
 ///
 /// The time runs from the line's FIRST drop since it was last up to
 /// `end_micros` (the session close, or the check when that is earlier; IST
@@ -356,7 +357,17 @@ pub fn add_open_outages(
         let line = (feed.to_string(), ws_type.to_string(), index);
         match kind {
             EVENT_KIND_CONNECTED | EVENT_KIND_RECONNECTED => {
-                down_since.remove(&line);
+                // An app that died while the line was down forgot when it
+                // dropped, so the next app's come-back row says 0 seconds.
+                // The rows still say when.
+                if let Some(since) = down_since.remove(&line)
+                    && number(5) == Some(0)
+                    && let Some(entry) = out.get_mut(&line)
+                {
+                    let secs = ts_micros.min(end_micros).saturating_sub(since) / MICROS_PER_SEC;
+                    entry.total_down_secs = entry.total_down_secs.saturating_add(secs.max(0));
+                    entry.max_down_secs = entry.max_down_secs.max(secs);
+                }
             }
             // The close every line makes when the app is stopped on purpose
             // is not a drop of the line.
@@ -645,6 +656,21 @@ pub fn now_secs_of_day_ist() -> u32 {
 const EPISODE_TABLE_APPLIED_SQL: &str = "select count() from wal_tables() \
     where name = 'feed_episode_audit' and suspended = false and writerTxn = sequencerTxn";
 
+/// The same question for the table the day's drops come from.
+const WS_EVENT_TABLE_APPLIED_SQL: &str = "select count() from wal_tables() \
+    where name = 'ws_event_audit' and suspended = false and writerTxn = sequencerTxn";
+
+/// Whether every acknowledged `ws_event_audit` row can be read, waiting as
+/// [`wait_for_episode_rows_applied`] does. A table that is behind still
+/// answers, with drops missing. `fetch` runs one query.
+pub(crate) async fn ws_event_rows_applied<F, Fut>(fetch: F) -> bool
+where
+    F: Fn(&'static str) -> Fut,
+    Fut: std::future::Future<Output = Option<String>>,
+{
+    wait_for_episode_rows_applied(|| fetch(WS_EVENT_TABLE_APPLIED_SQL)).await
+}
+
 /// Most looks at [`EPISODE_TABLE_APPLIED_SQL`] in one attempt.
 const EPISODE_APPLIED_MAX_READS: u32 = 5;
 
@@ -851,6 +877,19 @@ async fn run_ws_connection_rollup_once(
 
     let mut folded: BTreeMap<ConnKey, WsConnectionDailyRow> = BTreeMap::new();
 
+    let events_applied = ws_event_rows_applied(|sql| fetch(sql.to_string())).await;
+    if !events_applied {
+        if !final_attempt {
+            return RollupOnce::Retryable;
+        }
+        error!(
+            code = "SCOREBOARD-01",
+            stage = "ws_connection_rollup_events_not_applied",
+            "SCOREBOARD-01: ws_event_audit is behind, suspended or its position \
+             could not be read, so today's drops may be missing: \
+             ws_connection_daily rows are marked episodes_complete = false"
+        );
+    }
     // The connection SET comes from the event table. Without it there is no
     // honest denominator, so an unreadable body ABORTS rather than producing
     // a table of zeros that would read as a clean day.
@@ -926,7 +965,7 @@ async fn run_ws_connection_rollup_once(
             Some(n) => {
                 episodes_folded = n;
                 // A valid answer without the newest rows is not a full read.
-                episodes_complete = episodes_applied;
+                episodes_complete = episodes_applied && events_applied;
             }
             None => error!(
                 code = "SCOREBOARD-01",
@@ -1254,9 +1293,10 @@ mod tests {
         assert!(row(0).still_down);
         assert_eq!(row(0).total_down_secs, 30 + 20_700);
         assert_eq!(row(0).max_down_secs, 20_700);
-        for healthy in [1, 2, 3] {
-            assert!(!row(healthy).still_down, "line {healthy}");
-            assert_eq!(row(healthy).total_down_secs, 0, "line {healthy}");
+        // Line 1 came back with no time on its row: 30 s from its drop.
+        for (line, down) in [(1, 30), (2, 0), (3, 0)] {
+            assert!(!row(line).still_down, "line {line}");
+            assert_eq!(row(line).total_down_secs, down, "line {line}");
         }
         // A check at noon counts up to noon.
         assert_eq!(open_outage_end_micros(0, 43_200 * S), 43_200 * S);
@@ -1264,6 +1304,46 @@ mod tests {
         let old = ws_body(r#"["dhan","main_feed",0,5,"disconnected",0,0]"#);
         assert_eq!(add_open_outages(&mut out, &old, end), 0);
         assert_eq!(add_open_outages(&mut out, "not json", end), 0);
+    }
+
+    /// The app died at 10:20 with the line already down since 10:00, and the
+    /// next one connected at 10:21 knowing nothing of it: 21 minutes, not 0
+    /// (2026-12-24). A come-back row that has its time is not added twice.
+    #[test]
+    fn test_regression_add_open_outages_times_a_drop_the_next_app_forgot() {
+        const S: i64 = MICROS_PER_SEC;
+        let (ten, close) = (36_000 * S, 56_700 * S);
+        let day = |down: i64, back: i64| {
+            let body = ws_body(&format!(
+                r#"["dhan","main_feed",0,5,"disconnected",0,0,{ten},"eof"],
+                   ["dhan","main_feed",0,5,"dial_started",0,0,{back},"begin_dial"],
+                   ["dhan","main_feed",0,5,"connected",{down},0,{back},"ack"]"#,
+            ));
+            let mut out = BTreeMap::new();
+            assert_eq!(fold_ws_event_rows(&mut out, &body), Some(3));
+            assert_eq!(add_open_outages(&mut out, &body, close), 0);
+            let row = out[&("dhan".to_string(), "main_feed".to_string(), 0)].clone();
+            assert!(!row.still_down);
+            assert_eq!(row.disconnect_events, 1);
+            (row.total_down_secs, row.max_down_secs)
+        };
+        assert_eq!(day(0, ten + 1_260 * S), (1_260, 1_260));
+        assert_eq!(day(1_260, ten + 1_260 * S), (1_260, 1_260));
+        // Back only after the close: the outage stops counting at the close.
+        assert_eq!(day(0, close + 3_600 * S), (20_700, 20_700));
+        assert_eq!(day(0, ten), (0, 0), "back within the same second");
+    }
+
+    #[tokio::test]
+    async fn test_ws_event_rows_applied_asks_for_its_own_table() {
+        for (answer, applied) in [(Some(1), true), (None, false)] {
+            let got = ws_event_rows_applied(|sql| {
+                assert!(sql.contains("name = 'ws_event_audit'"), "{sql}");
+                async move { answer.map(|n: i64| format!("{{\"dataset\":[[{n}]]}}")) }
+            })
+            .await;
+            assert_eq!(got, applied);
+        }
     }
 
     #[test]

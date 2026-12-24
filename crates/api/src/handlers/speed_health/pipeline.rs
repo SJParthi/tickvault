@@ -28,6 +28,7 @@ const CONTRACTS_WANTED_METRIC: &str = "tv_dhan_contracts_wanted";
 const CONTRACTS_MISSING_METRIC: &str = "tv_dhan_contracts_not_subscribed";
 const STOCKS_WITHOUT_PRICE_METRIC: &str = "tv_dhan_contract_underlyings_without_spot";
 const STOCKS_WITH_OPTIONS_METRIC: &str = "tv_dhan_contract_stock_option_underlyings";
+const LEFT_OUT_FOR_ROOM_METRIC: &str = "tv_dhan_contracts_left_out_for_room";
 
 /// A good disk sync this recent reads green: the log syncs about once a
 /// second while messages arrive.
@@ -57,6 +58,7 @@ pub(crate) struct PipelineReadings {
     contracts_missing: Option<f64>,
     stocks_without_price: Option<f64>,
     stocks_with_options: Option<f64>,
+    left_out_for_room: Option<f64>,
 }
 
 impl PipelineReadings {
@@ -80,6 +82,7 @@ impl PipelineReadings {
             CONTRACTS_MISSING_METRIC => max_into(&mut self.contracts_missing, value),
             STOCKS_WITHOUT_PRICE_METRIC => max_into(&mut self.stocks_without_price, value),
             STOCKS_WITH_OPTIONS_METRIC => max_into(&mut self.stocks_with_options, value),
+            LEFT_OUT_FOR_ROOM_METRIC => max_into(&mut self.left_out_for_room, value),
             _ => {}
         }
     }
@@ -248,7 +251,10 @@ pub(super) fn candle_saver_section(
     }
 }
 
-/// Options the morning run wanted next to the ones it got.
+/// Options the morning run wanted next to the ones it got. Wanted holds only
+/// what was chosen: a stock with no price, and an option left out because every
+/// connection was full, are in neither of its two numbers, so each keeps the
+/// light off green on its own.
 pub(super) fn options_section(exporter: Option<&ExporterReadings>, ist_now: i64) -> Section {
     const LABEL: &str = "Options we listen to";
     let tile = match exporter.map(|e| &e.pipeline) {
@@ -258,29 +264,43 @@ pub(super) fn options_section(exporter: Option<&ExporterReadings>, ist_now: i64)
                 .with_detail("the morning run has not finished asking for them"),
             Some(missing) => {
                 let missing = as_count(missing);
-                let light = if missing == 0 {
-                    Light::Green
-                } else if ist_now.rem_euclid(SECS_PER_DAY) >= OPTIONS_RED_FROM_SECS_OF_DAY_IST {
-                    Light::Red
-                } else {
-                    Light::Amber
+                let no_price = p.stocks_without_price.map(as_count);
+                let left_out = p.left_out_for_room.map(as_count);
+                let light = match (missing, no_price, left_out) {
+                    (0, Some(0), Some(0)) => Light::Green,
+                    // Nothing known to be wrong, but not everything is known.
+                    (0, None | Some(0), None | Some(0)) => Light::Grey,
+                    _ if ist_now.rem_euclid(SECS_PER_DAY) >= OPTIONS_RED_FROM_SECS_OF_DAY_IST => {
+                        Light::Red
+                    }
+                    _ => Light::Amber,
                 };
-                let value = p.contracts_wanted.map_or_else(
-                    || format!("{} missing", group_digits(missing)),
-                    |wanted| {
+                let value = match (missing, no_price, left_out, p.contracts_wanted) {
+                    // "All wanted" would hide what was never on the list.
+                    (0, Some(n @ 1..), ..) => {
+                        format!("{} stocks have no options", group_digits(n))
+                    }
+                    (0, _, Some(n @ 1..), _) => {
+                        format!("{} left out, no room", group_digits(n))
+                    }
+                    (_, _, _, None) => format!("{} missing", group_digits(missing)),
+                    (_, _, _, Some(wanted)) => {
                         let wanted = as_count(wanted);
                         format!(
                             "{} of {} wanted",
                             group_digits(wanted.saturating_sub(missing)),
                             group_digits(wanted)
                         )
-                    },
-                );
+                    }
+                };
                 let figure = |n: Option<f64>| {
                     n.map_or_else(|| "unknown".to_string(), |n| group_digits(as_count(n)))
                 };
+                let no_room = left_out.filter(|n| *n > 0).map_or_else(String::new, |n| {
+                    format!(" · left out, no room {}", group_digits(n))
+                });
                 Tile::new(LABEL, value, light).with_detail(format!(
-                    "missing {} · stocks with no price {} of {}",
+                    "missing {} · stocks with no price {} of {}{no_room}",
                     group_digits(missing),
                     figure(p.stocks_without_price),
                     figure(p.stocks_with_options),
@@ -320,6 +340,7 @@ tv_dhan_contracts_wanted 23192
 tv_dhan_contracts_not_subscribed 0
 tv_dhan_contract_underlyings_without_spot 0
 tv_dhan_contract_stock_option_underlyings 208
+tv_dhan_contracts_left_out_for_room 0
 ";
 
     fn sections(text: &str, ist_now: i64) -> Vec<Section> {
@@ -445,6 +466,50 @@ tv_dhan_contract_stock_option_underlyings 208
         assert_eq!(at(IST_0930_25 - 60).status, Light::Amber, "before 09:30");
     }
 
+    /// Regression (2026-12-24): the light read only the contracts chosen and
+    /// not sent, so a day with whole stocks unpriced, or contracts dropped
+    /// because every connection was full, was a green "all wanted".
+    #[test]
+    fn test_regression_options_tile_is_not_green_when_something_was_never_chosen() {
+        let at = |no_price: &str, left_out: &str, ist| {
+            let text = format!(
+                "tv_dhan_contracts_wanted 20404\ntv_dhan_contracts_not_subscribed 0\n\
+                 tv_dhan_contract_stock_option_underlyings 208\n{no_price}\n{left_out}\n"
+            );
+            options_section(Some(&parse_metrics_text(&text)), ist)
+                .tiles
+                .remove(0)
+        };
+        let before = IST_0930_25 - 60;
+        let stocks = |n| format!("tv_dhan_contract_underlyings_without_spot {n}");
+        let room = |n| format!("tv_dhan_contracts_left_out_for_room {n}");
+
+        let unpriced = at(&stocks(28), &room(0), IST_0930_25);
+        assert_eq!(unpriced.status, Light::Red);
+        assert_eq!(unpriced.value, "28 stocks have no options");
+        assert_eq!(
+            unpriced.detail,
+            "missing 0 · stocks with no price 28 of 208"
+        );
+        assert_eq!(at(&stocks(28), &room(0), before).status, Light::Amber);
+
+        let dropped = at(&stocks(0), &room(44), IST_0930_25);
+        assert_eq!(dropped.status, Light::Red);
+        assert_eq!(dropped.value, "44 left out, no room");
+        assert_eq!(
+            dropped.detail,
+            "missing 0 · stocks with no price 0 of 208 · left out, no room 44"
+        );
+        assert_eq!(at(&stocks(0), &room(44), before).status, Light::Amber);
+
+        // A figure that cannot be read is grey, never green.
+        assert_eq!(at("", &room(0), IST_0930_25).status, Light::Grey);
+        assert_eq!(at(&stocks(0), "", IST_0930_25).status, Light::Grey);
+        let all = at(&stocks(0), &room(0), IST_0930_25);
+        assert_eq!(all.status, Light::Green);
+        assert_eq!(all.value, "20,404 of 20,404 wanted");
+    }
+
     /// The names are spelled out here because this crate cannot see all of
     /// their publishers. A rename there would turn the tile grey for good.
     #[test]
@@ -477,7 +542,11 @@ tv_dhan_contract_stock_option_underlyings 208
             ),
             (
                 "app/src/dhan_contract_universe.rs",
-                &[STOCKS_WITHOUT_PRICE_METRIC, STOCKS_WITH_OPTIONS_METRIC][..],
+                &[
+                    STOCKS_WITHOUT_PRICE_METRIC,
+                    STOCKS_WITH_OPTIONS_METRIC,
+                    LEFT_OUT_FOR_ROOM_METRIC,
+                ][..],
             ),
         ] {
             let source = read(path);

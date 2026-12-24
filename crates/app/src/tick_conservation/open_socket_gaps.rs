@@ -13,9 +13,12 @@
 //! line says so.
 //!
 //! Honest limit: a drop whose own row never reached the database (written in
-//! the last seconds before the death) is not seen.
+//! the last seconds before the death) is not seen. A gap row still waiting on
+//! disk is left to land; if that line dropped again later and was down at the
+//! death, that second drop gets no row.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 use std::time::Duration;
 
 use serde_json::Value;
@@ -24,7 +27,9 @@ use tickvault_common::constants::IST_UTC_OFFSET_NANOS;
 use tickvault_common::feed::Feed;
 use tickvault_common::trading_calendar::TradingCalendar;
 use tickvault_common::ws_event_types::{WS_EVENT_NO_DHAN_CODE, WsType};
+use tickvault_storage::audit_spill::AuditSpillTable;
 use tickvault_storage::feed_gap_audit_persistence::FeedGapRow;
+use tickvault_storage::off_worker::off_worker;
 use tracing::warn;
 
 use super::{
@@ -155,6 +160,9 @@ pub(super) async fn write_open_socket_gaps(
     // Only what an earlier process wrote.
     let to = process_start_ist_nanos.min(day_start.saturating_add(NANOS_PER_DAY)) / 1_000;
     let end = last_message.min(day_start.saturating_add(close));
+    // Read BEFORE the tables: a saved file stays until its rows are readable,
+    // so a row is seen here or there.
+    let saved = off_worker(|| saved_gap_rows(&AuditSpillTable::FeedGapAudit.default_dir()));
     let events = read_with_retry(&events_sql(from, to), questdb).await;
     let written = read_with_retry(&written_gaps_sql(from, to), questdb).await;
     let rows = events
@@ -168,8 +176,41 @@ pub(super) async fn write_open_socket_gaps(
         return;
     };
     for row in rows {
-        write_down_row(questdb, &row).await;
+        // The real row is on its way; this one would replace it.
+        if !waits_on_disk(&saved, &row) {
+            write_down_row(questdb, &row).await;
+        }
     }
+}
+
+/// The gap rows saved on disk while the database was down. Cold: the folder is
+/// empty after a healthy day.
+fn saved_gap_rows(dir: &Path) -> String {
+    tickvault_storage::tick_spill_replay::list_spill_files(dir)
+        .iter()
+        .filter_map(|file| std::fs::read(file).ok())
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+        .collect()
+}
+
+/// Whether `saved` holds a gap row with the key of `row`. Pure, O(bytes).
+fn waits_on_disk(saved: &str, row: &FeedGapRow) -> bool {
+    let pool = format!(",ws_type={},", row.ws_type.as_str());
+    let slot = format!(",connection_index={}i,", row.connection_index);
+    let start_micros = row.gap_start_ist_nanos / 1_000;
+    saved.lines().any(|line| {
+        let stamp = line.rsplit(' ').next().unwrap_or("");
+        // Micros end in `t`; nanos end in `n` or carry no unit.
+        let micros = match stamp.strip_suffix('t') {
+            Some(micros) => micros.parse::<i64>().ok(),
+            None => stamp
+                .trim_end_matches('n')
+                .parse::<i64>()
+                .ok()
+                .map(|nanos| nanos / 1_000),
+        };
+        micros == Some(start_micros) && line.contains(&pool) && line.contains(&slot)
+    })
 }
 
 /// [`read_query`], tried again while the database is still starting.
@@ -218,6 +259,55 @@ mod tests {
         assert_eq!(row.ws_type, WsType::MainFeed);
         assert_eq!(row.reason, OPEN_AT_CRASH_REASON);
         assert!(row.open_at_shutdown);
+    }
+
+    /// A real row waiting on disk, as its writer stored it, is found by its
+    /// own key only.
+    #[test]
+    fn test_waits_on_disk_and_saved_gap_rows_find_a_stored_row_by_its_key() {
+        let row = |ws_type, connection_index, start: i64| FeedGapRow {
+            gap_start_ist_nanos: end(start) + 1_234,
+            gap_end_ist_nanos: end(start + 5),
+            feed: Feed::Dhan,
+            ws_type,
+            connection_index,
+            reason: "transport_error",
+            dhan_code: WS_EVENT_NO_DHAN_CODE,
+            instruments_held: 1,
+            attempts: 0,
+            open_at_shutdown: false,
+            silent_secs: None,
+        };
+        let stored = row(WsType::MainFeed, 770_019, 10);
+        assert!(crate::ws_audit_consumer::refused_rows::save_gap_row(
+            &stored
+        ));
+        let dir = AuditSpillTable::FeedGapAudit.default_dir();
+        let saved = saved_gap_rows(&dir);
+        for file in tickvault_storage::tick_spill_replay::list_spill_files(&dir) {
+            if std::fs::read_to_string(&file).is_ok_and(|body| body.contains("=770019i")) {
+                std::fs::remove_file(&file).expect("own file");
+            }
+        }
+        assert!(waits_on_disk(&saved, &stored), "{saved}");
+        // The database keeps micros: a start read back from it still matches.
+        let read_back = FeedGapRow {
+            gap_start_ist_nanos: end(10) + 1_000,
+            ..stored
+        };
+        assert!(waits_on_disk(&saved, &read_back));
+        for other in [
+            row(WsType::MainFeed, 77_001, 10),
+            row(WsType::MainFeed, 7_700_191, 10),
+            row(WsType::Depth20, 770_019, 10),
+            row(WsType::MainFeed, 770_019, 11),
+        ] {
+            assert!(!waits_on_disk(&saved, &other), "{other:?}");
+        }
+        assert!(!waits_on_disk("", &stored));
+        let micros = "feed_gap_audit,feed=dhan,ws_type=main_feed,reason=eof \
+                      gap_end=1t,connection_index=770019i,dhan_code=-1i 10000001t";
+        assert!(waits_on_disk(micros, &stored));
     }
 
     /// A normal stop already wrote the row with this start; writing it again

@@ -58,9 +58,9 @@ opening the plan file.
 | 19f | Heartbeat audit + chained graceful shutdown | #636 | LostOwnership + GracefulRelease audit rows + shutdown-chain bridge |
 | 22d | End-of-day Telegram digest at 15:31:30 IST | #637 | Once-per-day positive ping with main_feed status + token headroom |
 | 21 | NaN/Inf indicator-snapshot guard | #638 | `IndicatorSnapshot::sanitize_nan_inf()` + `tv_indicator_nan_guard_fired_total` counter |
-| 17a | `auth_renewal_audit` QuestDB table | #639 | Audit table for SEBI 24h JWT renewal lifecycle |
+| 17a | `auth_renewal_audit` QuestDB table (REMOVED 2026-05-20; `token_event_audit` since 2026-12-24) | #639 | Audit table for SEBI 24h JWT renewal lifecycle |
 | 22e | Tick-level OHLC integrity guards | #640 | `check_tick_ohlc_integrity()` + 3 violation counters |
-| 17b | TokenManager wiring for auth_renewal_audit | #641 | Success/Failed/CircuitBreakerHalt audit-row INSERTs |
+| 17b | TokenManager wiring for auth_renewal_audit (REMOVED 2026-05-20; now `token_install_record.rs`) | #641 | Success/Failed/CircuitBreakerHalt audit-row INSERTs |
 | 16a | `open_price_audit` QuestDB table | #642 | Audit table for 09:15 candle's open-price source decision |
 | 22a | DH-904 backoff ladder + 5s timeout pin | #643 | `compute_dh904_backoff()` + `DH904_BACKOFF_SECS` 10/20/40/80s ladder |
 | 24a | `order_update_ws_audit` QuestDB table | #644 | Audit table for live order-update WebSocket events with `Source='P'` filter |
@@ -117,7 +117,7 @@ for the canonical reference):
 |---|---|---|---|
 | 1 | `static_ip_audit` | 18c | Boot-time Dhan `/v2/ip/getIP` outcome |
 | 2 | `live_instance_lock` | 19e | Dual-instance SSM lock lifecycle (was Valkey before #O4) |
-| 3 | `auth_renewal_audit` | 17a | SEBI 24h JWT renewal lifecycle |
+| 3 | `auth_renewal_audit` (REMOVED 2026-05-20; now `token_event_audit`) | 17a | SEBI 24h JWT renewal lifecycle |
 | 4 | `open_price_audit` | 16a | 09:15 candle's open-price source decision |
 | 5 | `order_update_ws_audit` | 24a | Live order-update WS events with Source filter |
 | 6 | `self_trade_audit` | 22f-a | Wash-trade prevention 60s cooldown lifecycle |

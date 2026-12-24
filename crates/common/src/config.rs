@@ -22,7 +22,6 @@ use crate::trading_calendar::TradingCalendar;
 pub struct ApplicationConfig {
     pub trading: TradingConfig,
     pub dhan: DhanConfig,
-    pub websocket: WebSocketConfig,
     pub questdb: QuestDbConfig,
     // `valkey: ValkeyConfig` field DELETED in #O4 (2026-05-24).
     // `prometheus: PrometheusConfig` field DELETED in #O5 (2026-05-30) — Prometheus container removed in #O3; the /metrics exporter (observability.rs, port 9091) is independent and stays for CloudWatch.
@@ -2629,46 +2628,6 @@ pub struct DhanConfig {
     pub max_websocket_connections: usize,
 }
 
-/// WebSocket keep-alive and reconnection configuration.
-#[derive(Debug, Clone, Deserialize)]
-pub struct WebSocketConfig {
-    /// Expected server ping interval in seconds (Dhan server pings every 10s).
-    pub ping_interval_secs: u64,
-    /// Server disconnects after this many seconds with no pong.
-    pub pong_timeout_secs: u64,
-    /// Reserved for future use (server ping monitoring).
-    pub max_consecutive_pong_failures: u32,
-    /// Initial reconnection delay in milliseconds.
-    pub reconnect_initial_delay_ms: u64,
-    /// Maximum reconnection delay in milliseconds.
-    pub reconnect_max_delay_ms: u64,
-    /// Maximum reconnection attempts before giving up.
-    pub reconnect_max_attempts: u32,
-    /// Maximum instruments per subscription message (Dhan limit: 100).
-    pub subscription_batch_size: usize,
-    /// Delay in milliseconds between spawning successive WebSocket connections.
-    /// Prevents all connections from hitting Dhan's server simultaneously at startup.
-    /// 0 = no stagger (all spawn immediately). Only affects initial startup, not reconnects.
-    pub connection_stagger_ms: u64,
-
-    /// Per-conn activity watchdog threshold in seconds. Historical: the
-    /// Dhan main-feed clamped this at boot (retired with the lane, PR-C2/
-    /// C3 2026-07-13/14). Defaults to the legacy
-    /// `WATCHDOG_THRESHOLD_LIVE_AND_DEPTH_SECS = 50` value when unset
-    /// in TOML.
-    #[serde(default = "default_activity_watchdog_threshold_secs")]
-    pub activity_watchdog_threshold_secs: u64,
-}
-
-fn default_activity_watchdog_threshold_secs() -> u64 {
-    // Mirror of WATCHDOG_THRESHOLD_LIVE_AND_DEPTH_SECS in the core crate.
-    // We can't import it here (common is below core in the dep graph) so
-    // we hard-pin and ratchet the equality via
-    // `crates/core/src/websocket/activity_watchdog.rs::tests::
-    //  test_legacy_threshold_default_matches_websocket_config_default`.
-    50
-}
-
 /// QuestDB connection configuration.
 #[derive(Debug, Clone, Deserialize)]
 pub struct QuestDbConfig {
@@ -3897,12 +3856,15 @@ impl ApplicationConfig {
         }
 
         // Order runtime (2026-07-14): the reconcile cadence has a 60s floor
-        // (a tighter loop is pointless in dry-run and a REST hammer live),
-        // and the mark channel must stay bounded within a sane envelope.
+        // (a tighter loop is pointless in dry-run and a REST hammer live) and
+        // since 2026-12-24 a one hour ceiling, as [oms_reconcile] has: past it
+        // the book is checked once a session or never, and the next check's
+        // instant can overflow. The mark channel must stay bounded within a
+        // sane envelope.
         if self.order_runtime.enabled {
-            if self.order_runtime.reconcile_interval_secs < 60 {
+            if !(60..=3600).contains(&self.order_runtime.reconcile_interval_secs) {
                 bail!(
-                    "order_runtime.reconcile_interval_secs ({}) must be >= 60",
+                    "order_runtime.reconcile_interval_secs ({}) must be within 60..=3600",
                     self.order_runtime.reconcile_interval_secs
                 );
             }
@@ -3924,52 +3886,9 @@ impl ApplicationConfig {
             );
         }
 
-        // WebSocket: ping interval must be positive.
-        if self.websocket.ping_interval_secs == 0 {
-            bail!("websocket.ping_interval_secs must be > 0");
-        }
-
-        // WebSocket: subscription batch must be in [1, 100] (Dhan limit).
-        if self.websocket.subscription_batch_size == 0
-            || self.websocket.subscription_batch_size > crate::constants::SUBSCRIPTION_BATCH_SIZE
-        {
-            bail!(
-                "websocket.subscription_batch_size must be in [1, {}], got {}",
-                crate::constants::SUBSCRIPTION_BATCH_SIZE,
-                self.websocket.subscription_batch_size
-            );
-        }
-
-        // WebSocket: reconnect_max_attempts == 0 means infinite retries (production default).
-        // No validation needed — 0 is a valid sentinel for "never give up".
-
         // Dhan: max_websocket_connections must be positive (prevents division-by-zero in pool).
         if self.dhan.max_websocket_connections == 0 {
             bail!("dhan.max_websocket_connections must be > 0");
-        }
-
-        // WebSocket: pong_timeout_secs must be positive (used in read timeout calculation).
-        if self.websocket.pong_timeout_secs == 0 {
-            bail!("websocket.pong_timeout_secs must be > 0");
-        }
-
-        // WebSocket: computed read timeout must be reasonable relative to Dhan's
-        // 40s server timeout. We allow up to 2× the server timeout as an upper
-        // bound — beyond that, the config is likely misconfigured.
-        let computed_read_timeout = self
-            .websocket
-            .ping_interval_secs
-            .saturating_mul(u64::from(self.websocket.max_consecutive_pong_failures) + 1)
-            .saturating_add(self.websocket.pong_timeout_secs);
-        let max_reasonable_timeout = crate::constants::SERVER_PING_TIMEOUT_SECS * 2;
-        if computed_read_timeout > max_reasonable_timeout {
-            bail!(
-                "websocket read timeout ({}s = ping_interval × (max_failures+1) + pong_timeout) \
-                 exceeds {}s — Dhan server disconnects at {}s",
-                computed_read_timeout,
-                max_reasonable_timeout,
-                crate::constants::SERVER_PING_TIMEOUT_SECS
-            );
         }
 
         // Notification: send timeout must be positive.
@@ -4426,14 +4345,6 @@ mod tests {
     // =======================================================================
 
     #[test]
-    fn test_default_activity_watchdog_threshold_secs_is_exactly_50() {
-        // Kills `default_activity_watchdog_threshold_secs -> 0/1` mutants.
-        // 50 mirrors WATCHDOG_THRESHOLD_LIVE_AND_DEPTH_SECS in the core crate
-        // (cross-crate equality ratcheted there — see the fn's doc comment).
-        assert_eq!(default_activity_watchdog_threshold_secs(), 50);
-    }
-
-    #[test]
     fn test_default_retention_days_is_exactly_90() {
         // Kills `default_retention_days -> 0/1` mutants. 90 days of hot
         // partitions is the documented retention default.
@@ -4833,23 +4744,6 @@ mod tests {
                 max_instruments_per_connection: 5000,
                 max_websocket_connections: 5,
             },
-            websocket: WebSocketConfig {
-                ping_interval_secs: 10,
-                pong_timeout_secs: 10,
-                max_consecutive_pong_failures: 2,
-                reconnect_initial_delay_ms: 500,
-                reconnect_max_delay_ms: 30000,
-                reconnect_max_attempts: 10,
-                subscription_batch_size: 100,
-                // Phase 0 Item 6 (operator-locked 2026-05-13): reduced from
-                // 10000ms to 2000ms. Under Phase 0 LEAN MVP (1 main-feed
-                // conn) the stagger is a no-op; under legacy / Wave 5
-                // scopes (up to 5 conns) 2s × 4 = 8s startup delay still
-                // safely under Dhan's burst-rate thresholds while
-                // shrinking boot time from 40s to 8s.
-                connection_stagger_ms: 2000,
-                activity_watchdog_threshold_secs: default_activity_watchdog_threshold_secs(),
-            },
             questdb: QuestDbConfig {
                 host: "tv-questdb".to_string(),
                 http_port: 9000,
@@ -5154,53 +5048,7 @@ mod tests {
         assert!(err.to_string().contains("daily_download_time"));
     }
 
-    // --- WebSocket Config Validation ---
-
-    #[test]
-    fn test_websocket_zero_ping_interval_fails() {
-        let mut config = make_valid_config();
-        config.websocket.ping_interval_secs = 0;
-        let err = config.validate().unwrap_err();
-        assert!(err.to_string().contains("ping_interval_secs"));
-    }
-
-    #[test]
-    fn test_websocket_zero_subscription_batch_size_fails() {
-        let mut config = make_valid_config();
-        config.websocket.subscription_batch_size = 0;
-        let err = config.validate().unwrap_err();
-        assert!(err.to_string().contains("subscription_batch_size"));
-    }
-
-    #[test]
-    fn test_websocket_subscription_batch_size_over_100_fails() {
-        let mut config = make_valid_config();
-        config.websocket.subscription_batch_size = 101;
-        let err = config.validate().unwrap_err();
-        assert!(err.to_string().contains("subscription_batch_size"));
-    }
-
-    #[test]
-    fn test_websocket_zero_reconnect_max_attempts_means_infinite() {
-        let mut config = make_valid_config();
-        config.websocket.reconnect_max_attempts = 0;
-        // 0 = infinite retries (production default). Must pass validation.
-        assert!(config.validate().is_ok());
-    }
-
-    #[test]
-    fn test_websocket_subscription_batch_size_exactly_100_passes() {
-        let mut config = make_valid_config();
-        config.websocket.subscription_batch_size = 100;
-        assert!(config.validate().is_ok());
-    }
-
-    #[test]
-    fn test_websocket_subscription_batch_size_exactly_1_passes() {
-        let mut config = make_valid_config();
-        config.websocket.subscription_batch_size = 1;
-        assert!(config.validate().is_ok());
-    }
+    // --- Dhan Config Validation ---
 
     #[test]
     fn test_dhan_zero_max_websocket_connections_fails() {
@@ -5208,14 +5056,6 @@ mod tests {
         config.dhan.max_websocket_connections = 0;
         let err = config.validate().unwrap_err();
         assert!(err.to_string().contains("max_websocket_connections"));
-    }
-
-    #[test]
-    fn test_websocket_zero_pong_timeout_fails() {
-        let mut config = make_valid_config();
-        config.websocket.pong_timeout_secs = 0;
-        let err = config.validate().unwrap_err();
-        assert!(err.to_string().contains("pong_timeout_secs"));
     }
 
     #[test]
@@ -5340,104 +5180,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_websocket_excessive_read_timeout_fails() {
-        let mut config = make_valid_config();
-        // ping_interval_secs * (max_consecutive_pong_failures + 1) + pong_timeout_secs
-        // = 30 * (10 + 1) + 30 = 360s, which exceeds 2 * SERVER_PING_TIMEOUT_SECS
-        config.websocket.ping_interval_secs = 30;
-        config.websocket.max_consecutive_pong_failures = 10;
-        config.websocket.pong_timeout_secs = 30;
-        let err = config.validate().unwrap_err();
-        assert!(err.to_string().contains("websocket read timeout"));
-    }
-
-    // Mutation-targeted tests: catch `replace + with -`, `replace * with +`,
-    // `replace + with *`, `replace > with >=` in validate() read timeout logic.
-
-    #[test]
-    fn test_websocket_read_timeout_exactly_at_boundary_passes() {
-        // computed = ping * (failures + 1) + pong
-        // With ping=10, failures=3, pong=10: computed = 10*(3+1)+10 = 50
-        // max = SERVER_PING_TIMEOUT_SECS * 2 = 80
-        // 50 < 80 → should pass
-        let mut config = make_valid_config();
-        config.websocket.ping_interval_secs = 10;
-        config.websocket.max_consecutive_pong_failures = 3;
-        config.websocket.pong_timeout_secs = 10;
-        assert!(config.validate().is_ok());
-    }
-
-    #[test]
-    fn test_websocket_read_timeout_exactly_at_max_passes() {
-        // computed = ping * (failures + 1) + pong = 80 exactly
-        // max = 80
-        // 80 > 80 is FALSE → should PASS (equal is OK)
-        // This catches `replace > with >=` mutation — if >= were used, this would fail
-        let mut config = make_valid_config();
-        // 10 * (6 + 1) + 10 = 10 * 7 + 10 = 80
-        config.websocket.ping_interval_secs = 10;
-        config.websocket.max_consecutive_pong_failures = 6;
-        config.websocket.pong_timeout_secs = 10;
-        assert!(
-            config.validate().is_ok(),
-            "computed=80, max=80 → equal should PASS (> not >=)"
-        );
-    }
-
-    #[test]
-    fn test_websocket_read_timeout_one_above_max_fails() {
-        // computed = 81, max = 80
-        // 81 > 80 → should FAIL
-        let mut config = make_valid_config();
-        // 10 * (6 + 1) + 11 = 81
-        config.websocket.ping_interval_secs = 10;
-        config.websocket.max_consecutive_pong_failures = 6;
-        config.websocket.pong_timeout_secs = 11;
-        let err = config.validate().unwrap_err();
-        assert!(err.to_string().contains("websocket read timeout"));
-    }
-
-    #[test]
-    fn test_websocket_read_timeout_plus_one_matters() {
-        // This catches `replace + with -` and `replace + with *` on the `+ 1`
-        // With failures=0: computed = ping * (0 + 1) + pong = ping + pong
-        // Mutation `+ 1` → `- 1`: computed = ping * (0 - 1) + pong = UNDERFLOW or 0 + pong
-        // Mutation `+ 1` → `* 1`: computed = ping * (0 * 1) + pong = 0 + pong
-        // Both mutations would give a DIFFERENT computed value
-        let mut config = make_valid_config();
-        // Normal: 40 * (0 + 1) + 41 = 40 + 41 = 81 > 80 → FAIL
-        // Mutant (-1): 40 * (0 - 1) + 41 → saturating = 0 + 41 = 41 ≤ 80 → PASS (wrong!)
-        // Mutant (*1): 40 * (0 * 1) + 41 = 0 + 41 = 41 ≤ 80 → PASS (wrong!)
-        config.websocket.ping_interval_secs = 40;
-        config.websocket.max_consecutive_pong_failures = 0;
-        config.websocket.pong_timeout_secs = 41;
-        let err = config.validate().unwrap_err();
-        assert!(
-            err.to_string().contains("websocket read timeout"),
-            "failures=0 with +1 should compute 81 > 80"
-        );
-    }
-
-    #[test]
-    fn test_websocket_read_timeout_times_two_matters() {
-        // This catches `replace * with +` on `SERVER_PING_TIMEOUT_SECS * 2`
-        // Normal max = 40 * 2 = 80
-        // Mutant max = 40 + 2 = 42
-        // With computed = 50: normal 50 ≤ 80 → PASS, mutant 50 > 42 → FAIL (wrong!)
-        let mut config = make_valid_config();
-        // computed = 10 * (3 + 1) + 10 = 50
-        config.websocket.ping_interval_secs = 10;
-        config.websocket.max_consecutive_pong_failures = 3;
-        config.websocket.pong_timeout_secs = 10;
-        // 50 ≤ 80 → PASS (correct)
-        // If max were 42 (mutant): 50 > 42 → FAIL (mutation caught!)
-        assert!(
-            config.validate().is_ok(),
-            "computed=50 should be within max=80"
-        );
-    }
-
     // PR-C3 (2026-07-14): the SubscriptionScope / SubscriptionConfig /
     // effective_main_feed_pool_size test family (feed-mode parsing, scope
     // serde round-trips, the 1-conn pool pin, the dead-flags contract)
@@ -5453,18 +5195,6 @@ mod tests {
         // operator must re-approve and update PHASE_0_TOTAL_SIDS_TARGET
         // capacity math.
         assert_eq!(crate::constants::PHASE_0_MAIN_FEED_CONNECTION_COUNT, 1);
-    }
-
-    // Phase 0 Item 6 (operator-locked 2026-05-13) — stagger default pin.
-    #[test]
-    fn test_connection_stagger_ms_default_pinned_at_2000() {
-        // 2000ms = 2s × (N-1) staggers between conns. Under Phase 0 with
-        // 1 conn the stagger is a no-op; under legacy with 5 conns it's
-        // 8s total. The previous 10000ms (10s × 4 = 40s) caused needless
-        // boot delay. Changing this constant requires re-approving the
-        // Dhan burst-rate calc.
-        let cfg = make_valid_config();
-        assert_eq!(cfg.websocket.connection_stagger_ms, 2000);
     }
 
     // =====================================================================
@@ -7079,7 +6809,7 @@ mod tests {
         assert_eq!(parsed.channel_capacity, 2048);
     }
 
-    /// Order runtime validation: the 60s reconcile floor + the bounded
+    /// Order runtime validation: the 60s to 3600s reconcile range + the bounded
     /// [256, 65536] mark-channel envelope apply ONLY when enabled (a
     /// disabled section is never rejected — rollback safety).
     #[test]
@@ -7091,6 +6821,16 @@ mod tests {
             config.validate().is_err(),
             "reconcile interval < 60 must be rejected when enabled"
         );
+        // The ceiling: one second past it, and the largest TOML integer.
+        for too_long in [3_601, i64::MAX.unsigned_abs()] {
+            config.order_runtime.reconcile_interval_secs = too_long;
+            let refused = config.validate().expect_err("over an hour is refused");
+            assert!(refused.to_string().contains("60..=3600"), "{refused}");
+        }
+        for allowed in [60, 3_600] {
+            config.order_runtime.reconcile_interval_secs = allowed;
+            assert!(config.validate().is_ok(), "{allowed} seconds is allowed");
+        }
         config.order_runtime.reconcile_interval_secs = 60;
         config.order_runtime.mark_channel_capacity = 255;
         assert!(

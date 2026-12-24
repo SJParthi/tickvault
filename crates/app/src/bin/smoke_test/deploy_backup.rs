@@ -3,6 +3,16 @@
 //! Copies remain root-only; the private manifest retains original ownership,
 //! modes and timestamps. This file only preserves; `deploy_restore` puts a
 //! snapshot back when a deploy fails.
+//!
+//! The deploy resets the source clone right after this step. A power cut or a
+//! full disk inside that reset left changed files or a git lock behind, and
+//! every later deploy then refused the clone as holding someone's edits
+//! (2026-12-24). So this step ends by recording [`SOURCE_RESET`], the clean
+//! revision it just checked, and [`source_settled`] removes it when the
+//! script has got past the reset. A deploy that still finds the record
+//! finishes the cut-off reset first ([`finish_cut_off_reset`]); without it the
+//! refusal stands. Honest limit: an edit made by hand in the clone between
+//! the cut-off deploy and the next one is lost.
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
@@ -26,6 +36,7 @@ const FIXED: &[&str] = &[
     "etc/systemd/system/tickvault.service",
     "etc/systemd/system/tickvault-host-tuning.service",
     "etc/systemd/system/tickvault-holiday-gate.service",
+    "etc/systemd/system/tickvault-restore.service",
 ];
 const DIRECTORIES: &[(&str, &str)] = &[
     ("opt/tickvault/config", "toml"),
@@ -40,6 +51,16 @@ const DIRECTORIES: &[(&str, &str)] = &[
 pub(super) const BACKUPS: &str = "var/lib/tickvault-deploy-backups";
 /// Prefix of the reference that keeps each snapshot's source revision.
 pub(super) const REFERENCES: &str = "refs/tickvault-deploy-backups/";
+/// `<revision>`: the clone was clean at it and a deploy began to reset it.
+const SOURCE_RESET: &str = "SOURCE_RESET";
+/// Locks a git process that was cut off leaves behind.
+const GIT_LOCKS: &[&str] = &[
+    "index.lock",
+    "shallow.lock",
+    "HEAD.lock",
+    "ORIG_HEAD.lock",
+    "refs/heads/main.lock",
+];
 type Result<T> = std::result::Result<T, String>;
 
 fn failure(reason: &str) -> String {
@@ -233,6 +254,52 @@ fn clean_head(repo: &Path, user: Option<&str>) -> Result<Option<String>> {
     Ok(Some(sha.to_string()))
 }
 
+/// Put back the revision a cut-off deploy was moving the clone away from. Any
+/// step that fails changes nothing for the caller: the clean check decides.
+fn finish_cut_off_reset(root: &Path, repo: &Path, user: Option<&str>) {
+    let Ok(sha) = fs::read_to_string(root.join(BACKUPS).join(SOURCE_RESET)) else {
+        return;
+    };
+    if sha.len() != 40 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return;
+    }
+    if !matches!(checked_metadata(&repo.join(".git")), Ok(Some(m)) if m.is_dir()) {
+        return;
+    }
+    // Deploys never overlap, so no other git process holds these.
+    for lock in GIT_LOCKS {
+        let _ = fs::remove_file(repo.join(".git").join(lock));
+    }
+    if clean_head(repo, user).is_ok() {
+        return;
+    }
+    // git does not sync its index, so a power cut can leave it empty, and then
+    // every git command that reads it fails. The resets below build a new one.
+    if git(repo, user, &["ls-files", "--unmerged"]).is_err() {
+        let _ = fs::remove_file(repo.join(".git/index"));
+    }
+    // The fetched revision first: files only it has are otherwise left over
+    // as untracked. Nothing was fetched yet when this fails.
+    let _ = git(repo, user, &["reset", "--quiet", "--hard", "FETCH_HEAD"]);
+    if git(repo, user, &["reset", "--quiet", "--hard", &sha]).is_ok() {
+        eprintln!("DEPLOY_BACKUP: finished the source reset an earlier deploy was cut off in");
+    }
+}
+
+fn sync_folder(path: &Path) -> Result<()> {
+    File::open(path)
+        .and_then(|folder| folder.sync_all())
+        .map_err(|_| failure("cannot persist backup record"))
+}
+
+/// The deploy script is past its source reset (it stops at a failed one).
+pub(super) fn source_settled(root: &Path) {
+    let backups = root.join(BACKUPS);
+    if fs::remove_file(backups.join(SOURCE_RESET)).is_ok() {
+        let _ = sync_folder(&backups);
+    }
+}
+
 fn inventory(root: &Path) -> Result<Vec<(String, Option<Stamp>)>> {
     let mut names: std::collections::BTreeSet<String> =
         FIXED.iter().map(|name| (*name).to_string()).collect();
@@ -352,6 +419,7 @@ fn preserve(root: &Path, owner: u32, git_user: Option<&str>, nonce: &str) -> Res
         return Err(failure("snapshot identity invalid"));
     }
     let repo = root.join("opt/tickvault/repo");
+    finish_cut_off_reset(root, &repo, git_user);
     let old_head = clean_head(&repo, git_user)?;
     let before = inventory(root)?;
     let parent = root.join(BACKUPS);
@@ -421,6 +489,11 @@ fn preserve(root: &Path, owner: u32, git_user: Option<&str>, nonce: &str) -> Res
     {
         let _ = fs::remove_file(destination.join("COMPLETE"));
         return Err(failure("snapshot directory sync failed"));
+    }
+    if let Some(sha) = &old_head {
+        let _ = fs::remove_file(parent.join(SOURCE_RESET));
+        write_private(&parent.join(SOURCE_RESET), sha.as_bytes())?;
+        sync_folder(&parent)?;
     }
     Ok(destination)
 }
@@ -660,6 +733,62 @@ mod tests {
                 format!("{original}\n").as_bytes()
             );
         }
+    }
+
+    /// Until 2026-12-24 a power cut inside the deploy's `git reset --hard` left
+    /// the clone changed or locked, and every later deploy refused it.
+    #[test]
+    fn test_regression_a_cut_off_source_reset_is_finished_and_an_edit_still_refuses() {
+        let fixture = Fixture::new();
+        let (repo, original) = fixture.repository();
+        // The next revision changes one file and adds another.
+        fs::write(repo.join("tracked"), b"next").unwrap();
+        fs::write(repo.join("added"), b"next").unwrap();
+        git(&repo, None, &["add", "tracked", "added"]).unwrap();
+        let tree = String::from_utf8(git(&repo, None, &["write-tree"]).unwrap()).unwrap();
+        let mut commit = git_command(&repo, None, &["commit-tree", tree.trim(), "-m", "next"]);
+        commit
+            .env("GIT_AUTHOR_NAME", "fixture")
+            .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+            .env("GIT_COMMITTER_NAME", "fixture")
+            .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid");
+        let next = String::from_utf8(output(commit).unwrap()).unwrap();
+        git(&repo, None, &["reset", "--quiet", "--hard", &original]).unwrap();
+        fixture.backup().unwrap();
+        let record = fixture.0.join(BACKUPS).join(SOURCE_RESET);
+        assert_eq!(fs::read_to_string(&record).unwrap(), original);
+
+        // The fetch ended, the reset rewrote files, and the power went: the
+        // index and HEAD are old and the locks are still there.
+        fs::write(repo.join(".git/FETCH_HEAD"), &next).unwrap();
+        fs::write(repo.join("tracked"), b"ne").unwrap();
+        fs::write(repo.join("added"), b"next").unwrap();
+        for lock in GIT_LOCKS {
+            fs::write(repo.join(".git").join(lock), b"").unwrap();
+        }
+        preserve(&fixture.0, fixture.owner(), None, "second").unwrap();
+        assert_eq!(clean_head(&repo, None), Ok(Some(original)));
+        assert_eq!(fs::read(repo.join("tracked")).unwrap(), b"original");
+        assert!(!repo.join("added").exists());
+        for lock in GIT_LOCKS {
+            assert!(!repo.join(".git").join(lock).exists(), "{lock}");
+        }
+        // The same cut also emptied the index, which git does not sync.
+        fs::write(repo.join("tracked"), b"ne").unwrap();
+        fs::write(repo.join("added"), b"next").unwrap();
+        fs::write(repo.join(".git/index"), b"").unwrap();
+        assert!(clean_head(&repo, None).is_err());
+        preserve(&fixture.0, fixture.owner(), None, "index").unwrap();
+        assert_eq!(fs::read(repo.join("tracked")).unwrap(), b"original");
+        assert!(!repo.join("added").exists());
+
+        // Past its reset, the deploy drops the record: an edit is somebody's.
+        source_settled(&fixture.0);
+        assert!(!record.exists());
+        fs::write(repo.join("tracked"), b"somebody's edit").unwrap();
+        let error = preserve(&fixture.0, fixture.owner(), None, "third").unwrap_err();
+        assert!(error.contains("unpublished working-tree"), "{error}");
+        assert_eq!(fs::read(repo.join("tracked")).unwrap(), b"somebody's edit");
     }
 
     #[test]

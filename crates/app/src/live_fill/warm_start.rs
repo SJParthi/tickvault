@@ -14,8 +14,9 @@
 //!    one session filter, and reach the engine in the live order (end,
 //!    timeframe, instrument).
 //! 4. Each instrument is judged on its own: a missing session, too many
-//!    missing minutes, a damaged candle or too few candles leaves only that
-//!    instrument red.
+//!    missing minutes, a damaged candle, too few candles or, for an option,
+//!    a candle stored under another contract's name (the broker reuses ids)
+//!    leaves only that instrument red.
 //!
 //! The load runs after the chain's last `configure` (which clears the
 //! engine). When it is refused half way the engine is configured again, so no
@@ -43,7 +44,8 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use serde::Serialize;
-use tickvault_storage::candle_history_fetch::HistoryRow;
+use tickvault_common::sanitize::sanitize_ilp_symbol;
+use tickvault_storage::candle_history_fetch::{HistoryRow, contract_tag};
 use tickvault_trading::brutex_host::InstrumentKey;
 use tickvault_trading::brutex_host::engine::{IntentSink, Readiness, StrategyEngine};
 use tickvault_trading::brutex_host::history_need::{HistoryNeeded, SpecialSessions};
@@ -53,6 +55,7 @@ use tickvault_trading::brutex_host::live_candles::{
 use tickvault_trading::brutex_host::session_grid::{LastCandle, SessionPlan};
 
 use super::chain::{INTENT_SINK_CAPACITY, LiveFillChain};
+use super::strategy_books::is_derivative;
 use super::timing::{SESSION_CLOSE_SOD, SESSION_OPEN_SOD, bar_in_session};
 
 const NANOS_PER_SEC: i64 = 1_000_000_000;
@@ -76,7 +79,7 @@ pub enum DayStatus {
     /// No session.
     Closed,
     Regular,
-    /// A special session (Muhurat).
+    /// A special session (Muhurat), or a day the exchange cut short.
     Special,
     /// A session whose stored data is held as wrong.
     Held,
@@ -287,6 +290,7 @@ fn candles_per_session(
                 low: 1.0,
                 close: 1.0,
                 volume: 0,
+                contract: 0,
             },
         );
     }
@@ -492,6 +496,9 @@ struct Feeder<'a, E: StrategyEngine> {
     /// Recipe timeframe index per fold size.
     tfs: Vec<u8>,
     index: HashMap<InstrumentKey, usize>,
+    /// Per instrument, the [`contract_tag`] its candles must carry (0: today's
+    /// name is not known, so none fits); `None` when it is not a derivative.
+    names: Vec<Option<u64>>,
     keys: Vec<KeyReport>,
     sink: IntentSink,
     orders_discarded: u64,
@@ -534,6 +541,15 @@ impl<E: StrategyEngine> Feeder<'_, E> {
             let Some(&k) = self.index.get(&key) else {
                 continue;
             };
+            if self.names[k].is_some_and(|name| name == 0 || name != row.contract) {
+                self.keys[k].fail(|| {
+                    format!(
+                        "the candles of {} are not under today's contract name",
+                        day_text(day.ist_day)
+                    )
+                });
+                continue;
+            }
             let sod = row.open_ist_secs.rem_euclid(SECS_PER_DAY);
             if row.open_ist_secs.div_euclid(SECS_PER_DAY) != day.ist_day
                 || sod % SECS_PER_MINUTE != 0
@@ -640,6 +656,16 @@ impl<E: StrategyEngine> LiveFillChain<E> {
                     engine: &mut *engine,
                     tfs: frames.iter().map(|f| f.tf).collect(),
                     index: universe.iter().enumerate().map(|(i, k)| (*k, i)).collect(),
+                    names: universe
+                        .iter()
+                        .map(|k| {
+                            is_derivative(k.exchange_segment).then(|| {
+                                // Cleaned as the stored names are.
+                                let today = setup.contracts.get(k);
+                                today.map_or(0, |c| contract_tag(&sanitize_ilp_symbol(&c.symbol)))
+                            })
+                        })
+                        .collect(),
                     keys,
                     sink: IntentSink::with_capacity(INTENT_SINK_CAPACITY),
                     orders_discarded: 0,

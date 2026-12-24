@@ -35,8 +35,8 @@ use std::time::Duration;
 use tickvault_common::config::{PartitionRetentionConfig, QuestDbConfig};
 use tickvault_common::error_code::ErrorCode;
 use tickvault_common::ingest_shed::{
-    INGEST_SHED, decide_shed_level_all_signals, free_fraction_from_used_pct, runway_sessions,
-    seconds_to_disk_full, wal_apply_lag_growing,
+    INGEST_SHED, ShedLevel, decide_shed_level_all_signals, free_fraction_from_used_pct,
+    runway_sessions, seconds_to_disk_full, wal_apply_lag_growing,
 };
 use tickvault_common::trading_calendar::TradingCalendar;
 use tickvault_storage::disk_health_watcher::{
@@ -559,9 +559,9 @@ async fn run_disk_pressure_loop(
         // deleting old data; this one stops writing new data, and it only
         // engages once deleting has nothing left to give.
         //
-        // `Escalate` is exactly that signal: it means every partition old
-        // enough to archive already is, so retention is at its floor. On a
-        // poll where it does NOT fire, the decision HOLDS the current
+        // `retention_at_floor` is that signal: every partition old enough to
+        // archive already is, or the limited passes cannot keep up. On a
+        // poll where it is NOT set, the decision HOLDS the current
         // level rather than lifting it — restoring is governed by the free
         // space recovering, not by a quiet poll.
         //
@@ -570,85 +570,14 @@ async fn run_disk_pressure_loop(
         // blind poll skips the decision entirely and holds, matching the
         // surrounding loop's rule that a blind probe never triggers an action.
         if let Some(pct) = probe.used_pct {
-            let free = free_fraction_from_used_pct(pct);
-            let retention_at_floor = matches!(action, PressureAction::Escalate);
-            // The runway half, and the fallback is the load-bearing part. A
-            // byte count we did not get is an UNKNOWN runway, never a zero
-            // one: `runway_sessions` is inert on a zero BURN, so standing the
-            // burn down leaves the fractional half deciding alone. Passing a
-            // 0-byte fallback with a real burn would read as no runway at all
-            // and shed everything on a poll that saw nothing — the same class
-            // of blind-reading bug the `Some(pct)` binding above prevents.
-            // Anchor maintenance, before the decision reads it.
-            if let Some(bytes) = free_bytes_seen {
-                match burn_anchor {
-                    None => burn_anchor = Some((bytes, now_secs)),
-                    Some((anchored, _))
-                        if bytes > anchored.saturating_add(RE_ANCHOR_ON_GAIN_BYTES) =>
-                    {
-                        burn_anchor = Some((bytes, now_secs));
-                    }
-                    Some(_) => {}
-                }
-            }
-
-            let (runway_free_bytes, runway_burn) = match free_bytes_seen {
-                Some(bytes) => (bytes, cfg.ingest_shed_session_burn_bytes),
-                None => (0, 0),
-            };
-            let next = decide_shed_level_all_signals(
-                INGEST_SHED.level(),
-                free,
-                runway_free_bytes,
-                runway_burn,
-                retention_at_floor,
-                burn_anchor,
+            shed_for_reading(
+                pct,
+                free_bytes_seen,
+                retention_at_floor(action, &state),
+                &mut burn_anchor,
                 now_secs,
-                secs_of_day_ist(),
-                // The database's own verdict, joined here rather than given a
-                // task of its own: the WAL watcher already polls once a
-                // minute and this loop already decides once a minute, so the
-                // two share a cadence and the join costs one relaxed atomic
-                // load. See `decide_shed_level_by_apply_lag` for why a
-                // growing apply backlog is a shed signal at all — briefly, it
-                // is the failure that PRECEDES a full disk, and every other
-                // trigger in this loop measures the disk.
-                wal_apply_lag_growing(),
+                &cfg,
             );
-            // Published every poll, not only on a transition: a runway that
-            // is quietly shortening across a session is the signal an
-            // operator wants BEFORE the gate arms, and a gauge that only
-            // moved at transitions could never show the approach.
-            // The box.s own measurement, published so the operator can see the
-            // burn it is acting on rather than only its verdict.
-            let secs_to_full = burn_anchor
-                .and_then(|(af, asec)| seconds_to_disk_full(af, asec, runway_free_bytes, now_secs));
-            if let Some(secs) = secs_to_full {
-                // The gauge is f64 and the value is at most ~86,400 seconds.
-                // APPROVED: seconds within a day, far below 2^53.
-                #[allow(clippy::cast_precision_loss)]
-                metrics::gauge!("tv_disk_seconds_to_full").set(secs as f64);
-            }
-
-            let runway = runway_sessions(runway_free_bytes, runway_burn);
-            if let Some(sessions) = runway {
-                metrics::gauge!("tv_disk_runway_sessions").set(sessions);
-            }
-            if INGEST_SHED.set(next) {
-                metrics::counter!("tv_ingest_shed_transitions_total", "level" => next.as_str())
-                    .increment(1);
-                warn!(
-                    level = next.as_str(),
-                    used_pct = pct,
-                    runway_sessions = runway.unwrap_or(f64::NAN),
-                    secs_to_disk_full = secs_to_full.unwrap_or(0),
-                    retention_at_floor,
-                    "ingest shedding CHANGED — the box is writing less to stay alive on a \
-                     full disk. Ticks are never shed at any level; order-book depth is \
-                     dropped first inline, then entirely, and comes back automatically \
-                     once free space recovers"
-                );
-            }
         }
 
         match action {
@@ -793,8 +722,28 @@ async fn run_disk_pressure_loop(
                 // PR AA review finding 4: a pass of a projected-only episode keeps
                 // the day windows (Quote 51: only the hour tables move).
                 let projected_only = pass_is_projected_only(&state, action, used, &cfg);
-                let (pass, aside_for_depth_only) =
-                    run_one_pass(&questdb, &cfg, limits, projected_only).await;
+                // 2026-12-24 audit: one pass can wait for its locks and
+                // export for a quarter of an hour. The volume is still read
+                // every minute meanwhile, so the shed never waits for it.
+                let at_floor = retention_at_floor(action, &state);
+                let watch_dir = data_dir.clone();
+                let (pass, aside_for_depth_only) = run_pass_watching_disk(
+                    run_one_pass(&questdb, &cfg, limits, projected_only),
+                    &mut ticker,
+                    move || probe_disk_free_bytes(&watch_dir),
+                    |pct, free_bytes| {
+                        used_gauge.set(f64::from(pct));
+                        shed_for_reading(
+                            pct,
+                            Some(free_bytes),
+                            at_floor,
+                            &mut burn_anchor,
+                            started.elapsed().as_secs(),
+                            &cfg,
+                        );
+                    },
+                )
+                .await;
                 let pass = refund_off_session_progress(pass, off_session);
                 let pass = contended_at_emergency_is_not_run(pass, emergency);
                 last_stood_aside = matches!(pass, PressurePass::StoodAside);
@@ -871,6 +820,21 @@ async fn run_disk_pressure_loop(
                 }
 
                 metrics::counter!("tv_disk_pressure_unrelievable_total").increment(1);
+                // Said of a stall whose passes go on (2026-12-24 audit): the
+                // text below claimed nothing further would be deleted.
+                let what = if state
+                    .episode
+                    .is_some_and(|e| e.gated_stalled && e.last_pass_dropped.is_some_and(|n| n > 0))
+                {
+                    "the archive passes free space more slowly than it fills. Limited \
+                     passes keep running and drop only partitions verified in S3"
+                } else {
+                    "every partition old enough to archive is already archived, or could not \
+                     be verified into S3 and was correctly kept. NOTHING further will be \
+                     deleted: the remaining partitions are either still being written to or \
+                     have no verified copy, and both are data-loss trades that are the \
+                     operator's to make"
+                };
                 error!(
                     code = ErrorCode::StorageGap05DiskPressureUnrelievable.code_str(),
                     used_pct = used,
@@ -878,16 +842,171 @@ async fn run_disk_pressure_loop(
                     hot_days = pressure_hot_days(&cfg),
                     passes_used = state.episode.map_or(0, |e| e.passes_used),
                     last_pass_dropped = state.episode.and_then(|e| e.last_pass_dropped),
-                    "disk pressure could NOT be relieved — every partition old enough to \
-                     archive is already archived, or could not be verified into S3 and was \
-                     correctly kept. NOTHING further will be deleted: the remaining \
-                     partitions are either still being written to or have no verified \
-                     copy, and both are data-loss trades that are the operator's to make. \
+                    "disk pressure could NOT be relieved — {what}. \
                      Remedy: grow the gp3 volume (online, one command, never shrinkable) \
                      or reduce ingest scope"
                 );
                 apply_action(&mut state, action, now_secs, None);
             }
+        }
+    }
+}
+
+/// Whether deleting old data has nothing left to give on this poll, which is
+/// what lets the shed act at its 15% and 8% limits. Until 2026-12-24 only the
+/// one poll that escalates said so, so a limit crossed after it was missed
+/// until 4% free. `Hold` is an escalated episode that runs no pass, whatever
+/// its last pass freed (its passes may be used up), so nothing is being
+/// reclaimed then either. Pure, O(1).
+fn retention_at_floor(action: PressureAction, state: &PressureState) -> bool {
+    matches!(action, PressureAction::Escalate)
+        || matches!(action, PressureAction::Hold)
+        || state.episode.is_some_and(|ep| ep.reclaim_exhausted())
+}
+
+/// The shed level for one volume reading, with the free bytes and the session
+/// burn it was decided on. Keeps `burn_anchor`. O(1).
+///
+/// The runway half, and the fallback is the load-bearing part. A byte count we
+/// did not get is an UNKNOWN runway, never a zero one: `runway_sessions` is
+/// inert on a zero BURN, so standing the burn down leaves the fractional half
+/// deciding alone. Passing a 0-byte fallback with a real burn would read as no
+/// runway at all and shed everything on a poll that saw nothing.
+fn shed_level_for(
+    current: ShedLevel,
+    pct: u8,
+    free_bytes_seen: Option<u64>,
+    retention_at_floor: bool,
+    burn_anchor: &mut Option<(u64, u64)>,
+    now_secs: u64,
+    cfg: &PartitionRetentionConfig,
+) -> (ShedLevel, u64, u64) {
+    // Anchor maintenance, before the decision reads it.
+    if let Some(bytes) = free_bytes_seen {
+        let re_anchor = burn_anchor
+            .is_none_or(|(anchored, _)| bytes > anchored.saturating_add(RE_ANCHOR_ON_GAIN_BYTES));
+        if re_anchor {
+            *burn_anchor = Some((bytes, now_secs));
+        }
+    }
+    let (runway_free_bytes, runway_burn) = match free_bytes_seen {
+        Some(bytes) => (bytes, cfg.ingest_shed_session_burn_bytes),
+        None => (0, 0),
+    };
+    let next = decide_shed_level_all_signals(
+        current,
+        free_fraction_from_used_pct(pct),
+        runway_free_bytes,
+        runway_burn,
+        retention_at_floor,
+        *burn_anchor,
+        now_secs,
+        secs_of_day_ist(),
+        // The database's own verdict, joined here rather than given a task of
+        // its own: the WAL watcher already polls once a minute and this loop
+        // already decides once a minute, so the join costs one relaxed atomic
+        // load. See `decide_shed_level_by_apply_lag` for why a growing apply
+        // backlog is a shed signal at all — briefly, it is the failure that
+        // PRECEDES a full disk, and every other trigger here measures the disk.
+        wal_apply_lag_growing(),
+    );
+    (next, runway_free_bytes, runway_burn)
+}
+
+/// Decides and sets the shed level for one volume reading, and publishes the
+/// two projections. Called on every readable poll, during a pass too. O(1).
+fn shed_for_reading(
+    pct: u8,
+    free_bytes_seen: Option<u64>,
+    retention_at_floor: bool,
+    burn_anchor: &mut Option<(u64, u64)>,
+    now_secs: u64,
+    cfg: &PartitionRetentionConfig,
+) {
+    let (next, runway_free_bytes, runway_burn) = shed_level_for(
+        INGEST_SHED.level(),
+        pct,
+        free_bytes_seen,
+        retention_at_floor,
+        burn_anchor,
+        now_secs,
+        cfg,
+    );
+    // Published every poll, not only on a transition: a runway that is quietly
+    // shortening across a session is the signal an operator wants BEFORE the
+    // gate arms, and a gauge that only moved at transitions could never show
+    // the approach. The box's own measurement, published so the operator can
+    // see the burn it is acting on rather than only its verdict.
+    let secs_to_full = burn_anchor
+        .and_then(|(af, asec)| seconds_to_disk_full(af, asec, runway_free_bytes, now_secs));
+    if let Some(secs) = secs_to_full {
+        // The gauge is f64 and the value is at most ~86,400 seconds.
+        // APPROVED: seconds within a day, far below 2^53.
+        #[allow(clippy::cast_precision_loss)]
+        metrics::gauge!("tv_disk_seconds_to_full").set(secs as f64);
+    }
+
+    let runway = runway_sessions(runway_free_bytes, runway_burn);
+    if let Some(sessions) = runway {
+        metrics::gauge!("tv_disk_runway_sessions").set(sessions);
+    }
+    if INGEST_SHED.set(next) {
+        metrics::counter!("tv_ingest_shed_transitions_total", "level" => next.as_str())
+            .increment(1);
+        warn!(
+            level = next.as_str(),
+            used_pct = pct,
+            runway_sessions = runway.unwrap_or(f64::NAN),
+            secs_to_disk_full = secs_to_full.unwrap_or(0),
+            retention_at_floor,
+            "ingest shedding CHANGED — the box is writing less to stay alive on a \
+             full disk. Ticks are never shed at any level; order-book depth is \
+             dropped first inline, then entirely, and comes back automatically \
+             once free space recovers"
+        );
+    }
+}
+
+/// Longest one volume reading may take while a pass runs; a later one is
+/// skipped, as a failed one is.
+const IN_PASS_PROBE_TIMEOUT: Duration = Duration::from_secs(IN_PASS_PROBE_TIMEOUT_SECS);
+const IN_PASS_PROBE_TIMEOUT_SECS: u64 = 10;
+
+/// Drives `pass` to its end and, at every tick of `ticker` meanwhile, reads
+/// the volume with `probe` on the blocking pool and hands a usable reading
+/// (used percent, free bytes) to `on_reading`. A failed, late or impossible
+/// reading is skipped, as a blind poll is. Never starts a second pass.
+async fn run_pass_watching_disk<T>(
+    pass: impl Future<Output = T>,
+    ticker: &mut tokio::time::Interval,
+    probe: impl Fn() -> DiskHealthOutcome + Clone + Send + 'static,
+    mut on_reading: impl FnMut(u8, u64),
+) -> T {
+    let mut pass = std::pin::pin!(pass);
+    loop {
+        tokio::select! {
+            biased;
+            done = &mut pass => return done,
+            _ = ticker.tick() => {}
+        }
+        let reading = tokio::time::timeout(
+            IN_PASS_PROBE_TIMEOUT,
+            tokio::task::spawn_blocking(probe.clone()),
+        );
+        // The pass is driven during the reading too: a wedged disk must not
+        // hold the pass's locks.
+        let reading = tokio::select! {
+            biased;
+            done = &mut pass => return done,
+            reading = reading => reading,
+        };
+        if let Ok(Ok(DiskHealthOutcome::Ok {
+            free_bytes,
+            total_bytes,
+        })) = reading
+            && let Some(pct) = used_pct_from(free_bytes, total_bytes)
+        {
+            on_reading(pct, free_bytes);
         }
     }
 }
@@ -2174,6 +2293,87 @@ mod tests {
             "only a real transition may log — a level held for hours must not \
              repeat the same warning every poll"
         );
+    }
+
+    /// Regression (2026-12-24 audit): the 15% and 8% limits were read only on
+    /// the one poll that escalates. A volume that escalated at 78% used with
+    /// nothing old enough to move, then filled, kept writing every order-book
+    /// row until 4% free.
+    #[test]
+    fn test_regression_shed_limits_apply_after_the_escalating_poll() {
+        let cfg = cfg();
+        let mut state = PressureState::default();
+        apply_action(&mut state, PressureAction::StartEpisode, 0, Some(0));
+        let mut level = ShedLevel::None;
+        let mut anchor = None;
+        // The same poll time throughout, so no burn rate can be measured and
+        // only the free-space limits decide.
+        for (used, action, want) in [
+            (78, PressureAction::Escalate, ShedLevel::None),
+            (87, PressureAction::Hold, ShedLevel::InlineDepth),
+            (93, PressureAction::Hold, ShedLevel::AllDepth),
+        ] {
+            let decided = decide_pressure_action(PressureProbe::used(used), &state, &cfg, 60);
+            assert_eq!(decided, action, "used {used}");
+            let at_floor = retention_at_floor(decided, &state);
+            level = shed_level_for(level, used, None, at_floor, &mut anchor, 60, &cfg).0;
+            assert_eq!(level, want, "used {used}");
+            apply_action(&mut state, decided, 60, None);
+        }
+        // An episode that escalated with its passes used up, the last of
+        // which still freed something, runs no pass until its re-arm.
+        let mut used_up = PressureState::default();
+        apply_action(&mut used_up, PressureAction::StartEpisode, 0, Some(3));
+        apply_action(&mut used_up, PressureAction::Escalate, 0, None);
+        let decided = decide_pressure_action(PressureProbe::used(87), &used_up, &cfg, 60);
+        assert_eq!(decided, PressureAction::Hold);
+        assert!(retention_at_floor(decided, &used_up));
+        // An open episode that still frees space is not at its floor.
+        let mut freeing = PressureState::default();
+        apply_action(&mut freeing, PressureAction::StartEpisode, 0, Some(4));
+        assert!(!retention_at_floor(PressureAction::ContinuePass, &freeing));
+        assert!(!retention_at_floor(
+            PressureAction::Idle,
+            &PressureState::default()
+        ));
+    }
+
+    /// Regression (2026-12-24 audit): the loop awaited a pass with nothing
+    /// else running, so for a quarter of an hour nobody read the volume and
+    /// the 4% limit could not act.
+    #[tokio::test(start_paused = true)]
+    async fn test_regression_a_long_pass_never_stops_the_shed_decision() {
+        let cfg = cfg();
+        let mut ticker =
+            tokio::time::interval(Duration::from_secs(DISK_PRESSURE_POLL_INTERVAL_SECS));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ticker.tick().await;
+        let mut level = ShedLevel::None;
+        let mut anchor = None;
+        let mut readings = 0_u32;
+        let done = run_pass_watching_disk(
+            async {
+                tokio::time::sleep(Duration::from_secs(15 * 60)).await;
+                7_u8
+            },
+            &mut ticker,
+            || DiskHealthOutcome::Ok {
+                free_bytes: 3,
+                total_bytes: 100,
+            },
+            |pct, free| {
+                readings += 1;
+                level = shed_level_for(level, pct, Some(free), false, &mut anchor, 0, &cfg).0;
+            },
+        )
+        .await;
+        assert_eq!(done, 7, "the pass ran to its own end");
+        assert!(readings >= 14, "one reading a minute: {readings}");
+        assert_eq!(level, ShedLevel::AllDepth);
+        // A blind volume never reaches the decision, and the pass still ends.
+        let pass = tokio::time::sleep(Duration::from_secs(300));
+        let blind = || DiskHealthOutcome::ProbeFailed { reason: "test" };
+        run_pass_watching_disk(pass, &mut ticker, blind, |_, _| panic!("blind reading")).await;
     }
 
     #[test]

@@ -157,8 +157,10 @@ fn test_clear_rows_on_the_drain_keeps_the_pins_of_a_split_writer() {
         } else {
             |_, _, _| false
         };
-        // Fill the rescue queue with WAL-backed rows (never parked).
-        for seq in 1..=RESCUE_QUEUE_DEPTH as i64 {
+        // Fill the rescue queue; rows the WAL check refuses fill the park too
+        // (2026-12-24), so the last batch has only the inline spill left.
+        let parked = if defer { 0 } else { PARKED_RESCUE_MAX_BATCHES };
+        for seq in 1..=(RESCUE_QUEUE_DEPTH + parked) as i64 {
             w.append_tick_with_seq(&tick(41_002), seq).expect("append");
             assert_eq!(w.discard_pending(), 1);
         }
@@ -171,7 +173,14 @@ fn test_clear_rows_on_the_drain_keeps_the_pins_of_a_split_writer() {
             1,
             "defer={defer}: the pins stay until the batch leaves the drain"
         );
-        settle(&rsink, &rrx);
+        assert_eq!(w.parked_rescue.len(), parked);
+        loop {
+            settle(&rsink, &rrx);
+            if w.parked_rescue.is_empty() {
+                break;
+            }
+            let _ = w.flush();
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -273,6 +282,61 @@ fn test_regression_a_ninth_table_cut_keeps_the_unbacked_mark() {
         "the frame staged after the cut keeps its unbacked mark"
     );
     publish_candle_contract_labels(CandleContractLabels::default());
+}
+
+/// R2 (2026-12-24): the rescue queue is full, its thread is alive, and the
+/// frame log has not flushed these rows yet. They used to be written to disk
+/// on the drain with an empty park beside them. Now they park, nothing is
+/// written there, and the rescue thread gets them once it has room.
+#[test]
+fn test_regression_rows_the_wal_has_not_flushed_park_instead_of_a_drain_write() {
+    fn wal_not_flushed(min_seq: u64, max_seq: u64, unbacked: bool) -> bool {
+        crate::wal_frame_fate::rescue_may_defer_to_wal_at(min_seq, max_seq, unbacked, 0, 0)
+    }
+    let dir = scratch_dir("park-unflushed");
+    let mut w = TickWriter::for_test(Feed::Dhan)
+        .with_spill_dir_for_test(dir.clone())
+        .with_wal_defer_check_for_test(wal_not_flushed);
+    let (rsink, rrx) = w.split_rescue_offload();
+    let files = |dir: &Path| crate::tick_spill_replay::list_spill_files(dir);
+    for n in 0..=RESCUE_QUEUE_DEPTH as i64 {
+        // A real frame sequence, so the rows read as held by the frame log.
+        w.append_tick_with_seq(&tick(41_006), (n + 1) << 40)
+            .expect("append");
+        assert!(!w.pending_unbacked());
+        assert_eq!(w.discard_pending(), 1);
+    }
+    assert_eq!(w.parked_rescue.len(), 1, "the batch past the queue parks");
+    assert!(files(&dir).is_empty(), "nothing was written on the drain");
+
+    let mut handed = 0;
+    loop {
+        while let Ok(batch) = rrx.try_recv() {
+            handed += batch.rows();
+            rsink.rescue(&batch);
+            rsink.recycle(batch);
+        }
+        if w.parked_rescue.is_empty() {
+            break;
+        }
+        w.flush().expect("nothing pending; the park is handed on");
+    }
+    assert_eq!(
+        handed,
+        RESCUE_QUEUE_DEPTH + 1,
+        "every row reached the thread"
+    );
+    let spilled: usize = files(&dir)
+        .iter()
+        .map(|path| {
+            std::fs::read_to_string(path)
+                .expect("spill")
+                .lines()
+                .count()
+        })
+        .sum();
+    assert_eq!(spilled, RESCUE_QUEUE_DEPTH + 1, "and is on disk once");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Item 3: the park is counted on each batch's capacity, so its gauge and

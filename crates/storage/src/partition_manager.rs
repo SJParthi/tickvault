@@ -165,6 +165,11 @@ pub(crate) const DAY_PARTITIONED_TABLES: &[&str] = &[
     // `ws_event_audit` lifecycle rows by the app forwarder. Same SEBI-audit
     // class + DAY partitioning; `feed` is in the DEDUP key.
     "feed_gap_audit",
+    // (2026-12-24) one row per live message that was not read to its end: its
+    // number in the safe log and its connection. At most 5,000 rows a day from
+    // one process. Same SEBI-audit class + DAY partitioning; `feed` is in the
+    // DEDUP key.
+    "feed_unreadable_frames",
     // (2026-10-28, owner: "go ahead and add the daily expiry check") one row
     // per (trading day, feed): did every option contract stored today sit on
     // its underlying's nearest real expiry. Same SEBI-audit class + DAY
@@ -440,6 +445,10 @@ pub(crate) const RETENTION_EXEMPT_TABLES: &[&str] = &[
     // day needs every row before it, so it is kept whole like
     // `index_constituency`.
     "index_membership_changes",
+    // (2026-12-24) one row per thing that happened to our Dhan token. A
+    // handful a day, so it is kept whole and never swept; `feed` is in the
+    // DEDUP key (an account, not an instrument, so no segment).
+    "token_event_audit",
 ];
 
 /// Scratch tables: their owner creates them fresh for every run and drops them after, so

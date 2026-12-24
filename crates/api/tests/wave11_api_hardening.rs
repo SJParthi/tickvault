@@ -176,8 +176,8 @@ async fn board_page_has_401_circuit_breaker_and_public_fetch_omits_auth_headers(
         "/board must latch probDenied on 401 to stop alarm storms"
     );
     assert!(
-        html.contains("fetch(\"/api/board/data\")")
-            && !html.contains("fetch(\"/api/board/data\", { headers: authHeaders() })"),
+        // `read(url, headers)` is the page's one fetch helper.
+        html.contains("read(\"/api/board/data\")") && !html.contains("read(\"/api/board/data\", "),
         "/board must not send operator bearer token on public /api/board/data"
     );
 }

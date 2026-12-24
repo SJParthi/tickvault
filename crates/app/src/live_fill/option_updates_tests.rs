@@ -131,6 +131,7 @@ fn hold(c: &mut LiveFillChain<Recorder>, shares: i64) {
         expected_shares: 0,
         runtime_net_shares: shares,
         runtime_before_shares: None,
+        booked_avg_paise: None,
     });
 }
 

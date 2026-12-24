@@ -30,9 +30,16 @@
 //! way a day cannot pass without a build attempt, which is the property that
 //! actually matters.
 
+mod constituents_retry;
+mod contracts_last_good;
 mod index_diary;
 mod index_diary_run;
+mod index_lists;
 mod mtf_history;
+
+pub(crate) use contracts_last_good::{completed_contracts_note, note_path as completed_note_path};
+
+mod one_name;
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -395,6 +402,13 @@ struct MappingArtifact {
     /// operator can see which security failed, not merely how many did.
     unresolved_detail: Vec<String>,
     mappings: Vec<MappingEntry>,
+    /// Stocks with options today that no list above holds (a new ISIN, or the
+    /// Nifty Total Market list did not arrive). Beside `mappings`, not in it:
+    /// they are on no index list, and the Stocks page refuses a file whose
+    /// equity rows are not exactly `resolved`. The live lane reads both
+    /// (`dhan_live_universe::parse_mapping_artifact`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    option_stocks: Vec<MappingEntry>,
 }
 
 impl MappingArtifact {
@@ -847,11 +861,14 @@ pub(crate) const ARTIFACT_RETENTION_DAYS: i64 = 7;
 /// argument: a glob deletes whatever a future change happens to put in this
 /// directory, and it would do it silently on a path that already runs
 /// unattended once a day. A name this list does not know is left alone.
-const SWEEPABLE_PREFIXES: [&str; 7] = [
+const SWEEPABLE_PREFIXES: [&str; 8] = [
     "dhan-nse-mapping-",
     "dhan-fno-underlyings-",
     "dhan-ntm-spot-",
     "dhan-contracts-",
+    // 2026-12-24: the note that a day's contract file was filled from an
+    // earlier day, so the cold copy of that file says so too.
+    contracts_last_good::COMPLETED_NOTE_PREFIX,
     // Quote 68 step 5 (2026-12-24): the day's twice-subscribed contracts.
     crate::main_feed_backup::BACKUP_SET_DATED_PREFIX,
     // The day's F&O ban list record (`fno_ban::job`), so it is copied to the
@@ -1104,11 +1121,19 @@ fn tmp_sibling_is_copied(
         .is_ok_and(|meta| meta.is_file() && gate.allows_delete(&json_path, &meta))
 }
 
+/// A finished daily build.
+struct BuiltDay {
+    outcome: JoinOutcome,
+    /// Whether the database took the day's index membership rows; when not,
+    /// the rider starts the retry.
+    membership_saved: bool,
+}
+
 async fn build_once(
     date: &str,
     questdb: &QuestDbConfig,
     short_spot_list_uses_last_good: bool,
-) -> anyhow::Result<JoinOutcome> {
+) -> anyhow::Result<BuiltDay> {
     let client = build_hardened_csv_client().map_err(|e| anyhow::anyhow!("{e}"))?;
 
     // 1. The Dhan master. Logged by LABEL, never by URL (§18 last row).
@@ -1130,7 +1155,11 @@ async fn build_once(
              limit is refused whole, every day, until the limit is raised"
         );
     }
-    let detailed = parse_detailed_master(&master_csv.body).map_err(|e| anyhow::anyhow!("{e}"))?;
+    // About a second for 227,000 rows: off the worker, like every other O(rows)
+    // step of this build (`off_worker_sweep_guard`).
+    let detailed =
+        tickvault_storage::off_worker::off_worker(|| parse_detailed_master(&master_csv.body))
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
     let not_todays = master_not_published_on(date, master_csv.last_modified.as_deref());
     if let Some(reason) = &not_todays {
         metrics::counter!(MASTER_NOT_TODAY_COUNTER).increment(1);
@@ -1173,7 +1202,7 @@ async fn build_once(
     }
     let (total_rows, bad_rows) = (detailed.total_rows, detailed.bad_rows);
     let master = detailed.rows;
-    let index = build_isin_index(&master);
+    let index = tickvault_storage::off_worker::off_worker(|| build_isin_index(&master));
     info!(
         source = "dhan_master",
         body_bytes,
@@ -1209,20 +1238,30 @@ async fn build_once(
     // NON-FATAL by construction: a failure here costs the session its
     // contracts and leaves the spot universe untouched, so it must never
     // abort the mapping build that the whole rider exists for.
-    let contract_rows = crate::dhan_contract_universe::contract_rows_from_master(&master);
-    match crate::dhan_contract_universe::write_contract_artifact(date, &contract_rows) {
-        Ok(()) => info!(
+    //
+    // A badly cut file, or one without the NIFTY or BANKNIFTY chain, is
+    // completed from the last good day first (`contracts_last_good`).
+    let save_contracts = || {
+        tickvault_storage::off_worker::off_worker(|| {
+            contracts_last_good::write_days_contracts(
+                date,
+                crate::dhan_contract_universe::contract_rows_from_master(&master),
+            )
+        })
+    };
+    let written = save_contracts();
+    match &written {
+        Ok(contracts) => info!(
             source = "dhan_master",
-            contracts = contract_rows.len(),
-            "contract artifact written"
+            contracts, "contract artifact written"
         ),
         Err(err) => error!(
             code = tickvault_common::error_code::ErrorCode::WsGapConnectionState.code_str(),
             %err,
             date,
-            "contract artifact could NOT be written — the live lane will carry its spot \
-             universe only, with no futures and no option contracts, until this is fixed. \
-             The mapping build below is unaffected."
+            "contract artifact could NOT be written — until it is, the live lane carries its \
+             spot universe only, with no option contracts. It is written once more when the \
+             mapping below is done, and the build is retried if that fails too."
         ),
     }
 
@@ -1231,61 +1270,26 @@ async fn build_once(
     // of ~49 degrades the fraction rather than losing the other 48. Aborting
     // on the first failure would make the whole pipeline as reliable as its
     // least reliable index.
-    let mut constituents: Vec<Constituent> = Vec::new();
-    let mut failed_names: Vec<String> = Vec::new();
-    for (display_name, slug) in INDEX_CONSTITUENCY_SLUGS {
-        let url = nse_index_csv_url(slug);
-        match fetch_csv_hardened(&client, &url, Some(nse_user_agent())).await {
-            Ok(body) => {
-                let rows = parse_constituent_csv(display_name, &body);
-                if rows.is_empty() {
-                    failed_names.push(display_name.to_string());
-                    warn!(index = display_name, "index list parsed to zero rows");
-                } else if rows.len() > MAX_CONSTITUENTS_PER_LIST {
-                    // Fail the LIST, never truncate it — see
-                    // `MAX_CONSTITUENTS_PER_LIST`. A silently shortened list
-                    // would join cleanly and report a healthy day while
-                    // carrying a fraction of the intended membership; the
-                    // failed-fraction gate below exists to judge exactly that.
-                    failed_names.push(display_name.to_string());
-                    warn!(
-                        index = display_name,
-                        rows = rows.len(),
-                        ceiling = MAX_CONSTITUENTS_PER_LIST,
-                        "index list REFUSED — more rows than any real NSE index has \
-                         (the broadest, Nifty Total Market, is ~750). Treated as a failed \
-                         list rather than truncated: a shortened list would look healthy \
-                         while missing membership. Accumulating it unbounded is what could \
-                         OOM the process, which drops every socket at once"
-                    );
-                } else if constituents.len().saturating_add(rows.len()) > MAX_CONSTITUENTS_TOTAL {
-                    // The accumulation bound. Reachable only if many lists are
-                    // individually legal yet collectively enormous, which the
-                    // per-list cap alone cannot catch.
-                    failed_names.push(display_name.to_string());
-                    warn!(
-                        index = display_name,
-                        accumulated = constituents.len(),
-                        rows = rows.len(),
-                        ceiling = MAX_CONSTITUENTS_TOTAL,
-                        "index list REFUSED — would push the accumulated constituent set \
-                         past its total ceiling. Refusing bounds the build's memory in \
-                         BYTES; the failed-fraction gate decides whether the day survives"
-                    );
-                } else {
-                    constituents.extend(rows);
-                }
-            }
-            Err(e) => {
-                failed_names.push(display_name.to_string());
-                warn!(index = display_name, error = %e, "index list download failed");
-            }
-        }
-    }
-    let failed_lists = failed_names.len();
+    // Nifty Total Market comes first, and all of them share one time limit, so
+    // a slow site still leaves the rejects below time to write the spot sets.
+    let site = &client;
+    let index_lists::IndexLists {
+        mut constituents,
+        failed: failed_lists,
+    } = index_lists::fetch_index_lists(move |slug| async move {
+        fetch_csv_hardened(site, &nse_index_csv_url(slug), Some(nse_user_agent())).await
+    })
+    .await;
     // Published even on a build that goes on to succeed, so a partial download
     // is visible in the gauge as well as in the gate below.
     metrics::gauge!(INDEX_LISTS_FAILED_GAUGE).set(failed_lists as f64);
+    if failed_lists > 0 {
+        warn!(
+            failed = failed_lists,
+            lists = INDEX_CONSTITUENCY_SLUGS.len(),
+            "some NSE India index lists are missing today; their members are not in this build"
+        );
+    }
     info!(
         lists = INDEX_CONSTITUENCY_SLUGS.len(),
         failed = failed_lists,
@@ -1307,8 +1311,10 @@ async fn build_once(
         // lane boots on. Writing them keeps a bad niftyindices morning from
         // costing the session today's spots. The build still fails and
         // retries; the next success rewrites both.
-        let partial = join_constituents(&constituents, &index);
-        tokio::task::block_in_place(|| write_narrowed_spot_artifacts(date, &master, &partial));
+        tickvault_storage::off_worker::off_worker(|| {
+            let partial = join_constituents(&constituents, &index);
+            write_narrowed_spot_artifacts(date, &master, &partial);
+        });
         error!(
             code = tickvault_common::error_code::ErrorCode::WsGapConnectionState.code_str(),
             source = "rider_index_lists_rejected",
@@ -1331,7 +1337,8 @@ async fn build_once(
     }
 
     // 3. The join — the actual deliverable.
-    let outcome = join_constituents(&constituents, &index);
+    let outcome =
+        tickvault_storage::off_worker::off_worker(|| join_constituents(&constituents, &index));
     let fraction = outcome.unresolved_fraction();
     // Every stock that did not match cleanly, by name, below the tolerance too.
     crate::coverage_names::check_names(date, &master, &outcome);
@@ -1408,6 +1415,8 @@ async fn build_once(
     tokio::task::block_in_place(|| {
         write_mapping_atomic(date, &master, &index, &outcome, observed, mtf)
     })?;
+    // Judged at the end: a day with no contract file is not a finished build.
+    let contracts = contracts_last_good::written_or_again(date, written, save_contracts);
 
     // No `instrument_lifecycle` / `instrument_lifecycle_audit` write.
     //
@@ -1423,7 +1432,8 @@ async fn build_once(
     // a write to either table needs a fresh dated quote first; the guard
     // `no_production_code_writes_the_frozen_lifecycle_tables` fails the build
     // otherwise.
-    persist_constituents(questdb, date, &outcome).await;
+    let membership_saved = persist_constituents(questdb, date, &outcome, 1).await;
+    contracts?;
 
     // Retention does NOT run here any more (2026-10-28, Quote 44 review): it
     // runs in the snapshot task the rider starts after this build returns,
@@ -1433,7 +1443,10 @@ async fn build_once(
     // It still runs after every artifact for today has landed: the rider
     // starts it only after this build succeeded.
 
-    Ok(outcome)
+    Ok(BuiltDay {
+        outcome,
+        membership_saved,
+    })
 }
 
 /// The retention sweep, run by the snapshot task only after a pass that
@@ -1492,18 +1505,30 @@ pub(crate) fn sweep_artifacts_after_verified_copies(
 /// false: each row is stamped with its own trading date, so tomorrow's write
 /// lands tomorrow's row and today's stays missing. What narrows the hole is
 /// the writer's 10 s retry on a transport failure or a 5xx answer
-/// (`sebi_master_ilp_http_conf`); a failure past that is a missing day.
+/// (`sebi_master_ilp_http_conf`), and since 2026-12-24 a try every minute for
+/// the rest of the day (`constituents_retry`), started when this returns
+/// `false`.
+///
+/// `attempt` counts the day's tries from 1; a failure is logged on tries 1, 2,
+/// 4, 8, ... so an outage of hours is not a line a minute. Returns whether the
+/// database took the rows (or there was nothing to write).
 ///
 /// The members of a list that did not arrive today, and listed members that
 /// did not resolve, are never expired (`index_diary::expiry_scope`).
-async fn persist_constituents(questdb: &QuestDbConfig, date: &str, outcome: &JoinOutcome) {
+async fn persist_constituents(
+    questdb: &QuestDbConfig,
+    date: &str,
+    outcome: &JoinOutcome,
+    attempt: u32,
+) -> bool {
+    let say = attempt.is_power_of_two();
     if outcome.resolved.is_empty() {
         // Unreachable while the tolerance gate stands (an empty join reports
         // fraction 1.0 and is rejected upstream), but asserted here anyway:
         // if that gate is ever loosened, this must not quietly write nothing
         // and log success.
         warn!("no resolved constituents to persist — skipping (this should be unreachable)");
-        return;
+        return true;
     }
 
     tickvault_storage::index_constituency_persistence::ensure_index_constituency_table(questdb)
@@ -1517,14 +1542,18 @@ async fn persist_constituents(questdb: &QuestDbConfig, date: &str, outcome: &Joi
         .wait(Duration::from_secs(MIGRATION_GATE_WAIT_SECS))
         .await
     {
-        error!(
-            code = tickvault_common::error_code::ErrorCode::WsGapConnectionState.code_str(),
-            source = "rider_constituency_gate_closed",
-            timeout_secs = MIGRATION_GATE_WAIT_SECS,
-            "index_constituency migration gate did not open: the boot prefix has not ensured the \
-             table yet, so today's constituents are SKIPPED"
-        );
-        return;
+        if say {
+            error!(
+                code = tickvault_common::error_code::ErrorCode::WsGapConnectionState.code_str(),
+                source = "rider_constituency_gate_closed",
+                attempt,
+                timeout_secs = MIGRATION_GATE_WAIT_SECS,
+                "index_constituency migration gate did not open: the boot prefix has not ensured \
+                 the table yet, so today's constituents are not written yet; tried again every \
+                 minute today"
+            );
+        }
+        return false;
     }
 
     let trading_date_ist_nanos = ist_midnight_nanos(date);
@@ -1598,23 +1627,28 @@ async fn persist_constituents(questdb: &QuestDbConfig, date: &str, outcome: &Joi
                      told from a real one: no constituent is marked as left today"
                 ),
             }
+            true
         }
         Err(err) => {
             metrics::counter!("tv_index_constituency_persist_failed_total").increment(1);
             // Audit OBS-2 (2026-10-11): STORAGE-GAP-03, not WS-GAP-03.
-            error!(
-                code = tickvault_common::error_code::ErrorCode::StorageGap03AuditWriteFailed
-                    .code_str(),
-                source = "rider_constituency_persist_failed",
-                rows = rows.len(),
-                date,
-                error = %err,
-                "index_constituency persist FAILED — the mapping file is still correct on disk and \
-                 tomorrow's write is DEDUP-idempotent, but today's point-in-time row is missing. \
-                 The rebalance-expiry pass is deliberately SKIPPED: a failed write is \
-                 indistinguishable from every constituent being dropped, so running it here \
-                 would expire the live universe"
-            );
+            if say {
+                error!(
+                    code = tickvault_common::error_code::ErrorCode::StorageGap03AuditWriteFailed
+                        .code_str(),
+                    source = "rider_constituency_persist_failed",
+                    rows = rows.len(),
+                    date,
+                    attempt,
+                    error = %err,
+                    "index_constituency persist FAILED — the mapping file is still correct on \
+                     disk, and the write is tried again every minute until the database takes it \
+                     or the day ends. The rebalance-expiry pass is deliberately SKIPPED: a failed \
+                     write is indistinguishable from every constituent being dropped, so running \
+                     it here would expire the live universe"
+                );
+            }
+            false
         }
     }
 }
@@ -1692,6 +1726,7 @@ fn write_broad_mapping(
         .timestamp()
         .saturating_add(i64::from(observed.timestamp_subsec_nanos() > 0));
     let mtf = mtf_history::ReceiptState::refresh(&path, date, at, mtf)?;
+    let one_name = one_name::names_that_disagree(&outcome.resolved, master);
     let artifact = MappingArtifact {
         trading_date_ist: date.to_string(),
         mtf,
@@ -1715,7 +1750,7 @@ fn write_broad_mapping(
             .iter()
             .map(|r| MappingEntry {
                 index_name: r.index_name.clone(),
-                symbol: r.symbol.clone(),
+                symbol: one_name::name_of(&one_name, r).to_owned(),
                 isin: r.isin.clone(),
                 security_id: r.security_id,
                 // `binary_code()`, NOT `as u8`: Dhan's wire codes have a GAP
@@ -1729,6 +1764,7 @@ fn write_broad_mapping(
                 exchange_segment: r.exchange_segment.binary_code(),
             })
             .collect(),
+        option_stocks: Vec::new(),
     };
     // The indices go in AFTER the constituents so the join's own output is
     // never reordered by this addition — a diff between two days stays a diff
@@ -1737,7 +1773,9 @@ fn write_broad_mapping(
     let indices = nse_index_mappings(master);
     let index_count = indices.len();
     artifact.mappings.extend(indices);
-    artifact.distinct_instruments = distinct_instrument_count(&artifact.mappings);
+    artifact.option_stocks = option_stocks_not_in(&artifact.mappings, master);
+    artifact.distinct_instruments =
+        distinct_instrument_count(&artifact.mappings) + artifact.option_stocks.len();
     metrics::gauge!(DISTINCT_INSTRUMENTS_GAUGE).set(artifact.distinct_instruments as f64);
     use tickvault_common::operator_movers_universe::MAX_DAILY_MAPPING_BYTES;
     let tmp = path.with_extension("json.tmp");
@@ -1750,6 +1788,7 @@ fn write_broad_mapping(
         unresolved = artifact.unresolved,
         nse_indices = index_count,
         mappings = artifact.mappings.len(),
+        option_stocks_added = artifact.option_stocks.len(),
         distinct_instruments = artifact.distinct_instruments,
         "instrument mapping written"
     );
@@ -2153,9 +2192,21 @@ async fn run_dhan_universe_rider(
             // never fires, no counter moves, and the rider is silently gone.
             // The deadline turns that into an ordinary failed attempt that
             // retries on the backoff ladder.
-            let build = tokio::time::timeout(
-                Duration::from_secs(BUILD_DEADLINE_SECS),
-                build_once(&today, &questdb, config.short_spot_list_uses_last_good),
+            // Still no contract file of today at 08:55: the last good day's
+            // contracts stand in, whether a build is hanging or the next one
+            // is being waited for. The next good build writes over them.
+            let stand_in = || {
+                tickvault_storage::off_worker::off_worker(|| {
+                    contracts_last_good::stand_in_when_missing(&today)
+                });
+            };
+            let build = contracts_last_good::with_stand_in_at(
+                tokio::time::timeout(
+                    Duration::from_secs(BUILD_DEADLINE_SECS),
+                    build_once(&today, &questdb, config.short_spot_list_uses_last_good),
+                ),
+                contracts_last_good::until_stand_in(now_sod),
+                stand_in,
             )
             .await
             .unwrap_or_else(|_| {
@@ -2165,7 +2216,10 @@ async fn run_dhan_universe_rider(
                 ))
             });
             match build {
-                Ok(outcome) => {
+                Ok(BuiltDay {
+                    outcome,
+                    membership_saved,
+                }) => {
                     attempt = 0;
                     built_for = Some(today.clone());
                     metrics::counter!(BUILD_COUNTER, "outcome" => "ok").increment(1);
@@ -2182,6 +2236,13 @@ async fn run_dhan_universe_rider(
                         unresolved_fraction = outcome.unresolved_fraction(),
                         "[dhan_universe] daily build COMPLETE"
                     );
+                    if !membership_saved {
+                        constituents_retry::spawn_constituents_retry(
+                            questdb.clone(),
+                            today.clone(),
+                            outcome,
+                        );
+                    }
                     // The joined/left diary: its own task, from the files just
                     // written.
                     index_diary_run::spawn_index_diary(
@@ -2204,6 +2265,11 @@ async fn run_dhan_universe_rider(
                 Err(err) => {
                     metrics::counter!(BUILD_COUNTER, "outcome" => "failed").increment(1);
                     attempt = attempt.saturating_add(1);
+                    let failed_at = ist_secs_of_day(chrono::Utc::now().timestamp());
+                    let stand_in_due = contracts_last_good::until_stand_in(failed_at);
+                    if stand_in_due.is_none() {
+                        stand_in();
+                    }
                     let backoff = RETRY_BASE_SECS
                         .saturating_mul(1u64 << attempt.min(5))
                         .min(config.retry_backoff_cap_secs);
@@ -2226,7 +2292,12 @@ async fn run_dhan_universe_rider(
                             "[dhan_universe] build STILL failing — the day has no full mapping yet"
                         );
                     }
-                    tokio::time::sleep(Duration::from_secs(backoff)).await;
+                    contracts_last_good::with_stand_in_at(
+                        tokio::time::sleep(Duration::from_secs(backoff)),
+                        stand_in_due,
+                        stand_in,
+                    )
+                    .await;
                 }
             }
         }
@@ -2650,6 +2721,10 @@ mod tests {
         assert_eq!(
             sweepable_artifact_date("dhan-contracts-2026-08-21.json"),
             Some("2026-08-21")
+        );
+        assert_eq!(
+            sweepable_artifact_date("dhan-completed-contracts-2026-12-24.json"),
+            Some("2026-12-24")
         );
         assert_eq!(
             sweepable_artifact_date("dhan-fno-underlyings-2026-08-21.json"),
@@ -3545,8 +3620,8 @@ mod tests {
             .expect("the build exists");
         let lists = build
             + production[build..]
-                .find("for (display_name, slug) in INDEX_CONSTITUENCY_SLUGS")
-                .expect("the index-list loop exists");
+                .find("index_lists::fetch_index_lists(")
+                .expect("the index-list download exists");
         assert!(
             production[build..lists].contains("write_fno_underlying_set(date, &master)"),
             "the F&O underlying list must be written before any niftyindices download"
@@ -3579,6 +3654,17 @@ mod tests {
                 .contains("write_narrowed_spot_artifacts(date, &master, &outcome)"),
             "the spot sets must be written before the join reject"
         );
+        // A day whose contract file could not be written is not a finished
+        // build: the rider marks the day done on `Ok` alone.
+        let written = join_gate
+            + join_body
+                .find("contracts_last_good::written_or_again(date, written, save_contracts);")
+                .expect("the contract file gets a second write");
+        let done = written
+            + production[written..]
+                .find("Ok(BuiltDay {")
+                .expect("the build ends");
+        assert!(production[written..done].contains("contracts?;"));
         let mapping = production
             .find(concat!("fn write_mapping_", "atomic("))
             .expect("mapping writer exists");
@@ -3760,6 +3846,56 @@ mod tests {
                 .collect();
         ids.sort_unstable();
         assert_eq!(ids, vec![13, 2181, 2885, 2886]);
+    }
+
+    /// The Nifty Total Market list never arrived and an option stock's ISIN is
+    /// new, so no list holds it. The full mapping is then what the lane boots
+    /// on, and it must still carry the stock, without counting it as a list
+    /// member (the Stocks page refuses a file whose equity rows are not
+    /// `resolved`).
+    #[test]
+    fn test_regression_the_full_mapping_carries_an_option_stock_no_list_holds() {
+        use tickvault_core::instrument::master_csv::{InstrumentClass, JoinOutcome};
+        let mut share = master_row(2181, "BOSCHLTD", "NSE", InstrumentClass::Equity);
+        share.series = "EQ".to_owned();
+        share.underlying_symbol = "BOSCHLTD".to_owned();
+        let mut option = master_row(50_001, "", "NSE", InstrumentClass::StockOption);
+        option.underlying_symbol = "BOSCHLTD".to_owned();
+        let index_row = master_row(13, "NIFTY 50", "NSE", InstrumentClass::Index);
+        let master = vec![index_row, share, option];
+        let outcome = JoinOutcome {
+            resolved: vec![resolved("Nifty 50", "RELIANCE", 2885)],
+            unresolved: Vec::new(),
+        };
+        let index = build_isin_index(&master);
+        let dir = sweep_scratch_dir("option-stock-in-mapping");
+        let date = "2026-12-24";
+        let write = |outcome: &JoinOutcome| {
+            let now = chrono::Utc::now();
+            drop(
+                write_broad_mapping(&dir, date, &master, &index, outcome, now, None)
+                    .expect("written"),
+            );
+            std::fs::read_to_string(mapping_artifact_in(&dir, date)).expect("read")
+        };
+        let body = write(&outcome);
+        let ids: Vec<u64> = crate::dhan_live_universe::parse_mapping_artifact(&body)
+            .expect("parses")
+            .iter()
+            .map(|e| e.security_id)
+            .collect();
+        assert_eq!(ids, vec![2885, 13, 2181]);
+        let json: serde_json::Value = serde_json::from_str(&body).expect("json");
+        assert_eq!(json["mappings"].as_array().map(Vec::len), Some(2));
+        assert_eq!(json["resolved"].as_u64(), Some(1));
+        assert_eq!(json["distinct_instruments"].as_u64(), Some(3));
+        // On an ordinary day the file has no such field at all.
+        let ordinary = write(&JoinOutcome {
+            resolved: vec![resolved(NTM_INDEX_NAME, "BOSCHLTD", 2181)],
+            unresolved: Vec::new(),
+        });
+        assert!(!ordinary.contains("option_stocks"), "{ordinary}");
+        drop(std::fs::remove_dir_all(&dir));
     }
 
     /// `select_live_universe` REPLACES the four hardcoded index seeds with the

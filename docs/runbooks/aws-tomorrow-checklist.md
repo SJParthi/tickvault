@@ -63,8 +63,8 @@ The box runs `TV_ENVIRONMENT=staging` → reads `/tickvault/staging/*`. Seed the
 (copy values from your existing `/tickvault/dev/*` via SSM console → Show):
 ```bash
 cd ~/tickvault
-./scripts/aws-seed-ssm-parameters.sh --env staging --dry-run   # preview
-./scripts/aws-seed-ssm-parameters.sh --env staging             # real (silent prompts)
+cargo run -p tickvault-app --bin tv_secrets -- seed --env staging --dry-run   # preview
+cargo run -p tickvault-app --bin tv_secrets -- seed --env staging             # real (silent prompts)
 ```
 Seeds: dhan client-id/client-secret/totp-secret, questdb pg-user/pg-password,
 telegram bot-token/chat-id, api bearer-token. `network/static-ip` → press Enter

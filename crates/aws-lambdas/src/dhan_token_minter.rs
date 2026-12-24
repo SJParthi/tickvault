@@ -1202,6 +1202,67 @@ mod tests {
         ));
     }
 
+    /// 20,000 replies made by changing bytes of real ones: reading them never
+    /// panics, and a token is accepted only when it is the whole, well-shaped
+    /// `accessToken` of a reply that is not an error.
+    #[test]
+    fn test_parse_mint_response_survives_random_changes() {
+        // splitmix64 from a fixed seed, so a failure repeats.
+        let mut state = 0x5EED_u64;
+        let mut next = move |below: usize| -> usize {
+            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            usize::try_from((z ^ (z >> 31)) % below as u64).unwrap_or(0)
+        };
+        let token = sample_jwt();
+        let seeds = [
+            format!(
+                r#"{{"dhanClientId":"1","accessToken":"{token}","expiryTime":"2026-01-01T00:00:00.000"}}"#
+            ),
+            r#"{"status":"error","message":"Invalid TOTP"}"#.to_string(),
+            format!(r#"{{"status":"error","accessToken":"{token}"}}"#),
+        ];
+        let (mut accepted, mut refused) = (0u32, 0u32);
+        for round in 0..20_000usize {
+            let mut body = seeds[round % seeds.len()].clone().into_bytes();
+            for _ in 0..next(4) {
+                let at = next(body.len());
+                match next(4) {
+                    0 => body[at] = u8::try_from(next(256)).unwrap_or(0),
+                    1 => body.truncate(at.max(1)),
+                    2 => body.insert(at, b"\"{}[]:,.\\ e0"[next(12)]),
+                    _ if body.len() > 1 => {
+                        body.remove(at);
+                    }
+                    _ => {}
+                }
+            }
+            let text = String::from_utf8_lossy(&body);
+            match parse_mint_response(&text) {
+                Ok(secret) => {
+                    accepted += 1;
+                    assert!(looks_like_jwt(secret.expose_secret()));
+                    let reply: serde_json::Value = serde_json::from_str(&text).expect("JSON");
+                    assert_ne!(reply["status"], "error");
+                    assert_eq!(
+                        reply["accessToken"].as_str().map(str::trim),
+                        Some(secret.expose_secret())
+                    );
+                }
+                Err(err) => {
+                    refused += 1;
+                    assert!(!err.to_string().contains(&token), "{err}");
+                }
+            }
+        }
+        assert!(
+            accepted > 1_000 && refused > 5_000,
+            "{accepted} / {refused}"
+        );
+    }
+
     #[test]
     fn test_capture_body_truncates_long_bodies() {
         let long = "x".repeat(5_000);

@@ -8,10 +8,14 @@
 //! Off (`order_rules_enabled = false`, the default), or in a process that
 //! never booted the chain (the offline replay, unit tests), every entry
 //! passes, as before.
+//!
+//! It also moves the exit watch's two clock times on a special day
+//! ([`exit_times_for`], owner, 2026-12-25), whatever that switch says.
 
 use std::sync::OnceLock;
 
-use tickvault_common::market_hours::installed_order_day;
+use tickvault_common::config::LiveFillExitWatchConfig;
+use tickvault_common::market_hours::{installed_order_day, own_session_on_ist_day};
 use tickvault_common::special_days::{EntryGate, OrderDay, SpecialSessionsConfig};
 
 /// The rules of this process, set once by `live_fill::boot`.
@@ -43,6 +47,38 @@ fn gate_with(
     };
     let day = tickvault_storage::ltt_correction::ist_day_date(ist_day).and_then(order_day);
     EntryGate::for_day(rules, strategy, day)
+}
+
+/// 15:30:00 IST, the close the exit watch's configured times are set against.
+const ORDINARY_CLOSE_SECS: u32 = 55_800;
+const _: () = assert!(ORDINARY_CLOSE_SECS as i64 == super::timing::SESSION_CLOSE_SOD);
+
+/// `config` with its square-off (from which no entry is taken) and last exit
+/// as far before the end of `ist_day`'s own session as they are before 15:30
+/// on an ordinary day. Unchanged on every other day. Cold: once per chain
+/// build and once per day change.
+pub(crate) fn exit_times_for(
+    config: LiveFillExitWatchConfig,
+    ist_day: i64,
+) -> LiveFillExitWatchConfig {
+    let own = u32::try_from(ist_day).ok().and_then(own_session_on_ist_day);
+    exit_times_with(config, own)
+}
+
+/// [`exit_times_for`] over an explicit session `[start, end)`. Pure.
+pub(crate) fn exit_times_with(
+    config: LiveFillExitWatchConfig,
+    own_session: Option<(u32, u32)>,
+) -> LiveFillExitWatchConfig {
+    let Some((_, end)) = own_session else {
+        return config;
+    };
+    let from_end = |secs: u32| end.saturating_sub(ORDINARY_CLOSE_SECS.saturating_sub(secs));
+    LiveFillExitWatchConfig {
+        square_off_secs_of_day_ist: from_end(config.square_off_secs_of_day_ist),
+        last_exit_secs_of_day_ist: from_end(config.last_exit_secs_of_day_ist),
+        ..config
+    }
 }
 
 #[cfg(test)]
@@ -99,6 +135,30 @@ mod tests {
             None
         });
         assert_eq!(asked, chrono::NaiveDate::from_ymd_opt(1970, 1, 1));
+    }
+
+    /// 15:10 and 15:30 become 20 and 0 minutes before the special day's end.
+    #[test]
+    fn test_exit_times_with_counts_back_from_the_special_days_end() {
+        let config = LiveFillExitWatchConfig::default();
+        let times = |own| {
+            let c = exit_times_with(config, own);
+            (c.square_off_secs_of_day_ist, c.last_exit_secs_of_day_ist)
+        };
+        assert_eq!(times(None), (54_600, 55_800));
+        assert_eq!(times(Some((33_300, 45_000))), (43_800, 45_000), "12:30");
+        assert_eq!(times(Some((49_500, 53_100))), (51_900, 53_100), "14:45");
+        assert_eq!(times(Some((64_800, 69_300))), (68_100, 69_300), "19:15");
+        // Nothing else moves.
+        let moved = exit_times_with(config, Some((33_300, 45_000)));
+        assert_eq!(moved.window_secs, config.window_secs);
+    }
+
+    #[test]
+    fn test_exit_times_for_an_ordinary_day_keeps_the_config() {
+        let config = LiveFillExitWatchConfig::default();
+        assert_eq!(exit_times_for(config, 20_594), config);
+        assert_eq!(exit_times_for(config, i64::MIN), config);
     }
 
     /// No test of this crate installs rules, so the chains the other tests

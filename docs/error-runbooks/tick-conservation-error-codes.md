@@ -40,6 +40,16 @@ For a mismatch, an unreadable count or a shortfall within counted losses, the
 check makes at most three reads in total, 120 s apart. QuestDB counts a row
 after its WAL is applied. A `no_rows` baseline settles immediately.
 
+When those reads end with no answer from the database (`count_unreadable`,
+`destination_wal_unverified`, `admissions_changed`, `archive_coverage_unknown`),
+the row is written as it stands and the same three reads are made again every
+10 minutes until they answer or 23:00 IST passes (since 2026-12-24). The answer
+is a second row for that day: the newest row (`order by ts desc`) is the day's
+verdict. A process that stops before the database answers leaves the first row.
+
+A server that died after the close and came back the next day gets the lost
+day's row at its first start, marked `partial`.
+
 ## TICK-CONSERVE-01 — the day did not reconcile
 
 **Severity:** High. **Auto-triage:** No (a data verdict the operator judges).
@@ -79,16 +89,20 @@ only pre-v3 records), or for a gap of 5 s or less. A failed write is a coded
 
 The same daily row carries what the live drain read and could not read:
 `decode_messages`, `decode_packets`, `decode_unreadable`, `decode_cut_short`,
-`decode_skipped`, `decode_bytes_lost`, `decode_size_mismatch`. Reading was
-perfect when all but the first two are 0:
+`decode_skipped`, `decode_bytes_lost`, `decode_size_mismatch`, and for ticks
+read whole that left no row `decode_bad_price`, `decode_bad_time`,
+`decode_not_saved`. Reading was perfect when all but the first two are 0:
 
 `select trading_date_ist, verdict, decode_messages, decode_packets,
 decode_unreadable, decode_cut_short, decode_skipped, decode_bytes_lost,
-decode_size_mismatch from tick_conservation_audit order by ts desc`
+decode_size_mismatch, decode_bad_price, decode_bad_time, decode_not_saved
+from tick_conservation_audit order by ts desc`
 
-They count what this process read of that day up to the check, so a `partial`
-row covers only the part of the day after the restart. Rows from before that
-date are NULL.
+They count the day up to the check. A restart keeps them: the counts are saved
+about once a minute to `data/state/decode-day.counts` and read back at start, so
+a crash loses at most the last minute's counts (a failed save logs
+`STORAGE-GAP-03`, stage `decode_day_save`). Messages re-read from the raw
+recording are not counted. Rows from before that date are NULL.
 
 ## Honest limits
 

@@ -111,6 +111,9 @@ pub enum Finished<M> {
         late_fill_ticks: u32,
         /// Shares the worst case priced beyond the LIMIT, left unfilled.
         beyond_limit_qty: u64,
+        /// A second of the fill window traded, but beyond the LIMIT, so its
+        /// volume was not ours: the price cut the fill, not the volume.
+        beyond_limit_seconds: bool,
     },
     /// The model refused the inputs (for example no traded second at all).
     Refused {
@@ -616,6 +619,17 @@ impl<M> PendingBook<M> {
         // Every second this order prices from is settled (its successor was
         // final when the order became ready); the last one, if not, is past
         // the trigger's candidate or at the horizon, where nothing fills.
+        let last_fill_sec = order
+            .decision_bar
+            .sec
+            .saturating_add(i64::from(slot.window.max(1)));
+        let traded = |seconds: &[SecondBar]| {
+            seconds
+                .iter()
+                .filter(|b| b.sec <= last_fill_sec && b.volume > 0)
+                .count()
+        };
+        let traded_before = traded(&slot.seconds);
         let result = price_held_window(
             &HeldPricing {
                 side: order.side,
@@ -631,6 +645,7 @@ impl<M> PendingBook<M> {
             &mut self.schedule,
         );
         let late_fill_ticks = slot.late_fill_ticks;
+        let beyond_limit_seconds = traded(&slot.seconds) < traded_before;
         slot.seconds.clear();
         slot.gave.clear();
         Some(match result {
@@ -639,6 +654,7 @@ impl<M> PendingBook<M> {
                 summary,
                 late_fill_ticks,
                 beyond_limit_qty,
+                beyond_limit_seconds,
             },
             Err(refusal) => Finished::Refused { order, refusal },
         })
@@ -1914,6 +1930,40 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    /// Nothing filled because every second traded beyond the LIMIT is told
+    /// apart from nothing filled because hardly anything traded.
+    #[test]
+    fn test_regression_finish_tells_a_price_beyond_the_limit_from_thin_volume() {
+        let c = clock();
+        let mut ready = Vec::with_capacity(MAX_PENDING_ORDERS);
+        for (limit, volume, beyond) in [
+            (Some(1), 1_000, true),
+            (None, 1_000, false),
+            (None, 1, false),
+            (Some(1), 0, false),
+        ] {
+            let mut p = PendingBook::<u32>::new(5, 1);
+            let mut o = order(0, 1_000_000);
+            o.limit_paise = limit.unwrap_or(0);
+            p.insert(o).expect("room");
+            for s in 1..=5 {
+                p.on_second(0, sec(DEC + s, volume));
+            }
+            p.collect_ready((DEC + 9) * NS, &c, &mut ready);
+            match p.finish(0) {
+                Some(Finished::Filled {
+                    summary,
+                    beyond_limit_seconds,
+                    ..
+                }) => {
+                    assert_eq!(beyond_limit_seconds, beyond, "{limit:?} {volume}");
+                    assert_eq!(summary.filled_qty > 0, limit.is_none() && volume > 1);
+                }
+                other => panic!("{other:?}"),
+            }
+        }
     }
 
     /// Finding 4 (LF-6b review): a stretch tainted while an order is held,

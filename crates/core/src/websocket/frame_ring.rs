@@ -58,12 +58,15 @@
 //! `notify_one` takes the `Notify`'s waiter lock only while the drain is
 //! parked. Construction: O(capacity), once at boot.
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use concurrent_queue::{ConcurrentQueue, PopError, PushError};
 use tokio::sync::Notify;
+
+use super::frame_ring_wake::{BeforeSleep, WakeGate};
 
 /// The longest spin [`FrameRingReceiver::set_spin_before_park`] accepts.
 /// The spin holds the consumer's thread, so a config typo must not turn it
@@ -95,14 +98,14 @@ struct Shared<T> {
     discard: Mutex<Vec<DiscardHandler<T>>>,
     /// Wakes the consumer.
     notify: Notify,
-    /// Live STRONG senders. Weak senders are not counted.
-    senders: AtomicUsize,
-    /// Set while the consumer busy-polls with `try_recv` and never sleeps
-    /// (owner decision 2026-10-30, "Build it, test live on 2 cores": a
-    /// never-sleeping drain behind a switch, default off). While set,
-    /// `try_send` skips the `Notify` wake. See
-    /// [`FrameRingReceiver::set_busy_polling`] for why no frame can be stranded.
-    busy_polling: AtomicBool,
+    /// The count of STRONG senders, and the flag set while the consumer
+    /// busy-polls with `try_recv` and never sleeps (owner decision 2026-10-30,
+    /// "Build it, test live on 2 cores": a never-sleeping drain behind a
+    /// switch, default off). While it is set, `try_send` skips the `Notify`
+    /// wake. See [`FrameRingReceiver::set_busy_polling`] for why no frame can
+    /// be stranded, and [`super::frame_ring_wake`] for the order of the steps
+    /// around a sleep, which Loom checks.
+    gate: WakeGate,
     /// Test-only: how many times `try_send` called `notify_one`.
     #[cfg(test)]
     notifies: AtomicUsize,
@@ -190,8 +193,7 @@ pub fn frame_ring<T>(capacity: usize) -> (FrameRingSender<T>, FrameRingReceiver<
         // APPROVED: ring construction only. An empty Vec allocates nothing on rings without a discard handler.
         discard: Mutex::new(Vec::new()),
         notify: Notify::new(),
-        senders: AtomicUsize::new(1),
-        busy_polling: AtomicBool::new(false),
+        gate: WakeGate::new(),
         #[cfg(test)]
         notifies: AtomicUsize::new(0),
         #[cfg(test)]
@@ -223,14 +225,11 @@ impl<T> FrameRingSender<T> {
     pub fn try_send(&self, item: T) -> Result<(), FrameRingTrySendError<T>> {
         match self.shared.queue.push((self.discard_tag, item)) {
             Ok(()) => {
-                // SeqCst, not Relaxed: paired with the consumer's SeqCst clear
-                // in `set_busy_polling(false)` (see there). A plain load on
-                // x86, `ldar` on ARM; no read-modify-write either way.
-                if !self.shared.busy_polling.load(Ordering::SeqCst) {
+                self.shared.gate.after_push(|| {
                     #[cfg(test)]
                     self.shared.notifies.fetch_add(1, Ordering::Relaxed);
                     self.shared.notify.notify_one();
-                }
+                });
                 Ok(())
             }
             Err(PushError::Full((_, item))) => Err(FrameRingTrySendError::Full(item)),
@@ -283,7 +282,7 @@ impl<T> FrameRingSender<T> {
 
 impl<T> Clone for FrameRingSender<T> {
     fn clone(&self) -> Self {
-        self.shared.senders.fetch_add(1, Ordering::Relaxed);
+        self.shared.gate.add_sender();
         Self {
             // APPROVED: an Arc count bump on a handle clone, once per socket dial, never per frame.
             discard_tag: self.discard_tag,
@@ -295,10 +294,12 @@ impl<T> Clone for FrameRingSender<T> {
 impl<T> Drop for FrameRingSender<T> {
     fn drop(&mut self) {
         // The last strong sender wakes the consumer so it can see the close.
-        if self.shared.senders.fetch_sub(1, Ordering::AcqRel) == 1 {
-            self.shared.queue.close();
-            self.shared.notify.notify_one();
-        }
+        self.shared.gate.drop_sender(
+            || {
+                self.shared.queue.close();
+            },
+            || self.shared.notify.notify_one(),
+        );
     }
 }
 
@@ -307,27 +308,11 @@ impl<T> FrameRingWeakSender<T> {
     /// (the ring is closing and must not be reopened). O(1) CAS loop.
     #[must_use]
     pub fn upgrade(&self) -> Option<FrameRingSender<T>> {
-        let mut current = self.shared.senders.load(Ordering::Acquire);
-        loop {
-            if current == 0 {
-                return None;
-            }
-            match self.shared.senders.compare_exchange_weak(
-                current,
-                current + 1,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => {
-                    return Some(FrameRingSender {
-                        // APPROVED: an Arc count bump on a handle clone, once per socket dial, never per frame.
-                        discard_tag: self.discard_tag,
-                        shared: Arc::clone(&self.shared),
-                    });
-                }
-                Err(observed) => current = observed,
-            }
-        }
+        self.shared.gate.upgrade_sender().then(|| FrameRingSender {
+            // APPROVED: an Arc count bump on a handle clone, once per socket dial, never per frame.
+            discard_tag: self.discard_tag,
+            shared: Arc::clone(&self.shared),
+        })
     }
 }
 
@@ -415,28 +400,21 @@ impl<T> FrameRingReceiver<T> {
                     return item;
                 }
             }
-            // About to sleep: a busy-poll flag left set would let producers
-            // skip the wake this sleep depends on. Clearing it here (the same
-            // SeqCst clear as `set_busy_polling(false)`) happens before the
-            // re-check below, so `recv` can never hang on it.
-            if self.shared.busy_polling.load(Ordering::Relaxed) {
-                self.set_busy_polling(false);
-            }
+            // About to sleep. `before_sleep` clears a busy-poll flag left set,
+            // registers this waiter, and only then checks the ring again, so
+            // `recv` can never hang on a frame that is already here.
             let notified = self.shared.notify.notified();
             tokio::pin!(notified);
-            // Register BEFORE checking, so a push that lands after the check
-            // wakes this waiter (see the module docs).
-            #[cfg(test)]
-            self.shared.registrations.fetch_add(1, Ordering::Relaxed);
-            notified.as_mut().enable();
-            match self.pop_value() {
-                Ok(item) => return Some(item),
-                Err(PopError::Closed) => return None,
-                Err(PopError::Empty) => {}
-            }
-            if self.shared.senders.load(Ordering::Acquire) == 0 {
-                // Closed: deliver anything pushed just before the last drop.
-                return self.pop_value().ok();
+            let step = self.shared.gate.before_sleep(
+                || {
+                    #[cfg(test)]
+                    self.shared.registrations.fetch_add(1, Ordering::Relaxed);
+                    notified.as_mut().enable();
+                },
+                || self.pop_value(),
+            );
+            if let BeforeSleep::Return(item) = step {
+                return item;
             }
             if self.spin_before_park.is_zero() {
                 notified.await;
@@ -475,7 +453,7 @@ impl<T> FrameRingReceiver<T> {
     /// O(1): one `SeqCst` store.
     // WIRING-EXEMPT: called by the busy-poll drain (owner 2026-10-30, "Build it, test live on 2 cores"), built behind a default-off switch by the core-placement session; since 2026-11-24 (US1-B) `recv`'s short wait also sets the flag through `spin_for_next`.
     pub fn set_busy_polling(&self, on: bool) {
-        self.shared.busy_polling.store(on, Ordering::SeqCst);
+        self.shared.gate.set_busy_polling(on);
     }
 
     /// Sets how long [`Self::recv`] keeps checking an empty ring before it
@@ -502,7 +480,7 @@ impl<T> FrameRingReceiver<T> {
     /// registers, and a caller that returns an item keeps it, so the next
     /// frame's reader also skips the wake. O(spin / check), no allocation.
     fn spin_for_next(&mut self) -> Option<Option<T>> {
-        if !self.shared.busy_polling.load(Ordering::Relaxed) {
+        if !self.is_busy_polling() {
             self.set_busy_polling(true);
         }
         let started = Instant::now();
@@ -564,7 +542,7 @@ impl<T> FrameRingReceiver<T> {
     /// Whether the consumer has declared it busy-polls. One load.
     #[must_use]
     pub fn is_busy_polling(&self) -> bool {
-        self.shared.busy_polling.load(Ordering::Relaxed)
+        self.shared.gate.is_busy_polling()
     }
 
     /// The next item if one is queued now. O(1).
@@ -1080,7 +1058,6 @@ mod tests {
         let (tx, mut rx) = frame_ring::<u32>(16);
         rx.set_busy_polling(true);
         let shared = Arc::clone(&rx.shared);
-        let busy_flag = &shared.busy_polling;
         let counter = Arc::new(CountingWaker(std::sync::atomic::AtomicUsize::new(0)));
         let waker = std::task::Waker::from(Arc::clone(&counter));
         let mut cx = std::task::Context::from_waker(&waker);
@@ -1093,7 +1070,7 @@ mod tests {
             "the parked drain is woken"
         );
         assert_eq!(fut.as_mut().poll(&mut cx), std::task::Poll::Ready(Some(9)));
-        assert!(!busy_flag.load(Ordering::Relaxed), "recv cleared the flag");
+        assert!(!shared.gate.is_busy_polling(), "recv cleared the flag");
     }
 
     proptest::proptest! {
@@ -1154,9 +1131,7 @@ mod tests {
                         if busy {
                             if rx.try_recv().is_some() {
                                 total += 1;
-                            } else if rx.shared.senders.load(Ordering::Acquire) == 0
-                                && rx.is_empty()
-                            {
+                            } else if rx.shared.gate.senders_gone() && rx.is_empty() {
                                 break;
                             } else {
                                 std::hint::spin_loop();
@@ -1219,7 +1194,7 @@ mod tests {
         let mut fut = std::pin::pin!(rx.recv());
         assert!(fut.as_mut().poll(&mut cx).is_pending());
         assert_eq!(shared.registrations.load(Ordering::Relaxed), 1);
-        assert!(!shared.busy_polling.load(Ordering::Relaxed));
+        assert!(!shared.gate.is_busy_polling());
     }
 
     /// The setter caps the spin, so a config typo cannot stall the drain.
@@ -1251,7 +1226,7 @@ mod tests {
             started.elapsed() >= Duration::from_micros(20),
             "it spun for its budget before parking"
         );
-        assert!(!shared.busy_polling.load(Ordering::SeqCst), "flag cleared");
+        assert!(!shared.gate.is_busy_polling(), "flag cleared");
         assert_eq!(shared.registrations.load(Ordering::Relaxed), 1);
         tx.try_send(7).expect("room");
         assert_eq!(counter.0.load(Ordering::SeqCst), 1, "parked drain woken");
@@ -1275,9 +1250,7 @@ mod tests {
                 // still sends, through the ordinary wake (review: an
                 // unbounded wait hung the test).
                 let deadline = std::time::Instant::now() + Duration::from_millis(20);
-                while !watcher.busy_polling.load(Ordering::SeqCst)
-                    && std::time::Instant::now() < deadline
-                {
+                while !watcher.gate.is_busy_polling() && std::time::Instant::now() < deadline {
                     std::hint::spin_loop();
                 }
                 tx.try_send(42).expect("room");

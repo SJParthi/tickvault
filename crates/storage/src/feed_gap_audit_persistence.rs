@@ -52,6 +52,7 @@ use anyhow::{Context, Result};
 use questdb::ingress::{Buffer, ProtocolVersion, Sender, TimestampNanos};
 use tracing::{error, warn};
 
+use crate::audit_spill::{AuditSpill, AuditSpillTable, spill_buffered_rows, spill_when_full};
 use tickvault_common::config::QuestDbConfig;
 use tickvault_common::error_code::ErrorCode;
 use tickvault_common::feed::Feed;
@@ -65,6 +66,9 @@ pub const FEED_GAP_AUDIT_TABLE: &str = "feed_gap_audit";
 pub const DEDUP_KEY_FEED_GAP_AUDIT: &str = "ts, trading_date_ist, feed, ws_type, connection_index";
 
 const QUESTDB_DDL_TIMEOUT_SECS: u64 = 10;
+
+/// This table's disk tier.
+const SPILL_TABLE: AuditSpillTable = AuditSpillTable::FeedGapAudit;
 
 const NANOS_PER_SEC: i64 = 1_000_000_000;
 const NANOS_PER_DAY: i64 = 86_400 * NANOS_PER_SEC;
@@ -279,6 +283,9 @@ pub struct FeedGapAuditWriter {
     sender: Option<Sender>,
     buffer: Buffer,
     pending: usize,
+    /// Disk tier for rows a flush could not send (2026-12-24); `None` in
+    /// `for_test`.
+    spill: Option<AuditSpill>,
 }
 
 impl FeedGapAuditWriter {
@@ -295,6 +302,7 @@ impl FeedGapAuditWriter {
                     sender: Some(s),
                     buffer: b,
                     pending: 0,
+                    spill: Some(AuditSpill::for_table(SPILL_TABLE)),
                 }
             }
             Err(err) => {
@@ -306,6 +314,7 @@ impl FeedGapAuditWriter {
                     sender: None,
                     buffer: Buffer::new(ProtocolVersion::V1),
                     pending: 0,
+                    spill: Some(AuditSpill::for_table(SPILL_TABLE)),
                 }
             }
         }
@@ -319,7 +328,35 @@ impl FeedGapAuditWriter {
             sender: None,
             buffer: Buffer::new(ProtocolVersion::V1),
             pending: 0,
+            spill: None,
         }
+    }
+
+    /// A writer that sends nothing: its rows only ever go to the disk tier,
+    /// whose drain writes them. For a row the live writer had no room for.
+    #[must_use]
+    pub fn disk_only() -> Self {
+        Self {
+            spill: Some(AuditSpill::for_table(SPILL_TABLE)),
+            ..Self::for_test()
+        }
+    }
+
+    /// Moves the buffered rows to disk, so a crash cannot lose them; the drain
+    /// `spawn_supervised_wal_suspension_watcher` starts for every spill table
+    /// writes them once QuestDB answers. `false` when nothing moved: no rows,
+    /// or the disk tier refused them and they are still in memory.
+    ///
+    /// Blocking: one file write and two syncs. Call it off the async worker.
+    pub fn spill_pending(&mut self) -> bool {
+        spill_buffered_rows(self.spill.as_ref(), &mut self.buffer, &mut self.pending)
+    }
+
+    /// Points this writer's disk tier at `dir` (tests).
+    #[cfg(test)]
+    fn with_spill_dir(mut self, dir: &std::path::Path) -> Self {
+        self.spill = Some(AuditSpill::in_dir(SPILL_TABLE, dir.to_path_buf()));
+        self
     }
 
     /// Rows appended but not yet flushed.
@@ -402,11 +439,18 @@ impl FeedGapAuditWriter {
             return Ok(());
         }
         let Some(sender) = self.sender.as_mut() else {
+            let saved = spill_when_full(self.spill.as_ref(), &mut self.buffer, &mut self.pending);
             let dropped = crate::ilp_overflow::discard_if_overflowing(
                 &mut self.buffer,
                 &mut self.pending,
                 FEED_GAP_AUDIT_TABLE,
             );
+            if saved > 0 {
+                anyhow::bail!(
+                    "feed_gap_audit: no ILP sender (QuestDB unreachable); {saved} row(s) moved to the \
+                     disk tier"
+                );
+            }
             if dropped > 0 {
                 anyhow::bail!(
                     "feed_gap_audit: no ILP sender (QuestDB unreachable); {}",
@@ -416,6 +460,13 @@ impl FeedGapAuditWriter {
             anyhow::bail!("feed_gap_audit: no ILP sender (QuestDB unreachable)");
         };
         if let Err(err) = sender.flush(&mut self.buffer) {
+            let saved = spill_when_full(self.spill.as_ref(), &mut self.buffer, &mut self.pending);
+            if saved > 0 {
+                // APPROVED: error path, once per full buffer
+                return Err(anyhow::Error::new(err).context(format!(
+                    "feed_gap_audit ILP flush failed; {saved} row(s) moved to the disk tier"
+                )));
+            }
             let dropped = crate::ilp_overflow::discard_if_overflowing(
                 &mut self.buffer,
                 &mut self.pending,
@@ -433,6 +484,40 @@ impl FeedGapAuditWriter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 2026-12-24: a full buffer goes to the disk tier instead of being
+    /// discarded, and `spill_pending` saves whatever a stopping consumer still
+    /// holds. The files hold the exact rows.
+    #[test]
+    fn test_spill_pending_and_a_full_buffer_put_the_rows_on_disk() {
+        let dir = crate::audit_spill::test_support::TestDir::new();
+        let mut w = FeedGapAuditWriter::for_test();
+        assert!(!w.spill_pending(), "nothing waits");
+        w.append_row(&sample()).expect("append");
+        assert!(!w.spill_pending(), "no disk tier in this writer");
+        assert_eq!(w.pending(), 1, "so the row is still held");
+
+        w.spill = Some(AuditSpill::in_dir(
+            AuditSpillTable::FeedGapAudit,
+            dir.path().to_path_buf(),
+        ));
+        let row = w.buffer.as_bytes().to_vec();
+        assert!(w.flush().is_err(), "no sender");
+        assert_eq!(w.pending(), 1, "below the bound the row waits in memory");
+        w.pending = crate::ilp_overflow::MAX_PENDING_ROWS;
+        let err = w.flush().expect_err("no sender").to_string();
+        assert!(err.contains("moved to the disk tier"), "{err}");
+        assert_eq!(w.pending(), 0);
+
+        w.append_row(&sample()).expect("append");
+        assert!(w.spill_pending());
+        assert_eq!(w.pending(), 0);
+        let files = crate::tick_spill_replay::list_spill_files(dir.path());
+        assert_eq!(files.len(), 2);
+        for file in files {
+            assert_eq!(std::fs::read(file).expect("spill"), row);
+        }
+    }
 
     const DAY_START: i64 = 1_769_990_400_000_000_000;
 
@@ -604,5 +689,72 @@ mod tests {
         w.append_row(&sample()).expect("append");
         assert!(w.flush().is_err());
         assert_eq!(w.pending(), 1, "rows stay buffered on a failed flush");
+    }
+
+    /// A failed flush kept the rows in memory only, so a crash before the next
+    /// try lost them. Now they are on disk, and the drain of a later process
+    /// writes every one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_regression_spill_pending_after_a_failed_flush_survives_a_restart() {
+        use crate::audit_spill::test_support::{OK_204, TestDir, status_server};
+        let dir = TestDir::new();
+        let nobody_listens = QuestDbConfig {
+            host: "127.0.0.1".to_string(),
+            http_port: 1,
+            pg_port: 1,
+            ilp_port: 1,
+        };
+        let mut w = FeedGapAuditWriter::new(&nobody_listens).with_spill_dir(dir.path());
+        assert!(!w.spill_pending(), "no rows, no file");
+        for index in [3, 4] {
+            let mut row = sample();
+            row.connection_index = index;
+            w.append_row(&row).expect("append");
+        }
+        assert!(w.flush().is_err(), "nothing listens");
+        assert_eq!(w.pending(), 2);
+        assert!(w.spill_pending());
+        assert_eq!(w.pending(), 0, "never sent twice by this process");
+        drop(w);
+
+        let files = crate::tick_spill_replay::list_spill_files(dir.path());
+        assert_eq!(files.len(), 1);
+        let body = std::fs::read_to_string(&files[0]).expect("spill file");
+        assert_eq!(body.lines().count(), 2);
+        assert!(body.contains("connection_index=3i") && body.contains("connection_index=4i"));
+
+        let (url, server) = status_server(OK_204, 1);
+        let outcome = crate::audit_spill::drain_audit_spill_dir(
+            dir.path(),
+            SPILL_TABLE,
+            &url,
+            &crate::http_client::build_probe_client(5).expect("client"),
+        )
+        .await;
+        assert_eq!((outcome.files_replayed, outcome.rows_replayed), (1, 2));
+        assert_eq!(server.join().expect("server"), 1);
+        assert!(crate::tick_spill_replay::list_spill_files(dir.path()).is_empty());
+    }
+
+    /// A disk that refuses keeps the rows in memory, and a disk-only writer
+    /// stores a row without a database.
+    #[test]
+    fn test_spill_pending_refused_keeps_the_rows_and_disk_only_needs_no_database() {
+        let dir = crate::audit_spill::test_support::TestDir::new();
+        let blocker = dir.path().join("a-file");
+        std::fs::write(&blocker, b"x").expect("blocker");
+        let mut w = FeedGapAuditWriter::for_test().with_spill_dir(&blocker);
+        w.append_row(&sample()).expect("append");
+        assert!(!w.spill_pending(), "a file is not a folder");
+        assert_eq!(w.pending(), 1);
+
+        let mut w = FeedGapAuditWriter::disk_only().with_spill_dir(&dir.path().join("rows"));
+        assert!(w.sender.is_none(), "it can send nothing");
+        w.append_row(&sample()).expect("append");
+        assert!(w.spill_pending());
+        assert_eq!(
+            crate::tick_spill_replay::list_spill_files(&dir.path().join("rows")).len(),
+            1
+        );
     }
 }

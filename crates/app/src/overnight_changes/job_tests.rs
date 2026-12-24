@@ -244,6 +244,75 @@ fn test_evaluate_without_an_earlier_session_nothing_is_called_clean() {
     assert!(table.is_none());
 }
 
+/// A file of today that was filled from yesterday is never called unchanged,
+/// and the note stops counting once a file of another length replaces it.
+#[test]
+fn test_evaluate_a_filled_contract_file_is_not_compared() {
+    let d = Dir::new("filled");
+    d.contracts(back(1), &[SAIL, NTPC]);
+    d.contracts(today(), &[SAIL, NTPC]);
+    d.shares(back(1), &SHARES);
+    d.shares(today(), &SHARES);
+    let (r, _) = d.evaluate(&Prices::Off);
+    assert_eq!(r.state, OvernightState::Clean, "{}", r.detail);
+    let len = stamp(&contracts_path(&d.0, today())).expect("file").0;
+    let note = serde_json::json!({"bytes": len, "from_day": "2026-12-23",
+        "why": "cut", "received": 1, "added": 39});
+    std::fs::write(
+        d.0.join("dhan-completed-contracts-2026-12-24.json"),
+        note.to_string(),
+    )
+    .expect("note");
+    let (r, _) = d.evaluate(&Prices::Off);
+    assert_eq!(r.state, OvernightState::NotCompared);
+    assert!(r.detail.contains("filled from 2026-12-23"), "{}", r.detail);
+    d.contracts(today(), &[SAIL]);
+    let (r, _) = d.evaluate(&Prices::Off);
+    assert!(!r.detail.contains("filled from"), "{}", r.detail);
+}
+
+/// A build after the close writes over the contract file and its note. The
+/// kept morning file still has its own note, so it is still not compared.
+#[test]
+fn test_regression_completed_note_path_is_kept_with_the_morning_file() {
+    let d = Dir::new("filled-kept");
+    let kept = d.0.join(KEPT_DIR);
+    let note_of = |secs: u32, why: &str| {
+        let len = stamp(&contracts_path(&d.0, today())).expect("file").0;
+        let note = serde_json::json!({"bytes": len, "from_day": "2026-12-23",
+            "why": why, "received": 1, "added": 39})
+        .to_string();
+        let path = crate::dhan_universe::completed_note_path(&d.0, &text(today()));
+        Dir::put(&path, note.as_bytes(), today(), secs);
+    };
+    d.contracts(back(1), &[SAIL, NTPC]);
+    d.contracts(today(), &[SAIL, NTPC]);
+    d.shares(back(1), &SHARES);
+    d.shares(today(), &SHARES);
+    note_of(MORNING, "cut");
+    let look = || {
+        keep_morning_files(&d.0, &kept, &[today(), back(1)]).expect("keep");
+        let (r, _) = evaluate(&Inputs {
+            dir: &d.0,
+            kept: &kept,
+            date: today(),
+            is_session: &weekday,
+            cfg: &OvernightCheckConfig::default(),
+            prices: &Prices::Off,
+            now: at(8, 40),
+        });
+        assert_eq!(r.state, OvernightState::NotCompared, "{}", r.detail);
+        assert!(r.detail.contains("(cut)"), "{}", r.detail);
+    };
+    look();
+    d.contracts_at(today(), EVENING, &[SAIL]);
+    note_of(EVENING, "cut again");
+    look();
+    // Past the look back the kept note goes too.
+    keep_morning_files(&d.0, &kept, &[back(-8)]).expect("keep");
+    assert!(!crate::dhan_universe::completed_note_path(&kept, &text(today())).exists());
+}
+
 /// A missing last session is bridged and said; a damaged one too.
 #[test]
 fn test_evaluate_falls_back_to_an_older_session_and_says_so() {

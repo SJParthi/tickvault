@@ -229,7 +229,10 @@ pub(crate) fn is_parameter_not_found(err: &ApplicationError) -> bool {
 
 /// Fetches a single secret value from SSM Parameter Store.
 ///
-/// Returns the raw string value wrapped in `SecretString`.
+/// Returns the value without surrounding whitespace, wrapped in
+/// `SecretString`; a blank value is an error. The token minter reads the same
+/// parameters by the same rule (2026-12-25): a client id saved with a trailing
+/// newline passed the login and then broke the address of every socket.
 pub(crate) async fn fetch_secret(
     ssm_client: &SsmClient,
     path: &str,
@@ -257,6 +260,8 @@ pub(crate) async fn fetch_secret(
 
     let value = parameter
         .value()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
         .ok_or_else(|| ApplicationError::SecretRetrieval {
             path: path.to_string(),
             source: anyhow::anyhow!("parameter has no value"),
@@ -1155,6 +1160,70 @@ mod tests {
             Err(ApplicationError::SecretRetrieval { .. })
         ));
         fixture.assert_requests(1, 1, &["/nonexistent/secret"]);
+    }
+
+    /// One `fetch_secret` against a local stub that answers with `value`.
+    async fn fetch_stored_value(value: &str) -> Result<SecretString, ApplicationError> {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind ssm stub");
+        let endpoint = format!("http://{}", listener.local_addr().expect("local addr"));
+        let body = serde_json::json!({ "Parameter": { "Value": value } }).to_string();
+        let stub = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("one request");
+            let mut request = vec![0u8; 8192];
+            let _ = stream.read(&mut request).await;
+            let answer = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/x-amz-json-1.1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(answer.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        });
+        let config = aws_sdk_ssm::Config::builder()
+            .endpoint_url(endpoint)
+            .region(aws_sdk_ssm::config::Region::new("ap-south-1"))
+            .behavior_version_latest()
+            .retry_config(aws_sdk_ssm::config::retry::RetryConfig::disabled())
+            .credentials_provider(aws_sdk_ssm::config::Credentials::new(
+                "synthetic-access-key",
+                "synthetic-secret-key",
+                None,
+                None,
+                "unit-test",
+            ))
+            .build();
+        let result = fetch_secret(
+            &SsmClient::from_conf(config),
+            "/tickvault/unit-test/dhan/client-id",
+        )
+        .await;
+        // Never awaited: a client that failed to connect would wait for ever.
+        stub.abort();
+        result
+    }
+
+    /// Regression (24 Dec 2026 audit): a client id saved with a trailing
+    /// newline passed the minter and every login check, then made each socket
+    /// address invalid until a person fixed it.
+    #[tokio::test]
+    async fn test_regression_fetch_secret_trims_and_refuses_a_blank_value() {
+        use secrecy::ExposeSecret as _;
+
+        for stored in ["1106656882\n", " 1106656882\r\n", "1106656882"] {
+            let read = fetch_stored_value(stored).await.expect("a value");
+            assert_eq!(read.expose_secret(), "1106656882", "{stored:?}");
+        }
+        for blank in ["", " ", "\n"] {
+            let err = fetch_stored_value(blank).await.expect_err("blank");
+            assert!(
+                matches!(err, ApplicationError::SecretRetrieval { .. }),
+                "{err}"
+            );
+            assert!(!is_parameter_not_found(&err), "{blank:?} is not absent");
+        }
     }
 
     /// An SSM refusal as the SDK reports it: a coded service error whose AWS

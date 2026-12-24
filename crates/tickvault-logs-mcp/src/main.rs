@@ -12,5 +12,13 @@ fn main() {
     if std::env::args().any(|a| a == "--self-test") {
         std::process::exit(tickvault_logs_mcp::selftest::run(&ctx));
     }
+    // `make doctor` and `make triage-dry-run`, both through the launcher.
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--doctor") {
+        std::process::exit(tickvault_logs_mcp::doctor::run_cli(&ctx, &args));
+    }
+    if args.iter().any(|a| a == "--triage") {
+        std::process::exit(tickvault_logs_mcp::triage::run_cli(&ctx));
+    }
     tickvault_logs_mcp::rpc::run_stdio_loop(&ctx);
 }

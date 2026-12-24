@@ -17,6 +17,7 @@ use tickvault_app::contract_coverage::{
     SentState, note_attempt, note_finished, read_contract_day_record,
 };
 use tickvault_app::coverage_report_boot::spawn_coverage_report_with_clock;
+use tickvault_app::dhan_contract_universe::ContractSelection;
 use tickvault_app::xverify_day_record::{ist_date_now, ist_secs_of_day_now};
 use tickvault_common::config::DhanUniverseConfig;
 use tickvault_common::constants::TICK_PERSIST_END_SECS_OF_DAY_IST;
@@ -171,8 +172,12 @@ async fn test_spawn_coverage_report_writes_a_trading_day_and_skips_the_others() 
     };
     let sent: HashSet<(u64, u8)> = [(5, ExchangeSegment::NseFno.binary_code())].into();
     let (today, now) = (ist_date_now(), ist_secs_of_day_now());
-    note_attempt(&[one], &sent);
-    note_finished(&[one], &sent, &HashSet::new());
+    let chosen = ContractSelection {
+        instruments: vec![one],
+        ..ContractSelection::default()
+    };
+    note_attempt(&chosen, &sent);
+    note_finished(&chosen, &sent, &HashSet::new());
     let record = read_contract_day_record(today).expect("readable");
     if now + 60 < TICK_PERSIST_END_SECS_OF_DAY_IST {
         let record = record.expect("recorded during the day");

@@ -2,7 +2,7 @@
 //! and paper commands out. The engine is a TEST DOUBLE with a fixed script.
 
 use super::*;
-use crate::live_fill::exit_watch::{REASON_NO_STOP, REASON_NOT_CLOSED};
+use crate::live_fill::exit_watch::{REASON_AFTER_SQUARE_OFF, REASON_NO_STOP, REASON_NOT_CLOSED};
 use tickvault_common::config::LiveFillExitWatchConfig;
 
 /// Asks for `script[n]` on its n-th bar, and for `on_tick` once when a tick
@@ -172,6 +172,33 @@ fn test_a_stop_that_fills_short_is_sent_again_until_closed_and_exit_counters_cou
     assert_eq!(c.exit_counters().map(|n| n.resends), Some(2));
 }
 
+/// Regression: a first exit whose every second traded beyond its limit was
+/// read as "too little volume", so the next one ran the full 60 s window
+/// instead of 15 s. One share a second is ours, so the window length shows in
+/// what each exit fills.
+#[test]
+fn test_regression_an_exit_the_price_ran_away_from_keeps_the_short_window() {
+    let e = PlannedEngine {
+        script: vec![Some(entry(40, 95.0))],
+        ..PlannedEngine::default()
+    };
+    let mut c = watched(e, Some(on()));
+    let mut f = Feed::new();
+    // The stop is touched at 94 (limit 84.60), then it all trades at 80.
+    let price = |s: i64| match s - OPEN {
+        ..80 => 100.0,
+        80 => 94.0,
+        _ => 80.0,
+    };
+    f.drive(&mut c, (OPEN, OPEN + 81, 0), price, 1_000);
+    f.drive(&mut c, (OPEN + 81, OPEN + 170, 3), price, 4);
+    let x = exits(&f);
+    assert_eq!(
+        x.iter().map(|x| (x.qty, x.filled_qty)).collect::<Vec<_>>(),
+        vec![(40, 0), (40, 15), (25, 15), (10, 10)]
+    );
+}
+
 /// The runtime booked none of the exit: the chain hears it and sends again.
 #[test]
 fn test_an_exit_the_runtime_gave_up_is_sent_again() {
@@ -192,6 +219,7 @@ fn test_an_exit_the_runtime_gave_up_is_sent_again() {
             expected_shares: if x.exit { -10 } else { 10 },
             runtime_net_shares: 10,
             runtime_before_shares: None,
+            booked_avg_paise: None,
         });
     }
     f.drive(&mut c, (OPEN + 100, OPEN + 110, 3), drops, 1_000);
@@ -221,6 +249,7 @@ fn test_regression_a_report_about_no_order_does_not_answer_the_waiting_exit() {
         expected_shares,
         runtime_net_shares: 10,
         runtime_before_shares: None,
+        booked_avg_paise: None,
     };
     // The entry was booked; its exit waits; then the owner's close speaks.
     c.on_position_report(&report(Some(1), 10));
@@ -343,6 +372,42 @@ fn test_square_off_and_a_position_that_never_closes_is_written_down() {
     assert_eq!(executions(&f.out).iter().filter(|x| !x.exit).count(), 1);
 }
 
+/// Scope lock 2026-12-25, row 15: on a session that ends at 09:36:40 the
+/// configured 15:10 and 15:30 become 09:16:40 and 09:36:40. A trade opened
+/// before then is squared off, and an entry after it is refused. On an
+/// ordinary day (the control) it stays open and the entry goes out.
+#[test]
+fn test_regression_set_times_squares_off_before_a_special_days_own_end() {
+    use crate::live_fill::special_day_gate::exit_times_with;
+    let end = u32::try_from(OPEN + 1_300 - DAY).expect("fits");
+    let second = OrderIntent {
+        intent_id: 3,
+        ..entry(1, 95.0)
+    };
+    for own in [Some((33_300, end)), None] {
+        let e = PlannedEngine {
+            script: vec![Some(entry(10, 95.0)), None, Some(second)],
+            ..PlannedEngine::default()
+        };
+        let mut c = watched(e, Some(on()));
+        c.exits.set_times(|config| exit_times_with(config, own));
+        let mut f = Feed::new();
+        f.drive(&mut c, (OPEN, OPEN + 260, 3), |_| 100.0, 1_000);
+        let entries = executions(&f.out).iter().filter(|x| !x.exit).count();
+        let late = events(&f.out)
+            .iter()
+            .any(|e| e.2.as_deref() == Some(REASON_AFTER_SQUARE_OFF));
+        if own.is_some() {
+            assert_eq!(kinds(&f), vec![LiveOrderEventKind::SquareOff]);
+            assert_eq!(exits(&f).iter().map(|x| x.filled_qty).sum::<i64>(), 10);
+            assert_eq!((entries, late), (1, true));
+        } else {
+            assert!(exits(&f).is_empty());
+            assert_eq!((entries, late), (2, false));
+        }
+    }
+}
+
 #[test]
 fn test_an_entry_with_no_stop_is_refused_and_a_recipe_rule_it_cannot_read_stops_the_chain() {
     let e = PlannedEngine {
@@ -425,6 +490,7 @@ fn test_a_strategy_exit_overlapping_the_stop_never_starts_an_exit_the_other_way(
             expected_shares: signed,
             runtime_net_shares: held,
             runtime_before_shares: None,
+            booked_avg_paise: None,
         });
     }
     let before = f.out.len();

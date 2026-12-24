@@ -51,6 +51,14 @@
 //! `nse_calendar`, so the instance-start firing no longer waits for the
 //! marker. The marker check stays for a holiday the list does not know.)*
 //!
+//! **Pinned version (2026-12-25, operator Quote 69 row 11).** An install from a
+//! release tag writes its commit to `/tickvault/<env>/deploy/pinned-git-sha`
+//! and stays until the owner deploys main by hand, which writes `none`. While
+//! a commit is stored the mismatch is what the owner chose, so no metric is
+//! published (the 24h alarm must not call it stale) and nothing is dispatched.
+//! The 08:50 run says so once a day. An unreadable note is no pin; the deploy
+//! workflow reads it again and refuses.
+//!
 //! Behavior-parity ledger (deliberate deviations from the legacy runtime):
 //! * env vars are read PER INVOCATION (the legacy runtime read them at module import;
 //!   Lambda cold-starts per config change so both see current values).
@@ -89,6 +97,11 @@ const DEFAULT_BINARY_SHA_PARAM: &str = "/tickvault/prod/deploy/binary-git-sha";
 /// The mirror may therefore be an ancestor of a correctly deployed binary;
 /// it must never authorize a deploy from inequality alone.
 const DEFAULT_DESIRED_SHA_PARAM: &str = "/tickvault/prod/deploy/desired-git-sha";
+/// The commit the owner installed from a release tag, or `none`.
+const DEFAULT_PINNED_SHA_PARAM: &str = "/tickvault/prod/deploy/pinned-git-sha";
+/// The 08:50 IST schedule's `window` (deploy-watchdog-lambda.tf): the one run
+/// of the day that reports a pinned version.
+const PINNED_NOTICE_WINDOW: &str = "pre-market";
 
 /// B9 deploy provenance metric identity — legacy parity
 /// (`_MISMATCH_METRIC_*`). PutMetricData is called DIRECTLY (bypasses the
@@ -622,6 +635,26 @@ fn verified_behind_alert(
     (subject, message)
 }
 
+/// The one daily message while a version is pinned and main has moved on;
+/// `None` for every other run of the day.
+fn pinned_notice(
+    window: &str,
+    pinned: Option<&str>,
+    desired: Option<&str>,
+) -> Option<(String, String)> {
+    if window != PINNED_NOTICE_WINDOW {
+        return None;
+    }
+    let message = format!(
+        "📌 The server stays on version {}, which you installed on purpose. \
+         Newer code ({}) is ready and is NOT installed by itself. \
+         To move to it, run AWS Control with the action deploy.",
+        short8(pinned),
+        short8(desired),
+    );
+    Some(("Version pinned by you - not updated".to_string(), message))
+}
+
 /// The watchdog acts only on a regular NSE trading day (2026-11-07). Returns
 /// the result JSON to send when `now_utc` falls on a weekend, an NSE holiday
 /// or a Muhurat date (`nse_calendar`), `None` on a trading day. Pure.
@@ -745,9 +778,15 @@ pub async fn handle(event: Value) -> Result<Value, lambda_runtime::Error> {
     // the 24h mismatch metric and the ground-truth box-binary staleness
     // check below.
     let binary = read_sha_param(&ssm, &binary_sha_param).await;
+    let pinned_sha_param =
+        std::env::var("PINNED_SHA_PARAM").unwrap_or_else(|_| DEFAULT_PINNED_SHA_PARAM.to_string());
+    let pinned = read_sha_param(&ssm, &pinned_sha_param).await;
     // B9 deploy provenance: sample binary-vs-main drift on every fire (the
-    // 24h alarm needs samples; a None value is silently skipped).
-    publish_binary_mismatch_metric(&cw, binary.as_deref(), desired.as_deref()).await;
+    // 24h alarm needs samples; a None value is silently skipped). Not while
+    // the owner pinned the version: that mismatch is his choice.
+    if pinned.is_none() {
+        publish_binary_mismatch_metric(&cw, binary.as_deref(), desired.as_deref()).await;
+    }
     // Wave-26: deployed_sha is diagnostic-only (ancestry authorizes dispatch).
     // When GitHub just failed to answer desired_sha, skip this extra 10s
     // GitHub round-trip so the invocation never burns timeout budget on a dead
@@ -814,6 +853,33 @@ pub async fn handle(event: Value) -> Result<Value, lambda_runtime::Error> {
             "desired_source": desired_source,
             "dispatched": false,
             "skipped": comparison.relation.as_str(),
+        }));
+    }
+
+    // Quote 69 row 11: a version the owner installed from a tag stays.
+    if pinned.is_some() {
+        info!(
+            window,
+            pinned = %short8(pinned.as_deref()),
+            desired = %short8(desired.as_deref()),
+            "version pinned by the owner: not redeployed"
+        );
+        if let Some((subject, message)) =
+            pinned_notice(&window, pinned.as_deref(), desired.as_deref())
+        {
+            publish(&sns, &alerts_topic_arn, &subject, &message).await;
+        }
+        return Ok(json!({
+            "window": window,
+            "stale": true,
+            "github_stale": github_stale,
+            "binary_stale": binary_stale,
+            "relation": comparison.relation.as_str(),
+            "verification_reason": comparison.reason,
+            "comparison_http_status": comparison.http_status,
+            "desired_source": desired_source,
+            "dispatched": false,
+            "skipped": "pinned",
         }));
     }
 
@@ -1115,6 +1181,52 @@ mod tests {
             "the holiday-stop marker must be read and honoured before the dispatch"
         );
         assert!(body.contains("std::env::var(\"HOLIDAY_STOP_PARAM\")"));
+    }
+
+    /// Quote 69 row 11: a version installed from a tag is left alone. Source
+    /// scan of `handle` (its GitHub reads cannot run here): the pin is read
+    /// before the metric, which it silences, and returns before any dispatch.
+    #[test]
+    fn handle_leaves_a_pinned_version_and_says_so() {
+        let src = include_str!("deploy_watchdog.rs");
+        let handle = &src[src.find("pub async fn handle(").unwrap()..];
+        let handle = &handle[..handle.find("\n}\n").unwrap()];
+        let at = |needle: &str| handle.find(needle).unwrap_or_else(|| panic!("`{needle}`"));
+        let read = at("let pinned = read_sha_param(&ssm, &pinned_sha_param).await;");
+        let metric =
+            at("if pinned.is_none() {\n        publish_binary_mismatch_metric(&cw, binary");
+        let stale = at("if !stale {");
+        let held = at("if pinned.is_some() {");
+        let skipped = at("\"skipped\": \"pinned\"");
+        let dispatch = at("let dispatched = dispatch_deploy(");
+        assert!(read < metric && metric < stale && stale < held);
+        assert!(held < skipped && skipped < dispatch);
+        assert_eq!(handle.matches("publish_binary_mismatch_metric(").count(), 1);
+        assert!(
+            !handle[held..skipped].contains("dispatch_deploy("),
+            "the pinned branch must not dispatch"
+        );
+        assert!(handle.contains("std::env::var(\"PINNED_SHA_PARAM\")"));
+        // What a hand-started deploy of main stores is no pin.
+        assert_eq!(validated_full_sha(Some("none")), None);
+        assert_ne!(DEFAULT_PINNED_SHA_PARAM, DEFAULT_BINARY_SHA_PARAM);
+    }
+
+    /// Three runs a day see the pin; one of them says so.
+    #[test]
+    fn test_pinned_notice_is_sent_by_the_morning_run_only() {
+        let (pin, main) = (full_sha("aaaaaaa1"), full_sha("bbbbbbb2"));
+        for window in ["instance-start", "post-market", "unknown"] {
+            assert!(pinned_notice(window, Some(&pin), Some(&main)).is_none());
+        }
+        let (subject, message) =
+            pinned_notice(PINNED_NOTICE_WINDOW, Some(&pin), Some(&main)).expect("one a day");
+        assert!(subject.is_ascii() && subject.contains("pinned"));
+        for part in ["aaaaaaa1", "bbbbbbb2", "NOT installed by itself"] {
+            assert!(message.contains(part), "{message}");
+        }
+        let tf = include_str!("../../../deploy/aws/terraform/deploy-watchdog-lambda.tf");
+        assert!(tf.contains(&format!("window = \"{PINNED_NOTICE_WINDOW}\"")));
     }
 
     #[test]

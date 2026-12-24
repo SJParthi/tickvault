@@ -189,6 +189,7 @@ fn sealed_bodies(csv: &str, rows: u64) -> Bodies {
         }],
         no_rows: Vec::new(),
         no_table: Vec::new(),
+        quarantined: Vec::new(),
     };
     let body = serde_json::to_vec(&seal).expect("json");
     Arc::new(Mutex::new(HashMap::from([
@@ -238,6 +239,78 @@ async fn test_seal_day_again_with_the_same_rows_writes_nothing() {
     let out = r.records.seal_day(day(), true, &go).await.expect("seal");
     assert_eq!(out, SealOutcome::Unchanged { complete: true });
     assert!(r.uploads.lock().expect("uploads").is_empty());
+}
+
+/// Regression (2026-12-24 audit): rows QuestDB refused for good sat only in a
+/// local quarantine folder while the day's seal said `complete`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_regression_seal_day_copies_refused_rows_and_is_not_complete() {
+    const NOON_IST: i64 = 1_798_093_800; // 2026-12-24 12:00 IST
+    let name = |secs: i64| {
+        format!(
+            "{:020}-7-0000000001-1.ilp.rejected-lines",
+            secs * 1_000_000_000
+        )
+    };
+    let bodies = sealed_bodies(ORDERS, 2);
+    let mut r = rig(qdb(ORDERS, 2, vec![]), Arc::clone(&bodies)).await;
+    let dir = r.records.spill_base.join("order_audit").join("quarantine");
+    std::fs::create_dir_all(&dir).expect("dir");
+    // A file of the day before changes nothing for this day.
+    std::fs::write(dir.join(name(NOON_IST - 86_400)), b"old\n").expect("file");
+    let out = r.records.seal_day(day(), true, &go).await.expect("seal");
+    assert_eq!(out, SealOutcome::Unchanged { complete: true });
+    assert!(r.uploads.lock().expect("uploads").is_empty());
+    // One of the day itself: copied, named by the next seal. The outcome says
+    // nothing waits, so the evening loop does not try again.
+    let refused = b"order_audit,feed=dhan bad\n";
+    std::fs::write(dir.join(name(NOON_IST)), refused).expect("file");
+    let out = r.records.seal_day(day(), true, &go).await.expect("seal");
+    assert_eq!(
+        out,
+        SealOutcome::Sealed {
+            key: "order-records/2026-12-24/seal-2.json".to_string(),
+            rows: 2,
+            complete: true
+        }
+    );
+    let copy = format!(
+        "order-records/2026-12-24/quarantine/order_audit/{}.sha-{}",
+        name(NOON_IST),
+        sha(refused).0
+    );
+    assert_eq!(uploaded(&r, &copy), 1);
+    assert_eq!(uploaded(&r, "/quarantine/"), 1, "only the day's file");
+    assert!(dir.join(name(NOON_IST)).is_file(), "the local file stays");
+    // What the seal itself says. The stub keeps no upload body, so the same
+    // seal is built from the day's first one and read back through a new box
+    // whose disk has no quarantine folder: the refused rows stay listed.
+    let first = stub_key("order-records/2026-12-24/seal-1.json");
+    let mut seal: DaySeal =
+        serde_json::from_slice(&bodies.lock().expect("bodies")[&first]).expect("seal-1");
+    seal.complete = false;
+    seal.quarantined
+        .push(crate::partition_archive::order_records::QuarantinedFile {
+            table: "order_audit".to_string(),
+            key: copy,
+            bytes: u64::try_from(refused.len()).expect("len"),
+            sha256_hex: sha(refused).0,
+        });
+    let body = serde_json::to_vec_pretty(&seal).expect("json");
+    bodies
+        .lock()
+        .expect("bodies")
+        .insert(stub_key("order-records/2026-12-24/seal-2.json"), body);
+    let mut fresh = rig(qdb(ORDERS, 2, vec![]), bodies).await;
+    let out = fresh.records.seal_day(day(), true, &go).await;
+    assert_eq!(
+        out.expect("seal"),
+        SealOutcome::Unchanged { complete: true }
+    );
+    assert!(
+        fresh.uploads.lock().expect("uploads").is_empty(),
+        "never replaced by a seal that says complete"
+    );
 }
 
 /// A row added after the seal gives the next seal number; the first stays.
@@ -362,7 +435,7 @@ async fn test_seal_day_with_no_rows_is_sealed_only_on_a_session_day() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_backup_state_is_found_again_by_latest_state_backup() {
     let mut r = rig(qdb(ORDERS, 2, vec![]), no_bodies()).await;
-    let none = r.records.latest_state_backup(day(), 3).await;
+    let none = r.records.latest_state_backup(day(), 86_400, 3).await;
     assert_eq!(none.expect("list"), None);
     let first = r
         .records
@@ -376,13 +449,18 @@ async fn test_backup_state_is_found_again_by_latest_state_backup() {
         .await
         .expect("copy");
     let next = NaiveDate::from_ymd_opt(2026, 12, 26).expect("date");
-    let latest = r.records.latest_state_backup(next, 3).await.expect("list");
-    assert_eq!(latest, Some(second), "the newest, two days back");
+    let latest = r.records.latest_state_backup(next, 0, 3).await;
     assert_eq!(
-        r.records.latest_state_backup(next, 1).await.expect("list"),
-        None,
-        "outside the look-back"
+        latest.expect("list"),
+        Some(second),
+        "the newest, two days back"
     );
+    let outside = r.records.latest_state_backup(next, 0, 1).await;
+    assert_eq!(outside.expect("list"), None, "outside the look-back");
+    // Regression (2026-12-24): a new box's own empty book, copied from 15:00
+    // on, was named as the last good copy.
+    let before = r.records.latest_state_backup(day(), 15 * 3_600, 3).await;
+    assert_eq!(before.expect("list"), Some(first));
 }
 
 /// QuestDB refuses the audit table's DDL (a new box still starting): the book

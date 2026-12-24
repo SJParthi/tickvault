@@ -102,13 +102,22 @@ pub fn muhurat_exit_window(ist_epoch_secs: i64) -> Option<(u32, u32)> {
 }
 
 /// [`is_mid_session_exit_in`] for an IST epoch second, with that date's
-/// Muhurat session from the calendar. The calendar is asked only outside the
-/// regular window.
+/// Muhurat session from the calendar. A special day whose session ends before
+/// 15:30 IST has that session alone (owner, 2026-12-25): its last bars are
+/// complete from its own end, so an exit after it writes them.
 #[must_use]
 pub fn is_mid_session_exit_at(ist_epoch_secs: i64) -> bool {
     let secs_of_day = ist_epoch_secs
         .rem_euclid(i64::from(SECONDS_PER_DAY))
         .unsigned_abs();
+    let own = u32::try_from(ist_epoch_secs.div_euclid(i64::from(SECONDS_PER_DAY)))
+        .ok()
+        .and_then(tickvault_common::market_hours::own_session_on_ist_day);
+    if let Some((start, end)) = own
+        && end < TICK_PERSIST_END_SECS_OF_DAY_IST
+    {
+        return secs_of_day >= u64::from(start) && secs_of_day < u64::from(end);
+    }
     super::is_mid_session_exit(secs_of_day)
         || is_mid_session_exit_in(secs_of_day, muhurat_exit_window(ist_epoch_secs))
 }

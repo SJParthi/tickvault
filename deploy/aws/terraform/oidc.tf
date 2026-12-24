@@ -153,9 +153,15 @@ resource "aws_iam_role_policy" "github_deploy" {
         # records the deployed binary's git SHA to this one parameter.
         # Read back by the operator-portal footer + the deploy-watchdog
         # binary-vs-main mismatch metric. Scoped to exactly this ARN.
-        Effect   = "Allow"
-        Action   = ["ssm:PutParameter"]
-        Resource = "arn:aws:ssm:${var.aws_region}:${data.aws_caller_identity.current.account_id}:parameter/tickvault/${var.environment}/deploy/binary-git-sha"
+        Effect = "Allow"
+        Action = ["ssm:PutParameter"]
+        # Quote 69: plus the commit a tag install pins (row 11), and the
+        # stopped-by-owner note aws-control.yml stores and clears (row 10).
+        Resource = [
+          "arn:aws:ssm:${var.aws_region}:${data.aws_caller_identity.current.account_id}:parameter/tickvault/${var.environment}/deploy/binary-git-sha",
+          "arn:aws:ssm:${var.aws_region}:${data.aws_caller_identity.current.account_id}:parameter/tickvault/${var.environment}/deploy/pinned-git-sha",
+          "arn:aws:ssm:${var.aws_region}:${data.aws_caller_identity.current.account_id}:parameter/tickvault-guard/${var.environment}/owner-stop-day",
+        ]
       },
       {
         # 2026-09-02: the SSM MIRROR of main HEAD, written every 30 minutes by
@@ -182,11 +188,18 @@ resource "aws_iam_role_policy" "github_deploy" {
         # false page. Read-only, scoped to exactly that one parameter.
         # Audit PR30 (2026-09-27): plus the budget-stop latch, read the same
         # way so the self-start never undoes a budget stop.
+        # 2026-12-24: plus the drain hold and the keep-alive, read before
+        # deploy-aws stops a box it started, as every stop Lambda reads them.
         Effect = "Allow"
         Action = ["ssm:GetParameter"]
         Resource = [
           "arn:aws:ssm:${var.aws_region}:${data.aws_caller_identity.current.account_id}:parameter/tickvault/${var.environment}/holiday-stop-date",
           "arn:aws:ssm:${var.aws_region}:${data.aws_caller_identity.current.account_id}:parameter/tickvault-guard/${var.environment}/budget-stop-month",
+          "arn:aws:ssm:${var.aws_region}:${data.aws_caller_identity.current.account_id}:parameter/tickvault/${var.environment}/drain-hold",
+          "arn:aws:ssm:${var.aws_region}:${data.aws_caller_identity.current.account_id}:parameter/tickvault/${var.environment}/keep-alive-until",
+          # Quote 69 rows 10 and 11: read by the autopilot and by deploy-aws.
+          "arn:aws:ssm:${var.aws_region}:${data.aws_caller_identity.current.account_id}:parameter/tickvault-guard/${var.environment}/owner-stop-day",
+          "arn:aws:ssm:${var.aws_region}:${data.aws_caller_identity.current.account_id}:parameter/tickvault/${var.environment}/deploy/pinned-git-sha",
         ]
       },
       {

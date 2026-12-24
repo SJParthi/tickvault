@@ -2,7 +2,7 @@
 //! references the canonical Dhan IP API paths + SSM secret paths.
 //!
 //! Without this guard, someone renaming the SSM parameter path in
-//! `aws-seed-ssm-parameters.sh` would silently break the IP
+//! `tv_secrets` would silently break the IP
 //! registration script, and the operator would only discover this at
 //! 09:00 IST on go-live day when orders start getting rejected by
 //! the exchange.
@@ -61,23 +61,24 @@ fn test_register_dhan_ip_script_uses_canonical_endpoints() {
 #[test]
 fn test_register_dhan_ip_script_uses_canonical_credential_sources() {
     let body = read("scripts/register-dhan-ip.sh");
-    let seed_body = read("scripts/aws-seed-ssm-parameters.sh");
+    let seed_body = read("crates/app/src/bin/tv_secrets.rs");
 
     // The script reads ONE SSM secret — client-id. It MUST match the
-    // path declared in scripts/aws-seed-ssm-parameters.sh. If someone
+    // name `tv_secrets seed` writes. If someone
     // renames the SSM path in either file but not the other, the
     // script will get "ParameterNotFound" at runtime.
     let client_id_path = "/tickvault/${ENVIRONMENT}/dhan/client-id";
     assert!(
-        seed_body.contains(client_id_path),
-        "Z+ L3 RECONCILE ratchet: SSM path '{client_id_path}' not declared in \
-         scripts/aws-seed-ssm-parameters.sh. Seeding workflow is out of sync \
+        seed_body.contains("\"dhan/client-id\"")
+            && seed_body.contains("\"/tickvault/{environment}/{name}\""),
+        "Z+ L3 RECONCILE ratchet: SSM path '{client_id_path}' is not what \
+         crates/app/src/bin/tv_secrets.rs writes. Seeding is out of sync \
          with register-dhan-ip.sh."
     );
     assert!(
         body.contains(client_id_path),
         "Z+ L3 RECONCILE ratchet: register-dhan-ip.sh's SSM_CLIENT_ID_PATH \
-         default does not match the canonical path used by aws-seed-ssm-parameters.sh"
+         default does not match the path `tv_secrets seed` writes"
     );
 
     // The Dhan JWT is NOT in SSM — it's the app's runtime cache. The

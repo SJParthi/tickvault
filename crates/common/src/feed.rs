@@ -77,14 +77,19 @@ impl Feed {
         Self::ALL.iter().copied().find(|f| f.as_str() == name)
     }
 
-    /// Whether this feed may be toggled at runtime. Dhan is
-    /// runtime-toggleable as of PR-E (2026-06-21, operator-authorized — see
-    /// `websocket-connection-scope-lock.md` "DHAN RUNTIME-TOGGLE AUTHORIZED").
-    /// The Dhan *disable* direction is additionally safety-gated (orders-live) in
-    /// the handler via `FeedRuntimeState::can_disable_dhan`.
+    /// Whether this feed can be switched on or off while the app runs.
+    ///
+    /// `false` for every feed (corrected 2026-12-24). It said `true` from
+    /// 2026-06-21, but the sockets never read the flag it stood for, so
+    /// `POST /api/feeds/{feed}` answers 409 for both feeds and a page that
+    /// drew a switch from this offered one the server refuses. A feed changes
+    /// by configuration and a restart. Return `true` for a feed only in the
+    /// change that makes its sockets follow the flag.
     #[must_use]
     pub const fn is_runtime_toggleable(self) -> bool {
-        matches!(self, Self::Dhan | Self::Truedata)
+        match self {
+            Self::Dhan | Self::Truedata => false,
+        }
     }
 
     /// True for lanes whose LIVE-WS transport was RETIRED by operator
@@ -163,12 +168,12 @@ mod tests {
     }
 
     #[test]
-    fn test_both_feeds_runtime_toggleable() {
+    fn test_no_feed_is_runtime_toggleable_while_the_server_refuses_the_switch() {
         for &feed in Feed::ALL {
             let name = feed.as_str();
             assert!(
-                feed.is_runtime_toggleable(),
-                "{name} must be toggleable (PR-E)"
+                !feed.is_runtime_toggleable(),
+                "{name}: no socket reads a runtime flag, so no page may offer a switch"
             );
         }
     }

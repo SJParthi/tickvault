@@ -516,7 +516,7 @@ fn now_ist_nanos() -> i64 {
         .saturating_add(IST_UTC_OFFSET_NANOS)
 }
 
-fn ist_midnight_nanos(ist_nanos: i64) -> i64 {
+pub(crate) fn ist_midnight_nanos(ist_nanos: i64) -> i64 {
     ist_nanos.saturating_sub(ist_nanos.rem_euclid(NANOS_PER_DAY))
 }
 
@@ -669,7 +669,8 @@ pub(crate) fn risk_halt_change_row(
     row
 }
 
-fn base_row(dry_run: bool, feed: &'static str) -> OrderAuditRow {
+/// An `order_audit` row of this moment with nothing filled in yet.
+pub(crate) fn base_row(dry_run: bool, feed: &'static str) -> OrderAuditRow {
     let ts = now_ist_nanos();
     OrderAuditRow {
         ts_ist_nanos: ts,
@@ -926,6 +927,7 @@ pub(crate) async fn run_order_side_consumer(
                     unrealized_pnl: unrealized,
                     mode: if wiring.dry_run { "paper" } else { "live" },
                     feed: wiring.feed,
+                    open_positions: None,
                 };
                 let mut eod_flushed = false;
                 match pnl_writer.append_pnl_audit_row(&eod_row) {

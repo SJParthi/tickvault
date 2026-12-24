@@ -2207,7 +2207,9 @@ fn receipt_ist_nanos(received_at_nanos: i64) -> i64 {
 
 /// `true` when the packet's `day_close` is TODAY's official close and no
 /// longer yesterday's: received at or after 15:40 IST, when the closing auction
-/// is over, with the last price equal to it.
+/// is over, with the last price equal to it. On a special day whose session
+/// ends before 15:30 or starts after it, that session's own end stands in for
+/// 15:40 (owner, 2026-12-25).
 ///
 /// After the close Dhan writes the official close into BOTH fields. MEASURED
 /// on 2026-12-22, 23 and 24: the first such packet came at 15:41:07 IST or
@@ -2220,12 +2222,19 @@ fn receipt_ist_nanos(received_at_nanos: i64) -> i64 {
 /// whose first packet of an instrument already matches has none to keep.
 ///
 /// # Complexity
-/// O(1): one integer compare on almost every tick, no allocation.
+/// O(1): one integer compare on almost every tick, else one atomic load more;
+/// no allocation.
 #[inline]
-pub(crate) fn close_field_is_todays(tick: &ParsedTick) -> bool {
-    tick.last_traded_price.to_bits() == tick.day_close.to_bits()
-        && (receipt_ist_nanos(tick.received_at_nanos) / 1_000_000_000) % 86_400
-            >= i64::from(CAS_WINDOW_CLOSE_SECS_OF_DAY_IST)
+pub fn close_field_is_todays(tick: &ParsedTick) -> bool {
+    if tick.last_traded_price.to_bits() != tick.day_close.to_bits() {
+        return false;
+    }
+    let receipt = receipt_ist_nanos(tick.received_at_nanos) / 1_000_000_000;
+    let own = u32::try_from(receipt / 86_400)
+        .ok()
+        .and_then(tickvault_common::market_hours::own_session_on_ist_day);
+    let over = own.map_or(CAS_WINDOW_CLOSE_SECS_OF_DAY_IST, |(_, end)| end);
+    receipt % 86_400 >= i64::from(over)
 }
 
 /// Builds the state of a bucket being opened by `tick`.

@@ -105,7 +105,7 @@
 # ---------------------------------------------------------------------------
 resource "aws_cloudwatch_metric_alarm" "boot_heartbeat_missing" {
   alarm_name        = "tv-${var.environment}-boot-heartbeat-missing"
-  alarm_description = "App boot heartbeat ABSENT — the dedicated boot-completed signal (tv_boot_completed, set to 1 by crates/app/src/main.rs only when a full boot finishes) has not been published. The 08:30 IST start brought up the instance but the app HUNG or never finished booting (wedged Docker, CSV-build outage, OOM during build). systemd TimeoutStartSec=infinity (PR #1275) means systemd will NOT restart it — operator action needed. See daily-universe-scope-expansion-2026-05-27.md §19. Check: SSM -> the box -> 'systemctl status tickvault' + 'docker ps' + the instrument-CSV-fetch logs (INSTR-FETCH-*)."
+  alarm_description = "App boot heartbeat ABSENT — the dedicated boot-completed signal (tv_boot_completed, set to 1 by crates/app/src/main.rs only when a full boot finishes) has not been published. The 08:30 IST start brought up the instance but the app HUNG or never finished booting (wedged Docker, CSV-build outage, OOM during build). A start that makes no progress for 15 minutes ends itself and systemd starts it again (up to 2 hours during the database table steps), so this page means no start has finished yet. See daily-universe-scope-expansion-2026-05-27.md §19. Check: SSM -> the box -> 'systemctl status tickvault' + 'docker ps' + the instrument-CSV-fetch logs (INSTR-FETCH-*)."
 
   comparison_operator = "LessThanThreshold"
   evaluation_periods  = 2 # two missing 60s periods = ~2 min absent before paging

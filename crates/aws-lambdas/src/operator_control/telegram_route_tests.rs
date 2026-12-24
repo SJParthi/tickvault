@@ -455,6 +455,49 @@ fn test_w32_a5_05_aws_shell_load_param_trims_whitespace_and_blank_fails_closed()
         });
 }
 
+/// 2026-12-24: the container that still holds the old key reads the parameter
+/// again, once its copy is a few seconds old, and keeps what it read.
+#[test]
+fn test_regression_aws_shell_newer_control_secret_rereads_only_an_aged_copy() {
+    use crate::test_support::{
+        EnvVarGuard, Fleet, aws_env_guards, env_lock, recorded, start_fleet,
+    };
+    let _lock = env_lock();
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let mut fleet = Fleet::default();
+            fleet.ssm.insert("/local/secret".into(), "new-key".into());
+            let (endpoint, requests) = start_fleet(fleet).await;
+            let _aws = aws_env_guards(&endpoint);
+            let _sec = EnvVarGuard::set("OPERATOR_CONTROL_SECRET_PARAM", Some("/local/secret"));
+            let shell = AwsShell::new().await;
+            let hold = |value: &str, age_secs: u64| {
+                let at = std::time::Instant::now()
+                    .checked_sub(std::time::Duration::from_secs(age_secs))
+                    .expect("the host has been up longer than this");
+                lock_unpoisoned(&shell.param_cache)
+                    .insert("/local/secret".to_string(), (value.to_string(), at));
+            };
+            // Just read: a wrong key costs no further read.
+            hold("old-key", 0);
+            assert_eq!(shell.newer_control_secret("old-key").await, None);
+            assert!(recorded(&requests).is_empty());
+            // A few seconds old: read again, and serve the new key from now on.
+            hold("old-key", 6);
+            assert_eq!(shell.control_secret().await, "old-key");
+            let newer = shell.newer_control_secret("old-key").await;
+            assert_eq!(newer.as_deref(), Some("new-key"));
+            assert_eq!(shell.control_secret().await, "new-key");
+            assert_eq!(recorded(&requests).len(), 1);
+            // The key did not change: there is nothing newer to offer.
+            hold("new-key", 6);
+            assert_eq!(shell.newer_control_secret("new-key").await, None);
+        });
+}
+
 #[tokio::test]
 async fn test_w32_a5_06_authorization_header_lookup_is_case_insensitive_and_smuggling_safe() {
     // 1) Admin bearer accepted under any ASCII casing of `Authorization`.

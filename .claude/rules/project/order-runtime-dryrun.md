@@ -303,6 +303,11 @@ there is still **no `dry_run = false` flip on the strength of this change.**
    `ratchet_order_runtime_spawned_only_from_rest_stack`.
 4. `order_audit` / `pnl_audit` QuestDB tables — flagged follow-up (this PR
    adds NO tables).
+   **2026-12-24: the runtime writes both** (`order_runtime_day_audit.rs`): one
+   `pnl_audit` `on_eod` row at each daily reset, `placed` / `filled` rows for
+   the self-test's orders and what it fills from marks, and `position_cleared`
+   rows for open positions a reset wipes while `[live_fill]` is off. All go to
+   the audit disk tier while QuestDB is down.
    **AMENDED 2026-08-29 — both tables now EXIST and are written today, and
    the follow-up they name is stale in the reassuring direction.** What is
    open is not the tables; it is what happens when one of them cannot be

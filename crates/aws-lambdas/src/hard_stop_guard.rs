@@ -316,6 +316,17 @@ pub async fn read_drain_hold<S: SsmApi>(
 pub struct GuardInstance {
     pub state: String,
     pub launch_time: Option<DateTime<Utc>>,
+    /// When the last stop was asked for ([`stop_time_from_reason`]).
+    pub stopped_at: Option<DateTime<Utc>>,
+}
+
+/// The UTC time inside EC2's `StateTransitionReason`, e.g. `User initiated
+/// (2026-12-24 03:50:12 GMT)`. `None` for any other text.
+pub fn stop_time_from_reason(reason: &str) -> Option<DateTime<Utc>> {
+    let time = reason.trim().rsplit_once('(')?.1.strip_suffix(" GMT)")?;
+    chrono::NaiveDateTime::parse_from_str(time, "%Y-%m-%d %H:%M:%S")
+        .ok()
+        .map(|t| t.and_utc())
 }
 
 /// EC2 surface. `Err` mirrors a raised boto3 exception (uncaught in the legacy runtime —
@@ -352,8 +363,8 @@ pub trait EventsApi {
 pub trait BudgetsApi {
     async fn actual_spend_usd(&self) -> Result<f64, String>;
 
-    /// The spend plus the budget's `LastUpdatedTime` (2026-11-16). The
-    /// default carries no stamp (age unknown); the live SDK leg overrides it.
+    /// The spend as a reading. No refresh time: AWS does not give one
+    /// (2026-12-24, `budget_spend`'s header).
     async fn spend_reading(&self) -> Result<crate::budget_spend::SpendReading, String> {
         self.actual_spend_usd()
             .await
@@ -412,9 +423,9 @@ pub const UP_WINDOW_CLOSE_IST_HHMM: u32 =
 /// - a NaN or infinite reading (coded `LAMBDA-AWS-01`): NaN makes every
 ///   `spend >= line` compare false, so it could never stop the box;
 /// - a negative reading;
-/// - during UTC days 1 and 2 of a month (day 1 only until 2026-10-26, audit
-///   PR L4), a reading at or above `line_usd`, because a Budgets reply has no
-///   month stamp and may still hold last month's total
+/// - during UTC days 1 to 3 of a month (day 1 only until 2026-10-26, audit
+///   PR L4; day 3 since 2026-12-24), a reading at or above `line_usd`, because
+///   a Budgets reply has no month stamp and may still hold last month's total
 ///   (`budget_spend::trusted_spend_for_line`). Cost Explorer returned unknown
 ///   all of day 1 (empty `[1st, 1st)` interval), so this is no weaker.
 ///
@@ -440,7 +451,7 @@ pub struct BudgetFreshness {
     /// `budget_spend::estimated_spend_now_usd` of the raw reading; an
     /// ESTIMATE, never a reading.
     pub estimated_spend_now_usd: Option<f64>,
-    /// The read worked, but AWS still reports an earlier month's total. Only
+    /// The read worked, but the figure may be an earlier month's total. Only
     /// words the "spend unknown" ping; the spend stays unknown either way.
     pub earlier_month: bool,
 }
@@ -478,7 +489,7 @@ pub async fn mtd_reading<B: BudgetsApi>(
     now_utc: DateTime<Utc>,
 ) -> (Option<f64>, BudgetFreshness) {
     let raw = budgets.spend_reading().await;
-    let freshness = match &raw {
+    let mut freshness = match &raw {
         Ok(r) => {
             let age_secs = crate::budget_spend::data_age_secs(r.last_updated_unix_secs, now_utc);
             let estimated_spend_now_usd = if r.actual_usd.is_finite() && r.actual_usd >= 0.0 {
@@ -537,15 +548,15 @@ pub async fn mtd_reading<B: BudgetsApi>(
             None
         }
     };
-    (
-        crate::budget_spend::trusted_spend_for_line(
-            reading,
-            last_updated_unix_secs,
-            line_usd,
-            now_utc,
-        ),
-        freshness,
-    )
+    let trusted = crate::budget_spend::trusted_spend_for_line(
+        reading,
+        last_updated_unix_secs,
+        line_usd,
+        now_utc,
+    );
+    // The read worked and the figure was withheld: not a failed cost check.
+    freshness.earlier_month |= reading.is_some() && trusted.is_none();
+    (trusted, freshness)
 }
 
 /// Legacy `classify_in_window_action` — pure decision for the in-window arm
@@ -849,7 +860,21 @@ pub async fn execute_breach_stop<E: Ec2Api, N: SnsApi, V: EventsApi, P: SsmApi>(
     now_utc: DateTime<Utc>,
 ) -> Result<Value, String> {
     ec2.stop_instances(&env.instance_id).await?;
+    finish_breach_stop(env, sns, events, ssm, mtd, was_state, now_utc).await
+}
 
+/// Everything a breach stop does after the stop itself: the latch, the start
+/// rule, the page. A run that died after its stop is finished by the next one
+/// through [`finish_interrupted_breach_stop`].
+async fn finish_breach_stop<N: SnsApi, V: EventsApi, P: SsmApi>(
+    env: &GuardEnv,
+    sns: &N,
+    events: &V,
+    ssm: &P,
+    mtd: f64,
+    was_state: &str,
+    now_utc: DateTime<Utc>,
+) -> Result<Value, String> {
     let month = crate::budget_stop_latch::billing_month_utc(now_utc);
     let (latch_ok, latch_line) = match ssm.put_parameter(&env.budget_stop_param, &month).await {
         Ok(()) => (
@@ -942,6 +967,62 @@ aws ssm delete-parameter --name {param}\n  aws events enable-rule --name {rule}\
         "latch_ok": latch_ok,
         "was_state": was_state,
     }))
+}
+
+/// How recent a stop must be for [`finish_interrupted_breach_stop`]. Lambda
+/// retries a failed run after about one minute and again after two more.
+const INTERRUPTED_STOP_MAX_AGE_MINUTES: i64 = 10;
+
+/// Finishes a breach stop whose run died right after stopping the box
+/// (2026-12-24): without this the retry saw a stopped box and did nothing, so
+/// the box started again at 8:30 AM. Acts only when the box is stopping or was
+/// stopped minutes ago, no latch names this month and the spend is at or above
+/// the line. The latch it writes is what makes it happen once.
+///
+/// The short age is deliberate: an owner who deletes the latch and turns the
+/// rule back on hours after a stop is not overruled by the next hourly run.
+async fn finish_interrupted_breach_stop<N, V, B, P>(
+    env: &GuardEnv,
+    inst: &GuardInstance,
+    sns: &N,
+    events: &V,
+    budgets: &B,
+    ssm: &P,
+    now_utc: DateTime<Utc>,
+) -> Result<Option<Value>, String>
+where
+    N: SnsApi,
+    V: EventsApi,
+    B: BudgetsApi,
+    P: SsmApi,
+{
+    let just_stopped = inst.stopped_at.is_some_and(|at| {
+        (Duration::zero()..Duration::minutes(INTERRUPTED_STOP_MAX_AGE_MINUTES))
+            .contains(&now_utc.signed_duration_since(at))
+    });
+    if inst.state != "stopping" && !(inst.state == "stopped" && just_stopped) {
+        return Ok(None);
+    }
+    let raw = ssm.get_parameter(&env.budget_stop_param).await.ok();
+    if crate::budget_stop_latch::budget_stop_is_latched(raw.as_deref(), now_utc) {
+        return Ok(None);
+    }
+    let line = effective_budget_kill_usd(env.budget_kill_usd, now_utc.year(), now_utc.month());
+    let Some(spend) = mtd_usd(budgets, line, now_utc).await.filter(|v| *v >= line) else {
+        return Ok(None);
+    };
+    warn!(
+        spend,
+        line,
+        "finishing a budget stop whose run ended before the latch, the start rule and the page"
+    );
+    let env = GuardEnv {
+        budget_kill_usd: line,
+        ..env.clone()
+    };
+    finish_breach_stop(&env, sns, events, ssm, spend, &inst.state, now_utc)
+        .await
+        .map(Some)
 }
 
 /// The new-month release of a budget stop (audit PR30). Runs only while the
@@ -1162,6 +1243,11 @@ pub async fn run_guard<E: Ec2Api, N: SnsApi, V: EventsApi, B: BudgetsApi, P: Ssm
         // Audit B2 finding 10 (2026-11-13): a budget stop recorded while the
         // box was already stopped also keeps the morning start off.
         let held = hold_current_month_budget_stop(env, events, budgets, ssm, now_utc).await;
+        if let Some(out) =
+            finish_interrupted_breach_stop(env, &inst, sns, events, budgets, ssm, now_utc).await?
+        {
+            return Ok(out);
+        }
         info!(instance = %env.instance_id, state = %state, released, held, "already stopped, no-op");
         return Ok(
             json!({"ok": true, "noop": true, "state": state, "released": released, "held": held}),
@@ -1231,7 +1317,7 @@ pub async fn run_guard<E: Ec2Api, N: SnsApi, V: EventsApi, B: BudgetsApi, P: Ssm
         let mut state_saved = true;
         if reason != "silent" {
             let bucket = new_state.get("bucket").and_then(Value::as_i64).unwrap_or(0);
-            let (subject, message) = render_running_ping(
+            let (subject, mut message) = render_running_ping(
                 reason,
                 usd,
                 bucket,
@@ -1239,6 +1325,12 @@ pub async fn run_guard<E: Ec2Api, N: SnsApi, V: EventsApi, B: BudgetsApi, P: Ssm
                 hrs_up,
                 &env.instance_id,
             );
+            // 2026-12-24: a total under the line on these days may be last
+            // month's; the page must not show it as this month's for certain.
+            if usd.is_some() && now_utc.day() <= crate::budget_spend::LAST_MONTHS_TOTAL_LAST_DAY {
+                message.push_str(crate::budget_digest::FIRST_DAY_CAVEAT);
+                message.push('\n');
+            }
             let subject_capped: String = subject.chars().take(99).collect();
             publish_if_topic_configured(sns, &env.alerts_topic_arn, &subject_capped, &message)
                 .await?;
@@ -1539,7 +1631,14 @@ impl Ec2Api for SdkEc2 {
         let launch_time = inst
             .launch_time()
             .and_then(|t| DateTime::from_timestamp(t.secs(), t.subsec_nanos()));
-        Ok(Some(GuardInstance { state, launch_time }))
+        let stopped_at = inst
+            .state_transition_reason()
+            .and_then(stop_time_from_reason);
+        Ok(Some(GuardInstance {
+            state,
+            launch_time,
+            stopped_at,
+        }))
     }
 
     async fn stop_instances(&self, instance_id: &str) -> Result<(), String> {
@@ -1714,6 +1813,8 @@ mod tests {
         /// 2026-07-07 03:00 UTC; grace tests override it so `now` can sit
         /// inside or outside the start-grace window deliberately.
         launch_time: DateTime<Utc>,
+        /// When the last stop was asked for, as EC2 reports it.
+        stopped_at: Option<DateTime<Utc>>,
         stopped: RefCell<Vec<Vec<String>>>,
         /// When set, `stop_instances` fails (an AccessDenied-style refusal).
         stop_fails: bool,
@@ -1728,6 +1829,7 @@ mod tests {
             Self {
                 state: state.to_string(),
                 launch_time,
+                stopped_at: None,
                 stopped: RefCell::new(Vec::new()),
                 stop_fails: false,
             }
@@ -1744,6 +1846,7 @@ mod tests {
             Ok(Some(GuardInstance {
                 state: self.state.clone(),
                 launch_time: Some(self.launch_time),
+                stopped_at: self.stopped_at,
             }))
         }
 
@@ -2066,14 +2169,19 @@ mod tests {
         )
         .await;
         assert_eq!(day2_high, None);
-        // From day 3 the same reading is trusted.
+        // 2026-12-24: day 3 too. From day 4 the same reading is trusted.
         let day3 = utc(2026, 11, 3, 4, 30);
+        let over = FakeBudgets {
+            amount: Some(160.0),
+        };
+        assert_eq!(mtd_usd(&over, 75.0, day3).await, None);
+        let day4 = utc(2026, 11, 4, 4, 30);
         let high = mtd_usd(
             &FakeBudgets {
                 amount: Some(160.0),
             },
             75.0,
-            day3,
+            day4,
         )
         .await;
         assert_eq!(high, Some(160.0));
@@ -2874,6 +2982,84 @@ aws events enable-rule --name tv-prod-daily-start\n"
             assert_eq!(out["held"], json!(false), "spend {amount:?}");
             assert!(events.disabled.borrow().is_empty(), "spend {amount:?}");
             assert!(sns.published.borrow().is_empty());
+        }
+    }
+
+    /// 2026-12-24: the run stopped the box and died; its retry saw a stopped
+    /// box and left the 8:30 AM start on, unlatched and unpaged.
+    #[tokio::test]
+    async fn test_regression_a_retry_finishes_a_breach_stop_that_died_after_the_stop() {
+        let over = FakeBudgets {
+            amount: Some(1_000.0),
+        };
+        for (state, stopped_mins_ago) in [("stopping", None), ("stopped", Some(1))] {
+            let (mut ec2, sns, events, _, ssm) = stopped_with_latch(None);
+            ec2.state = state.to_string();
+            ec2.stopped_at = stopped_mins_ago.map(|m| in_window() - Duration::minutes(m));
+            let out = run_scenario(&ec2, &sns, &events, &over, in_window(), &ssm).await;
+            assert_eq!(out["breach"], json!(true), "{state}");
+            assert!(ec2.stopped.borrow().is_empty(), "already stopped");
+            assert_eq!(*ssm.writes.borrow(), vec!["2026-07"]);
+            assert_eq!(*events.disabled.borrow(), vec!["tv-prod-daily-start"]);
+            assert_eq!(sns.published.borrow().len(), 1);
+            assert!(sns.published.borrow()[0].subject.contains("breached"));
+            // The latch is the once-only mark: the next run does not page.
+            ssm.put_value(
+                crate::budget_stop_latch::DEFAULT_BUDGET_STOP_PARAM,
+                "2026-07",
+            );
+            let again = run_scenario(&ec2, &sns, &events, &over, in_window(), &ssm).await;
+            assert_eq!(again["noop"], json!(true));
+            assert_eq!(sns.published.borrow().len(), 1);
+        }
+        // An old stop, or spend under the line, is an ordinary stopped box.
+        let under = FakeBudgets { amount: Some(0.4) };
+        for (mins, budgets) in [(11, &over), (1, &under)] {
+            let (mut ec2, sns, events, _, ssm) = stopped_with_latch(None);
+            ec2.stopped_at = Some(in_window() - Duration::minutes(mins));
+            let out = run_scenario(&ec2, &sns, &events, budgets, in_window(), &ssm).await;
+            assert_eq!(out["noop"], json!(true), "{mins}");
+            assert!(ssm.writes.borrow().is_empty() && events.disabled.borrow().is_empty());
+            assert!(sns.published.borrow().is_empty());
+        }
+    }
+
+    /// December's $50 on 1 January is under the line, so it is reported; the
+    /// page says that it may be last month's.
+    #[tokio::test]
+    async fn test_regression_a_month_start_ping_says_the_figure_may_be_last_months() {
+        for (day, caveat) in [(1, true), (4, false)] {
+            let (ec2, sns, events) = (
+                FakeEc2::new("running"),
+                FakeSns::default(),
+                FakeEvents::new(),
+            );
+            let budgets = FakeBudgets { amount: Some(50.0) };
+            let now = utc(2027, 1, day, 4, 30);
+            let out = run_scenario(&ec2, &sns, &events, &budgets, now, &FakeSsm::empty()).await;
+            assert_eq!(out["budget_action"], json!("below_budget"), "{out}");
+            let page = sns.published.borrow()[0].message.clone();
+            assert_eq!(
+                page.contains(crate::budget_digest::FIRST_DAY_CAVEAT),
+                caveat,
+                "day {day}: {page}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_stop_time_from_reason_reads_ec2_text_only() {
+        assert_eq!(
+            stop_time_from_reason("User initiated (2026-12-24 03:50:12 GMT)"),
+            Utc.with_ymd_and_hms(2026, 12, 24, 3, 50, 12).single()
+        );
+        for other in [
+            "",
+            "User initiated",
+            "User initiated (soon)",
+            "x (2026-12-24 GMT)",
+        ] {
+            assert_eq!(stop_time_from_reason(other), None, "{other:?}");
         }
     }
 
@@ -4554,6 +4740,7 @@ mod sdk_loopback_tests {
         EnvVarGuard, Fleet, aws_env_guards, env_lock, loopback_sdk_config, operations, recorded,
         start_fleet,
     };
+    use chrono::TimeZone;
 
     async fn config_for(
         fleet: Fleet,
@@ -4768,11 +4955,10 @@ mod sdk_loopback_tests {
         );
     }
 
-    /// 2026-11-16: the real SDK deserializer reads `Budget.LastUpdatedTime`
-    /// (epoch seconds, a JSON float) into the spend reading; a reply without
-    /// it reads as unknown (`None`), never a guess.
+    /// 2026-12-24: the reply's `LastUpdatedTime` is the last EDIT of the
+    /// budget, so the reading must not carry it as a refresh time.
     #[tokio::test]
-    async fn test_sdk_budgets_describe_spend_reading_reads_last_updated_time() {
+    async fn test_sdk_budgets_describe_spend_reading_ignores_the_budget_edit_time() {
         let (config, _) = config_for(Fleet {
             spend_usd: "157.18",
             budget_last_updated: Some("1794637740.25"),
@@ -4785,8 +4971,7 @@ mod sdk_loopback_tests {
         };
         let reading = budgets.spend_reading().await.expect("reading");
         assert_eq!(reading.actual_usd, 157.18);
-        let stamp = reading.last_updated_unix_secs.expect("LastUpdatedTime");
-        assert!((stamp - 1_794_637_740.25).abs() < 1e-3, "{stamp}");
+        assert_eq!(reading.last_updated_unix_secs, None);
 
         let (config, _) = config_for(Fleet::default()).await;
         let unstamped = SdkBudgets {
@@ -4801,6 +4986,78 @@ mod sdk_loopback_tests {
             coords: Err("BUDGET_NAME env var is missing or empty".to_string()),
         };
         assert!(missing.spend_reading().await.is_err());
+    }
+
+    /// The whole path, from the AWS reply to the stop. No budget edit is due in
+    /// February 2027, so every reply that month carries a January stamp; the
+    /// guard read that as "still last month's total" and never stopped the box.
+    #[tokio::test]
+    async fn test_regression_february_over_the_line_stops_with_a_january_budget_edit() {
+        // 4 Jan 2027 06:00 UTC, the last edit; Fri 19 Feb 2027 10:00 IST.
+        let edited = Utc.with_ymd_and_hms(2027, 1, 4, 6, 0, 0).single();
+        assert_eq!(edited.map(|t| t.timestamp()), Some(1_799_042_400));
+        let now = Utc
+            .with_ymd_and_hms(2027, 2, 19, 4, 30, 0)
+            .single()
+            .expect("valid test timestamp");
+        for state in ["running", "stopped"] {
+            let mut fleet = Fleet {
+                instance_state: Some(state),
+                spend_usd: "60.50",
+                budget_last_updated: Some("1799042400"),
+                ..Fleet::default()
+            };
+            if state == "stopped" {
+                // AWS's own stop wrote the latch; the guard must hold it.
+                fleet
+                    .ssm
+                    .insert("/test/budget-stop".to_string(), "2027-02".to_string());
+            }
+            let (config, requests) = config_for(fleet).await;
+            let env = GuardEnv {
+                instance_id: "i-0loopback".to_string(),
+                alerts_topic_arn: "arn:aws:sns:ap-south-1:1:tv".to_string(),
+                start_rule_name: "tv-prod-daily-start".to_string(),
+                budget_kill_usd: DEFAULT_BUDGET_KILL_USD,
+                ping_state_param: "/test/ping".to_string(),
+                keep_alive_param: "/test/keep-alive".to_string(),
+                budget_stop_param: "/test/budget-stop".to_string(),
+                drain_hold_param: "/test/drain-hold".to_string(),
+                muhurat_sessions: String::new(),
+            };
+            let out = run_guard(
+                &env,
+                &SdkEc2 {
+                    client: aws_sdk_ec2::Client::new(&config),
+                },
+                &SdkSns {
+                    client: aws_sdk_sns::Client::new(&config),
+                },
+                &SdkEvents {
+                    client: aws_sdk_eventbridge::Client::new(&config),
+                },
+                &SdkBudgets {
+                    client: aws_sdk_budgets::Client::new(&config),
+                    coords: Ok(coords()),
+                },
+                &SdkSsm {
+                    client: aws_sdk_ssm::Client::new(&config),
+                },
+                now,
+            )
+            .await
+            .expect("the guard runs");
+            let ops = operations(&requests);
+            let did = |op: &str| ops.iter().any(|o| o == op);
+            assert!(did("AWSEvents.DisableRule"), "{state}: {ops:?}");
+            if state == "running" {
+                assert_eq!(out["breach"], json!(true), "{out}");
+                assert!(did("StopInstances"), "{ops:?}");
+            } else {
+                assert_eq!(out["held"], json!(true), "{out}");
+                assert!(!did("StopInstances"), "{ops:?}");
+            }
+        }
     }
 
     #[tokio::test]

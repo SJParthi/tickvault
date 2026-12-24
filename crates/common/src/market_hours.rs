@@ -265,6 +265,73 @@ pub fn installed_order_day(date: chrono::NaiveDate) -> Option<crate::special_day
     installed_session_calendar().and_then(|c| c.order_day(date))
 }
 
+/// The last answer of [`own_session_on_ist_day`]: day + 1, start and end in
+/// 30, 17 and 17 bits, a day with no session of its own as start = end = 0.
+/// 0 before the first one.
+static OWN_SESSION_CACHE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+const OWN_SESSION_FIELD_BITS: u32 = 17;
+
+/// `None` when a field does not fit (no real day or session does that). O(1).
+const fn pack_own_session(ist_day: u32, session: Option<(u32, u32)>) -> Option<u64> {
+    let (start, end) = match session {
+        Some(s) => s,
+        None => (0, 0),
+    };
+    let day = ist_day as u64 + 1;
+    if day >> 30 != 0 || (start | end) >> OWN_SESSION_FIELD_BITS != 0 {
+        return None;
+    }
+    Some(
+        (day << (2 * OWN_SESSION_FIELD_BITS))
+            | ((start as u64) << OWN_SESSION_FIELD_BITS)
+            | end as u64,
+    )
+}
+
+/// The session in `held` when it is about `ist_day`. O(1).
+const fn unpack_own_session(held: u64, ist_day: u32) -> Option<Option<(u32, u32)>> {
+    if held >> (2 * OWN_SESSION_FIELD_BITS) != ist_day as u64 + 1 {
+        return None;
+    }
+    let mask = (1u64 << OWN_SESSION_FIELD_BITS) - 1;
+    // APPROVED: both fields are 17 bits wide.
+    #[allow(clippy::cast_possible_truncation)]
+    let (start, end) = (
+        ((held >> OWN_SESSION_FIELD_BITS) & mask) as u32,
+        (held & mask) as u32,
+    );
+    Some(if end == 0 { None } else { Some((start, end)) })
+}
+
+/// The hours IST day number `ist_day` (IST epoch seconds / 86,400) trades in
+/// instead of the ordinary ones, by the installed calendar
+/// ([`TradingCalendar::own_session_secs`]); `None` on an ordinary day or with
+/// no calendar. For the candle fold, which asks on every tick.
+///
+/// O(1): one atomic load and a compare while the day stays the same, else one
+/// date conversion and three hash probes. No lock, no allocation. The answer
+/// depends on the day alone, so two threads on two days only refresh it for
+/// each other.
+#[inline]
+#[must_use]
+pub fn own_session_on_ist_day(ist_day: u32) -> Option<(u32, u32)> {
+    let held = OWN_SESSION_CACHE.load(std::sync::atomic::Ordering::Relaxed);
+    unpack_own_session(held, ist_day).unwrap_or_else(|| read_own_session(ist_day))
+}
+
+#[cold]
+fn read_own_session(ist_day: u32) -> Option<(u32, u32)> {
+    let calendar = SESSION_CALENDAR.get()?;
+    let midnight = i64::from(ist_day).checked_mul(i64::from(SECONDS_PER_DAY))?;
+    let date = chrono::DateTime::from_timestamp(midnight, 0)?.date_naive();
+    let session = calendar.own_session_secs(date);
+    if let Some(packed) = pack_own_session(ist_day, session) {
+        OWN_SESSION_CACHE.store(packed, std::sync::atomic::Ordering::Relaxed);
+    }
+    session
+}
+
 /// [`installed_muhurat_session_secs`] over an explicit calendar. Pure, O(1).
 #[must_use]
 fn calendar_muhurat_session_secs(
@@ -992,6 +1059,26 @@ mod tests {
             expected,
             "with a calendar installed, the session gate must follow is_trading_day_today"
         );
+    }
+
+    /// The one-day cache gives back what was put in for its own day and
+    /// nothing for another; the real calendar is read in
+    /// `crates/trading/tests/special_session_candles.rs`.
+    #[test]
+    fn test_own_session_on_ist_day_cache_is_about_one_day() {
+        for day in [0, 20_594, (1 << 30) - 2] {
+            for s in [None, Some((49_500, 53_100)), Some((0, 86_400))] {
+                let held = pack_own_session(day, s).expect("fits");
+                assert_eq!(unpack_own_session(held, day), Some(s));
+                assert_eq!(unpack_own_session(held, day + 1), None);
+            }
+        }
+        assert_eq!(pack_own_session(u32::MAX, None), None);
+        assert_eq!(pack_own_session(1, Some((0, 1 << 17))), None);
+        assert_eq!(unpack_own_session(0, 0), None, "nothing read yet");
+        assert_eq!(unpack_own_session(0, u32::MAX), None);
+        // No calendar, or one that names no special day: ordinary hours.
+        assert_eq!(own_session_on_ist_day(20_594), None);
     }
 
     /// `calendar_says_muhurat` reads the calendar's Muhurat dates, and no

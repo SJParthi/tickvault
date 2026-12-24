@@ -111,7 +111,8 @@ tickvault/
 │       #  CloudWatch-only migration, 2026-05-19/05-24; metrics/logs/
 │       #  alarms/dashboards live in AWS CloudWatch)
 ├── scripts/
-│   ├── setup-secrets.sh               # Seeds SSM params in AWS
+│   │   # (setup-secrets.sh and its two siblings became the Rust command
+│   │   #  crates/app/src/bin/tv_secrets.rs: seed, provision, verify)
 │   └── notify-telegram.sh             # Sends Telegram alerts via real AWS SSM
 └── docs/
     ├── # tech-stack-bible.md DELETED in S6-Step8 — Cargo.toml is the source of truth
@@ -128,7 +129,6 @@ tickvault/
 [questdb]     # host "tv-questdb", http_port 9000, pg_port 8812, ilp_port 9009
 [valkey]      # host "tv-valkey", port 6379, max_connections 16
 [prometheus]  # host "tv-prometheus", port 9090
-[websocket]   # ping 10s, pong_timeout 10s, reconnect backoff, batch_size 100
 [network]     # request_timeout_ms 5000, ws_timeout_ms 10000, backoff, retries
 [token]       # validity_hours 24, refresh_before_expiry_hours 1
 [risk]        # max_daily_loss_percent 2.0, max_position_lots 50

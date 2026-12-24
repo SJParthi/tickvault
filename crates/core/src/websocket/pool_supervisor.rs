@@ -473,10 +473,12 @@ const _: () = {
 /// What the evidence-based fast paths do: off, count only (the default), or
 /// act. Owned by the config crate, re-exported here.
 pub use tickvault_common::config::FrameSilenceFastPath;
+mod late_close;
 pub mod live_shed;
 mod outage_rows;
 mod park_notice;
 mod topup_audit;
+use late_close::{late_close_decision, owed_close_decision, parked_for_good};
 
 /// Why a frame-silence redial fired. Audit and counter label only; every
 /// basis schedules the same `ReconnectReason::IdleSilence` redial.
@@ -1658,10 +1660,10 @@ pub enum DisconnectClass {
     /// credential error repeats verbatim on a fresh socket and this does not.
     SubscriptionRejected,
     /// Entitlement or credential errors that never self-heal without operator
-    /// action (806 data-API not subscribed, 810 client id invalid). Park; a
-    /// human must fix the account or the config. 808 left this class on
-    /// 2026-10-06 ([`Self::AuthRejected`]): it parks here only after a
-    /// refreshed token was rejected too.
+    /// action (806 data-API not subscribed, but see `cas_refusal`; 810 client
+    /// id invalid). Park; a human must fix the account or the config. 808
+    /// left this class on 2026-10-06 ([`Self::AuthRejected`]): it parks here
+    /// only after a refreshed token was rejected too.
     Fatal,
 }
 
@@ -4298,8 +4300,10 @@ fn overflow_episode_note_parked(endpoint: DhanEndpointType, global_index: u8) {
 }
 
 /// The one-second poll: stamps the watched socket's first frame (from the
-/// lock-free flag) and runs the time-driven steps.
-fn overflow_episode_poll(now: Instant, window_open: bool) {
+/// lock-free flag) and runs the time-driven steps. Public only so that a test
+/// binary of its own can move the clock past an 805's recovery wait.
+#[doc(hidden)]
+pub fn overflow_episode_poll(now: Instant, window_open: bool) {
     overflow_episode_step(false, |eps| {
         if let Some(watched) = eps.watched()
             && first_frame_seen_for(&OVERFLOW_WATCHED_FIRST_FRAME, watched)
@@ -4872,6 +4876,8 @@ pub struct ConnectionSupervisor {
     auth_reject_refreshes: [Option<Instant>; AUTH_REJECT_MAX_REFRESHES_PER_WINDOW],
     /// Next write position in [`Self::auth_reject_refreshes`].
     auth_reject_cursor: u8,
+    /// The closing-auction request on this socket (`cas_refusal`).
+    auction: cas::AuctionOnSocket,
     /// Whether this supervisor reads the pool activity register for sibling
     /// evidence. `Off` by default; the live lane opts in.
     silence_evidence: SiblingEvidence,
@@ -4929,6 +4935,7 @@ impl ConnectionSupervisor {
             auth_reject: None,
             auth_reject_refreshes: [None; AUTH_REJECT_MAX_REFRESHES_PER_WINDOW],
             auth_reject_cursor: 0,
+            auction: cas::AuctionOnSocket::default(),
             silence_evidence: SiblingEvidence::Off,
             fast_path: FrameSilenceFastPath::Shadow,
             held_instruments: 0,
@@ -5132,6 +5139,7 @@ impl ConnectionSupervisor {
             ConnEvent::BeginDial => {
                 // A new dial clears the previous close's code (audit rows).
                 self.last_disconnect_code = None;
+                self.auction.note_gone();
                 // A new connection is a new silence episode for shadow counting.
                 self.would_redial_latched = false;
                 self.phase = ConnPhase::Dialing;
@@ -5331,6 +5339,9 @@ impl ConnectionSupervisor {
                 // is corroborated as an eviction, and is otherwise noted
                 // (scope lock 2026-10-06). O(1) atomic check otherwise.
                 overflow_episode_note_disconnect(code, self.slot.global_index, now);
+                if let Some(redial) = self.redial_after_auction_refusal(code, now) {
+                    return redial;
+                }
                 match classify_disconnect(code) {
                     DisconnectClass::PoolOverflow => {
                         error!(
@@ -7446,8 +7457,9 @@ pub enum ExtendOutcome {
     /// naming it so the reconnect replay delivers it — from the caller's
     /// side both mean "do not offer it again".
     Held,
-    /// `try_extend` refused the whole set (per-connection cap). Nothing is
-    /// held; the caller must free every offered instrument for a later
+    /// `try_extend` refused the whole set (per-connection cap), or the socket
+    /// closed for good part-way (2026-12-24). Nothing is held, and the socket
+    /// has no room to give back; the caller must free every offered instrument for a later
     /// attempt on a connection with room.
     Refused,
     /// The wire budget expired (or a send timed out) part-way. The guard keeps
@@ -10040,42 +10052,6 @@ where
         .await
 }
 
-/// A disconnect code the close found AFTER the supervisor had already chosen
-/// a redial (audit PR L1, 2026-10-26).
-///
-/// A transient code changes nothing (the redial already chosen is right), so
-/// it is not fed in: that would count the reconnect twice. Every other class
-/// (805 park, 806/810 park, 807/809 token refresh, 808, 804) changes what the
-/// socket must do next, so the supervisor classifies it and its answer
-/// replaces the redial. `already_refreshing` (the token-refresh arm) also
-/// skips 807/809, which would only schedule the same refresh again. O(1).
-fn late_close_decision(
-    supervisor: &mut ConnectionSupervisor,
-    code: Option<DisconnectCode>,
-    already_refreshing: bool,
-) -> Option<SupervisorAction> {
-    let code = code?;
-    match classify_disconnect(Some(code)) {
-        DisconnectClass::Transient => return None,
-        DisconnectClass::TokenStale if already_refreshing => return None,
-        _ => {}
-    }
-    let action = supervisor.on_event(ConnEvent::Disconnected { code: Some(code) }, Instant::now());
-    (action != SupervisorAction::Continue).then_some(action)
-}
-
-/// The decision an OWED disconnect code makes after a failed write (audit
-/// PR L1, 2026-10-26). `None` when nothing is owed or the supervisor keeps
-/// going. O(1), no read, no wait.
-fn owed_close_decision<S: DhanFeedSocket>(
-    socket: &mut S,
-    supervisor: &mut ConnectionSupervisor,
-) -> Option<SupervisorAction> {
-    let code = socket.take_owed_close()?;
-    let action = supervisor.on_event(ConnEvent::Disconnected { code: Some(code) }, Instant::now());
-    (action != SupervisorAction::Continue).then_some(action)
-}
-
 /// [`run_connection`] plus a channel that can change the LIVE subscription
 /// while the socket is up.
 ///
@@ -11038,8 +11014,10 @@ where
                                 note_held_set(supervisor, guard);
                                 outcome = ExtendOutcome::Truncated { not_held };
                             } else if failed {
-                                // Socket interrupted mid-write: reconnect replay sends
-                                // the WHOLE `guard` set and reconciles it.
+                                // Socket interrupted mid-write: a redial's replay sends
+                                // the WHOLE `guard` set. A socket parked for good
+                                // replays nothing, so it hands the set back.
+                                let parked = parked_for_good(&action);
                                 error!(
                                     code = ErrorCode::WsGapSubscriptionBatching.code_str(),
                                     endpoint = supervisor.slot().endpoint.as_str(),
@@ -11047,16 +11025,18 @@ where
                                     added,
                                     sent,
                                     interrupted_by_socket,
-                                    "live subscription top-up failed part-way — the reconnect \
-                                     replay sends the whole set and reconciles it"
+                                    parked,
+                                    "live subscription top-up failed part-way — a redial \
+                                     replays the whole set; a socket parked for good (parked = \
+                                     true) hands it back for another socket"
                                 );
                                 metrics::counter!("tv_dhan_ws_topup_failed_total").increment(1);
+                                outcome = topup_audit::interrupted_outcome(guard, start, parked);
                                 if supervisor.slot().endpoint == DhanEndpointType::MainFeed
                                     && supervisor.slot().pool_index == 0
                                 {
                                     cas::publish_socket0_continuous_len(guard.len());
                                 }
-                                outcome = ExtendOutcome::Held;
                             } else {
                                 info!(
                                     endpoint = supervisor.slot().endpoint.as_str(),
@@ -12240,15 +12220,14 @@ where
                 // 2026-08-11: this outcome used to bump a counter
                 // and produce NO log line at all.
                 //
-                // The counter's documentation calls a full ring
-                // "not capture loss — the consumer is behind",
-                // and for a brief burst that is fair: the frame is
-                // already in the WAL. But nothing re-folds WAL
-                // frames into the database, so in practice a full
-                // ring means those ticks and candles never arrive
-                // — while the lane's health gauge still reads 1.
-                // Silent permanent loss behind a green light is
-                // exactly the class the charter forbids.
+                // The frame is in the WAL and marked unapplied, so
+                // the next WAL replay (the evening restart, or any
+                // boot) writes its rows. A bar is rewritten only
+                // when that replay reads all of it before midnight
+                // IST; the mark covers about 4.6 minutes, so a
+                // longer bar keeps the short row it has
+                // (corrected 2026-12-24: this said nothing re-folds
+                // WAL frames).
                 //
                 // Throttled by powers of two rather than rate-
                 // limited: the first occurrence is always
@@ -12264,12 +12243,12 @@ where
                         pool_index = supervisor.slot().pool_index,
                         dropped_on_this_socket = *ring_full_seen,
                         "the frame ring is FULL — the fold cannot keep up, so this \
-                         frame is not being turned into ticks or candles NOW. It IS \
-                         in the write-ahead log and the next boot re-folds it, so \
-                         the tick ROWS come back; what does not come back is their \
-                         CANDLE contribution, because by then the tick is outside \
-                         the aggregating session and only the row is written. Treat \
-                         this as lost candles, not lost ticks. Logged at \
+                         frame is not being turned into ticks or candles NOW. It is \
+                         queued for the write-ahead log and marked for re-reading, so \
+                         its tick ROWS come back at the next re-read (this evening's \
+                         restart or the next start). A candle is corrected only when a \
+                         re-read before midnight IST covers all of it, so short candles \
+                         can come right and longer ones stay short. Logged at \
                          1, 2, 4, 8 ... occurrences per socket to bound the noise."
                     );
                 }

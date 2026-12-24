@@ -3,24 +3,29 @@
 //! Each past session is read from this box's `candles_1m`. When the box no
 //! longer has any row of that day (it keeps about two weeks), the day's
 //! archived copy is read from the cold bucket. Both are our own candles; no
-//! broker is asked. Any error refuses the whole load (`warm_start`).
+//! broker is asked. A database that does not answer is asked again until
+//! 09:00; any other error refuses the whole load (`warm_start`).
 //!
 //! Cold: runs once on the `tv-live-fill` thread before its first tick, and
 //! ends by 09:00. Per session: one query per [`IDS_PER_QUERY`] instruments
 //! (`security_id` is not indexed, so QuestDB scans the day's rows each time),
-//! or one download of about 65 MB. Not measured.
+//! or one download of about 65 MB per stored copy. Not measured.
 
 use std::collections::HashSet;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use chrono::NaiveDate;
 use tickvault_common::config::ApplicationConfig;
 use tickvault_common::error_code::ErrorCode;
-use tickvault_common::market_hours::{SessionDayInfo, covered_calendar_session_day};
+use tickvault_common::market_hours::{
+    SessionDayInfo, covered_calendar_session_day, installed_order_day,
+};
+use tickvault_common::special_days::DayKind;
 use tickvault_storage::candle_history_fetch::{
-    HISTORY_SOURCE, HistoryRow, fetch_history_day, segment_code_of,
+    HISTORY_SOURCE, HistoryRow, contract_tag, fetch_history_day, segment_code_of,
 };
 use tickvault_storage::held_days::HeldDays;
 use tickvault_storage::s3_cold::S3Cold;
@@ -49,8 +54,11 @@ const IDS_PER_QUERY: usize = 500;
 const ROWS_PER_ID: usize = 375 * 8;
 const QUERY_TIMEOUT_SECS: u64 = 60;
 /// Waits before each retry of a failed query, seconds (the database may still
-/// be starting at 08:30).
+/// be starting at 08:30). A database that is not answering is asked again
+/// after the last wait, over and over, until the caller's budget ends at 09:00.
 const RETRY_WAITS_SECS: [u64; 4] = [2, 4, 8, 16];
+/// How often such a wait looks whether the process is stopping.
+const STOP_CHECK_MS: u64 = 200;
 /// 09:14:00 IST: the ready count is logged once.
 const LIGHT_CHECK_SECS_OF_DAY: i64 = 9 * 3_600 + 14 * 60;
 const SECS_PER_DAY: i64 = 86_400;
@@ -119,6 +127,16 @@ fn day_status_of(info: Option<SessionDayInfo>, held: bool) -> DayStatus {
     }
 }
 
+/// [`day_status_of`], where a trading day the exchange cut short (it never
+/// stands as "yesterday") is no regular session: it lacks minutes for every
+/// instrument. Pure.
+fn session_status_of(info: Option<SessionDayInfo>, held: bool, kind: Option<DayKind>) -> DayStatus {
+    match day_status_of(info, held) {
+        DayStatus::Regular if kind == Some(DayKind::CutShort) => DayStatus::Special,
+        status => status,
+    }
+}
+
 fn date_of(ist_day: i64) -> Option<NaiveDate> {
     chrono::DateTime::from_timestamp(ist_day.checked_mul(SECS_PER_DAY)?, 0).map(|d| d.date_naive())
 }
@@ -131,7 +149,7 @@ fn candles_sql(ist_day: i64, ids: &[u64]) -> (String, usize) {
     let list = ids.iter().map(u64::to_string).collect::<Vec<_>>().join(",");
     (
         format!(
-            "SELECT ts, security_id, segment, open, high, low, close, volume \
+            "SELECT ts, security_id, segment, open, high, low, close, volume, contract \
              FROM {HISTORY_SOURCE} WHERE ts >= '{}' AND ts < '{}' AND feed = 'dhan' \
              AND security_id IN ({list}) LIMIT {}",
             ts_text(midnight.saturating_add(SESSION_OPEN_SOD)),
@@ -191,27 +209,109 @@ fn parse_candles(
             low,
             close,
             volume: volume.unsigned_abs(),
+            contract: contract_tag(cell(8).as_str().unwrap_or("")),
         });
     }
     Ok(out)
 }
 
+/// Why a query gave no body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct QueryError {
+    text: String,
+    /// The database is not answering (no connection, a timeout, a 5xx): the
+    /// same question can still be answered later. Any other refusal is about
+    /// the question itself.
+    not_answering: bool,
+}
+
 /// One GET, bounded by [`QUERY_TIMEOUT_SECS`].
-async fn get_body(exec_url: &str, sql: &str) -> Result<String, String> {
+async fn get_body(exec_url: &str, sql: &str) -> Result<String, QueryError> {
+    let fail = |text: String, not_answering: bool| QueryError {
+        text,
+        not_answering,
+    };
     let client = tickvault_storage::http_client::shared_probe_client()
-        .map_err(|e| format!("client build: {e}"))?;
+        .map_err(|e| fail(format!("client build: {e}"), false))?;
     let resp = client
         .get(exec_url)
         .timeout(Duration::from_secs(QUERY_TIMEOUT_SECS))
         .query(&[("query", sql)])
         .send()
         .await
-        .map_err(|e| format!("request: {e}"))?;
+        .map_err(|e| fail(format!("request: {e}"), true))?;
     let status = resp.status();
     if !status.is_success() {
-        return Err(format!("status {status}"));
+        return Err(fail(format!("status {status}"), status.is_server_error()));
     }
-    resp.text().await.map_err(|e| format!("body: {e}"))
+    resp.text()
+        .await
+        .map_err(|e| fail(format!("body: {e}"), true))
+}
+
+/// The wait before the next try after `tries` earlier failures of this kind,
+/// `None` to give up. O(1).
+fn retry_wait(tries: usize, not_answering: bool) -> Option<Duration> {
+    let last = RETRY_WAITS_SECS.len() - 1;
+    let i = if not_answering {
+        tries.min(last)
+    } else {
+        tries
+    };
+    RETRY_WAITS_SECS.get(i).map(|s| Duration::from_secs(*s))
+}
+
+/// Waits `wait`, in short steps; `false` as soon as the process stops, so a
+/// long wait here never outlives the runtime whose timer it uses.
+async fn wait_unless_stopping(wait: Duration, stopping: &impl Fn() -> bool) -> bool {
+    let end = tokio::time::Instant::now() + wait;
+    while !stopping() {
+        let left = end.saturating_duration_since(tokio::time::Instant::now());
+        if left.is_zero() {
+            return true;
+        }
+        tokio::time::sleep(left.min(Duration::from_millis(STOP_CHECK_MS))).await;
+    }
+    false
+}
+
+/// The body of one query, asked again by [`retry_wait`]. With no answer it
+/// ends only when `stopping`: the caller bounds it.
+///
+/// # Errors
+/// The database refused the question every time, or the process is stopping.
+async fn body_with_retries<F: Future<Output = Result<String, QueryError>>>(
+    mut ask: impl FnMut() -> F,
+    stopping: impl Fn() -> bool,
+) -> Result<String, String> {
+    // Counted apart: a database just back may refuse its first questions.
+    let (mut silent, mut refused) = (0usize, 0usize);
+    loop {
+        let e = match ask().await {
+            Ok(body) => return Ok(body),
+            Err(e) => e,
+        };
+        let tries = if e.not_answering {
+            &mut silent
+        } else {
+            &mut refused
+        };
+        let Some(wait) = retry_wait(*tries, e.not_answering) else {
+            return Err(e.text);
+        };
+        *tries = tries.saturating_add(1);
+        if e.not_answering && *tries == RETRY_WAITS_SECS.len() {
+            warn!(
+                code = ErrorCode::OrderReady01GateRefused.code_str(),
+                source = "live_fill_warm_up_database_waiting",
+                error = %e.text,
+                "strategy warm-up: the database is not answering; it is asked again until 09:00"
+            );
+        }
+        if !wait_unless_stopping(wait, &stopping).await {
+            return Err(format!("{} (the process is stopping)", e.text));
+        }
+    }
 }
 
 /// The stored candles: this box's database, then the cold bucket.
@@ -234,16 +334,10 @@ impl StoredCandles {
         let mut rows = Vec::new();
         for part in ids.chunks(IDS_PER_QUERY) {
             let (sql, cap) = candles_sql(ist_day, part);
-            let mut waits = RETRY_WAITS_SECS.iter();
-            let body = loop {
-                match get_body(&self.exec_url, &sql).await {
-                    Ok(b) => break b,
-                    Err(e) => match waits.next() {
-                        Some(w) => tokio::time::sleep(Duration::from_secs(*w)).await,
-                        None => return Err(format!("database: {e}")),
-                    },
-                }
-            };
+            let stopping = || super::CHAIN_STOP.load(Ordering::Acquire);
+            let body = body_with_retries(|| get_body(&self.exec_url, &sql), stopping)
+                .await
+                .map_err(|e| format!("database: {e}"))?;
             rows.extend(parse_candles(&body, cap, &wanted).map_err(|e| format!("database: {e}"))?);
         }
         if !rows.is_empty() {
@@ -360,7 +454,8 @@ impl WarmJob {
         let held = self.held;
         let status = |day: i64| {
             date_of(day).map_or(DayStatus::Unknown, |d| {
-                day_status_of(covered_calendar_session_day(d), held.is_held(d))
+                let kind = installed_order_day(d).map(|o| o.kind);
+                session_status_of(covered_calendar_session_day(d), held.is_held(d), kind)
             })
         };
         let report = chain.warm_up(&mut self.source, &status, &mut wall_ist_ns);
@@ -429,6 +524,92 @@ mod tests {
         );
     }
 
+    /// Regression: a day marked `cut_short` was a full session here, so its
+    /// missing afternoon kept every instrument red for the whole window.
+    #[test]
+    fn test_regression_a_cut_short_day_is_not_a_regular_session() {
+        let trading = Some(SessionDayInfo {
+            trading: true,
+            muhurat_end_secs: None,
+        });
+        let status = |kind| session_status_of(trading, false, kind);
+        assert_eq!(status(Some(DayKind::CutShort)), DayStatus::Special);
+        for whole in [Some(DayKind::Regular), Some(DayKind::FullDay), None] {
+            assert_eq!(status(whole), DayStatus::Regular);
+        }
+        let cut = Some(DayKind::CutShort);
+        assert_eq!(session_status_of(trading, true, cut), DayStatus::Held);
+        assert_eq!(session_status_of(None, false, cut), DayStatus::Unknown);
+    }
+
+    /// Regression: after about 30 s without a database the load gave up for
+    /// the day. No answer is asked again until the budget ends; a refused
+    /// question still ends the read after the same four tries.
+    #[tokio::test(start_paused = true)]
+    async fn test_regression_body_with_retries_waits_for_a_database_that_is_down() {
+        let failing = |n: usize, not_answering: bool| {
+            let mut asked = 0usize;
+            move || {
+                asked += 1;
+                let answer = if asked <= n {
+                    Err(QueryError {
+                        text: "down".to_owned(),
+                        not_answering,
+                    })
+                } else {
+                    Ok(format!("answer {asked}"))
+                };
+                async move { answer }
+            }
+        };
+        let start = tokio::time::Instant::now();
+        let got = body_with_retries(failing(40, true), || false).await;
+        assert_eq!(got, Ok("answer 41".to_owned()));
+        let waited = start.elapsed().as_secs();
+        assert_eq!(waited, 2 + 4 + 8 + 37 * 16);
+        let got = body_with_retries(failing(5, false), || false).await;
+        assert_eq!(got, Err("down".to_owned()));
+        let got = body_with_retries(failing(4, false), || false).await;
+        assert_eq!(got, Ok("answer 5".to_owned()));
+        // Back after ten failures and refusing once: asked again all the same.
+        let mut asked = 0usize;
+        let back = || {
+            asked += 1;
+            let answer = match asked {
+                12 => Ok("rows".to_owned()),
+                n => Err(QueryError {
+                    text: "no".to_owned(),
+                    not_answering: n <= 10,
+                }),
+            };
+            async move { answer }
+        };
+        let got = body_with_retries(back, || false).await;
+        assert_eq!(got, Ok("rows".to_owned()));
+        // The caller's budget ends it.
+        let never = body_with_retries(failing(usize::MAX, true), || false);
+        let bound = Duration::from_secs(1_800);
+        assert!(tokio::time::timeout(bound, never).await.is_err());
+        // So does a stop, inside one wait.
+        let start = tokio::time::Instant::now();
+        let stop = || start.elapsed() >= Duration::from_secs(20);
+        let got = body_with_retries(failing(usize::MAX, true), stop).await;
+        assert!(got.is_err_and(|e| e.contains("stopping")));
+        assert!(start.elapsed() < Duration::from_secs(21));
+    }
+
+    /// Nothing listens there: no connection counts as "not answering".
+    #[tokio::test]
+    async fn test_get_body_reads_no_connection_as_not_answering() {
+        let gone = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = gone.local_addr().unwrap();
+        drop(gone);
+        let e = get_body(&format!("http://{addr}/exec"), "SELECT 1")
+            .await
+            .unwrap_err();
+        assert!(e.not_answering, "{e:?}");
+    }
+
     #[test]
     fn test_candles_sql_asks_one_session_and_one_row_over_the_cap() {
         let (sql, cap) = candles_sql(DAY, &[13, 2885]);
@@ -443,6 +624,7 @@ mod tests {
             "{sql}"
         );
         assert!(sql.contains("security_id IN (13,2885)"), "{sql}");
+        assert!(sql.contains("volume, contract FROM"), "{sql}");
         assert!(sql.ends_with(&format!("LIMIT {}", cap + 1)), "{sql}");
     }
 
@@ -456,6 +638,10 @@ mod tests {
         let got = parse_candles(&body(&[&good, &other]), 10, &wanted).unwrap();
         assert_eq!(got.len(), 1);
         assert_eq!((got[0].volume, got[0].segment), (7, 1));
+        assert_eq!(got[0].contract, 0, "no name stored");
+        let named = good.replace("-7]", "-7,\"NIFTY-25Nov2025-24500-CE\"]");
+        let got = parse_candles(&body(&[&named]), 10, &wanted).unwrap();
+        assert_eq!(got[0].contract, contract_tag("NIFTY-25Nov2025-24500-CE"));
         assert_eq!(got[0].open_ist_secs, DAY * 86_400 + 33_300);
         // Exactly the cap is whole; one more was cut.
         assert!(parse_candles(&body(&[&good, &other]), 2, &wanted).is_ok());
