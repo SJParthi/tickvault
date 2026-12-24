@@ -160,6 +160,7 @@ fn endpoint_label(path: &str) -> &'static str {
 /// Ordering: rate limit runs BEFORE the handler-level TTL caches — the
 /// limiter protects CPU + the metric pipeline too, and limit-first is the
 /// stricter envelope (documented in the plan's Design §3).
+// WIRING-EXEMPT: passed as a value to `from_fn_with_state` in `lib.rs`, twice
 pub async fn public_rate_limit(
     State(limiter): State<Arc<PublicEndpointLimiter>>,
     request: Request,

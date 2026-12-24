@@ -8860,7 +8860,7 @@ ticks,segment=NSE_EQ,feed=dhan security_id=4i 4\n";
         streak.reset();
         assert!(!streak.stopped_for(400));
 
-        // `split_unensured_out_of_tick_file` repairs a torn trailing line with `\n`
+        // `split_unensured_out_of_tick_file` ends a torn trailing line (`TORN_SPILL_LINE_END`)
         // before appending new held rows so two ILP records never fuse onto one line.
         let dir = temp_dir("wave25-split-torn-tail");
         let tick_file = dir.join("ticks-dhan-100.ilp");
@@ -8877,8 +8877,14 @@ ticks,segment=NSE_EQ,feed=dhan security_id=4i 4\n";
         }
         let combined = std::fs::read(&held_path).unwrap();
         assert_eq!(
-            combined, b"cas_snapshots,feed=dhan iep=100.0 1\ncas_snapshots,feed=dhan iep=101.0 2\n",
-            "torn tail must receive a separating newline before appending"
+            combined,
+            [
+                b"cas_snapshots,feed=dhan iep=100.0 1".as_slice(),
+                crate::tick_persistence::TORN_SPILL_LINE_END,
+                b"cas_snapshots,feed=dhan iep=101.0 2\n",
+            ]
+            .concat(),
+            "a torn tail is ended so QuestDB refuses it, never joined to the next row"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

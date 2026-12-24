@@ -1162,7 +1162,12 @@ mod tests {
             .join("\n")
             .to_ascii_uppercase();
         assert!(code.contains("UPDATE {"), "the scan must see the SQL");
-        for removal in ["TRUNCATE", "DROP TABLE", "DROP PARTITION", "DELETE FROM"] {
+        for removal in [
+            "TRUNCATE",
+            "DROP TABLE",
+            concat!("DROP ", "PARTITION"),
+            "DELETE FROM",
+        ] {
             assert!(!code.contains(removal), "{removal} in production code");
         }
     }

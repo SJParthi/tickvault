@@ -186,19 +186,14 @@ const REVIEWED_WARN_SITES: &[(&str, &str, &str)] = &[
         "an input refusal, counted; not a write failure (matched only because the text says written)",
     ),
     (
-        "crates/app/src/dhan_feed_stack.rs",
-        "the set could not be saved for the crash replay",
-        "replay after a crash then keeps both copies of a backup packet: duplicates, never loss",
+        "crates/app/src/observability.rs",
+        "log lines were dropped because a log sink's queue was full",
+        "log lines, not market data; the drop has its own paged counter, and an error line per interval would go to the same full sink",
     ),
     (
-        "crates/app/src/dhan_feed_stack.rs",
-        "the save task failed",
-        "same as above: the backup set is a dedup aid; losing it duplicates rows, never drops them",
-    ),
-    (
-        "crates/app/src/index_constituency_boot.rs",
-        "questdb not ready within the quiet probe bound",
-        "the migration is attempted anyway and repeats next boot; a boot-time wait, not a write failure",
+        "crates/aws-lambdas/src/telegram_webhook/credentials.rs",
+        "reading them again failed",
+        "a credential read, not a write; the invocation then fails and its Errors alarm reports the lost message",
     ),
     (
         "crates/app/src/depth_rebalance.rs",

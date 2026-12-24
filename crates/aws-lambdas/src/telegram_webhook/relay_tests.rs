@@ -383,6 +383,7 @@ async fn test_regression_a_rotated_token_is_read_again_and_the_page_still_goes_o
 /// A failure that is not about the token or the chat is not retried here.
 #[tokio::test]
 async fn test_a_rate_limit_never_reads_the_credentials_again() {
+    let reread = std::cell::Cell::new(false);
     let saved = Credentials {
         token: "t".to_string(),
         chat_id: "1".to_string(),
@@ -392,9 +393,13 @@ async fn test_a_rate_limit_never_reads_the_credentials_again() {
         1,
         saved,
         |_, _| async { Ok((429, "Too Many Requests".to_string())) },
-        || async { panic!("must not read the credentials") },
+        || async {
+            reread.set(true);
+            None
+        },
     )
     .await;
+    assert!(!reread.get(), "the credentials were read again");
     assert!(nothing_was_delivered(&result));
     assert_eq!(outcomes, vec![false]);
 }
