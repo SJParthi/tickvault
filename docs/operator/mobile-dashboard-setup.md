@@ -160,7 +160,13 @@ authed endpoint that parses the query and rejects anything that isn't a `SELECT`
 **GitHub mobile app → Actions → "AWS Control" → Run workflow → pick:**
 `status` · `start` · `stop` · `restart-app` · `stop-app` · `restart-questdb` · `rotate-ip` · `deploy`.
 
-### `rotate-ip` — clear a Dhan IP-level feed penalty in one tap
+### `rotate-ip` — do not use (corrected 2026-12-24)
+**This button does not work on today's server, on purpose.** The server holds
+the fixed address registered with Dhan. The button refuses to swap or release
+it, because a released address cannot be asked for back, and the login it uses
+may not create a new one either. If Dhan blocks the server's address, contact
+Dhan support. The text below is the original guide, kept as history.
+
 If the feed shows **"Connection reset / 0 of 1 connected"** but the *same* token
 works on another machine (e.g. your laptop), Dhan has rate-penalised the box's
 **IP**, not your account. One tap on `rotate-ip` swaps the instance's public

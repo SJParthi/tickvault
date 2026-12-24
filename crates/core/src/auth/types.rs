@@ -938,7 +938,7 @@ mod tests {
     fn test_generate_token_request_serializes_correctly() {
         let request = GenerateTokenRequest {
             dhan_client_id: "test-client-id".to_string(),
-            pin: "123456".to_string(),
+            pin: "123456".to_string(), // secret-scan-ignore: made-up PIN in a test
             totp: "654321".to_string(),
         };
 

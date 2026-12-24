@@ -8,9 +8,10 @@
 //! `AuthenticationFailed` and `TokenRenewalFailed` reasons to prevent
 //! credential leaks in Telegram even if callers pass unsanitized strings.
 
+use tickvault_common::constants::TF_VERIFY_TRIGGER_SECS_OF_DAY_IST;
 use tickvault_common::sanitize::redact_url_params;
 
-use super::position_check::PositionCheckTimes;
+use super::position_check::{PositionCheckTimes, clock_12h};
 
 /// Masks the last two octets of an IPv4 address for safe display in
 /// Telegram messages. Prevents full IP exposure while still confirming
@@ -46,8 +47,11 @@ fn mask_ip_for_notification(ip: &str) -> String {
 /// strings become HTML) — NOT at the 130+ event emit sites. Trusted,
 /// internally-constructed text (e.g. the operator-controlled
 /// `Custom { message }` variant, which may intentionally carry `<b>`
-/// formatting) is deliberately NOT routed through this helper.
-fn html_escape(s: &str) -> String {
+/// formatting) is deliberately NOT routed through this helper. A caller that
+/// puts external text into a `Custom` message must escape that text itself
+/// with this function (2026-12-24: the open-position check did not).
+#[must_use]
+pub fn html_escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
@@ -268,6 +272,17 @@ pub enum NotificationEvent {
     /// Token renewal failed — background task will retry.
     TokenRenewalFailed { attempts: u32, reason: String },
 
+    /// The Dhan data plan ends in 14 days or less, or has ended (noise lock
+    /// §2.25, owner 2026-12-24). At most one a day, restarts included: the
+    /// sender (`data_plan_message` in the app crate) keeps a daily marker.
+    /// Wording and severity live in `notification/data_plan.rs`.
+    DataPlanEnding {
+        /// The plan's end date.
+        ends_on: chrono::NaiveDate,
+        /// Days until then; negative once it is over.
+        days_left: i64,
+    },
+
     /// WebSocket connection truly established — fires only when the
     /// connection's state in `pool.health()` has transitioned to
     /// `Connected` (TLS handshake done, subscribe acked, first frame
@@ -451,7 +466,7 @@ pub enum NotificationEvent {
 
     /// Daily timeframe-consistency verifier (operator directive 2026-07-13:
     /// *"how will you guarantee that all our defined timeframes internally
-    /// are correct"*): the ONE 3:40 PM IST summary covering BOTH passes —
+    /// are correct"*): the ONE summary, sent after the close, covering BOTH passes —
     /// Dhan (today) and Groww (previous trading day). Severity AND wording
     /// derive from `status_label` (the verifier's flush-adjusted verdict —
     /// L6 fix, never re-derived from the counts, which can disagree on
@@ -906,17 +921,17 @@ pub enum NotificationEvent {
     /// Strategy is intraday option-buying — overnight positions are
     /// NOT allowed. Severity::Critical. In Phase 0 (dry-run) this is
     /// the terminal signal; operator MUST exit by hand before the close.
-    /// In Phase 1+ the watchdog auto-exits and this Telegram is
-    /// supplemented by `OrphanPositionAutoClosed` / `OrphanPositionExitFailed`.
+    /// The watchdog has no exit code in any mode, so the page always asks for
+    /// a manual exit. A future auto-exit must pass its real outcome in here.
     OrphanPositionDetected {
         /// Count of open positions found.
         count: usize,
         /// Sum of `|net_qty|` across all orphans.
         total_abs_net_qty: i64,
-        /// Up to 5 sample trading symbols for the Telegram body.
-        /// Full list lives in the `orphan_position_audit` QuestDB
-        /// table — operator queries `SELECT * FROM orphan_position_audit
-        /// WHERE trading_date_ist = today()`.
+        /// Up to 5 positions for the Telegram body, each with its quantity
+        /// and side. The fuller list (symbol, segment, product, quantity,
+        /// profit or loss) is on the `ORPHAN-POSITION-01` log line; the
+        /// `orphan_position_audit` table was deleted 2026-05-20.
         sample_symbols: Vec<String>,
         /// Whether `[strategy] dry_run = true` was set when the
         /// watchdog ran. In Phase 0 this is always `true` and the
@@ -1514,6 +1529,7 @@ impl NotificationEvent {
             | Self::AuthenticationTransientFailure { .. }
             | Self::TokenRenewed
             | Self::TokenRenewalFailed { .. }
+            | Self::DataPlanEnding { .. }
             // ── Dhan-scoped: main-feed WebSocket lifecycle ──
             | Self::WebSocketConnected { .. }
             | Self::WebSocketPoolDeferredOffHours { .. }
@@ -1720,6 +1736,9 @@ impl NotificationEvent {
                 )
             }
             Self::TokenRenewed => "<b>Token renewed</b>".to_string(),
+            Self::DataPlanEnding { ends_on, days_left } => {
+                super::data_plan::data_plan_body(*ends_on, *days_left)
+            }
             Self::TokenRenewalFailed { attempts, reason } => {
                 // 2026-07-14 Dhan noise lock reword: broker + consequence. The
                 // consequence was reworded 2026-10-01: the per-minute pulls it named
@@ -1954,6 +1973,7 @@ impl NotificationEvent {
                 status_label,
                 top_detail,
             } => {
+                let check_at = clock_12h(TF_VERIFY_TRIGGER_SECS_OF_DAY_IST);
                 // L6: wording derives from status_label — the verifier's
                 // flush-adjusted verdict — never re-derived from counts.
                 if status_label == "pass" {
@@ -1972,13 +1992,13 @@ impl NotificationEvent {
                     // card is distinguishable from today's daily check.
                     let date = html_escape(&render_compact_date_ist(dhan_date_ist));
                     format!(
-                        "\u{2705} Timeframe check 3:40 PM \u{b7} {date} — {candles} candles \
+                        "\u{2705} Timeframe check {check_at} \u{b7} {date} — {candles} candles \
                          across {instruments_fmt} instruments, all match."
                     )
                 } else if status_label == "no_data" {
                     let dhan_date_ist = html_escape(dhan_date_ist);
                     format!(
-                        "\u{1f515} <b>Daily timeframe check @ 3:40 PM IST — nothing to check</b>\n\
+                        "\u{1f515} <b>Daily timeframe check @ {check_at} IST — nothing to check</b>\n\
                          Dhan day: {dhan_date_ist}\n\
                          No candles were recorded for these days (feeds were \
                          off). This is not a pass and not a failure — there \
@@ -1993,7 +2013,7 @@ impl NotificationEvent {
                     // a blind day.
                     let dhan_date_ist = html_escape(dhan_date_ist);
                     format!(
-                        "\u{1f198} <b>Daily timeframe check @ 3:40 PM IST — BLIND</b>\n\
+                        "\u{1f198} <b>Daily timeframe check @ {check_at} IST — BLIND</b>\n\
                          Dhan day: {dhan_date_ist}\n\
                          Checked NOTHING today — could NOT verify a single \
                          candle. This is not a pass.\n\
@@ -2023,7 +2043,7 @@ impl NotificationEvent {
                         detail_block.push_str(&html_escape(line));
                     }
                     format!(
-                        "\u{26a0}\u{fe0f} <b>Daily timeframe check @ 3:40 PM IST — \
+                        "\u{26a0}\u{fe0f} <b>Daily timeframe check @ {check_at} IST — \
                          NEEDS ATTENTION</b>\n\
                          Dhan day: {dhan_date_ist}\n\
                          Instruments: {instruments} | Candles compared: {buckets_compared}\n\
@@ -2043,9 +2063,10 @@ impl NotificationEvent {
             }
             Self::TfConsistencyAborted { detail } => {
                 let detail = html_escape(detail);
+                let check_at = clock_12h(TF_VERIFY_TRIGGER_SECS_OF_DAY_IST);
                 format!(
                     "\u{26a0}\u{fe0f} <b>Daily timeframe check did NOT run</b>\n\
-                     The 3:40 PM IST check that recomputes every higher-timeframe \
+                     The {check_at} IST check that recomputes every higher-timeframe \
                      candle from its 1-minute building blocks died before finishing.\n\
                      Reason: {detail}\n\
                      What to do RIGHT NOW:\n\
@@ -2470,15 +2491,15 @@ impl NotificationEvent {
                 } else {
                     html_escape(&sample_symbols.join(", "))
                 };
-                let action = if *dry_run {
-                    format!(
-                        "DRY-RUN: no auto-exit attempted. EXIT MANUALLY via Dhan web UI now. {}",
-                        times.exit_advice()
-                    )
+                let not_closed = if *dry_run {
+                    "DRY-RUN: no auto-exit attempted."
                 } else {
-                    "Auto-exit attempted — see follow-up Telegram for per-position outcome."
-                        .to_string()
+                    "The app has NOT closed them."
                 };
+                let action = format!(
+                    "{not_closed} EXIT MANUALLY via Dhan web UI now. {}",
+                    times.exit_advice()
+                );
                 format!(
                     "<b>ORPHAN POSITIONS AT {check} IST</b>\n\
                      Open positions: {count}\n\
@@ -2673,8 +2694,19 @@ impl NotificationEvent {
                 // (Telegram commandment 7 — Critical needs "what to do
                 // RIGHT NOW"); the leading "RISK HALT" literal is kept so
                 // the 4 pinning contains()-tests survive.
+                // The third line says what really ends it (audit 2026-12-24): a
+                // restart restores the halt from the safety file. The two file
+                // reasons arrive as slugs or in the plain words of
+                // `plain_risk_reason`.
+                let about_the_file =
+                    reason.contains("SafetyState") || reason.contains("safety file");
+                let until = if about_the_file {
+                    "Trading stays blocked until the safety file is saved again. If the file is damaged, a restart does not clear it: the file must be repaired first."
+                } else {
+                    "Trading stays blocked until the daily reset (4:00 PM on a normal day). A restart does not clear it."
+                };
                 format!(
-                    "<b>RISK HALT</b>\nTrading stopped: {}\nAll new orders are blocked.\nWhat you need to do RIGHT NOW:\n1. Open the broker app and check open positions.\n2. Decide: exit positions now, or accept no trading for the rest of the day.\n3. Trading stays blocked until the daily reset or a restart.",
+                    "<b>RISK HALT</b>\nTrading stopped: {}\nAll new orders are blocked.\nWhat you need to do RIGHT NOW:\n1. Open the broker app and check open positions.\n2. Decide: exit positions now, or accept no trading for the rest of the day.\n3. {until}",
                     html_escape(reason)
                 )
             }
@@ -2758,7 +2790,8 @@ impl NotificationEvent {
                      will start up and run full sessions on closed-market days.\n\
                      What you need to do:\n\
                      1. Get the official NSE trading-holiday circular for the next year.\n\
-                     2. Add those dates to the trading calendar settings.\n\
+                     2. Add those dates, and the Diwali Muhurat session date, to the \
+                     trading calendar settings.\n\
                      3. Restart the app — this reminder stops automatically."
                 )
             }
@@ -2783,6 +2816,7 @@ impl NotificationEvent {
             Self::AuthenticationFailed { .. } => "AuthenticationFailed",
             Self::AuthenticationTransientFailure { .. } => "AuthenticationTransientFailure",
             Self::TokenRenewed => "TokenRenewed",
+            Self::DataPlanEnding { .. } => "DataPlanEnding",
             Self::TokenRenewalFailed { .. } => "TokenRenewalFailed",
             Self::WebSocketConnected { .. } => "WebSocketConnected",
             Self::WebSocketPoolDeferredOffHours { .. } => "WebSocketPoolDeferredOffHours",
@@ -3010,10 +3044,18 @@ impl NotificationEvent {
         }
     }
 
+    /// Whether the event also goes out as an SMS: every High or Critical one
+    /// but [`Self::DataPlanEnding`], which is one phone message a day and no
+    /// more (noise lock §2.25), so its High days stay on Telegram alone.
+    pub fn copies_to_sms(&self) -> bool {
+        self.severity() >= Severity::High && !matches!(self, Self::DataPlanEnding { .. })
+    }
+
     /// Returns the severity level for this event.
     ///
     /// Severity drives channel selection in `NotificationService::notify`:
-    /// - `Critical` / `High` → Telegram + SNS SMS
+    /// - `Critical` / `High` → Telegram + SNS SMS (one exception, see
+    ///   [`Self::copies_to_sms`])
     /// - `Medium` / `Low` / `Info` → Telegram only
     pub fn severity(&self) -> Severity {
         match self {
@@ -3028,6 +3070,9 @@ impl NotificationEvent {
             // Critical instead.
             Self::AuthenticationTransientFailure { .. } => Severity::Low,
             Self::TokenRenewalFailed { .. } => Severity::Critical,
+            Self::DataPlanEnding { days_left, .. } => {
+                super::data_plan::data_plan_severity(*days_left)
+            }
             Self::InstrumentBuildFailed { .. } => Severity::High,
             Self::WebSocketDisconnected { .. } => Severity::High,
             Self::WebSocketDisconnectedOffHours { .. } => Severity::Low,
@@ -3231,10 +3276,13 @@ impl NotificationEvent {
             // batched by the default routing.
             Self::CrossVerify1mSummary { .. } => DispatchPolicy::Immediate,
             // Daily timeframe-consistency verifier (2026-07-13): the
-            // once-per-day post-market summary must arrive AT 3:40 PM IST,
+            // once-per-day post-market summary must arrive when the run ends,
             // not coalesced into a batching window — the exact
             // CrossVerify1mSummary rationale above.
             Self::TfConsistencySummary { .. } => DispatchPolicy::Immediate,
+            // Noise lock §2.25 (2026-12-24): the one message of the day goes
+            // out as itself, never folded into a 15-minute digest.
+            Self::DataPlanEnding { .. } => DispatchPolicy::Immediate,
             // Spot cross-broker comparator (2026-07-17): the once-per-day
             // 15:47 IST post-close summary must arrive AT 15:47, not
             // coalesced — the TfConsistencySummary rationale above.
@@ -4701,6 +4749,21 @@ mod tests {
         let msg = event.to_message();
         assert!(msg.contains("RISK HALT"));
         assert!(msg.contains("daily_loss_breach"));
+        assert!(
+            msg.contains("daily reset (4:00 PM on a normal day). A restart does not clear it.")
+        );
+        for reason in [
+            "CorruptSafetyState",
+            "SafetyStateWriteFailed",
+            "the safety file could not be saved or read",
+        ] {
+            let file = NotificationEvent::RiskHalt {
+                reason: reason.to_string(),
+            }
+            .to_message();
+            assert!(file.contains("until the safety file is saved"), "{file}");
+            assert!(!file.contains("daily reset"), "{file}");
+        }
         // Cluster-C (2026-07-14): Critical bodies carry action lines
         // (Telegram commandment 7).
         assert!(msg.contains("What you need to do RIGHT NOW"));
@@ -5865,7 +5928,7 @@ mod tests {
     }
 
     #[test]
-    fn test_orphan_position_detected_message_in_live_mode_says_auto_exit_attempted() {
+    fn test_regression_orphan_position_page_in_live_mode_still_asks_for_a_manual_exit() {
         let event = NotificationEvent::OrphanPositionDetected {
             count: 1,
             total_abs_net_qty: 50,
@@ -5874,7 +5937,14 @@ mod tests {
             times: PositionCheckTimes::regular(),
         };
         let msg = event.to_message();
-        assert!(msg.contains("Auto-exit attempted"));
+        // It claimed "Auto-exit attempted", and the watchdog has no exit code.
+        assert!(msg.contains("has NOT closed them"), "{msg}");
+        assert!(msg.contains("EXIT MANUALLY"), "{msg}");
+        assert!(
+            msg.contains(&PositionCheckTimes::regular().exit_advice()),
+            "{msg}"
+        );
+        assert!(!msg.contains("Auto-exit attempted"), "{msg}");
         assert!(
             !msg.contains("DRY-RUN"),
             "live-mode message MUST NOT mention dry-run"
@@ -7252,6 +7322,8 @@ mod tests {
         .to_message();
         // Specific numbers + the covered-end date + action steps.
         assert!(msg.contains("46 days"), "got: {msg}");
+        // The yearly update must not forget the special Diwali session.
+        assert!(msg.contains("Muhurat session date"), "got: {msg}");
         assert!(msg.contains("31 Dec 2026"), "got: {msg}");
         assert!(msg.contains("What you need to do"), "got: {msg}");
         assert!(msg.contains("NSE"), "got: {msg}");

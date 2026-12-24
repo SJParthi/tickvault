@@ -284,16 +284,14 @@ impl OrderRateLimiter {
 /// one IST date). The day window only ever moves forward: a wall clock that
 /// steps back across midnight keeps the newer date's count.
 ///
-/// # Per IST date WITHIN ONE PROCESS (honest limit, B2 review 2026-11-13)
+/// # Per IST date ACROSS restarts (corrected 2026-12-24)
 ///
-/// The counts live in memory only. `OrderManagementSystem::new` builds a
-/// fresh budget with every tier at 0, so a crash restart, a deploy or the
-/// evening-drain planned restart starts a new 7,000 (and new minute and hour
-/// windows) inside the same IST date. Orders sent by the earlier process are
-/// not counted. Not reachable today: `dry_run` is hardcoded on, so nothing
-/// reaches the broker. Keeping the day count across restarts (for example,
-/// rebuilt at boot from the day's `order_audit` rows) is a follow-up recorded
-/// in the audit plan, and must land before live orders are switched on.
+/// `OrderManagementSystem::new` builds a budget with every tier at 0, and the
+/// order runtime then restores the three tiers from its safety-state file at
+/// boot (`OrderBudget::restore_from`), so a crash restart, a deploy or the
+/// evening-drain planned restart keeps the counts. A damaged file blocks the
+/// day's orders instead of starting from 0. **Honest limit:** a missing file
+/// starts every tier from 0, as does a process that runs without the file.
 #[derive(Debug, Clone, Copy)]
 struct TierWindow {
     limit: u32,

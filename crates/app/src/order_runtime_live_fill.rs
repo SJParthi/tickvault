@@ -76,13 +76,14 @@ pub(super) fn synthesize_paper_fill_qty(
 /// Closes a DRY-RUN order's open remainder with a local CANCELLED update
 /// through the OMS state machine (the same path a broker cancel ack takes),
 /// keeping the traded quantity and average already booked. No rate, budget
-/// or circuit gate, no HTTP: used only after the OMS cancel was refused, and
-/// only on a dry-run OMS. `Ok` when the order is terminal afterwards. O(1).
+/// or circuit gate, no HTTP: used only after the OMS cancel was refused (here
+/// and in the 15:30 close sweep), and only on a dry-run OMS. `Ok` when the
+/// order is terminal afterwards. O(1).
 ///
 /// # Errors
 /// The OMS is not dry-run, the order is unknown, or the state machine refused
 /// the transition (the reason text).
-fn close_paper_remainder(
+pub(super) fn close_paper_remainder(
     oms: &mut OrderManagementSystem,
     order_id: &str,
     segment_code: u8,
@@ -140,6 +141,16 @@ fn emit(
     fill(&mut row);
     if tx.try_send(row).is_err() {
         metrics::counter!(crate::live_fill::EVENTS_DROPPED_COUNTER).increment(1);
+        let lost_today = crate::live_fill::event_loss::note_event_rows_lost(1);
+        if lost_today.is_power_of_two() {
+            error!(
+                code = ErrorCode::Audit06OrderWriteFailed.code_str(),
+                stage = "live_fill_runtime_event_channel",
+                lost_today,
+                "AUDIT-06: live_order_events row dropped — the event channel was full or \
+                 closed (paper chain only; no order is affected); today's report reads Amber"
+            );
+        }
     }
 }
 
@@ -326,8 +337,12 @@ fn refuse_feed_time_entry(risk: &RiskEngine, ctx: &RuntimeCtx, x: &PaperExecutio
 }
 
 /// A refusal that clears as time passes: the per-second rate limit, the
-/// per-minute/hour/day budget, the order-book ceiling (reset daily) and the
-/// circuit breaker. A field-validation refusal never clears. O(1).
+/// per-minute/hour/day budget, the order-book ceiling (reset daily), the
+/// circuit breaker, and (2026-12-24) the halt for a safety file that could
+/// not be written, which ends with the next good write. That halt still
+/// refuses every order while it is on; an exit it refused is kept and sent
+/// again instead of being dropped with the paper position still open. A
+/// corrupt-file halt or a field-validation refusal never clears. O(1).
 fn place_refusal_rolls_over(err: &OmsError) -> bool {
     matches!(
         err,
@@ -335,6 +350,9 @@ fn place_refusal_rolls_over(err: &OmsError) -> bool {
             | OmsError::OrderBudgetExhausted { .. }
             | OmsError::OrderBookFull { .. }
             | OmsError::CircuitBreakerOpen
+            | OmsError::OrderPathHalted {
+                cause: "SAFETY_STATE_WRITE_FAILED"
+            }
     )
 }
 
@@ -556,6 +574,14 @@ async fn execute(
     }
     emit(ctx, &x.base, LiveOrderEventKind::Sent, &mut seq, |r| {
         paper_rows::fill_sent(r, &order_id, Some(rtt_us));
+        // The chain stamped the template when the order's fill window ended
+        // and it was handed over; what passed since is the real delay
+        // (2026-12-24: only Built to Sent was kept, which holds the whole
+        // simulated window).
+        r.queue_wait_us = Some(paper_rows::hand_off_wait_us(
+            x.base.ts_ist_nanos,
+            r.ts_ist_nanos,
+        ));
     });
     emit(ctx, &x.base, LiveOrderEventKind::Ack, &mut seq, |r| {
         paper_rows::fill_ack(r, &order_id);
@@ -840,6 +866,34 @@ mod tests {
             },
         )
         .await;
+    }
+
+    /// Regression (2026-12-24): the Sent row carries the time from the chain's
+    /// hand-off to the send, and only that row does.
+    #[tokio::test]
+    async fn test_regression_sent_row_carries_the_hand_off_wait_us() {
+        let (tx, mut rx) = mpsc::channel(64);
+        let ctx = ctx(tx);
+        let mut oms = oms();
+        let mut risk = RiskEngine::new(2.0, 100, 1_000_000.0);
+        let mut book = BookState::new();
+        let mut x = execution(10, 10);
+        x.base.ts_ist_nanos = crate::live_fill::wall_ist_ns() - 5_000_000;
+        // Decided 20 s earlier: the simulated fill window, never a delay.
+        x.base.decision_ist_nanos = Some(x.base.ts_ist_nanos - 20_000_000_000);
+        let cmd = PaperCmd::Execute(Box::new(x));
+        handle_live_fill_cmd(&mut oms, &mut risk, &mut book, &ctx, cmd).await;
+        let mut seen = Vec::new();
+        while let Ok(r) = rx.try_recv() {
+            if r.event == LiveOrderEventKind::Sent {
+                let wait = r.queue_wait_us.expect("the Sent row's wait");
+                assert!((5_000..15_000_000).contains(&wait), "wait {wait} us");
+            } else {
+                assert_eq!(r.queue_wait_us, None, "{:?}", r.event);
+            }
+            seen.push(r.event);
+        }
+        assert!(seen.contains(&LiveOrderEventKind::Sent), "{seen:?}");
     }
 
     /// UTC-SAFETY gate C: with today's feed-time alarm on, an entry is
@@ -1403,10 +1457,96 @@ mod tests {
         assert!(!place_refusal_rolls_over(&OmsError::OrderNotFound {
             order_id: "x".to_owned()
         }));
+        assert!(!place_refusal_rolls_over(&OmsError::OrderPathHalted {
+            cause: "CORRUPT_STATE"
+        }));
         assert_eq!(
             Placed::RetryExit("a".to_owned()),
             Placed::RetryExit("a".to_owned())
         );
+    }
+
+    /// Regression (2026-12-24): a paper position is open, the safety file
+    /// cannot be written, and the strategy's exit arrives. The halt still
+    /// refuses it, but the exit is kept, a new entry is refused for good, and
+    /// once the file is written again the exit closes the position.
+    #[tokio::test]
+    async fn test_regression_exit_waits_out_a_failed_safety_write_retry_live_fill_exits() {
+        let (tx, mut rx) = mpsc::channel(256);
+        let ctx = ctx(tx);
+        let mut oms = oms();
+        let mut risk = RiskEngine::new(2.0, 1_000, 1_000_000.0);
+        let mut book = BookState::new();
+        let seg = ExchangeSegment::NseEquity;
+        let entry = PaperCmd::Execute(Box::new(execution_for(5_000, Side::Buy, false)));
+        handle_live_fill_cmd(&mut oms, &mut risk, &mut book, &ctx, entry).await;
+        assert_eq!(risk.net_lots_for_in_segment(5_000, seg), 1);
+        oms.halt_safety_state_write_failed();
+        let exit = PaperCmd::Execute(Box::new(execution_for(5_000, Side::Sell, true)));
+        handle_live_fill_cmd(&mut oms, &mut risk, &mut book, &ctx, exit).await;
+        assert_eq!(book.live_fill_exit_retry.len(), 1, "the exit is kept");
+        retry_live_fill_exits(&mut oms, &mut risk, &mut book, &ctx).await;
+        assert_eq!(book.live_fill_exit_retry.len(), 1, "still halted");
+        assert_eq!(
+            risk.net_lots_for_in_segment(5_000, seg),
+            1,
+            "nothing is booked while the halt is on"
+        );
+        let entry = PaperCmd::Execute(Box::new(execution_for(6_000, Side::Buy, false)));
+        handle_live_fill_cmd(&mut oms, &mut risk, &mut book, &ctx, entry).await;
+        assert_eq!(risk.net_lots_for_in_segment(6_000, seg), 0);
+        assert_eq!(book.live_fill_exit_retry.len(), 1, "an entry never waits");
+        assert!(oms.clear_safety_state_write_failed());
+        retry_live_fill_exits(&mut oms, &mut risk, &mut book, &ctx).await;
+        assert!(book.live_fill_exit_retry.is_empty());
+        assert_eq!(risk.net_lots_for_in_segment(5_000, seg), 0, "flat");
+        while rx.try_recv().is_ok() {}
+    }
+
+    /// Audit 2026-12-24: an exit refused while the safety file cannot be
+    /// written is kept and sent once the halt ends; it was refused once and
+    /// forgotten, leaving the position open until the daily reset. An entry is
+    /// still refused, and a corrupt-file halt keeps nothing.
+    #[tokio::test]
+    async fn test_regression_exit_refused_by_a_failed_safety_write_is_sent_after_it() {
+        let (tx, mut rx) = mpsc::channel(64);
+        let ctx = ctx(tx);
+        let mut oms = oms();
+        let mut risk = RiskEngine::new(2.0, 1_000, 1_000_000.0);
+        let mut book = BookState::new();
+        let seg = ExchangeSegment::NseEquity;
+        let run = |sid: u64, side: Side, exit: bool| {
+            PaperCmd::Execute(Box::new(execution_for(sid, side, exit)))
+        };
+        let entry = run(5_000, Side::Buy, false);
+        handle_live_fill_cmd(&mut oms, &mut risk, &mut book, &ctx, entry).await;
+        assert_eq!(risk.net_lots_for_in_segment(5_000, seg), 1);
+        while rx.try_recv().is_ok() {}
+
+        assert!(risk.halt_safety_state_write_failed());
+        assert!(oms.halt_safety_state_write_failed());
+        let exit = run(5_000, Side::Sell, true);
+        handle_live_fill_cmd(&mut oms, &mut risk, &mut book, &ctx, exit).await;
+        assert_eq!(book.live_fill_exit_retry.len(), 1, "kept, not dropped");
+        assert!(rx.try_recv().is_err(), "no Reject row while it waits");
+        let entry = run(5_001, Side::Buy, false);
+        handle_live_fill_cmd(&mut oms, &mut risk, &mut book, &ctx, entry).await;
+        assert_eq!(risk.net_lots_for_in_segment(5_001, seg), 0, "no new entry");
+
+        // Still halted: the gate refuses the resend, the exit stays.
+        retry_live_fill_exits(&mut oms, &mut risk, &mut book, &ctx).await;
+        assert_eq!(book.live_fill_exit_retry.len(), 1);
+        assert_eq!(risk.net_lots_for_in_segment(5_000, seg), 1);
+
+        assert!(risk.clear_safety_state_write_failed());
+        assert!(oms.clear_safety_state_write_failed());
+        retry_live_fill_exits(&mut oms, &mut risk, &mut book, &ctx).await;
+        assert!(book.live_fill_exit_retry.is_empty());
+        assert_eq!(risk.net_lots_for_in_segment(5_000, seg), 0, "flat");
+
+        assert!(!place_refusal_rolls_over(&OmsError::OrderPathHalted {
+            cause: "CORRUPT_STATE"
+        }));
     }
 
     /// LF-9 review: an exit the runtime gives up (attempts spent) and an exit

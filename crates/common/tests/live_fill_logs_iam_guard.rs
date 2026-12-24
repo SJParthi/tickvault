@@ -56,3 +56,17 @@ fn test_no_lifecycle_expiration_reaches_live_fill_logs() {
         "{lifecycle}"
     );
 }
+
+/// brutex publishes approved strategies there; tickvault may list and read
+/// only (brutex-strategy-host-2026-10-29.md §2). The whole-bucket grant allows
+/// a write, so the box role needs an explicit Deny.
+#[test]
+fn test_regression_strategy_recipes_are_read_only_for_the_box() {
+    let deny = statement_with("cold/strategy-recipes/*\"");
+    assert!(deny.contains("Effect = \"Deny\""), "{deny}");
+    assert!(!deny.contains("Effect = \"Allow\""), "{deny}");
+    for action in ["s3:PutObject", "s3:DeleteObject", "s3:DeleteObjectVersion"] {
+        assert!(deny.contains(&format!("\"{action}\"")), "{action}: {deny}");
+    }
+    assert!(!deny.contains("s3:GetObject"), "reads stay allowed: {deny}");
+}

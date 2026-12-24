@@ -608,6 +608,12 @@ impl RiskEngine {
             self.non_flat.insert(key);
         } else {
             self.non_flat.remove(&key);
+            // A closed position keeps no mark. Marks for a flat instrument are
+            // not sent here, so a later re-entry would be valued at the price
+            // from before the close and could trip or hide the daily-loss halt
+            // (audit 2026-12-24). Until its next mark it counts as zero, like
+            // any first entry.
+            self.market_prices.remove(&key);
         }
         // Bare-sid net-lots index, maintained from the SAME delta, at the SAME
         // site, for the SAME reason: it must not record a transition an early
@@ -932,7 +938,10 @@ impl RiskEngine {
     ///
     /// Fail-closed exception: `RiskBreach::CorruptSafetyState` is NOT cleared
     /// automatically at 16:00 IST — a corrupt on-disk checkpoint requires
-    /// explicit operator inspection (`reset_halt()` or file recovery).
+    /// explicit operator inspection. `reset_halt()` has no production caller
+    /// (2026-12-24): the way back is to repair or move the file and restart,
+    /// see the order-readiness runbook section 2d. A halt from a failed WRITE is
+    /// not this one: it ends by itself (`clear_safety_state_write_failed`).
     pub fn reset_daily(&mut self) {
         self.positions.clear();
         self.non_flat.clear();
@@ -3436,6 +3445,30 @@ mod tests {
             corrupt_engine.halt_reason(),
             Some(RiskBreach::CorruptSafetyState)
         );
+    }
+
+    #[test]
+    fn test_regression_record_fill_after_a_close_never_uses_the_old_mark() {
+        let seg = ExchangeSegment::NseFno;
+        // Limit: 2% of 10,00,000 = 20,000.
+        let mut engine = RiskEngine::new(2.0, 100, 1_000_000.0);
+        engine.record_fill_in_segment(7, seg, 4, 40.0, 75);
+        engine.update_market_price_in_segment(7, seg, 40.0);
+        engine.record_fill_in_segment(7, seg, -4, 40.0, 75);
+        // Bought again at 110 before its next mark: the old 40 would read as
+        // a loss of 21,000 and halt trading.
+        engine.record_fill_in_segment(7, seg, 4, 110.0, 75);
+        assert_eq!(engine.total_unrealized_pnl(), 0.0);
+        assert!(!engine.evaluate_daily_loss_halt());
+        assert!(!engine.is_halted());
+        // The next mark counts as usual.
+        engine.update_market_price_in_segment(7, seg, 109.0);
+        assert!((engine.total_unrealized_pnl() + 300.0).abs() < 1e-9);
+        // A partial close and a flip through zero keep the current mark.
+        engine.record_fill_in_segment(7, seg, -1, 109.0, 75);
+        assert!((engine.total_unrealized_pnl() + 225.0).abs() < 1e-9);
+        engine.record_fill_in_segment(7, seg, -5, 111.0, 75);
+        assert!((engine.total_unrealized_pnl() - 300.0).abs() < 1e-9);
     }
 
     #[test]

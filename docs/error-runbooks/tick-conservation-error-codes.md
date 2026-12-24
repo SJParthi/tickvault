@@ -15,8 +15,8 @@
 
 ## What the check does
 
-Once per trading day at **15:45 IST** (five minutes after the `ticks` persist
-window closes at 15:40), on its own task, it compares:
+Once per trading day at **15:50 IST** (five minutes after the `ticks` persist
+window closes at 15:45; both were five minutes earlier before 2026-12-07), on its own task, it compares:
 
 | Input | Source |
 |---|---|
@@ -66,7 +66,7 @@ Telegram (`dhan-rest-only-noise-lock-2026-07-14.md`).
 
 ## The boot crash-gap row (`feed_gap_audit`, `reason = process_down`)
 
-At boot inside the session (09:15 to 15:40 IST) on a trading day, the downtime
+At boot inside the session (09:15 to 15:45 IST) on a trading day, the downtime
 since the previous process's last WAL receipt is written as one
 `feed_gap_audit` row: `ws_type = main_feed`, `connection_index = -1` (the
 whole process, never a socket slot), `dhan_code = -1`. A previous frame from

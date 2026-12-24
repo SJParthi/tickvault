@@ -137,7 +137,7 @@ source, alarm, filter or page: the existing `finished` line of
 
 | Column / field / kind | Where | Means | Operator action |
 |---|---|---|---|
-| `late_excused` (LONG), cell kind `late_excused` | `dhan_live_crossverify_daily`, `dhan_live_crossverify_cell_audit`, `finished` line | a traded or index minute missing from our side inside the end-of-session window (`LATE_SEAL_WINDOW_MINUTES`, 15:35 to 15:39 today), after that instrument's last live minute, that may not have sealed by the read (a gap before a later live bar of the same instrument is judged, never excused); never real, holds the day at `partial` | none for one day; if it is non-zero most days, check the seal catch-up (plan item 51d judges these minutes once the read waits for the seal) |
+| `late_excused` (LONG), cell kind `late_excused` | `dhan_live_crossverify_daily`, `dhan_live_crossverify_cell_audit`, `finished` line | a traded or index minute missing from our side inside the end-of-session window (`LATE_SEAL_WINDOW_MINUTES`, 15:40 to 15:44 since the 2026-12-08 close move), after that instrument's last live minute, that may not have sealed by the read (a gap before a later live bar of the same instrument is judged, never excused); never real, holds the day at `partial` | none for one day; if it is non-zero most days, check the seal catch-up (plan item 51d judges these minutes once the read waits for the seal) |
 | `missing_live_unjudged` (LONG), cell kind `missing_live_unjudged` | same | the live read hit its row cap, so a missing traded or index minute could not be told from an unread one; never real, holds the day at `partial` | check that `live_truncated = true` on the `finished` line (and `missing_judgeable = live_truncated` on the daily row); a cap hit means the day's live rows outgrew the read cap |
 | `missing_judgeable` (SYMBOL: `judged` / `live_truncated`) | `dhan_live_crossverify_daily`, `finished` line | whether missing minutes were judged on this run | `live_truncated`: as the row above |
 | `missing_live_late` | `finished` line only | traded or index minutes missing in the late window after that instrument's own last live minute, whatever the policy; a measurement for plan item 51d | none |
@@ -305,7 +305,7 @@ existing `xverify_failed` filter, once per IST day.
 | `source = "xverify_day_record_unreadable"` | WARN | the day's record exists but cannot be trusted (unreadable, over 4 MiB/25,000 entries, another day's, unparseable, duplicate or invalid entry); the boot set is checked and the day reads `coverage_unknown` | retain the original and diagnose it; a later boot refuses it rather than replacing prior history. Any repair must recover verified complete history, not delete the evidence to manufacture known coverage |
 | `source = "xverify_refused_marker_write_failed"` | WARN | a terminal refusal could not save its note; the past-day catch-up may check the day again and refuse it again (no second page) | check disk space and permissions on `data/state/daily/` |
 | `source = "xverify_widen_unfinished"` | WARN | the check fired while a widen to today's list was still running, so which instruments were on the wire is not known; coverage reads unknown and the day pages `coverage_unknown` | see why the widen did not finish (the `truncated_to_capacity` page, or a widen still waiting for room) |
-| `planned_instrument_minutes`, `covered_instrument_minutes` (LONG), `coverage_known` (BOOLEAN) | `dhan_live_crossverify_daily` | targets × 385 session minutes; first-noted target eligibility minutes, summed; whether the day record's coverage metadata is complete and trusted | `covered < planned` or `coverage_known = false` explains a `partial` day and a held archive; neither value proves continuous delivery |
+| `planned_instrument_minutes`, `covered_instrument_minutes` (LONG), `coverage_known` (BOOLEAN) | `dhan_live_crossverify_daily` | targets × 390 session minutes (385 before the 2026-12-08 close move); first-noted target eligibility minutes, summed; whether the day record's coverage metadata is complete and trusted | `covered < planned` or `coverage_known = false` explains a `partial` day and a held archive; neither value proves continuous delivery |
 
 ```sql
 -- How much of the session the day's check covered, newest attempt first.
@@ -371,3 +371,28 @@ ORDER BY trading_date_ist, attempt_at;
 The same counts are on the "Dhan 1-minute cross-verification finished" log
 line (`cells_boundary_consistent`, `cells_close_within_bar`,
 `cells_unexplained`, `cells_unexplained_open` ... `index_missing_rest_closing`).
+
+## §8. 2026-12-24 — short vendor tapes, past days, volume (§12.15.18)
+
+Rule: `no-rest-except-live-feed-2026-06-27.md` §12.15.18. No new error code,
+source, alarm, filter, page or EMF name.
+
+- **`rest_short_tapes`** on the "finished" and `xverify_attempt_unrecorded`
+  lines: instruments Dhan answered for, but whose newest bar starts before
+  15:00 IST. More than 5% of the targets (failed fetches included) makes the
+  attempt `incomplete`: check whether Dhan's intraday endpoint serves the full
+  day yet, then let the next attempt run.
+- **Past days are checked after today's own run**, not in the morning. A past
+  day that was compared is not checked again, although it stays unrecorded
+  (`live_not_applied`) until the hold ceiling.
+- **Option contracts are not compared while the depth sockets are off**; the
+  log line says "Dhan option cross-check is OFF".
+
+| Column (LONG, `dhan_live_crossverify_daily`) | Means |
+|---|---|
+| `volume_cells` | minutes both sides hold a volume for |
+| `volume_exact` | of those, equal to the unit |
+| `volume_capture_p50_pct` / `_p05_pct` / `_min_pct` | our volume as a percentage of Dhan's: the median minute, the 5th percentile, the worst single minute. 100 means we hold all of it |
+
+Our feed is sampled and Dhan's tape is full, so under 100 is expected; watch
+the median day over day. A row written before 24 Dec 2026 carries no value.

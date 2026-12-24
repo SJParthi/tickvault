@@ -3,9 +3,12 @@
 # =============================================================================
 # Layer on top of base.toml. base.toml + production.toml are the ONLY env
 # configs (dev/staging configs were retired in the single-prod-env
-# consolidation, operator 2026-06-30). TV_ENVIRONMENT=prod selects this file
+# consolidation, operator 2026-06-30), but NOT the last word: config/local.toml
+# is tracked, deployed and merged AFTER this file, so it wins over both. It may
+# hold only the keys that crates/common/tests/production_config_wiring.rs lists.
+# TV_ENVIRONMENT=prod selects this file
 # AND the /tickvault/prod/... SSM secret prefix.
-# Deploy: config/base.toml + config/production.toml merged via figment.
+# Deploy: base.toml, then production.toml, then local.toml, merged via figment.
 # =============================================================================
 
 [strategy]

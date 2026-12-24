@@ -25,13 +25,13 @@
 //!      **PARKS permanently**: no further SSM polling, so a genuine live
 //!      peer's lock can structurally NEVER be seized via the 90s
 //!      stale-takeover the moment that peer restarts. Restart is the only
-//!      retry. Holder machine identity is NOT reliably comparable (every
-//!      `generate_host_id` call site passes `aws_instance_id = None`, so
-//!      the machine component is the literal `local` everywhere) — hence
-//!      the bounded window applies to ALL AlreadyHeld holders, same- and
-//!      different-machine alike.
+//!      retry. The holder's machine label is for the operator to read (the
+//!      EC2 instance id on AWS since 2026-12-24, `local` anywhere else), not
+//!      for this code to compare: two laptops both read `local`, and an
+//!      unanswered metadata read does too. So the bounded window applies to
+//!      ALL AlreadyHeld holders, same- and different-machine alike.
 //!    - **SSM transport errors** (`stage = "ssm_transport"`): bounded
-//!      exponential backoff (cap [`DHAN_REST_STACK_BACKOFF_CAP_SECS`]),
+//!      exponential backoff (cap [`DHAN_REST_STACK_SSM_RETRY_CAP_SECS`]),
 //!      retried forever in the background — an SSM outage proves nothing
 //!      about peers, and fail-closed means no mint until the lock is held.
 //!    Either way the process is NEVER halted and the Groww feed / shared
@@ -124,7 +124,7 @@ use tickvault_common::constants::TOKEN_INIT_TIMEOUT_SECS;
 use tickvault_common::error_code::ErrorCode;
 use tickvault_common::trading_calendar::TradingCalendar;
 use tickvault_core::auth::secret_manager;
-use tickvault_core::auth::token_manager::TokenManager;
+use tickvault_core::auth::token_manager::{TokenManager, is_mint_rate_limited};
 use tickvault_core::instance_lock;
 use tickvault_core::notification::{NotificationEvent, NotificationService};
 
@@ -132,6 +132,11 @@ use tickvault_core::notification::{NotificationEvent, NotificationService};
 const DHAN_REST_STACK_BACKOFF_BASE_SECS: u64 = 10;
 /// Backoff ceiling — retries never space out further than this (seconds).
 const DHAN_REST_STACK_BACKOFF_CAP_SECS: u64 = 300;
+/// Retry ceiling while Parameter Store gives no answer to the lock acquire
+/// (2026-12-24, seconds). A process restarted during an outage opens no
+/// socket until it holds the lock, so the wait after the service comes back
+/// is lost capture: 300 s of it with the general ceiling, 30 s with this one.
+const DHAN_REST_STACK_SSM_RETRY_CAP_SECS: u64 = 30;
 /// Coalesced-logging cadence: `error!` on the FIRST failed attempt and every
 /// Nth thereafter; the attempts in between log at `debug!` (audit Rule 4 —
 /// no per-attempt error spam from a retry-forever loop).
@@ -158,6 +163,34 @@ const DHAN_REST_STACK_ALREADYHELD_PATIENCE_SECS: u64 = 300;
 /// ~125s generateAccessToken cooldown — see
 /// [`dhan_rest_token_backoff_secs`].
 const DHAN_REST_STACK_TOKEN_RETRY_FLOOR_SECS: u64 = 130;
+
+/// Longest wait for the EC2 instance id at boot. Off EC2 nothing answers.
+const INSTANCE_ID_TIMEOUT_SECS: u64 = 2;
+
+/// The answer of the metadata service, only when it is an instance id
+/// (`i-` and hex digits): it is written into the lock and into the
+/// dual-instance page. Pure.
+fn parse_instance_id(answer: &str) -> Option<String> {
+    let id = answer.trim();
+    let hex = id.strip_prefix("i-")?;
+    let valid = (8..=32).contains(&hex.len()) && hex.bytes().all(|b| b.is_ascii_hexdigit());
+    valid.then(|| id.to_string())
+}
+
+/// This machine's EC2 instance id, so a dual-instance page names the box that
+/// holds the lock. `None` off EC2 or when the read fails: the label is then
+/// `local`, as it was everywhere before 2026-12-24. One bounded read at boot.
+async fn ec2_instance_id() -> Option<String> {
+    let client = aws_config::imds::Client::builder().build();
+    let answer = tokio::time::timeout(
+        Duration::from_secs(INSTANCE_ID_TIMEOUT_SECS),
+        client.get("/latest/meta-data/instance-id"),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    parse_instance_id(answer.as_ref())
+}
 /// Process-global once-guard: the REST-only stack must never be brought up
 /// twice (N stacks = N heartbeats + N renewal loops + N spot/chain
 /// families). First caller wins; later calls log INFO and return `None`.
@@ -461,6 +494,18 @@ pub fn dhan_rest_retry_should_log(attempt: u32) -> bool {
     attempt == 1 || (attempt > 0 && attempt.is_multiple_of(DHAN_REST_STACK_LOG_EVERY_N_ATTEMPTS))
 }
 
+/// Wait before the next lock acquire after an SSM transport error: 10s, 20s,
+/// then every 30s for as long as the outage lasts. Pure, O(1).
+fn ssm_lock_retry_secs(attempt: u32) -> u64 {
+    dhan_rest_stack_backoff_secs(attempt).min(DHAN_REST_STACK_SSM_RETRY_CAP_SECS)
+}
+
+/// Coalesced logging for that retry: attempts 1, 2, 4, 8, … so the shorter
+/// wait does not add lines to a long outage. Pure, O(1).
+const fn ssm_lock_retry_should_log(attempt: u32) -> bool {
+    attempt.is_power_of_two()
+}
+
 /// Edge-latched Telegram decision for a persisting AlreadyHeld peer: fires
 /// once per process, and only from
 /// [`DHAN_REST_STACK_PEER_PAGE_MIN_ATTEMPT`] onward (past the 90s TTL
@@ -488,6 +533,14 @@ fn held_is_expected_self_stale(attempt: u32) -> bool {
 #[must_use]
 pub fn dhan_rest_lock_park_due(already_held_wait_secs: u64) -> bool {
     already_held_wait_secs >= DHAN_REST_STACK_ALREADYHELD_PATIENCE_SECS
+}
+
+/// The wait after Dhan refused a login for its "once every 2 minutes" limit:
+/// the floor alone, however many attempts came before. The limit passes on
+/// its own, so growing the gap would only keep the feed down longer.
+#[must_use]
+const fn dhan_rest_rate_limited_wait_secs() -> u64 {
+    DHAN_REST_STACK_TOKEN_RETRY_FLOOR_SECS
 }
 
 /// Backoff for the `TokenManager::initialize` retry loop — floored at
@@ -598,6 +651,7 @@ async fn run_dhan_rest_stack(params: DhanRestStackParams) {
             }
         }
     };
+    let instance_id = ec2_instance_id().await;
     let host_id = instance_lock::generate_host_id(
         std::process::id(),
         // Boot-once uniqueness value — same rationale as the lane's
@@ -606,7 +660,7 @@ async fn run_dhan_rest_stack(params: DhanRestStackParams) {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos() as u64)
             .unwrap_or(0),
-        None,
+        instance_id.as_deref(),
     );
     let lock_key = instance_lock::compute_instance_lock_path(&env);
 
@@ -735,7 +789,7 @@ async fn run_dhan_rest_stack(params: DhanRestStackParams) {
                 }
                 Err(err) => {
                     ssm_attempt = ssm_attempt.saturating_add(1);
-                    if dhan_rest_retry_should_log(ssm_attempt) {
+                    if ssm_lock_retry_should_log(ssm_attempt) {
                         error!(
                             code = ErrorCode::Resilience01DualInstanceDetected.code_str(),
                             severity = ErrorCode::Resilience01DualInstanceDetected
@@ -757,10 +811,7 @@ async fn run_dhan_rest_stack(params: DhanRestStackParams) {
                             "SSM lock acquire failed (transport) — retrying"
                         );
                     }
-                    tokio::time::sleep(Duration::from_secs(dhan_rest_stack_backoff_secs(
-                        ssm_attempt,
-                    )))
-                    .await;
+                    tokio::time::sleep(Duration::from_secs(ssm_lock_retry_secs(ssm_attempt))).await;
                 }
             }
         }
@@ -800,11 +851,15 @@ async fn run_dhan_rest_stack(params: DhanRestStackParams) {
     // that orphaned token. Bounded and self-correcting (Dhan enforces one
     // active token; the retry loop converges on the newest mint), but it
     // is a real extra mint, not zero.
+    //
+    // Dhan's "once every 2 minutes" refusal comes back at once (2026-12-24)
+    // and is waited out here, once, at the 130s floor. The wait used to sit
+    // inside the 90s timeout, which always cut it off.
     // -----------------------------------------------------------------------
     let token_manager = {
         let mut attempt: u32 = 0;
         loop {
-            match tokio::time::timeout(
+            let wait_secs = match tokio::time::timeout(
                 Duration::from_secs(TOKEN_INIT_TIMEOUT_SECS),
                 TokenManager::initialize(
                     &params.config.dhan,
@@ -817,6 +872,23 @@ async fn run_dhan_rest_stack(params: DhanRestStackParams) {
             .await
             {
                 Ok(Ok(manager)) => break manager,
+                Ok(Err(err)) if is_mint_rate_limited(&err) => {
+                    attempt = attempt.saturating_add(1);
+                    if dhan_rest_retry_should_log(attempt) {
+                        error!(
+                            code = ErrorCode::AuthGapTokenExpiry.code_str(),
+                            source = "mint_rate_limited",
+                            error = %err,
+                            attempt,
+                            "Dhan REST-only stack login refused: Dhan allows one login every \
+                             2 minutes and one was made moments ago — retrying in background \
+                             once the limit has passed"
+                        );
+                    } else {
+                        debug!(attempt, error = %err, "REST-stack login rate limited — retrying");
+                    }
+                    dhan_rest_rate_limited_wait_secs()
+                }
                 Ok(Err(err)) => {
                     attempt = attempt.saturating_add(1);
                     if dhan_rest_retry_should_log(attempt) {
@@ -832,6 +904,7 @@ async fn run_dhan_rest_stack(params: DhanRestStackParams) {
                     } else {
                         debug!(attempt, error = %err, "REST-stack auth failed — retrying");
                     }
+                    dhan_rest_token_backoff_secs(attempt)
                 }
                 Err(_elapsed) => {
                     attempt = attempt.saturating_add(1);
@@ -849,10 +922,11 @@ async fn run_dhan_rest_stack(params: DhanRestStackParams) {
                     } else {
                         debug!(attempt, "REST-stack auth timed out — retrying");
                     }
+                    dhan_rest_token_backoff_secs(attempt)
                 }
-            }
+            };
             // ≥130s floor — every gap clears the ~125s mint cooldown.
-            tokio::time::sleep(Duration::from_secs(dhan_rest_token_backoff_secs(attempt))).await;
+            tokio::time::sleep(Duration::from_secs(wait_secs)).await;
         }
     };
 
@@ -942,6 +1016,18 @@ async fn run_dhan_rest_stack(params: DhanRestStackParams) {
         interval_secs = tickvault_common::constants::DHAN_REST_STACK_TOKEN_SWEEP_INTERVAL_SECS,
         "Dhan REST-only stack: stale-token sweep spawned (silent renewal-loop backstop)"
     );
+
+    // Noise lock §2.25 (2026-12-24): one phone message a day when the Dhan
+    // data plan has 14 days or less left. It reads the date the boot check
+    // and the profile watchdog above already fetch; it makes no request.
+    let _data_plan_message_supervisor = {
+        let notifier = Arc::clone(&params.notifier);
+        spawn_supervised_stack_task(
+            "data_plan_message",
+            STACK_TASK_RESPAWN_BACKOFF_SECS,
+            move || crate::data_plan_message::spawn_data_plan_message(Arc::clone(&notifier)),
+        )
+    };
 
     // PR-C2 (2026-07-13): the 10s /health token-block writer re-homes HERE
     // from the deleted lane's `spawn_token_health_writer` (B3 round-2
@@ -1295,7 +1381,7 @@ async fn run_dhan_rest_stack(params: DhanRestStackParams) {
         crate::order_runtime::register_order_runtime_handle(order_runtime_supervisor);
         info!(
             "Dhan REST-only stack: DRY-RUN order runtime spawned (socket-free — \
-             paper fills + Groww marks + daily-loss halt + reconcile heartbeat; \
+             paper fills + daily-loss halt + reconcile heartbeat; no price source marks it; \
              NO Dhan WebSocket and NO order-event frame capture, per the \
              2026-07-14 operator Dhan noise lock)"
         );
@@ -1650,12 +1736,18 @@ mod tests {
         assert_eq!(L::SkippedUnsafe.as_str(), "skipped_unsafe");
     }
 
+    /// This file up to its first test module (one read, shared by the scans:
+    /// `source_scan_budget_guard.rs` caps them).
+    fn own_production_source() -> &'static str {
+        let src = include_str!("dhan_rest_stack.rs");
+        src.split("#[cfg(test)]").next().unwrap_or(src)
+    }
+
     /// Audit CONC-4: the stack keeps the heartbeat's handle instead of
     /// discarding it, so the shutdown can release the lock.
     #[test]
     fn the_heartbeat_handle_is_kept_for_the_shutdown_release() {
-        let src = include_str!("dhan_rest_stack.rs");
-        let prod = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let prod = own_production_source();
         assert!(!prod.contains("let _heartbeat_handle"));
         assert!(prod.contains("Some((heartbeat_shutdown, heartbeat_handle))"));
     }
@@ -1695,11 +1787,27 @@ mod tests {
         assert!(!dhan_rest_retry_should_log(0), "attempt 0 never logs");
     }
 
+    #[test]
+    fn test_parse_instance_id_accepts_only_an_instance_id() {
+        assert_eq!(
+            parse_instance_id("i-0123456789abcdef0\n").as_deref(),
+            Some("i-0123456789abcdef0")
+        );
+        for bad in ["", "i-", "local", "<html>404</html>", "i-0123456789abcdeg0"] {
+            assert_eq!(parse_instance_id(bad), None, "{bad}");
+        }
+        let id = parse_instance_id("i-0123456789abcdef0");
+        assert!(
+            instance_lock::generate_host_id(42, 7, id.as_deref())
+                .starts_with("i-0123456789abcdef0:42:"),
+            "the lock names the box"
+        );
+    }
+
     /// Same-machine bounded patience (2026-07-13 lurk-and-steal fix,
-    /// bounded-window FALLBACK — holder machine identity is NOT reliably
-    /// comparable because every `generate_host_id` call site passes
-    /// `aws_instance_id = None`, so the machine component is `local`
-    /// everywhere): the patience window must comfortably cover the 90s
+    /// bounded-window FALLBACK — the holder's machine label is not reliably
+    /// comparable: it is `local` off EC2 and whenever the metadata read did
+    /// not answer): the patience window must comfortably cover the 90s
     /// lock TTL so our OWN previous process's stale entry (deploy / daily
     /// restart / crash) is always taken over INSIDE the window, and the
     /// park predicate must be false everywhere below the threshold.
@@ -1787,6 +1895,49 @@ mod tests {
         );
     }
 
+    /// Owner decision 2026-12-24: a process restarted during a Parameter
+    /// Store outage tries again within 30 s of the service coming back, and
+    /// a long outage does not flood the log.
+    #[test]
+    fn test_ssm_lock_retry_secs_and_should_log_over_a_long_outage() {
+        assert_eq!(
+            (0..=5).map(ssm_lock_retry_secs).collect::<Vec<_>>(),
+            [10, 10, 20, 30, 30, 30]
+        );
+        let mut waited_secs = 0;
+        let mut attempt = 0;
+        let mut logged = 0;
+        while waited_secs < 7 * 3_600 {
+            attempt += 1;
+            logged += u32::from(ssm_lock_retry_should_log(attempt));
+            let wait = ssm_lock_retry_secs(attempt);
+            assert!(wait <= DHAN_REST_STACK_SSM_RETRY_CAP_SECS);
+            waited_secs += wait;
+        }
+        assert!(ssm_lock_retry_should_log(1), "the first failure is logged");
+        assert!(!ssm_lock_retry_should_log(0), "attempt 0 never logs");
+        assert!(logged <= 10, "{logged} lines over {attempt} attempts");
+    }
+
+    /// A first start without the lock opens nothing: the shared held flag is
+    /// raised in one place, on an acquired lock, before the token phase. A
+    /// transport error never raises it.
+    #[test]
+    fn test_the_held_flag_is_raised_only_by_an_acquired_lock() {
+        let prod = own_production_source();
+        assert_eq!(prod.matches("instance_lock_held.store(").count(), 1);
+        let acquired = prod
+            .find("Ok(instance_lock::AcquireOutcome::Acquired) =>")
+            .expect("acquired arm");
+        let raised = prod
+            .find("instance_lock_held.store(true")
+            .expect("flag raised");
+        let held = prod
+            .find("Ok(instance_lock::AcquireOutcome::AlreadyHeld { holder }) =>")
+            .expect("already-held arm");
+        assert!(acquired < raised && raised < held);
+    }
+
     /// SSM transport errors keep the bounded-backoff retry-FOREVER arm:
     /// the ladder stays capped (no overflow at extreme attempts), the
     /// coalesced-log discipline holds at any attempt count, and the park
@@ -1795,12 +1946,12 @@ mod tests {
     #[test]
     fn test_dhan_rest_lock_ssm_transport_retry_is_unbounded_and_never_parks() {
         // Ladder is safe at any transport-attempt count.
-        assert_eq!(dhan_rest_stack_backoff_secs(6), 300);
-        assert_eq!(dhan_rest_stack_backoff_secs(1_000_000), 300);
-        assert_eq!(dhan_rest_stack_backoff_secs(u32::MAX), 300);
-        // Coalescing holds forever (first + every 10th).
-        assert!(dhan_rest_retry_should_log(1_000_000));
-        assert!(!dhan_rest_retry_should_log(1_000_001));
+        assert_eq!(ssm_lock_retry_secs(6), 30);
+        assert_eq!(ssm_lock_retry_secs(1_000_000), 30);
+        assert_eq!(ssm_lock_retry_secs(u32::MAX), 30);
+        // Coalescing holds forever (powers of two).
+        assert!(ssm_lock_retry_should_log(1 << 20));
+        assert!(!ssm_lock_retry_should_log((1 << 20) + 1));
         // Park is a function of the AlreadyHeld wait ONLY: with zero
         // AlreadyHeld wait accumulated, no number of transport retries can
         // trip it (the loop never feeds transport sleeps into it).
@@ -1838,6 +1989,22 @@ mod tests {
                 "attempt {attempt} gap must exceed the ~125s mint cooldown"
             );
         }
+    }
+
+    /// Regression (24 Dec 2026 audit): the rate-limit wait was 125 s inside a
+    /// 90 s timeout, so it could never finish and a restart took about 220 s.
+    /// The wait is now outside the timeout, clears Dhan's limit in one go, and
+    /// does not grow.
+    #[test]
+    fn test_regression_dhan_rest_rate_limited_wait_secs_clears_the_limit_once() {
+        let wait = dhan_rest_rate_limited_wait_secs();
+        let limit = tickvault_common::constants::DHAN_TOKEN_GENERATION_COOLDOWN_SECS;
+        assert!(wait > limit, "{wait}s must clear Dhan's {limit}s limit");
+        assert!(wait < limit + 30, "{wait}s is one wait, not two");
+        assert!(
+            limit > TOKEN_INIT_TIMEOUT_SECS,
+            "if the limit ever fits inside one attempt, the login itself may wait it out"
+        );
     }
 
     /// Exhaustive property sweep over the stack's whole pure decision
@@ -2132,6 +2299,7 @@ mod tests {
             "spawn_supervised_stack_task(\"token_sweep\"",
             "spawn_supervised_stack_task(\"token_health_gauge\"",
             "run_token_sweep_loop(tm)",
+            "crate::data_plan_message::spawn_data_plan_message(Arc::clone(&notifier))",
         ] {
             let flat_needle: String = needle.split_whitespace().collect();
             assert!(

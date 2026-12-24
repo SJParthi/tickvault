@@ -95,7 +95,7 @@
 //! `partition_archive_audit` row** (pinned by
 //! `test_daily_export_module_never_deletes_or_drops`).
 //!
-//! Cold path, its own task, after 15:45 IST: O(rows) per export (the export,
+//! Cold path, its own task, after 15:50 IST: O(rows) per export (the export,
 //! the gzip and the instrument tally each read every byte once), a
 //! `HashMap` per table keyed on `(security_id, segment, feed)`, never the
 //! frame drain.
@@ -223,6 +223,7 @@ pub fn register_brutex_export_metrics() {
         "gave_up",
         "incomplete",
         "left_window",
+        "held_day",
     ] {
         metrics::counter!("tv_brutex_export_runs_total", "outcome" => outcome).increment(0);
     }
@@ -242,7 +243,7 @@ pub fn register_brutex_export_metrics() {
 // The trading-day window (shared with the scheduler and the archiver)
 // ---------------------------------------------------------------------------
 
-/// The IST second of day a session day's export window opens: 15:45 on a
+/// The IST second of day a session day's export window opens: 15:50 on a
 /// trading day, a Muhurat session's end plus 6 minutes, the later of the
 /// two on a date with both. `None` on a day with no session. Pure, O(1).
 #[must_use]
@@ -320,12 +321,12 @@ pub fn export_time_left_now() -> Option<Duration> {
 }
 
 /// The IST second of day the ARCHIVER's no-sort window ends on a day with
-/// `info`: the session's ingest end (15:40 on a trading day, the Muhurat
+/// `info`: the session's ingest end (15:45 on a trading day, the Muhurat
 /// session's end on a Muhurat date, the later on a date with both). `None`
 /// on a day with no session. Earlier than [`export_open_secs`] on purpose
-/// (2026-11-14 review, HIGH): the daily archive leg opens at 15:40:02, and an
+/// (2026-11-14 review, HIGH): the daily archive leg opens at the close, and an
 /// unordered export there can never match the export's ordered object, so
-/// every hour that leg moved before 15:45 went up a second time. Ingest has
+/// every hour that leg moved before the export opened went up a second time. Ingest has
 /// ended by then, so the sort no longer competes with capture. Pure, O(1).
 #[must_use]
 pub fn archiver_sort_end_secs(info: SessionDayInfo) -> Option<u32> {
@@ -430,7 +431,7 @@ pub fn arrival_open_from(
 
 /// The IST second of day from which the session day's arrival-time hours
 /// that hold session rows have all ended: the end of the hour holding the
-/// session's last second (16:00 after a 15:40 close, 20:00 after a 19:15
+/// session's last second (16:00 after a 15:45 close, 20:00 after a 19:15
 /// Muhurat end) plus [`ARRIVAL_SETTLE_SECS`]. Before it the export would
 /// leave the close's own hour out, so the scheduler waits. `None` on a day
 /// with no session. Pure, O(1).
@@ -1210,6 +1211,10 @@ pub enum StopReason {
     /// repair writes `.done`. Not an attempt; the scheduler skips a held day
     /// before calling, so this answers only a hold written in between.
     Held,
+    /// A table's WAL could not be shown applied while the caller still waits
+    /// for it ([`ExportOptions::wal_wait_open`]; 2026-12-24 audit). Not an
+    /// attempt; tried again shortly.
+    WalBehind,
 }
 
 impl StopReason {
@@ -1220,6 +1225,7 @@ impl StopReason {
             Self::Window => "window",
             Self::Disk => "disk",
             Self::Held => "held_day",
+            Self::WalBehind => "wal_behind",
         }
     }
 }
@@ -1261,6 +1267,13 @@ pub struct ExportOptions<'a> {
     /// `no_ticks_captured`; on every other attempt it is refused, because a
     /// replay may still bring its rows.
     pub last_chance: bool,
+    /// The caller would still wait for the tables' WAL (owner Quote 60: until
+    /// 18:00 on the session day): a table whose WAL cannot be shown applied
+    /// then stops the attempt ([`StopReason::WalBehind`]) instead of sealing
+    /// the day INCOMPLETE for good with hours of retry time left (2026-12-24
+    /// audit). `false`: the table is exported anyway and named in the
+    /// manifest.
+    pub wal_wait_open: bool,
 }
 
 /// Counts and logs a stopped attempt. O(1).
@@ -1483,6 +1496,11 @@ pub struct DailyExporter {
     quiesce: &'static ArchiveQuiesce,
     /// How long one partition waits for that lock.
     quiesce_wait: Duration,
+    /// The day and the size of the partition the last attempt stopped at for
+    /// disk (2026-12-24 audit): the next attempt of that day starts only once
+    /// it fits, instead of exporting every placed partition again to stop at
+    /// the same one.
+    disk_short: Option<(NaiveDate, u64)>,
 }
 
 impl DailyExporter {
@@ -1503,6 +1521,7 @@ impl DailyExporter {
             archiver,
             quiesce: crate::archive_quiesce::process_archive_quiesce(),
             quiesce_wait: Duration::from_secs(EXPORT_QUIESCE_WAIT_SECS),
+            disk_short: None,
         }))
     }
 
@@ -1528,6 +1547,7 @@ impl DailyExporter {
             archiver,
             quiesce,
             quiesce_wait,
+            disk_short: None,
         }
     }
 
@@ -1646,6 +1666,18 @@ impl DailyExporter {
             .context("list the day's export folder")?;
         let attempt = next_attempt(&listing, day);
         self.archiver.clean_temp_dir();
+        if let Some((short_day, bytes)) = self.disk_short
+            && short_day == day
+        {
+            if !export_space_ok(self.probe_scratch_volume(), bytes, opts.floor_for_total) {
+                return Ok(stopped(
+                    day,
+                    "the partition the last attempt stopped at",
+                    StopReason::Disk,
+                ));
+            }
+            self.disk_short = None;
+        }
 
         let mut results = Vec::new();
         for table in export_tables() {
@@ -1662,8 +1694,6 @@ impl DailyExporter {
                 Ok(TableStep::Done(t)) => results.push(*t),
                 Ok(TableStep::Stop(reason)) => return Ok(stopped(day, table, reason)),
                 Err(err) => {
-                    metrics::counter!("tv_brutex_export_runs_total", "outcome" => "failed")
-                        .increment(1);
                     return Err(err.context(format!("brutex export of {table} for {day}")));
                 }
             }
@@ -1706,11 +1736,7 @@ impl DailyExporter {
                     }))
                 },
             )
-            .await
-            .inspect_err(|_| {
-                metrics::counter!("tv_brutex_export_runs_total", "outcome" => "failed")
-                    .increment(1);
-            })?;
+            .await?;
             metrics::counter!("tv_brutex_export_rows_total", "table" => t.entry.table.clone())
                 .increment(t.entry.rows);
         }
@@ -1722,8 +1748,6 @@ impl DailyExporter {
             if opts.last_chance {
                 reasons.push("no_ticks_captured".to_string());
             } else {
-                metrics::counter!("tv_brutex_export_runs_total", "outcome" => "failed")
-                    .increment(1);
                 anyhow::bail!(
                     "{day}: no `{CORE_TABLE}` partition and no archived copy: nothing captured, \
                      or not replayed yet; not sealed (sealed incomplete only on the last chance)"
@@ -1918,6 +1942,7 @@ impl DailyExporter {
                 .min(EXPORT_SNAPSHOT_MAX_POLLS);
             match wait_for_snapshot(&mut self.archiver, table, polls).await {
                 WalSnapshotVerdict::Reached { .. } | WalSnapshotVerdict::NotReported => {}
+                _ if opts.wal_wait_open => return Ok(TableStep::Stop(StopReason::WalBehind)),
                 _ => reasons.push(format!("wal_not_applied:{table}")),
             }
         }
@@ -1944,7 +1969,12 @@ impl DailyExporter {
                     result.entry.partitions.push(placed.entry);
                 }
                 PartitionStep::Vanished => result.vanished.push(partition.clone()),
-                PartitionStep::Stop(reason) => return Ok(TableStep::Stop(reason)),
+                PartitionStep::Stop(reason) => {
+                    if reason == StopReason::Disk {
+                        self.disk_short = Some((day, expected));
+                    }
+                    return Ok(TableStep::Stop(reason));
+                }
             }
         }
         Ok(TableStep::Done(Box::new(result)))
@@ -3055,6 +3085,8 @@ mod tests {
             "tv_brutex_export_runs_total{outcome=stopped}",
             "tv_brutex_export_runs_total{outcome=gave_up}",
             "tv_brutex_export_runs_total{outcome=incomplete}",
+            "tv_brutex_export_runs_total{outcome=failed}",
+            "tv_brutex_export_runs_total{outcome=held_day}",
             "tv_brutex_export_objects_total{placement=uploaded}",
             "tv_brutex_export_objects_total{placement=archived_before_export}",
             "tv_brutex_export_objects_total{placement=archived_during_export}",
@@ -3136,8 +3168,8 @@ mod tests {
     }
 
     /// Regression (2026-11-14 review, HIGH): the archiver's no-sort window
-    /// ends at the session's INGEST end (15:40), not at the export's 15:45
-    /// opening, so the daily archive leg (open at 15:40:02) sorts against
+    /// ends at the session's INGEST end (15:45), not at the export's 15:50
+    /// opening, so the daily archive leg (open at the close) sorts against
     /// the export's object and reuses it instead of writing a second copy.
     #[test]
     fn test_archiver_sort_forbidden_until_archiver_sort_end_secs() {
@@ -3157,10 +3189,13 @@ mod tests {
             EXPORT_FORBIDDEN_FROM_SECS_IST
         ));
         assert!(archiver_sort_forbidden(trading, end - 1));
-        assert!(!archiver_sort_forbidden(trading, end), "15:40:00 sorts");
+        assert!(
+            !archiver_sort_forbidden(trading, end),
+            "the ingest end sorts"
+        );
         assert!(
             !archiver_sort_forbidden(trading, end + 2),
-            "the 15:40:02 leg sorts"
+            "a leg just after the close sorts"
         );
         let muhurat = SessionDayInfo {
             trading: false,

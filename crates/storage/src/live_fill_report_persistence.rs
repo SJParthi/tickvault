@@ -30,7 +30,9 @@
 //!     worse_than_worst         LONG,
 //!     better_than_worst        LONG,
 //!     recheck_skipped          LONG,
-//!     p99_decision_to_sent_us  LONG,       -- -1 when no sample
+//!     p99_decision_to_sent_us  LONG,       -- -1 when no sample; since 2026-12-24 the
+//!                                          -- hand-off to send wait (`queue_wait_us`), without
+//!                                          -- the simulated fill window it held before
 //!     p99_feed_lag_us          LONG,       -- -1 when no sample
 //!     max_api_rtt_us           LONG,       -- -1 when no sample
 //!     s3_uploaded              BOOLEAN

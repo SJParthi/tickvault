@@ -270,3 +270,21 @@ fn aws_control_capture_guard_does_not_execute_shell_text_in_force() {
         assert!(!fixture.0.join("input-executed").exists());
     }
 }
+
+/// 2026-12-24: with the fallback keys, `rotate-ip` released whatever address
+/// the box held, the terraform-managed one registered with Dhan included.
+#[test]
+fn test_rotate_ip_refuses_a_box_with_an_eip_and_releases_only_its_own() {
+    let source = workflow();
+    let releases: Vec<&str> = source
+        .lines()
+        .filter(|line| line.contains("aws ec2 release-address"))
+        .collect();
+    assert_eq!(releases.len(), 1, "{releases:?}");
+    assert!(releases[0].contains("\"$NEW_ALLOC\""), "{releases:?}");
+    let refusal = source
+        .find("[ \"$OLD_ALLOC\" = \"None\" ] || {")
+        .expect("rotate-ip must refuse a box that holds an address");
+    let allocate = source.find("aws ec2 allocate-address").unwrap();
+    assert!(refusal < allocate, "refuse before allocating anything");
+}

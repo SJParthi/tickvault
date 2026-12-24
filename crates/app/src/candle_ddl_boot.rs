@@ -425,8 +425,8 @@ pub enum DdlTables {
     /// ensure, the empty-table self-heal included.
     MarketDepthBook,
     /// The order-side and socket audit tables: `order_audit`, `pnl_audit`,
-    /// `order_update_events`, `position_update_events`, `order_leg_pnl` and
-    /// `ws_event_audit`.
+    /// `order_update_events`, `position_update_events`, `order_leg_pnl`,
+    /// `cas_session_audit`, `ws_event_audit` and `feed_gap_audit`.
     ///
     /// Audit J3 (2026-10-26). Each consumer ensured its tables ONCE at start
     /// and never again, so a DDL QuestDB refused at boot (still replaying its
@@ -437,11 +437,11 @@ pub enum DdlTables {
     /// **Honest limit:** a live row written in the gap before the re-run lands
     /// can still auto-create its table without the key (the gap is small in
     /// practice: these consumers start at boot and order-side rows arrive
-    /// later, but it is not closed). Whether the re-run's `DEDUP ENABLE` then
-    /// keys such a table depends on the schema ILP gave it, which is Unknown
-    /// here (no QuestDB was reachable to check); until it does, the re-run
-    /// keeps retrying on the doubling delay and each refusal logs its coded
-    /// error. The first re-run is 30 s after the refusal.
+    /// later, but it is not closed). The re-run can NOT key such a table
+    /// (corrected 2026-12-24): ILP names its designated timestamp `timestamp`
+    /// and the key leads with `ts`, so it must be renamed aside by hand; until
+    /// then the re-run keeps retrying on the doubling delay and each refusal
+    /// logs its coded error. The first re-run is 30 s after the refusal.
     AuditTables,
 }
 
@@ -473,8 +473,8 @@ async fn ensure_tables_once(questdb: &QuestDbConfig, tables: DdlTables) -> bool 
         }
         DdlTables::AuditTables => {
             use tickvault_storage::{
-                cas_session_audit_persistence, order_audit_persistence, order_leg_pnl_persistence,
-                order_update_events_persistence, pnl_audit_persistence,
+                cas_session_audit_persistence, feed_gap_audit_persistence, order_audit_persistence,
+                order_leg_pnl_persistence, order_update_events_persistence, pnl_audit_persistence,
                 position_update_events_persistence, ws_event_audit_persistence,
             };
             // Every ensure runs on every attempt (no short-circuit), so one
@@ -488,6 +488,7 @@ async fn ensure_tables_once(questdb: &QuestDbConfig, tables: DdlTables) -> bool 
                 order_leg_pnl_persistence::ensure_order_leg_pnl_table(questdb).await,
                 ws_event_audit_persistence::ensure_ws_event_audit_table(questdb).await,
                 cas_session_audit_persistence::ensure_cas_session_audit_table(questdb).await,
+                feed_gap_audit_persistence::ensure_feed_gap_audit_table(questdb).await,
             ];
             results.iter().all(|keyed| *keyed)
         }
@@ -533,8 +534,9 @@ pub fn spawn_audit_ensure_until_keyed_once(questdb: &QuestDbConfig) -> bool {
 /// re-run against a table the boot already created is free. A `DEDUP ENABLE`
 /// re-run repairs a refused key on a table our CREATE made; it can NOT repair
 /// a table ILP auto-created (designated timestamp `timestamp`, no `ts`), which
-/// is why every writer it serves refuses to post until the ensure succeeds
-/// (B1, 2026-11-13: the live tick and depth writers joined that rule).
+/// is why the live tick, depth and candle writers and the audit spill drains
+/// refuse to post until the ensure succeeds (B1, 2026-11-13). The audit
+/// consumers' own live rows do not wait ([`DdlTables::AuditTables`]).
 pub async fn ensure_until_keyed(
     questdb: &QuestDbConfig,
     tables: DdlTables,
@@ -810,6 +812,12 @@ mod tests {
                  DdlTables::MarketDepthBook,));}"
             ),
             "the lane must re-run a refused market_depth_book ensure in the background"
+        );
+        // 2026-12-24: and forgets the array rows' start instant, so this
+        // process's frames replay into the table their first copy went to.
+        assert!(
+            compact.contains("crate::depth_book_since::forget_depth_book_since();None}else{"),
+            "a refused market_depth_book ensure must forget the start instant"
         );
     }
 

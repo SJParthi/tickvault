@@ -20,13 +20,18 @@
 #   restart-app     - systemctl restart tickvault (via SSM; market-hours guarded)
 #   stop-app        - kill-switch: stop + disable tickvault (breaks restart loops + Telegram spam)
 #   restart-questdb - restart the QuestDB docker container (via SSM)
-#   rotate-ip       - swap the instance's public Elastic IP for a fresh one +
-#                     restart the app. Clears a Dhan IP-level feed penalty (feed
+#   rotate-ip       - NOT USABLE on today's box (2026-12-24): it refuses when the
+#                     box holds an Elastic IP (the terraform-managed, Dhan-
+#                     registered one), and the deploy role may not allocate one.
+#                     Otherwise: attach a fresh Elastic IP + restart the app.
+#                     Clears a Dhan IP-level feed penalty (feed
 #                     shows "Connection reset / 0 of 1 connected" while the SAME
 #                     token works elsewhere — proving an IP block, not an account
 #                     block). No-orders data-pull phase only: Dhan's static-IP
 #                     ORDER whitelist does NOT gate the market-data feed.
-#   seed-secrets    - copy /tickvault/dev/* -> /tickvault/staging/* (idempotent)
+#   seed-secrets    - copy /tickvault/dev/* -> /tickvault/staging/* (idempotent;
+#                     the deploy role cannot read those parameters, so with the
+#                     role it stops red before it writes anything)
 #   deploy          - dispatch the full deploy-aws build+ship+restart pipeline
 # =============================================================================
 
@@ -405,12 +410,15 @@ jobs:
 
       - name: rotate-ip
         if: github.event.inputs.action == 'rotate-ip'
-        # Swap the instance's public Elastic IP for a brand-new one, then
+        # Attach a brand-new Elastic IP to an instance that has none, then
         # restart the app so the market-data feed reconnects from the fresh IP.
         # Worst-case coverage:
         #   * instance must be running (else associate fails) -> guard up front
         #   * allocate succeeds but associate fails -> release the orphan EIP
-        #   * old EIP released only if it was a real EIP and != the new one
+        #   * an EIP already on the box is never swapped or released (2026-12-24):
+        #     it is terraform's prevent_destroy address, the one registered with
+        #     Dhan, and a released address cannot be asked for back. A failed
+        #     lookup stops the step too, instead of reading as "no EIP".
         #   * manual SSM poll (NOT `wait command-executed`, whose ~100s ceiling
         #     timed out long commands in deploy-aws.yml — same lesson reused)
         run: |
@@ -426,8 +434,9 @@ jobs:
             --query 'Reservations[0].Instances[0].PublicIpAddress' --output text 2>/dev/null || echo "None")
           OLD_ALLOC=$(aws ec2 describe-addresses --region "$AWS_REGION" \
             --filters "Name=instance-id,Values=$IID" \
-            --query 'Addresses[0].AllocationId' --output text 2>/dev/null || echo "None")
+            --query 'Addresses[0].AllocationId' --output text)
           echo "Old public IP: $OLD_IP | old EIP alloc: $OLD_ALLOC"
+          [ "$OLD_ALLOC" = "None" ] || { echo "::error::$OLD_IP is the terraform-managed static IP registered with Dhan — rotate-ip never swaps or releases it"; exit 1; }
 
           NEW_ALLOC=$(aws ec2 allocate-address --region "$AWS_REGION" --domain vpc \
             --query AllocationId --output text)
@@ -442,12 +451,6 @@ jobs:
             exit 1
           fi
           echo "Associated $NEW_IP -> $IID."
-
-          if [ "$OLD_ALLOC" != "None" ] && [ -n "$OLD_ALLOC" ] && [ "$OLD_ALLOC" != "$NEW_ALLOC" ]; then
-            aws ec2 release-address --region "$AWS_REGION" --allocation-id "$OLD_ALLOC" \
-              && echo "Released old EIP $OLD_IP ($OLD_ALLOC)." \
-              || echo "::warning::could not release old EIP $OLD_ALLOC — release it manually later."
-          fi
 
           # Restart the app so it dials the feed out from the new IP.
           CMD=$(aws ssm send-command --region "$AWS_REGION" --instance-ids "$IID" \

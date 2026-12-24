@@ -19,6 +19,7 @@
 | Running instance unexpectedly during 15:30-08:00 IST (off-hours) | [§9. Unexpected running instance](#9-unexpected-running-instance) |
 | 8+ Dependabot CVEs flagged on branch | [§10. Dependabot CVE surge](#10-dependabot-cve-surge) |
 | Need to roll back a bad deploy mid-day | [§11. Emergency rollback](#11-emergency-rollback) |
+| The root disk is lost or unreadable | [§12. Root disk lost](#12-root-disk-lost) |
 
 ---
 
@@ -49,17 +50,15 @@ journalctl -u tickvault -f | grep -E 'questdb|QuestDB'
 # Expected: 'S3-1: QuestDB reconnected' within 2s of docker restart
 ```
 
-**What the app is doing while QDB is down** (verified by
-`chaos_questdb_full_session_zero_tick_loss`):
-- Every incoming tick lands in the ring buffer (600,000 capacity)
-- Overflow spills to `/opt/tickvault/data/spill/ticks-YYYYMMDD.bin`
-- Zero ticks dropped up to ~1 million ticks
-- On reconnect, ring buffer drains first (oldest-first), then spill file replay
+**What the app is doing while QDB is down** (corrected 2026-12-24):
+- Every packet is written to the frame log on disk as it arrives, then folded
+- Rows the database refuses go to `/opt/tickvault/data/spill/ticks/ticks-<feed>-<hour>.ilp`
+  (depth: `data/spill/depth/`)
+- Once the database is back the app replays those files by itself
 
-**Maximum survivable outage:**
-- At 1000 ticks/sec sustained: 600K/1000 = 10 minutes before spill starts
-- After spill starts: bounded only by disk space (EBS 100GB = ~20 hours at 5KB/tick)
-- **So: QDB can be down for 20 hours and we still lose zero ticks.**
+**How long it can last:** until the disk fills. The two disk alarms (§8) come
+first. Earlier text here promised "20 hours, zero ticks lost" from a memory
+buffer that no longer exists and a test that is not in the repository.
 
 **Do NOT:**
 - `docker kill` tv-questdb (use `restart` — kill skips the WAL flush)
@@ -225,26 +224,32 @@ If 805 persists:
 
 ## §8. Spill disk full
 
-**Symptom:** Telegram alert `tv-spill-disk-low-critical` (< 100MB free).
+**Symptom:** Telegram alert from `tv-prod-spill-dir-free-low` or
+`tv-prod-disk-used-high`.
+
+**Never delete a spill or frame-log file by hand, and never copy-then-delete
+one.** Those files hold rows that are not in the database yet. The app replays
+them when the database answers, uploads its own copies, and frees disk by
+itself, only for data it has verified in S3. (Until 24 Dec 2026 this section
+had a loop that deleted files without checking the upload.)
 
 ```bash
-# 1. Check disk usage
-df -h /opt/tickvault/data/spill
+# 1. What is full, and what is using it (read-only)
+df -h /opt/tickvault/data
+du -xsh /opt/tickvault/data/* | sort -h | tail
+ls -lh /opt/tickvault/data/spill/ticks /opt/tickvault/data/spill/depth
 
-# 2. Find oldest spill files
-ls -lht /opt/tickvault/data/spill/ticks-*.bin | tail -10
-
-# 3. Archive oldest to S3 cold bucket
-for f in /opt/tickvault/data/spill/ticks-*.bin; do
-  age_days=$(( ( $(date +%s) - $(stat -c%Y "$f") ) / 86400 ))
-  if [ "$age_days" -gt 7 ]; then
-    aws s3 cp "$f" s3://tv-prod-cold/spill-archive/ --region ap-south-1
-    rm "$f"
-  fi
-done
+# 2. Is the database taking rows? Spill files drain only when it does.
+docker ps | grep tv-questdb
+curl -s 'http://127.0.0.1:9000/exec?query=select%20name,suspended%20from%20wal_tables()'
 ```
 
-**Long-term fix:** add a systemd timer that runs this archival daily.
+| What you see | What to do |
+|---|---|
+| Database down | §1. The files drain once it is back |
+| A table shows `suspended = true` | `docs/error-runbooks/wal-suspension-error-codes.md` |
+| Database fine, files old and not draining | The `TICK-SPILL-01` log line names the reason: `docs/error-runbooks/tick-spill-replay-error-codes.md` |
+| Files written this hour | Normal while rows are being rescued. Depth files wait until after 15:45 IST |
 
 ---
 
@@ -258,8 +263,11 @@ shows the instance running at 02:00 IST (outside the schedule).
 aws ec2 stop-instances --region ap-south-1 --instance-ids $INSTANCE_ID
 
 # 2. Check which EventBridge rule failed
-aws events describe-rule --region ap-south-1 --name tv-prod-weekday-stop
-# Expected: ScheduleExpression = cron(30 11 ? * MON-FRI *)
+aws events describe-rule --region ap-south-1 --name tv-prod-daily-stop
+# Expected: ScheduleExpression = cron(0 11 ? * MON-FRI *)  (16:30 IST)
+# A stop can be held on purpose until 07:30 IST while the day's data is still
+# going into the database. If this reads a time in the future, it is held:
+aws ssm get-parameter --region ap-south-1 --name /tickvault/prod/drain-hold
 
 # 3. Review CloudTrail for who started it
 aws cloudtrail lookup-events \
@@ -315,19 +323,74 @@ compose `.env`, unit drop-ins or any stored data.
 
 ---
 
+## §12. Root disk lost
+
+**Symptom:** the instance will not boot, or the root volume is gone, detached
+or unreadable. There is ONE disk: the database, the frame log and the app are
+all on it. This is a rebuild, not a restart.
+
+**Not rehearsed.** The steps come from the code and Terraform; nobody has run
+them end to end since the October rebuild. Read all of them first.
+
+### What survives and what is lost
+
+| Data | Where the copy is | Lost |
+|---|---|---|
+| Finished days already archived | `s3://tv-prod-cold/questdb-partitions/<table>/<partition>.csv.gz` | Nothing |
+| Raw packets of finished days | `s3://tv-prod-cold/raw-frames/<date>/` | Nothing already uploaded |
+| **Today, during the session** | Nowhere yet: frame-log files upload after 15:45 IST, or in small batches when the disk is short | **Most or all of the day** |
+| Rows not yet archived (up to the last few days) | The day's raw packets only | The rows, unless loaded by hand |
+| Instrument files | `s3://tv-prod-cold/instrument-snapshots/<date>/` | Nothing |
+| Tokens and secrets | AWS Parameter Store | Nothing |
+
+### Steps
+
+1. **Do not delete anything.** The volume is kept when an instance is
+   terminated (`delete_on_termination = false`). In the EC2 console take a
+   snapshot of it if it still exists, even damaged.
+2. **Try the cheap fix first:** §5 (stop, then start). A damaged filesystem can
+   be repaired by the `emergency-fs-recover` workflow in GitHub Actions.
+3. **Rebuild the machine.** Terminate protection is on, on purpose: turn it off
+   in the console, terminate the instance, then run the `terraform-apply`
+   workflow. It creates a new instance with an empty disk and attaches the same
+   fixed IP address.
+4. **Check the address:** the new instance must show `13.234.145.177`. Never
+   release that address; Dhan's order whitelist is tied to it and takes 7 days
+   to change.
+5. **Deploy the app:** AWS Control workflow, action `deploy`. The first start
+   creates every table, with its keys.
+6. **Check it runs:** AWS Control, action `status`, then watch Telegram. Live
+   capture works from here without any old data.
+7. **Old rows: load only what you need.** No tool in the repository loads the
+   S3 copies back. One file can be loaded with the database's own CSV import,
+   into the table the app already created. Do it after 16:30 IST, one file
+   first, and compare the row count before loading more:
+
+   ```bash
+   aws s3 cp s3://tv-prod-cold/questdb-partitions/ticks/<partition>.csv.gz - \
+     | gunzip > /tmp/part.csv
+   wc -l /tmp/part.csv        # rows + 1 header line
+   curl -F data=@/tmp/part.csv 'http://127.0.0.1:9000/imp?name=ticks&create=false&atomicity=abort'
+   ```
+
+   Untested here. The table must already exist: an import into a missing table
+   creates one with the wrong time column and no key.
+
+---
+
 ## General principles
 
 1. **Telegram alerts fire before you notice** — trust the alert, not the
    absence of one. If you're seeing "QDB down" but tests show green,
    investigate the false-positive path.
-2. **Zero tick loss is guaranteed for the tick path** — even if you
-   panic and kill the app with SIGKILL, spill files persist and replay
-   on restart. Check `spill_*.bin` age before assuming data is lost.
+2. **Check the disk before assuming data is lost.** The frame log and the
+   spill files survive a crash or a kill and replay on the next start. A kill
+   can still lose the last moments that were not yet on disk (up to about a
+   second on a power cut).
 3. **Static IP has a 7-day cooldown on modify.** Never destroy the
    Terraform EIP unless you have a 7-day plan.
 4. **The kill switch is your friend.** `POST /v2/killswitch?killSwitchStatus=ACTIVATE`
    halts ALL trading for the day, even on successful reconnects. Use it
    any time you're unsure about OMS state.
 5. **`systemctl stop tickvault` is safe.** The graceful shutdown handler
-   sends `RequestCode 12` to Dhan (S4-T1b), flushes the ring buffer,
-   and exits cleanly. Use it over `kill` or `pkill`.
+   closes the sockets, saves what is still in memory, and exits cleanly. Use it over `kill` or `pkill`.

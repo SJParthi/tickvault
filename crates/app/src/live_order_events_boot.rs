@@ -25,6 +25,8 @@ use tickvault_storage::live_order_events_persistence::{
 use tokio::sync::mpsc;
 use tracing::{error, info, warn};
 
+use crate::live_fill::event_loss::note_event_rows_lost;
+
 /// Rows that trigger a flush before the 1 s timer.
 pub const LIVE_ORDER_EVENTS_FLUSH_ROWS: usize = 256;
 /// The timed flush cadence, seconds.
@@ -77,6 +79,7 @@ async fn run_live_order_events_writer(
                     return;
                 };
                 if let Err(err) = writer.append(&row) {
+                    note_event_rows_lost(1);
                     error!(
                         code = ErrorCode::Audit06OrderWriteFailed.code_str(),
                         stage = "append",
@@ -97,6 +100,7 @@ async fn run_live_order_events_writer(
 
 /// One synchronous flush, off the async worker on a multi-thread runtime.
 fn flush(writer: &mut LiveOrderEventsWriter) {
+    let rows = u64::try_from(writer.pending()).unwrap_or(u64::MAX);
     let mut run = || writer.flush();
     let result = if tokio::runtime::Handle::current().runtime_flavor()
         == tokio::runtime::RuntimeFlavor::MultiThread
@@ -106,6 +110,8 @@ fn flush(writer: &mut LiveOrderEventsWriter) {
         run()
     };
     if let Err(err) = result {
+        // `Err` means the disk tier refused the whole batch too.
+        note_event_rows_lost(rows);
         error!(
             code = ErrorCode::Audit06OrderWriteFailed.code_str(),
             stage = "flush",

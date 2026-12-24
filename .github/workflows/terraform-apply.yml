@@ -12,17 +12,17 @@
 #   - Pull request → `terraform plan` only (safe review)
 #   - Push to main with infra path filter → plan + apply (fully automated)
 #   - workflow_dispatch → on-demand operator override (e.g. emergency apply)
-#   - schedule 10:20 UTC = 15:50 IST Mon–Fri → POST-CLOSE RETRY. When a merge
+#   - schedule 10:22 UTC = 15:52 IST Mon–Fri → POST-CLOSE RETRY. When a merge
 #     lands during market hours, the push-triggered apply is BLOCKED by the
 #     market-hours guard below and the infra change would otherwise silently
 #     never deploy (e.g. run #175: PR #1308's Lambda change blocked at 06:10
 #     UTC, apply skipped forever). This mirrors deploy-aws-after-close.yml's
-#     10:16 UTC re-fire for the app. The scheduled run does the normal
+#     10:23 UTC (15:53 IST) re-fire for the app, one minute later. The
+#     scheduled run does the normal
 #     preflight + plan, then applies ONLY if `terraform plan -detailed-exitcode`
 #     returns 2 (changes pending). Exit 0 → the no-drift job logs
 #     "no drift, nothing to apply" and the run exits green (no false-OK).
-#     10:20 UTC is safely past the guard's 10:15 UTC edge — the guard itself
-#     is unchanged and passes naturally.
+#     10:22 UTC is the end of the guard's 03:30-10:22 UTC band.
 #   - schedule 10:50 + 11:35 UTC Mon–Fri → SCHEDULER-DROP retries (2026-07-02
 #     incident): GitHub's cron scheduler DROPPED the single 10:20 UTC slot
 #     today (repo-wide ~09:40–10:30 UTC drop window; dropped slots never

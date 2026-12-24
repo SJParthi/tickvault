@@ -200,6 +200,8 @@ pub fn day_report(day: &str, out: &ReplayOutput, incomplete_reasons: &[String]) 
         settled: !out.decisions.is_empty() && incomplete_reasons.is_empty(),
         truncated: false,
         catch_up: false,
+        // The replay hands its rows over in memory; none can be lost.
+        event_rows_lost: 0,
     };
     build_report(day, &rows, &checks, ctx)
 }

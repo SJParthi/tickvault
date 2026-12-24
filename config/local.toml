@@ -4,6 +4,10 @@
 # Overrides base.toml for running from IntelliJ / host (outside Docker).
 # Docker-internal hostnames → localhost (where Docker exposes ports).
 # This is NOT demo data — these are real connection values for host development.
+#
+# This file is TRACKED and DEPLOYED: on the live box it is merged last and wins
+# over production.toml. A test allows only the keys below (host addresses and
+# paths); put anything else in production.toml, and never commit a personal edit.
 # =============================================================================
 
 [questdb]

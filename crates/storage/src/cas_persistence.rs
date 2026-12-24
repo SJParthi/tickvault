@@ -208,6 +208,10 @@ static CAS_INDEX_ID_PACKETS: AtomicU64 = AtomicU64::new(0);
 static CAS_INDEX_NAME_PACKETS: AtomicU64 = AtomicU64::new(0);
 static CAS_ATO_PACKETS: AtomicU64 = AtomicU64::new(0);
 static CAS_ROWS_STAGED: AtomicU64 = AtomicU64::new(0);
+/// CAS rows staged while a WAL segment is refolded (2026-12-24). Kept apart
+/// from the live count, because the saved, spilled and deferred counts below
+/// take both kinds.
+static CAS_ROWS_REPLAY_STAGED: AtomicU64 = AtomicU64::new(0);
 static CAS_ROWS_ENCODED: AtomicU64 = AtomicU64::new(0);
 static CAS_ROWS_SPILLED: AtomicU64 = AtomicU64::new(0);
 static CAS_ROWS_WAL_DEFERRED: AtomicU64 = AtomicU64::new(0);
@@ -910,6 +914,8 @@ pub struct CasLiveSnapshot {
     pub index_name_packets: u64,
     pub ato_market_order_packets: u64,
     pub rows_staged: u64,
+    /// Rows staged by a WAL refold after a restart (2026-12-24).
+    pub rows_replay_staged: u64,
     pub rows_encoded: u64,
     pub rows_spilled: u64,
     pub rows_wal_deferred: u64,
@@ -947,6 +953,8 @@ fn cas_audit_verdict_to_code(verdict: &str) -> u8 {
         "cohort_empty" => 9,
         "socket_closed" => 10,
         "socket_not_ready" => 11,
+        "db_partial" => 13,
+        "partial" => 14,
         _ => 12,
     }
 }
@@ -965,6 +973,8 @@ const fn cas_audit_verdict_from_code(code: u8) -> &'static str {
         9 => "cohort_empty",
         10 => "socket_closed",
         11 => "socket_not_ready",
+        13 => "db_partial",
+        14 => "partial",
         _ => "other",
     }
 }
@@ -999,6 +1009,16 @@ impl CasLiveSnapshot {
             .saturating_add(self.rows_wal_deferred)
             .saturating_add(self.dlq_rescued)
     }
+
+    /// Rows staged but not yet in any tier. Refolded rows count on both sides
+    /// (2026-12-24): they used to count only as accounted, so after a restart
+    /// that refolded N rows the next N live losses read as zero.
+    #[must_use]
+    pub const fn unsaved_rows(self) -> u64 {
+        self.rows_staged
+            .saturating_add(self.rows_replay_staged)
+            .saturating_sub(self.total_accounted_rows())
+    }
 }
 
 /// Reads the live CAS capture telemetry in O(1) with zero heap allocations.
@@ -1025,6 +1045,7 @@ pub fn cas_live_snapshot() -> CasLiveSnapshot {
         index_name_packets: CAS_INDEX_NAME_PACKETS.load(Ordering::Relaxed),
         ato_market_order_packets: CAS_ATO_PACKETS.load(Ordering::Relaxed),
         rows_staged: CAS_ROWS_STAGED.load(Ordering::Relaxed),
+        rows_replay_staged: CAS_ROWS_REPLAY_STAGED.load(Ordering::Relaxed),
         rows_encoded: CAS_ROWS_ENCODED.load(Ordering::Relaxed),
         rows_spilled: CAS_ROWS_SPILLED.load(Ordering::Relaxed),
         rows_wal_deferred: CAS_ROWS_WAL_DEFERRED.load(Ordering::Relaxed),
@@ -1113,7 +1134,7 @@ pub fn record_cas_breaker_804_day(session_day_ist: u32) {
 
 /// Publishes the latest persisted daily `cas_session_audit` verdict into the
 /// lock-free snapshot so `/dashboard` and `/api/debug/cas` surface non-`ok`
-/// outcomes (`db_missing`, `zero_packets`, `subscribe_failed`, `cohort_empty`,
+/// outcomes (`db_missing`, `db_partial`, `partial`, `zero_packets`, `subscribe_failed`, `cohort_empty`,
 /// `socket_closed`, `socket_not_ready`) as Amber instead of standby Grey. O(1).
 pub fn record_cas_last_audit_verdict(session_day_ist: u32, verdict: &str) {
     if session_day_ist != 0 {
@@ -1656,6 +1677,8 @@ impl CasStockRow {
                 0,
             );
             CAS_ROWS_STAGED.fetch_add(1, Ordering::Relaxed);
+        } else {
+            CAS_ROWS_REPLAY_STAGED.fetch_add(1, Ordering::Relaxed);
         }
         Some(Self {
             security_id: id,
@@ -1798,7 +1821,7 @@ impl CasIndexRow {
                 0
             };
             #[allow(clippy::cast_possible_truncation)] // APPROVED: finite rupee*100 paise
-            let paise = (indicative_close * 100.0).round() as i64;
+            let paise = (indicative_close * 100.0).round() as i64; // APPROVED: RAM snapshot only
             push_recent_cas_snapshot(
                 2,
                 exchange_segment_code,
@@ -1814,6 +1837,8 @@ impl CasIndexRow {
                 0,
             );
             CAS_ROWS_STAGED.fetch_add(1, Ordering::Relaxed);
+        } else {
+            CAS_ROWS_REPLAY_STAGED.fetch_add(1, Ordering::Relaxed);
         }
         Some(Self {
             kind: CasRowKind::IndexCasId,
@@ -1940,7 +1965,7 @@ impl CasIndexRow {
                 0
             };
             #[allow(clippy::cast_possible_truncation)] // APPROVED: finite rupee*100 paise
-            let paise = (indicative_close * 100.0).round() as i64;
+            let paise = (indicative_close * 100.0).round() as i64; // APPROVED: RAM snapshot only
             push_recent_cas_snapshot(
                 3,
                 exchange_segment_code,
@@ -1956,6 +1981,8 @@ impl CasIndexRow {
                 index_name_len,
             );
             CAS_ROWS_STAGED.fetch_add(1, Ordering::Relaxed);
+        } else {
+            CAS_ROWS_REPLAY_STAGED.fetch_add(1, Ordering::Relaxed);
         }
         Some(Self {
             kind: CasRowKind::IndexCasName,
@@ -2619,6 +2646,8 @@ mod tests {
             "cohort_empty",
             "socket_closed",
             "socket_not_ready",
+            "db_partial",
+            "partial",
             "custom_unknown",
         ] {
             record_cas_last_audit_verdict(20_261_208, verdict);
@@ -2899,6 +2928,29 @@ mod tests {
         assert!(drops_filtered.iter().all(|d| d.security_id == 2885));
     }
 
+    /// Regression (2026-12-24): refolded rows count as saved, so they must
+    /// count as staged too, or they hide as many later live losses.
+    #[test]
+    fn test_regression_unsaved_rows_is_not_hidden_by_refolded_rows() {
+        let refolded = CasLiveSnapshot {
+            rows_replay_staged: 20_000,
+            rows_encoded: 20_000,
+            ..CasLiveSnapshot::default()
+        };
+        assert_eq!(refolded.unsaved_rows(), 0);
+        let live_loss = CasLiveSnapshot {
+            rows_staged: 100,
+            rows_encoded: 20_060,
+            ..refolded
+        };
+        assert_eq!(live_loss.unsaved_rows(), 40, "the 40 lost live rows show");
+        let ahead = CasLiveSnapshot {
+            rows_encoded: 5,
+            ..CasLiveSnapshot::default()
+        };
+        assert_eq!(ahead.unsaved_rows(), 0, "never wraps");
+    }
+
     #[test]
     fn test_from_wire_replay_from_by_id_replay_and_from_by_name_replay_isolate_live_counters() {
         let _guard = CAS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -2937,6 +2989,11 @@ mod tests {
             before_replay.index_name_packets
         );
         assert_eq!(after_replay.rows_staged, before_replay.rows_staged);
+        assert_eq!(
+            after_replay.rows_replay_staged,
+            before_replay.rows_replay_staged + 3,
+            "refolded rows are counted on their own"
+        );
         assert_eq!(
             after_replay.last_packet_utc_secs, before_replay.last_packet_utc_secs,
             "WAL refold must never regress CAS_LAST_PACKET_UTC_SECS"

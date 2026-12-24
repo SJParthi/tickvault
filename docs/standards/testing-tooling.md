@@ -53,7 +53,7 @@ tickvault already runs:
 - `cargo audit` in CI (`Security & Audit` job) — blocks on CVE
 - `cargo deny` in CI — blocks on banned licenses, duplicate versions, yanked
 - Secret scan at commit (`.claude/hooks/secret-scanner.sh`) — blocks `.env`,
-  AWS keys, private keys, JWT-like tokens
+  AWS keys, private keys, JWT-shaped tokens (Markdown files are not scanned)
 - Banned-pattern scanner (`.claude/hooks/banned-pattern-scanner.sh`) — blocks
   `f64::from(f32)` in storage, hot-path allocations, `unwrap`/`expect` in
   production code

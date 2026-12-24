@@ -192,13 +192,17 @@ fn step(w: &mut Watch, now_us: i64) -> (u8, StepKind) {
     }
 }
 
-/// A refusal that clears as time passes (rate, budget, order book, circuit).
+/// A refusal that clears as time passes (rate, budget, circuit, or the safety
+/// file not being writable, which ends with the next good write).
 fn refusal_clears_with_time(err: &OmsError) -> bool {
     matches!(
         err,
         OmsError::RateLimited
             | OmsError::OrderBudgetExhausted { .. }
             | OmsError::CircuitBreakerOpen
+            | OmsError::OrderPathHalted {
+                cause: "SAFETY_STATE_WRITE_FAILED"
+            }
     )
 }
 
@@ -1072,6 +1076,12 @@ mod tests {
     fn test_refusal_clears_with_time_only_for_passing_gates() {
         assert!(refusal_clears_with_time(&OmsError::RateLimited));
         assert!(refusal_clears_with_time(&OmsError::CircuitBreakerOpen));
+        assert!(refusal_clears_with_time(&OmsError::OrderPathHalted {
+            cause: "SAFETY_STATE_WRITE_FAILED"
+        }));
+        assert!(!refusal_clears_with_time(&OmsError::OrderPathHalted {
+            cause: "CORRUPT_STATE"
+        }));
         assert!(!refusal_clears_with_time(&OmsError::OrderBookFull {
             tracked: 25_000,
             max: 25_000,

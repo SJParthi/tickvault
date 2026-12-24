@@ -445,6 +445,22 @@ fn test_regression_b1_read_failure_count_survives_a_restart_and_reaches_the_cap(
         "the third failed read across restarts is counted on the paged counter"
     );
     assert!(!book.exists(), "a given-up segment leaves the book");
+    // Regression, 2026-12-24 audit: the give-up was not in the pass's segment
+    // list, so the catch-up round that settles by name left it staged, and the
+    // next pass counted it from one again. It is named now, with no frame.
+    let name = std::ffi::OsStr::new(b_name);
+    assert_eq!(third.segment_ends, vec![(Some(name.to_owned()), 0)]);
+    let mut settle = crate::wal_replay_settle::SettleState::new();
+    let wm = crate::wal_applied_watermark::AppliedWatermark::new_for_tests();
+    let start = crate::wal_replay_settle::replay_batch_start();
+    let now = std::time::Instant::now();
+    assert_eq!(settle.settle_named(&dir, &wm, now, start, &[name]), 1);
+    let next = k2_replay(&dir).expect("the pass after the give-up");
+    assert_eq!(
+        next.read_failed_segments, 0,
+        "not read, counted or kept again"
+    );
+    assert!(next.segment_ends.is_empty(), "nothing is left to offer");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

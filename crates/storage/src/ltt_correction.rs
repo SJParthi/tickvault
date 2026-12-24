@@ -1417,12 +1417,13 @@ pub struct ControllerCounts {
 
 /// How far before a PUBLISHED Muhurat session the reversion guard (and the
 /// feed-time page's trade-time window) starts watching: 15 min, as
-/// 09:15-15:30 widens to 09:00-15:40.
+/// 09:15-15:30 widens to the 09:00-15:45 capture window.
 pub const MUHURAT_GUARD_LEAD_SECS: u32 = 15 * 60;
 /// How far after a published Muhurat session they keep watching: 10 min.
 pub const MUHURAT_GUARD_TAIL_SECS: u32 = 10 * 60;
 
-/// True when an IST receipt is inside the guard's window: 09:00–15:40 IST,
+/// True when an IST receipt is inside the guard's window: 09:00–15:45 IST
+/// (`TICK_PERSIST_START_SECS_OF_DAY_IST` to `TICK_PERSIST_END_SECS_OF_DAY_IST`),
 /// or the PUBLISHED Muhurat session of a calendar Muhurat date, widened by
 /// [`MUHURAT_GUARD_LEAD_SECS`] / [`MUHURAT_GUARD_TAIL_SECS`] (review fix
 /// 2026-11-21: the fixed 18:00–19:30 window missed an afternoon or late

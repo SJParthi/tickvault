@@ -98,6 +98,11 @@ struct Responses {
     episode_day: (u16, String),
     daily: (u16, String),
     dhan_ticks: (u16, String),
+    dhan_quotes: (u16, String),
+    /// The applied position of `ticks` and `tick_quotes`.
+    tick_tables_wal: (u16, String),
+    /// Whether `feed_episode_audit` is applied.
+    episodes_applied: (u16, String),
     dhan_instruments: (u16, String),
     dhan_minutes: (u16, String),
     other_ticks: (u16, String),
@@ -127,6 +132,9 @@ impl Responses {
             episode_day: answer.clone(),
             daily: answer.clone(),
             dhan_ticks: answer.clone(),
+            dhan_quotes: answer.clone(),
+            tick_tables_wal: answer.clone(),
+            episodes_applied: answer.clone(),
             dhan_instruments: answer.clone(),
             dhan_minutes: answer.clone(),
             other_ticks: answer.clone(),
@@ -152,7 +160,13 @@ impl Responses {
             return self.default.clone();
         };
         let dhan = sql.contains("feed = 'dhan'");
-        if sql.contains("from ws_event_audit") {
+        if sql.contains("from wal_tables()") {
+            if sql.contains("'feed_episode_audit'") {
+                self.episodes_applied.clone()
+            } else {
+                self.tick_tables_wal.clone()
+            }
+        } else if sql.contains("from ws_event_audit") {
             self.ws.clone()
         } else if sql.contains("detector = 'boot_reconciled'") {
             self.boot.clone()
@@ -165,6 +179,12 @@ impl Responses {
         } else if sql.starts_with("select count() from ticks") {
             if dhan {
                 self.dhan_ticks.clone()
+            } else {
+                self.other_ticks.clone()
+            }
+        } else if sql.starts_with("select count() from tick_quotes") {
+            if dhan {
+                self.dhan_quotes.clone()
             } else {
                 self.other_ticks.clone()
             }
@@ -686,6 +706,9 @@ fn rich_responses(dropped_metric: u64) -> Responses {
         episode_day: ok(EMPTY),
         daily: ok(&daily),
         dhan_ticks: ok("{\"dataset\":[[1234]]}"),
+        dhan_quotes: ok("{\"dataset\":[[0]]}"),
+        tick_tables_wal: ok(&tick_tables_wal(7)),
+        episodes_applied: ok("{\"dataset\":[[1]]}"),
         dhan_instruments: ok("{\"dataset\":[[50]]}"),
         dhan_minutes: ok(&minutes),
         other_ticks: ok("{\"dataset\":[[0]]}"),
@@ -706,9 +729,108 @@ fn rich_responses(dropped_metric: u64) -> Responses {
     }
 }
 
+/// `wal_tables()` for the two tick tables: `ticks` applied through 7 of
+/// `ticks_sequencer` transactions, `tick_quotes` fully applied.
+fn tick_tables_wal(ticks_sequencer: i64) -> String {
+    serde_json::json!({
+        "columns": [
+            {"name": "name", "type": "STRING"},
+            {"name": "suspended", "type": "BOOLEAN"},
+            {"name": "writerTxn", "type": "LONG"},
+            {"name": "sequencerTxn", "type": "LONG"}
+        ],
+        "dataset": [
+            ["ticks", false, 7, ticks_sequencer],
+            ["tick_quotes", false, 9, 9]
+        ],
+        "count": 2
+    })
+    .to_string()
+}
+
 // ---------------------------------------------------------------------------
 // run_feed_scoreboard
 // ---------------------------------------------------------------------------
+
+/// The day's figure was `ticks` alone, about half of what was stored since
+/// repeat quotes got their own table (2026-12-24).
+#[tokio::test]
+async fn test_regression_scoreboard_counts_both_tick_tables() {
+    setup_env();
+    let mut r = rich_responses(0);
+    r.dhan_quotes = ok("{\"dataset\":[[66]]}");
+    let server = FakeQuestDb::start(r);
+    let summary = run_feed_scoreboard(
+        &server.questdb(),
+        server.port,
+        DAY,
+        "2024-10-04".to_string(),
+        false,
+        false,
+        false,
+        0,
+        &[],
+        None,
+    )
+    .await
+    .expect("measured");
+    assert_eq!(summary.dhan.ticks, 1234 + 66);
+    assert!(
+        server
+            .seen()
+            .iter()
+            .filter_map(|s| s.sql.as_deref())
+            .any(|sql| sql.contains("from ticks")
+                && sql.contains("union")
+                && sql.contains("from tick_quotes")),
+        "the distinct instruments cover both tables"
+    );
+}
+
+/// Today's counts read from a lagging table were written as a complete day,
+/// which the evening restart then never corrected (2026-12-24). Depending on
+/// the wall clock this attempt is either retried (nothing written yet) or the
+/// last one before 16:20 IST (written as partial); never complete.
+#[tokio::test]
+async fn test_regression_scoreboard_never_completes_over_a_lagging_tick_table() {
+    setup_env();
+    let mut r = rich_responses(0);
+    r.daily = ok(EMPTY);
+    r.tick_tables_wal = ok(&tick_tables_wal(8));
+    let server = FakeQuestDb::start(r);
+    let questdb = server.questdb();
+    let run = run_feed_scoreboard(
+        &questdb,
+        server.port,
+        DAY,
+        "2024-10-04".to_string(),
+        false,
+        false,
+        true,
+        0,
+        &[],
+        Some((true, false)),
+    );
+    let retried = async {
+        // A retry leaves no daily row behind and sleeps five minutes.
+        while !server.seen().iter().any(|s| {
+            s.sql
+                .as_deref()
+                .is_some_and(|q| q.contains("'tick_quotes'"))
+        }) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_secs(3)).await;
+    };
+    tokio::select! {
+        summary = run => {
+            assert!(summary.expect("measured").partial_coverage);
+        }
+        () = retried => {}
+    }
+    let writes = server.writes().join("\n");
+    assert!(!writes.contains("outcome=complete"), "{writes}");
+}
 
 #[tokio::test]
 async fn test_feed_scoreboard_run_rich_day_keeps_degraded_lag_coverage_and_feed_off() {
@@ -805,6 +927,22 @@ fn test_scoreboard_trigger_for_date_uses_the_final_dated_session() {
     assert_eq!(at("2026-11-15"), None); // session announced, hours missing
     assert_eq!(at("2026-12-25"), None); // published regular holiday
     assert_eq!(at("2027-01-05"), None); // calendar expired
+}
+
+/// Regression (2026-12-24): a session day with no configured yearly list or
+/// session hours was skipped with the same quiet line as a closed day.
+#[test]
+fn test_regression_log_scoreboard_skip_tells_an_unconfigured_session_day_from_a_closed_one() {
+    setup_env();
+    let skipped = |date: &str| {
+        tickvault_app::feed_scoreboard_boot::log_scoreboard_skip(
+            chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").unwrap(),
+        )
+    };
+    assert!(skipped("2027-01-05"), "a Tuesday, no 2027 list here");
+    assert!(skipped("2026-11-15"), "session announced, hours missing");
+    assert!(!skipped("2026-12-25"), "published holiday");
+    assert!(!skipped("2027-01-03"), "a Sunday");
 }
 
 #[tokio::test]
@@ -1069,6 +1207,7 @@ async fn test_feed_scoreboard_run_ws_read_failed_falls_back_to_episode_readback(
         ]),
     ]));
     r.dhan_ticks = ok("{\"dataset\":[[10]]}");
+    r.dhan_quotes = ok("{\"dataset\":[[0]]}");
     r.dhan_instruments = ok("{\"dataset\":[[2]]}");
     let server = FakeQuestDb::start(r);
     let summary = run_feed_scoreboard(
@@ -1648,6 +1787,7 @@ fn test_feed_scoreboard_synthesize_out_of_order_rows_pick_last_pre_and_earliest_
         dhan_code: -1,
         down_secs: 0,
         market_hours: true,
+        reason: String::new(),
     };
     // Rows arrive out of order: the LAST pre-boot row (10:00 connected) wins
     // over the earlier 09:30 disconnect read after it, and the EARLIEST

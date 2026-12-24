@@ -571,6 +571,10 @@ locals {
     # classification on every build and FAILS if a Critical code with a real
     # emit site is neither alarmed nor allowlisted.
     # =====================================================================
+    # CORRECTED 2026-12-24: the only BOOT-02 lines written today are a frozen
+    # app and a watchdog thread that did not start (`source` on the line); the
+    # QuestDB probe named below has no production caller. Text only; the
+    # filter, group and threshold are unchanged.
     # BOOT-02: the QuestDB boot-probe deadline (Severity Critical — boot
     # BLOCKS). This entry also repairs a documented FALSE-OK: the
     # wal-suspend-01 desc above tells the operator "a merely-DOWN QuestDB
@@ -588,7 +592,7 @@ locals {
       eval        = 3
       dta         = 1
       ok_recovery = false # 2026-08-11: boot-blocking terminal event - the auto-OK ~15 min later means the app stopped emitting (it exited), never that QuestDB recovered (Rule-11 false-recovery; proc-01 precedent)
-      desc        = "BOOT-02: the QuestDB boot probe exceeded its deadline - BOOT IS BLOCKED and the app is NOT running (no REST legs, no persistence, no cadence). Triage: docker ps / QuestDB container health, df -h /data, QuestDB logs; the app self-restarts under systemd once QuestDB answers. NO recovered/OK page: the auto-OK only means the process stopped emitting - confirm the app is actually UP (health endpoint + tv_boot_completed) before treating it as recovery. Runbook: docs/error-runbooks/wave-2-error-codes.md"
+      desc        = "BOOT-02: the APP froze (its runtime made no progress for over 120 s, source=tokio_runtime_stalled) or its watchdog thread did not start (source=watchdog_beacon_not_started); systemd kills and restarts it. Not a QuestDB fault. Triage: read $.source, then the lines just before it, and host memory. NO recovered/OK page: the auto-OK only means the process stopped emitting - confirm the app is actually UP (health endpoint + tv_boot_completed) before treating it as recovery. Runbook: docs/error-runbooks/wave-2-error-codes.md"
     }
     # BOOT-03: clock skew beyond the boot tolerance (Severity Critical). A
     # skewed clock silently corrupts EVERY IST timestamp the system writes -
@@ -859,7 +863,7 @@ locals {
       eval        = 1
       dta         = 1
       ok_recovery = false # runs once per session - an auto-OK means the datapoint aged out, not that the next run compared
-      desc        = "WS-GAP-03 cross-verify VACUOUS: the 15:41 comparison of our 1-minute candles against Dhan's own 1-minute record RAN and compared ZERO minutes. This is not a pass - it is no measurement at all. Today's S3 archive is HELD until a measured run lands (at most 3 days, then it archives anyway with a loud error). Triage from the same log line: missing_live high means the live lane produced no candles (check tv_dhan_feed_last_tick_age_secs and the no-ticks alarm); missing_rest high means Dhan's historical API did not serve the day. Runbook: .claude/rules/project/no-rest-except-live-feed-2026-06-27.md"
+      desc        = "WS-GAP-03 cross-verify VACUOUS: the 15:46 IST comparison of our 1-minute candles against Dhan's own 1-minute record RAN and compared ZERO minutes. This is not a pass - it is no measurement at all. Today's S3 archive is HELD until a measured run lands (at most 3 days, then it archives anyway with a loud error). Triage from the same log line: missing_live high means the live lane produced no candles (check tv_dhan_feed_last_tick_age_secs and the no-ticks alarm); missing_rest high means Dhan's historical API did not serve the day. Runbook: .claude/rules/project/no-rest-except-live-feed-2026-06-27.md"
     }
 
     "ws-gap-03-xverify-failed" = {
@@ -870,7 +874,7 @@ locals {
       eval        = 1
       dta         = 1
       ok_recovery = false # runs once per session - an auto-OK means the datapoint aged out, not that the next run ran
-      desc        = "WS-GAP-03 cross-verify FAILED TO RUN: the 15:41 comparison of our 1-minute candles against Dhan's own 1-minute record errored out, so the day's candles are UNVERIFIED and today's S3 archive is HELD (at most 3 days). A restart of the app re-runs the check immediately. Triage: the same log line carries the underlying error in its err field; a token or QuestDB failure is the usual cause. Runbook: .claude/rules/project/no-rest-except-live-feed-2026-06-27.md"
+      desc        = "WS-GAP-03 cross-verify FAILED TO RUN: the 15:46 IST comparison of our 1-minute candles against Dhan's own 1-minute record errored out, so the day's candles are UNVERIFIED and today's S3 archive is HELD (at most 3 days). A restart re-runs today's check only before about 16:15 IST, and never after a coverage refusal (reason coverage_* or fallback_universe). Triage: the same log line carries the underlying error in its err field; a token or QuestDB failure is the usual cause. Runbook: .claude/rules/project/no-rest-except-live-feed-2026-06-27.md"
     }
 
     "ws-gap-03-xverify-diverged" = {
@@ -881,7 +885,7 @@ locals {
       eval        = 1
       dta         = 1
       ok_recovery = false # runs once per session - an auto-OK means the datapoint aged out, not that the next run agreed
-      desc        = "WS-GAP-03 cross-verify MASS DIVERGENCE: the 15:41 comparison ran and found MORE THAN HALF of the compared open/high/low/close prices disagreeing with Dhan's own 1-minute record. That is not sampling noise - the two records are not describing the same market, so treat the day's candles as untrustworthy until explained. The day counts as measured, so the S3 archive proceeds. Triage from the same log line: minutes_compared is the denominator, cells_diverged the numerator, noise_p95_paise / noise_max_paise say whether it is a small systematic offset or wholesale (wrong instruments, clock fault). Runbook: .claude/rules/project/no-rest-except-live-feed-2026-06-27.md"
+      desc        = "WS-GAP-03 cross-verify MASS DIVERGENCE: the 15:46 IST comparison ran and found MORE THAN HALF of the compared open/high/low/close prices disagreeing with Dhan's own 1-minute record. That is not sampling noise - the two records are not describing the same market, so treat the day's candles as untrustworthy until explained. The day counts as measured, so the S3 archive proceeds. Triage from the same log line: minutes_compared is the denominator, cells_diverged the numerator, noise_p95_paise / noise_max_paise say whether it is a small systematic offset or wholesale (wrong instruments, clock fault). Runbook: .claude/rules/project/no-rest-except-live-feed-2026-06-27.md"
     }
 
     # REMOVED 2026-10-22: the depth-socket swap-emptied entry (noise-lock
@@ -968,7 +972,7 @@ locals {
       eval        = 3
       dta         = 1
       ok_recovery = false
-      desc        = "Coded boot, token-remint or order-runtime error fired in /tickvault/<env>/app: AUTH-GAP-05 (forced token re-mint failed; cooldown skips excluded), BOOT-02 (QuestDB boot probe timed out - boot blocked), BOOT-03 (clock skew blocked boot), or OMS-GAP-06 (paper order runtime respawned, book zeroed). Read $.code in errors-jsonl. NO recovered/OK page. Runbooks: docs/error-runbooks/wave-2/4-error-codes.md & order-runtime-dryrun.md"
+      desc        = "Coded boot, token-remint or order-runtime error fired in /tickvault/<env>/app: AUTH-GAP-05 (forced token re-mint failed; cooldown skips excluded), BOOT-02 (the APP froze over 2 min or its watchdog thread did not start; systemd restarts it; not QuestDB), BOOT-03 (clock skew blocked boot), or OMS-GAP-06 (paper order runtime respawned, book zeroed). Read $.code in errors-jsonl. NO recovered/OK page. Runbooks: docs/error-runbooks/wave-2/4-error-codes.md & order-runtime-dryrun.md"
     }
     "universe-xverify" = {
       group       = "universe_xverify"

@@ -1,33 +1,27 @@
-//! Process-global `index_constituency` ts-pin boot migration — the KEPT half
-//! of the former NTM Map-B boot module.
+//! Process-global `index_constituency` boot prefix: ensures the table and opens
+//! the `index_constituency_migration_gate` the daily universe writers await
+//! before they append.
 //!
 //! PR-C3 (2026-07-14, operator retirement directive 2026-07-13 —
 //! `websocket-connection-scope-lock.md` "2026-07-13 Amendment" §A/§B): the
-//! LANE-MAPPING half of this module (`persist_index_constituency_mapping` +
-//! `build_index_constituency_rows` + `OwnedConstituencyRow`) DIED with the
-//! Dhan instrument-download chain — its inputs (the niftyindices
-//! ConstituencyDownloader consumed via the Dhan master join, the Dhan
-//! CsvDownloader/parser, `resolve_constituents`) are all deleted. The
-//! `index_constituency` TABLE is retained (SEBI never-delete; the Groww
-//! shared-master writer keeps writing `feed='groww'` rows).
+//! lane-mapping half of this module died with the Dhan instrument-download
+//! chain. The TABLE is retained (SEBI never-delete).
 //!
-//! What SURVIVES here — UN-GATED (the `daily_universe_fetcher` feature died
-//! with the chain) and LOAD-BEARING for the Groww feed:
-//! [`run_index_constituency_ts_pin_migration_at_boot`], the process-global
-//! boot-prefix task that runs the marker-gated, exactly-once
-//! `TRUNCATE TABLE index_constituency` ts-pin migration and marks the
-//! `index_constituency_migration_gate` the Groww shared-master writer
-//! AWAITS before its `feed='groww'` append (F13/F14 hardening, 2026-07-05 —
-//! `groww-shared-master-error-codes.md` §0). Its main.rs spawn stays
-//! ordered BEFORE the Groww activation watcher (the F14 source-order
+//! ⚠ CHANGED 2026-12-24: this task used to run a one-shot, marker-gated
+//! `TRUNCATE TABLE index_constituency` (the 2026-07 ts-pin migration, hence
+//! the names below). It ran on this deployment long ago and would have run
+//! again, erasing a never-delete table, whenever its local marker file was
+//! missing or unreadable. It is REMOVED; nothing here deletes a row. The
+//! main.rs spawn stays ordered before the universe rider (the source-order
 //! ratchet below).
 
 use tracing::{info, warn};
 
 use tickvault_common::config::QuestDbConfig;
 use tickvault_storage::index_constituency_persistence::{
-    ensure_index_constituency_table, migrate_index_constituency_truncate_once,
+    ensure_index_constituency_table, index_constituency_migration_gate,
 };
+
 /// Quiet QuestDB readiness probe attempts for the boot-prefix ts-pin
 /// migration task (F13/F14 hardening, 2026-07-05). 12 × 5s = 60s bound —
 /// deliberately NOT `wait_for_questdb_ready` (that fn emits BOOT-01/BOOT-02
@@ -37,29 +31,14 @@ pub const TS_PIN_MIGRATION_READINESS_ATTEMPTS: u32 = 12;
 /// Backoff between readiness probe attempts (seconds).
 pub const TS_PIN_MIGRATION_READINESS_BACKOFF_SECS: u64 = 5;
 
-/// Process-global boot-prefix ts-pin migration (F13 + F14 hardening,
-/// 2026-07-05).
+/// Process-global boot prefix for `index_constituency` (F13 + F14 hardening,
+/// 2026-07-05): probe QuestDB quietly, ensure the table, open the gate.
 ///
-/// The one-shot, marker-gated `TRUNCATE TABLE index_constituency` migration
-/// previously ran ONLY inside the Dhan lane (`persist_index_constituency_mapping`,
-/// spawned at the tail of `cold_build_daily_universe`) — behind the §4
-/// infinite-retry CSV boot, TOTP auth, QuestDB wait, and the ~219K-row
-/// lifecycle reconcile. That let the Groww writer's bounded 120s gate wait
-/// expire BEFORE the truncate (Monday cold boot, F13), and a runtime Dhan
-/// enable / lane cold-start retry ran the FIRST-EVER truncate hours after the
-/// Groww append (F14). This task runs the SAME gate-aware, exactly-once
-/// migration in the process-global boot prefix — spawned from `main()` BEFORE
-/// the Groww activation watcher, regardless of `feeds.dhan_enabled` (it needs
-/// only the QuestDB config) — so the gate is genuinely marked within
-/// ~75s worst case (60s quiet probe + one bounded TRUNCATE HTTP attempt),
-/// inside the Groww writer's 120s wait, on EVERY boot mode.
-///
-/// Degrade-safe: probe exhaustion or a failed TRUNCATE logs + marks the gate
-/// (appends proceed; marker not written; the NEXT process boot re-runs the
-/// migration in ITS boot prefix, again BEFORE that boot's feed appends). The
-/// Dhan-lane call site remains as defense-in-depth; the exactly-once latch in
-/// the wrapper makes it a no-op once this task has run.
-// TEST-EXEMPT: network I/O orchestration (quiet probe + live QuestDB TRUNCATE) — the ordering is pinned by the main.rs source-order ratchet below; the exactly-once wrapper + gate primitives are unit-tested in the storage crate; the probe-bound constants are unit-tested here.
+/// Spawned from `main()` BEFORE the universe rider, regardless of the feed
+/// flags (it needs only the QuestDB config), so the gate opens within ~75 s at
+/// worst, inside the rider's bounded wait, on EVERY boot mode. Degrade-safe:
+/// the gate opens whether or not QuestDB answered.
+// TEST-EXEMPT: network I/O orchestration (quiet probe + table ensure) — the ordering is pinned by the main.rs source-order ratchet below; the gate primitives are unit-tested in the storage crate; the probe-bound constants are unit-tested here.
 pub async fn run_index_constituency_ts_pin_migration_at_boot(questdb: QuestDbConfig) {
     let probe_url = format!(
         "http://{}:{}/exec?query=SELECT%201",
@@ -87,29 +66,28 @@ pub async fn run_index_constituency_ts_pin_migration_at_boot(questdb: QuestDbCon
         }
         Err(err) => {
             // HTTP-CLIENT-01 class — the probe client could not be built; the
-            // migration attempt below builds its own client, so proceed.
+            // ensure below builds its own client, so proceed.
             warn!(
                 %err,
-                "ts-pin boot migration: probe client build failed — proceeding to the \
-                 migration attempt without a readiness probe"
+                "index_constituency boot prefix: probe client build failed — ensuring the \
+                 table without a readiness probe"
             );
-            ready = true; // unknown, not "down" — attempt the migration
+            ready = true; // unknown, not "down"
         }
     }
     if !ready {
         warn!(
             attempts = TS_PIN_MIGRATION_READINESS_ATTEMPTS,
             backoff_secs = TS_PIN_MIGRATION_READINESS_BACKOFF_SECS,
-            "ts-pin boot migration: QuestDB not ready within the quiet probe bound — \
-             attempting the migration anyway (a failure marks the gate, keeps the \
-             marker unwritten, and the next boot retries in ITS boot prefix)"
+            "index_constituency boot prefix: QuestDB not ready within the quiet probe bound — \
+             trying the table ensure once anyway; the writers' gate opens either way"
         );
     }
     ensure_index_constituency_table(&questdb).await;
-    migrate_index_constituency_truncate_once(&questdb).await;
+    index_constituency_migration_gate().mark_complete();
     info!(
         questdb_ready = ready,
-        "ts-pin boot migration task complete — index_constituency migration gate marked"
+        "index_constituency boot prefix complete — the writers' gate is open"
     );
 }
 
@@ -161,7 +139,7 @@ mod tests {
     }
 
     /// F13 bound pin: the boot-prefix quiet probe (attempts × backoff) plus
-    /// one bounded TRUNCATE attempt must fit inside the Groww writer's 120s
+    /// the bounded table ensure must fit inside the Groww writer's 120s
     /// migration-gate wait, or the gate wait becomes a guaranteed timeout on
     /// slow-QuestDB boots.
     #[test]
@@ -170,10 +148,10 @@ mod tests {
             * TS_PIN_MIGRATION_READINESS_BACKOFF_SECS;
         // 120 = CONSTITUENCY_MIGRATION_GATE_TIMEOUT_SECS in the core crate
         // (not importable here without a dep cycle); leave ≥ 30s headroom for
-        // the migration's own bounded TRUNCATE HTTP attempt.
+        // the table ensure's own bounded HTTP calls.
         assert!(
             probe_bound_secs + 30 <= 120,
-            "quiet probe bound ({probe_bound_secs}s) + 30s TRUNCATE headroom must \
+            "quiet probe bound ({probe_bound_secs}s) + 30s ensure headroom must \
              fit inside the Groww writer's 120s migration-gate wait"
         );
     }

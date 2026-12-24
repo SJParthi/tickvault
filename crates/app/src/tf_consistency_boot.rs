@@ -106,6 +106,7 @@ use tickvault_common::constants::{MARKET_CLOSE_IST_NANOS, MARKET_OPEN_IST_NANOS}
 use tickvault_common::error_code::ErrorCode;
 use tickvault_common::segment::{segment_code_to_str, segment_str_to_code};
 use tickvault_common::trading_calendar::TradingCalendar;
+use tickvault_core::notification::position_check::clock_12h;
 use tickvault_core::notification::{NotificationEvent, NotificationService};
 use tickvault_storage::tf_consistency_audit_persistence::{
     FindingCategory, TfConsistencyAuditWriter, TfConsistencyFinding,
@@ -115,8 +116,9 @@ use tickvault_storage::tick_persistence::TICKS_TABLE;
 use tickvault_trading::candles::TfIndex;
 
 /// IST seconds-of-day of the daily trigger (15:45:00; Wave-19A SEBI CAS 2.0) —
-/// at session close, before the 15:50 scoreboard and the 16:30 auto-stop.
-pub const TF_VERIFY_TRIGGER_SECS_OF_DAY_IST: u32 = 15 * 3600 + 45 * 60; // 56_700
+/// at session close, before the 15:50 scoreboard and the 16:30 auto-stop. The
+/// value lives in `common`, where the Telegram cards read it too.
+pub use tickvault_common::constants::TF_VERIFY_TRIGGER_SECS_OF_DAY_IST;
 
 /// Hard wall-clock budget for the whole run (both passes). Checked between
 /// SIDs; on exceed the remaining SIDs count as read-degraded and the run
@@ -1410,7 +1412,7 @@ pub fn forced_run_refusal(
     // bypass closure): refuse before the trigger on a trading day.
     if is_trading_day && now_secs_of_day_ist < TF_VERIFY_TRIGGER_SECS_OF_DAY_IST {
         return Some(
-            "before the 3:40 PM IST trigger on a trading day — today's \
+            "before today's daily check time on a trading day — today's \
              candles are still unsealed",
         );
     }
@@ -2063,10 +2065,17 @@ pub async fn run_tf_consistency(
         );
     }
 
+    // Rows were read while an earlier process's candles may still have been
+    // on their way in: the run cannot vouch for the day, so it is never a
+    // pass and leaves no marker (2026-12-24). A day with no rows stays
+    // `no_data`.
+    let read_unsettled = dhan_stats.rows_seen
+        && readiness.verdict == Err(crate::tf_consistency_readiness::TfNotReady::NoSweep);
+    let degraded = dhan_stats.degraded || flush_degraded || read_unsettled;
     let dhan_status = classify_run_status(
         dhan_stats.buckets_compared,
         dhan_stats.paging_findings(),
-        dhan_stats.degraded || flush_degraded,
+        degraded,
         dhan_stats.rows_seen,
     );
     let combined = dhan_status;
@@ -2085,7 +2094,7 @@ pub async fn run_tf_consistency(
         no_coverage: dhan_stats.no_coverage,
         off_grid: dhan_stats.off_grid,
         duplicates: dhan_stats.duplicates,
-        degraded: dhan_stats.degraded || flush_degraded,
+        degraded,
         truncated: state.truncated,
         status_label: combined.as_str().to_string(),
         top_detail: state.top_detail,
@@ -2219,9 +2228,10 @@ pub fn spawn_tf_consistency_tasks(
                     ) {
                         info!(
                             %reason,
+                            check_time_ist = %clock_12h(TF_VERIFY_TRIGGER_SECS_OF_DAY_IST),
                             "tf_consistency: forced run refused (pass \
                              TICKVAULT_TF_VERIFY_DATE=YYYY-MM-DD for a PAST \
-                             trading day, or re-run after 3:40 PM IST)"
+                             trading day, or re-run after check_time_ist)"
                         );
                         return Ok(None);
                     }
@@ -3749,6 +3759,10 @@ mod tests {
         // day's candles are still unsealed).
         let before = forced_run_refusal(false, false, true, TF_VERIFY_TRIGGER_SECS_OF_DAY_IST - 1);
         assert!(before.is_some_and(|r| r.contains("unsealed")), "{before:?}");
+        // Regression (24 Dec 2026 audit): it named 3:40 PM while refusing
+        // until 3:45 PM. The time is a field of the log line, from the
+        // constant.
+        assert!(before.is_some_and(|r| !r.contains(" PM")), "{before:?}");
         // NOW without DATE AT/AFTER the 15:40 trigger on a trading day →
         // allowed (today is sealed).
         assert_eq!(

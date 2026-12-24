@@ -38,9 +38,10 @@
 //!
 //! One statement per table per day keeps the out-of-order merge to one per
 //! partition. Only rows of feed `dhan` with a NULL name and an id the day's
-//! own files name are touched. The files name more contracts than the live
-//! name table holds (it stops at 25,000), so a row the live writer left blank
-//! past that cap is named too, with the same name. `market_depth` is NOT
+//! own files name are touched. The live name table once stopped at 25,000
+//! names, so a row it left blank past that cap is named too, with the same
+//! name. (Since 2026-10-28 the attach publishes every option name of the day's
+//! file, 90,810 on 2026-12-24, so blanks now come from other causes only.) `market_depth` is NOT
 //! repaired: its day partition holds about 1.5 billion rows, and rewriting the
 //! blank share of it is not worth the disk churn on a volume that was at 98%
 //! on 9 Oct.
@@ -68,7 +69,7 @@
 //!   and, when it gets no answer, about
 //!   [`CONTRACT_NAME_REPAIR_SETTLE_WAIT_SECS`] (600 s) plus one poll more
 //!   (every settle poll is cut off at one poll interval), so about 20 minutes
-//!   at worst, and the repair takes it again for each table (at most 10
+//!   at worst, and the repair takes it again for each table (at most 11
 //!   tables, 8 days, 3 runs a day). That is longer than the archiver waits
 //!   for it (`archive_quiesce_wait_secs`); such an archive pass keeps every
 //!   further locked partition (`quiesce_busy`) and the pressure leg stands
@@ -170,8 +171,9 @@ pub struct RepairDayTally {
 }
 
 /// Whether the repair can rewrite rows of `table`: every candle table the
-/// fold emits, `ticks` and `feed_aux_packets`, the set the app's after-close
-/// task repairs. The partition archiver holds the old-hour writers out
+/// fold emits, `ticks`, `tick_quotes` (since 2026-12-24: the tick writer names
+/// it from the same table, and it was left out by oversight) and
+/// `feed_aux_packets`, the set the app's after-close task repairs. The partition archiver holds the old-hour writers out
 /// across the copy and the drop of every partition of such a table (recheck
 /// of PR AA finding 1), because the repair's rewrite keeps the row count and
 /// `max(ts)` that the archiver's re-count compares. Cold, O(candle tables)
@@ -179,6 +181,7 @@ pub struct RepairDayTally {
 #[must_use]
 pub fn repair_may_rewrite(table: &str) -> bool {
     table == crate::tick_persistence::TICKS_TABLE
+        || table == crate::tick_quotes_persistence::TICK_QUOTES_TABLE
         || table == crate::feed_aux_persistence::FEED_AUX_PACKETS_TABLE
         || crate::shadow_persistence::emitted_candle_table_names().contains(&table)
 }
@@ -665,13 +668,13 @@ fn repair_activity_sql(table: &str) -> String {
 }
 
 /// Cancels the running query `query_id`.
-fn cancel_query_sql(query_id: i64) -> String {
+pub(crate) fn cancel_query_sql(query_id: i64) -> String {
     format!("CANCEL QUERY {query_id}")
 }
 
 /// The `query_id`s of a [`repair_activity_sql`] answer; `None` when it does
 /// not parse (read as "may still be running").
-fn parse_query_ids(body: &str) -> Option<Vec<i64>> {
+pub(crate) fn parse_query_ids(body: &str) -> Option<Vec<i64>> {
     dataset(body)?
         .iter()
         .map(|row| row.as_array()?.first()?.as_i64())
@@ -991,6 +994,32 @@ async fn repair_quiet_table(
     );
 }
 
+/// How many `dhan` rows of `day` still carry no name, summed over `tables`,
+/// or `None` when QuestDB did not answer for one of them. An absent table
+/// holds none. Asked only when one of the day's name files did not read
+/// (2026-12-24 audit): the repair then names what it can, and without this
+/// count the rest read as a clean day. O(tables), cold.
+pub async fn blank_rows_left(
+    client: &Client,
+    exec_url: &str,
+    day: &str,
+    tables: &[&str],
+) -> Option<u64> {
+    if !is_valid_day(day) {
+        return None;
+    }
+    let mut total = 0_u64;
+    for table in tables.iter().filter(|t| is_plain_identifier(t)) {
+        let flags = exec(client, exec_url, &table_flags_sql(table)).await?;
+        if parse_table_flags(&flags)? == TableFlags::Absent {
+            continue;
+        }
+        let count = exec(client, exec_url, &blank_count_sql(table, day)).await?;
+        total = total.saturating_add(u64::try_from(parse_single_long(&count)?).unwrap_or(0));
+    }
+    Some(total)
+}
+
 /// Repair every table in `tables` for `day` with the day's `names`.
 ///
 /// `exec_url` is `http://host:port/exec`; `client` should carry a timeout of
@@ -1086,6 +1115,9 @@ mod tests {
     #[test]
     fn test_repair_may_rewrite_names_ticks_aux_and_every_candle_table() {
         assert!(repair_may_rewrite("ticks"));
+        // 2026-12-24 audit: this list pinned `tick_quotes` as NOT repaired,
+        // with no reason; its rows lose their names the same way.
+        assert!(repair_may_rewrite("tick_quotes"));
         assert!(repair_may_rewrite("feed_aux_packets"));
         let candles = crate::shadow_persistence::emitted_candle_table_names();
         assert!(!candles.is_empty());
@@ -1093,13 +1125,7 @@ mod tests {
             assert!(repair_may_rewrite(table), "{table}");
         }
         assert!(candles.contains(&"candles_1m"));
-        for table in [
-            "market_depth",
-            "market_depth_book",
-            "tick_quotes",
-            "order_audit",
-            "",
-        ] {
+        for table in ["market_depth", "market_depth_book", "order_audit", ""] {
             assert!(!repair_may_rewrite(table), "{table}");
         }
     }
@@ -1469,6 +1495,39 @@ mod tests {
         (format!("http://{addr}/exec"), log)
     }
 
+    /// 2026-12-24 audit: rows left without a name are summed over the tables,
+    /// an absent table holds none, and a database that does not answer reads
+    /// as unknown, never as zero.
+    #[tokio::test]
+    async fn test_blank_rows_left_sums_the_tables_and_never_guesses_zero() {
+        let (url, _log) = spawn_scripted_exec_stub(std::sync::Arc::new(|target: &str| {
+            let body = if target.contains("dedup") && target.contains("candles_1h") {
+                r#"{"dataset":[],"count":0}"#
+            } else if target.contains("dedup") {
+                r#"{"dataset":[[true,true]],"count":1}"#
+            } else {
+                r#"{"dataset":[[3]],"count":1}"#
+            };
+            (200, body.to_string())
+        }))
+        .await;
+        let client = crate::http_client::build_probe_client(5).expect("test client builds");
+        let tables = ["ticks", "candles_1h", "tick_quotes"];
+        assert_eq!(
+            blank_rows_left(&client, &url, "2026-12-24", &tables).await,
+            Some(6)
+        );
+        assert_eq!(
+            blank_rows_left(&client, &url, "not-a-day", &tables).await,
+            None
+        );
+        let dead = "http://127.0.0.1:9/exec";
+        assert_eq!(
+            blank_rows_left(&client, dead, "2026-12-24", &tables).await,
+            None
+        );
+    }
+
     const STUB_REPAIR_COLUMNS: [&str; 5] = ["ts", "feed", "segment", "security_id", "contract"];
 
     /// Regression (PR AA review, finding 1): the repair rewrites rows of old
@@ -1816,7 +1875,7 @@ mod tests {
 
     /// An unreadable query list counts as "may still run", never as gone.
     #[test]
-    fn test_parse_query_ids_and_the_activity_and_cancel_statements() {
+    fn test_parse_query_ids_repair_activity_sql_and_cancel_query_sql() {
         assert_eq!(
             parse_query_ids(r#"{"dataset":[[42],[7]],"count":2}"#),
             Some(vec![42, 7])

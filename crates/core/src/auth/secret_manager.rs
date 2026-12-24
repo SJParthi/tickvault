@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(not(test))]
 use aws_config::Region;
 use aws_sdk_ssm::Client as SsmClient;
+use aws_sdk_ssm::error::{ProvideErrorMetadata, SdkError};
 use secrecy::SecretString;
 use tracing::{info, instrument, warn};
 
@@ -177,6 +178,55 @@ pub async fn create_ssm_client_public() -> SsmClient {
 // Secret Retrieval
 // ---------------------------------------------------------------------------
 
+/// The AWS error code SSM answers for a parameter that does not exist.
+const SSM_PARAMETER_NOT_FOUND: &str = "ParameterNotFound";
+
+/// An SSM failure with its cause: the AWS error code when AWS answered
+/// (`AccessDeniedException`, `ThrottlingException`), else the chain of causes
+/// (timeout, DNS, TLS). `SdkError`'s own `Display` is only "service error".
+///
+/// AWS's message and the raw response are left out on purpose: a refused
+/// write can quote the value it was given, and this path carries the token.
+pub(crate) fn ssm_failure_text<E, R>(err: &SdkError<E, R>) -> String
+where
+    E: ProvideErrorMetadata + std::error::Error + 'static,
+    R: std::fmt::Debug,
+{
+    if let Some(aws_code) = err.code() {
+        return format!("{err}: {aws_code}");
+    }
+    let mut text = err.to_string();
+    let mut cause = std::error::Error::source(err);
+    while let Some(inner) = cause {
+        text.push_str(": ");
+        text.push_str(&inner.to_string());
+        cause = inner.source();
+    }
+    text
+}
+
+/// Why one SSM read failed, kept typed so a caller can tell "there is no such
+/// parameter" from "it could not be read".
+#[derive(Debug, thiserror::Error)]
+#[error("{text}")]
+struct SsmReadFailure {
+    not_found: bool,
+    text: String,
+}
+
+/// True iff `err` is SSM saying the parameter does not exist. Denied access,
+/// throttling, a timeout and an empty value are all `false`.
+#[must_use]
+pub(crate) fn is_parameter_not_found(err: &ApplicationError) -> bool {
+    matches!(
+        err,
+        ApplicationError::SecretRetrieval { source, .. }
+            if source
+                .downcast_ref::<SsmReadFailure>()
+                .is_some_and(|failure| failure.not_found)
+    )
+}
+
 /// Fetches a single secret value from SSM Parameter Store.
 ///
 /// Returns the raw string value wrapped in `SecretString`.
@@ -192,7 +242,10 @@ pub(crate) async fn fetch_secret(
         .await
         .map_err(|err| ApplicationError::SecretRetrieval {
             path: path.to_string(),
-            source: anyhow::anyhow!("{err}"),
+            source: anyhow::Error::new(SsmReadFailure {
+                not_found: err.code() == Some(SSM_PARAMETER_NOT_FOUND),
+                text: ssm_failure_text(&err),
+            }),
         })?;
 
     let parameter = result
@@ -260,6 +313,12 @@ pub async fn fetch_dhan_credentials() -> Result<DhanCredentials, ApplicationErro
     })
 }
 
+/// Tries of the shared-token read, the same number the credential fetch gets.
+const SHARED_TOKEN_READ_ATTEMPTS: u32 = 3;
+
+/// Added to the wait after each failed try (2 s, then 4 s).
+const SHARED_TOKEN_READ_RETRY_STEP_SECS: u64 = 2;
+
 /// Fetches the SHARED Dhan access token from SSM — READ-ONLY, never a mint.
 ///
 /// # Why this exists (prod evidence, 2026-08-15)
@@ -289,8 +348,11 @@ pub async fn fetch_dhan_credentials() -> Result<DhanCredentials, ApplicationErro
 /// absent/unreadable. Callers treat that as "no shared token" and fall back;
 /// it is never fatal, because a missing shared token must not stop a box that
 /// can still mint its own.
+///
+/// A read that FAILS is tried [`SHARED_TOKEN_READ_ATTEMPTS`] times (2 s, then
+/// 4 s apart), because giving up on it means a new login that kills the good
+/// token. A parameter that does not exist is answered at once.
 #[instrument(fields(environment))]
-// TEST-EXEMPT: live AWS SSM fetch — mirrors the TEST-EXEMPT fetch_groww_access_token; path construction is covered by build_ssm_path tests, and the adoption logic it feeds is covered in token_manager.
 pub async fn fetch_dhan_access_token() -> Result<SecretString, ApplicationError> {
     let environment = resolve_environment()?;
     tracing::Span::current().record("environment", environment.as_str());
@@ -304,7 +366,21 @@ pub async fn fetch_dhan_access_token() -> Result<SecretString, ApplicationError>
          tv-<env>-dhan-token-minter Lambda)"
     );
 
-    let token = fetch_secret(&ssm_client, &token_path).await?;
+    let mut attempt = 1u32;
+    let token = loop {
+        match fetch_secret(&ssm_client, &token_path).await {
+            Ok(token) => break token,
+            Err(err) if attempt >= SHARED_TOKEN_READ_ATTEMPTS || is_parameter_not_found(&err) => {
+                return Err(err);
+            }
+            Err(err) => {
+                warn!(attempt, error = %err, "shared Dhan token read failed, retrying");
+                let wait_secs = SHARED_TOKEN_READ_RETRY_STEP_SECS.saturating_mul(attempt.into());
+                tokio::time::sleep(std::time::Duration::from_secs(wait_secs)).await;
+                attempt = attempt.saturating_add(1);
+            }
+        }
+    };
 
     info!("shared Dhan access token fetched successfully from SSM");
 
@@ -1079,6 +1155,73 @@ mod tests {
             Err(ApplicationError::SecretRetrieval { .. })
         ));
         fixture.assert_requests(1, 1, &["/nonexistent/secret"]);
+    }
+
+    /// An SSM refusal as the SDK reports it: a coded service error whose AWS
+    /// message quotes a value that must not reach a log line.
+    fn coded_ssm_error(
+        aws_code: &str,
+    ) -> SdkError<aws_sdk_ssm::error::ErrorMetadata, &'static str> {
+        SdkError::service_error(
+            aws_sdk_ssm::error::ErrorMetadata::builder()
+                .code(aws_code)
+                .message("Value 'secret-jwt' at 'value' failed")
+                .build(),
+            "raw response with secret-jwt",
+        )
+    }
+
+    /// Regression: a failed read said only "service error" (live, 24 Dec
+    /// 2026), so a missing parameter and denied access looked the same.
+    #[test]
+    fn test_regression_ssm_failure_text_names_the_aws_code_and_never_the_value() {
+        for aws_code in ["AccessDeniedException", "ThrottlingException"] {
+            let text = ssm_failure_text(&coded_ssm_error(aws_code));
+            assert!(text.contains(aws_code), "{text}");
+            assert!(!text.contains("secret-jwt"), "{text}");
+        }
+        let timeout: SdkError<aws_sdk_ssm::error::ErrorMetadata, &str> =
+            SdkError::timeout_error(std::io::Error::other("no answer in 5 s"));
+        assert!(ssm_failure_text(&timeout).contains("no answer in 5 s"));
+    }
+
+    #[test]
+    fn test_is_parameter_not_found_only_for_a_missing_parameter() {
+        let read_failure = |not_found| ApplicationError::SecretRetrieval {
+            path: "/tickvault/unit-test/dhan/access-token".to_string(),
+            source: anyhow::Error::new(SsmReadFailure {
+                not_found,
+                text: "service error: X".to_string(),
+            }),
+        };
+        assert!(is_parameter_not_found(&read_failure(true)));
+        assert!(!is_parameter_not_found(&read_failure(false)));
+        assert!(!is_parameter_not_found(
+            &ApplicationError::SecretRetrieval {
+                path: "p".to_string(),
+                source: anyhow::anyhow!("ParameterNotFound"),
+            }
+        ));
+    }
+
+    /// Regression: the credentials got three tries and this read got one, so
+    /// one short SSM fault led to a login that killed the shared token.
+    #[tokio::test(start_paused = true)]
+    async fn test_regression_fetch_dhan_access_token_retries_a_failed_read() {
+        let fixture = crate::test_support::ssm::FailureFixture::new();
+        let err = fixture
+            .scope(fetch_dhan_access_token())
+            .await
+            .expect_err("every read is refused");
+        assert!(!is_parameter_not_found(&err));
+        assert!(
+            err.to_string().contains("synthetic SSM failure"),
+            "the cause is in the text: {err}"
+        );
+        assert_eq!(
+            fixture.requests().len(),
+            SHARED_TOKEN_READ_ATTEMPTS as usize
+        );
     }
 
     // -----------------------------------------------------------------------

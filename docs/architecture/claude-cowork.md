@@ -21,7 +21,7 @@ This document proves every word is mechanically delivered.
 | Live ERROR events | `data/logs/errors.jsonl.YYYY-MM-DD-HH` | `mcp__tickvault-logs__tail_errors(limit=N)` |
 | Top signatures | `data/logs/errors.summary.md` | `mcp__tickvault-logs__summary_snapshot()` |
 | Triage audit trail | `data/logs/auto-fix.log` | `mcp__tickvault-logs__triage_log_tail(limit=N)` |
-| Firing alarms | CloudWatch alarms | `mcp__tickvault-logs__run_doctor()` (the `list_active_alerts` MCP tool was retired in #O5, 2026-05-30, Alertmanager container removed in #O2) |
+| Firing alarms | CloudWatch alarms | AWS console or CLI; `run_doctor` does not read alarms (the `list_active_alerts` MCP tool was retired in #O5, 2026-05-30, Alertmanager container removed in #O2) |
 | Any metric value | CloudWatch metrics / app `/metrics` exporter | `mcp__tickvault-logs__questdb_sql(...)` for persisted counters (the `prometheus_query` MCP tool was retired in #O5, 2026-05-30, Prometheus container removed in #O3) |
 | Any signature history | errors.jsonl.* | `mcp__tickvault-logs__signature_history(sig)` |
 | Novel-signature candidates | errors.jsonl.* | `mcp__tickvault-logs__list_novel_signatures(since_minutes)` |
@@ -51,7 +51,7 @@ The canonical Claude flow when a Telegram alert fires:
 ```
 Telegram: "🔴 OMS-GAP-03 CircuitBreakerOpen"
     │
-    ├─> Claude: run_doctor()  / CloudWatch alarms
+    ├─> Claude: run_doctor()  (services, app, logs; not CloudWatch alarms)
     │       sees full alarm context + runbook link
     │
     ├─> Claude: find_runbook_for_code("OMS-GAP-03")

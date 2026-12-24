@@ -952,6 +952,24 @@ fn every_loss_group_filter_counter_is_registered_at_boot() {
     );
 }
 
+/// 2026-12-24: a zero registration inside a writer built moments before it can
+/// already count a loss is no baseline: both land in one scrape and the first
+/// loss is the dropped first sample. The two once-a-day verification writers
+/// were seeded only in their constructors, so `main.rs` seeds them at boot.
+#[test]
+fn the_daily_writers_discard_counters_are_seeded_in_main() {
+    let main_src = strip_rust_comments(&read("crates/app/src/main.rs"));
+    for name in [
+        "tv_dhan_live_xverify_audit_rows_discarded_total",
+        "tv_tf_verify_audit_rows_discarded_total",
+    ] {
+        assert!(
+            main_src.contains(&format!("metrics::counter!(\"{name}\").increment(0);")),
+            "{name} must be registered at 0 in main.rs, not only by its writer"
+        );
+    }
+}
+
 /// Strip `#` comment lines from HCL source so commented-out blocks never
 /// satisfy structural checks.
 fn strip_hcl_comment_lines(src: &str) -> String {

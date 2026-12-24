@@ -6,6 +6,11 @@
 > **One-line cause:** the app is fail-closed — it refuses to run without QuestDB, and
 > **QuestDB is not up**. Get QuestDB up and the app self-recovers on its next restart.
 > **Referenced by:** `docs/architecture/aws-daily-lifecycle.md`.
+>
+> **⚠ Corrected 2026-12-24:** the app no longer refuses to run without QuestDB. It logs
+> BOOT-01, keeps capturing into the frame log, and writes the rows once QuestDB is up.
+> A BOOT-02 line today is about the app itself (`source` on the line says what). The
+> steps below to bring QuestDB back still apply.
 
 ---
 

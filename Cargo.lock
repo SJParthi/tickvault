@@ -1866,6 +1866,11 @@ dependencies = [
 ]
 
 [[package]]
+name = "greeks"
+version = "0.1.0"
+source = "git+https://github.com/SJParthi/brutex?rev=4bbd37df547b38f47a14d8e1b970df85540a395f#4bbd37df547b38f47a14d8e1b970df85540a395f"
+
+[[package]]
 name = "h2"
 version = "0.4.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4192,6 +4197,7 @@ dependencies = [
  "criterion",
  "dhat",
  "figment",
+ "greeks",
  "libc",
  "metrics",
  "metrics-exporter-prometheus",

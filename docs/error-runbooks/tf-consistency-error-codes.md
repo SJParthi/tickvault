@@ -166,7 +166,8 @@ are not compared (OI arrives on a separate packet; pct columns are derived).
 
 Two findings that were never fold bugs no longer reach TF-VERIFY-01:
 
-- **Rows read before they sealed.** The run waits (until 15:55 IST at most)
+- **Rows read before they sealed.** The run waits (until 16:00 IST at most;
+  this said 15:55 until 2026-12-24)
   for the live side to seal past 15:45, the seal writer to drain, no seal
   spill file to be staged and the candle tables to apply their WAL. A bucket
   still unsealed at the read is skipped and counted in `unsealed_at_read`
@@ -179,6 +180,14 @@ Two findings that were never fold bugs no longer reach TF-VERIFY-01:
   (`first_trade`). Counted in `tv_tf_verify_attributed_wider_total{shape}`
   and on the run's log line. On 2026-10-23 they were 38,850 of 38,850
   mismatches.
+
+**2026-12-24:** a restart after the close no longer skips this wait. The run
+waits for the new process's first candle sweep (to 16:00 IST, and at least
+five minutes). If none finishes and saved frames, spilled candles or unapplied
+rows may still be waiting, the run is reported `degraded` (`reason =
+"no_sweep"` on its `warn!` line), never `pass`, so a later restart checks the
+day again. An evening restart with nothing left to save judges every bucket at
+once after the five minutes, as before.
 
 What still pages: any other difference (a narrower longer bar, a close or
 volume disagreement outside the 09:15 first-trade case), a missing row for

@@ -27,7 +27,7 @@ zero-loss charter or the noise lock relies on.
 | Alarm | What it watched | Disposition | What covers that failure now |
 |---|---|---|---|
 | `depth-steering-stalled` | depth steering heartbeat age (`tv_depth_rebalance_age_secs`, breaching, market-hours gated) | **Removed** (depth off 2026-10-21; the app published a fake 0 only to keep it quiet); also left the gate's `ALARM_NAMES` | not needed while depth is off |
-| `depth-rescue-abandoned` | depth rescue rows abandoned at shutdown | **Removed** (no depth rows written) | `tick-rescue-abandoned`, `offload-writer-shutdown-incomplete`, `wal-spill-shutdown-incomplete` |
+| `depth-rescue-abandoned` | depth rescue rows abandoned at shutdown | **Removed** (no depth rows written; ⚠ CORRECTED 2026-12-24: the inline 5-level books are still written, and since 2026-11-07 their unbacked loss pages through `ticks-lost-spill`) | `tick-rescue-abandoned`, `offload-writer-shutdown-incomplete`, `wal-spill-shutdown-incomplete` |
 | `dhan-depth-new-contract-blank` | new depth subscriptions silent after 2 min (ratio) | **Removed** (no depth subscriptions) | not needed while depth is off |
 | `errcode-ws-gap-02-swap-emptied-socket` | a depth swap that left a socket empty | **Removed** (the swap runs only on depth sockets) | not needed while depth is off |
 | `order-fill-lag-high` | `tv_order_fill_lag_seconds` — no emit site, `actions_enabled = false` | **Removed** (watched nothing, paged nobody) | `orders-rejected`, `order-path-dropped`, `order-audit-chain-loss` |

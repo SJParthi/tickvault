@@ -198,7 +198,7 @@ pub struct SealDiskFloor {
     /// Blind means ALLOW (see `has_room`), so the sentinel is the
     /// safe initial value — a pipeline that has not probed yet never refuses.
     last_free_bytes: AtomicU64,
-    /// IST-epoch second of the last probe. `i64::MIN` forces the first call
+    /// Second of the last probe, on the caller's clock. `i64::MIN` forces the first call
     /// to probe rather than trusting the sentinel above.
     last_probe_secs: AtomicI64,
     /// The free-space probe. [`seal_free_bytes`] in production; a test swaps
@@ -213,6 +213,13 @@ pub struct SealDiskFloor {
     /// Seals refused at the floor in the current episode, for the closing
     /// line.
     floor_refused_in_episode: AtomicU64,
+}
+
+/// Whole seconds of the process's monotonic clock, for throttles on paths that
+/// hold only a bar's time. O(1).
+pub(crate) fn mono_secs() -> i64 {
+    const NANOS_PER_SEC: u64 = 1_000_000_000;
+    i64::try_from(crate::wal_applied_watermark::mono_nanos() / NANOS_PER_SEC).unwrap_or(i64::MAX)
 }
 
 impl SealDiskFloor {
@@ -282,6 +289,11 @@ impl SealDiskFloor {
     }
 
     /// Free bytes, from the cache unless a probe is due.
+    ///
+    /// `now_secs` only has to be ONE clock per floor. The producer-side
+    /// escalator passes [`mono_secs`] (2026-12-24): it used to pass each bar's
+    /// own time, which goes back and forth between timeframes, so a probe ran
+    /// for nearly every refused seal.
     ///
     /// A probe is due when [`SEAL_DISK_PROBE_INTERVAL_SECS`] have passed since
     /// the last one, OR when the clock now reads EARLIER than the last probe
@@ -1095,6 +1107,13 @@ mod tests {
     fn cleanup(spill: &PathBuf, dlq: &PathBuf) {
         let _ = std::fs::remove_dir_all(spill);
         let _ = std::fs::remove_dir_all(dlq);
+    }
+
+    #[test]
+    fn test_mono_secs_never_goes_back() {
+        let first = mono_secs();
+        assert!(first >= 0);
+        assert!(mono_secs() >= first);
     }
 
     #[test]

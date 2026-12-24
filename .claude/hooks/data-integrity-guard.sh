@@ -169,7 +169,7 @@ for scan_file in $SCAN_FILES; do
 
   matches=$(extract_prod_code "$full_path" \
     | grep ' as f64' \
-    | grep -iE 'price\|open\|high\|low\|close\|ltp\|avg_price\|strike\|premium\|f32' \
+    | grep -iE 'price|open|high|low|close|ltp|avg_price|strike|premium|f32' \
     | grep -v '/// ' \
     | grep -v '//!' \
     | grep -v '// DATA-INTEGRITY-EXEMPT:' \
@@ -200,7 +200,7 @@ for fn_call in '\.round()' '\.floor()' '\.ceil()'; do
 
     matches=$(extract_prod_code "$full_path" \
       | grep "$fn_call" \
-      | grep -iE 'price\|open\|high\|low\|close\|ltp\|avg_price\|strike\|premium' \
+      | grep -iE 'price|open|high|low|close|ltp|avg_price|strike|premium' \
       | grep -v '// DATA-INTEGRITY-EXEMPT:' \
       | grep -v '// APPROVED:' \
       || true)
@@ -229,7 +229,7 @@ while IFS= read -r file; do
 
   # Check for format!() → parse chains on price data (multi-line aware)
   matches=$(extract_prod_code "$full_path" \
-    | grep -iE 'format!.*price\|format!.*ltp\|format!.*open\|format!.*high\|format!.*low\|format!.*close' \
+    | grep -iE 'format!.*price|format!.*ltp|format!.*open|format!.*high|format!.*low|format!.*close' \
     | grep '\.parse' \
     | grep -v '// DATA-INTEGRITY-EXEMPT:' \
     | grep -v '// APPROVED:' \

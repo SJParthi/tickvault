@@ -74,6 +74,7 @@ use crate::candles::aggregator_cell::{
     AggregatorCell, ConsumeOutcome, FeedStrategy, TickPrices, WidenMemo,
     is_days_first_session_bucket,
 };
+use crate::candles::low_counter::{LowCounterRun, log_low_counter_reanchored};
 use crate::candles::tf_index::{
     CANDLE_SESSION_OPEN_SECS_OF_DAY_IST, MARKET_CLOSE_SECS_OF_DAY_IST, fold_clock_ist_secs,
 };
@@ -369,10 +370,14 @@ struct InstrumentSlot {
     /// ceiling, and it lives on the slot that already exists per instrument
     /// for the same reason `last_ltp` does.
     last_trade_ts: u32,
+    /// Stale packets that keep trading forward (`low_counter`). Touched only
+    /// on a stale packet, and cleared at the day reset.
+    low_counter: LowCounterRun,
     /// IST epoch second at which this key last sent a packet proving it had
     /// NOT traded yet that day, `0` for none (audit PR58, 2026-09-28): a
     /// last-trade time from an earlier day refused by the RECEIPT-day gate, a
     /// zero price beside an earlier-day last-trade time (`untraded_sentinel`),
+    /// the vendor's 1980-01-01 marker included (`out_of_band_timestamp`),
     /// or a zero last-trade time with a zero price (`untraded_timestamp`),
     /// received live (a frame with a receipt time) before the slot was
     /// seeded. A zero field beside a live one contradicts itself and is no
@@ -957,9 +962,13 @@ impl Default for MultiTfAggregator {
 /// Half the `u32` range. Chosen because it is the largest floor that cannot
 /// produce a false positive — a stale packet is behind by the volume traded
 /// between two packets we received, and no plausible gap approaches 2^31 — and
-/// the smallest that cannot produce a false negative, since a wrap from just
-/// below `u32::MAX` back to just above zero is a drop of nearly the full `u32`
-/// range, and a day rollover drops the entire previous day's volume.
+/// the smallest that cannot miss a wrap, which from just below `u32::MAX` back
+/// to just above zero is a drop of nearly the full `u32` range.
+///
+/// ⚠ CORRECTED 2026-12-24: this also said a day rollover is always caught. An
+/// ordinary instrument's whole day is far below 2^31; such a drop is caught by
+/// `force_seal_all` at the day close, or by `low_counter` after a run of low
+/// packets.
 const CUMULATIVE_RESTART_DROP_FLOOR: u64 = 1 << 31;
 
 /// How close to each end of the `u32` range the vendor's day-cumulative must
@@ -1556,6 +1565,7 @@ impl MultiTfAggregator {
             last_ltp: f64::NAN,
             last_tick_sign: 0,
             last_trade_ts: 0,
+            low_counter: LowCounterRun::default(),
             // Deliberately NOT a baseline — see the field doc. The first tick
             // this slot folds replaces it with a real observation.
             volume_baseline_seeded: false,
@@ -1820,6 +1830,15 @@ impl MultiTfAggregator {
                 crate::candles::fold_counters::fold_counters()
                     .tick_out_of_band_timestamp
                     .increment(1);
+                // The vendor's main "never traded" marker is 1980-01-01 with
+                // no price (2026-12-24): proof of no trade yet, as a zero time
+                // is. Below the floor only; a time past the ceiling is corrupt.
+                if p == 0.0 && tick.exchange_timestamp < MIN_PLAUSIBLE_EXCHANGE_TS_SECS {
+                    self.record_untraded_proof(
+                        (feed, tick.security_id, tick.exchange_segment_code),
+                        tick.received_at_nanos,
+                    );
+                }
                 return ConsumeStats {
                     out_of_band_timestamp: true,
                     ..ConsumeStats::default()
@@ -2675,8 +2694,14 @@ impl MultiTfAggregator {
         // The two-events reasoning — why an ENORMOUS backwards step is a wrap
         // or a day rollover and a small one is a stale packet — is recorded in
         // full at the surviving stale-packet arm below.
-        let restarted = cumulative_volume < slot.last_cumulative
+        let mut restarted = cumulative_volume < slot.last_cumulative
             && slot.last_cumulative - cumulative_volume >= CUMULATIVE_RESTART_DROP_FLOOR;
+        // A smaller drop that LASTS is a restart too: see `low_counter`. One
+        // test of a flag already held; the rest runs on a stale packet only.
+        if is_stale_packet && !restarted && slot.low_counter.note(fold_secs, slot.last_trade_ts) {
+            restarted = true;
+            log_low_counter_reanchored(key.1, key.2, slot.last_cumulative, cumulative_volume);
+        }
         if restarted {
             // RE-ANCHOR on the new value rather than refusing it. This costs
             // exactly one tick's delta (the wrapping tick's own volume is
@@ -3046,7 +3071,7 @@ impl MultiTfAggregator {
             // range, and every wrap and every rollover is.
             //
             // 2026-09-11: the RESTART half of this decision is made ABOVE the
-            // timeframe loop (search `let restarted =`). It has to be: a
+            // timeframe loop (search `let mut restarted =`). It has to be: a
             // bucket that OPENS on the restarting tick would otherwise seed
             // its net from a carry the rebase had not yet cleared. A restart
             // therefore never reaches this arm — the hoisted branch has
@@ -3188,6 +3213,7 @@ impl MultiTfAggregator {
             // UNSEEDED, not to a fabricated `0` baseline.
             slot.last_cumulative = 0;
             slot.volume_baseline_seeded = false;
+            slot.low_counter = LowCounterRun::default();
             slot.untraded_proof_ist_secs = 0;
             slot.pre_open_auction_volume = AUCTION_VOLUME_UNKNOWN;
             // Nothing carries across the day boundary, so neither does a
@@ -3634,6 +3660,14 @@ impl MultiTfAggregator {
             .replay_suppressed_total
             .saturating_add(released_suppressed);
         (tainted, self.replay_suppressed_total)
+    }
+
+    /// Bars held back since construction because this process may not have
+    /// seen all of them, live and replayed; what
+    /// `tv_candle_refold_partial_suppressed_total` counts. O(1).
+    #[must_use]
+    pub const fn withheld_bars_total(&self) -> u64 {
+        self.replay_suppressed_total
     }
 
     /// Records the IST fold second at which this process began capturing

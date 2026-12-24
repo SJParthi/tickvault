@@ -247,6 +247,23 @@ pub struct ApplicationConfig {
     /// crate exists (`live_fill::select_engine` returns `None` today).
     #[serde(default)]
     pub live_fill: LiveFillConfig,
+    /// `[brutex_tools]` — brutex's own Greeks and strike-ladder code (owner
+    /// 2026-12-24, strategy-host lock §3.1). Absent section ⇒ OFF.
+    #[serde(default)]
+    pub brutex_tools: BrutexToolsConfig,
+}
+
+/// `[brutex_tools]` — the switch for `tickvault_app::brutex_tools`.
+///
+/// `enabled = false` (the default, and what an absent section means) runs
+/// nothing. `true` checks brutex's pinned code against known answers once at
+/// boot and logs the result. Any later user of those tools reads this switch
+/// too.
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+pub struct BrutexToolsConfig {
+    /// Use brutex's shared tools.
+    #[serde(default)]
+    pub enabled: bool,
 }
 
 /// `[live_fill]` — the live paper fill chain (plan item LF-6b, owner rules of
@@ -915,6 +932,10 @@ impl OmsReconcileConfig {
 /// [`DHAN_DATA_API_RPS_FLOOR`]..=[`DHAN_DATA_API_RPS_CEILING`] (2..=4),
 /// rejected at boot by [`Self::validate`]. Absent section ⇒ the directed
 /// 3 rps default. Dhan-ONLY.
+///
+/// NOT IN EFFECT (2026-12-24): the shared limiter was deleted with the
+/// per-minute pulls. Boot range-checks `target_rps` and nothing else reads it;
+/// the daily cross-check paces itself with a fixed gap.
 #[derive(Debug, Clone, Deserialize)]
 pub struct DhanDataApiConfig {
     /// Target (cap) requests/second for the shared Dhan Data-API limiter.
@@ -2185,6 +2206,9 @@ pub struct TradingConfig {
     /// Market close time in IST (e.g., "15:30:00").
     pub market_close_time: String,
     /// Order submission cutoff in IST (e.g., "15:29:00").
+    ///
+    /// NOT ENFORCED: boot checks its format and nothing else reads it, so it
+    /// stops no order. It must be wired into the order path before live orders.
     pub order_cutoff_time: String,
     /// Data collection start time in IST (e.g., "09:00:00").
     pub data_collection_start: String,
@@ -3766,6 +3790,23 @@ mod tests {
         assert!(!section.contains("array_rows = true"), "{section}");
     }
 
+    // Owner 2026-12-24: brutex's shared tools stay off until switched on.
+    #[test]
+    fn test_brutex_tools_config_is_off_by_default_absent_and_in_base_toml() {
+        assert!(!BrutexToolsConfig::default().enabled);
+        let empty: BrutexToolsConfig = toml::from_str("").expect("empty section must parse");
+        assert!(!empty.enabled);
+        let on: BrutexToolsConfig = toml::from_str("enabled = true").expect("must parse");
+        assert!(on.enabled);
+        let base = include_str!("../../../config/base.toml");
+        let section = base
+            .split_once("\n[brutex_tools]")
+            .map(|(_, rest)| rest.split("\n[").next().unwrap_or(""))
+            .expect("base.toml must carry a [brutex_tools] section");
+        assert!(section.contains("enabled = false"), "{section}");
+        assert!(!section.contains("enabled = true"), "{section}");
+    }
+
     // Plan ITEM DT (owner 2026-10-30): our own ILP encoder stays off unless
     // the owner turns it on after a measured live day.
     #[test]
@@ -4426,6 +4467,7 @@ mod tests {
             task_heartbeat: TaskHeartbeatConfig::default(),
             operator_movers: OperatorMoversConfig::default(),
             live_fill: LiveFillConfig::default(),
+            brutex_tools: BrutexToolsConfig::default(),
         }
     }
 

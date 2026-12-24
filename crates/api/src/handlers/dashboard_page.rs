@@ -48,6 +48,9 @@
 //! polls pause while hidden, and returning to the tab clears old speed colours.
 //! The 15-second response lease is three UI poll periods, not a latency/sample-
 //! freshness policy. Its timer expires even while another endpoint's read hangs.
+//! Every read gives up after 10 seconds (the slowest server query is bounded at
+//! 8), so a stalled network clears each panel instead of leaving old prices
+//! marked live; "Updated" needs one good read.
 
 use axum::http::header;
 use axum::response::{Html, IntoResponse, Redirect};
@@ -182,8 +185,8 @@ const statusEl  = document.getElementById("status");
 
 tokenEl.value = sessionStorage.getItem("tv_api_token") || "";
 
-function authHeaders(extra) {
-  const h = extra || {};
+function authHeaders() {
+  const h = {};
   const t = tokenEl.value.trim();
   if (t) {
     h["Authorization"] = "Bearer " + t;
@@ -191,6 +194,7 @@ function authHeaders(extra) {
   }
   return h;
 }
+const opts = () => ({ headers: authHeaders(), signal: AbortSignal.timeout(10000) });
 
 function setStatus(msg, cls) {
   statusEl.textContent = msg;
@@ -205,7 +209,7 @@ let speedTimer;
 
 async function getJson(url) {
   try {
-    const res = await fetch(url, { headers: authHeaders() });
+    const res = await fetch(url, opts());
     if (res.status === 401) { setStatus("Unauthorized — enter your API token above.", "err"); return null; }
     if (!res.ok) return null;
     return await res.json();
@@ -219,7 +223,7 @@ async function getGated(url) {
   if (denied) return null;
   const g = gen;
   try {
-    const res = await fetch(url, { headers: authHeaders() });
+    const res = await fetch(url, opts());
     if (res.status === 401) { if (g === gen) { denied = true; setStatus("Unauthorized — enter your API token above.", "err"); } return null; }
     return res.ok ? await res.json() : null;
   } catch (e) {
@@ -232,7 +236,7 @@ async function refresh() {
   if (refreshing) return;
   refreshing = true;
   try {
-    const [health, feeds, feedsHealth, stats, fno, speed] = await Promise.all([
+    const got = await Promise.all([
       getJson("/health"),
       getJson("/api/feeds"),
       getJson("/api/feeds/health"),
@@ -240,12 +244,14 @@ async function refresh() {
       getGated("/api/fno-stocks"),
       getGated("/api/debug/speed-health"),
     ]);
+    const [health, feeds, feedsHealth, stats, fno, speed] = got;
     renderOverall(health);
     renderFeeds(feeds, feedsHealth);
     renderStats(stats);
     fnoData = fno;
     renderFno();
     renderSpeed(speed);
+    if (!got.some(Boolean)) throw 0;
     if (!denied) setStatus("Updated " + new Date().toLocaleTimeString(), "ok");
   } catch (e) {
     setStatus("Network error refreshing the dashboard.", "err");
@@ -354,7 +360,7 @@ const fnoNum = (v, d) => (v === null || v === undefined) ? "—"
 const FNO_STATUS = {
   live: "🟢 Live",
   stale: "⚠️ Not live — the newest price is old; the feed may be stalled",
-  closed: "⭕ Market closed — prices show only during the trading session",
+  closed: "⭕ Market closed — any prices below are stored session prices",
   no_fno_list: "❔ Today's F&O stock list is not ready yet",
   no_data: "❔ No F&O stock price captured in the last few minutes",
   unreachable: "🆘 The database did not answer — no prices shown",
@@ -381,10 +387,7 @@ function renderFno() {
       [s.change_pct === null ? "—" : fnoNum(s.change_pct, 2) + "%", cls],
       [fnoNum(s.value_cr, 2), ""], [fnoNum(s.volume, 0), ""]];
     for (const [text, c] of cells) {
-      const td = document.createElement("td");
-      td.textContent = text;
-      if (c) td.className = c;
-      tr.appendChild(td);
+      tr.appendChild(el("td", c, text));
     }
     fnoBody.appendChild(tr);
   }
@@ -649,6 +652,25 @@ mod tests {
                 "{gated} must be fetched only through the token-guarded helper"
             );
         }
+    }
+
+    #[test]
+    fn test_regression_dashboard_page_bounds_every_read_and_never_claims_an_update_when_all_fail() {
+        // A stalled read used to hold the refresh flag, so old "Live" prices
+        // stayed on screen; and "Updated" printed when every read had failed.
+        assert!(DASHBOARD_HTML.contains("signal: AbortSignal.timeout(10000)"));
+        assert_eq!(
+            DASHBOARD_HTML.matches("fetch(").count(),
+            DASHBOARD_HTML.matches("fetch(url, opts())").count(),
+            "every read must carry the timeout"
+        );
+        let check = DASHBOARD_HTML
+            .find("if (!got.some(Boolean)) throw 0;")
+            .expect("all-failed check");
+        let updated = DASHBOARD_HTML
+            .find("setStatus(\"Updated \"")
+            .expect("updated status");
+        assert!(check < updated);
     }
 
     #[test]

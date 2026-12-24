@@ -393,7 +393,12 @@ pub async fn describe_spend_reading(
         .budget_name(&coords.budget_name)
         .send()
         .await
-        .map_err(|e| format!("budgets:DescribeBudget failed: {e}"))?;
+        .map_err(|e| {
+            format!(
+                "budgets:DescribeBudget failed: {}",
+                crate::waste_check::sdk_err(e)
+            )
+        })?;
     spend_reading_of(&out)
 }
 

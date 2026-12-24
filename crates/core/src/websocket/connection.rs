@@ -96,6 +96,8 @@ use super::ws_dial::dial_ws_tls_with_keepalive;
 use tracing::{debug, error, warn};
 use zeroize::Zeroizing;
 
+mod peer_words;
+
 // Re-exported so a caller outside this crate can implement `FeedTokenSource`
 // without taking its own `zeroize` dependency — and, more to the point, so it
 // cannot accidentally satisfy the trait with a plain `String` that lingers on
@@ -1767,6 +1769,9 @@ pub struct DhanFeedSocketImpl<T: FeedTokenSource> {
     /// instead of being thrown away with the close. Cleared on every dial and
     /// every close, so a code owed by one connection can never close the next.
     pending_close: Option<DisconnectCode>,
+    /// Text messages seen on the current connection, to throttle their log
+    /// line. Reset on every successful dial.
+    texts: peer_words::TextMessages,
 }
 
 impl<T: FeedTokenSource> DhanFeedSocketImpl<T> {
@@ -1784,6 +1789,7 @@ impl<T: FeedTokenSource> DhanFeedSocketImpl<T> {
             last_dial_failure_reason: "unknown",
             last_read_ended_by_reset: false,
             pending_close: None,
+            texts: peer_words::TextMessages::new(),
         }
     }
     /// Use the planner’s global slot for this session’s read-only kernel gauge.
@@ -2180,6 +2186,7 @@ impl<T: FeedTokenSource> DhanFeedSocket for DhanFeedSocketImpl<T> {
                 self.generation = self.generation.wrapping_add(1);
                 self.last_read_ended_by_reset = false;
                 self.pending_close = None;
+                self.texts = peer_words::TextMessages::new();
                 Ok(())
             }
             Err(err) => {
@@ -2194,6 +2201,7 @@ impl<T: FeedTokenSource> DhanFeedSocket for DhanFeedSocketImpl<T> {
                     endpoint = endpoint.as_str(),
                     url = %self.loggable_url(),
                     reason = %safe_err(&err),
+                    body = %peer_words::refused_upgrade_body(&err),
                     "Dhan feed dial failed"
                 );
                 Err(SocketFailure)
@@ -2263,7 +2271,7 @@ impl<T: FeedTokenSource> DhanFeedSocket for DhanFeedSocketImpl<T> {
         // the thing that needs to hear it. Every arm now returns an event.
         {
             let Some(message) = stream.next().await else {
-                debug!(endpoint = endpoint.as_str(), "Dhan feed stream ended");
+                peer_words::note_stream_end(endpoint);
                 // The peer is already gone: nothing can answer a close
                 // handshake, so `close()` must not wait for one.
                 self.last_read_ended_by_reset = true;
@@ -2369,15 +2377,13 @@ impl<T: FeedTokenSource> DhanFeedSocket for DhanFeedSocketImpl<T> {
                         FrameClass::Data => SocketEvent::Frame(ws_bytes_to_bytes(payload)),
                     }
                 }
-                Message::Close(_frame) => {
+                Message::Close(frame) => {
                     // A WebSocket close code is NOT a Dhan disconnect code
                     // (1000-4999 vs 800-814); conflating them would invent a
                     // classification. Dhan sends its own code as a binary
-                    // packet, handled above.
-                    debug!(
-                        endpoint = endpoint.as_str(),
-                        "Dhan feed sent a WebSocket close frame"
-                    );
+                    // packet, handled above. The words are logged, not
+                    // classified.
+                    peer_words::note_close_frame(endpoint, frame.as_ref());
                     SocketEvent::Closed { code: None }
                 }
                 Message::Ping(_) | Message::Pong(_) | Message::Text(_) | Message::Frame(_) => {
@@ -2390,6 +2396,9 @@ impl<T: FeedTokenSource> DhanFeedSocket for DhanFeedSocketImpl<T> {
                         _ => 3,
                     };
                     control_frame_counter(endpoint, kind_index).increment(1);
+                    if let Message::Text(text) = &message {
+                        self.texts.note(endpoint, text);
+                    }
                     // RETURN, do not loop (2026-08-19).
                     //
                     // This arm used to increment the counter and fall through

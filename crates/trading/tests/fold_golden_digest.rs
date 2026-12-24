@@ -468,14 +468,25 @@ fn class_digest(class: Class) -> u64 {
 ///   ReplayHandover=0x9158e8331c52980a, DayClose=0xbf71563381d74970,
 ///   NearWrap=0x9e92e6b4238059c8, Disorder=0x06831715f4b8140b,
 ///   Hostile=0x7f142006e2ee52b1, Withhold=0x7b8ae345922c6f78.
+/// - 2026-12-24 (audit 39/229): a bar OPENED by a stale packet no longer takes
+///   its close, OI or book totals from it (`aggregator_cell::open_bucket`,
+///   `settle_stale_only_close`). `Hostile` also sends a trade time of 1 with no
+///   price, which now proves "not traded yet" (audit 249). Compared line by
+///   line with the code before it: 51 of 264,023 emitted lines differ (40 in
+///   `DayClose`, 9 in `Disorder`, 2 in `Hostile`), every one a bar that only
+///   stale packets had opened (close, range to that close, OI and book totals)
+///   or the next bar's `bucket_open_prev_close`; no open, volume or tick count
+///   moved, and the other five digests did not. Digests before it:
+///   DayClose=0x0a81d788aa64d53d, Disorder=0xa8c0fcfb4e2a893a,
+///   Hostile=0xb86b63017aea97ec.
 const EXPECTED: [(Class, u64); 8] = [
     (Class::Live, 0xb3e4_a516_6f89_69b1),
     (Class::MidSessionBoot, 0x0c7b_f79e_61b5_df1c),
     (Class::ReplayHandover, 0x3e55_02bf_08ab_b2b5),
-    (Class::DayClose, 0x0a81_d788_aa64_d53d),
+    (Class::DayClose, 0xef0f_df68_a026_c548),
     (Class::NearWrap, 0x725c_e14d_bf30_7e91),
-    (Class::Disorder, 0xa8c0_fcfb_4e2a_893a),
-    (Class::Hostile, 0xb86b_6301_7aea_97ec),
+    (Class::Disorder, 0xef82_3016_f033_b4f6),
+    (Class::Hostile, 0x369c_4c16_95e1_28ec),
     (Class::Withhold, 0xdb51_1be6_4aa8_97a2),
 ];
 

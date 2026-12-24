@@ -17,10 +17,18 @@
 #      the JWT for temporary AWS credentials (max 1 hour)
 #
 # Security properties:
-#   - No long-lived AWS access keys in GitHub secrets
 #   - Credentials expire within 1 hour
-#   - Only the deploy-aws workflow can assume this role (subject match)
-#   - Only on the main branch or v*.*.* tags (ref match)
+#   - Assumable by ANY workflow of this repository that runs on main, on a v*
+#     tag, or in the `prod` environment (the subject carries no workflow name)
+#
+# CORRECTED 2026-12-24: this list also said that no long-lived AWS keys exist
+# in GitHub secrets, that only deploy-aws can assume the role, and only on main
+# or v* tags. None holds: the workflows still accept AWS_ACCESS_KEY_ID /
+# AWS_SECRET_ACCESS_KEY repository secrets, and the `environment:prod` subject
+# below matches a run from any branch. What limits that is the environment's
+# deployment-branch rule, a GitHub setting only the owner can make (Settings >
+# Environments > prod: main plus tags v*); deploy-aws.yml warns on every run
+# while it is missing.
 
 variable "github_repo_full_name" {
   description = "GitHub repo full name, e.g. SJParthi/tickvault"

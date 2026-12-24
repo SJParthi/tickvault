@@ -26,6 +26,7 @@ fn ctx() -> ReportContext {
         settled: true,
         truncated: false,
         catch_up: false,
+        event_rows_lost: 0,
     }
 }
 
@@ -268,6 +269,52 @@ fn test_live_fill_ran_gates_a_no_orders_day_per_boot_outcome() {
             .status_reasons
             .contains(&"live_fill_not_running")
     );
+}
+
+/// Regression (2026-12-24): a past day rebuilt later was explained with
+/// today's process state, so a day with live fill off read "strategy ran, no
+/// signals".
+#[test]
+fn test_regression_a_rebuilt_day_never_takes_its_reason_from_todays_boot() {
+    for boot in [
+        None,
+        Some(BootOutcome::Running),
+        Some(BootOutcome::IdleNoEngine),
+        Some(BootOutcome::Off),
+        Some(BootOutcome::RefusedNoOrderRuntime),
+    ] {
+        let r = build_report(
+            DAY,
+            &[],
+            &[],
+            ReportContext {
+                boot,
+                catch_up: true,
+                ..ctx()
+            },
+        );
+        assert_eq!(r.no_orders_reason, Some(NO_ORDERS_CATCH_UP), "{boot:?}");
+        assert_eq!(r.status_reasons, vec!["catch_up_rebuild"], "{boot:?}");
+        assert_eq!(r.light, "amber", "{boot:?}");
+    }
+}
+
+/// Regression (2026-12-24): rows lost before the database left no trace in
+/// the report, so a day with every order lost read green, "no signals".
+#[test]
+fn test_regression_lost_event_rows_are_never_complete_or_green() {
+    let (rows, rechecks) = fixture();
+    let lost = ReportContext {
+        event_rows_lost: 1,
+        ..ctx()
+    };
+    for (rows, rechecks) in [(rows, rechecks), (Vec::new(), Vec::new())] {
+        let r = build_report(DAY, &rows, &rechecks, lost);
+        assert_eq!(r.status, "partial");
+        assert_ne!(r.light, "green");
+        assert_eq!(r.status_reasons, vec!["event_rows_lost"]);
+        assert!(summary_plain(&r).contains("event_rows_lost"));
+    }
 }
 
 fn one_fill(side: &str, avg: i64) -> Vec<EventRow> {

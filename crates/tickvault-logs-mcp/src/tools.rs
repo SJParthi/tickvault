@@ -463,6 +463,38 @@ fn read_whole_capped(path: &Path, cap: u64) -> std::io::Result<Option<String>> {
     Ok(Some(text))
 }
 
+/// Adds to an error-log reply which files it covers and how fresh the newest
+/// is. With NO file the reply is a failure: a host that never ran the app and
+/// one that ran it without an error would otherwise both answer "0 errors".
+fn describe_error_files(reply: &mut Value, dir: &Path, files: &[(String, PathBuf)]) {
+    let Some(obj) = reply.as_object_mut() else {
+        return;
+    };
+    let names: Vec<&str> = files.iter().map(|(name, _)| name.as_str()).collect();
+    obj.insert("files_scanned".to_string(), json!(names));
+    // `iter_errors_jsonl_files` sorts newest first.
+    let Some((_, newest)) = files.first() else {
+        obj.insert("ok".to_string(), json!(false));
+        obj.insert(
+            "error".to_string(),
+            json!(format!(
+                "no error log files found in {}: nothing was checked, so this is NOT zero \
+                 errors. The app has not run on this host; use cloudwatch_logs for production",
+                dir.to_string_lossy()
+            )),
+        );
+        return;
+    };
+    let modified = std::fs::symlink_metadata(newest)
+        .and_then(|m| m.modified())
+        .ok()
+        .map(|t| {
+            chrono::DateTime::<chrono::Utc>::from(t)
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        });
+    obj.insert("newest_file_modified_utc".to_string(), json!(modified));
+}
+
 /// the retired reference implementation `tool_tail_errors`.
 pub fn tool_tail_errors(ctx: &Ctx, limit: i64, code: Option<&str>) -> Value {
     let limit = clamp_tail_limit(limit);
@@ -519,15 +551,16 @@ pub fn tool_tail_errors(ctx: &Ctx, limit: i64, code: Option<&str>) -> Value {
             break;
         }
     }
-    json!({
+    let mut reply = json!({
         "dir": dir_path.to_string_lossy(),
         "count": events.len(),
-        "files_scanned": files.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>(),
         "truncated_files": truncated_files,
         "skipped_files": skipped_files,
         "unreadable_files": unreadable_files,
         "events": events,
-    })
+    });
+    describe_error_files(&mut reply, &dir_path, &files);
+    reply
 }
 
 struct NovelInfo {
@@ -725,7 +758,7 @@ pub fn tool_list_novel_signatures(ctx: &Ctx, since_minutes: i64) -> Result<Value
     // cutoff_utc: shape-parity only (isoformat of an aware-UTC now); the
     // harness masks this volatile field.
     let cutoff_fixed = cutoff.fixed_offset();
-    Ok(json!({
+    let mut reply = json!({
         "dir": dir_path.to_string_lossy(),
         "since_minutes": since_minutes,
         "cutoff_utc": legacy_isoformat(&cutoff_fixed),
@@ -747,7 +780,9 @@ pub fn tool_list_novel_signatures(ctx: &Ctx, since_minutes: i64) -> Result<Value
         "skipped_files": skipped_files,
         "unreadable_files": unreadable_files,
         "signatures_dropped": signatures_dropped,
-    }))
+    });
+    describe_error_files(&mut reply, &dir_path, &files);
+    Ok(reply)
 }
 
 /// the retired reference implementation `tool_summary_snapshot`.
@@ -868,7 +903,8 @@ pub fn tool_signature_history(ctx: &Ctx, signature: &Value, limit: i64) -> Value
         }
         let raw = decode_utf8_replace(tail);
         let text = legacy_textmode(&raw);
-        for line in legacy_splitlines(&text) {
+        // Newest first, like the files: at the limit the OLDEST are left out.
+        for line in legacy_splitlines(&text).iter().rev() {
             let Some(ev) = parse_event(line) else {
                 continue;
             };
@@ -887,14 +923,18 @@ pub fn tool_signature_history(ctx: &Ctx, signature: &Value, limit: i64) -> Value
             break;
         }
     }
-    json!({
+    let mut reply = json!({
         "signature": signature,
         "count": matches.len(),
+        // True: older matching events may exist beyond `count`.
+        "limit_reached": matches.len() as i64 >= limit,
         "events": matches,
         "truncated_files": truncated_files,
         "skipped_files": skipped_files,
         "unreadable_files": unreadable_files,
-    })
+    });
+    describe_error_files(&mut reply, &dir_path, &files);
+    reply
 }
 
 const MAX_RUNBOOK_DEPTH: usize = 8;
@@ -1385,7 +1425,24 @@ pub struct ProcResult {
 
 pub enum ProcError {
     Spawn(String),
-    Timeout,
+    /// Past its budget and killed, with what it had printed by then.
+    Timeout {
+        stdout: String,
+        stderr: String,
+    },
+}
+
+/// Kills a child that is still running, and everything it started: the child
+/// leads its own process group ([`run_with_timeout`]). Killing the direct
+/// child alone left its `cargo` children running, holding the build lock.
+fn kill_process_tree(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        use rustix::process::{Pid, Signal, kill_process_group};
+        let _ignored = kill_process_group(Pid::from_child(child), Signal::KILL);
+    }
+    let _ignored = child.kill();
+    let _ignored = child.wait();
 }
 
 /// Read one child pipe on its own thread, into a SHARED, CAPPED buffer.
@@ -1487,12 +1544,16 @@ fn run_with_timeout(
 ) -> Result<ProcResult, ProcError> {
     use std::process::{Command, Stdio};
     use std::sync::atomic::Ordering;
-    let mut child = Command::new(program)
+    let mut command = Command::new(program);
+    command
         .args(args)
         .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    let mut child = command
         .spawn()
         .map_err(|e| ProcError::Spawn(e.to_string()))?;
     let (out_buffer, out_cap_hit, out_done) = spawn_bounded_pipe_reader(child.stdout.take());
@@ -1541,23 +1602,24 @@ fn run_with_timeout(
             }
             Ok(None) => {
                 if std::time::Instant::now() >= deadline {
-                    let _ignored = child.kill();
-                    let _ignored = child.wait();
+                    kill_process_tree(&mut child);
                     // Bounded here too. Killing the child usually closes the
                     // pipes and both readers return at once; when a grandchild
                     // holds them this reaps nothing and simply returns, rather
                     // than leaving the threads unwaited on every timeout.
                     let reap_by = std::time::Instant::now()
                         + Duration::from_millis(PROC_READER_DRAIN_TIMEOUT_MS);
-                    let _ignored = collect_bounded_stream(&out_buffer, &out_done, reap_by);
-                    let _ignored = collect_bounded_stream(&err_buffer, &err_done, reap_by);
-                    return Err(ProcError::Timeout);
+                    let (stdout, _) = collect_bounded_stream(&out_buffer, &out_done, reap_by);
+                    let (stderr, _) = collect_bounded_stream(&err_buffer, &err_done, reap_by);
+                    return Err(ProcError::Timeout {
+                        stdout: legacy_textmode(&decode_utf8_replace(&stdout)),
+                        stderr: legacy_textmode(&decode_utf8_replace(&stderr)),
+                    });
                 }
                 std::thread::sleep(Duration::from_millis(PROC_POLL_INTERVAL_MS));
             }
             Err(e) => {
-                let _ignored = child.kill();
-                let _ignored = child.wait();
+                kill_process_tree(&mut child);
                 return Err(ProcError::Spawn(e.to_string()));
             }
         }
@@ -1588,17 +1650,38 @@ pub fn parse_doctor_stdout(stdout: &str) -> (Vec<Value>, i64, i64) {
     (rows, pass_count, fail_count)
 }
 
-/// the retired reference implementation `tool_run_doctor`.
+/// The reply for a doctor run cut at its budget: the checks that finished.
+/// Never `ok`, because the rest did not run.
+fn doctor_timeout_reply(stdout: &str, stderr: &str) -> Value {
+    let (rows, pass_count, fail_count) = parse_doctor_stdout(stdout);
+    json!({
+        "ok": false,
+        "timed_out": true,
+        "error": format!(
+            "doctor.sh timed out after {DOCTOR_TIMEOUT_SECS}s; `rows` holds only the checks \
+             that finished"
+        ),
+        "pass_count": pass_count,
+        "fail_count": fail_count,
+        "rows": rows,
+        "stderr": legacy_slice_chars(stderr.trim(), 1000),
+    })
+}
+
+/// the retired reference implementation `tool_run_doctor`. Runs the script's
+/// runtime sections only: its first section compiles the workspace and runs the
+/// guard suite, which on a cold tree used up the whole budget before a single
+/// service was checked. `make doctor` runs everything.
 pub fn tool_run_doctor(ctx: &Ctx) -> Value {
     let out = match run_with_timeout(
         "bash",
-        &["scripts/doctor.sh".to_string()],
+        &["scripts/doctor.sh".to_string(), "--runtime".to_string()],
         &ctx.repo_root,
         Duration::from_secs(DOCTOR_TIMEOUT_SECS),
     ) {
         Ok(out) => out,
-        Err(ProcError::Timeout) => {
-            return json!({"ok": false, "error": "doctor.sh timed out after 120s"});
+        Err(ProcError::Timeout { stdout, stderr }) => {
+            return doctor_timeout_reply(&stdout, &stderr);
         }
         Err(ProcError::Spawn(err)) => {
             return json!({"ok": false, "error": format!("bash not available: {err}")});
@@ -1659,7 +1742,7 @@ pub fn tool_git_recent_log(ctx: &Ctx, limit: i64) -> Value {
         Duration::from_secs(GIT_LOG_TIMEOUT_SECS),
     ) {
         Ok(out) => out,
-        Err(ProcError::Timeout) => return json!({"ok": false, "error": "git log timed out"}),
+        Err(ProcError::Timeout { .. }) => return json!({"ok": false, "error": "git log timed out"}),
         Err(ProcError::Spawn(_)) => return json!({"ok": false, "error": "git not available"}),
     };
     if out.code != 0 {
@@ -1746,7 +1829,7 @@ pub fn tool_docker_status(ctx: &Ctx) -> Value {
         Err(ProcError::Spawn(_)) => {
             return json!({"ok": false, "error": "docker CLI not available"});
         }
-        Err(ProcError::Timeout) => {
+        Err(ProcError::Timeout { .. }) => {
             return json!({"ok": false, "error": "docker compose ps timed out after 15s"});
         }
     };
@@ -2869,11 +2952,11 @@ const DESC_TAIL_ERRORS: &str = "Return the last N ERROR events from data/logs/ma
 const DESC_NOVEL: &str = "Signatures first observed within the last N minutes. Uses the same FNV-1a signature hash as the Rust summary_writer.";
 const DESC_SUMMARY: &str = "Return the current errors.summary.md markdown. Regenerated every 60s by the Rust summary_writer task.";
 const DESC_TRIAGE: &str = "Last N lines of data/logs/auto-fix.log — audit trail of the error-triage hook's actions. Reads at most the last 32 MiB and returns at most 5000 lines; `truncated` says when the file was longer.";
-const DESC_SIG_HISTORY: &str = "All events whose computed signature hash equals `signature`. Use after list_novel_signatures to drill into a specific signature's full history.";
+const DESC_SIG_HISTORY: &str = "All events whose computed signature hash equals `signature`. Newest first; `limit_reached` says when older ones may be missing. Use after list_novel_signatures to drill into a specific signature's history.";
 const DESC_RUNBOOK: &str = "Given an ErrorCode string (e.g. 'DH-904', 'I-P1-11'), search every file under docs/runbooks/, docs/error-runbooks/, .claude/rules/ AND docs/claude-rules-full/ for the code and return matching file paths + a preview of the relevant section. Lets Claude jump from a Telegram alert to the operator runbook in one tool call.";
 const DESC_QUESTDB: &str = "Run READ-ONLY SQL against the local QuestDB (HTTP /exec). Exactly one SELECT, SHOW, EXPLAIN or WITH statement, no comments, no data-changing keyword (the operator console's gate); anything else is refused before it is sent. SELECT and WITH are capped at 1000 rows and a reply at 8 MiB. Returns columnar JSON. Lets Claude query the trading data plane — ticks, cas_snapshots, cas_session_audit, orders, candles — without pg CLI.";
 const DESC_GREP: &str = "Regex-search the repo for a pattern. Skips target/, .git/, node_modules/, data/, .terraform/. Returns up to 200 matches of {file, line, text}. Lets Claude find any function, error string, config key, test name across the workspace in one call.";
-const DESC_DOCTOR: &str = "Invoke `bash scripts/doctor.sh` and return the parsed output as {pass_count, fail_count, rows[{status, detail}]}. One-call total-system health check for Claude.";
+const DESC_DOCTOR: &str = "Invoke `bash scripts/doctor.sh --runtime` (services, app health, logs; NOT the compile and guard checks, and NOT CloudWatch alarms) and return the parsed output as {pass_count, fail_count, rows[{status, detail}]}. One-call runtime health check for Claude.";
 const DESC_GIT: &str = "Return the last N commits on the current branch with sha/author/date/subject. Lets Claude investigate 'what changed recently' without leaving the MCP surface.";
 const DESC_API: &str = "HTTP GET against the tickvault app's own REST API (port 3001 by default). Paths: /health, /api/stats, /api/quote/{security_id}, /api/feeds/health, /api/debug/speed-health, /api/debug/cas, /api/debug/spill/status, /api/debug/logs/summary. Returns status + json (or text).";
 const DESC_DOCKER: &str = "Return `docker compose ps --format json` for the tickvault stack. Gives Claude container name/service/state/health without shelling into the host.";
@@ -3239,6 +3322,13 @@ pub fn call_tool(
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+/// Runs an inline script for both test modules: the one test-side shell spawn
+/// (`RUST_SHELL_SPAWN_BUDGET` in `rust_only_guard.rs` may only shrink).
+#[cfg(test)]
+fn run_test_script(script: &str, cwd: &Path, timeout: Duration) -> Result<ProcResult, ProcError> {
+    run_with_timeout("sh", &["-c".to_owned(), script.to_owned()], cwd, timeout)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3258,12 +3348,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         let owned = script.to_owned();
         std::thread::spawn(move || {
-            let out = run_with_timeout(
-                "sh",
-                &["-c".to_owned(), owned],
-                Path::new("."),
-                Duration::from_secs(30),
-            );
+            let out = run_test_script(&owned, Path::new("."), Duration::from_secs(30));
             let _ignored = tx.send(out);
         });
         rx.recv_timeout(harness_budget).ok()
@@ -5223,6 +5308,90 @@ mod failure_arm_tests {
         let out = tool_signature_history(&ctx, &json!(target_sig), 10);
         assert_eq!(out["count"], json!(1));
         assert_eq!(out["events"][0]["code"], json!("DH-904"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// At the limit the newest events must survive, and the reply must say
+    /// that older ones may be missing.
+    #[test]
+    fn test_regression_signature_history_keeps_the_newest_and_reports_the_limit() {
+        let (base, ctx) = fresh_temp_ctx("sig_hist_limit");
+        let machine = base.join("data").join("logs").join("machine");
+        std::fs::create_dir_all(&machine).unwrap();
+        let sig = signature_hash(Some("DH-904"), "oms", "rate limit");
+        let body: String = (0..5)
+            .map(|i| {
+                format!(
+                    "{{\"timestamp\":\"2026-12-16T01:0{i}:00Z\",\"code\":\"DH-904\",\"target\":\"oms\",\"message\":\"rate limit\"}}\n"
+                )
+            })
+            .collect();
+        std::fs::write(machine.join("errors.jsonl"), body).unwrap();
+        let cut = tool_signature_history(&ctx, &json!(sig), 2);
+        assert_eq!(cut["count"], json!(2));
+        assert_eq!(cut["limit_reached"], json!(true));
+        assert_eq!(cut["events"][0]["timestamp"], json!("2026-12-16T01:04:00Z"));
+        assert_eq!(cut["events"][1]["timestamp"], json!("2026-12-16T01:03:00Z"));
+        let all = tool_signature_history(&ctx, &json!(sig), 10);
+        assert_eq!(all["count"], json!(5));
+        assert_eq!(all["limit_reached"], json!(false));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// "Nothing was read" and "read, and found no error" must not look alike.
+    #[test]
+    fn test_regression_error_tools_fail_when_there_is_no_log_file() {
+        let (base, ctx) = fresh_temp_ctx("no_error_files");
+        let replies = |ctx: &Ctx| {
+            [
+                tool_tail_errors(ctx, 10, None),
+                tool_list_novel_signatures(ctx, 60).unwrap(),
+                tool_signature_history(ctx, &json!("0000000000000000"), 10),
+            ]
+        };
+        for reply in replies(&ctx) {
+            assert_eq!(reply["ok"], json!(false), "{reply}");
+            assert!(
+                reply["error"]
+                    .as_str()
+                    .is_some_and(|e| e.contains("NOT zero errors")),
+                "{reply}"
+            );
+            assert_eq!(reply["files_scanned"], json!([]));
+        }
+        let machine = base.join("data").join("logs").join("machine");
+        std::fs::create_dir_all(&machine).unwrap();
+        std::fs::write(machine.join("errors.jsonl"), "").unwrap();
+        for reply in replies(&ctx) {
+            assert!(reply.get("ok").is_none(), "{reply}");
+            assert!(reply.get("error").is_none(), "{reply}");
+            assert_eq!(reply["files_scanned"], json!(["errors.jsonl"]));
+            assert!(reply["newest_file_modified_utc"].is_string(), "{reply}");
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A run cut at its budget keeps what it printed, and its children die.
+    #[cfg(unix)]
+    #[test]
+    fn test_regression_a_timeout_keeps_the_output_and_kills_the_children() {
+        let (base, _ctx) = fresh_temp_ctx("proc_timeout");
+        std::fs::create_dir_all(&base).unwrap();
+        let script = "echo '[PASS] first check'; (sleep 3; touch survived) & sleep 30";
+        let out = run_test_script(script, &base, Duration::from_secs(1));
+        let Err(ProcError::Timeout { stdout, stderr }) = out else {
+            panic!("a 30 s command must hit a 1 s budget");
+        };
+        let reply = doctor_timeout_reply(&stdout, &stderr);
+        assert_eq!(reply["ok"], json!(false));
+        assert_eq!(reply["timed_out"], json!(true));
+        assert_eq!(reply["pass_count"], json!(1));
+        assert_eq!(reply["rows"][0]["detail"], json!("first check"));
+        std::thread::sleep(Duration::from_secs(4));
+        assert!(
+            !base.join("survived").exists(),
+            "the background child outlived the timeout"
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 

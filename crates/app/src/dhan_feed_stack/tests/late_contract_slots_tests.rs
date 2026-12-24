@@ -18,6 +18,7 @@ fn offer_late(
         attempts: 1,
         budget: 10_000,
         unopened_room: 0,
+        loss_word: 0,
     };
     place_late_contracts_in_order(
         selection,
@@ -86,6 +87,7 @@ async fn an_unopened_connection_is_used_before_the_spot_socket() {
             attempts: 1,
             budget: 10_000,
             unopened_room,
+            loss_word: 0,
         };
         let late = place_late_contracts_in_order(
             &contracts(6_500),
@@ -114,6 +116,64 @@ async fn an_unopened_connection_is_used_before_the_spot_socket() {
     assert_eq!(run(5_000, 0), (4_736, 1_764, 0));
 }
 
+/// Regression: a socket parked after an 805 still takes one command and acts
+/// on it only once it is back. It was offered late contracts first, by its
+/// place in the list, while a live socket had room.
+#[test]
+fn test_regression_a_parked_socket_is_offered_late_contracts_last() {
+    let (book, _rounds) = crate::subscribe_reconcile::SubscribeReconcile::new(false);
+    // Connection 2 is down. The upper half of the word is a change count,
+    // never a socket.
+    let loss_word = (7u64 << 32) | (1 << 2);
+    let run = |n: u64, loss_word: u64, spot_room: usize| {
+        let (mut spot, _spot_rx) = topup_slot(spot_room);
+        let (parked, mut parked_rx) = topup_slot(60);
+        let (up, mut up_rx) = topup_slot(100);
+        for (index, slot) in [(2, &parked), (3, &up)] {
+            book.record_subscribed(&slot.0, &[]);
+            book.note_socket_index(&slot.0, index);
+        }
+        let mut live = vec![parked, up];
+        let at = LateAttempt {
+            attempts: 1,
+            budget: 10_000,
+            unopened_room: 0,
+            loss_word,
+        };
+        let late = place_late_contracts_in_order(
+            &contracts(n),
+            &mut std::collections::HashSet::new(),
+            &mut Vec::new(),
+            &mut live,
+            Some(&mut spot),
+            &at,
+            Some(&book),
+            |_, _, _| 0,
+        );
+        assert_eq!(live.len(), 2, "no socket is lost from the list");
+        let got = |rx: &mut tokio::sync::mpsc::Receiver<LiveSubscriptionCommand>| {
+            rx.try_recv().map_or(0, |c| extended_with_ack(c).0.len())
+        };
+        (got(&mut parked_rx), got(&mut up_rx), late.owed)
+    };
+    assert_eq!(
+        run(60, loss_word, 0),
+        (0, 60, 0),
+        "the live socket has room"
+    );
+    assert_eq!(
+        run(130, loss_word, 0),
+        (30, 100, 0),
+        "with no other room, a parked socket is better than nothing"
+    );
+    assert_eq!(run(200, loss_word, 0), (60, 100, 40));
+    assert_eq!(run(60, 0, 0), (60, 0, 0), "both up: the list order stands");
+    // Both down: the spot socket goes first when it has room, else the list
+    // order stands too.
+    assert_eq!(run(60, 0b1100, 500), (0, 0, 0));
+    assert_eq!(run(60, 0b1100, 0), (60, 0, 0));
+}
+
 /// More contracts than newly priced stocks explain is price drift: nothing is
 /// sent and nothing is owed.
 #[test]
@@ -125,6 +185,7 @@ fn a_drifted_selection_is_refused_and_not_owed() {
         attempts: 1,
         budget: 102,
         unopened_room: 5_000,
+        loss_word: 0,
     };
     let late = place_late_contracts_in_order(
         &contracts(103),
@@ -361,6 +422,9 @@ fn the_unsubscribed_gauge_counts_unsent_and_unanswered_contracts() {
             out.lines().any(|l| l == line),
             "missing `{line}` in:\n{out}"
         );
+        // 2026-12-24: the finish repeats the headroom check on what is held.
+        let held = crate::dhan_live_universe::LIVE_UNIVERSE_TOTAL_GAUGE;
+        assert!(out.lines().any(|l| l.starts_with(&format!("{held} "))));
     };
     check(&selection, &sent, &pending, 5, 5);
     // Two more are queued on a socket that never answers: still not known to

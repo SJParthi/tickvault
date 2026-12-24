@@ -195,6 +195,7 @@ async fn run(
             floor_for_total: &no_floor,
             open_from: None,
             last_chance,
+            wal_wait_open: false,
         },
     )
     .await
@@ -216,6 +217,7 @@ async fn run_with(
             floor_for_total,
             open_from: None,
             last_chance: false,
+            wal_wait_open: false,
         },
     )
     .await
@@ -682,6 +684,7 @@ async fn test_stop_before_the_window_closes_writes_no_done() {
                 floor_for_total: &no_floor,
                 open_from: None,
                 last_chance: false,
+                wal_wait_open: false,
             },
         )
         .await
@@ -1214,6 +1217,7 @@ async fn test_open_arrival_hours_are_left_out_of_the_session_day() {
                 floor_for_total: &no_floor,
                 open_from: cut,
                 last_chance: false,
+                wal_wait_open: false,
             },
         )
         .await
@@ -1562,4 +1566,215 @@ async fn test_regression_released_day_leaves_pre_repair_copies_out_of_the_manife
     assert_eq!(report.rows, 3 + 7 + 42);
     assert!(report.sealed_by_this_run, "{report:?}");
     let _ = std::fs::remove_dir_all(&scratch);
+}
+
+/// Regression (2026-12-24 audit, id 82): while the caller would still wait for
+/// a table's WAL, a table that is behind stops the attempt (nothing exported,
+/// no DONE); once that wait is over the day is sealed and the table named.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_export_stops_for_a_lagging_wal_while_the_wait_is_open() {
+    let lagging = qdb_responder_tables(
+        vec![("ticks", vec![PART])],
+        three_rows(),
+        UNSORTED,
+        Arc::new(|_| (200, wal_tables_body(&[], &["ticks"]))),
+    );
+    let sorted = qdb(NO_AUDIT, three_rows());
+    let responder: Responder = Arc::new(move |req: &SeenRequest| {
+        if req.target.contains("wal_tables()") {
+            lagging(req)
+        } else {
+            sorted(req)
+        }
+    });
+    let (qdb_url, qlog) = spawn_stub(responder).await;
+    let (ilp_url, _) = spawn_stub(ilp_responder(204)).await;
+    let objects: StubObjects = Arc::new(Mutex::new(HashMap::new()));
+    let (s3_url, s3_log) = spawn_stub(create_only_s3(Arc::clone(&objects))).await;
+    let mut cfg = test_retention_cfg(200);
+    cfg.archive_wal_snapshot_wait_secs = 0; // no polls: judged at once
+    let archiver = build_archiver(&qdb_url, &ilp_url, &s3_url, cfg).await;
+    let mut ex = DailyExporter::from_archiver(archiver);
+    let go = || true;
+    let opts = ExportOptions {
+        keep_going: &go,
+        time_left: &unbounded,
+        floor_for_total: &no_floor,
+        open_from: None,
+        last_chance: false,
+        wal_wait_open: true,
+    };
+    let out = ex.export_day(day(), vec![], opts).await.expect("a stop");
+    assert_eq!(out, ExportOutcome::Stopped(StopReason::WalBehind));
+    assert!(
+        export_runs(&qlog).is_empty() && puts(&s3_log).is_empty(),
+        "nothing exported, no manifest, no DONE"
+    );
+
+    let report = sealed_report(
+        ex.export_day(
+            day(),
+            vec![],
+            ExportOptions {
+                wal_wait_open: false,
+                ..opts
+            },
+        )
+        .await
+        .expect("sealed"),
+    )
+    .expect("sealed");
+    assert!(!report.complete);
+    assert_eq!(
+        report.incomplete_reasons,
+        vec!["wal_not_applied:ticks".to_string()]
+    );
+}
+
+/// Regression (2026-12-24 audit, id 83): after a stop for disk the next
+/// attempt of the day starts only once the partition it stopped at fits, so a
+/// disk that stays short never exports the placed partitions again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_retry_after_a_disk_stop_exports_nothing_while_the_disk_stays_short() {
+    let objects: StubObjects = Arc::new(Mutex::new(HashMap::new()));
+    let responder = qdb_responder_tables(
+        vec![("ticks", vec![PART, PART_LATER])],
+        three_rows(),
+        UNSORTED,
+        Arc::new(|_| (200, wal_tables_body(&[], &[]))),
+    );
+    let sorted = qdb(NO_AUDIT, three_rows());
+    let (qdb_url, qlog) = spawn_stub(Arc::new(move |req: &SeenRequest| {
+        if req.target.starts_with("/exp") || req.target.contains("FROM partition_archive_audit") {
+            sorted(req)
+        } else {
+            responder(req)
+        }
+    }))
+    .await;
+    let (ilp_url, _) = spawn_stub(ilp_responder(204)).await;
+    let (s3_url, _) = spawn_stub(create_only_s3(Arc::clone(&objects))).await;
+    let archiver = build_archiver(&qdb_url, &ilp_url, &s3_url, test_retention_cfg(200)).await;
+    let mut ex = DailyExporter::from_archiver(archiver);
+    // Room for the first partition (one look before the lock, one after),
+    // then none.
+    let looks = std::sync::atomic::AtomicUsize::new(0);
+    let fills = |total: u64| {
+        if looks.fetch_add(1, Ordering::SeqCst) < 2 {
+            0
+        } else {
+            total
+        }
+    };
+    let out = run_with(&mut ex, &unbounded, &fills).await.expect("a stop");
+    assert_eq!(out, ExportOutcome::Stopped(StopReason::Disk));
+    let first = export_runs(&qlog).len();
+    assert!(first > 0, "the first partition was exported");
+    let out = run_with(&mut ex, &unbounded, &fills).await.expect("a stop");
+    assert_eq!(out, ExportOutcome::Stopped(StopReason::Disk));
+    assert_eq!(
+        export_runs(&qlog).len(),
+        first,
+        "the short disk exported the first partition again"
+    );
+    // Room again: the day is exported and sealed.
+    let out = run_with(&mut ex, &unbounded, &no_floor)
+        .await
+        .expect("sealed");
+    assert!(matches!(out, ExportOutcome::Sealed(_)));
+}
+
+/// Regression (2026-12-24 audit, id 78): a partition whose first copy went up
+/// unsorted and whose drop was withheld is exported unsorted again, so the
+/// retry reuses the object; sorted, it stored a second full copy for good.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_retry_after_a_withheld_drop_keeps_the_first_copys_row_order() {
+    let objects: StubObjects = Arc::new(Mutex::new(HashMap::new()));
+    let inner = create_only_s3(Arc::clone(&objects));
+    let amend_refused = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let refuse = Arc::clone(&amend_refused);
+    // Without the amend record the drop is withheld.
+    let s3: Responder = Arc::new(move |req: &SeenRequest| {
+        if refuse.load(Ordering::SeqCst) && req.method == "PUT" && req.target.contains("/_daily/") {
+            return (
+                403,
+                Vec::new(),
+                b"<Error><Code>AccessDenied</Code></Error>".to_vec(),
+            );
+        }
+        inner(req)
+    });
+    let (qdb_url, qlog) = spawn_stub(qdb(NO_AUDIT, three_rows())).await;
+    let (ilp_url, _) = spawn_stub(ilp_responder(204)).await;
+    let (s3_url, _) = spawn_stub(s3).await;
+    let mut cfg = test_retention_cfg(200);
+    cfg.brutex_export_enabled = true;
+    let mut archiver = build_archiver(&qdb_url, &ilp_url, &s3_url, cfg).await;
+    let summary = archiver.run_archive_pass().await;
+    assert_eq!((summary.verified, summary.dropped), (1, 0), "withheld");
+    assert!(archiver.first_copies.contains("ticks", PART));
+
+    amend_refused.store(false, Ordering::SeqCst);
+    let summary = archiver.run_archive_pass().await;
+    assert_eq!((summary.verified, summary.dropped), (1, 1));
+    assert_eq!(summary.gzip_bytes_uploaded, 0, "the first copy is reused");
+    assert_eq!(export_runs(&qlog), vec![false, false], "never sorted");
+    assert!(!has_sidecar(&objects), "no second copy");
+    assert!(
+        !archiver.first_copies.contains("ticks", PART),
+        "forgotten once dropped"
+    );
+}
+
+/// Regression (2026-12-24 audit, id 79): a DROP that got no answer is waited
+/// for until QuestDB ran it (the partition is gone) or let go of it (still
+/// there), bounded, and one still running at half the budget is cancelled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_settle_unanswered_drop_waits_until_the_drop_ended() {
+    use crate::partition_archive::drop_settle::{DropSettle, DropSettleTiming};
+    let timing = DropSettleTiming {
+        // Wide enough that a loaded test host answers inside one poll.
+        budget: std::time::Duration::from_millis(3_000),
+        poll: std::time::Duration::from_millis(400),
+    };
+    // (looks the DROP stays listed, partition still there after, outcome)
+    for (running_looks, still_listed, want) in [
+        (2_u64, false, DropSettle::Dropped),
+        (0, true, DropSettle::NotRun),
+        (u64::MAX, true, DropSettle::Unsettled),
+    ] {
+        let parts = if still_listed { vec![PART] } else { vec![] };
+        let inner = qdb_responder_tables(
+            vec![("ticks", parts)],
+            three_rows(),
+            UNSORTED,
+            Arc::new(|_| (200, wal_tables_body(&[], &[]))),
+        );
+        let looks = Arc::new(AtomicU64::new(0));
+        let (qdb_url, qlog) = spawn_stub(Arc::new(move |req: &SeenRequest| {
+            if req.target.contains("query_activity()") {
+                let running = looks.fetch_add(1, Ordering::SeqCst) < running_looks;
+                let body: &[u8] = if running {
+                    b"{\"dataset\":[[42]]}"
+                } else {
+                    b"{\"dataset\":[]}"
+                };
+                return (200, Vec::new(), body.to_vec());
+            }
+            inner(req)
+        }))
+        .await;
+        let (ilp_url, _) = spawn_stub(ilp_responder(204)).await;
+        let (s3_url, _) = spawn_stub(create_only_s3(Arc::new(Mutex::new(HashMap::new())))).await;
+        let archiver = build_archiver(&qdb_url, &ilp_url, &s3_url, test_retention_cfg(200)).await;
+        let settled = archiver.settle_unanswered_drop("ticks", PART, timing).await;
+        assert_eq!(settled, want);
+        let cancels = qlog
+            .lock()
+            .expect("q")
+            .iter()
+            .filter(|r| r.target.contains("CANCEL QUERY 42"))
+            .count();
+        assert_eq!(cancels, usize::from(want == DropSettle::Unsettled));
+    }
 }

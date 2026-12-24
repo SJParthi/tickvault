@@ -36,11 +36,13 @@
 //!
 //! * [`BookClock::reading`], [`BookClock::release_ns`]: O(distinct opening
 //!   ends) ≤ O(frames), no allocation.
-//! * [`ReleaseQueue::push`]: O(1). [`ReleaseQueue::release_due`]: O(1) while
-//!   the earliest release is in the future; otherwise one O(pending) sweep plus
-//!   an in-place O(k log k) sort of the k bars released (flagged, not O(1):
-//!   at a frame boundary every instrument's bar comes due together). No
-//!   allocation: both buffers are sized once at construction.
+//! * [`ReleaseQueue`] is a min-heap on the release instant.
+//!   [`ReleaseQueue::push`]: O(log pending). [`ReleaseQueue::release_due`]:
+//!   O(1) while the earliest release is in the future; otherwise O(k log
+//!   pending) to pop the k bars due plus an in-place O(k log k) sort of them
+//!   (flagged, not O(1): at a frame boundary every instrument's bar comes due
+//!   together). Bars not yet due are never scanned. No allocation: both
+//!   buffers are sized once at construction.
 
 use tickvault_trading::brutex_host::live_candles::ClosedBar;
 
@@ -49,8 +51,8 @@ pub const SESSION_OPEN_SOD: i64 = 33_300;
 /// 15:30:00 IST, seconds of day: the STRATEGY session close. Only bars ending
 /// at or before it reach the engine ([`bar_in_session`]).
 pub const SESSION_CLOSE_SOD: i64 = 55_800;
-/// 15:40:00 IST, seconds of day: the end of F&O continuous trading (NSE,
-/// 2026-08-03), from the one source `MARKET_CLOSE_IST_NANOS`. The fold folds
+/// The end of F&O continuous trading, seconds of day, from the one source
+/// `MARKET_CLOSE_IST_NANOS` (15:45:00 IST since 2026-12-08). The fold folds
 /// and taps ticks until then, and a held order decided on a bar ending by
 /// 15:30 fills on live seconds up to `15:30 + max_fill_seconds`, so the
 /// feed-gap watch stays armed until this close, not the strategy one (LF-6b

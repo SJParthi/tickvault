@@ -462,7 +462,7 @@ Reading: every dimension of AWS-side operational support must be wired, not aspi
 | SNS message to a subscriber (Telegram webhook, etc.) | **SNS Dead-Letter Queue** (SQS standard). Failed deliveries → DLQ → operator can redrive |
 | EventBridge invocation (the 08:00 IST cron) | **EventBridge DLQ** (SQS) + `RetryPolicy.MaximumRetryAttempts=3` + `MaximumEventAgeInSeconds=900` — Item AWS-2 in plan |
 | CloudWatch Alarm state-change | Alarm history retained 90 days; queryable via API. Re-fires automatically when condition re-triggers |
-| Lambda invocation (SNS→Telegram bridge) | Lambda async invocation has **2 automatic retries + on-failure DLQ** |
+| Lambda invocation (SNS→Telegram bridge) | Lambda async invocation has **2 automatic retries + on-failure DLQ** _(⚠ CORRECTED 2026-12-24: the DLQ was never built. Each of the 3 runs re-sends for 60 s, about 6 minutes in all; then the page stays only on the topic's email / SMS legs)_ |
 | EC2 stop/start API call | CloudTrail records the API call regardless of success/failure |
 | CloudWatch metric publish | Tickvault keeps a local circular buffer; on CW outage, retries on next interval. If sustained, falls back to disk log → CW Logs |
 | Tick from Dhan WS | Operator-charter §F: **bounded zero loss** via the seal chain — 200K seal ring → NDJSON spill → DLQ _(2026-07-18: the 100K tick rescue ring retired with the dead tick writer; the Dhan live WS itself retired 2026-07-13)_ |
@@ -474,7 +474,7 @@ Reading: every dimension of AWS-side operational support must be wired, not aspi
 | Alarm goes `INSUFFICIENT_DATA` (metric missing) | TreatMissingData=`breaching` → fires Critical SNS; no manual re-fire needed |
 | SNS subscription HTTP webhook returns 5xx | SNS retries 50× over ≤3600s automatically |
 | SNS SMS carrier reject | Logged in SNS delivery status; CloudWatch alarm `tv-sms-delivery-failed` fires on > 0 rejects → escalates to Email + Telegram |
-| Lambda fails 3× | Async DLQ captures payload; CloudWatch alarm on DLQ depth > 0 fires |
+| Lambda fails 3× | Async DLQ captures payload; CloudWatch alarm on DLQ depth > 0 fires _(⚠ CORRECTED 2026-12-24: neither exists; the `telegram-webhook-errors` alarm fires, through email)_ |
 | Tickvault crashes during alarm processing | tickvault is NOT in the alarm path (operator demand: OOB). CloudWatch keeps firing independently |
 | Operator missed primary alert | Alarm stays in `ALARM` state until condition clears → operator sees it whenever they wake up. SNS delivery status confirms whether SMS/Email reached carrier |
 

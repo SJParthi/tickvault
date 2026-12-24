@@ -93,8 +93,9 @@ pub const SESSION_OPEN_SECS_OF_DAY_IST: i64 = 9 * 3600 + 15 * 60;
 /// Dhan's index segment. An index carries no volume, so a missing index
 /// minute cannot be split into traded / untraded and always counts as real.
 const INDEX_SEGMENT: &str = "IDX_I";
-/// NSE session close — 15:40:00 IST, as seconds-of-day. The window is
-/// half-open `[open, close)`, so the last comparable bucket opens at 15:39.
+/// NSE session close — 15:45:00 IST since 2026-12-07 (15:40 before), as
+/// seconds-of-day. The window is half-open `[open, close)`, so the last
+/// comparable bucket opens at 15:44.
 ///
 /// **CORRECTED 2026-08-25.** This was `15 * 3600 + 30 * 60` (15:30) — a PRIVATE
 /// DUPLICATE of the session end that the 2026-08-07 NSE CAS migration missed.
@@ -132,7 +133,7 @@ const _: () = assert!(
     "the comparison window must be non-empty"
 );
 
-/// The run's deterministic stamp — 15:41:00 IST, as seconds-of-day. Used as
+/// The run's deterministic stamp — 15:46:00 IST, as seconds-of-day. Used as
 /// the designated audit timestamp regardless of when the run actually fired,
 /// so a catch-up / forced rerun UPSERTs the same rows.
 ///
@@ -150,7 +151,7 @@ const _: () = assert!(
 
 /// When the live side can first be final (§12.15.10, plan item 51d): the
 /// close, plus the catch-up lateness margin a quiet bucket waits for, plus one
-/// catch-up sweep interval. 15:44:05 IST today.
+/// catch-up sweep interval. 15:49:05 IST today.
 ///
 /// A quiet instrument's last session bucket seals only when the catch-up
 /// cutoff (`min(watermark, wall)` minus the margin) passes the close, and the
@@ -191,8 +192,8 @@ const _: () = assert!(
 /// The watermark is the newest folded TRADE STAMP, so once frames stop at the
 /// close the cutoff stops moving: a read at 15:41 and a read at 17:00 see the
 /// same buckets sealed, and the run time does not enter. With the newest
-/// folded trade at or after 15:39:00 the cutoff is at or after 15:35:00, so
-/// only the 15:35 to 15:39 buckets can still be open; two literal minutes
+/// folded trade at or after 15:44:00 the cutoff is at or after 15:40:00, so
+/// only the 15:40 to 15:44 buckets can still be open; two literal minutes
 /// counted three of them as real loss.
 ///
 /// The window is the margin plus [`LAST_FOLDED_TRADE_SLACK_SECS`], in whole
@@ -692,7 +693,7 @@ pub fn secs_of_day(minute_ts_ist_nanos: i64, day_start_ist_nanos: i64) -> i64 {
         .div_euclid(NANOS_PER_SEC)
 }
 
-/// `true` when the bucket lies inside `[09:15, 15:40)` IST (the session
+/// `true` when the bucket lies inside `[09:15, 15:45)` IST (the session
 /// close is `SESSION_CLOSE_SECS_OF_DAY_IST`). Pure.
 #[must_use]
 pub fn is_in_session(minute_ts_ist_nanos: i64, day_start_ist_nanos: i64) -> bool {
@@ -1139,6 +1140,28 @@ pub struct DivergenceProfile {
 /// 16 Nov 2026). Used only to count those `missing_rest` minutes apart.
 pub const INDEX_CLOSING_SESSION_START_SECS_OF_DAY_IST: i64 = 15 * 3600 + 30 * 60;
 
+/// The last vendor bar of a full day starts at or after this second: 15:00
+/// IST, half an hour before the continuous close. An index or a Nifty Total
+/// Market stock with no bar at all in that half hour was most likely not
+/// served to the end of the day. The half hour is slack for a vendor still
+/// filling in its last minutes and for a stock that did not trade for a while
+/// (Assumed; not measured).
+pub const VENDOR_TAPE_LAST_BAR_FLOOR_SECS_OF_DAY_IST: i64 =
+    INDEX_CLOSING_SESSION_START_SECS_OF_DAY_IST - 30 * 60;
+
+/// Whether one instrument's vendor tape stops part-way through the day: its
+/// newest bar starts before [`VENDOR_TAPE_LAST_BAR_FLOOR_SECS_OF_DAY_IST`], or
+/// it has no usable bar at all. O(bars), once per target, cold.
+#[must_use]
+pub fn vendor_tape_is_short(bars: &[SideBar], day_start_ist_nanos: i64) -> bool {
+    let floor = day_start_ist_nanos
+        .saturating_add(VENDOR_TAPE_LAST_BAR_FLOOR_SECS_OF_DAY_IST.saturating_mul(NANOS_PER_SEC));
+    bars.iter()
+        .map(|b| b.minute_ts_ist_nanos)
+        .max()
+        .is_none_or(|last| last < floor)
+}
+
 /// How one diverged cell's vendor value relates to our own bars (§12.15.17,
 /// a SHADOW measurement: it never changes `cells_diverged` or the verdict).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1327,7 +1350,7 @@ fn percentile(sorted: &[i64], p: f64) -> i64 {
 /// | REST has it, live doesn't, traded or index, late window, after that instrument's own last live minute, `Excuse` | `late_excused` | no — may be unsealed at the read; holds the day at `partial` |
 /// | REST has it, live doesn't, traded or index, live read truncated | `missing_live_unjudged` | no — cannot be told from an unread minute; holds the day at `partial` |
 /// | live has it, REST doesn't | `missing_rest` | **no** — the REST tape is sparse by construction; reported as `Partial`, never `Clean`, never `Diverged` |
-/// | either side outside `[09:15, 15:40)` | `out_of_session` | no |
+/// | either side outside `[09:15, 15:45)` | `out_of_session` | no |
 #[must_use]
 /// Compares one day's live capture against the vendor's own tape.
 ///
@@ -1936,13 +1959,23 @@ pub fn daily_row(
         cells_unexplained_low: cmp.divergence_profile.unexplained_low,
         cells_unexplained_close: cmp.divergence_profile.unexplained_close,
         index_missing_rest_closing: cmp.divergence_profile.index_missing_rest_closing,
+        volume_cells: cmp.volume_cells,
+        volume_exact: cmp.volume_exact,
+        volume_capture_p50_pct: cmp.volume_capture_p50_pct,
+        volume_capture_p05_pct: cmp.volume_capture_p05_pct,
+        volume_capture_min_pct: cmp.volume_capture_min_pct,
     }
 }
 
-/// Keep-better rerun guard: `true` when `candidate` may overwrite `stored`.
+/// Keep-better rerun rule: `true` when `candidate` may overwrite `stored`.
 ///
 /// A MEASURED verdict is never replaced by a later vacuous one — otherwise a
 /// blind rerun would erase the day's real evidence. Pure.
+///
+/// CORRECTED 2026-12-24: no production code calls this. What keeps a measured
+/// row is that `outcome` is in the daily table's DEDUP key, so a blind rerun
+/// writes its own row beside it. Kept as the written rule for a reader
+/// choosing between a day's rows.
 #[must_use]
 pub fn may_overwrite(
     stored: Option<DhanLiveXverifyOutcome>,
@@ -2342,6 +2375,12 @@ pub struct RunReport {
     /// Per-reason tally of those failures. Added 2026-08-26: `rest_failures`
     /// alone said 815-of-865 without ever saying WHY.
     pub rest_failure_breakdown: RestFailureBreakdown,
+    /// Targets whose fetch succeeded but whose tape stops part-way through the
+    /// day ([`vendor_tape_is_short`]). Never also counted in `rest_failures`.
+    /// ADDED 2026-12-24: a vendor answer holding half a day for every
+    /// instrument had no failed fetch, so the run counted as complete and
+    /// released the archive with the afternoon never checked.
+    pub rest_short_tapes: usize,
     /// `true` when any leg failed, the live read truncated, or the run budget
     /// elapsed — forces the verdict down to `partial` / `degraded`.
     pub degraded: bool,
@@ -2795,6 +2834,7 @@ pub async fn run_cross_verification(
     let mut rest_tape: Vec<tickvault_storage::dhan_live_crossverify_persistence::DhanRestTapeRow> =
         Vec::new();
     let mut rest_failures = 0usize;
+    let mut rest_short_tapes = 0usize;
     let mut rest_failure_breakdown = RestFailureBreakdown::default();
     // Bounded sample of the actual messages. A run can fail 815 times; logging
     // 815 lines would bury the verdict it exists to deliver, and logging none
@@ -2853,6 +2893,9 @@ pub async fn run_cross_verification(
         {
             Ok((mut bars, faults)) => {
                 vendor_faults.absorb(faults);
+                if vendor_tape_is_short(&bars, day_start_ist_nanos) {
+                    rest_short_tapes = rest_short_tapes.saturating_add(1);
+                }
                 let fetched_at_nanos = fetched_at_ist_nanos_now();
                 rest_tape.extend(bars.iter().map(|b| {
                     tickvault_storage::dhan_live_crossverify_persistence::DhanRestTapeRow {
@@ -2907,15 +2950,18 @@ pub async fn run_cross_verification(
         .iter()
         .map(|t| (t.security_id, t.segment.clone()))
         .collect();
-    let comparison = compare_day_in_scope(
-        &live,
-        &rest,
-        &in_scope,
-        day_start_ist_nanos,
-        run_ts,
-        cfg.tolerance_paise,
-        inputs,
-    );
+    // Hundreds of thousands of rows: moved off the runtime worker (2026-12-24).
+    let comparison = tickvault_storage::off_worker::off_worker(|| {
+        compare_day_in_scope(
+            &live,
+            &rest,
+            &in_scope,
+            day_start_ist_nanos,
+            run_ts,
+            cfg.tolerance_paise,
+            inputs,
+        )
+    });
 
     if rest_failures > 0 {
         // ONE line, not 815. The breakdown answers "why", the sample shows
@@ -2933,6 +2979,7 @@ pub async fn run_cross_verification(
         comparison,
         rest_failures,
         rest_failure_breakdown,
+        rest_short_tapes,
         live_truncated: truncated,
         degraded,
         malformed_rows: live_malformed.saturating_add(vendor_faults.non_finite_rows),
@@ -3654,7 +3701,7 @@ mod tests {
     }
     /// 2026-10-06 (§12.15.9): the literal two-minute tail is gone. With no
     /// published seal progress the `Excuse` policy excuses exactly the last
-    /// `LATE_SEAL_WINDOW_MINUTES` session buckets (15:35 to 15:39 today), as
+    /// `LATE_SEAL_WINDOW_MINUTES` session buckets (15:40 to 15:44 today), as
     /// `late_excused`, never as `missing_live` — and never as a pass.
     #[test]
     fn is_late_window_minute_with_none_excuses_the_last_window() {
@@ -3669,7 +3716,7 @@ mod tests {
             in_window, expected,
             "exactly the last window, nothing after the close"
         );
-        assert_eq!(in_window.len(), 5, "15:35 to 15:39 today");
+        assert_eq!(in_window.len(), 5, "15:40 to 15:44 today");
 
         // Through the comparison: every traded minute of the window, present
         // only in Dhan's tape, is excused.
@@ -3817,13 +3864,13 @@ mod tests {
         );
         assert!(
             is_in_session(minute(SESSION_CLOSE_SECS_OF_DAY_IST - 60), DAY_START_NANOS),
-            "15:39 is the last in-session bucket"
+            "the minute before the close is the last in-session bucket"
         );
         assert!(
             !is_in_session(minute(SESSION_CLOSE_SECS_OF_DAY_IST), DAY_START_NANOS),
-            "15:40 is out (half-open window)"
+            "the close itself is out (half-open window)"
         );
-        // 385 comparable minutes in a full session: 09:15-15:40.
+        // 390 comparable minutes in a full session: 09:15-15:45 since 2026-12-07 (385 before).
         //
         // RE-BLESSED 2026-08-25 from 375. That figure was correct for the
         // pre-CAS 09:15-15:30 session and became wrong on 2026-08-07, when the
@@ -4633,6 +4680,7 @@ mod tests {
         let report = RunReport {
             comparison: degraded,
             rest_failures: 3,
+            rest_short_tapes: 0,
             rest_failure_breakdown: RestFailureBreakdown::default(),
             degraded: true,
             malformed_rows: 0,
@@ -4822,6 +4870,30 @@ mod tests {
         b
     }
 
+    /// Regression (2026-12-24 audit): Dhan answers for every instrument, but
+    /// only up to noon. No fetch failed, so the run read as complete.
+    #[test]
+    fn test_vendor_tape_is_short_when_it_stops_part_way_through_the_day() {
+        let b = bar(10.0, 10.0, 10.0, 10.0);
+        let floor = VENDOR_TAPE_LAST_BAR_FLOOR_SECS_OF_DAY_IST;
+        assert_eq!(floor, 15 * 3_600);
+        let noon = [side(1, OPEN, b), side(1, 12 * 3_600, b)];
+        assert!(vendor_tape_is_short(&noon, DAY_START_NANOS));
+        assert!(vendor_tape_is_short(
+            &[side(1, floor - 60, b)],
+            DAY_START_NANOS
+        ));
+        assert!(vendor_tape_is_short(&[], DAY_START_NANOS), "no usable bar");
+        // Order does not matter, and an index ends at 15:29.
+        let full = [side(13, 15 * 3_600 + 29 * 60, b), side(13, OPEN, b)];
+        assert!(!vendor_tape_is_short(&full, DAY_START_NANOS));
+        assert!(!vendor_tape_is_short(&[side(1, floor, b)], DAY_START_NANOS));
+        // One short tape in 25 is inside the 5% share; every one is not.
+        use crate::dhan_live_crossverify_boot::run_is_complete;
+        assert!(run_is_complete(false, false, 1, 25));
+        assert!(!run_is_complete(false, false, 25, 25));
+    }
+
     #[test]
     fn volume_is_compared_at_all() {
         // The whole point. Before today this assertion was unwritable:
@@ -4832,6 +4904,12 @@ mod tests {
 
         assert_eq!(cmp.volume_cells, 1, "the cell must be counted");
         assert_eq!(cmp.volume_exact, 0, "700 is not 1000");
+        // 2026-12-24 audit: measured, then dropped. It reaches the daily row.
+        let row = daily_row(&cmp, DAY_START_NANOS, RUN_TS, 0, TEST_ATTEMPT);
+        assert_eq!((row.volume_cells, row.volume_exact), (1, 0));
+        assert_eq!(row.volume_capture_p50_pct, 70);
+        assert_eq!(row.volume_capture_p05_pct, 70);
+        assert_eq!(row.volume_capture_min_pct, 70);
         assert_eq!(
             cmp.volume_capture_p50_pct, 70,
             "we saw 700 of their 1000 — that is 70% capture, and saying so \
@@ -5727,7 +5805,7 @@ mod tests {
         assert_eq!(LATE_SEAL_WINDOW_MINUTES, (margin + slack + 59) / 60);
         assert_eq!(
             LATE_SEAL_WINDOW_MINUTES, 5,
-            "240 s margin today: 15:35 to 15:39"
+            "240 s margin today: 15:40 to 15:44"
         );
         // The margin covers the measured delivery lag; the window covers the
         // margin plus the slack. The run time is deliberately absent: the

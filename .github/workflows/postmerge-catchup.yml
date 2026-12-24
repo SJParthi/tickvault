@@ -181,8 +181,8 @@ jobs:
           #     ~14.5 min (run 42331877828: created 02:59:47Z, build 10m15s,
           #     swap re-gate 03:12:12Z, done 03:14:18Z), so a 16:05 dispatch
           #     finishes ~16:20, inside the 16:30 stop.
-          #   - NO morning window: a dispatch must land 08:30-08:45 to swap
-          #     before the 09:00 re-gate, the box only starts at 08:30, the
+          #   - NO morning window: a dispatch must land 08:30-08:37 to swap
+          #     before the 08:40 re-gate, the box only starts at 08:30, the
           #     swap would restart the app inside the 08:15-09:15 boot-prep
           #     band deploy-aws-after-close deliberately avoids, and this cron
           #     is measured to fire only ~4-5 times a day at uneven times.
@@ -191,8 +191,8 @@ jobs:
           # deploy-aws-after-close's 15:46 / 16:16 IST crons, deploy it. The
           # dispatch marks the child as automatic so a delayed build also
           # respects the stop. Direct operator dispatch keeps its override.
-          # ci.yml, bench.yml and terraform-apply.yml start no box and are
-          # still backfilled at every firing. Pinned by
+          # ci.yml, bench.yml, terraform-apply.yml and mutation.yml start no box
+          # and are still backfilled at every firing. Pinned by
           # crates/common/tests/postmerge_catchup_trading_day_guard.rs.
           read -r ist_day ist_dow ist_hhmm < <(TZ=Asia/Kolkata date '+%F %u %H%M'); deploy_day=yes; in_window=no; if [ "$((10#${ist_hhmm}))" -ge 1552 ] && [ "$((10#${ist_hhmm}))" -le 1612 ]; then in_window=yes; fi
           if [ "${ist_dow}" -ge 6 ] || grep -qxF "date = \"${ist_day}\"" <(grep -A1 -xF -e '[[trading.nse_holidays]]' -e '[[trading.muhurat_trading_dates]]' config/base.toml 2>/dev/null); then deploy_day=no; fi
@@ -234,7 +234,15 @@ jobs:
           tf_touched=$(gh api "repos/${GH_REPO}/commits/${head_sha}" --jq '[ (.files // [])[].filename | select(startswith("deploy/aws/terraform/") or startswith("crates/aws-lambdas/") or . == ".github/workflows/terraform-apply.yml" or . == "crates/common/src/operator_movers_universe.rs" or . == "crates/common/src/operator_movers_wire.rs" or . == "crates/common/src/operator_stock_movers_wire.rs" or . == "crates/common/src/mtf_receipt_json.rs") ] | length' 2>/dev/null || echo "")
           [[ "${tf_touched}" =~ ^[0-9]+$ ]] || tf_touched=0
 
-          for wf in ci.yml bench.yml deploy-aws.yml terraform-apply.yml; do
+          # mutation.yml (2026-12-24): its push trigger is path-filtered to the
+          # three critical crates, and a bot merge fires no push run, so the
+          # changed lines of a bot merge waited for the weekly sweep. Same
+          # HEAD-only, 300-file envelope as the terraform lane; an unreadable
+          # file list counts as 0 (skip, retried at the next firing).
+          mut_touched=$(gh api "repos/${GH_REPO}/commits/${head_sha}" --template '{{range .files}}{{.filename}}{{"\n"}}{{end}}' 2>/dev/null | grep -cE '^crates/(core|trading|common)/.*\.rs$' || true)
+
+          for wf in ci.yml bench.yml deploy-aws.yml terraform-apply.yml mutation.yml; do
+            if [ "${wf}" = "mutation.yml" ] && [ "${mut_touched}" -eq 0 ]; then echo "mutation.yml: HEAD commit touched no core/trading/common source — skipping (path-filtered lane)"; continue; fi
             if [ "${wf}" = "terraform-apply.yml" ] && [ "${tf_touched}" -eq 0 ]; then echo "terraform-apply.yml: HEAD commit touched no terraform-filtered paths — skipping (path-filtered lane)"; continue; fi
             if [ "${wf}" = "deploy-aws.yml" ] && { [ "${deploy_day}" = "no" ] || [ "${in_window}" = "no" ]; }; then echo "::notice::deploy-aws.yml: NOT dispatched (IST ${ist_day} ${ist_hhmm}, deploy_day=${deploy_day}). The catch-up dispatches it only on an ordinary NSE trading day (never a weekend, holiday or Muhurat date) between 15:52 and 16:12 IST, when the box is up by schedule, so it never starts the box. The next such firing, or the 15:53 / 16:16 IST after-close crons, deploy it. To deploy now, run deploy-aws.yml from the Actions tab."; continue; fi
             # ── TERRAFORM-BEFORE-APP SHA GATE (Wave-33 H4, matching deploy-aws-after-close.yml) ──
@@ -283,6 +291,7 @@ jobs:
               # firing retries any lane still uncovered.
               dispatch_inputs=()
               if [ "$wf" = deploy-aws.yml ]; then dispatch_inputs=(-f automatic_retry=true); fi
+              if [ "$wf" = mutation.yml ]; then dispatch_inputs=(-f changed_lines_only=true); fi
               if gh workflow run "${wf}" --ref main "${dispatch_inputs[@]}"; then
                 dispatched=$((dispatched + 1))
               else

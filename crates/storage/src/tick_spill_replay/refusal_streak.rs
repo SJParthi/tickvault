@@ -17,8 +17,8 @@
 //!
 //! Honest limits: the streak is in memory, so a restarted process sets up to
 //! three more files aside; and a group whose first two waiting files are both
-//! bad on their own (not the table) waits until a restart, the same limit the
-//! audit drain has.
+//! bad on their own (not the table) waits until a restart (the audit drain
+//! moves its probe on one file a round instead).
 //!
 //! Cold: the replay task only. SPACE: one entry per group that is currently
 //! being refused.

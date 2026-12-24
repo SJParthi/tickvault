@@ -147,7 +147,7 @@ no shell, no curl, no grep:
 | "Full history of signature X?" | `signature_history` |
 | "What's the current metric X?" | CloudWatch metrics / app `/metrics` exporter (the `prometheus_query` MCP tool was retired in #O5, 2026-05-30) |
 | "Which runbook for code Y?" | `find_runbook_for_code` |
-| "What's firing right now?" | CloudWatch alarms / `run_doctor` (the `list_active_alerts` MCP tool was retired in #O5, 2026-05-30) |
+| "What's firing right now?" | CloudWatch alarms (AWS console or CLI; `run_doctor` does not read them) (the `list_active_alerts` MCP tool was retired in #O5, 2026-05-30) |
 | "Run SQL query Z" | `questdb_sql` |
 | "Find pattern P in the codebase" | `grep_codebase` |
 | "Is the system healthy?" | `run_doctor` |

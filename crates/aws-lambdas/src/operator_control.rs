@@ -79,7 +79,10 @@ that can never be re-fetched. Run after 15:52.";
 /// naming the data, and a verified copy, before any market-data delete. All
 /// three actions delete market data outright (TRUNCATE, or the Docker volume
 /// with the raw-frame WAL), so every request is refused with 409 at any hour.
-/// Re-enabling one is a code change that must cite that fresh quote.
+/// Re-enabling one is a code change that must cite that fresh quote. The wipe
+/// also skips three live market-data tables today, so it cannot be switched on
+/// as it stands
+/// (`test_regression_wipe_cannot_be_switched_on_while_it_skips_market_tables`).
 pub const CONSOLE_DATA_WIPES_AUTHORIZED: bool = false;
 
 /// Refusal text while [`CONSOLE_DATA_WIPES_AUTHORIZED`] is `false`.
@@ -249,7 +252,8 @@ pub fn is_data_destructive_locked(now_utc: DateTime<Utc>) -> bool {
 }
 
 /// True while a [`DESTRUCTIVE`] action needs force: 09:00 ≤ t < 15:52 IST,
-/// Mon-Fri, the capture window `aws-control.yml` guards.
+/// Mon-Fri, the capture window `aws-control.yml` guards. The live shell adds
+/// the whole of a Muhurat date, as that workflow does.
 ///
 /// 2026-12-24: the gate used [`is_market_hours`] (09:15-15:45), so a stop or
 /// restart was let through while pre-open data was arriving and before the
@@ -1703,7 +1707,7 @@ pub trait OpsShell {
     async fn control_secret(&self) -> String;
     /// legacy `_is_market_hours(datetime.datetime.utcnow())`.
     fn market_hours_now(&self) -> bool;
-    /// [`is_capture_window`] at the current instant.
+    /// [`is_capture_window`], or a Muhurat date, at the current instant.
     fn capture_window_now(&self) -> bool;
     /// [`is_data_destructive_locked`] at the current instant.
     fn data_destructive_locked_now(&self) -> bool;
@@ -2113,7 +2117,7 @@ pub async fn route<S: OpsShell>(event: &Value, shell: &S) -> Value {
         return resp(
             409,
             &json!({
-                "error": "blocked during market hours (09:00-15:52 IST Mon-Fri). Re-send with {\"force\": true} to override.",
+                "error": "blocked during market hours (09:00-15:52 IST Mon-Fri, or all of a Muhurat date). Re-send with {\"force\": true} to override.",
                 "action": action,
             }),
         );
@@ -2566,8 +2570,13 @@ pub async fn route<S: OpsShell>(event: &Value, shell: &S) -> Value {
                 }
                 None => (Value::Null, false),
             };
+            // `quick` is the page's once-a-minute re-read: it leaves out the
+            // `du` over every database file, so an open page adds no disk walk
+            // to a capturing box. `db_size_gb` is then "" (not read).
+            let quick = payload.get("quick").and_then(Value::as_bool) == Some(true);
             let cmds: Vec<String> = crate::operator_control_commands::STORAGE_COMMANDS
                 .iter()
+                .filter(|c| !quick || !c.contains("DB_SIZE="))
                 .map(|c| (*c).to_string())
                 .collect();
             let storage = parse_storage(&shell.ssm_shell_sync(&cmds, VIEW_TIMEOUT_SECS).await);
@@ -2900,7 +2909,10 @@ impl OpsShell for AwsShell {
     }
 
     fn capture_window_now(&self) -> bool {
-        is_capture_window(Utc::now())
+        let now = Utc::now();
+        let muhurat =
+            std::env::var(crate::muhurat_window::MUHURAT_SESSIONS_ENV).unwrap_or_default();
+        is_capture_window(now) || crate::muhurat_window::is_muhurat_date_raw(now, &muhurat)
     }
 
     fn data_destructive_locked_now(&self) -> bool {
@@ -4728,13 +4740,18 @@ mod tests {
         // 2026-11-27: distinguish the requested historical cutoff from the current market.
         // 2026-12-08: SEBI CAS 2.0 session close 15:45 IST and destructive lock 15:52 IST.
         // 2026-12-24: an unread box shows "unknown", not down; stop captions 9:00 AM–3:52 PM.
+        // 2026-12-24 (audit): the AWS strip and the feeds card re-read once a minute
+        // and print their own read time; the latency headline counts only pools in
+        // use; a refused danger-zone click keeps the server's reason, and the zone
+        // says the actions are switched off. Script 661 -> 659 lines, no more bytes.
+        // 2026-12-24: a past day with no prices says its ticks were archived (text only, no script).
         let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, CONSOLE_HTML.as_bytes());
         let hex: String = digest.as_ref().iter().map(|b| format!("{b:02x}")).collect();
         assert_eq!(
             hex,
-            "abeeb663b2fc38767a980509f70d913c05f2b866e4314dcdc3cd916c2c0b5191"
+            "5dd2bf46dc86778f86102cb14e7dfb0b31465f7e2cf4254c629d373fcf6845c6"
         );
-        assert_eq!(CONSOLE_HTML.len(), 107_078);
+        assert_eq!(CONSOLE_HTML.len(), 108_302);
     }
 
     #[test]
@@ -4784,7 +4801,10 @@ mod tests {
         assert!(render.contains(":'unknown'):s.status,asOf)"));
         assert!(render.contains("asOf?'tick age at read cutoff ':'conservative tick age '"));
         assert!(CONSOLE_HTML.contains("asOf&&key==='closed'?'historical':key"));
-        assert!(CONSOLE_HTML.contains(r#"data-historical="Historical lookup of stored prices.""#));
+        // An archived day answers with zero rows; the page must say why.
+        assert!(CONSOLE_HTML.contains(
+            r#"data-historical="Historical lookup of stored prices. A past day's ticks leave this server about a day later"#
+        ));
         assert!(CONSOLE_HTML.contains("moversMessage(snapshot.status,snapshot.filter.as_of)"));
         // Never admit an inconsistent historical Live/Stale reply to the current watchlist.
         assert!(
@@ -6036,6 +6056,45 @@ mod tests {
                  report WIPE-PARTIAL forever on a table it does not touch"
             );
         }
+    }
+
+    /// The wipe names `ticks`, `market_depth` and the candle tables only, so
+    /// `market_depth_book`, `tick_quotes` and `feed_aux_packets` would keep
+    /// every row while it prints WIPE-COMPLETE (audit 2026-12-24). It is
+    /// switched off, and widening what it deletes is the owner's call, so this
+    /// holds the switch until the list covers every live market-data table.
+    #[test]
+    fn test_regression_wipe_cannot_be_switched_on_while_it_skips_market_tables() {
+        let src = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../storage/src/partition_manager.rs"),
+        )
+        .expect("partition_manager.rs must be readable");
+        let live: Vec<&str> = src
+            .split("pub(crate) const HOUR_PARTITIONED_TABLES")
+            .nth(1)
+            .and_then(|rest| rest.split("\n];").next())
+            .expect("HOUR_PARTITIONED_TABLES must exist")
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix('"')?.split('"').next())
+            // Nothing has written `top_volume*` since 2026-10-22.
+            .filter(|t| !t.starts_with("top_volume"))
+            .collect();
+        assert!(
+            live.contains(&"ticks") && live.contains(&"market_depth_book"),
+            "the table scan is broken: {live:?}"
+        );
+        let joined = WIPE_QUESTDB_COMMANDS.join("\n");
+        let skipped: Vec<&&str> = live
+            .iter()
+            .filter(|t| !joined.contains(&format!("$0==\"{t}\"")))
+            .collect();
+        let switched_on = CONSOLE_DATA_WIPES_AUTHORIZED;
+        assert!(
+            skipped.is_empty() || !switched_on,
+            "the wipe is switched on but never empties {skipped:?}: add each table to its \
+             targets and to its row counts first"
+        );
     }
 
     /// `candles_named` is a VIEW that starts with the
@@ -7820,6 +7879,105 @@ data-pull phase, so the system is never blinded mid-trade";
         assert!(!CONSOLE_HTML.contains("Locked until 3:40 PM"));
     }
 
+    /// The danger zone offered three wipes the server refuses at any hour. The
+    /// notice stands exactly while the switch in this file is off.
+    #[test]
+    fn test_danger_zone_says_the_wipes_are_switched_off() {
+        let danger = between(
+            CONSOLE_HTML,
+            r#"<details class="fold" id="danger">"#,
+            "</details>",
+        );
+        assert_eq!(
+            danger.contains(r#"id="dangeroff""#),
+            !CONSOLE_DATA_WIPES_AUTHORIZED
+        );
+        assert!(!danger.contains(r#"id="dangeroff" hidden"#));
+    }
+
+    /// `call()` shows the server's reason and returns null; the page has one
+    /// toast element, so a second toast for null replaced that reason with
+    /// "is the box running?".
+    #[test]
+    fn test_regression_refused_danger_zone_click_keeps_the_server_reason() {
+        for name in ["wipe", "docker-reset", "bare-nuke"] {
+            assert!(
+                CONSOLE_HTML.contains(&format!(
+                    "if(j) toast(j.error||'{name} failed — is the box running?')"
+                )),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            CONSOLE_HTML.matches("failed — is the box running?").count(),
+            3
+        );
+        assert!(!CONSOLE_HTML.contains("toast((j&&j.error)||"));
+    }
+
+    /// The alarm count and the feeds card were read once per page load while
+    /// "updated" kept moving, so "all clear" could be hours old.
+    #[test]
+    fn test_regression_overview_alarms_and_feeds_are_read_again_every_minute() {
+        let overview = between(
+            CONSOLE_HTML,
+            "async function loadOverview()",
+            "let instState='', dbGb",
+        );
+        assert!(overview.contains("if(due('feeds')) loadFeeds(1);"));
+        assert!(overview.contains("if(due('alarms')) loadAws($('alarms').dataset.loaded);"));
+        assert!(CONSOLE_HTML.contains("due=id=>!(performance.now()-$(id).dataset.loaded<6e4)"));
+        // Each card stamps the start of every read and prints when it was read.
+        for (start, end, card) in [
+            (
+                "async function loadFeeds(quiet)",
+                "async function feedToggle(",
+                "feeds",
+            ),
+            ("async function loadAws(quick)", "function fmtNs(", "alarms"),
+        ] {
+            let js = between(CONSOLE_HTML, start, end);
+            assert!(
+                js.contains(&format!("$('{card}').dataset.loaded=performance.now()")),
+                "{card}"
+            );
+            assert!(js.contains("read at '+clock()"), "{card}");
+        }
+    }
+
+    /// The once-a-minute re-read must not walk every database file on a box
+    /// that is capturing; a full read still measures the size.
+    #[tokio::test]
+    async fn test_regression_quick_aws_status_skips_the_database_size_walk() {
+        for (body, walks) in [
+            (json!({"action": "aws_status"}), true),
+            (json!({"action": "aws_status", "quick": false}), true),
+            (json!({"action": "aws_status", "quick": "yes"}), true),
+            (json!({"action": "aws_status", "quick": true}), false),
+        ] {
+            let shell = MockShell::default();
+            let reply = post(&shell, body.clone()).await;
+            assert_eq!(status_of(&reply), 200, "{body}");
+            let sent = shell.captured_sync.lock().unwrap().concat().join("\n");
+            assert!(sent.contains("DISK_PCT="), "{body}: {sent}");
+            assert_eq!(sent.contains("DB_SIZE="), walks, "{body}: {sent}");
+        }
+        // The size tile keeps the last full reading instead of going blank.
+        assert!(CONSOLE_HTML.contains("db=dbGb=quick?dbGb:size(j.db_size_gb);"));
+    }
+
+    /// "5 of 16 sockets" on a healthy day counted pools that are switched off.
+    /// A pool with any socket in use keeps ALL its slots in the total, so a
+    /// main-feed socket that never came up still shows as missing.
+    #[test]
+    fn test_regression_latency_headline_counts_only_pools_in_use() {
+        let js = load_latency_js();
+        assert!(js.contains("pools=ws.filter(r=>got(r)||r.instruments>0).map(r=>r.endpoint)"));
+        assert!(js.contains("used=ws.filter(r=>pools.includes(r.endpoint)).length||ws.length"));
+        assert!(js.contains("live+' of '+used+' sockets in use"));
+        assert!(!js.contains("live+' of '+ws.length"));
+    }
+
     // ----------------------------------- class LegacyLiveFeedPanelsRemoved
     // 2026-07-16 REST-only cleanup ratchet: the live-feed-era helpers and
     // panels must not resurrect — their producers were deleted with the live
@@ -8125,7 +8283,7 @@ data-pull phase, so the system is never blinded mid-trade";
         assert!(overview.contains(r#"id="latws""#));
         assert!(!overview.contains(r#"id="latrest""#));
         // Strip is fed by the same aws_status action the old AWS tab used.
-        assert!(CONSOLE_HTML.contains("call('aws_status')"));
+        assert!(CONSOLE_HTML.contains("call('aws_status',{quick:!!quick})"));
     }
 
     #[test]

@@ -37,6 +37,8 @@ use lambda_runtime::Error;
 use serde_json::{Value, json};
 use tracing::{error, info, warn};
 
+use crate::waste_check::sdk_err;
+
 /// Env-missing FALLBACK kill line. Terraform ALWAYS injects
 /// `BUDGET_KILL_USD` (budget-guards.tf), so this value only applies if that
 /// injection is missing or unparsable.
@@ -427,8 +429,8 @@ pub async fn mtd_usd<B: BudgetsApi>(
 }
 
 /// How old the Budgets figure behind a stop decision is, and a labelled
-/// estimate of spend now (2026-11-16). LOGGING ONLY: no stop decision reads
-/// either field (pinned by
+/// estimate of spend now (2026-11-16). LOGGING AND WORDING ONLY: no stop
+/// decision reads any field (pinned by
 /// `test_mtd_reading_stop_decision_is_unchanged_by_the_freshness_fields`).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct BudgetFreshness {
@@ -438,6 +440,9 @@ pub struct BudgetFreshness {
     /// `budget_spend::estimated_spend_now_usd` of the raw reading; an
     /// ESTIMATE, never a reading.
     pub estimated_spend_now_usd: Option<f64>,
+    /// The read worked, but AWS still reports an earlier month's total. Only
+    /// words the "spend unknown" ping; the spend stays unknown either way.
+    pub earlier_month: bool,
 }
 
 impl BudgetFreshness {
@@ -488,6 +493,12 @@ pub async fn mtd_reading<B: BudgetsApi>(
             BudgetFreshness {
                 age_secs,
                 estimated_spend_now_usd,
+                earlier_month: r.actual_usd.is_finite()
+                    && r.actual_usd >= 0.0
+                    && crate::budget_spend::is_from_earlier_utc_month(
+                        r.last_updated_unix_secs,
+                        now_utc,
+                    ),
             }
         }
         Err(_) => BudgetFreshness::default(),
@@ -653,6 +664,38 @@ pub fn classify_ping_decision(
     ("silent", new_state)
 }
 
+/// Ping-state key: the saved `cost_unknown` was AWS still reporting an earlier
+/// month, not a failed read.
+const PING_AWAITING_MONTH_KEY: &str = "awaiting_month";
+
+/// Rewords [`classify_ping_decision`]'s reason for a month start on which AWS
+/// still reports last month's total (2026-12-24: the read had worked, yet the
+/// page said "cost check failed"). Still one page on the edge and one when the
+/// figure arrives, and never a decision about the box.
+///
+/// - AWS has not started this month's total: `ping_awaiting_month_edge`
+///   instead of `ping_cost_unknown_edge`.
+/// - A read that really fails after that: `ping_cost_unknown_edge`, once. The
+///   earlier page did not say so, so the edge latch must not hide it.
+/// - The new month's figure arrives: `ping_new_month`, not "recovered".
+pub fn reworded_ping_reason(
+    reason: &'static str,
+    prev: Option<&Value>,
+    action: &str,
+    earlier_month: bool,
+) -> &'static str {
+    let was_awaiting = prev.is_some_and(|p| {
+        p.get("outcome").and_then(Value::as_str) == Some("cost_unknown")
+            && p.get(PING_AWAITING_MONTH_KEY).and_then(Value::as_bool) == Some(true)
+    });
+    match (action == "cost_unknown", earlier_month, was_awaiting) {
+        (true, true, _) if reason == "ping_cost_unknown_edge" => "ping_awaiting_month_edge",
+        (true, false, true) => "ping_cost_unknown_edge",
+        (false, _, true) if reason == "ping_cost_recovered" => "ping_new_month",
+        _ => reason,
+    }
+}
+
 /// Legacy `render_running_ping` — pure `(subject, message)` for a
 /// change-only running ping. Strings are byte-identical to legacy.
 pub fn render_running_ping(
@@ -671,6 +714,17 @@ pub fn render_running_ping(
 stopped, auto-start NOT disabled).\n\
 _instance_: `{instance_id}` — up {hrs_up:.1}h this boot.\n\
 Will report again when the cost check recovers.\n"
+            ),
+        );
+    }
+    if reason == "ping_awaiting_month_edge" {
+        return (
+            "[BUDGET] new month — no spend figure from AWS yet".to_string(),
+            format!(
+                "🟡 AWS still shows last month's total, so this month's spend is \
+not known yet. Nothing failed: the box keeps running and there is nothing to do.\n\
+_instance_: `{instance_id}` — up {hrs_up:.1}h this boot.\n\
+Will report again when AWS shows this month's spend.\n"
             ),
         );
     }
@@ -817,7 +871,7 @@ again within the hour.\n"
     };
 
     let mut disable_ok = false;
-    let disable_err;
+    let disable_err: String;
     if env.start_rule_name.is_empty() {
         disable_err = "START_RULE_NAME env var empty".to_string();
     } else {
@@ -829,7 +883,7 @@ again within the hour.\n"
             Err(e) => {
                 // legacy: page-don't-crash (logger.exception + continue).
                 error!(code = "LAMBDA-AWS-02", error = %e, rule = %env.start_rule_name, "events:DisableRule failed");
-                disable_err = e;
+                disable_err = page_cause(&e);
             }
         }
     }
@@ -1038,6 +1092,15 @@ fn launched_on_this_ist_date(launch_time: Option<DateTime<Utc>>, now_utc: DateTi
     })
 }
 
+/// Longest cause a page quotes: enough for the AWS error code. The log line
+/// carries the whole text, the page never does.
+const PAGE_CAUSE_MAX_CHARS: usize = 100;
+
+/// The start of an SDK error text ([`sdk_err`]), short enough for a page.
+fn page_cause(error_text: &str) -> String {
+    error_text.chars().take(PAGE_CAUSE_MAX_CHARS).collect()
+}
+
 async fn publish_if_topic_configured<N: SnsApi>(
     sns: &N,
     topic_arn: &str,
@@ -1155,8 +1218,12 @@ pub async fn run_guard<E: Ec2Api, N: SnsApi, V: EventsApi, B: BudgetsApi, P: Ssm
             .unwrap_or(0.0);
         let prev = load_ping_state(ssm, &env.ping_state_param).await;
         let month = now_utc.format("%Y-%m").to_string();
-        let (reason, new_state) =
+        let (reason, mut new_state) =
             classify_ping_decision(prev.as_ref(), action, usd, env.budget_kill_usd, &month);
+        let reason = reworded_ping_reason(reason, prev.as_ref(), action, freshness.earlier_month);
+        if action == "cost_unknown" && freshness.earlier_month {
+            new_state[PING_AWAITING_MONTH_KEY] = json!(true);
+        }
         let mut state_saved = true;
         if reason != "silent" {
             let bucket = new_state.get("bucket").and_then(Value::as_i64).unwrap_or(0);
@@ -1453,7 +1520,7 @@ impl Ec2Api for SdkEc2 {
             .instance_ids(instance_id)
             .send()
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(sdk_err)?;
         let Some(reservation) = resp.reservations().first() else {
             return Ok(None);
         };
@@ -1478,7 +1545,7 @@ impl Ec2Api for SdkEc2 {
             .send()
             .await
             .map(|_| ())
-            .map_err(|e| e.to_string())
+            .map_err(sdk_err)
     }
 }
 
@@ -1496,7 +1563,7 @@ impl SnsApi for SdkSns {
             .send()
             .await
             .map(|_| ())
-            .map_err(|e| e.to_string())
+            .map_err(sdk_err)
     }
 }
 
@@ -1512,7 +1579,7 @@ impl EventsApi for SdkEvents {
             .send()
             .await
             .map(|_| ())
-            .map_err(|e| e.to_string())
+            .map_err(sdk_err)
     }
 
     async fn enable_rule(&self, name: &str) -> Result<(), String> {
@@ -1522,7 +1589,7 @@ impl EventsApi for SdkEvents {
             .send()
             .await
             .map(|_| ())
-            .map_err(|e| e.to_string())
+            .map_err(sdk_err)
     }
 }
 
@@ -1559,7 +1626,7 @@ impl SsmApi for SdkSsm {
             .name(name)
             .send()
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(sdk_err)?;
         Ok(resp
             .parameter()
             .and_then(|p| p.value())
@@ -1577,7 +1644,7 @@ impl SsmApi for SdkSsm {
             .send()
             .await
             .map(|_| ())
-            .map_err(|e| e.to_string())
+            .map_err(sdk_err)
     }
 }
 
@@ -3979,6 +4046,7 @@ aws events enable-rule --name tv-prod-daily-start\n"
             let f = BudgetFreshness {
                 age_secs: Some(7_200.0),
                 estimated_spend_now_usd: Some(61.5),
+                earlier_month: false,
             };
             assert_eq!(f.age_hours(), Some(2.0));
             let out = f.annotated(json!({"ok": true}));
@@ -4231,6 +4299,98 @@ aws events enable-rule --name tv-prod-daily-start\n"
                 sns.published.borrow().len(),
                 1,
                 "must page cost_unknown fail-safe"
+            );
+        }
+
+        /// The first days of a month: AWS answers, but with last month's total.
+        /// One page that says so, silence while it lasts, a real failure still
+        /// paged once, and the arrival reported as a new month.
+        #[tokio::test]
+        async fn test_regression_last_months_figure_is_not_paged_as_a_failed_cost_check() {
+            // Fri 2027-01-01 and Mon 2027-01-04, 10:00 IST (04:30 UTC).
+            let jan_1 = utc(2027, 1, 1, 4, 30);
+            let jan_4 = utc(2027, 1, 4, 4, 30);
+            let stamped = |amount: Option<f64>, at: DateTime<Utc>| FakeStampedBudgets {
+                amount,
+                #[allow(clippy::cast_precision_loss)]
+                last_updated: Some(at.timestamp() as f64),
+            };
+            let dec_31 = utc(2026, 12, 31, 20, 0);
+            let (ec2, sns, events, ssm) = (
+                FakeEc2::new("running"),
+                FakeSns::default(),
+                FakeEvents::new(),
+                FakeSsm::empty(),
+            );
+            let mut reasons = Vec::new();
+            for (budgets, now) in [
+                (stamped(Some(40.0), dec_31), jan_1),
+                (stamped(Some(40.0), dec_31), jan_1 + Duration::hours(1)),
+                (stamped(None, dec_31), jan_1 + Duration::hours(2)),
+                (stamped(None, dec_31), jan_1 + Duration::hours(3)),
+                (stamped(Some(2.0), jan_4), jan_4),
+            ] {
+                let out = run_guard(&test_env(), &ec2, &sns, &events, &budgets, &ssm, now)
+                    .await
+                    .expect("run_guard ok");
+                reasons.push(out["ping_reason"].as_str().unwrap_or("").to_string());
+                // `FakeSsm` records writes but does not serve them: hand the
+                // saved ping state to the next hour's read.
+                let saved = ssm.writes.borrow().last().cloned();
+                ssm.put_value(DEFAULT_PING_STATE_PARAM, &saved.unwrap_or_default());
+            }
+            assert_eq!(
+                reasons,
+                [
+                    "ping_awaiting_month_edge",
+                    "silent",
+                    "ping_cost_unknown_edge",
+                    "silent",
+                    "ping_cost_recovered",
+                ]
+            );
+            let pages = sns.published.borrow();
+            assert_eq!(pages.len(), 3);
+            assert!(pages[0].subject.contains("no spend figure from AWS yet"));
+            assert!(pages[0].message.contains("Nothing failed"));
+            assert!(!pages[0].subject.contains("failed"));
+            assert!(pages[1].subject.contains("cost check failed"));
+            assert!(ec2.stopped.borrow().is_empty() && events.disabled.borrow().is_empty());
+        }
+    }
+
+    #[test]
+    fn test_reworded_ping_reason_every_case() {
+        let awaiting = json!({"outcome": "cost_unknown", "awaiting_month": true});
+        let failed = json!({"outcome": "cost_unknown"});
+        let edge = "ping_cost_unknown_edge";
+        for (reason, prev, action, earlier_month, want) in [
+            (edge, None, "cost_unknown", true, "ping_awaiting_month_edge"),
+            (edge, None, "cost_unknown", false, edge),
+            ("silent", Some(&awaiting), "cost_unknown", true, "silent"),
+            ("silent", Some(&awaiting), "cost_unknown", false, edge),
+            ("silent", Some(&failed), "cost_unknown", false, "silent"),
+            ("silent", Some(&failed), "cost_unknown", true, "silent"),
+            (
+                "ping_cost_recovered",
+                Some(&awaiting),
+                "below_budget",
+                false,
+                "ping_new_month",
+            ),
+            (
+                "ping_cost_recovered",
+                Some(&failed),
+                "below_budget",
+                false,
+                "ping_cost_recovered",
+            ),
+            ("silent", None, "below_budget", false, "silent"),
+        ] {
+            assert_eq!(
+                reworded_ping_reason(reason, prev, action, earlier_month),
+                want,
+                "{reason} {prev:?} {action} {earlier_month}"
             );
         }
     }
@@ -4504,8 +4664,62 @@ mod sdk_loopback_tests {
         let events = SdkEvents {
             client: aws_sdk_eventbridge::Client::new(&config),
         };
-        assert!(events.disable_rule("r").await.is_err());
+        let refused = events
+            .disable_rule("r")
+            .await
+            .expect_err("the disable is refused");
+        assert!(refused.contains("AccessDeniedException"), "{refused}");
+        // The breach page quotes only the start of it, and still names the code.
+        let quoted = page_cause(&refused);
+        assert!(quoted.contains("AccessDeniedException"), "{quoted}");
+        assert!(quoted.chars().count() <= PAGE_CAUSE_MAX_CHARS, "{quoted}");
         assert!(events.enable_rule("r").await.is_err());
+    }
+
+    /// `SdkError`'s own `Display` is only "service error", so until 2026-12-24
+    /// the guard's log lines never named what AWS refused.
+    #[tokio::test]
+    async fn test_regression_guard_sdk_errors_name_the_aws_code() {
+        let (config, _) = config_for(Fleet {
+            fail: vec![
+                "DescribeInstances",
+                "StopInstances",
+                "Publish",
+                "AmazonSSM.PutParameter",
+                "AWSBudgetServiceGateway.DescribeBudget",
+            ],
+            ..Fleet::default()
+        })
+        .await;
+        let ec2 = SdkEc2 {
+            client: aws_sdk_ec2::Client::new(&config),
+        };
+        let sns = SdkSns {
+            client: aws_sdk_sns::Client::new(&config),
+        };
+        let ssm = SdkSsm {
+            client: aws_sdk_ssm::Client::new(&config),
+        };
+        let budgets = SdkBudgets {
+            client: aws_sdk_budgets::Client::new(&config),
+            coords: Ok(coords()),
+        };
+        for (got, code) in [
+            (
+                ec2.describe("i-0x").await.map(|_| ()),
+                "UnauthorizedOperation",
+            ),
+            (ec2.stop_instances("i-0x").await, "UnauthorizedOperation"),
+            (sns.publish("arn:t", "s", "m").await, "AuthorizationError"),
+            (ssm.put_parameter("/p", "v").await, "AccessDeniedException"),
+            (
+                budgets.actual_spend_usd().await.map(|_| ()),
+                "AccessDeniedException",
+            ),
+        ] {
+            let text = got.expect_err("the call is refused");
+            assert!(text.contains(code), "{code}: {text}");
+        }
     }
 
     #[tokio::test]

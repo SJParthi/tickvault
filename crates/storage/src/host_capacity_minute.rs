@@ -1339,6 +1339,15 @@ impl DayVerdict {
                 self.evidence.coverage.malformed_minutes =
                     self.evidence.coverage.malformed_minutes.saturating_add(1);
             }
+        } else if self.plan.ends_at(secs_of_day(minute)) {
+            // 2026-12-24 (audit, id 206): the lost-tick total is refreshed
+            // every 30 s, so a loss in the session's last seconds is only
+            // seen in the first minute after it. Counted for the session: a
+            // loss of that minute itself reads the same and errs to UNKNOWN.
+            let coverage = &mut self.evidence.coverage;
+            coverage.ticks_lost = coverage
+                .ticks_lost
+                .saturating_add(host.ticks_lost.unwrap_or(0));
         }
         if let SessionPlan::Open { due, .. } = self.plan
             && !self.emitted

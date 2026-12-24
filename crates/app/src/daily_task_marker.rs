@@ -210,7 +210,7 @@ fn sync_dir(dir: &Path) -> std::io::Result<()> {
 /// the previous one is untouched), which is the safe direction. A folder-sync
 /// failure AFTER the rename is not an error; it returns
 /// [`MarkerDurability::RenamedNotDirSynced`].
-fn write_marker_in(
+pub(crate) fn write_marker_in(
     base: &Path,
     task: &str,
     date_ist: NaiveDate,

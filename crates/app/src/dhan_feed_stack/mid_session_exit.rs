@@ -4,7 +4,7 @@
 //! An exit inside a session withholds the open candle buckets (each is
 //! missing the trades after the exit); an exit after the session force-seals
 //! them (no trade can still arrive). [`super::is_mid_session_exit`] knew only
-//! the regular window, 09:00 to 15:40 IST, so an exit during a Muhurat
+//! the regular window (it ended at 15:40 IST then), so an exit during a Muhurat
 //! evening session (a deploy or restart at 18:45 IST on the Diwali date)
 //! force-sealed every open bucket and wrote truncated bars as complete ones.
 //!

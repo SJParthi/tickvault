@@ -181,18 +181,14 @@ async fn run_watchdog_loop(
     // AUTH-GAP-05: loop-local last re-mint instant — feeds the pure
     // `cooldown_elapsed` input of `decide_remint` (~125s Dhan mint
     // cooldown; structurally moot at the 900s cadence but hard-stopped
-    // here anyway). AG5-R2-1 HONEST SCOPE: this gates ONLY the watchdog's
-    // own mints — `acquire_token` has NO mint-cooldown gate (the 125s
-    // cooldown in token_manager lives solely in the boot-time `initialize`
-    // TOTP retry loop), so an uncoordinated concurrent caller (the ~23h
-    // renewal loop's failure retries, the AUTH-GAP-03 ws-wake force
-    // renewal, and — SEC-R4-1 — the lane-owned 4h token sweep's
-    // `force_renewal_if_stale`) can still mint inside Dhan's ~125s window
-    // during the same dead-token episode. Bounded + self-correcting (Dhan
-    // rejects / rate-limits the second mint; the loops keep retrying) —
-    // moving the cooldown stamp into TokenManager so ALL
-    // renew_with_fallback callers share one gate is a flagged follow-up,
-    // NOT claimed here.
+    // here anyway). This gates only the watchdog's own mints. The shared
+    // gate is in TokenManager (2026-07-14): `renew_or_mint` refuses the
+    // fallback mint while `last_mint_attempt` is younger than
+    // `DHAN_TOKEN_GENERATION_COOLDOWN_SECS`, for every caller of the renewal
+    // path (this watchdog, the renewal loop, the ws-wake force renewal and
+    // the 4h token sweep), one at a time under `renew_gate`. Only the boot
+    // login calls `acquire_token` directly and skips it. Do not add a second
+    // shared gate here (comment corrected 2026-12-24).
     let mut last_remint_at: Option<Instant> = None;
     loop {
         interval.tick().await;

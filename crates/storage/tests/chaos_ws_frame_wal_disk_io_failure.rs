@@ -3,12 +3,18 @@
 //! The production scenario we need to survive is "disk full on WAL
 //! partition": the writer thread cannot create new segment files,
 //! each `write(2)` returns ENOSPC or EFBIG, and the spill channel
-//! eventually disconnects. The observable contract is:
+//! eventually disconnects.
 //!
-//!   1. No panic in the writer thread
-//!   2. No panic in `append()` callers (they see `AppendOutcome::Dropped`)
-//!   3. No corruption of segments that WERE successfully flushed
-//!   4. `tv_ws_frame_spill_drop_critical` fires on every dropped frame
+//! ⚠ CORRECTED 2026-12-24: this header listed four contract items (no panic
+//! in the writer, no panic in `append()` callers, no corruption of flushed
+//! segments, a counter on every dropped frame) as covered here. No test in
+//! this file makes a WRITE fail, so none of them proves the last two or a
+//! failure mid-write; that is `chaos_disk_full_ulimit.rs` and
+//! `ws_frame_spill/full_disk.rs`. What this file checks:
+//!
+//!   1. `new()` on a folder it cannot create returns `Err`, no panic
+//!   2. An `append()` through a surviving `Arc` is accepted and replays
+//!   3. Ten quick create, write and drop cycles replay every frame
 //!
 //! A LITERAL disk-full test requires either root (loop device or tmpfs
 //! with quota) or a forked subprocess with `setrlimit(RLIMIT_FSIZE)`
@@ -29,15 +35,11 @@
 //!     except by the init process owner. Asserts `new()` returns
 //!     `Err(...)` with NO panic.
 //!
-//!   - **Path C — senders dropped mid-flight.** Simulates the state
-//!     where the writer thread has already died (disk full, OOM, etc.)
-//!     by dropping the `WsFrameSpill` while another `Arc<WsFrameSpill>`
-//!     is still alive. Subsequent `append()` calls on the surviving
-//!     Arc encounter a `Disconnected` channel and MUST return
-//!     `AppendOutcome::Dropped` without panic.
+//!   - **Path C — one `Arc` dropped while another lives.** The channel
+//!     closes only with the LAST `Arc`, so an `append()` through the
+//!     survivor must be accepted, and both frames must replay.
 //!
-//! All three paths are portable (no root, no platform-specific syscalls)
-//! and exercise the `Dropped` outcome surface end-to-end.
+//! All three paths are portable (no root, no platform-specific syscalls).
 //!
 //! The literal-disk-full subprocess approach IS achievable but requires
 //! adding `libc` to `crates/storage/Cargo.toml` — which is a
@@ -48,9 +50,18 @@
 #![cfg(test)]
 
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tickvault_storage::ws_frame_spill::{AppendOutcome, WsFrameSpill, WsType};
+
+const FRAMES_PER_CYCLE: u32 = 500;
+
+/// A 64-byte frame that carries its own number.
+fn numbered_frame(i: u32) -> Vec<u8> {
+    let mut frame = vec![0u8; 64];
+    frame[..4].copy_from_slice(&i.to_le_bytes());
+    frame
+}
 
 fn chaos_tmp(tag: &str) -> std::path::PathBuf {
     let nanos = SystemTime::now()
@@ -130,14 +141,22 @@ fn chaos_wal_dir_in_unwritable_parent_surfaces_err_without_panic() {
     }
 }
 
-/// **Path C** — senders dropped mid-flight. This is the post-writer-
-/// crash state that a real disk-full failure leaves behind. We
-/// simulate it by creating a `WsFrameSpill`, cloning an `Arc`, then
-/// dropping the original. At this point the clone is still live but
-/// the crossbeam channel's sender half (inside the spill) is only
-/// dropped when the LAST Arc drops — so this path actually tests the
-/// healthy clone behaviour. The HONEST observable we can assert is:
-/// after every Arc is dropped, no panic occurs on later replay.
+/// Waits until the writer has written `target` frames of `spill`.
+fn wait_until_written(spill: &WsFrameSpill, target: u64) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while spill.persisted_count() < target {
+        assert!(
+            Instant::now() < deadline,
+            "only {} of {target} frames were written in 30 s",
+            spill.persisted_count()
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// **Path C** — an `Arc` is dropped while a clone lives. The channel's
+/// sender half goes only with the LAST `Arc`, so the clone's `append()` is
+/// accepted, and both frames replay with their bytes.
 #[test]
 fn chaos_spill_dropped_with_in_flight_arcs_no_panic_on_replay() {
     let dir = chaos_tmp("path-c");
@@ -149,31 +168,30 @@ fn chaos_spill_dropped_with_in_flight_arcs_no_panic_on_replay() {
         drop(spill);
         // Clone still holds a sender — append must still succeed.
         let outcome = clone.append(WsType::LiveFeed, b"after-drop".to_vec());
-        assert!(
-            outcome == AppendOutcome::Spilled || outcome == AppendOutcome::Dropped,
-            "append must return a defined outcome, never panic"
+        assert_eq!(
+            outcome,
+            AppendOutcome::Spilled,
+            "the surviving Arc still holds a live sender"
         );
-        drop(clone);
+        wait_until_written(&clone, 2);
+        assert_eq!(
+            clone.shutdown(Duration::from_secs(30)),
+            0,
+            "nothing left queued"
+        );
     }
-    // Writer thread drains and exits cleanly.
-    std::thread::sleep(Duration::from_millis(100));
 
-    // `replay_all` MUST still work without panic on the segment the
-    // writer managed to flush before exit.
-    let replay_result =
-        std::panic::catch_unwind(|| tickvault_storage::ws_frame_spill::replay_all(&dir));
-    assert!(
-        replay_result.is_ok(),
-        "replay_all must NEVER panic after a full drop-and-replay cycle"
-    );
+    let replayed = tickvault_storage::ws_frame_spill::replay_all(&dir).expect("replay");
+    let bodies: Vec<&[u8]> = replayed.iter().map(|f| f.frame.as_slice()).collect();
+    assert_eq!(bodies, [b"keepalive".as_slice(), b"after-drop".as_slice()]);
 
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// **Integration** — stress: 10 rapid-fire create/drop/replay cycles
-/// with realistic frame traffic. No panic across any cycle. Catches
-/// any race condition in writer-thread shutdown that a real disk-full
-/// scenario might expose.
+/// with realistic frame traffic. Every cycle must replay all of its
+/// frames, in order. Until 2026-12-24 the replay ran inside a
+/// `catch_unwind` whose result was thrown away, so it could not fail.
 #[test]
 fn chaos_rapid_disk_io_cycles_no_panic() {
     let root = chaos_tmp("integration");
@@ -182,20 +200,29 @@ fn chaos_rapid_disk_io_cycles_no_panic() {
     for cycle in 0..10 {
         let dir = root.join(format!("cycle-{cycle}"));
         let spill = WsFrameSpill::new(&dir).expect("new");
-        for i in 0..500 {
-            let frame = vec![0u8; 64];
-            let _ = spill.append(
+        for i in 0..FRAMES_PER_CYCLE {
+            let outcome = spill.append(
                 if i % 2 == 0 {
                     WsType::LiveFeed
                 } else {
                     WsType::OrderUpdate
                 },
-                frame,
+                numbered_frame(i),
+            );
+            assert_eq!(
+                outcome,
+                AppendOutcome::Spilled,
+                "cycle {cycle}, frame {i}: the queue is far larger than one cycle"
             );
         }
+        wait_until_written(&spill, u64::from(FRAMES_PER_CYCLE));
+        assert_eq!(spill.shutdown(Duration::from_secs(30)), 0);
         drop(spill);
-        std::thread::sleep(Duration::from_millis(20));
-        let _ = std::panic::catch_unwind(|| tickvault_storage::ws_frame_spill::replay_all(&dir));
+
+        let replayed = tickvault_storage::ws_frame_spill::replay_all(&dir).expect("replay");
+        let expected: Vec<Vec<u8>> = (0..FRAMES_PER_CYCLE).map(numbered_frame).collect();
+        let got: Vec<Vec<u8>> = replayed.into_iter().map(|f| f.frame).collect();
+        assert_eq!(got, expected, "cycle {cycle} must replay every frame");
     }
 
     let _ = std::fs::remove_dir_all(&root);

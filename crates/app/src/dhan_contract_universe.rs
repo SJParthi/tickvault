@@ -2214,25 +2214,49 @@ pub fn publish_contract_labels_at_boot(date_ist: &str) -> usize {
     n
 }
 
+/// One day's contract names, and which of the day's two files did not read.
+#[derive(Debug, Default)]
+pub struct DayContractNames {
+    /// The names of every file that read.
+    pub labels: tickvault_storage::candle_contract_labels::CandleContractLabels,
+    /// Why the day's symbol map (spot and index names) did not read.
+    pub symbol_map_error: Option<String>,
+    /// Why the day's contract file (option names) did not read.
+    pub contract_file_error: Option<String>,
+}
+
+impl DayContractNames {
+    /// Whether some of the day's names are missing because a file is.
+    #[must_use]
+    pub const fn incomplete(&self) -> bool {
+        self.symbol_map_error.is_some() || self.contract_file_error.is_some()
+    }
+}
+
 /// Every contract name the writers would have given `date_ist`'s rows: spot
 /// and index names from that day's symbol map, plus every option name from
 /// that day's contract file, built exactly as the boot publish builds them.
 ///
 /// Reads `date_ist`'s own files only, never an earlier day's: a repair must
-/// name a day's rows with that day's ids. `None` when the day's symbol map
-/// does not read (no file for a weekend, or kept past
-/// `ARTIFACT_RETENTION_DAYS`). A missing contract file names spots only.
+/// name a day's rows with that day's ids. Each file is read on its own: one
+/// that does not read (no file for a weekend, or kept past
+/// `ARTIFACT_RETENTION_DAYS`) leaves its names out and says why, so the caller
+/// never takes half the names for all of them (2026-12-24 audit).
 /// O(rows of both files), cold; used by the after-close name repair.
 #[must_use]
-pub fn contract_names_for_day(
-    date_ist: &str,
-) -> Option<tickvault_storage::candle_contract_labels::CandleContractLabels> {
-    let symbols = read_symbol_map(date_ist).ok()?;
-    let mut labels = spot_labels_from(&symbols);
-    if let Ok(contracts) = read_contract_artifact(date_ist) {
-        labels.extend(option_labels_from(&contracts, day_key(date_ist)));
+pub fn contract_names_for_day(date_ist: &str) -> DayContractNames {
+    let mut out = DayContractNames::default();
+    match read_symbol_map(date_ist) {
+        Ok(symbols) => out.labels = spot_labels_from(&symbols),
+        Err(err) => out.symbol_map_error = Some(err),
     }
-    Some(labels)
+    match read_contract_artifact(date_ist) {
+        Ok(contracts) => out
+            .labels
+            .extend(option_labels_from(&contracts, day_key(date_ist))),
+        Err(err) => out.contract_file_error = Some(err.to_string()),
+    }
+    out
 }
 
 /// [`contract_names_for_day`] for the day repair: both of the day's files
@@ -2375,7 +2399,16 @@ pub async fn load_contract_universe(
     // SHARED, not re-parsed — see `read_symbol_map`. When today's mapping does
     // not read (a bad niftyindices morning) this falls back to today's F&O
     // underlying list, then to the newest earlier day, and says which.
-    let (symbols, symbol_map_source) = symbol_map_fallback::resolve_symbol_map(date_ist);
+    let (mapped_symbols, symbol_map_source) = symbol_map_fallback::resolve_symbol_map(date_ist);
+    // A stock whose ticker differs between Dhan's master and the NSE lists is
+    // priced by Dhan's ticker (2026-12-24). The spot names published below
+    // keep coming from the mapping, so a stock's stored name does not change.
+    let symbols = symbol_map_fallback::add_master_tickers(
+        &symbol_map_source,
+        std::sync::Arc::clone(&mapped_symbols),
+        &contracts,
+        date_ist,
+    );
 
     // Both sources, RAM last, because neither alone is sufficient.
     //
@@ -2523,7 +2556,7 @@ pub async fn load_contract_universe(
         // publishes; once per attach attempt, never on the tick path, built
         // off the runtime worker (`off_worker`).
         let mut candle_labels = symbol_map_fallback::carried_spot_labels(&symbol_map_source);
-        candle_labels.extend(spot_labels_from(&symbols));
+        candle_labels.extend(spot_labels_from(&mapped_symbols));
         candle_labels.extend(tickvault_storage::off_worker::off_worker(|| {
             option_labels_from(&contracts, today_ymd)
         }));
@@ -4812,11 +4845,17 @@ mod tests {
     }
 
     #[test]
-    fn contract_names_for_day_is_none_without_that_days_symbol_map() {
+    fn contract_names_for_day_is_incomplete_without_that_days_files() {
         // Never steps back to an earlier day: a repair names a day's rows
         // with that day's ids or not at all.
-        assert!(contract_names_for_day("1999-01-01").is_none());
-        assert!(contract_names_for_day("not-a-date").is_none());
+        for day in ["1999-01-01", "not-a-date"] {
+            let names = contract_names_for_day(day);
+            assert!(names.labels.is_empty(), "{day}");
+            assert!(names.incomplete(), "{day}");
+            assert!(names.symbol_map_error.is_some(), "{day}");
+            assert!(names.contract_file_error.is_some(), "{day}");
+        }
+        assert!(!DayContractNames::default().incomplete());
     }
 
     /// Regression (2026-10-10): the 02:01 IST boot replayed 9 Oct frames with

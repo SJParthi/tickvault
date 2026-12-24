@@ -1,22 +1,18 @@
-//! S7-Step8 / Phase 8: tv-doctor CLI — auto-triage bundle for CRITICAL alerts.
+//! S7-Step8 / Phase 8: tv-doctor CLI — one-command diagnostic snapshot.
 //!
-//! Called automatically by systemd / CloudWatch alarm handlers when a
-//! CRITICAL alert fires. Collects:
+//! **Run by hand only.** Nothing calls it: no systemd unit, no alarm handler,
+//! no workflow, and the deploy does not install it on the server (corrected
+//! 2026-12-24; this header said it ran automatically on a CRITICAL alert).
+//! Copy the binary over first if you want it on the box. Collects:
 //!
-//!   1. Last 200 lines of tickvault journal logs
-//!   2. Ring buffer + spill + DLQ state (from Prometheus /metrics)
-//!   3. systemd service state (active / inactive / failed)
-//!   4. Disk usage for /opt/tickvault/data/spill
-//!   5. Docker service states (tv-questdb, tv-valkey)
-//!   6. Recent errors grouped by component
+//!   1. systemd service state (active / inactive / failed)
+//!   2. Docker service states (every `tv-` container)
+//!   3. Disk usage for /opt/tickvault/data/spill
+//!   4. Spill, dead-letter, ring, WAL, loss and feed metrics that are not zero
+//!      (from Prometheus /metrics), with a line saying how many were left out
+//!   5. Last 200 lines of tickvault journal logs
 //!
-//! Output: a single markdown bundle to stdout that the caller
-//! (systemd `ExecStopPost=` or CloudWatch alarm handler) sends to
-//! Telegram / SNS / operator mailbox.
-//!
-//! This is the "automated auto-triage" step Parthiban asked for — so
-//! instead of just seeing 'QuestDB disconnected > 30s' on Telegram,
-//! the operator sees the alert + a diagnostic snapshot together.
+//! Output: a single markdown bundle to stdout.
 //!
 //! # Invocation
 //!
@@ -53,6 +49,13 @@ const MAX_METRICS_FILESIZE_BYTES: &str = "4194304";
 /// `default_metrics_url_uses_the_configured_exporter_port`.
 const DEFAULT_METRICS_URL: &str = "http://127.0.0.1:9091/metrics";
 const DEFAULT_SPILL_DIR: &str = "/opt/tickvault/data/spill";
+/// Parts of a metric name that put it in the report: spill, dead-letter, ring,
+/// WAL, loss, database and feed series.
+const REPORTED_METRIC_PARTS: [&str; 9] = [
+    "_spill", "_dlq", "_ring", "_wal_", "_lost", "_dropped", "questdb", "_feed_", "_ws_",
+];
+/// Most metric lines in one report.
+const MAX_REPORTED_METRICS: usize = 200;
 
 fn clamp_journal_lines(lines: usize) -> usize {
     lines.clamp(MIN_JOURNAL_LINES, MAX_JOURNAL_LINES)
@@ -228,16 +231,44 @@ fn collect_metrics_snapshot(url: &str) -> String {
     // Uses curl instead of reqwest to keep the binary small and
     // avoid pulling a tokio runtime for a one-shot probe.
     match run_cmd(&argv) {
-        Ok(body) => {
-            // Filter to just the DLT metrics — ignore process_* / go_*
-            body.lines()
-                .filter(|l| l.starts_with("tv_"))
-                .take(60)
-                .collect::<Vec<_>>()
-                .join("\n")
-        }
+        Ok(body) => select_metrics(&body),
         Err(_) => "metrics-unreachable".to_string(),
     }
+}
+
+/// Picks the report's metric lines out of a scrape and ends with a line that
+/// says what was left out. The app exports over 1,000 `tv_` samples, so the
+/// report keeps the series named by [`REPORTED_METRIC_PARTS`] that are not
+/// zero, never histogram buckets, and at most [`MAX_REPORTED_METRICS`].
+fn select_metrics(body: &str) -> String {
+    let mut kept: Vec<String> = Vec::new();
+    let (mut total, mut zero, mut cut) = (0_usize, 0_usize, 0_usize);
+    for line in body.lines().filter(|l| l.starts_with("tv_")) {
+        total += 1;
+        let name = line.split(['{', ' ']).next().unwrap_or(line);
+        if name.ends_with("_bucket") || !REPORTED_METRIC_PARTS.iter().any(|p| name.contains(p)) {
+            continue;
+        }
+        let is_zero = line
+            .rsplit(' ')
+            .next()
+            .and_then(|v| v.parse::<f64>().ok())
+            .is_some_and(|v| v == 0.0);
+        if is_zero {
+            zero += 1;
+        } else if kept.len() >= MAX_REPORTED_METRICS {
+            cut += 1;
+        } else {
+            kept.push(line.to_string());
+        }
+    }
+    let shown = kept.len();
+    let other = total - shown - zero - cut;
+    kept.push(format!(
+        "# {shown} of {total} tv_ samples shown; left out: {zero} that read 0, \
+         {cut} past the {MAX_REPORTED_METRICS}-line limit, {other} of other kinds"
+    ));
+    kept.join("\n")
 }
 
 fn run_cmd(args: &[&str]) -> Result<String, String> {
@@ -356,9 +387,10 @@ fn print_json(r: &Report) {
 #[cfg(test)]
 mod tests {
     use super::{
-        DEFAULT_METRICS_URL, MAX_JOURNAL_LINES, MAX_METRICS_FILESIZE_BYTES, MIN_JOURNAL_LINES,
-        Report, clamp_journal_lines, collect_metrics_snapshot, is_valid_loopback_metrics_url,
-        metrics_curl_args, parse_systemd_state_output, render_json,
+        DEFAULT_METRICS_URL, MAX_JOURNAL_LINES, MAX_METRICS_FILESIZE_BYTES, MAX_REPORTED_METRICS,
+        MIN_JOURNAL_LINES, Report, clamp_journal_lines, collect_metrics_snapshot,
+        is_valid_loopback_metrics_url, metrics_curl_args, parse_systemd_state_output, render_json,
+        select_metrics,
     };
 
     /// The default must follow the exporter port the app actually binds,
@@ -377,6 +409,41 @@ mod tests {
             "tv-doctor default {DEFAULT_METRICS_URL} does not use metrics_port = {port}"
         );
         assert!(is_valid_loopback_metrics_url(DEFAULT_METRICS_URL));
+    }
+
+    #[test]
+    fn select_metrics_keeps_nonzero_loss_series_wherever_they_are_and_counts_the_rest() {
+        // Regression 2026-12-24: the report kept the first 60 `tv_` lines, so a
+        // loss counter further down was missing and nothing said so.
+        let mut body = String::from("# TYPE tv_a counter\nprocess_cpu 1\n");
+        for i in 0..100 {
+            body.push_str(&format!("tv_calendar_day_{i} 1\n"));
+        }
+        body.push_str("tv_hot_path_ring_ns_bucket{le=\"1\"} 5\n");
+        body.push_str("tv_seal_dlq_total 0\n");
+        body.push_str("tv_ticks_lost_total{source=\"a b\"} 3\n");
+        assert_eq!(
+            select_metrics(&body),
+            "tv_ticks_lost_total{source=\"a b\"} 3\n\
+             # 1 of 103 tv_ samples shown; left out: 1 that read 0, \
+             0 past the 200-line limit, 101 of other kinds"
+        );
+    }
+
+    #[test]
+    fn select_metrics_says_how_many_lines_the_limit_cut() {
+        let body: String = (0..MAX_REPORTED_METRICS + 7)
+            .map(|i| format!("tv_ws_frame_spill_x{i} 1\n"))
+            .collect();
+        let report = select_metrics(&body);
+        assert_eq!(report.lines().count(), MAX_REPORTED_METRICS + 1);
+        assert!(
+            report.ends_with(
+                "# 200 of 207 tv_ samples shown; left out: 0 that read 0, \
+                 7 past the 200-line limit, 0 of other kinds"
+            ),
+            "{report}"
+        );
     }
 
     #[test]

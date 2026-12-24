@@ -253,8 +253,9 @@ pub const CANDLE_FEED_DHAN: &str = tickvault_common::feed::Feed::Dhan.as_str();
 ///
 /// A REFUSAL, not a loss. `tv_dhan_feed_seals_dropped_total` means "a sealed
 /// candle was discarded and is gone", and it feeds AGGREGATOR-DROP-01; this
-/// means "a bar whose BUCKET falls outside 09:00-15:39:59 IST, which we
-/// declined to write".
+/// means "a bar whose BUCKET falls outside the persist window
+/// (`TICK_PERSIST_START_SECS_OF_DAY_IST` to `TICK_PERSIST_END_SECS_OF_DAY_IST`,
+/// 09:00 to 15:45 IST since 2026-12-08), which we declined to write".
 pub const CANDLE_OUT_OF_WINDOW_COUNTER: &str = "tv_candle_rows_out_of_window_refused_total";
 
 /// The two reason labels the candle gate reports.
@@ -287,10 +288,47 @@ pub const CANDLE_OUT_OF_WINDOW_COUNTER: &str = "tv_candle_rows_out_of_window_ref
 ///
 /// That anchoring also disposes of a second worry: a DAILY bar does NOT stamp
 /// midnight. `bucket_start` returns the session open for D1, so its `ts` is
-/// 09:00:00 IST and it would pass this gate — which matters because D1 could
+/// 09:15:00 IST and it would pass this gate — which matters because D1 could
 /// be re-enabled by a future dated quote.
 pub const CANDLE_OUT_OF_WINDOW_REASONS: [&str; 2] =
     ["bucket_out_of_window", "bucket_out_of_plausible_band"];
+
+/// Whether `row` is a bar whose bucket starts before its date's Muhurat session
+/// but holds the session's first second. Asked only for a row the window gate
+/// refused. O(`TF_COUNT`) name compares plus one calendar probe, no allocation.
+#[cold]
+fn opens_before_an_evening_session(row: &ShadowSealRow) -> bool {
+    tickvault_trading::candles::TfIndex::ALL
+        .iter()
+        .find(|tf| tf.table_name() == row.table_name) // O(1) EXEMPT: at most TF_COUNT entries, refused rows only
+        .is_some_and(|tf| {
+            tickvault_common::session_window::bucket_holds_muhurat_open(
+                row.timestamp_ist_nanos,
+                tf.seconds_per_bucket(),
+            )
+        })
+}
+
+/// Counts non-finite values met in one bar and logs at powers of two
+/// (2026-12-24: this tripwire had a counter that appeared only on its first
+/// hit, and no line).
+#[cold]
+fn note_nonfinite_candle_columns(row: &ShadowSealRow, columns: u64) {
+    metrics::counter!(CANDLE_NONFINITE_COLUMNS_COUNTER).increment(columns);
+    static ROWS: AtomicU64 = AtomicU64::new(0);
+    let rows = ROWS.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+    if rows.is_power_of_two() {
+        warn!(
+            table = row.table_name,
+            security_id = row.security_id,
+            segment = row.segment,
+            columns,
+            rows,
+            "a candle carried a value that is not a number; those columns are stored empty. \
+             This should read ZERO: the fold refuses such prices"
+        );
+    }
+}
 
 /// Pre-resolved candle refusal counters.
 ///
@@ -323,6 +361,7 @@ impl CandleOutOfWindowCounters {
             c.increment(0);
             c
         };
+        metrics::counter!(CANDLE_NONFINITE_COLUMNS_COUNTER).increment(0);
         Self {
             bucket_out: make(CANDLE_OUT_OF_WINDOW_REASONS[0]),
             band: make(CANDLE_OUT_OF_WINDOW_REASONS[1]),
@@ -348,8 +387,8 @@ impl CandleOutOfWindowCounters {
                 refused_total = total,
                 "a candle row was REFUSED by the session-window gate and not \
                  written. This should read ZERO in normal operation: every \
-                 bucket the aggregator opens is anchored at 09:00 IST and \
-                 monotone within the day, so a refusal here means a bucket \
+                 bucket the aggregator opens is anchored at the candle session \
+                 open and monotone within the day, so a refusal here means a bucket \
                  was built from a clock nobody expected."
             );
         }
@@ -589,16 +628,22 @@ impl ShadowCandleWriter {
         //   * `MultiTfAggregator::consume` refuses the tick outright
         //     (`out_of_session`) unless its fold clock is inside
         //     `[CANDLE_SESSION_OPEN.., MARKET_CLOSE_SECS_OF_DAY_IST)` =
-        //     `[09:15, 15:40)` -- inside the persist window.
+        //     `[09:15, 15:45)` -- inside the persist window.
         //
         // So a folded bar's `timestamp_ist_nanos` is always >= 09:15 and always
-        // < 15:40, and this check cannot refuse one. It is kept anyway, at two
+        // < 15:45, and this check cannot refuse one. It is kept anyway, at two
         // integer compares per seal, because the redundancy is the point: the
         // fold window is a `trading`-crate constant and this is a `storage`
         // writer, and the day someone widens one the other still holds the
         // operator's rule. What must NOT happen is this comment reading as
         // though candles were previously unguarded and are now guarded -- they
         // were guarded, one layer up, by a different crate.
+        //
+        // ⚠ CORRECTED 2026-12-24: on a Muhurat date the fold also takes the
+        // evening session, and an evening bar's START can precede it (an 18:00
+        // trade opens the 17:55, 17:45 and 17:15 buckets of the 10, 30 and
+        // 60-minute frames). Those bars were refused here. A bucket that holds
+        // its date's session open is now written.
         {
             let secs = row.timestamp_ist_nanos.div_euclid(1_000_000_000);
             let in_band = u32::try_from(secs).is_ok_and(|s| {
@@ -612,6 +657,7 @@ impl ShadowCandleWriter {
                 return Ok(());
             }
             if !tickvault_common::session_window::row_is_in_an_open_window(row.timestamp_ist_nanos)
+                && !opens_before_an_evening_session(row)
             {
                 self.out_of_window.note(CANDLE_OUT_OF_WINDOW_REASONS[0]);
                 return Ok(());
@@ -730,7 +776,7 @@ impl ShadowCandleWriter {
         // touched only on a hit.
         let nonfinite = count_nonfinite_candle_floats(row);
         if nonfinite > 0 {
-            metrics::counter!(CANDLE_NONFINITE_COLUMNS_COUNTER).increment(nonfinite);
+            note_nonfinite_candle_columns(row, nonfinite);
         }
         // The bar's headline move is `percentage_change` (close vs YESTERDAY's
         // close, renamed from `change_pct` 2026-09-19); `open_percentage_change`

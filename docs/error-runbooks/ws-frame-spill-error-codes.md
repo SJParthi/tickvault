@@ -191,6 +191,14 @@ or let the catch-up drain retry; nothing is lost while the segments stay put.
 The boot-time `WS-SPILL-02 source="boot_replay_failed"` line still pages as
 before; its text now says nothing staged was archived.
 
+**⚠ CORRECTED 2026-12-24:** the sentence above was false until this date. The
+boot replay runs before the log subscriber exists, so that line, and every
+other line written before that point, was never written anywhere and could not
+page. Boot now holds those lines and writes them once logging is on
+(`crates/app/src/boot_log_capture.rs`), at their own level with their own
+`code` and `source`. Their other fields arrive as one text, `early_fields`,
+with the original time in `logged_at`.
+
 ### 2026-11-08 — the replay frame cap and the replay ack (PR RD, noise lock §2.17)
 
 These `WS-SPILL-01` lines are not a writer or disk fault; the alarm text's

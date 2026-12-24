@@ -13,10 +13,10 @@ use std::path::{Path, PathBuf};
 use super::audit::{AlertSink, AuditEvent, AuditKind};
 use super::check_files::{parse_candles, parse_signals, parse_values};
 use super::engine::StrategyEngine;
-use super::manifest::{VerifiedFolder, verify_folder};
+use super::manifest::{VerifiedFolder, verify_files, verify_folder};
 use super::recipe::{
     CHECK_CANDLES, CHECK_SIGNALS, CHECK_VALUES, GATES_FILE, GatesFile, PARAMS_FILE, ParamSnapshot,
-    RECIPE_FILE, Recipe, UNIVERSE_FILE, UniverseSnapshot, parse_json, parse_recipe,
+    RECIPE_FILE, Recipe, SanityLimits, UNIVERSE_FILE, UniverseSnapshot, parse_json, parse_recipe,
 };
 use super::replay::{ReplayReport, replay};
 use super::select::{pick_version, usable_snapshot_dates};
@@ -201,6 +201,53 @@ fn run_replay<E: StrategyEngine + ?Sized>(
     )
 }
 
+fn older_snapshot(dir: &Path) -> Result<(ParamSnapshot, GatesFile), Refusal> {
+    let f = verify_files(dir, &[PARAMS_FILE, GATES_FILE])?;
+    Ok((
+        parse_json(f.file(PARAMS_FILE)?, PARAMS_FILE)?,
+        parse_json(f.file(GATES_FILE)?, GATES_FILE)?,
+    ))
+}
+
+/// What a new parameter snapshot is compared with when nothing is remembered
+/// (a restart). Walks the `older` dates (newest first) from the oldest up and
+/// keeps the newest that passes its Winner Gate and the sanity limits against
+/// the one kept before it, so a snapshot refused earlier never becomes the
+/// yardstick (audit 2026-12-24: 1.0 live, 4.0 refused, restart, 4.2 passed).
+/// With none kept it is the newest older one, as before. O(older), cold.
+///
+/// Honest limit: a snapshot refused only for its check files (missing, damaged
+/// or a replay that differed) looks accepted here; they are not read again.
+///
+/// # Errors
+/// The newest older snapshot cannot be read: the load fails closed, as before.
+/// An unreadable folder older than that is passed over.
+fn sanity_baseline(
+    pdir: &Path,
+    older: &[String],
+    limits: SanityLimits,
+) -> Result<Option<ParamSnapshot>, Refusal> {
+    let mut kept: Option<ParamSnapshot> = None;
+    let mut newest: Option<ParamSnapshot> = None;
+    for (age, date) in older.iter().enumerate().rev() {
+        match older_snapshot(&pdir.join(date)) {
+            Ok((snap, gate)) => {
+                let passes = snap.date == *date
+                    && gates::winner_gate(&gate).is_ok()
+                    && gates::sanity(&snap, kept.as_ref(), limits).is_ok();
+                if passes {
+                    kept = Some(snap);
+                } else if age == 0 {
+                    newest = Some(snap);
+                }
+            }
+            Err(r) if age == 0 => return Err(r),
+            Err(_) => {}
+        }
+    }
+    Ok(kept.or(newest))
+}
+
 fn try_load<E: StrategyEngine + ?Sized>(
     root: &Path,
     ctx: &LoadContext<'_>,
@@ -327,25 +374,12 @@ fn try_load<E: StrategyEngine + ?Sized>(
         .map_err(|r| at_version("parameter snapshot", r))?;
         gates::winner_gate(&gfile).map_err(|r| at_version("parameter snapshot", r))?;
         // Sanity against the previous snapshot: the live one if it is this
-        // version, else the next older dated snapshot of this version.
-        // Fail closed when `pdates.get(1)` exists on disk but is corrupt/tampered
-        // instead of silently bypassing `gates::sanity`.
+        // version, else (after a restart) the newest older one of this version
+        // that passes the gates itself.
         let prev_params: Option<ParamSnapshot> = match previous {
             Some(p) if p.version == version => p.params.as_ref().map(|(_, s)| s.clone()),
-            _ => match pdates.get(1) {
-                Some(d) => {
-                    let f = verify_folder(&pdir.join(d))
-                        .map_err(|r| at_version("previous parameter snapshot", r))?;
-                    let prev_snap: ParamSnapshot = parse_json(
-                        f.file(PARAMS_FILE)
-                            .map_err(|r| at_version("previous parameter snapshot", r))?,
-                        PARAMS_FILE,
-                    )
-                    .map_err(|r| at_version("previous parameter snapshot", r))?;
-                    Some(prev_snap)
-                }
-                None => None,
-            },
+            _ => sanity_baseline(&pdir, &pdates[1..], recipe.sanity_limits)
+                .map_err(|r| at_version("previous parameter snapshot", r))?,
         };
         gates::sanity(&psnap, prev_params.as_ref(), recipe.sanity_limits)
             .map_err(|r| at_version("parameter snapshot", r))?;

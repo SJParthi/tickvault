@@ -26,10 +26,86 @@
 //! frames from the on-period replayed afterwards (the boot catch-up, the
 //! after-close pass) go to `market_depth` while their siblings sit in
 //! `market_depth_book`: nothing is lost, but one minute can then be split
-//! across the two tables.
+//! across the two tables. (e) A boot whose `market_depth_book` create still
+//! fails after [`ensure_book_table_before_dial`]'s retries writes ten level
+//! rows per Full packet into `market_depth` until the next boot (about 7 GiB
+//! an hour, measured). It also forgets the instant, so the next boot records
+//! its own and that process's frames replay into the table their first copy
+//! went to (before 2026-12-24 they replayed into the other one); un-applied
+//! frames from before that boot then replay into `market_depth` too.
 
 use std::io::{Read, Write};
 use std::path::Path;
+use std::time::{Duration, Instant};
+
+use tickvault_common::config::QuestDbConfig;
+use tickvault_storage::depth_persistence::{BookEnsureOutcome, ensure_market_depth_book_table};
+
+/// Creates tried before the lane falls back to the level rows for the day.
+const BOOK_ENSURE_ATTEMPTS: u32 = 3;
+/// Pause between two tries.
+const BOOK_ENSURE_RETRY_SECS: u64 = 3;
+
+/// Creates `market_depth_book`, trying again when QuestDB did not accept it (it
+/// is often still starting at 08:30). A refusal of the table's LAYOUT is final.
+/// Runs before the sockets dial, so it waits only as long as a WAL replay may:
+/// one try during a session, and none started past the pre-open stop line. Cold,
+/// once per lane start.
+pub async fn ensure_book_table_before_dial(questdb: &QuestDbConfig) -> BookEnsureOutcome {
+    let until = crate::dhan_feed_stack::wal_replay_pace_until(
+        crate::dhan_feed_stack::now_ist_secs_of_day(),
+        Instant::now(),
+    );
+    let pause = Duration::from_secs(BOOK_ENSURE_RETRY_SECS);
+    ensure_with_retries(until, pause, || ensure_market_depth_book_table(questdb)).await
+}
+
+/// `None` for `until` means no retry at all.
+async fn ensure_with_retries<F, Fut>(
+    until: Option<Instant>,
+    pause: Duration,
+    mut ensure: F,
+) -> BookEnsureOutcome
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = BookEnsureOutcome>,
+{
+    let mut tried = 1;
+    loop {
+        let outcome = ensure().await;
+        let may_retry = tried < BOOK_ENSURE_ATTEMPTS
+            && until.is_some_and(|until| Instant::now() + pause < until);
+        if outcome != BookEnsureOutcome::Failed || !may_retry {
+            return outcome;
+        }
+        tried += 1;
+        tokio::time::sleep(pause).await;
+    }
+}
+
+/// Forgets the start instant when this process could not arm the array rows,
+/// so the next boot that can records its own (module docs, limit (e)). Cold.
+pub fn forget_depth_book_since() {
+    tickvault_storage::off_worker::off_worker(|| forget_in(Path::new(DEPTH_BOOK_SINCE_PATH)));
+}
+
+fn forget_in(path: &Path) {
+    match std::fs::remove_file(path) {
+        Ok(()) => tracing::info!(
+            path = %path.display(),
+            "depth array rows are not armed this boot — the start instant is forgotten, and \
+             the next boot that arms them records its own"
+        ),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        // APPROVED: not a lost write; a file that stays means a replay may store rows twice, never drop one
+        Err(err) => tracing::warn!(
+            path = %path.display(),
+            %err,
+            "depth array rows are not armed this boot but the old start instant could not be \
+             removed — a later replay can write this boot's frames to both depth tables"
+        ),
+    }
+}
 
 /// Where the instant lives, relative to the app working directory like the
 /// sibling `data/state` files.
@@ -168,6 +244,44 @@ mod tests {
         // boots still route to the book table.
         assert_eq!(resolve_in(&path, true, 9_000), Some(1_000));
         assert_eq!(read_since(&path), Some(1_000));
+    }
+
+    /// Regression, 2026-12-24 audit: a boot that could not create the table
+    /// wrote its frames to `market_depth` but kept the old instant, so the next
+    /// boot replayed the same frames into `market_depth_book`.
+    #[test]
+    fn test_regression_forget_depth_book_since_makes_the_next_boot_record_its_own() {
+        let path = temp_path("refused");
+        assert_eq!(resolve_in(&path, true, 1_000), Some(1_000));
+        forget_in(&path);
+        forget_in(&path); // nothing to forget is not a failure
+        assert_eq!(resolve_in(&path, true, 9_000), Some(9_000));
+    }
+
+    /// One slow create at boot no longer decides the whole day's format; a
+    /// table with the wrong layout is not asked again.
+    #[tokio::test]
+    async fn test_ensure_book_table_before_dial_retries_only_a_failed_create() {
+        use BookEnsureOutcome::{Ensured, Failed, LayoutRefused};
+        let later = Some(Instant::now() + Duration::from_secs(300));
+        let past_the_line = Some(Instant::now());
+        for (answers, until, want, want_calls) in [
+            (vec![Failed, Failed, Ensured], later, Ensured, 3),
+            (vec![Failed, Failed, Failed, Ensured], later, Failed, 3),
+            (vec![Failed, Ensured], None, Failed, 1),
+            (vec![Failed, Ensured], past_the_line, Failed, 1),
+            (vec![LayoutRefused, Ensured], later, LayoutRefused, 1),
+            (vec![Ensured], later, Ensured, 1),
+        ] {
+            let calls = std::cell::Cell::new(0_usize);
+            let got = ensure_with_retries(until, Duration::ZERO, || {
+                let answer = answers[calls.get()];
+                calls.set(calls.get() + 1);
+                std::future::ready(answer)
+            })
+            .await;
+            assert_eq!((got, calls.get()), (want, want_calls));
+        }
     }
 
     #[test]

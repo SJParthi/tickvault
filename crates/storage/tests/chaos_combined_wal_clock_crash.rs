@@ -635,6 +635,33 @@ fn s3_control_without_ranges_skips_every_acked_segment() {
     );
 }
 
+/// Regression 2026-12-24: the same crash from an EMPTY set. `applied.tvaw`
+/// then names no sidecar and carries no overflow bit, so the sidecar was never
+/// opened and the first range of the session vanished.
+#[test]
+fn s3_regression_crash_after_the_first_range_from_an_empty_set_still_replays_it() {
+    let _g = serial();
+    let dir = chaos_dir("s3-first-range");
+    let _cleanup = Cleanup(dir.clone());
+    build_layout(&dir);
+    let wm = bound_acked_watermark(&dir);
+    persist_durably(&wm, 1);
+    let tvaw_empty = read(&dir.join(APPLIED_WATERMARK_FILE));
+    let clean = AppliedSnapshot::load(&dir).expect("clean");
+    assert!(clean.ranges.is_empty() && !clean.overflowed);
+
+    assert!(wm.add_unapplied_range(r1().0, r1().1), "sidecar written");
+    // CRASH: applied.tvaw was never rewritten.
+    std::fs::write(dir.join(APPLIED_WATERMARK_FILE), &tvaw_empty).unwrap();
+
+    let snap = AppliedSnapshot::load(&dir).expect("file still loads");
+    assert!(
+        snap.range_has_unapplied(r1().0, r1().1),
+        "the first range must read unapplied after the crash"
+    );
+    assert_unapplied_frames_replayed(&replay(&dir), &[r1()], "first-range crash");
+}
+
 /// Crash after the sidecar grew (R1 -> R1+R2) and before `applied.tvaw`
 /// named the new generation: the file on disk still names R1's generation.
 #[test]

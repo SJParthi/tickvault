@@ -21,12 +21,19 @@
 
 use std::path::PathBuf;
 
-/// The OMS wiring surface: the shared builder + its two production callers.
+/// The OMS wiring surface: the shared builder + its two production callers,
+/// and (2026-12-24) the daily open-position check, whose own client carries
+/// the same session token.
 /// Deliberately NOT the whole app crate — sibling files carry pre-existing
 /// `Client::new()` uses in `#[cfg(test)]` modules and one documented
 /// production fallback (`infra.rs::liveness_client`, flagged as a follow-up
 /// in the runbook's 2026-07-17 note) that this PR does not own.
-const GUARDED_FILES: [&str; 3] = ["oms_wiring.rs", "order_runtime.rs", "trading_pipeline.rs"];
+const GUARDED_FILES: [&str; 4] = [
+    "oms_wiring.rs",
+    "order_runtime.rs",
+    "trading_pipeline.rs",
+    "orphan_position_watchdog_boot.rs",
+];
 
 fn app_src(file: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -106,6 +113,64 @@ fn no_panic_class_client_fallback_on_oms_wiring_surface() {
          production region — Client::new()/Client::default() panic on \
          TLS/resolver/fd init failure; use oms_wiring::build_oms_http_client's \
          typed Result path instead.\n  {}",
+        violations.join("\n  ")
+    );
+}
+
+/// Every production file that hands an HTTP client to an `OrderApiClient`
+/// (whose requests carry the `access-token` header) either uses the shared
+/// OMS builder or pins no-redirect itself. Before 2026-12-24 the daily
+/// open-position check did neither, and reqwest does not strip a custom
+/// header on a cross-host redirect.
+#[test]
+fn every_order_api_client_site_refuses_redirects() {
+    let mut sites = Vec::new();
+    let mut violations = Vec::new();
+    let src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut dirs = vec![src];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).expect("src folder").flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                dirs.push(path);
+                continue;
+            }
+            if path.extension().is_none_or(|e| e != "rs") {
+                continue;
+            }
+            let content = std::fs::read_to_string(&path).expect("source file");
+            // Brace-matched test-module blanking: this file's own
+            // `production_region` stops at the first column-0 `#[cfg(test)]`
+            // helper, which sits above the call in the open-position check.
+            let code = tickvault_common::source_scan::production_code_only(
+                &tickvault_common::source_scan::strip_rust_comments(&content),
+            );
+            if !code.contains("OrderApiClient::new(") {
+                continue;
+            }
+            let name = path.display().to_string();
+            let pinned = [
+                "build_oms_http_client(",
+                "order_runtime_http_client(",
+                ".redirect(reqwest::redirect::Policy::none())",
+            ]
+            .iter()
+            .any(|needle| code.contains(needle));
+            if !pinned {
+                violations.push(name.clone());
+            }
+            sites.push(name);
+        }
+    }
+    assert!(
+        sites.len() >= 3,
+        "the scan must see the known sites (order runtime, trading pipeline, \
+         open-position check): {sites:?}"
+    );
+    assert!(
+        violations.is_empty(),
+        "an OrderApiClient is built on an HTTP client that may follow a \
+         redirect and carry the access token to another host:\n  {}",
         violations.join("\n  ")
     );
 }

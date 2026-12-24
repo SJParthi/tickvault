@@ -238,7 +238,8 @@ pub struct OrderManagementSystem {
     /// orders REFUSED (fail-closed). Installed by the boot seam.
     readiness: Option<Arc<OrderReadinessState>>,
     /// Cluster F: DH-901(post-retry)/902/903/DATA-810 halt latch. `reset_daily`
-    /// does NOT clear it — only `clear_order_halt` or a restart.
+    /// does NOT clear it, and a restart restores it from the safety file; only
+    /// `clear_order_halt` does (no production caller, 2026-12-24).
     halt: Option<HaltInfo>,
     /// Set while a failed safety-file write holds `halt`; see
     /// `halt_safety_state_write_failed`.
@@ -273,8 +274,8 @@ pub struct OrderManagementSystem {
     order_book_full_refusals: AtomicU64,
 }
 
-/// Cluster F: order-path halt record. Set idempotently; cleared only by an
-/// operator (`clear_order_halt`) or a process restart.
+/// Cluster F: order-path halt record. Set idempotently; cleared only by
+/// `clear_order_halt`. A restart restores it from the safety file.
 #[derive(Debug, Clone)]
 struct HaltInfo {
     /// The Dhan code that caused the halt (e.g. "DH-901", "DATA-810").
@@ -737,8 +738,8 @@ impl OrderManagementSystem {
     // ONLY because these are AUTH-LAYER rejections (the request is rejected
     // BEFORE it reaches order processing, so no order can have been created).
     // Genuinely ambiguous outcomes (908/909/800/5xx/transport) are NEVER retried
-    // here (Place/Modify NeverRetry); the correlation-probe adopt-or-flag
-    // (flagged follow-up) is the real net for those.
+    // here (Place/Modify NeverRetry). Nothing recovers those today: the
+    // correlation-probe adopt-or-flag is a flagged follow-up, not built.
     async fn decide_engine_action(
         &mut self,
         err: &OmsError,
@@ -1330,7 +1331,8 @@ impl OrderManagementSystem {
 
         // ---- LIVE MODE ----
         // Cancel is exposure-REDUCING: NO readiness gate and NO halt gate (R4).
-        // It must always be attempted so the operator can flatten during a halt.
+        // It is attempted during a halt so the operator can flatten; the order
+        // budget, the rate limit and an open breaker above still refuse it.
         // STOP-ALL latch + DH-904 ladder + cancel single-retry in the client
         // wrapper; auth rotate-retry-once + circuit-breaker decision here.
         self.refuse_unsent_inside_stop_all()?;
@@ -1636,6 +1638,23 @@ impl OrderManagementSystem {
         match new_status {
             OrderStatus::Traded => {
                 counter!("tv_orders_filled_total").increment(1);
+                if order.traded_qty == 0 {
+                    // A frame with no `TradedQty` key decodes as 0, so this
+                    // closes the order with no fill. It used to do so
+                    // silently (2026-12-24). A later TRADED update carrying
+                    // the quantity still books the fill (the
+                    // `initial_sync_traded_fill` arm above).
+                    order.needs_reconciliation = true;
+                    error!(
+                        code = ErrorCode::OmsGapStateMachine.code_str(),
+                        source = "traded_without_quantity",
+                        order_id = %order_id,
+                        from = %old_status.as_str(),
+                        "OMS-GAP-01: order reported TRADED with no filled quantity - closed \
+                         with NO fill booked, so position and P&L miss this trade until an \
+                         update carries the quantity"
+                    );
+                }
             }
             OrderStatus::Rejected => {
                 counter!("tv_orders_rejected_total").increment(1);
@@ -8577,7 +8596,7 @@ mod tests {
     /// token in the body never survives into the OmsHalted alert detail.
     #[tokio::test]
     async fn test_halt_detail_is_sanitized() {
-        let body = r#"{"errorType":"x","errorCode":"DH-902","accessToken":"eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.abcdefghijklmnopqrstuvwx"}"#;
+        let body = r#"{"errorType":"x","errorCode":"DH-902","accessToken":"eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.abcdefghijklmnopqrstuvwx"}"#; // secret-scan-ignore: made-up token in a test
         let (base_url, handle) = start_oms_mock(403, body).await;
         let mut oms = make_live_oms(&base_url);
         install_ready(&mut oms);
@@ -8606,7 +8625,7 @@ mod tests {
     /// Security fix: the OrderRejected reason (raw broker body) is redacted.
     #[tokio::test]
     async fn test_order_rejected_reason_is_sanitized() {
-        let body = r#"{"errorType":"x","errorCode":"DH-905","accessToken":"eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ4In0.abcdefghijklmnopqrstuvwx"}"#;
+        let body = r#"{"errorType":"x","errorCode":"DH-905","accessToken":"eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ4In0.abcdefghijklmnopqrstuvwx"}"#; // secret-scan-ignore: made-up token in a test
         let (base_url, handle) = start_oms_mock(400, body).await;
         let mut oms = make_live_oms(&base_url);
         install_ready(&mut oms);

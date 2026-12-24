@@ -20,8 +20,8 @@ paths:
 
 ## What the report is
 
-Once per trading day (attempts at 15:47, 15:54 and 16:01 IST, never inside
-09:00–15:40; a start after 16:01 runs one final attempt at once when it fits
+Once per trading day (attempts at 15:52, 15:59 and 16:06 IST, never inside
+09:00–15:45; a start after 16:06 runs one final attempt at once when it fits
 before the 16:25 stop window), the app reads the day's `live_order_events`, re-prices every
 paper order from the stored `candles_1s` with the chain's own pricing (the
 LIMIT volume cut, the worst-case model on the best quote, the LIMIT share cut,
@@ -35,12 +35,12 @@ copies are verified. The row is written once the files are written and again
 after a verified copy; its designated `ts` is the day, so the later write
 replaces the earlier one (one row per day). A boot picks up unfinished days, up
 to three trading days back, only after today's attempts and only while a whole
-run stays outside 09:00–15:40 and clear of the stop window. Day folders older
+run stays outside 09:00–15:45 and clear of the stop window. Day folders older
 than those three trading days that were never copied (all five files have no
 record in `uploaded/`) are then COPIED as they are, never rebuilt, at most
 three per pass; a folder missing a file is reported once per process as
 `stage="outside_lookback_incomplete"` and left in place. When a run is still
-owed after 15:40 and the clock is inside 16:17–16:45 (no whole attempt fits
+owed after 15:45 and the clock is inside 16:17–16:45 (no whole attempt fits
 before or inside the stop window), the task wakes again at 16:45 the same day
 instead of the next day, so a box held up by the drain hold still runs it.
 
@@ -48,6 +48,19 @@ A day with no orders reads Amber (`status = partial`, reason
 `live_fill_not_running`) unless live fill was running in the process that wrote
 the report (an approved strategy, or idle with none configured): an empty day
 from a refused or never-started live fill is never Green.
+
+Since 2026-12-24:
+
+- A day whose event rows were lost before the database reads Amber
+  (`status = partial`, reason `event_rows_lost`): rows this process dropped
+  (`tv_live_fill_events_dropped_total`, an append the writer refused, a batch
+  the disk tier refused) or files set aside that day in
+  `data/spill/audit/live_order_events/quarantine`. Whole orders can be missing.
+- An empty past day built on a later day says so (`unknown (report built on a
+  later day; ...)`); it no longer takes its reason from today's process.
+- `p99_decision_to_sent_us` is the wait from the chain's hand-off to the send
+  (`queue_wait_us`). `built_to_sent_us` still holds the simulated fill window
+  of up to about a minute; it is not a delay.
 
 Quick look in the QuestDB console:
 

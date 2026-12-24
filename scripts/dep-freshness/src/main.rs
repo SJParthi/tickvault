@@ -38,6 +38,9 @@ struct Report {
     patch: Vec<Change>,
     minor: Vec<Change>,
     major: Vec<Change>,
+    /// Git dependencies locked to one commit: not on crates.io, so there is
+    /// no newer version to look up. Listed, never counted as fresh.
+    commit_pinned: Vec<String>,
     unknown: Vec<String>,
 }
 impl Report {
@@ -48,7 +51,7 @@ impl Report {
             println!(
                 "{}",
                 serde_json::to_string_pretty(
-                    &serde_json::json!({"fresh_count":self.fresh,"patch_drift":strings(&self.patch),"minor_drift":strings(&self.minor),"major_drift":strings(&self.major),"unknown":self.unknown})
+                    &serde_json::json!({"fresh_count":self.fresh,"patch_drift":strings(&self.patch),"minor_drift":strings(&self.minor),"major_drift":strings(&self.major),"commit_pinned":self.commit_pinned,"unknown":self.unknown})
                 )?
             );
         } else {
@@ -60,6 +63,10 @@ impl Report {
                 ("PATCH drift", strings(&self.patch)),
                 ("MINOR drift", strings(&self.minor)),
                 ("MAJOR drift", strings(&self.major)),
+                (
+                    "PINNED TO A GIT COMMIT, not checked",
+                    self.commit_pinned.clone(),
+                ),
                 ("UNKNOWN", self.unknown.clone()),
             ] {
                 if !items.is_empty() {
@@ -74,7 +81,9 @@ impl Report {
                 && self.major.is_empty()
                 && self.unknown.is_empty()
             {
-                println!("ALL CLEAN: every workspace dep is at the latest stable version.");
+                println!(
+                    "ALL CLEAN: every crates.io workspace dep is at the latest stable version."
+                );
             }
         }
         Ok(())
@@ -87,6 +96,26 @@ fn dependencies(doc: &DocumentMut) -> Result<&dyn TableLike> {
         .and_then(Item::as_table_like)
         .filter(|t| !t.is_empty())
         .ok_or_else(|| "Missing or empty [workspace.dependencies]".into())
+}
+/// The commit of a git dependency locked to one: a full lowercase 40-digit
+/// `rev` and nothing else that could choose a version. Any other git
+/// dependency is `None` and stays unknown.
+fn commit_pin(item: &Item) -> Option<&str> {
+    item.get("git")?.as_str()?;
+    let moves = [
+        "branch",
+        "tag",
+        "version",
+        "path",
+        "registry",
+        "registry-index",
+    ];
+    if moves.iter().any(|key| item.get(key).is_some()) {
+        return None;
+    }
+    item.get("rev")?.as_str().filter(|rev| {
+        rev.len() == 40 && rev.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+    })
 }
 struct Pin<'a> {
     package: &'a str,
@@ -222,6 +251,10 @@ fn https_client() -> Result<Client> {
 fn scan(doc: &DocumentMut, mut fetch: impl FnMut(&str) -> Result<String>) -> Result<Report> {
     let mut report = Report::default();
     for (alias, item) in dependencies(doc)?.iter() {
+        if let Some(rev) = commit_pin(item) {
+            report.commit_pinned.push(format!("{alias}: rev={rev}"));
+            continue;
+        }
         let result = (|| -> Result<()> {
             let p = pin(alias, item)?;
             let latest = latest(p.package, &fetch(p.package)?)?;
@@ -446,6 +479,34 @@ mod tests {
         );
         assert!(!changed.contains("=1.0.2\""));
         assert!(changed.contains("1.0.2"));
+    }
+    #[test]
+    fn a_git_dependency_is_accepted_only_when_locked_to_one_commit() {
+        let rev = "4bbd37df547b38f47a14d8e1b970df85540a395f";
+        let scan_one = |extra: &str| {
+            let doc = format!("[workspace.dependencies]\na = {{ git = \"https://x/y\"{extra} }}")
+                .parse()
+                .unwrap();
+            // A git dependency is never looked up on crates.io.
+            scan(&doc, |_| unreachable!()).unwrap()
+        };
+        let good = scan_one(&format!(", package = \"b\", rev = \"{rev}\""));
+        assert_eq!(good.commit_pinned, vec![format!("a: rev={rev}")]);
+        assert_eq!(good.fresh, 0);
+        assert!(good.unknown.is_empty());
+        for extra in [
+            String::new(),
+            ", branch = \"main\"".into(),
+            ", tag = \"v1\"".into(),
+            ", rev = \"4bbd37d\"".into(),
+            format!(", rev = \"{}\"", rev.to_uppercase()),
+            format!(", rev = \"{rev}\", branch = \"main\""),
+            format!(", rev = \"{rev}\", version = \"=1.0.0\""),
+        ] {
+            let bad = scan_one(extra.as_str());
+            assert_eq!(bad.unknown.len(), 1, "{extra}");
+            assert!(bad.commit_pinned.is_empty(), "{extra}");
+        }
     }
     #[test]
     fn incomplete_inputs_and_unknowns_never_become_clean() {

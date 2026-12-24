@@ -18,6 +18,11 @@
 #   - If the instruction is destructive or ambiguous, ask via a draft
 #     GitHub issue @SJParthi instead of acting.
 #
+# `allow_write` picks the job (2026-12-24). Off = a token that can read the
+# code and file or comment on issues, nothing else: no push, no pull request,
+# no workflow dispatch. It used to be one sentence in the prompt while the
+# token kept every write permission.
+#
 # Requires: ANTHROPIC_API_KEY secret.
 # =============================================================================
 
@@ -40,32 +45,87 @@ concurrency:
   group: claude-mobile-${{ github.run_id }}
   cancel-in-progress: false
 
-permissions:
-  contents: write
-  issues: write
-  pull-requests: write
-  actions: write   # lets Claude Cowork dispatch aws-control / deploy / seed workflows on request
+# Each job states its own token.
+permissions: {}
+
+env:
+  # Auto-attach: same env var contract as .mcp.json expects.
+  # Populate these as GitHub secrets (Settings → Secrets and variables
+  # → Actions) so every Co-work run inherits live access to
+  # Prometheus, QuestDB, Grafana, Alertmanager, API, Postgres.
+  # Empty secrets degrade gracefully to OFFLINE (no crash).
+  TICKVAULT_MCP_PROFILE: cloud-tunnel
+  TICKVAULT_PROMETHEUS_URL: ${{ secrets.TICKVAULT_TUNNEL_PROMETHEUS_URL }}
+  TICKVAULT_QUESTDB_URL: ${{ secrets.TICKVAULT_TUNNEL_QUESTDB_URL }}
+  TICKVAULT_GRAFANA_URL: ${{ secrets.TICKVAULT_TUNNEL_GRAFANA_URL }}
+  TICKVAULT_ALERTMANAGER_URL: ${{ secrets.TICKVAULT_TUNNEL_ALERTMANAGER_URL }}
+  TICKVAULT_API_URL: ${{ secrets.TICKVAULT_TUNNEL_API_URL }}
+  TICKVAULT_GRAFANA_API_TOKEN: ${{ secrets.TICKVAULT_GRAFANA_API_TOKEN }}
+  TICKVAULT_LOGS_DIR: ./data/logs
+  QUESTDB_PG_URL: ${{ secrets.TICKVAULT_TUNNEL_QUESTDB_PG_URL }}
+  GIT_AUTHOR_NAME: 'claude-cowork[bot]'
+  GIT_AUTHOR_EMAIL: 'claude-cowork[bot]@users.noreply.github.com'
+  GIT_COMMITTER_NAME: 'claude-cowork[bot]'
+  GIT_COMMITTER_EMAIL: 'claude-cowork[bot]@users.noreply.github.com'
+  # One prompt for both jobs.
+  MOBILE_PROMPT: |
+    # Mobile Command — Run ${{ github.run_id }}
+
+    ## Operator instruction (verbatim)
+
+    > ${{ inputs.instruction }}
+
+    ## Execution rules
+
+    1. If the instruction is a QUESTION or READ-ONLY check → answer in
+       a GitHub Actions step summary (use `$GITHUB_STEP_SUMMARY`) and
+       also post as a comment on the latest PR if one is open.
+    2. If the instruction asks for a CODE CHANGE and
+       `allow_write == ${{ inputs.allow_write }}` is true → create
+       branch `claude/mobile-${{ github.run_id }}`, commit, push,
+       open a DRAFT PR titled
+       `mobile: <concise summary of instruction>`.
+    3. If the instruction is AMBIGUOUS or DESTRUCTIVE (deletes data,
+       drops tables, force-pushes, touches secrets) → STOP. Open a
+       draft GitHub issue titled
+       `Mobile command needs clarification: <summary>` and @mention
+       SJParthi. Do NOT act.
+    4. If the instruction requires live data from tickvault-logs MCP
+       and the Mac tunnel is down → report `mcp_unreachable` in the
+       step summary. Do not pretend otherwise.
+
+    ## Absolute rules (non-negotiable)
+
+    - NEVER push to main.
+    - NEVER skip hooks (`--no-verify`, `--no-gpg-sign`).
+    - NEVER log Dhan JWT, access-token, or SSM parameter values.
+    - NEVER run `git reset --hard`, `rm -rf`, `DROP TABLE`, or
+      anything that loses data without an explicit confirmation
+      issue and human reply.
+    - ALWAYS use the existing runbooks at `.claude/rules/**` and
+      `docs/runbooks/**` instead of improvising.
+
+    ## Output
+
+    At the end, write a short markdown section to
+    `$GITHUB_STEP_SUMMARY` that includes:
+    - Interpretation of the instruction (one sentence).
+    - Actions taken (branch, commits, PR, issue links).
+    - Anything you decided NOT to do and why.
+    - Next step the operator should verify on mobile.
 
 jobs:
-  execute:
-    name: Execute mobile instruction
+  execute_read_only:
+    name: Execute mobile instruction (read-only token)
+    if: ${{ !inputs.allow_write }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    permissions:
+      contents: read
+      pull-requests: read
+      actions: read
+      issues: write   # answers and clarification issues
     env:
-      # Auto-attach: same env var contract as .mcp.json expects.
-      # Populate these as GitHub secrets (Settings → Secrets and variables
-      # → Actions) so every Co-work run inherits live access to
-      # Prometheus, QuestDB, Grafana, Alertmanager, API, Postgres.
-      # Empty secrets degrade gracefully to OFFLINE (no crash).
-      TICKVAULT_MCP_PROFILE: cloud-tunnel
-      TICKVAULT_PROMETHEUS_URL: ${{ secrets.TICKVAULT_TUNNEL_PROMETHEUS_URL }}
-      TICKVAULT_QUESTDB_URL: ${{ secrets.TICKVAULT_TUNNEL_QUESTDB_URL }}
-      TICKVAULT_GRAFANA_URL: ${{ secrets.TICKVAULT_TUNNEL_GRAFANA_URL }}
-      TICKVAULT_ALERTMANAGER_URL: ${{ secrets.TICKVAULT_TUNNEL_ALERTMANAGER_URL }}
-      TICKVAULT_API_URL: ${{ secrets.TICKVAULT_TUNNEL_API_URL }}
-      TICKVAULT_GRAFANA_API_TOKEN: ${{ secrets.TICKVAULT_GRAFANA_API_TOKEN }}
-      TICKVAULT_LOGS_DIR: ./data/logs
-      QUESTDB_PG_URL: ${{ secrets.TICKVAULT_TUNNEL_QUESTDB_PG_URL }}
       GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - name: Checkout repository
@@ -73,11 +133,6 @@ jobs:
         with:
           fetch-depth: 0
           token: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Configure git
-        run: |
-          git config user.name "claude-cowork[bot]"
-          git config user.email "claude-cowork[bot]@users.noreply.github.com"
 
       - name: Run Claude Co-work
         uses: anthropics/claude-code-action@bbf0250c9672175517039bce8e01e0ec1dfc7b23 # v1
@@ -92,48 +147,31 @@ jobs:
           # flows through `claude_args`/`prompt`; the 30-minute
           # job-level timeout-minutes bounds the run.)
           claude_args: "--mcp-config .mcp.json"
-          prompt: |
-            # Mobile Command — Run ${{ github.run_id }}
+          prompt: ${{ env.MOBILE_PROMPT }}
 
-            ## Operator instruction (verbatim)
+  execute:
+    name: Execute mobile instruction
+    if: ${{ inputs.allow_write }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+      actions: write   # lets Claude Cowork dispatch aws-control / deploy / seed workflows on request
+    env:
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
 
-            > ${{ inputs.instruction }}
-
-            ## Execution rules
-
-            1. If the instruction is a QUESTION or READ-ONLY check → answer in
-               a GitHub Actions step summary (use `$GITHUB_STEP_SUMMARY`) and
-               also post as a comment on the latest PR if one is open.
-            2. If the instruction asks for a CODE CHANGE and
-               `allow_write == ${{ inputs.allow_write }}` is true → create
-               branch `claude/mobile-${{ github.run_id }}`, commit, push,
-               open a DRAFT PR titled
-               `mobile: <concise summary of instruction>`.
-            3. If the instruction is AMBIGUOUS or DESTRUCTIVE (deletes data,
-               drops tables, force-pushes, touches secrets) → STOP. Open a
-               draft GitHub issue titled
-               `Mobile command needs clarification: <summary>` and @mention
-               SJParthi. Do NOT act.
-            4. If the instruction requires live data from tickvault-logs MCP
-               and the Mac tunnel is down → report `mcp_unreachable` in the
-               step summary. Do not pretend otherwise.
-
-            ## Absolute rules (non-negotiable)
-
-            - NEVER push to main.
-            - NEVER skip hooks (`--no-verify`, `--no-gpg-sign`).
-            - NEVER log Dhan JWT, access-token, or SSM parameter values.
-            - NEVER run `git reset --hard`, `rm -rf`, `DROP TABLE`, or
-              anything that loses data without an explicit confirmation
-              issue and human reply.
-            - ALWAYS use the existing runbooks at `.claude/rules/**` and
-              `docs/runbooks/**` instead of improvising.
-
-            ## Output
-
-            At the end, write a short markdown section to
-            `$GITHUB_STEP_SUMMARY` that includes:
-            - Interpretation of the instruction (one sentence).
-            - Actions taken (branch, commits, PR, issue links).
-            - Anything you decided NOT to do and why.
-            - Next step the operator should verify on mobile.
+      - name: Run Claude Co-work
+        uses: anthropics/claude-code-action@bbf0250c9672175517039bce8e01e0ec1dfc7b23 # v1
+        with:
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          # Same configuration as the read-only job above.
+          claude_args: "--mcp-config .mcp.json"
+          prompt: ${{ env.MOBILE_PROMPT }}

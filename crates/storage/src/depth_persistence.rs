@@ -643,7 +643,7 @@ impl BookTimestampProblem {
 ///
 /// Why the start time matters (review, 2026-10-29): the depth spill replay is
 /// spawned in `main` BEFORE the Dhan lane runs this ensure, and outside 08:00 to
-/// 15:40 IST its first round POSTs at once. A spilled `market_depth_book` row
+/// 15:45 IST its first round POSTs at once. A spilled `market_depth_book` row
 /// reaching QuestDB before the ensure auto-creates the table with its
 /// designated timestamp named `timestamp` again. Inside that window the depth
 /// replay is held (`tick_spill_replay::depth_replay_held_at`), so the boot's
@@ -743,7 +743,7 @@ pub enum BookSelfHeal {
     /// The row count or the WAL state could not be read: kept, refused.
     RefusedUnknown,
     /// The depth spill replay is not held at this hour (outside 08:00 to
-    /// 15:40 IST it can post a `market_depth_book` row at any moment): kept,
+    /// 15:45 IST it can post a `market_depth_book` row at any moment): kept,
     /// refused.
     RefusedReplayLive,
     /// `wal_tables()` showed a new sequencer transaction between the two
@@ -804,7 +804,7 @@ pub struct BookSelfHealReadings {
 /// aside.
 ///
 /// Only while the depth spill replay is held (it is spawned before this
-/// ensure and, outside 08:00 to 15:40 IST, can post a row at any moment), with
+/// ensure and, outside 08:00 to 15:45 IST, can post a row at any moment), with
 /// `Some(0)` rows, the WAL fully applied on BOTH reads, and the same `sequencerTxn` before
 /// and after the count (no writer reached the table in between; a count of 0
 /// with transactions still to apply can be rows QuestDB has accepted and not
@@ -1437,7 +1437,7 @@ async fn ensure_market_depth_book_table_at(
     {
         // 2026-11-07 (`ilp_table_gate`): only now may the spill replay post a
         // framed book record. Before this, the depth replay (spawned in `main`
-        // before this ensure runs, and posting at once outside 08:00 to 15:40
+        // before this ensure runs, and posting at once outside 08:00 to 15:45
         // IST) could reach a QuestDB with no such table, and QuestDB created
         // it itself with its designated timestamp named `timestamp` (LH-01).
         crate::ilp_table_gate::mark_table_ensured(
@@ -1604,7 +1604,7 @@ pub const DEPTH_SPILL_DIR: &str = "data/spill/depth";
 /// dashboard. `tv_depth_rows_dropped_total` means "rows left the buffer
 /// without reaching QuestDB and are gone", and it is ALARMED
 /// (`loss-and-retention-alarms.tf`); this means "rows we deliberately declined
-/// to write because they fall outside 09:00–15:39:59 IST".
+/// to write because they fall outside the session window (09:00 to 15:45 IST)".
 pub const DEPTH_OUT_OF_WINDOW_COUNTER: &str = "tv_depth_rows_out_of_window_refused_total";
 
 /// The three reason labels `market_depth` reports.
@@ -2826,9 +2826,19 @@ impl DepthWriter {
 
     /// True once an array-row buffer has reached [`DEPTH_BOOK_FLUSH_BYTES`].
     /// Always false for a level writer, which keeps its row threshold.
+    ///
+    /// 2026-12-24: after a full queue handed the batch back, it is due again
+    /// only once it holds ANOTHER [`DEPTH_BOOK_FLUSH_BYTES`] (8, then 16, then
+    /// 24 MiB). The drain asks after every frame, so a batch still at 8 MiB
+    /// read as due at once and three frames in a row used up
+    /// [`MAX_DEPTH_RETAINED_FLUSH_SPANS`]. O(1).
     #[must_use]
     pub fn book_flush_due(&self) -> bool {
-        self.layout == DepthLayout::Book && self.pending_bytes() >= DEPTH_BOOK_FLUSH_BYTES
+        let spans = usize::try_from(self.retained_spans)
+            .unwrap_or(usize::MAX)
+            .saturating_add(1);
+        self.layout == DepthLayout::Book
+            && self.pending_bytes() >= DEPTH_BOOK_FLUSH_BYTES.saturating_mul(spans)
     }
 
     /// Appends one side of one depth packet as ONE array row to
@@ -4583,9 +4593,9 @@ fn perform_depth_rescue(
                 path = %path.display(),
                 "market_depth flush failed — the buffered levels were RESCUED to the \
                  depth spill file named here, not lost. They are NOT in QuestDB yet. \
-                 Re-ingest is one command and is safe to repeat, because the depth \
-                 dedup key carries depth_kind and capture_seq: \
-                 curl --data-binary @<path> http://<questdb>:9000/write"
+                 The app replays the file by itself outside 08:00-15:45 IST. It is \
+                 framed, not text: do NOT post it by hand (runbook section 2.1 in \
+                 docs/error-runbooks/tick-spill-replay-error-codes.md)"
             );
             true
         }
@@ -4688,6 +4698,12 @@ const _: () = assert!(
 /// and adopting a looser number here on an unmeasured hunch is how that lesson
 /// gets relearned.
 pub const MAX_DEPTH_RETAINED_FLUSH_SPANS: u32 = 2;
+
+const _: () = assert!(
+    DEPTH_BOOK_FLUSH_BYTES * (MAX_DEPTH_RETAINED_FLUSH_SPANS as usize + 1)
+        <= MAX_DEPTH_PRODUCER_BUFFER_BYTES,
+    "the last retained span of a book batch must come due before the byte cut"
+);
 
 /// One handed-off depth ILP payload, in flight between the drain and the
 /// writer thread.
@@ -5131,9 +5147,9 @@ impl DepthWriterSink {
                     path = %path.display(),
                     "offloaded market_depth flush failed — the levels were RESCUED to the \
                      depth spill file named here, not lost. They are NOT in QuestDB yet. \
-                     Re-ingest is one command and is safe to repeat, because the depth \
-                     dedup key carries depth_kind and capture_seq: \
-                     curl --data-binary @<path> http://<questdb>:9000/write"
+                     The app replays the file by itself outside 08:00-15:45 IST. It is \
+                     framed, not text: do NOT post it by hand (runbook section 2.1 in \
+                     docs/error-runbooks/tick-spill-replay-error-codes.md)"
                 );
             }
             Err(err) => {
@@ -8472,7 +8488,7 @@ mod tests {
         );
     }
 
-    // Review (PR DP): outside 08:00-15:40 IST the depth spill replay is live
+    // Review (PR DP): outside 08:00-15:45 IST the depth spill replay is live
     // and can ack a row between the count and the rename.
     #[tokio::test]
     async fn test_dp5_outside_the_depth_replay_hold_the_book_is_kept() {
@@ -8796,6 +8812,49 @@ mod tests {
         assert!(
             DEPTH_BOOK_FLUSH_BYTES * DEPTH_FLUSH_QUEUE_DEPTH <= MAX_DEPTH_PRODUCER_BUFFER_BYTES
         );
+    }
+
+    /// Regression (2026-12-24): a full queue hands the batch back still at the
+    /// 8 MiB trigger, and the drain asks after every frame, so the retained
+    /// spans were used up by three frames and the batch went to the spill at
+    /// once. Each retained span must now hold another 8 MiB.
+    #[test]
+    fn test_regression_book_flush_due_waits_for_another_span_after_a_full_queue() {
+        let dir = temp_depth_spill_dir();
+        let (mut w, _sink, _rx) = DepthWriter::for_test_book(Feed::Dhan)
+            .with_spill_dir_for_test(dir.clone())
+            .split_for_offload();
+        let (p, q, o) = book_levels(200);
+        let mut seq = 1_i64;
+        for _ in 0..DEPTH_FLUSH_QUEUE_DEPTH {
+            w.append_book_row(&book_row(&p, &q, &o, seq))
+                .expect("append");
+            seq += 1;
+            w.flush().expect("fills the queue");
+        }
+        // The queue is full and nothing drains it.
+        for span in 1..=MAX_DEPTH_RETAINED_FLUSH_SPANS as usize + 1 {
+            while !w.book_flush_due() {
+                w.append_book_row(&book_row(&p, &q, &o, seq))
+                    .expect("append");
+                seq += 1;
+            }
+            assert!(
+                w.pending_bytes() >= span * DEPTH_BOOK_FLUSH_BYTES,
+                "span {span} came due at {} bytes",
+                w.pending_bytes()
+            );
+            assert!(w.pending_bytes() < MAX_DEPTH_PRODUCER_BUFFER_BYTES);
+            let flushed = w.flush();
+            if span <= MAX_DEPTH_RETAINED_FLUSH_SPANS as usize {
+                flushed.expect("retained, not a failure");
+                assert!(!w.book_flush_due(), "the next frame must not flush again");
+            } else {
+                assert!(flushed.is_err(), "past the bound the rows are rescued");
+                assert_eq!(w.pending(), 0);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A binary v2 batch must spill as ONE framed record: cut at line

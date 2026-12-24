@@ -4,15 +4,20 @@
 //! plan about to lapse was only seen when market data stopped (DATA-806). Each
 //! profile answer (the boot check and the 15-minute in-session check) now sets
 //! `tv_dhan_data_plan_days_left` and, at [`DATA_PLAN_WARN_DAYS`] days or less,
-//! logs one coded `warn!` per IST day. Log and local gauge only: no page.
+//! logs one coded `warn!` per IST day. Every readable date is also handed to
+//! [`subscribe_data_plan_readings`], from which the app sends the owner's one
+//! phone message a day (noise lock §2.25). This module sends nothing itself.
 //!
-//! Honest limits: the once-a-day latch lives in memory, so a restart can log
-//! the same day again; a date that cannot be read leaves the gauge at its last
-//! value (absent when none was ever read) and logs one coded `warn!` a day.
+//! Honest limits: the once-a-day log latch lives in memory, so a restart can
+//! log the same day again; a date that cannot be read leaves the gauge at its
+//! last value (absent when none was ever read), logs one coded `warn!` a day
+//! and is never handed on.
 
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicI64, Ordering};
 
 use chrono::{Datelike, NaiveDate, NaiveDateTime, Utc};
+use tokio::sync::watch;
 use tracing::warn;
 
 use tickvault_common::error_code::ErrorCode;
@@ -20,7 +25,7 @@ use tickvault_common::sanitize::sanitize_audit_string;
 use tickvault_common::trading_calendar::ist_offset;
 
 /// Warn from this many days before the plan ends.
-pub(crate) const DATA_PLAN_WARN_DAYS: i64 = 14;
+pub const DATA_PLAN_WARN_DAYS: i64 = 14;
 
 /// Years outside this range are a placeholder (`0001-01-01`), not a plan end.
 const PLAUSIBLE_YEARS: std::ops::RangeInclusive<i32> = 2020..=2100;
@@ -53,14 +58,49 @@ const SOURCE_ENDING: &str = "data_plan_ending";
 /// `source` of the line logged for a date that cannot be read.
 const SOURCE_UNREADABLE: &str = "data_plan_end_unreadable";
 
+/// One readable plan end date.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DataPlanReading {
+    /// The IST day it was read on.
+    pub read_on: NaiveDate,
+    /// The plan's end date. Dhan's clock time is dropped, so the plan can stop
+    /// during this day.
+    pub ends_on: NaiveDate,
+}
+
+impl DataPlanReading {
+    /// Days from the reading to the plan's end date; negative once it is over.
+    #[must_use]
+    pub fn days_left(self) -> i64 {
+        (self.ends_on - self.read_on).num_days()
+    }
+}
+
+type Readings = watch::Sender<Option<DataPlanReading>>;
+
+/// The newest readable date, `None` until one is read.
+static READINGS: LazyLock<Readings> = LazyLock::new(|| watch::Sender::new(None));
+
+/// Every readable plan end date from now on. The newest one read earlier is
+/// already in the receiver.
+#[must_use]
+pub fn subscribe_data_plan_readings() -> watch::Receiver<Option<DataPlanReading>> {
+    READINGS.subscribe()
+}
+
 /// Reads one `dataValidity` value against the IST calendar date.
 pub(crate) fn note_data_plan_validity(raw: &str) {
     let today = Utc::now().with_timezone(&ist_offset()).date_naive();
-    note_on(raw, today, &LATCH);
+    note_on(raw, today, &LATCH, &READINGS);
 }
 
 /// Returns the `source` of the line it logged, `None` when it logged nothing.
-fn note_on(raw: &str, today: NaiveDate, latch: &DailyLatch) -> Option<&'static str> {
+fn note_on(
+    raw: &str,
+    today: NaiveDate,
+    latch: &DailyLatch,
+    readings: &Readings,
+) -> Option<&'static str> {
     let day = i64::from(today.num_days_from_ce());
     let Some(ends_on) = parse_data_validity(raw) else {
         if latch.unreadable.swap(day, Ordering::Relaxed) == day {
@@ -75,7 +115,12 @@ fn note_on(raw: &str, today: NaiveDate, latch: &DailyLatch) -> Option<&'static s
         );
         return Some(SOURCE_UNREADABLE);
     };
-    let days_left = (ends_on - today).num_days();
+    let reading = DataPlanReading {
+        read_on: today,
+        ends_on,
+    };
+    readings.send_replace(Some(reading));
+    let days_left = reading.days_left();
     metrics::gauge!("tv_dhan_data_plan_days_left").set(days_left as f64);
     if days_left > DATA_PLAN_WARN_DAYS || latch.ending.swap(day, Ordering::Relaxed) == day {
         return None;
@@ -119,6 +164,10 @@ mod tests {
 
     fn day(year: i32, month: u32, date: u32) -> NaiveDate {
         NaiveDate::from_ymd_opt(year, month, date).unwrap()
+    }
+
+    fn note(raw: &str, today: NaiveDate, latch: &DailyLatch) -> Option<&'static str> {
+        note_on(raw, today, latch, &watch::Sender::new(None))
     }
 
     #[test]
@@ -169,7 +218,7 @@ mod tests {
             (day(2026, 12, 31), Some(SOURCE_ENDING), "the last day"),
             (day(2027, 1, 2), Some(SOURCE_ENDING), "already over"),
         ] {
-            assert_eq!(note_on(raw, today, &latch), logged, "{why}");
+            assert_eq!(note(raw, today, &latch), logged, "{why}");
         }
     }
 
@@ -177,9 +226,9 @@ mod tests {
     fn test_note_on_unreadable_value_never_hides_a_later_readable_one() {
         let latch = DailyLatch::new();
         let today = day(2026, 12, 30);
-        assert_eq!(note_on("", today, &latch), Some(SOURCE_UNREADABLE));
-        assert_eq!(note_on("NA", today, &latch), None);
-        assert_eq!(note_on("31/12/2026", today, &latch), Some(SOURCE_ENDING));
+        assert_eq!(note("", today, &latch), Some(SOURCE_UNREADABLE));
+        assert_eq!(note("NA", today, &latch), None);
+        assert_eq!(note("31/12/2026", today, &latch), Some(SOURCE_ENDING));
     }
 
     #[test]
@@ -188,13 +237,60 @@ mod tests {
         let latch = DailyLatch::new();
         let days_left = || totals.gauge("tv_dhan_data_plan_days_left");
         metrics::with_local_recorder(&totals, || {
-            note_on("NA", day(2027, 1, 2), &latch);
+            note("NA", day(2027, 1, 2), &latch);
             assert_eq!(days_left(), None, "never read: no value, not 0");
-            note_on("31/12/2026", day(2027, 1, 2), &latch);
+            note("31/12/2026", day(2027, 1, 2), &latch);
             assert_eq!(days_left(), Some(-2.0));
-            note_on("NA", day(2027, 1, 3), &latch);
+            note("NA", day(2027, 1, 3), &latch);
             assert_eq!(days_left(), Some(-2.0));
         });
+    }
+
+    /// Only a readable date is handed on, and the same date read again is a
+    /// new reading (the day's message may still be owed).
+    #[test]
+    fn test_note_on_hands_on_every_readable_date_and_no_unreadable_one() {
+        let latch = DailyLatch::new();
+        let (sender, mut readings) = watch::channel(None);
+        let today = day(2026, 12, 27);
+        for unreadable in ["", "NA", "0001-01-01 00:00:00.0"] {
+            note_on(unreadable, today, &latch, &sender);
+            assert!(!readings.has_changed().unwrap(), "{unreadable}");
+        }
+        for _ in 0..2 {
+            note_on("31/12/2026", today, &latch, &sender);
+            assert!(readings.has_changed().unwrap());
+            let held = *readings.borrow_and_update();
+            let reading = held.unwrap();
+            assert_eq!(reading.ends_on, day(2026, 12, 31));
+            assert_eq!(reading.days_left(), 4);
+        }
+        note_on("NA", today, &latch, &sender);
+        assert!(!readings.has_changed().unwrap());
+    }
+
+    #[test]
+    fn test_days_left_counts_calendar_days_and_goes_negative() {
+        for (read_on, expected) in [
+            (day(2026, 12, 17), 14),
+            (day(2026, 12, 31), 0),
+            (day(2027, 1, 5), -5),
+        ] {
+            let reading = DataPlanReading {
+                read_on,
+                ends_on: day(2026, 12, 31),
+            };
+            assert_eq!(reading.days_left(), expected);
+        }
+    }
+
+    #[test]
+    fn test_note_data_plan_validity_reaches_subscribe_data_plan_readings() {
+        // Other tests of this process publish too, so only presence is judged;
+        // the value handed on is pinned by the `note_on` test above.
+        note_data_plan_validity("2099-01-31 09:37:52.0");
+        let held = *subscribe_data_plan_readings().borrow();
+        assert!(held.is_some(), "the newest reading is already held");
     }
 
     #[test]

@@ -108,14 +108,20 @@ impl Fixture {
     ) -> Outcome {
         let stdout = self.0.join("stdout");
         let stderr = self.0.join("stderr");
-        let script = if self.0.join("outer-mode").exists() {
+        let outer = self.0.join("outer-mode").exists();
+        let script = if outer {
             outer_recovery_script()
         } else {
             recovery_script()
         };
         let mut command = Command::new("bash");
+        command.args(["--noprofile", "--norc", "-p"]);
+        if outer {
+            // GitHub runs a `run:` step with `bash -e`.
+            command.arg("-e");
+        }
         command
-            .args(["--noprofile", "--norc", "-p", "-c", &script])
+            .args(["-c", &script])
             .current_dir(&self.0)
             .env("FIXTURE", &self.0)
             .env("IID", "i-owned-fixture")
@@ -321,22 +327,27 @@ fn emergency_recovery_disk_refusal_leaves_services_completely_untouched() {
 }
 
 impl Fixture {
-    fn outer(&self, first_restore_fails: bool) {
-        fs::write(
-            self.0.join("outer-mode"),
-            if first_restore_fails {
-                "fail-first"
-            } else {
-                "normal"
-            },
-        )
-        .unwrap();
+    /// `mode`: `normal`, `fail-first` (the first run cannot restore the unit),
+    /// `ssh-refused-first` (sshd not up yet) or `key-refused-first` (one failed
+    /// key push).
+    fn outer(&self, mode: &str) {
+        fs::write(self.0.join("outer-mode"), mode).unwrap();
         fs::write(self.0.join("recover.sh"), recovery_script()).unwrap();
-        self.script("aws", "[ \"$1 $2\" = 'ec2-instance-connect send-ssh-public-key' ] || exit 99; printf '{\"Success\": true}\\n'\n");
+        self.script(
+            "aws",
+            r#"
+[ "$1 $2" = 'ec2-instance-connect send-ssh-public-key' ] || exit 99
+if [ "$(cat "$FIXTURE/outer-mode")" = key-refused-first ] && [ ! -f "$FIXTURE/key-refused" ]; then
+  : > "$FIXTURE/key-refused"; echo ThrottlingException; exit 254
+fi
+printf '{"Success": true}\n'
+"#,
+        );
         self.script("ssh-keygen", ": > eic_key; : > eic_key.pub\n");
         self.script("ssh", r#"
 count=0; [ ! -f "$FIXTURE/ssh-attempts" ] || read -r count < "$FIXTURE/ssh-attempts"
 count=$((count+1)); printf '%s\n' "$count" > "$FIXTURE/ssh-attempts"
+if [ "$count" = 1 ] && [ "$(cat "$FIXTURE/outer-mode")" = ssh-refused-first ]; then exit 255; fi
 if [ "$count" = 1 ] && [ "$(cat "$FIXTURE/outer-mode")" = fail-first ]; then export RECOVERY_ENABLE_MODE=fail; else export RECOVERY_ENABLE_MODE=ok; fi
 exec /bin/bash --noprofile --norc -p -s
 "#);
@@ -346,7 +357,7 @@ exec /bin/bash --noprofile --norc -p -s
 #[test]
 fn emergency_recovery_outer_retry_cannot_rebase_a_failed_restore_onto_disabled() {
     let fixture = Fixture::new("enabled");
-    fixture.outer(true);
+    fixture.outer("fail-first");
     let out = fixture.run("0", "none", "ok", "ok", "95");
     let attempts: usize = fs::read_to_string(fixture.0.join("ssh-attempts"))
         .unwrap()
@@ -364,7 +375,7 @@ fn emergency_recovery_outer_retry_cannot_rebase_a_failed_restore_onto_disabled()
 #[test]
 fn emergency_recovery_outer_success_preserves_enabled_without_retry_or_start() {
     let fixture = Fixture::new("enabled");
-    fixture.outer(false);
+    fixture.outer("normal");
     let out = fixture.run("0", "none", "ok", "ok", "95");
     assert_eq!(out.code, Some(0));
     assert_eq!(out.state, "enabled");
@@ -372,4 +383,24 @@ fn emergency_recovery_outer_success_preserves_enabled_without_retry_or_start() {
         fs::read_to_string(fixture.0.join("ssh-attempts")).unwrap(),
         "1\n"
     );
+}
+
+#[test]
+fn test_regression_emergency_recovery_retries_a_refused_connection_and_a_failed_key_push() {
+    for (mode, attempts, retry_line) in [
+        ("ssh-refused-first", "2\n", "retrying in 15s"),
+        ("key-refused-first", "1\n", "send-ssh-public-key failed"),
+    ] {
+        let fixture = Fixture::new("enabled");
+        fixture.outer(mode);
+        let out = fixture.run("0", "none", "ok", "ok", "95");
+        assert_eq!(out.code, Some(0), "{mode}: {}", out.output);
+        assert_eq!(out.state, "enabled", "{mode}");
+        assert!(out.output.contains(retry_line), "{mode}: {}", out.output);
+        assert_eq!(
+            fs::read_to_string(fixture.0.join("ssh-attempts")).unwrap(),
+            attempts,
+            "{mode}"
+        );
+    }
 }

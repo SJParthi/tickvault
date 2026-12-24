@@ -482,6 +482,33 @@ fn guarantees_in_a_tree_with_a_tracked_interpreted_file_reports_it_broken() {
 }
 
 #[test]
+fn test_regression_guaranteed_rows_break_in_a_tree_without_their_proof() {
+    // Until 2026-12-24 these rows were fixed text: they read GUARANTEED in any
+    // tree, this one-file tree included.
+    let dir = git_repo_with(&[("a.rs", "fn main() {}\n")]);
+    let out = run(GUARANTEES, &[], dir.path());
+    assert_eq!(out.status.code(), Some(1));
+    let text = stdout(&out);
+    for what in [
+        "Rust spawn literals",
+        "Build toolchain surface",
+        "node-family invocations",
+        "Tick packet decode (hot path)",
+        "Instrument lookup (live tick path)",
+        "Uniqueness + dedup",
+        "Composite key where an id is keyed",
+        "CI workflows",
+        "Unattended schedules",
+        "Coverage floors",
+        "Written runbooks",
+        "Distinct runbook destinations",
+    ] {
+        let r = row(&text, what);
+        assert!(r.contains("** BROKEN **"), "{r}");
+    }
+}
+
+#[test]
 fn guarantees_interpreted_row_holds_when_only_rust_is_tracked() {
     // The same tiny tree without the `.py` file: the language row goes back
     // to GUARANTEED with 0 files, so the row measures and does not just
@@ -721,6 +748,23 @@ fn smoke_fails_on_unparseable_config() {
     assert!(!out.status.success());
     let err = stderr(&out);
     assert!(err.contains("[1/5] config file exists"), "{err}");
+    assert!(err.contains("SMOKE FAIL: config parse failed"), "{err}");
+    assert!(!err.contains("[2/5]"), "must stop before step 2 reports");
+}
+
+/// The gate used to read base.toml alone, so a broken production.toml passed
+/// it and then stopped the app on every start (2026-12-24).
+#[test]
+fn smoke_fails_on_a_broken_production_file() {
+    let dir = smoke_dir(&base_toml());
+    std::fs::write(
+        dir.path().join("config/production.toml"),
+        "[strategy]\ndry_run = \"yes\"\n",
+    )
+    .expect("write production config");
+    let out = run(SMOKE, &[], dir.path());
+    assert!(!out.status.success());
+    let err = stderr(&out);
     assert!(err.contains("SMOKE FAIL: config parse failed"), "{err}");
     assert!(!err.contains("[2/5]"), "must stop before step 2 reports");
 }

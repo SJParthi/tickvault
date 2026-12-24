@@ -856,6 +856,8 @@ pub(crate) fn pass_counters() -> &'static DrainCounters {
             refused_timestamp: noop(),
             refused_slot: noop(),
             refused_session: noop(),
+            refused_stale_day: noop(),
+            refused_future_day: noop(),
             seals_emitted: noop(),
             seals_dropped: noop(),
             seals_rescued: noop(),
@@ -1582,8 +1584,8 @@ enum QuiescedFlush {
 /// rescue spill. So the archiver's 120 s `archive_quiesce_wait_secs` CAN
 /// still run out on a slow QuestDB (always possible for a level batch).
 /// The PASS, in turn, waits once per committing flush behind at most one
-/// archived partition (export, upload, verify, drop; the upload has no
-/// bound), where it used to wait once per bucket; the wait is added to
+/// archived partition (export, upload, verify, drop; the S3 client stops one
+/// upload at 900 s), where it used to wait once per bucket; the wait is added to
 /// `quiesce_wait` and logged with the pass summary. Pass's own OS thread,
 /// never an async one. Cold, once per flush.
 fn flush_quiesced(

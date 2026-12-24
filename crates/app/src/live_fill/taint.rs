@@ -231,7 +231,7 @@ pub fn in_session_ns(ist_ns: i64) -> bool {
     (SESSION_OPEN_SOD..SESSION_CLOSE_SOD).contains(&sod)
 }
 
-/// Whether `ist_ns` lies in 09:15:00-15:40:00 of its day: the stretch the
+/// Whether `ist_ns` lies in 09:15:00 to `FEED_WATCH_CLOSE_SOD` of its day: the stretch the
 /// feed-gap watch is armed, up to the end of F&O trading, so a held order
 /// filling on seconds after the 15:30 strategy close still sees a stall
 /// (LF-6b review round 2, finding 4). O(1).
@@ -317,7 +317,7 @@ impl StreamWatch {
     }
 
     /// One received tick: taints the stretch a drop or a feed gap could have
-    /// touched. `in_session` gates the feed-gap check (09:15-15:40, see
+    /// touched. `in_session` gates the feed-gap check (09:15 to the F&O close, see
     /// [`in_feed_watch_ns`]). O(1).
     pub fn on_tick(
         &mut self,
@@ -543,7 +543,7 @@ mod tests {
     }
 
     /// LF-6b review round 2, finding 4: the feed-gap watch is armed from
-    /// 09:15:00 to 15:40:00 (the end of F&O trading), past the 15:30 strategy
+    /// 09:15:00 to `FEED_WATCH_CLOSE_SOD` (the end of F&O trading), past the 15:30 strategy
     /// close, and a stall at 15:30:20 is tainted by a pass.
     #[test]
     fn test_in_feed_watch_ns_runs_to_the_end_of_fo_trading() {

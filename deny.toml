@@ -84,6 +84,14 @@ allow = [
 ]
 # GPL/AGPL/copyleft licenses are denied by default (not in allow list).
 
+# 2026-12-24: brutex's `greeks` crate is the owner's own code. It is
+# `publish = false` and says `license = "UNLICENSED"`, which is not an SPDX
+# licence, so cargo-deny would refuse it. This skips the licence check for
+# crates marked `publish = false` only. cargo refuses to publish such a crate,
+# so every crates.io dependency is still held to the `allow` list above; which
+# git repository may supply one is decided by [sources] below.
+private = { ignore = true }
+
 # 2026-12-07 (Wave-16): removed `[[licenses.clarify]]` for `ring` after
 # `questdb-rs 7.3.0` switched from `ring-crypto` to `aws-lc-crypto`,
 # removing `ring` (and `getrandom 0.2.x`) from both `[graph].targets`.
@@ -159,12 +167,13 @@ allow-registry = [
     "https://github.com/rust-lang/crates.io-index",
     "sparse+https://index.crates.io/",
 ]
-# No git dependencies. The sole entry was SJParthi/bruteX for the `trading-core`
-# dev-dep, removed 2026-08-07 (its pinned rev was force-pushed away upstream and
-# the package exists on no bruteX branch — see root Cargo.toml). The empty list
-# with unknown-git = "deny" above now means: NO git dependency may be added
-# without a deliberate edit here, which is the stronger posture.
-allow-git = []
+# One git source, nothing wider (owner 2026-12-24, "Yes to all three";
+# `brutex-strategy-host-2026-10-29.md` section 3.1): brutex's own shared tools.
+# `required-git-spec` refuses a branch, a tag or a bare URL: only an exact
+# commit passes. crates/common/tests/brutex_pin_guard.rs also holds every
+# brutex crate to the SAME commit.
+required-git-spec = "rev"
+allow-git = ["https://github.com/SJParthi/brutex"]
 
 # (The two trading-core licence clarify/exception entries were removed with the
 #  dependency. cargo-deny errors on a clarify/exception for a crate absent from

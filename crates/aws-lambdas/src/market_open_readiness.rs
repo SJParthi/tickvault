@@ -12,10 +12,11 @@
 //! 08:45 cron) HEALS (it holds ec2:StartInstances; this one deliberately
 //! does not).
 //!
-//! Honest residual: the SNS publish path RAISES on failure so a broken
-//! page feeds AWS/Lambda Errors -> the readiness-errors alarm ->
-//! tv_alerts. A TOTAL SNS outage silences both legs — outside the
-//! envelope, stated here.
+//! Honest residual: the SNS publish path RAISES on failure, so a broken
+//! page is a failed invocation and a LAMBDA-NOTIFY-01 log line. NO alarm
+//! watches this function: its -errors and -not-invoked alarms were removed
+//! 2026-11-11 (operator Quote 53). The backstops are the
+//! boot-heartbeat-missing alarm from 08:50 IST and the 09:20 liveness alarm.
 //!
 //! Environment variables (set by Terraform — unchanged from the legacy runtime):
 //!   EC2_INSTANCE_ID       — the tv-app instance to check
@@ -410,9 +411,9 @@ async fn boot_metric_seen(
 /// Legacy parity: `lambda_handler`.
 ///
 /// UNPROVEN until deploy: the live EC2/CloudWatch/SNS legs run only in a
-/// real Lambda. A failed publish PROPAGATES (`?`) so the invocation error
-/// feeds AWS/Lambda Errors → the readiness-errors alarm → tv_alerts —
-/// the legacy re-raise semantics (the pager must never die silently).
+/// real Lambda. A failed publish PROPAGATES (`?`), so the invocation fails
+/// and is logged. No alarm watches that failure (see the module header);
+/// boot-heartbeat-missing at 08:50 IST is the backstop.
 pub async fn handle(event: Value) -> Result<Value, Error> {
     let instance_id = std::env::var("EC2_INSTANCE_ID").unwrap_or_default();
     let topic_arn = std::env::var("ALERTS_TOPIC_ARN").unwrap_or_default();
@@ -453,7 +454,7 @@ pub async fn handle(event: Value) -> Result<Value, Error> {
             let topic_arn = topic_arn.clone();
             async move {
                 // Legacy parity: `_publish` — subject truncated at 99
-                // chars; on failure log + RAISE so the Errors alarm pages.
+                // chars; on failure log + RAISE (a failed invocation).
                 let subject_capped: String = subject.chars().take(99).collect();
                 sns.publish()
                     .topic_arn(&topic_arn)
@@ -463,7 +464,7 @@ pub async fn handle(event: Value) -> Result<Value, Error> {
                     .await
                     .map(|_| ())
                     .map_err(|e| {
-                        error!(code = "LAMBDA-NOTIFY-01", error = %e, "sns publish FAILED - raising so the Errors alarm pages");
+                        error!(code = "LAMBDA-NOTIFY-01", error = %e, "sns publish FAILED - this page was not sent and no alarm watches this function; boot-heartbeat-missing at 08:50 IST is the backstop");
                         e.to_string()
                     })
             }
@@ -788,9 +789,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_sns_publish_failure_propagates() {
-        // The pager must never die silently: a failed publish RAISES so
-        // the invocation error feeds AWS/Lambda Errors → the
-        // readiness-errors alarm.
+        // The pager must never die silently: a failed publish RAISES, so
+        // the invocation is recorded as failed.
         let sns = FakeSns::new(true);
         let err = run_with(
             json!({"mode": "readiness"}),

@@ -1,6 +1,13 @@
 //! What depth-200 SHOULD be holding, published from the drain and read by the
 //! per-minute steering loop.
 //!
+//! **⚠ NOTHING PUBLISHES IT TODAY (since 2026-10-22, plan item 62).** The
+//! ranking and its publish call went with `top_volume`; every `publish` below
+//! is in a test. With the depth sockets switched on, `latest()` stays `None`,
+//! so the steering loop holds the boot dial all session and never swaps. A
+//! new ranking needs a fresh dated owner quote first (see `option_rank`). The
+//! text below describes the seam as it was built.
+//!
 //! # Why this exists (2026-09-08)
 //!
 //! The operator's 2026-09-06 lock

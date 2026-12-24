@@ -3,6 +3,15 @@
 > **Trigger:** Telegram alert `[LOW] WebSocket N/5 disconnected [off-hours,
 > auto-reconnecting]`.
 > **Shipped:** 2026-04-22, commit `996b0cc`.
+>
+> **⚠ CORRECTED 2026-12-24 — these messages are no longer sent.** Nothing in the
+> app sends the LOW off-hours message, the HIGH `WebSocketDisconnected` or
+> `ReconnectionExhausted` for a market-data socket; the code that did was
+> deleted on 2026-07-13. No message does NOT mean no drop. A single drop that
+> reconnects is only in the `ws_event_audit` table and on
+> `tv_dhan_ws_reconnect_total`. A socket that parks pages through
+> `tv-<env>-dhan-socket-parked`, and a feed with no live socket through
+> `tv-<env>-ws-no-alive-connections`. The rest of this page is history.
 
 ## What the alert means
 

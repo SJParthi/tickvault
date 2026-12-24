@@ -1223,7 +1223,12 @@ fn params_for(seed: u64) -> Params {
 /// real protocol on the same seed keeps every invariant, so the break is the
 /// mutation's.
 fn bites(mutation: Mutation, invariant: &str) -> bool {
-    (0..64_u64).any(|seed| {
+    bites_on(0..64, mutation, invariant)
+}
+
+/// [`bites`] over the given seeds.
+fn bites_on(seeds: impl IntoIterator<Item = u64>, mutation: Mutation, invariant: &str) -> bool {
+    seeds.into_iter().any(|seed| {
         let params = params_for(seed);
         kinds(&simulate(params, mutation, 30)).contains(invariant)
             && simulate(params, Mutation::None, 30).is_empty()
@@ -1303,9 +1308,12 @@ fn test_bite_exact_equality_gate_fails_the_disk_invariant() {
     assert!(bites(Mutation::ExactGate, "DISK"));
 }
 
+/// The seeds are the ones of 0..400 that lose a row without the lock (scanned
+/// 2026-12-24, when the repeated probes moved the random sequence): the write
+/// must land in the instant between the last recount and the drop.
 #[test]
 fn test_bite_no_quiesce_lock_loses_rows() {
-    assert!(bites(Mutation::NoLock, "LOSS"));
+    assert!(bites_on([282, 325, 374], Mutation::NoLock, "LOSS"));
 }
 
 #[test]

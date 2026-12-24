@@ -156,6 +156,17 @@ fn the_hard_stop_guard_receives_the_sessions() {
     assert!(tf.contains("MUHURAT_SESSIONS = local.muhurat_sessions_env"));
 }
 
+/// The portal's stop and restart buttons are held all of a Muhurat date.
+#[test]
+fn the_operator_portal_receives_the_sessions_and_holds_that_date() {
+    let tf = code_only(&read("deploy/aws/terraform/operator-control-lambda.tf"));
+    assert!(tf.contains("MUHURAT_SESSIONS = local.muhurat_sessions_env"));
+    let portal = code_only(&read("crates/aws-lambdas/src/operator_control.rs"));
+    assert!(portal.contains(
+        "is_capture_window(now) || crate::muhurat_window::is_muhurat_date_raw(now, &muhurat)"
+    ));
+}
+
 #[test]
 fn curfew_and_hard_stop_guard_treat_the_window_as_in_hours() {
     let watchdog = code_only(&read("crates/aws-lambdas/src/start_watchdog.rs"));

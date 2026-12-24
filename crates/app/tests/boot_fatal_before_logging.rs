@@ -145,3 +145,54 @@ fn test_regression_every_exit_before_logging_records_its_reason() {
         from = at;
     }
 }
+
+/// Every line boot writes before the log subscriber is up is held and written
+/// after it. Until 2026-12-24 they were lost, the coded `boot_replay_failed`
+/// line its runbook calls a page among them.
+#[test]
+fn test_regression_early_lines_are_held_from_the_config_load_to_the_subscriber() {
+    let main = include_str!("../src/main.rs");
+    let at = |needle: &str| {
+        assert_eq!(main.matches(needle).count(), 1, "`{needle}` appears once");
+        main.find(needle).unwrap_or_default()
+    };
+    let order = [
+        at("std::panic::set_hook("),
+        at("boot_log_capture::start_early_log()"),
+        at("tickvault_app::boot_helpers::layered_config_figment(&config_env)"),
+        at("source = \"boot_replay_failed\""),
+        at("early_log.stop_early_log()"),
+        at("    tracing_subscriber::registry()"),
+        at("        .init();"),
+        at("early_lines.write_early_lines()"),
+        at("wal_unapplied_ranges::log_boot_fold_summary()"),
+    ];
+    assert!(order.is_sorted(), "boot order changed: {order:?}");
+}
+
+/// A page sent right before a refusal, and the coded line naming it, must
+/// leave before the process ends.
+#[test]
+fn test_regression_a_refused_boot_waits_for_its_page_and_its_log_lines() {
+    let main = include_str!("../src/main.rs");
+    let page = main
+        .find("notifier.notify(NotificationEvent::BootClockSkewExceeded {")
+        .expect("the clock refusal pages");
+    let wait = page
+        + main[page..]
+            .find("boot_fatal::send_alerts_before_refusing_boot(&notifier).await;")
+            .expect("and waits for the page");
+    let refuse = page
+        + main[page..]
+            .find("return Err(anyhow::anyhow!(")
+            .expect("then refuses");
+    assert!(wait < refuse);
+    let ended = main
+        .find("runtime.block_on(async_main())")
+        .expect("main runs the boot");
+    let flush = main
+        .find("boot_fatal::flush_logs_after_failed_boot(")
+        .expect("main flushes the log threads");
+    let leak = main.find("std::mem::forget(runtime);").expect("the leak");
+    assert!(ended < flush && flush < leak);
+}

@@ -32,7 +32,7 @@ use tickvault_common::constants::{
 };
 use tickvault_common::error_code::ErrorCode;
 use tickvault_common::types::ExchangeSegment;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 use super::{
     ConnEvent, ConnectionSupervisor, DhanFeedSocket, DrainThrottle, FrameSink, SubscribeGuard,
@@ -425,16 +425,15 @@ fn answer_cas(ack: Option<tokio::sync::oneshot::Sender<CasOutcome>>, outcome: Ca
 }
 
 /// Reconciles `cas_overlay.active` after a partial wire timeout when the socket
-/// stayed open (`run.decided.is_none() && run.timed_out`): keeps batches that
-/// landed plus the single in-flight batch so 15:41 unsubscribe cleans it up,
-/// and drops unsent tail batches.
+/// stayed open (`run.decided.is_none() && run.timed_out`): keeps the `on_wire`
+/// instruments handed to the writer (landed, or still in flight) so 15:41
+/// unsubscribe cleans them up, and drops the tail never sent.
 ///
 /// Crucially preserves `armed_for_804_until` even when `sent == 0` so a
 /// delayed `804`/`806` disconnect frame read milliseconds later on the receive
 /// buffer still trips the circuit breaker.
-fn reconcile_partial_cas_overlay(cas_overlay: &mut CasOverlayState, sent: usize, total: usize) {
-    let keep = sent.saturating_add(SUBSCRIPTION_BATCH_SIZE).min(total);
-    cas_overlay.active.truncate(keep);
+fn reconcile_partial_cas_overlay(cas_overlay: &mut CasOverlayState, on_wire: usize) {
+    cas_overlay.active.truncate(on_wire);
     publish_overlay_live_len(cas_overlay.active.len());
 }
 
@@ -446,7 +445,11 @@ enum CasWireOp {
 }
 
 struct CasBatchRun {
+    /// Instruments whose write the writer acknowledged.
     sent: usize,
+    /// `sent` plus the batches whose write timed out: the writer still owns
+    /// those, so they can land later.
+    on_wire: usize,
     failed: bool,
     timed_out: bool,
     decided: Option<SupervisorAction>,
@@ -473,6 +476,7 @@ where
         if tokio::time::Instant::now() >= deadline {
             return CasBatchRun {
                 sent,
+                on_wire: sent,
                 failed: true,
                 timed_out: true,
                 decided: None,
@@ -488,6 +492,7 @@ where
         if let Some(decided) = wait.socket_decision {
             return CasBatchRun {
                 sent,
+                on_wire: sent,
                 failed: true,
                 timed_out: false,
                 decided: Some(decided),
@@ -500,6 +505,7 @@ where
             Ok(Err(_)) => {
                 return CasBatchRun {
                     sent,
+                    on_wire: sent,
                     failed: true,
                     timed_out: false,
                     decided: None,
@@ -508,6 +514,7 @@ where
             Err(_) => {
                 return CasBatchRun {
                     sent,
+                    on_wire: sent.saturating_add(chunk.len()),
                     failed: true,
                     timed_out: true,
                     decided: None,
@@ -521,6 +528,7 @@ where
             {
                 return CasBatchRun {
                     sent,
+                    on_wire: sent,
                     failed: true,
                     timed_out: false,
                     decided: Some(decided),
@@ -530,9 +538,86 @@ where
     }
     CasBatchRun {
         sent,
+        on_wire: sent,
         failed: false,
         timed_out: false,
         decided: None,
+    }
+}
+
+/// Subscribes `instruments`, and when the wire budget runs out on a socket
+/// that stayed open, sends the tail that never reached the writer ONCE more
+/// under a fresh budget (2026-12-24). Until then one slow write left that tail
+/// without closing-auction data for the day: nothing kept it, and the
+/// scheduler's own retry covers only a cap refusal.
+///
+/// At most `2 * TOPUP_WIRE_BUDGET` (10 s), inside the scheduler's 20 s answer
+/// wait, and the socket is read throughout. No second pass after `expires_at`,
+/// after a write error or on a socket whose fate a frame decided: those keep
+/// the full list for the reconnect replay.
+///
+/// The writer performs its jobs in order, so an acknowledged batch of the
+/// second pass proves the timed-out one before it was dealt with.
+async fn subscribe_cas_overlay<S, K>(
+    socket: &mut S,
+    supervisor: &mut ConnectionSupervisor,
+    sink: &K,
+    throttle: &mut DrainThrottle,
+    instruments: &[SubscribeInstrument],
+    now: tokio::time::Instant,
+    expires_at: Option<tokio::time::Instant>,
+) -> CasBatchRun
+where
+    S: DhanFeedSocket,
+    K: FrameSink + ?Sized,
+{
+    let first = send_cas_batches(
+        socket,
+        supervisor,
+        sink,
+        throttle,
+        CasWireOp::CasSubscribe,
+        instruments,
+        now + TOPUP_WIRE_BUDGET,
+    )
+    .await;
+    let tail = instruments.get(first.on_wire..).unwrap_or(&[]);
+    let retry_from = tokio::time::Instant::now();
+    if !first.timed_out
+        || first.decided.is_some()
+        || tail.is_empty()
+        || expires_at.is_none_or(|exp| retry_from >= exp)
+    {
+        return first;
+    }
+    warn!(
+        code = ErrorCode::CasCapture01Anomaly.code_str(),
+        stage = "cas_subscribe_tail_retry",
+        sent = first.sent,
+        tail = tail.len(),
+        "CAS-CAPTURE-01: CAS subscribe ran out of its wire budget on a live socket — sending \
+         the rest once more"
+    );
+    let second = send_cas_batches(
+        socket,
+        supervisor,
+        sink,
+        throttle,
+        CasWireOp::CasSubscribe,
+        tail,
+        retry_from + TOPUP_WIRE_BUDGET,
+    )
+    .await;
+    CasBatchRun {
+        sent: if second.sent > 0 {
+            first.on_wire.saturating_add(second.sent)
+        } else {
+            first.sent
+        },
+        on_wire: first.on_wire.saturating_add(second.on_wire),
+        failed: second.failed,
+        timed_out: second.timed_out,
+        decided: second.decided,
     }
 }
 
@@ -743,15 +828,14 @@ where
     cas_overlay.armed_for_804_until = Some(now + CAS_804_GRACE);
     cas_overlay.active = deduped;
 
-    let deadline = now + TOPUP_WIRE_BUDGET;
-    let run = send_cas_batches(
+    let run = subscribe_cas_overlay(
         socket,
         supervisor,
         sink,
         throttle,
-        CasWireOp::CasSubscribe,
         &cas_overlay.active,
-        deadline,
+        now,
+        cas_overlay.expires_at,
     )
     .await;
 
@@ -763,7 +847,7 @@ where
         // reconnect replays the full cohort via `replay_cas_overlay`.
         let mut out_decided = run.decided;
         if out_decided.is_none() && run.timed_out {
-            reconcile_partial_cas_overlay(cas_overlay, run.sent, total);
+            reconcile_partial_cas_overlay(cas_overlay, run.on_wire);
         } else {
             let decided = out_decided.unwrap_or_else(|| {
                 supervisor.on_event(ConnEvent::SubscribeFailed, std::time::Instant::now())
@@ -1136,21 +1220,20 @@ where
 
     let total = cas_overlay.active.len();
     cas_overlay.armed_for_804_until = Some(now + CAS_804_GRACE);
-    let deadline = now + TOPUP_WIRE_BUDGET;
-    let run = send_cas_batches(
+    let run = subscribe_cas_overlay(
         socket,
         supervisor,
         sink,
         throttle,
-        CasWireOp::CasSubscribe,
         &cas_overlay.active,
-        deadline,
+        now,
+        cas_overlay.expires_at,
     )
     .await;
     if run.failed {
         let mut out_decided = run.decided;
         if out_decided.is_none() && run.timed_out {
-            reconcile_partial_cas_overlay(cas_overlay, run.sent, total);
+            reconcile_partial_cas_overlay(cas_overlay, run.on_wire);
         } else {
             let decided = out_decided.unwrap_or_else(|| {
                 supervisor.on_event(ConnEvent::SubscribeFailed, std::time::Instant::now())
@@ -2333,8 +2416,9 @@ mod tests {
 
         // 2. Partial batch failure (1st chunk ok, 2nd chunk Err) truncates active to 100.
         // 2. Partial wire timeout (batch 1 lands, batch 2 times out) truncates active to 200
-        // (100 landed + 100 in-flight batch kept for 15:41 cleanup; 50 unsent tail dropped).
-        let cohort: Vec<SubscribeInstrument> = (1..=250)
+        // (100 landed + 100 in-flight batch kept for 15:41 cleanup), and the second pass over
+        // the tail times out too: its in-flight batch is kept, the last 50 never sent dropped.
+        let cohort: Vec<SubscribeInstrument> = (1..=350)
             .map(|id| SubscribeInstrument {
                 security_id: id,
                 segment: ExchangeSegment::NseEquity,
@@ -2343,6 +2427,7 @@ mod tests {
         {
             let mut s = state.lock().expect("lock");
             s.cas_sub_results.push_back(Some(Ok(())));
+            s.cas_sub_results.push_back(None);
             s.cas_sub_results.push_back(None);
         }
         let (tx1, rx1) = tokio::sync::oneshot::channel();
@@ -2364,14 +2449,14 @@ mod tests {
             rx1.await.expect("ack"),
             CasOutcome::WireFailed {
                 sent: 100,
-                total: 250,
+                total: 350,
                 timed_out: true,
             }
         );
         assert_eq!(
             overlay.active_len(),
-            200,
-            "partial wire timeout must keep landed + in-flight batch and drop unsent tail"
+            300,
+            "partial wire timeout must keep landed + in-flight batches and drop unsent tail"
         );
 
         // 3. Duplicate CasSubscribe while active is refused fail-closed.
@@ -2396,14 +2481,19 @@ mod tests {
             }
         );
 
-        // 4. replay_cas_overlay wire timeout on chunk 0 keeps in-flight chunk (100) and drops unsent tail.
-        overlay.active = (1..=150)
+        // 4. replay_cas_overlay wire timeout on chunk 0 and again on the second pass keeps
+        // both in-flight chunks (200) and drops the unsent tail.
+        overlay.active = (1..=250)
             .map(|id| SubscribeInstrument {
                 security_id: id,
                 segment: ExchangeSegment::NseEquity,
             })
             .collect();
-        state.lock().expect("lock").cas_sub_results.push_back(None);
+        {
+            let mut s = state.lock().expect("lock");
+            s.cas_sub_results.push_back(None);
+            s.cas_sub_results.push_back(None);
+        }
         let dec_replay = replay_cas_overlay(
             &mut sock,
             &mut sup,
@@ -2414,7 +2504,7 @@ mod tests {
         )
         .await;
         assert!(dec_replay.is_none());
-        assert_eq!(overlay.active_len(), 100);
+        assert_eq!(overlay.active_len(), 200);
 
         // 5. IDX_I restore (RequestCode 17) failure after 18 drop triggers SubscribeFailed redial!
         overlay.active = vec![idx13, eq];
@@ -2464,6 +2554,79 @@ mod tests {
         .await;
         assert!(run.failed && run.timed_out && run.sent == 0);
         assert_eq!(state.lock().expect("lock").calls.len(), before_calls);
+        reset_cas_aborted_session_day_for_test();
+    }
+
+    /// Until 2026-12-24 one stalled write cost every later instrument its
+    /// closing-auction data for the day.
+    #[tokio::test(start_paused = true)]
+    async fn test_regression_subscribe_cas_overlay_sends_the_unsent_tail_once_more() {
+        let _lock = CAS_ASYNC_LOCK.lock().await;
+        reset_cas_aborted_session_day_for_test();
+        let (mut sock, state) = MockCasSocket::new();
+        {
+            let mut s = state.lock().expect("lock");
+            s.cas_sub_results.push_back(Some(Ok(())));
+            s.cas_sub_results.push_back(None);
+        }
+        let mut sup = live_supervisor(DhanEndpointType::MainFeed);
+        let sink = DummySink;
+        let mut throttle = DrainThrottle::default();
+        let guard = main_guard(5);
+        let mut overlay = CasOverlayState::default();
+        let cohort: Vec<SubscribeInstrument> = (1..=400)
+            .map(|id| SubscribeInstrument {
+                security_id: id,
+                segment: ExchangeSegment::NseEquity,
+            })
+            .collect();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let decided = apply_cas_subscribe(
+            &mut sock,
+            &mut sup,
+            &sink,
+            &mut throttle,
+            &guard,
+            &mut overlay,
+            cohort.clone(),
+            tokio::time::Instant::now() + Duration::from_secs(600),
+            2026_1209,
+            Some(tx),
+        )
+        .await;
+        assert!(decided.is_none());
+        assert_eq!(
+            rx.await.expect("ack"),
+            CasOutcome::Applied { subscribed: 400 }
+        );
+        assert_eq!(overlay.active_len(), 400);
+        assert_eq!(
+            state.lock().expect("lock").calls,
+            vec![WireCall::CasSub(100); 4],
+            "each instrument is sent exactly once"
+        );
+
+        // No second pass once the window is over.
+        let (mut late, late_state) = MockCasSocket::new();
+        late_state
+            .lock()
+            .expect("lock")
+            .cas_sub_results
+            .push_back(None);
+        let now = tokio::time::Instant::now();
+        let run = subscribe_cas_overlay(
+            &mut late,
+            &mut sup,
+            &sink,
+            &mut throttle,
+            &cohort,
+            now,
+            Some(now + Duration::from_secs(1)),
+        )
+        .await;
+        assert!(run.timed_out);
+        assert_eq!((run.sent, run.on_wire), (0, 100));
+        assert_eq!(late_state.lock().expect("lock").calls.len(), 1);
         reset_cas_aborted_session_day_for_test();
     }
 

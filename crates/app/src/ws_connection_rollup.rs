@@ -555,6 +555,42 @@ pub fn now_secs_of_day_ist() -> u32 {
     u32::try_from(ist).unwrap_or(0)
 }
 
+/// Whether QuestDB has applied everything written to `feed_episode_audit`:
+/// 1 when it has, 0 while it lags or the table is suspended.
+const EPISODE_TABLE_APPLIED_SQL: &str = "select count() from wal_tables() \
+    where name = 'feed_episode_audit' and suspended = false and writerTxn = sequencerTxn";
+
+/// Most looks at [`EPISODE_TABLE_APPLIED_SQL`] in one attempt.
+const EPISODE_APPLIED_MAX_READS: u32 = 5;
+
+/// Wait between two of those looks.
+const EPISODE_APPLIED_POLL_SECS: u64 = 2;
+
+/// Waits (at most 8 s) until the episode rows this same run wrote seconds ago
+/// can be read back. An acknowledged row is in QuestDB's log, not yet in a
+/// SELECT, so an unwaited read answers validly without it and a day with a
+/// crash reads clean. `false` when the table is still behind after the last
+/// look, or when a look could not be read (that ends the wait at once).
+async fn wait_for_episode_rows_applied<F, Fut>(mut fetch: F) -> bool
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Option<String>>,
+{
+    for read in 1..=EPISODE_APPLIED_MAX_READS {
+        let applied = fetch()
+            .await
+            .and_then(|body| crate::feed_scoreboard_boot::parse_questdb_count(&body));
+        match applied {
+            Some(1) => return true,
+            Some(_) if read < EPISODE_APPLIED_MAX_READS => {
+                tokio::time::sleep(std::time::Duration::from_secs(EPISODE_APPLIED_POLL_SECS)).await;
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
 /// One rollup attempt's result.
 enum RollupOnce {
     /// Finished: the rows built (if any) and whether they landed.
@@ -765,6 +801,20 @@ async fn run_ws_connection_rollup_once(
     // fatal. Before the final attempt an unread episode table is retried
     // instead (plan PR AL-2), so the row is written whole when QuestDB
     // recovers in time.
+    let episodes_applied =
+        wait_for_episode_rows_applied(|| fetch(EPISODE_TABLE_APPLIED_SQL.to_string())).await;
+    if !episodes_applied {
+        if !final_attempt {
+            return RollupOnce::Retryable;
+        }
+        error!(
+            code = "SCOREBOARD-01",
+            stage = "ws_connection_rollup_episodes_not_applied",
+            "SCOREBOARD-01: feed_episode_audit is behind, suspended or its \
+             position could not be read, so today's incidents may be missing: \
+             ws_connection_daily rows are marked episodes_complete = false"
+        );
+    }
     let mut episodes_folded = 0_usize;
     let mut episodes_complete = false;
     let episode_body = fetch(episode_day_sql.to_string()).await;
@@ -775,7 +825,8 @@ async fn run_ws_connection_rollup_once(
         match fold_episode_rows_per_connection(&mut folded, &ep_body) {
             Some(n) => {
                 episodes_folded = n;
-                episodes_complete = true;
+                // A valid answer without the newest rows is not a full read.
+                episodes_complete = episodes_applied;
             }
             None => error!(
                 code = "SCOREBOARD-01",
@@ -891,6 +942,31 @@ async fn run_ws_connection_rollup_once(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The rollup read back rows written seconds earlier and called a valid
+    /// but older answer complete (2026-12-24).
+    #[tokio::test(start_paused = true)]
+    async fn test_regression_wait_for_episode_rows_applied_never_trusts_a_lagging_table() {
+        use std::cell::Cell;
+        let run = |answers: &'static [Option<i64>]| async move {
+            let reads = Cell::new(0_usize);
+            let applied = wait_for_episode_rows_applied(|| {
+                let at = reads.replace(reads.get() + 1);
+                let answer = answers.get(at).copied().flatten();
+                async move { answer.map(|n| format!("{{\"dataset\":[[{n}]]}}")) }
+            })
+            .await;
+            (applied, reads.get())
+        };
+        assert_eq!(run(&[Some(1)]).await, (true, 1));
+        assert_eq!(run(&[Some(0), Some(0), Some(1)]).await, (true, 3));
+        assert_eq!(run(&[Some(0); 9]).await, (false, 5));
+        assert_eq!(
+            run(&[None, Some(1)]).await,
+            (false, 1),
+            "unread is not applied"
+        );
+    }
 
     // ---- plan PR AL-2: bounded rollup retries ----
 

@@ -227,6 +227,24 @@ quote a field value) plus the same redacted excerpt. Logged at powers of two.
 Before this stage existed such a frame was filed as a non-order message at
 debug level. Triage is the same as below: compare the excerpt with
 `OrderUpdate` and fix the struct.
+**⚠ CHANGED 2026-12-24:** the first 100 such frames of a process are all
+logged with their excerpt, then powers of two (`unreadable_frames::excerpt_due`).
+The excerpt is the only copy of the frame: production wires no write-ahead log
+on this socket, so a skipped line was an order event with no text anywhere.
+
+**Three more triggers (added 2026-12-24).**
+- `stage = "binary_not_text"`: a binary frame that is not UTF-8 text. It is
+  dropped and counted on
+  `tv_order_update_frames_dropped_total{reason="binary"}`, same throttle. A
+  binary frame that IS text is now read like a text frame; before, both were
+  ignored with no count.
+- `stage = "frame_too_large"`: the socket refused a frame over 64 KiB and the
+  connection ended. The frame is lost, counted under `reason="too_large"`. The
+  parser's own 256 KiB check never saw it, so that count could not move.
+- A blank `OrderNo` or `Status` next to a real value in the other casing
+  (`"Status":"","status":"TRADED"`). The PascalCase key wins even when blank,
+  so the row is stored with the blank; the line and the hollow count now say
+  so, and the excerpt carries the real value.
 
 **The incident that created this code (2026-08-25).** The operator placed a
 manual super intraday order and asked why it was in no table. Two distinct

@@ -32,6 +32,8 @@
 //!   `from_wire_replay` / `from_by_*_replay` so WAL refold never double-counts
 //!   live CAS counters or clobbers `CAS_LAST_PACKET_UTC_SECS`.
 
+mod coverage;
+
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
@@ -71,6 +73,7 @@ use tickvault_storage::cas_session_audit_persistence::{
     write_or_queue_cas_session_audit_row,
 };
 
+use self::coverage::{DB_RECOUNT_MAX, DB_RECOUNT_PAUSE, OverlayCoverage, count_until_landed};
 use super::{LiveIngest, capture_seq_from_frame_seq, counters, shutdown_requested};
 
 /// Reserved slot headroom on MainFeed Socket 0 for the prioritized CAS cohort
@@ -594,7 +597,8 @@ pub const fn evaluate_cas_session_audit(
     (zero_packets, mismatch)
 }
 
-/// Pure `(verdict, reason)` classification persisted into QuestDB `cas_session_audit`. O(1).
+/// [`classify_cas_session_verdict_with_db`] for a database that holds every
+/// row: what the day reads when only its rows are left to check. O(1).
 #[must_use]
 pub const fn classify_cas_session_verdict(
     applied_subscribed: usize,
@@ -602,11 +606,21 @@ pub const fn classify_cas_session_verdict(
     abort_code: u16,
     delta: CasSessionDelta,
 ) -> (&'static str, &'static str) {
-    classify_cas_session_verdict_with_db(applied_subscribed, aborted_today, abort_code, delta, 1)
+    classify_cas_session_verdict_with_db(
+        applied_subscribed,
+        aborted_today,
+        abort_code,
+        delta,
+        i64::MAX,
+    )
 }
 
 /// Pure `(verdict, reason)` classification including QuestDB `cas_snapshots`
 /// `count()` cross-check and wire-drop-all detection (Wave-25). O(1).
+///
+/// `db_partial`: the table holds fewer rows for the day than this window
+/// staged. The rest are on disk (spill, fallback queue or frame log) or not
+/// applied yet. Until 2026-12-24 one row in the table was enough for `ok`.
 #[must_use]
 pub const fn classify_cas_session_verdict_with_db(
     applied_subscribed: usize,
@@ -654,6 +668,9 @@ pub const fn classify_cas_session_verdict_with_db(
     }
     if db_cas_rows < 0 {
         return ("db_unverified", "questdb_count_unavailable");
+    }
+    if db_cas_rows.unsigned_abs() < delta.rows_staged {
+        return ("db_partial", "rows_not_yet_in_db");
     }
     ("ok", "window_complete")
 }
@@ -989,6 +1006,7 @@ async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>, questdb: Q
                     (false, 0),
                     CasSessionDelta::default(),
                     Some((verdict, reason)),
+                    OverlayCoverage::default(),
                 )
                 .await;
                 completed_session_day_ist = s_day;
@@ -1054,6 +1072,7 @@ async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>, questdb: Q
                     (false, 0),
                     CasSessionDelta::default(),
                     Some(("socket_closed", reason)),
+                    OverlayCoverage::default(),
                 )
                 .await;
                 return;
@@ -1208,6 +1227,7 @@ async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>, questdb: Q
                 0,
                 (true, abort_code_pre),
                 delta,
+                OverlayCoverage::default(),
             )
             .await;
             completed_session_day_ist = sched.session_day_ist;
@@ -1222,12 +1242,14 @@ async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>, questdb: Q
         let mut applied_subscribed: usize = 0;
         let mut sent_subscribe = false;
         let mut pending_ack: Option<tokio::sync::oneshot::Receiver<CasOutcome>> = None;
+        let mut coverage = OverlayCoverage::default();
 
         // Send `CasSubscribe`, with one automatic adaptive re-trim retry if
         // Socket 0 returned `REASON_ABOVE_CAP` (after publishing authoritative
         // `guard.len()` into `SOCKET0_CONTINUOUS_LEN`).
         for attempt in 0..2_u8 {
             let requested_len = cohort.len();
+            coverage.requested = requested_len;
             let (ack_tx, mut ack_rx) = tokio::sync::oneshot::channel();
             let cmd = LiveSubscriptionCommand::CasSubscribe {
                 instruments: cohort,
@@ -1398,6 +1420,7 @@ async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>, questdb: Q
                                 (ab_today, ab_code_today),
                                 delta,
                                 override_v,
+                                coverage,
                             )
                             .await;
                             return;
@@ -1437,6 +1460,7 @@ async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>, questdb: Q
                         (ab_today, ab_code_today),
                         delta,
                         override_v,
+                        coverage,
                     )
                     .await;
                     return;
@@ -1459,6 +1483,7 @@ async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>, questdb: Q
         // promotion, and channel close).
         let mut aborted_mid_window = false;
         let mut late_above_cap_retried = false;
+        let mut last_look = tokio::time::Instant::now();
         loop {
             if let Some(ref mut rx) = pending_ack {
                 match rx.try_recv() {
@@ -1495,6 +1520,7 @@ async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>, questdb: Q
                                 let retry_cohort = std::mem::take(&mut retrimmed.instruments);
                                 selection = retrimmed;
                                 if !retry_cohort.is_empty() {
+                                    coverage.requested = retry_cohort.len();
                                     let (retry_tx, retry_rx) = tokio::sync::oneshot::channel();
                                     let retry_cmd = LiveSubscriptionCommand::CasSubscribe {
                                         instruments: retry_cohort,
@@ -1593,6 +1619,9 @@ async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>, questdb: Q
                     Some(start_snap.total_packets()),
                 );
             }
+            let look = tokio::time::Instant::now();
+            coverage.observe(live_len, look.duration_since(last_look));
+            last_look = look;
             if tx.is_closed() || cas_shutdown_requested() {
                 set_cas_window_state(false, 0, sched.session_day_ist);
                 let abort_code_today =
@@ -1631,6 +1660,7 @@ async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>, questdb: Q
                     (aborted_now == sched.session_day_ist, abort_code_today),
                     delta,
                     override_verdict,
+                    coverage,
                 )
                 .await;
                 return;
@@ -1773,6 +1803,7 @@ async fn run_cas_scheduler(tx: mpsc::Sender<LiveSubscriptionCommand>, questdb: Q
             applied_subscribed,
             (aborted_today, abort_code_today),
             delta,
+            coverage,
         )
         .await;
         info!(
@@ -1998,6 +2029,7 @@ async fn persist_daily_cas_audit(
     applied_subscribed: usize,
     abort_info: (bool, u16),
     delta: CasSessionDelta,
+    coverage: OverlayCoverage,
 ) -> i64 {
     persist_daily_cas_audit_with_verdict(
         questdb,
@@ -2007,6 +2039,7 @@ async fn persist_daily_cas_audit(
         abort_info,
         delta,
         None,
+        coverage,
     )
     .await
 }
@@ -2019,27 +2052,40 @@ async fn persist_daily_cas_audit_with_verdict(
     (aborted_today, abort_code): (bool, u16),
     delta: CasSessionDelta,
     override_verdict: Option<(&'static str, &'static str)>,
+    coverage: OverlayCoverage,
 ) -> i64 {
     let shutting_down = cas_shutdown_requested();
+    // Wait for the rows only when they are all that is left to check.
+    let judged = classify_cas_session_verdict(applied_subscribed, aborted_today, abort_code, delta);
+    let expected_rows = if override_verdict.is_none() && judged.0 == "ok" {
+        delta.rows_staged
+    } else {
+        0
+    };
     let mut chosen_verdict = "";
     let mut chosen_reason = "";
     let (db_cas_rows, outcome) = persist_cas_audit_with_shutdown_notify(
         shutting_down,
         CAS_AUDIT_SHUTDOWN_WRITE_TIMEOUT,
         wait_for_cas_shutdown(),
-        || query_db_cas_rows_for_day(questdb, ist_date_str),
+        || {
+            count_until_landed(expected_rows, DB_RECOUNT_PAUSE, DB_RECOUNT_MAX, move || {
+                query_db_cas_rows_for_day(questdb, ist_date_str)
+            })
+        },
         |db_cas_rows| {
             let now_ist_nanos =
                 CasSessionAuditRow::ist_nanos_from_utc_secs(chrono::Utc::now().timestamp());
             let day_ist_nanos = ist_midnight_nanos(session_date);
             let (verdict, reason) = override_verdict.unwrap_or_else(|| {
-                classify_cas_session_verdict_with_db(
+                let judged = classify_cas_session_verdict_with_db(
                     applied_subscribed,
                     aborted_today,
                     abort_code,
                     delta,
                     db_cas_rows,
-                )
+                );
+                coverage.refine(judged, applied_subscribed)
             });
             chosen_verdict = verdict;
             chosen_reason = reason;
@@ -2691,6 +2737,36 @@ mod tests {
             before.overlay_subscribed,
             before.session_day_ist,
         );
+    }
+
+    /// Regression: the receipt read `ok` with every row still on disk, and
+    /// with one row of many applied.
+    #[test]
+    fn test_regression_classify_cas_session_verdict_with_db_needs_every_staged_row() {
+        let spilled = CasSessionDelta {
+            stock_packets: 60_000,
+            rows_staged: 60_000,
+            rows_spilled: 60_000,
+            ..CasSessionDelta::default()
+        };
+        let encoded = CasSessionDelta {
+            rows_encoded: 60_000,
+            rows_spilled: 0,
+            ..spilled
+        };
+        let with_db =
+            |delta, rows| classify_cas_session_verdict_with_db(400, false, 0, delta, rows);
+        let partial = ("db_partial", "rows_not_yet_in_db");
+        assert_eq!(with_db(spilled, 0), partial);
+        assert_eq!(with_db(encoded, 1), partial);
+        assert_eq!(with_db(encoded, 59_999), partial);
+        assert_eq!(with_db(encoded, 0).0, "db_missing");
+        // A spill that has been replayed since is in the table; a restart
+        // that day leaves more rows than this process staged.
+        for landed in [60_000, 75_000] {
+            assert_eq!(with_db(spilled, landed), ("ok", "window_complete"));
+            assert_eq!(with_db(encoded, landed), ("ok", "window_complete"));
+        }
     }
 
     #[test]

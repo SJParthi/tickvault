@@ -1637,6 +1637,10 @@ reason, and is taken here.
 | `DEDUP_KEYS` | upsert-key count on `rest_spot_1m`, expected **4** | upsert-key count on `ticks`, expected **5** |
 | `REST_AUDIT` · `REST_LAT_HOUR` · `REST_LATENCY_SQL` | `rest_fetch_audit` | **REMOVED** — see below |
 
+*(⚠ CORRECTED 2026-12-24: `DEPTH_TODAY` now counts `market_depth_book`. Production has
+written depth there since 2026-10-10, so `market_depth` is no longer a live table and
+its count read 0 on a healthy day. One row there is one book side of one packet.)*
+
 **The field names MOVE with the queries** (`SPOT_TODAY` → `TICKS_TODAY`). A
 re-pointed query under its old name is the stale-name trap §12.8(a) and
 §12.9(a) each record: an operator reading "spot" would believe they were
@@ -2065,7 +2069,7 @@ Quote 2 rejects the alternative this session offered (gating S3 on the internal
 | Aspect | Locked value |
 |---|---|
 | What is held | the DAILY post-market archive leg's partitions of trading day D |
-| Held until | a `dhan_live_crossverify` day marker exists for D. A marker is written only on a MEASURED verdict (clean or diverged). A vacuous or failed run writes no marker |
+| Held until | a `dhan_live_crossverify` day marker exists for D. A marker is written only on a MEASURED verdict (clean or diverged). A vacuous or failed run writes no marker *(⚠ CORRECTED 2026-12-24: `partial` is measured too and writes the marker, as §12.15.9 records; what a run must also cover is in §12.15.14 and §12.15.18)* |
 | Non-trading day | treated as verified — there is nothing to compare |
 | Hold ceiling | `MAX_CROSSVERIFY_HOLD_DAYS`. Past it the partition archives anyway, with a loud coded error — the disk must never fill waiting on a check that cannot finish |
 | Disk-pressure leg | **NOT gated.** Losing the box to a full disk costs more than archiving an unverified day. It logs that it archived unverified data |
@@ -2150,6 +2154,7 @@ Given in DIRECT response to a list whose second item was: *"An after-close check
 - It checks the MAIN-FEED CANDLES of the depth-held contracts, not the depth books. Dhan publishes no historical depth record to compare against.
 - A thin option can have legitimate `missing_live` / `missing_rest` minutes; they are reported, not treated as divergence.
 - No live run has happened yet. The first session with this build is the measurement.
+- **⚠ ADDED 2026-12-24: this pass has had nothing to check since 2026-10-21.** Its scope is the contracts the depth sockets held, and the depth sockets are switched off (`websocket-connection-scope-lock.md`, 2026-10-21), so no option contract's 1-minute candles are compared with Dhan's record on any day. Until now the log said only that there were no contracts "today"; it now says the check is off. Feeding the pass from main-feed contracts instead changes the Scope row above and needs a dated owner quote here first.
 
 **What a PR that violates §12.15.6 looks like (REJECT):** lets the option pass affect the day marker or the retry verdict; appends a daily row from the option pass; guesses an instrument string for an unresolved contract; checks futures or `BSE_FNO` under cover of this section; raises the cap or the budget without re-checking the 17:30 fit; adds an alarm or EMF name for the option pass without its own dated row and a lever.
 
@@ -2615,6 +2620,8 @@ progress.
   only: after a restart, `Frozen` is judged from the new process's first
   sample.
 
+**Note 2026-12-24 (times only, no rule change):** the session close moved from 15:40 to 15:45 IST on 2026-12-07 and every bound here is derived from it, so the check fires at 15:46 and the live-final instant is **15:49:05 IST**. Read 15:41 and 15:44:05 in §12.15.10 and §12.15.12 that way; the 16:23 end bound and the 16:30 stop did not move, so the room before them is five minutes less.
+
 **What a PR that violates §12.15.10 looks like (REJECT):** reading `candles_1m` before the live-final instant; a drained check that accepts the same second as the reference sweep; skipping the spill, parked-file or WAL barrier, or failing open when one cannot be read; judging missing minutes on the last attempt while the live side is not ready; retrying on the last attempt; an excuse floor outside `[close − LATE_SEAL_WINDOW_MINUTES, close]`; writing a daily row, findings or the marker on the tape-only retry; letting the readiness wait lengthen an attempt past its deadline; publishing seal progress from the per-tick path; a new alarm, filter or page source for the readiness reasons without its own dated row in the noise lock.
 
 ### §12.15.11 — 2026-10-11: what a missing-minutes page would have said, stored in shadow
@@ -2689,6 +2696,18 @@ Quote 37 moves the daily stop 17:30 → **16:30 IST** and says "the cross-verifi
 **⚠ Honest limit, stated because it is the cost of this change (Risk):** with the retry interval kept at 760 s, a second worst-case attempt cannot fit: 15:57:00 + 760 s + 960 s = 16:25:40, past 16:23. `attempt_is_last` decides from the latest possible end, so **the 15:41 attempt is decided last and a normal day gets no same-day retry before the stop** (it had up to three). A failed day pages `xverify_failed` at its end, as any last failure does. The 16:50 evening attempt still runs only for a day whose only attempt was skipped for time, unchanged. The box is often still up after 16:30 on the Quote 31 drain hold, but no attempt is started between 16:23 and 16:50, by the rules above. Two attempts would fit only with an interval of at most 600 s (zero slack); that is a separate decision and is not taken here.
 
 **What a PR that violates §12.15.12 looks like (REJECT):** every §12.15.8 REJECT row, read with 16:23 for 17:23, 16:25 for 17:25, 16:45 for 17:45 and 16:50 for 17:50; a bound written as a literal instead of derived from the one stop constant; moving the stop cron, the `stop_check` cron or the curfew cron without the pinned constants moving with it; claiming same-day retries that the 16:23 bound no longer leaves room for.
+
+**⚠ CORRECTED 2026-12-24 (audit) — the 2026-12-08 close move (15:40 → 15:45 IST, `websocket-connection-scope-lock.md` "2026-12-08") changed these times and was never recorded here.** Read every older row of §12.15 with them:
+
+| Item | Written above | Now |
+|---|---|---|
+| The run fires | 15:41 | **15:46** IST |
+| First read of our candles | ≥ 15:44:05 | **≥ 15:49:05** |
+| Session minutes per instrument (`SESSION_MINUTES`) | 385 | **390** |
+| Excused end-of-session window (`LATE_SEAL_WINDOW_MINUTES`, still 5) | 15:35 to 15:39 | **15:40 to 15:44** |
+| Worst case of one attempt | ends 15:57:00 | **ends 16:02:00**, still before the 16:23 end bound |
+
+The bounds of this section (16:23, 16:24, 16:25, 16:45, 16:50) are unchanged. A restart of the app re-runs today's check only while an attempt still fits, so before about 16:15 IST, and never after a terminal coverage refusal (§12.15.14).
 
 ### §12.15.13 — 2026-10-30: the check reads the day's own targets when it fires, and records how much of the session they were subscribed for (plan item 51e)
 
@@ -2808,6 +2827,22 @@ are also absent from Dhan's tape from 15:30 IST, so those minutes land in
 - Rows written before this change carry no value in the new columns.
 
 **What a PR that violates §12.15.17 looks like (REJECT):** using the split to change `cells_diverged`, the verdict, `is_catastrophic_divergence`, the marker, the S3 hold or any page or alarm without a fresh dated owner quote recorded here first; putting any of the columns in a DEDUP key; counting a NaN, infinite or absent neighbour as consistent; taking another instrument's bar as the previous bar; dropping `index_missing_rest_closing` minutes from `missing_rest` or excusing them from the verdict.
+
+### §12.15.18 — 2026-12-24: four audit corrections to the 1-minute check (no new page, alarm or table)
+
+**Authority.** Corrections from the 24 December 2026 audit, inside §12.15 as already authorized; no owner quote is claimed. None loosens a check, a marker rule or the S3 hold.
+
+| Aspect | Value |
+|---|---|
+| A vendor tape that stops part-way | an instrument whose newest vendor bar starts before 15:00 IST (`VENDOR_TAPE_LAST_BAR_FLOOR_SECS_OF_DAY_IST`), or that has no usable bar, counts like a failed fetch in the existing 5% share (`MAX_MARKER_REST_FAILURE_PERCENT`). Past the share the attempt is `incomplete`: no marker, retried, and paged by the existing `xverify_failed`. Before, half a day served for every instrument read as a complete check and released the archive |
+| The one bulk candle read | the HTTP client's total timeout is built from `live_read_timeout_secs` (twice it, plus the connect). A fixed 30 s had been cutting the 60 s read short since 2026-12-06 |
+| Past days (§12.15.15) | a past day starts before today's run only when its worst case ends before 09:00 IST (was 15:41), so none of its reads, vendor calls or writes can cross the open. With the shipped budget (6,120 s worst case) none fits, so past days run after the close |
+| A past day that was compared | when its comparison ran and its rows landed, and only the missing historical proof (§12.15.16) kept it unrecorded, the day's refused marker is written, so the same work is not repeated on each later day of the hold window. The archive never reads that marker, so the hold is unchanged. A past day that failed for any other reason is still retried |
+| Volume | `dhan_live_crossverify_daily` gains `volume_cells`, `volume_exact`, `volume_capture_p50_pct`, `volume_capture_p05_pct`, `volume_capture_min_pct` (LONG, `ALTER ADD COLUMN IF NOT EXISTS`, outside the DEDUP key), also on the "finished" log line. They were computed on every run and dropped |
+
+**Honest limits.** The 15:00 floor is Assumed slack for a vendor still filling in its last minutes; a tape that stops between 15:00 and 15:30 is still not caught. Whether Dhan ever serves a widely cut-short tape is Unknown (none is in the live evidence). A past day whose box is stopped before the after-close pass reaches it waits for the next day, inside the hold window.
+
+**What a PR that violates §12.15.18 looks like (REJECT):** dropping the short-tape count or moving its floor earlier; a client timeout below the live read's own; a past-day run that can cross 09:00 to 15:46; a refused marker for a past day that failed for a passing reason, or for today; reading the volume columns to change the verdict, the marker or a page without a fresh dated owner quote here first; any of them in a DEDUP key.
 
 ## §12.16 — 2026-11-13: order host TLS pre-warm, connect-only, default OFF
 

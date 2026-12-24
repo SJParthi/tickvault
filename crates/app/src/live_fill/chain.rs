@@ -295,6 +295,10 @@ pub struct ChainCounters {
     /// UTC-SAFETY, §28.7): gate A at decide, gate B for an entry already
     /// held. Each also counts in `refused`.
     pub entries_blocked_feed_time: u64,
+    /// Strategy orders past the per-call sink ([`INTENT_SINK_CAPACITY`]):
+    /// refused by the sink before any row exists. Read from the sink when
+    /// the counters are read, so it costs nothing per tick or per bar.
+    pub intents_overflowed: u64,
 }
 
 /// Context carried with a held order, for its rows.
@@ -697,7 +701,10 @@ impl<E: StrategyEngine> LiveFillChain<E> {
     /// The counters so far.
     #[must_use]
     pub fn counters(&self) -> ChainCounters {
-        self.counters
+        ChainCounters {
+            intents_overflowed: self.sink.overflowed(),
+            ..self.counters
+        }
     }
 
     /// Orders held now.
@@ -739,8 +746,9 @@ impl<E: StrategyEngine> LiveFillChain<E> {
         let secs = i64::from(t.exchange_secs);
         let receipt = t.receipt_ist_ns;
         let sod = receipt.div_euclid(NANOS_PER_SEC).rem_euclid(SECS_PER_DAY);
-        // The feed-gap watch runs to the end of F&O trading (15:40), past the
-        // 15:30 strategy close, while held orders still fill (finding 4).
+        // The feed-gap watch runs to the end of F&O trading
+        // (`MARKET_CLOSE_IST_NANOS`), past the 15:30 strategy close, while
+        // held orders still fill (finding 4).
         let in_session = (SESSION_OPEN_SOD..FEED_WATCH_CLOSE_SOD).contains(&sod);
         self.watch
             .on_tick(t.drop_seq, secs, receipt, in_session, &mut self.taints);

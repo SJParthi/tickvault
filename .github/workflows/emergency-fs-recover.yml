@@ -274,8 +274,11 @@ jobs:
           IP: ${{ steps.box.outputs.ip }}
           AZ: ${{ steps.box.outputs.az }}
         run: |
-          set -uo pipefail
-          ssh-keygen -q -t ed25519 -N '' -f eic_key
+          # GitHub runs the step with `bash -e`. A freshly started box refuses
+          # the first connections (sshd is not up yet), so a failed ssh or key
+          # push must reach the retry below, not end the step.
+          set +e -uo pipefail
+          ssh-keygen -q -t ed25519 -N '' -f eic_key || exit 1
           ok=0
           for attempt in $(seq 1 30); do
             OUT=$(aws ec2-instance-connect send-ssh-public-key --instance-id "$IID" --availability-zone "$AZ" \

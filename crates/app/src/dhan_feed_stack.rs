@@ -127,6 +127,8 @@ mod frame_tally;
 mod ltt_feed;
 // Noise lock §2.24: the DHAN-FEED-TIME-01 page.
 mod feed_time_page;
+mod wire_drift;
+mod withheld_bars; // 2026-12-24: the bars a mid-day start held back, logged. // 2026-12-24: names odd length stamps and the frames an unknown code cut.
 
 // Quote 63: the one-off past-day refold behind `tickvault day-repair`.
 pub(crate) mod day_rebuild;
@@ -156,7 +158,7 @@ use tickvault_core::parser::depth::{
     DepthFeedKind, DepthLevelBuffer, DepthPayload, DepthSide, DepthSplitStop, parse_depth_packet,
     split_depth_frame,
 };
-use tickvault_core::parser::dispatcher::dispatch_frame;
+use tickvault_core::parser::dispatcher::{self, dispatch_frame};
 use tickvault_core::pipeline::tick_gap_detector::{
     DetectorConfig, LttVerdict, SilenceVerdict, TickAssessment, TickGapDetector, TickObservation,
     VolumeVerdict,
@@ -1252,7 +1254,8 @@ const TICK_VERDICT_COUNTER: &str = "tv_dhan_feed_tick_verdict_total";
 /// Counter: live ticks folded end-to-end (gap detector → aggregator → writer).
 pub const INGEST_TICKS_COUNTER: &str = "tv_dhan_feed_ingest_ticks_total";
 
-/// Counter: ticks the aggregator refused, labelled by reason.
+/// Counter: ticks the aggregator refused, labelled by reason. `out_of_session`
+/// also covers every candle-only reason but `slot_exhausted` (their rows ARE written).
 pub const INGEST_REFUSED_COUNTER: &str = "tv_dhan_feed_ingest_refused_total";
 
 /// Counter: ticks on the stock-option UNDERLYING segment whose `day_close`
@@ -1807,6 +1810,7 @@ pub struct LiveIngest {
     ltt: tickvault_storage::ltt_correction::LttController,
     /// §2.24 feed-time page counts (live index ticks, frames).
     feed_time: feed_time_page::FeedTimeTally,
+    wire_drift: wire_drift::WireDrift,
     /// Late-attach seed batches waiting for the drain's idle arm (plan item
     /// DT-A1, 2026-10-28), seeded [`SEED_STEP_INSTRUMENTS`] at a time.
     seed_queue: SeedQueue,
@@ -2263,6 +2267,7 @@ impl LiveIngest {
             frame_wal_unbacked: false,
             ltt: ltt_feed::inert_controller(),
             feed_time: feed_time_page::FeedTimeTally::default(),
+            wire_drift: wire_drift::WireDrift::new(),
             seed_queue: SeedQueue::new(),
         }
     }
@@ -4646,7 +4651,7 @@ impl LiveIngest {
     /// The watermark stops with the session's last trade, so this cutoff
     /// stops about the margin short of the close and the day's last bars
     /// waited for the shutdown seal. From the session end plus the margin
-    /// plus one sweep interval (15:44:05 IST, or a published Muhurat end the
+    /// plus one sweep interval (15:49:05 IST, or a published Muhurat end the
     /// same way), the cutoff is the larger of the above and
     /// [`close_seal::close_seal_cutoff`]: the end plus the longest bucket,
     /// capped at the next session's start that day and at midnight. Only when
@@ -4804,7 +4809,7 @@ impl LiveIngest {
     /// the catch-up seal ([`CATCHUP_SEAL_STEP_SLOTS`] slots) and (US1-D) the
     /// silence sweep ([`SILENCE_SWEEP_STEP_SLOTS`] slots), taking turns step
     /// by step while both are pending, so neither starves the other (a sweep
-    /// still pending at the next 30 s timer is dropped and rescanned there).
+    /// still pending at the next 30 s timer advances one more step there).
     /// (The top-volume sweep that ran second was removed 2026-10-22, plan
     /// item 62.)
     ///
@@ -5008,6 +5013,8 @@ pub struct DrainCounters {
     refused_timestamp: metrics::Counter,
     refused_slot: metrics::Counter,
     refused_session: metrics::Counter,
+    refused_stale_day: metrics::Counter,
+    refused_future_day: metrics::Counter,
     seals_emitted: metrics::Counter,
     seals_dropped: metrics::Counter,
     seals_rescued: metrics::Counter,
@@ -5063,10 +5070,8 @@ pub struct DrainCounters {
     /// row 27 (2026-09-08): the depth path has counted this disagreement since
     /// 2026-08-15; the main feed never read the field at all, so a vendor
     /// layout change or a mis-aligned walk was indistinguishable from a clean
-    /// session. Whether Dhan's stamp equals the packet size for EVERY code is
-    /// UNVERIFIED-LIVE; the first session's reading is the answer, and a
-    /// constant non-zero rate means the stamp semantics differ, not that
-    /// packets are wrong.
+    /// session. Measured 2026-12-24: about 20,000 non-tick packets disagreed,
+    /// none was lost, so a stamp is not always the size (`wire_drift` names it).
     main_feed_length_mismatch: metrics::Counter,
     /// Bytes abandoned mid-frame by the two give-up arms. See
     /// [`DRAIN_ABANDONED_BYTES_COUNTER`] for why this is bytes and not packets.
@@ -5095,6 +5100,8 @@ impl DrainCounters {
             "price" => &self.refused_price,
             "timestamp" => &self.refused_timestamp,
             "slot_exhausted" => &self.refused_slot,
+            "stale_trading_day" => &self.refused_stale_day,
+            "future_trading_day" => &self.refused_future_day,
             _ => &self.refused_session,
         }
     }
@@ -5149,6 +5156,8 @@ pub fn counters() -> &'static DrainCounters {
         refused_timestamp: metrics::counter!(INGEST_REFUSED_COUNTER, "reason" => "timestamp"),
         refused_slot: metrics::counter!(INGEST_REFUSED_COUNTER, "reason" => "slot_exhausted"),
         refused_session: metrics::counter!(INGEST_REFUSED_COUNTER, "reason" => "out_of_session"),
+        refused_stale_day: metrics::counter!(INGEST_REFUSED_COUNTER, "reason" => "stale_trading_day"),
+        refused_future_day: metrics::counter!(INGEST_REFUSED_COUNTER, "reason" => "future_trading_day"),
         seals_emitted: metrics::counter!(SEALS_EMITTED_COUNTER),
         seals_dropped: metrics::counter!(SEALS_DROPPED_COUNTER),
         seals_rescued: metrics::counter!(SEALS_RESCUED_COUNTER),
@@ -5267,6 +5276,8 @@ fn seed_drain_loss_baselines() {
     c.refused_timestamp.increment(0);
     c.refused_slot.increment(0);
     c.refused_session.increment(0);
+    c.refused_stale_day.increment(0);
+    c.refused_future_day.increment(0);
     // Plan item K3 (2026-10-26): the gap detector's two loss-adjacent
     // verdicts, both label sets, so a session with none reads 0, not absent.
     c.verdict_ltt_backward.increment(0);
@@ -5553,7 +5564,7 @@ pub const WAL_CATCHUP_IN_SESSION_COUNTER: &str = "tv_dhan_wal_catchup_in_session
 /// The WAL catch-up budget for a boot at `ist_secs_of_day`.
 ///
 /// Inside the capture window `[TICK_PERSIST_START_SECS_OF_DAY_IST,
-/// TICK_PERSIST_END_SECS_OF_DAY_IST)` — 09:00:00 inclusive to 15:40:00
+/// TICK_PERSIST_END_SECS_OF_DAY_IST)` — 09:00:00 inclusive to 15:45:00
 /// exclusive, half-open like every other window in this file — it is
 /// [`WAL_CATCHUP_IN_SESSION_BUDGET_SECS`]; everywhere else the full
 /// [`WAL_CATCHUP_BUDGET_SECS`]. Pure, total and O(1).
@@ -7212,9 +7223,9 @@ const fn depth_timer_step(ticks_since_depth_flush: u32) -> (u32, bool) {
 /// The two signals are now judged apart:
 /// * `silent - never` instruments ticked and then went quiet. That episode
 ///   re-arms whenever it clears, however many never-ticked ones remain.
-/// * never-ticked instruments are reported ONCE per session
-///   (`never_reported`); the set is one-way within a session (an instrument
-///   leaves it only by ticking), so re-paging it would restate a fact.
+/// * never-ticked instruments are PAGED once per session (`never_reported`).
+///   The set can still grow (contracts attach late and are judged after a
+///   warmup); growth past the page is logged by `SilencePager`, not paged.
 ///
 /// The 30-minute `SILENCE_PAGE_COOLDOWN_SECS` between pages is unchanged, so
 /// re-arming cannot turn into a page storm.
@@ -7371,11 +7382,12 @@ async fn run_frame_drain(
     let mut catchup_timer = tokio::time::interval(CATCHUP_SEAL_INTERVAL);
     catchup_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // Deliberately its OWN timer rather than a counter on the flush arm: since
-    // US1-D the arm only begins a sweep (O(1)) that the idle arm steps, but an
-    // overrun rescans O(n) inline here, which the 500 ms arm must not carry.
+    // US1-D the arm only begins a sweep (O(1)) that the idle arm steps; an
+    // overrun runs one more bounded step of the pending sweep here.
     let mut silence_timer = tokio::time::interval(SILENCE_SCAN_INTERVAL);
     silence_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut feed_time_page = feed_time_page::FeedTimePage::start(); // §2.24
+    let mut withheld_bars = withheld_bars::WithheldBars::since(&ingest);
     // The silent-instrument page's latches (consecutive scans, per-episode,
     // below-floor, never-ticked, cooldown); judged on each finished silence
     // sweep (US1-D: begun by the 30 s timer, stepped by the idle arm).
@@ -7385,8 +7397,9 @@ async fn run_frame_drain(
     let mut detector_blind_reported = false;
     // Last reported aggregator-refusal totals, so the 30s arm can report a
     // DELTA rather than a cumulative that looks alarming forever after one
-    // bad minute.
-    let mut last_refusals: (u64, u64, u64, u64, u64, u64, u64) = (0, 0, 0, 0, 0, 0, 0);
+    // bad minute. Starts from the boot replay's totals: from zero, the first
+    // line blamed the live feed for the whole replay (2026-12-24, 761,059).
+    let mut last_refusals = ingest.refusals();
     // IST day the ranking state belongs to. Zero means "not yet established",
     // which is why the first pass adopts the day SILENTLY: logging a rollover
     // on the first 30-second tick of every session would report a midnight
@@ -8199,11 +8212,11 @@ async fn run_frame_drain(
                         "Dhan live feed: some ticks in the last 30s carried a vendor \
                          stamp for another trading day or outside the plausible time band. \
                          OUT-OF-BAND ticks are candle-only -- the row IS written. \
-                         STALE and FUTURE trading-day ticks are refused outright by design \
-                         (no candle, no row) because their trade date is not the day we \
-                         received them -- almost always a dormant contract's connect \
-                         snapshot carrying its last trade time. Neither is a capture \
-                         failure; a rising rate is a vendor data-quality signal. A non-zero \
+                         STALE and FUTURE trading-day ticks open no candle and no ticks row \
+                         by design, because their trade date is not the day we received \
+                         them; they are KEPT in feed_aux_packets (exact repeats skipped) and \
+                         are almost always a contract with no trade yet today. Neither is a \
+                         capture failure; a rising rate is a vendor data signal. A non-zero \
                          refused_future_trading_day is the rarest and the only one a \
                          dormant contract cannot explain: a stamp AHEAD of our own clock."
                     );
@@ -8309,6 +8322,8 @@ async fn run_frame_drain(
                 // week's measurement, and the depth-200 cross-feed check.
                 // Both cold: O(slots) every 30 s.
                 tickvault_core::websocket::pool_supervisor::publish_frame_gap_peaks();
+                ingest.spot_prices().publish_metrics(); // no other reader after the attach
+                withheld_bars.observe(&ingest, now_millis);
                 // LF-6b: the live fill tap's drops since the last publish.
                 if let Some(tap) = ingest.live_fill_tap.as_mut() {
                     tap.publish_dropped();
@@ -8355,9 +8370,9 @@ async fn run_frame_drain(
                 // starts a sweep (O(1)) that the idle arm below steps through
                 // SILENCE_SWEEP_STEP_SLOTS slots at a time; the page logic that
                 // stood here runs on the finished sweep (`SilencePager::judge`,
-                // unchanged). A sweep still pending is dropped as stale; the
-                // new one then runs to its end here at once and is judged
-                // (counted as an overrun), so each period judges fresh data.
+                // unchanged). A sweep still pending keeps its cursor and frozen
+                // instant and advances one step here (counted as an overrun);
+                // no fresh sweep starts until it ends, and it is judged then.
                 if let Some(done) = ingest.begin_silence_sweep(now_millis) {
                     silence_pager.judge(&done);
                 }
@@ -8733,6 +8748,7 @@ pub fn drain_main_feed_frame(
     ingest.backup.on_frame(frame.connection_index, recv_millis);
     while offset < frame.bytes.len() {
         let Some(len) = main_feed_packet_len(&frame.bytes[offset..]) else {
+            dispatcher::note_unknown_main_feed_packet(&frame.bytes[offset..], offset);
             // Item 44b (2026-09-22): an unknown code no longer discards the
             // packets stacked behind it WHEN its own length stamp lands on a
             // header that decodes cleanly — see `unknown_packet_skip`. The
@@ -8758,6 +8774,9 @@ pub fn drain_main_feed_frame(
             // than resynchronising on a guess, which would fabricate ticks.
             c.unparseable.increment(1);
             out.unparseable = out.unparseable.saturating_add(1);
+            ingest
+                .wire_drift
+                .note_abandoned(&frame.bytes[offset..], offset);
             // The outcome counter above says "a frame gave up". THIS says how
             // much of it was thrown away, which is the number that decides
             // whether this was one stray packet or most of a 1,600-packet
@@ -8782,6 +8801,7 @@ pub fn drain_main_feed_frame(
             if meta.stamped_len.map(usize::from) != Some(meta.packet_len) {
                 c.main_feed_length_mismatch.increment(1);
                 out.length_mismatch = out.length_mismatch.saturating_add(1);
+                ingest.wire_drift.note_length_mismatch(&meta);
             }
             tally.count_packet(meta.response_code);
         }
@@ -9239,9 +9259,9 @@ pub fn drain_main_feed_frame(
                 );
             }
             Err(_) => {
-                // The dispatcher already counts unknown response codes and
-                // logs protocol drift; a second log line here would amplify a
-                // malformed-frame storm into a log flood.
+                // A packet of a KNOWN code its parser refused (an unknown code
+                // never gets here). Counted only: a log line per packet would
+                // turn a malformed-frame storm into a log flood.
                 c.unparseable.increment(1);
                 out.unparseable = out.unparseable.saturating_add(1);
             }
@@ -12318,6 +12338,10 @@ pub const CONTRACT_TOPUP_CUTOFF_IST_SECS: u32 = 9 * 3_600 + 30 * 60;
 /// delta is bigger than the newly-priced underlyings can account for, and
 /// says so with the real numbers. The worst case is that it declines to act —
 /// which is exactly the behaviour before #1797, never worse.
+///
+/// 2026-12-24: that was worse than thought. On 21, 22 and 23 December drift
+/// made it refuse every late stock's options. A dialed window now keeps the
+/// price it was centred on, so drift no longer reaches the delta.
 pub const MAX_CONTRACTS_PER_LATE_UNDERLYING: usize =
     (2 * tickvault_common::constants::STOCK_OPTION_ATM_STRIKES_EACH_SIDE + 1) * 2;
 
@@ -12586,8 +12610,8 @@ fn top_up_late_contracts_acked(
             "a live connection with free slots would not take the subscribe (its command \
              channel was full) — NOT a capacity limit; the next attempt offers them again"
         } else {
-            "every main-feed connection is at its cap, which means the authorized universe no \
-             longer fits the 5 x 5,000 budget"
+            "every main-feed connection is at its cap: either the authorized universe no longer \
+             fits the 5 x 5,000 budget, or an 805 or a refused dial left a connection unopened"
         };
         metrics::counter!(TOPUP_REFUSED_COUNTER, "reason" => "no_slot").increment(1);
         error!(
@@ -12605,8 +12629,8 @@ fn top_up_late_contracts_acked(
         info!(
             attempts,
             placed,
-            "late-priced contracts subscribed on the live connections — these are the \
-             options of underlyings that had not traded when the contract half first dialed"
+            "late-priced contracts QUEUED on the live connections (each still has to confirm) \
+             — the options of underlyings that had not traded when the contract half dialed"
         );
     }
     placed
@@ -14825,41 +14849,6 @@ fn backup_socket_room(
     )
 }
 
-/// Persists `set` for the WAL replay (added to the bounded publication
-/// history, never overwriting an earlier publication), then publishes it to
-/// the drain's dedup. Persisted FIRST: a crash between the two leaves the
-/// replay a set it may not have needed (harmless), never copies it cannot
-/// recognise. Cold: one small file read and write off the async worker.
-async fn persist_and_publish_backup_set(
-    set: &[SubscribeInstrument],
-    published_at_nanos: i64,
-    persist_path: &std::path::Path,
-) {
-    use crate::main_feed_backup::{PersistedBackupSet, publish_backup_set, record_backup_set};
-    let persisted = PersistedBackupSet::from_set(set, published_at_nanos);
-    let path = persist_path.to_path_buf();
-    let written = tokio::task::spawn_blocking(move || record_backup_set(&path, &persisted)).await;
-    match written {
-        Ok(Ok(())) => {}
-        Ok(Err(err)) => warn!(
-            code = ErrorCode::WsGapSubscriptionBatching.code_str(),
-            source = "backup_set_persist",
-            path = %persist_path.display(),
-            %err,
-            "main-feed backup: the set could not be saved for the crash replay — a replay of \
-             today's write-ahead log will write both copies of each backed-up packet"
-        ),
-        Err(err) => warn!(
-            code = ErrorCode::WsGapSubscriptionBatching.code_str(),
-            source = "backup_set_persist",
-            %err,
-            "main-feed backup: the save task failed — a replay of today's write-ahead log \
-             will write both copies of each backed-up packet"
-        ),
-    }
-    publish_backup_set(set, published_at_nanos);
-}
-
 /// Subscribes the backup copies on the spot socket (scope lock 2026-10-02).
 /// Cold: once per attach. Returns how many are deduplicated afterwards.
 ///
@@ -14880,7 +14869,9 @@ async fn subscribe_main_feed_backup(
     live_topups: &[(tokio::sync::mpsc::Sender<LiveSubscriptionCommand>, usize)],
     persist_path: &std::path::Path,
 ) -> usize {
-    use crate::main_feed_backup::{BACKUP_SUBSCRIBE_COUNTER, plan_backup_set};
+    use crate::main_feed_backup::{
+        BACKUP_SUBSCRIBE_COUNTER, persist_and_publish_backup_set, plan_backup_set,
+    };
     let outcome = |o: &'static str| metrics::counter!(BACKUP_SUBSCRIBE_COUNTER, "outcome" => o);
     if top_n == 0 {
         outcome("disabled").increment(1);
@@ -15363,6 +15354,7 @@ struct DialContext<'a> {
 /// that socket has no spare capacity for a later top-up. Depth has its own path.
 fn main_feed_commands(
     endpoint: DhanEndpointType,
+    global_index: u8,
     guard: &SubscribeGuard,
     out_topups: Option<&mut Vec<(tokio::sync::mpsc::Sender<LiveSubscriptionCommand>, usize)>>,
     reconcile: Option<&Arc<crate::subscribe_reconcile::SubscribeReconcile>>,
@@ -15374,6 +15366,7 @@ fn main_feed_commands(
     if let Some(book) = reconcile {
         let held: Vec<_> = guard.batches().flatten().copied().collect();
         book.record_subscribed(&tx, &held);
+        book.note_socket_index(&tx, global_index);
     }
     if let Some(sink) = out_topups {
         sink.push((tx, guard.spare_capacity()));
@@ -15451,7 +15444,7 @@ fn dial_planned_connections(plan: FeedStackPlan, ctx: DialContext<'_>) -> usize 
             // silence only inside the continuous session: the pre-open and
             // the post-close are legitimately frame-silent, and an ungated
             // watchdog would redial all sixteen sockets every five minutes
-            // from 15:40 until the box stops at 17:30.
+            // from the close until the box stops at 16:30.
             taken.set_frame_silence_gate(FrameSilenceGate::ContinuousSessionIst);
             // Frame-silence evidence (scope lock 2026-10-10): the fast paths
             // read the process-wide activity register, and act, count or stay
@@ -15550,6 +15543,7 @@ fn dial_planned_connections(plan: FeedStackPlan, ctx: DialContext<'_>) -> usize 
         // The book also retains full sockets, so they can be judged later.
         let topup_rx = main_feed_commands(
             endpoint,
+            planned.slot.global_index,
             &guard,
             out_topups.as_deref_mut(),
             subscribe_reconcile,
@@ -16452,7 +16446,9 @@ fn pace_stall_warn_due(latch: &AtomicBool, stalls: u32) -> bool {
 /// before). See `replay_pace`.
 #[must_use]
 pub fn wal_replay_pace_until(ist_secs_of_day: u64, now: Instant) -> Option<Instant> {
-    replay_pace::wal_replay_pace_until_on(ist_secs_of_day, now, silence_page_allowed_today())
+    let session_day = silence_page_allowed_today();
+    let muhurat = replay_pace::muhurat_today();
+    replay_pace::wal_replay_pace_until_on(ist_secs_of_day, now, session_day, muhurat)
 }
 
 /// The pacing loop, with its effects passed in so it can be tested without a
@@ -17677,17 +17673,14 @@ async fn run_dhan_feed_stack(mut params: DhanFeedStackParams) {
     // create would otherwise let the first ILP write auto-create the table
     // with no DEDUP key and no hourly partition. On a refusal this process
     // keeps writing `market_depth`, as with the setting off, and the start
-    // instant is left untouched for the next boot.
+    // instant is forgotten, so this process's frames replay into that table too.
     //
     // A table found with the wrong designated timestamp (LH-01) is refused by
     // the ensure itself, which logs the cause and remedy once at warn! and
     // counts it off the loss alarm's series: no row is lost, so no second
     // ERROR line here (review, 2026-10-29).
     let book_outcome = if params.depth_storage.array_rows {
-        Some(
-            tickvault_storage::depth_persistence::ensure_market_depth_book_table(&params.questdb)
-                .await,
-        )
+        Some(crate::depth_book_since::ensure_book_table_before_dial(&params.questdb).await)
     } else {
         None
     };
@@ -17711,6 +17704,7 @@ async fn run_dhan_feed_stack(mut params: DhanFeedStackParams) {
                  process keeps writing depth to market_depth; nothing is lost"
             );
         }
+        crate::depth_book_since::forget_depth_book_since();
         None
     } else {
         crate::depth_book_since::resolve_depth_book_since(
@@ -18163,6 +18157,11 @@ async fn run_dhan_feed_stack(mut params: DhanFeedStackParams) {
         }
         // PR AA: the refold, its flush and its ack are done; let an archiver in.
         drop(boot_quiesce);
+        // Every arm above is done with the boot batch (an unconfirmed segment is
+        // re-read from disk). Until 2026-12-24 it stayed in memory all session.
+        // Freed on the blocking pool, so the dial does not wait for it.
+        let boot_frames = std::mem::take(&mut params.wal_replay_live_feed);
+        drop(tokio::task::spawn_blocking(move || drop(boot_frames)));
 
         // ---- CATCH-UP DRAIN --------------------------------------------
         //
@@ -18207,7 +18206,11 @@ async fn run_dhan_feed_stack(mut params: DhanFeedStackParams) {
         // catch-up round; the boot pass above reads one batch whatever the cap.
         let catchup_allowance =
             crate::evening_drain::allowance_or(wal_catchup_budget_secs(now_ist_secs_of_day()));
-        let catchup_budget_secs = catchup_allowance.budget_secs;
+        let catchup_budget_secs = replay_pace::budget_near_muhurat(
+            catchup_allowance.budget_secs,
+            now_ist_secs_of_day(),
+            replay_pace::muhurat_today(),
+        );
         let catchup_frame_cap =
             tickvault_storage::wal_replay_frame_cap::raise_replay_frame_cap_for_planned_drain(
                 catchup_allowance.frame_cap,
@@ -18478,6 +18481,7 @@ async fn run_dhan_feed_stack(mut params: DhanFeedStackParams) {
                 );
             }
             if batch.frames.is_empty() {
+                catchup_stop::settle_frameless_pass(&wal_dir, &batch);
                 // An empty pass can still END on a gap: every main-feed frame
                 // of the last segment dropped as applied (review round 3).
                 catchup_prev_trailing_gap = Some(
@@ -19406,7 +19410,7 @@ pub const fn ist_secs_of_day_from_millis(now_millis: u64) -> u64 {
 /// and total, so both boundaries are testable without a clock.
 ///
 /// B1 review (2026-11-13): the window is NOT widened by the catch-up seal's
-/// late-delivery margin. An exit at 15:40 to 15:44 withholding open bars
+/// late-delivery margin. An exit at 15:45 to 15:49 withholding open bars
 /// lost the day's last bar of every timeframe for every instrument (the
 /// 15:00 hourly bar, the 15:30 half-hour bar and the final minutes), for good,
 /// since a restart cannot rebuild a bucket that began before its capture
@@ -25656,7 +25660,7 @@ mod tests {
             "control: with no wall reading the cutoff follows the watermark"
         );
         // This test reads the real clock: an empty close plan for today keeps
-        // the PR23 close term (15:44:05 onward) out of the wall-cap check.
+        // the PR23 close term (15:49:05 onward) out of the wall-cap check.
         ingest.close_plan = close_seal::ClosePlan::build(i64::from(before / 86_400), false, None);
         ingest.finish_wal_replay(false);
         let after = now_ist();
@@ -27304,9 +27308,9 @@ mod tests {
                  exactly the defect this scan was added to close"
             );
         }
-        // Exactly two judge sites, the timer arm (an overrun rescan or an
-        // empty detector) and the idle arm (a sweep that finished in steps):
-        // dropping either one loses those sweeps' pages.
+        // Exactly two judge sites, the timer arm (an overrun step that ends
+        // the sweep, or an empty detector) and the idle arm (a sweep that
+        // finished in steps): dropping either one loses those sweeps' pages.
         assert_eq!(
             body.matches("silence_pager.judge(&done)").count(),
             2,
@@ -33710,6 +33714,8 @@ mod depth200_cross_feed_tests {
         let next_arm = arm_body.find("\n            }\n").expect("the arm closes");
         let arm_body = &arm_body[..next_arm];
         assert!(arm_body.contains("publish_frame_gap_peaks();"));
+        assert!(arm_body.contains("ingest.spot_prices().publish_metrics();"));
+        assert!(arm_body.contains("withheld_bars.observe(&ingest, now_millis);"));
         assert!(arm_body.contains("ingest.check_depth200_cross_feed("));
         assert!(arm_body.contains("configured_frame_silence_fast_path()"));
     }

@@ -29,8 +29,9 @@
 //!    [`DhanLiveXverifyOutcome::is_pass`] returns `false` for every
 //!    zero-comparison verdict (audit Rule 11: no false-OK).
 //! 2. `outcome` is IN the daily DEDUP key + [`DhanLiveXverifyOutcome::is_measured`]
-//!    powers a keep-better rerun guard, so a measured verdict is never erased
-//!    by a later blind rerun.
+//!    tells a measured day from a vacuous one, so a measured verdict is never
+//!    erased by a later blind rerun: the blind row lands beside it. (CORRECTED
+//!    2026-12-24: this named a keep-better rerun guard; no code runs one.)
 //!
 //! # Doctrine — NEITHER side is ground truth
 //!
@@ -74,7 +75,10 @@
 //!     cells_boundary_consistent LONG, cells_close_within_bar LONG,
 //!     cells_unexplained LONG, cells_unexplained_open LONG,
 //!     cells_unexplained_high LONG, cells_unexplained_low LONG,
-//!     cells_unexplained_close LONG, index_missing_rest_closing LONG
+//!     cells_unexplained_close LONG, index_missing_rest_closing LONG,
+//!     volume_cells LONG, volume_exact LONG,
+//!     volume_capture_p50_pct LONG, volume_capture_p05_pct LONG,
+//!     volume_capture_min_pct LONG
 //! ) timestamp(ts) PARTITION BY DAY
 //! DEDUP UPSERT KEYS(ts, trading_date_ist, feed, outcome)
 //!
@@ -128,6 +132,16 @@
 //! `index_missing_rest_closing` (the `missing_rest` index minutes from 15:30
 //! IST, for which Dhan publishes no bars). Nothing reads them to decide the
 //! verdict, the marker or a page; `cells_diverged` is unchanged.
+//!
+//! ## 2026-12-24 (`no-rest-except-live-feed-2026-06-27.md` §12.15.18)
+//!
+//! The daily table gains five LONG columns, through the same self-heal and
+//! outside the DEDUP key: `volume_cells` (minutes both sides hold a volume
+//! for), `volume_exact` (of those, equal to the unit) and
+//! `volume_capture_{p50,p05,min}_pct` (our volume as a percentage of Dhan's:
+//! the median, the 5th percentile and the worst single minute). They were
+//! computed on every run and dropped. Nothing reads them to decide the
+//! verdict, the marker or a page.
 
 use anyhow::{Context, Result};
 use questdb::ingress::{Buffer, ProtocolVersion, Sender, TimestampNanos};
@@ -563,6 +577,18 @@ pub struct DhanLiveXverifyDailyRow {
     /// (Dhan publishes no closing-session index bars). Counted beside
     /// `missing_rest`, never instead of it. Outside the DEDUP key.
     pub index_missing_rest_closing: i64,
+    /// Minutes where both sides carried a usable volume. The five volume
+    /// columns are a measurement only: read by no verdict or page, outside the
+    /// DEDUP key.
+    pub volume_cells: i64,
+    /// Of `volume_cells`, the minutes whose volumes match to the unit.
+    pub volume_exact: i64,
+    /// Our volume as a percentage of Dhan's: the median minute.
+    pub volume_capture_p50_pct: i64,
+    /// Our volume as a percentage of Dhan's: the 5th percentile.
+    pub volume_capture_p05_pct: i64,
+    /// Our volume as a percentage of Dhan's: the worst single minute.
+    pub volume_capture_min_pct: i64,
 }
 
 /// One minute of the vendor's own tape, exactly as fetched.
@@ -655,7 +681,12 @@ pub fn dhan_live_xverify_daily_create_ddl() -> String {
             cells_unexplained_high LONG, \
             cells_unexplained_low LONG, \
             cells_unexplained_close LONG, \
-            index_missing_rest_closing LONG\
+            index_missing_rest_closing LONG, \
+            volume_cells LONG, \
+            volume_exact LONG, \
+            volume_capture_p50_pct LONG, \
+            volume_capture_p05_pct LONG, \
+            volume_capture_min_pct LONG\
         ) timestamp(ts) PARTITION BY DAY \
         DEDUP UPSERT KEYS({DEDUP_KEY_DHAN_LIVE_XVERIFY_DAILY});"
     )
@@ -759,6 +790,12 @@ const DAILY_COLUMNS: &[(&str, &str)] = &[
     ("cells_unexplained_low", "LONG"),
     ("cells_unexplained_close", "LONG"),
     ("index_missing_rest_closing", "LONG"),
+    // §12.15.18 (2026-12-24): the volume capture measurement.
+    ("volume_cells", "LONG"),
+    ("volume_exact", "LONG"),
+    ("volume_capture_p50_pct", "LONG"),
+    ("volume_capture_p05_pct", "LONG"),
+    ("volume_capture_min_pct", "LONG"),
 ];
 
 /// The full ordered DDL statement list (CREATE → per-column `ALTER ADD COLUMN
@@ -1301,6 +1338,16 @@ impl DhanLiveXverifyAuditWriter {
                 .context("cells_unexplained_close")?
                 .column_i64("index_missing_rest_closing", r.index_missing_rest_closing)
                 .context("index_missing_rest_closing")?
+                .column_i64("volume_cells", r.volume_cells)
+                .context("volume_cells")?
+                .column_i64("volume_exact", r.volume_exact)
+                .context("volume_exact")?
+                .column_i64("volume_capture_p50_pct", r.volume_capture_p50_pct)
+                .context("volume_capture_p50_pct")?
+                .column_i64("volume_capture_p05_pct", r.volume_capture_p05_pct)
+                .context("volume_capture_p05_pct")?
+                .column_i64("volume_capture_min_pct", r.volume_capture_min_pct)
+                .context("volume_capture_min_pct")?
                 .at(TimestampNanos::new(r.run_ts_ist_nanos))
                 .context("designated timestamp")?;
             Ok(())
@@ -1739,6 +1786,11 @@ mod tests {
             cells_unexplained_low: 0,
             cells_unexplained_close: 0,
             index_missing_rest_closing: 0,
+            volume_cells: 0,
+            volume_exact: 0,
+            volume_capture_p50_pct: 0,
+            volume_capture_p05_pct: 0,
+            volume_capture_min_pct: 0,
         }
     }
 
@@ -2324,6 +2376,12 @@ mod tests {
             "cells_unexplained_low",
             "cells_unexplained_close",
             "index_missing_rest_closing",
+            // 2026-12-24: the volume capture measurement, same contract.
+            "volume_cells",
+            "volume_exact",
+            "volume_capture_p50_pct",
+            "volume_capture_p05_pct",
+            "volume_capture_min_pct",
         ];
         let ddl = dhan_live_xverify_daily_create_ddl();
         let words: Vec<&str> = ddl.split_whitespace().collect();
@@ -2354,6 +2412,11 @@ mod tests {
         row.cells_unexplained_low = 33_862;
         row.cells_unexplained_close = 22;
         row.index_missing_rest_closing = 40;
+        row.volume_cells = 301_002;
+        row.volume_exact = 9_001;
+        row.volume_capture_p50_pct = 97;
+        row.volume_capture_p05_pct = 61;
+        row.volume_capture_min_pct = 2;
         let mut w = DhanLiveXverifyAuditWriter::for_test();
         w.append_daily(&row).expect("append");
         let line = w.buffer_utf8();
@@ -2370,6 +2433,11 @@ mod tests {
             "cells_unexplained_low=33862i",
             "cells_unexplained_close=22i",
             "index_missing_rest_closing=40i",
+            "volume_cells=301002i",
+            "volume_exact=9001i",
+            "volume_capture_p50_pct=97i",
+            "volume_capture_p05_pct=61i",
+            "volume_capture_min_pct=2i",
         ] {
             assert!(fields.contains(want), "{want} not on the wire: {line}");
         }

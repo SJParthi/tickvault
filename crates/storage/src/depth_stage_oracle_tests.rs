@@ -194,11 +194,11 @@ fn append_both(seed: u64, counter: &mut i64, w: &mut DepthWriter, legacy: &mut L
         let nq = if rng.below(30) == 0 { n + 1 } else { n };
         for i in 0..=MAX_DEPTH_BOOK_LEVELS {
             prices[s][i] = f64::from_bits(rng.next());
-            quantities[s][i] = (rng.below(10_000)) as f64;
+            quantities[s][i] = (rng.below(10_000)) as f64; // APPROVED: random test input
             orders[s][i] = if rng.below(9) == 0 {
                 f64::NAN
             } else {
-                rng.below(50) as f64
+                rng.below(50) as f64 // APPROVED: random test input
             };
         }
         lens[s] = (n, nq.min(MAX_DEPTH_BOOK_LEVELS + 1));
@@ -1060,7 +1060,7 @@ impl PairCase {
                     *v = match rng.below(15) {
                         0 => f64::NAN,
                         1 => f64::from_bits(rng.next()),
-                        _ => rng.below(100_000) as f64 / 20.0,
+                        _ => rng.below(100_000) as f64 / 20.0, // APPROVED: random test input
                     };
                 }
             }

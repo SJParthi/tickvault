@@ -281,6 +281,25 @@ pub const SEAL_ESCALATION_INLINE_FALLBACK_COUNTER: &str =
 /// separately from the inline one, since the caller was told `Queued`.
 pub const SEAL_ESCALATION_LOST_COUNTER: &str = "tv_seal_escalation_lost_total";
 
+/// The same count as [`SEAL_ESCALATION_LOST_COUNTER`], readable by the
+/// process: a metrics counter cannot be read back.
+static ESCALATION_SEALS_LOST: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Seals the escalation thread has lost in this process. The shutdown reads
+/// it before and after that thread's last drain, so its summary and the crash
+/// marker name them. O(1).
+#[must_use]
+pub fn escalation_seals_lost() -> usize {
+    ESCALATION_SEALS_LOST.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Counts one seal the escalation thread lost. Off the frame drain.
+fn note_escalation_seal_lost() {
+    ESCALATION_SEALS_LOST.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    metrics::counter!(SEAL_ESCALATION_LOST_COUNTER).increment(1);
+}
+
 /// Seals still queued when the shutdown budget expired. The thread was
 /// abandoned and those seals died with the process.
 pub const SEAL_ESCALATION_ABANDONED_COUNTER: &str = "tv_seal_escalation_abandoned_total";
@@ -314,7 +333,7 @@ pub const SEAL_INLINE_STALL_LOG_EVERY_SECS: i64 = 60;
 /// a process-wide `OnceLock`. Waits inside one window are folded into the next
 /// line as a count and a maximum, so throttling hides no stall.
 struct InlineStallReport {
-    /// Unix seconds of the last emitted line; `i64::MIN` before the first.
+    /// Monotonic second of the last emitted line; `i64::MIN` before the first.
     last_logged_secs: std::sync::atomic::AtomicI64,
     /// Stalls since the last emitted line, this one included.
     stalls: std::sync::atomic::AtomicU64,
@@ -337,17 +356,17 @@ impl InlineStallReport {
     /// O(1): three atomic operations and at most one compare-exchange. The
     /// compare-exchange makes the line single-owner if two callers stall at
     /// once; the loser's stall stays counted for the next line.
-    fn record(&self, waited_ms: u64, now_unix_secs: i64) -> Option<(u64, u64)> {
+    fn record(&self, waited_ms: u64, now_secs: i64) -> Option<(u64, u64)> {
         use std::sync::atomic::Ordering::Relaxed;
         self.stalls.fetch_add(1, Relaxed);
         self.max_waited_ms.fetch_max(waited_ms, Relaxed);
         let last = self.last_logged_secs.load(Relaxed);
-        let due = last == i64::MIN
-            || now_unix_secs.saturating_sub(last) >= SEAL_INLINE_STALL_LOG_EVERY_SECS;
+        let due =
+            last == i64::MIN || now_secs.saturating_sub(last) >= SEAL_INLINE_STALL_LOG_EVERY_SECS;
         if !due
             || self
                 .last_logged_secs
-                .compare_exchange(last, now_unix_secs, Relaxed, Relaxed)
+                .compare_exchange(last, now_secs, Relaxed, Relaxed)
                 .is_err()
         {
             return None;
@@ -485,14 +504,15 @@ impl SealEscalationSink {
             // run is written: each seal is counted on the floor counter and
             // reported lost through `on_lost`, the AGGREGATOR-DROP-01 page.
             let run_bytes = (run.len() * crate::seal_spill::SEAL_SPILL_RECORD_SIZE) as u64;
-            if !self
-                .floor
-                .has_room_for_seals(run_bytes, run.len() as u64, run[0].now_unix_secs)
-            {
+            if !self.floor.has_room_for_seals(
+                run_bytes,
+                run.len() as u64,
+                crate::seal_absorption::mono_secs(),
+            ) {
                 for item in run {
                     self.floor
                         .note_refusal(item.seal.security_id, item.seal.exchange_segment_code);
-                    metrics::counter!(SEAL_ESCALATION_LOST_COUNTER).increment(1);
+                    note_escalation_seal_lost();
                     on_lost(&item.seal);
                 }
                 self.spill.note_escalation_finished(run.len());
@@ -526,7 +546,7 @@ impl SealEscalationSink {
                         // to the spill, so the boot drain ends on it.
                         self.spill.note_dead_lettered(&item.seal);
                     } else {
-                        metrics::counter!(SEAL_ESCALATION_LOST_COUNTER).increment(1);
+                        note_escalation_seal_lost();
                         on_lost(&item.seal);
                     }
                 }
@@ -760,7 +780,7 @@ impl SealOverflow {
     ) -> OverflowOutcome {
         if !floor.has_room(
             crate::seal_spill::SEAL_SPILL_RECORD_SIZE as u64,
-            now_unix_secs,
+            crate::seal_absorption::mono_secs(),
         ) {
             floor.note_refusal(serialised.security_id, serialised.exchange_segment_code);
             return OverflowOutcome::Lost;
@@ -790,19 +810,16 @@ impl SealOverflow {
     ///
     /// Reached only from the refused arm, which has already paid a disk write;
     /// the `error!` formatting allocates, and is throttled for that reason.
-    fn note_inline_wait(
-        &self,
-        waited: std::time::Duration,
-        outcome: OverflowOutcome,
-        now_unix_secs: i64,
-    ) {
+    fn note_inline_wait(&self, waited: std::time::Duration, outcome: OverflowOutcome) {
         let waited_ms = u64::try_from(waited.as_millis()).unwrap_or(u64::MAX);
         self.inline_wait_ms.increment(waited_ms);
         if waited_ms < SEAL_INLINE_WAIT_PAGE_MS {
             return;
         }
         self.inline_stall.increment(1);
-        if let Some((stalls, max_waited_ms)) = self.stall_report.record(waited_ms, now_unix_secs) {
+        // Real elapsed time (2026-12-24), not the bar's own time.
+        let now_secs = crate::seal_absorption::mono_secs();
+        if let Some((stalls, max_waited_ms)) = self.stall_report.record(waited_ms, now_secs) {
             report_inline_stall(waited_ms, stalls, max_waited_ms, outcome);
         }
     }
@@ -917,7 +934,7 @@ impl SealOverflow {
                             item.now_unix_secs,
                         )
                     });
-                    self.note_inline_wait(started.elapsed(), outcome, item.now_unix_secs);
+                    self.note_inline_wait(started.elapsed(), outcome);
                     return outcome;
                 }
             }
@@ -1055,6 +1072,23 @@ impl CycleOutcome {
     #[must_use]
     pub const fn is_idle(&self) -> bool {
         self.submitted_from_mpsc == 0 && self.drain.is_idle()
+    }
+
+    /// Seals lost this cycle: on the way in, or while rescuing a failed
+    /// flush. The first group alone left a rescue loss out of the shutdown
+    /// summary and its crash marker (audit 2026-12-24).
+    #[must_use]
+    pub const fn seals_dropped(&self) -> usize {
+        self.mpsc_submit_dropped
+            .saturating_add(self.drain.rescued_dropped)
+    }
+
+    /// Of [`Self::seals_dropped`], how many were refused at the seal disk
+    /// floor, with nothing written.
+    #[must_use]
+    pub const fn seals_dropped_below_floor(&self) -> usize {
+        self.mpsc_submit_dropped_below_floor
+            .saturating_add(self.drain.rescued_dropped_below_floor)
     }
 
     /// Folds another cycle's outcome into this one.
@@ -1853,6 +1887,13 @@ mod tests {
         cleanup(&spill, &dlq);
     }
 
+    #[test]
+    fn test_escalation_seals_lost_moves_with_every_counted_loss() {
+        let before = escalation_seals_lost();
+        note_escalation_seal_lost();
+        assert!(escalation_seals_lost() > before);
+    }
+
     /// Audit CONC-2: `final_residue` is a shutdown-only figure; folding cycles
     /// together never changes it.
     #[test]
@@ -1866,6 +1907,30 @@ mod tests {
         total.accumulate(&other);
         assert_eq!(total.submitted_from_mpsc, 2);
         assert_eq!(total.final_residue, 0);
+    }
+
+    // Regression (2026-12-24): the shutdown summary and the crash marker read
+    // only the seals dropped on the way in, so candles lost while rescuing
+    // the held ring were left out and the record said nothing was lost.
+    #[test]
+    fn test_regression_seals_dropped_and_seals_dropped_below_floor_count_rescue_losses() {
+        let rescue_loss = CycleOutcome {
+            drain: DrainOutcome {
+                rescued_dropped: 5,
+                rescued_dropped_below_floor: 4,
+                ..DrainOutcome::default()
+            },
+            ..CycleOutcome::default()
+        };
+        let mut total = CycleOutcome {
+            mpsc_submit_dropped: 2,
+            mpsc_submit_dropped_below_floor: 1,
+            ..CycleOutcome::default()
+        };
+        total.accumulate(&rescue_loss);
+        assert_eq!(rescue_loss.seals_dropped(), 5);
+        assert_eq!(total.seals_dropped(), 7);
+        assert_eq!(total.seals_dropped_below_floor(), 5);
     }
 
     #[test]
@@ -2340,12 +2405,12 @@ mod tests {
             waited >= std::time::Duration::from_millis(SEAL_INLINE_WAIT_PAGE_MS),
             "the test did not actually hold the caller for the page threshold: {waited:?}"
         );
-        assert_eq!(
+        assert_ne!(
             overflow
                 .stall_report
                 .last_logged_secs
                 .load(std::sync::atomic::Ordering::Relaxed),
-            now,
+            i64::MIN,
             "a wait past the threshold must claim the AGGREGATOR-STALL-01 line"
         );
         assert_eq!(
@@ -3537,6 +3602,45 @@ mod tests {
             .set_free_probe_for_test(|_| Some(1024 * 1024 * 1024));
     }
 
+    /// The escalator holds only each bar's own time, which jumps back and
+    /// forth between timeframes. Timing the probe throttle by it probed the
+    /// disk for nearly every refused seal.
+    #[test]
+    fn test_regression_alternating_bar_times_share_one_disk_probe() {
+        static PROBES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let (spill, dlq) = temp_pair("floor-mono-throttle");
+        let mut overflow = SealOverflow::new(
+            std::sync::Arc::new(crate::seal_spill::SealSpillWriter::with_spill_dir_for_test(
+                spill.clone(),
+            )),
+            std::sync::Arc::new(crate::seal_dlq::SealDlqWriter::with_dlq_dir_for_test(
+                dlq.clone(),
+            )),
+        );
+        std::sync::Arc::get_mut(&mut overflow.floor)
+            .expect("the floor is not shared yet")
+            .set_free_probe_for_test(|_| {
+                PROBES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Some(1024 * 1024 * 1024)
+            });
+        let started = std::time::Instant::now();
+        let now = jan1_noon_utc();
+        for i in 0..100 {
+            let bar_time = if i % 2 == 0 { now } else { now - 120 };
+            assert_eq!(
+                overflow.escalate(&mk_seal(21, 0, TfIndex::M1, 34_380, 12.0), bar_time),
+                OverflowOutcome::Lost
+            );
+        }
+        let allowed = 2 + started.elapsed().as_secs() / 5;
+        let probes = PROBES.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            (1..=allowed).contains(&probes),
+            "{probes} probes for one burst, at most {allowed} expected"
+        );
+        cleanup(&spill, &dlq);
+    }
+
     /// Regression: 2026-10-26 (audit PR L, L2) — the producer-side
     /// escalator's inline cascade wrote the spill with no disk floor, unlike
     /// the writer pipeline. Bites: without the check this escalation returns
@@ -3597,10 +3701,16 @@ mod tests {
         let spill_writer = std::sync::Arc::clone(&overflow.spill);
         drop(overflow);
         let lost = std::sync::atomic::AtomicUsize::new(0);
+        let lost_before = escalation_seals_lost();
         let _ = sink.run(|_| {
             lost.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         });
         assert_eq!(lost.into_inner(), 3, "each refused seal is reported lost");
+        // At least: other tests in this process lose seals too.
+        assert!(
+            escalation_seals_lost() >= lost_before + 3,
+            "the shutdown reads the loss from here"
+        );
         assert_eq!(pending.load(std::sync::atomic::Ordering::Relaxed), 0);
         assert!(
             spill_writer.read_all(now).expect("read spill").is_empty(),

@@ -213,7 +213,7 @@ schedule. Verify they're installed:
 
 ```bash
 aws events list-rules --region ap-south-1 --name-prefix tv-prod
-# Expected: 4 rules (weekday-start, weekday-stop, weekend-start, weekend-stop)
+# Expected, among others: tv-prod-daily-start and tv-prod-daily-stop (Mon-Fri)
 ```
 
 Test the stop by manually firing a rule and confirming the instance stops:

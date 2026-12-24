@@ -8,11 +8,25 @@
 //! liveness page on a missing SLO), so an OOM-loop was indistinguishable from a
 //! panic-loop with zero OOM attribution.
 //!
-//! This module reads the cgroup-v2 `memory.events` file, which the kernel
-//! updates with a per-cgroup `oom_kill` counter (monotonic within the cgroup's
-//! lifetime). Every 60s the monitor re-reads the counter and compares it against
-//! a boot-time baseline; a positive delta means one or more processes in this
-//! cgroup (tickvault itself OR a sidecar) were killed by the kernel OOM killer.
+//! This module reads a cgroup-v2 `memory.events` file, which the kernel
+//! updates with an `oom_kill` counter (monotonic within the cgroup's lifetime,
+//! kills in child cgroups included). Every 60s the monitor re-reads the counter
+//! and compares it against a baseline; a positive delta means one or more
+//! processes under that cgroup were killed by the kernel OOM killer.
+//!
+//! ⚠ CHANGED 2026-12-24 (audit, id 285): the monitor read the counter of the
+//! `tickvault.service` cgroup and took its first reading as the baseline. A
+//! kill of tickvault kills this monitor with it, and systemd gives the new
+//! process a fresh cgroup, so the kill was never reported; QuestDB runs in
+//! its own cgroup and was never seen at all. It now reads the SLICE the unit
+//! sits in (`system.slice`), which outlives a service restart and counts every
+//! unit and container under it, and keeps its last reading on disk
+//! ([`OOM_BASELINE_STATE_PATH`]) with the host boot it belongs to, so the next
+//! process reports a kill that took the previous one. **Honest limits:** a
+//! kill in the minute before the host itself went down is not reported (a new
+//! host boot starts from the first reading); any other service killed in the
+//! slice is reported too; QuestDB's container counts only where Docker places
+//! it under the slice (the systemd cgroup driver, Assumed on the box).
 //! On a positive delta it emits:
 //!   * `error!(code = "PROC-01", …)` → Telegram Critical via the 5-sink pipeline
 //!   * `tv_oom_kills_total` — counter incremented by the delta
@@ -64,6 +78,14 @@ pub const DEFAULT_CGROUP_V2_MEMORY_EVENTS_PATH: &str = "/sys/fs/cgroup/memory.ev
 /// Where the kernel reports the calling process's cgroup membership.
 pub const PROC_SELF_CGROUP_PATH: &str = "/proc/self/cgroup";
 
+/// Where the last `oom_kill` reading is kept between processes: host boot id,
+/// count and the file it was read from, one line. Rewritten only when the
+/// count changes (almost never), off the runtime worker.
+pub const OOM_BASELINE_STATE_PATH: &str = "data/state/oom-kill-baseline.state";
+
+/// The kernel's id of this host boot: the counter restarts with the host.
+const HOST_BOOT_ID_PATH: &str = "/proc/sys/kernel/random/boot_id";
+
 /// The cgroup-v2 unified hierarchy mount point.
 pub const CGROUP_V2_MOUNT: &str = "/sys/fs/cgroup";
 
@@ -95,12 +117,26 @@ pub fn memory_events_path_from_proc_cgroup(proc_cgroup: &str) -> Option<PathBuf>
     Some(path)
 }
 
+/// PURE: the `memory.events` path of the cgroup ABOVE the one `own` belongs
+/// to (`…/system.slice/tickvault.service/memory.events` gives
+/// `…/system.slice/memory.events`). `None` when that is the hierarchy root,
+/// which has no such file. O(path).
+#[must_use]
+pub fn slice_memory_events_path(own: &Path) -> Option<PathBuf> {
+    let slice = own.parent()?.parent()?;
+    if slice == Path::new(CGROUP_V2_MOUNT) || !slice.starts_with(CGROUP_V2_MOUNT) {
+        return None;
+    }
+    Some(slice.join("memory.events"))
+}
+
 /// The `memory.events` path the monitor should watch on THIS host.
 ///
 /// Reads `/proc/self/cgroup` and delegates to
-/// [`memory_events_path_from_proc_cgroup`]; any failure falls back to
-/// [`DEFAULT_CGROUP_V2_MEMORY_EVENTS_PATH`], never to a panic — the monitor
-/// is best-effort by design and its probe reports its own failure.
+/// [`memory_events_path_from_proc_cgroup`], then prefers the slice above it
+/// ([`slice_memory_events_path`]) when that file can be read; any failure
+/// falls back to [`DEFAULT_CGROUP_V2_MEMORY_EVENTS_PATH`], never to a panic —
+/// the monitor is best-effort by design and its probe reports its own failure.
 // TEST-EXEMPT: thin fs-read wrapper over the fully-tested pure resolver; the
 // fallback arm is `resolve_memory_events_path_always_ends_in_memory_events`.
 #[must_use]
@@ -108,7 +144,51 @@ pub fn resolve_memory_events_path() -> PathBuf {
     std::fs::read_to_string(PROC_SELF_CGROUP_PATH)
         .ok()
         .and_then(|body| memory_events_path_from_proc_cgroup(&body))
+        .map(|own| {
+            slice_memory_events_path(&own)
+                .filter(|slice| matches!(probe_oom_kill_count(slice), OomProbeOutcome::Ok { .. }))
+                .unwrap_or(own)
+        })
         .unwrap_or_else(|| PathBuf::from(DEFAULT_CGROUP_V2_MEMORY_EVENTS_PATH))
+}
+
+/// This host boot's id, or `None` where the kernel gives none (macOS).
+fn host_boot_id() -> Option<String> {
+    let id = std::fs::read_to_string(HOST_BOOT_ID_PATH).ok()?;
+    let id = id.trim();
+    (!id.is_empty()).then(|| id.to_string())
+}
+
+/// The baseline a starting monitor compares `current` against: the count the
+/// previous process kept in `state` when it belongs to this host boot and to
+/// the same `events` file, so a kill since then is reported; else `current`
+/// itself (nothing to compare with, never a false page).
+fn starting_baseline(state: &Path, boot_id: Option<&str>, events: &Path, current: u64) -> u64 {
+    let Some(boot_id) = boot_id else {
+        return current;
+    };
+    let Ok(body) = std::fs::read_to_string(state) else {
+        return current;
+    };
+    let mut fields = body.trim_end().splitn(3, ' ');
+    let same_boot = fields.next() == Some(boot_id);
+    let count = fields.next().and_then(|v| v.parse::<u64>().ok());
+    let same_file = fields.next() == events.to_str();
+    match count {
+        Some(count) if same_boot && same_file => count,
+        _ => current,
+    }
+}
+
+/// Keeps `count` in `state` for the next process ([`starting_baseline`]):
+/// temp file, then rename.
+fn keep_baseline(state: &Path, boot_id: &str, events: &Path, count: u64) -> std::io::Result<()> {
+    if let Some(dir) = state.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = state.with_extension("state.tmp");
+    std::fs::write(&tmp, format!("{boot_id} {count} {}\n", events.display()))?;
+    std::fs::rename(&tmp, state)
 }
 
 /// Outcome of reading + parsing `memory.events`, exposed for unit testing.
@@ -202,10 +282,12 @@ pub fn probe_oom_kill_count(path: &Path) -> OomProbeOutcome {
 /// Spawn the background OOM monitor. Idempotent — call once at boot. The returned
 /// `JoinHandle` can be aborted on shutdown.
 ///
-/// On the first successful probe the current `oom_kill` count becomes the
-/// baseline, so a pre-existing lifetime OOM count NEVER fires a spurious page.
-/// Thereafter each positive delta emits PROC-01 + `tv_oom_kills_total` and the
-/// baseline advances so the same kills are not re-reported.
+/// The first successful probe compares against the count the previous process
+/// of this host boot kept ([`starting_baseline`]), so the kill that took it is
+/// reported; with nothing kept the current count becomes the baseline, so a
+/// pre-existing lifetime OOM count NEVER fires a spurious page. Thereafter
+/// each positive delta emits PROC-01 + `tv_oom_kills_total` and the baseline
+/// advances so the same kills are not re-reported.
 ///
 /// On a non-cgroup-v2 host (missing file / cgroup-v1 / macOS) every probe fails
 /// softly: `tv_oom_monitor_probe_failed_total` increments and the task logs
@@ -228,6 +310,10 @@ pub fn spawn_oom_monitor(memory_events_path: PathBuf) -> tokio::task::JoinHandle
 
         // `None` until the first successful probe establishes the baseline.
         let mut baseline: Option<u64> = None;
+        let state_path = Path::new(OOM_BASELINE_STATE_PATH);
+        let boot_id = crate::off_worker::off_worker(host_boot_id);
+        // The count the state file holds, once this process wrote it.
+        let mut kept: Option<u64> = None;
 
         let mut ticker = tokio::time::interval(Duration::from_secs(OOM_MONITOR_POLL_INTERVAL_SECS));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -238,27 +324,30 @@ pub fn spawn_oom_monitor(memory_events_path: PathBuf) -> tokio::task::JoinHandle
             crate::task_heartbeat::beat(crate::task_heartbeat::WatchedTask::OomMonitor);
             // Sweep S5: the cgroup read runs off the shared worker.
             match crate::off_worker::off_worker(|| probe_oom_kill_count(&memory_events_path)) {
-                OomProbeOutcome::Ok { oom_kill_count } => match baseline {
-                    None => {
-                        baseline = Some(oom_kill_count);
+                OomProbeOutcome::Ok { oom_kill_count } => {
+                    let prev = baseline.unwrap_or_else(|| {
+                        let start = crate::off_worker::off_worker(|| {
+                            starting_baseline(
+                                state_path,
+                                boot_id.as_deref(),
+                                &memory_events_path,
+                                oom_kill_count,
+                            )
+                        });
                         info!(
                             path = %memory_events_path.display(),
-                            baseline = oom_kill_count,
+                            baseline = start,
                             "OOM monitor baseline established"
                         );
-                    }
-                    Some(prev) => match classify_oom_delta(prev, oom_kill_count) {
+                        start
+                    });
+                    match classify_oom_delta(prev, oom_kill_count) {
                         OomDelta::NoChange => {
                             debug!(
                                 path = %memory_events_path.display(),
                                 oom_kill_count,
                                 "OOM monitor probe ok — no new kills"
                             );
-                            // Re-baseline downward on a counter reset so a later
-                            // real kill above the reset value is detected.
-                            if oom_kill_count < prev {
-                                baseline = Some(oom_kill_count);
-                            }
                         }
                         OomDelta::NewKills { count } => {
                             error!(
@@ -268,15 +357,37 @@ pub fn spawn_oom_monitor(memory_events_path: PathBuf) -> tokio::task::JoinHandle
                                 new_kills = count,
                                 total_kills = oom_kill_count,
                                 baseline = prev,
-                                "PROC-01: OOM kill detected — a process in this cgroup was \
-                                 killed by the kernel OOM killer (host out of memory)"
+                                "PROC-01: OOM kill detected — a process under this cgroup \
+                                 (tickvault itself before a restart, the QuestDB container, or \
+                                 another service) was killed by the kernel OOM killer (out of \
+                                 memory)"
                             );
                             m_kills.increment(count);
-                            // Advance the baseline so the same kills are not re-reported.
-                            baseline = Some(oom_kill_count);
                         }
-                    },
-                },
+                    }
+                    // Advance the baseline so the same kills are not
+                    // re-reported, or follow a counter reset downward so a
+                    // later real kill above the reset value is detected.
+                    baseline = Some(oom_kill_count);
+                    // After the report, so a kill in between is reported twice
+                    // rather than never.
+                    if kept != Some(oom_kill_count)
+                        && let Some(boot_id) = boot_id.as_deref()
+                    {
+                        match crate::off_worker::off_worker(|| {
+                            keep_baseline(state_path, boot_id, &memory_events_path, oom_kill_count)
+                        }) {
+                            Ok(()) => kept = Some(oom_kill_count),
+                            Err(err) => warn!(
+                                ?err,
+                                path = OOM_BASELINE_STATE_PATH,
+                                "OOM monitor could not keep its reading; a kill that takes this \
+                                 process would not be reported by the next one (tried again next \
+                                 pass)"
+                            ),
+                        }
+                    }
+                }
                 OomProbeOutcome::ProbeFailed { reason } => {
                     m_probe_failed.increment(1);
                     warn!(
@@ -440,6 +551,52 @@ mod tests {
     #[test]
     fn test_parse_oom_kill_count_empty_body() {
         assert_eq!(parse_oom_kill_count(""), None);
+    }
+
+    /// Regression (2026-12-24 audit, id 285): the kill that took the previous
+    /// process is reported by the next one, on the same host boot only.
+    #[test]
+    fn test_starting_baseline_reports_the_kill_that_took_the_previous_process() {
+        let dir = std::env::temp_dir().join(format!("tv-oom-baseline-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state = dir.join("state").join("oom.state");
+        let events = Path::new("/sys/fs/cgroup/system.slice/memory.events");
+        // Nothing kept: the current count, never a false page.
+        assert_eq!(starting_baseline(&state, Some("boot-a"), events, 5), 5);
+        keep_baseline(&state, "boot-a", events, 5).expect("keep"); // APPROVED: test
+        // Killed at count 5, restarted at 6.
+        let start = starting_baseline(&state, Some("boot-a"), events, 6);
+        assert_eq!(
+            classify_oom_delta(start, 6),
+            OomDelta::NewKills { count: 1 }
+        );
+        // A clean restart, another host boot, another file, no boot id, a
+        // damaged record: nothing to report.
+        assert_eq!(starting_baseline(&state, Some("boot-a"), events, 5), 5);
+        assert_eq!(starting_baseline(&state, Some("boot-b"), events, 9), 9);
+        let own = Path::new("/sys/fs/cgroup/system.slice/tickvault.service/memory.events");
+        assert_eq!(starting_baseline(&state, Some("boot-a"), own, 9), 9);
+        assert_eq!(starting_baseline(&state, None, events, 9), 9);
+        std::fs::write(&state, "boot-a x").expect("damage"); // APPROVED: test
+        assert_eq!(starting_baseline(&state, Some("boot-a"), events, 9), 9);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_slice_memory_events_path_is_the_cgroup_above_the_unit() {
+        assert_eq!(
+            slice_memory_events_path(Path::new(
+                "/sys/fs/cgroup/system.slice/tickvault.service/memory.events"
+            )),
+            Some(PathBuf::from("/sys/fs/cgroup/system.slice/memory.events"))
+        );
+        // Directly under the root (no `memory.events` there), and the root.
+        for own in [
+            "/sys/fs/cgroup/tickvault/memory.events",
+            DEFAULT_CGROUP_V2_MEMORY_EVENTS_PATH,
+        ] {
+            assert_eq!(slice_memory_events_path(Path::new(own)), None, "{own}");
+        }
     }
 
     #[test]

@@ -76,8 +76,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, TryLockError};
 
 use arc_swap::ArcSwapOption;
+use tickvault_common::error_code::ErrorCode;
 use tickvault_common::tick_types::ParsedTick;
 use tickvault_core::websocket::pool_supervisor::SubscribeInstrument;
+use tickvault_storage::ltt_correction::{RECEIPT_FUTURE_CAP_SECS, receipt_ist_secs};
 
 /// Longest backup ranking kept on a selection: one main-feed socket's cap. The
 /// backup set itself is further bounded by config and by the room left.
@@ -257,6 +259,40 @@ static GENERATION: AtomicU64 = AtomicU64::new(0);
 #[cfg(test)]
 pub(crate) static TEST_PUBLISH_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// Persists `set` for the WAL replay (added to the bounded publication
+/// history, never overwriting an earlier publication), then publishes it to
+/// the drain's dedup. Persisted FIRST: a crash between the two leaves the
+/// replay a set it may not have needed (harmless), never copies it cannot
+/// recognise. A failed save is counted (`outcome="persist_failed"`) and the
+/// set is still published. Cold: one small file read and write off the worker.
+pub async fn persist_and_publish_backup_set(
+    set: &[SubscribeInstrument],
+    published_at_nanos: i64,
+    persist_path: &std::path::Path,
+) {
+    let persisted = PersistedBackupSet::from_set(set, published_at_nanos);
+    let path = persist_path.to_path_buf();
+    let written = tokio::task::spawn_blocking(move || record_backup_set(&path, &persisted)).await;
+    let failure = match written {
+        Ok(Ok(())) => None,
+        Ok(Err(err)) => Some(err.to_string()),
+        Err(err) => Some(err.to_string()),
+    };
+    let failed = metrics::counter!(BACKUP_SUBSCRIBE_COUNTER, "outcome" => "persist_failed");
+    failed.increment(u64::from(failure.is_some()));
+    if let Some(err) = failure {
+        tracing::error!(
+            code = ErrorCode::WsGapSubscriptionBatching.code_str(),
+            source = "backup_set_persist",
+            path = %persist_path.display(),
+            %err,
+            "main-feed backup: the set could not be saved for the crash replay — a replay of \
+             today's write-ahead log will write both copies of each backed-up packet"
+        );
+    }
+    publish_backup_set(set, published_at_nanos);
+}
+
 /// Publishes the backup set to the drain, which adopts it on its next frame.
 /// Cold: the table and the drain's fresh state are built HERE, on the
 /// publisher's task, so the drain pays a pointer swap plus the carry-over of
@@ -378,6 +414,18 @@ fn second_copy_of(fps: &[u64], conns: &[u8], paired: u32, fp: u64, conn: u8) -> 
         let other_socket = conn == u8::MAX || c == u8::MAX || c != conn;
         (f == fp && paired & (1u32 << i) == 0 && other_socket).then_some(i)
     })
+}
+
+/// Whether a trade time is later than its own receipt allows (2026-12-24
+/// audit). Such a stamp is a vendor fault or a corrupt field: the fold refuses
+/// another day's, and it must not become the newest time a contract is judged
+/// by, because every honest packet from both sockets then read as older and was
+/// dropped until midnight, in the replay too. No receipt stamp: not judged.
+/// O(1); the same answer live and in replay.
+fn is_ahead_of_receipt(ltt: u32, received_at_nanos: i64) -> bool {
+    received_at_nanos > 0
+        && i64::from(ltt)
+            > receipt_ist_secs(received_at_nanos).saturating_add(RECEIPT_FUTURE_CAP_SECS)
 }
 
 /// Whether the main ring still reaches back to `(cum, ltt)`'s place in the
@@ -717,7 +765,14 @@ impl BackupDedup {
             }
             let cum = tick.volume;
             let ltt = tick.exchange_timestamp;
-            if slot.has_newest {
+            // Asked only for a packet that would move the newest time forward.
+            let ahead = (!slot.has_newest || ltt > slot.newest_ltt)
+                && is_ahead_of_receipt(ltt, tick.received_at_nanos);
+            if ahead {
+                // Neither judged by the newest time nor allowed to set it. Its
+                // fingerprint still goes in the ring below, so its second copy
+                // is dropped.
+            } else if slot.has_newest {
                 // `ParsedTick::exchange_timestamp` is IST epoch seconds (same
                 // domain as `spot_price_store::ist_day_of`). Compare IST days
                 // before cumulative volume so a new trading day resets high-
@@ -801,7 +856,8 @@ impl BackupDedup {
             slot.fps[i] = fp;
             slot.fp_conn[i] = connection_index;
             slot.fp_paired &= !(1u32 << i);
-            slot.fp_filled |= 1u32 << i;
+            // `ring_covers` must not place another packet against its stamp.
+            slot.fp_filled = (slot.fp_filled & !(1u32 << i)) | (u32::from(!ahead) << i);
             slot.fp_cum[i] = cum;
             slot.fp_ltt[i] = ltt;
             slot.next = ((i + 1) % FINGERPRINT_RING) as u8;
@@ -1553,6 +1609,83 @@ mod tests {
         let set: Vec<(u64, u8)> = sids.iter().map(|&s| (s, SEG)).collect();
         d.install(&set);
         d
+    }
+
+    /// Regression, 2026-12-24 audit: one packet stamped tomorrow became the
+    /// newest time its contract was judged by, so every honest packet from both
+    /// sockets read as older and was dropped until midnight. It must not be,
+    /// whether it is the contract's first packet or a later one, and its second
+    /// copy is still dropped.
+    #[test]
+    fn test_regression_is_ahead_of_receipt_packet_never_blocks_the_honest_ones() {
+        const DAY_SECS: u32 = 86_400;
+        // 10:00 IST on some day, as the receipt and as the trade time.
+        let open: u32 = 20_000 * DAY_SECS + 36_000;
+        let received = |ist: u32| (i64::from(ist) - 19_800) * 1_000_000_000;
+        let at = |cum: u32, ltt: u32, seen: u32| ParsedTick {
+            received_at_nanos: received(seen),
+            ..tick(7, cum, ltt, 100.0)
+        };
+        for honest_first in [true, false] {
+            for stamp in [open + DAY_SECS, u32::MAX, open + 1_000] {
+                let mut d = dedup_with(&[7]);
+                let mut admit = |t: &ParsedTick, conn: u8| d.admit_tick(t, &bytes(t, 0), conn, 0);
+                if honest_first {
+                    let t = at(10, open - 1, open);
+                    assert_eq!(admit(&t, 0), BackupVerdict::Accept);
+                    assert_eq!(admit(&t, 1), BackupVerdict::DropIdentical);
+                }
+                let bad = at(900, stamp, open);
+                assert_eq!(admit(&bad, 0), BackupVerdict::Accept, "the fold judges it");
+                assert_eq!(admit(&bad, 1), BackupVerdict::DropIdentical);
+                for n in 0..40_u32 {
+                    let t = at(11 + n, open + n, open + n);
+                    assert_eq!(admit(&t, 0), BackupVerdict::Accept, "packet {n}");
+                    assert_eq!(admit(&t, 1), BackupVerdict::DropIdentical, "copy {n}");
+                }
+            }
+        }
+        // The bound itself, and a frame with no receipt stamp.
+        let cap = u32::try_from(RECEIPT_FUTURE_CAP_SECS).expect("cap");
+        assert!(!is_ahead_of_receipt(open + cap, received(open)));
+        assert!(is_ahead_of_receipt(open + cap + 1, received(open)));
+        assert!(!is_ahead_of_receipt(u32::MAX, 0));
+    }
+
+    /// Regression, 2026-12-24 audit: a set that could not be saved left one
+    /// `warn!` and no count. It is counted, and still published to the drain.
+    #[test]
+    fn test_regression_persist_and_publish_backup_set_counts_a_failed_save() {
+        let _guard = TEST_PUBLISH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("tv-backup-persist-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let blocked = dir.join("a-file");
+        std::fs::write(&blocked, b"x").expect("file");
+        let set = [SubscribeInstrument {
+            security_id: 7,
+            segment: ExchangeSegment::NseFno,
+        }];
+        let count_after = |path: &std::path::Path| {
+            let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+            let handle = recorder.handle();
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .expect("runtime");
+            metrics::with_local_recorder(&recorder, || {
+                runtime.block_on(persist_and_publish_backup_set(&set, 1, path));
+            });
+            let series = format!("{BACKUP_SUBSCRIBE_COUNTER}{{outcome=\"persist_failed\"}} ");
+            let out = handle.render();
+            out.lines()
+                .find_map(|l| l.strip_prefix(series.as_str()))
+                .map(str::to_string)
+        };
+        assert_eq!(count_after(&dir.join("set.json")).as_deref(), Some("0"));
+        // A file where the folder should be: the save must fail.
+        assert_eq!(count_after(&blocked.join("set.json")).as_deref(), Some("1"));
+        assert_eq!(published_keys(), vec![(7, SEG)], "published either way");
+        publish_backup_set(&[], 2);
+        drop(std::fs::remove_dir_all(&dir));
     }
 
     #[test]

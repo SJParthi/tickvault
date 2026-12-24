@@ -136,6 +136,8 @@ fn counters_with_folded(cell: &Arc<AtomicU64>) -> DrainCounters {
         refused_timestamp: noop(),
         refused_slot: noop(),
         refused_session: noop(),
+        refused_stale_day: noop(),
+        refused_future_day: noop(),
         seals_emitted: noop(),
         seals_dropped: noop(),
         seals_rescued: noop(),

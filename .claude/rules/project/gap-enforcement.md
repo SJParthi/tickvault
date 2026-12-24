@@ -469,6 +469,7 @@ coded `warn!` (named instruments at `warn!` too), which the
 - `TokenState::needs_refresh()` returns true inside refresh window
 - `TokenState::time_until_refresh()` returns `Duration::ZERO` past window
 - Test: auth module unit tests + integration `auth_token_lifecycle::*`
+- **Note (2026-12-24), two log sources of this code at boot (no page):** `shared_token_read_failed` = the shared Dhan token in SSM could not be read after 3 tries (the line names the AWS code; check `ssm:GetParameter` / `kms:Decrypt`), and the box goes on to its cache, then a new login; `mint_rate_limited` = Dhan allows one login every 2 minutes, and the next try follows 130 s later.
 
 ## AUTH-GAP-02: Disconnect Code → Token Refresh Mapping
 - Only `DisconnectCode::AccessTokenExpired` (807) triggers token refresh

@@ -151,6 +151,9 @@ pub struct SpillReplayOutcome {
     /// Files kept in place because QuestDB is refusing their table
     /// (2026-12-24, `refusal_streak`): neither set aside nor failed.
     pub files_kept_refused: usize,
+    /// The file a round stopped in because its in-session hold began while it
+    /// ran (2026-12-24). What the round finished is kept; the rest waits.
+    pub files_held_in_session: usize,
 }
 
 impl SpillReplayOutcome {
@@ -188,6 +191,9 @@ impl SpillReplayOutcome {
         self.files_kept_refused = self
             .files_kept_refused
             .saturating_add(other.files_kept_refused);
+        self.files_held_in_session = self
+            .files_held_in_session
+            .saturating_add(other.files_held_in_session);
     }
 }
 
@@ -499,8 +505,8 @@ fn free_quarantine_path(
 /// ahead of the open.
 pub const DEPTH_REPLAY_HOLD_START_SECS_OF_DAY_IST: u32 = 8 * 3600;
 
-/// End of that window: the session close, 15:40 IST. From here the depth
-/// spill drains as before, while the sockets are quiet.
+/// End of that window: the session close (15:45 IST since 2026-12-08). From
+/// here the depth spill drains as before, while the sockets are quiet.
 pub const DEPTH_REPLAY_HOLD_END_SECS_OF_DAY_IST: u32 =
     tickvault_common::constants::TICK_PERSIST_END_SECS_OF_DAY_IST;
 
@@ -557,9 +563,9 @@ pub enum ReplayHold {
     /// "the rescue tier must drain as soon as it can". Ticks now use
     /// [`ReplayHold::InSessionUnlessLowDisk`].
     Never,
-    /// Held 08:00–15:40 IST ([`depth_replay_held_at`]); depth.
+    /// Held from 08:00 IST to the session close ([`depth_replay_held_at`]); depth.
     InSession,
-    /// Held 09:00–15:40 IST ([`tick_replay_held_at`]) unless the spill
+    /// Held from 09:00 IST to the session close ([`tick_replay_held_at`]) unless the spill
     /// volume's free space is below [`TICK_REPLAY_IN_SESSION_FREE_FLOOR_BYTES`]
     /// or cannot be read; ticks (plan item M1, 2026-10-26).
     InSessionUnlessLowDisk,
@@ -631,13 +637,28 @@ pub fn replay_held(
     }
 }
 
+/// Whether `hold` has begun by now, asked again before each chunk of a round
+/// already running (2026-12-24). The drain loop asks once, before the round: a
+/// round started before 09:00 with a big backlog kept posting old rows through
+/// the open, the load the hold exists to keep away. One clock read per chunk
+/// of up to 8 MiB, plus one `statvfs` inside the tick window. A view a test
+/// built (`live = false`) is never held by the wall clock.
+fn hold_has_begun(hold: ReplayHold, dir: &Path, view: &SpillSinkView) -> bool {
+    view.live
+        && replay_held(
+            hold,
+            tickvault_common::market_hours::now_ist_secs_of_day(),
+            || spill_volume_free_bytes(dir),
+        )
+}
+
 /// Start of the daily window in which the TICK spill is not replayed: 09:00
 /// IST, when tick capture starts. A boot at 08:30 still drains yesterday's
 /// leftover spill before the first live row.
 pub const TICK_REPLAY_HOLD_START_SECS_OF_DAY_IST: u32 =
     tickvault_common::constants::TICK_PERSIST_START_SECS_OF_DAY_IST;
 
-/// End of that window: 15:40 IST, the same instant the depth hold ends.
+/// End of that window: the session close, the same instant the depth hold ends.
 pub const TICK_REPLAY_HOLD_END_SECS_OF_DAY_IST: u32 =
     tickvault_common::constants::TICK_PERSIST_END_SECS_OF_DAY_IST;
 
@@ -2231,7 +2252,8 @@ fn commit_unensured_split(
                     let mut last = [0u8; 1];
                     if file.read_exact_at(&mut last, pre_len - 1).is_ok()
                         && last[0] != b'\n'
-                        && let Err(err) = file.write_all(b"\n")
+                        && let Err(err) =
+                            file.write_all(crate::tick_persistence::TORN_SPILL_LINE_END)
                     {
                         drop(file.set_len(pre_len));
                         return Err(err);
@@ -2387,6 +2409,7 @@ pub async fn replay_spill_dir(
     client: &Client,
     view: &SpillSinkView,
 ) -> SpillReplayOutcome {
+    let hold = replay_policy_for_dir(dir).hold;
     replay_spill_dir_quiesced(
         dir,
         url,
@@ -2394,13 +2417,15 @@ pub async fn replay_spill_dir(
         view,
         crate::archive_quiesce::process_archive_quiesce(),
         WRITER_QUIESCE_WAIT,
+        || hold_has_begun(hold, dir, view),
     )
     .await
 }
 
 /// [`replay_spill_dir`] under a given archive quiesce lock and wait: the
 /// process lock and [`WRITER_QUIESCE_WAIT`] in production, a private lock and
-/// a short wait in tests (PR AA).
+/// a short wait in tests (PR AA). `hold_began` is asked before each chunk
+/// ([`hold_has_begun`]); once it is `true` the round ends there.
 // TEST-EXEMPT: covered by test_spill_round_ends_when_quiesce_busy_files_kept
 pub(crate) async fn replay_spill_dir_quiesced(
     dir: &Path,
@@ -2409,6 +2434,7 @@ pub(crate) async fn replay_spill_dir_quiesced(
     view: &SpillSinkView,
     quiesce: &ArchiveQuiesce,
     quiesce_wait: std::time::Duration,
+    hold_began: impl Fn() -> bool,
 ) -> SpillReplayOutcome {
     let mut outcome = SpillReplayOutcome::default();
     // FIRST-SAMPLE BASELINE. The CloudWatch agent computes a counter as the
@@ -2794,6 +2820,8 @@ pub(crate) async fn replay_spill_dir_quiesced(
         let mut quarantined_status: Option<u16> = None;
         // Refused like the files that stopped its group (`refusal_streak`).
         let mut kept_refused = false;
+        // The in-session hold began while this round was running.
+        let mut held_in_session = false;
         let mut deferred_quarantine: Option<DeferredQuarantineReason> = None;
         let mut over_long_line = false;
         // The gated table that held this file (2026-11-07, `ilp_table_gate`).
@@ -2992,6 +3020,10 @@ pub(crate) async fn replay_spill_dir_quiesced(
             }
             let carried = filled.saturating_sub(cut);
             for range in ilp_chunk_ranges(&buf[..cut], REPLAY_MAX_CHUNK_BYTES) {
+                if hold_began() {
+                    held_in_session = true;
+                    break 'file;
+                }
                 // A chunk below `resend_through` was dealt with on an earlier
                 // pass. Its refusals are STILL set aside and counted
                 // (2026-10-13 (DA-13b review)): the rewind exists because the
@@ -3762,6 +3794,23 @@ pub(crate) async fn replay_spill_dir_quiesced(
         // then no recovery and is not reported as one (2026-10-13 (DA-13b
         // review)).
         let landed = accepted.saturating_sub(refused_bytes);
+        if held_in_session {
+            // Held, not failed: keep what this round finished, exactly as the
+            // held-table arm below does, and end the round.
+            if accepted > 0 {
+                record_resume_offset(&path, drained_to);
+                outcome.bytes_replayed = outcome.bytes_replayed.saturating_add(landed);
+                metrics::counter!("tv_tick_spill_replayed_bytes_total").increment(landed);
+            }
+            metrics::counter!(
+                SPILL_REPLAY_HELD_COUNTER,
+                "dir" => label,
+                "reason" => "in_session"
+            )
+            .increment(1);
+            outcome.files_held_in_session = outcome.files_held_in_session.saturating_add(1);
+            return outcome;
+        }
         if kept_refused {
             if accepted > 0 {
                 record_resume_offset(&path, drained_to);
@@ -4220,6 +4269,7 @@ async fn run_replay_loop(dir: PathBuf, url: String, require_upload: bool, policy
                 if framed_depth
                     && outcome.files_failed == 0
                     && outcome.files_held_archive_quiesce == 0
+                    && outcome.files_held_in_session == 0
                 {
                     let framed_view = SpillSinkView::current();
                     if !framed_view.suspect {
@@ -4237,7 +4287,7 @@ async fn run_replay_loop(dir: PathBuf, url: String, require_upload: bool, policy
                 // on the tick spill loop (zero new threads, zero edits to main.rs)
                 // with a fresh `SpillSinkView::current()` so a long `replay_spill_dir`
                 // pass never feeds a stale suspicion view or episode count into CAS DLQ.
-                if !framed_depth {
+                if !framed_depth && outcome.files_held_in_session == 0 {
                     let cas_view = SpillSinkView::current();
                     let cas_replayed = runtime.block_on(crate::cas_dlq::replay_cas_dlq_dir(
                         &round_dir,
@@ -4289,12 +4339,14 @@ async fn run_replay_loop(dir: PathBuf, url: String, require_upload: bool, policy
             || outcome.files_failed > 0
             || outcome.files_held_archive_quiesce > 0
             || outcome.files_kept_refused > 0
+            || outcome.files_held_in_session > 0
         {
             info!(
                 files_replayed = outcome.files_replayed,
                 files_failed = outcome.files_failed,
                 files_held_archive_quiesce = outcome.files_held_archive_quiesce,
                 files_kept_refused = outcome.files_kept_refused,
+                files_held_in_session = outcome.files_held_in_session,
                 bytes_replayed = outcome.bytes_replayed,
                 "tick spill drain round complete"
             );
@@ -5147,7 +5199,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_depth_replay_held_at_covers_08_00_to_the_close_only() {
-        // 2026-10-05: the depth spill replay waits from 08:00 to 15:40 IST so
+        // 2026-10-05: the depth spill replay waits from 08:00 to the close so
         // it cannot spend the disk burst before the open or compete with live
         // depth during the session.
         assert!(!depth_replay_held_at(8 * 3600 - 1), "07:59:59 drains");
@@ -5591,6 +5643,7 @@ pub(crate) mod tests {
             &test_spill_view(),
             &quiesce,
             wait,
+            || false,
         )
         .await;
         assert_eq!(held.files_held_archive_quiesce, 1);
@@ -5605,9 +5658,16 @@ pub(crate) mod tests {
             "HTTP/1.1 204 No Content\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
             1,
         );
-        let released =
-            replay_spill_dir_quiesced(&dir, &url, &client, &test_spill_view(), &quiesce, wait)
-                .await;
+        let released = replay_spill_dir_quiesced(
+            &dir,
+            &url,
+            &client,
+            &test_spill_view(),
+            &quiesce,
+            wait,
+            || false,
+        )
+        .await;
         let _ = server.join();
         assert_eq!(released.files_held_archive_quiesce, 0);
         assert_eq!(
@@ -5617,6 +5677,76 @@ pub(crate) mod tests {
         assert_eq!(released.bytes_replayed, payload.len() as u64);
         super::forget_resume_offset(&path);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Regression (2026-12-24): a round that started before the hold kept
+    /// posting old rows after it began, because the clock was read once per
+    /// round. The hold now ends the round at the next chunk: what was accepted
+    /// stays accepted, the rest is sent after the close, and nothing is lost
+    /// or sent twice.
+    #[tokio::test]
+    async fn test_regression_a_running_round_stops_when_the_in_session_hold_begins() {
+        let dir = temp_dir("hold-mid-round");
+        let path = dir.join("ticks-dhan-1.ilp");
+        let line = format!("ticks,pad={} value=1i 1\n", "x".repeat(1_000));
+        let lines = REPLAY_MAX_CHUNK_BYTES / line.len() + 100;
+        let payload = line.repeat(lines);
+        std::fs::write(&path, &payload).expect("write");
+        let (url, server) = spawn_flip_server(std::sync::Arc::new(
+            std::sync::atomic::AtomicBool::new(false),
+        ))
+        .await;
+        let client = crate::http_client::build_probe_client(30).expect("client");
+        let quiesce = ArchiveQuiesce::new();
+        let wait = std::time::Duration::from_millis(50);
+        let view = test_spill_view();
+
+        // The hold begins after the first of the file's two chunks.
+        let asked = std::cell::Cell::new(0_u32);
+        let first = replay_spill_dir_quiesced(&dir, &url, &client, &view, &quiesce, wait, || {
+            asked.set(asked.get() + 1);
+            asked.get() > 1
+        })
+        .await;
+        assert_eq!(first.files_held_in_session, 1);
+        assert_eq!(first.files_failed, 0, "held, not failed");
+        let sent = first.bytes_replayed;
+        assert!(sent > 0 && sent < payload.len() as u64, "one chunk only");
+        assert_eq!(super::resume_offset_for(&path), sent);
+        assert_eq!(std::fs::read(&path).expect("read"), payload.as_bytes());
+
+        // Held from the start: nothing is sent.
+        let held =
+            replay_spill_dir_quiesced(&dir, &url, &client, &view, &quiesce, wait, || true).await;
+        assert_eq!((held.files_held_in_session, held.bytes_replayed), (1, 0));
+
+        // After the close: only the rest goes out.
+        let after =
+            replay_spill_dir_quiesced(&dir, &url, &client, &view, &quiesce, wait, || false).await;
+        server.abort();
+        assert_eq!(after.files_held_in_session, 0);
+        assert_eq!(sent + after.bytes_replayed, payload.len() as u64);
+        super::forget_resume_offset(&path);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The wall clock holds a live round only, and only by its folder's own
+    /// policy; the folders tests use are never held.
+    #[test]
+    fn test_hold_has_begun_reads_the_clock_for_a_live_view_only() {
+        let dir = Path::new("/tmp/whatever");
+        let mut view = test_spill_view();
+        for hold in [ReplayHold::InSession, ReplayHold::InSessionUnlessLowDisk] {
+            assert!(!super::hold_has_begun(hold, dir, &view));
+        }
+        view.live = true;
+        assert!(!super::hold_has_begun(ReplayHold::Never, dir, &view));
+        let src = include_str!("tick_spill_replay.rs");
+        let production = src.split("#[cfg(test)]").next().unwrap_or_default();
+        assert!(
+            production.contains("|| hold_has_begun(hold, dir, view),"),
+            "the drain must ask the clock again while a round runs"
+        );
     }
 
     /// The spill drain loop does not start the framed depth replay in a
@@ -5642,13 +5772,16 @@ pub(crate) mod tests {
     fn test_absorb_adds_files_held_archive_quiesce() {
         let mut a = SpillReplayOutcome {
             files_held_archive_quiesce: 1,
+            files_held_in_session: 1,
             ..SpillReplayOutcome::default()
         };
         a.absorb(SpillReplayOutcome {
             files_held_archive_quiesce: 2,
+            files_held_in_session: 2,
             ..SpillReplayOutcome::default()
         });
         assert_eq!(a.files_held_archive_quiesce, 3);
+        assert_eq!(a.files_held_in_session, 3);
     }
 
     /// Audit K1: the streak counts only the SAME status, and resets.
@@ -7947,7 +8080,7 @@ ticks,segment=NSE_EQ,feed=dhan security_id=4i 4\n";
             replay_held(ticks.hold, noon, free),
             "a tick replay round at noon must wait for the close"
         );
-        // Window edges: 09:00 held, 08:59:59 and 15:40 replay.
+        // Window edges: 09:00 held, 08:59:59 and the close replay.
         assert!(replay_held(
             ticks.hold,
             TICK_REPLAY_HOLD_START_SECS_OF_DAY_IST,
@@ -8727,7 +8860,7 @@ ticks,segment=NSE_EQ,feed=dhan security_id=4i 4\n";
         streak.reset();
         assert!(!streak.stopped_for(400));
 
-        // `split_unensured_out_of_tick_file` repairs a torn trailing line with `\n`
+        // `split_unensured_out_of_tick_file` ends a torn trailing line (`TORN_SPILL_LINE_END`)
         // before appending new held rows so two ILP records never fuse onto one line.
         let dir = temp_dir("wave25-split-torn-tail");
         let tick_file = dir.join("ticks-dhan-100.ilp");
@@ -8744,8 +8877,14 @@ ticks,segment=NSE_EQ,feed=dhan security_id=4i 4\n";
         }
         let combined = std::fs::read(&held_path).unwrap();
         assert_eq!(
-            combined, b"cas_snapshots,feed=dhan iep=100.0 1\ncas_snapshots,feed=dhan iep=101.0 2\n",
-            "torn tail must receive a separating newline before appending"
+            combined,
+            [
+                b"cas_snapshots,feed=dhan iep=100.0 1".as_slice(),
+                crate::tick_persistence::TORN_SPILL_LINE_END,
+                b"cas_snapshots,feed=dhan iep=101.0 2\n",
+            ]
+            .concat(),
+            "a torn tail is ended so QuestDB refuses it, never joined to the next row"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

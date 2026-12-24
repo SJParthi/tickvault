@@ -849,6 +849,20 @@ impl AppliedSnapshot {
             && !self.unapplied_in(first, hi, reorder_reach_lo(first), reorder_reach_hi(hi))
     }
 
+    /// `true` when a waiting segment spanning `[lo, hi]` holds something this
+    /// snapshot records as unapplied: a bounded range, a per-frame bucket mark
+    /// (a frame shed or refused this session, folded into a range only by the
+    /// next boot) or an in-RAM overflow. Unlike [`Self::segment_is_applied`]
+    /// it ignores the watermarks, so live frames still on their way to the
+    /// database do not count. `lo` is the span's own low end, already one
+    /// slack below the first record (`wal_unapplied_ranges::scan_spans`);
+    /// marks are read one slack past `hi`. O(1) plus at most
+    /// [`UNAPPLIED_BUCKETS`] slot reads.
+    #[must_use]
+    pub(crate) fn span_has_unapplied_mark(&self, lo: u64, hi: u64) -> bool {
+        self.unapplied_in(lo, hi, lo, reorder_reach_hi(hi))
+    }
+
     /// `true` when `hi` plus one [`REPLAY_REORDER_SLACK_SEQ`] is strictly
     /// below [`Self::skip_below`] for both sinks: the second slack a whole
     /// segment needs below an ack watermark (2026-10-21, PR W review round
@@ -1030,13 +1044,17 @@ impl AppliedSnapshot {
         Self::load_quiet(wal_dir)
             .inspect_err(|len| {
                 metrics::counter!(APPLIED_INVALID_COUNTER).increment(1);
-                warn!(
-                    path = %wal_dir.join(APPLIED_WATERMARK_FILE).display(),
-                    len,
-                    "WAL applied-watermark file rejected (short, wrong magic/version, bad crc, \
-                     implausible values, or written beside a DIFFERENT directory) — ignored; \
-                     this boot replays the WAL in full"
-                );
+                let (path, len) = (wal_dir.join(APPLIED_WATERMARK_FILE), *len);
+                // The boot bind runs before the tracing subscriber exists.
+                crate::boot_log_defer::log_now_or_after_init(move || {
+                    warn!(
+                        path = %path.display(),
+                        len,
+                        "WAL applied-watermark file rejected (short, wrong magic/version, bad crc, \
+                         implausible values, or written beside a DIFFERENT directory) — ignored; \
+                         this boot replays the WAL in full"
+                    );
+                });
             })
             .ok()
             .flatten()
@@ -1101,14 +1119,17 @@ impl AppliedSnapshot {
     /// sidecar only when the bit was set. The bit is now set only for what an
     /// older binary cannot represent, so a non-zero pad alone also asks for
     /// it. O(`UNAPPLIED_BUCKETS`) plus one small file read, cold.
+    ///
+    /// **⚠ CHANGED 2026-12-24:** the sidecar is read whatever this file says.
+    /// A crash between the two writes that started from an EMPTY set leaves a
+    /// zero pad and no bit here, so the new range was never looked at and was
+    /// lost: the "coverage never shrinks" above was false for that start. A
+    /// set that emptied writes an empty sidecar, so a healthy boot adds
+    /// nothing; a stale one only makes the next boot replay more.
     fn attach_ranges_sidecar(&mut self, wal_dir: &Path) {
         let pad = self.ranges_gen;
         self.ranges_gen = 0;
-        let side = if pad != 0 || self.overflowed {
-            UnappliedRangesFile::load(wal_dir)
-        } else {
-            None
-        };
+        let side = UnappliedRangesFile::load(wal_dir);
         let trusted = pad != 0 && side.is_some_and(|s| s.generation == pad && !s.ranges.is_empty());
         if let Some(side) = side {
             self.ranges = side.ranges;

@@ -13,10 +13,16 @@
 # Schedule: weekly Monday morning IST. Avoids weekend operator fatigue
 # and gives a fresh batch at the start of every trading week.
 #
-# Allowlists / ignore lists are intentionally empty — the project's
-# version-pinning rule (`.claude/rules/project/cargo-and-docker.md`)
-# requires every bump to be reviewed manually before merge, so we want
-# every alert to surface, not silently filter any out.
+# The ignore list is empty except one crate that is not a published dependency
+# (see the cargo `ignore` below), so every other alert surfaces.
+#
+# CORRECTED 2026-12-24: this file said every bump is reviewed by hand before
+# merge. It is not: ci.yml's `enable-auto-merge` arms auto-merge for
+# dependabot[bot] once All Green passes, majors included. Whether a bump needs
+# a person's approval is the owner's decision; until then `cooldown` keeps a
+# release back for a week (two for a cargo major), so a hijacked release is
+# usually withdrawn before it is proposed. Security updates are not delayed
+# (GitHub applies cooldown to version updates only).
 
 version: 2
 
@@ -31,6 +37,9 @@ updates:
       day: "monday"
       time: "02:00"
       timezone: "Asia/Kolkata"
+    cooldown:
+      default-days: 7
+      semver-major-days: 14
     open-pull-requests-limit: 5
     labels:
       - "dependencies"
@@ -49,6 +58,11 @@ updates:
         update-types:
           - "patch"
           - "minor"
+    # 2026-12-24: brutex's crate is locked to one commit that only a reviewed
+    # pull request may move, and Dependabot's pull requests merge themselves
+    # once green. Its alerts come from cargo-deny and cargo-audit, not here.
+    ignore:
+      - dependency-name: "greeks"
 
   # ────────────────────────────────────────────────────────────────────
   # GitHub Actions in workflows
@@ -60,6 +74,8 @@ updates:
       day: "monday"
       time: "02:00"
       timezone: "Asia/Kolkata"
+    cooldown:
+      default-days: 7
     open-pull-requests-limit: 5
     labels:
       - "dependencies"
@@ -81,6 +97,8 @@ updates:
       day: "monday"
       time: "02:00"
       timezone: "Asia/Kolkata"
+    cooldown:
+      default-days: 7
     open-pull-requests-limit: 5
     labels:
       - "dependencies"

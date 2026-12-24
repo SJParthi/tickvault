@@ -43,6 +43,16 @@ pub fn fill_sent(row: &mut LiveOrderEvent, order_id: &str, api_rtt_us: Option<i6
     row.api_rtt_us = api_rtt_us;
 }
 
+/// Microseconds from the chain's hand-off of an order (its fill window has
+/// ended; the template's stamp) to the instant the runtime sent it. Negative
+/// when the wall clock stepped back between the two (the report counts those
+/// apart). The runtime only: the replay's virtual clock has no such delay.
+/// O(1).
+#[must_use]
+pub const fn hand_off_wait_us(handed_off_ist_ns: i64, sent_ist_ns: i64) -> i64 {
+    sent_ist_ns.saturating_sub(handed_off_ist_ns) / 1_000
+}
+
 /// The Ack row's own fields. O(1).
 pub fn fill_ack(row: &mut LiveOrderEvent, order_id: &str) {
     row.order_id = Some(order_id.to_owned());
@@ -364,6 +374,13 @@ mod tests {
             (r.remainder_qty, r.reason.as_deref()),
             (Some(40), Some("risk:halt"))
         );
+    }
+
+    #[test]
+    fn test_hand_off_wait_us_is_sent_minus_handed_off() {
+        assert_eq!(hand_off_wait_us(1_000_000, 3_500_000), 2_500);
+        assert_eq!(hand_off_wait_us(3_500_000, 1_000_000), -2_500);
+        assert_eq!(hand_off_wait_us(i64::MIN, i64::MAX), i64::MAX / 1_000);
     }
 
     #[test]

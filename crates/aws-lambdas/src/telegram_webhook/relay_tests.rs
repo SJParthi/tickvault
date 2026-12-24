@@ -306,3 +306,100 @@ async fn transport_errors_hide_the_bot_token_before_and_after_response_headers()
         assert!(!err.contains(TOKEN));
     }
 }
+
+/// A container warmed before a token rotation: the first POST is refused, the
+/// token is read again and the refused message goes out in the same
+/// invocation. A message that was delivered is never sent twice.
+#[tokio::test]
+async fn test_regression_a_rotated_token_is_read_again_and_the_page_still_goes_out() {
+    let old = Credentials {
+        token: "old".to_string(),
+        chat_id: "1".to_string(),
+    };
+    let new = Credentials {
+        token: "new".to_string(),
+        chat_id: "1".to_string(),
+    };
+    let posts = Mutex::new(Vec::new());
+    let post = |text: &'static str, saved: Credentials| {
+        posts
+            .lock()
+            .unwrap()
+            .push((text, saved.token.clone(), saved.chat_id));
+        // "first" got through before the old token was revoked.
+        let ok = saved.token == "new" || text == "first";
+        async move {
+            Ok(if ok {
+                (200, "ok".to_string())
+            } else {
+                (401, "Unauthorized".to_string())
+            })
+        }
+    };
+    let fresh = new.clone();
+    let (result, outcomes) =
+        send_with_credential_reread(&["first", "second"], 1, old.clone(), post, || async move {
+            Some(fresh)
+        })
+        .await;
+    assert_eq!(result, json!({"sent": 2, "failures": [], "records": 1}));
+    assert_eq!(outcomes, vec![true, true]);
+    let sent: Vec<(&str, String)> = posts
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(text, token, _)| (*text, token.clone()))
+        .collect();
+    assert_eq!(
+        sent,
+        vec![
+            ("first", "old".to_string()),
+            ("second", "old".to_string()),
+            ("second", "new".to_string()),
+        ]
+    );
+
+    // The same values again, or a failed read: no second attempt, and the
+    // batch still reads as not delivered.
+    for reread in [Some(old.clone()), None] {
+        let mut attempts = 0;
+        let (result, outcomes) = send_with_credential_reread(
+            &["page"],
+            1,
+            old.clone(),
+            |_, _| {
+                attempts += 1;
+                async { Ok((401, "Unauthorized".to_string())) }
+            },
+            || async move { reread },
+        )
+        .await;
+        assert!(nothing_was_delivered(&result));
+        assert_eq!(outcomes, vec![false]);
+        assert_eq!(attempts, 1);
+    }
+}
+
+/// A failure that is not about the token or the chat is not retried here.
+#[tokio::test]
+async fn test_a_rate_limit_never_reads_the_credentials_again() {
+    let reread = std::cell::Cell::new(false);
+    let saved = Credentials {
+        token: "t".to_string(),
+        chat_id: "1".to_string(),
+    };
+    let (result, outcomes) = send_with_credential_reread(
+        &["page"],
+        1,
+        saved,
+        |_, _| async { Ok((429, "Too Many Requests".to_string())) },
+        || async {
+            reread.set(true);
+            None
+        },
+    )
+    .await;
+    assert!(!reread.get(), "the credentials were read again");
+    assert!(nothing_was_delivered(&result));
+    assert_eq!(outcomes, vec![false]);
+}

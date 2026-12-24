@@ -30,6 +30,7 @@ use std::time::{Duration, Instant};
 use tickvault_app::candle_ddl_boot::{DdlTables, ensure_until_keyed};
 use tickvault_common::config::QuestDbConfig;
 use tickvault_storage::audit_spill::{AuditSpill, AuditSpillTable, spawn_audit_spill_drain_once};
+use tickvault_storage::feed_gap_audit_persistence::FEED_GAP_AUDIT_TABLE;
 use tickvault_storage::order_audit_persistence::ORDER_AUDIT_TABLE;
 use tickvault_storage::order_leg_pnl_persistence::ORDER_LEG_PNL_TABLE;
 use tickvault_storage::order_update_events_persistence::ORDER_UPDATE_EVENTS_TABLE;
@@ -39,14 +40,16 @@ use tickvault_storage::ws_event_audit_persistence::WS_EVENT_AUDIT_TABLE;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-/// The six tables `DdlTables::AuditTables` ensures.
-const AUDIT_TABLES: [&str; 6] = [
+/// The six order-side and socket tables `DdlTables::AuditTables` ensures, and
+/// `feed_gap_audit` (2026-12-24: its refused ensure had no re-run at all).
+const AUDIT_TABLES: [&str; 7] = [
     ORDER_AUDIT_TABLE,
     PNL_AUDIT_TABLE,
     ORDER_UPDATE_EVENTS_TABLE,
     POSITION_UPDATE_EVENTS_TABLE,
     ORDER_LEG_PNL_TABLE,
     WS_EVENT_AUDIT_TABLE,
+    FEED_GAP_AUDIT_TABLE,
 ];
 
 /// One request the stand-in QuestDB saw and the status it answered.

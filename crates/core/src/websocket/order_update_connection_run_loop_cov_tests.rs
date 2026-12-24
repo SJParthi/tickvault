@@ -900,12 +900,12 @@ mod tests {
     }
 
     #[test]
-    fn test_outage_page_without_a_notifier_still_counts() {
+    fn test_regression_outage_without_a_notifier_counts_no_page() {
         let recorder = CountingRecorder::default();
         metrics::with_local_recorder(&recorder, || {
             emit_in_market_outage_page(None, 5, "io");
         });
-        assert_eq!(recorder.get("tv_order_update_outage_pages_total"), 1);
+        assert_eq!(recorder.get("tv_order_update_outage_pages_total"), 0);
         assert_eq!(
             recorder.get("tv_telegram_dropped_total{reason=noop_mode}"),
             0

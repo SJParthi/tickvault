@@ -604,7 +604,19 @@ pub struct DetailedMaster {
     /// reported zero, 1x is a published term, and an absent ID is unknown.
     // APPROVED: parse_detailed_master filters NSE/E/EQ/EQUITY before every insertion.
     pub mtf_leverage_by_security_id: HashMap<u64, f64>,
+    /// Data rows in the file, the skipped ones included.
+    pub total_rows: usize,
+    /// Rows skipped as unusable (too short, or an unreadable SECURITY_ID).
+    /// Under the tolerance they do not refuse the file, so the caller must
+    /// say how many there were: each is an instrument never subscribed.
+    pub bad_rows: usize,
+    /// Data-row numbers (1 = the first row after the header, blank lines not
+    /// counted) of the first [`BAD_ROW_SAMPLES`] skipped rows.
+    pub bad_row_samples: Vec<usize>,
 }
+
+/// Skipped rows named by number in [`DetailedMaster::bad_row_samples`].
+pub const BAD_ROW_SAMPLES: usize = 5;
 
 /// Parses the daily master and retains Dhan's MTF_LEVERAGE column for NSE EQ
 /// equities in the same pass. A missing optional column leaves the terms empty.
@@ -681,19 +693,26 @@ pub fn parse_detailed_master(csv: &str) -> Result<DetailedMaster, MasterParseErr
     let mut rows = Vec::new();
     let mut mtf_terms = HashMap::new();
     let mut bad = 0usize;
+    let mut bad_row_samples = Vec::new();
     let mut total = 0usize;
+    let mut skip = |row: usize| {
+        bad += 1;
+        if bad_row_samples.len() < BAD_ROW_SAMPLES {
+            bad_row_samples.push(row);
+        }
+    };
     for line in lines {
         total += 1;
         split_csv_line(line.trim_end_matches('\r'), &mut fields);
         if fields.len() <= widest {
-            bad += 1;
+            skip(total);
             continue;
         }
         // SECURITY_ID is the one field with no usable default: a row we cannot
         // identify is a row we cannot subscribe, so it is a bad row, never a
         // row with id 0. Instrument 0 is a real subscribable id space.
         let Ok(security_id) = fields[i_sid].trim().parse::<u64>() else {
-            bad += 1;
+            skip(total);
             continue;
         };
         let row = MasterRow {
@@ -768,6 +787,9 @@ pub fn parse_detailed_master(csv: &str) -> Result<DetailedMaster, MasterParseErr
             .into_iter()
             .filter_map(|(id, value)| value.map(|v| (id, v)))
             .collect(),
+        total_rows: total,
+        bad_rows: bad,
+        bad_row_samples,
     })
 }
 
@@ -901,10 +923,6 @@ pub enum UnresolvedReason {
     IsinNotInMaster,
     /// The ISIN matched more than one row; excluded rather than guessed.
     AmbiguousIsin,
-    /// The ISIN resolved, but the master row's symbol disagrees with the
-    /// index list's symbol. Fail-closed: a symbol mismatch on an ISIN hit
-    /// means one of the two files is stale about this security.
-    SymbolMismatch { master: String, listed: String },
 }
 
 /// A constituent that did not resolve, with its name and reason.
@@ -962,10 +980,16 @@ pub const NSE_MEMBERSHIP_TOLERANCE: f64 = 0.02;
 
 /// Joins index constituents to master instruments. §31.1 items 1–6.
 ///
-/// ISIN is the primary key; the symbol is a CROSS-CHECK that can only reject a
-/// hit, never produce one. Symbol-alone is banned as a key: tickers are reused
+/// ISIN is the only key. Symbol-alone is banned as a key: tickers are reused
 /// and renamed, so a symbol join can map to a different company's `security_id`
 /// and look completely healthy doing it.
+///
+/// CORRECTED 2026-12-24: this said the symbol is a cross-check that can reject
+/// a hit. It never was: the symbol is copied from the index list and compared
+/// with nothing, so after a ticker change a resolved row can carry the old
+/// ticker beside the right id. The contract attach covers that with the
+/// master's own F&O tickers (`add_master_tickers` in the app's
+/// `symbol_map_fallback`).
 ///
 /// Dedup is on the I-P1-11 composite `(security_id, exchange_segment)` WITHIN
 /// an index — the same security legitimately appears in many indices, and
@@ -1231,6 +1255,22 @@ mod tests {
             ),
             "a wrong-delimiter file must be refused, got {err:?}"
         );
+    }
+
+    /// Skipped rows under the tolerance used to leave no count anywhere.
+    #[test]
+    fn test_regression_parse_detailed_master_reports_the_rows_it_skipped() {
+        let clean = parse_detailed_master(&master_with(HEADER, &[])).expect("clean file");
+        assert_eq!((clean.bad_rows, clean.total_rows), (0, clean.rows.len()));
+        assert!(clean.bad_row_samples.is_empty());
+
+        let mut body = master_with(HEADER, &[]);
+        body.push_str("\nNOT_A_NUMBER,INE999,BROKEN,NSE,E,EQ");
+        let parsed = parse_detailed_master(&body).expect("one bad row is tolerated");
+        assert_eq!(parsed.bad_rows, 1);
+        assert_eq!(parsed.total_rows, clean.total_rows + 1);
+        assert_eq!(parsed.rows.len(), clean.rows.len());
+        assert_eq!(parsed.bad_row_samples, [parsed.total_rows]);
     }
 
     #[test]

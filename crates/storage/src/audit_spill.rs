@@ -967,6 +967,37 @@ fn streak_already_stopped_for(streak: QuarantineStreak, status: u16) -> bool {
         && next.count() > streak.count()
 }
 
+/// Per spill folder, the last file probed past a head file kept in place by a
+/// tripped refusal streak (2026-12-24).
+///
+/// A tripped streak keeps the oldest file and tries ONE file past it each
+/// round. That was always the same second file, so five bad files in a row
+/// blocked every good file behind them until a restart. The probe now moves on
+/// one file each round (wrapping at the end), so a good file is reached within
+/// as many rounds as there are waiting files. At most one entry per folder.
+static PROBED_PAST_HEAD: std::sync::Mutex<BTreeMap<PathBuf, PathBuf>> =
+    std::sync::Mutex::new(BTreeMap::new());
+
+fn probed_past_head_cursor(dir: &Path) -> Option<PathBuf> {
+    PROBED_PAST_HEAD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(dir)
+        .cloned()
+}
+
+/// Remembers `probed` as `dir`'s last probe; `None` starts over from the file
+/// after the head.
+fn set_probed_past_head_cursor(dir: &Path, probed: Option<PathBuf>) {
+    let mut cursors = PROBED_PAST_HEAD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match probed {
+        Some(path) => cursors.insert(dir.to_path_buf(), path),
+        None => cursors.remove(dir),
+    };
+}
+
 /// Records row accounting and unlinks a fully accepted audit spill file.
 /// Returns `Ok(())` on successful unlink (metrics credited once) or `Err(())`
 /// when removal failed (metrics deferred to the round that removes it).
@@ -1073,6 +1104,9 @@ async fn drain_with_streak_and_view(
     // B1 review 2: whether this round already kept a refused head file in
     // place and went on to probe the next file once.
     let mut probed_past_head = false;
+    // 2026-12-24: which file that probe is (`PROBED_PAST_HEAD`).
+    let mut probe_sent = false;
+    let mut last_probed = None;
     for path in files {
         let _receipt_owner = if table == AuditSpillTable::TickConservationAudit {
             Some(
@@ -1100,7 +1134,7 @@ async fn drain_with_streak_and_view(
                             map.remove(&path);
                             forget_audit_rejected_high_water(&path);
                         } else {
-                            match crate::off_worker::off_worker(|| quarantine(dir, &path)) {
+                            match crate::off_worker::off_worker(|| quarantine(dir, &path, table)) {
                                 Ok(target) => {
                                     map.remove(&path);
                                     forget_audit_rejected_high_water(&path);
@@ -1212,6 +1246,14 @@ async fn drain_with_streak_and_view(
         {
             continue;
         }
+        if probed_past_head && !probe_sent {
+            // Skip the files earlier rounds already probed (sorted by name).
+            if last_probed.as_ref().is_some_and(|last| path <= *last) {
+                continue;
+            }
+            probe_sent = true;
+            set_probed_past_head_cursor(dir, Some(path.clone()));
+        }
         let payload = match tokio::fs::read(&path).await {
             Ok(payload) => payload,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
@@ -1275,6 +1317,7 @@ async fn drain_with_streak_and_view(
                     map.clear_stopped_refused(prev_streak);
                 }
                 if probed_past_head {
+                    set_probed_past_head_cursor(dir, None);
                     // The probe landed: this round did not stop on the streak.
                     outcome.stopped_on_refusal_streak = false;
                     outcome.failed = false;
@@ -1318,6 +1361,7 @@ async fn drain_with_streak_and_view(
                 // four bad files in a row blocked every later file for good.
                 if !probed_past_head {
                     probed_past_head = true;
+                    last_probed = probed_past_head_cursor(dir);
                     continue;
                 }
                 break;
@@ -1367,7 +1411,7 @@ async fn drain_with_streak_and_view(
                         continue;
                     }
                 }
-                match crate::off_worker::off_worker(|| quarantine(dir, &path)) {
+                match crate::off_worker::off_worker(|| quarantine(dir, &path, table)) {
                     Ok(target) => {
                         forget_audit_rejected_high_water(&path);
                         // Rows of earlier chunks of the same file already landed;
@@ -1457,6 +1501,10 @@ async fn drain_with_streak_and_view(
                 break;
             }
         }
+    }
+    if probed_past_head && !probe_sent {
+        // Every waiting file has had its turn: start over next round.
+        set_probed_past_head_cursor(dir, None);
     }
     // Wave-32 F15 / Wave-33 M10: publish exact awaiting-confirm count from the
     // confirmation map (never inflated by skipped files past cap 512, and never
@@ -1559,7 +1607,22 @@ async fn post_file(
     PostVerdict::Accepted { rejected_rows }
 }
 
-fn quarantine(dir: &Path, path: &Path) -> std::io::Result<PathBuf> {
+fn quarantine(dir: &Path, path: &Path, table: AuditSpillTable) -> std::io::Result<PathBuf> {
+    quarantine_synced_by(dir, path, table, crate::seal_spill::sync_directory)
+}
+
+/// [`quarantine`] with the directory sync given, so a test can fail it.
+///
+/// 2026-12-24: once the rename succeeded the file HAS moved, so a failed
+/// directory sync is logged and the move still reported. Before, it returned
+/// the sync error: the caller skipped its loss counters, and the next round no
+/// longer listed the file, so its rows were never counted.
+fn quarantine_synced_by(
+    dir: &Path,
+    path: &Path,
+    table: AuditSpillTable,
+    sync_directory: impl Fn(&Path) -> std::io::Result<()>,
+) -> std::io::Result<PathBuf> {
     let target_dir = dir.join(QUARANTINE_DIR);
     std::fs::create_dir_all(&target_dir)?;
     let file_name = path
@@ -1567,8 +1630,17 @@ fn quarantine(dir: &Path, path: &Path) -> std::io::Result<PathBuf> {
         .unwrap_or_else(|| std::ffi::OsStr::new("unnamed.ilp")); // APPROVED: infallible fallback, no panic on a pathological path
     let target = target_dir.join(file_name);
     std::fs::rename(path, &target)?;
-    crate::seal_spill::sync_directory(&target_dir)?;
-    crate::seal_spill::sync_directory(dir)?;
+    if let Err(err) = sync_directory(&target_dir).and_then(|()| sync_directory(dir)) {
+        let code = table.error_code().code_str();
+        error!(
+            code = code,
+            table = table.table_name(),
+            path = %target.display(),
+            %err,
+            "{code}: an audit spill file was moved to quarantine but its directory could \
+             not be synced — a power cut now could undo the move"
+        );
+    }
     Ok(target)
 }
 
@@ -1596,7 +1668,7 @@ fn quarantine_stale_tmp_files(dir: &Path, table: AuditSpillTable) {
             .and_then(|t| t.elapsed().ok())
             .is_some_and(|age| age >= stale);
         if old_enough && path.is_file() {
-            let moved = quarantine(dir, &path);
+            let moved = quarantine(dir, &path, table);
             // The process crashed before `spill` returned, so these rows were
             // never counted anywhere; they are not replayed, so they are lost.
             let rows = rows_in_spill_file_name(&path).unwrap_or(0);
@@ -2370,6 +2442,98 @@ mod tests {
         assert_eq!(replayed, 3, "every good file drained");
         assert_eq!(quarantined, 4, "each bad file set aside once");
         assert!(list_spill_files(tmp.path()).is_empty());
+    }
+
+    /// Regression (2026-12-24): MORE than four bad files in a row. The one
+    /// probe past the kept head was always the same second file, so with five
+    /// or more bad files the good ones behind them waited until a restart. The
+    /// probe now moves on one file each round.
+    #[tokio::test]
+    async fn test_regression_probe_past_the_head_moves_on_to_reach_the_good_files() {
+        let tmp = TestDir::new();
+        let spill = AuditSpill::in_dir(AuditSpillTable::PnlAudit, tmp.path().to_path_buf());
+        for _ in 0..7 {
+            spill.spill(b"pnl_audit BAD=1i 1\n", 1).expect("spill bad");
+        }
+        for _ in 0..3 {
+            spill
+                .spill(b"pnl_audit,feed=dhan x=1i 1\n", 1)
+                .expect("spill good");
+        }
+        let mut streak = QuarantineStreak::default();
+        let mut replayed = 0_u64;
+        // Round 1 sets three files aside; rounds 2 to 4 keep the fourth and
+        // probe the fifth, sixth and seventh; round 5 reaches a good file and
+        // drains the ones behind it.
+        for _round in 0..5 {
+            let (url, server) = judging_server(64);
+            let outcome = drain_with_streak(
+                tmp.path(),
+                AuditSpillTable::PnlAudit,
+                &url,
+                &client(),
+                &mut streak,
+            )
+            .await;
+            drop(server);
+            replayed += outcome.files_replayed;
+        }
+        assert_eq!(replayed, 3, "every good file drained");
+        assert_eq!(
+            list_spill_files(tmp.path()).len(),
+            4,
+            "the kept bad files wait to be judged anew"
+        );
+        assert_eq!(probed_past_head_cursor(tmp.path()), None, "cursor cleared");
+    }
+
+    /// The probe cursor wraps: once every waiting file has had its turn the
+    /// next round starts over, so a table that recovers is still noticed.
+    #[tokio::test]
+    async fn test_probed_past_head_cursor_wraps_after_the_last_file() {
+        let tmp = TestDir::new();
+        let spill = AuditSpill::in_dir(AuditSpillTable::PnlAudit, tmp.path().to_path_buf());
+        for _ in 0..5 {
+            spill.spill(b"pnl_audit BAD=1i 1\n", 1).expect("spill bad");
+        }
+        let mut streak = QuarantineStreak::default();
+        let mut cursors = Vec::new();
+        for _round in 0..4 {
+            let (url, server) = judging_server(64);
+            let outcome = drain_with_streak(
+                tmp.path(),
+                AuditSpillTable::PnlAudit,
+                &url,
+                &client(),
+                &mut streak,
+            )
+            .await;
+            drop(server);
+            assert!(outcome.failed && outcome.stopped_on_refusal_streak);
+            cursors.push(probed_past_head_cursor(tmp.path()));
+        }
+        let waiting = list_spill_files(tmp.path());
+        assert_eq!(waiting.len(), 2, "nothing past the streak is set aside");
+        let last = waiting.last().cloned();
+        assert_eq!(cursors, vec![None, last.clone(), None, last]);
+    }
+
+    /// Regression (2026-12-24): a directory sync that fails AFTER the rename
+    /// must still report the move, or the caller never counts the file's rows
+    /// and no later round lists it again.
+    #[test]
+    fn test_regression_quarantine_reports_the_move_when_the_directory_sync_fails() {
+        let tmp = TestDir::new();
+        let path = tmp.path().join("1-1-1-1.ilp");
+        std::fs::write(&path, ROWS).expect("write");
+        let moved = quarantine_synced_by(tmp.path(), &path, AuditSpillTable::OrderAudit, |_| {
+            Err(std::io::Error::other("sync refused"))
+        });
+        let target = moved.expect("the file moved, whatever the sync said");
+        assert!(!path.exists());
+        assert_eq!(std::fs::read(target).expect("read"), ROWS);
+        // A rename that fails is still an error: nothing moved.
+        assert!(quarantine(tmp.path(), &path, AuditSpillTable::OrderAudit).is_err());
     }
 
     /// Regression, B1 review (2026-11-13): an isolated row is counted lost

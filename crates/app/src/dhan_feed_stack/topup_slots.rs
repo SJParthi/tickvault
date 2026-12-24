@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tickvault_common::error_code::ErrorCode;
+use tickvault_core::websocket::pool_supervisor::live_shed::main_feed_socket_loss_state;
 use tickvault_core::websocket::pool_supervisor::{
     ExtendOutcome, LiveSubscriptionCommand, SubscribeInstrument,
 };
@@ -15,8 +16,8 @@ use tracing::{error, info, warn};
 use super::{
     CONTRACT_TOPUP_CUTOFF_IST_SECS, DEPTH_ATTACH_HARD_STOP_IST_SECS, DIAL_HALF_MAIN_FEED,
     DialContext, TOPUP_REFUSED_COUNTER, WidenCtx, build_feed_stack_plan, contract_identity,
-    dial_planned_connections, preopen_retry_secs, report_dial_shortfall,
-    top_up_late_contracts_acked, widen_delta, widen_pool_room,
+    dial_planned_connections, preopen_retry_secs, remaining_main_feed_capacity,
+    report_dial_shortfall, top_up_late_contracts_acked, widen_delta, widen_pool_room,
 };
 
 /// Gauge: selected contracts not sent, or sent and never confirmed, when the
@@ -34,7 +35,9 @@ pub(super) fn register_topup_metrics() {
 
 /// Publishes [`CONTRACTS_NOT_SUBSCRIBED_GAUGE`] and returns the count: every
 /// selected contract that was never sent, plus those in a top-up whose socket
-/// never answered. `owed` stands in for the first part when this attempt's
+/// never answered. Also repeats the headroom check, which until 2026-12-24 ran
+/// only at the first dial, before the late contracts took most of what was left.
+/// `owed` stands in for the first part when this attempt's
 /// selection came back empty (an unreadable contract file), so that never
 /// reads as "nothing missing". A connection planned but never dialed is not in
 /// this figure: `tv_dhan_dial_incomplete_total` reports it. O(selection), once,
@@ -59,6 +62,10 @@ pub(super) fn record_contracts_not_subscribed(
             .count()
     };
     metrics::gauge!(CONTRACTS_NOT_SUBSCRIBED_GAUGE).set(missing as f64);
+    crate::dhan_live_universe::report_spots_and_contracts_headroom(
+        sent.len(),
+        remaining_main_feed_capacity(0),
+    );
     missing
 }
 
@@ -364,6 +371,8 @@ pub(super) struct LateAttempt {
     pub(super) budget: usize,
     /// Slots on main-feed connections not opened yet.
     pub(super) unopened_room: usize,
+    /// `live_shed::main_feed_socket_loss_state`: which sockets are down now.
+    pub(super) loss_word: u64,
 }
 
 /// What one attempt put on the wire, and how many it still owes.
@@ -373,16 +382,43 @@ pub(super) struct LatePlacement {
     pub(super) owed: usize,
 }
 
-/// Places late contracts: live contract sockets, then connections nobody has
-/// opened, then the spot socket.
+/// Takes the sockets that are down now (parked for 805, or between two dials)
+/// out of `live`, for the caller to offer last.
 ///
-/// The spot socket comes LAST because the backup copies can go nowhere else
+/// A down socket's task still accepts one command and applies it only when the
+/// socket is back, five minutes later at the earliest after an 805, so a
+/// contract offered to it first stayed dark while a live socket had room. It
+/// is offered last, not never: with no other room, a late subscribe is better
+/// than none. Takes nothing when every socket is down and `other_room` (spot
+/// socket, unopened connections) is 0: there is nothing to prefer.
+fn take_down_sockets(
+    live: &mut Vec<TopUpSlot>,
+    reconcile: Option<&Arc<crate::subscribe_reconcile::SubscribeReconcile>>,
+    loss_word: u64,
+    other_room: usize,
+) -> Vec<TopUpSlot> {
+    let Some(book) = reconcile else {
+        return Vec::new();
+    };
+    let is_down = |slot: &TopUpSlot| book.is_socket_down(&slot.0, loss_word);
+    if other_room == 0 && live.iter().all(is_down) {
+        return Vec::new();
+    }
+    let (down, up): (Vec<_>, Vec<_>) = std::mem::take(live).into_iter().partition(is_down);
+    *live = up;
+    down
+}
+
+/// Places late contracts: live contract sockets, then connections nobody has
+/// opened, then the spot socket, then contract sockets that are down now.
+///
+/// The spot socket comes after them because the backup copies can go nowhere else
 /// (scope lock 2026-10-02: they take only slots contracts do not need). `spot`
 /// is `None` once the first overflow used that socket: its remainder is then
 /// already in `live`, and offering it twice would double-count the room.
 ///
 /// `open` dials unopened connections for what it is given and marks it `sent`.
-/// O(selection), at most three passes, cold.
+/// O(selection), at most four passes, cold.
 pub(super) fn place_late_contracts_in_order(
     selection: &[SubscribeInstrument],
     sent: &mut HashSet<(u64, u8)>,
@@ -397,21 +433,33 @@ pub(super) fn place_late_contracts_in_order(
     if wanted.is_empty() {
         return LatePlacement::default();
     }
-    let still_ahead = at
+    let other_room = at
         .unopened_room
         .saturating_add(spot.as_ref().map_or(0, |(_, room)| *room));
-    top_up_late_contracts_acked(
-        &wanted,
-        sent,
-        live,
-        pending,
-        at.attempts,
-        at.budget,
-        still_ahead,
-        reconcile,
-    );
-    if wanted.len() > at.budget {
+    let mut down = take_down_sockets(live, reconcile, at.loss_word, other_room);
+    let down_room = down
+        .iter()
+        .fold(0usize, |sum, (_, room)| sum.saturating_add(*room));
+    let still_ahead = other_room.saturating_add(down_room);
+    let over_budget = wanted.len() > at.budget;
+    // With every socket down there is nothing to offer here, and an empty
+    // list would be reported as a socket that never registered. The passes
+    // below report what is left.
+    if over_budget || !live.is_empty() || down.is_empty() {
+        top_up_late_contracts_acked(
+            &wanted,
+            sent,
+            live,
+            pending,
+            at.attempts,
+            at.budget,
+            still_ahead,
+            reconcile,
+        );
+    }
+    if over_budget {
         // Refused whole, and reported, by the call above.
+        live.append(&mut down);
         return LatePlacement::default();
     }
     let rest = widen_delta(&wanted, sent);
@@ -429,9 +477,24 @@ pub(super) fn place_late_contracts_in_order(
             pending,
             at.attempts,
             budget,
+            down_room,
+            reconcile,
+        );
+    }
+    if !down.is_empty() {
+        let rest = widen_delta(&wanted, sent);
+        let budget = rest.len();
+        top_up_late_contracts_acked(
+            &rest,
+            sent,
+            &mut down,
+            pending,
+            at.attempts,
+            budget,
             0,
             reconcile,
         );
+        live.append(&mut down);
     }
     let (placed, owed): (Vec<_>, Vec<_>) = wanted
         .into_iter()
@@ -458,6 +521,7 @@ pub(super) fn place_late_contracts(
         attempts,
         budget,
         unopened_room: widen_pool_room(*ctx.main_feed_connections_used),
+        loss_word: main_feed_socket_loss_state(),
     };
     let reconcile = ctx.subscribe_reconcile;
     let mut live = std::mem::take(&mut *ctx.live_topups);

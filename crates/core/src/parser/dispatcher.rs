@@ -4,6 +4,7 @@
 //! based on the response code in the 8-byte header.
 
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use metrics::Counter;
 use tickvault_common::constants::{
@@ -16,6 +17,8 @@ use tickvault_common::constants::{
     RESPONSE_CODE_MARKET_STATUS, RESPONSE_CODE_OI, RESPONSE_CODE_PREVIOUS_CLOSE,
     RESPONSE_CODE_QUOTE, RESPONSE_CODE_TICKER, TICKER_OFFSET_LTT, TICKER_PACKET_SIZE,
 };
+use tickvault_common::error_code::ErrorCode;
+use tracing::warn;
 
 // PR #4 (2026-05-19): DEEP_DEPTH_HEADER_SIZE retired alongside the
 // deleted deep_depth + market_depth parser modules.
@@ -387,8 +390,9 @@ fn dispatch_parsed_header(
             Ok(ParsedFrame::Disconnect(code))
         }
         code => {
-            // Observability (§10.3): protocol drift / Dhan sending a code
-            // we don't handle. ERROR-level log triggers Telegram via Loki.
+            // A code we do not handle. The main-feed walks stop at
+            // `main_feed_packet_len` and never reach this arm; they report
+            // through `note_unknown_main_feed_packet`.
             unknown_response_codes_counter().increment(1);
             Err(ParseError::UnknownResponseCode(code))
         }
@@ -528,6 +532,51 @@ pub fn main_feed_packet_meta(bytes: &[u8]) -> Option<MainFeedPacketMeta> {
         stamped_len,
         swapped_header: false,
     })
+}
+
+/// Response codes already named in the log by this process, one bit each.
+static UNKNOWN_CODES_SEEN: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Marks `code` in `seen` and returns whether it was new. O(1), no lock.
+fn first_sighting(seen: &[AtomicU64; 4], code: u8) -> bool {
+    let bit = 1_u64 << (code % 64);
+    seen.get(usize::from(code / 64))
+        .is_some_and(|word| word.fetch_or(bit, Ordering::Relaxed) & bit == 0)
+}
+
+/// Reports the packet at `offset` of a live main-feed frame, whose response
+/// code [`main_feed_packet_len`] does not know (2026-12-24).
+///
+/// The drain asks that table before it dispatches, so the dispatcher's own
+/// unknown-code arm never ran for the live feed: both unknown-code counters
+/// stayed at 0 and nothing said which code Dhan had started to send. `bytes`
+/// starts at the packet. A tail shorter than a header is not an unknown code
+/// and is left to the caller's own counters.
+///
+/// Counted every time, logged once per code per process. O(1); allocates only
+/// for that one log line.
+#[cold]
+#[inline(never)]
+pub fn note_unknown_main_feed_packet(bytes: &[u8], offset: usize) {
+    let Some(&[code, len_low, len_high, ..]) = bytes.first_chunk::<BINARY_HEADER_SIZE>() else {
+        return;
+    };
+    unknown_response_codes_counter().increment(1);
+    // `u8::MAX` selects the `unknown` label: a standard-header 11 is refused
+    // too, and must not count as a real index-name packet.
+    dispatcher_counter(u8::MAX).increment(1);
+    if first_sighting(&UNKNOWN_CODES_SEEN, code) {
+        warn!(
+            code = ErrorCode::WsGapConnectionState.code_str(),
+            source = "unknown_response_code",
+            response_code = code,
+            stamped_len = u16::from_le_bytes([len_low, len_high]),
+            offset,
+            bytes_left = bytes.len(),
+            "Dhan sent a main-feed packet with a response code this build does not know - it is \
+             not decoded, and its raw frame is in the write-ahead log; logged once per code"
+        );
+    }
 }
 
 /// Byte length of the main-feed packet starting at `bytes`, from its response
@@ -779,6 +828,41 @@ mod tests {
         buf[8..10].copy_from_slice(&807u16.to_le_bytes());
         let code = unwrap_disconnect(dispatch_frame(&buf, 0).unwrap());
         assert_eq!(code, DisconnectCode::AccessTokenExpired);
+    }
+
+    #[test]
+    fn test_first_sighting_is_true_once_per_code() {
+        let seen = [const { AtomicU64::new(0) }; 4];
+        for code in 0..=u8::MAX {
+            assert!(first_sighting(&seen, code), "{code}");
+            assert!(!first_sighting(&seen, code), "{code}");
+        }
+    }
+
+    /// Until 2026-12-24 the live drain stopped at the length table and never
+    /// told the dispatcher, so both unknown-code counters read 0 for good.
+    #[test]
+    fn test_regression_note_unknown_main_feed_packet_marks_a_new_code() {
+        // 77 is used by no other test: the seen set is process-wide.
+        let mut packet = [0_u8; 20];
+        packet[0] = 77;
+        assert_eq!(main_feed_packet_len(&packet), None);
+        // A tail shorter than a header is not an unknown code.
+        note_unknown_main_feed_packet(&packet[..BINARY_HEADER_SIZE - 1], 0);
+        let marked = || UNKNOWN_CODES_SEEN[1].load(Ordering::Relaxed) & (1 << (77 - 64)) != 0;
+        assert!(!marked());
+        note_unknown_main_feed_packet(&packet, 0);
+        assert!(marked());
+
+        let drain = include_str!("../../../app/src/dhan_feed_stack.rs");
+        let at = drain
+            .find("let Some(len) = main_feed_packet_len(&frame.bytes[offset..]) else {")
+            .expect("the live drain asks the length table first");
+        assert!(
+            drain[at..].lines().take(3).any(|line| line
+                .contains("note_unknown_main_feed_packet(&frame.bytes[offset..], offset);")),
+            "the live drain reports the unknown code"
+        );
     }
 
     #[test]

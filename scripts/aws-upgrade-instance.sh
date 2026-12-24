@@ -34,7 +34,7 @@
 #   2. Validate --to is in the allowlist {t4g.medium,t4g.large,m8g.large,r8g.large,m8g.xlarge,r8g.xlarge}.
 #   3. Refuse unless current type == FROM_TYPE (idempotent: if already TO_TYPE,
 #      report and skip the type change but still run optional EBS/QuestDB steps).
-#   4. Market-hours guard — refuse 09:00–15:30 IST Mon–Fri unless --force
+#   4. Market-hours guard — refuse 09:00–15:52 IST Mon–Fri or a Muhurat date unless --force
 #      (the instance-type change requires a stop; never stop a live session).
 #   5. [optional] Online EBS resize: `aws ec2 modify-volume` on the root volume
 #      (size / IOPS / throughput), polled to optimizing|completed. NO stop.
@@ -213,18 +213,18 @@ WANT_EBS=0
 
 # ---------------------------------------------------------------------------
 # Market-hours guard (IST). The instance-type flip needs a stop — never
-# during a session. (EBS resize + QuestDB retune are online; the guard fires
-# only because the type flip is requested when FROM != TO. If only --ebs-size
-# / --qdb-mem are given with no type change, the box is never stopped, but we
-# keep the guard conservative and only relax it when no stop will occur.)
+# during a session, nor on a calendar Muhurat date (the whole IST date, as in
+# the workflow guards). EBS resize + QuestDB retune are online, so the refusal
+# below applies only when a stop will occur. A calendar that cannot be read
+# counts as in-session; --force overrides.
 # ---------------------------------------------------------------------------
 log "Market-hours guard"
-utc_h=$(date -u +%H); utc_m=$(date -u +%M)
-ist_total=$(( (10#$utc_h * 60 + 10#$utc_m + 330) % 1440 ))
-dow=$(date -u +%u)   # 1=Mon .. 7=Sun (UTC dow ~ IST dow at these hours)
-IN_MARKET=0
-# Market window 09:00–15:52 IST = 540–952 minutes (incl. CAS 2.0 + drain), Mon–Fri.
-if [ "$dow" -le 5 ] && [ "$ist_total" -ge 540 ] && [ "$ist_total" -le 952 ]; then
+CALENDAR="$(dirname "${BASH_SOURCE[0]}")/../config/base.toml"; MUHURAT=no
+grep -qF '[[trading.nse_holidays]]' "$CALENDAR" 2>/dev/null || { MUHURAT=yes; warn "cannot read ${CALENDAR}; treating today as a session day."; }
+grep -A1 -xF '[[trading.muhurat_trading_dates]]' "$CALENDAR" 2>/dev/null | grep -qxF "date = \"$(TZ=Asia/Kolkata date +%F)\"" && MUHURAT=yes
+read -r dow HHMM < <(TZ=Asia/Kolkata date '+%u %H%M'); IN_MARKET=0   # 1=Mon .. 7=Sun
+# Market window 09:00–15:52 IST (incl. CAS 2.0 + drain), Mon–Fri.
+if [ "$MUHURAT" = "yes" ] || { [ "$dow" -le 5 ] && [ "$((10#$HHMM))" -ge 900 ] && [ "$((10#$HHMM))" -le 1552 ]; }; then
   IN_MARKET=1
 fi
 
@@ -287,7 +287,7 @@ if [ "$DO_TYPE_FLIP" -eq 1 ] && [ "$IN_MARKET" -eq 1 ]; then
   if [ "$FORCE" -eq 1 ]; then
     warn "within market hours but --force given; proceeding with the stop."
   else
-    die "Refusing the instance-type flip: within 09:00–15:30 IST Mon–Fri (a stop would interrupt the live session). Re-run on a Sunday/off-market window, or pass --force. (Online --ebs-size/--qdb-mem steps need no stop and would be safe.)"
+    die "Refusing the instance-type flip: within 09:00–15:52 IST Mon–Fri, or a Muhurat date or an unreadable calendar (a stop would interrupt the live session). Re-run on a Sunday/off-market window, or pass --force. (Online --ebs-size/--qdb-mem steps need no stop and would be safe.)"
   fi
 else
   ok "No live-session stop will occur (type-flip=${DO_TYPE_FLIP}, in-market=${IN_MARKET})."

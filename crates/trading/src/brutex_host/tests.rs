@@ -671,10 +671,13 @@ fn test_verified_folder_file_has_names_and_hex_lower() {
     assert!(!f.has("manifest.json"));
     assert_eq!(f.names().len(), 4);
     assert!(f.file("recipe.json").is_ok());
-    assert!(matches!(
-        f.file("nope.csv"),
-        Err(Refusal::MissingFile { .. })
-    ));
+    // A name the manifest never listed (a `.csv.gz` sent for a `.csv` reads the
+    // same way) says so, instead of "listed in the manifest but missing".
+    let unlisted = f.file("nope.csv").unwrap_err();
+    assert_eq!(
+        unlisted.to_string(),
+        "file nope.csv is not listed in the manifest"
+    );
     assert_eq!(super::hex_lower(&[0x00, 0x0f, 0xa5, 0xff]), "000fa5ff");
     assert_eq!(super::hex_lower(&[]), "");
 }
@@ -1322,6 +1325,64 @@ fn test_loader_corrupt_previous_param_snapshot_fails_closed() {
         "{}",
         refusal_text(&out)
     );
+}
+
+/// Audit 2026-12-24: with nothing remembered (a restart), a refused snapshot
+/// was the yardstick for the next one, so the 50% limit could be walked past.
+#[test]
+fn test_regression_restart_never_compares_with_a_refused_snapshot() {
+    let universe = r#"[{"security_id":2885,"exchange_segment":1}]"#;
+    // 1.0 accepted, 4.0 and 4.2 refused, then 4.3 after a restart.
+    let root = temp_root();
+    let vdir = write_version(&root, 1, true, BARS);
+    write_universe(&root, "2026-10-25", universe);
+    write_params(&vdir, "2026-10-26", 1.0, true);
+    write_params(&vdir, "2026-10-27", 4.0, true);
+    write_params(&vdir, "2026-10-28", 4.2, true);
+    write_params(&vdir, "2026-10-29", 4.3, true);
+    let text = refusal_text(&run(&root, None).0);
+    assert!(
+        text.contains("parameter k moved 330.0% (1 to 4.3)"),
+        "{text}"
+    );
+    // A snapshot whose own Winner Gate failed is no yardstick either, and an
+    // unreadable one before it is passed over.
+    std::fs::write(vdir.join("params/2026-10-27/params.json"), "{").unwrap();
+    write_params(&vdir, "2026-10-28", 1.4, false);
+    write_params(&vdir, "2026-10-29", 1.6, true);
+    let text = refusal_text(&run(&root, None).0);
+    assert!(text.contains("(1 to 1.6)"), "{text}");
+    write_params(&vdir, "2026-10-29", 1.5, true);
+    assert_eq!(accepted(&root).params.expect("dynamic").1.params["k"], 1.5);
+    // The newest older one unreadable still refuses the load, even with an
+    // accepted one before it.
+    std::fs::write(vdir.join("params/2026-10-28/params.json"), "{").unwrap();
+    let text = refusal_text(&run(&root, None).0);
+    assert!(text.contains("previous parameter snapshot"), "{text}");
+    // Nothing older ever passed: compared with the newest older, as before.
+    let root = temp_root();
+    let vdir = write_version(&root, 1, true, BARS);
+    write_universe(&root, "2026-10-25", universe);
+    write_params(&vdir, "2026-10-28", 1.0, false);
+    write_params(&vdir, "2026-10-29", 9.0, true);
+    let text = refusal_text(&run(&root, None).0);
+    assert!(text.contains("(1 to 9)"), "{text}");
+}
+
+#[test]
+fn test_verify_files_checks_only_the_named_files() {
+    let root = temp_root();
+    let vdir = write_version(&root, 1, true, BARS);
+    write_params(&vdir, "2026-10-28", 1.0, true);
+    let dir = vdir.join("params/2026-10-28");
+    // The check files are not needed for the history.
+    std::fs::remove_file(dir.join("check_candles.csv")).unwrap();
+    let f = super::manifest::verify_files(&dir, &["params.json", "gates.json"]).unwrap();
+    assert_eq!(f.names(), ["gates.json", "params.json"]);
+    assert!(super::manifest::verify_files(&dir, &["other.json"]).is_err());
+    assert!(super::manifest::verify_files(&dir, &["check_candles.csv"]).is_err());
+    std::fs::write(dir.join("gates.json"), "x").unwrap();
+    assert!(super::manifest::verify_files(&dir, &["gates.json"]).is_err());
 }
 
 /// Wave-30 HIGH fix: failed `loader::load` and `SwapRefused` in `apply_with_engine`

@@ -25,6 +25,8 @@ use tracing_opentelemetry::OpenTelemetryLayer;
 
 use tickvault_common::config::ObservabilityConfig;
 
+use crate::log_write_errors::{CountedWriter, failed_log_lines};
+
 /// Top-level log directory — the HUMAN surface.
 ///
 /// 2026-07-05 operator directive ("one human log file; robot files into
@@ -514,7 +516,8 @@ pub fn init_errors_jsonl_appender(
                 dir.display()
             )
         })?;
-    let (non_blocking, guard) = tracing_appender::non_blocking(appender);
+    let (non_blocking, guard) =
+        tracing_appender::non_blocking(CountedWriter::new(ERRORS_JSONL_SINK, appender));
 
     info!(
         dir = %dir.display(),
@@ -572,7 +575,8 @@ pub fn init_app_log_appender(
                 dir.display()
             )
         })?;
-    let (non_blocking, guard) = tracing_appender::non_blocking(appender);
+    let (non_blocking, guard) =
+        tracing_appender::non_blocking(CountedWriter::new(APP_LOG_SINK, appender));
 
     info!(
         dir = %dir.display(),
@@ -593,6 +597,11 @@ pub const LOG_SINK_BUFFERED_LINES: usize = 128_000;
 /// The counter every lossy log sink publishes its dropped-line total on,
 /// labelled `sink`.
 pub const LOG_LINES_DROPPED_METRIC: &str = "tv_log_lines_dropped_total";
+
+/// The `sink` labels `main` registers the two shipped log files under. A line
+/// their file refused is counted under the same name ([`CountedWriter`]).
+const APP_LOG_SINK: &str = "app_log";
+const ERRORS_JSONL_SINK: &str = "errors_jsonl";
 
 /// How often [`publish_log_drop_counters`] runs.
 pub const LOG_DROP_PUBLISH_INTERVAL_SECS: u64 = 10;
@@ -623,7 +632,7 @@ where
         .lossy(true)
         .buffered_lines_limit(LOG_SINK_BUFFERED_LINES)
         .thread_name("tv-log-sink")
-        .finish(writer);
+        .finish(CountedWriter::new(sink, writer));
     register_log_drop_counter(sink, &non_blocking);
     (non_blocking, guard)
 }
@@ -694,13 +703,18 @@ pub fn register_log_drop_counter(
     }
 }
 
-/// Publishes each registered sink's cumulative dropped-line count. Called
+/// Publishes each registered sink's cumulative dropped-line count: lines its
+/// full queue refused plus lines its file refused (since 2026-12-24; a full
+/// disk used to lose every line and read 0). Called
 /// from a slow timer task in `main.rs`; O(sinks), sinks ≤ 8, never on the
 /// tick path.
 pub fn publish_log_drop_counters() {
     if let Ok(mut sinks) = LOG_DROP_COUNTERS.lock() {
         for (sink, counter, last) in sinks.iter_mut() {
-            let dropped = u64::try_from(counter.dropped_lines()).unwrap_or(u64::MAX);
+            let not_written = failed_log_lines(sink);
+            let dropped = u64::try_from(counter.dropped_lines())
+                .unwrap_or(u64::MAX)
+                .saturating_add(not_written);
             metrics::counter!("tv_log_lines_dropped_total", "sink" => *sink).absolute(dropped);
             if dropped > *last {
                 // At most one line per sink per publish interval. It goes
@@ -710,8 +724,10 @@ pub fn publish_log_drop_counters() {
                     sink = *sink,
                     newly_dropped = dropped - *last,
                     total_dropped = dropped,
-                    "log lines were DROPPED because a log sink's queue was full — \
-                     the tick path was not blocked; the lines are gone"
+                    total_not_written = not_written,
+                    "log lines were DROPPED because a log sink's queue was full or its file \
+                     could not be written (total_not_written: check free disk space); the \
+                     tick path was not blocked; the lines are gone"
                 );
                 *last = dropped;
             }
@@ -887,7 +903,8 @@ pub fn init_category_log_appender(
                 dir.display()
             )
         })?;
-    let (non_blocking, guard) = tracing_appender::non_blocking(appender);
+    let (non_blocking, guard) =
+        tracing_appender::non_blocking(CountedWriter::new(prefix, appender));
 
     info!(
         dir = %dir.display(),
@@ -1174,6 +1191,39 @@ mod tests {
             assert_eq!(entry.1.dropped_lines(), 0);
         }
         drop(guard);
+    }
+
+    #[test]
+    fn test_regression_publish_log_drop_counters_counts_lines_a_full_disk_refused() {
+        use std::io::Write as _;
+        /// Every write answers "no space left", at once.
+        struct FullDisk;
+        impl std::io::Write for FullDisk {
+            fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("no space left on device"))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        const SINK: &str = "test_full_disk_sink";
+        let (mut writer, guard) = init_lossy_non_blocking(FullDisk, SINK);
+        for _ in 0..3 {
+            let _ = writer.write_all(b"a line\n");
+        }
+        drop(guard); // the sink thread finishes its queue
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while failed_log_lines(SINK) < 3 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        publish_log_drop_counters();
+        let sinks = LOG_DROP_COUNTERS.lock().expect("registry lock");
+        let entry = sinks
+            .iter()
+            .find(|(name, _, _)| *name == SINK)
+            .expect("registered sink is tracked");
+        assert_eq!(entry.1.dropped_lines(), 0, "the queue never filled");
+        assert_eq!(entry.2, 3, "the file refused three lines");
     }
 
     #[test]

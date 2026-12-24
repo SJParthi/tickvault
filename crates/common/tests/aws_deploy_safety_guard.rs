@@ -886,6 +886,58 @@ fn test_regression_terraform_budget_read_retains_bounded_single_parameter_surfac
     }
 }
 
+/// Fake `gh` for the All Green gate: `OWN` / `HEAD` are the "succeeded failed"
+/// counts of the deployed commit and of its pull request's head.
+const ALL_GREEN_GH: &str = r#"
+case "$2" in
+  repos/owned/repo/commits/*/pulls) echo "7 pull-request-head";;
+  repos/owned/repo/commits/pull-request-head/check-runs*) echo "$HEAD";;
+  repos/owned/repo/commits/*/check-runs*) echo "$OWN";;
+  *) exit 98;;
+esac
+"#;
+
+/// Two pull requests, each green on its own, can break main together. The gate
+/// counted only successes, so that commit's failed All Green read as "never
+/// ran" and the second pull request's older green head let it deploy.
+#[test]
+fn test_regression_a_commit_whose_own_all_green_failed_is_not_deployed() {
+    let script = step_run(
+        &workflow(),
+        "- name: Refuse a manual or tag deploy of a commit that did not pass All Green",
+    );
+    for (own, head, deployed, why) in [
+        ("1 0", "0 0", true, "passed itself"),
+        ("1 1", "0 0", true, "a later run passed"),
+        ("0 0", "1 0", true, "no finished run yet"),
+        ("0 1", "1 0", false, "its own run failed"),
+        ("0 0", "0 1", false, "the pull request never passed"),
+        ("", "1 0", false, "unreadable checks"),
+        ("0 0", "", false, "unreadable pull request checks"),
+    ] {
+        let fixture = Fixture::new();
+        fixture.script("gh", ALL_GREEN_GH);
+        // GitHub runs a `run:` step with `bash -e`.
+        let output = fixture
+            .command(&format!("set -e\n{script}"))
+            .env("REPO", "owned/repo")
+            .env("RUN_REF", "refs/heads/main")
+            .env("RUN_SHA", SHA)
+            .env("OWN", own)
+            .env("HEAD", head)
+            .env("GITHUB_STEP_SUMMARY", fixture.0.join("summary"))
+            .output()
+            .unwrap();
+        assert_eq!(output.status.success(), deployed, "{why}: {output:?}");
+        assert_eq!(
+            fixture.text("summary").contains("deploy refused"),
+            !deployed,
+            "{why}"
+        );
+    }
+    assert!(script.contains(r#"select(. == "failure" or . == "timed_out")"#));
+}
+
 // ---------------------------------------------------------------------------
 // 2026-12-24: merged code waited days for production. An after-close deploy
 // could only be dispatched if GitHub STARTED a scheduled run between 15:52 and

@@ -1058,6 +1058,14 @@ pub const WATCHDOG_TOKIO_BEAT_SECS: u64 = 15;
 /// Maximum elapsed seconds without a Tokio heartbeat before suppressing `WATCHDOG=1`.
 pub const WATCHDOG_TOKIO_STALL_SECS: u64 = 120;
 
+/// `source` of the BOOT-02 line for a frozen app. BOOT-02 was made for a
+/// QuestDB that never answered at boot; `source` says which one a line means
+/// (audit 2026-12-24).
+pub const BOOT_02_SOURCE_RUNTIME_STALLED: &str = "tokio_runtime_stalled";
+
+/// `source` of the BOOT-02 line for a watchdog thread that did not start.
+pub const BOOT_02_SOURCE_BEACON_NOT_STARTED: &str = "watchdog_beacon_not_started";
+
 /// Pure liveness predicate: `true` while Tokio has ticked within [`WATCHDOG_TOKIO_STALL_SECS`].
 #[must_use]
 fn watchdog_heartbeat_is_fresh(now_secs: u64, last_beat_secs: u64) -> bool {
@@ -1103,18 +1111,24 @@ pub fn check_tokio_watchdog_fresh(
     } else {
         error!(
             code = tickvault_common::error_code::ErrorCode::Boot02DeadlineExceeded.code_str(),
+            source = BOOT_02_SOURCE_RUNTIME_STALLED,
             stalled_secs = now_s.saturating_sub(last_s),
-            "systemd watchdog suppressed: Tokio runtime heartbeat stalled >120s"
+            "the app has FROZEN, not QuestDB: Tokio runtime heartbeat stalled >120s, so the \
+             systemd watchdog ping is withheld and systemd will restart the app"
         );
         false
     }
 }
 
 /// Emits the coded split-brain self-halt log when SSM instance lock ownership is lost.
+///
+/// Never an outage since 2026-12-24: the heartbeat ends only when Parameter
+/// Store answered (another holder, the value gone, or permissions refused).
 pub fn log_instance_lock_lost() {
     error!(
         code = tickvault_common::error_code::ErrorCode::Resilience01DualInstanceDetected.code_str(),
-        "instance lock ownership lost to another host — initiating immediate graceful self-halt"
+        "instance lock ownership lost: Parameter Store answered and this process is not the \
+         holder (the line before this one says why) — initiating immediate graceful self-halt"
     );
 }
 

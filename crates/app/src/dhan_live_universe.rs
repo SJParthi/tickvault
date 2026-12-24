@@ -779,8 +779,14 @@ pub const NARROWING_FALLBACK_REASONS: &[&str] = &[
     "fno_artifact_unparseable",
 ];
 
-/// Gauge: how many instruments the live lane actually subscribed.
+/// Gauge: how many instruments the boot SPOT list subscribed. The contracts
+/// attach later and are in [`LIVE_UNIVERSE_TOTAL_GAUGE`], not here.
 pub const LIVE_UNIVERSE_SIZE_GAUGE: &str = "tv_dhan_live_universe_instruments";
+
+/// Gauge: spots plus contracts held on the main-feed sockets. Set at the
+/// contract dial and again when the late attach finishes. Local `/metrics`
+/// only.
+pub const LIVE_UNIVERSE_TOTAL_GAUGE: &str = "tv_dhan_live_universe_total_instruments";
 
 /// The spot count behind [`LIVE_UNIVERSE_SIZE_GAUGE`], kept so the headroom
 /// check after contract selection can add the contracts to it (audit D3c-1).
@@ -800,13 +806,18 @@ fn publish_live_universe_size(spots: usize) {
 /// whole main-feed capacity (audit D3c-1).
 ///
 /// The boot check sees only the spots (~850 on the narrowed list), so it could
-/// never fire while the contracts take ~23,000 of the 25,000 slots. Called
-/// once, when the contract half reaches the wire. The contract selection
+/// never fire while the contracts take ~23,000 of the 25,000 slots. Called when
+/// the contract half reaches the wire, and again when the late attach finishes
+/// (on 24 December 2026 the dial saw 4,379 slots free and the finish 1,085, so
+/// the one early look never warned). The contract selection
 /// narrows its at-the-money window to fit and pages that shrink itself
 /// (`window_shrunk`, `dropped_for_capacity`), so this is the EARLY warning,
 /// logged but not paged. O(1).
 pub fn report_spots_and_contracts_headroom(contracts: usize, capacity: usize) {
     let spots = LIVE_UNIVERSE_SPOTS.load(Ordering::Relaxed);
+    #[allow(clippy::cast_precision_loss)]
+    // APPROVED: bounded by MAX_DAILY_UNIVERSE_SIZE, far below 2^53.
+    metrics::gauge!(LIVE_UNIVERSE_TOTAL_GAUGE).set(spots.saturating_add(contracts) as f64);
     report_universe_headroom(
         spots.saturating_add(contracts),
         capacity,

@@ -254,6 +254,16 @@ base64 = "=0.23.1"
 percent-encoding = "=2.3.2"
 form_urlencoded = "=1.2.3"
 
+# ---- Section 12b: brutex's shared tools (owner 2026-12-24) ----
+# "Yes to all three": brutex's own code, READ only, one exact commit for every
+# brutex crate (`brutex-strategy-host-2026-10-29.md` section 3.1). `rev` only,
+# never a branch, tag, version or path. The pin moves in a reviewed pull
+# request with the golden tests of `crates/app/src/brutex_tools.rs` passing.
+# The commit is on brutex's `main`, not on a work branch: a pinned commit that
+# leaves every branch stops EVERY build here (the 2026-08-07 note above).
+# Guard: crates/common/tests/brutex_pin_guard.rs.
+brutex_greeks = { package = "greeks", git = "https://github.com/SJParthi/brutex", rev = "4bbd37df547b38f47a14d8e1b970df85540a395f" }
+
 # ---- Section 16: CLI ----
 
 # ---- Section 17: Unique IDs ----

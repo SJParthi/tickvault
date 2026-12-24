@@ -339,6 +339,9 @@ pub fn plain_risk_reason(reason: &str) -> &'static str {
         "MaxDailyLossExceeded" => "daily loss limit hit",
         "PositionSizeLimitExceeded" => "position size limit hit",
         "ManualHalt" => "manual stop by operator",
+        "CorruptSafetyState" | "SafetyStateWriteFailed" => {
+            "the safety file could not be saved or read"
+        }
         _ => "risk limit hit",
     }
 }
@@ -1047,6 +1050,12 @@ mod tests {
             "position size limit hit"
         );
         assert_eq!(plain_risk_reason("ManualHalt"), "manual stop by operator");
+        for file_reason in ["CorruptSafetyState", "SafetyStateWriteFailed"] {
+            assert_eq!(
+                plain_risk_reason(file_reason),
+                "the safety file could not be saved or read"
+            );
+        }
         assert_eq!(plain_risk_reason("SomeFutureBreach"), "risk limit hit");
         assert_eq!(plain_risk_reason(""), "risk limit hit");
     }

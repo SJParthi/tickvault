@@ -134,8 +134,7 @@ impl SealWriterProgress {
         self.rescued_to_dlq = self
             .rescued_to_dlq
             .saturating_add((outcome.mpsc_submit_dlq + outcome.drain.rescued_to_dlq) as u64);
-        let dropped_this_cycle =
-            (outcome.mpsc_submit_dropped + outcome.drain.rescued_dropped) as u64;
+        let dropped_this_cycle = outcome.seals_dropped() as u64;
         self.dropped = self.dropped.saturating_add(dropped_this_cycle);
         dropped_this_cycle
     }
@@ -251,8 +250,7 @@ fn record_cycle_observability(outcome: &CycleOutcome, dropped_this_cycle: u64) {
         // failed to write. Before, every drop was reported as "ring+spill+DLQ
         // all failed", which sent the operator looking for a broken disk when
         // the disk was merely full.
-        let dropped_below_floor = (outcome.mpsc_submit_dropped_below_floor
-            + outcome.drain.rescued_dropped_below_floor) as u64;
+        let dropped_below_floor = outcome.seals_dropped_below_floor() as u64;
         let dropped_tiers_failed = dropped_this_cycle.saturating_sub(dropped_below_floor);
         if dropped_below_floor > 0 {
             metrics::counter!("tv_seal_writer_drain_total", "kind" => "dropped_below_floor")

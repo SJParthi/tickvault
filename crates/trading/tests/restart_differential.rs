@@ -19,10 +19,10 @@
 //! buckets truncated, and check 5 fails on it within a second.
 //!
 //! In about 3 of the other cases in 10 the market is in the session's last
-//! minutes (each instrument's last trade at 15:39:59) and both runs take the
-//! close seal (plan item PR23): every sweep from 15:44:05 also takes the
+//! minutes (each instrument's last trade one second before the close) and both runs take the
+//! close seal (plan item PR23): every sweep from 15:49:05 also takes the
 //! session end plus the longest bucket (the app's close term, mirrored), and
-//! the run ends with a sweep at 15:44:05 or later and a crash with no
+//! the run ends with a sweep at 15:49:05 or later and a crash with no
 //! day-close seal. `close_seal_cases_seal_buckets_the_usual_cutoff_leaves_open`
 //! pins that such a case seals buckets the usual cutoff leaves open.
 //!
@@ -251,7 +251,7 @@ fn packets(c: &Case) -> Vec<Packet> {
             0
         };
         // A close-seal case (PR23 review) puts each instrument's trades in
-        // the session's last minutes: its last trade is at 15:39:59, so the
+        // the session's last minutes: its last trade is one second before the close, so the
         // closing 1, 3, 5, 10, 15, 30 and 60 minute buckets all hold trades
         // and only the close seal can seal them before a crash.
         let first = if c.closes_with_the_close_seal() {
@@ -407,7 +407,7 @@ enum End {
     /// A final catch-up sweep to this cutoff.
     CatchUp(u32),
     /// The close seal (plan item PR23): every sweep takes the close term from
-    /// 15:44:05, and the run ends with one sweep at 15:44:05 (or the last
+    /// 15:49:05, and the run ends with one sweep at 15:49:05 (or the last
     /// receipt, if later), then a crash (no day close).
     CloseCrash,
 }
@@ -738,7 +738,7 @@ fn check(c: &Case) -> Result<(), TestCaseError> {
                         && p.received_ms > crash_ms
                         && (p.received_ms >= (u64::from(end) + u64::from(MARGIN)) * 1000
                             // A close-seal case: a trade received at or after the
-                            // close term started (15:44:05, more than 245 s after
+                            // close term started (15:49:05, more than 245 s after
                             // any session trade) may find its bucket sealed by it,
                             // in both runs; the same envelope as the margin above.
                             || (close
@@ -840,8 +840,8 @@ proptest! {
 }
 
 /// PR23 review (2026-11-22): a close-seal case is not vacuous. Its trades end
-/// at 15:39:59, so with the usual cutoff alone (`min(watermark, wall) -
-/// margin`) the closing buckets of every timeframe stay open at 15:44:05,
+/// one second before the close, so with the usual cutoff alone (`min(watermark, wall) -
+/// margin`) the closing buckets of every timeframe stay open at 15:49:05,
 /// and only the close term seals them. Before this, the close-seal arm put
 /// every trade near 09:16 and sealed exactly what the plain end did.
 #[test]
@@ -872,7 +872,11 @@ fn close_seal_cases_seal_buckets_the_usual_cutoff_leaves_open() {
     assert!(c.closes_with_the_close_seal());
     let all = packets(&c);
     let last_trade = all.iter().map(|p| p.trade).max().unwrap_or(0);
-    assert_eq!(last_trade, SESSION_END - 1, "the last trade is 15:39:59");
+    assert_eq!(
+        last_trade,
+        SESSION_END - 1,
+        "the last trade is one second before the close"
+    );
     let at_close = SESSION_END + CLOSE_DELAY;
 
     let mut usual = Written::default();

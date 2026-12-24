@@ -8,7 +8,7 @@
 //! 4. `silence_calendar.rs` + watchdogs: single-`AtomicU64` packed Muhurat window + holiday/
 //!    weekend suppression + IST midnight rollover + calendar-aware `is_trading_session_now()`.
 //! 5. `subscription_builder.rs`: depth-200 JSON builder without `.expect(`.
-//! 6. `instance_lock.rs`: pre-Put `acquired_mono` TTL fence accuracy & `INSTANCE_LOCK_FAST_RETRY_SECS`.
+//! 6. `instance_lock.rs`: a Parameter Store outage past the TTL never ends the heartbeat & `INSTANCE_LOCK_FAST_RETRY_SECS`.
 //! 7. `truedata_json.rs` + `truedata.rs`: strict `JsonArrayIter` comma state + `decode_touchline_row`
 //!    completeness check + `check_seq` negative `SeqCheck::Invalid` and `i64` cross-zero deltas.
 //! 8. `dhan_token_publisher.rs` + `auth/types.rs`: serialized SSM publishes with superseded-skip
@@ -36,8 +36,8 @@ use tickvault_common::types::ExchangeSegment;
 use tickvault_core::auth::dhan_token_publisher::publish_serialized_with;
 use tickvault_core::auth::types::{DhanGenerateTokenResponse, TokenState};
 use tickvault_core::instance_lock::{
-    HeartbeatExit, INSTANCE_LOCK_FAST_RETRY_SECS, INSTANCE_LOCK_HEARTBEAT_INTERVAL_SECS,
-    INSTANCE_LOCK_TTL_SECS, spawn_instance_lock_heartbeat_from,
+    INSTANCE_LOCK_FAST_RETRY_SECS, INSTANCE_LOCK_HEARTBEAT_INTERVAL_SECS, INSTANCE_LOCK_TTL_SECS,
+    spawn_instance_lock_heartbeat_from,
 };
 use tickvault_core::notification::coalescer::{
     CoalesceDecision, CoalescerConfig, MAX_SAMPLES_PER_BUCKET, TelegramCoalescer,
@@ -527,11 +527,11 @@ fn fix5_depth200_subscription_builder_clean_and_no_expect_in_prod() {
 }
 
 // ---------------------------------------------------------------------------
-// Fix 6 — instance_lock.rs: fast-retry cadence & explicit acquired_mono fence
+// Fix 6 — instance_lock.rs: fast-retry cadence & an outage past the TTL
 // ---------------------------------------------------------------------------
 
 #[tokio::test(start_paused = true)]
-async fn test_spawn_instance_lock_heartbeat_from_fast_retry_and_acquired_mono_fence() {
+async fn test_spawn_instance_lock_heartbeat_from_survives_an_outage_past_the_ttl() {
     const _: () = {
         assert!(INSTANCE_LOCK_FAST_RETRY_SECS > 0);
         assert!(INSTANCE_LOCK_FAST_RETRY_SECS < INSTANCE_LOCK_HEARTBEAT_INTERVAL_SECS);
@@ -557,12 +557,9 @@ async fn test_spawn_instance_lock_heartbeat_from_fast_retry_and_acquired_mono_fe
         .build();
     let ssm = Arc::new(aws_sdk_ssm::Client::from_conf(cfg));
 
-    // Simulate a 15-second acquire (Put + 10s Fischer settle + Get) before the
-    // heartbeat spawns: acquired_mono was captured at t0, heartbeat starts at t0 + 15s.
-    let acquired_mono = tokio::time::Instant::now();
-    tokio::time::advance(Duration::from_secs(15)).await;
-    let hb_start = tokio::time::Instant::now();
-
+    // Owner decision 2026-12-24: nothing answers for an hour, and the process
+    // that already holds the lock keeps it. The heartbeat keeps retrying and
+    // stops only when it is told to.
     let shutdown = Arc::new(Notify::new());
     let held = Arc::new(AtomicBool::new(true));
     let handle = spawn_instance_lock_heartbeat_from(
@@ -571,24 +568,18 @@ async fn test_spawn_instance_lock_heartbeat_from_fast_retry_and_acquired_mono_fe
         "host-w33-ext".to_string(),
         Arc::clone(&shutdown),
         Arc::clone(&held),
-        acquired_mono,
+        tokio::time::Instant::now(),
     );
-    let exit = tokio::time::timeout(Duration::from_secs(300), handle)
-        .await
-        .expect("heartbeat must exit at pre-put TTL")
-        .expect("no panic");
-    assert_eq!(exit, HeartbeatExit::LostOwnership);
-    assert!(!held.load(Ordering::Acquire));
-    assert_eq!(
-        acquired_mono.elapsed(),
-        Duration::from_secs(INSTANCE_LOCK_TTL_SECS),
-        "fence must land strictly at acquired_mono + 90s"
-    );
-    assert_eq!(
-        hb_start.elapsed(),
-        Duration::from_secs(INSTANCE_LOCK_TTL_SECS - 15),
-        "15s pre-heartbeat acquire cost must be deducted from TTL headroom"
-    );
+    for checked_at_secs in [INSTANCE_LOCK_TTL_SECS + 1, 600, 3_600] {
+        tokio::time::sleep(Duration::from_secs(checked_at_secs)).await;
+        assert!(
+            held.load(Ordering::Acquire),
+            "after {checked_at_secs}s more"
+        );
+        assert!(!handle.is_finished(), "after {checked_at_secs}s more");
+    }
+    // `abort`, not a shutdown: the shutdown latch is process-wide.
+    handle.abort();
 }
 
 // ---------------------------------------------------------------------------

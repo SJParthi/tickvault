@@ -1637,7 +1637,7 @@ The CSV download client in `crates/core/src/instrument/csv_downloader.rs` (Sub-P
 | Hardening | Locked value | Why |
 |---|---|---|
 | **Redirect policy** | `reqwest::redirect::Policy::none()` | A DNS-poisoned response could 301 to attacker host serving malicious CSV with valid TLS for the attacker domain. Refuse to follow ANY redirect. |
-| **Response body size cap** | `MAX_CSV_BODY_BYTES = 50 * 1024 * 1024` (50 MB) | Expected size is 5-15 MB. A malicious or malfunctioning server could stream gigabytes before we trigger row-count validation; bound the read explicitly. |
+| **Response body size cap** | `MAX_CSV_BODY_BYTES = 50 * 1024 * 1024` (50 MB) | Expected size is 5-15 MB. A malicious or malfunctioning server could stream gigabytes before we trigger row-count validation; bound the read explicitly. **⚠ CORRECTED 2026-12-24: "5-15 MB" is stale; notes in this repository put the detailed master near 40 MB. The cap is unchanged; each download logs `body_bytes` and warns from 80% of the cap.** |
 | **Content-Type assertion** | Must be `text/csv` OR `application/octet-stream` OR `text/plain` — REJECT `text/html` (WAF block page), `application/json` (Dhan-side bug serving wrong content) | Avoids feeding a JSON error body to the CSV parser. |
 | **Path validation on cache write** | `cache_path.starts_with(CACHE_BASE_DIR).is_ok()` BEFORE write | Defense-in-depth against symlink attacks on `data/instrument-cache/`. |
 | **Connect timeout** | `Duration::from_secs(10)` | Avoid hanging on a black-hole DNS. |
@@ -3876,6 +3876,8 @@ Owner wrote (2026-11-14), verbatim, typos kept: "yes build the daily export and 
 
 **⚠ CHANGED 2026-11-15 (two open limits narrowed; no change to what Quote 60 authorizes).** (1) Every ordered export (the daily export, and the archiver against an existing canonical object) now runs as consecutive `ts` slices of the partition (10 minutes of an hour, 1 hour of a day), each its own request with its own 600 s timeout, the CSV header written once; every export DEDUP key starts with `ts` (a build-time check), so the joined bytes, SHA-256 and row count equal the single query's (stub-tested). A whole sliced export stops at 1,800 s, so one partition's worst case in the daily export is 70 minutes (was 30). The largest hour's slice timing and QuestDB memory are still Unknown until the first live run. (2) The open owner decision in (6) above is narrowed, not closed: a pressure pass inside 08:30 to 15:40 now classifies every candidate before the per-run cap, fills the cap with partitions that have nothing at their canonical key, gives an already-exported one only a slot they left, and leaves every further exported one for a later pass once an unexported one was dropped in that pass (uncapped passes from 08:30 to 08:45 included). The second copy now happens only when no unexported candidate of that pass was dropped before it: every candidate was already exported (for example before any of today's hours is 4 hours old), or the others were held, failed or had their table's WAL behind; still counted on `tv_partition_archive_export_unordered_in_session_total`. The decision itself stays open. No page, alarm, filter or EMF name.
 
+**Note 2026-12-24 (times only; no change to what Quote 60 authorizes).** The session close moved from 15:40 to 15:45 IST on 2026-12-07 (Quote 65) and the export moved with it: its window opens at **15:50 IST** (`EXPORT_OPEN_SECS_IST`), the soft gates are waited for until **18:05**, and from **20:50** the session day is handled like a catch-up day. The archiver's no-sort window ends at the 15:45 ingest end. Read 15:45, 18:00, 20:45 and 15:40 above that way.
+
 ##### What violates Quote 60 (REJECT)
 - Any delete, overwrite, `DROP`, expiration or lifecycle rule on an export object, a manifest, a counts file or DONE, or the export writing a `partition_archive_audit` row.
 - Running the export 08:30 to 15:45 IST on a trading day, or before a Muhurat session has ended plus 6 minutes.
@@ -3966,6 +3968,8 @@ Owner, 2026-11-16, after the Quote 60 card "One decision waiting for you: extra 
 ##### The Quote 63 tool (plan item UTC-REPAIR, written 2026-11-21, before any copy or drop)
 
 This table records how the Quote 63 repair is built. It authorizes nothing beyond Quote 63, and nothing runs until the owner's dated row for the one SSM element and the two-line workflow is in `rust-only-forever-lock-2026-07-19.md` (§0.21, not yet written: a session may not record that approval itself). The owner's answers of 2026-11-21 as relayed to this session (card labels, to be confirmed in the §0.21 row): "Approve, one-off (Recommended)" for the server step, "Point Brutex at fixed copy (Recommended)" for a wrong canonical copy, "Sunday 22 Nov (Recommended)" for the run.
+
+**⚠ CORRECTED 2026-12-24:** "not yet written" above is history. §0.21 was approved on 2026-11-21, the repair ran on 2026-11-22 (dry, apply and verify all passed) and §0.21 is ENDED; the runner and workflow are deleted.
 
 | Item | Locked value |
 |---|---|

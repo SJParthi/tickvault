@@ -1328,7 +1328,7 @@ rules:
       fight over static-IP enforcement and fragment the WebSocket
       connection budget. Operator inspects live_instance_lock table
       and stops one of the instances immediately. EXCEPTION (2026-10-11):
-      lines with stage renew_failed, renew_failing, renew_lapsed,
+      lines with stage renew_failing, renew_lapsed,
       ssm_transport or release_at_shutdown_incomplete, _skipped or _failed
       reuse this code for SSM reachability or a shutdown release, not a peer; check the box's network path to SSM
       instead of stopping an instance (dual-instance-lock runbook 3.6).
@@ -1348,7 +1348,9 @@ rules:
       invalidate the lock-holding peer's JWT (the 2026-07-04
       coexistence-audit incident class). Operator decides which instance
       owns the Dhan session: shut the refusing process down, or stop the
-      peer / restart with --force-instance-takeover. Never auto-actioned.
+      peer, delete the lock parameter if its value is stuck (aws ssm
+      delete-parameter --name /tickvault/<env>/instance-lock) and restart.
+      Never auto-actioned.
 
   - name: proc-01-oom-kill-detected-escalate
     match:
@@ -1604,9 +1606,9 @@ rules:
     justification: >-
       ORPHAN-POSITION-01 = open position observed at 15:40 IST.
       Severity::Critical. Overnight derivative position exposes
-      account to gap risk. Phase 0 = dry-run alert; Phase 1+ = auto
-      cancel-and-exit. Operator MUST verify each exit before the
-      15:45 close.
+      account to gap risk. The watchdog only alerts, dry-run or live
+      (no exit code exists in it). Operator MUST close each position
+      by hand before the 15:45 close.
 
   - name: bar-mismatch-01-corrected-from-historical-escalate
     match:

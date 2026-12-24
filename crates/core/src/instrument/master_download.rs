@@ -242,6 +242,17 @@ pub async fn fetch_csv_with_provenance(
     })
 }
 
+/// Share of [`MAX_CSV_BODY_BYTES`], in percent, from which a download is worth
+/// a warning: the cap refuses the whole file, and a file that outgrew it stays
+/// too large on every retry and every day until the cap is changed.
+const CSV_BODY_NEAR_CAP_PERCENT: usize = 80;
+
+/// Whether a downloaded body is close enough to the size cap to warn about.
+#[must_use]
+pub const fn csv_body_near_cap(bytes: usize) -> bool {
+    bytes >= MAX_CSV_BODY_BYTES / 100 * CSV_BODY_NEAR_CAP_PERCENT
+}
+
 /// Strips the URL out of a transport error string.
 ///
 /// `reqwest`'s error `Display` embeds the request URL, and for proxied
@@ -299,6 +310,15 @@ pub const fn nse_user_agent() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_csv_body_near_cap_warns_well_before_the_refusal() {
+        assert!(!csv_body_near_cap(0));
+        assert!(!csv_body_near_cap(MAX_CSV_BODY_BYTES / 2));
+        assert!(!csv_body_near_cap(MAX_CSV_BODY_BYTES / 100 * 79));
+        assert!(csv_body_near_cap(MAX_CSV_BODY_BYTES / 100 * 80));
+        assert!(csv_body_near_cap(MAX_CSV_BODY_BYTES));
+    }
 
     #[tokio::test]
     async fn fetch_csv_with_provenance_preserves_last_modified_from_the_csv_response() {

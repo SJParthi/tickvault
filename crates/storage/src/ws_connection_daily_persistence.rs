@@ -273,8 +273,10 @@ pub fn ws_connection_daily_create_ddl() -> String {
 /// the shape is unit-testable without a live QuestDB.
 ///
 /// The per-column ALTERs are what make the schema self-healing: a table
-/// created by an OLDER build (or auto-created by a first ILP write without
-/// DEDUP) gains every missing column and the dedup key on the next boot.
+/// created by an OLDER build gains every missing column and the dedup key on
+/// the next boot. A table a first ILP write auto-created does not: its
+/// designated timestamp is `timestamp`, not `ts`, so `DEDUP ENABLE` fails on
+/// every boot until the table is renamed aside by hand.
 #[must_use]
 pub fn ws_connection_daily_ddl_statements() -> Vec<String> {
     let mut statements = vec![ws_connection_daily_create_ddl()];

@@ -8,6 +8,11 @@
 //! on the `order_audit` prefix and renames the rule ID from
 //! `order-audit-sebi-5y` to `order-audit-forever`. Future regressions
 //! that re-add an Expiration to this rule fail the build.
+//!
+//! 2026-12-24: the file is superseded by the terraform lifecycle rule and is
+//! applied by nothing. The guard now also refuses an Expiration on every other
+//! rule and a ready-to-run apply command, because operator Quotes 27 + 28
+//! (2026-09-29) say nothing captured is ever expired.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -79,31 +84,34 @@ fn order_audit_rule_id_is_forever_not_sebi_5y() {
 }
 
 #[test]
-fn five_other_audit_rules_keep_their_5y_expiration() {
-    // The 5 non-order audit tables CAN expire at 1825 days because
-    // they are operational/diagnostic — not SEBI-mandated. Pin this
-    // so a future "let's apply forever-keep to everything" PR
-    // doesn't silently bloat the storage budget.
+fn test_regression_no_rule_in_the_superseded_file_expires_anything() {
+    // Until 2026-12-24 five rules here carried a 1,825-day Expiration and the
+    // comment carried the command to apply the file, against the never-expire
+    // rule (operator Quotes 27 + 28, 2026-09-29).
+    let raw = fs::read_to_string(workspace_root().join(S3_LIFECYCLE_JSON))
+        .unwrap_or_else(|err| panic!("must be able to read {S3_LIFECYCLE_JSON}: {err}"));
+    assert!(
+        !raw.contains("put-bucket-lifecycle-configuration"),
+        "the superseded file must not print a command that applies it"
+    );
     let doc = read_lifecycle();
+    assert!(
+        doc["_comment"]
+            .as_str()
+            .is_some_and(|c| c.starts_with("SUPERSEDED, DO NOT APPLY")),
+        "the file must say first that it is superseded"
+    );
     let rules = rules(&doc);
-    let mut count_with_5y_expiration = 0;
+    assert_eq!(rules.len(), 6, "all six audit prefixes are still listed");
     for r in rules {
-        let prefix = r["Filter"]["Prefix"].as_str().unwrap_or("");
-        if prefix == "order_audit/" {
-            continue;
-        }
-        if let Some(exp) = r.get("Expiration")
-            && exp["Days"].as_i64() == Some(1825)
-        {
-            count_with_5y_expiration += 1;
+        let id = r["ID"].as_str().unwrap_or("?");
+        for key in ["Expiration", "NoncurrentVersionExpiration"] {
+            assert!(
+                r.get(key).is_none(),
+                "rule `{id}` must not carry `{key}`: nothing is ever expired"
+            );
         }
     }
-    assert_eq!(
-        count_with_5y_expiration, 5,
-        "Wave-2-D Fix 5: expected 5 non-order audit rules with \
-         `Expiration: 1825d` (phase2_audit, depth_rebalance_audit, \
-         ws_reconnect_audit, boot_audit, selftest_audit). Found {count_with_5y_expiration}."
-    );
 }
 
 #[test]

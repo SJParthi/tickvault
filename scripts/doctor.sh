@@ -21,10 +21,14 @@ set -uo pipefail
 # --gate: treat SKIP/WARN on runtime endpoints as FAIL. Intended for live
 # sessions where the app is supposed to be running — the audit should not
 # silently pass when QuestDB or the tickvault API are unreachable.
+# --runtime: skip section 1 (compile + guard suite), which takes minutes on a
+# cold tree; the MCP run_doctor tool has 120 s for the whole script.
 GATE_MODE=0
+RUNTIME_ONLY=0
 for arg in "$@"; do
     case "$arg" in
         --gate) GATE_MODE=1 ;;
+        --runtime) RUNTIME_ONLY=1 ;;
     esac
 done
 
@@ -113,11 +117,13 @@ print_section() {
 print_header
 print_section "source invariants"
 
-run_check "source" "workspace compiles" \
-    cargo check --workspace
-
-run_check "source" "validate-automation (full guard suite)" \
-    bash scripts/validate-automation.sh
+if [ "${RUNTIME_ONLY}" -eq 1 ]; then
+    printf "[SKIP] %-14s compile and guard suite not run (--runtime); use make doctor\n" "source"
+else
+    run_check "source" "workspace compiles" cargo check --workspace
+    run_check "source" "validate-automation (full guard suite)" \
+        bash scripts/validate-automation.sh
+fi
 
 # ---------------------------------------------------------------------------
 # 2. Docker stack health
@@ -141,6 +147,13 @@ print_section "endpoints"
 
 run_check "endpoint" "QuestDB HTTP" \
     curl -fsS -m 3 "http://127.0.0.1:9000/exec?query=SELECT%201"
+# Judged only where the app has run (an app log exists): a dead app used to
+# leave every other section green.
+app_has_run() {
+    glob_exists data/logs/app.*.log data/logs/machine/app.*.log data/logs/machine/app.2*
+}
+run_check_when "endpoint" "app /health" app_has_run -- \
+    curl -fsS -m 3 "http://127.0.0.1:3001/health"
 # Valkey PING check removed in #O4 (2026-05-24).
 # Grafana (#O1), Alertmanager (#O2) and Prometheus (#O3) container probes
 # removed in #O5 (2026-05-30) — those containers no longer exist
@@ -164,9 +177,6 @@ run_check "logs" "data/logs/ directory exists" \
 # (crates/core/src/notification/summary_writer.rs), so a doctor run inside
 # the first minute of a cold boot can legitimately FAIL here. That is the
 # correct direction of error: loud and self-resolving, never silent.
-app_has_run() {
-    glob_exists data/logs/app.*.log data/logs/machine/app.*.log data/logs/machine/app.2*
-}
 
 run_check_when "logs" "errors.jsonl appender wrote at least once" \
     app_has_run \
@@ -186,6 +196,9 @@ print_section "live error signal"
 
 ERR_SUMMARY="data/logs/machine/errors.summary.md"
 [ -f "$ERR_SUMMARY" ] || ERR_SUMMARY="data/logs/errors.summary.md"
+# The app rewrites the summary every 60 s, so an old one describes a dead app.
+run_check_when "errors" "errors.summary.md written in the last 3 minutes" test -f "$ERR_SUMMARY" -- \
+    bash -c "find '$ERR_SUMMARY' -mmin -3 | grep -q ."
 if [ -f "$ERR_SUMMARY" ]; then
     if grep -q "Zero ERROR-level events" "$ERR_SUMMARY"; then
         printf "[PASS] %-14s no ERROR events in lookback window\n" "errors"
@@ -270,27 +283,10 @@ if [ "${FAIL}" -gt 0 ]; then
     exit 1
 fi
 
-if [ "${GATE_MODE}" -eq 1 ]; then
-    # --gate: app is expected to be live. Any unreachable endpoint should
-    # surface as a real failure, not a silent SKIP. Re-probe the runtime
-    # endpoints and exit 1 if any fail.
-    GATE_FAIL=0
-    for probe in \
-        "questdb http://127.0.0.1:9000/exec?query=SELECT%201" \
-        "api http://127.0.0.1:3001/health"; do
-        read -r name url <<< "$probe"
-        if ! curl -fsS -m 3 "$url" >/dev/null 2>&1; then
-            echo "[GATE-FAIL] $name unreachable ($url)"
-            GATE_FAIL=1
-        fi
-    done
-    if [ "${GATE_FAIL}" -eq 1 ]; then
-        echo ""
-        echo "--gate mode: one or more runtime endpoints are DOWN."
-        exit 1
-    fi
-fi
-
 echo ""
-echo "All health checks green. No operator action required."
+if [ "${RUNTIME_ONLY}" -eq 1 ]; then
+    echo "Runtime health checks green. Compile and guard checks were not run."
+else
+    echo "All health checks green. No operator action required."
+fi
 exit 0

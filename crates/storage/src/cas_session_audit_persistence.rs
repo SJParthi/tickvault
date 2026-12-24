@@ -99,7 +99,8 @@ pub struct CasSessionAuditRow {
     pub day_ist_nanos: i64,
     /// Feed identifier (e.g. `Feed::Dhan`).
     pub feed: Feed,
-    /// `ok` / `aborted` / `zero_packets` / `mismatch` / `subscribe_failed` / `cohort_empty`.
+    /// `ok` / `aborted` / `zero_packets` / `mismatch` / `subscribe_failed` / `cohort_empty` /
+    /// `partial` (overlay incomplete) / `db_partial` (rows staged but not in the table yet).
     pub verdict: &'static str,
     /// Fixed short cause token (never free text).
     pub reason: &'static str,

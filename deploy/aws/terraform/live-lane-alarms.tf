@@ -188,11 +188,11 @@ resource "aws_cloudwatch_metric_alarm" "dhan_live_lane_down" {
 # ---------------------------------------------------------------------------
 
 # ---------------------------------------------------------------------------
-# 2. A socket has PARKED PERMANENTLY
+# 2. A socket has PARKED
 # ---------------------------------------------------------------------------
 resource "aws_cloudwatch_metric_alarm" "dhan_socket_parked" {
   alarm_name        = "tv-${var.environment}-dhan-socket-parked"
-  alarm_description = "A Dhan live-feed socket has PARKED PERMANENTLY and will not dial again this session. Parking is deliberate and correct — a 805 (too many connections) kills the OLDEST socket rather than rejecting the new one, so re-dialing destroys a healthy pool member, and a credential/entitlement rejection (806/810, or an 808 that a refreshed token did not cure) just repeats forever. What is NOT correct is doing it silently, which is what happened until 2026-08-14: the counter incremented and nothing logged, so a socket could vanish from a 16-socket pool with no signal. The pool is now carrying fewer connections than planned and only a process restart restores it. Triage: the coded WS-GAP-03 line in /tickvault/<env>/app names the endpoint, connection index and park reason. PoolOverflow means another process is holding Dhan connections on this account; Fatal means credentials or entitlement need a human."
+  alarm_description = "A Dhan live-feed socket has PARKED and carries no data. Parking is deliberate: a 805 (too many connections) kills the OLDEST socket, so an instant re-dial destroys a healthy one, and a credential/entitlement rejection (806/810, or an 808 that a refreshed token did not cure) just repeats. After a 805 the app tests parked market-data sockets by itself in market hours, starting 5 minutes after the 805 (3 tests on the main feed, 6 on depth): do NOT restart mid-session for it, a restart drops every healthy socket. Every other park reason, and a 805 whose tests are used up (the overflow probe line says down_for_session), returns only on a process restart. Triage: the coded WS-GAP-03 line in /tickvault/<env>/app names the endpoint, connection index and park reason. PoolOverflow means another process is holding Dhan connections on this account; Fatal means credentials or entitlement need a human."
 
   comparison_operator = "GreaterThanOrEqualToThreshold"
   threshold           = 1
@@ -207,8 +207,8 @@ resource "aws_cloudwatch_metric_alarm" "dhan_socket_parked" {
   alarm_actions = local.app_alarm_actions
   # NO ok_actions. The counter falling back to zero deltas does NOT mean the
   # socket came back — it means no ADDITIONAL socket parked. The parked one is
-  # still parked until the process restarts, so an OK page here would be a
-  # false recovery.
+  # still parked until the overflow probe redials it (a 805) or the process
+  # restarts (any other reason), so an OK page here would be a false recovery.
   ok_actions = []
 }
 
@@ -896,6 +896,9 @@ resource "aws_cloudwatch_metric_alarm" "tick_spill_quarantined" {
 # 2026-10-22: `depth_rescue_abandoned` was REMOVED by the alarm review under
 # operator Quote 37 (noise-lock §2.14): with depth switched off no depth row is
 # written. The three alarms above and below stay.
+# CORRECTED 2026-12-24: the depth SOCKETS write nothing, but the inline 5-level
+# books of the main feed are still written. Rescue rows lost with no raw-log copy
+# page through `ticks_lost_spill` below (source = depth_rescue_abandoned).
 
 # alarm "wal_spill_shutdown_incomplete" CONSOLIDATED 2026-12-03 (Quote-53 Tier-2): routed via loss-group-alarms.tf (market_data_refused).
 

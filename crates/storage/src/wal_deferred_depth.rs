@@ -340,27 +340,28 @@ impl DeferredDepthSnapshot {
     #[must_use]
     pub fn load_file(wal_dir: &Path) -> MarksFile {
         let path = wal_dir.join(DEFERRED_DEPTH_FILE);
+        let rejected = || {
+            metrics::counter!(DEFERRED_INVALID_COUNTER).increment(1);
+            MarksFile::Rejected
+        };
         // Size and type BEFORE reading: a FIFO, a device or an oversized file
         // at this path must never hang or exhaust the prune or the boot.
         let meta = match std::fs::metadata(&path) {
             Ok(meta) => meta,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return MarksFile::Absent,
-            Err(_) => return MarksFile::Rejected,
+            Err(_) => return rejected(),
         };
         let bytes = if meta.is_file() && meta.len() == DEFERRED_DEPTH_LEN as u64 {
             match std::fs::read(&path) {
                 Ok(bytes) => bytes, // APPROVED: boot-time load, cold path
-                Err(_) => return MarksFile::Rejected,
+                Err(_) => return rejected(),
             }
         } else {
             Vec::new() // APPROVED: rejected below as the wrong shape
         };
         match Self::from_bytes(&bytes) {
             Some(snap) if snap.dir_tag == dir_tag_of(wal_dir) => MarksFile::Loaded(snap),
-            _ => {
-                metrics::counter!(DEFERRED_INVALID_COUNTER).increment(1);
-                MarksFile::Rejected
-            }
+            _ => rejected(),
         }
     }
 }
@@ -652,16 +653,23 @@ impl DeferredDepth {
         self.overflow_gen.fetch_add(1, Ordering::SeqCst);
         self.overflowed.swap(true, Ordering::SeqCst);
         self.dirty.swap(true, Ordering::SeqCst);
-        error!(
-            code = tickvault_common::error_code::ErrorCode::WsSpill01WriterRespawn.code_str(),
-            source = "deferred_depth_marks_rejected",
-            path = %path.display(),
-            moved_aside = moved,
-            aside = %aside.display(),
-            "the record of order-book rows skipped under load could not be read — every WAL \
-             segment is now kept until the after-close pass has swept them all. Nothing is \
-             deleted; the unreadable file was moved aside for inspection."
-        );
+        // 2026-12-24: written now. Until then the state lived only in RAM until
+        // the first writer batch, so a restart before that batch found no file,
+        // read an empty table and left the shed segments unprotected.
+        self.persist_now();
+        // The boot bind runs before the tracing subscriber exists.
+        crate::boot_log_defer::log_now_or_after_init(move || {
+            error!(
+                code = tickvault_common::error_code::ErrorCode::WsSpill01WriterRespawn.code_str(),
+                source = "deferred_depth_marks_rejected",
+                path = %path.display(),
+                moved_aside = moved,
+                aside = %aside.display(),
+                "the record of order-book rows skipped under load could not be read — every WAL \
+                 segment is now kept until the after-close pass has swept them all. Nothing is \
+                 deleted; the unreadable file was moved aside for inspection."
+            );
+        });
     }
 
     /// Loads a snapshot into RAM: marks are OR-ed in, never removed.
@@ -955,6 +963,15 @@ impl DeferredDepth {
         let _written = self.persist_locked(true);
     }
 
+    /// [`Self::persist_now`] only when a mark changed since the last write: a
+    /// clean stop must not lose the last second's marks, and must not write a
+    /// file for a table nothing touched.
+    pub fn persist_if_dirty(&self) {
+        if self.dirty.load(Ordering::Acquire) {
+            self.persist_now();
+        }
+    }
+
     /// [`Self::persist_now`] that WAITS for a persist already in flight
     /// instead of skipping, writes even when nothing changed, and says
     /// whether the file now holds every mark made before the call. A replay
@@ -1003,14 +1020,18 @@ impl DeferredDepth {
             if self.persist_failing.swap(true, Ordering::AcqRel) {
                 return false; // already reported this episode
             }
-            warn!(
-                code = tickvault_common::error_code::ErrorCode::WsSpill01WriterRespawn.code_str(),
-                source = "deferred_depth_persist_failed",
-                path = %path.display(),
-                error = %err,
-                "WAL deferred-depth marks could not be persisted — the RAM marks are kept; \
-                 a crash before the next successful persist would lose the newest marks"
-            );
+            // The boot bind can reach this before the subscriber exists.
+            let path = path.clone(); // APPROVED: once per failure episode, cold
+            crate::boot_log_defer::log_now_or_after_init(move || {
+                warn!(
+                    code = tickvault_common::error_code::ErrorCode::WsSpill01WriterRespawn.code_str(),
+                    source = "deferred_depth_persist_failed",
+                    path = %path.display(),
+                    error = %err,
+                    "WAL deferred-depth marks could not be persisted — the RAM marks are kept; \
+                     a crash before the next successful persist would lose the newest marks"
+                );
+            });
             return false;
         }
         // Durable directory entry after rename so a host power cut cannot
@@ -1240,7 +1261,13 @@ mod tests {
         let snap = d.snapshot();
         assert!(snap.overflowed, "unknown marks => keep everything");
         assert_eq!(snap.kinds_in_range(seq(1), Some(seq(2))), SHED_DEPTH_ALL);
-        assert!(!dir.join(DEFERRED_DEPTH_FILE).exists(), "moved aside");
+        assert!(
+            matches!(
+                DeferredDepthSnapshot::load_file(&dir),
+                MarksFile::Loaded(ref disk) if disk.overflowed
+            ),
+            "the torn file is moved aside and the overflow is written at once"
+        );
         let aside = std::fs::read_dir(&dir)
             .unwrap()
             .flatten()
@@ -1249,6 +1276,40 @@ mod tests {
         // A clearing without a full sweep must not lift it.
         d.clear_overflow_through(0);
         assert!(d.snapshot().overflowed);
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// Regression 2026-12-24: the "keep everything" state after an unreadable
+    /// marks file was in RAM only until the first writer batch, so a restart
+    /// before it found no file and forgot it.
+    #[test]
+    fn test_regression_a_rejected_marks_file_is_still_kept_after_a_quick_restart() {
+        let dir = scratch("rejected-restart");
+        std::fs::write(dir.join(DEFERRED_DEPTH_FILE), b"torn").unwrap();
+        DeferredDepth::new_for_tests().bind(&dir);
+        // The process dies here: no batch, no shutdown persist.
+        let next = DeferredDepth::new_for_tests();
+        next.bind(&dir);
+        let snap = next.snapshot();
+        assert!(snap.overflowed, "still keeps everything");
+        assert_eq!(snap.kinds_in_range(seq(1), Some(seq(2))), SHED_DEPTH_ALL);
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn test_persist_if_dirty_writes_only_a_changed_table() {
+        let dir = scratch("dirty");
+        let d = DeferredDepth::new_for_tests();
+        d.bind(&dir);
+        d.persist_if_dirty();
+        assert!(!dir.join(DEFERRED_DEPTH_FILE).exists(), "nothing changed");
+        d.note_shed(seq(100), ShedDepth::Inline);
+        d.persist_if_dirty();
+        let disk = DeferredDepthSnapshot::load(&dir).expect("written");
+        assert_eq!(
+            disk.kinds_in_range(seq(100), Some(seq(100))),
+            ShedDepth::Inline as u8
+        );
         drop(std::fs::remove_dir_all(&dir));
     }
 

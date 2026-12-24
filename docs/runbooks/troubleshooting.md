@@ -60,6 +60,7 @@
   1. `nc -z 127.0.0.1 9009` — must succeed.
   2. `tail -50 data/logs/auto-up.*.log` — inspect docker compose attempt.
   3. After QuestDB recovers, restart the app — boot will succeed in ~10s.
+**⚠ Corrected 2026-12-24:** today a BOOT-02 line means the APP froze or could not start its watchdog thread (see `source` on the line), not that QuestDB is down. systemd restarts it. QuestDB down at boot is BOOT-01 and the app keeps capturing.
 **Cross-reference:** `docs/error-runbooks/wave-2-error-codes.md::BOOT-02`.
 
 ### BOOT-03 — Clock skew (HALTING)
@@ -277,7 +278,7 @@ Use the MCP tools — they're auto-loaded in every session:
 mcp__tickvault-logs__tail_errors                    # last 50 ERRORs
 mcp__tickvault-logs__find_runbook_for_code <CODE>   # auto-resolves runbook path
 mcp__tickvault-logs__summary_snapshot               # last-hour signatures
-mcp__tickvault-logs__run_doctor                     # 7-section health snapshot + CloudWatch alarms
+mcp__tickvault-logs__run_doctor                     # services, app /health, logs (NOT CloudWatch alarms)
 ```
 
 The MCP server enforces the operator-charter §A automation rule: every

@@ -354,22 +354,45 @@ const CLOCK_DRIFT_HTTP_TIMEOUT_SECS: u64 = 5;
 // APPROVED: hardcoded URL — public time reference, not a Dhan API endpoint
 const CLOCK_DRIFT_REFERENCE_URL: &str = "https://www.google.com";
 
-/// Checks system clock against an HTTP server's Date header (cold path, boot only).
-// TEST-EXEMPT: live HTTP HEAD against an external public time reference (boot-only cold path, fail-soft Option) — no pure core to unit-test without egress; the BOOT-03 gate consuming it is wired in main.rs.
+/// How far an HTTP `Date` header (whole seconds) is from this machine's
+/// clock, in seconds; positive = the server is ahead. The server stamped the
+/// reply between `sent` and `received`, so a stamp inside that span (less the
+/// second the header truncates) reads 0 however slow the reply was. `None`
+/// when the header is not a date. Pure.
+fn http_date_drift_secs(
+    date: &str,
+    sent: chrono::DateTime<chrono::Utc>,
+    received: chrono::DateTime<chrono::Utc>,
+) -> Option<i64> {
+    let server = chrono::DateTime::parse_from_rfc2822(date)
+        .ok()?
+        .with_timezone(&chrono::Utc);
+    let earliest = sent - chrono::TimeDelta::seconds(1);
+    Some(if server > received {
+        (server - received).num_seconds()
+    } else if server < earliest {
+        (server - earliest).num_seconds()
+    } else {
+        0
+    })
+}
+
+/// Checks system clock against an HTTP server's Date header (cold path, boot
+/// only). Log only: the boot gate is BOOT-03 (`infra::enforce_clock_skew_at_boot`),
+/// which reads chrony and never this. `None` when the server did not answer.
+// TEST-EXEMPT: one live HTTPS HEAD; the arithmetic is unit-tested (test_http_date_drift_secs_reads_a_real_date_header).
 pub async fn check_clock_drift() -> Option<i64> {
-    let local_now = chrono::Utc::now();
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(
             CLOCK_DRIFT_HTTP_TIMEOUT_SECS,
         ))
         .build()
         .ok()?;
+    let sent = chrono::Utc::now();
     let response = client.head(CLOCK_DRIFT_REFERENCE_URL).send().await.ok()?;
+    let received = chrono::Utc::now();
     let date_str = response.headers().get("date")?.to_str().ok()?;
-    let server_time = chrono::DateTime::parse_from_str(date_str, "%a, %d %b %Y %H:%M:%S GMT")
-        .ok()?
-        .with_timezone(&chrono::Utc);
-    let drift_secs = (server_time - local_now).num_seconds();
+    let drift_secs = http_date_drift_secs(date_str, sent, received)?;
     if drift_secs.unsigned_abs() > CLOCK_DRIFT_THRESHOLD_SECS {
         warn!(
             drift_secs,
@@ -1184,6 +1207,37 @@ mod tests {
     // Clock drift constants
     // -----------------------------------------------------------------------
 
+    /// The old format string treated `GMT` as plain text, and chrono refuses
+    /// a time with no zone, so every real header read as "no answer".
+    #[test]
+    fn test_http_date_drift_secs_reads_a_real_date_header() {
+        let at = |secs: i64| {
+            chrono::DateTime::parse_from_rfc3339("2026-12-24T03:00:54Z")
+                .expect("fixture")
+                .with_timezone(&chrono::Utc)
+                + chrono::TimeDelta::seconds(secs)
+        };
+        let header = "Thu, 24 Dec 2026 03:00:54 GMT";
+        assert_eq!(
+            super::http_date_drift_secs(header, at(0), at(0)),
+            Some(0),
+            "a real header parses"
+        );
+        // Whole-second truncation and a slow reply are not drift.
+        assert_eq!(super::http_date_drift_secs(header, at(1), at(4)), Some(0));
+        assert_eq!(super::http_date_drift_secs(header, at(-4), at(0)), Some(0));
+        // This machine 40 s behind, then 40 s ahead.
+        assert_eq!(
+            super::http_date_drift_secs(header, at(-41), at(-40)),
+            Some(40)
+        );
+        assert_eq!(
+            super::http_date_drift_secs(header, at(41), at(42)),
+            Some(-40)
+        );
+        assert_eq!(super::http_date_drift_secs("yesterday", at(0), at(0)), None);
+    }
+
     #[test]
     fn test_clock_drift_http_timeout_is_reasonable() {
         assert!(super::CLOCK_DRIFT_HTTP_TIMEOUT_SECS >= 1);
@@ -1337,7 +1391,7 @@ mod tests {
     /// file reads `false` for prod.
     ///
     /// **⚠ CORRECTED 2026-10-11 (review of INP-14):** the first version read
-    /// the developer's gitignored `config/local.toml` too, so a local file
+    /// the developer's own `config/local.toml` too, so a local file
     /// setting `notification.sns_enabled` flipped the result by machine. It
     /// now reads the two tracked files with a local path that does not exist.
     #[test]
@@ -1356,6 +1410,23 @@ mod tests {
         assert!(prod, "prod must read config/production.toml over base");
         assert!(!dev, "dev must not read config/production.toml");
         let _ = std::fs::remove_dir_all(&empty_dir);
+    }
+
+    /// The settings production boots from must load and validate as a whole.
+    /// Until 2026-12-24 nothing did that before the box: the other tests read
+    /// one key of `config/production.toml` or search its text, so a wrong type
+    /// in it would have stopped the app after the deploy.
+    #[test]
+    fn test_layered_production_config_loads_and_validates() {
+        let config: tickvault_common::config::ApplicationConfig = layered_config_figment("prod")
+            .extract()
+            .expect("base + production + local must parse");
+        config
+            .validate()
+            .expect("production settings must validate");
+        // A key only production.toml turns on: proves the file was merged.
+        assert!(config.notification.sns_enabled);
+        assert!(config.strategy.dry_run, "production must stay on paper");
     }
 
     /// Review of INP-14 (2026-10-11): base, then env, then local, last write

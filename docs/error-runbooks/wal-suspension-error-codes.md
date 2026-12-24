@@ -56,6 +56,16 @@ action `ALTER TABLE <t> RESUME WAL` is an OPERATOR decision. Auto-resume can
 replay the apply into a still-broken disk and re-suspend (or worse); the
 auto-triage daemon must never execute it.
 
+**⚠ CORRECTED 2026-12-24 — the APP does resume a table by itself, with
+limits.** Since 2026-08-19 each successful 60 s poll that still shows the table
+suspended runs `ALTER TABLE <t> RESUME WAL` when at least 25% of the disk is
+free (`RESUME_MIN_FREE_FRACTION`), at most 3 times per suspension
+(`MAX_RESUME_ATTEMPTS_PER_EPISODE`). With less free disk it waits and spends no
+attempt. After 3 it stops, and the table is yours. The auto-triage daemon still
+never runs it. Read what it did in the app's `/metrics`:
+`tv_wal_auto_resume_total{outcome}` = `issued`, `failed`, `waiting_disk`,
+`waiting_evidence` or `gave_up`.
+
 **Why High and not Critical:** the rows are durably IN the table's WAL —
 apply resumes them once the operator runs RESUME WAL after fixing the cause.
 This is unbounded STALENESS + disk growth, not permanent loss (contrast
@@ -80,6 +90,10 @@ auto-OK ~15 min after the datapoint ages out would be a Rule-11 false
 recovery while the table may still be suspended — the real recovery signals
 are the falling-edge recovery `info!` and the
 `tv_questdb_wal_suspended_tables` gauge returning to 0.
+**⚠ CORRECTED 2026-12-24:** that log filter was removed on 2026-11-11 (operator
+Quote 53). The page is now the gauge alarm `tv-<env>-questdb-wal-suspended`
+(`deploy/aws/terraform/app-alarms.tf`, at least one suspended table in a
+5-minute period, no OK page); the log line is the record beside it.
 
 **Triage:**
 1. `mcp__tickvault-logs__tail_errors` — find `WAL-SUSPEND-01`; the payload
@@ -95,10 +109,13 @@ are the falling-edge recovery `info!` and the
    `mcp__tickvault-logs__questdb_sql "select * from wal_tables()"` — the
    suspended table shows `suspended=true` with a growing
    `sequencerTxn − writerTxn` lag.
-4. ONLY after the cause is fixed, run in the QuestDB console:
+4. The app resumes the table by itself once at least 25% of the disk is free
+   (§1, the 2026-12-24 correction; this step said "NEVER auto-executed" until
+   then). If `outcome="gave_up"` is counted, or the table stays suspended after
+   the cause is fixed, run in the QuestDB console:
    `ALTER TABLE <table> RESUME WAL;` — the apply replays the backlog and the
-   lag drains. **NEVER auto-executed** (operator decision; resuming into a
-   still-broken disk replays the failure).
+   lag drains. Not before the cause is fixed: resuming into a still-broken disk
+   replays the failure.
 5. Watch recovery: the next probe poll (≤60s) logs the falling-edge recovery
    `info!` and `tv_questdb_wal_suspended_tables` returns to 0. If the table
    re-suspends (a NEW episode re-fires the page), the underlying cause is

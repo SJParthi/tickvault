@@ -1126,16 +1126,21 @@ fn test_runbooks_exist() {
 }
 
 #[test]
-fn test_dr_runbook_has_11_sections() {
+fn test_dr_runbook_has_12_sections_and_matches_the_box() {
     let content =
         std::fs::read_to_string(workspace_root().join("docs/runbooks/aws-disaster-recovery.md"))
             .expect("DR runbook must be readable"); // APPROVED: test
-    // The runbook has 11 incident sections §1 through §11.
-    for n in 1..=11 {
+    // The runbook has 12 incident sections §1 through §12.
+    for n in 1..=12 {
         assert!(
             content.contains(&format!("## §{n}.")),
             "DR runbook missing §{n}. section"
         );
+    }
+    // 2026-12-24: it named a folder and a schedule rule that do not exist, and
+    // a loop that deleted spill files without checking their upload.
+    for stale in ["/opt/dlt", "weekday-stop", "rm \"$f\""] {
+        assert!(!content.contains(stale), "DR runbook still says {stale:?}");
     }
 }
 

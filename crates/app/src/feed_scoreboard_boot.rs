@@ -59,7 +59,7 @@ use capture_minutes::CaptureMinutes;
 use tickvault_common::feed_blame::{
     EPISODE_KIND_DISCONNECT, EPISODE_KIND_NEVER_STREAMED_RESTART,
     EPISODE_KIND_OFF_HOURS_DISCONNECT, EPISODE_KIND_PROCESS_DEATH, EPISODE_KIND_STALL_RESTART,
-    EpisodeEvidence, classify_episode,
+    EpisodeEvidence, classify_episode, classify_episode_with_reason,
 };
 use tickvault_storage::feed_episode_audit_persistence::{
     FeedEpisodeAuditRow, FeedEpisodeAuditWriter, ensure_feed_episode_audit_table,
@@ -122,8 +122,29 @@ pub fn parse_questdb_count(body: &str) -> Option<i64> {
 /// IST seconds-of-day of the DETERMINISTIC daily-row timestamp (15:50:00; Wave-19A).
 /// This stamps `feed_scoreboard_daily.ts` regardless of when the run
 /// actually fired (catch-up / `TICKVAULT_SCOREBOARD_NOW` backfill), so
-/// re-runs UPSERT the same row (DEDUP idempotency by construction).
+/// re-runs UPSERT the same row (DEDUP idempotency by construction). A day
+/// scored before the time moved keeps its own stamp: see
+/// [`scoreboard_row_ts_secs_of_day_ist`].
 pub const SCOREBOARD_ROW_TS_SECS_OF_DAY_IST: i64 = 15 * 3600 + 50 * 60; // 57_000
+
+/// The daily row's stamp until the time moved to 15:50 (15:45:00 IST).
+const SCOREBOARD_ROW_TS_SECS_OF_DAY_IST_BEFORE_MOVE: i64 = 15 * 3600 + 45 * 60; // 56_700
+
+/// First IST day whose daily row carries the 15:50 stamp: 2026-12-09. The
+/// change was committed on the evening of 2026-12-08, after that day's row.
+const SCOREBOARD_ROW_TS_MOVED_IST_DAY: u64 = 20_796;
+
+/// The stamp of `target_ist_day`'s row. The table's DEDUP key starts with
+/// `ts`, so a re-run of an older day must reuse the stamp that day was
+/// scored with; the newer one would add a second row for the day. O(1).
+#[must_use]
+pub const fn scoreboard_row_ts_secs_of_day_ist(target_ist_day: u64) -> i64 {
+    if target_ist_day < SCOREBOARD_ROW_TS_MOVED_IST_DAY {
+        SCOREBOARD_ROW_TS_SECS_OF_DAY_IST_BEFORE_MOVE
+    } else {
+        SCOREBOARD_ROW_TS_SECS_OF_DAY_IST
+    }
+}
 
 /// NSE regular session bounds in IST seconds-of-day ([09:15, 15:45)).
 ///
@@ -236,6 +257,31 @@ pub fn decide_scoreboard_start(
 #[must_use]
 pub fn scoreboard_trigger_for_date(date: chrono::NaiveDate, regular_trigger: u32) -> Option<u32> {
     CaptureMinutes::for_date(date).and_then(|window| window.trigger(regular_trigger))
+}
+
+/// Says why the daily scorecard is not run for `date`. A closed day is one
+/// `info!`. A day the installed calendar calls a session, but whose holiday
+/// list or session hours are not configured, is a coded `warn!`: until
+/// 2026-12-24 both read the same, so a missing yearly list dropped every
+/// scorecard of the new year unseen. Log only, no page: the missing list
+/// itself is paged by the calendar staleness watchdog. Returns `true` for
+/// the second case. O(1).
+pub fn log_scoreboard_skip(date: chrono::NaiveDate) -> bool {
+    let is_session = tickvault_common::market_hours::installed_calendar_session_day(date)
+        .is_some_and(|day| day.trading || day.muhurat_end_secs.is_some());
+    if is_session {
+        warn!(
+            code = ErrorCode::Scoreboard01AggregationDegraded.code_str(),
+            stage = "calendar_uncovered",
+            date = %date,
+            "SCOREBOARD-01: no scorecard for this session day, because its yearly holiday list \
+             or its session hours are not configured. Add them to config/base.toml; the lag \
+             figures of the day cannot be filled in later"
+        );
+    } else {
+        info!("feed_scoreboard: skipping the daily aggregation (no dated capture window)");
+    }
+    is_session
 }
 
 /// `true` when `secs_of_day` is inside the market-hours window the
@@ -402,7 +448,7 @@ pub fn build_ws_events_day_sql(target_ist_day: u64) -> String {
     let (start, end) = day_bounds_micros(target_ist_day);
     format!(
         "select cast(ts as long), feed, ws_type, connection_index, event_kind, \
-         source, dhan_code, down_secs, market_hours, attempts \
+         source, dhan_code, down_secs, market_hours, attempts, reason \
          from ws_event_audit where ts >= {start} and ts < {end} order by ts"
     )
 }
@@ -1008,29 +1054,37 @@ pub fn should_keep_feed_off_outcome(
     !new_is_feed_off && existing_feed_outcome == Some("feed_off") && new_ticks <= 0
 }
 
-/// Ticks a feed delivered today (feed-filtered + day-windowed). LOCAL
+/// Rows a feed delivered today in ONE of the two tick tables
+/// (`tick_conservation::TICK_COUNT_TABLES`; feed-filtered + day-windowed).
+/// The day's figure is the sum over both: since plan item M5 (2026-10-27) a
+/// packet whose trade time is more than 2 s before its arrival is stored in
+/// `tick_quotes`, never in `ticks`. LOCAL
 /// builder with MICROS literals — deliberately NOT a reuse of the retired
 /// tick-conservation audit's count-SQL builder (module deleted 2026-07-18):
 /// that builder embedded NANOS literals (the same silent-zero bug class).
 #[must_use]
-pub fn build_scoreboard_ticks_count_sql(feed: &str, target_ist_day: u64) -> String {
+pub fn build_scoreboard_ticks_count_sql(table: &str, feed: &str, target_ist_day: u64) -> String {
     let (start, end) = day_bounds_micros(target_ist_day);
     format!(
-        "select count() from ticks where feed = '{feed}' \
+        "select count() from {table} where feed = '{feed}' \
          and ts >= {start} and ts < {end}"
     )
 }
 
-/// Distinct `(security_id, segment)` pairs a feed delivered today. The
+/// Distinct `(security_id, segment)` pairs a feed delivered today, over both
+/// tick tables (`union` removes the pairs present in both). The
 /// distinct is segment-qualified per I-P1-11 (`security_id` alone is NOT
 /// unique — Dhan reuses ids across segments). Micros literals.
 #[must_use]
 pub fn build_feed_instruments_count_sql(feed: &str, target_ist_day: u64) -> String {
     let (start, end) = day_bounds_micros(target_ist_day);
-    format!(
-        "select count() from (select distinct security_id, segment from ticks \
-         where feed = '{feed}' and ts >= {start} and ts < {end})"
-    )
+    let [ticks, quotes] = crate::tick_conservation::TICK_COUNT_TABLES.map(|table| {
+        format!(
+            "select distinct security_id, segment from {table} \
+             where feed = '{feed}' and ts >= {start} and ts < {end}"
+        )
+    });
+    format!("select count() from ({ticks} union {quotes})")
 }
 
 /// Minutes in the regular capture window used by the process-death reconciler.
@@ -1063,6 +1117,10 @@ pub struct WsAuditEventLite {
     pub dhan_code: i64,
     pub down_secs: i64,
     pub market_hours: bool,
+    /// The socket pool's own cause for the row (`disconnected`, `shutdown`,
+    /// `idle_silence`, …). `source` names the endpoint on those rows, so the
+    /// blame rules need this too. Empty when the row carries none.
+    pub reason: String,
 }
 
 /// Extract the `/exec` dataset rows. `None` on any shape mismatch.
@@ -1107,6 +1165,11 @@ pub fn parse_ws_events(body: &str) -> Option<Vec<WsAuditEventLite>> {
             dhan_code: cols[6].as_i64().unwrap_or(-1),
             down_secs,
             market_hours: cols[8].as_bool().unwrap_or(false),
+            reason: cols
+                .get(10)
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .to_string(),
         });
     }
     fold_outage_continuations(&mut out);
@@ -1649,16 +1712,17 @@ pub fn parse_errors_jsonl_line(line: &str) -> Option<JsonlCodeEvent> {
 /// `resilience_same_day` (which would blame the day's 805s on us as
 /// `dual_instance`). Emitters: `ssm_transport`,
 /// `release_at_shutdown_incomplete` and `release_at_shutdown_skipped` in
-/// `dhan_rest_stack.rs`; `renew_failed`, `renew_failing`, `renew_lapsed` and
-/// `release_at_shutdown_failed` in `tickvault_core::instance_lock`. A
+/// `dhan_rest_stack.rs`; `renew_failing`, `renew_lapsed`, `renew_slow` and
+/// `release_at_shutdown_failed` in `tickvault_core::instance_lock` (its
+/// `renew_failed` retry lines carry no code since 2026-12-24). A
 /// RESILIENCE-01 line with any other stage, or none, still counts.
 const RESILIENCE_01_NON_PEER_STAGES: [&str; 7] = [
     "ssm_transport",
     "release_at_shutdown_incomplete",
     "release_at_shutdown_skipped",
-    "renew_failed",
     "renew_failing",
     "renew_lapsed",
+    "renew_slow",
     "release_at_shutdown_failed",
 ];
 
@@ -1891,7 +1955,7 @@ pub fn classify_ws_event_to_episode(
         stall_reason: if is_stall { &ev.source } else { "" },
         build_sha_changed: None,
     };
-    let (blame, blame_reason) = classify_episode(&evidence);
+    let (blame, blame_reason) = classify_episode_with_reason(&evidence, &ev.reason);
     Some(FeedEpisodeAuditRow {
         ts_ist_nanos: ev.ts_ist_nanos,
         trading_date_ist_nanos,
@@ -1910,7 +1974,10 @@ pub fn classify_ws_event_to_episode(
         },
         down_secs: ev.down_secs,
         market_hours: ev.market_hours,
-        evidence: format!("source={} dhan_code={}", ev.source, ev.dhan_code),
+        evidence: format!(
+            "source={} dhan_code={} reason={}",
+            ev.source, ev.dhan_code, ev.reason
+        ),
         run_partial: !corr.scan_complete,
     })
 }
@@ -3014,7 +3081,7 @@ async fn run_feed_scoreboard_attempt(
     let (day_start, _) = day_bounds_nanos(target_ist_day);
     let trading_date_ist_nanos = day_start;
     let row_ts_ist_nanos =
-        day_start.saturating_add(SCOREBOARD_ROW_TS_SECS_OF_DAY_IST * NANOS_PER_SEC);
+        day_start.saturating_add(scoreboard_row_ts_secs_of_day_ist(target_ist_day) * NANOS_PER_SEC);
 
     let mut sources_complete = true;
 
@@ -3386,6 +3453,31 @@ async fn run_feed_scoreboard_attempt(
         }
     };
 
+    // 4a. The counts below can only see rows QuestDB has applied: a lagging
+    //     or suspended tick table still answers, with a smaller number. The
+    //     tick check reads the same positions. A past-day backfill skips it
+    //     (that day's rows were applied long ago, and today's rows may be
+    //     moving), as does a forced early run (stamped partial anyway).
+    if is_same_day_run
+        && !forced_early_run
+        && crate::tick_conservation::destination_positions(questdb)
+            .await
+            .is_none()
+    {
+        scoreboard_failure!(
+            final_attempt,
+            stage = "tick_tables_not_applied",
+            "SCOREBOARD-01: the tick tables have rows the database has not \
+             applied yet (lagging, suspended or unreadable), so today's counts \
+             would read low"
+        );
+        if !final_attempt {
+            return ScoreboardAttemptEnd::Retry;
+        }
+        // Stamped partial, so the next start today scores the day again.
+        sources_complete = false;
+    }
+
     // 4. Per-feed tick / instrument / minute coverage (SQL over the day's
     //    ticks partition — flagged O(day-rows), server-side, cold).
     let session_minutes = capture
@@ -3395,11 +3487,17 @@ async fn run_feed_scoreboard_attempt(
     for feed in tickvault_common::feed::Feed::ALL {
         let label = feed.as_str();
         let mut n = FeedDayNumbers::unavailable();
-        // Ticks (LOCAL micros-literal builder — see the regression lock).
-        let ticks_sql = build_scoreboard_ticks_count_sql(label, target_ist_day);
-        if let Some(body) = exec_query(&client, questdb, &ticks_sql).await
-            && let Some(count) = parse_questdb_count(&body)
-        {
+        // Ticks (LOCAL micros-literal builder — see the regression lock),
+        // summed over both tick tables; one unread table leaves it unmeasured.
+        let mut ticks = Some(0_i64);
+        for table in crate::tick_conservation::TICK_COUNT_TABLES {
+            let ticks_sql = build_scoreboard_ticks_count_sql(table, label, target_ist_day);
+            let count = exec_query(&client, questdb, &ticks_sql)
+                .await
+                .and_then(|body| parse_questdb_count(&body));
+            ticks = ticks.zip(count).map(|(sum, n)| sum.saturating_add(n));
+        }
+        if let Some(count) = ticks {
             n.ticks = count;
         }
         // Distinct (security_id, segment) pairs.
@@ -4071,6 +4169,7 @@ mod tests {
             dhan_code,
             down_secs: 0,
             market_hours,
+            reason: String::new(),
         }
     }
 
@@ -4098,6 +4197,7 @@ mod tests {
             "boot_reconciled_parse",
             "boot_reconciled_read",
             "outcome_keep_better_read",
+            "tick_tables_not_applied",
         ] {
             let needle = format!("stage = \"{stage}\"");
             let mut found = 0;
@@ -4330,7 +4430,9 @@ mod tests {
     #[test]
     fn test_build_scoreboard_ticks_count_sql_micros_window() {
         let (start, end) = day_micros();
-        let sql = build_scoreboard_ticks_count_sql("groww", DAY);
+        let quotes = build_scoreboard_ticks_count_sql("tick_quotes", "dhan", DAY);
+        assert!(quotes.contains("from tick_quotes where"), "{quotes}");
+        let sql = build_scoreboard_ticks_count_sql("ticks", "groww", DAY);
         assert!(sql.contains("from ticks"), "{sql}");
         assert!(sql.contains("feed = 'groww'"), "{sql}");
         assert!(sql.contains(&format!("ts >= {start}")), "{sql}");
@@ -4350,6 +4452,35 @@ mod tests {
         assert!(instr.contains("feed = 'groww'"), "{instr}");
         assert!(instr.contains(&format!("ts >= {start}")), "{instr}");
         assert!(instr.contains(&format!("ts < {end}")), "{instr}");
+        // Both tick tables, each with its own filter, pairs counted once.
+        let (first, second) = instr.split_once(" union ").expect("two tables");
+        assert!(first.contains("from ticks where feed = 'groww'"), "{instr}");
+        assert!(
+            second.contains("from tick_quotes where feed = 'groww'"),
+            "{instr}"
+        );
+    }
+
+    /// A re-run of a day scored before the stamp moved used to write a second
+    /// row for that day, because the DEDUP key starts with `ts`.
+    #[test]
+    fn test_scoreboard_row_ts_secs_of_day_ist_keeps_the_stamp_of_older_days() {
+        let day = |y, m, d| {
+            let date = chrono::NaiveDate::from_ymd_opt(y, m, d).expect("date");
+            u64::try_from(date.to_epoch_days()).expect("after 1970")
+        };
+        assert_eq!(
+            scoreboard_row_ts_secs_of_day_ist(day(2026, 12, 1)),
+            15 * 3600 + 45 * 60
+        );
+        assert_eq!(
+            scoreboard_row_ts_secs_of_day_ist(day(2026, 12, 8)),
+            15 * 3600 + 45 * 60
+        );
+        assert_eq!(
+            scoreboard_row_ts_secs_of_day_ist(day(2026, 12, 9)),
+            SCOREBOARD_ROW_TS_SECS_OF_DAY_IST
+        );
     }
 
     #[test]
@@ -5751,6 +5882,7 @@ mod tests {
             dhan_code: -1,
             down_secs: 42,
             market_hours: true,
+            reason: String::new(),
         };
         // Silent socket → broker, detector stall_row, stall_reason threaded.
         let row = classify_ws_event_to_episode(&mk(STALL_SOURCE_SILENT_SOCKET), &corr, 0)

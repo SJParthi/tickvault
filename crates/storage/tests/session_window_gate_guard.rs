@@ -514,7 +514,7 @@ fn the_session_window_gate_is_wired_into_the_candle_write_path() {
     let start = src
         .find("pub fn append_row(&mut self, row: &ShadowSealRow)")
         .expect("ShadowCandleWriter::append_row is gone");
-    let body = &src[start..(start + 3000).min(src.len())];
+    let body = &src[start..(start + 3600).min(src.len())];
 
     // QUALIFIED, and the arrival form is BANNED here — see the note on the
     // depth guard above. Candles carry an EXCHANGE bucket, not a receipt, so
@@ -561,7 +561,7 @@ fn the_candle_gate_reads_the_bucket_and_never_the_seal_instant() {
     let start = src
         .find("pub fn append_row(&mut self, row: &ShadowSealRow)")
         .expect("ShadowCandleWriter::append_row is gone");
-    let body = &src[start..(start + 3000).min(src.len())];
+    let body = &src[start..(start + 3600).min(src.len())];
 
     // THE trap this whole gate had to be designed around. A candle's `ts` is
     // the BUCKET-OPEN instant; the row is BUILT later, at the seal. The M1

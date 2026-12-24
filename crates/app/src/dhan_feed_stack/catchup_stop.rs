@@ -87,6 +87,27 @@ pub(super) const fn batch_stop_reason(
     }
 }
 
+/// Retires the segments a pass read, or gave up reading, without returning a
+/// frame. The round that folds frames retires each segment by name; a pass
+/// with none skipped that step, so a segment given up on after its last retry
+/// stayed staged, was offered again with a fresh retry count and cut later
+/// drains short (2026-12-24 audit). A segment kept for another try, deferred or
+/// refused is not in the list and is untouched. O(segments), cold.
+pub(super) fn settle_frameless_pass(
+    wal_dir: &std::path::Path,
+    batch: &tickvault_storage::ws_frame_spill::WalReplayBatch,
+) {
+    use tickvault_storage::wal_replay_settle::{replay_batch_start, settle_confirm_segments};
+    let names: Vec<&std::ffi::OsStr> = batch
+        .segment_ends
+        .iter()
+        .filter_map(|(name, _)| name.as_deref())
+        .collect();
+    if !names.is_empty() {
+        settle_confirm_segments(wal_dir, &names, replay_batch_start());
+    }
+}
+
 /// The stop a catch-up round must take BEFORE it reads anything, given
 /// whether the tables the replay writes are keyed (B1 review, 2026-11-13).
 /// With a shut gate every replayed row would be rescued to a local spill
@@ -462,10 +483,40 @@ mod tests {
         assert_eq!(batch_stop_reason(&both), Some("disk"));
         // The lane decides "drained" from this one verdict, nothing else.
         let code = lane_code();
+        // 2026-12-24: its clock and its pacing both know a Muhurat session.
+        assert_eq!(code.matches("replay_pace::muhurat_today()").count(), 2);
         assert!(
             code.contains("catchup_drained = catchup_stop::batch_stop_reason(&batch).is_none();"),
             "the drain must judge drained by batch_stop_reason"
         );
+    }
+
+    /// Regression, 2026-12-24 audit: a pass with no frame leaves nothing it
+    /// finished with in `replaying/`, and does not touch any other segment.
+    #[test]
+    fn test_regression_settle_frameless_pass_retires_only_the_segments_it_names() {
+        use tickvault_storage::ws_frame_spill::WalReplayBatch;
+        let dir = std::env::temp_dir().join(format!("tv-frameless-{}", std::process::id()));
+        let staged = dir.join("replaying");
+        std::fs::create_dir_all(&staged).expect("mkdir");
+        let (done, other) = ("ws-frames-7001.wal", "ws-frames-7002.wal");
+        for name in [done, other] {
+            std::fs::write(staged.join(name), b"x").expect("segment");
+        }
+        settle_frameless_pass(&dir, &WalReplayBatch::default());
+        assert!(staged.join(done).exists(), "nothing named, nothing moved");
+        let batch = WalReplayBatch {
+            segment_ends: vec![(Some(done.into()), 0), (None, 0)],
+            ..WalReplayBatch::default()
+        };
+        settle_frameless_pass(&dir, &batch);
+        assert!(!staged.join(done).exists(), "retired");
+        assert!(staged.join(other).exists(), "not named, not moved");
+        assert!(
+            lane_code().contains("catchup_stop::settle_frameless_pass(&wal_dir, &batch);"),
+            "the drain must retire a pass with no frame"
+        );
+        drop(std::fs::remove_dir_all(&dir));
     }
 
     /// Regression, B1 review (2026-11-13): a round never starts while the

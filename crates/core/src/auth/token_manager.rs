@@ -23,7 +23,7 @@ use zeroize::Zeroizing;
 use tickvault_common::config::{DhanConfig, NetworkConfig, TokenConfig};
 use tickvault_common::constants::{
     AUTH_RETRY_MAX_BACKOFF_SECS, DHAN_GENERATE_TOKEN_PATH, DHAN_RENEW_TOKEN_PATH,
-    DHAN_TOKEN_GENERATION_COOLDOWN_SECS, TOTP_MAX_RETRIES, TOTP_PERIOD_SECS,
+    DHAN_TOKEN_GENERATION_COOLDOWN_SECS, TOTP_MAX_RETRIES,
 };
 use tickvault_common::error::ApplicationError;
 use tickvault_common::sanitize::{capture_rest_error_body, redact_url_params};
@@ -33,7 +33,7 @@ use super::data_plan_validity;
 use super::dhan_token_publisher;
 use super::secret_manager;
 use super::token_cache;
-use super::totp_generator::generate_totp_code;
+use super::totp_generator::{self, generate_totp_code};
 use super::types::{DhanCredentials, DhanGenerateTokenResponse, TokenState};
 use crate::notification::events::NotificationEvent;
 use crate::notification::service::NotificationService;
@@ -99,6 +99,20 @@ pub(crate) const MINT_HTTP_STATUS_WRAPPER: &str = "generateAccessToken HTTP";
 /// Wrapper from `acquire_token` when a 2xx body is neither a Dhan error
 /// object nor a token. No Dhan verdict was parsed, so it is transient.
 pub(crate) const MINT_PARSE_FAILURE_WRAPPER: &str = "failed to parse auth response";
+
+/// Wrapper from `acquire_token` when Dhan answered 2xx with a
+/// `status: error` body: what follows is Dhan's own verdict on the login.
+const MINT_DHAN_VERDICT_WRAPPER: &str = "Dhan auth error:";
+
+/// Reason PREFIX of a boot login Dhan refused for its "once every 2 minutes"
+/// limit. [`TokenManager::initialize`] returns it at once; the caller waits.
+const MINT_RATE_LIMITED_REASON_PREFIX: &str = "mint-rate-limited";
+
+/// Shortest time a login request may take before it is given up. The same
+/// bound as the scheduled minter Lambda, which measured one 10,067 ms answer:
+/// giving up at the 10 s shared by the other calls would drop a token Dhan
+/// had already issued, and the next login would then be rate limited.
+const MINT_REQUEST_TIMEOUT_SECS: u64 = 20;
 
 /// HTTP-response wrapper from `get_user_profile`:
 /// `"profile request HTTP {status} url={url} body={body}"`. Everything
@@ -317,9 +331,10 @@ pub struct TokenManager {
     /// fallback mint fail-soft while a previous attempt is younger than
     /// [`DHAN_TOKEN_GENERATION_COOLDOWN_SECS`], so uncoordinated
     /// concurrent callers can no longer double-mint inside Dhan's ~125s
-    /// window. The boot-time `initialize` TOTP retry loop calls
-    /// `acquire_token` DIRECTLY (never `renew_with_fallback`) and owns
-    /// its own ≥130s floor — deliberately UNGATED, no boot deadlock.
+    /// window. The boot login calls `acquire_token` DIRECTLY (never
+    /// `renew_with_fallback`) — deliberately UNGATED, no boot deadlock. It has
+    /// no floor of its own: a rejected code is retried in the next code window
+    /// (comment corrected 2026-12-24; it named a 130 s floor).
     /// std Mutex, poisoning-safe reads (`unwrap_or_else(into_inner)`),
     /// cold path only.
     last_mint_attempt: std::sync::Mutex<Option<tokio::time::Instant>>,
@@ -388,7 +403,9 @@ impl TokenManager {
     /// # Errors
     ///
     /// Returns error only for permanent credential failures or shutdown (Ctrl+C).
-    /// Transient errors (network, timeout, rate limit) are retried indefinitely.
+    /// Transient errors (network, timeout) are retried indefinitely. Dhan's
+    /// "once every 2 minutes" login limit is returned for the caller to wait
+    /// out ([`is_mint_rate_limited`]).
     ///
     /// `instance_lock_held`: RESILIENCE-03 mint tripwire — see the field
     /// doc. The caller (boot) MUST have acquired the dual-instance lock
@@ -716,13 +733,31 @@ impl TokenManager {
                     }
                 }
             }
-            Err(err) => {
+            Err(err) if secret_manager::is_parameter_not_found(&err) => {
                 info!(
                     error = %err,
                     "no shared Dhan token available in SSM — this box will mint its own. That is \
                      correct when the scheduled minter has not run yet, and a re-mint war when it \
                      has, so a repeating message here is worth investigating"
                 );
+            }
+            Err(err) => {
+                // Not "there is no token": it could not be read, and the
+                // login below then kills a token that may be healthy.
+                error!(
+                    code =
+                        tickvault_common::error_code::ErrorCode::AuthGapTokenExpiry.code_str(),
+                    source = "shared_token_read_failed",
+                    error = %err,
+                    "AUTH-GAP-01: the shared Dhan token in SSM could not be read — falling back \
+                     to the local cache, then to a login that replaces the shared token. Check \
+                     ssm:GetParameter and kms:Decrypt on dhan/access-token for this box"
+                );
+                metrics::counter!(
+                    "tv_dhan_shared_token_adoption_total",
+                    "outcome" => "read_failed"
+                )
+                .increment(1);
             }
         }
 
@@ -794,25 +829,36 @@ impl TokenManager {
         }
 
         // Slow path: full auth via Dhan API.
-        // Infinite retry for transient errors, fail fast for permanent errors.
-        // TOTP errors get limited retries (window boundary timing can cause
-        // valid secrets to produce rejected codes).
+        manager.first_login().await?;
+        Ok(manager)
+    }
+
+    /// The boot login. Infinite retry for transient errors, fail fast for
+    /// permanent errors. TOTP errors get limited retries (window boundary
+    /// timing can cause valid secrets to produce rejected codes).
+    ///
+    /// Dhan's "once every 2 minutes" limit is returned at once
+    /// ([`is_mint_rate_limited`]) and the caller waits it out. Waiting here
+    /// could never finish: the caller gives a whole attempt 90 s and the
+    /// limit needs 125 s, so the wait was cut off and then started again.
+    async fn first_login(&self) -> Result<(), ApplicationError> {
         let mut attempt = 0u32;
         let mut totp_retries = 0u32;
-        let mut delay = Duration::from_millis(network_config.retry_initial_delay_ms);
+        let mut delay = Duration::from_millis(self.network_config.retry_initial_delay_ms);
         let max_delay = Duration::from_secs(AUTH_RETRY_MAX_BACKOFF_SECS);
 
         loop {
             attempt = attempt.saturating_add(1);
-            match manager.acquire_token().await {
+            match self.acquire_token().await {
                 Ok(()) => {
                     info!(
                         attempt,
-                        expires_at = %manager.current_expiry_display(),
+                        expires_at = %self.current_expiry_display(),
                         "initial authentication successful"
                     );
-                    notifier.notify(NotificationEvent::AuthenticationSuccess);
-                    return Ok(manager);
+                    self.notifier
+                        .notify(NotificationEvent::AuthenticationSuccess);
+                    return Ok(());
                 }
                 Err(err) => {
                     let reason = err.to_string();
@@ -829,9 +875,10 @@ impl TokenManager {
                             error = %reason,
                             "DH-901: permanent auth error — cannot retry"
                         );
-                        notifier.notify(NotificationEvent::AuthenticationFailed {
-                            reason: format!("PERMANENT: {reason} — check SSM credentials"),
-                        });
+                        self.notifier
+                            .notify(NotificationEvent::AuthenticationFailed {
+                                reason: format!("PERMANENT: {reason} — check SSM credentials"),
+                            });
                         return Err(err);
                     }
 
@@ -860,27 +907,32 @@ impl TokenManager {
                                  the TOTP secret was likely rotated externally; verify \
                                  /tickvault/<env>/dhan/totp-secret in SSM matches dhan.co"
                             );
-                            notifier.notify(NotificationEvent::AuthenticationFailed {
+                            self.notifier.notify(NotificationEvent::AuthenticationFailed {
                                 reason: format!(
                                     "TOTP invalid after {TOTP_MAX_RETRIES} retries — secret rotated externally? check /tickvault/<env>/dhan/totp-secret in SSM"
                                 ),
                             });
                             return Err(err);
                         }
+                        // To the START of the next 30 s window. A flat 30 s
+                        // came back at the same point of the window, so a code
+                        // made just before its end was retried just before the
+                        // next end.
+                        let wait_secs = totp_generator::next_code_wait_secs();
                         warn!(
                             attempt,
                             totp_retries,
                             max = TOTP_MAX_RETRIES,
+                            wait_secs,
                             "TOTP rejected — waiting for next 30s window before retry"
                         );
-                        notifier.notify(NotificationEvent::AuthenticationFailed {
+                        self.notifier.notify(NotificationEvent::AuthenticationFailed {
                             reason: format!(
-                                "TOTP rejected (retry {totp_retries}/{TOTP_MAX_RETRIES}) — waiting 30s for fresh window"
+                                "TOTP rejected (retry {totp_retries}/{TOTP_MAX_RETRIES}) — waiting {wait_secs}s for fresh window"
                             ),
                         });
-                        // Wait for the next TOTP window (30s) to get a fresh code.
                         tokio::select! {
-                            () = tokio::time::sleep(Duration::from_secs(TOTP_PERIOD_SECS)) => {}
+                            () = totp_generator::wait_for_code(wait_secs) => {}
                             _ = tokio::signal::ctrl_c() => {
                                 info!("shutdown signal received during TOTP retry wait");
                                 return Err(ApplicationError::AuthenticationFailed {
@@ -891,23 +943,19 @@ impl TokenManager {
                         continue;
                     }
 
-                    // Dhan rate limit — use the 125-second cooldown.
-                    let wait_duration = if is_dhan_rate_limited(&reason) {
-                        warn!(
-                            attempt,
-                            "Dhan rate limit hit — waiting {} seconds",
-                            DHAN_TOKEN_GENERATION_COOLDOWN_SECS
-                        );
+                    let rate_limited = is_dhan_rate_limited(&reason);
+                    let wait_duration = if rate_limited {
                         Duration::from_secs(DHAN_TOKEN_GENERATION_COOLDOWN_SECS)
                     } else {
-                        warn!(
-                            attempt,
-                            error = %reason,
-                            delay_secs = delay.as_secs(),
-                            "auth attempt failed (transient) — retrying"
-                        );
                         delay
                     };
+                    warn!(
+                        attempt,
+                        rate_limited,
+                        error = %reason,
+                        delay_secs = wait_duration.as_secs(),
+                        "auth attempt failed (transient) — retrying"
+                    );
 
                     // Notify on each transient failure. Low severity — the
                     // retry loop is still active, so firing `Critical` would
@@ -916,11 +964,22 @@ impl TokenManager {
                     // exhausts on a TOTP / permanent-auth failure, the
                     // terminal branch above fires `AuthenticationFailed`
                     // at `Severity::Critical` instead.
-                    notifier.notify(NotificationEvent::AuthenticationTransientFailure {
-                        attempt,
-                        reason: reason.clone(),
-                        next_retry_ms: u64::try_from(wait_duration.as_millis()).unwrap_or(u64::MAX),
-                    });
+                    self.notifier
+                        .notify(NotificationEvent::AuthenticationTransientFailure {
+                            attempt,
+                            reason: reason.clone(),
+                            next_retry_ms: u64::try_from(wait_duration.as_millis())
+                                .unwrap_or(u64::MAX),
+                        });
+
+                    if rate_limited {
+                        return Err(ApplicationError::AuthenticationFailed {
+                            reason: format!(
+                                "{MINT_RATE_LIMITED_REASON_PREFIX}: {}",
+                                super::mid_session_watchdog::reason_core(&reason)
+                            ),
+                        });
+                    }
 
                     // Sleep with Ctrl+C awareness.
                     tokio::select! {
@@ -933,10 +992,8 @@ impl TokenManager {
                         }
                     }
 
-                    // Exponential backoff (capped), skip if we used rate-limit delay.
-                    if !is_dhan_rate_limited(&reason) {
-                        delay = delay.saturating_mul(2).min(max_delay);
-                    }
+                    // Exponential backoff (capped).
+                    delay = delay.saturating_mul(2).min(max_delay);
                 }
             }
         }
@@ -1206,6 +1263,19 @@ impl TokenManager {
     /// `dhanClientId`, `pin`, `totp`. Response is flat JSON with camelCase fields.
     #[instrument(skip_all)]
     async fn acquire_token(&self) -> Result<(), ApplicationError> {
+        // Never send a code that is about to expire: wait (at most 11 s) for
+        // the next one. Before the lock check below, so a lock lost during
+        // the wait still refuses the login; skipped when it is already lost.
+        let fresh_wait_secs = totp_generator::fresh_code_wait_secs();
+        if fresh_wait_secs > 0 && !mint_refused_by_instance_lock(self.instance_lock_held.as_deref())
+        {
+            info!(
+                wait_secs = fresh_wait_secs,
+                "waiting for the next TOTP code so the login uses a fresh one"
+            );
+            totp_generator::wait_for_code(fresh_wait_secs).await;
+        }
+
         // RESILIENCE-03 mint tripwire (lock-before-mint, 2026-07-04):
         // refuse the MINT fail-closed if this process no longer holds the
         // dual-instance lock. Checked BEFORE TOTP generation and before
@@ -1278,6 +1348,8 @@ impl TokenManager {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(tokio::time::Instant::now());
 
         let url = join_api_url(&self.auth_base_url, DHAN_GENERATE_TOKEN_PATH);
+        let timeout = Duration::from_millis(self.network_config.request_timeout_ms)
+            .max(Duration::from_secs(MINT_REQUEST_TIMEOUT_SECS));
 
         // Dhan expects query params: dhanClientId, pin, totp
         // Our SSM `client_secret` maps to Dhan's `pin` (6-digit trading PIN).
@@ -1289,6 +1361,7 @@ impl TokenManager {
                 ("pin", self.credentials.client_secret.expose_secret()),
                 ("totp", &totp_code),
             ])
+            .timeout(timeout)
             .send()
             .await
             .map_err(|err| ApplicationError::AuthenticationFailed {
@@ -1324,7 +1397,7 @@ impl TokenManager {
                 .and_then(|m| m.as_str())
                 .unwrap_or("unknown error");
             return Err(ApplicationError::AuthenticationFailed {
-                reason: format!("Dhan auth error: {message}"),
+                reason: format!("{MINT_DHAN_VERDICT_WRAPPER} {message}"),
             });
         }
 
@@ -1704,6 +1777,25 @@ impl TokenManager {
                     error = %renew_err,
                     "renewToken failed — falling back to generateAccessToken (DH-901 fallback path)"
                 );
+                let Err(first) = self.acquire_token().await else {
+                    return Ok(());
+                };
+                if !totp_refused_by_dhan(&first) {
+                    return Err(first);
+                }
+                // ONE retry, with the next step's code, as the scheduled
+                // minter does. Without it every later caller is held off by
+                // the 125 s cooldown the refused try just started. Still
+                // under the single-flight gate, so no second caller can
+                // log in meanwhile.
+                let wait_secs = totp_generator::next_code_wait_secs();
+                warn!(
+                    code = tickvault_common::error_code::ErrorCode::Dh901InvalidAuth.code_str(),
+                    wait_secs,
+                    error = %first,
+                    "Dhan refused the TOTP code — retrying once with the next code"
+                );
+                totp_generator::wait_for_code(wait_secs).await;
                 self.acquire_token().await
             }
         }
@@ -2420,6 +2512,32 @@ fn is_totp_error(reason: &str) -> bool {
     lower.contains("totp") && (lower.contains("invalid") || lower.contains("failed"))
 }
 
+/// Pure. True iff DHAN refused the login for its TOTP code: its own verdict on
+/// a 2xx, or the body of a 4xx other than 429. Our local "invalid secret" and
+/// a 5xx page that mentions TOTP are not that.
+fn totp_refused_by_dhan(err: &ApplicationError) -> bool {
+    let ApplicationError::AuthenticationFailed { reason } = err else {
+        return false;
+    };
+    is_totp_error(reason)
+        && (reason.starts_with(MINT_DHAN_VERDICT_WRAPPER)
+            || reason
+                .strip_prefix(MINT_HTTP_STATUS_WRAPPER)
+                .is_some_and(is_client_refusal_status))
+}
+
+/// Pure. True iff [`TokenManager::initialize`] gave up because Dhan allows
+/// one login every 2 minutes. The caller owns the wait and must leave at
+/// least `DHAN_TOKEN_GENERATION_COOLDOWN_SECS` before it tries again.
+#[must_use]
+pub fn is_mint_rate_limited(err: &ApplicationError) -> bool {
+    matches!(
+        err,
+        ApplicationError::AuthenticationFailed { reason }
+            if reason.starts_with(MINT_RATE_LIMITED_REASON_PREFIX)
+    )
+}
+
 /// Returns `true` if the error is Dhan's token generation rate limit.
 fn is_dhan_rate_limited(reason: &str) -> bool {
     reason.contains("every 2 minutes") || reason.contains("once every")
@@ -2784,6 +2902,181 @@ mod tests {
             manager
                 .recent_failure_for(dialled.wrapping_add(7))
                 .is_none()
+        );
+        server.abort();
+    }
+
+    /// A server that answers one body per connection, in order, repeating the
+    /// last one, and counts the requests.
+    async fn start_scripted_server(
+        bodies: Vec<String>,
+    ) -> (
+        String,
+        Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock server");
+        let url = format!("http://{}", listener.local_addr().expect("local addr"));
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&hits);
+        let handle = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 4096];
+                let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut buf).await;
+                let n = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let body = &bodies[n.min(bodies.len() - 1)];
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        (url, hits, handle)
+    }
+
+    const TOTP_REFUSED: &str = r#"{"status":"error","message":"Invalid TOTP"}"#;
+
+    fn minted_body() -> String {
+        let expiry = (chrono::Utc::now() + chrono::Duration::hours(24)).to_rfc3339();
+        format!(r#"{{"dhanClientId":"test","accessToken":"minted-jwt","expiryTime":"{expiry}"}}"#)
+    }
+
+    /// Regression (24 Dec 2026 audit): one refused TOTP code mid-session
+    /// failed the renewal, started the 125 s cooldown and paged, although the
+    /// next code works.
+    #[tokio::test]
+    async fn test_regression_renew_or_mint_retries_once_with_the_next_totp_code() {
+        let fixture = crate::test_support::ssm::FailureFixture::new();
+        fixture
+            .scope(async {
+                let (url, hits, server) =
+                    start_scripted_server(vec![TOTP_REFUSED.to_string(), minted_body()]).await;
+                // No current token, so the renewal fails without a request.
+                let manager = make_mock_manager("http://127.0.0.1:1", &url, None);
+                let _ = totp_generator::take_code_waits();
+                manager
+                    .renew_or_mint()
+                    .await
+                    .expect("the next code is accepted");
+                assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+                assert_eq!(manager.renew_generation(), 1);
+                assert!(
+                    !totp_generator::take_code_waits().is_empty(),
+                    "the second code comes from a later step"
+                );
+                server.abort();
+            })
+            .await;
+    }
+
+    /// Two refusals are not a clock problem: exactly two logins, then the
+    /// failure. Any other refusal gets no retry at all.
+    #[tokio::test]
+    async fn test_renew_or_mint_sends_at_most_two_logins() {
+        for (body, expected) in [
+            (TOTP_REFUSED, 2),
+            (r#"{"status":"error","message":"Invalid Pin"}"#, 1),
+        ] {
+            let (url, hits, server) = start_scripted_server(vec![body.to_string()]).await;
+            let manager = make_mock_manager("http://127.0.0.1:1", &url, None);
+            assert!(manager.renew_or_mint().await.is_err());
+            assert_eq!(
+                hits.load(std::sync::atomic::Ordering::SeqCst),
+                expected,
+                "{body}"
+            );
+            server.abort();
+        }
+    }
+
+    #[test]
+    fn test_totp_refused_by_dhan_needs_dhans_own_verdict() {
+        let refused = |reason: &str| {
+            totp_refused_by_dhan(&ApplicationError::AuthenticationFailed {
+                reason: reason.to_string(),
+            })
+        };
+        assert!(refused("Dhan auth error: Invalid TOTP"));
+        assert!(refused(
+            "generateAccessToken HTTP 400 Bad Request url=x body=Invalid TOTP"
+        ));
+        assert!(!refused("Dhan auth error: Invalid Pin"));
+        assert!(!refused(
+            "generateAccessToken HTTP 502 Bad Gateway url=x body=Invalid TOTP"
+        ));
+        assert!(!refused("generateAccessToken request failed: invalid totp"));
+        assert!(!totp_refused_by_dhan(
+            &ApplicationError::TotpGenerationFailed {
+                reason: "invalid TOTP secret".to_string(),
+            }
+        ));
+    }
+
+    /// Regression (24 Dec 2026 audit): the 125 s rate-limit wait sat inside a
+    /// 90 s limit, so it was always cut off and started over. Dhan's answer
+    /// now comes back at once, after one login, for the caller to wait out.
+    #[tokio::test]
+    async fn test_regression_first_login_returns_a_rate_limit_at_once() {
+        let (url, hits, server) = start_scripted_server(vec![
+            r#"{"status":"error","message":"Token can be generated once every 2 minutes"}"#
+                .to_string(),
+        ])
+        .await;
+        let manager = make_mock_manager("http://127.0.0.1:1", &url, None);
+        let err = tokio::time::timeout(Duration::from_secs(30), manager.first_login())
+            .await
+            .expect("no wait inside the login")
+            .expect_err("a rate limit is not a login");
+        assert!(is_mint_rate_limited(&err), "{err}");
+        assert!(err.to_string().contains("once every 2 minutes"), "{err}");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        server.abort();
+    }
+
+    #[test]
+    fn test_is_mint_rate_limited_reads_only_our_own_prefix() {
+        let auth = |reason: &str| ApplicationError::AuthenticationFailed {
+            reason: reason.to_string(),
+        };
+        assert!(is_mint_rate_limited(&auth(
+            "mint-rate-limited: Dhan auth error: Token can be generated once every 2 minutes"
+        )));
+        assert!(!is_mint_rate_limited(&auth("Dhan auth error: Invalid Pin")));
+        assert!(!is_mint_rate_limited(&auth(
+            "generateAccessToken HTTP 400 url=x body=mint-rate-limited"
+        )));
+    }
+
+    /// The boot login tries again with the next step's code and then adopts
+    /// the token; it gives up after TOTP_MAX_RETRIES.
+    #[tokio::test]
+    async fn test_first_login_waits_for_the_next_totp_step_between_codes() {
+        let fixture = crate::test_support::ssm::FailureFixture::new();
+        fixture
+            .scope(async {
+                let (url, hits, server) =
+                    start_scripted_server(vec![TOTP_REFUSED.to_string(), minted_body()]).await;
+                let manager = make_mock_manager("http://127.0.0.1:1", &url, None);
+                let _ = totp_generator::take_code_waits();
+                manager.first_login().await.expect("the next code works");
+                assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+                let waits = totp_generator::take_code_waits();
+                assert!(!waits.is_empty());
+                assert!(waits.iter().all(|secs| (1..=30).contains(secs)));
+                server.abort();
+            })
+            .await;
+
+        let (url, hits, server) = start_scripted_server(vec![TOTP_REFUSED.to_string()]).await;
+        let manager = make_mock_manager("http://127.0.0.1:1", &url, None);
+        assert!(manager.first_login().await.is_err());
+        assert_eq!(
+            hits.load(std::sync::atomic::Ordering::SeqCst),
+            TOTP_MAX_RETRIES as usize + 1
         );
         server.abort();
     }
@@ -3610,7 +3903,7 @@ mod tests {
     ) -> Arc<TokenManager> {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         // Valid base32 TOTP secret (32 chars = 160 bits).
-        let totp_secret = "OBWGC2LOFVZXI4TJNZTS243FMNZGK5BN";
+        let totp_secret = "OBWGC2LOFVZXI4TJNZTS243FMNZGK5BN"; // secret-scan-ignore: made-up seed in a test
         let token: TokenHandle = Arc::new(ArcSwap::new(Arc::new(initial_token)));
         let http_client = reqwest::Client::builder()
             .timeout(Duration::from_millis(200))

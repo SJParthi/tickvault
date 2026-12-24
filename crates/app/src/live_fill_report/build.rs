@@ -22,7 +22,7 @@ const NANOS_PER_DAY: i64 = 86_400 * NANOS_PER_SEC;
 const SESSION_START_SECS_OF_DAY: i64 = 9 * 3_600;
 
 /// Whether this process started inside the reported day's session
-/// (09:00 to the 15:40 persist end, IST), so orders held in RAM before it
+/// (09:00 to the 15:45 persist end, IST), so orders held in RAM before it
 /// may have been lost to a restart. A start after the session (an
 /// evening-drain restart) or on a later day (a catch-up rebuild) lost
 /// nothing held in the session. Pure, O(1).
@@ -39,6 +39,11 @@ pub fn started_inside_session(day: &str, process_started_ist_ns: i64) -> bool {
 pub const FILL_SECONDS_BUCKETS: usize = FILL_OFFSET_BUCKETS + 1;
 
 /// The latency series, in report order.
+///
+/// `built_to_sent_us` holds the simulated fill window (up to about a minute):
+/// the chain keeps an order until its window ends, then hands it over.
+/// `queue_wait_us` is the real delay, from that hand-off to the send, and is
+/// what the summary row's `p99_decision_to_sent_us` reads (2026-12-24).
 pub const LATENCY_SERIES: [&str; 7] = [
     "decision_to_built_us",
     "built_to_sent_us",
@@ -65,6 +70,11 @@ pub struct ReportContext {
     pub truncated: bool,
     /// Rebuilt on a later day (the stored seconds are usually gone).
     pub catch_up: bool,
+    /// The day's event rows known to be lost before the database: rows this
+    /// process dropped, plus files the disk tier set aside in quarantine.
+    /// Above 0 the day can be missing whole orders, so it never reads
+    /// complete or Green (2026-12-24).
+    pub event_rows_lost: u64,
 }
 
 /// Every count of the day.
@@ -245,6 +255,13 @@ fn reject_key(reason: Option<&str>) -> String {
 pub const fn live_fill_ran(boot: Option<BootOutcome>) -> bool {
     matches!(boot, Some(BootOutcome::Running | BootOutcome::IdleNoEngine))
 }
+
+/// Why a rebuilt past day had no orders. Whether live fill ran on that day is
+/// not recorded anywhere, and this process's own boot says nothing about it
+/// (2026-12-24: it was used, so days with live fill off read "strategy ran,
+/// no signals").
+pub const NO_ORDERS_CATCH_UP: &str =
+    "unknown (report built on a later day; whether live fill ran that day is not recorded)";
 
 /// Why a day had no orders, from the boot outcome. O(1).
 #[must_use]
@@ -672,11 +689,16 @@ pub fn build_report(
     if ctx.catch_up {
         reasons.push("catch_up_rebuild");
     }
+    if ctx.event_rows_lost > 0 {
+        reasons.push("event_rows_lost");
+    }
     let no_orders = orders.is_empty();
     // LF-7 review round 3, finding 1: a day with no orders proves a quiet
     // strategy only when live fill actually ran in this process. A refused,
     // off or never-booted live fill reads Amber, never Green (audit rule 11).
-    if no_orders && !live_fill_ran(ctx.boot) {
+    // A past day is Amber already (`catch_up_rebuild`) and this process's
+    // boot says nothing about it.
+    if no_orders && !ctx.catch_up && !live_fill_ran(ctx.boot) {
         reasons.push("live_fill_not_running");
     }
     let status = if no_orders && reasons.is_empty() {
@@ -705,7 +727,13 @@ pub fn build_report(
         } else {
             "green"
         },
-        no_orders_reason: no_orders.then(|| no_orders_reason(ctx.boot)),
+        no_orders_reason: no_orders.then(|| {
+            if ctx.catch_up {
+                NO_ORDERS_CATCH_UP
+            } else {
+                no_orders_reason(ctx.boot)
+            }
+        }),
         fill_seconds_source: "recheck_from_candles_1s",
         counts,
         orders,

@@ -98,6 +98,13 @@ worst newly stalled signal. The signal is silent until it clears, then
 re-arms. At most one line a minute: episodes that started and ended while the
 line was held back are counted in the next line's `missed_episodes`.
 
+**ADDED 2026-12-24 (audit, id 205).** When no other stall follows, those
+held-back episodes are written once the minute is over, or at the end of the
+session, as one log-only `warn!` with `code = HOT-PATH-STALL-01`,
+`source = "stall_line_rate_limited"`, `episodes` and `longest_secs` (never a
+page). The next ERROR line, when it carries them, also gives the longest one
+as `missed_longest_secs`.
+
 **Fields:** `signal`, `kind`, `stalled_secs`, `threshold_secs` (2), `signals`
 (how many newly stalled signals the line covers), `missed_episodes`.
 

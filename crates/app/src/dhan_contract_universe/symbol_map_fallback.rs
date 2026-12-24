@@ -191,6 +191,74 @@ fn drop_prices_outside_strikes(
     refused
 }
 
+/// Adds the stock tickers today's contract file uses that today's mapping
+/// does not know, from today's F&O underlying list (2026-12-24 audit).
+///
+/// The mapping names a stock as niftyindices prints it; the option rows name
+/// it as Dhan's master does. After a ticker change the two can differ for a
+/// day or more: the join by ISIN still succeeds, the stock itself ticks, and
+/// every one of its options was silently left out for want of a price. The
+/// F&O list is keyed on the master's own ticker, so it has the right id.
+///
+/// Only names the mapping lacks are added; none is replaced. On an ordinary
+/// day nothing is missing, so no file is read and the map is returned as it
+/// came. A stand-in map (no mapping today) is left alone. O(contract rows),
+/// off the shared worker, once per attach attempt.
+pub(super) fn add_master_tickers(
+    source: &SymbolMapSource,
+    symbols: SymbolMap,
+    contracts: &[ContractRow],
+    date_ist: &str,
+) -> SymbolMap {
+    if *source != SymbolMapSource::TodayMapping {
+        return symbols;
+    }
+    let found = off_worker(|| {
+        let missing = unknown_stock_tickers(&symbols, contracts);
+        if missing.is_empty() {
+            return Vec::new();
+        }
+        // No list on disk: these stocks stay without options, and the
+        // `without_spot` count of the attach line shows it, as before.
+        let Ok(fno) = read_fno_list(date_ist) else {
+            return Vec::new();
+        };
+        missing
+            .into_iter()
+            .filter_map(|ticker| fno.get(ticker).map(|key| (ticker.to_owned(), *key)))
+            .collect::<Vec<_>>()
+    });
+    if found.is_empty() {
+        return symbols;
+    }
+    tracing::warn!(
+        code = ErrorCode::WsGapConnectionState.code_str(),
+        source = "symbol_map_ticker_added",
+        added = found.len(),
+        stocks = ?found.iter().take(20).map(|(t, _)| t).collect::<Vec<_>>(),
+        "contract universe: these F&O stocks have a different ticker in Dhan's master than on \
+         the NSE index lists (a renamed company, usually) — priced by Dhan's ticker, so their \
+         options are selected as usual"
+    );
+    let mut merged = (*symbols).clone();
+    merged.extend(found);
+    Arc::new(merged)
+}
+
+/// The underlyings of today's NSE stock options that `symbols` has no entry
+/// for, sorted and distinct. O(contract rows).
+fn unknown_stock_tickers<'a>(
+    symbols: &HashMap<String, (u64, u8)>,
+    contracts: &'a [ContractRow],
+) -> std::collections::BTreeSet<&'a str> {
+    contracts
+        .iter()
+        .filter(|r| r.c == "OPTSTK" && r.x == "NSE" && !r.u.is_empty())
+        .map(|r| r.u.as_str())
+        .filter(|ticker| !symbols.contains_key(*ticker))
+        .collect()
+}
+
 /// The spot and index names already published, to keep when the map is a
 /// stand-in: the F&O list names about 200 stocks, and the attach REPLACES the
 /// whole table, so the other spots would lose the names the boot gave them.
@@ -297,6 +365,74 @@ mod tests {
         let selection = select_contract_universe(&options, &spot, 20_970_514, 5_000);
         assert!(selection.stock_options > 0, "{selection:?}");
         assert_eq!(selection.underlyings_without_spot, 0);
+    }
+
+    /// Regression (2026-12-24 audit): a renamed F&O company. The option rows
+    /// carry the new ticker, the mapping still carries the one niftyindices
+    /// prints, so the stock had no price and none of its options were
+    /// selected. The master's own F&O list knows the new ticker.
+    #[test]
+    fn test_add_master_tickers_prices_a_renamed_stock_by_dhans_ticker() {
+        // No other test uses this date or the week before it.
+        let date = "2097-06-18";
+        let path = fno_underlying_artifact_path(date);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            r#"{"count":1,"mappings":[{"index_name":"F","symbol":"NEWNAME","isin":"I",
+                "security_id":2885,"exchange_segment":1}]}"#,
+        )
+        .unwrap();
+        let mut contracts = ladder(50_000, "NEWNAME");
+        contracts.extend(ladder(60_000, "SBIN"));
+        let mapping = map(&[("OLDNAME", 2885, 1), ("SBIN", 3045, 1)]);
+
+        assert_eq!(
+            unknown_stock_tickers(&mapping, &contracts),
+            std::collections::BTreeSet::from(["NEWNAME"])
+        );
+        let today = SymbolMapSource::TodayMapping;
+        let got = add_master_tickers(&today, Arc::clone(&mapping), &contracts, date);
+        let stand_in = add_master_tickers(
+            &SymbolMapSource::TodayFnoList,
+            Arc::clone(&mapping),
+            &contracts,
+            date,
+        );
+        let ordinary = ladder(60_000, "SBIN");
+        let same = add_master_tickers(&today, Arc::clone(&mapping), &ordinary, date);
+        let _ = std::fs::remove_file(&path);
+        let no_list = add_master_tickers(&today, Arc::clone(&mapping), &contracts, date);
+
+        assert_eq!(got.get("NEWNAME"), Some(&(2885, 1)));
+        assert_eq!(got.get("OLDNAME"), Some(&(2885, 1)), "nothing is replaced");
+        assert_eq!(got.get("SBIN"), Some(&(3045, 1)));
+        assert!(Arc::ptr_eq(&stand_in, &mapping));
+        assert!(
+            Arc::ptr_eq(&same, &mapping),
+            "an ordinary day changes nothing"
+        );
+        assert!(Arc::ptr_eq(&no_list, &mapping));
+
+        let prices = HashMap::from([((2885_u64, 1_u8), 110_000_i64)]);
+        let rows: Vec<MasterRow> = ladder(50_000, "NEWNAME")
+            .iter()
+            .map(ContractRow::to_master_row)
+            .collect();
+        let before = select_contract_universe(
+            &rows,
+            &spot_paise_by_symbol(&mapping, &prices),
+            20_970_514,
+            5_000,
+        );
+        let after = select_contract_universe(
+            &rows,
+            &spot_paise_by_symbol(&got, &prices),
+            20_970_514,
+            5_000,
+        );
+        assert_eq!(before.stock_options, 0, "the reported fault");
+        assert!(after.stock_options > 0, "{after:?}");
     }
 
     #[test]

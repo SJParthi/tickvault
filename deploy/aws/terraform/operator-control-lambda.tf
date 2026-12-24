@@ -231,6 +231,9 @@ resource "aws_lambda_function" "operator_control" {
       TELEGRAM_CHAT_ID_SSM_PARAM    = var.telegram_chat_id_ssm_param
       GH_REPO                       = var.operator_github_repo
       GH_DEPLOY_WORKFLOW            = "deploy-aws.yml"
+      # 2026-12-24: the portal's stop and restart buttons need force on the
+      # whole of a Muhurat date, as aws-control.yml does.
+      MUHURAT_SESSIONS = local.muhurat_sessions_env
       # B4: base URL of the QuestDB console front (questdb-console.tf). The
       # portal's `qdb_console_url` action mints a 90s HMAC link off it; empty
       # string (console disabled) → the action returns "console not enabled".

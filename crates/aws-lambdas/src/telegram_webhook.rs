@@ -70,6 +70,10 @@ use lambda_runtime::Error;
 use serde_json::{Value, json};
 use tracing::{error, info, warn};
 
+mod credentials;
+
+use credentials::{Credentials, credentials_refused, current_credentials, reread_credentials};
+
 pub const TELEGRAM_API_BASE: &str = "https://api.telegram.org"; // APPROVED: infrastructure constant — the Telegram Bot API base (Lambda-side, legacy webhook parity)
 pub const TELEGRAM_TIMEOUT_SECONDS: u64 = 8;
 
@@ -278,7 +282,7 @@ pub const ALARM_PHRASES: [(&str, &str); 62] = [
     ),
     (
         "dhan-socket-parked",
-        "🔷 DHAN: a market data connection has given up and will not try again",
+        "🔷 DHAN: a market data connection has stopped. The app may be testing it again by itself, so check the log before restarting",
     ),
     (
         "dhan-wal-dropped",
@@ -414,12 +418,6 @@ pub const ALARM_PHRASES: [(&str, &str); 62] = [
         "🔷 DHAN: the live feed fell back to four indices, or the end-of-day price cross-check failed, compared nothing, or disagreed badly with the broker's record (today's backup to S3 may be on hold) — check the server log line",
     ),
 ];
-
-/// Cached SSM reads — Lambda containers stay warm for ~15 min. Re-fetch
-/// only when the container is cold. Legacy parity: `_CACHED_TOKEN` /
-/// `_CACHED_CHAT_ID` module globals.
-static CACHED_TOKEN: tokio::sync::OnceCell<String> = tokio::sync::OnceCell::const_new();
-static CACHED_CHAT_ID: tokio::sync::OnceCell<String> = tokio::sync::OnceCell::const_new();
 
 /// Warm-container OK-suppression cache — legacy parity: `_LAST_SENT`.
 static LAST_SENT: Mutex<Option<AlertCache>> = Mutex::new(None);
@@ -1564,22 +1562,49 @@ async fn fetch_ssm_secret(parameter_name: &str) -> Result<String, Error> {
         .ok_or_else(|| Error::from("SSM parameter has no value"))
 }
 
-/// Return (bot_token, chat_id), caching across warm invocations.
-/// Legacy parity: `_get_credentials`. Secret VALUES are never logged.
-async fn get_credentials() -> Result<(String, String), Error> {
-    let token_param = std::env::var("TELEGRAM_BOT_TOKEN_SSM_PARAM")
-        .unwrap_or_else(|_| "/tickvault/prod/telegram/bot-token".to_string());
-    let chat_param = std::env::var("TELEGRAM_CHAT_ID_SSM_PARAM")
-        .unwrap_or_else(|_| "/tickvault/prod/telegram/chat-id".to_string());
-    let token = CACHED_TOKEN
-        .get_or_try_init(|| fetch_ssm_secret(&token_param))
-        .await?
-        .clone();
-    let chat_id = CACHED_CHAT_ID
-        .get_or_try_init(|| fetch_ssm_secret(&chat_param))
-        .await?
-        .clone();
-    Ok((token, chat_id))
+/// Send every message; when Telegram refuses the token or the chat id, read
+/// both again and send the refused batch's failures once more with the new
+/// ones.
+///
+/// 2026-12-24: a warm container kept the first token it read for its whole
+/// life, so after a rotation every page failed until AWS recycled it. Nothing
+/// is sent twice: only messages Telegram refused are retried, once, and only
+/// when the re-read actually returned something different.
+async fn send_with_credential_reread<T, F, Fut, R, RFut>(
+    texts: &[T],
+    records_len: usize,
+    credentials: Credentials,
+    mut post: F,
+    reread: R,
+) -> (Value, Vec<bool>)
+where
+    T: Clone,
+    F: FnMut(T, Credentials) -> Fut,
+    Fut: Future<Output = Result<(u16, String), String>>,
+    R: FnOnce() -> RFut,
+    RFut: Future<Output = Option<Credentials>>,
+{
+    let (first, mut outcomes) =
+        send_texts_with_outcomes(texts, records_len, |text| post(text, credentials.clone())).await;
+    if !credentials_refused(&first) {
+        return (first, outcomes);
+    }
+    let Some(fresh) = reread().await.filter(|c| *c != credentials) else {
+        return (first, outcomes);
+    };
+    info!("Telegram refused the saved credentials; sending again with the ones just read");
+    let failed: Vec<usize> = (0..texts.len()).filter(|&i| !outcomes[i]).collect();
+    let retry: Vec<T> = failed.iter().map(|&i| texts[i].clone()).collect();
+    let (second, resent) =
+        send_texts_with_outcomes(&retry, records_len, |text| post(text, fresh.clone())).await;
+    for (&i, ok) in failed.iter().zip(resent) {
+        outcomes[i] = ok;
+    }
+    let sent = outcomes.iter().filter(|ok| **ok).count();
+    (
+        json!({"sent": sent, "failures": second["failures"], "records": records_len}),
+        outcomes,
+    )
 }
 
 /// SNS-triggered entry point — legacy parity: `lambda_handler`.
@@ -1599,8 +1624,8 @@ pub async fn handle(event: Value) -> Result<Value, Error> {
         return Ok(json!({"sent": 0, "skipped": 1}));
     }
 
-    let (token, chat_id) = match get_credentials().await {
-        Ok(pair) => pair,
+    let credentials = match current_credentials().await {
+        Ok(credentials) => credentials,
         Err(err) => {
             error!(
                 code = "LAMBDA-NOTIFY-01",
@@ -1633,10 +1658,22 @@ pub async fn handle(event: Value) -> Result<Value, Error> {
     //  the Rust fold has no panicking path — ledger.)
 
     let configured_url = std::env::var("OPERATOR_PORTAL_URL").ok();
-    let send_url = format!("{TELEGRAM_API_BASE}/bot{token}/sendMessage");
-    let (result, outcomes) = send_texts_with_outcomes(&deliveries, records.len(), |delivery| {
-        delivery.post(&client, &send_url, &chat_id, configured_url.as_deref())
-    })
+    let (client, portal) = (&client, configured_url.as_deref());
+    let deadline = resend::resend_deadline();
+    let (result, outcomes) = send_with_credential_reread(
+        &deliveries,
+        records.len(),
+        credentials,
+        |delivery, saved| async move {
+            let send_url = format!("{TELEGRAM_API_BASE}/bot{}/sendMessage", saved.token);
+            let (url, chat_id) = (send_url.as_str(), saved.chat_id.as_str());
+            resend::post_until_accepted(deadline, || {
+                delivery.clone().post(client, url, chat_id, portal)
+            })
+            .await
+        },
+        reread_credentials,
+    )
     .await;
 
     if nothing_was_delivered(&result) {
@@ -1660,6 +1697,8 @@ pub async fn handle(event: Value) -> Result<Value, Error> {
 
     Ok(result)
 }
+
+mod resend;
 
 #[cfg(test)]
 mod relay_tests;
@@ -2088,7 +2127,7 @@ mod tests {
             assert_eq!(texts.len(), 1, "an ALARM must still be delivered at {when}");
             let text = &texts[0];
             assert!(
-                text.contains("DHAN") && text.contains("given up"),
+                text.contains("DHAN") && text.contains("connection has stopped"),
                 "the kept phrase must reach every re-armed page: {text}"
             );
         }

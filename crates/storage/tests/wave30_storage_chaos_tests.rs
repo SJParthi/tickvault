@@ -721,6 +721,11 @@ async fn test_wave30_all_13_stateful_ilp_writers_rewind_cleanly_without_poisonin
             cells_unexplained_low: 0,
             cells_unexplained_close: 0,
             index_missing_rest_closing: 0,
+            volume_cells: 0,
+            volume_exact: 0,
+            volume_capture_p50_pct: 0,
+            volume_capture_p05_pct: 0,
+            volume_capture_min_pct: 0,
         };
         let mut bad = good.clone();
         bad.run_ts_ist_nanos = i64::MIN;

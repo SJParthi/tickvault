@@ -25,7 +25,7 @@
 //! table on the hour path in that pass), and every partition of a table the
 //! contract name repair can rewrite
 //! ([`crate::contract_name_repair::repair_may_rewrite`]: `ticks`,
-//! `feed_aux_packets` and the candle tables), on the day path too (recheck
+//! `tick_quotes`, `feed_aux_packets` and the candle tables), on the day path too (recheck
 //! of PR AA finding 1). Any other table's day-path partition is archived
 //! without the lock, under the exact WAL gate and the re-count. While the
 //! archiver holds it, no writer that can reach an old hour is posting. The

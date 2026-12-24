@@ -425,7 +425,8 @@ fn refuse_array_frame(value: &serde_json::Value) -> Result<(), OrderUpdateParseE
 /// a null field is dropped (the struct default applies, as for an absent
 /// one), and a number or string in the wrong JSON type is coerced when the
 /// value converts exactly; anything else is left so the typed parse fails
-/// loud (ORDER-EVT-02 `typed_parse_failed`) and the WAL keeps the frame.
+/// loud (ORDER-EVT-02 `typed_parse_failed`). The excerpt on that log line is
+/// the frame's only copy: production wires no WAL on this socket.
 ///
 /// # Complexity
 /// O(`ORDER_UPDATE_FIELDS`) = 46 map probes per frame, a fixed constant,
@@ -592,7 +593,8 @@ fn apply_field_fix(
 /// position and P&L go wrong with nothing logged. Such a frame keeps
 /// failing the typed parse loudly (ORDER-EVT-02 `typed_parse_failed`,
 /// `tv_order_update_frames_dropped_total{reason="unparseable_order"}`),
-/// exactly as before 2026-10-28; the WAL keeps the raw frame.
+/// exactly as before 2026-10-28. The log excerpt is the frame's only copy:
+/// production wires no WAL on this socket.
 #[cfg(test)]
 const FILL_CRITICAL_FIELDS: &[&str] = &[
     "Quantity",
@@ -892,7 +894,7 @@ pub fn is_hollow_order_update(update: &OrderUpdate) -> bool {
 
 /// The ORDER-EVT-02 verdict for a frame that [`parse_order_update`] decoded:
 /// `Some(message type)` when the frame must be logged as an order event we
-/// cannot read, `None` for a readable one. Two shapes qualify:
+/// cannot read, `None` for a readable one. Three shapes qualify:
 ///
 /// 1. Hollow ([`is_hollow_order_update`]): no order number, status or
 ///    security id in either casing, whatever the frame's `Type`.
@@ -902,6 +904,9 @@ pub fn is_hollow_order_update(update: &OrderUpdate) -> bool {
 ///    `{"Data":{"status":"success"},"Type":"login_ack"}`) is no longer
 ///    hollow; without this arm it would reach the order book as an order
 ///    with no number and log nothing, where before 2026-10-28 it paged.
+/// 3. A blank `OrderNo` or `Status` that beat a real value in the other
+///    casing ([`blank_hides_identity`]). The accepted key wins even when
+///    blank, so the decoded update carries no trace of the real value.
 ///
 /// Deliberately NOT a filter: nothing here keeps a frame from the order
 /// book or the audit tables (the caller broadcasts every frame). Dhan
@@ -916,12 +921,13 @@ pub fn is_hollow_order_update(update: &OrderUpdate) -> bool {
 /// number, status or security id made only of whitespace counts as absent.
 ///
 /// # Complexity
-/// Allocation-free for a frame that carries an order number (the
-/// normal case). Otherwise one more `serde_json::Value` parse of the frame,
+/// Allocation-free for a frame that carries an order number and a status
+/// (the normal case). Otherwise one more `serde_json::Value` parse of the frame,
 /// O(frame bytes) bounded by [`ORDER_UPDATE_MAX_FRAME_BYTES`]. Cold: the
 /// order-update read task, 1 to 100 orders a day.
 pub fn unreadable_order_frame_type(update: &OrderUpdate, json_str: &str) -> Option<String> {
-    if !update.order_no.trim().is_empty() {
+    let has_order_no = !update.order_no.trim().is_empty();
+    if has_order_no && !update.status.trim().is_empty() {
         return None;
     }
     let parsed = (json_str.len() <= ORDER_UPDATE_MAX_FRAME_BYTES)
@@ -931,6 +937,10 @@ pub fn unreadable_order_frame_type(update: &OrderUpdate, json_str: &str) -> Opti
                 .ok()
         })
         .flatten();
+    let hidden = parsed.as_ref().is_some_and(blank_hides_identity);
+    if has_order_no && !hidden {
+        return None;
+    }
     let tag = parsed
         .as_ref()
         .and_then(|value| {
@@ -945,12 +955,29 @@ pub fn unreadable_order_frame_type(update: &OrderUpdate, json_str: &str) -> Opti
         .map(str::trim)
         .unwrap_or_default();
     let foreign = !tag.is_empty() && !tag.eq_ignore_ascii_case(ORDER_ALERT_MESSAGE_TYPE);
-    if !(is_hollow_order_update(update) || foreign) {
+    if !(hidden || is_hollow_order_update(update) || foreign) {
         return None;
     }
     // O(1) EXEMPT: begin — cold-path bounded copy of the tag for the log
     Some(tag.chars().take(MESSAGE_TYPE_LOG_MAX_CHARS).collect())
     // O(1) EXEMPT: end
+}
+
+/// Whether a raw frame holds a blank `OrderNo` or `Status` next to a
+/// non-blank value for the same field in the other casing. Pure, O(1) map
+/// probes, no allocation.
+fn blank_hides_identity(frame: &serde_json::Value) -> bool {
+    let Some(data) = frame.get("Data").or_else(|| frame.get("data")) else {
+        return false;
+    };
+    [("OrderNo", "orderNo"), ("Status", "status")]
+        .iter()
+        .any(|&(accepted, alt)| {
+            // A null accepted key already yields to the other casing.
+            data.get(accepted)
+                .is_some_and(|value| !value.is_null() && is_blank_value(value))
+                && data.get(alt).is_some_and(|value| !is_blank_value(value))
+        })
 }
 
 // ---------------------------------------------------------------------------
@@ -2313,6 +2340,33 @@ mod tests {
             let json = format!(r#"{{"Data": {{"OrderNo": "9"}}, "Type": {tag}}}"#);
             let update = parse_order_update(&json).unwrap();
             assert_eq!(update.order_no, "9", "Type {tag}");
+        }
+    }
+
+    /// A blank value in the accepted casing beats a real one in the other.
+    /// That rule stands, but the frame used to be stored with a blank status
+    /// and nothing logged.
+    #[test]
+    fn test_regression_blank_hides_identity_gets_a_verdict() {
+        let verdict = |json: &str| {
+            let update = parse_order_update(json).unwrap();
+            unreadable_order_frame_type(&update, json)
+        };
+        for json in [
+            r#"{"Data":{"OrderNo":"1","Status":"","status":"TRADED"},"Type":"order_alert"}"#,
+            r#"{"Data":{"OrderNo":" ","orderNo":"1","Status":"TRADED"},"Type":"order_alert"}"#,
+            r#"{"data":{"OrderNo":"1","Status":" ","status":"TRADED"},"type":"order_alert"}"#,
+        ] {
+            assert_eq!(verdict(json).as_deref(), Some("order_alert"), "{json}");
+        }
+        // Nothing real is hidden: a partial update stays readable.
+        for json in [
+            r#"{"Data":{"OrderNo":"1"},"Type":"order_alert"}"#,
+            r#"{"Data":{"OrderNo":"1","Status":""},"Type":"login_ack"}"#,
+            r#"{"Data":{"OrderNo":"1","Status":"","status":" "},"Type":"order_alert"}"#,
+            r#"{"Data":{"OrderNo":"1","Status":"TRADED","status":""},"Type":"order_alert"}"#,
+        ] {
+            assert_eq!(verdict(json), None, "{json}");
         }
     }
 

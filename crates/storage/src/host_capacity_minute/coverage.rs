@@ -40,6 +40,8 @@ pub struct DayCoverage {
     /// Observed rows not landed on the normal live path.
     pub ticks_not_landed: u64,
     /// Observed lost ticks; distinct from not-landed and never added to it.
+    /// Includes the first minute after the session, where a loss of its last
+    /// seconds first shows.
     pub ticks_lost: u64,
     /// Eligible minutes with mismatched timestamps, stage identity or cadence.
     pub malformed_minutes: u64,
@@ -118,6 +120,11 @@ impl SessionPlan {
 
     pub(super) fn contains(self, secs: u32) -> bool {
         matches!(self, Self::Open { start, end, .. } if (start..end).contains(&secs))
+    }
+
+    /// `secs` is the first minute after the session.
+    pub(super) fn ends_at(self, secs: u32) -> bool {
+        matches!(self, Self::Open { end, .. } if end == secs)
     }
 
     pub(super) fn coverage(self) -> DayCoverage {

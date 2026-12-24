@@ -83,7 +83,9 @@ pub struct LiveCandleState {
     pub oi: i64,
     /// Number of source rows/ticks folded into this bucket.
     pub tick_count: u32,
-    /// IST epoch secs of the fold that set the current `close`.
+    /// IST epoch secs of the fold that set the current `close`. `0` on a
+    /// folded bar means no accepted packet has set it yet: a stale packet
+    /// opened the bucket, and the next accepted one takes the close.
     pub close_ts_ist_secs: u32,
     /// IST epoch secs (exchange clock, the fold clock) of the trade that set
     /// the current `open` — the mirror of [`Self::close_ts_ist_secs`].

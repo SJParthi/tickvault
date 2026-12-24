@@ -44,6 +44,7 @@
 use std::time::Duration;
 
 use aws_sdk_ssm::Client as SsmClient;
+use aws_sdk_ssm::error::{ProvideErrorMetadata, SdkError};
 use aws_sdk_ssm::types::ParameterType;
 use secrecy::{ExposeSecret, SecretString};
 use tracing::{info, warn};
@@ -423,6 +424,30 @@ impl<'a> SsmSecretStore<'a> {
     }
 }
 
+/// An SSM failure with the AWS error code, or its chain of causes when AWS
+/// never answered: `SdkError`'s own `Display` is only "service error", which
+/// reads the same for a missing parameter and for denied access.
+///
+/// AWS's message and the raw response are left out on purpose: a refused
+/// write can quote the value it was given, which here is the token.
+fn ssm_failure_text<E, R>(err: &SdkError<E, R>) -> String
+where
+    E: ProvideErrorMetadata + std::error::Error + 'static,
+    R: std::fmt::Debug,
+{
+    if let Some(aws_code) = err.code() {
+        return format!("{err}: {aws_code}");
+    }
+    let mut text = err.to_string();
+    let mut cause = std::error::Error::source(err);
+    while let Some(inner) = cause {
+        text.push_str(": ");
+        text.push_str(&inner.to_string());
+        cause = inner.source();
+    }
+    text
+}
+
 impl SecretStore for SsmSecretStore<'_> {
     // TEST-EXEMPT: thin live-AWS shell — every decision it feeds is covered by the fake-driven orchestration tests.
     async fn read(&self, path: String) -> Result<SecretString, MintError> {
@@ -433,7 +458,9 @@ impl SecretStore for SsmSecretStore<'_> {
             .with_decryption(true)
             .send()
             .await
-            .map_err(|err| MintError::CredentialRead(format!("{path}: {err}")))?;
+            .map_err(|err| {
+                MintError::CredentialRead(format!("{path}: {}", ssm_failure_text(&err)))
+            })?;
 
         let value = response
             .parameter()
@@ -458,7 +485,7 @@ impl SecretStore for SsmSecretStore<'_> {
             .overwrite(true)
             .send()
             .await
-            .map_err(|err| MintError::Publish(format!("{path}: {err}")))?;
+            .map_err(|err| MintError::Publish(format!("{path}: {}", ssm_failure_text(&err))))?;
         Ok(())
     }
 }
@@ -2648,6 +2675,36 @@ mod tests {
             );
         }
 
+        /// Regression (24 Dec 2026 audit): both failures said only "service
+        /// error". They now name the AWS code, and a refused write never
+        /// carries AWS's message, which can quote the token.
+        #[tokio::test]
+        async fn test_regression_ssm_failure_text_names_the_code_and_never_the_token() {
+            let (endpoint, _) = start_loopback_aws(|_| {
+                json_error(
+                    "AccessDeniedException",
+                    &format!("refused {}", sample_jwt()),
+                )
+            })
+            .await;
+            let client = ssm_client(&endpoint).await;
+            let store = SsmSecretStore::new(&client);
+            let read = store
+                .read("/p".to_string())
+                .await
+                .expect_err("denied")
+                .to_string();
+            assert!(read.contains("AccessDeniedException"), "{read}");
+            let token = sample_jwt();
+            let write = store
+                .write_secure("/p".to_string(), SecretString::from(token.clone()))
+                .await
+                .expect_err("denied")
+                .to_string();
+            assert!(write.contains("AccessDeniedException"), "{write}");
+            assert!(!write.contains(&token), "the token reached the error text");
+        }
+
         #[tokio::test]
         async fn test_ssm_secret_store_writes_a_secure_string_with_overwrite() {
             let (endpoint, requests) = start_loopback_aws(|_| {
@@ -2981,7 +3038,7 @@ mod tests {
             ));
 
             // 2) Whitespace around a valid JWT is trimmed cleanly before publish.
-            let jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
+            let jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"; // secret-scan-ignore: public sample JWT in a test
             let padded_body = format!(r#"{{"accessToken":"  {jwt}\n"}}"#);
             let parsed = parse_mint_response(&padded_body).expect("trimmed jwt parses");
             assert_eq!(parsed.expose_secret(), jwt);

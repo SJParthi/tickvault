@@ -97,12 +97,19 @@ pub mod archive_free_target;
 /// Fatal boot errors before logging is on: stderr and the error files.
 pub mod boot_fatal;
 pub mod boot_helpers;
+/// Log lines written before logging is on, held and written once it is.
+pub mod boot_log_capture;
 /// STAGE-C: which boot replay outcomes may archive `replaying/` (2026-11-07).
 pub mod boot_wal_confirm;
 /// After-close repair of `contract` names a boot wrote blank (2026-10-09).
 pub mod contract_name_repair_boot;
+/// Log lines a sink's file refused, counted with its dropped lines.
+pub mod log_write_errors;
 // Owner Quote 60: the daily Brutex export scheduler.
 pub mod brutex_export_boot;
+/// brutex's own Greeks and strike ladder, pinned to one commit (owner
+/// 2026-12-24). Off by default; no tick path and no order uses it.
+pub mod brutex_tools;
 /// The previous close per instrument, fed from the response-code-6 packets
 /// the drain used to decode and discard. Without it the gainer-eligibility
 /// filter has nothing to divide by.
@@ -116,6 +123,9 @@ pub mod contract_underlying_map;
 /// post-15:40 restart never re-fires an already-delivered daily card.
 pub mod daily_archive_boot;
 pub mod daily_task_marker;
+/// One phone message a day while the Dhan data plan has 14 days or less left
+/// (noise lock §2.25), at most one a day across restarts.
+pub mod data_plan_message;
 pub mod depth200_atm;
 pub mod depth200_candidates;
 /// The 2026-10-20 depth-200 minimum hold: a contract swapped onto a socket

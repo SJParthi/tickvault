@@ -363,11 +363,12 @@ resource "aws_cloudwatch_log_group" "tv_hard_stop_guard" {
 # overnight/weekend); INSIDE the window it checks the budget hourly but PINGS
 # ONLY ON CHANGE (spend crossed a 10% bucket / month rollover / cost-check
 # edge — 2026-07-09 Telegram noise N2; the 17:30 IST daily digest above stays
-# the end-of-day summary), UNLESS MTD spend has crossed the $55 kill line —
+# the end-of-day summary), UNLESS MTD spend has crossed the kill line —
 # then it stops the box + disables the morning start cron (GAP 1, 2026-07-03).
 # Hourly = the box can over-run the budget by at most ~1 EC2-hour (~$0.064)
 # before this catches it, plus the native AWS Budget Action (budget.tf) stops
-# at 90%/100% spend regardless (but only ONCE per month-crossing — this Lambda
+# at 100% spend (the 90% action was removed 2026-10-13; the 100% one fires
+# only ONCE per month-crossing — this Lambda
 # is what keeps the box down for the rest of the month).
 # 1 invocation/hour is well within the Lambda free tier (1M/mo).
 # Minute 50, not 0 (audit B2 review, 2026-11-13): the guard's stopped-box
@@ -406,7 +407,7 @@ resource "aws_lambda_permission" "tv_hard_stop_guard_eventbridge" {
 
 resource "aws_cloudwatch_metric_alarm" "hard_stop_guard_errors" {
   alarm_name          = "tv-${var.environment}-hard-stop-guard-errors"
-  alarm_description   = "The HARD STOP GUARD itself FAILED. This is the hourly Lambda that force-stops the box when it is running outside its authorized window or over budget. Its silence cuts BOTH ways: a box left running bills unnoticed, and a guard that is spuriously stopping a healthy box is equally invisible. Note the standing caveat - the budget's own STOP_EC2_INSTANCES actions have been recorded in EXECUTION_FAILURE since 2026-07-31 and cannot be re-checked with the current IAM identity, so this guard may be the only stop path that actually works. Triage: read the Lambda log group."
+  alarm_description   = "The HARD STOP GUARD itself FAILED. This is the hourly Lambda that force-stops the box when it is running outside its authorized window or over budget. Its silence cuts BOTH ways: a box left running bills unnoticed, and a guard that is spuriously stopping a healthy box is equally invisible. The second stop path is the budget's own STOP_EC2_INSTANCES action at 100 percent. It failed when it fired in September 2026; its role was repaired on 2026-12-03 and no firing since then is recorded, so treat it as unproven. Triage: read the Lambda log group."
   comparison_operator = "GreaterThanOrEqualToThreshold"
   evaluation_periods  = 1
   metric_name         = "Errors"

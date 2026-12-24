@@ -276,6 +276,33 @@ fn test_day_verdict_observed_exclusions_are_incomplete() {
     }
 }
 
+/// Regression (2026-12-24 audit, id 206): ticks lost in the last seconds of
+/// the session reach the total only in the next minute; they still count
+/// against the session. A later minute's loss does not.
+#[test]
+fn test_day_verdict_counts_ticks_lost_first_seen_in_the_minute_after_the_session() {
+    for (at_minute, lost, over_1ms) in [
+        ((15, 30), 3, SignalResult::Unknown),
+        ((15, 31), 0, SignalResult::Pass),
+    ] {
+        let mut day = DayVerdict::with_calendar(calendar());
+        let mut minute = at(0, 9, 15);
+        while minute < at(0, 15, 45) {
+            let (latency, mut host) = good(minute);
+            if minute == at(0, at_minute.0, at_minute.1) {
+                host.ticks_lost = Some(3);
+            }
+            assert!(day.observe(&latency, &host).is_none());
+            minute += 60 * NANOS_PER_SECOND;
+        }
+        let (latency, host) = good(minute);
+        let row = day.observe(&latency, &host).expect("daily row");
+        assert_eq!(row.session_minutes, 375);
+        assert_eq!(row.coverage.ticks_lost, lost);
+        assert_eq!(row.ticks_over_1ms.0, over_1ms, "{at_minute:?}");
+    }
+}
+
 #[test]
 fn test_day_verdict_zero_minutes_and_post_close_restart() {
     let mut verdict = DayVerdict::with_calendar(calendar());

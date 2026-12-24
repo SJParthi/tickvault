@@ -45,12 +45,13 @@
 //!
 //! # Paging + triage
 //!
-//! The `error!` routes errors.jsonl → CloudWatch Logs → the
-//! `tv-<env>-errcode-wal-suspend-01` log metric filter + alarm
-//! (`deploy/aws/terraform/error-code-alarms.tf`) → SNS → Telegram, ≤~5 min.
+//! The page is the gauge alarm `tv-<env>-questdb-wal-suspended` on
+//! `tv_questdb_wal_suspended_tables` (`deploy/aws/terraform/app-alarms.tf`)
+//! → SNS → Telegram, ≤~5 min. The `error!` is the record beside it; its own
+//! log filter was removed on 2026-11-11 (Quote 53).
 //! Recovery action (`ALTER TABLE <t> RESUME WAL`) is an OPERATOR decision —
 //! NEVER auto-executed (auto-resume can replay into a still-broken disk).
-//! Runbook: `.claude/rules/project/wal-suspension-error-codes.md`.
+//! Runbook: `docs/error-runbooks/wal-suspension-error-codes.md`.
 //!
 //! **AMENDED 2026-08-19 — resume IS now auto-executed, CONDITIONALLY.** The
 //! paragraph above stands as the reasoning and is not withdrawn: replaying a
@@ -1202,10 +1203,11 @@ fn emit_wal_delta(delta: &WalSuspensionDelta) {
             txn_lag = lag,
             "WAL-SUSPEND-01: QuestDB table WAL apply is SUSPENDED — ILP keeps \
              ACKing rows but they silently stop becoming visible/applied. \
-             Operator action required: diagnose the cause (disk-full episode? \
-             apply error?), then `ALTER TABLE <table> RESUME WAL` — NEVER \
-             auto-executed (resuming into a still-broken disk replays the \
-             failure). Runbook: .claude/rules/project/wal-suspension-error-codes.md"
+             Diagnose the cause (disk-full episode? apply error?). With enough \
+             free disk the app resumes the table by itself, a few times at most \
+             (tv_wal_auto_resume_total by outcome); if it stays suspended, fix \
+             the cause and run `ALTER TABLE <table> RESUME WAL` by hand. \
+             Runbook: docs/error-runbooks/wal-suspension-error-codes.md"
         );
     }
     for name in &delta.recovered {
@@ -1590,18 +1592,21 @@ async fn attempt_auto_resume(
                             attempt,
                             "WAL auto-resume issued — the disk has recovered, so the replay \
                              has somewhere to go. If the table re-suspends this will retry, \
-                             then stop and page."
+                             then stop and say so."
                         );
                     }
-                    Err(err) => {
+                    Err(failure) => {
                         metrics::counter!("tv_wal_auto_resume_total", "outcome" => "failed")
                             .increment(1);
+                        if failure.never_sent {
+                            ledger.refund_unsent(&row.name);
+                        }
                         warn!(
                             table = %row.name,
                             attempt,
-                            %err,
-                            "WAL auto-resume statement failed — the table stays suspended and \
-                             the attempt is spent."
+                            attempt_spent = !failure.never_sent,
+                            err = %failure.reason,
+                            "WAL auto-resume statement failed — the table stays suspended."
                         );
                     }
                 }
@@ -1625,31 +1630,60 @@ async fn attempt_auto_resume(
             }
             ResumeDecision::GiveUp => {
                 metrics::counter!("tv_wal_auto_resume_total", "outcome" => "gave_up").increment(1);
-                debug!(
-                    table = %row.name,
-                    "WAL auto-resume exhausted its attempts — the WAL-SUSPEND-01 page stands \
-                     and the operator owns this table now"
-                );
+                if ledger.first_give_up(&row.name) {
+                    // Log only: no alarm filters on this code since 2026-11-11.
+                    // The suspended-tables alarm is the page, and it is still
+                    // firing at this point.
+                    error!(
+                        code = ErrorCode::WalSuspend01TableSuspended.code_str(),
+                        source = "auto_resume_gave_up",
+                        table = %row.name,
+                        attempts = crate::wal_auto_resume::MAX_RESUME_ATTEMPTS_PER_EPISODE,
+                        "WAL auto-resume used all its attempts and has stopped trying — this \
+                         table stays suspended until ALTER TABLE <table> RESUME WAL is run by \
+                         hand"
+                    );
+                }
             }
         }
     }
 }
 
-/// Executes one resume statement over `/exec`.
-async fn exec_resume(questdb: &QuestDbConfig, sql: &str) -> Result<(), String> {
+/// Why a resume statement did not succeed.
+#[derive(Debug)]
+struct ResumeFailure {
+    reason: String,
+    /// The statement certainly never reached the database.
+    never_sent: bool,
+}
+
+/// Executes one resume statement over `/exec`, under the probe's own time
+/// bound: the shared client's 2 s default is below what a loaded database
+/// takes, and three time-outs in a row used the whole budget up in three
+/// polls (2026-12-24).
+async fn exec_resume(questdb: &QuestDbConfig, sql: &str) -> Result<(), ResumeFailure> {
     let url = format!("http://{}:{}/exec", questdb.host, questdb.http_port);
-    let client = crate::http_client::shared_probe_client()
-        .map_err(|e| format!("probe client unavailable: {e}"))?;
+    let client = crate::http_client::shared_probe_client().map_err(|e| ResumeFailure {
+        reason: format!("probe client unavailable: {e}"),
+        never_sent: true,
+    })?;
     let resp = client
         .get(&url)
         .query(&[("query", sql)])
+        .timeout(Duration::from_secs(WAL_PROBE_REQUEST_TIMEOUT_SECS))
         .send()
         .await
-        .map_err(|e| format!("request failed: {e}"))?;
+        .map_err(|e| ResumeFailure {
+            never_sent: e.is_connect(),
+            reason: format!("request failed: {e}"),
+        })?;
     if resp.status().is_success() {
         Ok(())
     } else {
-        Err(format!("non-2xx: {}", resp.status()))
+        Err(ResumeFailure {
+            reason: format!("non-2xx: {}", resp.status()),
+            never_sent: false,
+        })
     }
 }
 
@@ -3052,6 +3086,42 @@ mod tests {
         assert!(!WAL_TABLES_QUERY_URLENCODED.contains(' '));
         assert!(WAL_TABLES_QUERY_URLENCODED.contains("wal_tables()"));
         assert!(WAL_TABLES_QUERY_URLENCODED.contains("select%20*%20from"));
+    }
+
+    /// A refused connection never reached the database, so its attempt is
+    /// given back; an answer, even an error one, did.
+    #[tokio::test]
+    async fn test_exec_resume_tells_a_refused_connection_from_an_answer() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let config = |http_port| QuestDbConfig {
+            host: "127.0.0.1".to_string(),
+            http_port,
+            pg_port: 8812,
+            ilp_port: 9009,
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let mut request = [0u8; 4096];
+            let _read = socket.read(&mut request).await.expect("request");
+            socket
+                .write_all(b"HTTP/1.1 500 x\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+                .await
+                .expect("reply");
+        });
+        let answered = exec_resume(&config(port), "ALTER TABLE t RESUME WAL;")
+            .await
+            .expect_err("a 500 is a failure");
+        assert!(!answered.never_sent, "{}", answered.reason);
+        server.await.expect("server");
+        // The listener is gone with its task.
+        let refused = exec_resume(&config(port), "ALTER TABLE t RESUME WAL;")
+            .await
+            .expect_err("nobody listens");
+        assert!(refused.never_sent, "{}", refused.reason);
     }
 
     #[tokio::test]

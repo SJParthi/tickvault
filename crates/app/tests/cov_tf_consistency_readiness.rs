@@ -3,14 +3,16 @@
 //! the process-global `CATCHUP_PROGRESS` handle (this test binary is the only
 //! writer, and the tests are serialized by a lock).
 //!
-//! No network: every arm exercised here returns before the QuestDB read
-//! (the seal-writer drain stamp is never set in this process, so the first
-//! barrier that can pass is the sealed floor, and the drain barrier fails).
+//! No QuestDB: the arms with a sweep return before the database read (the
+//! seal-writer drain stamp is never set in this process, so the first barrier
+//! that can pass is the sealed floor, and the drain barrier fails). The arm
+//! with no sweep asks port 1, which never answers.
 
 use chrono::NaiveDate;
 use tickvault_app::dhan_feed_stack::CATCHUP_PROGRESS;
 use tickvault_app::tf_consistency_readiness::{
-    TF_VERIFY_SEALED_TARGET_SECS_OF_DAY_IST, TfNotReady, TfReadiness, wait_for_sealed_candles,
+    TF_VERIFY_FIRST_SWEEP_WAIT_SECS, TF_VERIFY_SEALED_TARGET_SECS_OF_DAY_IST, TfNotReady,
+    TfReadiness, wait_for_sealed_candles,
 };
 
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -43,7 +45,7 @@ fn init_tracing() {
 async fn wait(date: NaiveDate, day_start: i64) -> TfReadiness {
     init_tracing();
     let client = reqwest::Client::new();
-    // Port 1: never contacted on any arm these tests take.
+    // Port 1 never answers; only the arm with no sweep contacts it.
     wait_for_sealed_candles(&client, "http://127.0.0.1:1/exec", date, day_start).await
 }
 
@@ -85,15 +87,42 @@ async fn test_tf_consistency_readiness_wait_past_date_returns_no_floor() {
     );
 }
 
-#[tokio::test]
-async fn test_tf_consistency_readiness_wait_today_without_progress_returns_no_floor() {
+/// The check used to return "every candle is final" at once here, so a
+/// restart just after the close judged tables that were still being filled
+/// and could write the day's pass marker over them (2026-12-24).
+#[tokio::test(start_paused = true)]
+async fn test_tf_consistency_readiness_wait_today_without_progress_is_never_final() {
     let _g = SERIAL.lock().await;
     // (0, 0) packs to 0, which reads as "no sweep finished".
     CATCHUP_PROGRESS.publish(0, 0);
     assert_eq!(CATCHUP_PROGRESS.load(), None);
+    let started = tokio::time::Instant::now();
     let r = wait_today(day_start_nanos()).await;
+    assert!(
+        started.elapsed().as_secs() >= TF_VERIFY_FIRST_SWEEP_WAIT_SECS,
+        "it waits for the first sweep even past the 16:00 deadline"
+    );
     assert_eq!(r.sealed_through_secs_of_day, None);
-    assert_eq!(r.verdict, Ok(()));
+    assert_eq!(r.verdict, Err(TfNotReady::NoSweep));
+    assert_eq!(TfNotReady::NoSweep.as_str(), "no_sweep");
+}
+
+/// A first sweep that finishes during the wait supplies the floor.
+#[tokio::test(start_paused = true)]
+async fn test_tf_consistency_readiness_wait_uses_a_sweep_that_finishes_while_waiting() {
+    let _g = SERIAL.lock().await;
+    CATCHUP_PROGRESS.publish(0, 0);
+    let sealed = TF_VERIFY_SEALED_TARGET_SECS_OF_DAY_IST + 60;
+    let floor = u32::try_from(DAY_START_FOLD_SECS + sealed).expect("fits");
+    let publisher = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+        CATCHUP_PROGRESS.publish(floor, 1_000);
+    });
+    let r = wait_today(day_start_nanos()).await;
+    publisher.await.expect("publisher");
+    CATCHUP_PROGRESS.publish(0, 0);
+    assert_eq!(r.sealed_through_secs_of_day, Some(sealed));
+    assert_eq!(r.verdict, Err(TfNotReady::SealsPending));
 }
 
 #[tokio::test]

@@ -1,5 +1,5 @@
 //! Ratchet: the candle seal paths are pure in-RAM — no I/O may ever enter them.
-//! Scans the PRODUCTION region (all non-`#[cfg(test)]` code) of the two seal files.
+//! Scans the PRODUCTION region (all non-`#[cfg(test)]` code) of the seal files.
 
 fn production_region(src: &str) -> String {
     tickvault_common::source_scan::production_code_only(src)
@@ -58,12 +58,14 @@ fn assert_seal_path_no_io(path: &str) {
 #[test]
 fn seal_paths_contain_no_io() {
     // Integration tests run with CWD = the crate directory (crates/trading).
-    // 2026-07-17 (stage-3 dead-WS sweep): re-pinned from the DELETED tick
-    // aggregator files (aggregator_cell.rs / multi_tf_aggregator.rs) to the
-    // SURVIVING pure seal-path modules — the ring, the shared candle state,
-    // and the seal-time pct stamping stay in-RAM I/O-free.
+    // 2026-07-17 (stage-3 dead-WS sweep): re-pinned from the then-deleted tick
+    // aggregator files to the surviving seal-path modules.
+    // 2026-12-24: both aggregator files are back (they fold every live tick
+    // and seal every candle), so they are scanned again.
     assert_seal_path_no_io("src/candles/seal_ring.rs");
     assert_seal_path_no_io("src/candles/live_candle_state.rs");
+    assert_seal_path_no_io("src/candles/aggregator_cell.rs");
+    assert_seal_path_no_io("src/candles/multi_tf_aggregator.rs");
 }
 
 #[test]

@@ -134,6 +134,15 @@ jobs:
       # run now passes the same All Green check, and its commit must already
       # be on main (the tag may name an older main commit, never one outside
       # it). Undo: revert this step's `if:` to the dispatch-only form.
+      #
+      # 2026-12-24: a commit whose OWN All Green failed is refused. Before, a
+      # failed run and no run at all both counted zero successes, so two pull
+      # requests that were each green but broke main together still deployed on
+      # the second one's older head. A run still going, or none, falls back to
+      # the pull request as before. After a flaky failure, re-run the failed
+      # jobs (or dispatch CI on main); any successful All Green on the commit
+      # passes. Honest limit: a push deploy does not run this step, because its
+      # commit's CI is still running then.
       - name: Refuse a manual or tag deploy of a commit that did not pass All Green
         if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
         env:
@@ -159,27 +168,27 @@ jobs:
           elif [ "$RUN_REF" != "refs/heads/main" ]; then
             refuse "it was started from ${RUN_REF}; only main can be deployed by hand"
           fi
-          # Prints the number of successful All Green runs (posted by GitHub
-          # Actions, latest attempt only) on a commit, or nothing on an API
-          # failure.
+          # Prints how many All Green runs (posted by GitHub Actions, latest
+          # attempt only) on a commit succeeded and how many failed, or nothing
+          # on an API failure.
           all_green_count() {
             gh api "repos/${REPO}/commits/$1/check-runs?check_name=All%20Green&filter=latest&per_page=100" \
-              --jq '[.check_runs[] | select(.app.slug == "github-actions" and .conclusion == "success")] | length' \
+              --jq '[.check_runs[] | select(.app.slug == "github-actions") | .conclusion] | "\(map(select(. == "success")) | length) \(map(select(. == "failure" or . == "timed_out")) | length)"' \
               2>/dev/null
           }
-          direct=$(all_green_count "$RUN_SHA")
-          [[ "$direct" =~ ^[0-9]+$ ]] || refuse "could not read the checks of ${RUN_SHA}"
+          read -r direct failed <<< "$(all_green_count "$RUN_SHA")"
+          [[ "$direct $failed" =~ ^[0-9]+\ [0-9]+$ ]] || refuse "could not read the checks of ${RUN_SHA}"
           if [ "$direct" -ge 1 ]; then
             echo "✅ ${RUN_SHA} passed All Green itself." | tee -a "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
+          [ "$failed" -eq 0 ] || refuse "${RUN_SHA} failed its own All Green; re-run its failed jobs or dispatch CI on main, then deploy again"
           pr=$(gh api "repos/${REPO}/commits/${RUN_SHA}/pulls" \
             --jq "[.[] | select(.merged_at != null and .base.ref == \"main\" and .merge_commit_sha == \"${RUN_SHA}\")][0] | if . == null then \"\" else \"\(.number) \(.head.sha)\" end" \
             2>/dev/null) || refuse "could not read the pull request behind ${RUN_SHA}"
           [ -n "$pr" ] || refuse "${RUN_SHA} has no All Green of its own and is not the merge of a pull request into main"
-          pr_number=${pr%% *}
-          pr_head=${pr##* }
-          via_pr=$(all_green_count "$pr_head")
+          pr_number=${pr%% *}; pr_head=${pr##* }
+          read -r via_pr _ <<< "$(all_green_count "$pr_head")"
           [[ "$via_pr" =~ ^[0-9]+$ ]] || refuse "could not read the checks of pull request #${pr_number}"
           if [ "$via_pr" -ge 1 ]; then
             echo "✅ ${RUN_SHA} is the merge of pull request #${pr_number}, whose head ${pr_head} passed All Green." | tee -a "$GITHUB_STEP_SUMMARY"
@@ -931,7 +940,7 @@ jobs:
         # cannot see a build that crosses the open boundary.
         #
         # This step re-checks IST market hours IMMEDIATELY before the swap. If
-        # we are now inside 09:00-15:45 IST Mon-Fri, ABORT before touching the
+        # we are now inside 08:40-15:52 IST Mon-Fri, ABORT before touching the
         # box: the binary is already built + in S3, so the 15:46 IST
         # post-market cron (deploy-aws-after-close) will redeploy it safely.
         # DEPLOY_SKIP_REASON suppresses the failure Telegram (this is an

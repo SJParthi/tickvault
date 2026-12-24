@@ -37,7 +37,7 @@
 //!   The first bucket includes 1,024 nanoseconds and cannot prove below 1,000.
 //! * The in-memory step figures cover the time since the app started; the
 //!   "worst in the last 75 s" figure is a separate window, not the lifetime max.
-//! * Ticks are judged only between 09:15 and 15:30, and "no trade in the last
+//! * Ticks are judged only between 09:15 and 15:45, and "no trade in the last
 //!   minute" is red only while the database is caught up: rows QuestDB has not
 //!   applied yet are not readable, so a backlog reads amber, not "lost".
 //! * Figures that cannot say whether something is wrong right now carry no
@@ -156,10 +156,19 @@ const NANOS_PER_SEC: i64 = 1_000_000_000;
 /// Nanoseconds per millisecond.
 const NANOS_PER_MILLI: i64 = 1_000_000;
 
-/// End of continuous trading, 15:30 IST, as seconds of the IST day. The
-/// closing session that follows (to 15:40) trades too rarely to judge each
-/// minute. Pinned to `MARKET_CLOSE_TIME_IST_EXCLUSIVE` by a test.
-const CONTINUOUS_TRADING_CLOSE_SECS_OF_DAY_IST: i64 = 55_800;
+/// End of continuous trading, 15:45 IST, as seconds of the IST day: since
+/// 2026-12-08 stock F&O and non-expiring index F&O trade continuously to the
+/// end of capture (scope lock section 2026-12-08). The figures judged with it
+/// are totals over every instrument, so an expiring index option or a cash
+/// stock stopping earlier cannot turn them red.
+const CONTINUOUS_TRADING_CLOSE_SECS_OF_DAY_IST: i64 =
+    tickvault_common::constants::TICK_PERSIST_END_SECS_OF_DAY_IST as i64;
+
+/// End of cash and expiring-index trading, 15:30 IST, as seconds of the IST
+/// day. Until here every main-feed socket carries ticks every second; after
+/// it one that holds only cash or expiring contracts may fall quiet, so "not
+/// every socket is delivering" is judged only up to this time.
+const EVERY_SOCKET_DUE_UNTIL_SECS_OF_DAY_IST: i64 = 55_800;
 
 /// A newest daily tick check older than this many days reads amber: a
 /// weekend plus a holiday is three days, so four usually means a check went
@@ -447,8 +456,7 @@ pub(crate) fn cas_section(
     const CAS_INFLIGHT_SLACK: u64 = 500;
     let total = cas.total_packets();
     let window_packets = total.saturating_sub(cas.window_start_packets);
-    let accounted = cas.total_accounted_rows();
-    let unsaved = cas.rows_staged.saturating_sub(accounted);
+    let unsaved = cas.unsaved_rows();
     let total_dropped = cas.total_rows_dropped();
     let disk_backlog_files = cas.dlq_on_disk_files.saturating_add(cas.held_spill_files);
     let disk_backlog_bytes = cas.dlq_on_disk_bytes.saturating_add(cas.held_spill_bytes);
@@ -1036,30 +1044,22 @@ fn ist_day_at(ist_now: i64, secs_of_day: i64) -> i64 {
     ist_now.div_euclid(SECS_PER_DAY) * SECS_PER_DAY + secs_of_day
 }
 
-/// True for a minute that starts inside continuous trading, 09:15 to 15:30.
-/// Outside it (the pre-open, the closing session to 15:40) trades are not
-/// expected every minute, so no verdict is given.
+/// True for a minute that starts inside continuous trading, 09:15 to 15:45.
+/// Outside it (the pre-open, after the close) trades are not expected every
+/// minute, so no verdict is given.
 pub(crate) fn in_continuous_trading(minute_start: i64) -> bool {
     let open = ist_day_at(
         minute_start,
         tickvault_common::constants::MARKET_OPEN_IST_NANOS / NANOS_PER_SEC,
     );
-    let close = ist_day_at(minute_start, continuous_trading_close_secs_of_day());
+    let close = ist_day_at(minute_start, CONTINUOUS_TRADING_CLOSE_SECS_OF_DAY_IST);
     (open..close).contains(&minute_start)
 }
 
-/// End of continuous trading as seconds of the IST day, read from the shared
-/// `MARKET_CLOSE_TIME_IST_EXCLUSIVE` ("15:30:00") so the two cannot drift;
-/// [`CONTINUOUS_TRADING_CLOSE_SECS_OF_DAY_IST`] only if that text ever stops
-/// parsing (a test pins that it parses to the same value).
-pub(crate) fn continuous_trading_close_secs_of_day() -> i64 {
-    chrono::NaiveTime::parse_from_str(
-        tickvault_common::constants::MARKET_CLOSE_TIME_IST_EXCLUSIVE,
-        "%H:%M:%S",
-    )
-    .map_or(CONTINUOUS_TRADING_CLOSE_SECS_OF_DAY_IST, |t| {
-        i64::from(chrono::Timelike::num_seconds_from_midnight(&t))
-    })
+/// True while every main-feed socket should be delivering, 09:15 to 15:30.
+pub(crate) fn every_socket_due(ist_now: i64) -> bool {
+    in_continuous_trading(ist_now)
+        && ist_now < ist_day_at(ist_now, EVERY_SOCKET_DUE_UNTIL_SECS_OF_DAY_IST)
 }
 
 /// The verdict on the trade counts. Grey when the counts are unreadable, the
@@ -1159,7 +1159,7 @@ fn ticks_section(inputs: &Inputs) -> Section {
             .with_detail(outcome_reason(&inputs.quotes)),
         ),
     }
-    let note = "The last 15 full minutes, judged only between 09:15 and 15:30. Red: no trade \
+    let note = "The last 15 full minutes, judged only between 09:15 and 15:45. Red: no trade \
                 in the last minute while the database is caught up. Amber: none while the \
                 database is behind, or some earlier minute had none. Grey: no verdict.";
     Section {
@@ -1467,13 +1467,16 @@ pub(crate) fn sockets_delivering(stamps: &[i64], now_ms: i64) -> u64 {
 }
 
 /// The live socket tile: sockets that delivered data in the last 10 s. Judged
-/// only in continuous trading (09:15 to 15:30 on a session day), when every
-/// main-feed socket carries ticks every second: grey outside it or before the
-/// feed reports, red when none delivered, else green. A green tile means at
-/// least one socket is delivering, not that every one is. The connection-task
-/// count (which stays up through a task's own reconnects) is detail only.
+/// only in continuous trading (09:15 to 15:45 on a session day): grey outside
+/// it or before the feed reports, red when none delivered. Amber when fewer
+/// delivered than connection tasks are running while `every_due` (until 15:30,
+/// when every main-feed socket carries ticks every second); else green.
+///
+/// Honest limit: a task that exited for good leaves the running count, so a
+/// permanently lost socket is not seen here (its own page covers it).
 pub(crate) fn sockets_now_tile(
     judged: bool,
+    every_due: bool,
     delivering: Option<u64>,
     connection_tasks: Option<u64>,
 ) -> Tile {
@@ -1484,9 +1487,14 @@ pub(crate) fn sockets_now_tile(
     match delivering {
         None => Tile::new(LABEL, NOT_REPORTED, Light::Grey),
         Some(n) if !judged => Tile::new(LABEL, group_digits(n), Light::Grey)
-            .with_detail(format!("judged only 09:15 to 15:30{tasks}")),
+            .with_detail(format!("judged only 09:15 to 15:45{tasks}")),
         Some(0) => Tile::new(LABEL, "0", Light::Red)
             .with_detail(format!("no socket delivered data in the last 10 s{tasks}")),
+        Some(n) if every_due && connection_tasks.is_some_and(|running| n < running) => {
+            Tile::new(LABEL, group_digits(n), Light::Amber).with_detail(format!(
+                "not every socket delivered in the last 10 s{tasks}"
+            ))
+        }
         Some(n) => Tile::new(LABEL, group_digits(n), Light::Green)
             .with_detail(format!("delivered in the last 10 s{tasks}")),
     }
@@ -1498,6 +1506,7 @@ fn connections_section(inputs: &Inputs) -> Section {
     let mut tiles = Vec::with_capacity(3);
     tiles.push(sockets_now_tile(
         inputs.market_open && in_continuous_trading(inputs.ist_now),
+        every_socket_due(inputs.ist_now),
         inputs.sockets_delivering,
         inputs.connection_tasks,
     ));
@@ -2342,13 +2351,12 @@ mod tests {
     #[test]
     fn test_ticks_light_gives_no_verdict_outside_continuous_trading() {
         let empty = vec![0u64; 15];
-        // 09:00:30 (last full minute 08:59), 09:05 (pre-open), 15:35 and
-        // 15:39 (closing session): the market is "open" but no trade is due.
+        // 09:00:30 (last full minute 08:59), 09:05 (pre-open) and 15:46
+        // (after the close): no trade is due whatever the session flag says.
         for ist in [
             IST_0930_25 - 29 * 60 - 55,
             IST_0930_25 - 25 * 60,
-            IST_0930_25 + 6 * 3_600 + 5 * 60,
-            IST_0930_25 + 6 * 3_600 + 9 * 60,
+            IST_0930_25 + 6 * 3_600 + 16 * 60,
         ] {
             assert_eq!(
                 ticks_light(true, Some(&empty), ist, true),
@@ -2362,29 +2370,45 @@ mod tests {
             ticks_light(true, Some(&empty), IST_0930_25 - 14 * 60 - 20, true),
             Light::Red
         );
-        // 15:30:10: the last full minute 15:29 is still judged.
-        assert_eq!(
-            ticks_light(true, Some(&empty), IST_0930_25 + 6 * 3_600 - 15, true),
-            Light::Red
-        );
+    }
+
+    /// Stock options and non-expiring index options trade to 15:45, so a
+    /// silent minute after 15:30 is a fault, not a quiet closing session.
+    #[test]
+    fn test_regression_ticks_light_still_judges_1530_to_1545() {
+        let empty = vec![0u64; 15];
+        for minutes in [0, 5, 9, 14] {
+            assert_eq!(
+                ticks_light(
+                    true,
+                    Some(&empty),
+                    IST_0930_25 + 6 * 3_600 + minutes * 60,
+                    true
+                ),
+                Light::Red,
+                "15:{}",
+                30 + minutes
+            );
+        }
     }
 
     #[test]
-    fn test_in_continuous_trading_edges_and_continuous_trading_close_secs_of_day() {
-        assert_eq!(
-            continuous_trading_close_secs_of_day(),
-            CONTINUOUS_TRADING_CLOSE_SECS_OF_DAY_IST
-        );
+    fn test_in_continuous_trading_and_every_socket_due_edges() {
         let day = ist_day_at(IST_0930_25, 0);
         assert!(!in_continuous_trading(day + 9 * 3_600 + 14 * 60));
         assert!(in_continuous_trading(day + 9 * 3_600 + 15 * 60));
         assert!(in_continuous_trading(day + 15 * 3_600 + 29 * 60));
-        assert!(!in_continuous_trading(day + 15 * 3_600 + 30 * 60));
+        assert!(in_continuous_trading(day + 15 * 3_600 + 44 * 60));
+        assert!(!in_continuous_trading(day + 15 * 3_600 + 45 * 60));
+        assert!(!every_socket_due(day + 9 * 3_600 + 14 * 60));
+        assert!(every_socket_due(day + 9 * 3_600 + 15 * 60));
+        assert!(every_socket_due(day + 15 * 3_600 + 30 * 60 - 1));
+        assert!(!every_socket_due(day + 15 * 3_600 + 30 * 60));
         let close = tickvault_common::constants::MARKET_CLOSE_TIME_IST_EXCLUSIVE;
         let parsed = chrono::NaiveTime::parse_from_str(close, "%H:%M:%S").expect("time");
         assert_eq!(
             i64::from(chrono::Timelike::num_seconds_from_midnight(&parsed)),
-            CONTINUOUS_TRADING_CLOSE_SECS_OF_DAY_IST
+            EVERY_SOCKET_DUE_UNTIL_SECS_OF_DAY_IST
         );
     }
 
@@ -3032,17 +3056,36 @@ garbage line without a number x
 
     #[test]
     fn test_sockets_now_tile_every_case() {
-        assert_eq!(sockets_now_tile(true, None, Some(5)).status, Light::Grey);
         assert_eq!(
-            sockets_now_tile(false, Some(0), Some(5)).status,
+            sockets_now_tile(true, true, None, Some(5)).status,
+            Light::Grey
+        );
+        assert_eq!(
+            sockets_now_tile(false, false, Some(0), Some(5)).status,
             Light::Grey
         );
         // Five tasks running but none delivering is red: a task in backoff is
         // not a connected socket.
-        let dead = sockets_now_tile(true, Some(0), Some(5));
+        let dead = sockets_now_tile(true, true, Some(0), Some(5));
         assert_eq!(dead.status, Light::Red);
         assert!(dead.detail.ends_with("; 5 connection task(s) running"));
-        let up = sockets_now_tile(true, Some(4), None);
+        // Regression: one of five delivering used to read green.
+        let partial = sockets_now_tile(true, true, Some(1), Some(5));
+        assert_eq!(
+            (partial.value.as_str(), partial.status),
+            ("1", Light::Amber)
+        );
+        assert!(partial.detail.contains("not every socket"));
+        assert_eq!(
+            sockets_now_tile(true, true, Some(5), Some(5)).status,
+            Light::Green
+        );
+        // After 15:30 a socket of cash or expiring contracts may be quiet.
+        assert_eq!(
+            sockets_now_tile(true, false, Some(1), Some(5)).status,
+            Light::Green
+        );
+        let up = sockets_now_tile(true, true, Some(4), None);
         assert_eq!((up.value.as_str(), up.status), ("4", Light::Green));
         assert_eq!(up.detail, "delivered in the last 10 s");
     }
@@ -3741,9 +3784,10 @@ garbage line without a number x
             "1m 15s down in total; a gap still open is not counted"
         );
         let sockets = by_label("Feed sockets delivering data now");
+        // Three of five delivering at 09:30 is not a healthy feed.
         assert_eq!(
             (sockets.value.as_str(), sockets.status),
-            ("3", Light::Green)
+            ("3", Light::Amber)
         );
         let refused = by_label("Candle files set aside");
         assert_eq!(refused.status, Light::Grey, "NaN reads as not reported");

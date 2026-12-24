@@ -87,6 +87,11 @@ const _: () = assert!(
     "the wait must outlast the sweep that seals the target"
 );
 
+/// Longest wait for this process's first catch-up sweep when the 16:00
+/// deadline is nearer or past: a restart after the close starts this check
+/// before the feed lane has re-read its saved frames (2026-12-24).
+pub const TF_VERIFY_FIRST_SWEEP_WAIT_SECS: u64 = 300;
+
 /// Seconds between readiness samples.
 pub const TF_VERIFY_READY_POLL_SECS: u64 = 5;
 
@@ -98,6 +103,10 @@ const SECS_PER_DAY: i64 = 86_400;
 pub enum TfNotReady {
     /// No catch-up sweep of the target day had sealed past the target.
     NotSealed,
+    /// This process never finished a catch-up sweep, and what an earlier one
+    /// left (saved frames, spilled bars, unapplied rows) was not all in the
+    /// tables. The run must not read as a pass.
+    NoSweep,
     /// The seal writer had not drained after the sweep.
     SealsPending,
     /// A seal spill file for the day was still staged (or the folder could
@@ -113,6 +122,7 @@ impl TfNotReady {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::NotSealed => "not_sealed",
+            Self::NoSweep => "no_sweep",
             Self::SealsPending => "seals_pending",
             Self::SealSpillStaged => "seal_spill_staged",
             Self::NotApplied => "not_applied",
@@ -126,7 +136,7 @@ impl TfNotReady {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TfReadiness {
     /// `None` when no live lane published progress for the day in this
-    /// process (a past day, or no lane): every bucket is judged, as before.
+    /// process (a past day, or no lane): every bucket is judged.
     pub sealed_through_secs_of_day: Option<i64>,
     /// `Ok` when all barriers held.
     pub verdict: Result<(), TfNotReady>,
@@ -264,10 +274,51 @@ pub fn read_tables() -> Vec<&'static str> {
         .collect()
 }
 
+/// This process's first finished catch-up sweep, waiting up to `wait` for it.
+/// `None` when none finished. One atomic load per poll.
+async fn wait_for_first_sweep(wait: std::time::Duration) -> Option<(u32, u32)> {
+    let give_up = tokio::time::Instant::now() + wait;
+    loop {
+        let progress = crate::dhan_feed_stack::CATCHUP_PROGRESS.load();
+        if progress.is_some() || tokio::time::Instant::now() >= give_up {
+            return progress;
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(TF_VERIFY_READY_POLL_SECS)).await;
+    }
+}
+
+/// With no sweep in this process, whether the tables hold everything an
+/// earlier process captured: no saved-frame replay is running, no spilled bar
+/// of the day is waiting, and every candle table has applied its log. That is
+/// an evening restart, where nothing is left to seal. O(spill files + tables).
+async fn settled_without_a_sweep(
+    client: &reqwest::Client,
+    exec_url: &str,
+    date: chrono::NaiveDate,
+    tables: &[&str],
+) -> bool {
+    if tickvault_storage::archive_quiesce::old_hour_replay_registered() {
+        return false;
+    }
+    let spill = tokio::task::spawn_blocking(move || {
+        tickvault_storage::seal_spill::staged_production_spill_records_for_day(date)
+    })
+    .await
+    .unwrap_or_else(|join| Err(std::io::Error::other(join)));
+    if !spill.is_ok_and(|s| s.staged == 0) {
+        return false;
+    }
+    tickvault_storage::wal_suspension_watcher::fetch_wal_tables(client, exec_url)
+        .await
+        .is_ok_and(|rows| tables_applied(&snapshot_sequencer_txns(tables, &rows), &rows))
+}
+
 /// Waits, bounded by [`TF_VERIFY_READY_DEADLINE_SECS_OF_DAY_IST`], until the
 /// candles the run reads are final for `date`, sampling every
 /// [`TF_VERIFY_READY_POLL_SECS`]. Returns at once with no floor when `date`
-/// is not today or no live lane published progress for it.
+/// is not today. When this process has finished no sweep yet it waits for the
+/// first one to that deadline, and at least
+/// [`TF_VERIFY_FIRST_SWEEP_WAIT_SECS`].
 ///
 /// O(spill files + tables) per sample, cold; one task, once a day.
 // TEST-EXEMPT: tokio + QuestDB wiring over the unit-tested pure decisions (sealed_through_secs_of_day / classify_seal_barriers / snapshot_sequencer_txns / tables_applied); called once from run_tf_consistency.
@@ -296,12 +347,29 @@ pub async fn wait_for_sealed_candles(
         .saturating_sub(tickvault_common::constants::IST_UTC_OFFSET_SECONDS_I64);
     let tables = read_tables();
     let mut snapshot: Option<Vec<(String, i64)>> = None;
+    let first_sweep_wait =
+        u64::try_from(deadline_unix.saturating_sub(chrono::Utc::now().timestamp()))
+            .unwrap_or(0)
+            .max(TF_VERIFY_FIRST_SWEEP_WAIT_SECS);
+    let mut progress = wait_for_first_sweep(std::time::Duration::from_secs(first_sweep_wait)).await;
     loop {
-        let Some((floor, done)) = crate::dhan_feed_stack::CATCHUP_PROGRESS.load() else {
-            info!(
-                "tf_consistency: no live catch-up progress in this process — judging every bucket"
+        let Some((floor, done)) = progress else {
+            if settled_without_a_sweep(client, exec_url, date, &tables).await {
+                info!(
+                    "tf_consistency: no live catch-up progress in this process and nothing \
+                     left to save — judging every bucket"
+                );
+                return no_floor;
+            }
+            warn!(
+                reason = TfNotReady::NoSweep.as_str(),
+                "tf_consistency: no catch-up sweep finished in this process and saved \
+                 candles may still be waiting — judging every bucket, never as a pass"
             );
-            return no_floor;
+            return TfReadiness {
+                sealed_through_secs_of_day: None,
+                verdict: Err(TfNotReady::NoSweep),
+            };
         };
         let Some(sealed) = sealed_through_secs_of_day(floor, day_start_fold_secs) else {
             info!(
@@ -359,6 +427,7 @@ pub async fn wait_for_sealed_candles(
             };
         }
         tokio::time::sleep(std::time::Duration::from_secs(TF_VERIFY_READY_POLL_SECS)).await;
+        progress = crate::dhan_feed_stack::CATCHUP_PROGRESS.load();
     }
 }
 

@@ -611,9 +611,11 @@ fn now_unix_secs() -> u64 {
         .unwrap_or_default()
 }
 
-/// Movers remain authenticated even when paper boot disables auth for other
-/// development endpoints. Empty configured tokens cannot authenticate an empty
-/// Bearer value, even if the public enabled flag was set independently.
+/// Movers stay closed (503) even with a config whose auth is disabled, which
+/// the running app cannot have: an empty token refuses the boot in every mode
+/// ([`bearer_token_boot_verdict`]). Empty configured tokens cannot authenticate
+/// an empty Bearer value, even if the public enabled flag was set
+/// independently.
 pub(crate) async fn require_configured_bearer_auth(
     axum::extract::State(config): axum::extract::State<ApiAuthConfig>,
     request: Request,

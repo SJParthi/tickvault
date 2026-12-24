@@ -3,7 +3,7 @@
 //!
 //! ## 1. Daily check (once per trading day, after the persist window)
 //!
-//! At [`TICK_CONSERVATION_CHECK_SECS_OF_DAY_IST`] (15:45 IST, five minutes
+//! At [`TICK_CONSERVATION_CHECK_SECS_OF_DAY_IST`] (15:50 IST, five minutes
 //! after `TICK_PERSIST_END_SECS_OF_DAY_IST` closes the `ticks` window) it
 //! compares the following quantities. Once the archiver verifies an hourly
 //! or daily partition of either destination, its receipt covers every feed.
@@ -43,7 +43,7 @@
 //!
 //! ## 2. Boot crash-gap row
 //!
-//! At boot, inside the session (09:15 to 15:40 IST on a trading day, or the
+//! At boot, inside the session (09:15 to 15:45 IST on a trading day, or the
 //! published Muhurat window on a Muhurat date, see [`session_window_nanos`]), the
 //! downtime since the previous process's last WAL receipt is written as one
 //! `feed_gap_audit` row: `reason = process_down`, `ws_type = main_feed`,
@@ -56,7 +56,7 @@
 //! ## Where it runs
 //!
 //! Its own tokio task, never the frame drain. Market-hours aware: the daily
-//! check sleeps until 15:45 IST on a session day (a trading day or a Muhurat
+//! check sleeps until 15:50 IST on a session day (a trading day or a Muhurat
 //! date, `TradingCalendar::is_session_day`) and skips the day when the
 //! process starts at or after it.
 //!
@@ -70,12 +70,11 @@
 //!   twice against a database that already holds them; that process is
 //!   `partial` by construction, which is why `partial` never claims a
 //!   mismatch.
-//! - The session close is 15:40 IST since the 2026-08-03 NSE change, so the
-//!   crash-gap window is 09:15 to 15:40, not 15:30.
-//! - A Muhurat date's check also runs at 15:45 IST. That fits the 2026
-//!   session (14:05 to 15:40); a session that ended after 15:40 would be
-//!   checked before its end (the `ticks` persist window closes at 15:40
-//!   anyway). A Muhurat date with no published times gets the daily row but
+//! - The session close is 15:45 IST since 2026-12-07 (15:40 before), so the
+//!   crash-gap window is 09:15 to 15:45, not 15:30.
+//! - A Muhurat date's check also runs at 15:50 IST. That fits the 2026
+//!   session (14:05 to 15:40); an evening session would be checked before
+//!   its end. A Muhurat date with no published times gets the daily row but
 //!   no downtime row, and its coverage reads against 09:00 like any day.
 
 use std::sync::Arc;
@@ -102,7 +101,7 @@ use tickvault_storage::tick_conservation_ledger::TickConservationLedger;
 const NANOS_PER_SEC: i64 = 1_000_000_000;
 const NANOS_PER_DAY: i64 = 86_400 * NANOS_PER_SEC;
 
-/// IST seconds-of-day of the daily check: 15:45:00, five minutes after the
+/// IST seconds-of-day of the daily check: 15:50:00, five minutes after the
 /// `ticks` persist window closes (so the last flushes have landed).
 pub const TICK_CONSERVATION_CHECK_SECS_OF_DAY_IST: u32 = TICK_PERSIST_END_SECS_OF_DAY_IST + 300;
 
@@ -237,7 +236,7 @@ pub fn tick_count_sql(table: &str, day: NaiveDate) -> String {
 
 /// The session NSE holds on `day`, as IST nanos of day `(open, close)`,
 /// close exclusive, or `None` when there is none. A regular trading day is
-/// 09:15 to 15:40. A calendar-listed Muhurat session (operator Quote 49,
+/// 09:15 to 15:45. A calendar-listed Muhurat session (operator Quote 49,
 /// 2026-10-30: a Muhurat session is a session day; it can fall on a weekend
 /// or a weekday holiday) is its own published window from
 /// `config/base.toml`. A Muhurat date whose times are not published yet, an
@@ -449,7 +448,8 @@ pub async fn write_process_down_row_with_retry(
     };
     let total = max_attempts.max(1);
     retry_process_down_write(total, base_delay, max_delay, |attempt| async move {
-        ensure_feed_gap_audit_table(questdb).await;
+        // A refusal is logged there; the gap consumer owns the re-run.
+        let _ = ensure_feed_gap_audit_table(questdb).await;
         let mut writer = FeedGapAuditWriter::new(questdb);
         let res = writer
             .append_row(row)
@@ -594,7 +594,11 @@ fn applied_positions(body: &str) -> Option<[i64; 2]> {
     Some([positions[0]?, positions[1]?])
 }
 
-async fn destination_positions(questdb: &QuestDbConfig) -> Option<[i64; 2]> {
+/// The applied WAL position of both tick tables, or `None` when either one is
+/// lagging, suspended, missing or unreadable. The daily scorecard reads it
+/// before its counts too.
+// TEST-EXEMPT: one QuestDB read; `applied_positions`, which judges the answer, is tested
+pub(crate) async fn destination_positions(questdb: &QuestDbConfig) -> Option<[i64; 2]> {
     applied_positions(&read_query(DESTINATION_WAL_SQL, questdb).await?)
 }
 
@@ -961,7 +965,7 @@ mod tests {
         DAY + secs_of_day * NANOS_PER_SEC
     }
 
-    /// The regular session, 09:15 to 15:40 IST.
+    /// The regular session, 09:15 to 15:45 IST.
     const REGULAR: Option<(i64, i64)> = Some((MARKET_OPEN_IST_NANOS, MARKET_CLOSE_IST_NANOS));
 
     /// A calendar with one Muhurat Sunday (2026-11-08, 14:05 to 15:40, the

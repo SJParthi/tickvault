@@ -86,6 +86,7 @@ mod global_qcfg_tests {
 // an old hour shares, and the partition archiver holds alone while it copies
 // and drops one partition. Cold path, O(1) per call.
 pub mod archive_quiesce;
+pub(crate) mod boot_log_defer;
 pub mod boot_probe;
 pub(crate) mod sync;
 // 2026-09-22 ("no views anywhere"): `console_views` no longer creates any
