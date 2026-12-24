@@ -9,6 +9,14 @@
 //! (SEBI retention); this module writes new rows into it. Columns the retired
 //! writer used stay in the table and read null on new rows.
 //!
+//! ## Was every message readable that day? (2026-12-24)
+//!
+//! The seven `decode_*` columns are [`crate::decode_day_tally`]'s counts for
+//! the day, up to the check's instant. They are this PROCESS's counts, so on
+//! a `partial` row (a restart inside the session) they cover only the part of
+//! the day this process saw. They are outside the DEDUP key; rows written
+//! before that date read null.
+//!
 //! ## Table
 //!
 //! ```sql
@@ -23,7 +31,14 @@
 //!     not_landed_rows   LONG,       -- rows counted dropped/spilled/deferred
 //!     shortfall         LONG,       -- accepted minus db (negative = extra rows)
 //!     count_reads       LONG,       -- database count attempts made
-//!     process_start     TIMESTAMP   -- this process's boot instant (IST nanos)
+//!     process_start     TIMESTAMP,  -- this process's boot instant (IST nanos)
+//!     decode_messages   LONG,       -- live main-feed messages this process read that day
+//!     decode_packets    LONG,       -- whole packets inside them
+//!     decode_unreadable LONG,       -- packets the parser refused, or an unknown code that stopped the message
+//!     decode_cut_short  LONG,       -- messages that ended inside a packet, or held too many
+//!     decode_skipped    LONG,       -- unknown packets stepped over
+//!     decode_bytes_lost LONG,       -- bytes thrown away unread
+//!     decode_size_mismatch LONG     -- packets whose stamped length was wrong (still read)
 //! ) timestamp(ts) PARTITION BY DAY
 //!   DEDUP UPSERT KEYS(ts, trading_date_ist, feed);
 //! ```
@@ -33,6 +48,7 @@
 //! instrument, so I-P1-11's `(security_id, exchange_segment)` pair is N/A.
 
 use crate::audit_spill::{AuditSpill, AuditSpillTable};
+use crate::decode_day_tally::DecodeCounts;
 use crate::off_worker::off_worker;
 use anyhow::{Context, Result};
 use questdb::ingress::{Buffer, ProtocolVersion, Sender, TimestampNanos};
@@ -66,6 +82,13 @@ pub const TICK_CONSERVATION_AUDIT_COLUMNS: &[(&str, &str)] = &[
     ("shortfall", "LONG"),
     ("count_reads", "LONG"),
     ("process_start", "TIMESTAMP"),
+    ("decode_messages", "LONG"),
+    ("decode_packets", "LONG"),
+    ("decode_unreadable", "LONG"),
+    ("decode_cut_short", "LONG"),
+    ("decode_skipped", "LONG"),
+    ("decode_bytes_lost", "LONG"),
+    ("decode_size_mismatch", "LONG"),
 ];
 
 /// One daily check, ready for ILP write. `Copy`; building one allocates
@@ -92,6 +115,8 @@ pub struct TickConservationRow {
     pub count_reads: i64,
     /// This process's boot instant (IST epoch nanos).
     pub process_start_ist_nanos: i64,
+    /// What the frame drain read, and could not read, for the day.
+    pub decode: DecodeCounts,
 }
 
 impl TickConservationRow {
@@ -117,7 +142,7 @@ impl TickConservationRow {
 /// The idempotent `CREATE TABLE` DDL. Pure.
 #[must_use]
 pub fn tick_conservation_audit_create_ddl() -> String {
-    // O(1) EXEMPT: begin — boot-time DDL build over a fixed 11-column list
+    // O(1) EXEMPT: begin — boot-time DDL build over a fixed column list
     let cols = TICK_CONSERVATION_AUDIT_COLUMNS
         .iter()
         .map(|(name, ty)| format!("{name} {ty}"))
@@ -136,7 +161,7 @@ pub fn tick_conservation_audit_create_ddl() -> String {
 #[must_use]
 pub fn tick_conservation_audit_ddl_statements() -> Vec<String> {
     let mut statements = vec![tick_conservation_audit_create_ddl()];
-    // O(1) EXEMPT: begin — boot-time DDL build over a fixed 11-column list
+    // O(1) EXEMPT: begin — boot-time DDL build over a fixed column list
     for (col, ty) in TICK_CONSERVATION_AUDIT_COLUMNS {
         if *col == "ts" {
             continue;
@@ -508,6 +533,7 @@ impl TickConservationAuditWriter {
     /// Propagates ILP buffer errors.
     pub fn append_row(&mut self, r: &TickConservationRow) -> Result<()> {
         self.buffer.set_marker().context("set_marker")?;
+        let count = |n: u64| i64::try_from(n).unwrap_or(i64::MAX);
         let append_res: Result<()> = (|| {
             self.buffer
                 .table(TICK_CONSERVATION_AUDIT_TABLE)
@@ -538,6 +564,20 @@ impl TickConservationAuditWriter {
                     TimestampNanos::new(r.process_start_ist_nanos),
                 )
                 .context("process_start")?
+                .column_i64("decode_messages", count(r.decode.messages))
+                .context("decode_messages")?
+                .column_i64("decode_packets", count(r.decode.packets))
+                .context("decode_packets")?
+                .column_i64("decode_unreadable", count(r.decode.unreadable))
+                .context("decode_unreadable")?
+                .column_i64("decode_cut_short", count(r.decode.cut_short))
+                .context("decode_cut_short")?
+                .column_i64("decode_skipped", count(r.decode.skipped))
+                .context("decode_skipped")?
+                .column_i64("decode_bytes_lost", count(r.decode.bytes_lost))
+                .context("decode_bytes_lost")?
+                .column_i64("decode_size_mismatch", count(r.decode.size_mismatch))
+                .context("decode_size_mismatch")?
                 .at(TimestampNanos::new(r.checked_at_ist_nanos))
                 .context("designated timestamp")?;
             Ok(())
@@ -678,6 +718,15 @@ mod tests {
             not_landed_rows: 2,
             count_reads: 1,
             process_start_ist_nanos: DAY_START + 30_000 * 1_000_000_000,
+            decode: DecodeCounts {
+                messages: 900,
+                packets: 1_800,
+                unreadable: 3,
+                cut_short: 2,
+                skipped: 1,
+                bytes_lost: 64,
+                size_mismatch: 4,
+            },
         }
     }
 
@@ -750,6 +799,13 @@ mod tests {
             "not_landed_rows=2i",
             "shortfall=2i",
             "count_reads=1i",
+            "decode_messages=900i",
+            "decode_packets=1800i",
+            "decode_unreadable=3i",
+            "decode_cut_short=2i",
+            "decode_skipped=1i",
+            "decode_bytes_lost=64i",
+            "decode_size_mismatch=4i",
         ] {
             assert!(line.contains(needle), "{needle} missing in {line}");
         }

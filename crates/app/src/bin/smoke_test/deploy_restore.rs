@@ -9,6 +9,9 @@
 //!   ready and dies ten minutes later never becomes the last good one, and a
 //!   failed deploy can never replace it.
 //!
+//! The database is checked too: an earlier build that is up over a dead
+//! database is not called running ([`with_database`]).
+//!
 //! Honest limits: nothing runs this after the deploy workflow has ended, so a
 //! build that dies later stays installed until a person runs
 //! `/var/lib/tickvault-deploy-backups/restore --restore-deploy` or deploys
@@ -16,8 +19,10 @@
 //! they are; a file the new build added is not removed; a power cut between
 //! two renames leaves a mix.
 use super::deploy_backup::{BACKUPS, checked_metadata, output, sha256_command};
+use super::restore_log::say;
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, fchown};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -30,8 +35,8 @@ const STAGED_APP: &str = "opt/tickvault/bin/.next/tickvault";
 const BINARIES: &str = "opt/tickvault/bin/";
 const CONFIG: &str = "opt/tickvault/config/";
 const UNITS: &str = "etc/systemd/system/";
-const PREVIOUS: &str = "PREVIOUS";
-const LAST_GOOD: &str = "LAST_GOOD";
+pub(super) const PREVIOUS: &str = "PREVIOUS";
+pub(super) const LAST_GOOD: &str = "LAST_GOOD";
 /// Copy of this binary that the EXIT trap runs; the staged one moves mid-deploy.
 const TOOL: &str = "restore";
 /// Longer than a build that dies about ten minutes after it is ready.
@@ -41,6 +46,13 @@ const POLL_SECS: u64 = 5;
 const POLLS: u32 = 120;
 /// Polls in a row a state must hold, so a flap is not read as an answer.
 const STEADY_POLLS: u32 = 3;
+/// QuestDB's HTTP port on this box, where the deploy itself checks it.
+const DATABASE: SocketAddr =
+    SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 9000);
+const DATABASE_ANSWER_SECS: u64 = 5;
+const DATABASE_START_SECS: u64 = 180;
+/// About a minute for the database to answer after it is started.
+const DATABASE_POLLS: u32 = 12;
 type Result<T> = std::result::Result<T, String>;
 
 fn failure(reason: &str) -> String {
@@ -102,6 +114,10 @@ pub(super) trait Host {
     fn exe(&self, pid: u32) -> Option<(u64, u64)>;
     fn uptime_secs(&self) -> Option<u64>;
     fn pause(&self);
+    /// The database answers a query.
+    fn database_up(&self) -> bool;
+    /// Start the database container if it is not running.
+    fn start_database(&self);
 }
 
 pub(super) struct Systemd;
@@ -136,6 +152,52 @@ impl Host for Systemd {
     fn pause(&self) {
         std::thread::sleep(Duration::from_secs(POLL_SECS));
     }
+    fn database_up(&self) -> bool {
+        answers(DATABASE).unwrap_or(false)
+    }
+    fn start_database(&self) {
+        // Every step inside is time-bounded; the wait here is the backstop.
+        let mut command = Command::new("/opt/tickvault/bin/tickvault-host");
+        command.arg("ensure-questdb");
+        if !finished_well_within(command, Duration::from_secs(DATABASE_START_SECS)) {
+            eprintln!("DEPLOY_RESTORE: the database start command failed");
+        }
+    }
+}
+
+/// Runs our own helper to its end; killed and `false` when it takes longer.
+fn finished_well_within(mut command: Command, limit: Duration) -> bool {
+    let Ok(mut child) = command.spawn() else {
+        return false;
+    };
+    let started = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) if started.elapsed() < limit => {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
+/// `SELECT 1` over HTTP is answered with 200.
+fn answers(database: SocketAddr) -> std::io::Result<bool> {
+    let limit = Duration::from_secs(DATABASE_ANSWER_SECS);
+    let mut stream = TcpStream::connect_timeout(&database, limit)?;
+    stream.set_read_timeout(Some(limit))?;
+    stream.set_write_timeout(Some(limit))?;
+    stream.write_all(
+        b"GET /exec?query=SELECT%201 HTTP/1.1\r\nHost: questdb\r\nConnection: close\r\n\r\n",
+    )?;
+    let mut status = [0_u8; 12];
+    stream.read_exact(&mut status)?;
+    Ok(status == *b"HTTP/1.1 200")
 }
 
 fn identity(path: &Path) -> Option<(u64, u64)> {
@@ -393,8 +455,41 @@ fn forget_staged(root: &Path) {
     let _ = fs::remove_file(root.join(STAGED_APP));
 }
 
-/// Leave a good build installed, and running unless it cannot start.
+/// Leave a good build installed and running, over a database that answers.
 pub(super) fn restore(root: &Path, host: &impl Host) -> Result<Outcome> {
+    with_database(host, restore_build(root, host)?)
+}
+
+/// The failed deploy may have broken the database, not only the app. Start it
+/// once when it does not answer. A running app over a dead database is an
+/// error, so the phone message does not say an earlier version is running.
+/// An app still starting keeps its answer: it must not be read as down.
+///
+/// Honest limit: the compose file and `.env` of the failed deploy stay as
+/// they are; a container that starts from them is used.
+fn with_database(host: &impl Host, outcome: Outcome) -> Result<Outcome> {
+    if host.database_up() {
+        return Ok(outcome);
+    }
+    eprintln!("DEPLOY_RESTORE: the database does not answer; starting it");
+    host.start_database();
+    for _ in 0..DATABASE_POLLS {
+        if host.database_up() {
+            eprintln!("DEPLOY_RESTORE: the database answers again");
+            return Ok(outcome);
+        }
+        host.pause();
+    }
+    let reason = failure("the earlier build is back but the DATABASE is DOWN");
+    if outcome == Outcome::Starting {
+        eprintln!("{reason}");
+        return Ok(outcome);
+    }
+    Err(reason)
+}
+
+/// Leave a good build installed, and running unless it cannot start.
+fn restore_build(root: &Path, host: &impl Host) -> Result<Outcome> {
     // An unreadable state reads as "not running": the files still go back.
     let unit = host.show().unwrap_or_default();
     let running = host.exe(unit.main_pid);
@@ -409,10 +504,13 @@ pub(super) fn restore(root: &Path, host: &impl Host) -> Result<Outcome> {
             // The process keeps running either way.
             let _ = host.systemctl(&["daemon-reload"]);
         }
-        eprintln!(
-            "DEPLOY_RESTORE: the new build never started; {count} file(s) put back, the \
-             earlier build was not interrupted ({})",
-            unit.active
+        say(
+            root,
+            &format!(
+                "DEPLOY_RESTORE: the new build never started; {count} file(s) put back, the \
+                 earlier build was not interrupted ({})",
+                unit.active
+            ),
         );
         return Ok(if unit.active == "active" {
             Outcome::Running
@@ -422,36 +520,48 @@ pub(super) fn restore(root: &Path, host: &impl Host) -> Result<Outcome> {
     }
     let snapshot = match load(root, LAST_GOOD) {
         Ok(snapshot) => {
-            eprintln!("DEPLOY_RESTORE: putting back the last build proven healthy");
+            say(
+                root,
+                "DEPLOY_RESTORE: putting back the last build proven healthy",
+            );
             snapshot
         }
         Err(reason) => {
-            eprintln!(
-                "{reason} (last good build); putting back the build installed before this \
-                 deploy, which was NOT proven healthy"
+            say(
+                root,
+                &format!(
+                    "{reason} (last good build); putting back the build installed before this \
+                     deploy, which was NOT proven healthy"
+                ),
             );
             load(root, PREVIOUS)?
         }
     };
     let count = put_back(root, &snapshot)?;
     forget_staged(root);
-    eprintln!(
-        "DEPLOY_RESTORE: {count} file(s) put back from {}",
-        snapshot.directory.display()
+    say(
+        root,
+        &format!(
+            "DEPLOY_RESTORE: {count} file(s) put back from {}",
+            snapshot.directory.display()
+        ),
     );
     if count == 0 && unit.active == "active" && running.is_some() {
-        eprintln!("DEPLOY_RESTORE: the app already runs that build; it is not restarted");
-        return wait_until_steady(host);
+        say(
+            root,
+            "DEPLOY_RESTORE: the app already runs that build; it is not restarted",
+        );
+        return wait_until_steady(root, host);
     }
     // Best effort: the good binary under the old unit beats no app.
     let _ = host.systemctl(&["daemon-reload"]);
     // A crash-looped unit is refused by a plain restart until this clears it.
     let _ = host.systemctl(&["reset-failed", UNIT]);
     host.systemctl(&["restart", "--no-block", UNIT])?;
-    wait_until_steady(host)
+    wait_until_steady(root, host)
 }
 
-fn wait_until_steady(host: &impl Host) -> Result<Outcome> {
+fn wait_until_steady(root: &Path, host: &impl Host) -> Result<Outcome> {
     let (mut up, mut down) = (0, 0);
     let mut baseline = None;
     let mut crashed = false;
@@ -467,7 +577,7 @@ fn wait_until_steady(host: &impl Host) -> Result<Outcome> {
             _ => (0, 0),
         };
         if up == STEADY_POLLS {
-            eprintln!("DEPLOY_RESTORE: the restored build is running");
+            say(root, "DEPLOY_RESTORE: the restored build is running");
             return Ok(Outcome::Running);
         }
         if down == STEADY_POLLS {
@@ -475,7 +585,10 @@ fn wait_until_steady(host: &impl Host) -> Result<Outcome> {
         }
     }
     if last.booting() && !crashed {
-        eprintln!("DEPLOY_RESTORE: the restored build is still starting after 10 minutes");
+        say(
+            root,
+            "DEPLOY_RESTORE: the restored build is still starting after 10 minutes",
+        );
         return Ok(Outcome::Starting);
     }
     Err(failure(
@@ -503,6 +616,8 @@ mod tests {
         running: Cell<Option<(u64, u64)>>,
         uptime: Cell<u64>,
         calls: RefCell<Vec<String>>,
+        /// Database checks that still fail; each check uses one up.
+        database_down: Cell<u32>,
     }
     impl Host for TestBox {
         fn show(&self) -> Result<UnitState> {
@@ -523,6 +638,14 @@ mod tests {
             Some(self.uptime.get())
         }
         fn pause(&self) {}
+        fn database_up(&self) -> bool {
+            let left = self.database_down.get();
+            self.database_down.set(left.saturating_sub(1));
+            left == 0
+        }
+        fn start_database(&self) {
+            self.calls.borrow_mut().push("start database".to_string());
+        }
     }
     impl Drop for TestBox {
         fn drop(&mut self) {
@@ -559,6 +682,7 @@ mod tests {
                 running: Cell::new(None),
                 uptime: Cell::new(100_000),
                 calls: RefCell::new(Vec::new()),
+                database_down: Cell::new(0),
             };
             host.write("tool", "restore tool");
             host
@@ -622,6 +746,29 @@ mod tests {
     }
 
     #[test]
+    fn test_finished_well_within_tells_success_failure_and_a_hang_apart() {
+        let git = |args: &[&str]| {
+            let mut c = Command::new("git");
+            c.args(args).stdout(std::process::Stdio::null());
+            c.stderr(std::process::Stdio::null());
+            c
+        };
+        let long = Duration::from_secs(30);
+        assert!(finished_well_within(git(&["--version"]), long));
+        assert!(!finished_well_within(git(&["no-such-command"]), long));
+        assert!(!finished_well_within(
+            Command::new("/opt/tickvault/bin/tickvault-host"),
+            Duration::ZERO
+        ));
+        // `git hash-object --stdin` waits for its input, which never ends here.
+        let mut hang = git(&["hash-object", "--stdin"]);
+        let (reader, writer) = std::io::pipe().expect("pipe");
+        hang.stdin(reader);
+        assert!(!finished_well_within(hang, Duration::from_millis(300)));
+        drop(writer);
+    }
+
+    #[test]
     fn test_regression_failed_build_is_replaced_by_the_proven_binary_config_and_units() {
         let host = TestBox::new();
         host.install("A");
@@ -630,8 +777,15 @@ mod tests {
         host.swap_in("B");
         host.write("opt/tickvault/bin/tv-movers", "kept: A had none");
         host.script(steady("active", "running"));
+        let log = "opt/tickvault/data/logs/machine/app.2026-12-24-16";
+        fs::create_dir_all(host.root.join(log).parent().unwrap()).unwrap();
+        host.write(log, "");
         assert_eq!(restore(&host.root, &host), Ok(Outcome::Running));
         assert_eq!(host.installed(), all("A"));
+        // What happened is kept in the app log, not only in SSM's cut output.
+        let kept = host.read(log);
+        assert!(kept.contains("putting back the last build proven healthy"));
+        assert!(kept.contains("the restored build is running"), "{kept}");
         assert_eq!(
             *host.calls.borrow(),
             [
@@ -855,6 +1009,71 @@ mod tests {
             ]),
             Ok(Outcome::Running)
         );
+    }
+
+    /// The new build broke the database: the earlier app is up, and that is
+    /// not "running" until the database answers.
+    #[test]
+    fn test_restore_does_not_call_an_app_over_a_dead_database_running() {
+        for (down, answer) in [
+            (0, Some(Outcome::Running)),
+            // Fails the check, then the start brings it up a few polls later.
+            (4, Some(Outcome::Running)),
+            // The start fails too.
+            (u32::MAX, None),
+        ] {
+            let host = TestBox::new();
+            host.install("A");
+            host.run_installed(PROVEN_SECS);
+            host.preserve();
+            host.swap_in("B");
+            host.script(steady("active", "running"));
+            host.database_down.set(down);
+            let result = restore(&host.root, &host);
+            match answer {
+                Some(outcome) => assert_eq!(result, Ok(outcome)),
+                None => assert!(result.unwrap_err().contains("DATABASE is DOWN")),
+            }
+            assert_eq!(host.installed(), all("A"), "the app is put back either way");
+            let starts = host
+                .calls
+                .borrow()
+                .iter()
+                .filter(|c| *c == "start database")
+                .count();
+            assert_eq!(starts, usize::from(down > 0), "started once at most");
+        }
+        // Still starting stays "still starting", so nothing stops it.
+        let host = TestBox::new();
+        host.database_down.set(u32::MAX);
+        assert_eq!(
+            with_database(&host, Outcome::Starting),
+            Ok(Outcome::Starting)
+        );
+    }
+
+    #[test]
+    fn test_answers_needs_a_200_from_the_database() {
+        for (reply, up) in [
+            ("HTTP/1.1 200 OK\r\n\r\n", true),
+            ("HTTP/1.1 500 Internal\r\n\r\n", false),
+        ] {
+            let server = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let address = server.local_addr().unwrap();
+            let served = std::thread::spawn(move || {
+                let (mut stream, _) = server.accept().unwrap();
+                let mut request = [0_u8; 512];
+                let _ = stream.read(&mut request).unwrap();
+                stream.write_all(reply.as_bytes()).unwrap();
+            });
+            assert_eq!(answers(address).unwrap(), up);
+            served.join().unwrap();
+        }
+        // Nobody listens any more.
+        let closed = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = closed.local_addr().unwrap();
+        drop(closed);
+        assert!(answers(address).is_err());
     }
 
     #[test]

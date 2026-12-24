@@ -166,7 +166,7 @@ pub async fn handle(event: Value) -> Result<Value, Error> {
                 tracing::error!(
                     code = "LAMBDA-AWS-02",
                     alarm = %alarm_name,
-                    error = %err,
+                    error = %crate::clients::aws_error_text(&err),
                     "could not reset the alarm to OK before arming it — arming anyway. \
                      The cost of proceeding is one possible stale page; the cost of \
                      returning here is an alarm that stays disabled all session."

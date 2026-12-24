@@ -34,8 +34,8 @@ use tickvault_trading::risk::types::RiskCheck;
 use tokio::sync::MutexGuard;
 use tracing::{error, info, warn};
 
-use super::{BookState, RuntimeCtx, apply_fill, synthesize_paper_fill};
-use crate::live_fill::chain::{PaperCmd, PaperExecution};
+use super::{BookState, LegPnlKind, RuntimeCtx, apply_fill, emit_leg_pnl, synthesize_paper_fill};
+use crate::live_fill::chain::{PaperCmd, PaperExecution, PositionReport};
 use crate::live_fill::paper_rows::{self, clamp_exit};
 use tickvault_common::error_code::ErrorCode;
 
@@ -177,6 +177,22 @@ pub(super) async fn handle_live_fill_cmd(
                 && risk.net_lots_for_in_segment(security_id, segment) != 0
             {
                 risk.update_market_price_in_segment(security_id, segment, price);
+                // One profit line a minute per held option, so the day's
+                // deepest loss can be read back later.
+                if risk.last_mark_in_segment(security_id, segment) == Some(price)
+                    && book
+                        .held
+                        .note_price((security_id, segment), chrono::Utc::now().timestamp())
+                {
+                    emit_leg_pnl(
+                        ctx.leg_pnl_tx.as_ref(),
+                        risk,
+                        security_id,
+                        segment.binary_code(),
+                        LegPnlKind::Mark,
+                        price,
+                    );
+                }
                 risk.evaluate_daily_loss_halt();
             }
             false
@@ -241,7 +257,7 @@ pub(super) const LIVE_FILL_EXIT_RETRY_CAPACITY: usize =
 /// Reject row: one hour, the per-hour order budget's window.
 pub(super) const LIVE_FILL_EXIT_RETRY_MAX_ATTEMPTS: u32 = 3_600;
 /// Counter of exit resends (local `/metrics` only).
-pub(super) const LIVE_FILL_EXIT_RETRIES_COUNTER: &str = "tv_live_fill_exit_retries_total";
+pub(crate) const LIVE_FILL_EXIT_RETRIES_COUNTER: &str = "tv_live_fill_exit_retries_total";
 
 /// What one place attempt came to.
 #[derive(Debug, PartialEq, Eq)]
@@ -358,7 +374,7 @@ fn place_refusal_rolls_over(err: &OmsError) -> bool {
 
 /// Counter: position reports the chain's channel had no room for (local
 /// `/metrics` only; LF-9 finding 2).
-pub(super) const POSITION_REPORTS_DROPPED: &str = "tv_live_fill_position_reports_dropped_total";
+pub(crate) const POSITION_REPORTS_DROPPED: &str = "tv_live_fill_position_reports_dropped_total";
 
 /// Tells the chain what the paper book holds for `x`'s instrument now that
 /// `x` (as the chain sent it) is booked, refused or given up (LF-9 finding
@@ -381,6 +397,88 @@ fn report_position(risk: &RiskEngine, ctx: &RuntimeCtx, x: &PaperExecution) {
              reset (paper only, no order is placed)"
         );
         metrics::counter!(POSITION_REPORTS_DROPPED).increment(1);
+    }
+}
+
+/// Tells the chain every position read back after a restart, once, before any
+/// command: without it the chain thinks it holds nothing, so it sends no
+/// prices for them and refuses to sell them. `expected_shares` is 0: no
+/// Execute of the chain's stands behind it. O(open positions), cold.
+pub(super) fn report_restored_positions(risk: &RiskEngine, ctx: &RuntimeCtx) {
+    let Some(tx) = ctx.live_fill_positions.as_ref() else {
+        return;
+    };
+    for (security_id, segment) in risk.open_position_keys() {
+        let Some(pos) = risk.position_in_segment(security_id, segment) else {
+            continue;
+        };
+        let report = PositionReport {
+            security_id,
+            segment: segment.binary_code(),
+            expected_shares: 0,
+            runtime_net_shares: i64::from(pos.net_lots)
+                .saturating_mul(i64::from(pos.lot_size.max(1))),
+        };
+        if tx.try_send(report).is_err() {
+            warn!(
+                code = ErrorCode::OrderReady01GateRefused.code_str(),
+                source = "live_fill_position_report_dropped",
+                security_id,
+                "live paper fill chain: a restored position could not be reported; the chain \
+                 sends no price for it and new paper entries stay refused (paper only)"
+            );
+            metrics::counter!(POSITION_REPORTS_DROPPED).increment(1);
+        }
+    }
+}
+
+/// How long the shutdown waits for the chain's last commands. The chain
+/// thread wakes at least every 5 ms, so this is only reached when it is stuck.
+const SHUTDOWN_DRAIN_MS: u64 = 500;
+
+/// A clean stop: books the commands the chain already sent, until its channel
+/// closes or [`SHUTDOWN_DRAIN_MS`] passes, then writes a Reject row for every
+/// exit still waiting. Nothing to do without a chain. Cold, once.
+pub(super) async fn drain_at_shutdown(
+    rx: &mut Option<MutexGuard<'_, FrameRingReceiver<PaperCmd>>>,
+    oms: &mut OrderManagementSystem,
+    risk: &mut RiskEngine,
+    book: &mut BookState,
+    ctx: &RuntimeCtx,
+) {
+    if rx.is_none() {
+        return;
+    }
+    let drain = async {
+        while let Some(cmd) = recv_live_fill(rx).await {
+            handle_live_fill_cmd(oms, risk, book, ctx, cmd).await;
+        }
+    };
+    let wait = std::time::Duration::from_millis(SHUTDOWN_DRAIN_MS);
+    if tokio::time::timeout(wait, drain).await.is_err() {
+        warn!(
+            code = ErrorCode::OrderReady01GateRefused.code_str(),
+            source = "live_fill_shutdown_drain_timeout",
+            "live paper fill chain: it had not stopped when the order runtime did; paper \
+             commands it sends after this are not booked (paper only)"
+        );
+    }
+    refuse_waiting_exits(book, ctx, "process_shutdown");
+}
+
+/// Writes one Reject row per exit still waiting for the order gates and
+/// empties the queue: at the daily reset and at a clean stop, where they
+/// would otherwise vanish. O(waiting), cold.
+pub(super) fn refuse_waiting_exits(book: &mut BookState, ctx: &RuntimeCtx, why: &str) {
+    for r in book.live_fill_exit_retry.drain(..) {
+        let mut seq = r.x.next_seq;
+        emit(
+            ctx,
+            &r.x.base,
+            LiveOrderEventKind::Reject,
+            &mut seq,
+            |row| paper_rows::fill_reject(row, &r.x, format!("{};{why}", r.last_err)),
+        );
     }
 }
 
@@ -1939,6 +2037,128 @@ mod tests {
             v.push((r.event, r.seq, r.reason));
         }
         v
+    }
+
+    /// A restart with a position open: the chain is told what is held, a
+    /// price moves its profit, and an exit closes it.
+    #[tokio::test]
+    async fn test_regression_report_restored_positions_then_a_mark_and_an_exit_work() {
+        let seg = ExchangeSegment::NseEquity;
+        let mut before = RiskEngine::new(2.0, 100, 1_000_000.0);
+        before.record_fill_in_segment(2885, seg, 10, 100.0, 1);
+        before.record_fill_in_segment(9, seg, 1, 100.0, 1);
+        before.record_fill_in_segment(9, seg, -1, 100.0, 1);
+        let mut risk = RiskEngine::new(2.0, 100, 1_000_000.0);
+        risk.restore_safety_state(&before.snapshot_safety_state())
+            .expect("restores");
+
+        let (tx, _rx) = mpsc::channel(64);
+        let mut ctx = ctx(tx);
+        let (pos_tx, mut pos_rx) =
+            tickvault_core::websocket::frame_ring::frame_ring::<PositionReport>(8);
+        pos_rx.set_busy_polling(true);
+        ctx.live_fill_positions = Some(pos_tx);
+        report_restored_positions(&risk, &ctx);
+        let r = pos_rx.try_recv().expect("the open position is reported");
+        assert_eq!((r.security_id, r.segment), (2885, seg.binary_code()));
+        assert_eq!((r.expected_shares, r.runtime_net_shares), (0, 10));
+        assert!(pos_rx.try_recv().is_none(), "a flat one is not");
+
+        let mut oms = oms();
+        let mut book = BookState::new();
+        let mark = PaperCmd::Mark {
+            security_id: 2885,
+            segment: seg,
+            price: 95.0,
+        };
+        handle_live_fill_cmd(&mut oms, &mut risk, &mut book, &ctx, mark).await;
+        assert!((risk.total_unrealized_pnl() + 50.0).abs() < 1e-9);
+        let mut sell = execution(10, 10);
+        sell.side = Side::Sell;
+        sell.exit = true;
+        let sell = PaperCmd::Execute(Box::new(sell));
+        handle_live_fill_cmd(&mut oms, &mut risk, &mut book, &ctx, sell).await;
+        assert_eq!(risk.net_lots_for_in_segment(2885, seg), 0);
+    }
+
+    /// The price of a held option leaves a profit line, about one a minute
+    /// however many prices come.
+    #[tokio::test]
+    async fn test_regression_a_mark_writes_a_profit_line_at_most_once_a_minute() {
+        let (tx, _rx) = mpsc::channel(8);
+        let (pnl_tx, mut pnl_rx) = mpsc::channel(64);
+        let mut ctx = ctx(tx);
+        ctx.leg_pnl_tx = Some(pnl_tx);
+        let seg = ExchangeSegment::NseFno;
+        let mut risk = RiskEngine::new(2.0, 100, 1_000_000.0);
+        risk.record_fill_in_segment(7, seg, 1, 100.0, 75);
+        let mut oms = oms();
+        let mut book = BookState::new();
+        for i in 0..20 {
+            let mark = PaperCmd::Mark {
+                security_id: 7,
+                segment: seg,
+                price: 99.0 - f64::from(i),
+            };
+            handle_live_fill_cmd(&mut oms, &mut risk, &mut book, &ctx, mark).await;
+        }
+        let first = pnl_rx.try_recv().expect("one line");
+        assert_eq!((first.sid, first.event_kind), (7, LegPnlKind::Mark));
+        assert!((first.unrealized_pnl + 75.0).abs() < 1e-9, "{first:?}");
+        let mut more = 0;
+        while pnl_rx.try_recv().is_ok() {
+            more += 1;
+        }
+        // Zero, or one when the clock's minute turned during the loop.
+        assert!(more <= 1, "{more}");
+    }
+
+    /// A clean stop books what the chain already sent and writes down every
+    /// exit still waiting, instead of losing both.
+    #[tokio::test]
+    async fn test_regression_drain_at_shutdown_books_and_refuse_waiting_exits_writes_rows() {
+        let (tx, mut rx) = mpsc::channel(64);
+        let ctx = ctx(tx);
+        let mut oms = oms();
+        let mut risk = RiskEngine::new(2.0, 100, 1_000_000.0);
+        let mut book = BookState::new();
+        let mut waiting = execution(5, 5);
+        waiting.security_id = 77;
+        waiting.exit = true;
+        book.live_fill_exit_retry.push(ExitRetry::new(
+            Box::new(waiting),
+            "place_refused:rate".to_owned(),
+        ));
+        let (cmd_tx, cmd_rx) = tickvault_core::websocket::frame_ring::frame_ring::<PaperCmd>(4);
+        assert!(
+            cmd_tx
+                .try_send(PaperCmd::Execute(Box::new(execution(10, 10))))
+                .is_ok()
+        );
+        drop(cmd_tx);
+        let shared = tokio::sync::Mutex::new(cmd_rx);
+        let mut held = Some(shared.lock().await);
+        drain_at_shutdown(&mut held, &mut oms, &mut risk, &mut book, &ctx).await;
+        assert_eq!(
+            risk.net_lots_for_in_segment(2885, ExchangeSegment::NseEquity),
+            10
+        );
+        assert!(book.live_fill_exit_retry.is_empty());
+        let rows = drain_any(&mut rx);
+        assert!(
+            rows.iter().any(|r| r.0 == LiveOrderEventKind::Fill),
+            "{rows:?}"
+        );
+        assert_eq!(
+            rows.last().map(|r| (r.0, r.2.as_deref())),
+            Some((
+                LiveOrderEventKind::Reject,
+                Some("place_refused:rate;process_shutdown")
+            )),
+            "{rows:?}"
+        );
+        // Without a chain there is nothing to wait for.
+        drain_at_shutdown(&mut None, &mut oms, &mut risk, &mut book, &ctx).await;
     }
 
     #[test]

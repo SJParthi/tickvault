@@ -449,7 +449,8 @@ pub fn build_ws_events_day_sql(target_ist_day: u64) -> String {
     format!(
         "select cast(ts as long), feed, ws_type, connection_index, event_kind, \
          source, dhan_code, down_secs, market_hours, attempts, reason \
-         from ws_event_audit where ts >= {start} and ts < {end} order by ts"
+         from ws_event_audit where ts >= {start} and ts < {end} and {} order by ts",
+        crate::ws_audit_consumer::held_set::NOT_A_CONTRACT_ROW_SQL
     )
 }
 
@@ -1192,7 +1193,8 @@ fn fold_outage_continuations(rows: &mut [WsAuditEventLite]) {
         let row = &rows[idx];
         let key = (row.feed.clone(), row.ws_type.clone(), row.connection_index);
         match row.event_kind.as_str() {
-            crate::ws_connection_rollup::EVENT_KIND_DISCONNECTED => {
+            crate::ws_connection_rollup::EVENT_KIND_DISCONNECTED
+            | crate::ws_connection_rollup::EVENT_KIND_DISCONNECTED_OFF_HOURS => {
                 open.insert(key, idx);
             }
             EVENT_KIND_OUTAGE_CONTINUED => {
@@ -4377,6 +4379,10 @@ mod tests {
         assert!(ws.contains(&format!("ts < {end}")), "{ws}");
         assert!(ws.contains("order by ts"), "{ws}");
         assert!(
+            ws.contains("event_kind not in ('contract_subscribed'"),
+            "thousands of per-contract rows must stay out of the day read: {ws}"
+        );
+        assert!(
             !ws.contains(&nanos_start.to_string()),
             "NANOS literal must never reach the SQL (matches zero rows): {ws}"
         );
@@ -4571,6 +4577,26 @@ mod tests {
                 // The drop after the reconnect is a second outage.
                 (0, 1_784_000_090_000_000, -1, true),
             ]
+        );
+    }
+
+    /// The order-update line opens an outage off-hours with its own kind; its
+    /// failed tries must fold into that row, not become a drop of their own.
+    #[test]
+    fn test_regression_off_hours_order_outage_with_failed_tries_is_one_episode() {
+        let body = r#"{"columns":[],"dataset":[
+            [1784000000000000, "dhan", "order_update", 0, "disconnected_off_hours", "x", -1, 0, false, 1],
+            [1784000001000000, "dhan", "order_update", 0, "outage_continued", "x", -1, 0, false, 2],
+            [1784000002000000, "dhan", "order_update", 0, "outage_continued", "x", -1, 0, false, 3]
+        ]}"#;
+        let rows = parse_ws_events(body).expect("parse");
+        let kinds: Vec<Option<&'static str>> = rows
+            .iter()
+            .map(|r| episode_kind_for_event(&r.event_kind, &r.source))
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![Some(EPISODE_KIND_OFF_HOURS_DISCONNECT), None, None]
         );
     }
 

@@ -387,7 +387,7 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use tickvault_storage::s3_cold::S3ObjectMeta;
+    use tickvault_storage::s3_cold::{ColdObjectBody, S3ObjectMeta};
 
     const DAY: &str = "2026-11-12";
 
@@ -439,6 +439,14 @@ mod tests {
             }
             objects.insert(key.to_string(), (body.len() as u64, sha256_b64.to_string()));
             Ok(())
+        }
+
+        async fn get_object_bytes(
+            &self,
+            _key: &str,
+            _max_bytes: u64,
+        ) -> anyhow::Result<ColdObjectBody> {
+            anyhow::bail!("these files are stored as they are and never read back")
         }
     }
 

@@ -115,6 +115,11 @@ use crate::ilp_table_gate::GatedTable;
 #[path = "tick_stage_raw.rs"]
 pub(crate) mod raw;
 
+/// The raw-only decision and the offline capture writer (Quote 68 step 5); a
+/// child module so it shares this module's private fields.
+#[path = "tick_raw_only.rs"]
+mod raw_only_rows;
+
 // ---------------------------------------------------------------------------
 // Table + key contract
 // ---------------------------------------------------------------------------
@@ -3870,6 +3875,7 @@ impl TickWriter {
             // here, in the writer's encoder (the sender speaks that one).
             encode_buf: presized_row_buffer(self.encoder),
             table_gate: self.table_gate,
+            raw_only: crate::raw_only::RawOnlyGate::PRODUCTION,
         };
         self.offload = Some(tx);
         (self, sink, rx)
@@ -5316,6 +5322,9 @@ pub struct TickWriterSink {
     encode_buf: TickRowBuffer,
     /// The producer's live table gate, copied at the split (B1).
     table_gate: fn(&[crate::ilp_table_gate::GatedTable]) -> bool,
+    /// Quote 68 step 5: whether a batch's `tick_quotes` rows stay in the raw
+    /// recording only. Always the production gate outside this crate's tests.
+    raw_only: crate::raw_only::RawOnlyGate,
 }
 
 impl TickWriterSink {
@@ -5330,7 +5339,16 @@ impl TickWriterSink {
     /// one-command recovery), so an operator sees no difference between a
     /// synchronous and an offloaded rescue.
     pub fn write(&mut self, batch: &mut FlushBatch) -> usize {
-        let landed = self.write_inner(batch);
+        // Quote 68 step 5: `0` unless `tick_quotes` is kept in the raw
+        // recording only and the log provably holds this batch's frames.
+        let kept_in_raw = self.quotes_kept_in_raw(batch);
+        let quotes_only = batch.rows == kept_in_raw;
+        let mut landed = self.write_inner(batch, kept_in_raw > 0);
+        if landed > 0 || quotes_only {
+            // Safely kept, so a quotes-only batch never reads as a failed
+            // write; a batch whose other rows failed still reports 0.
+            landed = landed.saturating_add(kept_in_raw);
+        }
         // The batch is DONE — landed or rescued — whatever the outcome. This
         // is what the replay confirm waits on, and the watermark file is
         // refreshed from here at most once a second, off the drain.
@@ -5376,10 +5394,14 @@ impl TickWriterSink {
         let _dropped_if_refused = spare_return.try_send(spent);
     }
 
-    fn write_inner(&mut self, batch: &mut FlushBatch) -> usize {
+    /// `skip_quotes`: the batch's `tick_quotes` rows stay in the raw
+    /// recording only ([`Self::quotes_kept_in_raw`]); they are neither sent
+    /// nor spilled, and the batch is acknowledged like any other.
+    fn write_inner(&mut self, batch: &mut FlushBatch, skip_quotes: bool) -> usize {
         if batch.rows == 0 {
             return 0;
         }
+        let skipped = move |t: GatedTable| skip_quotes && t == GatedTable::TickQuotes;
         // PF-4 (2026-11-06): the batch is staged rows. Write their ILP text
         // here, on this thread, with the unchanged write functions and the
         // name tables pinned on the drain. A row the encoder refuses is
@@ -5401,7 +5423,7 @@ impl TickWriterSink {
             GatedTable::FeedAuxPackets,
             GatedTable::CasSnapshots,
         ]
-        .map(|t| (t, !keyed(self.table_gate, t)));
+        .map(|t| (t, !skipped(t) && !keyed(self.table_gate, t)));
         let cas_held_aside = main_keyed
             && held
                 .iter()
@@ -5422,14 +5444,19 @@ impl TickWriterSink {
             batch
                 .staged
                 .encode_tables_into(self.feed, &mut self.encode_buf, |t| {
-                    !held.iter().any(|(h, is_held)| *is_held && *h == t)
+                    !skipped(t) && !held.iter().any(|(h, is_held)| *is_held && *h == t)
                 })
+        } else if skip_quotes {
+            batch
+                .staged
+                .encode_tables_into(self.feed, &mut self.encode_buf, |t| !skipped(t))
         } else {
             batch.staged.encode_into(self.feed, &mut self.encode_buf)
         };
         if batch.rows == 0 {
             // Every row refused, each already counted and marked unapplied:
             // the batch is done, exactly as an append failure on the drain was.
+            // (Or every row was a `tick_quotes` row the raw recording holds.)
             crate::wal_applied_watermark::applied_watermark().note_ticks_acked(batch.max_seq);
             return 0;
         }
@@ -9963,6 +9990,10 @@ mod tick_stage_reuse_tests;
 #[cfg(test)]
 #[path = "tick_questdb_down_chaos_tests.rs"]
 mod tick_questdb_down_chaos_tests;
+
+#[cfg(test)]
+#[path = "raw_only_sink_tests.rs"]
+mod raw_only_sink_tests;
 
 #[cfg(test)]
 #[path = "tick_torn_spill_line_tests.rs"]

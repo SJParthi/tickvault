@@ -282,11 +282,7 @@ pub async fn health_check(State(state): State<SharedAppState>) -> Json<HealthRes
         } else {
             "invalid"
         },
-        detail: if remaining > 0 {
-            Some(format!("expires in {remaining}s"))
-        } else {
-            None
-        },
+        detail: token_detail(remaining, tickvault_core::auth::data_plan_detail()),
     };
 
     let pipeline = if health.pipeline_reported() {
@@ -346,6 +342,19 @@ pub async fn health_check(State(state): State<SharedAppState>) -> Json<HealthRes
             tick_persistence,
         },
     })
+}
+
+/// The token row's detail: seconds left on the token and the end of the paid
+/// Dhan data plan, "unknown" until Dhan sent one readable date.
+/// `None` when neither is known.
+fn token_detail(remaining_secs: u64, data_plan: Option<String>) -> Option<String> {
+    match (remaining_secs, data_plan) {
+        (0, plan) => plan,
+        (secs, plan) => Some(format!(
+            "expires in {secs}s; {}",
+            plan.as_deref().unwrap_or("Dhan data plan end unknown")
+        )),
+    }
 }
 
 #[cfg(test)]
@@ -424,6 +433,21 @@ mod tests {
 
         assert_eq!(response.status, "degraded");
         assert_eq!(response.subsystems.websocket.status, "disconnected");
+    }
+
+    #[test]
+    fn test_token_detail_shows_the_data_plan_end_or_says_unknown() {
+        let plan = || Some("Dhan data plan ends 2027-01-08 (15 days left)".to_string());
+        assert_eq!(
+            token_detail(120, plan()).as_deref(),
+            Some("expires in 120s; Dhan data plan ends 2027-01-08 (15 days left)")
+        );
+        assert_eq!(
+            token_detail(120, None).as_deref(),
+            Some("expires in 120s; Dhan data plan end unknown")
+        );
+        assert_eq!(token_detail(0, plan()), plan());
+        assert_eq!(token_detail(0, None), None);
     }
 
     #[tokio::test]

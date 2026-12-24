@@ -208,6 +208,11 @@ pub struct DayWork {
     /// and a DUE export never makes the restart wait, so the day's shed
     /// frames are replayed BEFORE the day is sealed, not after.
     pub brutex_export_running: bool,
+    /// Files of the day's raw recording with no verified copy yet, on a day a
+    /// table left rows out of the database (owner Quote 68 step 5; `0` on
+    /// every other day). Holds the box like the other copy work, never the
+    /// evening WAL restart.
+    pub raw_copies_waiting: u64,
 }
 
 impl DayWork {
@@ -218,6 +223,7 @@ impl DayWork {
         self.data_in_database()
             && self.archive_backlog_bytes.is_none()
             && !self.brutex_export_pending
+            && self.raw_copies_waiting == 0
     }
 
     /// [`Self::is_done`] without the archive copy work: the day's data is in
@@ -318,6 +324,11 @@ impl DayWork {
                     " spill_files_held_for_table={}",
                     self.spill_files_held_unensured
                 )
+            } else {
+                String::new()
+            }
+            + &if self.raw_copies_waiting > 0 {
+                format!(" raw_copies={}", self.raw_copies_waiting)
             } else {
                 String::new()
             }
@@ -479,6 +490,14 @@ pub fn measure_day_work(today_ist: chrono::NaiveDate) -> DayWork {
         ),
         brutex_export_pending: crate::brutex_export_boot::export_pending(),
         brutex_export_running: crate::brutex_export_boot::export_running(),
+        raw_copies_waiting: {
+            use tickvault_storage::partition_archive::daily_export as export;
+            let (now_date, now_secs) = export::ist_now();
+            crate::raw_only_boot::copies_waiting(
+                today_ist,
+                export::arrival_open_from(today_ist, now_date, now_secs),
+            )
+        },
     }
 }
 
@@ -505,10 +524,10 @@ pub const DRAIN_HOLD_STALL_SECS: i64 = 3_600;
 /// Tracks whether the day's work is still moving. Pure, O(1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ProgressTracker {
-    /// Marks, spill files, seal files, backlog, WAL segments and archive
-    /// bytes left at the last progress; `u64::MAX` for a part that was
-    /// unknown (or, for the archive bytes, not holding) then.
-    anchor: [u64; 6],
+    /// Marks, spill files, seal files, backlog, WAL segments, archive bytes
+    /// and raw copies left at the last progress; `u64::MAX` for a part that
+    /// was unknown (or, for the archive bytes, not holding) then.
+    anchor: [u64; 7],
     /// Pass rows written as of the last reading.
     pass_rows: u64,
     /// Archive partitions dropped (after a verified copy) as of the last
@@ -557,6 +576,7 @@ impl ProgressTracker {
             work.apply_lag.unwrap_or(u64::MAX),
             work.wal_backlog.unwrap_or(u64::MAX),
             work.archive_backlog_bytes.unwrap_or(u64::MAX),
+            work.raw_copies_waiting,
         ];
         let Some(last) = self.last_progress_unix else {
             self.anchor = parts;
@@ -1031,9 +1051,14 @@ async fn request_evening_restart(
     }
 }
 
-/// One SSM write of the hold, under [`DRAIN_HOLD_PUT_TIMEOUT`].
+/// One SSM write of the hold, under [`DRAIN_HOLD_PUT_TIMEOUT`]. Also used by
+/// `feed_address_proof` for its own small parameter.
 // TEST-EXEMPT: a single AWS SDK call; the value it writes is unit-tested via hold_value, and the decision to write via HoldState::step.
-async fn put_hold(ssm: &aws_sdk_ssm::Client, param: &str, value: &str) -> Result<(), String> {
+pub(crate) async fn put_hold(
+    ssm: &aws_sdk_ssm::Client,
+    param: &str,
+    value: &str,
+) -> Result<(), String> {
     let put = ssm
         .put_parameter()
         .name(param)
@@ -1073,6 +1098,27 @@ mod tests {
         assert!(!work.is_done());
         assert!(work.left_text().ends_with(" brutex_export=pending"));
         assert!(!done_work().left_text().contains("brutex"));
+    }
+
+    /// Quote 68 step 5: a raw recording that is the only copy of some rows
+    /// holds the box until it is copied, never the evening WAL restart; a
+    /// copy that lands is progress, and one that never does still ends with
+    /// the one-hour stall rule.
+    #[test]
+    fn test_raw_copies_waiting_hold_the_box_and_count_as_progress() {
+        let waiting = |n| DayWork {
+            raw_copies_waiting: n,
+            ..done_work()
+        };
+        assert!(!waiting(2).is_done());
+        assert!(waiting(2).data_in_database() && waiting(2).evening_work_done());
+        assert!(waiting(2).left_text().ends_with(" raw_copies=2"));
+        assert!(!done_work().left_text().contains("raw_copies"));
+        let mut t = ProgressTracker::default();
+        assert!(!t.observe(&waiting(2), 0, 0));
+        assert!(!t.observe(&waiting(1), 0, DRAIN_HOLD_STALL_SECS));
+        assert!(!t.observe(&waiting(1), 0, 2 * DRAIN_HOLD_STALL_SECS - 1));
+        assert!(t.observe(&waiting(1), 0, 2 * DRAIN_HOLD_STALL_SECS));
     }
 
     /// ... but never the evening WAL restart, which waits for it instead.

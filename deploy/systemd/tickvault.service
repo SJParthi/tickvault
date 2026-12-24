@@ -17,7 +17,12 @@
 [Unit]
 Description=tickvault — Live F&O Trading System
 Documentation=https://github.com/SJParthi/tickvault
-After=network-online.target docker.service
+# 2026-12-24: also after the CloudWatch agent, which ships our logs. systemd
+# stops units in the reverse order, so at a shutdown the app stops first and the
+# agent is still there for its last lines. Before, both were told to stop at
+# once, and by the next boot the agent follows a newer hourly file. Ordering
+# only: no Wants=, so a missing or broken agent never holds the app back.
+After=network-online.target docker.service amazon-cloudwatch-agent.service
 Wants=network-online.target docker.service
 
 # Crash-loop safety net (interaction-audit MED — "crash-loop hides under a
@@ -563,6 +568,8 @@ PrivateTmp=true
 #   5 + 30 + 75 + 5 + 2 + 10 + 3 + 2 + 10 + 2 = 144s (21s margin inside 165s >= 20s floor).
 #
 # and the timeout stays at 165 = 144 + 21s margin. No drain budget is shrunk.
+# 2026-12-24: SHUTDOWN_LOSS_SAVE_BUDGET_SECS = 1 (what the stop itself lost, saved
+# for the next start; shutdown_loss_carryover.rs) makes it 145s, a 20s margin.
 # OpenTelemetry adds nothing while tracing is off in config/base.toml. The longest
 # `systemctl stop` or `restart` can take up to 165s; the 17:30 stop still ends
 # long before the 17:45 stop-verify.

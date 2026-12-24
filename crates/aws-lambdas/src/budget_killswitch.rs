@@ -33,6 +33,7 @@ use serde_json::{Value, json};
 use tracing::{error, info, warn};
 
 use crate::budget_stop_latch::{billing_month_utc, killswitch_billing_month};
+use crate::clients::aws_error_text;
 
 /// SNS hard subject limit is 100 chars; the legacy runtime truncated at 99.
 pub const SNS_SUBJECT_MAX: usize = 99;
@@ -302,7 +303,7 @@ async fn publish_alert(
         .send()
         .await
         .map_err(|e| {
-            error!(code = "LAMBDA-NOTIFY-01", error = %e, "sns:Publish to operator alerts topic failed");
+            error!(code = "LAMBDA-NOTIFY-01", error = %aws_error_text(&e), "sns:Publish to operator alerts topic failed");
             e
         })?;
     info!(message_id = ?publish.message_id(), "operator alert published");
@@ -393,7 +394,7 @@ async fn run_killswitch(
         .send()
         .await
         .map_err(|e| {
-            error!(code = "LAMBDA-AWS-02", error = %e, "ec2:StopInstances failed — instance may still be running");
+            error!(code = "LAMBDA-AWS-02", error = %aws_error_text(&e), "ec2:StopInstances failed — instance may still be running");
             e
         })?;
     let state_changes: Vec<StateTransition> = stop_result
@@ -434,7 +435,7 @@ async fn run_killswitch(
         Ok(Err(e)) => {
             // The full SDK error goes to the log only; the page names the
             // outcome, never AWS internals.
-            error!(code = "LAMBDA-AWS-02", error = %e, param = %latch_param, "ssm:PutParameter for the budget-stop latch failed");
+            error!(code = "LAMBDA-AWS-02", error = %aws_error_text(&e), param = %latch_param, "ssm:PutParameter for the budget-stop latch failed");
             latch_note(Err("SSM refused the write; see the Lambda log"))
         }
         Err(_) => {
@@ -814,6 +815,31 @@ mod tests {
         let (out, ops, _) = run_at(TOPIC, &event, now, vec!["Publish"]).await;
         assert!(out.is_err());
         assert_eq!(ops, vec!["Publish"]);
+    }
+
+    /// 2026-12-24: a refused emergency stop logged only "service error".
+    #[tokio::test]
+    async fn test_regression_a_refused_stop_logs_the_aws_reason() {
+        let captured = crate::test_support::Captured::default();
+        let writer = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(move || writer.clone())
+            .finish();
+        let _scope = tracing::subscriber::set_default(subscriber);
+        let event = notice("2026-12-27T08:59:00.000Z");
+        let (out, ops, _) =
+            run_at(TOPIC, &event, utc(2026, 12, 27, 9), vec!["StopInstances"]).await;
+        assert!(out.is_err());
+        assert_eq!(ops, vec!["StopInstances"]);
+        let log = captured.text();
+        let line = log
+            .lines()
+            .find(|l| l.contains("ec2:StopInstances failed"))
+            .expect("the failure is logged");
+        assert!(line.contains("UnauthorizedOperation"), "{line}");
+        assert!(line.contains("loopback refusal"), "{line}");
     }
 
     #[test]

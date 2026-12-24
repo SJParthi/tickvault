@@ -139,6 +139,12 @@ named in the Telegram summary, incl. the BLIND wording, never a finding).
    names the feed, the verified date, per-category counts, and ≤10 sample
    finding lines (symbol-free: security_id + segment + tf + bucket + field
    + stored vs recomputed).
+   *(2026-12-24: every run also saves one row, `category = 'run_summary'`,
+   with `run_status`, `instruments`, `buckets_compared` and `findings`. "Was
+   this day checked, and was it clean?" is `select trading_date_ist,
+   run_status, buckets_compared, findings from tf_consistency_audit where
+   category = 'run_summary' order by 1 desc`; no such row for a trading day
+   from that date on means nobody checked it.)*
 2. `mcp__tickvault-logs__questdb_sql "select category, tf, count(*) from
    tf_consistency_audit where trading_date_ist = '<date>' and feed =
    '<feed>' group by category, tf order by 3 desc"` — which TF/category
@@ -216,6 +222,7 @@ repairs the day once the cause is fixed; the operator inspects first).
 | `oversize` | an /exec response exceeded the 8 MiB `TF_VERIFY_MAX_RESPONSE_BYTES` cap — refused on the DECLARED Content-Length BEFORE the body is read at all (refuter round 2), and again post-read BEFORE the JSON parse |
 | `truncated` | a query returned MORE rows than its cap (500 1m / 2,000 TF-union / 3,000 discovery — each query fetches cap + 1 rows per the 2026-07-18 LIMIT+1 probe convention, so an exactly-cap dataset is a legitimately COMPLETE result and only `len > cap` flags) — a truncated compare is NEVER trusted; the SID/pass reads degraded. *(2026-07-18 note: previously the queries fetched exactly `LIMIT cap` and refused at `len >= cap` — a zero-headroom false-PARTIAL on any legitimate exactly-cap day; unified to the #1630 spot_crossverify / market_ram_store probe shape, ratcheted by `crates/app/tests/truncation_probe_convention_guard.rs`.)* |
 | `flush_failed` | the audit ILP-over-HTTP flush was refused by the per-request server ACK — pending rows DISCARDED (poisoned-buffer defense, `tv_tf_verify_audit_rows_discarded_total`) |
+| `run_row_failed` | (2026-12-24) the run finished but its own `run_summary` row was refused three times; the verdict stands, the table cannot say the day was checked |
 | `source_without_candles` | (2026-07-16, HIGH-3) candle discovery came back EMPTY for a (feed, day) while `spot_1m_rest` carries rows for the SAME window — the bar-fold (the sole candles_* author) derived nothing; the pass classifies Blind, never NoData. Triage: check the fold's `tv_rest_candle_fold_heartbeat_total` liveness + FOLD-01 lines (`rest-candle-fold-error-codes.md`) |
 | `budget_exceeded` | the 900s run budget elapsed between SIDs — remaining instruments skipped, ONE coalesced error |
 

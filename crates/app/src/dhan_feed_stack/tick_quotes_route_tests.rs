@@ -286,3 +286,146 @@ proptest! {
         prop_assert_eq!(&replay[..], &live[from..]);
     }
 }
+
+// Audit 2026-12-24 (item 16): the live walk and the replay walk are two copies
+// of the same steps, so both are fed the same frames here. One difference is
+// kept on purpose: past `MAX_PACKETS_PER_FRAME`, far above any real frame, the
+// live walk gives up and the replay reads on.
+
+/// One piece of a generated frame.
+#[derive(Debug, Clone, Copy)]
+enum Piece {
+    /// A quote whose own length stamp is wrong on `true` (still decoded).
+    Quote(bool),
+    /// An open-interest packet.
+    OpenInterest,
+    /// An unknown code (200..=255) of `len` bytes carrying `stamp`: skipped
+    /// when the stamp lands on a clean header, otherwise the walk gives up.
+    Unknown { code: u8, len: u16, stamp: u16 },
+    /// A quote cut short; it ends the frame, so its missing bytes are never
+    /// read out of the next packet.
+    CutQuote(u16),
+}
+
+fn piece() -> impl Strategy<Value = Piece> {
+    prop_oneof![
+        6 => (0_u8..8).prop_map(|n| Piece::Quote(n == 0)),
+        2 => Just(Piece::OpenInterest),
+        2 => (200_u8..=255, 8_u16..40).prop_map(|(code, len)| Piece::Unknown {
+            code,
+            len,
+            stamp: len,
+        }),
+        1 => (200_u8..=255, 1_u16..40, 0_u16..64)
+            .prop_map(|(code, len, stamp)| Piece::Unknown { code, len, stamp }),
+        1 => (1_u16..50).prop_map(Piece::CutQuote),
+    ]
+}
+
+/// Builds one frame. It always starts with a whole quote, so it can never look
+/// like a depth-socket frame.
+fn mixed_frame(pieces: &[Piece]) -> Vec<u8> {
+    let quote = |i: usize| quote_packet(52_175 + (i as u32 % 3), TEN_AM_IST + 60, 100 + i as u32);
+    let mut out = quote(0);
+    for (i, piece) in pieces.iter().enumerate() {
+        let mut bytes = match *piece {
+            Piece::Quote(bad_stamp) => {
+                let mut p = quote(i + 1);
+                if bad_stamp {
+                    p[1] = 49;
+                }
+                p
+            }
+            Piece::OpenInterest => {
+                let mut p = vec![0_u8; 12];
+                p[0] = 5;
+                p[1] = 12;
+                p[3] = 2;
+                p[4..8].copy_from_slice(&52_175_u32.to_le_bytes());
+                p[8..12].copy_from_slice(&(1_000 + i as u32).to_le_bytes());
+                p
+            }
+            Piece::Unknown { code, len, stamp } => {
+                let mut p = vec![0_u8; usize::from(len)];
+                p[0] = code;
+                if len >= 3 {
+                    p[1..3].copy_from_slice(&stamp.to_le_bytes());
+                }
+                p
+            }
+            Piece::CutQuote(len) => {
+                let mut p = quote(i + 1);
+                p.truncate(usize::from(len));
+                p
+            }
+        };
+        out.append(&mut bytes);
+        if matches!(piece, Piece::CutQuote(_)) {
+            break;
+        }
+    }
+    out
+}
+
+/// What one walk of one frame produced: rows from ticks, unknown packets
+/// skipped, bytes given up, and every row's exact text.
+type Walked = (u64, u64, u64, Vec<u8>);
+
+fn rows_text(ingest: &mut LiveIngest, rx: &std::sync::mpsc::Receiver<FlushBatch>) -> Vec<u8> {
+    let _flushed = ingest.writer.flush();
+    rx.try_iter()
+        .flat_map(|batch| batch.encode_ilp_for_test(Feed::Dhan))
+        .collect()
+}
+
+fn walk_live(bytes: &[u8]) -> Walked {
+    let (mut ingest, rx) = offload_ingest();
+    let at = receipt(60, 250_000_000);
+    let out = drain_main_feed_frame(
+        &mut ingest,
+        &CapturedFrame {
+            seq: frame_seq(1),
+            endpoint: DhanEndpointType::MainFeed,
+            connection_index: 0,
+            received_at: std::time::Instant::now(),
+            received_at_nanos: at,
+            wal_backed: true,
+            bytes: bytes.to_vec().into(),
+        },
+        at,
+        1_000,
+        counters(),
+    );
+    let text = rows_text(&mut ingest, &rx);
+    (out.folded, out.unknown_skipped, out.abandoned_bytes, text)
+}
+
+fn walk_replay(bytes: &[u8]) -> Walked {
+    let (mut ingest, rx) = offload_ingest();
+    let frame = (
+        frame_seq(1),
+        receipt(60, 250_000_000),
+        WalEndpoint::MainFeed,
+        bytes::Bytes::copy_from_slice(bytes),
+    );
+    let out = refold_wal_frames(&mut ingest, &[frame], &[], None);
+    let text = rows_text(&mut ingest, &rx);
+    (out.refolded, out.unknown_skipped, out.abandoned_bytes, text)
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(128))]
+
+    /// The same mixed, junk-filled frame read live and re-read after a restart
+    /// writes the same rows, skips the same packets and gives up at the same
+    /// byte.
+    #[test]
+    fn proptest_live_and_replay_walk_the_same_frame_the_same_way(
+        pieces in proptest::collection::vec(piece(), 0..40),
+    ) {
+        let bytes = mixed_frame(&pieces);
+        let live = walk_live(&bytes);
+        prop_assert!(live.0 > 0, "the leading quote is always read");
+        prop_assert_eq!(walk_replay(&bytes), live);
+    }
+}

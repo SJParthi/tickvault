@@ -25,9 +25,11 @@
 #![cfg_attr(not(test), deny(unused_must_use))]
 #![cfg_attr(not(test), warn(clippy::let_underscore_must_use))]
 
+pub mod address_check;
 pub mod alarm_gate;
 pub mod budget_digest;
 pub mod budget_killswitch;
+pub mod budget_native_stop;
 pub mod budget_spend;
 pub mod budget_stop_latch;
 pub mod clients;

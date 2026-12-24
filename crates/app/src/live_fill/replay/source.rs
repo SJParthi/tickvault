@@ -213,9 +213,11 @@ pub fn select_day_inputs(
     })
 }
 
-/// Reads the main-feed frames of one segment (a `.gz` input is unzipped into
-/// `staging` first and removed after). Returns the read and the segment's
-/// unzipped size in bytes (what was held in memory). O(bytes); memory about
+/// Reads the main-feed frames of one segment (a `.gz` input, packed or plain,
+/// is unzipped into `staging` first and removed after; a packed one somebody
+/// already gunzipped by hand holds no record and is refused by name). Returns
+/// the read and the segment's recorded size in bytes (what was held in
+/// memory, never the packed size). O(bytes); memory about
 /// the segment plus its frames.
 ///
 /// # Errors
@@ -223,6 +225,13 @@ pub fn select_day_inputs(
 pub fn read_main_feed_segment(path: &Path, staging: Option<&Path>) -> Result<(SegmentRead, u64)> {
     let is_gz = path.extension().is_some_and(|e| e == "gz");
     if !is_gz {
+        if tickvault_storage::raw_frame_fetch::is_packed_recording(path)? {
+            anyhow::bail!(
+                "{} is a packed segment that was only gunzipped: give its .gz, or unpack that \
+                 with tv-raw-unpack <in.wal.gz> <out.wal>",
+                path.display()
+            );
+        }
         let bytes = std::fs::metadata(path)
             .with_context(|| format!("stat {}", path.display()))?
             .len();

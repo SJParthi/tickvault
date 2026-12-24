@@ -11,7 +11,9 @@
 > are retained; nothing writes new ones. Content below is historical.
 > **Code (historical):** `cross_verify_1m_boot.rs` (deleted),
 > `feed_parity_1m_audit_persistence.rs` (storage crate — DELETED 2026-07-15).
-> **⚠ 2026-10-30:** the make targets `cross-verify-show` and `cross-verify-now` and the shell script behind them are DELETED (rust-only audit): the feature is retired, nothing writes new files, and nothing reads `TICKVAULT_CROSS_VERIFY_NOW`. Read the kept CSVs with `GET /api/debug/cross-verify/latest` (Rust) or open `data/cross-verify/` directly.
+> **⚠ 2026-10-30:** the make targets `cross-verify-show` and `cross-verify-now` and the shell script behind them are DELETED (rust-only audit): the feature is retired, nothing writes new files, and nothing reads `TICKVAULT_CROSS_VERIFY_NOW`. Read the kept CSVs by opening `data/cross-verify/` directly.
+>
+> **⚠ 2026-12-24:** `GET /api/debug/cross-verify/latest` no longer reads these files. It answers with the newest row of `dhan_live_crossverify_daily`, the check that runs now; where a line below sends you to that link for these CSVs, open the folder instead.
 
 ## TL;DR
 

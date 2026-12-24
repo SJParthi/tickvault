@@ -9,7 +9,12 @@
 //! `disconnected` row now. Every later one, until the socket is subscribed
 //! again, is written as `outage_continued` with the same reason, code and
 //! instrument count, so no attempt disappears from `ws_event_audit`.
+//!
+//! A close caused by a read error names it (`frame_oversize`,
+//! `transport_error`) instead of the plain `disconnected`, so a message
+//! refused for its size can be told from an ordinary hang-up in the table.
 
+use super::{DhanFeedSocket, ReconnectReason};
 use tickvault_common::ws_event_types::WsEventKind;
 
 /// Whether this connection's current outage already has its opening row.
@@ -26,6 +31,20 @@ impl OutageRows {
             WsEventKind::OutageContinued
         } else {
             WsEventKind::Disconnected
+        }
+    }
+
+    /// The reason on the next close row: the socket's own read error when that
+    /// is what closed it, else the reason the supervisor redials for. Audit
+    /// only; nothing decides on it.
+    pub(super) fn close_reason<S: DhanFeedSocket>(
+        &self,
+        redial: ReconnectReason,
+        socket: &S,
+    ) -> &'static str {
+        match (redial, socket.last_close_detail()) {
+            (ReconnectReason::Disconnected, Some(detail)) => detail,
+            _ => redial.as_str(),
         }
     }
 
@@ -63,6 +82,8 @@ mod tests {
         SubscribeFails,
         /// Opens, subscribes, then closes with no code after 200 ms.
         DropsLater,
+        /// As above, closed by a frame over the size cap.
+        OversizeLater,
     }
 
     /// Plays its script one dial at a time; past the end it stays connected.
@@ -77,13 +98,19 @@ mod tests {
             &mut self,
         ) -> impl std::future::Future<Output = Result<(), SocketFailure>> + Send {
             self.current = self.script.pop_front();
-            self.closes_at = matches!(self.current, Some(DialScript::DropsLater))
-                .then(|| tokio::time::Instant::now() + Duration::from_millis(200));
+            self.closes_at = matches!(
+                self.current,
+                Some(DialScript::DropsLater | DialScript::OversizeLater)
+            )
+            .then(|| tokio::time::Instant::now() + Duration::from_millis(200));
             std::future::ready(if matches!(self.current, Some(DialScript::Refused)) {
                 Err(SocketFailure)
             } else {
                 Ok(())
             })
+        }
+        fn last_close_detail(&self) -> Option<&'static str> {
+            matches!(self.current, Some(DialScript::OversizeLater)).then_some("frame_oversize")
         }
         fn write_generation(&self) -> u64 {
             1
@@ -220,6 +247,26 @@ mod tests {
                 (OutageContinued, "subscribe_failed"),
                 (Connected, "subscribe_acked"),
                 // The process stop closes a live socket.
+                (Disconnected, "shutdown"),
+            ]
+        );
+    }
+
+    /// The audit row used to say `disconnected` for a refused oversize frame,
+    /// the same as for an ordinary hang-up.
+    #[tokio::test(start_paused = true)]
+    async fn test_regression_close_reason_names_the_read_error_that_closed_the_socket() {
+        use WsEventKind::{Connected, DialStarted, Disconnected};
+        let rows = rows_of(vec![DialScript::OversizeLater, DialScript::DropsLater]).await;
+        assert_eq!(
+            rows,
+            vec![
+                (DialStarted, "begin_dial"),
+                (Connected, "subscribe_acked"),
+                (Disconnected, "frame_oversize"),
+                (Connected, "subscribe_acked"),
+                (Disconnected, "disconnected"),
+                (Connected, "subscribe_acked"),
                 (Disconnected, "shutdown"),
             ]
         );

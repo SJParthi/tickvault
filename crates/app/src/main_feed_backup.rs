@@ -916,7 +916,11 @@ impl BackupDedup {
 // ---------------------------------------------------------------------------
 
 /// Directory of the persisted set: the one every other daily artifact uses.
-const BACKUP_SET_DIR: &str = "data/instrument-cache";
+pub(crate) const BACKUP_SET_DIR: &str = "data/instrument-cache";
+
+/// Start of the dated copy's name; the date and `.json` follow. One of the
+/// names `dhan_universe` keeps until its cold copy is verified.
+pub(crate) const BACKUP_SET_DATED_PREFIX: &str = "main-feed-backup-set-";
 
 /// The persisted history of publications. One file, rewritten atomically by
 /// each publication; the instant inside each entry says which frames it
@@ -1158,7 +1162,52 @@ pub fn record_backup_set(path: &std::path::Path, set: &PersistedBackupSet) -> st
         }
     };
     history.record(set.clone());
-    write_backup_history(path, &history)
+    write_backup_history(path, &history)?;
+    write_dated_publications(path, &history, set.published_at_nanos);
+    Ok(())
+}
+
+/// The dated copy of one day's publications, beside the live file: kept in the
+/// cold bucket for good by the instrument snapshot pass (Quote 44), so a later
+/// rebuild of the day knows which contracts were carried twice after the live
+/// file has trimmed it (Quote 68 step 5). The next morning's pass copies it,
+/// once and whole, since a day publishes a few times. A failure is logged and
+/// never fails the publication: the replay reads the live file only. Cold.
+fn write_dated_publications(
+    path: &std::path::Path,
+    history: &PersistedBackupHistory,
+    published_at_nanos: i64,
+) {
+    let day = ist_day_of_nanos(published_at_nanos);
+    let Some(date) = u64::try_from(day)
+        .ok()
+        .and_then(|d| chrono::NaiveDate::default().checked_add_days(chrono::Days::new(d)))
+    else {
+        return;
+    };
+    let dated = PersistedBackupHistory {
+        publications: history
+            .publications
+            .iter()
+            .filter(|p| ist_day_of_nanos(p.published_at_nanos) == day)
+            .cloned()
+            .collect(),
+        trimmed_through_day: None,
+    };
+    let to = path.with_file_name(format!(
+        "{BACKUP_SET_DATED_PREFIX}{}.json",
+        date.format("%Y-%m-%d")
+    ));
+    if let Err(err) = write_backup_history(&to, &dated) {
+        tracing::warn!(
+            code = tickvault_common::error_code::ErrorCode::WsGapSubscriptionBatching.code_str(),
+            source = "backup_set_dated_copy",
+            path = %to.display(),
+            %err,
+            "main-feed backup: the dated copy of today's twice-subscribed contracts was not \
+             written; the live set and the crash replay are not affected"
+        );
+    }
 }
 
 /// Reads the persisted history (or an earlier build's single set, as a
@@ -2092,6 +2141,72 @@ mod tests {
         ));
         let path = dir.join("set.json");
         (dir, path)
+    }
+
+    /// Quote 68 step 5: the day's publications also go to a dated file the
+    /// instrument snapshot pass keeps, holding that day only.
+    #[test]
+    fn test_dated_copy_equals_the_live_history() {
+        let dir = std::env::temp_dir().join(format!(
+            "tv-backup-dated-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let path = dir.join(BACKUP_SET_FILE);
+        // 2026-12-28 09:20 IST and the day before.
+        let day = 1_798_429_800_000_000_000_i64;
+        let publication = |at: i64, id: u64| PersistedBackupSet {
+            published_at_nanos: at,
+            process_started_at_nanos: at - 1,
+            contracts: vec![(id, 2)],
+        };
+        let yesterday = publication(day - 86_400_000_000_000, 1);
+        let (first, second) = (publication(day, 2), publication(day + 1, 3));
+        for p in [&yesterday, &first, &second] {
+            record_backup_set(&path, p).expect("recorded");
+        }
+        let read = |name: &str| {
+            read_backup_history(&dir.join(name))
+                .expect("reads")
+                .expect("exists")
+                .publications
+        };
+        assert_eq!(read(BACKUP_SET_FILE).len(), 3);
+        assert_eq!(
+            read("main-feed-backup-set-2026-12-28.json"),
+            vec![first, second]
+        );
+        assert_eq!(
+            read("main-feed-backup-set-2026-12-27.json"),
+            vec![yesterday]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_a_failed_dated_copy_never_blocks_the_publish() {
+        let dir = std::env::temp_dir().join(format!(
+            "tv-backup-dated-fail-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        // A folder where the dated file goes: the write must fail.
+        std::fs::create_dir_all(dir.join("main-feed-backup-set-2026-12-28.json")).expect("block");
+        let set = PersistedBackupSet {
+            published_at_nanos: 1_798_429_800_000_000_000,
+            process_started_at_nanos: 1,
+            contracts: vec![(7, 2)],
+        };
+        let path = dir.join(BACKUP_SET_FILE);
+        record_backup_set(&path, &set).expect("the live file is what matters");
+        assert_eq!(
+            read_backup_history(&path)
+                .expect("reads")
+                .expect("exists")
+                .publications,
+            vec![set]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -31,7 +31,11 @@ use tickvault_common::config::QuestDbConfig;
 use tickvault_common::error_code::ErrorCode;
 use tickvault_common::sanitize::{MAX_AUDIT_STR_LEN, sanitize_ilp_string, sanitize_ilp_symbol};
 
+use crate::audit_spill::{AuditSpill, AuditSpillTable, spill_failed_batch};
 use crate::order_update_events_persistence::log_safe_id;
+
+/// This writer's disk-tier table (2026-12-24).
+const SPILL_TABLE: AuditSpillTable = AuditSpillTable::PositionUpdateEvents;
 
 /// QuestDB table name — one row per received position push event.
 pub const POSITION_UPDATE_EVENTS_TABLE: &str = "position_update_events";
@@ -243,13 +247,20 @@ fn position_update_events_ilp_http_conf(config: &QuestDbConfig) -> String {
 }
 
 /// Lazy ILP-over-HTTP writer for `position_update_events`. Unreachable
-/// QuestDB at construction still builds (rows buffer locally); a failed
-/// flush DISCARDS the pending buffer (poisoned-buffer defense) — the rows
-/// are best-effort forensics; the discard is counted + coded, never silent.
+/// QuestDB at construction still builds (rows buffer locally). A failed
+/// flush writes the pending rows to the disk tier (`audit_spill`, since
+/// 2026-12-24), which replays them once QuestDB answers: the broker never
+/// sends a push record twice. Only when the disk tier refuses the batch are
+/// the rows DISCARDED (poisoned-buffer defense), counted + coded.
 pub struct PositionUpdateEventsWriter {
     sender: Option<Sender>,
     buffer: Buffer,
     pending: usize,
+    /// Buffer length after the last whole row, so a half-appended row never
+    /// reaches the disk tier.
+    committed_len: usize,
+    /// Disk tier for a failed flush; `None` in `for_test`.
+    spill: Option<AuditSpill>,
 }
 
 impl PositionUpdateEventsWriter {
@@ -273,6 +284,8 @@ impl PositionUpdateEventsWriter {
                     sender: Some(s),
                     buffer: b,
                     pending: 0,
+                    committed_len: 0,
+                    spill: Some(AuditSpill::for_table(SPILL_TABLE)),
                 }
             }
             Err(err) => {
@@ -284,6 +297,8 @@ impl PositionUpdateEventsWriter {
                     sender: None,
                     buffer: Buffer::new(ProtocolVersion::V1),
                     pending: 0,
+                    committed_len: 0,
+                    spill: Some(AuditSpill::for_table(SPILL_TABLE)),
                 }
             }
         }
@@ -297,6 +312,8 @@ impl PositionUpdateEventsWriter {
             sender: None,
             buffer: Buffer::new(ProtocolVersion::V1),
             pending: 0,
+            committed_len: 0,
+            spill: None,
         }
     }
 
@@ -442,11 +459,12 @@ impl PositionUpdateEventsWriter {
             crate::audit_spill::rewind_ilp_buffer_after_error(
                 &mut self.buffer,
                 &mut self.pending,
-                None,
+                Some(&mut self.committed_len),
             );
             return Err(err);
         }
         self.pending = self.pending.saturating_add(1);
+        self.committed_len = self.buffer.len();
         // COUNTED AT APPEND, NOT AT ACK -- and the name does not say so.
         //
         // This increments when the row enters the BUFFER, before any flush. A
@@ -474,47 +492,99 @@ impl PositionUpdateEventsWriter {
     }
 
     /// Flushes buffered rows over ILP-HTTP (per-flush server ACK). On ANY
-    /// failed flush the pending buffer is DISCARDED (poisoned-buffer
-    /// defense) — the rows are best-effort forensics; the discard is
-    /// counted (`tv_order_update_events_rows_discarded_total`), never silent.
+    /// failed flush the pending rows go to the disk tier and the flush
+    /// reports `Ok`; if the disk tier refuses them they are DISCARDED
+    /// (poisoned-buffer defense) and counted
+    /// (`tv_order_update_events_rows_discarded_total`), never silent.
     ///
     /// # Errors
-    /// `Err` when disconnected or the HTTP flush fails (pending discarded).
+    /// `Err` when the flush failed AND the disk tier refused the batch
+    /// (pending discarded).
     pub fn flush(&mut self) -> Result<()> {
         if self.pending == 0 {
             return Ok(());
         }
-        if self.sender.is_none() {
-            let dropped = self.discard_pending();
-            anyhow::bail!(
-                "position_update_events: no ILP sender (QuestDB unreachable) — \
-                 {dropped} pending capture row(s) discarded (best-effort)"
-            );
+        let wm = crate::wal_applied_watermark::applied_watermark();
+        let pre_episode = wm.suspect_episode_count();
+        if wm.is_sink_suspect() || self.sender.is_none() {
+            return match self.spill_or_discard() {
+                Ok(_spilled) => Ok(()),
+                Err(dropped) => anyhow::bail!(
+                    "position_update_events: no ILP sender (QuestDB unreachable or WAL suspect) \
+                     and the disk tier refused the batch — {dropped} pending capture row(s) discarded"
+                ),
+            };
         }
+        let rows = self.pending;
+        let len = self.committed_len.min(self.buffer.len());
+        let saved_bytes = self
+            .buffer
+            .as_bytes()
+            .get(..len)
+            .unwrap_or_default()
+            .to_vec();
         let flushed = self
             .sender
             .as_mut()
             .map(|sender| sender.flush(&mut self.buffer));
         match flushed {
-            Some(Ok(())) => {
-                self.pending = 0;
-                Ok(())
-            }
-            Some(Err(err)) => {
-                let dropped = self.discard_pending();
-                Err(anyhow::Error::new(err).context(format!(
-                    "position_update_events ILP flush failed — {dropped} pending \
-                     capture row(s) discarded (poisoned-buffer defense)"
-                )))
-            }
+            Some(Ok(())) => match crate::audit_spill::confirm_or_rescue_post_flush(
+                self.spill.as_ref(),
+                pre_episode,
+                &saved_bytes,
+                rows,
+            ) {
+                Ok(_) => {
+                    self.pending = 0;
+                    self.committed_len = 0;
+                    Ok(())
+                }
+                Err(()) => {
+                    let dropped = self.discard_pending();
+                    anyhow::bail!(
+                        "position_update_events: QuestDB WAL turned suspect mid-flush and the disk tier \
+                         refused the batch — {dropped} pending capture row(s) discarded"
+                    );
+                }
+            },
+            Some(Err(err)) => match self.spill_or_discard() {
+                Ok(_spilled) => Ok(()),
+                Err(dropped) => Err(anyhow::Error::new(err).context(format!(
+                    "position_update_events ILP flush failed and the disk tier refused the batch — \
+                     {dropped} pending capture row(s) discarded (poisoned-buffer defense)"
+                ))),
+            },
             // Unreachable (checked above) — treated as the no-sender arm.
-            None => {
-                let dropped = self.discard_pending();
-                anyhow::bail!(
+            None => match self.spill_or_discard() {
+                Ok(_spilled) => Ok(()),
+                Err(dropped) => anyhow::bail!(
                     "position_update_events: ILP sender vanished — {dropped} row(s) discarded"
-                );
-            }
+                ),
+            },
         }
+    }
+
+    /// Writes the pending rows to the disk tier and returns how many were
+    /// spilled, or discards them (counted) and returns `Err` with how many
+    /// were dropped when there is no spill target or it refused.
+    fn spill_or_discard(&mut self) -> std::result::Result<usize, usize> {
+        let rows = self.pending;
+        let len = self.committed_len.min(self.buffer.len());
+        let bytes = self.buffer.as_bytes().get(..len).unwrap_or_default();
+        if spill_failed_batch(self.spill.as_ref(), bytes, rows) {
+            self.buffer.clear();
+            self.pending = 0;
+            self.committed_len = 0;
+            return Ok(rows);
+        }
+        Err(self.discard_pending())
+    }
+
+    /// Points this writer's disk tier at `dir` (tests).
+    #[cfg(test)]
+    pub(crate) fn with_spill_dir(mut self, dir: std::path::PathBuf) -> Self {
+        self.spill = Some(AuditSpill::in_dir(SPILL_TABLE, dir));
+        self
     }
 
     /// Drop every buffered-but-unflushed row (poisoned-buffer defense).
@@ -534,6 +604,7 @@ impl PositionUpdateEventsWriter {
         }
         self.buffer.clear();
         self.pending = 0;
+        self.committed_len = 0;
         dropped
     }
 }
@@ -834,6 +905,7 @@ mod tests {
     async fn test_position_update_events_flush_server_reject_discards() {
         let port = spawn_mock_http(MOCK_HTTP_500).await;
         let mut w = PositionUpdateEventsWriter::new(&mock_cfg(port));
+        w.spill = None;
         w.append_position_update_event(&sample_record())
             .expect("append must succeed");
         assert_eq!(w.pending(), 1);
@@ -844,5 +916,57 @@ mod tests {
         );
         assert_eq!(w.pending(), 0, "failed flush discards pending");
         assert!(w.buffer_utf8().is_empty(), "ILP buffer cleared on discard");
+    }
+
+    /// The same server reject with the disk tier: the batch is spilled whole
+    /// and the flush is not an error (2026-12-24).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_position_update_events_server_reject_spills_instead_of_discarding() {
+        let dir = crate::audit_spill::test_support::TestDir::new();
+        let port = spawn_mock_http(MOCK_HTTP_500).await;
+        let mut w = PositionUpdateEventsWriter::new(&mock_cfg(port))
+            .with_spill_dir(dir.path().to_path_buf());
+        w.append_position_update_event(&sample_record())
+            .expect("append must succeed");
+        let expected = w.buffer_utf8();
+        w.flush().expect("a spilled batch is not an error");
+        assert_eq!(w.pending(), 0);
+        assert!(w.buffer_utf8().is_empty());
+        let files = crate::tick_spill_replay::list_spill_files(dir.path());
+        assert_eq!(files.len(), 1);
+        assert_eq!(
+            crate::audit_spill::rows_in_spill_file_name(&files[0]),
+            Some(1)
+        );
+        assert_eq!(
+            std::fs::read_to_string(&files[0]).expect("spill file"),
+            expected
+        );
+    }
+
+    /// With the database off, each record is kept once, and a refused disk
+    /// tier is still a counted loss (2026-12-24).
+    #[test]
+    fn test_position_update_events_database_off_keeps_every_record_once() {
+        let dir = crate::audit_spill::test_support::TestDir::new();
+        let mut w = PositionUpdateEventsWriter::for_test().with_spill_dir(dir.path().to_path_buf());
+        for _ in 0..3 {
+            w.append_position_update_event(&sample_record())
+                .expect("append must succeed");
+            w.flush().expect("spilled");
+        }
+        assert_eq!(
+            crate::tick_spill_replay::list_spill_files(dir.path()).len(),
+            3
+        );
+        // A path that is a file cannot be a spill folder: the tier refuses.
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, b"x").expect("blocker");
+        let mut w = PositionUpdateEventsWriter::for_test().with_spill_dir(blocker);
+        w.append_position_update_event(&sample_record())
+            .expect("append must succeed");
+        let err = w.flush().expect_err("a refused spill is a loss");
+        assert!(err.to_string().contains("discarded"));
+        assert_eq!(w.pending(), 0);
     }
 }

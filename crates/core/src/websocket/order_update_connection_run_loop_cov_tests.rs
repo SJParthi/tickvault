@@ -351,7 +351,13 @@ mod tests {
                 .label();
         for (i, row) in rows.iter().take(max + 1).enumerate() {
             assert_order_update_row_shape(row);
-            assert_eq!(row.event_kind, WsEventKind::DisconnectedOffHours, "row {i}");
+            // One outage: the first failure opens it, the rest continue it.
+            let expected_kind = if i == 0 {
+                WsEventKind::DisconnectedOffHours
+            } else {
+                WsEventKind::OutageContinued
+            };
+            assert_eq!(row.event_kind, expected_kind, "row {i}");
             assert_eq!(row.reason, NO_TOKEN_REASON, "row {i}");
             assert_eq!(row.source, expected_source, "row {i}");
             assert_eq!(row.down_secs, 0, "row {i}");
@@ -520,7 +526,12 @@ mod tests {
         if in_hours_before {
             for (i, row) in rows.iter().enumerate() {
                 assert_order_update_row_shape(row);
-                assert_eq!(row.event_kind, WsEventKind::Disconnected, "row {i}");
+                let expected_kind = if i == 0 {
+                    WsEventKind::Disconnected
+                } else {
+                    WsEventKind::OutageContinued
+                };
+                assert_eq!(row.event_kind, expected_kind, "row {i}");
                 assert_eq!(
                     row.attempts,
                     i64::try_from(i + 1).expect("small"),
@@ -542,8 +553,9 @@ mod tests {
             );
         } else {
             let max = ORDER_UPDATE_MAX_RECONNECT_ATTEMPTS as usize;
-            for row in rows.iter().take(max + 1) {
-                assert_eq!(row.event_kind, WsEventKind::DisconnectedOffHours);
+            assert_eq!(rows[0].event_kind, WsEventKind::DisconnectedOffHours);
+            for row in rows.iter().take(max + 1).skip(1) {
+                assert_eq!(row.event_kind, WsEventKind::OutageContinued);
             }
             assert_eq!(rows[max + 1].event_kind, WsEventKind::SleepEntered);
             assert_eq!(recorder.get("tv_order_update_outage_pages_total"), 0);
@@ -713,6 +725,70 @@ mod tests {
             );
             assert_eq!(recorder.get("tv_order_update_outage_pages_total"), 0);
         }
+    }
+
+    /// The come-back row carries the real seconds the line was down. It said 0
+    /// for every outage.
+    #[test]
+    fn test_regression_run_loop_reconnect_row_carries_the_real_down_seconds() {
+        let _guard = lock();
+        install_fresh_global_token_manager();
+        install_crypto_provider();
+        let recorder = CountingRecorder::default();
+        let cal = off_hours_calendar();
+
+        let rows = run_paused(&recorder, || async move {
+            let (url, _logins, _accepted) = spawn_close_server(vec![0, 3_600]).await;
+            let handle = token_handle(Some(token_state(86_400)));
+            let (audit_tx, mut audit_rx) = mpsc::channel(512);
+            let (order_tx, _order_rx) = broadcast::channel(16);
+            let task = tokio::spawn(run_order_update_connection(
+                url,
+                TEST_CLIENT_ID.to_string(),
+                Arc::clone(&handle),
+                order_tx,
+                cal,
+                None,
+                None,
+                None,
+                Some(NotificationService::disabled()),
+                Some(audit_tx),
+                None,
+            ));
+            // Connected, clean close; then the token goes away so the next
+            // dials fail, and comes back after the fifth close row.
+            let mut rows = recv_rows(&mut audit_rx, 1).await;
+            handle.store(Arc::new(None));
+            rows.extend(recv_rows(&mut audit_rx, 5).await);
+            handle.store(Arc::new(Some(token_state(86_400))));
+            rows.extend(recv_rows(&mut audit_rx, 1).await);
+            task.abort();
+            let _ = task.await;
+            rows
+        });
+
+        let kinds: Vec<WsEventKind> = rows.iter().map(|r| r.event_kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                WsEventKind::Connected,
+                WsEventKind::DisconnectedOffHours,
+                WsEventKind::OutageContinued,
+                WsEventKind::OutageContinued,
+                WsEventKind::OutageContinued,
+                WsEventKind::OutageContinued,
+                WsEventKind::Reconnected,
+            ]
+        );
+        let backoff_ms: u64 = (1..=5).map(compute_reconnect_backoff_ms).sum();
+        let back = &rows[6];
+        assert!(backoff_ms >= 1_000, "the outage lasts whole seconds");
+        assert!(
+            back.down_secs >= i64::try_from(backoff_ms / 1_000).expect("small"),
+            "down {} s, backoff alone was {backoff_ms} ms",
+            back.down_secs
+        );
+        assert_eq!(rows[..6].iter().map(|r| r.down_secs).sum::<i64>(), 0);
     }
 
     /// A session that survives the stability window ends the outage episode: its
@@ -1130,6 +1206,7 @@ mod tests {
             0,
             None,
             &mut stable,
+            &mut OrderOutage::default(),
         ));
         (result, stable)
     }

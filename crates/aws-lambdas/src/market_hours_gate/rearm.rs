@@ -118,7 +118,7 @@ pub(super) async fn read_disarmed(
         Err(err) => {
             tracing::error!(
                 code = "LAMBDA-AWS-01",
-                error = %err,
+                error = %crate::clients::aws_error_text(&err),
                 "could not read which gated alarms are disarmed; the next re-arm check retries"
             );
             None

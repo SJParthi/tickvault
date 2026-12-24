@@ -109,7 +109,7 @@ use tickvault_common::trading_calendar::TradingCalendar;
 use tickvault_core::notification::position_check::clock_12h;
 use tickvault_core::notification::{NotificationEvent, NotificationService};
 use tickvault_storage::tf_consistency_audit_persistence::{
-    FindingCategory, TfConsistencyAuditWriter, TfConsistencyFinding,
+    FindingCategory, TfConsistencyAuditWriter, TfConsistencyFinding, TfConsistencyRunRow,
     ensure_tf_consistency_audit_table,
 };
 use tickvault_storage::tick_persistence::TICKS_TABLE;
@@ -1442,7 +1442,7 @@ struct RunState {
     top_detail: Vec<String>,
 }
 
-async fn http_get_text(
+pub(crate) async fn http_get_text(
     client: &reqwest::Client,
     url: &str,
     query: &str,
@@ -1964,6 +1964,20 @@ fn emit_pass_degrade_signal(feed: &'static str, stats: &PassStats) {
     }
 }
 
+/// The run's own audit row: what this run concluded about `date`. Pure.
+fn run_row(date: NaiveDate, status: RunStatus, stats: &PassStats) -> TfConsistencyRunRow {
+    let day_start = ist_day_start_nanos(date);
+    TfConsistencyRunRow {
+        run_ts_ist_nanos: deterministic_run_ts_nanos(day_start),
+        trading_date_ist_nanos: day_start,
+        feed: "dhan",
+        status: status.as_str(),
+        instruments: stats.instruments,
+        buckets_compared: stats.buckets_compared,
+        findings: stats.paging_findings(),
+    }
+}
+
 /// Run the full daily verification: the Dhan pass for `dhan_date` (today,
 /// amend-frozen after the close seal). Cold path, fail-soft; never blocks.
 /// Returns the summary for the caller to emit the typed Telegram event.
@@ -1997,6 +2011,8 @@ pub async fn run_tf_consistency(
             );
             metrics::counter!("tv_tf_verify_runs_total", "status" => RunStatus::Blind.as_str())
                 .increment(1);
+            let row = run_row(dhan_date, RunStatus::Blind, &PassStats::default());
+            crate::tf_consistency_run_row::persist_run_row(questdb_config, row).await;
             return TfConsistencySummaryData {
                 dhan_date_ist: dhan_label,
                 instruments: 0,
@@ -2084,6 +2100,8 @@ pub async fn run_tf_consistency(
     // flush fed into the per-pass classification above — so a failed
     // flush can never record status="pass" while the run reads degraded.
     metrics::counter!("tv_tf_verify_runs_total", "status" => dhan_status.as_str()).increment(1);
+    let row = run_row(dhan_date, dhan_status, &dhan_stats);
+    crate::tf_consistency_run_row::persist_run_row(questdb_config, row).await;
 
     let summary = TfConsistencySummaryData {
         dhan_date_ist: dhan_stats.date_label.clone(),
@@ -2114,6 +2132,8 @@ pub async fn run_tf_consistency(
         unsealed_at_read = dhan_stats.unsealed_at_read,
         sealed_through_secs_of_day = readiness.sealed_through_secs_of_day.unwrap_or(-1),
         read_final = readiness.verdict.is_ok(),
+        elapsed_secs = run_started.elapsed().as_secs(),
+        budget_secs = TF_VERIFY_RUN_BUDGET_SECS,
         "tf_consistency: daily timeframe-consistency verification complete"
     );
     summary
@@ -2283,6 +2303,10 @@ pub fn spawn_tf_consistency_tasks(
             let target = date_override.unwrap_or(today_ist);
             let summary = run_tf_consistency(&qcfg, target).await;
             info!("PROOF: tf_consistency verifier fired @ 15:45:00 IST");
+            // Its own task: the summary above never waits for it.
+            tokio::spawn(async move {
+                crate::tf_consistency_seconds::run_seconds_sample(&qcfg, target).await;
+            });
             // F4: the forced flag rides along so the notify predicate can
             // keep a forced run's answer LOUD (no_data included).
             Ok(Some((summary, force_now)))

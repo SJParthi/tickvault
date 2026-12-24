@@ -115,6 +115,10 @@ pub struct ApplicationConfig {
     /// `market_depth`. Turning it on is the operator step (step 4).
     #[serde(default)]
     pub depth_storage: DepthStorageConfig,
+    /// `[raw_only_tables]` — which tables stop being stored a second time
+    /// beside the raw recording (owner Quote 68 step 5). DEFAULT: none.
+    #[serde(default)]
+    pub raw_only_tables: RawOnlyTablesConfig,
     /// `[tick_storage]` — which ILP encoder writes tick rows (plan ITEM DT,
     /// owner 2026-10-30). DEFAULT OFF: an absent section keeps the
     /// questdb-rs library encoder and sender.
@@ -574,6 +578,12 @@ pub struct RawFrameArchiveConfig {
     /// with it off, capture can be deleted with no copy anywhere.
     #[serde(default = "default_require_upload_before_prune")]
     pub require_upload_before_prune: bool,
+    /// Pack WAL segments more tightly before their gzip (owner Quote 68 step
+    /// 4), outside the session only. Default `false` = plain gzip, as before.
+    /// Only the uploader obeys it: both forms are always readable, so turning
+    /// it off again is safe and leaves the packed files as they are.
+    #[serde(default)]
+    pub pack_segments: bool,
 }
 
 const fn default_require_upload_before_prune() -> bool {
@@ -584,6 +594,7 @@ impl Default for RawFrameArchiveConfig {
     fn default() -> Self {
         Self {
             require_upload_before_prune: default_require_upload_before_prune(),
+            pack_segments: false,
         }
     }
 }
@@ -1365,6 +1376,26 @@ pub struct DepthStorageConfig {
     /// Write depth as array rows into `market_depth_book`.
     #[serde(default)]
     pub array_rows: bool,
+}
+
+/// `[raw_only_tables]` — tables kept in the raw recording only (owner Quote 68
+/// step 5, 2026-12-24).
+///
+/// Each value is the first IST day (`YYYY-MM-DD`) whose rows are no longer
+/// written to QuestDB, because `raw-frames/` holds the packets they come from
+/// and `tv-raw-rebuild-check` proved it rebuilds them exactly. Empty (the
+/// default, and what an absent section means) writes the table as before. A
+/// row the recording cannot prove it holds is always written. A date in a
+/// tracked file needs that table's proof recorded under Quote 68 first
+/// (`raw_only_switch_guard.rs`).
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+pub struct RawOnlyTablesConfig {
+    /// First IST day `market_depth_book` is not written.
+    #[serde(default)]
+    pub market_depth_book_from: String,
+    /// First IST day `tick_quotes` is not written.
+    #[serde(default)]
+    pub tick_quotes_from: String,
 }
 
 /// `[tick_storage]` — the tick writer's row encoder (plan ITEM DT, owner
@@ -4450,6 +4481,7 @@ mod tests {
             dhan_data_api: DhanDataApiConfig::default(),
             depth_unsubscribe_probe: DepthUnsubscribeProbeConfig::default(),
             depth_storage: DepthStorageConfig::default(),
+            raw_only_tables: RawOnlyTablesConfig::default(),
             tick_storage: TickStorageConfig::default(),
             tf_consistency: TfConsistencyConfig::default(),
             rest_candle_fold: RestCandleFoldConfig::default(),
@@ -6451,6 +6483,48 @@ mod tests {
         let off: RawFrameArchiveConfig =
             toml::from_str("require_upload_before_prune = false").expect("explicit off parses");
         assert!(!off.require_upload_before_prune);
+    }
+
+    /// Quote 68 step 4: packing ships off. A program older than the packed
+    /// reader reports packed files as damaged, so the switch may go on only
+    /// after the conditions in the rule file's "Switch" row are recorded; the
+    /// change that turns it on also changes this test.
+    #[test]
+    fn test_raw_frame_archive_pack_segments_defaults_off_and_base_keeps_it_off_until_the_day_proof()
+    {
+        assert!(!RawFrameArchiveConfig::default().pack_segments);
+        let empty: RawFrameArchiveConfig = toml::from_str("").expect("defaults");
+        assert!(!empty.pack_segments);
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config");
+        let base: toml::Table = std::fs::read_to_string(dir.join("base.toml"))
+            .expect("base.toml")
+            .parse()
+            .expect("base.toml parses");
+        let section: RawFrameArchiveConfig = base["raw_frame_archive"]
+            .clone()
+            .try_into()
+            .expect("the section parses");
+        assert!(!section.pack_segments && section.require_upload_before_prune);
+        // No environment file may turn it on past base.toml.
+        let mut files = 0;
+        for entry in std::fs::read_dir(&dir).expect("config folder").flatten() {
+            let path = entry.path();
+            if path.extension().is_none_or(|e| e != "toml") {
+                continue;
+            }
+            files += 1;
+            let table: toml::Table = std::fs::read_to_string(&path)
+                .expect("config file")
+                .parse()
+                .expect("config file parses");
+            let on = table
+                .get("raw_frame_archive")
+                .and_then(|s| s.get("pack_segments"))
+                .and_then(toml::Value::as_bool)
+                .unwrap_or(false);
+            assert!(!on, "{} turns the packing on", path.display());
+        }
+        assert!(files > 1, "base.toml and the environment files were read");
     }
 
     /// 🔷 DHAN exit-order layer (Cluster B, 2026-07-14): the

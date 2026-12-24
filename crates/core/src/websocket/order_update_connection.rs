@@ -111,8 +111,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 #[path = "order_update_connection/idle_probe.rs"]
 mod idle_probe;
 use idle_probe::{IdleProbe, SessionWatchdog};
+#[path = "order_update_connection/outage.rs"]
+mod outage;
 #[path = "order_update_connection/unreadable_frames.rs"]
 mod unreadable_frames;
+use outage::OrderOutage;
 
 // ---------------------------------------------------------------------------
 // Public API
@@ -155,6 +158,8 @@ pub async fn run_order_update_connection(
     // Re-armed ONLY by a real recovery (a reconnect surviving the stability
     // window), the WS-GAP-04 post-close sleep, or a PR-E Dhan re-enable.
     let mut outage_paged: bool = false;
+    // One `disconnected` row per outage and the seconds it lasted.
+    let mut outage = OrderOutage::default();
     let m_reconnections = metrics::counter!("tv_order_update_reconnections_total");
 
     info!("order update WebSocket starting");
@@ -189,6 +194,7 @@ pub async fn run_order_update_connection(
             info!("PR-E: Dhan re-enabled — order-update WS resuming");
             consecutive_failures = 0;
             outage_paged = false;
+            outage = OrderOutage::default();
         }
 
         // Snapshot the failure count BEFORE the connect attempt. If the
@@ -216,6 +222,7 @@ pub async fn run_order_update_connection(
             failures_before_attempt,
             ws_audit_tx.as_ref(),
             &mut stability_reached,
+            &mut outage,
         )
         .await;
         if stability_reached {
@@ -255,11 +262,7 @@ pub async fn run_order_update_connection(
                 // a disconnect and MUST be tracked, else a clean disconnect/reconnect
                 // cycle is invisible in ws_event_audit. Kind mirrors in-market vs
                 // off-hours; no transport error → source "clean close".
-                let ou_clean_kind = if within_hours {
-                    tickvault_common::ws_event_types::WsEventKind::Disconnected
-                } else {
-                    tickvault_common::ws_event_types::WsEventKind::DisconnectedOffHours
-                };
+                let ou_clean_kind = outage.next_close_kind(within_hours);
                 emit_order_update_ws_audit(
                     ws_audit_tx.as_ref(),
                     ou_clean_kind,
@@ -307,6 +310,7 @@ pub async fn run_order_update_connection(
                         // fresh streak + re-armed page latch.
                         consecutive_failures = 0;
                         outage_paged = false;
+                        outage = OrderOutage::default();
                         continue;
                     }
                 }
@@ -323,11 +327,7 @@ pub async fn run_order_update_connection(
                 // O(1) EXEMPT: begin — COLD PATH, once per disconnect cycle of
                 // the order-update feed, never per order message.
                 let ou_reason = err.to_string();
-                let ou_kind = if within_hours {
-                    tickvault_common::ws_event_types::WsEventKind::Disconnected
-                } else {
-                    tickvault_common::ws_event_types::WsEventKind::DisconnectedOffHours
-                };
+                let ou_kind = outage.next_close_kind(within_hours);
                 let ou_source =
                     tickvault_common::disconnect_cause::classify_disconnect_cause(&ou_reason, None)
                         .label();
@@ -374,6 +374,7 @@ pub async fn run_order_update_connection(
                         // ends the outage episode — re-arm the page latch.
                         consecutive_failures = 0;
                         outage_paged = false;
+                        outage = OrderOutage::default();
                         // Continue the reconnect loop after sleep.
                         continue;
                     }
@@ -716,6 +717,8 @@ async fn connect_and_listen(
     // window; the caller uses it to end the outage episode (re-arm the HIGH
     // page latch + reset the streak).
     stability_reached: &mut bool,
+    // The caller's open outage; the connect edge below ends it.
+    outage: &mut OrderOutage,
 ) -> Result<(), OrderUpdateConnectionError> {
     // Read current token.
     let token_guard = token_handle.load();
@@ -770,7 +773,8 @@ async fn connect_and_listen(
     let ws_stream = dial_order_update_socket(request, tls_connector, DIAL_TIMEOUT).await?;
     // O(1) EXEMPT: end
 
-    info!("order update WebSocket connected");
+    let down_secs = outage.connected();
+    info!(down_secs, "order update WebSocket connected");
 
     // 2026-07-06 RC2: the audit row still records the physical reconnect
     // here, but the operator-facing recovery Telegram moved to the stability
@@ -784,7 +788,7 @@ async fn connect_and_listen(
             tickvault_common::ws_event_types::WsEventKind::Reconnected,
             "n/a",
             "order-update reconnected after failure streak",
-            0,
+            down_secs,
             failures_before_attempt,
         );
     } else {
@@ -800,7 +804,7 @@ async fn connect_and_listen(
             tickvault_common::ws_event_types::WsEventKind::Connected,
             "n/a",
             "order-update initial connect / clean-close reconnect",
-            0,
+            down_secs,
             0,
         );
     }

@@ -1,23 +1,37 @@
 # Runbook — Auth / Token failures
 
-**When it fires:** `DH-901`, `DATA-807`, `DATA-808`, `DATA-809`,
-`DATA-810`, `AUTH-GAP-01`, `AUTH-GAP-02`, `AuthCircuitBreakerOpen`,
-`TokenExpiryCritical`, `TokenRenewalFailureBurst`.
+**When to open this page:** a Telegram message says the Dhan token could not be
+obtained (`AuthenticationFailed`, `TokenRenewalFailed`), the
+`token-remaining-low` alarm fired, or the logs show `DH-901`, `DATA-807`,
+`DATA-808`, `DATA-809`, `DATA-810`, `AUTH-GAP-01` to `AUTH-GAP-05`.
 
-**Consequence if not resolved:** trading halts (auth circuit breaker
-opens after N consecutive failures per OMS-GAP-03). WebSocket
-disconnects with code 807 auto-trigger a refresh; other codes do not.
+**Consequence if not resolved:** without a valid token the feed cannot
+reconnect and orders are refused. The app keeps retrying by itself and sends a
+message only when it could not get a token.
 
-## Telegram alert → action (60-second version)
+## Alert or code → action (60-second version)
 
-| Emoji | Code | First action |
+| Emoji | What you see | First action |
 |---|---|---|
-| 🔴 | `DH-901` | Check `make errors-summary`. If only 1 occurrence, the single retry may have succeeded — check `tv_token_renewal_failures_total`. |
-| 🔴 | `DATA-807` | Look for the matching refresh success in the same minute window. Auto-handled path. |
-| 🔴 | `DATA-808/809/810` | **Halt.** Credentials invalid. Fix SSM parameters BEFORE market open. |
-| 🔴 | `AuthCircuitBreakerOpen` | **Halt.** See "Recovery" below — never auto-reset. |
-| 🟠 | `TokenExpiryCritical` (<1h remaining) | Trigger a manual refresh via `/api/auth/rotate` or wait for the 23h scheduled refresh. |
-| 🟠 | `TokenRenewalFailureBurst` (≥3/hour) | Check SSM parameters + static IP — root cause is usually one of the two. |
+| 🟢 | `DATA-807`, or a first `DATA-808` / `DATA-809` | Wait 5 minutes. The app refreshes the token once and reconnects by itself. Check that `tv_token_valid` is 1. |
+| 🔴 | `DATA-808` and the socket stays parked | The refreshed token was refused too. Check the SSM parameters (step 1), then restart the app. |
+| 🔴 | `DATA-810` | The client id is wrong. The app does not retry this one. Fix `/tickvault/prod/dhan/client-id`, then restart the app. |
+| 🟠 | `DATA-806` | Not a login problem: see "The data plan is ending". |
+| 🔴 | `DH-901` | Check `make errors-summary`. If it happened once, the retry probably worked: `tv_token_renewals_total{result="success"}` went up. |
+| 🔴 | "Token could not be obtained" (Telegram) | Do the checklist below in order, then restart the app. |
+| 🟠 | `token-remaining-low` alarm (under 4 hours left) | The app should renew by itself. If `tv_token_remaining_seconds` has not gone up after 30 minutes, do the checklist, then restart the app (outside market hours if you can). There is no web address that refreshes the token. |
+
+## The numbers to look at
+
+On the server: `curl -s http://localhost:9091/metrics | grep -E "tv_token_|tv_dhan_data_"`.
+
+| Number | Healthy |
+|---|---|
+| `tv_token_valid` | 1 |
+| `tv_token_remaining_seconds` | above 14400 (4 hours) |
+| `tv_token_renewals_total` | `result="success"` grows about once a day; `result="failed"` stays flat; `result="circuit_breaker_halt"` is 0 |
+| `tv_token_forced_remint_total` | normally 0; grows when the app replaced a token the broker refused |
+| `tv_dhan_data_plan_days_left` | above 14 |
 
 ## Root-cause checklist
 
@@ -83,32 +97,48 @@ If drift is large: `sudo chronyc makestep` to force a sync.
 
 ## Recovery
 
-### AuthCircuitBreakerOpen
+### The token could not be obtained
+
+The renewal stops trying after several failed rounds
+(`tv_token_renewals_total{result="circuit_breaker_halt"}`). It starts again only
+with the app.
 
 ```bash
-# Inspect state
-mcp__tickvault-logs__triage_log_tail --limit 20
-cat data/logs/errors.summary.md
-
-# Once root cause is fixed (SSM / IP / TOTP):
-# Restart the app — circuit breaker resets to CLOSED on boot.
-make stop && make run
+make errors-summary
+# Once the cause is fixed (SSM / IP / TOTP), on the server:
+sudo systemctl restart tickvault
 
 # Verify:
-curl -s http://localhost:9091/metrics | grep -E "tv_auth_circuit_breaker_state|tv_token_remaining_seconds"
-# Expected: state=0 (CLOSED), remaining_seconds >= 82800 (23h fresh)
+curl -s http://localhost:9091/metrics | grep -E "tv_token_valid|tv_token_remaining_seconds"
+# Expected: tv_token_valid 1, and well above 14400 seconds left
 ```
 
-### Data API 808/809/810
+### Data API 808/809/810 that do not heal
 
-These codes mean the token itself is bad (authentication failed at
-the Data API layer). Fix path:
+One 808 is normal and heals by itself (see the table above). If the app tried a
+fresh token and the socket is still parked, the login details are wrong:
 
 1. Rotate client-secret in the Dhan dashboard (breaks all existing
    sessions — do this during market hours only if absolutely
    necessary).
 2. Update `/tickvault/prod/dhan/client-secret` in SSM.
 3. Restart the app.
+
+### The data plan is ending
+
+Dhan's paid data plan has an end date. The app reads it with the profile and
+shows the days left as `tv_dhan_data_plan_days_left`. From 14 days before the
+end it writes one warning a day: code `DATA-806`, `source = "data_plan_ending"`.
+Nothing is sent to Telegram.
+
+1. Renew the plan on the Dhan website, under the data API subscription, before
+   the date in `ends_on`.
+2. After the renewal the number jumps up at the next profile check. No restart
+   is needed.
+3. If the plan already ended, the feed gets `DATA-806` and no prices arrive.
+   Renew it, then restart the app.
+4. `source = "data_plan_end_unreadable"` means Dhan sent a date we could not
+   read, so the days left are unknown: look at the date on the website.
 
 ## Never auto-triage these
 

@@ -10,8 +10,8 @@
 //! write the `GET /api/debug/cross-verify/latest` endpoint reads. PR-C3
 //! deleted `cross_verify_1m_boot.rs` itself (its parser was relocated to
 //! `dhan_intraday_parse.rs` in C1; the day CSVs + `cross_verify_1m_audit`
-//! table are retained as forensic records, and the debug endpoint still
-//! serves the retained artifacts read-only).
+//! table are retained as forensic records; since 2026-12-24 the debug endpoint
+//! answers from `dhan_live_crossverify_daily` instead of those files).
 
 #[test]
 fn cross_verify_1m_visibility_suite_retired_with_dhan_live_ws() {

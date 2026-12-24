@@ -296,6 +296,10 @@ pub fn drain_once_reusing(
             // recovery of the failed spill/DLQ disk tier.
             if had_pending_rows {
                 pipeline.note_clean_flush();
+                crate::candle_save_delay::record_candle_save_delay(
+                    popped.as_slice(),
+                    now_unix_secs,
+                );
             }
             // Audit PR41a: an amended bar committed live while its original
             // waits in the spill. Append the fuller copy behind it, so no
@@ -3043,6 +3047,7 @@ impl MidSessionReplay {
             post_flush_clean_probes = Some((pre.clean_probes, post.clean_probes));
             outcome.seals_reingested += appended;
             spill.note_replay_commits(&self.batch);
+            crate::seal_recent::note_committed(&self.batch);
         }
 
         let consumed =

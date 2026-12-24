@@ -178,6 +178,7 @@ fn test_record_fill_in_segment_boundary_saturation_denominator_and_pnl_overflow_
                 realized_pnl: 0.0,
                 lot_size: 25,
             },
+            mark_price: None,
         }],
     };
     halt_engine
@@ -500,6 +501,7 @@ fn test_restore_safety_state_boundary_empty_duplicate_nan_and_overflow_cap() {
                 realized_pnl: 0.0,
                 lot_size: 0,
             },
+            mark_price: None,
         }],
     };
     assert_eq!(
@@ -517,6 +519,7 @@ fn test_restore_safety_state_boundary_empty_duplicate_nan_and_overflow_cap() {
             realized_pnl: 0.0,
             lot_size: 25,
         },
+        mark_price: None,
     };
     let dup = RiskSafetySnapshot {
         total_realized_pnl: 0.0,
@@ -540,6 +543,7 @@ fn test_restore_safety_state_boundary_empty_duplicate_nan_and_overflow_cap() {
                 realized_pnl: 0.0,
                 lot_size: 25,
             },
+            mark_price: None,
         })
         .collect();
     let unhalted_over = RiskSafetySnapshot {

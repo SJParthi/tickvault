@@ -869,11 +869,13 @@ pub(crate) const ARTIFACT_RETENTION_DAYS: i64 = 7;
 /// argument: a glob deletes whatever a future change happens to put in this
 /// directory, and it would do it silently on a path that already runs
 /// unattended once a day. A name this list does not know is left alone.
-const SWEEPABLE_PREFIXES: [&str; 4] = [
+const SWEEPABLE_PREFIXES: [&str; 5] = [
     "dhan-nse-mapping-",
     "dhan-fno-underlyings-",
     "dhan-ntm-spot-",
     "dhan-contracts-",
+    // Quote 68 step 5 (2026-12-24): the day's twice-subscribed contracts.
+    crate::main_feed_backup::BACKUP_SET_DATED_PREFIX,
 ];
 
 /// The suffix of a crash leftover between `write` and `rename`. Never a
@@ -2573,7 +2575,7 @@ mod tests {
     }
 
     #[test]
-    fn only_the_four_known_artifact_names_are_ever_sweepable() {
+    fn only_the_known_artifact_names_are_ever_sweepable() {
         // The safety property. A `*.json` glob would delete whatever a future
         // change puts in this directory, silently, on an unattended daily path.
         assert_eq!(
@@ -2592,6 +2594,10 @@ mod tests {
             sweepable_artifact_date("dhan-ntm-spot-2026-08-21.json"),
             Some("2026-08-21")
         );
+        assert_eq!(
+            sweepable_artifact_date("main-feed-backup-set-2026-12-28.json"),
+            Some("2026-12-28")
+        );
         // A crash between write and rename leaves this beside the real file
         // forever. Same artifact, another name.
         assert_eq!(
@@ -2605,6 +2611,8 @@ mod tests {
             "token-cache.json",
             "notes.txt",
             "dhan-nse-mapping.json",
+            // The live set the crash replay reads is not dated.
+            "main-feed-backup-set.json",
             "2026-08-21.json",
             "",
         ] {

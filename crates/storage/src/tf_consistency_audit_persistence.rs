@@ -12,6 +12,14 @@
 //! IST), so a rerun/backfill of the same day UPSERTs in place (DEDUP
 //! idempotency by construction — the scoreboard mechanic).
 //!
+//! Since 2026-12-24 every run also writes ONE row of its own,
+//! `category = 'run_summary'` ([`TfConsistencyRunRow`]): the answer
+//! (`run_status`: pass / mismatch / degraded / blind / no_data), how many
+//! candles were compared and how many findings there were. So a day with no
+//! finding rows reads "checked and clean" or "not checked", never a guess. A
+//! query that counts findings must leave it out
+//! (`category != 'run_summary'`).
+//!
 //! ## Schema
 //!
 //! ```sql
@@ -20,7 +28,9 @@
 //!     security_id LONG, segment SYMBOL, tf SYMBOL,
 //!     bucket_ts_ist TIMESTAMP, category SYMBOL, field SYMBOL,
 //!     stored_value DOUBLE, recomputed_value DOUBLE,
-//!     stored_volume LONG, recomputed_volume LONG, one_m_rows LONG
+//!     stored_volume LONG, recomputed_volume LONG, one_m_rows LONG,
+//!     run_status SYMBOL, instruments LONG,          -- run_summary row only
+//!     buckets_compared LONG, findings LONG          -- run_summary row only
 //! ) timestamp(ts) PARTITION BY DAY
 //!   DEDUP UPSERT KEYS(ts, trading_date_ist, feed, security_id, segment,
 //!                     tf, bucket_ts_ist, category, field);
@@ -117,6 +127,30 @@ pub struct TfConsistencyFinding {
     pub one_m_rows: i64,
 }
 
+/// The `category` of the one row each run writes about itself. Not a
+/// finding: it is outside [`FindingCategory`] on purpose.
+pub const RUN_SUMMARY_CATEGORY: &str = "run_summary";
+
+/// What one verifier run concluded. Its key columns are fixed for a day and a
+/// feed, so a second run of the same day replaces the first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TfConsistencyRunRow {
+    /// The deterministic run stamp of the verified day (as on the findings).
+    pub run_ts_ist_nanos: i64,
+    /// The verified trading day: IST midnight nanoseconds.
+    pub trading_date_ist_nanos: i64,
+    /// Feed whose candles were verified.
+    pub feed: &'static str,
+    /// `pass` / `mismatch` / `degraded` / `blind` / `no_data`.
+    pub status: &'static str,
+    /// Instruments examined.
+    pub instruments: u64,
+    /// Higher-timeframe candles compared.
+    pub buckets_compared: u64,
+    /// Findings of every category, counted past the audit-row cap too.
+    pub findings: u64,
+}
+
 /// The idempotent `CREATE TABLE` DDL for `tf_consistency_audit`. Pure.
 #[must_use]
 pub fn tf_consistency_audit_create_ddl() -> String {
@@ -135,7 +169,11 @@ pub fn tf_consistency_audit_create_ddl() -> String {
             recomputed_value DOUBLE, \
             stored_volume    LONG, \
             recomputed_volume LONG, \
-            one_m_rows       LONG\
+            one_m_rows       LONG, \
+            run_status       SYMBOL, \
+            instruments      LONG, \
+            buckets_compared LONG, \
+            findings         LONG\
         ) timestamp(ts) PARTITION BY DAY \
         DEDUP UPSERT KEYS({DEDUP_KEY_TF_CONSISTENCY_AUDIT});"
     )
@@ -194,6 +232,11 @@ pub async fn ensure_tf_consistency_audit_table(questdb_config: &QuestDbConfig) {
         ("stored_volume", "LONG"),
         ("recomputed_volume", "LONG"),
         ("one_m_rows", "LONG"),
+        // 2026-12-24: the run's own row (`run_summary`).
+        ("run_status", "SYMBOL"),
+        ("instruments", "LONG"),
+        ("buckets_compared", "LONG"),
+        ("findings", "LONG"),
     ] {
         statements.push(format!(
             "ALTER TABLE {TF_CONSISTENCY_AUDIT_TABLE} ADD COLUMN IF NOT EXISTS {col} {ty};"
@@ -394,6 +437,72 @@ impl TfConsistencyAuditWriter {
         Ok(())
     }
 
+    /// Writes the run's own row: append and flush in one step, because the
+    /// verdict is only known after the findings were flushed. A failure
+    /// clears the row and is the caller's to retry and log; it is not counted
+    /// as a discarded FINDING.
+    ///
+    /// # Errors
+    /// Findings still pending, a buffer error, no sender, or a refused flush.
+    pub fn write_run_row(&mut self, r: &TfConsistencyRunRow) -> Result<()> {
+        anyhow::ensure!(
+            self.pending == 0 && self.buffer.is_empty(),
+            "tf_consistency_audit: flush the findings before the run row"
+        );
+        let appended = self.append_run_row(r);
+        let sent = match (appended, self.sender.as_mut()) {
+            (Err(err), _) => Err(err),
+            (Ok(()), Some(sender)) => sender
+                .flush(&mut self.buffer)
+                .context("tf_consistency_audit run row flush"),
+            (Ok(()), None) => Err(anyhow::anyhow!(
+                "tf_consistency_audit: no ILP sender for the run row"
+            )),
+        };
+        self.buffer.clear();
+        sent
+    }
+
+    fn append_run_row(&mut self, r: &TfConsistencyRunRow) -> Result<()> {
+        let count = |n: u64| i64::try_from(n).unwrap_or(i64::MAX);
+        self.buffer
+            .table(TF_CONSISTENCY_AUDIT_TABLE)
+            .context("table")?
+            .symbol("feed", r.feed)
+            .context("feed")?
+            .symbol("segment", "all")
+            .context("segment")?
+            .symbol("tf", "all")
+            .context("tf")?
+            .symbol("category", RUN_SUMMARY_CATEGORY)
+            .context("category")?
+            .symbol("field", "n/a")
+            .context("field")?
+            .symbol("run_status", r.status)
+            .context("run_status")?
+            .column_ts(
+                "trading_date_ist",
+                TimestampNanos::new(r.trading_date_ist_nanos),
+            )
+            .context("trading_date_ist")?
+            .column_i64("security_id", 0)
+            .context("security_id")?
+            .column_ts(
+                "bucket_ts_ist",
+                TimestampNanos::new(r.trading_date_ist_nanos),
+            )
+            .context("bucket_ts_ist")?
+            .column_i64("instruments", count(r.instruments))
+            .context("instruments")?
+            .column_i64("buckets_compared", count(r.buckets_compared))
+            .context("buckets_compared")?
+            .column_i64("findings", count(r.findings))
+            .context("findings")?
+            .at(TimestampNanos::new(r.run_ts_ist_nanos))
+            .context("designated timestamp")?;
+        Ok(())
+    }
+
     /// Flushes buffered rows over ILP-HTTP (per-flush server ACK).
     ///
     /// On ANY failed flush the pending buffer is DISCARDED (the shadow-
@@ -510,6 +619,10 @@ mod tests {
             "stored_volume",
             "recomputed_volume",
             "one_m_rows",
+            "run_status",
+            "instruments",
+            "buckets_compared",
+            "findings",
         ] {
             assert!(ddl.contains(col), "DDL missing column {col:?}: {ddl}");
         }
@@ -588,6 +701,61 @@ mod tests {
             line.contains("stored_volume=0i") && line.contains("recomputed_volume=0i"),
             "exact-i64 volume columns missing: {line}"
         );
+    }
+
+    fn sample_run(status: &'static str) -> TfConsistencyRunRow {
+        TfConsistencyRunRow {
+            run_ts_ist_nanos: 1_783_957_200_000_000_000,
+            trading_date_ist_nanos: 1_783_900_800_000_000_000,
+            feed: "dhan",
+            status,
+            instruments: 850,
+            buckets_compared: 247_350,
+            findings: 0,
+        }
+    }
+
+    /// 2026-12-24: a clean run leaves a row, and two runs of one day carry
+    /// the same key columns, so the second replaces the first.
+    #[test]
+    fn test_regression_append_run_row_records_the_answer_under_one_key_per_day() {
+        let line = |status| {
+            let mut w = TfConsistencyAuditWriter::for_test();
+            w.append_run_row(&sample_run(status)).expect("append");
+            w.buffer_utf8()
+        };
+        let pass = line("pass");
+        for part in [
+            ",feed=dhan,segment=all,tf=all,category=run_summary,field=n/a,run_status=pass ",
+            "security_id=0i",
+            "instruments=850i",
+            "buckets_compared=247350i",
+            "findings=0i",
+        ] {
+            assert!(pass.contains(part), "{part} in {pass}");
+        }
+        assert_eq!(
+            pass.replace("run_status=pass", ""),
+            line("mismatch").replace("run_status=mismatch", ""),
+            "only the answer differs, never the key"
+        );
+        assert!(
+            !DEDUP_KEY_TF_CONSISTENCY_AUDIT.contains("run_status"),
+            "the answer must stay out of the key"
+        );
+    }
+
+    #[test]
+    fn test_write_run_row_errors_without_a_sender_and_never_touches_pending_findings() {
+        let mut w = TfConsistencyAuditWriter::for_test();
+        assert!(w.write_run_row(&sample_run("pass")).is_err());
+        assert!(w.buffer_utf8().is_empty(), "a failed run row is not kept");
+        w.append_finding(&sample_finding()).expect("append");
+        let err = w
+            .write_run_row(&sample_run("pass"))
+            .expect_err("findings first");
+        assert!(err.to_string().contains("before the run row"), "{err}");
+        assert_eq!(w.pending(), 1, "the finding is still there to flush");
     }
 
     #[test]
@@ -712,7 +880,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_ensure_tf_consistency_audit_table_mock_200_completes() {
-        // Success path: CREATE + 13 ADD COLUMN self-heals + DEDUP ENABLE
+        // Success path: CREATE + 17 ADD COLUMN self-heals + DEDUP ENABLE
         // all take the Ok(2xx) arm.
         let (port, seen) = spawn_counting_mock_http(MOCK_HTTP_200).await;
         ensure_tf_consistency_audit_table(&mock_cfg(port)).await;
@@ -722,8 +890,8 @@ mod tests {
             .clone();
         assert_eq!(
             reqs.len(),
-            15,
-            "expected CREATE + 13 ALTER + DEDUP: {reqs:?}"
+            19,
+            "expected CREATE + 17 ALTER + DEDUP: {reqs:?}"
         );
         assert!(reqs.iter().any(|r| r.contains("CREATE")), "{reqs:?}");
         assert!(reqs.iter().any(|r| r.contains("DEDUP")), "{reqs:?}");
@@ -741,8 +909,8 @@ mod tests {
             .clone();
         assert_eq!(
             reqs.len(),
-            15,
-            "must still attempt all 15 DDL requests on 500"
+            19,
+            "must still attempt all 19 DDL requests on 500"
         );
     }
 

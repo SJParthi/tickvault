@@ -68,7 +68,7 @@ on:
       - '.github/workflows/terraform-apply.yml'
   schedule:
     # 10:22 UTC = 15:52 IST Mon–Fri — post-close retry for market-hours-blocked
-    # applies (at the end of the 09:00-15:52 IST / 03:30-10:22 UTC band; ahead of 15:53 app deploy).
+    # applies (at the end of the 08:00-15:52 IST / 02:30-10:22 UTC band; ahead of 15:53 app deploy).
     # 10:50 UTC = 16:20 IST + 11:35 UTC = 17:05 IST — scheduler-drop retries
     # (2026-07-02 — see header; plan-gated apply makes extras free no-ops).
     # 04:22 + 07:22 UTC Mon–Fri — anti-lag pre-slots (Dec 2026: GitHub cron
@@ -206,7 +206,7 @@ jobs:
           fi
           if [ "${{ github.event_name }}" = "schedule" ]; then
             DOW=$(TZ='Asia/Kolkata' date +%u); HHMM=$((10#$(TZ='Asia/Kolkata' date +%H%M))); MUHURAT=no; grep -A1 -xF '[[trading.muhurat_trading_dates]]' config/base.toml | grep -qxF "date = \"$(TZ=Asia/Kolkata date +%F)\"" && MUHURAT=yes
-            if [ "$MUHURAT" = "yes" ] || { [ "$DOW" -le 5 ] && [ "$HHMM" -ge 900 ] && [ "$HHMM" -lt 1552 ]; }; then echo "bootstrap_ready=false" >> $GITHUB_OUTPUT; echo "::notice::Scheduled terraform-apply skipped during market hours / Muhurat (IST dow=$DOW hhmm=$HHMM muhurat=$MUHURAT) before building Lambdas."; exit 0; fi
+            if [ "$MUHURAT" = "yes" ] || { [ "$DOW" -le 5 ] && [ "$HHMM" -ge 800 ] && [ "$HHMM" -lt 1552 ]; }; then echo "bootstrap_ready=false" >> $GITHUB_OUTPUT; echo "::notice::Scheduled terraform-apply skipped during market hours / Muhurat (IST dow=$DOW hhmm=$HHMM muhurat=$MUHURAT) before building Lambdas."; exit 0; fi
           fi
           echo "bootstrap_ready=true" >> $GITHUB_OUTPUT
           echo "✅ Bootstrap secrets present — terraform plan + apply will run."
@@ -501,7 +501,7 @@ jobs:
           echo "Pull request: format and offline validate passed. No AWS credentials were used; the plan against live state runs on the push to main." | tee -a "$GITHUB_STEP_SUMMARY"
 
   # ─────────────────────────────────────────────────────────────────
-  # Job 2: market-hours guard — blocks apply during 09:00-15:45 IST Mon-Fri
+  # Job 2: market-hours guard — blocks apply during 08:00-15:52 IST Mon-Fri
   # ─────────────────────────────────────────────────────────────────
   guard-market-hours:
     name: Market-hours guard
@@ -526,9 +526,9 @@ jobs:
         env:
           CONFIRM_MARKET_HOURS: ${{ github.event.inputs.confirm_market_hours }}
         run: |
-          # No-deploy band 09:00-15:45 IST = 03:30-10:15 UTC (operator lock
-          # 2026-06-03 — kept consistent with deploy-aws.yml: no prod mutation,
-          # app OR infra, during 09:00 till 3.45 pm IST).
+          # No-apply band 08:00-15:52 IST = 02:30-10:22 UTC (operator lock
+          # 2026-06-03; 08:00 since Quote 68 step 3, 2026-12-24, an hour
+          # before deploy-aws.yml: no address change from 08:00).
           # 1=Mon, 7=Sun. One line since 2026-10-26 (audit PR L4): the lines
           # saved pay for the same check re-run right before `terraform apply`.
           # 2026-12-24: 15:30-15:52 IST (1000-1022 UTC) waits for the band to end,
@@ -539,15 +539,15 @@ jobs:
 
           echo "UTC time: $UTC_HOUR:$UTC_MINUTE (day $UTC_DOW), numeric $UTC_TIME_NUM"
 
-          if [ "$MUHURAT" = "yes" ] || { [ "$UTC_DOW" -le 5 ] && [ "$UTC_TIME_NUM" -ge 330 ] && [ "$UTC_TIME_NUM" -lt 1022 ]; }; then
+          if [ "$MUHURAT" = "yes" ] || { [ "$UTC_DOW" -le 5 ] && [ "$UTC_TIME_NUM" -ge 230 ] && [ "$UTC_TIME_NUM" -lt 1022 ]; }; then
             if [ "${CONFIRM_MARKET_HOURS:-no}" = "yes" ]; then
               echo "WARNING: applying infra changes during market hours with explicit override"
             else
-              echo "::error::BLOCK: applying infra changes during 09:00-15:52 IST is forbidden."
+              echo "::error::BLOCK: applying infra changes during 08:00-15:52 IST is forbidden."
               echo "Re-run via workflow_dispatch with confirm_market_hours=yes if this is a critical fix."
               exit 1
             fi
-          else echo "OK: outside the 09:00-15:52 IST no-deploy band, apply can proceed"; fi
+          else echo "OK: outside the 08:00-15:52 IST no-deploy band, apply can proceed"; fi
 
   # ─────────────────────────────────────────────────────────────────
   # Job 3: terraform apply — only on push to main or workflow_dispatch
@@ -656,14 +656,14 @@ jobs:
         # same-commit re-plan is safe and idempotent.
         #
         # 2026-10-26 (audit PR L4): the guard job ran before the Lambda build,
-        # which can take many minutes; an apply that passed the guard at 08:55
-        # could reach this step inside the 09:00-15:45 IST band. The same
+        # which can take many minutes; an apply that passed the guard at 07:55
+        # could reach this step inside the 08:00-15:52 IST band. The same
         # check (same override input) runs again immediately before applying.
         env:
           CONFIRM_MARKET_HOURS: ${{ github.event.inputs.confirm_market_hours }}
         run: |
           DOW=$(TZ='Asia/Kolkata' date +%u); HHMM=$(TZ='Asia/Kolkata' date +%H%M); HHMM=$((10#$HHMM)); MUHURAT=no; grep -A1 -xF '[[trading.muhurat_trading_dates]]' config/base.toml | grep -qxF "date = \"$(TZ=Asia/Kolkata date +%F)\"" && MUHURAT=yes
-          if { [ "$MUHURAT" = "yes" ] || { [ "$DOW" -le 5 ] && [ "$HHMM" -ge 900 ] && [ "$HHMM" -lt 1552 ]; }; } && [ "${CONFIRM_MARKET_HOURS:-no}" != "yes" ]; then echo "::error::BLOCK: it is $HHMM IST, inside the 09:00-15:52 IST no-deploy band, at apply time. Re-run after 15:52 IST or with confirm_market_hours=yes."; exit 1; fi
+          if { [ "$MUHURAT" = "yes" ] || { [ "$DOW" -le 5 ] && [ "$HHMM" -ge 800 ] && [ "$HHMM" -lt 1552 ]; }; } && [ "${CONFIRM_MARKET_HOURS:-no}" != "yes" ]; then echo "::error::BLOCK: it is $HHMM IST, inside the 08:00-15:52 IST no-deploy band, at apply time. Re-run after 15:52 IST or with confirm_market_hours=yes."; exit 1; fi
           terraform -chdir=${{ env.TF_DIR }} apply -auto-approve -no-color
 
       - name: Capture outputs

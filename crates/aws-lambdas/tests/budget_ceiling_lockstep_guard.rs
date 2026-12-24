@@ -417,3 +417,30 @@ fn standing_budget_kill_usd_stays_within_quote66_5000_inr_cap() {
         "sanity check: $54 is the maximal integer USD ceiling under ₹5,000 at ₹{INR_PER_USD}/USD"
     );
 }
+
+/// 2026-12-24: the daily digest reads the state of AWS's own stop
+/// (`budget_native_stop`); without this grant every digest would say it could
+/// not be checked. Read-only, and only in the digest's own policy.
+#[test]
+fn the_digest_may_read_the_budgets_actions_and_nothing_may_change_them() {
+    let body = read(&repo_root().join("deploy/aws/terraform/budget-guards.tf"));
+    let digest_policy = body
+        .split_once("resource \"aws_iam_role_policy\" \"tv_daily_budget_digest\"")
+        .and_then(|(_, rest)| rest.split_once("\nresource \""))
+        .expect("the digest policy block")
+        .0;
+    assert!(
+        digest_policy.contains("[\"budgets:DescribeBudgetActionsForBudget\"]"),
+        "the digest role cannot read the budget's actions"
+    );
+    for change in [
+        "ExecuteBudgetAction",
+        "UpdateBudgetAction",
+        "DeleteBudgetAction",
+    ] {
+        assert!(
+            !body.contains(change),
+            "budget-guards.tf must not grant {change}"
+        );
+    }
+}

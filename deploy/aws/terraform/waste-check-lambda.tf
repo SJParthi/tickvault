@@ -10,7 +10,8 @@
 #   - ec2:DescribeVolumes   (volumes in state available; reported once seen
 #     unattached in runs 2 IST days apart)
 #   - ec2:DescribeSnapshots (owner self, older than 30 days)
-#   - ec2:DescribeAddresses (Elastic IPs with no association)
+#   - ec2:DescribeAddresses (Elastic IPs with no association, except the one
+#     kept on purpose until var.kept_eip_quiet_until, Quote 68 step 3)
 #   - at most ONE ce:GetCostAndUsage per IST day (month-to-date by service:
 #     the top-5 context line; $0.01 a call, about $0.30 a month; SDK retries
 #     are off in the client, so one call is one billed request)
@@ -135,6 +136,10 @@ resource "aws_lambda_function" "aws_waste_check" {
     variables = {
       ALERTS_TOPIC_ARN = aws_sns_topic.tv_alerts.arn
       AUDIT_BUCKET     = aws_s3_bucket.tv_cold.bucket
+      # Quote 68 step 3: the one address kept idle on purpose is not reported
+      # until this date passes; every other idle address still is.
+      KEPT_EIP_ALLOCATION_ID = var.enable_eip ? aws_eip.tv_app[0].id : ""
+      KEPT_EIP_QUIET_UNTIL   = var.kept_eip_quiet_until
     }
   }
   tags = {

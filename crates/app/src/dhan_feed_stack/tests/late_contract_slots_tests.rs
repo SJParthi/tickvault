@@ -1,10 +1,11 @@
 //! Late contracts use every free main-feed slot (2026-12-24).
 
 use super::super::topup_slots::{
-    CONTRACTS_NOT_SUBSCRIBED_GAUGE, LateAttempt, LatePlacement, TopUpSlot,
-    place_late_contracts_in_order,
+    CONTRACTS_NOT_SUBSCRIBED_GAUGE, CONTRACTS_WANTED_GAUGE, LateAttempt, LatePlacement, TopUpSlot,
+    missing_at_finish, place_late_contracts_in_order,
 };
 use super::*;
+use crate::dhan_contract_universe::ContractSelection;
 
 /// One late attempt as the attach runs it, with no unopened connection.
 fn offer_late(
@@ -226,6 +227,10 @@ fn the_late_top_up_offers_the_spot_socket_and_freezes_dialed_prices() {
         "dialed_spots.entry(underlying.clone()).or_insert(*paise)",
         "let contracts_not_subscribed = record_contracts_not_subscribed(",
         "register_topup_metrics();",
+        "dialed_centres::restore(&crate::dhan_universe::today_ist_date())",
+        "dialed_centres::save_if_grown(&today_date, &dialed_spots, &mut centres_saved);",
+        "report_missing_at_finish(attempts, contracts_not_subscribed, &contracts);",
+        "price_wait.note(pending, attempts, &contracts);",
     ] {
         assert!(attach.contains(needle), "the attach lost: {needle}");
     }
@@ -341,6 +346,84 @@ fn late_prices_are_chased_after_a_midday_restart_too() {
     assert_eq!(late_chase_until(12 * 3_600), 12 * 3_600 + 900);
 }
 
+/// Regression, 2026-12-24: the quick check stopped at exactly 09:15:00, so a
+/// stock that got its first price at the open waited a minute for its options.
+#[test]
+fn attach_retry_secs_stays_quick_until_every_stock_has_a_price() {
+    const NINE: u32 = 9 * 3_600;
+    const QUICK: u64 = DEPTH_ATTACH_PREOPEN_RETRY_SECS;
+    const SLOW: u64 = DEPTH_ATTACH_RETRY_SECS;
+    let morning = NINE - 1_800;
+    let midday = 11 * 3_600;
+    for (now, started, unpriced, want, why) in [
+        (
+            NINE - 1,
+            morning,
+            200,
+            SLOW,
+            "no price can exist before 09:00",
+        ),
+        (NINE, morning, 200, QUICK, "pre-open, as before"),
+        (NINE + 600, morning, 0, QUICK, "pre-open, as before"),
+        (
+            NINE + 900,
+            morning,
+            28,
+            QUICK,
+            "09:15:00, 28 stocks unpriced",
+        ),
+        (NINE + 900, morning, 0, SLOW, "09:15:00, every stock priced"),
+        (
+            NINE + 1_799,
+            morning,
+            1,
+            QUICK,
+            "09:29:59, one still unpriced",
+        ),
+        (NINE + 1_800, morning, 1, SLOW, "09:30, the chase is over"),
+        (
+            midday + 899,
+            midday,
+            40,
+            QUICK,
+            "just after a midday restart",
+        ),
+        (midday + 900, midday, 40, SLOW, "15 minutes after it"),
+    ] {
+        assert_eq!(attach_retry_secs(now, started, unpriced), want, "{why}");
+    }
+}
+
+/// The normal morning wait is two lines, not one per attempt.
+#[test]
+fn the_price_wait_is_noted_only_when_it_starts_and_ends() {
+    let none = ContractSelection::default();
+    let mut wait = PriceWait::default();
+    let noted: Vec<bool> = [false, true, true, true, false, false]
+        .into_iter()
+        .zip(1..)
+        .map(|(pending, attempt)| wait.note(pending, attempt, &none))
+        .collect();
+    assert_eq!(noted, [false, true, false, false, true, false]);
+}
+
+/// Regression, 2026-12-24: a stock that never got a price is in no list of
+/// contracts, so a finish without it read as nothing missing.
+#[test]
+fn the_finish_names_stocks_that_never_got_a_price() {
+    let mut selection = ContractSelection::default();
+    assert_eq!(missing_at_finish(0, &selection), None);
+    assert_eq!(missing_at_finish(3, &selection), Some(String::new()));
+    selection.stocks_without_spot = vec!["ABB".to_owned(), "TITAN".to_owned()];
+    assert_eq!(
+        missing_at_finish(0, &selection).as_deref(),
+        Some("ABB,TITAN")
+    );
+    selection.stocks_without_spot = (0..60).map(|n| format!("S{n:02}")).collect();
+    let named = missing_at_finish(0, &selection).expect("missing");
+    assert_eq!(named.split(',').count(), 20, "the first names only");
+}
+
 /// An app started after the close finishes on its first attempt instead of
 /// sleeping into the hard stop and logging a false error.
 #[test]
@@ -425,6 +508,9 @@ fn the_unsubscribed_gauge_counts_unsent_and_unanswered_contracts() {
         // 2026-12-24: the finish repeats the headroom check on what is held.
         let held = crate::dhan_live_universe::LIVE_UNIVERSE_TOTAL_GAUGE;
         assert!(out.lines().any(|l| l.starts_with(&format!("{held} "))));
+        // Ten were chosen, whatever happened to them since.
+        let wanted = format!("{CONTRACTS_WANTED_GAUGE} 10");
+        assert!(out.lines().any(|l| l == wanted), "{out}");
     };
     check(&selection, &sent, &pending, 5, 5);
     // Two more are queued on a socket that never answers: still not known to

@@ -56,7 +56,7 @@ flapping writer means the underlying disk is failing — page the operator.
 **Triage:**
 1. `mcp__tickvault-logs__tail_errors` — read the `WS-SPILL-01` payload (panic backtrace, or the I/O
    error string + spill `path`).
-2. `df -h data/` + `ls -la data/instrument-cache/ data/spill/` — disk full / unwritable / mount
+2. `df -h /opt/tickvault/data` + `ls -la /opt/tickvault/data/ws_wal` — disk full / unwritable / mount
    issue is the dominant cause of writer death.
 3. Watch `tv_ws_frame_spill_write_errors_total` and `tv_ws_frame_spill_writer_respawn_total` rates —
    a sustained non-zero rate means the disk is actively failing; restore disk health.
@@ -166,6 +166,8 @@ Two more codes in this family, both Medium and neither alarmed. Their runbook is
   The event already pages through `durable-floor-breach` on
   `tv_wal_replay_corrupted_segments_total`; WS-SPILL-02 was not reused because it
   would page the same event a second time.
+  With `source = "replay_unparseable"` the segment was read, but some messages in
+  it could not be: see `docs/runbooks/feed-messages-unreadable.md`.
 
 ### 2026-11-07 — a failed boot replay no longer archives `replaying/`
 

@@ -16,6 +16,10 @@
 //! month that just ended; the digest stops nothing, so it shows the figure
 //! with that caveat line rather than hiding it (see `crate::budget_spend`).
 //!
+//! **2026-12-24:** each run also reads the state of AWS's own budget stop and
+//! adds one line only when it is failed, missing or unreadable
+//! (`crate::budget_native_stop`).
+//!
 //! Environment variables: `ALERTS_TOPIC_ARN`, `BUDGET_NAME`,
 //! `BUDGET_ACCOUNT_ID`.
 //!
@@ -29,7 +33,14 @@ use serde_json::{Value, json};
 use tracing::info;
 
 /// Exchange rate for rupee estimates in operator messages (updated 2026-12-14, Quote 66: ₹92.19/USD).
+/// Typed in by hand; change [`INR_RATE_SET_ON`] with it.
 pub const INR_PER_USD: f64 = 92.19;
+/// The day (year, month, day) [`INR_PER_USD`] was set.
+pub const INR_RATE_SET_ON: (i32, u32, u32) = (2026, 12, 14);
+/// Past this many days the daily message says the rate is old (2026-12-24).
+/// The message says it, not a failing build: a dated build check would block
+/// every code change on the day the rate aged out.
+pub const INR_RATE_STALE_AFTER_DAYS: i64 = 60;
 /// India GST 18%.
 pub const GST_MULT: f64 = 1.18;
 /// The REAL ceiling is the AWS Budget that auto-stops the box (budget.tf
@@ -80,6 +91,26 @@ pub fn inr(pre_tax_usd: f64) -> f64 {
 /// includes tax in its actual spend, so its digest needs only this conversion.
 fn estimated_inr(usd: f64) -> f64 {
     usd * INR_PER_USD
+}
+
+/// The digest line naming the rate, the day it was set and, once it is old, a
+/// request for a fresh one.
+pub fn inr_rate_line(today: NaiveDate) -> String {
+    let (year, month, day) = INR_RATE_SET_ON;
+    let set_on = NaiveDate::from_ymd_opt(year, month, day);
+    let dated = set_on
+        .map(|d| format!(" (rate of {})", d.format("%-d %b %Y")))
+        .unwrap_or_default();
+    let mut line =
+        format!("Rupee estimates use ₹{INR_PER_USD}/USD{dated}. AWS budget totals include tax.");
+    if let Some(age_days) = set_on.map(|d| (today - d).num_days())
+        && age_days > INR_RATE_STALE_AFTER_DAYS
+    {
+        line.push_str(&format!(
+            " ⚠️ This rate is {age_days} days old: the rupee figures may read low. Set a fresh one."
+        ));
+    }
+    line
 }
 
 /// Traffic-light emoji — legacy parity: 🟢 <50, 🟡 <80, 🟠 <100, 🔴 ≥100.
@@ -236,9 +267,7 @@ pub fn render_digest(
         lines.push(stop_line_note(today_utc, crossing, ceiling));
     }
     lines.push(format!("_Days left_:   {}", m.days_remaining));
-    lines.push(format!(
-        "Rupee estimates use ₹{INR_PER_USD}/USD. AWS budget totals include tax."
-    ));
+    lines.push(inr_rate_line(today_utc));
     // 2026-10-26 (audit PR L4): days 1 and 2, the same window the guard distrusts.
     if (crate::budget_spend::UNSTAMPED_FIRST_DAY_OF_MONTH
         ..=crate::budget_spend::UNSTAMPED_LAST_DAY_OF_MONTH)
@@ -280,7 +309,7 @@ pub fn render_digest_for_reading(
             format!("_Of ${ceiling:.0} stop-budget_: pending"),
             "_Forecast EOM_: pending".to_string(),
             format!("_Days left_:   {}", m.days_remaining),
-            format!("Rupee estimates use ₹{INR_PER_USD}/USD. AWS budget totals include tax."),
+            inr_rate_line(today_utc),
             PRIOR_MONTH_LAG_NOTE.to_string(),
         ];
         return (lines.join("\n"), 0.0);
@@ -343,20 +372,35 @@ pub async fn handle(_event: Value) -> Result<Value, Error> {
         .map_err(|_| Error::from("ALERTS_TOPIC_ARN env var is missing"))?;
     let coords = crate::budget_spend::budget_coordinates_from_env().map_err(Error::from)?;
 
-    let now_utc = Utc::now();
     let budgets = crate::clients::budgets_us_east_1().await;
-    let reading = crate::budget_spend::describe_spend_reading(&budgets, &coords)
+    let sns = crate::clients::sns(&crate::clients::sdk_config().await);
+    publish_digest(&budgets, &sns, &coords, &topic_arn, Utc::now()).await
+}
+
+/// Read the spend and the state of AWS's own stop, then send the one message.
+async fn publish_digest(
+    budgets: &aws_sdk_budgets::Client,
+    sns: &aws_sdk_sns::Client,
+    coords: &crate::budget_spend::BudgetCoordinates,
+    topic_arn: &str,
+    now_utc: DateTime<Utc>,
+) -> Result<Value, Error> {
+    let reading = crate::budget_spend::describe_spend_reading(budgets, coords)
         .await
         .map_err(Error::from)?;
     let stale_prior_month =
         crate::budget_spend::is_from_earlier_utc_month(reading.last_updated_unix_secs, now_utc);
 
-    let (message, pct) = render_digest_for_reading(now_utc, reading);
+    let (mut message, pct) = render_digest_for_reading(now_utc, reading);
+    // 2026-12-24: one more line only when AWS's own stop is not ready.
+    let native_stop = crate::budget_native_stop::read_native_stop(budgets, coords).await;
+    if let Some(note) = crate::budget_native_stop::native_stop_note(native_stop) {
+        message.push('\n');
+        message.push_str(note);
+    }
 
-    let config = crate::clients::sdk_config().await;
-    let sns = crate::clients::sns(&config);
     sns.publish()
-        .topic_arn(&topic_arn)
+        .topic_arn(topic_arn)
         .subject(DIGEST_SUBJECT)
         .message(&message)
         .send()
@@ -365,6 +409,7 @@ pub async fn handle(_event: Value) -> Result<Value, Error> {
         mtd_usd = reading.actual_usd,
         pct,
         stale_prior_month,
+        ?native_stop,
         source = crate::budget_spend::SPEND_SOURCE,
         "daily budget digest published"
     );
@@ -413,6 +458,78 @@ mod tests {
     fn test_inr_for_pre_tax_prices_applies_rate_and_gst() {
         assert!((inr(1.0) - (92.19 * 1.18)).abs() < 1e-9); // 92.19 * 1.18
         assert_eq!(inr(0.0), 0.0);
+    }
+
+    #[test]
+    fn test_inr_rate_line_dates_the_rate_and_flags_an_old_one() {
+        // A new rate must bring its own date: change both here together.
+        assert_eq!(
+            (INR_PER_USD, INR_RATE_SET_ON),
+            (92.19, (2026, 12, 14)),
+            "the rupee rate and the day it was set change together"
+        );
+        let set_on = NaiveDate::from_ymd_opt(2026, 12, 14).unwrap();
+        let fresh = inr_rate_line(set_on + Duration::days(INR_RATE_STALE_AFTER_DAYS));
+        assert!(
+            fresh.contains("₹92.19/USD (rate of 14 Dec 2026)"),
+            "{fresh}"
+        );
+        assert!(!fresh.contains("days old"), "{fresh}");
+        let old = inr_rate_line(set_on + Duration::days(INR_RATE_STALE_AFTER_DAYS + 1));
+        assert!(old.contains("This rate is 61 days old"), "{old}");
+        // Both shapes of the daily message carry the line.
+        let (msg, _) = render_digest(set_on, 10.0, Some(14.0));
+        assert!(msg.contains(&inr_rate_line(set_on)), "{msg}");
+    }
+
+    /// Runs the digest against a loopback AWS account whose budget actions
+    /// are `actions`, and returns the one published message.
+    async fn published_with(actions: &'static str) -> String {
+        use crate::test_support::{
+            Fleet, LoopbackResponse, loopback_sdk_config, recorded, start_loopback_aws,
+        };
+        let fleet = Fleet::default();
+        let (endpoint, requests) = start_loopback_aws(move |req| {
+            if req.target.ends_with(".DescribeBudgetActionsForBudget") {
+                LoopbackResponse::json(200, actions)
+            } else {
+                fleet.respond(req)
+            }
+        })
+        .await;
+        let config = loopback_sdk_config(&endpoint).await;
+        let out = publish_digest(
+            &aws_sdk_budgets::Client::new(&config),
+            &crate::clients::sns(&config),
+            &crate::budget_spend::BudgetCoordinates {
+                account_id: "123456789012".to_string(),
+                budget_name: "tv".to_string(),
+            },
+            "arn:aws:sns:ap-south-1:111:tv_alerts",
+            at(2026, 12, 25, 12),
+        )
+        .await
+        .expect("published");
+        assert_eq!(out["ok"], serde_json::json!(true));
+        let messages: Vec<String> = recorded(&requests)
+            .iter()
+            .filter_map(|r| r.form_value("Message"))
+            .collect();
+        assert_eq!(messages.len(), 1, "one message a run");
+        messages.concat()
+    }
+
+    #[tokio::test]
+    async fn test_digest_adds_one_line_only_when_the_aws_stop_is_not_ready() {
+        const READY: &str = r#"{"Actions":[{"ActionId":"a","BudgetName":"tv","NotificationType":"ACTUAL","ActionType":"RUN_SSM_DOCUMENTS","ExecutionRoleArn":"r","ApprovalModel":"AUTOMATIC","Status":"STANDBY","Subscribers":[]}]}"#;
+        const FAILED: &str = r#"{"Actions":[{"ActionId":"a","BudgetName":"tv","NotificationType":"ACTUAL","ActionType":"RUN_SSM_DOCUMENTS","ExecutionRoleArn":"r","ApprovalModel":"AUTOMATIC","Status":"EXECUTION_FAILURE","Subscribers":[]}]}"#;
+        let ready = published_with(READY).await;
+        assert!(ready.contains("($12.34)"), "{ready}");
+        assert!(!ready.contains("AWS's own stop"), "{ready}");
+        let failed = published_with(FAILED).await;
+        assert!(failed.contains("AWS's own stop_: FAILED"), "{failed}");
+        let missing = published_with(r#"{"Actions":[]}"#).await;
+        assert!(missing.contains("AWS's own stop_: MISSING"), "{missing}");
     }
 
     #[test]

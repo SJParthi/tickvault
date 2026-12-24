@@ -11,6 +11,25 @@ pub async fn sdk_config() -> SdkConfig {
     aws_config::defaults(BehaviorVersion::latest()).load().await
 }
 
+/// An AWS call's error with every cause behind it, so the AWS error code and
+/// message are in the text: `SdkError`'s own `Display` is only "service
+/// error" (2026-12-24). Causes are written with `Display`, never `Debug`: a
+/// `Debug` SDK error prints the raw reply, which for a decrypted parameter
+/// read could hold the secret.
+pub fn aws_error_text(error: &(dyn std::error::Error + 'static)) -> String {
+    let mut text = error.to_string();
+    let mut cause = error.source();
+    while let Some(current) = cause {
+        let part = current.to_string();
+        if !part.is_empty() && !text.ends_with(&part) {
+            text.push_str(": ");
+            text.push_str(&part);
+        }
+        cause = current.source();
+    }
+    text
+}
+
 /// AWS Budgets is served from us-east-1 only (`budgets.amazonaws.com`).
 /// 2026-10-22 (plan item 63, Quote 37): replaces the Cost Explorer client
 /// (also us-east-1 only), so the month-to-date spend lookups are free.
@@ -136,6 +155,51 @@ mod tests {
             client.config().region().map(|r| r.as_ref()),
             Some("us-east-1")
         );
+    }
+
+    /// 2026-12-24: "service error" alone was logged; the AWS reason was lost.
+    #[tokio::test]
+    async fn test_aws_error_text_names_the_aws_refusal() {
+        use crate::test_support::{Fleet, loopback_sdk_config, start_fleet};
+        let (endpoint, _) = start_fleet(Fleet {
+            fail: vec!["StopInstances", "Publish", "AmazonSSM.GetParameter"],
+            ..Fleet::default()
+        })
+        .await;
+        let config = loopback_sdk_config(&endpoint).await;
+        let stop = ec2(&config)
+            .stop_instances()
+            .instance_ids("i-0loopback")
+            .send()
+            .await
+            .expect_err("refused");
+        assert_eq!(stop.to_string(), "service error");
+        let text = aws_error_text(&stop);
+        assert!(text.contains("UnauthorizedOperation"), "{text}");
+        assert!(text.contains("loopback refusal"), "{text}");
+        let publish = sns(&config)
+            .publish()
+            .topic_arn("arn:aws:sns:ap-south-1:111:t")
+            .message("m")
+            .send()
+            .await
+            .expect_err("refused");
+        let text = aws_error_text(&publish);
+        assert!(text.contains("loopback refusal"), "{text}");
+        let read = ssm(&config)
+            .get_parameter()
+            .name("/x")
+            .send()
+            .await
+            .expect_err("refused");
+        let text = aws_error_text(&read);
+        assert!(text.contains("AccessDeniedException"), "{text}");
+        assert!(text.contains("loopback refusal"), "{text}");
+    }
+
+    #[test]
+    fn test_aws_error_text_of_an_error_with_no_cause_is_its_own_text() {
+        assert_eq!(aws_error_text(&std::io::Error::other("plain")), "plain");
     }
 
     fn retrying_base() -> SdkConfig {

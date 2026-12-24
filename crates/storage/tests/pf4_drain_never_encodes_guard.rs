@@ -128,7 +128,10 @@ fn pf4_the_drain_append_path_writes_no_ilp_text() {
 #[test]
 fn pf4_a_refused_row_is_counted_before_the_ack_and_the_floor_release() {
     let src = production("tick_persistence.rs");
-    let write = body_of(&src, "fn write_inner(&mut self, batch: &mut FlushBatch)");
+    let write = body_of(
+        &src,
+        "fn write_inner(&mut self, batch: &mut FlushBatch, skip_quotes: bool)",
+    );
     let encode = write
         .find("encode_into(")
         .expect("the writer thread encodes");

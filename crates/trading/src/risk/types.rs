@@ -26,6 +26,13 @@ pub enum RiskBreach {
     /// The on-disk trading safety checkpoint failed integrity or schema
     /// verification at boot (fail-closed; `reset_daily` never clears it).
     CorruptSafetyState,
+    /// An open position has no fresh price, so its loss is not measured.
+    /// Refuses NEW risk only (`RiskEngine::set_entry_block`), never a halt:
+    /// an order that shrinks a position still passes.
+    HeldPriceStale,
+    /// The runtime's own position books disagree. Refuses NEW risk only,
+    /// like [`Self::HeldPriceStale`], until they agree again.
+    BooksDisagree,
 }
 
 // ---------------------------------------------------------------------------
@@ -386,6 +393,8 @@ mod tests {
             RiskBreach::ManualHalt,
             RiskBreach::PositionCapacityExhausted,
             RiskBreach::CorruptSafetyState,
+            RiskBreach::HeldPriceStale,
+            RiskBreach::BooksDisagree,
         ] {
             let rejected = RiskCheck::Rejected {
                 breach,

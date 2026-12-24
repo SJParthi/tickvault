@@ -480,6 +480,37 @@ impl DepthStagedBatch {
         (prices, quantities, orders)
     }
 
+    /// Calls `visit` with every staged row and the name its pinned table
+    /// gives it; returns the rows visited (Quote 68 step 5, the offline
+    /// rebuild's capture writer). O(rows).
+    // TEST-EXEMPT: driven through take_book_rows by the tests in captured_rows.rs.
+    pub(crate) fn visit_book_rows(
+        &self,
+        mut visit: impl FnMut(crate::captured_rows::CapturedBook<'_>),
+    ) -> usize {
+        let mut visited = 0_usize;
+        for row in self.rows.iter().filter(|r| !r.refused) {
+            let (prices, quantities, orders) = self.slices(row);
+            visit(crate::captured_rows::CapturedBook {
+                security_id: row.security_id,
+                segment: row.segment,
+                depth_kind: row.depth_kind,
+                side: row.side,
+                prices,
+                quantities,
+                orders,
+                capture_seq: row.capture_seq,
+                ts_nanos: row.ts_nanos,
+                contract: self
+                    .labels(row.pin)
+                    .get(&(row.security_id, row.segment))
+                    .map(|name| &**name),
+            });
+            visited += 1;
+        }
+        visited
+    }
+
     /// Encodes every staged row, in order, into `out` through the unchanged
     /// line writer; returns the rows written. A refused row is counted on
     /// THIS thread (see the module docs) and marked. O(line bytes) per row;

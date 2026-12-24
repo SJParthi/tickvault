@@ -945,14 +945,21 @@
         "y": 19
       },
       "id": 16,
-      "title": "Ticks Stored Today",
+      "title": "Price Rows Stored Today (New Trades + Repeat Quotes)",
+      "description": "Two tables hold every price row we keep: `ticks` has the new trades, `tick_quotes` the quotes that arrived with no new trade. The day's total is the sum of both numbers.",
       "type": "stat",
       "targets": [
         {
           "format": "table",
           "rawQuery": true,
-          "rawSql": "SELECT count() AS ticks_today FROM ticks WHERE ts >= date_trunc('day', dateadd('m', 330, now()));",
+          "rawSql": "SELECT count() AS new_trades FROM ticks WHERE ts >= date_trunc('day', dateadd('m', 330, now()));",
           "refId": "A"
+        },
+        {
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT count() AS repeat_quotes FROM tick_quotes WHERE ts >= date_trunc('day', dateadd('m', 330, now()));",
+          "refId": "B"
         }
       ]
     },
@@ -1056,6 +1063,114 @@
           "format": "table",
           "rawQuery": true,
           "rawSql": "SELECT dateadd('m', -330, ts) AS audited_at, to_str(trading_date_ist, 'yyyy-MM-dd') AS trading_date_ist, verdict, reason, cohort_fno_count, cohort_truncated_count, subscribed, aborted_today, abort_code, rows_staged, rows_encoded, rows_spilled, rows_wal_deferred, rows_dropped, rows_encode_failed, db_cas_rows, dlq_rescued, dlq_replayed FROM cas_session_audit ORDER BY ts DESC LIMIT 30;",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 38
+      },
+      "id": 22,
+      "title": "Practice Trades \u2014 Paper Only, No Real Order (QuestDB Read-Only SELECT via PDC)",
+      "type": "row"
+    },
+    {
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "${DS_QUESTDB}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 39
+      },
+      "id": 23,
+      "title": "Practice Orders Today \u2014 Last Step of Each",
+      "description": "One line per practice order with the last thing that happened to it. An error that the table does not exist means practice trading was never switched on: it is created the first time.",
+      "type": "table",
+      "targets": [
+        {
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT dateadd('m', -330, ts) AS last_step_at, signal_id, recipe, symbol, side, qty, event, remainder_qty, reason FROM live_order_events WHERE ts >= date_trunc('day', dateadd('m', 330, now())) LATEST ON ts PARTITION BY signal_id LIMIT -100;",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "${DS_QUESTDB}"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 12,
+        "x": 0,
+        "y": 47
+      },
+      "id": 24,
+      "title": "Practice Fills Today \u2014 What Was Bought or Sold, at What Price",
+      "description": "Prices are the worst case the fill model allows, in rupees. An error that the table does not exist means practice trading was never switched on: it is created the first time.",
+      "type": "table",
+      "targets": [
+        {
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT dateadd('m', -330, ts) AS filled_at, signal_id, symbol, side, fill_qty, (avg_price_paise / 100.0) AS price_inr, (limit_paise / 100.0) AS limit_inr FROM live_order_events WHERE event = 'fill' AND ts >= date_trunc('day', dateadd('m', 330, now())) ORDER BY ts DESC LIMIT 100;",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "${DS_QUESTDB}"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 12,
+        "x": 12,
+        "y": 47
+      },
+      "id": 25,
+      "title": "Practice Orders Refused Today \u2014 by Reason",
+      "description": "How many practice orders were refused, and why. An error that the table does not exist means practice trading was never switched on: it is created the first time.",
+      "type": "table",
+      "targets": [
+        {
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT reason, count() AS refused FROM live_order_events WHERE event = 'reject' AND ts >= date_trunc('day', dateadd('m', 330, now())) GROUP BY reason ORDER BY refused DESC LIMIT 50;",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "${DS_QUESTDB}"
+      },
+      "gridPos": {
+        "h": 6,
+        "w": 24,
+        "x": 0,
+        "y": 54
+      },
+      "id": 26,
+      "title": "Practice Trades \u2014 Daily Report Light",
+      "description": "One line per day. Green: the fills check out. Amber: something could not be checked. Red: a fill was wrong. An error that the table does not exist means practice trading was never switched on: it is created the first time.",
+      "type": "table",
+      "targets": [
+        {
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT to_str(trading_date, 'yyyy-MM-dd') AS trading_date, light, status, orders, filled, partial, unfilled, skipped, rejected, worse_than_worst, better_than_worst FROM live_fill_report_daily ORDER BY ts DESC LIMIT 10;",
           "refId": "A"
         }
       ]

@@ -80,6 +80,11 @@
 //! a pending evening replay reads false once the drain hold's stall rule
 //! gives up (fix2252-1); and after midnight the session day reads the end of
 //! its contract name repair that a predecessor persisted (exportflow-2).
+//!
+//! ⚠ CHANGED 2026-12-24 (owner Quote 68 step 5): a day a table left rows out
+//! of the database is sealed only once every raw segment and copy-decisions
+//! file that holds them has a verified copy ([`RAW_COPIES_HOLD`]), a forced
+//! day and one at its last chance included.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -125,7 +130,7 @@ const SECS_PER_DAY: u32 = 86_400;
 
 /// Readiness reasons the session day never runs past: each means rows of
 /// the day will still be written after the export.
-pub const HARD_REASONS: [&str; 7] = [
+pub const HARD_REASONS: [&str; 8] = [
     "seal_not_drained",
     "candles_not_final",
     "contract_names_unrepaired",
@@ -133,7 +138,14 @@ pub const HARD_REASONS: [&str; 7] = [
     "deferred_depth_pass_running",
     "wal_backlog_replaying",
     "arrival_hours_open",
+    RAW_COPIES_HOLD,
 ];
+
+/// The reason that holds every day back, forced or at its last chance: rows
+/// of it are only in the raw recording (owner Quote 68 step 5), and part of
+/// that recording is still only on this box's disk. A manifest that names the
+/// recording must not be sealed before the recording is there to read.
+pub const RAW_COPIES_HOLD: &str = "raw_segments_not_uploaded";
 
 /// Reasons that hold back even a FORCED catch-up day (2026-11-14 third
 /// review): a name-repair run is rewriting the day right now (always), or a
@@ -317,11 +329,13 @@ pub fn ready(reasons: &[String]) -> bool {
 /// never idles), and then no replay comes. The drain hold publishes "no
 /// replay" once its one-hour stall rule gives up
 /// ([`crate::drain_hold::evening_replay_value`]), so a forced day waits at
-/// most that hour, not until the box stops. Pure, O(reasons).
+/// most that hour, not until the box stops. A raw recording still to be
+/// copied ([`RAW_COPIES_HOLD`]) holds always. Pure, O(reasons).
 #[must_use]
 pub fn blocks_even_forced(reasons: &[String], after_midnight: bool, last_chance: bool) -> bool {
     reasons.iter().any(|r| {
         r == BLOCKS_EVEN_FORCED[0]
+            || r == RAW_COPIES_HOLD
             || (!after_midnight && r == BLOCKS_EVEN_FORCED[1])
             || (!last_chance && r == WAL_REPLAY_HOLDS_FORCED)
     })
@@ -415,6 +429,17 @@ pub fn compose_reasons(base: Vec<String>, gates: Gates) -> Vec<String> {
     out.sort();
     out.dedup();
     out
+}
+
+/// `reasons` with [`RAW_COPIES_HOLD`] added while `waiting` files of the day's
+/// raw recording have no verified copy. Pure.
+#[must_use]
+pub fn with_raw_copies(mut reasons: Vec<String>, waiting: u64) -> Vec<String> {
+    if waiting > 0 {
+        reasons.push(RAW_COPIES_HOLD.to_string());
+        reasons.sort();
+    }
+    reasons
 }
 
 /// Whether a past `day` runs whatever is pending: at its last chance
@@ -1136,6 +1161,18 @@ async fn run_export_loop(
             } else {
                 past_reasons(ex, day).await
             };
+            // Quote 68 step 5. Read once, so the question and the manifest
+            // cover the same hours.
+            let (now_date, now_secs) = ist_now();
+            let reasons = with_raw_copies(
+                reasons,
+                tickvault_storage::off_worker::off_worker(|| {
+                    crate::raw_only_boot::copies_waiting(
+                        day,
+                        arrival_open_from(day, now_date, now_secs),
+                    )
+                }),
+            );
             let step = if is_session_day {
                 session_day_step(ssecs, open, *state, now_unix, &reasons)
             } else {
@@ -1182,7 +1219,6 @@ async fn run_export_loop(
                     let running = RunningFlag::set();
                     let keep_going = export_window_open_now;
                     let time_left = export_time_left_now;
-                    let (now_date, now_secs) = ist_now();
                     let opts = ExportOptions {
                         keep_going: &keep_going,
                         time_left: &time_left,
@@ -1976,6 +2012,34 @@ mod tests {
         assert!(compose_reasons(vec![], past).is_empty());
     }
 
+    /// Quote 68 step 5: a day whose rows are partly only in the raw recording
+    /// is never sealed while a segment of it is open or has no verified copy:
+    /// not as the session day, not forced, not at its last chance. Every other
+    /// day is untouched.
+    #[test]
+    fn test_with_raw_copies_holds_every_kind_of_day() {
+        assert!(with_raw_copies(vec![], 0).is_empty());
+        let held = with_raw_copies(reasons(&["wal_backlog:3"]), 2);
+        assert_eq!(held, reasons(&[RAW_COPIES_HOLD, "wal_backlog:3"]));
+        assert!(has_hard_reason(&held) && !ready(&held));
+        let (st, open) = (DayState::default(), EXPORT_OPEN_SECS_IST);
+        let late = open + EXPORT_SOFT_WAIT_SECS + 60;
+        assert_eq!(
+            session_day_step(late, open, st, 0, &held),
+            DayStep::Wait,
+            "the session day, past its soft wait"
+        );
+        for after_midnight in [false, true] {
+            for last_chance in [false, true] {
+                let blocked = blocks_even_forced(&held, after_midnight, last_chance);
+                assert_eq!(
+                    past_day_step(st, 0, ready(&held), true, blocked),
+                    DayStep::Wait
+                );
+            }
+        }
+    }
+
     /// NOTE reasons never delay, but `ready` is about delay only: the
     /// manifest still names them, so the day is sealed `complete: false`.
     #[test]
@@ -2157,6 +2221,7 @@ mod tests {
             "wal_wait_open: wal_wait_open(is_session_day, ssecs, open, forced)",
             "StopReason::WalBehind",
             "\"outcome\" => \"failed\"",
+            "crate::raw_only_boot::copies_waiting(",
             "RunEnd::StoppedDisk",
             "RunEnd::Failed",
             "report_days_left_window(",

@@ -159,6 +159,10 @@ pub struct RiskEngine {
     /// ([`Self::halt_safety_state_write_failed`]); it keeps the halt that was
     /// there before, or that came during it, so recovery restores that one.
     write_failure_halt: Option<WriteFailureHalt>,
+    /// Why orders that ADD risk are refused right now, set by the order
+    /// runtime ([`Self::set_entry_block`]). Never a halt and never saved: an
+    /// order that shrinks a position still passes.
+    entry_block: Option<RiskBreach>,
     /// Total orders checked since startup.
     total_checks: u64,
     /// Total orders rejected by risk checks.
@@ -282,6 +286,7 @@ impl RiskEngine {
                 None
             },
             write_failure_halt: None,
+            entry_block: None,
             total_checks: 0,
             total_rejections: 0,
             alert_sink: None,
@@ -333,6 +338,8 @@ impl RiskEngine {
 
         // Auto-halt: reject all orders once halted
         if self.halted {
+            // Keep the P&L gauges moving: what is still held can keep losing.
+            let _published = self.daily_loss_state();
             self.total_rejections = self.total_rejections.saturating_add(1);
             return RiskCheck::Rejected {
                 breach: self.halt_reason.unwrap_or(RiskBreach::ManualHalt),
@@ -407,6 +414,22 @@ impl RiskEngine {
             .copied()
             .unwrap_or_default();
         let new_net = i64::from(current_pos.net_lots).saturating_add(i64::from(order_lots));
+        // The runtime does not trust its view of the book right now: let
+        // through only what shrinks a position. A reversal through flat opens
+        // a new one, however small, so it is refused too.
+        let held = i64::from(current_pos.net_lots);
+        let shrinks = new_net == 0
+            || (new_net.signum() == held.signum() && new_net.unsigned_abs() < held.unsigned_abs());
+        if let Some(breach) = self.entry_block
+            && !shrinks
+        {
+            self.total_rejections = self.total_rejections.saturating_add(1);
+            return RiskCheck::Rejected {
+                breach,
+                // O(1) EXEMPT: error path, only while an entry block is set
+                reason: format!("new risk refused for now: {breach:?}"),
+            };
+        }
         if new_net.unsigned_abs() > u64::from(self.max_position_lots) {
             self.total_rejections = self.total_rejections.saturating_add(1);
             return RiskCheck::Rejected {
@@ -855,10 +878,12 @@ impl RiskEngine {
     /// no new signal never halted. The order runtime calls this ≤1/sec after
     /// mark batches. Returns `true` when trading is (now) halted.
     pub fn evaluate_daily_loss_halt(&mut self) -> bool {
+        // Computed before the halted return: it publishes the P&L gauges, and
+        // positions still held keep moving while trading is stopped.
+        let (total_pnl, max_loss) = self.daily_loss_state();
         if self.halted {
             return true;
         }
-        let (total_pnl, max_loss) = self.daily_loss_state();
         // S1 fail-closed arm (fix-round 2026-07-14): a non-finite total P&L
         // means the book is POISONED — `NaN < 0.0` is false, so treating it
         // as "no loss" would silently bypass the halt. Fail CLOSED instead
@@ -950,6 +975,10 @@ impl RiskEngine {
         self.unrealized_by_key.clear();
         self.unrealized_total = 0.0;
         self.total_realized_pnl = 0.0;
+        self.entry_block = None;
+        // Yesterday's numbers must not stay on the gauges of a flat book.
+        metrics::gauge!("tv_realized_pnl").set(0.0);
+        let _published = self.daily_loss_state();
         if self.halt_reason != Some(RiskBreach::CorruptSafetyState) {
             self.halted = false;
             self.halt_reason = None;
@@ -1052,6 +1081,25 @@ impl RiskEngine {
     /// [`Self::position_security_ids`].
     pub fn position_keys(&self) -> impl Iterator<Item = PositionKey> + '_ {
         self.positions.keys().copied()
+    }
+
+    /// Iterates the composite key of every OPEN position (`net_lots != 0`).
+    /// O(open) to walk, no allocation.
+    pub fn open_position_keys(&self) -> impl Iterator<Item = PositionKey> + '_ {
+        self.non_flat.iter().copied()
+    }
+
+    /// The last market price accepted for `(security_id, segment)`, or `None`
+    /// when it was never priced today. O(1).
+    pub fn last_mark_in_segment(&self, security_id: u64, segment: ExchangeSegment) -> Option<f64> {
+        self.market_prices.get(&(security_id, segment)).copied()
+    }
+
+    /// Refuses (`Some`) or allows (`None`) orders that add risk, on top of
+    /// every other check. Never halts, and an order that shrinks a position
+    /// always passes it. Not saved; cleared by [`Self::reset_daily`]. O(1).
+    pub fn set_entry_block(&mut self, block: Option<RiskBreach>) {
+        self.entry_block = block;
     }
 
     /// Returns the total realized P&L for today.
@@ -1183,6 +1231,8 @@ impl RiskEngine {
                     RiskBreach::ManualHalt => "ManualHalt",
                     RiskBreach::PositionCapacityExhausted => "PositionCapacityExhausted",
                     RiskBreach::CorruptSafetyState => "CorruptSafetyState",
+                    RiskBreach::HeldPriceStale => "HeldPriceStale",
+                    RiskBreach::BooksDisagree => "BooksDisagree",
                 };
                 sink.fire_risk_halt(reason);
             }
@@ -1209,6 +1259,11 @@ impl RiskEngine {
                     security_id,
                     exchange_segment,
                     info,
+                    mark_price: if info.net_lots == 0 {
+                        None
+                    } else {
+                        self.last_mark_in_segment(security_id, exchange_segment)
+                    },
                 }
             })
             .collect(); // O(1) EXEMPT: cold-path snapshot
@@ -1295,6 +1350,23 @@ impl RiskEngine {
         } else {
             None
         };
+        // Last, so a loss past the limit (or an overflow halt) found here is
+        // not overwritten by the saved halt above. A price that is not usable
+        // leaves the position unpriced, never refuses the whole file.
+        for entry in &snap.positions {
+            let Some(mark) = entry.mark_price else {
+                continue;
+            };
+            if entry.info.net_lots != 0
+                && mark.is_finite()
+                && mark > 0.0
+                && mark <= Self::MAX_PLAUSIBLE_MARK_PRICE
+            {
+                let key = (entry.security_id, entry.exchange_segment);
+                self.market_prices.insert(key, mark);
+                self.refresh_unrealized(key);
+            }
+        }
         metrics::gauge!("tv_realized_pnl").set(self.total_realized_pnl);
         self.state_revision = self.state_revision.wrapping_add(1);
         info!(
@@ -3293,6 +3365,95 @@ mod tests {
             Some(RiskBreach::MaxDailyLossExceeded),
             "non-finite unrealized halt must report MaxDailyLossExceeded"
         );
+    }
+
+    /// A crash with a losing position open: the restart still knows the loss
+    /// and stops trading, instead of counting it as zero.
+    #[test]
+    fn test_regression_restored_position_keeps_its_price_and_the_loss_limit_still_stops() {
+        let seg = ExchangeSegment::NseFno;
+        let mut before = make_engine();
+        before.record_fill_in_segment(49_081, seg, 10, 200.0, 75);
+        before.update_market_price_in_segment(49_081, seg, 150.0);
+        let loss = before.total_unrealized_pnl();
+        assert!(loss.abs() >= before.max_daily_loss_amount(), "{loss}");
+        let snap = before.snapshot_safety_state();
+        assert_eq!(snap.positions[0].mark_price, Some(150.0));
+
+        let mut after = make_engine();
+        after.restore_safety_state(&snap).expect("restores");
+        assert_eq!(after.last_mark_in_segment(49_081, seg), Some(150.0));
+        assert!((after.total_unrealized_pnl() - loss).abs() < 1e-6);
+        assert!(after.evaluate_daily_loss_halt());
+        assert_eq!(after.halt_reason(), Some(RiskBreach::MaxDailyLossExceeded));
+
+        // A bad or missing price leaves the position unpriced, nothing more.
+        for bad in [None, Some(f64::NAN), Some(0.0), Some(-1.0), Some(1e25)] {
+            let mut s = snap.clone();
+            s.positions[0].mark_price = bad;
+            let mut e = make_engine();
+            e.restore_safety_state(&s).expect("still restores");
+            assert_eq!(e.last_mark_in_segment(49_081, seg), None, "{bad:?}");
+            assert_eq!(e.net_lots_for_in_segment(49_081, seg), 10);
+        }
+    }
+
+    /// A safety file from an earlier build has no price field.
+    #[test]
+    fn test_position_snapshot_without_a_price_still_reads() {
+        let e: crate::safety_state::PositionSnapshotEntry = serde_json::from_str(
+            r#"{"security_id":1,"exchange_segment":"NseFno","info":{"net_lots":1,"avg_entry_price":10.0,"realized_pnl":0.0,"lot_size":75}}"#,
+        )
+        .expect("old file reads");
+        assert_eq!(e.mark_price, None);
+    }
+
+    #[test]
+    fn test_last_mark_in_segment_is_per_segment_and_keeps_the_last_good_price() {
+        let seg = ExchangeSegment::NseFno;
+        let mut e = make_engine();
+        e.record_fill_in_segment(7, seg, 1, 100.0, 1);
+        e.update_market_price_in_segment(7, seg, 101.0);
+        e.update_market_price_in_segment(7, seg, f64::NAN);
+        assert_eq!(e.last_mark_in_segment(7, seg), Some(101.0));
+        assert_eq!(e.last_mark_in_segment(7, ExchangeSegment::NseEquity), None);
+        e.reset_daily();
+        assert_eq!(e.last_mark_in_segment(7, seg), None);
+    }
+
+    #[test]
+    fn test_set_entry_block_refuses_new_risk_only_and_open_position_keys() {
+        let seg = ExchangeSegment::NseFno;
+        let mut e = make_engine();
+        e.record_fill_in_segment(1, seg, 3, 100.0, 1);
+        e.record_fill_in_segment(2, seg, 1, 100.0, 1);
+        e.record_fill_in_segment(2, seg, -1, 100.0, 1);
+        assert_eq!(e.open_position_keys().collect::<Vec<_>>(), vec![(1, seg)]);
+        assert_eq!(e.last_mark_in_segment(1, seg), None);
+
+        e.set_entry_block(Some(RiskBreach::HeldPriceStale));
+        // The last two turn the long 3 into a short: new risk, not a sale.
+        for (sid, lots) in [(1, 1), (2, 1), (2, -1), (1, -4), (1, -6)] {
+            assert!(
+                matches!(
+                    e.check_order_in_segment(sid, seg, lots),
+                    RiskCheck::Rejected {
+                        breach: RiskBreach::HeldPriceStale,
+                        ..
+                    }
+                ),
+                "{sid} {lots}"
+            );
+        }
+        // Selling part or all of what is held passes, and nothing was halted.
+        assert!(e.check_order_in_segment(1, seg, -1).is_approved());
+        assert!(e.check_order_in_segment(1, seg, -3).is_approved());
+        assert!(!e.is_halted());
+        e.set_entry_block(None);
+        assert!(e.check_order_in_segment(1, seg, 1).is_approved());
+        e.set_entry_block(Some(RiskBreach::BooksDisagree));
+        e.reset_daily();
+        assert!(e.check_order_in_segment(1, seg, 1).is_approved());
     }
 
     #[test]

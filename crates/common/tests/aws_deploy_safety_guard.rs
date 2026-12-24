@@ -503,6 +503,28 @@ fn test_regression_deploy_snapshots_before_overwrite_and_pins_source_and_binarie
     assert!(!checkout.contains("origin/main"));
 }
 
+/// Owner Quote 68 step 4 (2026-12-24): a packed raw recording needs
+/// `tv-raw-unpack` outside tickvault, so each release builds and stores it.
+/// The server does not install it.
+#[test]
+fn test_release_builds_and_stores_the_raw_unpack_tool() {
+    let wf = workflow();
+    let line = |needle: &str| {
+        wf.lines()
+            .find(|l| !l.trim_start().starts_with('#') && l.contains(needle))
+            .expect(needle)
+    };
+    assert!(line("--bin tickvault ").contains("--bin tv-raw-unpack "));
+    assert!(line("cp \"$BIN_DIR/tickvault\"").contains("\"$BIN_DIR/tv-raw-unpack\" "));
+    assert!(line("--include tickvault ").contains("--include tv-raw-unpack "));
+    let commands = Fixture::new().ssm_commands();
+    assert!(!commands.iter().any(|c| c.contains("tv-raw-unpack")));
+    let doc = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../docs/architecture/raw-frame-pack-format.md");
+    let doc = fs::read_to_string(doc).unwrap();
+    assert!(doc.contains("cargo build --release --locked -p tickvault-app --bin tv-raw-unpack"));
+}
+
 #[test]
 fn test_regression_deploy_fetch_reset_or_identity_failure_prevents_config_copy() {
     for mode in ["success", "fetch", "reset", "identity", "rev_parse"] {
@@ -548,6 +570,12 @@ fn test_regression_backup_branch_precedes_all_normal_smoke_actions() {
         .unwrap();
     let normal = main.find("let start = Instant::now()").unwrap();
     assert!(branch < preserve && preserve < normal);
+    // Old snapshots go only once the new one is taken and its pointers are
+    // recorded, and never while a build is being put back.
+    let arm = main.find("deploy_restore::arm(").unwrap();
+    let prune = main.find("deploy_prune::prune_old_snapshots(").unwrap();
+    let restore = main.find("Some(\"--restore-deploy\")").unwrap();
+    assert!(preserve < arm && arm < prune && prune < restore);
     assert!(main[..normal].contains("std::env::args().count() != 2"));
     let ensure = step_run(
         &workflow(),
@@ -1063,9 +1091,9 @@ fn test_regression_after_close_run_that_starts_early_waits_for_its_window() {
 
 /// However late GitHub starts the slots, two of the day (up to 9 hours late;
 /// one up to 10) start late enough to be able to wait (10:30 IST) and early
-/// enough to build and install before the 16:30 IST stop (16:12 IST, the
-/// bound `postmerge-catchup.yml` uses). Before 2026-12-24 only a start from 15:52
-/// counted, and most delays had no such slot.
+/// enough to build (~10 min) and reach the server before 16:20 IST, when an
+/// automatic install is refused (16:08 IST; 16:12 until 2026-12-24). Before
+/// 2026-12-24 only a start from 15:52 counted, and most delays had no such slot.
 #[test]
 fn after_close_slots_cover_every_scheduler_delay_up_to_ten_hours() {
     let text = workflow_file(AFTER_CLOSE);
@@ -1086,7 +1114,7 @@ fn after_close_slots_cover_every_scheduler_delay_up_to_ten_hours() {
     let useful = |delay: u32, first: u32| {
         slots
             .iter()
-            .filter(|slot| (first..=ist(16, 12)).contains(&(**slot + delay)))
+            .filter(|slot| (first..=ist(16, 8)).contains(&(**slot + delay)))
             .count()
     };
     for delay in 0..=600 {
@@ -1131,6 +1159,9 @@ case "$*" in
     if [ "$minute" -ge "$APPLIED_AT" ]; then echo "77 $MAIN"; fi; echo "70 $DEPLOYED";;
   *'/actions/runs/77/jobs'* | *'/actions/runs/70/jobs'*) echo 1;;
   *'/compare/'*) echo ahead;;
+  *'/workflows/deploy-aws.yml/runs?branch=main&head_sha='*'&status=failure&'*) echo "${FAILED_RUNS:-}";;
+  *'/actions/runs/91/jobs'* | *'/actions/runs/92/jobs'*) echo 1;;
+  *'/actions/runs/81/jobs'* | *'/actions/runs/82/jobs'*) echo;;
   *'/workflows/terraform-apply.yml/runs?branch=main&per_page=5'*)
     if [ -f "$FIXTURE/dispatched" ] && [ "$minute" -lt "$APPLIED_AT" ]; then echo 1; fi;;
   *'/workflows/deploy-aws.yml/runs?branch=main&head_sha='*) echo "${DEPLOY_BUSY:-}";;
@@ -1182,6 +1213,60 @@ fn test_regression_app_deploy_follows_terraform_instead_of_stopping_there() {
             assert_eq!(fixture.minute(), ist(15, 35) + 36, "{row:?}");
         }
     }
+}
+
+/// Until 2026-12-24 nothing remembered a failed install, so every slot sent
+/// the same broken commit again and stopped the good app each time.
+#[test]
+fn test_regression_a_commit_that_failed_twice_on_the_server_is_not_sent_again() {
+    let text = workflow_file(AFTER_CLOSE);
+    let script = step_run(&text, COMPARE_STEP);
+    // Runs 91 and 92 reached the server; 81 and 82 failed before it.
+    for (failed_runs, automatic, dispatches) in [
+        ("", "true", true),
+        ("91", "true", true),
+        ("81 82", "true", true),
+        ("81 91", "true", true),
+        ("91 92", "true", false),
+        // A person can still send it.
+        ("91 92", "false", true),
+    ] {
+        let fixture = clock_fixture(ist(15, 35));
+        fixture.script("gh", GH);
+        fixture.script(
+            "git",
+            "case \"$1\" in fetch) :;; rev-parse) echo \"$MAIN\";; *) exit 95;; esac\n",
+        );
+        let output = fixture
+            .command(&script)
+            .env("GITHUB_REPOSITORY", "owner/repository")
+            .env("GITHUB_STEP_SUMMARY", fixture.0.join("summary"))
+            .env("MAIN", MAIN_SHA)
+            .env("DEPLOYED", OLD_SHA)
+            .env("APPLIED_AT", "0")
+            .env("FAILED_RUNS", failed_runs)
+            .env("AUTOMATIC_RETRY", automatic)
+            .output()
+            .unwrap();
+        let row = (failed_runs, automatic);
+        assert_eq!(output.status.success(), dispatches, "{row:?}: {output:?}");
+        assert_eq!(
+            fixture.text("outputs"),
+            if dispatches { "dispatch=true\n" } else { "" },
+            "{row:?}"
+        );
+        assert_eq!(
+            fixture
+                .text("summary")
+                .contains("already failed on the server 2 times"),
+            !dispatches,
+            "{row:?}"
+        );
+    }
+    // "Reached the server" is read from this step's name in the other file.
+    let step = "Run SSM command — download binaries + smoke test + atomic swap";
+    assert!(text.contains(&format!("(eq .name \"{step}\")")));
+    assert!(workflow().contains(&format!("      - name: {step}\n")));
 }
 
 /// Runs the start-of-deploy band check of `name` at `start` for `event`.
@@ -1269,6 +1354,125 @@ fn test_regression_no_install_starts_in_the_minutes_before_the_market() {
                 .contains("DEPLOY_SKIP_REASON=market_hours_swap_abort"),
             !installs,
             "{start}"
+        );
+    }
+}
+
+/// The server stops at 16:30 IST whatever a deploy is doing. Until 2026-12-24
+/// an automatic install could start a minute before that and be cut in half.
+#[test]
+fn test_regression_an_automatic_install_is_refused_close_to_the_daily_stop() {
+    let script = step_run(&workflow(), SWAP_STEP);
+    for (origin, start, installs) in [
+        ("automatic_retry", ist(16, 19), true),
+        ("automatic_retry", ist(16, 20), false),
+        ("automatic_retry", ist(16, 44), false),
+        ("automatic_retry", ist(16, 45), true),
+        ("push", ist(16, 20), false),
+        ("push", ist(16, 19), true),
+        // A person decides for themselves.
+        ("workflow_dispatch", ist(16, 20), true),
+    ] {
+        let fixture = clock_fixture(start);
+        let output = fixture
+            .command(&script)
+            .env("CONFIRM_MARKET_HOURS", "no")
+            .env("DEPLOY_ORIGIN", origin)
+            .env("IST_DAY", "2026-12-24")
+            .env("IST_DOW", "4")
+            .output()
+            .unwrap();
+        let row = (origin, start);
+        assert_eq!(output.status.success(), installs, "{row:?}: {output:?}");
+        assert_eq!(
+            fixture
+                .text("environment")
+                .contains("DEPLOY_SKIP_REASON=too_close_to_stop"),
+            !installs,
+            "{row:?}"
+        );
+    }
+}
+
+/// The number between `before` and `after` in `text`.
+fn number_between(text: &str, before: &str, after: &str) -> u32 {
+    text.split_once(before)
+        .and_then(|(_, tail)| tail.split_once(after))
+        .unwrap_or_else(|| panic!("`{before}…{after}` not found"))
+        .0
+        .trim()
+        .parse()
+        .unwrap()
+}
+
+/// A job that runs past its limit ends as "cancelled", not "failed". Until
+/// 2026-12-24 the deploy job's limit (60 min) was below the sum of its own
+/// waits, and the failure messages were only sent on `failure()`.
+#[test]
+fn test_regression_deploy_job_outlasts_its_own_waits_and_reports_a_timeout() {
+    // Seconds one poll takes: its 5 s sleep plus the API calls (measured
+    // about 6.3 s, runs 29269805430 / 29273283894).
+    const POLL_SECS: u32 = 7;
+    // One readiness probe: two API calls around a 4 s sleep.
+    const PROBE_SECS: u32 = 7;
+    let text = workflow();
+    let (_, deploy) = text.split_once("\n  deploy:\n").expect("deploy job");
+    let start = deploy
+        .split_once("- name: Ensure instance running")
+        .and_then(|(_, tail)| tail.split_once("\n      - name:"))
+        .expect("start step")
+        .0;
+    let start_polls: u32 = start
+        .match_indices("for _ in $(seq 1 ")
+        .map(|(at, _)| number_between(&start[at..], "$(seq 1 ", ")"))
+        .sum();
+    assert_eq!(start_polls, 24 + 36 + 36);
+    let box_polls = number_between(deploy, "echo \"poll $i/", ": status=$STATUS\"");
+    assert!(deploy.contains(&format!("for i in $(seq 1 {box_polls}); do\n")));
+    let ready_secs = number_between(deploy, "READINESS_TIMEOUT_SECS: \"", "\"");
+    let ready_poll = number_between(deploy, "READINESS_POLL_SECS: \"", "\"");
+    let restore_polls = number_between(
+        deploy.split_once("RB_CMD=").expect("restore dispatch").1,
+        "for _ in $(seq 1 ",
+        ");",
+    );
+    let log_secs = 12 * 28;
+    assert!(deploy.contains("for i in $(seq 1 12); do\n            sleep 25\n"));
+    let waits = (start_polls + box_polls + restore_polls) * POLL_SECS
+        + ready_secs / ready_poll * (ready_poll + PROBE_SECS)
+        + log_secs;
+    let limit = number_between(deploy, "    timeout-minutes: ", "\n");
+    assert!(
+        limit * 60 >= waits + 300,
+        "the deploy job may be cut off: limit {limit} min, its waits add up to {} min",
+        waits / 60
+    );
+    // Longer than the 60-minute role session, so it is renewed on the way.
+    let wait = deploy
+        .find("- name: Wait for SSM command completion")
+        .unwrap();
+    let refresh = deploy
+        .find("- name: Refresh AWS credentials for the rest of the job")
+        .unwrap();
+    let ready = deploy.find("- name: Verify app readiness").unwrap();
+    assert!(wait < refresh && refresh < ready);
+    // Both jobs tell the owner when they were cut off.
+    for step in [
+        "Configure AWS credentials for failure notify",
+        "Resolve AWS account id for failure notify",
+        "Notify Telegram on build failure",
+        "Notify Telegram on failure",
+    ] {
+        let (_, tail) = text
+            .split_once(&format!("- name: {step}"))
+            .unwrap_or_else(|| panic!("step `{step}`"));
+        let condition = tail
+            .lines()
+            .find(|line| line.starts_with("        if: "))
+            .unwrap();
+        assert!(
+            condition.contains("failure() || cancelled()"),
+            "`{step}` stays silent when the job is cut off: {condition}"
         );
     }
 }

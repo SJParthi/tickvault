@@ -133,17 +133,23 @@ pub enum AuditSpillTable {
     TickConservationAudit,
     /// Wave-22: daily Closing Auction Session (CAS) conservation & entitlement receipts.
     CasSessionAudit,
+    /// `order_update_events`: the full broker order push record (2026-12-24).
+    OrderUpdateEvents,
+    /// `position_update_events`: the full broker position push record (2026-12-24).
+    PositionUpdateEvents,
 }
 
 impl AuditSpillTable {
     /// Every table, for metric seeding.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 8] = [
         Self::OrderAudit,
         Self::PnlAudit,
         Self::OrderLegPnl,
         Self::LiveOrderEvents,
         Self::TickConservationAudit,
         Self::CasSessionAudit,
+        Self::OrderUpdateEvents,
+        Self::PositionUpdateEvents,
     ];
 
     /// The QuestDB table name, also the spill sub-directory name.
@@ -158,6 +164,12 @@ impl AuditSpillTable {
                 crate::tick_conservation_audit_persistence::TICK_CONSERVATION_AUDIT_TABLE
             }
             Self::CasSessionAudit => crate::cas_session_audit_persistence::CAS_SESSION_AUDIT_TABLE,
+            Self::OrderUpdateEvents => {
+                crate::order_update_events_persistence::ORDER_UPDATE_EVENTS_TABLE
+            }
+            Self::PositionUpdateEvents => {
+                crate::position_update_events_persistence::POSITION_UPDATE_EVENTS_TABLE
+            }
         }
     }
 
@@ -171,6 +183,8 @@ impl AuditSpillTable {
             Self::LiveOrderEvents => "live_order_events_spill_lost",
             Self::TickConservationAudit => "tick_conservation_spill_lost",
             Self::CasSessionAudit => "cas_session_audit_spill_lost",
+            Self::OrderUpdateEvents => "order_update_events_spill_lost",
+            Self::PositionUpdateEvents => "position_update_events_spill_lost",
         }
     }
 
@@ -182,6 +196,9 @@ impl AuditSpillTable {
     pub const fn error_code(self) -> ErrorCode {
         match self {
             Self::CasSessionAudit => ErrorCode::CasCapture01Anomaly,
+            Self::OrderUpdateEvents | Self::PositionUpdateEvents => {
+                ErrorCode::OrderEvt01PersistFailed
+            }
             Self::OrderAudit
             | Self::PnlAudit
             | Self::OrderLegPnl
@@ -192,9 +209,16 @@ impl AuditSpillTable {
 
     /// Whether permanent loss / stale backlog on this table should increment
     /// the order-side SEBI chain-loss alarm counters.
+    ///
+    /// The two broker push records do not: they are the broker's words, not our
+    /// order chain. Their refused and quarantined rows still count on the
+    /// generic `tv_audit_spill_*` counters.
     #[must_use]
     pub const fn counts_as_order_chain_loss(self) -> bool {
-        !matches!(self, Self::CasSessionAudit)
+        !matches!(
+            self,
+            Self::CasSessionAudit | Self::OrderUpdateEvents | Self::PositionUpdateEvents
+        )
     }
 
     /// The production spill directory for this table.
@@ -212,6 +236,8 @@ impl AuditSpillTable {
             Self::LiveOrderEvents => 3,
             Self::TickConservationAudit => 4,
             Self::CasSessionAudit => 5,
+            Self::OrderUpdateEvents => 6,
+            Self::PositionUpdateEvents => 7,
         }
     }
 }
@@ -235,7 +261,9 @@ pub fn register_audit_spill_baseline() {
     metrics::counter!(BACKLOG_PAGE_COUNTER, "stage" => BACKLOG_PAGE_STAGE).increment(0);
 }
 
-static AUDIT_SPILL_AWAITING_CONFIRM: [AtomicU64; 6] = [
+static AUDIT_SPILL_AWAITING_CONFIRM: [AtomicU64; 8] = [
+    AtomicU64::new(0),
+    AtomicU64::new(0),
     AtomicU64::new(0),
     AtomicU64::new(0),
     AtomicU64::new(0),
@@ -255,7 +283,7 @@ fn record_audit_spill_awaiting_confirm(table: AuditSpillTable, files: u64) {
 
 /// Total ACKed audit spill files currently held on disk awaiting DA-13b
 /// durability confirmation (2 clean WAL probes + `WATERMARK_DURABILITY_LAG_SECS`)
-/// across all 6 audit spill tables. O(1) lock-free atomic reads.
+/// across every audit spill table. O(1) lock-free atomic reads.
 #[must_use]
 pub fn audit_spill_awaiting_confirm_total() -> u64 {
     AUDIT_SPILL_AWAITING_CONFIRM.iter().fold(0u64, |acc, slot| {
@@ -1743,6 +1771,13 @@ async fn ensure_table(table: AuditSpillTable, questdb: &QuestDbConfig) -> bool {
         AuditSpillTable::CasSessionAudit => {
             crate::cas_session_audit_persistence::ensure_cas_session_audit_table(questdb).await
         }
+        AuditSpillTable::OrderUpdateEvents => {
+            crate::order_update_events_persistence::ensure_order_update_events_table(questdb).await
+        }
+        AuditSpillTable::PositionUpdateEvents => {
+            crate::position_update_events_persistence::ensure_position_update_events_table(questdb)
+                .await
+        }
     }
 }
 
@@ -2161,9 +2196,14 @@ mod tests {
             Path::new("data/spill/audit/tick_conservation_audit")
         );
         assert_eq!(dirs[5], Path::new("data/spill/audit/cas_session_audit"));
+        assert_eq!(dirs[6], Path::new("data/spill/audit/order_update_events"));
+        assert_eq!(
+            dirs[7],
+            Path::new("data/spill/audit/position_update_events")
+        );
         assert_eq!(sources.len(), AuditSpillTable::ALL.len());
         let indexes: Vec<usize> = AuditSpillTable::ALL.iter().map(|t| t.index()).collect();
-        assert_eq!(indexes, vec![0, 1, 2, 3, 4, 5]);
+        assert_eq!(indexes, vec![0, 1, 2, 3, 4, 5, 6, 7]);
         assert_eq!(DRAIN_SPAWNED.len(), AuditSpillTable::ALL.len());
     }
 

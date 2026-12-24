@@ -16,6 +16,7 @@ the remediation steps.
 |---|---|---|
 | Auth / token failures | [auth.md](./auth.md) | DH-901, DATA-807/808/809/810, AUTH-GAP-* |
 | Zero-tick-loss chain | [zero-tick-loss.md](./zero-tick-loss.md) | TicksDropped, TickBuffer/DiskSpill active, BroadcastLagTickLoss |
+| Feed messages that cannot be read | [feed-messages-unreadable.md](./feed-messages-unreadable.md) | WS-SPILL-04 `replay_unparseable`, STORAGE-GAP-01 `tick_unknown_segment`, skipped or unreadable messages |
 | Historical data | [historical-data.md](./historical-data.md) | Dhan historical fetch errors, cross-match gaps, DH-904 bursts |
 | Postmortem template | [postmortem-template.md](./postmortem-template.md) | Copy for any high/critical-severity incident |
 

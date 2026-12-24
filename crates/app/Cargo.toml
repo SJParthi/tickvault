@@ -17,6 +17,10 @@ path = "src/main.rs"
 name = "tv-movers"
 path = "src/bin/tickvault_operator_read.rs"
 
+[[bin]]
+name = "tv-raw-unpack"
+path = "src/bin/tv_raw_unpack.rs"
+
 [dependencies]
 tickvault-common = { path = "../common" }
 tickvault-core = { path = "../core" }
@@ -160,3 +164,9 @@ path = "src/bin/tv_guarantees.rs"
 [[bin]]
 name = "tv-live-fill-replay"
 path = "src/bin/tv_live_fill_replay.rs"
+
+# Quote 68 step 5 (2026-12-24): the offline raw rebuild check. Reads only,
+# never on the live path; see `src/raw_rebuild/mod.rs`.
+[[bin]]
+name = "tv-raw-rebuild-check"
+path = "src/bin/tv_raw_rebuild_check.rs"

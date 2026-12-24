@@ -514,6 +514,12 @@ const SPAWN_ALLOWLIST: &[(&str, &str)] = &[
          loader, not a language runtime; the unit's former `/bin/sh -c` ran it.",
     ),
     (
+        "/opt/tickvault/bin/tickvault-host",
+        "our own Rust binary on the server (2026-12-24): putting back a failed \
+         install asks its `ensure-questdb` to start a stopped database. Named \
+         as a literal, so it is seen here; no runtime and no shell.",
+    ),
+    (
         "/usr/bin/true",
         "coreutils no-op, NOT a language runtime. It is what \
          `infra.rs::spawn_program` substitutes in cfg(test) builds so that \

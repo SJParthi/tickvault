@@ -782,6 +782,22 @@ fn test_runtime_refusals_are_rejected_and_chain_skips_are_skipped() {
     assert!(priced_signal_ids(&rows).is_empty());
 }
 
+/// An exit that waited behind another one when the app stopped, or when the
+/// day was reset, reached the runtime with its fill worked out: it reads
+/// `rejected`, and the later orders of its instrument are still re-priced.
+#[test]
+fn test_regression_an_exit_refused_while_queued_reads_rejected_with_a_known_share() {
+    for reason in [
+        "queued_behind_earlier_exits;process_shutdown",
+        "queued_behind_earlier_exits;daily_reset",
+    ] {
+        let rows = runtime_refused(8, reason);
+        let r = build_report(DAY, &rows, &[], ctx());
+        assert_eq!(r.orders[0].outcome, "rejected", "{reason}");
+        assert_eq!(held_share_known(&rows).get(&8), Some(&true), "{reason}");
+    }
+}
+
 /// LF-7 review finding 2: a fill-model refusal is compared with the stored
 /// seconds as an order that filled nothing. Stored data that would have
 /// filled it is a red `qty_differs`; a stored refusal too is a match; a

@@ -89,6 +89,8 @@ pub const INTENT_SINK_CAPACITY: usize = 64;
 const OUTBOX_ORDER_ROOM: usize = INTENT_SINK_CAPACITY * 8 + MAX_PENDING_ORDERS * 4;
 /// Reason on a refusal row when a late price reached the decision candle.
 pub const REASON_LATE_PRICE: &str = "skip:late_price";
+/// The Reject reason of an order still held when the process stopped.
+pub const REASON_PROCESS_SHUTDOWN: &str = "skip:process_shutdown";
 
 /// Refusal reason: a late 1 s price moved a fill second whose share the held
 /// order had already counted past its LIMIT (LF-9 review), so the share no
@@ -671,6 +673,11 @@ impl<E: StrategyEngine> LiveFillChain<E> {
             self.counters.position_resyncs = self.counters.position_resyncs.saturating_add(1);
         }
         self.net_shares[ki] = synced;
+        // A position the runtime holds needs its 1 s prices, whoever opened
+        // it: after a restart the chain itself traded nothing yet.
+        if r.runtime_net_shares != 0 {
+            self.traded_today[ki] = true;
+        }
         self.counters.position_reports = self.counters.position_reports.saturating_add(1);
     }
 
@@ -1791,6 +1798,21 @@ impl<E: StrategyEngine> LiveFillChain<E> {
                     },
                 ))));
             }
+        }
+    }
+
+    /// A clean stop: one Reject row per order still held, so none vanishes.
+    /// Nothing is sent for them. O(64), cold, once.
+    pub fn refuse_held_at_shutdown(&mut self) {
+        while let Some(order) = self.pending.take_held() {
+            self.counters.refused = self.counters.refused.saturating_add(1);
+            let mut reject = order.meta.base;
+            reject.ts_ist_nanos = self.now_ns;
+            reject.event = LiveOrderEventKind::Reject;
+            reject.seq = 2;
+            reject.remainder_qty = i64::try_from(order.qty).ok();
+            reject.reason = Some(REASON_PROCESS_SHUTDOWN.to_owned());
+            let _queued = self.push_finished(ChainOutput::Event(Box::new(reject)));
         }
     }
 

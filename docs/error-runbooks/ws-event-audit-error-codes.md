@@ -187,6 +187,31 @@ windows were closed, plus one missing lifecycle row:
    attempts with `event_kind in ('dial_failed', 'outage_continued')`. Rows
    written before this change carry one `disconnected` row per failed redial,
    so older days read high.
+6. **Which contract was on which line (2026-12-24).** One `contract_subscribed`
+   row (`new_security_id`, `new_segment`) when a contract arrives on a
+   market-data socket and one `contract_unsubscribed` row (`security_id`,
+   `segment`) when it leaves; a reconnect that replays the same list writes
+   none. "Was contract 58975 blind at 10:02?":
+
+   ```sql
+   WITH line AS (
+     SELECT connection_index, ws_type, max(ts) AS since
+     FROM ws_event_audit
+     WHERE event_kind = 'contract_subscribed' AND new_security_id = 58975
+       AND new_segment = 'NSE_FNO' AND ts IN '2026-12-28' AND ts <= '2026-12-28T10:02:00'
+     GROUP BY connection_index, ws_type
+   )
+   SELECT g.ts, g.gap_end, g.reason, g.connection_index
+   FROM feed_gap_audit g JOIN line l
+     ON g.connection_index = l.connection_index AND g.ws_type = l.ws_type
+   WHERE g.ts <= '2026-12-28T10:02:00' AND g.gap_end > '2026-12-28T10:02:00';
+   ```
+
+   No row means its line was up (check `contract_unsubscribed` for the same
+   contract if it may have moved). About 22,000 rows a day, so a read of
+   connection events must leave both kinds out. A list the hand-off channel
+   refused is counted on `tv_ws_held_set_audit_dropped_total` (local
+   `/metrics` only) and is recorded again at that socket's next change.
 
 ---
 

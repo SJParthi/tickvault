@@ -69,9 +69,26 @@ variable "ami_id" {
 }
 
 variable "enable_eip" {
-  description = "Provision a 24/7 Elastic IP (static public IP). FLIPPED TO TRUE 2026-05-31 (operator approved 'Yes — enable it now'). The 2026-05-29 §7 Quote 5 assumption that 'the instance gets a fresh public IP on each stop/start' proved FALSE: after the manual t4g→m8g.large upgrade (stop/modify/start), the instance's ENI has auto-assign-public-IP OFF (console: 'Auto-assigned IP address: –'), so it had NO public IP and NO internet path at all — it could not reach AWS Systems Manager (Fleet Manager showed 0 managed nodes → deploy `InvalidInstanceId`) NOR Dhan. AWS cannot add an ephemeral public IP to an already-running instance; only an EIP can. So the EIP is now mandatory for the box to function, not optional. Cost ~₹300/mo; needed for live orders anyway (then register this EIP with Dhan; 7-day modify cooldown applies)."
+  description = "Keep ONE fixed public address (Elastic IP) allocated to this account. Whether it is ATTACHED to the server is attach_eip. false RELEASES the address for good (AWS never gives the same one back), so it is stage B of owner Quote 68 step 3 (docs/runbooks/eip-release.md) and also needs prevent_destroy taken off aws_eip.tv_app. HISTORY: flipped to true 2026-05-31 because the server of that time (launched before the subnet handed out addresses) had no public address of its own, so without this one it reached neither AWS Systems Manager nor Dhan. The current server i-0c3fe906dad5492fc (in our records since 2026-08-12) does get its own address on every start (associatePublicIpAddress = True, read live 2026-12-24). Real orders need a fixed address registered with Dhan at least 7 days ahead."
   type        = bool
   default     = true
+}
+
+variable "attach_eip" {
+  description = "Attach the kept fixed address to the server (owner Quote 68 step 3, 2026-12-24). false = the server uses the random address AWS gives it at each start, and the kept address stays allocated: nothing is lost and true puts it back. Only used while enable_eip is true. Change it outside 08:00-15:52 IST with the server stopped, together with prevent_destroy on aws_eip_association.tv_app (docs/runbooks/eip-release.md). An idle kept address is still billed (about 0.005 USD an hour), so false alone costs a little more; only the release saves money."
+  type        = bool
+  default     = true
+}
+
+variable "kept_eip_quiet_until" {
+  description = "Last IST date (YYYY-MM-DD) the daily waste check does not report the kept fixed address while it is attached to nothing (Quote 68 step 3). From the next day it is reported again, so it cannot be forgotten."
+  type        = string
+  default     = "2027-01-31"
+
+  validation {
+    condition     = can(regex("^20[0-9]{2}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$", var.kept_eip_quiet_until))
+    error_message = "kept_eip_quiet_until must be a date as YYYY-MM-DD."
+  }
 }
 
 variable "ebs_gp3_size_gb" {

@@ -679,7 +679,7 @@ locals {
       eval        = 3
       dta         = 1
       ok_recovery = false # 2026-08-12: the frames that arrived while the writer was down were never written - a recovering disk does not restore them (Rule-11 false-recovery; ws-spill-02 precedent)
-      desc        = "WS-SPILL-01: the capture-at-receipt WAL writer hit a disk I/O error and could not persist frames (could not open a segment, or a record write failed). The writer thread deliberately stays alive and retries, so the app looks healthy and append() still reports frames as spilled - but the durable floor is NOT holding while this fires. Triage: df -h on the data volume FIRST (disk full is the usual cause), then ls -la data/spill/ for permissions/mount, then dmesg for device errors. Read the stage field in errors-jsonl to tell open_segment / no_segment / write_record apart. NO recovered/OK page: frames that arrived during the outage were never written and do not come back. Runbook: docs/error-runbooks/ws-frame-spill-error-codes.md"
+      desc        = "WS-SPILL-01: the capture-at-receipt WAL writer hit a disk I/O error and could not persist frames (could not open a segment, or a record write failed). The writer thread deliberately stays alive and retries, so the app looks healthy and append() still reports frames as spilled - but the durable floor is NOT holding while this fires. Triage: df -h on the data volume FIRST (disk full is the usual cause), then ls -la /opt/tickvault/data/ws_wal for permissions/mount, then dmesg for device errors. Read the stage field in errors-jsonl to tell open_segment / no_segment / write_record apart. NO recovered/OK page: frames that arrived during the outage were never written and do not come back. Runbook: docs/error-runbooks/ws-frame-spill-error-codes.md"
     }
     "ws-spill-02" = {
       group       = "spill_deferral"
@@ -689,7 +689,7 @@ locals {
       eval        = 3
       dta         = 1
       ok_recovery = false # 2026-08-11: discrete PERMANENT data loss - the dropped raw frames are gone from the durable chain and do not come back when the episode ages out (Rule-11 false-recovery; aggregator-drop-01 precedent)
-      desc        = "WS-SPILL-02: a raw WebSocket frame was DROPPED at the capture-at-receipt WAL (the spill writer was dead at the append instant) - the frame is lost BEFORE parse and broadcast, so no downstream tier can recover it. This is the raw-frame twin of AGGREGATOR-DROP-01 (sealed candles) and is the durable floor's own failure mode. Triage: df -h /data, ls -la data/spill/, host + container health; if the host is healthy and the dirs writable, restart the app. NO recovered/OK page: the loss is permanent - the auto-OK only means the episode aged out. Runbook: docs/error-runbooks/ws-frame-spill-error-codes.md"
+      desc        = "WS-SPILL-02: a raw WebSocket frame was DROPPED at the capture-at-receipt WAL (the spill writer was dead at the append instant) - the frame is lost BEFORE parse and broadcast, so no downstream tier can recover it. This is the raw-frame twin of AGGREGATOR-DROP-01 (sealed candles) and is the durable floor's own failure mode. Triage: df -h /opt/tickvault/data, ls -la /opt/tickvault/data/ws_wal, host + container health; if the host is healthy and the dir writable, restart the app. NO recovered/OK page: the loss is permanent - the auto-OK only means the episode aged out. Runbook: docs/error-runbooks/ws-frame-spill-error-codes.md"
     }
     # STORAGE-GAP-05: pressure-triggered archival ran and could NOT relieve
     # the volume (feed-hardening Item 5, 2026-08-19). Severity Critical.
@@ -954,7 +954,7 @@ locals {
       eval        = 3
       dta         = 1
       ok_recovery = false
-      desc        = "Coded WAL spill or replay deferral error fired in /tickvault/<env>/app: WS-SPILL-01 (WAL I/O, writer restart or memory stand-down) or WS-SPILL-02 (WAL drop OR replay deferral - read log before assuming loss: deferred frames stay safe on disk and replay automatically). Read $.code and fields in errors-jsonl. NO recovered/OK page. Runbook: docs/error-runbooks/ws-frame-spill-error-codes.md"
+      desc        = "Coded WAL spill or replay deferral error fired in /tickvault/<env>/app: WS-SPILL-01 (WAL I/O, writer restart or memory stand-down) or WS-SPILL-02 (WAL drop OR replay deferral - read log before assuming loss: deferred frames stay safe on disk and replay automatically). Folder: /opt/tickvault/data/ws_wal; check its free space first. Read $.code and fields in errors-jsonl. NO recovered/OK page. Runbook: docs/error-runbooks/ws-frame-spill-error-codes.md"
     }
     "live-feed" = {
       group       = "live_feed"

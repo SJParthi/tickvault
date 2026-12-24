@@ -5661,3 +5661,12 @@ Owner, 2026-12-24 (~15:03 IST), asked with a table of three decisions ending "Do
 | Unreadable date | log line only (no page): an unknown date is not a deadline |
 
 REJECT: more than one a day; paging from an unreadable date; a message with no broker name or no date; an alarm or filter for it.
+
+### §2.18-a — 2026-12-24: the kept fixed address is not reported until 2027-01-31; no new page for the address check
+
+Owner Quote 68 step 3 (daily-universe §0). Once the fixed public address is detached it is kept, idle on purpose, for some days. Without this note the 18:07 IST waste message would tell the owner to release the address the fallback needs.
+
+- The waste check leaves out exactly ONE Elastic IP, the allocation id Terraform keeps, up to and including the IST date `kept_eip_quiet_until` (2027-01-31). Every other idle address is reported as before, and that one too from the next day. A date that cannot be read hides nothing.
+- The start watchdog's new mode `address_check` sends no message of its own. A needed attach that failed returns an error, which the existing `start-watchdog-errors` alarm reports. A permission AWS refuses, or the address held by something else, returns an error only in the day's first run (08:31 IST; on a Muhurat date also the 08:30 `muhurat_check`, inside the same alarm period), so it pages once a day and is a coded log line in the other runs: an error in every run would hold that alarm red from 08:31 to 19:26 and hide a server that did not start at 08:45. Dhan refusing only some main-feed sockets (`refused_partial`) is a log line, not a page. The alarm's description now also names this cause; its Telegram text does not change. No new alarm, filter or EMF name.
+
+**REJECT (§2.18-a):** hiding more than that one address, or without an end date; moving the date past 2027-01-31 without a fresh dated quote; a new page, alarm, filter or EMF name for the address check; returning a standing problem (refused permission, address held elsewhere) as an error in more than the day's first run; a message when the address is put back (it is in the log).

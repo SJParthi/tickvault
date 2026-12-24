@@ -2616,6 +2616,7 @@ async fn async_main() -> Result<()> {
         }
     });
 
+    tickvault_app::raw_only_boot::start(&config);
     // The raw-frame uploader (plan item 45e-1, operator Quotes 27 + 28,
     // 2026-09-29): every sealed WAL segment is gzipped, put to the cold
     // bucket under `raw-frames/<IST date>/` with a conditional create and a
@@ -2627,6 +2628,7 @@ async fn async_main() -> Result<()> {
     // segment it asks the prune to run, so the space actually comes back.
     // Cold path: one directory walk per pass, and each segment's read, hash
     // and gzip on a blocking thread — O(segment bytes), never on the drain.
+    tickvault_storage::raw_upload_watch::spawn_raw_upload_watch(require_raw_upload);
     let raw_upload_bucket = config.partition_retention.archive_bucket.clone();
     tokio::spawn(async move {
         use std::time::Duration;
@@ -2721,13 +2723,12 @@ async fn async_main() -> Result<()> {
         }
     });
 
-    info!(
-        version = env!("CARGO_PKG_VERSION"),
-        config_file = CONFIG_BASE_PATH,
-        metrics_port = config.observability.metrics_port,
-        tracing_enabled = config.observability.tracing_enabled,
-        "tickvault starting"
+    tickvault_app::build_note::log_starting(
+        CONFIG_BASE_PATH,
+        config.observability.metrics_port,
+        config.observability.tracing_enabled,
     );
+    tickvault_app::build_note::spawn_installed_version_note();
 
     // ITEM 11a: the runtime width was resolved in `main`, before any
     // subscriber existed. Emit it now — a derived number nobody can trace back
@@ -3156,8 +3157,8 @@ async fn async_main() -> Result<()> {
     // ILP rows while they silently stop becoming visible — this probe is
     // the ONLY signal (boot probe + questdb_health see reachability/
     // connection, not per-table apply). Edge-latched error!(code =
-    // "WAL-SUSPEND-01") pages via the errcode filter chain; a merely-DOWN
-    // QuestDB never fires it (BOOT-01/02 own that). Always-on like its
+    // "WAL-SUSPEND-01") is log only; the suspended-tables gauge pages. A
+    // merely-DOWN QuestDB never fires it (BOOT-01/02 own that). Always-on like its
     // monitor siblings; supervised so a probe panic respawns instead of
     // vanishing (mirrors DISK-WATCHER-01).
     let _wal_suspension_watcher_supervisor =
@@ -3324,12 +3325,11 @@ async fn async_main() -> Result<()> {
         &notifier,
     );
 
-    let leg_identity_index = tickvault_app::leg_identity::new_shared_leg_identity_index();
     let order_leg_pnl_tx = tickvault_app::order_leg_pnl_boot::spawn_order_leg_pnl_capture(
         config.order_runtime.enabled,
         &config.order_leg_pnl,
         &config.questdb,
-        std::sync::Arc::clone(&leg_identity_index),
+        tickvault_app::leg_identity::shared_leg_identity_index(),
     );
     // ---- the cadence scheduler: REMOVED 2026-09-16 ----
     //
@@ -3359,7 +3359,6 @@ async fn async_main() -> Result<()> {
     // new mark producer from the tick drain is real work on the order path
     // and is deliberately OUT of this removal's scope.
     drop(order_runtime_mark_forwarder);
-    let _ = leg_identity_index;
 
     // -----------------------------------------------------------------------
     // DayOhlcTracker boot wiring (post 2026-05-26 simplification; MOVED to
@@ -4422,6 +4421,7 @@ fn spawn_seal_writer_loop(
                 tickvault_storage::seal_writer_loop::UnwrittenSealMark::in_dir(runner.spill_dir())
                     .read_previous(),
             );
+            tickvault_storage::seal_recent::start_at_boot(runner.spill_dir());
             if !tickvault_storage::seal_writer_runner::set_global_seal_sender(runner.sender()) {
                 tracing::warn!(
                     "global seal sender already installed (idempotent skip) — first installer wins"
@@ -6001,6 +6001,7 @@ async fn run_process_runloop(
             );
         }
     }
+    tickvault_app::shutdown_loss_carryover::save_at_stop(final_signal);
     // 5b-4. Release the dual-instance lock (audit CONC-4, 2026-10-11).
     //
     // AFTER the WAL floor, and only when every socket closed at 5a and the

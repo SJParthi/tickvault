@@ -171,6 +171,11 @@ pub struct PositionSnapshotEntry {
     pub security_id: u64,
     pub exchange_segment: ExchangeSegment,
     pub info: PositionInfo,
+    /// The last market price seen for an open position, so a restart does
+    /// not count its loss as zero. `None` for a flat or never priced row, and
+    /// for a file an earlier build wrote.
+    #[serde(default)]
+    pub mark_price: Option<f64>,
 }
 
 /// Serializable checkpoint of [`crate::risk::engine::RiskEngine`] daily state.
@@ -900,6 +905,7 @@ mod tests {
                         realized_pnl: -12_500.5,
                         lot_size: 75,
                     },
+                    mark_price: Some(161.5),
                 }],
             },
             oms: OmsSafetySnapshot {

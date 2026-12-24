@@ -327,7 +327,7 @@ async fn instance_state(
     {
         Ok(resp) => resp,
         Err(e) => {
-            error!(code = "LAMBDA-AWS-01", error = %e, "describe_instances failed");
+            error!(code = "LAMBDA-AWS-01", error = %crate::clients::aws_error_text(&e), "describe_instances failed");
             return ("unknown".to_string(), None, true);
         }
     };
@@ -394,7 +394,7 @@ async fn boot_metric_seen(
     {
         Ok(resp) => resp,
         Err(e) => {
-            error!(code = "LAMBDA-AWS-01", error = %e, "get_metric_data failed");
+            error!(code = "LAMBDA-AWS-01", error = %crate::clients::aws_error_text(&e), "get_metric_data failed");
             return (false, true);
         }
     };
@@ -464,8 +464,9 @@ pub async fn handle(event: Value) -> Result<Value, Error> {
                     .await
                     .map(|_| ())
                     .map_err(|e| {
-                        error!(code = "LAMBDA-NOTIFY-01", error = %e, "sns publish FAILED - this page was not sent and no alarm watches this function; boot-heartbeat-missing at 08:50 IST is the backstop");
-                        e.to_string()
+                        let reason = crate::clients::aws_error_text(&e);
+                        error!(code = "LAMBDA-NOTIFY-01", error = %reason, "sns publish FAILED - this page was not sent and no alarm watches this function; boot-heartbeat-missing at 08:50 IST is the backstop");
+                        reason
                     })
             }
         },

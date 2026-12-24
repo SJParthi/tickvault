@@ -93,6 +93,11 @@ fn notifier_rs() -> String {
     read("crates/core/src/notification/service.rs")
 }
 
+/// Where the save of the stop's own losses lives (2026-12-24).
+fn carryover_rs() -> String {
+    read("crates/app/src/shutdown_loss_carryover.rs")
+}
+
 /// Read `TimeoutStopSec=<N>` from the unit file, ignoring `#` comments.
 fn timeout_stop_secs(unit: &str) -> u64 {
     unit.lines()
@@ -133,14 +138,25 @@ fn app_shutdown_budgets_fit_inside_systemd_stop_timeout() {
     let order_rt = const_secs(&order_rt_rs, "ORDER_RUNTIME_SHUTDOWN_BUDGET_SECS");
     let telegram = const_secs(&notifier_rs(), "SHUTDOWN_FLUSH_TIMEOUT_SECS");
     let log_guards = const_secs(&obs_rs, "LOG_GUARD_FLUSH_BUDGET_SECS");
+    // 2026-12-24: what the stop itself lost, saved for the next start.
+    let carry = const_secs(&carryover_rs(), "SHUTDOWN_LOSS_SAVE_BUDGET_SECS");
     let timeout = timeout_stop_secs(&unit);
 
     // The waits are SEQUENTIAL on the same path, so the worst case is the
     // SUM. Summing (rather than taking the max) is the whole point: the bug
     // was that the seal writer inherited only the remainder after the lane
     // flush had already spent its budget.
-    let worst_case =
-        sockets + lane + seal + escalation + mark + wal + lock + order_rt + telegram + log_guards;
+    let worst_case = sockets
+        + lane
+        + seal
+        + escalation
+        + mark
+        + wal
+        + carry
+        + lock
+        + order_rt
+        + telegram
+        + log_guards;
 
     assert!(
         worst_case < timeout,
@@ -152,6 +168,7 @@ fn app_shutdown_budgets_fit_inside_systemd_stop_timeout() {
            SEAL_ESCALATION_SHUTDOWN_BUDGET_SECS   = {escalation}s (runs third)\n\
            SEAL_UNWRITTEN_MARK_FINISH_BUDGET_SECS = {mark}s (crash marker)\n\
            WAL_SPILL_SHUTDOWN_BUDGET_SECS         = {wal}s (runs fourth)\n\
+           SHUTDOWN_LOSS_SAVE_BUDGET_SECS         = {carry}s (stop losses saved)\n\
            INSTANCE_LOCK_RELEASE_BUDGET_SECS      = {lock}s (lock release)\n\
            ORDER_RUNTIME_SHUTDOWN_BUDGET_SECS     = {order_rt}s (order runtime safety flush)\n\
            SHUTDOWN_FLUSH_TIMEOUT_SECS            = {telegram}s (Telegram flush)\n\
@@ -184,6 +201,7 @@ fn stop_timeout_keeps_a_real_margin_not_a_hairline() {
         + const_secs(&main_rs, "SEAL_ESCALATION_SHUTDOWN_BUDGET_SECS")
         + const_secs(&main_rs, "SEAL_UNWRITTEN_MARK_FINISH_BUDGET_SECS")
         + const_secs(&spill_rs, "WAL_SPILL_SHUTDOWN_BUDGET_SECS")
+        + const_secs(&carryover_rs(), "SHUTDOWN_LOSS_SAVE_BUDGET_SECS")
         + const_secs(&main_rs, "INSTANCE_LOCK_RELEASE_BUDGET_SECS")
         + const_secs(&order_rt_rs, "ORDER_RUNTIME_SHUTDOWN_BUDGET_SECS")
         + const_secs(&notifier_rs(), "SHUTDOWN_FLUSH_TIMEOUT_SECS")
@@ -215,6 +233,7 @@ fn the_stop_timeout_is_documented_as_derived_not_guessed() {
         "SEAL_ESCALATION_SHUTDOWN_BUDGET_SECS",
         "WAL_SPILL_SHUTDOWN_BUDGET_SECS",
         "SEAL_UNWRITTEN_MARK_FINISH_BUDGET_SECS",
+        "SHUTDOWN_LOSS_SAVE_BUDGET_SECS",
         "INSTANCE_LOCK_RELEASE_BUDGET_SECS",
         "ORDER_RUNTIME_SHUTDOWN_BUDGET_SECS",
         "SHUTDOWN_FLUSH_TIMEOUT_SECS",

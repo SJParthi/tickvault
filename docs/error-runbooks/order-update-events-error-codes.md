@@ -69,7 +69,7 @@ operator inspects, never manually re-persists first).
 | `ensure_client_build` | the boot-time ensure-DDL reqwest client could not be built (HTTP-CLIENT-01 class — host fd/TLS/resolver pressure); DDL skipped this boot |
 | `ensure_ddl` | the `CREATE TABLE` / `ALTER ADD COLUMN` / `DEDUP ENABLE` `/exec` leg returned non-2xx or was unreachable — NOTE the duplicate-row window: the first ILP write may auto-create the table WITHOUT DEDUP UPSERT KEYS until a later boot's ensure succeeds |
 | `append` | an ILP buffer append was rejected — the row is skipped, the loop continues |
-| `flush` | the ILP-over-HTTP flush was refused by the per-request server ACK (the 2026-07-05 fire-and-forget lesson) — pending rows DISCARDED (`discard_pending`, the poisoned-buffer defense; `tv_order_update_events_rows_discarded_total` counts) |
+| `flush` | the ILP-over-HTTP flush was refused by the per-request server ACK (the 2026-07-05 fire-and-forget lesson) AND the disk copy refused the rows too — they are DISCARDED (`tv_order_update_events_rows_discarded_total` counts). Since 2026-12-24 a flush QuestDB refuses is first written to `data/spill/audit/order_update_events` or `.../position_update_events` and put back by the audit spill drain, so QuestDB being down alone no longer reaches this row |
 | `sink_drop` | a producer's bounded-sink `try_send` was refused (full/closed) — the event's capture row is LOST, counted PER EVENT `tv_order_update_events_dropped_total{reason="full"\|"closed"}`; the coded `error!` is EDGE-LATCHED per channel on BOTH feeds (audit-findings Rule 4 — the episode's first drop is loud, subsequent drops are `debug!`+counter, a successful publish re-arms); the push read loop is never blocked |
 | `broadcast_no_receiver` | (added 2026-10-04) the order-update WebSocket parsed an update but its in-process broadcast had NO receiver (the order-book subscriber task crashed or the channel was torn down) — that update reached NOTHING in the app. Counted on `tv_order_update_broadcast_drops_total`, which pages through `tv-<env>-order-update-dropped` (noise-lock §2.9). The capture row may still be written by the separate events sink; the order book did not see the update, so reconcile against the broker order book |
 
@@ -102,8 +102,10 @@ operator inspects, never manually re-persists first).
 `tv_order_update_events_nonfinite_clamped_total` ·
 `tv_order_update_events_task_respawn_total{reason}`.
 
-**Honest envelope:** best-effort forensics — a persist outage loses
-capture rows for the outage window ONLY; it never affects the OMS, the
+**Honest envelope:** best-effort forensics — since 2026-12-24 a QuestDB
+outage keeps the capture rows on disk and puts them back later; rows are lost
+only when the disk copy refuses them too, or the in-process queue is full. It
+never affects the OMS, the
 order_audit path, the push transports, or any trading decision. Records
 capture what the broker DELIVERED — proto3 zeros are persisted verbatim
 (absent submessages degrade to `-1` / `"n/a"` sentinels; absent position

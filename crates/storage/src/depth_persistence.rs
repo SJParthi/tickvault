@@ -2574,6 +2574,27 @@ impl DepthWriter {
         }
     }
 
+    /// A book writer with no network sender whose rows are taken out as
+    /// values ([`Self::take_book_rows`]), for the offline raw rebuild check
+    /// (Quote 68 step 5). Never flush it: with no sender a flush rescues to
+    /// its (temporary) spill folder.
+    #[must_use]
+    // TEST-EXEMPT: driven by the capture tests in captured_rows.rs.
+    pub fn capture_book(feed: Feed) -> Self {
+        Self::for_test_book(feed)
+    }
+
+    /// Hands every pending `market_depth_book` row to `visit` and empties the
+    /// writer. Returns the rows visited. O(rows).
+    pub fn take_book_rows(
+        &mut self,
+        visit: impl FnMut(crate::captured_rows::CapturedBook<'_>),
+    ) -> usize {
+        let visited = self.staged.visit_book_rows(visit);
+        self.clear_pending_in_memory();
+        visited
+    }
+
     /// A short-lived stand-in for `std::mem::replace`, carrying the REAL floor.
     ///
     /// `for_test` sets `spill_min_free_headroom: 0`, and production code uses
@@ -3625,6 +3646,8 @@ impl DepthWriter {
             counters: DepthSinkCounters::new(self.feed),
             table_gate: self.table_gate,
             gate_tables: self.gated_tables(),
+            raw_only: crate::raw_only::RawOnlyGate::PRODUCTION,
+            layout: self.layout,
         };
         self.offload = Some(tx);
         self.spare_buffers = Some(spare_rx);
@@ -4793,6 +4816,11 @@ pub struct DepthWriterSink {
     /// split (B1).
     table_gate: fn(&[crate::ilp_table_gate::GatedTable]) -> bool,
     gate_tables: &'static [crate::ilp_table_gate::GatedTable],
+    /// Quote 68 step 5: whether a book batch stays in the raw recording
+    /// only. Always the production gate outside this crate's tests.
+    raw_only: crate::raw_only::RawOnlyGate,
+    /// Which table this sink's batches are for, copied at the split.
+    layout: DepthLayout,
 }
 
 /// Flush-path counter handles for the depth PRODUCER half, resolved once per
@@ -4905,6 +4933,42 @@ impl DepthSinkCounters {
 }
 
 impl DepthWriterSink {
+    /// Test-only: replaces the raw-only gate.
+    #[cfg(test)]
+    #[must_use]
+    // TEST-EXEMPT: test-only seam.
+    pub(crate) fn with_raw_only_gate_for_test(
+        mut self,
+        gate: crate::raw_only::RawOnlyGate,
+    ) -> Self {
+        self.raw_only = gate;
+        self
+    }
+
+    /// Quote 68 step 5: leaves a whole book batch in the raw recording only,
+    /// when `market_depth_book` is past its start and the log provably holds
+    /// the batch's frames. The batch is acknowledged like a written one, and
+    /// its count (levels, the writer's unit) is returned; `None` writes it as
+    /// today. O(1) apart from the gate's bounded wait, on this thread.
+    fn keep_book_in_raw(&self, batch: &mut DepthFlushBatch) -> Option<usize> {
+        if self.layout != DepthLayout::Book {
+            return None;
+        }
+        let rows = batch.rows;
+        if !self.raw_only.keep_in_raw(
+            crate::raw_only::RawOnlyTable::MarketDepthBook,
+            (batch.min_seq, batch.max_seq),
+            batch.unbacked,
+            rows,
+        ) {
+            return None;
+        }
+        crate::wal_applied_watermark::applied_watermark().note_depth_acked(batch.max_seq);
+        batch.buffer.clear();
+        batch.rows = 0;
+        Some(rows)
+    }
+
     /// Writes one batch. Returns the rows that actually LANDED in QuestDB.
     ///
     /// Zero on any failure -- the same contract `DepthWriter::flush` has, and
@@ -4926,8 +4990,15 @@ impl DepthWriterSink {
         // PF-4b: a book batch's staged rows become text HERE, before the
         // POST and before any ack or rescue; a refused row is counted here
         // and leaves the batch's row count.
-        let swapped = self.encode_staged(batch);
-        let landed = self.write_inner(batch);
+        // Quote 68 step 5: judged first, so a batch the raw recording holds is
+        // not even written as text; its staged rows go back cleared below.
+        let (swapped, landed) = match self.keep_book_in_raw(batch) {
+            Some(kept) => (false, kept),
+            None => {
+                let swapped = self.encode_staged(batch);
+                (swapped, self.write_inner(batch))
+            }
+        };
         if swapped {
             // The scratch comes back to this sink, emptied; the batch keeps
             // the empty buffer it arrived with.

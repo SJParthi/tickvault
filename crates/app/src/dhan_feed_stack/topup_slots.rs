@@ -14,17 +14,24 @@ use tokio::sync::mpsc::Sender;
 use tracing::{error, info, warn};
 
 use super::{
-    CONTRACT_TOPUP_CUTOFF_IST_SECS, DEPTH_ATTACH_HARD_STOP_IST_SECS, DIAL_HALF_MAIN_FEED,
-    DialContext, TOPUP_REFUSED_COUNTER, WidenCtx, build_feed_stack_plan, contract_identity,
-    dial_planned_connections, preopen_retry_secs, remaining_main_feed_capacity,
-    report_dial_shortfall, top_up_late_contracts_acked, widen_delta, widen_pool_room,
+    CONTRACT_TOPUP_CUTOFF_IST_SECS, DEPTH_ATTACH_HARD_STOP_IST_SECS,
+    DEPTH_ATTACH_PREOPEN_RETRY_SECS, DIAL_HALF_MAIN_FEED, DialContext, TOPUP_REFUSED_COUNTER,
+    WidenCtx, build_feed_stack_plan, contract_identity, dial_planned_connections,
+    ist_second_of_day_now, preopen_retry_secs, remaining_main_feed_capacity, report_dial_shortfall,
+    silence_page_allowed_today, top_up_late_contracts_acked, widen_delta, widen_pool_room,
 };
+use crate::dhan_contract_universe::ContractSelection;
 
 /// Gauge: selected contracts not sent, or sent and never confirmed, when the
 /// late attach finishes. Set once per attach and never before, so an absent
 /// series means the attach has not finished (or gave up, which has its own
 /// page), not that nothing is missing. Local `/metrics` only.
 pub(super) const CONTRACTS_NOT_SUBSCRIBED_GAUGE: &str = "tv_dhan_contracts_not_subscribed";
+
+/// Gauge: contracts the late attach chose, set beside
+/// [`CONTRACTS_NOT_SUBSCRIBED_GAUGE`] so the health page can show wanted,
+/// confirmed and missing together. Local `/metrics` only.
+pub(super) const CONTRACTS_WANTED_GAUGE: &str = "tv_dhan_contracts_wanted";
 
 /// Puts both refusal reasons on `/metrics` at zero, once per lane start.
 pub(super) fn register_topup_metrics() {
@@ -61,6 +68,14 @@ pub(super) fn record_contracts_not_subscribed(
             .filter(|key| !sent.contains(key) || unanswered.contains(key))
             .count()
     };
+    // An unreadable contract file leaves no selection: what was sent plus what
+    // is owed is then all that is known to be wanted.
+    let wanted = if selection.is_empty() {
+        sent.len().saturating_add(owed)
+    } else {
+        selection.len()
+    };
+    metrics::gauge!(CONTRACTS_WANTED_GAUGE).set(wanted as f64);
     metrics::gauge!(CONTRACTS_NOT_SUBSCRIBED_GAUGE).set(missing as f64);
     crate::dhan_live_universe::report_spots_and_contracts_headroom(
         sent.len(),
@@ -261,6 +276,140 @@ pub(super) fn late_chase_until(attach_started_ist: u32) -> u32 {
 pub(super) fn is_last_attempt(now_ist: u32) -> bool {
     u64::from(now_ist).saturating_add(preopen_retry_secs(now_ist))
         >= u64::from(DEPTH_ATTACH_HARD_STOP_IST_SECS)
+}
+
+/// How long the attach sleeps before its next attempt.
+///
+/// Until 2026-12-24 the quick check stopped at exactly 09:15:00, when the last
+/// stocks get their first price: 28 stocks priced at the open that day waited
+/// for the 09:16 look, and their 2,788 options missed the first minute. The
+/// quick check now goes on while a stock has no price, until 09:30 or for
+/// fifteen minutes after a midday start.
+pub(super) fn attach_retry_secs(
+    now_ist: u32,
+    attach_started_ist: u32,
+    stocks_without_price: usize,
+) -> u64 {
+    let usual = preopen_retry_secs(now_ist);
+    let chasing = stocks_without_price > 0
+        && now_ist >= tickvault_common::constants::TICK_PERSIST_START_SECS_OF_DAY_IST
+        && now_ist < late_chase_until(attach_started_ist);
+    if chasing {
+        usual.min(DEPTH_ATTACH_PREOPEN_RETRY_SECS)
+    } else {
+        usual
+    }
+}
+
+/// Logs the morning wait for stock prices once when it starts and once when it
+/// ends. It is normal every trading day, so it carries no error code: until
+/// 2026-12-24 it logged about 60 warnings a morning under the code of the real
+/// "contracts are missing" fault.
+#[derive(Default)]
+pub(super) struct PriceWait {
+    waiting: bool,
+}
+
+impl PriceWait {
+    /// Returns whether a line was logged.
+    pub(super) fn note(
+        &mut self,
+        pending: bool,
+        attempts: u32,
+        contracts: &ContractSelection,
+    ) -> bool {
+        if pending == self.waiting {
+            return false;
+        }
+        self.waiting = pending;
+        if pending {
+            info!(
+                attempts,
+                contracts = contracts.instruments.len(),
+                underlyings_without_spot = contracts.underlyings_without_spot,
+                atm_window_reason = contracts.atm_window_reason,
+                "contract attach is waiting for stock prices: too few stocks have one yet to \
+                 centre their options. It looks again every few seconds and stops waiting at \
+                 09:12, when whatever has a price is subscribed"
+            );
+        } else {
+            info!(
+                attempts,
+                underlyings_without_spot = contracts.underlyings_without_spot,
+                "contract attach stopped waiting for stock prices"
+            );
+        }
+        true
+    }
+}
+
+/// Why late contracts found no socket, as a `source` label and a sentence.
+pub(super) fn late_refusal_cause(slots: &[TopUpSlot]) -> (&'static str, &'static str) {
+    if slots.is_empty() {
+        (
+            "late_no_channel",
+            "no live connection ever registered a top-up channel — a WIRING failure, not a \
+             capacity one: the contract half reported done without leaving a sender behind",
+        )
+    } else if slots.iter().any(|(_, room)| *room > 0) {
+        (
+            "late_channel_busy",
+            "a live connection with free slots would not take the subscribe (its command \
+             channel was full) — NOT a capacity limit; the next attempt offers them again",
+        )
+    } else {
+        (
+            "late_no_slot",
+            "every main-feed connection is at its cap: either the authorized universe no longer \
+             fits the 5 x 5,000 budget, or an 805 or a refused dial left a connection unopened",
+        )
+    }
+}
+
+/// Stock names put on the finish line; the count is always whole.
+const MISSING_STOCKS_NAMED: usize = 20;
+
+/// The finish line's names, or `None` when nothing is missing.
+pub(super) fn missing_at_finish(
+    contracts_missing: usize,
+    contracts: &ContractSelection,
+) -> Option<String> {
+    if contracts_missing == 0 && contracts.stocks_without_spot.is_empty() {
+        return None;
+    }
+    let named = contracts
+        .stocks_without_spot
+        .len()
+        .min(MISSING_STOCKS_NAMED);
+    Some(contracts.stocks_without_spot[..named].join(","))
+}
+
+/// Says loudly, once, that the attach finished with something missing: a
+/// contract that is not subscribed, or a whole stock that never got a price.
+/// The second kind is in no count of contracts, so a finish with whole stocks
+/// absent read as 0 missing until 2026-12-24. Log only. Quiet outside a trading
+/// session, where nothing prices.
+pub(super) fn report_missing_at_finish(
+    attempts: u32,
+    contracts_missing: usize,
+    contracts: &ContractSelection,
+) {
+    let Some(first_stocks) = missing_at_finish(contracts_missing, contracts) else {
+        return;
+    };
+    if ist_second_of_day_now() >= DEPTH_ATTACH_HARD_STOP_IST_SECS || !silence_page_allowed_today() {
+        return;
+    }
+    error!(
+        code = ErrorCode::WsGapSubscriptionBatching.code_str(),
+        source = "late_attach_finished_short",
+        attempts,
+        contracts_missing,
+        stocks_without_price = contracts.stocks_without_spot.len(),
+        first_stocks = %first_stocks,
+        "the contract subscribe finished SHORT: these contracts, and every option of the stocks \
+         that never got a price, are not recorded today"
+    );
 }
 
 /// Bounds the wait for late contracts to settle, so a socket that never

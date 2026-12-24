@@ -75,6 +75,21 @@ outside the window, with no previous frame on disk (every segment pruned, or
 only pre-v3 records), or for a gap of 5 s or less. A failed write is a coded
 `STORAGE-GAP-03` line.
 
+## Was every message readable that day? (2026-12-24)
+
+The same daily row carries what the live drain read and could not read:
+`decode_messages`, `decode_packets`, `decode_unreadable`, `decode_cut_short`,
+`decode_skipped`, `decode_bytes_lost`, `decode_size_mismatch`. Reading was
+perfect when all but the first two are 0:
+
+`select trading_date_ist, verdict, decode_messages, decode_packets,
+decode_unreadable, decode_cut_short, decode_skipped, decode_bytes_lost,
+decode_size_mismatch from tick_conservation_audit order by ts desc`
+
+They count what this process read of that day up to the check, so a `partial`
+row covers only the part of the day after the restart. Rows from before that
+date are NULL.
+
 ## Honest limits
 
 The daily task writes the complete original ILP row to

@@ -1,195 +1,227 @@
-# EIP Release — Bundled Erase-Window Recreate Runbook (2026-07-19)
+# No fixed public address while the server is off (detach, prove, release)
 
-> **Authority:** operator ruling 2026-07-19 (verbatim, typos included):
+> **Authority:** owner Quote 68 step 3 (2026-12-24,
+> `docs/claude-rules-full/project/daily-universe-scope-expansion-2026-05-27.md`
+> §0), on top of Quote 10 (2026-07-19, verbatim, typos included):
 > *"until or unless we flip the real orders static ip is not needed due okay?"*
-> — recorded in `.claude/rules/project/aws-budget.md` "OPERATOR RULING
-> 2026-07-19 (SECOND, same day)", `daily-universe-scope-expansion-2026-05-27.md`
-> §0 Quote 10 + §7 EIP row, and `websocket-connection-scope-lock.md`
-> "2026-07-19 — Static IP / EIP ruling".
-> **Safety order (operator-mandated):** VERIFY outbound-without-EIP FIRST,
-> release SECOND. This runbook encodes that order mechanically.
-> **Who runs what:** every `aws` CLI step needs credentialed access — the
-> coordinator session or the operator. The dev sandbox has NO AWS credentials
-> (verified 2026-07-18/19). The terraform release step is a merge-triggered
-> auto-apply — no manual `terraform` typing.
+> Rules: `docs/claude-rules-full/project/websocket-connection-scope-lock.md`
+> §"2026-12-24 (SECOND)".
+> **Safety order (owner):** VERIFY outbound-without-EIP FIRST, release SECOND.
+> **Never** change the address between 08:00 and 15:52 IST on a session day,
+> with one exception by hand: step A2.5.
+> `terraform-apply.yml` refuses to apply in that band unless it is dispatched
+> with `confirm_market_hours=yes`: never use that for the address.
 
----
+## §0. Where it stands
 
-## §0. Why the release CANNOT be standalone (live verification, 2026-07-19)
-
-Live describe evidence (coordinator session, 2026-07-19):
+Read live 2026-12-24 (instance `i-0c3fe906dad5492fc`):
 
 | Fact | Value |
 |---|---|
-| Instance | `i-0b956d0209231a48b` (tv-prod-app), eth0 = `eni-01fdeec2412f55587` |
-| Current public IP | the EIP `13.234.145.177` (`eipalloc-01d43d4debab9217b`, the account's ONLY EIP) |
-| Subnet | `subnet-00c8d06903d1482ea`, `MapPublicIpOnLaunch=true`, route `0.0.0.0/0 → igw-00469f8a48d456a9c` (public, no NAT) |
-| The blocker | ephemeral-public-IP assignment is a **LAUNCH-TIME ENI attribute**. This ENI launched 2026-05-24, BEFORE the subnet flag landed (~2026-05-29, `main.tf:74-88`), and AWS cannot enable the attribute post-launch. |
-| Verdict | Releasing the EIP today (running OR after stop/start) leaves the box with **NO public IPv4** → no SSM, no REST pulls, no deploys. Matches the 2026-05-31 `variables.tf:61` observation and daily-universe §7. |
+| Server's network card | `associatePublicIpAddress = True`: AWS gives it a new public address at each start once the fixed one is off |
+| Subnet | hands out public addresses |
+| Fixed address | one, attached (association `eipassoc-018c7b6e85a05be27`) |
 
-**Therefore:** the release lands ONLY bundled with the erase-window instance
-RECREATE — a FRESH launch inherits the subnet's auto-assign and mints an
-ephemeral public IP on every start. The 20 GB fresh-volume pre-stage
-(`variables.tf ebs_gp3_size_gb = 20`) rides the same recreate: −₹361 (EIP)
-and −₹92 (EBS) land in ONE window.
+The July blocker is gone. It was about the old server `i-0b956d0209231a48b`,
+launched before the subnet handed out addresses; that server no longer exists.
+Not yet seen on the real server: a start without the fixed address (step A2.2).
 
-**Why an ephemeral IP is enough right now:**
-- SSM agent + deploys: OUTBOUND-only to SSM endpoints — any public IP works;
-  no inbound static address needed (`main.tf:314-328` SSM core attachment;
-  deploys are `ssm send-command`, never SSH-to-IP).
-- Market data: the Dhan §8 + Groww §9 per-minute REST pulls have NO static-IP
-  requirement — only Dhan ORDER APIs mandate a whitelisted static IP, and
-  live orders are OFF (`dry_run=true`, all order gates locked).
-- App boot: the Step 6a static-IP gate + Step 5.5 IP verification **already
-  retired** with the Dhan live-WS lane (PR-C2, 2026-07-13). `crates/core/src/
-  network/ip_verifier.rs` has ZERO production callers (Verified by source
-  scan 2026-07-19) — the app boots identically on an ephemeral IP. **No code
-  change, no config flag needed.**
+**The real danger** is a morning when Dhan refuses the new address. On 1 June
+2026 three fresh AWS addresses in a row got HTTP 429. That note concluded the
+limit was on the account, not the address, so putting the old address back may
+not cure it. It is still the cheapest safe answer.
 
----
+## §1. What puts the address back by itself
 
-## §1. Pre-window prep (any day before the window)
+| Part | Where |
+|---|---|
+| The app records whether Dhan accepts the address: `ok` after ONE main-feed connection held 60 s (a dead connection can read as up for about 30 s); `refused` after 3 failed dials in a row over 2 minutes with none up; `trying` as soon as a socket connects without that proof yet, which takes a `refused` back; `refused_partial` when one socket was accepted and two or more that never connected are refused | `crates/app/src/feed_address_proof.rs`, SSM `/tickvault/<env>/feed-address-status` |
+| Every 5 minutes on weekdays (08:31 to 19:26 IST) the start watchdog attaches the kept address when: the server has no public address; or `refused`; or, at 08:46, 08:51 and 08:56 on a trading day, there is no `ok` since this start. It reads the record once more just before attaching | `crates/aws-lambdas/src/address_check.rs` |
+| Once an hour it proves its permission without changing anything (`fixed-address fallback ready` in its log) | same |
 
-1. **Lever 1 first (independent):** after Mon 2026-07-22, delete the rollback
-   snapshot `snap-090ed9c4f3df0ca61` (see aws-budget.md Lever 1 — sanctioned,
-   schedule-only).
-2. Pick the erase window: a post-market evening (box auto-stops 16:30 IST;
-   the market-hours guards in `terraform-apply.yml` block in-session applies
-   anyway). The window IS the operator's planned data-erase window — the
-   fresh 20 GB volume deliberately starts empty; SEBI history lives in the S3
-   cold bucket (`tv-prod-cold`, 5y lifecycle) and is NOT touched.
-3. Confirm nothing in-flight needs the old root volume (the 2026-07-15
-   snapshot is deleted by then; the recreate is one-way).
+It never detaches, releases, buys, starts or stops anything. After 08:57 IST a
+missing proof never attaches. The swap is silent for sockets that are up: the
+app notices after 27 s without a message, then redials, so the feed is back
+about 30 to 45 s later. With the address attached it does nothing.
 
-## §2. The window — RECREATE → VERIFY → RELEASE (single evening)
+A needed attach that fails trips the existing `start-watchdog-errors` alarm. A
+refused permission, or the address held by something else, trips it once a day
+(the 08:31 run) and is only a log line in the other runs, so it cannot hide a
+server that did not start.
 
-### Step 2a. Recreate the instance (coordinator/operator, credentialed CLI)
+**What it does NOT cover.** `ok` proves one socket. At 08:31 IST only the spot
+socket dials; the order-update socket opens at 09:00 and the four contract
+sockets (about 20,000 contracts) at about 09:09. If Dhan lets the first one in
+and refuses the others, every contract stays dark and nothing puts the address
+back. The app writes `refused_partial` about 2 minutes after the first refused
+contract dial and the watchdog log repeats it; that is all. Attaching by itself
+in session needs the owner's decision first. Until then a person watches (step
+A2.5).
 
-The merge-triggered terraform lane cannot express `-replace`, and
-`disable_api_termination = true` blocks destroy (`main.tf:344-360`), so the
-recreate is a deliberate two-step manual action:
+What the running app accepted is forgotten when the app restarts: after a
+restart, 3 failed dials over 2 minutes with no socket up count as `refused`
+again at any hour.
 
-```bash
-# 1. allow termination (the documented two-step destroy defense)
-aws ec2 modify-instance-attribute --instance-id i-0b956d0209231a48b \
-  --no-disable-api-termination --region ap-south-1
-# 2. targeted replace against the S3-backed state (same backend-config as
-#    terraform-apply.yml; run outside market hours)
-terraform -chdir=deploy/aws/terraform init -backend-config=... # (workflow values)
-terraform -chdir=deploy/aws/terraform apply -replace=aws_instance.tv_app
+One older helper also attaches the kept address: `scripts/aws-autopilot.sh`
+(every 15 minutes on weekdays), only when the running server has no public
+address at all. It never looks at whether Dhan accepts the address.
+
+## §2. Stage A1: the safety net (address stays attached)
+
+1. Just before the merge, read the association id again and compare it with
+   the `import` block in `main.tf`. A stale id makes every plan fail:
+   `aws ec2 describe-addresses --region ap-south-1`.
+2. Merge between 09:00 and 15:52 IST on a weekday: the push plans and refuses
+   to apply, so the plan can be read first; the 15:52 run applies it.
+3. The plan must say **1 to import**, nothing on `aws_eip.tv_app`, and no
+   destroy or replace of `aws_eip_association.tv_app`. (The new schedule, the
+   role, and the two Lambdas change; that is expected.) Anything else: revert
+   before 15:52.
+4. **A1 is proven** when all three are seen with the address still attached:
+   the app log says `feed address status written` with state `ok` after a
+   start; the watchdog log shows that state and `already_attached`; the
+   watchdog log says `fixed-address fallback ready`. If the last line is
+   missing after 2 hours, read the error code at the start of `the permission
+   test gave no answer this hour` in the watchdog log: a throttle
+   (`RequestLimitExceeded`) passes by itself; any other code, the same three
+   times, means the permission is NOT proven while the address is attached.
+   Then do not start A2.
+
+**Rolling A1 back is not a plain revert.** Once A1 is applied, removing
+`aws_eip_association.tv_app` from the code makes Terraform destroy the
+attachment, and putting `instance` back on `aws_eip.tv_app` does not restore it
+in that apply. Revert the Terraform part only together with
+
+```hcl
+removed {
+  from = aws_eip_association.tv_app
+  lifecycle { destroy = false }
+}
 ```
 
-Notes:
-- The fresh launch uses the AL2023 arm64 AMI + `user-data.sh.tftpl` full
-  cattle bootstrap (`main.tf:384-389`) and the `ebs_gp3_size_gb=20` default
-  (the pre-staged fresh-provision intent).
-- `enable_eip` is STILL true at this point — `aws_eip.tv_app` re-associates
-  the EIP to the new instance automatically (`main.tf:431-439`). Nothing is
-  released yet (verify-first order).
-- Alternative: a guarded one-shot `workflow_dispatch` workflow (the
-  `downsize-instance.yml` pattern) can wrap this — flagged follow-up, not
-  required for a one-time window.
+and read the plan: nothing destroyed. The app and Lambda parts revert freely
+while the address is attached.
 
-### Step 2b. Rotate identities (immediately after the new instance is running)
+## §3. Stage A2: detach (the address is kept)
 
-1. GitHub secret `EC2_INSTANCE_ID` → the NEW instance id (daily-universe §7
-   Rule 3 requirement).
-2. Verify SSM sees the new box:
-   `aws ssm describe-instance-information --region ap-south-1` lists the new
-   id (the deploy lane depends on this).
-3. The EventBridge start/stop targets reference `aws_instance.tv_app.id` via
-   terraform — the `-replace` apply already re-wired them.
+1. One change: `attach_eip` default `false`, delete the `import` block, remove
+   `prevent_destroy` from `aws_eip_association.tv_app` (or the plan fails), flip
+   the `attach_eip` pin in `crates/storage/tests/aws_deploy_safety_guard.rs`.
+   **Merge only after the server has stopped for the evening and no drain hold
+   is set; never in market hours**, because the 15:52 run would apply it on a
+   running server that is still saving the day's data. (This is the opposite of
+   A1.) The plan must show exactly **1 to destroy**, the association. Read back:
+   address still allocated, association gone.
+2. **Two new addresses.** First set `/tickvault/prod/keep-alive-until` to a time
+   that covers the whole test (for example `2026-12-29T20:00`, read as IST), or
+   the 16:30 stop, the 16:45 check or the hourly curfew stops the server in the
+   middle. Then start, check, stop, wait 5 minutes, start again. Each time: a
+   public address that is not the kept one, server management online, token
+   accepted, a main-feed socket up, status `ok`, no refused dial. **This proves
+   the spot socket only.** After the close the contract sockets never dial (they
+   wait for live prices), so the other four are first tried at about 09:09 IST
+   on the next session day: step A2.5.
+3. **One drill** of the fallback. First check that `keep-alive-until` still
+   covers it. Server up, outside a session, on a weekday between 15:52 and 19:20
+   IST (the check runs Monday to Friday, last at 19:26, and Terraform applies
+   are refused before 15:52 even on a weekday holiday): write
+   `{"v":1,"state":"refused","written_unix":<now>}` to the status parameter.
+   Within 5 minutes the watchdog attaches the kept address. Passed when, within
+   60 s of the attach, every socket that was up is back, the app process did not
+   restart, and the log shows no `renew_lapsed` line (the swap also cuts the
+   app's AWS connections; the lock that keeps one server active renews every
+   30 s and stops the app after 90 s without success). Then **stop the
+   server** (the drill's `refused` must be older than the next start, or the
+   watchdog attaches again) and detach again: `attach_eip = true`, apply, then
+   `false`, apply, each time together with `prevent_destroy`. Delete
+   `keep-alive-until` afterwards, or set it to a past time.
+4. If either check is not recorded as passed by 18:00 IST on the evening before
+   the next session, set `attach_eip = true` (with `prevent_destroy`) and trade
+   on the fixed address.
+5. **The first session morning: a person watches 09:00 to 09:15 IST**, with the
+   EC2 console open at Elastic IPs. No person free that morning means no detach:
+   go back to the fixed address the evening before. At 09:00 the order-update
+   socket is up. **From 09:09 to 09:15**: all five main-feed sockets up after the
+   contract dial, no failed dial. In the database:
+   `SELECT ts, ws_type, connection_index, event_kind, source FROM ws_event_audit WHERE ts IN today()`,
+   and the status is not `refused_partial` (it needs about 2 minutes of refused
+   dials, so do not wait for it). If two or more contract sockets have failed
+   dials and no connect, **attach the kept address by hand at once** (Elastic
+   IPs, Associate, the tickvault server): the spot socket drops for about 30 to
+   45 s, against a whole day without contracts. If they are still refused after
+   that, the limit is on the account and the address was not the cause. A hand
+   attach ends the trial: write it down, and set `attach_eip = true` after the
+   close.
 
-### Step 2c. VERIFY the fresh ENI mints an ephemeral IP (the operator's verify-first step)
+**Undo at any time:** `attach_eip = true` with `prevent_destroy` back, applied
+outside 08:00 to 15:52 IST.
+While the address is detached never roll back the app or the watchdog code, and
+never run the `rotate-ip` action of `aws-control.yml` (it would buy a second
+address and leave the kept one idle and billed).
 
-```bash
-# reversible probe: DISASSOCIATE (not release) the EIP
-aws ec2 disassociate-address --association-id <from describe-addresses> --region ap-south-1
-# wait ~2-5 min, then:
-aws ec2 describe-instances --instance-ids <NEW_ID> --region ap-south-1 \
-  --query 'Reservations[0].Instances[0].PublicIpAddress'
-```
+## §4. Stage B: release (this is what saves money)
 
-- **PASS** = a fresh ephemeral public IP appears (the launch-time attribute is
-  ON for the new ENI). Also verify SSM ping + one `ssm send-command` echo.
-- **FAIL** = no IP within ~5 min → re-associate the EIP
-  (`aws ec2 associate-address`) — fully reversible, box back to today's
-  state; investigate before any release. **Do NOT proceed.**
-- Optional belt+suspenders: one manual stop→start and re-check the IP
-  (a NEW ephemeral address each start is EXPECTED and fine).
+Earliest after 5 session mornings on 5 different addresses, every main-feed
+socket and the order-update socket up, no refusal, no re-attach.
 
-### Step 2d. RELEASE (the terraform PR — the sanctioned mechanism)
+**Every one of those mornings, after 09:15 IST, write down** the date, the
+server's public address, that it is NOT the kept one, that all five main-feed
+sockets and the order-update socket connected, and that the watchdog log since
+the evening before has no line `the kept fixed address is attached to the server
+again`. A re-attach sends no message, stays until it is undone, and one bad
+evening restart is enough to cause it; without this check the count would be of
+the same fixed address. Any hit, or any `refused` or `refused_partial`, starts
+the count again at zero. The log is kept 7 days, so check daily.
 
-Only after 2c PASSES: open + merge the `enable_eip = false` PR
-(`deploy/aws/terraform/variables.tf` default flip + a rewritten `enable_eip`
-description + dated notes). The path-filtered
-`.github/workflows/terraform-apply.yml` lane auto-applies on the main push
-(plan on PR, apply outside market hours, 3 post-close cron retries) —
-`aws_eip.tv_app` count drops to 0 → the EIP is disassociated + released.
-That PR must ALSO update, in lockstep (each currently pins/uses the literal
-or the EIP concept):
+One change, applied after a close:
 
-| Consumer | File:line | Action at release |
-|---|---|---|
-| Downsize workflow abort guard | `.github/workflows/downsize-instance.yml:146` (`EXPECTED_EIP: 13.234.145.177`) | retire the EIP identity check (dated note) — the workflow is one-shot-complete anyway |
-| SSM static-ip param | `scripts/aws-seed-ssm-parameters.sh:206` (`/tickvault/<env>/network/static-ip`) | mark n/a for the no-EIP period (dated note); the param's only code reader (`ip_verifier`) is dormant |
-| Autopilot EIP self-heal | `scripts/aws-autopilot.sh:168-183` | passes naturally (a public IP IS present); the re-associate arm goes dead — dated note |
-| aws-control rotate-ip job | `.github/workflows/aws-control.yml:332-373` | obsolete during the no-EIP period — dated note (2026-12-24: it now refuses while the box holds an EIP, and never releases one) |
-| Upgrade script EIP checks | `scripts/aws-upgrade-instance.sh:275-280,415-420` | already tolerant (warns when no EIP associated) — verify wording |
-| `variables.tf enable_eip` description | `deploy/aws/terraform/variables.tf:60-64` | rewrite: the 2026-05-31 "mandatory" rationale is superseded for the fresh-launch instance |
+| What | Where |
+|---|---|
+| remove `prevent_destroy`, or the plan fails with "Instance cannot be destroyed" | `main.tf` `aws_eip.tv_app` |
+| `enable_eip = false` (the watchdog check then turns itself off) | `variables.tf` |
+| outputs `elastic_ip` and `ssh_command` become constant text | `outputs.tf` |
+| the waste-check exemption | `kept_eip_quiet_until`, `waste-check-lambda.tf` |
+| `EXPECTED_EIP` | `.github/workflows/downsize-instance.yml` |
+| the `rotate-ip` action and its guards | `.github/workflows/aws-control.yml` |
+| the `network/static-ip` seed | `scripts/aws-seed-ssm-parameters.sh` |
+| `deploy_eip_is_enabled_by_default` and its neighbours | `crates/storage/tests/aws_deploy_safety_guard.rs` |
 
-## §3. Post-release verification (same evening + next trading morning)
+`scripts/aws-autopilot.sh` passes with any public address, and
+`scripts/aws-upgrade-instance.sh` only warns without a fixed one.
 
-1. `aws ssm describe-instance-information` — the box stays a managed
-   instance on its ephemeral IP.
-2. Trigger one deploy-lane smoke (`deploy-aws.yml` dispatch or wait for the
-   next merge): `ssm send-command` path green.
-3. Next trading morning (08:30 auto-start): boot Telegram arrives; spot-1m +
-   option-chain rows land (`spot_1m_rest` / `option_chain_1m` counts
-   advancing); budget digest arrives.
-4. Confirm the ephemeral IP CHANGED across the stop/start (expected) and
-   nothing paged about it (no IP-pinned monitor remains — §2d table).
-5. Bill watch: EIP line disappears from the next Cost Explorer/digest cycle
-   (−$3.60/mo pre-GST) + EBS line at 20 GB (−$0.92/mo).
+After release no known-good address exists. What to do on a refused morning
+then is an open owner question; answer it before the release.
 
-## §4. RE-ENABLE PROTOCOL — live-trading return (plan ≥7 days before go-live)
+## §5. Money (estimate at $0.005 an hour per address, 18% GST, ₹92.19 a dollar)
 
-Dhan's static-IP whitelist has a **7-day modify cooldown** — this sequence
-starts AT LEAST 7 days before the first live order:
+| | ₹ a month |
+|---|---:|
+| Fixed address, attached, all month (today) | 397 |
+| Stage A: the kept address is still billed while idle, plus the random one while the server is on | 397 + 96 to 147 |
+| After release: only the random one, 176 to 270 hours | 96 to 147 |
+| **Saving after release** | **250 to 301** |
 
-1. Fresh dated operator quote editing `websocket-connection-scope-lock.md`
-   ("2026-07-19 — Static IP / EIP ruling" section) + daily-universe §7.
-2. `enable_eip = true` terraform PR → auto-apply allocates + associates a
-   **NEW address** (the old `13.234.145.177` is gone forever — never assume
-   it returns).
-3. Register with Dhan: `POST https://api.dhan.co/v2/ip/setIP`
-   (`{"dhanClientId":"…","ip":"<NEW_EIP>","ipFlag":"PRIMARY"}`) — get it
-   right the first time (7-day cooldown on modify); verify with
-   `GET /v2/ip/getIP` = MATCH.
-4. Lockstep updates: `downsize-instance.yml` `EXPECTED_EIP` (if that guard is
-   revived), SSM `/tickvault/prod/network/static-ip`, and RE-WIRE the boot
-   static-IP gate (`ip_verifier::verify_static_ip_at_boot` — dormant module,
-   restore a call site) before the first live order.
-5. Only then may the live-fire gates (dry_run flip etc., their own rule
-   protocols) proceed.
+Stage A saves nothing and costs a little more. Until 2027-01-31 the daily waste
+check does not report the kept address; from then on it does.
 
-## §5. Bill effect (arithmetic — see aws-budget.md second-ruling section)
+## §6. Real orders again: plan at least 7 days ahead
 
-- Interim (pre-window): ~₹1,473 − 125 (snapshot) − up to 271 (alarm trims) −
-  28 (SMS) = **~₹1,049** floor.
-- Post-window (bundle lands): **~₹596–717/mo** (~176-hr basis; full vs
-  conservative trims) / **~₹808–929** at the 270-hr ceiling — under the
-  < ₹1,000 target at BOTH bases.
+Dhan's fixed-address whitelist has a **7-day modify cooldown**.
 
-## §6. Honest envelope
+1. Fresh dated owner quote in the scope-lock section and daily-universe §7.
+2. If it was released: `enable_eip = true` and `attach_eip = true`, which buys a
+   **new** address (the old one never comes back). If it was only detached:
+   `attach_eip = true`.
+3. Register it: `POST https://api.dhan.co/v2/ip/setIP`
+   (`{"dhanClientId":"…","ip":"<address>","ipFlag":"PRIMARY"}`), then
+   `GET /v2/ip/getIP` must match.
+4. Update SSM `/tickvault/prod/network/static-ip` and restore a call to
+   `ip_verifier::verify_static_ip_at_boot` before the first live order.
 
-- The §0 verdict is live-verified for the CURRENT ENI; the §2c probe is the
-  mechanical proof for the NEW one — the release never fires before it passes.
-- The recreate erases the hot QuestDB volume BY DESIGN (the operator's erase
-  window); S3 cold retention (SEBI 5y) is untouched. Anything not yet
-  archived to S3 on the old 30 GB root is lost at terminate — the pre-window
-  check in §1.3 exists for exactly this.
-- An ephemeral IP changes on every stop/start: fine for outbound-only
-  (SSM/REST), structurally incompatible with the Dhan ORDER whitelist —
-  which is the entire reason §4 exists and why this release is legal ONLY
-  while real orders are off.
+## §7. History
+
+Until 2026-12-24 this file held the 2026-07-19 plan: release bundled with an
+instance recreate, because the server of that time could not get an address of
+its own. That server was replaced by 2026-08-12 (`i-0c3fe906dad5492fc` is in our
+records from that date), so the plan is spent.
+Its text is in git history.

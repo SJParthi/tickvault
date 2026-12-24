@@ -841,6 +841,7 @@ impl SealAbsorptionPipeline {
     /// [`SealSpillWriter::note_live_commits`]. Returns how many copies were
     /// appended.
     pub fn note_live_commits(&self, committed: &[BufferedSeal], now_unix_secs: i64) -> usize {
+        crate::seal_recent::note_committed(committed);
         self.spill.note_live_commits(committed, now_unix_secs)
     }
 

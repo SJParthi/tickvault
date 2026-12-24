@@ -319,12 +319,18 @@ pub fn tally_ticks_lost_once(
 /// the frame drain shares; cold (one render every 30 s, the same work the
 /// CloudWatch agent's scrape already causes once a minute).
 fn spawn_ticks_lost_tally(handle: metrics_exporter_prometheus::PrometheusHandle) {
+    crate::shutdown_loss_carryover::remember_metrics(&handle);
     let spawned = std::thread::Builder::new()
         .name("tv-metrics-tally".to_owned())
         .spawn(move || {
+            let mut rounds = 0_u32;
             loop {
                 tickvault_core::websocket::receive_buffer::refresh();
                 let _total = tally_ticks_lost_once(&handle);
+                rounds = rounds.saturating_add(1);
+                if rounds == crate::shutdown_loss_carryover::CARRYOVER_AFTER_TALLIES + 1 {
+                    let _added = crate::shutdown_loss_carryover::add_previous_stop_losses();
+                }
                 // APPROVED-BLOCKING: this is the tally's own dedicated OS thread; sleeping here blocks nothing else.
                 std::thread::sleep(TICKS_LOST_TALLY_INTERVAL);
             }

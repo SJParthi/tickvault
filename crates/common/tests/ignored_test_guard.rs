@@ -273,6 +273,18 @@ const ALLOWED_IGNORED: &[(&str, &str)] = &[
         "crates/storage/src/tick_ilp_tests.rs",
         "test_exact_cents_every_f32_price_below_2_pow_17_matches_the_library",
     ),
+    // Added 2026-12-24 (owner Quote 68 step 4): packs, gzips, reads back and
+    // compares every real `*.wal.gz` recording in a folder. The recordings
+    // hold market data and are tens of MB each, so CI has none. It gates
+    // nothing; the same round trip runs on every PR over generated and
+    // live-written recordings in the ordinary tests beside it. Re-run it over
+    // a whole recorded day whenever the packer changes:
+    //
+    //   TV_RAW_PACK_DIR=<folder> cargo test --release -p tickvault-storage --lib real_segments_round_trip -- --ignored --nocapture
+    (
+        "crates/storage/src/raw_frame_pack/tests.rs",
+        "real_segments_round_trip",
+    ),
     // Added 2026-10-03 with sweep S1 (the drain flush no longer hands over
     // its worker): the same wall-clock shape as the harnesses below -- it
     // times `block_in_place` against a bare call and prints both, so a shared
@@ -425,6 +437,14 @@ const ALLOWED_IGNORED: &[(&str, &str)] = &[
     (
         "crates/storage/tests/ilp_write_latency.rs",
         "ilp_flush_and_visibility_latency_live_questdb",
+    ),
+    // 2026-12-24: a measurement, not a gate. It writes 1, 3 and 10 times the
+    // live day's rows into a scratch QuestDB and prints where the apply
+    // backlog starts to grow; it needs the live server's limits and two rates
+    // read from the live day, so no CI runner can answer it.
+    (
+        "crates/storage/tests/questdb_real_roundtrip.rs",
+        "apply_load_probe_finds_where_the_backlog_starts_growing",
     ),
 ];
 

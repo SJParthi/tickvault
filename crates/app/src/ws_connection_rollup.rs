@@ -177,6 +177,11 @@ pub const EVENT_KIND_DISCONNECTED: &str = "disconnected";
 pub const EVENT_KIND_DISCONNECTED_OFF_HOURS: &str = "disconnected_off_hours";
 /// Wire label for a successful `reconnected` lifecycle event.
 pub const EVENT_KIND_RECONNECTED: &str = "reconnected";
+/// Wire label for a further failed attempt inside one outage.
+const EVENT_KIND_OUTAGE_CONTINUED: &str = "outage_continued";
+/// `ws_event_audit.reason` of the close a deliberate stop makes.
+const REASON_SHUTDOWN: &str = "shutdown";
+const MICROS_PER_SEC: i64 = 1_000_000;
 /// Wire label for the lane BEGINNING to dial a connection.
 ///
 /// The only kind that fires before a socket can deliver, and the one that
@@ -219,8 +224,9 @@ pub fn build_ws_connection_day_sql(target_ist_day: u64) -> String {
     let (start, end) = day_bounds_micros(target_ist_day);
     format!(
         "select feed, ws_type, connection_index, pool_size, event_kind, \
-         down_secs, attempts \
-         from ws_event_audit where ts >= {start} and ts < {end}"
+         down_secs, attempts, (ts / 1) as ts_micros, reason \
+         from ws_event_audit where ts >= {start} and ts < {end} and {} order by ts",
+        crate::ws_audit_consumer::held_set::NOT_A_CONTRACT_ROW_SQL
     )
 }
 
@@ -293,7 +299,14 @@ pub fn fold_ws_event_rows(
         entry.pool_size = entry.pool_size.max(pool_size);
 
         match kind {
-            EVENT_KIND_CONNECTED => entry.connects = entry.connects.saturating_add(1),
+            EVENT_KIND_CONNECTED => {
+                entry.connects = entry.connects.saturating_add(1);
+                // The order line comes back from a clean close as `connected`
+                // and carries its down time there (2026-12-24).
+                let down_secs = down_secs.max(0);
+                entry.total_down_secs = entry.total_down_secs.saturating_add(down_secs);
+                entry.max_down_secs = entry.max_down_secs.max(down_secs);
+            }
             EVENT_KIND_RECONNECTED => {
                 entry.reconnects = entry.reconnects.saturating_add(1);
                 entry.total_down_secs = entry.total_down_secs.saturating_add(down_secs);
@@ -313,6 +326,78 @@ pub fn fold_ws_event_rows(
         folded += 1;
     }
     Some(folded)
+}
+
+/// Add the time of every drop that never ended to the rows
+/// [`fold_ws_event_rows`] built from the same `body`, and mark those rows
+/// `still_down`. Down time otherwise arrives only on the come-back row, so a
+/// line that parked at 10:00 for the day read as 0 seconds.
+///
+/// The time runs from the line's FIRST drop since it was last up to
+/// `end_micros` (the session close, or the check when that is earlier; IST
+/// micros). A drop at or after that is not counted: a line closed after the
+/// close is not an outage. Rows must be in time order. Pure, O(rows log
+/// lines). Returns the lines marked; 0 on an unreadable body, which the fold
+/// has already refused.
+pub fn add_open_outages(
+    out: &mut BTreeMap<ConnKey, WsConnectionDailyRow>,
+    body: &str,
+    end_micros: i64,
+) -> usize {
+    let mut down_since: BTreeMap<ConnKey, i64> = BTreeMap::new();
+    for row in parse_dataset(body).unwrap_or_default() {
+        let text = |column: usize| row.get(column).and_then(serde_json::Value::as_str);
+        let number = |column: usize| row.get(column).and_then(serde_json::Value::as_i64);
+        let (Some(feed), Some(ws_type), Some(index), Some(kind), Some(ts_micros)) =
+            (text(0), text(1), number(2), text(4), number(7))
+        else {
+            continue;
+        };
+        let line = (feed.to_string(), ws_type.to_string(), index);
+        match kind {
+            EVENT_KIND_CONNECTED | EVENT_KIND_RECONNECTED => {
+                down_since.remove(&line);
+            }
+            // The close every line makes when the app is stopped on purpose
+            // is not a drop of the line.
+            EVENT_KIND_DISCONNECTED
+            | EVENT_KIND_DISCONNECTED_OFF_HOURS
+            | EVENT_KIND_OUTAGE_CONTINUED
+                if text(8) != Some(REASON_SHUTDOWN) =>
+            {
+                down_since.entry(line).or_insert(ts_micros);
+            }
+            _ => {}
+        }
+    }
+    let mut marked = 0_usize;
+    for (line, since) in down_since {
+        let open_secs = end_micros.saturating_sub(since) / MICROS_PER_SEC;
+        if open_secs <= 0 {
+            continue;
+        }
+        if let Some(entry) = out.get_mut(&line) {
+            entry.still_down = true;
+            entry.total_down_secs = entry.total_down_secs.saturating_add(open_secs);
+            entry.max_down_secs = entry.max_down_secs.max(open_secs);
+            marked = marked.saturating_add(1);
+        }
+    }
+    marked
+}
+
+/// Where an unfinished outage stops counting for the IST day that starts at
+/// `day_start_micros`: the session close, or now when that is earlier. Pure.
+///
+/// Honest limit: the regular close, also on a Muhurat date.
+const fn open_outage_end_micros(day_start_micros: i64, now_ist_micros: i64) -> i64 {
+    let close = day_start_micros
+        .saturating_add(tickvault_common::constants::MARKET_CLOSE_IST_NANOS / 1_000);
+    if now_ist_micros < close {
+        now_ist_micros
+    } else {
+        close
+    }
 }
 
 /// Fold a `feed_scoreboard_boot::build_episode_day_sql` response into the
@@ -796,6 +881,21 @@ async fn run_ws_connection_rollup_once(
         }
     };
 
+    let now_ist_micros = chrono::Utc::now()
+        .timestamp_micros()
+        .saturating_add(tickvault_common::constants::IST_UTC_OFFSET_NANOS / 1_000);
+    let still_down = add_open_outages(
+        &mut folded,
+        &ws_body,
+        open_outage_end_micros(day_ist_midnight_nanos / 1_000, now_ist_micros),
+    );
+    if still_down > 0 {
+        info!(
+            still_down,
+            "ws_connection_daily: connections that dropped and never came back today"
+        );
+    }
+
     // Episodes are additive detail. A failure here degrades the row (counts
     // present, blame absent) rather than losing it — so it is reported, not
     // fatal. Before the final attempt an unread episode table is retried
@@ -1099,6 +1199,10 @@ mod tests {
             assert!(sql.contains(col), "SQL is missing `{col}`");
         }
         assert!(sql.contains("from ws_event_audit"));
+        assert!(
+            sql.contains("event_kind not in ('contract_subscribed'"),
+            "thousands of per-contract rows must stay out of the day read: {sql}"
+        );
         let (start, end) = day_bounds_micros(20_000);
         assert!(sql.contains(&format!("ts >= {start}")));
         assert!(sql.contains(&format!("ts < {end}")));
@@ -1117,6 +1221,49 @@ mod tests {
             !sql.contains(&nanos.to_string()),
             "a nanos literal would match no rows and read as a clean day"
         );
+    }
+
+    /// A line that parks at 10:00 and stays parked is down until the close,
+    /// not for 0 seconds.
+    #[test]
+    fn test_add_open_outages_counts_a_line_that_never_came_back() {
+        const S: i64 = MICROS_PER_SEC;
+        let ten = 36_000 * S;
+        let body = ws_body(&format!(
+            r#"["dhan","main_feed",0,5,"connected",0,0,{up},"ack"],
+               ["dhan","main_feed",0,5,"disconnected",0,0,{first},"eof"],
+               ["dhan","main_feed",0,5,"reconnected",30,1,{back},"ack"],
+               ["dhan","main_feed",0,5,"disconnected",0,0,{ten},"pool_overflow"],
+               ["dhan","main_feed",0,5,"outage_continued",0,0,{again},"pool_overflow"],
+               ["dhan","main_feed",1,5,"disconnected",0,0,{first},"eof"],
+               ["dhan","main_feed",1,5,"connected",0,0,{back},"ack"],
+               ["dhan","main_feed",2,5,"disconnected",0,0,{ten},"shutdown"],
+               ["dhan","main_feed",3,5,"disconnected",0,0,{evening},"eof"]"#,
+            up = 33_000 * S,
+            first = 34_000 * S,
+            back = 34_030 * S,
+            again = ten + 60 * S,
+            evening = 59_000 * S,
+        ));
+        let mut out = BTreeMap::new();
+        assert_eq!(fold_ws_event_rows(&mut out, &body), Some(9));
+        let end = open_outage_end_micros(0, 59_400 * S);
+        assert_eq!(end, 56_700 * S, "the 15:45 close, not the later check");
+        assert_eq!(add_open_outages(&mut out, &body, end), 1);
+        let row = |i: i64| out[&("dhan".to_string(), "main_feed".to_string(), i)].clone();
+        assert!(row(0).still_down);
+        assert_eq!(row(0).total_down_secs, 30 + 20_700);
+        assert_eq!(row(0).max_down_secs, 20_700);
+        for healthy in [1, 2, 3] {
+            assert!(!row(healthy).still_down, "line {healthy}");
+            assert_eq!(row(healthy).total_down_secs, 0, "line {healthy}");
+        }
+        // A check at noon counts up to noon.
+        assert_eq!(open_outage_end_micros(0, 43_200 * S), 43_200 * S);
+        // Rows without a time (an older query shape) change nothing.
+        let old = ws_body(r#"["dhan","main_feed",0,5,"disconnected",0,0]"#);
+        assert_eq!(add_open_outages(&mut out, &old, end), 0);
+        assert_eq!(add_open_outages(&mut out, "not json", end), 0);
     }
 
     #[test]
@@ -1249,6 +1396,24 @@ mod tests {
         assert_eq!(row("dhan", "depth_200", 3).reconnects, 1);
         assert_eq!(row("dhan", "order_update", 3).connects, 1);
         assert_eq!(row("truedata", "truedata_feed", 3).connects, 1);
+    }
+
+    /// A clean close after a stable session comes back as `connected`, not
+    /// `reconnected`, so its down time was left out of the day's total.
+    #[test]
+    fn test_regression_order_line_clean_close_down_time_reaches_the_day_total() {
+        let body = ws_body(
+            r#"["dhan","order_update",0,1,"connected",0,0],
+               ["dhan","order_update",0,1,"disconnected",0,0],
+               ["dhan","order_update",0,1,"connected",7,0],
+               ["dhan","order_update",0,1,"disconnected",0,1],
+               ["dhan","order_update",0,1,"reconnected",30,1]"#,
+        );
+        let mut out = BTreeMap::new();
+        fold_ws_event_rows(&mut out, &body).expect("parse");
+        let row = &out[&("dhan".to_owned(), "order_update".to_owned(), 0)];
+        assert_eq!((row.connects, row.reconnects), (2, 1));
+        assert_eq!((row.total_down_secs, row.max_down_secs), (37, 30));
     }
 
     #[test]

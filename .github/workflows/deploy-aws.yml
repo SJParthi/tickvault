@@ -356,7 +356,7 @@ jobs:
           # review HIGH fix — a rerun-if-env-changed on GITHUB_SHA killed the
           # Build & Verify cache on every commit).
           TICKVAULT_BUILD_GIT_SHA: ${{ github.sha }}
-        run: cargo build --release --target aarch64-unknown-linux-musl --bin tickvault --bin tv-movers -p tickvault-app
+        run: cargo build --release --target aarch64-unknown-linux-musl --bin tickvault --bin tv-movers --bin tv-raw-unpack -p tickvault-app
 
       - name: Build smoke_test binary (ARM64 musl static)
         if: steps.built.outputs.cache-hit != 'true'
@@ -406,9 +406,11 @@ jobs:
         run: |
           mkdir -p dist
           BIN_DIR=target/aarch64-unknown-linux-musl/release
-          cp "$BIN_DIR/tickvault" "$BIN_DIR/smoke_test" "$BIN_DIR/tv-movers" dist/
+          cp "$BIN_DIR/tickvault" "$BIN_DIR/smoke_test" "$BIN_DIR/tv-movers" "$BIN_DIR/tv-raw-unpack" dist/
 
-      - name: Upload artifact (all three binaries)
+      - name: Upload artifact (all four binaries)
+        # tv-raw-unpack (owner Quote 68 step 4) is stored beside the app for
+        # whoever reads raw recordings; the server never installs it.
         id: upload
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -421,7 +423,10 @@ jobs:
         # needs AWS creds solely to publish the SNS page below. Mirror of the
         # deploy job's credential step (same action + inputs) so it works both
         # pre- and post-OIDC-migration.
-        if: failure()
+        # 2026-12-24: cancelled() too, here and in the two steps below. A job
+        # that runs out of time ends as "cancelled", for which failure() is
+        # false, so nobody was told.
+        if: failure() || cancelled()
         uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
         with:
           role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
@@ -433,7 +438,7 @@ jobs:
       - name: Resolve AWS account id for failure notify
         # Mirror of the deploy job's `id: acct` step — derives the account id
         # from the live credentials so the SNS topic ARN needs no secret.
-        if: failure()
+        if: failure() || cancelled()
         id: acct_build
         run: echo "id=$(aws sts get-caller-identity --query Account --output text)" >> "$GITHUB_OUTPUT"
 
@@ -443,7 +448,7 @@ jobs:
         # compile error / size-cap breach / artifact-upload failure stayed
         # silent until the ~24h stale-binary-sha watchdog. Mirror of the
         # deploy job's "Notify Telegram on failure" step.
-        if: failure()
+        if: failure() || cancelled()
         run: |
           SHORT_SHA="${GITHUB_SHA:0:7}"
           IST_TIME="$(TZ='Asia/Kolkata' date +'%I:%M %p IST')"
@@ -548,9 +553,13 @@ jobs:
   deploy:
     name: Deploy to EC2
     runs-on: ubuntu-24.04
-    # 60: instance start (up to 8 min) + the on-box script with its restore
-    # (up to 44 min, see "Wait for SSM command completion").
-    timeout-minutes: 60
+    # The sum of this job's own waits: instance start (up to 10 min), the
+    # on-box script with its restore (44 min, see "Wait for SSM command
+    # completion"), the readiness check with its restore (about 23 min) and the
+    # log check (5 min). It was 60 until 2026-12-24, so a slow failed deploy
+    # was cut off as "cancelled" before it could report. Pinned by
+    # crates/common/tests/aws_deploy_safety_guard.rs.
+    timeout-minutes: 100
     needs: [preflight, build, guard_market_hours]
     # deploy_allowed gate (2026-07-17): on an in-window MAIN-BRANCH push run
     # the guard now exits GREEN with deploy_allowed=false (deferred no-op)
@@ -922,7 +931,7 @@ jobs:
         run: |
           chmod +x ./dist/tickvault ./dist/smoke_test ./dist/tv-movers
           aws s3 cp ./dist/ \
-            s3://tv-prod-cold/deploys/${{ github.sha }}/ --recursive --exclude '*' --include tickvault --include smoke_test --include tv-movers \
+            s3://tv-prod-cold/deploys/${{ github.sha }}/ --recursive --exclude '*' --include tickvault --include smoke_test --include tv-movers --include tv-raw-unpack \
             --region ${{ vars.AWS_REGION || 'ap-south-1' }}
 
       - name: Re-gate market hours at SWAP time (no mid-session restart)
@@ -950,16 +959,24 @@ jobs:
         # 2026-12-24: the band starts at 08:40 IST here (was 09:00). The swap
         # takes about 2 min and has slow paths of several minutes, so a check
         # that passed at 08:59 restarted the app inside the 09:00 band.
+        # 2026-12-24 (second): an automatic install is also refused from 16:20
+        # IST until 16:45. The server stops at 16:30 whatever this run is
+        # doing, and an install cut in half left half-new files, or a build
+        # nobody had checked, for the next morning. An install takes about
+        # 2.5 min; 10 min leaves room for a slow start. 16:45 is when the stop
+        # has been re-checked: a server still up then is held up on purpose.
+        # A person who starts a run by hand is not refused.
         env:
           CONFIRM_MARKET_HOURS: ${{ github.event.inputs.confirm_market_hours }}
+          DEPLOY_ORIGIN: ${{ inputs.automatic_retry && 'automatic_retry' || github.event_name }}
         run: |
           set -uo pipefail
           if [ "${CONFIRM_MARKET_HOURS:-no}" = "yes" ]; then
             echo "operator override (confirm_market_hours=yes) — proceeding with swap during market hours"
             exit 0
           fi
-          DOW=$(TZ='Asia/Kolkata' date +%u); MUHURAT=no; grep -A1 -xF '[[trading.muhurat_trading_dates]]' config/base.toml | grep -qxF "date = \"$(TZ=Asia/Kolkata date +%F)\"" && MUHURAT=yes
-          HHMM=$(TZ='Asia/Kolkata' date +%H%M); HHMM=$((10#$HHMM))
+          DOW=$(TZ='Asia/Kolkata' date +%u); MUHURAT=no; grep -A1 -xF '[[trading.muhurat_trading_dates]]' config/base.toml | grep -qxF "date = \"$(TZ=Asia/Kolkata date +%F)\"" && MUHURAT=yes; HHMM=$(TZ='Asia/Kolkata' date +%H%M); HHMM=$((10#$HHMM))
+          if [ "${DEPLOY_ORIGIN:-}" != workflow_dispatch ] && [ "$HHMM" -ge 1620 ] && [ "$HHMM" -lt 1645 ]; then echo "DEPLOY_SKIP_REASON=too_close_to_stop" >> "$GITHUB_ENV"; echo "::error::NOT INSTALLED: it is $HHMM IST and the server stops at 16:30, so this commit waits for the next automatic run. To install it now, start deploy-aws by hand."; exit 1; fi
           if [ "$MUHURAT" = "yes" ] || { [ "$DOW" -le 5 ] && [ "$HHMM" -ge 840 ] && [ "$HHMM" -lt 1552 ]; }; then
             echo "DEPLOY_SKIP_REASON=market_hours_swap_abort" >> "$GITHUB_ENV"
             echo "::warning::Too late to install ($HHMM IST, MUHURAT=$MUHURAT) — the build crossed into the 08:40-15:52 IST weekday no-deploy band or a calendar Muhurat date. ABORTING the binary swap to avoid a mid-session restart. The next weekday after-close cron (15:53 IST) will redeploy this commit. (Override: re-run with confirm_market_hours=yes.)"
@@ -1331,6 +1348,21 @@ jobs:
             sleep 5
           done
           echo "::warning::SSM command still non-terminal after ~44 min — the Fetch step below will report the real status."
+
+      - name: Refresh AWS credentials for the rest of the job
+        # The role session lasts 60 min and this job may now run longer
+        # (2026-12-24): without this the readiness check, the restore and the
+        # failure message would run on expired credentials. The old session is
+        # kept if this step fails.
+        if: always() && env.DEPLOY_SKIP_REASON == ''
+        continue-on-error: true
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-access-key-id: ${{ secrets.AWS_ROLE_ARN == '' && secrets.AWS_ACCESS_KEY_ID || '' }}
+          aws-secret-access-key: ${{ secrets.AWS_ROLE_ARN == '' && secrets.AWS_SECRET_ACCESS_KEY || '' }}
+          aws-region: ${{ vars.AWS_REGION || 'ap-south-1' }}
+          role-session-name: tv-github-deploy-${{ github.run_id }}
 
       - name: Fetch SSM command output + fail loudly on box-side error
         # if: always() — print the box-side STDOUT/STDERR no matter what, so a
@@ -1756,7 +1788,8 @@ jobs:
         # merges, 15:45-16:05 IST on a trading day) or the 08:50 IST deploy-watchdog / post-close crons --
         # NOT the 08:45 IST slot, which the prep-window gate always suppresses.
         # Genuine deploy failures (box up, smoke test failed, etc.) still page.
-        if: failure() && env.DEPLOY_SKIP_REASON == ''
+        # 2026-12-24: so does a job that ran out of time ("cancelled").
+        if: (failure() || cancelled()) && env.DEPLOY_SKIP_REASON == ''
         run: |
           SHORT_SHA="${GITHUB_SHA:0:7}"
           IST_TIME="$(TZ='Asia/Kolkata' date +'%I:%M %p IST')"

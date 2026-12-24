@@ -68,6 +68,9 @@ use tickvault_common::error_code::ErrorCode;
 use crate::seal_writer_runner::{CycleOutcome, SealWriterRunner};
 use crate::seal_writer_task::{BootDrainOutcome, ReplayOutcome};
 
+mod saved_minute;
+pub use saved_minute::SEALS_SAVED_LAST_MINUTE_GAUGE;
+
 /// Drain interval — the loop wakes every 100 ms during normal
 /// operation and drains the mpsc + ring through the ILP buffer.
 /// Sized to bound the producer→ILP latency at ~100 ms + one flush
@@ -171,6 +174,7 @@ fn register_replay_baseline() {
     for kind in SEAL_REPLAY_KINDS {
         metrics::counter!(SEAL_REPLAY_COUNTER, "kind" => kind).increment(0);
     }
+    crate::candle_save_delay::register_candle_save_delay();
 }
 
 /// Emit one replay step's counters. Silent when the step did nothing.
@@ -303,7 +307,11 @@ fn emit_progress_report(snapshot: &SealWriterProgress, ring_len: usize) {
             dropped = snapshot.dropped,
             ring_len,
             "seal writer: {on_disk} sealed candles went to DISK, NOT QuestDB this window \
-             — recoverable at next boot, but NOT persisted now"
+             and are NOT persisted yet. The {} in the spill are put back the same day, \
+             once QuestDB is healthy (or at the next start); the {} in the last-chance \
+             file (DLQ) wait for the next start",
+            snapshot.rescued_to_spill,
+            snapshot.rescued_to_dlq
         );
         return;
     }
@@ -1385,6 +1393,8 @@ pub async fn run_seal_writer_loop(
     let unwritten_now = runner.unwritten_seals();
     let _ = crate::off_worker::off_worker(|| mark.sample(unwritten_now, boot_now));
     let unwritten_gauge = metrics::gauge!(SEAL_UNWRITTEN_GAUGE);
+    let saved_gauge = metrics::gauge!(SEALS_SAVED_LAST_MINUTE_GAUGE);
+    let mut saved_minute = saved_minute::SavedMinute::default();
 
     let boot = crate::off_worker::off_worker(|| runner.boot_drain());
     record_boot_drain_observability(&boot);
@@ -1482,7 +1492,8 @@ pub async fn run_seal_writer_loop(
                              signal can arrive and re-polling would spin forever. Draining \
                              what is buffered and exiting. Sealed candles are NOT lost: \
                              further seals fall through to the overflow tier (spill/DLQ) \
-                             and replay at the next boot, but candles_* will stop gaining \
+                             and are put back at the next start (this writer, which also \
+                             does the same-day replay, is exiting), but candles_* will stop gaining \
                              rows this session. Restart the process."
                         );
                         record_unwritten_on_cancel(&runner, &mut mark);
@@ -1498,6 +1509,8 @@ pub async fn run_seal_writer_loop(
                     run_cycle_with_replay(&mut runner, &mut mark, now);
                 crate::task_heartbeat::beat(crate::task_heartbeat::WatchedTask::SealWriter);
                 unwritten_gauge.set(unwritten as f64);
+                let saved = saved_minute.note(now, saved_minute::saved_in_cycle(&outcome));
+                saved_gauge.set(saved as f64);
                 let dropped = progress.absorb(&outcome);
                 record_cycle_observability(&outcome, dropped);
                 record_replay_observability(&replay);

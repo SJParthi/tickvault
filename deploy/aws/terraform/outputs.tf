@@ -6,7 +6,7 @@ output "instance_id" {
 }
 
 output "elastic_ip" {
-  description = "Static public IP (register with Dhan IP whitelist) when enable_eip=true; otherwise the instance's auto-assigned public IP (changes on each stop/start — fine for the no-orders data-pull window)."
+  description = "The KEPT fixed public address while enable_eip=true. With attach_eip=false the server is NOT on it: it has a random address that changes at each start (Quote 68 step 3). Deliberately not that random address: an output that changed daily would make every scheduled plan show a change, apply, and send a message."
   value       = var.enable_eip ? aws_eip.tv_app[0].public_ip : aws_instance.tv_app.public_ip
 }
 
@@ -31,7 +31,7 @@ output "cold_bucket_name" {
 }
 
 output "ssh_command" {
-  description = "One-liner to SSH in after the instance is running"
+  description = "One-liner to SSH in while the fixed address is attached (attach_eip=true); otherwise use ssm_session_command"
   value       = "ssh -i ~/.ssh/${var.key_name}.pem ec2-user@${var.enable_eip ? aws_eip.tv_app[0].public_ip : aws_instance.tv_app.public_ip}"
 }
 

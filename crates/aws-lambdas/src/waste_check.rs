@@ -23,7 +23,8 @@
 //! 3. Findings: a volume seen `available` in runs at least 2 IST days apart
 //!    (the first-seen date of each unattached volume is kept in the state, so
 //!    a volume detached minutes ago is not reported the same evening); an
-//!    owned snapshot older than 30 days; an Elastic IP with no association.
+//!    owned snapshot older than 30 days; an Elastic IP with no association,
+//!    except the one kept on purpose ([`KeptIdleAddress`]) until its date.
 //!    The top 5 services by month-to-date cost are context, never a finding.
 //! 4. Edge trigger ([`decide`]): ONE plain-English message through the alerts
 //!    topic only when the set GAINS an item the previous run did not have. An
@@ -480,6 +481,21 @@ pub fn top_services(rows: &[(String, String)]) -> (Vec<ServiceCost>, usize) {
     (out, skipped)
 }
 
+/// The month-to-date total over every service row, `None` when no cost was
+/// read this run or a next page was left unread: a sum of the first page only
+/// reads low, and a day's spend taken from two files would then be wrong. The
+/// daily file held only the top 5 services until 2026-12-24.
+pub fn month_to_date_total_usd(rows: &[(String, String)], cost: &CostOutcome) -> Option<f64> {
+    matches!(cost, CostOutcome::Read { partial: false }).then(|| {
+        // An empty f64 sum is -0.0; adding 0.0 makes it a plain 0.
+        rows.iter()
+            .filter_map(|(_, amount)| amount.trim().parse::<f64>().ok())
+            .filter(|usd| usd.is_finite())
+            .sum::<f64>()
+            + 0.0
+    })
+}
+
 /// The Cost Explorer period: first day of the UTC month to tomorrow
 /// (exclusive end, so today's partial spend is included).
 pub fn cost_period(today_utc: NaiveDate) -> (NaiveDate, NaiveDate) {
@@ -907,6 +923,7 @@ pub struct AuditInput<'a> {
     /// Why the message was not sent although the decision said send.
     pub send_error: Option<&'a str>,
     pub top: &'a [ServiceCost],
+    pub month_to_date_usd: Option<f64>,
     pub cost: &'a CostOutcome,
     pub cost_rows_skipped: usize,
 }
@@ -931,6 +948,7 @@ pub fn audit_document(input: &AuditInput<'_>) -> Value {
         "previous_state": input.previous.label(),
         "unattached_since": input.decision.next_state.unattached_since,
         "top_services_month_to_date": input.top,
+        "month_to_date_total_usd": input.month_to_date_usd,
         "top_services_partial": input.cost.partial(),
         "cost_query": input.cost.label(),
         "cost_query_error": cost_error,
@@ -988,6 +1006,58 @@ pub struct WasteEnv {
     pub alerts_topic_arn: String,
     /// The cold bucket: the audit files, the state and the day claims.
     pub audit_bucket: String,
+    /// The one address kept idle on purpose, if any.
+    pub kept_address: Option<KeptIdleAddress>,
+}
+
+/// An Elastic IP the owner keeps while it is attached to nothing (Quote 68
+/// step 3, 2026-12-24): not reported up to and including `quiet_until` (IST),
+/// reported like any other from the next day, so it cannot be forgotten.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeptIdleAddress {
+    pub allocation_id: String,
+    pub quiet_until: NaiveDate,
+}
+
+impl KeptIdleAddress {
+    /// `None` when no address is named. A date that cannot be read also gives
+    /// `None`: the address is then reported, never hidden for good.
+    pub fn parse(allocation_id: Option<&str>, quiet_until: Option<&str>) -> Option<Self> {
+        let allocation_id = allocation_id.map(str::trim).filter(|id| !id.is_empty())?;
+        let raw = quiet_until.map(str::trim).unwrap_or_default();
+        match NaiveDate::parse_from_str(raw, "%Y-%m-%d") {
+            Ok(quiet_until) => Some(Self {
+                allocation_id: allocation_id.to_string(),
+                quiet_until,
+            }),
+            Err(_) => {
+                warn!(
+                    var = KEPT_EIP_QUIET_UNTIL_ENV,
+                    "waste check: the quiet-until date cannot be read; the kept address is reported"
+                );
+                None
+            }
+        }
+    }
+}
+
+/// Env var: the last IST date (`YYYY-MM-DD`) the kept address is not reported.
+pub const KEPT_EIP_QUIET_UNTIL_ENV: &str = "KEPT_EIP_QUIET_UNTIL";
+
+/// The addresses to judge: all of them, less the one kept on purpose while
+/// its quiet period lasts.
+pub fn without_kept_address(
+    addrs: Vec<AddressFact>,
+    kept: Option<&KeptIdleAddress>,
+    today_ist: NaiveDate,
+) -> Vec<AddressFact> {
+    let Some(kept) = kept.filter(|k| today_ist <= k.quiet_until) else {
+        return addrs;
+    };
+    addrs
+        .into_iter()
+        .filter(|a| a.allocation_id.as_deref() != Some(kept.allocation_id.as_str()))
+        .collect()
 }
 
 impl WasteEnv {
@@ -1010,6 +1080,10 @@ impl WasteEnv {
         Ok(Self {
             alerts_topic_arn: need("ALERTS_TOPIC_ARN")?,
             audit_bucket: need("AUDIT_BUCKET")?,
+            kept_address: KeptIdleAddress::parse(
+                get(crate::address_check::KEPT_EIP_ALLOCATION_ID_ENV).as_deref(),
+                get(KEPT_EIP_QUIET_UNTIL_ENV).as_deref(),
+            ),
         })
     }
 }
@@ -1082,6 +1156,7 @@ pub async fn run_waste_check<A: WasteAws>(
         .addresses()
         .await
         .map_err(|e| read_failed("DescribeAddresses", e))?;
+    let addrs = without_kept_address(addrs, env.kept_address.as_ref(), today_ist_date);
     let raw_state = aws
         .read_state(bucket, STATE_KEY)
         .await
@@ -1200,6 +1275,7 @@ pub async fn run_waste_check<A: WasteAws>(
         message_sent,
         send_error: send_error.as_deref(),
         top: &top,
+        month_to_date_usd: month_to_date_total_usd(&costs.rows, &cost),
         cost: &cost,
         cost_rows_skipped: skipped,
     });
@@ -1887,6 +1963,38 @@ mod tests {
     }
 
     #[test]
+    fn test_month_to_date_total_usd_sums_every_service_and_needs_a_read() {
+        let rows: Vec<(String, String)> = [
+            ("EC2", "30.5"),
+            ("S3", "10.25"),
+            ("A", "1"),
+            ("B", "1"),
+            ("C", "1"),
+            ("D", "1"),
+            ("Credit", "-2.25"),
+            ("Bad", "n/a"),
+            ("NaN", "NaN"),
+        ]
+        .iter()
+        .map(|(s, usd)| ((*s).to_string(), (*usd).to_string()))
+        .collect();
+        let read = CostOutcome::Read { partial: false };
+        // More than the top 5 services, a credit included, junk left out.
+        assert_eq!(month_to_date_total_usd(&rows, &read), Some(42.5));
+        // The first of the month can have no rows: 0, not -0.
+        let none_yet = month_to_date_total_usd(&[], &read).expect("read");
+        assert_eq!(none_yet.to_bits(), 0.0_f64.to_bits());
+        for not_read in [
+            // Only the first page of services was read: no total.
+            CostOutcome::Read { partial: true },
+            CostOutcome::AlreadyQueriedToday,
+            CostOutcome::Unavailable("throttled".to_string()),
+        ] {
+            assert_eq!(month_to_date_total_usd(&rows, &not_read), None);
+        }
+    }
+
+    #[test]
     fn test_top_services_sorts_sums_skips_and_truncates() {
         let rows: Vec<(String, String)> = [
             ("EC2 - Other", "21.5"),
@@ -2504,9 +2612,11 @@ mod tests {
             message_sent: true,
             send_error: None,
             top: &[],
+            month_to_date_usd: Some(47.32),
             cost: &cost,
             cost_rows_skipped: 2,
         });
+        assert_eq!(doc["month_to_date_total_usd"], json!(47.32));
         assert_eq!(doc["date_ist"], json!(TODAY));
         assert_eq!(doc["findings"].as_array().map(Vec::len), Some(3));
         assert_eq!(doc["findings"][2]["kind"], json!("unattached_disk"));
@@ -2536,9 +2646,11 @@ mod tests {
             message_sent: false,
             send_error: Some("sns:Publish failed: x"),
             top: &[],
+            month_to_date_usd: None,
             cost: &down,
             cost_rows_skipped: 0,
         });
+        assert_eq!(doc["month_to_date_total_usd"], Value::Null);
         assert_eq!(doc["cost_query"], json!("unavailable"));
         assert_eq!(doc["cost_query_error"], json!("throttled"));
         assert_eq!(doc["send_error"], json!("sns:Publish failed: x"));
@@ -2566,6 +2678,74 @@ mod tests {
             })
             .is_err()
         );
+    }
+
+    #[test]
+    fn test_kept_idle_address_parse_needs_an_id_and_a_readable_date() {
+        let kept = KeptIdleAddress::parse(Some(" eipalloc-kept "), Some("2027-01-31"))
+            .expect("both readable");
+        assert_eq!(kept.allocation_id, "eipalloc-kept");
+        assert_eq!(
+            kept.quiet_until,
+            NaiveDate::from_ymd_opt(2027, 1, 31).unwrap()
+        );
+        for (id, date) in [
+            (None, Some("2027-01-31")),
+            (Some("  "), Some("2027-01-31")),
+            (Some("eipalloc-kept"), None),
+            (Some("eipalloc-kept"), Some("forever")),
+        ] {
+            assert_eq!(KeptIdleAddress::parse(id, date), None, "{id:?} {date:?}");
+        }
+        let env = WasteEnv::from_lookup(|k| match k {
+            "ALERTS_TOPIC_ARN" => Some("arn:topic".to_string()),
+            "AUDIT_BUCKET" => Some("tv-prod-cold".to_string()),
+            "KEPT_EIP_ALLOCATION_ID" => Some("eipalloc-kept".to_string()),
+            "KEPT_EIP_QUIET_UNTIL" => Some("2027-01-31".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(env.kept_address, Some(kept));
+    }
+
+    /// Quiet up to and including the date, for that one address only, and
+    /// reported again from the day after.
+    #[tokio::test]
+    async fn test_without_kept_address_hides_one_address_until_its_date() {
+        let idle = |id: &str| AddressFact {
+            allocation_id: Some(id.to_string()),
+            public_ip: Some("13.0.0.1".to_string()),
+            ..AddressFact::default()
+        };
+        let kept = KeptIdleAddress::parse(Some("eipalloc-kept"), Some("2027-01-31"));
+        let addrs = vec![idle("eipalloc-kept"), idle("eipalloc-other")];
+        let day = |m, d| NaiveDate::from_ymd_opt(2027, m, d).unwrap();
+        assert_eq!(
+            without_kept_address(addrs.clone(), kept.as_ref(), day(1, 31)),
+            vec![idle("eipalloc-other")]
+        );
+        assert_eq!(
+            without_kept_address(addrs.clone(), kept.as_ref(), day(2, 1)),
+            addrs
+        );
+        assert_eq!(without_kept_address(addrs.clone(), None, day(1, 1)), addrs);
+
+        // The whole run: silent on the last quiet evening, one message after.
+        let env = WasteEnv {
+            kept_address: kept,
+            ..env()
+        };
+        let at = |m, d| Utc.with_ymd_and_hms(2027, m, d, 12, 37, 0).unwrap();
+        let aws = FakeAws {
+            addrs: vec![idle("eipalloc-kept")],
+            ..FakeAws::default()
+        };
+        run_waste_check(&aws, &env, at(1, 31)).await.unwrap();
+        assert!(aws.published.borrow().is_empty());
+        run_waste_check(&aws, &env, at(2, 1)).await.unwrap();
+        let published = aws.published.borrow();
+        assert_eq!(published.len(), 1);
+        assert!(published[0].2.contains("eipalloc-kept"));
     }
 
     // ---------------- SDK mapping ----------------
@@ -2800,6 +2980,7 @@ mod tests {
         WasteEnv {
             alerts_topic_arn: "arn:aws:sns:ap-south-1:1:tv-prod-alerts".into(),
             audit_bucket: "tv-prod-cold".into(),
+            kept_address: None,
         }
     }
 

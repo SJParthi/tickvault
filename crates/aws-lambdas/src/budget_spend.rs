@@ -219,6 +219,22 @@ pub fn data_age_secs(last_updated_unix_secs: Option<f64>, now_utc: DateTime<Utc>
     (age >= 0.0).then_some(age)
 }
 
+/// The IST date AWS last refreshed a Budgets figure; `None` when the time is
+/// unknown or in the future ([`data_age_secs`]).
+pub fn figure_date_ist(
+    last_updated_unix_secs: Option<f64>,
+    now_utc: DateTime<Utc>,
+) -> Option<chrono::NaiveDate> {
+    data_age_secs(last_updated_unix_secs, now_utc)?;
+    // APPROVED: finite and not after `now_utc`, checked just above.
+    #[allow(clippy::cast_possible_truncation)]
+    let updated = Utc
+        .timestamp_opt(last_updated_unix_secs?.floor() as i64, 0)
+        .single()?;
+    let ist = chrono::FixedOffset::east_opt(crate::time::IST_OFFSET_SECS)?;
+    Some(updated.with_timezone(&ist).date_naive())
+}
+
 /// True when the figure is strictly older than
 /// [`BUDGET_DATA_STALE_WARN_SECS`]; an unknown age is not stale (it is
 /// logged as unknown instead).
@@ -396,7 +412,7 @@ pub async fn describe_spend_reading(
         .map_err(|e| {
             format!(
                 "budgets:DescribeBudget failed: {}",
-                crate::waste_check::sdk_err(e)
+                crate::clients::aws_error_text(&e)
             )
         })?;
     spend_reading_of(&out)
@@ -788,6 +804,34 @@ mod tests {
         assert!(is_from_earlier_utc_month(Some(dec_31_2026), jan_5_2027));
         assert!(!is_from_earlier_utc_month(Some(nov_1_start), nov_3));
         assert!(!is_from_earlier_utc_month(Some(nov_14), nov_17));
+    }
+}
+
+#[cfg(test)]
+mod figure_date_tests {
+    use super::*;
+
+    #[test]
+    fn test_figure_date_ist_is_the_india_date_and_unknown_is_none() {
+        let now = Utc
+            .with_ymd_and_hms(2026, 12, 24, 9, 0, 0)
+            .single()
+            .unwrap();
+        // One second before midnight in India.
+        let before_midnight = Utc
+            .with_ymd_and_hms(2026, 12, 21, 18, 29, 59)
+            .single()
+            .unwrap()
+            .timestamp();
+        // APPROVED: exact test epoch timestamps in f64.
+        #[allow(clippy::cast_precision_loss)]
+        let secs = before_midnight as f64;
+        let day = |d| chrono::NaiveDate::from_ymd_opt(2026, 12, d);
+        assert_eq!(figure_date_ist(Some(secs), now), day(21));
+        assert_eq!(figure_date_ist(Some(secs + 1.0), now), day(22));
+        assert_eq!(figure_date_ist(None, now), None);
+        assert_eq!(figure_date_ist(Some(f64::NAN), now), None);
+        assert_eq!(figure_date_ist(Some(secs + 10.0 * 86_400.0), now), None);
     }
 }
 

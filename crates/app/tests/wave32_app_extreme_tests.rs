@@ -1129,6 +1129,7 @@ async fn test_write_process_down_row_with_retry_recovers_from_transient_questdb_
         instruments_held: 0,
         attempts: 0,
         open_at_shutdown: false,
+        silent_secs: None,
     };
 
     let attempts_used = write_process_down_row_with_retry(

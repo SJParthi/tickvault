@@ -290,7 +290,7 @@ resource "aws_cloudwatch_log_metric_filter" "loss_group" {
 # ---------------------------------------------------------------------------
 resource "aws_cloudwatch_metric_alarm" "market_data_refused" {
   alarm_name        = "tv-${var.environment}-market-data-refused"
-  alarm_description = "RECEIVED MARKET DATA WAS REFUSED, SET ASIDE OR DISCARDED. Sums refused/quarantined market-data counters plus folded ring-full, WAL replay/unknown-magic, rescue-abandoned, and shutdown-incomplete counters. DO: (1) grep /tickvault/<env>/app for STORAGE-GAP-01/03, TICK-SPILL-01, STAGE-C.2b, or unknown WAL magic. (2) On unknown WAL magic: STOP rolling back and DO NOT clear data/spill/. (3) Check QuestDB health, df -h /data, and re-ingest data/spill/quarantine/*.rejected-lines once fixed. Authority: noise-lock section 2.10 + Quote-53."
+  alarm_description = "RECEIVED MARKET DATA WAS REFUSED, SET ASIDE OR DISCARDED. Sums refused/quarantined market-data counters plus folded ring-full, WAL replay/unknown-magic, rescue-abandoned, and shutdown-incomplete counters. DO: (1) grep /tickvault/<env>/app for STORAGE-GAP-01/03, TICK-SPILL-01, STAGE-C.2b, or unknown WAL magic. (2) On unknown WAL magic: STOP rolling back and DO NOT clear /opt/tickvault/data/ws_wal. (3) Check QuestDB health, df -h /data, and re-ingest data/spill/quarantine/*.rejected-lines once fixed. Authority: noise-lock section 2.10 + Quote-53."
   # 1-of-3 (M-of-N): first breach still pages immediately with zero delay, while
   # preserving the 2026-08-28 anti-flap storm lock for folded ring/rescue/WAL
   # counters across interleaved zero windows.

@@ -1835,6 +1835,14 @@ impl AppliedWatermark {
         self.boot_applied_floor.load(Ordering::Acquire)
     }
 
+    /// The boot fold's own floor: every frame this process receives is
+    /// numbered above it, so a frame at or below it was read back from the
+    /// log (`0` before the fold runs). Read by [`crate::raw_only`]. O(1).
+    #[must_use]
+    pub fn boot_own_floor(&self) -> u64 {
+        self.boot_own_floor.load(Ordering::Acquire)
+    }
+
     /// Where a range over the frames the boot file never vouched for starts
     /// (the boot tail, the backlog guard): [`Self::boot_applied_floor`] less
     /// one MORE [`REPLAY_REORDER_SLACK_SEQ`], at a frame base, at least 1
@@ -3863,6 +3871,16 @@ mod tests {
             "a successful write closes the episode"
         );
         assert!(dir.join(APPLIED_WATERMARK_FILE).exists());
+    }
+
+    /// Quote 68 step 5: the raw-only switch reads the fold's floor, `0` before
+    /// the fold ran.
+    #[test]
+    fn test_boot_own_floor_reads_the_fold() {
+        let wm = AppliedWatermark::new();
+        assert_eq!(wm.boot_own_floor(), 0);
+        let _fold = wm.fold_at_boot_with_spans(None, seq(5), seq(9), &[]);
+        assert_eq!(wm.boot_own_floor(), seq(9));
     }
 
     #[test]

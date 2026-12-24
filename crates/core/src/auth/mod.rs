@@ -45,11 +45,13 @@ pub mod mid_session_watchdog;
 pub mod secret_manager;
 pub mod token_cache;
 pub mod token_health_gauge;
+mod token_install_record;
 pub mod token_manager;
 pub mod totp_generator;
 pub mod types;
 
 // Dead-code batch 2 (2026-07-18): `FastCacheResult` re-export DELETED with
 // the fast-boot cache arm (zero production callers since PR-C2).
+pub use data_plan_validity::data_plan_detail;
 pub use token_manager::{TokenHandle, TokenManager};
 pub use types::{DhanCredentials, QuestDbCredentials, TelegramCredentials, TokenState};

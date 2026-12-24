@@ -19,6 +19,10 @@
 //! * mode="curfew_check" hourly — stop a forgotten out-of-hours box unless
 //!   a keep-alive override / launch grace applies (operator directive
 //!   2026-07-03: "manual human error is not acceptable").
+//! * mode="address_check" every 5 minutes, weekdays 08:31–19:26 IST — the
+//!   kept fixed address goes back on the server when Dhan does not take the
+//!   random one (`address_check`, owner Quote 68 step 3). Handled in
+//!   [`handle`], outside [`run_watchdog`]; it also runs after `muhurat_check`.
 //!
 //! The three stop modes read the drain hold (`drain_hold`): a fresh hold
 //! skips the stop silently, and a hold that ended tonight turns the stop
@@ -1593,9 +1597,33 @@ pub async fn handle(event: Value) -> Result<Value, Error> {
     let sns = SdkSns {
         client: crate::clients::sns(&config),
     };
-    run_watchdog(&event, &env, &ec2, &ssm, &sns, Utc::now())
-        .await
-        .map_err(Error::from)
+    // Every other mode goes to `run_watchdog` unchanged.
+    let mode = event.get("mode").and_then(Value::as_str).unwrap_or("check");
+    if mode != "address_check" && mode != "muhurat_check" {
+        return run_watchdog(&event, &env, &ec2, &ssm, &sns, Utc::now())
+            .await
+            .map_err(Error::from);
+    }
+    let watched = if mode == "muhurat_check" {
+        Some(run_watchdog(&event, &env, &ec2, &ssm, &sns, Utc::now()).await)
+    } else {
+        None
+    };
+    let address_env = crate::address_check::AddressEnv::from_lookup(|k| std::env::var(k).ok());
+    let addresses = crate::address_check::SdkAddresses::new(crate::clients::ec2(&config));
+    let checked =
+        crate::address_check::run_address_check(&address_env, &ec2, &ssm, &addresses, Utc::now())
+            .await;
+    match watched {
+        // Both ran. The Muhurat result is the reply and its error wins; each
+        // error is already logged with its code.
+        Some(watched) => {
+            let out = watched.map_err(Error::from)?;
+            checked.map_err(Error::from)?;
+            Ok(out)
+        }
+        None => checked.map_err(Error::from),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -4270,6 +4298,38 @@ mod sdk_loopback_tests {
             env.muhurat_sessions,
             format!("v-{}", crate::muhurat_window::MUHURAT_SESSIONS_ENV)
         );
+    }
+
+    /// `address_check` never reaches the box start/stop dispatch, and with no
+    /// kept address configured it makes no AWS call at all. A Muhurat run
+    /// keeps its own reply.
+    #[test]
+    fn test_handle_routes_the_address_check_and_keeps_the_muhurat_reply() {
+        let _lock = env_lock();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("current-thread fixture runtime")
+            .block_on(async {
+                let (endpoint, requests) = start_fleet(Fleet::default()).await;
+                let _aws = aws_env_guards(&endpoint);
+                let _id = EnvVarGuard::set("EC2_INSTANCE_ID", Some("i-0loopback"));
+                let _kept =
+                    EnvVarGuard::set(crate::address_check::KEPT_EIP_ALLOCATION_ID_ENV, None);
+                let _sessions = EnvVarGuard::set(crate::muhurat_window::MUHURAT_SESSIONS_ENV, None);
+
+                let out = handle(json!({"mode": "address_check"}))
+                    .await
+                    .expect("quiet");
+                assert_eq!(out["mode"], json!("address_check"));
+                assert_eq!(out["decision"], json!("no_kept_address"));
+                let out = handle(json!({"mode": "muhurat_check"}))
+                    .await
+                    .expect("quiet");
+                assert_eq!(out["mode"], json!("muhurat_check"));
+                assert_eq!(out["phase"], json!("not_today"));
+                assert!(operations(&requests).is_empty());
+            });
     }
 
     #[test]

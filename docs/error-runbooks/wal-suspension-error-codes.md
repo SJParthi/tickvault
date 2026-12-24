@@ -48,13 +48,38 @@ was verified against upstream QuestDB source, `WalTableListFunctionFactory`;
 the live 9.3.5 image's exact shape is UNVERIFIED-LIVE and any drift fails
 soft), and edge-latches per-table suspension episodes.
 
+## §0.1 What is true now (2026-12-24, wins over any older sentence below)
+
+- **It runs on every boot.** There is one boot path; the watcher starts in it,
+  a restart in market hours included.
+- **What rings the phone:** the gauge `tv_questdb_wal_suspended_tables` above
+  zero (a table is suspended), and the same gauge at -1 (the probe is blind).
+  Nothing else here pages. The `wal-suspend-01` log filter and alarm were
+  removed on 2026-11-11 (operator Quote 53), so every `WAL-SUSPEND-01` line is
+  a log record.
+- **The app resumes a suspended table by itself**, at most 3 times per
+  episode, and only when the database's disk has room again. On a Mac the app
+  cannot see Docker's own disk, so it never resumes there: do it by hand.
+- **A slow table that is not suspended is log and screen only.** Two lines name
+  it: `source = "apply_lag_growing"` (1,000 or more transactions behind and not
+  shrinking; also arms the order-book shed) and `source = "apply_not_moving"`
+  (any table, however small, with transactions waiting and nothing applied for
+  5 checks in a row; counted on `tv_questdb_wal_apply_not_moving_total`).
+- **Unknown is never zero.** `tv_questdb_wal_apply_lag_max` reads -1 when a
+  poll could not read both numbers of every table, and while the probe is
+  blind. A `source = "apply_numbers_missing"` line then says so once.
+- **History:** `host_capacity_minute` keeps the slowest table's name, the
+  suspended count and the resume attempts per minute. While QuestDB is down
+  only the log has them.
+
 ## §1. WAL-SUSPEND-01 — a table's WAL apply is SUSPENDED
 
 **Severity:** High. **Auto-triage safe:** **No** — severity-independent
 override in `is_auto_triage_safe()` (the FUTIDX-02 precedent): the recovery
 action `ALTER TABLE <t> RESUME WAL` is an OPERATOR decision. Auto-resume can
 replay the apply into a still-broken disk and re-suspend (or worse); the
-auto-triage daemon must never execute it.
+auto-triage daemon must never execute it. (The app's own guarded resume is
+separate: §0.1.)
 
 **⚠ CORRECTED 2026-12-24 — the APP does resume a table by itself, with
 limits.** Since 2026-08-19 each successful 60 s poll that still shows the table
@@ -114,8 +139,9 @@ Quote 53). The page is now the gauge alarm `tv-<env>-questdb-wal-suspended`
    then). If `outcome="gave_up"` is counted, or the table stays suspended after
    the cause is fixed, run in the QuestDB console:
    `ALTER TABLE <table> RESUME WAL;` — the apply replays the backlog and the
-   lag drains. Not before the cause is fixed: resuming into a still-broken disk
-   replays the failure.
+   lag drains. The app tries this itself up to 3 times once the disk has room
+   (§0.1); by hand it is the same rule: never resume into a still-broken disk,
+   it replays the failure.
 5. Watch recovery: the next probe poll (≤60s) logs the falling-edge recovery
    `info!` and `tv_questdb_wal_suspended_tables` returns to 0. If the table
    re-suspends (a NEW episode re-fires the page), the underlying cause is
@@ -151,15 +177,9 @@ loud `missing_column` probe-failed signal — monitoring degradation is always
 visible, never a silent false-OK. A 2xx response with an EMPTY dataset while
 tables are latched suspended is treated as a suspicious transient (server
 mid-start), never as a mass recovery (2026-07-10 hostile-review fix).
-**Fast-boot-arm bound (2026-07-10 review MEDIUM, documented + flagged):**
-the main.rs spawn site sits in the process-global monitor block AFTER the
-fast crash-recovery boot arm's early return, so a market-hours crash-restart
-session runs WITHOUT this watcher — the identical pre-existing gap as its
-siblings (disk / OOM / resource monitors). Disk-full → crash → fast-restart
-is a suspension-producing sequence; moving the whole monitor block ahead of
-the fast arm is a flagged sibling-wide follow-up (an operator-visible boot-
-semantics change for four existing monitors, deliberately not smuggled into
-this PR).
+**Fast-boot-arm bound: closed.** Until 2026-07-13 a fast crash-recovery boot
+returned before the monitors started. That path was deleted, so a restart in
+market hours now runs this watcher like any other boot.
 
 ## §2. Trigger / auto-load
 

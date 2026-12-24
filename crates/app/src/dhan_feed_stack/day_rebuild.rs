@@ -335,7 +335,8 @@ impl LiveIngest {
             // would be; the live numbers then decide for a backup contract.
             let backup_drops = match &parsed {
                 Ok(ParsedFrame::Tick(t) | ParsedFrame::TickWithDepth(t, _)) => {
-                    let dedup = backup_covers && self.replay_backup_drops_tick(t, packet);
+                    let dedup = backup_covers
+                        && self.replay_backup_drops_tick(t, packet, frame_seq, packets);
                     self.past_day_backup_drops(
                         t.security_id,
                         t.exchange_segment_code,

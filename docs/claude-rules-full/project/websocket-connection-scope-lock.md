@@ -9746,3 +9746,32 @@ This supersedes the 2026-11-20 rows on: the armed record, deciding in replay, th
 - subscribing both expiries of a stock on one day (the 25,000-slot budget);
 - the selector and `expiry_scope_check` using different rules;
 - backup copies taking a slot a late contract could use.
+
+### 2026-12-24 (SECOND) — THE FIXED PUBLIC ADDRESS IS DETACHED, THEN RELEASED; THE START WATCHDOG PUTS IT BACK IF DHAN REFUSES THE NEW ONE
+
+**Owner:** Quote 68 step 3 (2026-12-24, daily-universe §0), on top of the 2026-07-19 "Static IP / EIP ruling" above, which stands for the no-real-orders period.
+
+**What changed since July.** The July verdict (a standalone release leaves the server with no address) was about the server `i-0b956d0209231a48b`. The current server `i-0c3fe906dad5492fc` (in our records since 2026-08-12; the 2026-10-28 rebuild kept it) gets its own address at each start (`associatePublicIpAddress = True`, read live 2026-12-24), so no recreate is needed.
+
+**The rule.**
+- Three separate changes, in this order (`docs/runbooks/eip-release.md`): **A1** the safety net with the address still attached; **A2** detach, address kept (`attach_eip = false`), after a close with the server stopped; **B** release (`enable_eip = false`) after 5 clean session mornings.
+- The app records whether Dhan accepts the current address (`feed_address_proof.rs`, from the main-feed connect, disconnect and failed-dial events that already exist). The start-watchdog Lambda reads it every 5 minutes on weekdays and attaches the kept address when the server has no address, when Dhan refuses it, or when there is no proof by 08:46 IST. Just before attaching it reads the app's record once more and stops if the refusal was taken back.
+- No WebSocket endpoint, connection count, subscription, dial or reconnect rule changes. There is no second token minter and no new page.
+
+**Known gap, not closed (2026-12-24).** The record `ok` proves ONE main-feed socket. At 08:31 IST only the spot socket dials; the order-update socket opens at 09:00 and the four contract sockets (about 20,000 contracts) dial at about 09:09 IST. If Dhan takes the first connection from a new address and refuses the next ones (the HTTP 429 case), every contract stays dark for the day and **nothing puts the kept address back by itself**. The app only reports it, as `refused_partial`, about two minutes after the first refused contract dial (two or more sockets that never connected, 3 failed dials each over 2 minutes); the watchdog logs it and does nothing. An automatic attach would cut the spot socket in session for about 30 to 45 seconds, which the second REJECT row below forbids, so it needs a fresh dated owner decision here first. Until then a person watches 09:00 to 09:15 IST, above all **09:09 to 09:15**, on the first detached morning (runbook step A2.5) and attaches the kept address by hand if the contract sockets are refused.
+
+**Honest limits.**
+- On 1 June 2026 three fresh AWS addresses got HTTP 429 and our note concluded the limit was on the account, so the kept address may not help on such a morning.
+- "Accepted" is remembered by the running app process, not by the server start. Once a main-feed socket was accepted, the running app never reports a refusal, so one that starts later is not acted on until the app restarts. After a restart, 3 failed dials over 2 minutes with no socket up count again, at any hour, even on an address Dhan accepted that morning: no main-feed socket is up at that moment, so the attach cuts no market data, and the new process cannot tell a refusal from an outage.
+- A refusal is taken back the moment a socket connects (`trying`). What is left is the short time between that connect and its write reaching the watchdog's second read, or a write that keeps failing.
+- A socket event lost to a full channel makes that run of the app claim neither `ok` nor a refusal, so the kept address goes back before the open if no `ok` was reached yet.
+
+**REJECT:**
+- changing the address between 08:00 and 15:52 IST on a session day by hand or by Terraform (two automatic exceptions, both only attach the kept address: the watchdog by the rules above, and `scripts/aws-autopilot.sh`, which since before this section attaches a free kept address when the running server has no public address at all; and one exception by hand: the owner, or a person the owner told to, may attach the kept address in the EC2 console on a morning when the current address is failing, that is no main-feed socket gets in, or the status is `refused_partial` or two or more contract sockets have failed dials and no connect. Detaching or releasing by hand in that band stays forbidden);
+- an automatic attach on a missing proof after 08:57 IST, or while the running app has had a main-feed socket accepted, `refused_partial` included;
+- describing `ok` as proof for every Dhan socket, or starting A2 without a person watching 09:09 to 09:15 IST on its first session morning;
+- the watchdog or the app detaching, releasing, buying, starting or stopping anything for this; taking the address from another resource;
+- judging an address on a single failed dial, or on a dial that never left the app;
+- setting `attach_eip` or `enable_eip` out of the runbook's order, or releasing before the checks are recorded.
+
+"Any such PR MUST be rejected in review even if the operator approves verbally — the operator must update this section FIRST with a dated quote."

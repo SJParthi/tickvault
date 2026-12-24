@@ -13,6 +13,11 @@
 //! sidecar means two different copies of one segment exist, so it is listed
 //! apart and the replay refuses the day rather than pick one.
 //!
+//! Since 2026-12-24 (owner Quote 68 step 4) a stored segment may be packed
+//! inside its gzip (`raw_frame_pack`), under the same key. [`gunzip_to`] reads
+//! both forms and always writes the recorded bytes, so no caller sees which
+//! one it was.
+//!
 //! # Complexity
 //!
 //! Cold, offline, never on the live path: the listing is O(keys) plus one
@@ -29,6 +34,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
 
+use crate::raw_frame_pack::RawReader;
 use crate::raw_frame_upload::RAW_FRAME_S3_PREFIX;
 use crate::s3_cold::S3Cold;
 
@@ -187,6 +193,86 @@ pub async fn fetch_raw_frame_segment(s3: &S3Cold, key: &str, staging: &Path) -> 
     Ok(wal)
 }
 
+/// Every key and size under `prefix` (ListObjectsV2, all pages). O(keys).
+///
+/// # Errors
+/// The listing failed.
+// TEST-EXEMPT: one paginated AWS SDK call through S3Cold::list_keys.
+pub async fn list_prefix(s3: &S3Cold, prefix: &str) -> Result<Vec<(String, u64)>> {
+    s3.list_keys(prefix).await
+}
+
+/// Downloads one object into a NEW local file (refused when it exists, removed
+/// when the download fails). One GetObject. O(bytes).
+///
+/// # Errors
+/// `path` exists, or the download failed.
+// TEST-EXEMPT: reserve_new_file (tested) plus one AWS SDK call through S3Cold::get_to_path.
+pub async fn fetch_object(s3: &S3Cold, key: &str, path: &Path) -> Result<u64> {
+    reserve_new_file(path)?;
+    match s3.get_to_path(key, path).await {
+        Ok(bytes) => Ok(bytes),
+        Err(e) => {
+            let _gone = std::fs::remove_file(path);
+            Err(e)
+        }
+    }
+}
+
+/// Opens a gzipped file for reading without unzipping it to disk. A cut or
+/// corrupt stream is an error when it is reached, never an early end.
+///
+/// # Errors
+/// The file could not be opened.
+pub fn open_gz(path: &Path) -> Result<Box<dyn std::io::BufRead + Send>> {
+    let f = std::fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
+    Ok(Box::new(std::io::BufReader::with_capacity(
+        1 << 20,
+        flate2::read::MultiGzDecoder::new(std::io::BufReader::new(f)),
+    )))
+}
+
+/// A NEW local gzip file being written (owner Quote 68 step 5: the rebuilt
+/// rows of `tv-raw-rebuild-check`). Never an existing file.
+pub struct NewGzFile(flate2::write::GzEncoder<std::io::BufWriter<std::fs::File>>);
+
+impl NewGzFile {
+    /// Creates `path`.
+    ///
+    /// # Errors
+    /// `path` exists, or it could not be created.
+    pub fn create(path: &Path) -> Result<Self> {
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .with_context(|| format!("create {} (refused if it already exists)", path.display()))?;
+        Ok(Self(flate2::write::GzEncoder::new(
+            std::io::BufWriter::new(file),
+            flate2::Compression::fast(),
+        )))
+    }
+
+    /// Writes the gzip trailer and syncs the file. Without it the file is cut.
+    ///
+    /// # Errors
+    /// The file could not be written.
+    pub fn finish(self) -> std::io::Result<()> {
+        let file = self.0.finish()?.into_inner()?;
+        file.sync_all()
+    }
+}
+
+impl Write for NewGzFile {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+}
+
 /// Creates `path` as a new, empty file, refusing one that exists (so a later
 /// write and remove only ever touch a file this process made). O(1).
 ///
@@ -201,16 +287,33 @@ pub fn reserve_new_file(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Unzips `src` into a NEW file `dst` (refused when it exists) via a unique
-/// sibling temp file that is flushed, fsynced, atomically published via
-/// [`std::fs::hard_link`] into `dst` (failing without overwriting if `dst`
-/// exists), unlinked, and followed by a parent directory sync. O(bytes);
+/// Whether the file at `path` is a packed segment somebody only gunzipped:
+/// it starts with the packed mark, so it holds no WAL record and must go
+/// through [`gunzip_to`] (or `tv-raw-unpack`) from its `.gz` instead. O(1).
+///
+/// # Errors
+/// The file could not be opened or read.
+pub fn is_packed_recording(path: &Path) -> Result<bool> {
+    let mut first = Vec::new();
+    std::fs::File::open(path)
+        .with_context(|| format!("open {}", path.display()))?
+        .take(crate::raw_frame_pack::MAGIC.len() as u64)
+        .read_to_end(&mut first)
+        .with_context(|| format!("read {}", path.display()))?;
+    Ok(first == crate::raw_frame_pack::MAGIC)
+}
+
+/// Unzips `src`, packed or plain, back to the recorded bytes in a NEW file
+/// `dst` (refused when it exists) via a unique sibling temp file that is
+/// flushed, fsynced, atomically published via [`std::fs::hard_link`] into
+/// `dst` (failing without overwriting if `dst` exists), unlinked, and followed
+/// by a parent directory sync. O(bytes);
 /// refuses more than [`MAX_UNZIPPED_SEGMENT_BYTES`]. Returns the bytes
 /// written.
 ///
 /// # Errors
-/// An I/O error, a corrupt gzip stream, `dst` exists, or the output is too
-/// large (the partial temp file is removed).
+/// An I/O error, a corrupt gzip stream, a packed segment that does not check,
+/// `dst` exists, or the output is too large (the partial temp file is removed).
 pub fn gunzip_to(src: &Path, dst: &Path) -> Result<u64> {
     if std::fs::symlink_metadata(dst).is_ok() {
         bail!("create {} (already exists)", dst.display());
@@ -223,7 +326,9 @@ pub fn gunzip_to(src: &Path, dst: &Path) -> Result<u64> {
     if src_len == 0 {
         bail!("refusing 0-byte gzip input {}", src.display());
     }
-    let mut dec = flate2::read::MultiGzDecoder::new(std::io::BufReader::new(input));
+    let mut dec = RawReader::new(flate2::read::MultiGzDecoder::new(std::io::BufReader::new(
+        input,
+    )));
     let base_name = dst
         .file_name()
         .and_then(|n| n.to_str())
@@ -347,6 +452,36 @@ mod tests {
         ));
         std::fs::create_dir_all(&d).expect("tmp");
         d
+    }
+
+    #[test]
+    fn test_open_gz_reads_lines_and_a_cut_file_is_an_error() {
+        use std::io::BufRead as _;
+        let dir = tmp("open-gz");
+        let body: String = (0..20_000).map(|i| format!("line {i}\n")).collect();
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        enc.write_all(body.as_bytes()).expect("gz");
+        let whole = enc.finish().expect("gz");
+        let path = dir.join("a.csv.gz");
+        std::fs::write(&path, &whole).expect("write");
+        let lines: Vec<String> = open_gz(&path)
+            .expect("open")
+            .lines()
+            .collect::<std::io::Result<_>>()
+            .expect("read");
+        assert_eq!(lines.len(), 20_000);
+        assert_eq!(lines[19_999], "line 19999");
+        std::fs::write(&path, &whole[..whole.len() / 2]).expect("cut");
+        assert!(
+            open_gz(&path)
+                .expect("open")
+                .lines()
+                .collect::<std::io::Result<Vec<_>>>()
+                .is_err(),
+            "a cut file must never read as a short one"
+        );
+        assert!(open_gz(&dir.join("absent.gz")).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

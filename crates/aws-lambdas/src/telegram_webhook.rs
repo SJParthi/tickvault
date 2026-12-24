@@ -214,7 +214,7 @@ pub const ALARM_PHRASES: [(&str, &str); 62] = [
     ),
     (
         "questdb-wal-suspended",
-        "A database table has stopped storing rows while still accepting them",
+        "A database table has stopped storing rows while still accepting them — the app retries it by itself once the disk has room; the server log line names the table",
     ),
     (
         "wal-suspension-probe-blind",
@@ -227,7 +227,7 @@ pub const ALARM_PHRASES: [(&str, &str); 62] = [
     ),
     (
         "durable-floor-breach",
-        "Incoming prices were lost before they could be safely stored",
+        "The backup copy of incoming prices could not be saved or read back — the prices usually still reach the database; check the free disk space on the server now",
     ),
     (
         "ticks-dropped",
@@ -286,7 +286,7 @@ pub const ALARM_PHRASES: [(&str, &str); 62] = [
     ),
     (
         "dhan-wal-dropped",
-        "🔷 DHAN: live prices arrived but were never safely stored — that data is gone",
+        "🔷 DHAN: the backup copy of some live prices could not be saved — the prices usually still reach the database; check the free disk space on the server now",
     ),
     (
         "ws-no-alive-connections",

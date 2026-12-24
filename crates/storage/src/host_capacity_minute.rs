@@ -38,7 +38,14 @@
 //!     ticks_not_landed               LONG,       -- rows spilled, failed or deferred to replay
 //!     ticks_lost                     LONG,       -- `tv_ticks_lost_total` growth
 //!     ring_refused_frames            LONG,       -- main-feed frames missing downstream live-path timing
-//!     clock_offset_ns                LONG        -- chrony's signed offset at the minute close (+ = clock ahead)
+//!     clock_offset_ns                LONG,       -- chrony's signed offset at the minute close (+ = clock ahead)
+//!     wal_write_errors               LONG,       -- safe-log writes that failed this minute
+//!     wal_lost_records               LONG,       -- records that never reached the safe log
+//!     wal_sync_errors                LONG,       -- safe-log disk syncs that failed
+//!     wal_queue_peak_records         LONG,       -- longest safe-log writer queue this minute
+//!     questdb_slowest_table          VARCHAR,    -- the table that lag belongs to
+//!     questdb_suspended_tables       LONG,       -- tables whose WAL apply is suspended
+//!     questdb_resume_attempts        LONG        -- `RESUME WAL` statements sent this minute
 //! ) timestamp(ts) PARTITION BY DAY
 //!   DEDUP UPSERT KEYS(ts, feed);
 //!
@@ -122,6 +129,11 @@
 //!   [`CLOCK_OFFSET_FRESH_SECS`] (the poller stopped). Read with two atomic
 //!   loads; the publisher writes them with no lock, so a reading and its
 //!   time can come from two adjacent probes (both real readings).
+//! * `questdb_slowest_table`, `questdb_suspended_tables` and
+//!   `questdb_resume_attempts` (2026-12-24) come from the WAL watcher's last
+//!   poll. The first two are NULL when that poll could not tell, and the name
+//!   is also NULL when no table waits. These rows live in QuestDB, so while
+//!   QuestDB itself is down only the log has them.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
@@ -136,6 +148,8 @@ use tickvault_common::trading_calendar::TradingCalendar;
 use crate::hot_path_latency_minute::LatencyMinuteRows;
 use crate::hot_path_telemetry::Stage;
 use crate::hot_thread_sched::{HotThread, SchedPublisher};
+
+pub mod wal_health;
 
 mod coverage;
 pub use coverage::DayCoverage;
@@ -181,6 +195,15 @@ pub const HOST_CAPACITY_MINUTE_COLUMNS: &[(&str, &str)] = &[
     // 2026-11-12 (plan item LF-6a): nullable, self-healed by the per-column
     // `ADD COLUMN IF NOT EXISTS` the ensure already runs.
     ("clock_offset_ns", "LONG"),
+    // 2026-12-24: the safe log's own health (`wal_health`), same self-heal.
+    ("wal_write_errors", "LONG"),
+    ("wal_lost_records", "LONG"),
+    ("wal_sync_errors", "LONG"),
+    ("wal_queue_peak_records", "LONG"),
+    // 2026-12-24: nullable, self-healed the same way.
+    ("questdb_slowest_table", "VARCHAR"),
+    ("questdb_suspended_tables", "LONG"),
+    ("questdb_resume_attempts", "LONG"),
 ];
 
 /// `(column, type)` for the verdict table, in DDL order.
@@ -537,6 +560,16 @@ pub struct HostMinuteRow {
     /// chrony's signed clock offset at the minute close, in ns (positive =
     /// this clock ahead); `None` when no fresh reading.
     pub clock_offset_ns: Option<i64>,
+    /// Safe-log failures this minute (since the process started, on its first).
+    pub wal_failures: Option<wal_health::WalHealthTotals>,
+    /// Longest safe-log writer queue seen this minute; `None` = not read.
+    pub wal_queue_peak_records: Option<u64>,
+    /// The table the largest WAL apply lag belongs to.
+    pub questdb_slowest_table: Option<crate::wal_suspension_watcher::backlog_detail::TableLabel>,
+    /// Tables whose WAL apply is suspended, at the watcher's last poll.
+    pub questdb_suspended_tables: Option<u64>,
+    /// `RESUME WAL` statements the watcher sent this minute.
+    pub questdb_resume_attempts: Option<u64>,
 }
 
 impl HostMinuteRow {
@@ -608,6 +641,8 @@ pub struct HostCounters {
     pub ticks_lost: Option<u64>,
     /// Main-feed ring refusals, process total.
     pub ring_refused: u64,
+    /// Safe-log failures, process totals.
+    pub wal_health: wal_health::WalHealthTotals,
 }
 
 impl Default for HostSampler {
@@ -729,6 +764,7 @@ impl HostSampler {
             not_landed: ledger.rows_not_landed(),
             ticks_lost: ticks_lost_total(),
             ring_refused: main_feed_ring_refused_total(),
+            wal_health: wal_health::wal_health_totals(),
         }
     }
 
@@ -758,6 +794,13 @@ impl HostSampler {
             now_ist_nanos.div_euclid(NANOS_PER_SECOND)
                 - i64::from(tickvault_common::constants::IST_UTC_OFFSET_SECONDS),
         );
+        row.wal_queue_peak_records = wal_health::take_wal_queue_peak();
+        {
+            use crate::wal_suspension_watcher::backlog_detail;
+            row.questdb_slowest_table = backlog_detail::published_slowest_table();
+            row.questdb_suspended_tables = tickvault_common::ingest_shed::wal_suspended_tables();
+            row.questdb_resume_attempts = Some(backlog_detail::take_resume_attempts());
+        }
         self.seconds = 0;
         self.prev = Some(now);
         row
@@ -793,6 +836,18 @@ pub fn build_host_row(
         questdb_backlog_growing_tables: backlog.1,
         ..HostMinuteRow::default()
     };
+    // Before the early returns: these totals start at zero with the process, so
+    // the first minute's growth is known too, and a failure skipped here would
+    // be in no row at all.
+    let (a, b) = (
+        prev.map(|p| p.wal_health).unwrap_or_default(),
+        now.wal_health,
+    );
+    row.wal_failures = Some(wal_health::WalHealthTotals {
+        write_errors: b.write_errors.saturating_sub(a.write_errors),
+        lost_records: b.lost_records.saturating_sub(a.lost_records),
+        sync_errors: b.sync_errors.saturating_sub(a.sync_errors),
+    });
     let Some(prev) = prev else {
         return row;
     };
@@ -1609,7 +1664,7 @@ pub fn append_host_row(buffer: &mut Buffer, r: &HostMinuteRow) -> Result<()> {
             .column_f64("host_cpu_steal_pct", v)
             .context("host_cpu_steal_pct")?;
     }
-    let longs: [(&str, Option<u64>); 8] = [
+    let longs: [(&str, Option<u64>); 14] = [
         ("disk_read_bytes_per_s", r.disk_read_bytes_per_s),
         ("disk_write_bytes_per_s", r.disk_write_bytes_per_s),
         ("disk_write_await_us", r.disk_write_await_us),
@@ -1621,6 +1676,12 @@ pub fn append_host_row(buffer: &mut Buffer, r: &HostMinuteRow) -> Result<()> {
         ("ticks_accepted", r.ticks_accepted),
         ("ticks_not_landed", r.ticks_not_landed),
         ("ticks_lost", r.ticks_lost),
+        ("wal_write_errors", r.wal_failures.map(|w| w.write_errors)),
+        ("wal_lost_records", r.wal_failures.map(|w| w.lost_records)),
+        ("wal_sync_errors", r.wal_failures.map(|w| w.sync_errors)),
+        ("wal_queue_peak_records", r.wal_queue_peak_records),
+        ("questdb_suspended_tables", r.questdb_suspended_tables),
+        ("questdb_resume_attempts", r.questdb_resume_attempts),
     ];
     for (name, value) in longs {
         if let Some(v) = value {
@@ -1631,6 +1692,11 @@ pub fn append_host_row(buffer: &mut Buffer, r: &HostMinuteRow) -> Result<()> {
         row = row
             .column_i64("clock_offset_ns", v)
             .context("clock_offset_ns")?;
+    }
+    if let Some(table) = r.questdb_slowest_table.as_ref() {
+        row = row
+            .column_str("questdb_slowest_table", table.as_str())
+            .context("questdb_slowest_table")?;
     }
     row.at(TimestampNanos::new(r.minute_ist_nanos))
         .context("designated timestamp")?;
@@ -2245,6 +2311,7 @@ mod tests {
             not_landed: 10,
             ticks_lost: Some(2),
             ring_refused: 5,
+            wal_health: wal_health::WalHealthTotals::default(),
         }
     }
 
@@ -2497,6 +2564,126 @@ mod tests {
         assert!(text.contains("clock_offset_ns=-1500000i"), "{text}");
     }
 
+    /// 2026-12-24: the minute row carries the safe log's failures as the
+    /// minute's growth, the process's first minute included, and leaves an
+    /// unread value NULL (never a made-up zero).
+    #[test]
+    fn test_regression_host_row_carries_the_safe_log_failures_of_the_minute() {
+        let disk = DiskReading::default();
+        let mut a = counters(0, 1, (1, 1, 1), disk);
+        a.wal_health = wal_health::WalHealthTotals {
+            write_errors: 2,
+            lost_records: 10,
+            sync_errors: 1,
+        };
+        let mut b = counters(60, 1, (1, 1, 1), disk);
+        b.wal_health = wal_health::WalHealthTotals {
+            write_errors: 5,
+            lost_records: 17,
+            sync_errors: 1,
+        };
+        let mut row = build_host_row(
+            at(0, 10, 0),
+            Some(&a),
+            &b,
+            2,
+            (None, None, None),
+            60,
+            (None, None),
+        );
+        row.wal_queue_peak_records = Some(4_096);
+        let mut buf = Buffer::new(questdb::ingress::ProtocolVersion::V1);
+        append_host_row(&mut buf, &row).expect("append");
+        let text = String::from_utf8_lossy(buf.as_bytes()).into_owned();
+        for col in [
+            "wal_write_errors=3i",
+            "wal_lost_records=7i",
+            "wal_sync_errors=0i",
+            "wal_queue_peak_records=4096i",
+        ] {
+            assert!(text.contains(col), "{col} in {text}");
+        }
+
+        // A clock stepped back empties the rates, never the failures.
+        let mut stepped = b;
+        stepped.at_ist_nanos = a.at_ist_nanos - 1;
+        let row = build_host_row(
+            at(0, 10, 0),
+            Some(&a),
+            &stepped,
+            2,
+            (None, None, None),
+            60,
+            (None, None),
+        );
+        assert_eq!(row.wal_failures.map(|w| w.lost_records), Some(7));
+        assert_eq!(row.ticks_accepted, None);
+
+        let first = build_host_row(
+            at(0, 10, 0),
+            None,
+            &b,
+            2,
+            (None, None, None),
+            60,
+            (None, None),
+        );
+        assert_eq!(first.wal_failures, Some(b.wal_health), "since the start");
+        let mut buf = Buffer::new(questdb::ingress::ProtocolVersion::V1);
+        append_host_row(&mut buf, &HostMinuteRow::default()).expect("append");
+        let text = String::from_utf8_lossy(buf.as_bytes()).into_owned();
+        assert!(!text.contains("wal_"), "not measured stays NULL: {text}");
+    }
+
+    #[test]
+    fn test_note_wal_queue_depth_and_take_wal_queue_peak_reach_the_minute_row() {
+        let mut s = HostSampler::new();
+        // The peak is process-wide: another test closing a minute at the same
+        // moment can take a reading first, so try more than once.
+        let seen = (1..=100).any(|i| {
+            wal_health::note_wal_queue_depth(77);
+            let row = s.close_minute(0, i * 60 * NS);
+            row.wal_queue_peak_records.is_some_and(|peak| peak >= 77)
+        });
+        assert!(seen);
+    }
+
+    #[test]
+    fn test_append_host_row_names_the_slowest_table_and_the_resume_attempts() {
+        use crate::wal_suspension_watcher::backlog_detail::TableLabel;
+        let mut row = host(at(0, 10, 0), 5_000, 2_000, 40.0);
+        let names = [
+            "questdb_slowest_table",
+            "questdb_suspended_tables",
+            "questdb_resume_attempts",
+        ];
+        let mut buf = Buffer::new(questdb::ingress::ProtocolVersion::V1);
+        append_host_row(&mut buf, &row).expect("append");
+        let text = String::from_utf8_lossy(buf.as_bytes()).into_owned();
+        for name in names {
+            assert!(!text.contains(name), "NULL is omitted: {text}");
+            assert!(
+                host_capacity_minute_ddl_statements()
+                    .iter()
+                    .any(|s| s.contains(&format!("ADD COLUMN IF NOT EXISTS {name} "))),
+                "{name} self-heals on an existing table"
+            );
+        }
+
+        row.questdb_slowest_table = Some(TableLabel::new("market_depth_book"));
+        row.questdb_suspended_tables = Some(1);
+        row.questdb_resume_attempts = Some(3);
+        let mut buf = Buffer::new(questdb::ingress::ProtocolVersion::V1);
+        append_host_row(&mut buf, &row).expect("append");
+        let text = String::from_utf8_lossy(buf.as_bytes()).into_owned();
+        assert!(
+            text.contains("questdb_slowest_table=\"market_depth_book\""),
+            "{text}"
+        );
+        assert!(text.contains("questdb_suspended_tables=1i"), "{text}");
+        assert!(text.contains("questdb_resume_attempts=3i"), "{text}");
+    }
+
     #[test]
     fn test_clock_offset_column_is_in_the_ddl_and_self_heals() {
         assert!(
@@ -2620,6 +2807,11 @@ mod tests {
             ticks_not_landed: None,
             ticks_lost: None,
             clock_offset_ns: None,
+            wal_failures: None,
+            wal_queue_peak_records: None,
+            questdb_slowest_table: None,
+            questdb_suspended_tables: None,
+            questdb_resume_attempts: None,
         };
         let mut buf = Buffer::new(questdb::ingress::ProtocolVersion::V1);
         append_host_row(&mut buf, &host_row).expect("append non-finite host row");

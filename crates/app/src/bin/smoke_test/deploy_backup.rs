@@ -38,6 +38,8 @@ const DIRECTORIES: &[(&str, &str)] = &[
 ];
 /// Every snapshot, the two pointers and the restore tool live here (root, 0700).
 pub(super) const BACKUPS: &str = "var/lib/tickvault-deploy-backups";
+/// Prefix of the reference that keeps each snapshot's source revision.
+pub(super) const REFERENCES: &str = "refs/tickvault-deploy-backups/";
 type Result<T> = std::result::Result<T, String>;
 
 fn failure(reason: &str) -> String {
@@ -179,7 +181,7 @@ fn git_command(repo: &Path, user: Option<&str>, args: &[&str]) -> Command {
     command
 }
 
-fn git(repo: &Path, user: Option<&str>, args: &[&str]) -> Result<Vec<u8>> {
+pub(super) fn git(repo: &Path, user: Option<&str>, args: &[&str]) -> Result<Vec<u8>> {
     output(git_command(repo, user, args))
 }
 
@@ -380,7 +382,7 @@ fn preserve(root: &Path, owner: u32, git_user: Option<&str>, nonce: &str) -> Res
     if before != inventory(root)? || old_head != clean_head(&repo, git_user)? {
         return Err(failure("source set changed during capture"));
     }
-    let reference = format!("refs/tickvault-deploy-backups/{nonce}");
+    let reference = format!("{REFERENCES}{nonce}");
     if let Some(sha) = &old_head {
         git(
             &repo,

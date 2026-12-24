@@ -6,8 +6,8 @@
 //! counted + edge-latched under ORDER-PNL-01 stage="sink_drop").
 //!
 //! Consumer side (this module, cold path): resolves each event's option-leg
-//! identity lock-free from the shared leg-identity index the Groww cadence
-//! executor publishes once per daily master download, stamps `event_seq`
+//! identity lock-free from the shared leg-identity index the contract attach
+//! publishes from the day's contract file (`leg_identity`), stamps `event_seq`
 //! ONCE per persisted row (consumer-side — a binding pin of the approved
 //! plan), and drains to the `order_leg_pnl` QuestDB table with ONE ILP
 //! flush per drain batch.
@@ -119,12 +119,17 @@ fn record_from_event(
     }
     let (underlying, expiry, strike_paise, option_type) = match identity {
         Some(id) => (
-            id.underlying,
+            id.underlying.to_string(),
             id.expiry.to_string(),
             id.strike_paise,
             id.option_type.as_str(),
         ),
-        None => (UNRESOLVED_IDENTITY, "n/a".to_string(), 0_i64, "n/a"),
+        None => (
+            UNRESOLVED_IDENTITY.to_owned(),
+            "n/a".to_string(),
+            0_i64,
+            "n/a",
+        ),
     };
     OrderLegPnlRecord {
         ts_ist_nanos: event.ts_utc_ns.saturating_add(IST_OFFSET_NANOS),
@@ -382,7 +387,7 @@ mod tests {
         map.insert(
             (42, 2),
             OptionLegIdentity {
-                underlying: "NIFTY",
+                underlying: "NIFTY".into(),
                 expiry,
                 strike_paise: 2_500_000,
                 option_type: tickvault_common::types::OptionType::Call,

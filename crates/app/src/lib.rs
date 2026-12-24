@@ -52,6 +52,9 @@ pub mod orphan_position_watchdog_boot;
 // GET /v2/profile at 09:05 / 12:00 / 15:25 IST, pages HIGH with the captured
 // (bounded, secret-redacted) body + final URL on any non-2xx.
 pub mod seal_loss_alarm;
+// Owner Quote 68 step 3 (2026-12-24): proves whether Dhan accepts this
+// server's public address, for the start watchdog's fixed-address fallback.
+pub mod feed_address_proof;
 // Dual-feed scoreboard PR-A (operator 2026-07-10): boot-time process-death
 // reconciler + the 15:45 IST daily Dhan-vs-Groww aggregation + the Telegram
 // scorecard summary (SCOREBOARD-01 family).
@@ -62,6 +65,9 @@ pub mod feed_scoreboard_boot;
 // verifies the PREVIOUS trading day (TF-VERIFY-01/02).
 pub mod tf_consistency_boot;
 pub mod tf_consistency_readiness;
+pub mod tf_consistency_run_row;
+/// Daily look at the 1-second candles against the 1-minute ones.
+pub mod tf_consistency_seconds;
 // Tick-conservation retirement (2026-07-18, dead-WS sweep follow-up):
 // `tick_conservation_boot` module DELETED — the 15:40 IST WAL-vs-DB daily
 // audit's every input died with the live-WS retirements (Dhan 2026-07-13,
@@ -101,6 +107,8 @@ pub mod boot_helpers;
 pub mod boot_log_capture;
 /// STAGE-C: which boot replay outcomes may archive `replaying/` (2026-11-07).
 pub mod boot_wal_confirm;
+/// The running build in the first log line and the installed-version note.
+pub mod build_note;
 /// After-close repair of `contract` names a boot wrote blank (2026-10-09).
 pub mod contract_name_repair_boot;
 /// Log lines a sink's file refused, counted with its dropped lines.
@@ -216,6 +224,9 @@ pub mod rest_candle_fold;
 /// signal kind × runtime source × IST clock × trading calendar →
 /// `ShutdownClass`. Fails toward ExternalStop (loud) on any doubt.
 pub mod shutdown_class;
+/// What a stop lost while closing, saved and added to the counters at the next
+/// start, so the once-a-minute metrics reader sees it.
+pub mod shutdown_loss_carryover;
 pub mod spot_price_store;
 /// The day's subscribed main-feed spot set with each instrument's first
 /// subscribe second, read by the 1-minute cross-check when it fires (plan item
@@ -295,6 +306,12 @@ pub mod live_fill_report;
 /// The `live_order_events` writer task (ensure, disk-tier drain, ILP writer).
 pub mod live_order_events_boot;
 pub mod log_coalescer;
+/// Quote 68 step 5 at boot: the per-table "kept in the raw recording only"
+/// switch, and the copy-decisions upload.
+pub mod raw_only_boot;
+/// The offline check that `market_depth_book` and `tick_quotes` rebuild
+/// exactly from the raw recording (Quote 68 step 5, `tv-raw-rebuild-check`).
+pub mod raw_rebuild;
 /// `tickvault strategy-dry-run`: load, verify and replay published brutex strategy folders (no order, no live change).
 pub mod strategy_dry_run;
 /// Expected-vs-first-seen main-feed subscription reconcile with an in-place

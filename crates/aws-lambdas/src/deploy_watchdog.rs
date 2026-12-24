@@ -262,7 +262,7 @@ async fn cached_param(ssm: &aws_sdk_ssm::Client, name: &str) -> String {
         }
         Err(e) => {
             // The param NAME is safe to log; the value never is.
-            error!(code = "LAMBDA-AWS-01", param = name, error = %e, "ssm get_parameter failed");
+            error!(code = "LAMBDA-AWS-01", param = name, error = %crate::clients::aws_error_text(&e), "ssm get_parameter failed");
             String::new()
         }
     }
@@ -459,7 +459,7 @@ async fn read_sha_param(ssm: &aws_sdk_ssm::Client, param: &str) -> Option<String
             validated_full_sha(Some(&val)).map(str::to_string)
         }
         Err(e) => {
-            warn!(param, error = %e, "could not read sha param");
+            warn!(param, error = %crate::clients::aws_error_text(&e), "could not read sha param");
             None
         }
     }
@@ -546,7 +546,7 @@ async fn publish_binary_mismatch_metric(
     {
         Ok(_) => info!(metric = MISMATCH_METRIC_NAME, value, "published"),
         Err(e) => {
-            error!(code = "LAMBDA-AWS-02", metric = MISMATCH_METRIC_NAME, error = %e, "put_metric_data failed")
+            error!(code = "LAMBDA-AWS-02", metric = MISMATCH_METRIC_NAME, error = %crate::clients::aws_error_text(&e), "put_metric_data failed")
         }
     }
 }
@@ -566,7 +566,7 @@ async fn publish(sns: &aws_sdk_sns::Client, topic_arn: &str, subject: &str, mess
         .send()
         .await
     {
-        error!(code = "LAMBDA-NOTIFY-01", error = %e, "sns publish failed");
+        error!(code = "LAMBDA-NOTIFY-01", error = %crate::clients::aws_error_text(&e), "sns publish failed");
     }
 }
 
@@ -602,7 +602,9 @@ fn verified_behind_alert(
     let message = format!(
         "The recorded binary {} is an ancestor of observed target {} (source: {}). \
          The redeploy request to {} {}. Deployment completion is not verified; \
-         the existing market-hours and holiday safeguards still apply.",
+         the existing market-hours and holiday safeguards still apply. A build that \
+         already failed on the server twice is not installed again by itself: \
+         fix it, or start deploy-aws by hand.",
         short8(binary),
         short8(desired),
         desired_source,
@@ -1207,6 +1209,19 @@ mod tests {
         assert!(subject.ends_with("request accepted"));
         assert!(body.contains("was accepted"));
         assert!(body.contains("completion is not verified"));
+        // 2026-12-24: the after-close workflow this asks refuses a commit that
+        // failed on the server twice, so the request can be accepted and
+        // nothing installed; the message must say so while that rule exists.
+        let after_close = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../.github/workflows/deploy-aws-after-close.yml"),
+        )
+        .unwrap();
+        assert!(after_close.contains("[ \"$FAILED\" -ge 2 ]"));
+        assert!(
+            body.contains("already failed on the server twice is not installed again"),
+            "{body}"
+        );
     }
 
     #[tokio::test]

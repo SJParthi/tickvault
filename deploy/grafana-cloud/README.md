@@ -12,8 +12,9 @@ One importable dashboard that shows **everything from your phone or laptop** —
 |---|---|---|
 | **Health at a glance** | Dhan live feed stack, alive WS sockets, last tick age, QuestDB disconnected, suspended WAL tables, token life, spill free bytes, daily P&L, boot completed, critical tick/WAL drops | CloudWatch `Tickvault/Prod` (60s EMF gauges + sparse `> 0` log filters) |
 | **Zero-loss & persistence trends** | ticks dropped/spilled, depth drops/spills, WS socket park, persistence loss, seal-drain drops, spill replay quarantines, live universe fallbacks | CloudWatch `Tickvault/Prod` (sparse `> 0` log filters) |
-| **Live ticks** | ticks stored today, latest 50 ticks | QuestDB (read-only `SELECT` via PDC) |
+| **Live ticks** | price rows stored today (new trades from `ticks` and repeat quotes from `tick_quotes`), latest 50 ticks | QuestDB (read-only `SELECT` via PDC) |
 | **Closing auction (CAS)** | Panels 18–21: CAS snapshots stored today by `kind` (`stock_cas` / `index_cas_id` / `index_cas_name`), latest 50 CAS IEP/imbalance/depth/indicative-close snapshots, and daily SEBI 5-year `cas_session_audit` verdicts & DB cross-check | QuestDB `cas_snapshots` + `cas_session_audit` (read-only `SELECT` via PDC) |
+| **Practice trades** | Panels 22–26: last step of each practice order today, today's fills with price, refusals by reason, the daily report light. Until practice trading is switched on for the first time its tables do not exist, and these panels show that error | QuestDB `live_order_events` + `live_fill_report_daily` (read-only `SELECT` via PDC) |
 
 Every CloudWatch panel points at a **real metric the app already publishes** — verified against
 [`deploy/aws/cloudwatch-agent.json`](../aws/cloudwatch-agent.json) (60s EMF gauges, pinned against

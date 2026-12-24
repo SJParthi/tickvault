@@ -15,8 +15,8 @@
 //!      contract is: upgrades via `scripts/aws-upgrade-instance.sh`, deploys via
 //!      SSM — never via instance replacement.
 //!   3. Revert the weekday-only schedule (MON-FRI) back to daily (Mon-Sun).
-//!   4. Flip `enable_eip` default to true (no orders for 3 months → no Dhan
-//!      static-IP need → EIP off saves ~₹430/mo).
+//!   4. Release the kept fixed address (`enable_eip = false`) outside stage B
+//!      of `docs/runbooks/eip-release.md` (owner Quote 68 step 3, 2026-12-24).
 //!   5. Change the EBS default away from 500 GB (operator Quote 20, 2026-09-02;
 //!      was 200 per Quote 16, 100 per Quote 13, and 50/30 before that).
 //!
@@ -160,30 +160,119 @@ fn deploy_schedule_is_weekday_only() {
     );
 }
 
-/// EIP off by default (no orders for 3 months → no Dhan static-IP need).
+/// The text of one top-level HCL block of comment-free, squished `src`, from
+/// its header to the next top-level block keyword.
+fn hcl_block<'a>(src: &'a str, header: &str) -> &'a str {
+    let start = src
+        .find(header)
+        .unwrap_or_else(|| panic!("`{header}` not found"));
+    let rest = &src[start..];
+    let end = [
+        "} variable \"",
+        "} resource \"",
+        "} import {",
+        "} output \"",
+    ]
+    .iter()
+    .filter_map(|next| rest.find(next))
+    .min()
+    .map_or(rest.len(), |at| at + 1);
+    &rest[..end]
+}
+
+/// The fixed address is kept (`enable_eip`), and whether it is attached is its
+/// own switch (`attach_eip`, owner Quote 68 step 3, 2026-12-24).
+///
+/// Until 2026-12-24 this looked for `type = bool default = true` ANYWHERE in
+/// variables.tf, so any boolean variable satisfied it; it now reads the one
+/// block. `enable_eip = false` releases the address for good: that is stage B
+/// of docs/runbooks/eip-release.md and changes this test in the same change.
 #[test]
 fn deploy_eip_is_enabled_by_default() {
-    let vars = squish(&read(VARIABLES_TF));
+    let vars = squish(&code_only(&read(VARIABLES_TF)));
     assert!(
-        vars.contains("variable \"enable_eip\""),
-        "variables.tf must declare `enable_eip`."
+        hcl_block(&vars, "variable \"enable_eip\" {").contains("type = bool default = true"),
+        "enable_eip must default to true: false RELEASES the address for good (stage B of \
+         docs/runbooks/eip-release.md), and AWS never gives the same one back."
     );
-    // 2026-05-31: operator flipped enable_eip default false -> true. The manual
-    // t4g -> m8g.large upgrade left the ENI with auto-assign-public-IP OFF, so
-    // the box had NO public IP / no internet path (SSM showed 0 managed nodes,
-    // deploy InvalidInstanceId) until an EIP was attached. EIP is now mandatory.
-    // This guard was previously asserting `default = false` (stale) — updated to
-    // match the operator-approved reality.
+    // Stage A2 flips this value and this pin together.
     assert!(
-        vars.contains("type = bool default = true"),
-        "enable_eip must default to true (operator 2026-05-31 — EIP mandatory; \
-         without it the box has no public IP / no SSM / no Dhan path)."
+        hcl_block(&vars, "variable \"attach_eip\" {").contains("type = bool default = true"),
+        "attach_eip must default to true until the detach step of docs/runbooks/eip-release.md."
     );
+}
+
+/// The shape a plan was tested against (Terraform 1.9.8, AWS provider 5.100.0,
+/// 2026-12-24): each line below is one way the detach goes wrong.
+#[test]
+fn the_eip_attachment_is_its_own_resource_and_the_address_cannot_be_destroyed() {
     let main = squish(&code_only(&read(MAIN_TF)));
+    let eip = hcl_block(&main, "resource \"aws_eip\" \"tv_app\" {");
     assert!(
-        main.contains("count = var.enable_eip ? 1 : 0"),
+        eip.contains("count = var.enable_eip ? 1 : 0"),
         "aws_eip.tv_app must stay count-gated on var.enable_eip."
     );
+    assert!(
+        eip.contains("prevent_destroy = true"),
+        "aws_eip.tv_app must keep prevent_destroy until stage B releases the address."
+    );
+    assert!(
+        !eip.contains("instance =") && !eip.contains("network_interface ="),
+        "aws_eip.tv_app must not attach the address itself: removing that setting later shows \
+         \"no changes\" and leaves the address attached."
+    );
+    let attach = hcl_block(&main, "resource \"aws_eip_association\" \"tv_app\" {");
+    assert!(
+        attach.contains("count = var.enable_eip && var.attach_eip ? 1 : 0"),
+        "the attachment must follow both switches"
+    );
+    assert!(attach.contains("instance_id = aws_instance.tv_app.id"));
+    assert!(
+        attach.contains("ignore_changes = [allow_reassociation]"),
+        "without this the imported attachment is REPLACED: the live address is detached and \
+         attached again"
+    );
+    // While attached, any other difference that forces a replace must fail the
+    // plan: the apply job runs with -auto-approve on a server that may be up.
+    // Once detached it must be gone, or the detach itself fails to plan.
+    let vars = squish(&code_only(&read(VARIABLES_TF)));
+    let attached =
+        hcl_block(&vars, "variable \"attach_eip\" {").contains("type = bool default = true");
+    assert_eq!(
+        attach.contains("prevent_destroy = true"),
+        attached,
+        "aws_eip_association.tv_app carries prevent_destroy exactly while attach_eip is true"
+    );
+}
+
+/// The import adopts the live attachment while `attach_eip` is true. With it
+/// false the attachment is gone, and an import left behind fails every plan.
+#[test]
+fn the_eip_import_block_goes_with_the_detach() {
+    let vars = squish(&code_only(&read(VARIABLES_TF)));
+    let attached =
+        hcl_block(&vars, "variable \"attach_eip\" {").contains("type = bool default = true");
+    let main = squish(&code_only(&read(MAIN_TF)));
+    let imports = main.contains("import { to = aws_eip_association.tv_app[0]");
+    assert!(
+        attached || !imports,
+        "attach_eip is false, so delete the import block of aws_eip_association.tv_app in main.tf"
+    );
+}
+
+/// The two address outputs must not follow the daily random address, or every
+/// scheduled plan shows a change, applies, and sends a message.
+#[test]
+fn the_address_outputs_do_not_change_every_day() {
+    let out = squish(&code_only(&read("deploy/aws/terraform/outputs.tf")));
+    for name in ["elastic_ip", "ssh_command"] {
+        let block = hcl_block(&out, &format!("output \"{name}\" {{"));
+        assert!(
+            block.contains("var.enable_eip ? aws_eip.tv_app[0].public_ip"),
+            "output {name} must name the kept address while one is kept"
+        );
+        assert!(!block.contains("attach_eip ?"), "output {name}: {block}");
+    }
 }
 
 /// EBS FRESH-PROVISION default is 600 GB (operator Quote 22, 2026-09-05 —

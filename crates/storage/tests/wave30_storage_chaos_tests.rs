@@ -322,6 +322,7 @@ async fn test_wave30_all_13_stateful_ilp_writers_rewind_cleanly_without_poisonin
             saw_any_event: true,
             dial_started: true,
             episodes_complete: true,
+            still_down: false,
         };
         let mut bad = good.clone();
         bad.ts_ist_nanos = i64::MIN;
@@ -350,6 +351,7 @@ async fn test_wave30_all_13_stateful_ilp_writers_rewind_cleanly_without_poisonin
             instruments_held: 10,
             attempts: 1,
             open_at_shutdown: false,
+            silent_secs: None,
         };
         let mut bad = good;
         bad.gap_start_ist_nanos = i64::MIN;
@@ -586,6 +588,7 @@ async fn test_wave30_all_13_stateful_ilp_writers_rewind_cleanly_without_poisonin
             not_landed_rows: 0,
             count_reads: 1,
             process_start_ist_nanos: VALID_DAY,
+            decode: Default::default(),
         };
         let mut bad = good;
         bad.checked_at_ist_nanos = i64::MIN;

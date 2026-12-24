@@ -524,12 +524,16 @@ pub async fn mtd_reading<B: BudgetsApi>(
             None
         }
         Ok(v) if v < 0.0 => {
-            warn!(spend = v, "MTD lookup refused (non-fatal): negative spend");
+            warn!(
+                code = "LAMBDA-AWS-01",
+                spend = v,
+                "MTD lookup refused (non-fatal): negative spend"
+            );
             None
         }
         Ok(v) => Some(v),
         Err(e) => {
-            warn!(error = %e, source = crate::budget_spend::SPEND_SOURCE, "MTD lookup failed (non-fatal)");
+            warn!(code = "LAMBDA-AWS-01", error = %e, source = crate::budget_spend::SPEND_SOURCE, "MTD lookup failed (non-fatal)");
             None
         }
     };
@@ -4077,6 +4081,22 @@ aws events enable-rule --name tv-prod-daily-start\n"
             assert_eq!(out["budget_data_age_hours"], Value::Null);
             assert_eq!(out["estimated_spend_now_usd"], Value::Null);
             assert!(!log.contains("LAMBDA-AWS-01"), "{log}");
+        }
+
+        /// 2026-12-24: this warning had no code, so a search by code missed it.
+        #[tokio::test]
+        async fn test_regression_a_failed_spend_read_is_logged_with_its_code() {
+            let failed = FakeStampedBudgets {
+                amount: None,
+                last_updated: None,
+            };
+            let (out, log) = run_in_window_capturing(&failed).await;
+            assert_eq!(out["budget_action"], json!("cost_unknown"));
+            let line = log
+                .lines()
+                .find(|l| l.contains("MTD lookup failed"))
+                .expect("the failure is logged");
+            assert!(line.contains("LAMBDA-AWS-01"), "{line}");
         }
 
         #[tokio::test]

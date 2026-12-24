@@ -471,6 +471,7 @@ fn test_deferred_depth_empty_work_overflow_clears_and_respects_overflow_gen() {
         disk_free_bytes: &|_| Some(u64::MAX),
         request_space: &|| {},
         sleep: &|_| {},
+        copy_decisions: &|_, _| tickvault_storage::copy_decisions::DayDecisions::default(),
     };
     let summary = run_after_close_pass(
         &mut DepthIngest::for_test(),
@@ -660,6 +661,7 @@ fn test_deferred_depth_pause_slices_cancel_within_one_slice() {
         disk_free_bytes: &|_| Some(u64::MAX),
         request_space: &|| {},
         sleep: &sleep,
+        copy_decisions: &|_, _| tickvault_storage::copy_decisions::DayDecisions::default(),
     };
 
     let summary = run_after_close_pass(

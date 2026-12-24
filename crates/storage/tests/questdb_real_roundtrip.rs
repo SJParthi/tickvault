@@ -55,6 +55,25 @@
 //! TV_QDB_REAL_HTTP=127.0.0.1:9000 TV_QDB_REAL_REQUIRED=1 \
 //!     cargo test -p tickvault-storage --test questdb_real_roundtrip
 //! ```
+//!
+//! # The load probe (2026-12-24, by hand)
+//!
+//! `apply_load_probe_finds_where_the_backlog_starts_growing` is `#[ignore]`d.
+//! It answers "how many times today's rows can this database keep up with?":
+//! it writes 1, 3 and 10 times a given rate and prints the apply backlog
+//! after each. Run it on a machine of the live server's type, against a
+//! scratch QuestDB started from `deploy/docker/docker-compose.yml` (its CPU
+//! set, memory limit and WAL workers), never against the live database: it
+//! refuses one that already holds ticks after its own test day. The two rates
+//! are the live day's, from `ticks` and `market_depth_book` rows divided by
+//! the session's seconds; none is built in. Write the printed limit beside
+//! `QDB_WAL_APPLY_WORKER_COUNT` in the compose file.
+//!
+//! ```text
+//! TV_QDB_REAL_HTTP=127.0.0.1:9000 TV_QDB_LOAD_TICKS_PER_SEC=<n> \
+//! TV_QDB_LOAD_BOOK_ROWS_PER_SEC=<n> cargo test --release -p tickvault-storage \
+//!     --test questdb_real_roundtrip apply_load_probe -- --ignored --nocapture
+//! ```
 
 use std::time::{Duration, Instant};
 
@@ -63,7 +82,8 @@ use tickvault_common::config::QuestDbConfig;
 use tickvault_common::feed::Feed;
 use tickvault_common::tick_types::ParsedTick;
 use tickvault_storage::depth_persistence::{
-    DEPTH_KIND_20, DEPTH_SIDE_ASK, DEPTH_SIDE_BID, DepthRow, DepthWriter, ensure_market_depth_table,
+    BookEnsureOutcome, DEPTH_KIND_5, DEPTH_KIND_20, DEPTH_SIDE_ASK, DEPTH_SIDE_BID, DepthBookRow,
+    DepthRow, DepthWriter, ensure_market_depth_book_table, ensure_market_depth_table,
 };
 use tickvault_storage::feed_aux_persistence::ensure_feed_aux_table;
 use tickvault_storage::shadow_candle_writer::ShadowCandleWriter;
@@ -1168,4 +1188,133 @@ async fn cas_snapshots_and_cas_session_audit_roundtrip_both_encoders_with_dedup_
         audit_count, 1,
         "duplicate cas_session_audit write must DEDUP to 1 receipt"
     );
+}
+
+// ---- the load probe (module header, "The load probe") ----------------------
+
+/// Multiples of the given rates, each written for [`LOAD_STEP_SECS`].
+const LOAD_MULTIPLES: [u64; 3] = [1, 3, 10];
+/// Long enough for a backlog to show a trend, short enough to stay inside
+/// one hour partition over all three steps.
+const LOAD_STEP_SECS: u64 = 120;
+/// Flushes a second per table: the live 500 ms flush timer.
+const LOAD_FLUSHES_PER_SEC: u64 = 2;
+/// Contracts the rows are spread over, about the live universe.
+const LOAD_CONTRACTS: u64 = 22_000;
+
+/// Transactions a database that keeps up may still have waiting: the idle
+/// level the evening drain uses. Below it a rise is noise, not a trend.
+const LOAD_IDLE_BACKLOG: i64 = 10;
+
+/// A rate the caller measured on the live day. Never guessed here.
+fn load_rate(name: &str) -> u64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or_else(|| panic!("set {name} to the live day's rows per second"))
+}
+
+/// Committed transactions of the two tables QuestDB has not applied yet.
+async fn apply_backlog(cfg: &QuestDbConfig) -> i64 {
+    rows(
+        cfg,
+        "SELECT sum(sequencerTxn - writerTxn) FROM wal_tables() \
+         WHERE name IN ('ticks', 'market_depth_book')",
+    )
+    .await
+    .first()
+    .and_then(|r| r.get(0))
+    .and_then(Value::as_i64)
+    .expect("wal_tables() lists both tables") // APPROVED: test-only
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "load probe: by hand, on a scratch database with the live limits, never in market hours"]
+async fn apply_load_probe_finds_where_the_backlog_starts_growing() {
+    let Some(cfg) = qdb() else { return };
+    let tick_rate = load_rate("TV_QDB_LOAD_TICKS_PER_SEC");
+    let book_rate = load_rate("TV_QDB_LOAD_BOOK_ROWS_PER_SEC");
+    assert!(ensure_ticks_table(&cfg).await, "ticks");
+    assert_eq!(
+        ensure_market_depth_book_table(&cfg).await,
+        BookEnsureOutcome::Ensured
+    );
+    let after_test_day = i64::from(DAY + 86_400) * 1_000_000;
+    assert_eq!(
+        count(
+            &cfg,
+            &format!("SELECT count() FROM ticks WHERE ts >= {after_test_day}")
+        )
+        .await,
+        0,
+        "this database holds other days' ticks: it is not a scratch one"
+    );
+
+    let mut ticks = TickWriter::new_with_encoder(&cfg, Feed::Dhan, TickIlpEncoder::Own);
+    let mut book = DepthWriter::new_book(&cfg, Feed::Dhan);
+    let levels = [100.0, 100.05, 100.1, 100.15, 100.2];
+    let mut seq: u64 = 0;
+    let mut second = TEN;
+    let mut keeps_up_at = 0;
+    println!("times | rows/s | backlog before | halfway | after | write behind by");
+    for times in LOAD_MULTIPLES {
+        let before = apply_backlog(&cfg).await;
+        let mut halfway = before;
+        let start = Instant::now();
+        for step in 0..LOAD_STEP_SECS * LOAD_FLUSHES_PER_SEC {
+            tokio::time::sleep_until(tokio::time::Instant::from_std(
+                start + Duration::from_millis(step * 1_000 / LOAD_FLUSHES_PER_SEC),
+            ))
+            .await;
+            for _ in 0..tick_rate * times / LOAD_FLUSHES_PER_SEC {
+                seq += 1;
+                let sid = 930_000 + seq % LOAD_CONTRACTS;
+                let t = tick(sid, SEG_NSE_FNO, second, 100.05, 10);
+                ticks.append_tick_with_seq(&t, seq as i64).expect("append"); // APPROVED: test-only
+            }
+            for n in 0..book_rate * times / LOAD_FLUSHES_PER_SEC {
+                seq += 1;
+                let side = [DEPTH_SIDE_BID, DEPTH_SIDE_ASK][usize::from(n % 2 == 1)];
+                book.append_book_row(&DepthBookRow {
+                    security_id: (930_000 + seq % LOAD_CONTRACTS) as i64,
+                    segment: "NSE_FNO",
+                    depth_kind: DEPTH_KIND_5,
+                    side,
+                    prices: &levels,
+                    quantities: &levels,
+                    orders: &levels,
+                    capture_seq: seq as i64,
+                    ts_nanos: i64::from(second) * NANOS,
+                })
+                .expect("append"); // APPROVED: test-only
+            }
+            tokio::task::block_in_place(|| {
+                ticks.flush().expect("tick flush acknowledged"); // APPROVED: test-only
+                book.flush().expect("book flush acknowledged"); // APPROVED: test-only
+            });
+            if step % LOAD_FLUSHES_PER_SEC == LOAD_FLUSHES_PER_SEC - 1 {
+                second += 1;
+            }
+            if step == LOAD_STEP_SECS * LOAD_FLUSHES_PER_SEC / 2 {
+                halfway = apply_backlog(&cfg).await;
+            }
+        }
+        let late = start
+            .elapsed()
+            .saturating_sub(Duration::from_secs(LOAD_STEP_SECS));
+        let after = apply_backlog(&cfg).await;
+        println!(
+            "{times} | {} | {before} | {halfway} | {after} | {late:?}",
+            (tick_rate + book_rate) * times
+        );
+        // Growing in the second half means it never catches up at this rate;
+        // a step that ran late did not offer the full rate either.
+        if after > halfway + LOAD_IDLE_BACKLOG || late > Duration::from_secs(1) {
+            break;
+        }
+        keeps_up_at = times;
+    }
+    println!("this database keeps up with {keeps_up_at} times the given rows");
+    assert!(keeps_up_at >= 1, "it does not keep up with today's rows");
 }

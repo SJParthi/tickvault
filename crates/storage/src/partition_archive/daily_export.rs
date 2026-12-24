@@ -144,6 +144,38 @@ pub const MANIFEST_SCHEMA_VERSION: u32 = 1;
 /// byte-identical (neither field is written).
 pub const MANIFEST_SCHEMA_VERSION_REPAIRED: u32 = 2;
 
+/// The manifest version of a day on which at least one table is kept in the
+/// raw recording only (owner Quote 68 step 5): that table's entry carries
+/// `kept_in_raw_only_from`, and its files hold only the rows the recording
+/// could not vouch for. A repaired day's extra fields can be present too.
+pub const MANIFEST_SCHEMA_VERSION_RAW_ONLY: u32 = 3;
+
+/// The version a manifest carries. Pure.
+fn manifest_schema_version(repaired: bool, tables: &[ManifestTable]) -> u32 {
+    if tables.iter().any(|t| t.kept_in_raw_only_from.is_some()) {
+        MANIFEST_SCHEMA_VERSION_RAW_ONLY
+    } else if repaired {
+        MANIFEST_SCHEMA_VERSION_REPAIRED
+    } else {
+        MANIFEST_SCHEMA_VERSION
+    }
+}
+
+/// The first day of the switch in force when rows of `table` for `day` were
+/// left out of QuestDB (`YYYY-MM-DD`); `None` when none were. Read from the
+/// day's own record, never from the switch: a past day must be described as
+/// it was stored, whatever the setting says now. One small file read.
+///
+/// # Errors
+/// The record could not be read: the day must not be sealed on a guess.
+fn kept_in_raw_only_from(table: &str, day: NaiveDate) -> Result<Option<String>> {
+    match crate::raw_only::RawOnlyTable::from_name(table) {
+        Some(t) => crate::off_worker::off_worker(|| crate::raw_only::kept_since(t, day))
+            .with_context(|| format!("read whether {table} left out rows of {day}")),
+        None => Ok(None),
+    }
+}
+
 /// The five hour-partitioned tables of the export, in manifest order.
 const HOUR_EXPORT_TABLES: [&str; 5] = [
     "ticks",
@@ -936,6 +968,14 @@ pub struct ManifestTable {
     pub open_from_ist: Option<String>,
     /// The partitions left out under `open_from_ist`.
     pub open_partitions_left_out: Vec<String>,
+    /// Present when rows of this day were left out of this table because the
+    /// raw recording (`raw-frames/<day>/`) holds them: the first IST day
+    /// (`YYYY-MM-DD`) of the switch in force then. `partitions` lists only the
+    /// rows the recording could not vouch for;
+    /// `tv-raw-rebuild-check --raw-only --export-csv <folder>` writes the
+    /// others in the same columns, order and format (Quote 68).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kept_in_raw_only_from: Option<String>,
     pub rows: u64,
     /// `true` when a partition is listed more than once (an archived copy
     /// and the rows re-created after it, or two archived copies). `rows` is
@@ -1784,11 +1824,7 @@ impl DailyExporter {
         let objects: usize = entries.iter().map(|t| t.partitions.len()).sum();
         let repaired = repair_released_on.is_some();
         let manifest = Manifest {
-            schema_version: if repaired {
-                MANIFEST_SCHEMA_VERSION_REPAIRED
-            } else {
-                MANIFEST_SCHEMA_VERSION
-            },
+            schema_version: manifest_schema_version(repaired, &entries),
             day: day.format("%Y-%m-%d").to_string(),
             attempt,
             export_started_ist: started,
@@ -1929,6 +1965,7 @@ impl DailyExporter {
                 columns: Vec::new(),
                 open_from_ist,
                 open_partitions_left_out: left_out,
+                kept_in_raw_only_from: kept_in_raw_only_from(table, day)?,
                 rows: 0,
                 rows_may_overlap: false,
                 partitions: Vec::new(),
@@ -2552,6 +2589,7 @@ mod tests {
                 columns: vec!["ts".into(), "feed".into()],
                 open_from_ist: Some("2026-11-13T16:00:00+05:30".into()),
                 open_partitions_left_out: vec!["2026-11-13T16".into()],
+                kept_in_raw_only_from: None,
                 rows: 3,
                 rows_may_overlap: false,
                 partitions: vec![ManifestPartition {
@@ -2591,6 +2629,44 @@ mod tests {
              \"copied_at_ist\":\"2026-11-13T12:00:00.123456+05:30\"}]}],\
              \"instrument_counts\":{\"key\":\"c\",\"bytes\":1,\"sha256_hex\":\"cd\"}}"
         );
+    }
+
+    /// Quote 68 step 5: a day a table is kept in the raw recording only is
+    /// version 3 and names the table and its first day; every other day keeps
+    /// its version and bytes (the golden tests around this one).
+    #[test]
+    fn test_manifest_names_a_table_kept_in_the_raw_recording_only() {
+        // The day's own record decides (tested in raw_only.rs); with none, a
+        // day is described as fully stored, and `ticks` never has one.
+        let day = NaiveDate::from_ymd_opt(2027, 1, 4).expect("date");
+        for t in ["ticks", "tick_quotes", "market_depth_book"] {
+            assert_eq!(kept_in_raw_only_from(t, day).expect("read"), None);
+        }
+        let from = Some("2027-01-04".to_owned());
+        let table = |kept: Option<String>| ManifestTable {
+            table: "tick_quotes".into(),
+            order_by: "ts".into(),
+            columns: Vec::new(),
+            open_from_ist: None,
+            open_partitions_left_out: Vec::new(),
+            kept_in_raw_only_from: kept,
+            rows: 0,
+            rows_may_overlap: false,
+            partitions: Vec::new(),
+        };
+        let plain = [table(None)];
+        assert_eq!(manifest_schema_version(false, &plain), 1);
+        assert_eq!(manifest_schema_version(true, &plain), 2);
+        let kept = [table(None), table(from)];
+        assert_eq!(manifest_schema_version(false, &kept), 3);
+        assert_eq!(manifest_schema_version(true, &kept), 3);
+        let json = serde_json::to_string(&kept[1]).expect("json");
+        assert!(
+            json.contains("\"kept_in_raw_only_from\":\"2027-01-04\""),
+            "{json}"
+        );
+        let json = serde_json::to_string(&plain[0]).expect("json");
+        assert!(!json.contains("kept_in_raw_only_from"), "{json}");
     }
 
     /// Quote 63 tool, Brutex row: a released (repaired) day's manifest is
@@ -2857,6 +2933,7 @@ mod tests {
                 columns: Vec::new(),
                 open_from_ist: None,
                 open_partitions_left_out: Vec::new(),
+                kept_in_raw_only_from: None,
                 rows: 0,
                 rows_may_overlap: false,
                 partitions: placed,
